@@ -108,7 +108,7 @@ def _seed_sv_mirror_schema(cur: Any) -> None:
           key_json TEXT,
           reason TEXT NOT NULL,
           enqueued_at TEXT NOT NULL,
-          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
         );
         CREATE TABLE sv_mirror.parity_runs_v1 (
           run_id TEXT NOT NULL,
@@ -149,7 +149,17 @@ class _FakeOutboxStore:
 
     def __init__(self) -> None:
         self.entries: dict[str, _FakeOutboxEntry] = {}
+        self._headers = self.entries
         self.parts: dict[str, list[str]] = {}
+
+    def list_needs_weekend_reload(self, limit: int = 500) -> list[_FakeOutboxEntry]:
+        out = [
+            e
+            for e in self.entries.values()
+            if e.state in ("dirty_recorded", "pending") and e.error_class == "needs_weekend_reload"
+        ]
+        out.sort(key=lambda e: (e.created_at, e.flush_id))
+        return out[:limit]
 
     def put(self, entry: Any, parts: Sequence[str] = ()) -> bool:
         fid = str(getattr(entry, "flush_id"))
@@ -594,6 +604,81 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                 grl._verify_pk_lookup_explain(src, "SELECT k, v FROM unindexed_t WHERE k = ? LIMIT 1", ("a",), "unindexed_t")
             self.assertEqual(cm.exception.exit_code, grl.EXIT_EXPLAIN_FAILED)
 
+    def test_k2_validate_quiesce_receipt_positive_and_negative(self) -> None:
+        """K2 (SPEC §14-1): validate_quiesce_receipt enforces sha256, 65s+15m wait, 0 active jobs, and enable_at match."""
+        enable_dt = dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc)
+        cutoff_dt = enable_dt + dt.timedelta(seconds=grl.QUIESCE_PROPAGATION_SEC)
+        checked_dt = enable_dt + dt.timedelta(seconds=grl.QUIESCE_TOTAL_WAIT_SEC + 30)
+        now_fn = lambda: checked_dt + dt.timedelta(seconds=10)
+
+        def _build(
+            *,
+            en_dt: dt.datetime = enable_dt,
+            co_dt: dt.datetime = cutoff_dt,
+            ch_dt: dt.datetime = checked_dt,
+            jobs: dict[str, int] | None = None,
+            total: int = 0,
+            status: str = "QUIESCE_OK",
+            tamper_sha: bool = False,
+        ) -> dict[str, Any]:
+            rec = {
+                "schema": grl.QUIESCE_RECEIPT_SCHEMA,
+                "receipt_type": "quiesce_check",
+                "domain": "learning",
+                "enable_at": en_dt.isoformat().replace("+00:00", "Z"),
+                "cutoff_at": co_dt.isoformat().replace("+00:00", "Z"),
+                "worker_quiesce_after": (en_dt + dt.timedelta(seconds=grl.QUIESCE_TOTAL_WAIT_SEC))
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "checked_at": ch_dt.isoformat().replace("+00:00", "Z"),
+                "region": "asia-east1",
+                "jobs_checked_count": 2,
+                "per_job_active_before_cutoff": jobs if jobs is not None else {"pipeline-v2": 0, "verify-v2": 0},
+                "total_active_before_cutoff": total,
+                "status": status,
+            }
+            rec["receipt_sha256"] = "0" * 64 if tamper_sha else grl.compute_quiesce_receipt_sha256(rec)
+            return rec
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            ok_p = tdp / "ok.json"
+            ok_p.write_text(json.dumps(_build()), encoding="utf-8")
+            ver = grl.validate_quiesce_receipt(ok_p, expected_enable_at_dt=enable_dt, now_fn=now_fn)
+            self.assertEqual(ver["total_active_before_cutoff"], 0)
+            self.assertEqual(ver["jobs_checked_count"], 2)
+
+            for name, payload in (
+                ("tampered_sha", _build(tamper_sha=True)),
+                ("active_job_nonzero", _build(jobs={"pipeline-v2": 1, "verify-v2": 0}, total=1)),
+                ("checked_before_15m", _build(ch_dt=enable_dt + dt.timedelta(seconds=120))),
+                ("enable_at_mismatch", _build(en_dt=enable_dt - dt.timedelta(minutes=5), co_dt=cutoff_dt - dt.timedelta(minutes=5))),
+                ("bad_status", _build(status="QUIESCE_ACTIVE_JOBS")),
+            ):
+                with self.subTest(case=name):
+                    p = tdp / f"{name}.json"
+                    p.write_text(json.dumps(payload), encoding="utf-8")
+                    with self.assertRaises(grl.GapReloadError) as cm:
+                        grl.validate_quiesce_receipt(p, expected_enable_at_dt=enable_dt, now_fn=now_fn)
+                    self.assertEqual(cm.exception.exit_code, grl.EXIT_REFUSED)
+
+    def test_sugg1_non_formal_remote_verify_ca_requires_test_in_dbname(self) -> None:
+        """CR r4 Suggestion #1: Non-formal remote verify-ca DSN MUST also contain 'test' in dbname."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            dummy_sqlite = tdp / "dummy.sqlite"
+            sqlite3.connect(str(dummy_sqlite)).close()
+            with self.assertRaises(grl.GapReloadError) as cm:
+                grl.run_gap_reload(
+                    dsn=f"{PG_SCHEME}://203.0.113.10:5432/stockvision?sslmode=verify-ca&sslrootcert=system",
+                    logical_schema=_sample_logical_schema(),
+                    source=grl.SqliteSourceBackend(dummy_sqlite),
+                    work_dir=tdp / "w",
+                    local_mode=True,
+                    formal_target=False,
+                )
+            self.assertIn("must contain 'test'", str(cm.exception))
+
 
 @_live_pg
 class TestGapReloadLivePG16(unittest.TestCase):
@@ -717,11 +802,12 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 )
             )
 
-            # Simulate K1 post-kill flow: kill -> enable --post-kill (sets dual_write_read_d1 + reload_pending) -> gap_reload -> complete!
+            # Simulate K1/K2 post-kill flow: kill -> enable --post-kill -> quiesce-check -> gap_reload -> complete!
             kv = pma.FileKVStore(kv_file)
             ledger = pma.FileStateLedger(ledger_file)
-            kill_ts = now_utc - dt.timedelta(seconds=10)
-            post_kill_ts = now_utc - dt.timedelta(seconds=5)
+            kill_ts = now_utc - dt.timedelta(minutes=25)
+            post_kill_ts = now_utc - dt.timedelta(minutes=20)
+            quiesce_checked_ts = now_utc - dt.timedelta(minutes=2)
             pma.cmd_kill(kv=kv, release_ref="5b8902aa66ee927c", ledger=ledger, pg_dsn=dsn, now_fn=lambda: kill_ts)
             pk_en = pma.cmd_enable(
                 kv=kv,
@@ -734,6 +820,27 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 now_fn=lambda: post_kill_ts,
             )
             self.assertEqual(pk_en["status"], "ENABLE_POST_KILL_PENDING")
+            quiesce_obj = {
+                "schema": grl.QUIESCE_RECEIPT_SCHEMA,
+                "receipt_type": "quiesce_check",
+                "domain": "learning",
+                "enable_at": post_kill_ts.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "cutoff_at": (post_kill_ts + dt.timedelta(seconds=grl.QUIESCE_PROPAGATION_SEC))
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z"),
+                "worker_quiesce_after": (post_kill_ts + dt.timedelta(seconds=grl.QUIESCE_TOTAL_WAIT_SEC))
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z"),
+                "checked_at": quiesce_checked_ts.isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "region": "asia-east1",
+                "jobs_checked_count": 1,
+                "per_job_active_before_cutoff": {"pipeline-v2": 0},
+                "total_active_before_cutoff": 0,
+                "status": "QUIESCE_OK",
+            }
+            quiesce_obj["receipt_sha256"] = grl.compute_quiesce_receipt_sha256(quiesce_obj)
+            quiesce_p = tdp / "quiesce_receipt.json"
+            quiesce_p.write_text(json.dumps(quiesce_obj), encoding="utf-8")
 
             # F1 REAL MIRROR SIMULATION (NO fake outbox row!):
             # After export finishes & BEFORE TRUNCATE+COPY, mutate D1 AND apply the exact DML directly to PG
@@ -784,6 +891,7 @@ class TestGapReloadLivePG16(unittest.TestCase):
                     ops_store=ops_store,
                     schema_name=schema_name,
                     local_mode=True,
+                    quiesce_receipt_path=quiesce_p,
                     on_before_copy=_real_concurrent_mirror_apply,
                 )
                 self.assertEqual(receipt["status"], "GAP_RELOAD_OK")
@@ -1566,6 +1674,431 @@ class TestGapReloadLivePG16(unittest.TestCase):
                 except Exception:
                     pass
                 other_conn.close()
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_k2_live_pg_post_kill_requires_valid_quiesce_receipt(self) -> None:
+        """K2 (SPEC §14-1): When PG has active reload_pending, gap_reload REFUSES missing/invalid quiesce receipt and accepts valid one."""
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import pg_mirror_activate as pma  # noqa: E402
+        import psycopg  # type: ignore
+
+        schema_name = "learning_k2_quiesce_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261222",
+            "tables": [
+                {
+                    "name": "t_q",
+                    "without_rowid": False,
+                    "rowid_alias": "id",
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "id", "decl_type": "INTEGER", "pk_pos": 1, "notnull": True},
+                        {"name": "v", "decl_type": "TEXT", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "q.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute("CREATE TABLE t_q (id INTEGER PRIMARY KEY, v TEXT)")
+            sc.execute("INSERT INTO t_q VALUES (1, 'ok')")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(f'CREATE TABLE "{schema_name}".t_q (id BIGINT PRIMARY KEY, v TEXT)')
+
+            kv = pma.FileKVStore(tdp / "kv.json")
+            now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            kill_dt = now_utc - dt.timedelta(minutes=25)
+            enable_dt = now_utc - dt.timedelta(minutes=20)
+            checked_dt = now_utc - dt.timedelta(minutes=2)
+
+            try:
+                pma.cmd_kill(kv=kv, release_ref="5b8902aa66ee927c", pg_dsn=dsn, now_fn=lambda: kill_dt)
+                pma.cmd_enable(
+                    kv=kv,
+                    release_ref="5b8902aa66ee927c",
+                    logical_schema=lschema,
+                    pg_dsn=dsn,
+                    schema_name=schema_name,
+                    post_kill=True,
+                    now_fn=lambda: enable_dt,
+                )
+
+                # 1. Missing --quiesce-receipt while reload_pending is active -> EXIT_REFUSED!
+                with self.assertRaises(grl.GapReloadError) as cm_no_q:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "w_no_q",
+                        schema_name=schema_name,
+                        local_mode=True,
+                    )
+                self.assertEqual(cm_no_q.exception.exit_code, grl.EXIT_REFUSED)
+                self.assertIn("quiesce-receipt", str(cm_no_q.exception))
+
+                # 2. Tampered / stale quiesce receipt -> EXIT_REFUSED!
+                bad_q = {
+                    "schema": grl.QUIESCE_RECEIPT_SCHEMA,
+                    "receipt_type": "quiesce_check",
+                    "domain": "learning",
+                    "enable_at": enable_dt.isoformat().replace("+00:00", "Z"),
+                    "cutoff_at": (enable_dt + dt.timedelta(seconds=65)).isoformat().replace("+00:00", "Z"),
+                    "worker_quiesce_after": (enable_dt + dt.timedelta(seconds=965)).isoformat().replace("+00:00", "Z"),
+                    "checked_at": checked_dt.isoformat().replace("+00:00", "Z"),
+                    "region": "asia-east1",
+                    "jobs_checked_count": 1,
+                    "per_job_active_before_cutoff": {"pipeline-v2": 0},
+                    "total_active_before_cutoff": 0,
+                    "status": "QUIESCE_OK",
+                    "receipt_sha256": "f" * 64,
+                }
+                bad_p = tdp / "bad_q.json"
+                bad_p.write_text(json.dumps(bad_q), encoding="utf-8")
+                with self.assertRaises(grl.GapReloadError) as cm_bad_q:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "w_bad_q",
+                        schema_name=schema_name,
+                        local_mode=True,
+                        post_kill=True,
+                        quiesce_receipt_path=bad_p,
+                    )
+                self.assertEqual(cm_bad_q.exception.exit_code, grl.EXIT_REFUSED)
+
+                # 3. Valid quiesce receipt -> GAP_RELOAD_OK!
+                bad_q["receipt_sha256"] = grl.compute_quiesce_receipt_sha256(bad_q)
+                ok_p = tdp / "ok_q.json"
+                ok_p.write_text(json.dumps(bad_q), encoding="utf-8")
+                rcpt = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_ok_q",
+                    schema_name=schema_name,
+                    local_mode=True,
+                    post_kill=True,
+                    quiesce_receipt_path=ok_p,
+                )
+                self.assertEqual(rcpt["status"], "GAP_RELOAD_OK")
+                self.assertEqual(rcpt["quiesce_receipt_sha256"], bad_q["receipt_sha256"])
+            finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_k3_live_pg_needs_weekend_reload_blocks_enable_and_cleared_by_gap_reload(self) -> None:
+        """K3 (SPEC §14-2): needs_weekend_reload in PG reconcile_queue_v1 and ops outbox blocks enable,
+        is cleared to 'reconciled' for pre-export rows by gap_reload, and then enable succeeds!
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import pg_mirror_activate as pma  # noqa: E402
+        import psycopg  # type: ignore
+
+        schema_name = "learning_k3_weekend_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261222",
+            "tables": [
+                {
+                    "name": "t_wk",
+                    "without_rowid": False,
+                    "rowid_alias": "id",
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "id", "decl_type": "INTEGER", "pk_pos": 1, "notnull": True},
+                        {"name": "v", "decl_type": "TEXT", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "wk.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute("CREATE TABLE t_wk (id INTEGER PRIMARY KEY, v TEXT)")
+            sc.execute("INSERT INTO t_wk VALUES (1, 'fresh')")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(f'CREATE TABLE "{schema_name}".t_wk (id BIGINT PRIMARY KEY, v TEXT)')
+                    cur.execute(f'INSERT INTO "{schema_name}".t_wk VALUES (1, \'stale\')')
+
+            kv = pma.FileKVStore(tdp / "kv.json")
+            ops_store = _FakeOutboxStore()
+            now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+            old_ts_d1 = (now_utc - dt.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+            kill_dt = now_utc - dt.timedelta(minutes=25)
+            enable_dt = now_utc - dt.timedelta(minutes=20)
+            checked_dt = now_utc - dt.timedelta(minutes=2)
+
+            try:
+                pma.cmd_kill(kv=kv, release_ref="5b8902aa66ee927c", pg_dsn=dsn, now_fn=lambda: kill_dt)
+                pma.cmd_enable(
+                    kv=kv,
+                    release_ref="5b8902aa66ee927c",
+                    logical_schema=lschema,
+                    pg_dsn=dsn,
+                    schema_name=schema_name,
+                    post_kill=True,
+                    now_fn=lambda: enable_dt,
+                )
+                quiesce_obj = {
+                    "schema": grl.QUIESCE_RECEIPT_SCHEMA,
+                    "receipt_type": "quiesce_check",
+                    "domain": "learning",
+                    "enable_at": enable_dt.isoformat().replace("+00:00", "Z"),
+                    "cutoff_at": (enable_dt + dt.timedelta(seconds=65)).isoformat().replace("+00:00", "Z"),
+                    "worker_quiesce_after": (enable_dt + dt.timedelta(seconds=965)).isoformat().replace("+00:00", "Z"),
+                    "checked_at": checked_dt.isoformat().replace("+00:00", "Z"),
+                    "region": "asia-east1",
+                    "jobs_checked_count": 1,
+                    "per_job_active_before_cutoff": {"pipeline-v2": 0},
+                    "total_active_before_cutoff": 0,
+                    "status": "QUIESCE_OK",
+                }
+                quiesce_obj["receipt_sha256"] = grl.compute_quiesce_receipt_sha256(quiesce_obj)
+                quiesce_p = tdp / "q_k3.json"
+                quiesce_p.write_text(json.dumps(quiesce_obj), encoding="utf-8")
+
+                rcpt1 = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_k3_1",
+                    ops_store=ops_store,
+                    schema_name=schema_name,
+                    local_mode=True,
+                    quiesce_receipt_path=quiesce_p,
+                    utc_now_fn=lambda: now_utc - dt.timedelta(seconds=30),
+                )
+                rcpt1_p = tdp / "rcpt1.json"
+                rcpt1_p.write_text(json.dumps(rcpt1), encoding="utf-8")
+
+                # Inject `needs_weekend_reload` into PG reconcile_queue_v1
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            INSERT INTO sv_mirror.reconcile_queue_v1
+                              (table_name, key_json, reason, enqueued_at, state)
+                            VALUES ('t_wk', NULL, 'rows_read_budget_exceeded', %s, 'needs_weekend_reload')
+                            """,
+                            (old_ts_d1,),
+                        )
+                    conn.commit()
+
+                # (a1) enable MUST refuse while PG reconcile_queue_v1 has needs_weekend_reload!
+                with self.assertRaises(pma.ReceiptGateError) as cm_pg_wk:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref="5b8902aa66ee927c",
+                        logical_schema=lschema,
+                        receipt_path=rcpt1_p,
+                        pg_dsn=dsn,
+                        ops_outbox=ops_store,
+                        schema_name=schema_name,
+                        complete_post_kill=True,
+                    )
+                self.assertIn("needs_weekend_reload", str(cm_pg_wk.exception))
+
+                # Also inject matching `#748` ops outbox terminal entry (`state='dirty_recorded'`, `error_class='needs_weekend_reload'`)
+                ops_store.put(
+                    _FakeOutboxEntry(
+                        flush_id="wk-outbox-1",
+                        domain="learning",
+                        source="controller:catchup",
+                        kind="table_dirty",
+                        tables=["t_wk"],
+                        entry_count=1,
+                        error_class="needs_weekend_reload",
+                        created_at=old_ts_d1,
+                        state="dirty_recorded",
+                    )
+                )
+
+                # (b) Run gap_reload -> reloads t_wk and marks pre-export `needs_weekend_reload` in BOTH PG and ops outbox as `reconciled`!
+                rcpt2 = grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=lschema,
+                    source=grl.SqliteSourceBackend(src_sqlite),
+                    work_dir=tdp / "w_k3_2",
+                    ops_store=ops_store,
+                    schema_name=schema_name,
+                    local_mode=True,
+                    quiesce_receipt_path=quiesce_p,
+                    utc_now_fn=lambda: now_utc,
+                )
+                self.assertEqual(rcpt2["status"], "GAP_RELOAD_OK")
+                self.assertEqual(rcpt2["cleared_needs_weekend_pg_queue"], 1)
+                self.assertEqual(rcpt2["cleared_needs_weekend_outbox"], 1)
+                self.assertEqual(ops_store.get("wk-outbox-1").state, "reconciled")  # type: ignore[union-attr]
+
+                with psycopg.connect(dsn) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT state FROM sv_mirror.reconcile_queue_v1 WHERE table_name = 't_wk'")
+                        self.assertEqual(cur.fetchall(), [("reconciled",)])
+
+                # (c) Now complete-post-kill enable MUST succeed!
+                rcpt2_p = tdp / "rcpt2.json"
+                rcpt2_p.write_text(json.dumps(rcpt2), encoding="utf-8")
+                en_ok = pma.cmd_enable(
+                    kv=kv,
+                    release_ref="5b8902aa66ee927c",
+                    logical_schema=lschema,
+                    receipt_path=rcpt2_p,
+                    pg_dsn=dsn,
+                    ops_outbox=ops_store,
+                    schema_name=schema_name,
+                    complete_post_kill=True,
+                )
+                self.assertEqual(en_ok["status"], "ENABLE_OK")
+                self.assertFalse(en_ok["reload_pending"])
+            finally:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                        cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_k4_live_pg_cleanup_capture_respects_lock_5810014_and_copy_aborts_if_trigger_missing(self) -> None:
+        """K4 (SPEC §14-3):
+        (a) While another session holds lock 5810014, `--cleanup-capture` exits 2 and leaves capture triggers intact!
+        (b) If a table's capture trigger is dropped before COPY, `_reload_fk_group_copy` aborts fail-closed BEFORE
+            TRUNCATE, leaving existing PG data completely intact!
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+
+        schema_name = "learning_k4_capture_guard_test"
+        lschema = {
+            "schema_version": "stockvision-cloudsql-logical-v2",
+            "domain": "learning",
+            "source": "prod@20261222",
+            "tables": [
+                {
+                    "name": "t_k4",
+                    "without_rowid": False,
+                    "rowid_alias": "id",
+                    "autoincrement": False,
+                    "columns": [
+                        {"name": "id", "decl_type": "INTEGER", "pk_pos": 1, "notnull": True},
+                        {"name": "v", "decl_type": "TEXT", "pk_pos": 0, "notnull": False},
+                    ],
+                }
+            ],
+            "sqlite_sequence": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            src_sqlite = tdp / "k4.sqlite"
+            sc = sqlite3.connect(str(src_sqlite))
+            sc.execute("CREATE TABLE t_k4 (id INTEGER PRIMARY KEY, v TEXT)")
+            sc.execute("INSERT INTO t_k4 VALUES (1, 'from_d1_should_not_overwrite')")
+            sc.commit()
+            sc.close()
+
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
+                    cur.execute(f'CREATE SCHEMA "{schema_name}"')
+                    _seed_sv_mirror_schema(cur)
+                    cur.execute(f'CREATE TABLE "{schema_name}".t_k4 (id BIGINT PRIMARY KEY, v TEXT)')
+                    cur.execute(f'INSERT INTO "{schema_name}".t_k4 VALUES (1, \'precious_pg_row\')')
+
+            holder_conn = psycopg.connect(dsn, autocommit=True)
+            try:
+                # Part (a): Install a capture trigger, hold lock 5810014 on holder_conn -> cleanup_capture MUST exit 2 & leave trigger intact!
+                with psycopg.connect(dsn) as cap_conn:
+                    cap = grl.PgTriggerDirtyCapture(
+                        cap_conn, schema=schema_name, table_metas={"t_k4": lschema["tables"][0]}
+                    )
+                    cap.enable_capture(["t_k4"])
+
+                with holder_conn.cursor() as hcur:
+                    hcur.execute("SELECT pg_try_advisory_lock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                    self.assertTrue(bool(hcur.fetchone()[0]))
+
+                with self.assertRaises(grl.GapReloadError) as cm_busy:
+                    grl.cleanup_capture_triggers(dsn, schema_name=schema_name)
+                self.assertEqual(cm_busy.exception.exit_code, grl.EXIT_REFUSED)
+                self.assertIn("5810014", str(cm_busy.exception))
+
+                # Trigger and function MUST still be intact!
+                with psycopg.connect(dsn) as chk_conn:
+                    ling = grl.find_lingering_capture_objects(chk_conn, schema=schema_name)
+                    self.assertEqual(len(ling["triggers"]), 1)
+                    self.assertEqual(len(ling["functions"]), 1)
+
+                # Release lock -> cleanup_capture now succeeds!
+                with holder_conn.cursor() as hcur:
+                    hcur.execute("SELECT pg_advisory_unlock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                cl_res = grl.cleanup_capture_triggers(dsn, schema_name=schema_name)
+                self.assertEqual(cl_res["status"], "CLEANUP_CAPTURE_OK")
+                self.assertEqual(len(cl_res["dropped_triggers"]), 1)
+
+                # Part (b): Manually drop capture trigger right before COPY -> MUST abort fail-closed without overwriting PG row!
+                def _sabotage_drop_trigger(tname: str) -> None:
+                    trg_name, _ = grl._capture_names_for_table(schema_name, tname)
+                    with psycopg.connect(dsn, autocommit=True) as sab_conn:
+                        with sab_conn.cursor() as scur:
+                            scur.execute(f'DROP TRIGGER "{trg_name}" ON "{schema_name}"."{tname}"')
+
+                ops_store = _FakeOutboxStore()
+                with self.assertRaises(grl.GapReloadError) as cm_missing:
+                    grl.run_gap_reload(
+                        dsn=dsn,
+                        logical_schema=lschema,
+                        source=grl.SqliteSourceBackend(src_sqlite),
+                        work_dir=tdp / "w_k4_sab",
+                        ops_store=ops_store,
+                        schema_name=schema_name,
+                        local_mode=True,
+                        on_before_copy=_sabotage_drop_trigger,
+                    )
+                self.assertEqual(cm_missing.exception.exit_code, grl.EXIT_REFUSED)
+                self.assertIn("disappeared", str(cm_missing.exception))
+
+                # Verify PG data was NOT truncated or overwritten!
+                with psycopg.connect(dsn) as chk_conn:
+                    with chk_conn.cursor() as cur:
+                        cur.execute(f'SELECT id, v FROM "{schema_name}".t_k4 ORDER BY id')
+                        self.assertEqual(cur.fetchall(), [(1, "precious_pg_row")])
+                # Abort table_dirty marker was written to ops outbox
+                self.assertEqual(ops_store.count_pending(), 1)
+            finally:
+                try:
+                    with holder_conn.cursor() as hcur:
+                        hcur.execute("SELECT pg_advisory_unlock(%s)", (grl.GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                except Exception:
+                    pass
+                holder_conn.close()
                 with psycopg.connect(dsn, autocommit=True) as conn:
                     with conn.cursor() as cur:
                         cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')

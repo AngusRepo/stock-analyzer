@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r4): Activation, Kill Switch, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r5): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
-OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, S-G)
+OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, §14-1..§14-6, S-G)
 ==============================================================================
 
 1. Routing KV Contract (SPEC §3.7, D2):
@@ -36,6 +36,11 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
       verify `sv_mirror.applied_flush_v1` == 1 row for the canary flush_id and
       `pg_mirror_outbox_v1` == 0 rows for the canary:
         pg_mirror_activate.py canary --apply-url <controller_apply_url> --execute
+   e) Run read-only `quiesce-check` (SPEC §14-1) at `>= flip_at + 65s + 15min` to
+      confirm no pre-flip `d1_only` Cloud Run job is still writing to learning D1;
+      if any old job was running, wait for it to finish and run `mark-dirty` on
+      its written tables so `#748` catch-up reconciles them:
+        pg_mirror_activate.py quiesce-check --enable-at <flip_at_iso> --out <quiesce.json>
 
 4. Kill Switch & Rollback Sequence (D5, SPEC §3.7, §13-3 K1, SECURITY_REVIEW S-G):
    a) Flip KV to `d1_only` immediately AND record `__kill_switch__` in PG
@@ -55,25 +60,34 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
         `dual_write_read_d1`). This is an explicit exception to the generic E-7
         drift restore rule: only write `d1_only` or leave untouched and alert.
         Writing `dual_write_read_d1` without gap reload would silently diverge PG.
-      - **Rule E-7.3 (Mandatory K1 Post-Kill Two-Step Recovery, SPEC §13-3 / §11-6 / §13-7)**:
-        Re-enabling after `kill` mirrors initial activation so ZERO D1 writes are
+      - **Rule E-7.3 (Mandatory K1/K2 Post-Kill Recovery Sequence, SPEC §13-3 / §14-1 / §14-6, Wei 12/22 AQ)**:
+        Re-enabling after `kill` opens dual-write FIRST so ZERO D1 writes are
         dropped between COPY and enable (Stage 1 never reads PG, so temporary PG
-        divergence during reload does not affect trading):
-          1) Step 1 — Turn on dual-write + mark `reload_pending` in PG:
+        divergence during reload does not affect trading; daily parity does not
+        count toward acceptance until `reload_pending` is cleared):
+          1) Step 1 — Turn on dual-write + mark `reload_pending` (`enable_at`) in PG:
                pg_mirror_activate.py enable --post-kill --release-ref <sha> \\
                  --logical-schema <prod_learning.json> --execute
-          2) Step 2 — Drain >= 65 s (`dual_write_read_d1` active across CF edge),
-             then run `gap_reload_learning.py` under PG capture triggers (holds
-             PG advisory lock `5810014` per SPEC §13-5 so `#748` catch-up backs off).
-          3) Step 3 — Verify receipt & clear `reload_pending` (in Stage 1, "reconcile
+          2) Step 2 — Wait `>= enable_at + 65s + 15min` (65s KV propagation +
+             15-min Worker cron/queue wall-clock ceiling; controller service reloads
+             routing every 60s), then run read-only `quiesce-check` to prove ZERO
+             Cloud Run jobs from S1-0 inventory started before `enable_at + 65s` are
+             still running:
+               pg_mirror_activate.py quiesce-check --out <quiesce_receipt.json>
+          3) Step 3 — Run `gap_reload_learning.py --post-kill --quiesce-receipt <quiesce_receipt.json>`
+             under PG capture triggers (holds PG advisory lock `5810014` per SPEC §13-5;
+             re-verifies capture triggers before TRUNCATE+COPY per K4 / §14-3; clears
+             pre-export `needs_weekend_reload` rows per K3 / §14-2).
+          4) Step 4 — Verify receipt & clear `reload_pending` (in Stage 1, "reconcile
              receipt" in CLAUDE.md refers to the PG-verified `gap_reload` receipt, §13-7):
                pg_mirror_activate.py enable --complete-post-kill --release-ref <sha> \\
                  --logical-schema <prod_learning.json> --receipt <receipt.json> --execute
              Strictly verifies:
-               * `started_at >= enable_at` and `completed_at > enable_at` (post-kill enable)
+               * `started_at >= enable_at + 65s` and `completed_at > enable_at + 65s`
+                 (missing `started_at` or `enable_at` is REFUSED fail-closed, K2 / §14-1)
                * `diff_count == 0`, 100% learning table coverage, PG `parity_runs_v1` cross-check
                * 0 lingering `sv_gc_trg_%` capture triggers (§11-7)
-               * 0 pending `reconcile_queue_v1` & ops outbox rows (§11-8)
+               * 0 pending OR `needs_weekend_reload` rows in `reconcile_queue_v1` and ops outbox (§11-8 / K3 §14-2)
         Running `gap_reload` while still in `d1_only` and calling `enable` directly
         without `--post-kill` is REFUSED fail-closed (K1).
         `--initial-activation` is strictly forbidden once any flush or kill exists in PG.
@@ -102,6 +116,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import time
 from typing import Any, Callable, Iterable, Protocol
@@ -128,6 +143,14 @@ ALLOWED_ROUTING_MODES: frozenset[str] = frozenset({MODE_D1_ONLY, MODE_DUAL_WRITE
 DEFAULT_DRAIN_SECONDS = 65
 MIN_PROD_DRAIN_SECONDS = 65
 MAX_FUTURE_CLOCK_SKEW_SEC = 300
+QUIESCE_RECEIPT_SCHEMA = grl.QUIESCE_RECEIPT_SCHEMA
+QUIESCE_PROPAGATION_SEC = grl.QUIESCE_PROPAGATION_SEC
+WORKER_MAX_WALL_SEC = grl.WORKER_MAX_WALL_SEC
+QUIESCE_TOTAL_WAIT_SEC = grl.QUIESCE_TOTAL_WAIT_SEC
+DEFAULT_CLOUD_RUN_REGION = "asia-east1"
+DEFAULT_LEARNING_WRITER_INVENTORY = REPO_ROOT / "scripts" / "cloudsql" / "learning_writer_inventory.json"
+DEFAULT_RUNTIME_IDENTITIES_PATH = REPO_ROOT / "infra" / "gcp-runtime-identities.json"
+_JOB_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 VALID_POST_KILL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload"})
 VALID_INITIAL_RECEIPT_TYPES: frozenset[str] = frozenset({"gap_reload", "initial_load_g1_g11"})
@@ -494,6 +517,30 @@ def _pg_count_pending_reconcile_queue(pg_dsn: str) -> int:
             return int(cur.fetchone()[0])
 
 
+def _pg_count_needs_weekend_reconcile_queue(pg_dsn: str) -> int:
+    """K3 (SPEC §14-2): Count `needs_weekend_reload` rows in PG `sv_mirror.reconcile_queue_v1`."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'reconcile_queue_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is None:
+                return 0
+            cur.execute(
+                f"SELECT COUNT(*) FROM {m_schema}.reconcile_queue_v1 WHERE state = 'needs_weekend_reload'"
+            )
+            return int(cur.fetchone()[0])
+
+
 # ---------------------------------------------------------------------------
 # PG Helper Queries (DSN gated via grl.validate_safe_pg_dsn; lazy psycopg import)
 # ---------------------------------------------------------------------------
@@ -631,7 +678,11 @@ def _pg_query_active_reload_pending(pg_dsn: str) -> dict[str, Any] | None:
                 if not isinstance(metrics, dict):
                     continue
                 ev = str(metrics.get("event") or "").strip().lower()
-                if ev == "reload_pending" and metrics.get("enable_at"):
+                if ev == "reload_pending":
+                    if not metrics.get("enable_at"):
+                        raise ReceiptGateError(
+                            f"REFUSED: PG reload_pending row {run_id!r} is missing required enable_at (K2 / SPEC §14-1)"
+                        )
                     ts = parse_utc_ts(metrics["enable_at"], field_name=f"reload_pending[{run_id}].enable_at")
                     if latest_pending_ts is None or ts > latest_pending_ts:
                         latest_pending_ts = ts
@@ -942,21 +993,28 @@ def _validate_receipt_payload(
             f"<= last_kill_at ({last_kill_at.isoformat()}). Run gap_reload_learning.py AFTER kill first."
         )
 
-    # HARD K1 GATE (SPEC §13-3): Post-kill gap reload MUST complete strictly AFTER `enable --post-kill` enable_at
-    # (and start at/after enable_at when started_at is present) so dual-write capture was active!
+    # HARD K1/K2 GATE (SPEC §13-3 / §14-1): Post-kill gap reload MUST have non-empty `started_at`
+    # AND start at/after `enable_at + 65s` (KV propagation + controller 60s routing cache margin)
+    # and complete strictly AFTER `enable_at + 65s`. Missing `started_at` is REFUSED fail-closed!
     if min_enable_at is not None:
-        if completed_ts <= min_enable_at:
+        min_started_at = min_enable_at + dt.timedelta(seconds=QUIESCE_PROPAGATION_SEC)
+        if not receipt.get("started_at"):
             raise ReceiptGateError(
-                f"REFUSED: Receipt completed_at ({completed_ts.isoformat()}) <= post-kill enable_at "
-                f"({min_enable_at.isoformat()}). Run gap_reload_learning.py AFTER `enable --post-kill` (K1 / SPEC §13-3)."
+                "REFUSED: Receipt is missing required started_at for post-kill enable_at + 65s verification "
+                "(K2 / SPEC §14-1)."
             )
-        if receipt.get("started_at"):
-            started_ts = parse_utc_ts(receipt["started_at"], field_name="receipt.started_at")
-            if started_ts < min_enable_at:
-                raise ReceiptGateError(
-                    f"REFUSED: Receipt started_at ({started_ts.isoformat()}) < post-kill enable_at "
-                    f"({min_enable_at.isoformat()}). gap_reload must start AFTER `enable --post-kill` (K1 / SPEC §13-3)."
-                )
+        started_ts = parse_utc_ts(receipt["started_at"], field_name="receipt.started_at")
+        if started_ts < min_started_at:
+            raise ReceiptGateError(
+                f"REFUSED: Receipt started_at ({started_ts.isoformat()}) < post-kill enable_at + "
+                f"{QUIESCE_PROPAGATION_SEC}s ({min_started_at.isoformat()}). Wait >= 65s + 15m and run "
+                "quiesce-check before gap_reload (K2 / SPEC §14-1)."
+            )
+        if completed_ts <= min_started_at or completed_ts < started_ts:
+            raise ReceiptGateError(
+                f"REFUSED: Receipt completed_at ({completed_ts.isoformat()}) must be > post-kill "
+                f"enable_at + {QUIESCE_PROPAGATION_SEC}s ({min_started_at.isoformat()}) and >= started_at (K2 / SPEC §14-1)."
+            )
 
     # N3 / F4a (SPEC §11-6): Every gap_reload receipt MUST be cross-checked against PG parity_runs_v1!
     run_id = str(receipt.get("run_id") or "").strip()
@@ -986,16 +1044,22 @@ def _validate_receipt_payload(
                 f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= last_kill_at ({last_kill_at.isoformat()})"
             )
         if min_enable_at is not None:
-            if pg_ts <= min_enable_at:
+            min_started_at = min_enable_at + dt.timedelta(seconds=QUIESCE_PROPAGATION_SEC)
+            if not pg_rec.get("started_at"):
                 raise ReceiptGateError(
-                    f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= post-kill enable_at ({min_enable_at.isoformat()})"
+                    f"REFUSED: PG parity_runs_v1 run_id={run_id!r} is missing required started_at (K2 / SPEC §14-1)"
                 )
-            if pg_rec.get("started_at"):
-                pg_started = parse_utc_ts(pg_rec["started_at"], field_name=f"pg_parity_runs[{run_id}].started_at")
-                if pg_started < min_enable_at:
-                    raise ReceiptGateError(
-                        f"REFUSED: PG parity_runs_v1 started_at ({pg_started.isoformat()}) < post-kill enable_at ({min_enable_at.isoformat()})"
-                    )
+            pg_started = parse_utc_ts(pg_rec["started_at"], field_name=f"pg_parity_runs[{run_id}].started_at")
+            if pg_started < min_started_at:
+                raise ReceiptGateError(
+                    f"REFUSED: PG parity_runs_v1 started_at ({pg_started.isoformat()}) < post-kill "
+                    f"enable_at + {QUIESCE_PROPAGATION_SEC}s ({min_started_at.isoformat()}) (K2 / SPEC §14-1)"
+                )
+            if pg_ts <= min_started_at or pg_ts < pg_started:
+                raise ReceiptGateError(
+                    f"REFUSED: PG parity_runs_v1 completed_at ({pg_ts.isoformat()}) <= post-kill "
+                    f"enable_at + {QUIESCE_PROPAGATION_SEC}s ({min_started_at.isoformat()}) (K2 / SPEC §14-1)"
+                )
         pg_cross_checked = True
 
     return {
@@ -1253,7 +1317,7 @@ def cmd_enable(
         now_fn=now_fn,
     )
 
-    # SPEC §11-8: Drain any reload->enable dirty rows via #748 catch-up before completing enable!
+    # SPEC §11-8 + K3 (§14-2): Drain any reload->enable dirty rows via #748 catch-up, and block on `needs_weekend_reload`!
     pre_enable_catchup_rows = 0
     pending_pg_q = _pg_count_pending_reconcile_queue(pg_dsn)
     pending_outbox = ops_outbox.count_pending() if ops_outbox is not None else 0
@@ -1277,11 +1341,26 @@ def cmd_enable(
                 break
             if pass_rows == 0:
                 break
+    # K3 (SPEC §14-2): Any unresolved `needs_weekend_reload` row in PG reconcile_queue_v1 blocks enable!
+    needs_weekend_pg_q = _pg_count_needs_weekend_reconcile_queue(pg_dsn)
+    if needs_weekend_pg_q > 0:
+        raise ReceiptGateError(
+            f"REFUSED: {needs_weekend_pg_q} row(s) in {MIRROR_SCHEMA}.reconcile_queue_v1 have "
+            "state='needs_weekend_reload'; run gap_reload_learning.py on the affected table(s) before enable (K3 / SPEC §14-2)"
+        )
     if pending_pg_q > 0:
         raise ReceiptGateError(
             f"REFUSED: {pending_pg_q} pending row(s) remain in {MIRROR_SCHEMA}.reconcile_queue_v1; "
             "drain via #748 catch-up (--run-catchup) before enable (SPEC §11-8)"
         )
+    # K3 (SPEC §14-2): Any unresolved `needs_weekend_reload` entry in ops outbox (incl. `dirty_recorded`) blocks enable!
+    if ops_outbox is not None:
+        needs_weekend_outbox = grl.list_ops_needs_weekend_reload(ops_outbox)
+        if needs_weekend_outbox:
+            raise ReceiptGateError(
+                f"REFUSED: {len(needs_weekend_outbox)} ops outbox item(s) have error_class='needs_weekend_reload'; "
+                "run gap_reload_learning.py on the affected table(s) before enable (K3 / SPEC §14-2)"
+            )
     if ops_outbox is not None and pending_outbox > 0:
         # Only fail if non-inflight pending entries remain
         now_utc = now_fn().astimezone(dt.timezone.utc)
@@ -1347,6 +1426,280 @@ def cmd_enable(
         "post_kill_recovery_completed": active_pending is not None,
         "reload_pending_cleared_run_id": cleared_run_id,
     }
+
+
+# ---------------------------------------------------------------------------
+# K2 (SPEC §14-1): Read-Only Quiesce Check for Pre-Cutoff `d1_only` Jobs
+# ---------------------------------------------------------------------------
+def resolve_learning_cloud_run_jobs(
+    inventory_path: Path,
+    *,
+    identities_path: Path | None = None,
+) -> list[str]:
+    """Parse S1-0 `learning_writer_inventory.json` and map all learning-writing Cloud Run jobs (fail-closed)."""
+    if not inventory_path.is_file():
+        raise ReceiptGateError(
+            f"REFUSED: S1-0 learning writer inventory file not found: {inventory_path} (K2 / SPEC §14-1)"
+        )
+    try:
+        inv = json.loads(inventory_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ReceiptGateError(
+            f"REFUSED: Failed to parse S1-0 inventory JSON ({type(exc).__name__}; K2 / SPEC §14-1)"
+        ) from None
+    if not isinstance(inv, dict) or not isinstance(inv.get("process_table_lists"), dict):
+        raise ReceiptGateError("REFUSED: S1-0 inventory missing dict 'process_table_lists' (K2 / SPEC §14-1)")
+
+    known_jobs: set[str] | None = None
+    resolved_id_path = identities_path if identities_path is not None else (
+        DEFAULT_RUNTIME_IDENTITIES_PATH if DEFAULT_RUNTIME_IDENTITIES_PATH.is_file() else None
+    )
+    if resolved_id_path is not None:
+        if not resolved_id_path.is_file():
+            raise ReceiptGateError(
+                f"REFUSED: Runtime identities file not found: {resolved_id_path} (K2 / SPEC §14-1)"
+            )
+        try:
+            id_data = json.loads(resolved_id_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise ReceiptGateError(
+                f"REFUSED: Failed to parse runtime identities JSON ({type(exc).__name__}; K2 / SPEC §14-1)"
+            ) from None
+        raw_jobs = id_data.get("jobs") if isinstance(id_data, dict) else None
+        if not isinstance(raw_jobs, dict) or not raw_jobs:
+            raise ReceiptGateError("REFUSED: Runtime identities JSON missing non-empty 'jobs' map (K2 / SPEC §14-1)")
+        known_jobs = {str(k).strip() for k in raw_jobs.keys() if str(k).strip()}
+
+    ptl = inv["process_table_lists"]
+    claimed_node_children: set[str] = set()
+    for proc_key, info in ptl.items():
+        if isinstance(info, dict) and bool(info.get("runtime_learning_writes_possible")):
+            child = info.get("node_child_process")
+            if isinstance(child, str) and child.strip():
+                claimed_node_children.add(child.strip())
+
+    jobs: list[str] = []
+    unmapped: list[str] = []
+    for proc_key, info in sorted(ptl.items()):
+        if not isinstance(info, dict):
+            unmapped.append(f"{proc_key}(non-dict)")
+            continue
+        if not bool(info.get("runtime_learning_writes_possible")):
+            continue
+        ctx = str(info.get("context") or "").strip().upper()
+        if proc_key == "worker" and ctx == "W1":
+            continue
+        if proc_key == "controller:service" and ctx == "C1":
+            continue
+        if proc_key.startswith("node:") and ctx == "W3":
+            if proc_key in claimed_node_children:
+                continue
+            unmapped.append(f"{proc_key}(orphan_node_writer)")
+            continue
+        if proc_key.startswith("controller:") and ctx == "C2":
+            job_name = proc_key.split(":", 1)[1].strip()
+            if not job_name or not _JOB_NAME_RE.fullmatch(job_name):
+                unmapped.append(f"{proc_key}(invalid_job_name)")
+                continue
+            if known_jobs is not None and job_name not in known_jobs:
+                unmapped.append(f"{proc_key}(unknown_cloud_run_job:{job_name})")
+                continue
+            jobs.append(job_name)
+            continue
+        unmapped.append(f"{proc_key}(context={ctx})")
+
+    if unmapped:
+        raise ReceiptGateError(
+            f"REFUSED: S1-0 inventory contains unmapped learning-writing process(es): {unmapped} (K2 / SPEC §14-1)"
+        )
+    if not jobs:
+        raise ReceiptGateError("REFUSED: S1-0 inventory yielded 0 learning-writing Cloud Run jobs (K2 / SPEC §14-1)")
+    return sorted(set(jobs))
+
+
+def _default_list_cloud_run_executions(job_name: str, region: str) -> list[dict[str, Any]]:
+    """Read-only `gcloud run jobs executions list` (NEVER prints or logs GCP project ID)."""
+    if not _JOB_NAME_RE.fullmatch(job_name):
+        raise ReceiptGateError(f"REFUSED: Invalid Cloud Run job name {job_name!r}")
+    if not _JOB_NAME_RE.fullmatch(region):
+        raise ReceiptGateError(f"REFUSED: Invalid Cloud Run region {region!r}")
+    cmd = [
+        "gcloud",
+        "run",
+        "jobs",
+        "executions",
+        "list",
+        f"--job={job_name}",
+        f"--region={region}",
+        "--format=json",
+    ]
+    project = (os.environ.get("CLOUDSQL_GCP_PROJECT") or os.environ.get("GCP_PROJECT_ID") or "").strip()
+    if project:
+        cmd.append(f"--project={project}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    except Exception as exc:
+        raise ReceiptGateError(
+            f"REFUSED: Cloud Run executions list failed for job {job_name!r} ({type(exc).__name__}; K2 fail-closed)"
+        ) from None
+    if proc.returncode != 0:
+        raise ReceiptGateError(
+            f"REFUSED: Cloud Run executions list exited rc={proc.returncode} for job {job_name!r} (K2 fail-closed)"
+        )
+    try:
+        parsed = json.loads(proc.stdout or "[]")
+    except Exception as exc:
+        raise ReceiptGateError(
+            f"REFUSED: Cloud Run executions list returned invalid JSON for job {job_name!r} ({type(exc).__name__})"
+        ) from None
+    if not isinstance(parsed, list):
+        raise ReceiptGateError(
+            f"REFUSED: Cloud Run executions list returned non-list JSON for job {job_name!r}"
+        )
+    return parsed
+
+
+def _count_active_executions_before_cutoff(
+    executions: list[Any],
+    *,
+    job_name: str,
+    cutoff_dt: dt.datetime,
+) -> int:
+    """Count executions created strictly BEFORE `cutoff_dt` that have NOT completed (fail-closed)."""
+    active_count = 0
+    for idx, item in enumerate(executions):
+        if not isinstance(item, dict):
+            raise ReceiptGateError(
+                f"REFUSED: Malformed execution entry #{idx} for job {job_name!r} (expected dict; K2 fail-closed)"
+            )
+        meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        status = item.get("status") if isinstance(item.get("status"), dict) else {}
+
+        create_raw = item.get("createTime") or meta.get("creationTimestamp")
+        if not create_raw:
+            raise ReceiptGateError(
+                f"REFUSED: Execution entry #{idx} for job {job_name!r} missing createTime (K2 fail-closed)"
+            )
+        create_dt = parse_utc_ts(create_raw, field_name=f"execution[{job_name}#{idx}].createTime")
+        if create_dt >= cutoff_dt:
+            continue
+
+        comp_raw = item.get("completionTime") or status.get("completionTime")
+        running_raw = item.get("runningCount")
+        if running_raw is None:
+            running_raw = status.get("runningCount")
+        running_cnt = 0
+        if running_raw is not None:
+            try:
+                running_cnt = int(running_raw)
+            except (TypeError, ValueError):
+                running_cnt = 1
+
+        is_completed = False
+        if comp_raw:
+            parse_utc_ts(comp_raw, field_name=f"execution[{job_name}#{idx}].completionTime")
+            is_completed = running_cnt <= 0
+        if not is_completed:
+            active_count += 1
+    return active_count
+
+
+def cmd_quiesce_check(
+    *,
+    inventory_path: Path = DEFAULT_LEARNING_WRITER_INVENTORY,
+    identities_path: Path | None = None,
+    enable_at: str | None = None,
+    pg_dsn: str | None = None,
+    region: str = DEFAULT_CLOUD_RUN_REGION,
+    out_path: Path | None = None,
+    list_executions_fn: Callable[[str, str], list[dict[str, Any]]] | None = None,
+    now_fn: Callable[[], dt.datetime] = utc_now,
+) -> dict[str, Any]:
+    """K2 (SPEC §14-1): Read-only check verifying ZERO pre-cutoff Cloud Run jobs remain active and >= 65s+15m elapsed.
+
+    Prints ONLY job names, counts, timestamps, and receipt sha256 — NEVER GCP project IDs or secrets.
+    """
+    if out_path is not None and out_path.exists():
+        out_path.unlink()
+
+    pg_pending = _pg_query_active_reload_pending(pg_dsn) if pg_dsn else None
+    if enable_at is not None:
+        enable_dt = parse_utc_ts(enable_at, field_name="enable_at")
+        if pg_pending is not None and abs((enable_dt - pg_pending["enable_at_dt"]).total_seconds()) > 0.5:
+            raise ReceiptGateError(
+                f"REFUSED: --enable-at ({enable_dt.isoformat()}) != active PG reload_pending "
+                f"enable_at ({pg_pending['enable_at']}) (K2 / SPEC §14-1)"
+            )
+    elif pg_pending is not None:
+        enable_dt = pg_pending["enable_at_dt"]
+    else:
+        raise ReceiptGateError(
+            "REFUSED: quiesce-check requires PG_DSN with an active reload_pending marker "
+            "(from `enable --post-kill`) or explicit --enable-at (for 12/30 initial activation; K2 / SPEC §14-1)"
+        )
+
+    cutoff_dt = enable_dt + dt.timedelta(seconds=QUIESCE_PROPAGATION_SEC)
+    worker_after_dt = enable_dt + dt.timedelta(seconds=QUIESCE_TOTAL_WAIT_SEC)
+    checked_dt = now_fn().astimezone(dt.timezone.utc)
+
+    if checked_dt < worker_after_dt:
+        remaining = int((worker_after_dt - checked_dt).total_seconds())
+        raise ReceiptGateError(
+            f"REFUSED: Quiesce check time ({checked_dt.isoformat()}) < enable_at + 65s + 15min "
+            f"({worker_after_dt.isoformat()}; wait {remaining}s more for Worker 15-min ceiling; K2 / SPEC §14-1)"
+        )
+
+    jobs = resolve_learning_cloud_run_jobs(inventory_path, identities_path=identities_path)
+    lister = list_executions_fn or _default_list_cloud_run_executions
+
+    per_job_counts: dict[str, int] = {}
+    for jname in jobs:
+        try:
+            execs = lister(jname, region)
+        except ReceiptGateError:
+            raise
+        except Exception as exc:
+            raise ReceiptGateError(
+                f"REFUSED: Failed to list Cloud Run executions for job {jname!r} ({type(exc).__name__}; K2 fail-closed)"
+            ) from None
+        if not isinstance(execs, list):
+            raise ReceiptGateError(
+                f"REFUSED: Execution lister returned non-list for job {jname!r} (K2 fail-closed)"
+            )
+        per_job_counts[jname] = _count_active_executions_before_cutoff(
+            execs,
+            job_name=jname,
+            cutoff_dt=cutoff_dt,
+        )
+
+    total_active = sum(per_job_counts.values())
+    receipt: dict[str, Any] = {
+        "schema": QUIESCE_RECEIPT_SCHEMA,
+        "receipt_type": "quiesce_check",
+        "domain": "learning",
+        "enable_at": enable_dt.isoformat().replace("+00:00", "Z"),
+        "cutoff_at": cutoff_dt.isoformat().replace("+00:00", "Z"),
+        "worker_quiesce_after": worker_after_dt.isoformat().replace("+00:00", "Z"),
+        "checked_at": checked_dt.isoformat().replace("+00:00", "Z"),
+        "region": region,
+        "jobs_checked_count": len(jobs),
+        "per_job_active_before_cutoff": per_job_counts,
+        "total_active_before_cutoff": total_active,
+        "status": "QUIESCE_OK" if total_active == 0 else "QUIESCE_ACTIVE_JOBS",
+    }
+    receipt["receipt_sha256"] = grl.compute_quiesce_receipt_sha256(receipt)
+
+    if total_active > 0:
+        active_map = {k: v for k, v in per_job_counts.items() if v > 0}
+        raise ReceiptGateError(
+            f"REFUSED: {total_active} pre-cutoff Cloud Run job execution(s) started before "
+            f"{receipt['cutoff_at']} are still active: {active_map}. Wait for them to finish before gap reload "
+            "(for 12/30 initial activation, wait and mark-dirty their written tables; K2 / SPEC §14-1)."
+        )
+
+    if out_path is not None:
+        lpd._atomic_write_report(out_path, receipt)
+    return receipt
 
 
 def cmd_kill(
@@ -1801,6 +2154,16 @@ def main(argv: list[str] | None = None) -> int:
     p_md.add_argument("--logical-schema", type=Path, default=None, help="Optional learning logical schema to validate table names.")
     p_md.add_argument("--execute", action="store_true", help="Required for live ops D1 mutation.")
 
+    p_qc = sub.add_parser(
+        "quiesce-check",
+        help="K2 (SPEC §14-1): Read-only check verifying >= enable_at+65s+15m and 0 active pre-cutoff learning Cloud Run jobs.",
+    )
+    p_qc.add_argument("--enable-at", default=None, help="Explicit UTC ISO timestamp (defaults to PG active reload_pending enable_at).")
+    p_qc.add_argument("--inventory", type=Path, default=DEFAULT_LEARNING_WRITER_INVENTORY, help="Path to S1-0 learning_writer_inventory.json.")
+    p_qc.add_argument("--identities", type=Path, default=None, help="Optional path to gcp-runtime-identities.json for job name verification.")
+    p_qc.add_argument("--region", default=DEFAULT_CLOUD_RUN_REGION, help="Cloud Run region (default: asia-east1).")
+    p_qc.add_argument("--out", type=Path, default=None, help="Optional output path to write signed quiesce-check receipt JSON.")
+
     args = parser.parse_args(argv)
     pg_dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
 
@@ -1914,6 +2277,15 @@ def main(argv: list[str] | None = None) -> int:
                 window=args.window,
                 source=args.source,
                 logical_schema=lschema,
+            )
+        elif args.command == "quiesce-check":
+            res = cmd_quiesce_check(
+                inventory_path=args.inventory,
+                identities_path=args.identities,
+                enable_at=args.enable_at,
+                pg_dsn=pg_dsn or None,
+                region=args.region,
+                out_path=args.out,
             )
         else:  # pragma: no cover
             raise ActivateError(f"Unknown command {args.command!r}")

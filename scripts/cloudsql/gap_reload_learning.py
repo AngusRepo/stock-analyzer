@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r3): Per-Table / FK-Group Gap Reload for Cloud SQL Stage 1 (`learning`).
+"""Card #790 (S1-6 r5): Per-Table / FK-Group Gap Reload for Cloud SQL Stage 1 (`learning`).
 
-Implements SPEC §4.1-3, §11-7..§11-9, SECURITY_REVIEW S-C / S-F, and CR r1/r2 fixes:
+Implements SPEC §4.1-3, §11-7..§11-9, §13-5, §14-1..§14-3, SECURITY_REVIEW S-C / S-F, and CR r1–r4 fixes:
   1. FK Connected-Component Planning (F3, ZERO `TRUNCATE ... CASCADE`):
      - Queries PG `pg_constraint` (`contype = 'f'`) to group FK-connected tables
        (parent + all children) into weakly connected components sorted topologically
@@ -88,6 +88,10 @@ import export_d1_domain as edd  # noqa: E402
 import load_pg_domain as lpd  # noqa: E402
 
 RECEIPT_SCHEMA_VERSION = "stockvision-pg-mirror-receipt-v1"
+QUIESCE_RECEIPT_SCHEMA = "stockvision-pg-mirror-quiesce-v1"
+QUIESCE_PROPAGATION_SEC = 65  # SPEC §14-1: KV propagation <= 60s + 5s margin
+WORKER_MAX_WALL_SEC = 15 * 60  # SPEC §14-1: Worker cron/queue 15-min wall-clock ceiling
+QUIESCE_TOTAL_WAIT_SEC = QUIESCE_PROPAGATION_SEC + WORKER_MAX_WALL_SEC
 # Aligned with S1-3 (PR #747): PostgreSQL reserves `pg_*` schema prefixes (SQLSTATE 42939).
 MIRROR_SCHEMA = "sv_mirror"
 APPROVED_HOLIDAY_WINDOWS: frozenset[str] = frozenset({"2027-01-01"})
@@ -155,6 +159,132 @@ def utc_now_d1(now_fn: Callable[[], dt.datetime] = utc_now) -> str:
 def compute_tables_sha256(tables: Iterable[str]) -> str:
     canonical = json.dumps(sorted(set(str(t) for t in tables)), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_quiesce_receipt_sha256(receipt: Mapping[str, Any]) -> str:
+    """Single-owner canonical SHA-256 over quiesce-check receipt body (excluding `receipt_sha256`)."""
+    body = {k: v for k, v in receipt.items() if k != "receipt_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def validate_quiesce_receipt(
+    receipt_path: Path,
+    *,
+    expected_enable_at_dt: dt.datetime | None = None,
+    now_fn: Callable[[], dt.datetime] = utc_now,
+) -> dict[str, Any]:
+    """K2 (SPEC §14-1): Strictly validate a `pg_mirror_activate.py quiesce-check` receipt JSON."""
+    if not receipt_path.is_file():
+        err = GapReloadError(f"REFUSED: Quiesce receipt file not found: {receipt_path} (K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        err = GapReloadError(f"REFUSED: Unparseable quiesce receipt JSON ({type(exc).__name__}; K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err from None
+
+    if not isinstance(data, dict):
+        err = GapReloadError("REFUSED: Quiesce receipt must be a JSON object (K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err
+    if data.get("schema") != QUIESCE_RECEIPT_SCHEMA or data.get("receipt_type") != "quiesce_check":
+        err = GapReloadError(
+            f"REFUSED: Invalid quiesce receipt schema/type ({data.get('schema')!r}/{data.get('receipt_type')!r}; K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+    if str(data.get("domain") or "").strip().lower() != "learning":
+        err = GapReloadError(f"REFUSED: Quiesce receipt domain={data.get('domain')!r} != 'learning'")
+        err.exit_code = EXIT_REFUSED
+        raise err
+    if str(data.get("status") or "").strip().upper() != "QUIESCE_OK":
+        err = GapReloadError(f"REFUSED: Quiesce receipt status={data.get('status')!r} != 'QUIESCE_OK' (K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    claimed_sha = str(data.get("receipt_sha256") or "").strip().lower()
+    expected_sha = compute_quiesce_receipt_sha256(data).lower()
+    if not claimed_sha or claimed_sha != expected_sha:
+        err = GapReloadError("REFUSED: Quiesce receipt sha256 mismatch or missing (K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    enable_dt = _parse_ts_safe(data.get("enable_at"))
+    cutoff_dt = _parse_ts_safe(data.get("cutoff_at"))
+    checked_dt = _parse_ts_safe(data.get("checked_at"))
+    if enable_dt is None or cutoff_dt is None or checked_dt is None:
+        err = GapReloadError(
+            "REFUSED: Quiesce receipt missing valid enable_at / cutoff_at / checked_at UTC timestamp (K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    if expected_enable_at_dt is not None:
+        exp_utc = expected_enable_at_dt.astimezone(dt.timezone.utc)
+        if abs((enable_dt - exp_utc).total_seconds()) > 0.5:
+            err = GapReloadError(
+                f"REFUSED: Quiesce receipt enable_at ({enable_dt.isoformat()}) != PG active reload_pending "
+                f"enable_at ({exp_utc.isoformat()}) — receipt is stale/mismatched (K2 / SPEC §14-1)"
+            )
+            err.exit_code = EXIT_REFUSED
+            raise err
+
+    expected_cutoff = enable_dt + dt.timedelta(seconds=QUIESCE_PROPAGATION_SEC)
+    if abs((cutoff_dt - expected_cutoff).total_seconds()) > 0.5:
+        err = GapReloadError(
+            f"REFUSED: Quiesce receipt cutoff_at ({cutoff_dt.isoformat()}) != enable_at + {QUIESCE_PROPAGATION_SEC}s "
+            f"({expected_cutoff.isoformat()}) (K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    min_checked_dt = enable_dt + dt.timedelta(seconds=QUIESCE_TOTAL_WAIT_SEC)
+    if checked_dt < min_checked_dt:
+        err = GapReloadError(
+            f"REFUSED: Quiesce receipt checked_at ({checked_dt.isoformat()}) < enable_at + 65s + 15m "
+            f"({min_checked_dt.isoformat()}) (K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    now_utc = now_fn().astimezone(dt.timezone.utc)
+    if checked_dt > now_utc + dt.timedelta(seconds=300):
+        err = GapReloadError(
+            f"REFUSED: Quiesce receipt checked_at ({checked_dt.isoformat()}) is in the future beyond clock skew (K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    per_job = data.get("per_job_active_before_cutoff")
+    if not isinstance(per_job, dict) or not per_job:
+        err = GapReloadError("REFUSED: Quiesce receipt missing non-empty per_job_active_before_cutoff map (K2 / SPEC §14-1)")
+        err.exit_code = EXIT_REFUSED
+        raise err
+    bad_jobs: dict[str, Any] = {}
+    for jname, cnt in per_job.items():
+        if not isinstance(jname, str) or not jname.strip() or isinstance(cnt, bool) or not isinstance(cnt, int) or cnt != 0:
+            bad_jobs[str(jname)] = cnt
+    total_active = data.get("total_active_before_cutoff")
+    if bad_jobs or isinstance(total_active, bool) or not isinstance(total_active, int) or total_active != 0:
+        err = GapReloadError(
+            f"REFUSED: Quiesce receipt reports non-zero/invalid active pre-cutoff executions: "
+            f"total={total_active!r} bad_jobs={bad_jobs} (K2 / SPEC §14-1)"
+        )
+        err.exit_code = EXIT_REFUSED
+        raise err
+
+    return {
+        "enable_at": enable_dt.isoformat().replace("+00:00", "Z"),
+        "enable_at_dt": enable_dt,
+        "cutoff_at": cutoff_dt.isoformat().replace("+00:00", "Z"),
+        "checked_at": checked_dt.isoformat().replace("+00:00", "Z"),
+        "jobs_checked_count": len(per_job),
+        "total_active_before_cutoff": 0,
+        "receipt_sha256": expected_sha,
+    }
 
 
 def _safe_ident(ident: str) -> str:
@@ -399,6 +529,34 @@ class PgTriggerDirtyCapture:
                 )
         self.conn.commit()
 
+    def assert_capture_present_in_tx(self, cur: Any, tables: Iterable[str]) -> None:
+        """K4 (SPEC §14-3): Verify every table's capture trigger still exists before TRUNCATE+COPY."""
+        missing: list[str] = []
+        for tname in tables:
+            trg_name, _ = _capture_names_for_table(self.schema, tname)
+            cur.execute(
+                """
+                SELECT 1
+                  FROM pg_trigger tg
+                  JOIN pg_class c ON c.oid = tg.tgrelid
+                  JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = %s
+                   AND c.relname = %s
+                   AND tg.tgname = %s
+                   AND NOT tg.tgisinternal
+                """,
+                (self.schema, tname, trg_name),
+            )
+            if cur.fetchone() is None:
+                missing.append(f"{tname}.{trg_name}")
+        if missing:
+            err = GapReloadError(
+                f"REFUSED: Capture trigger(s) disappeared before TRUNCATE+COPY: {missing}. "
+                "Aborting fail-closed without overwriting PG data (K4 / SPEC §14-3)."
+            )
+            err.exit_code = EXIT_REFUSED
+            raise err
+
     def drop_capture_in_tx(self, cur: Any, tables: Iterable[str]) -> None:
         """Drop capture triggers & functions inside an already-open transaction (holds ACCESS EXCLUSIVE)."""
         q_schema = _safe_ident(self.schema)
@@ -478,7 +636,7 @@ def assert_no_lingering_capture_triggers(
     *,
     schema: str = "learning",
 ) -> None:
-    """Fail closed (exit 2) if any lingering `sv_gc_trg_%` trigger or `sv_gc_fn_%` function exists (N2 / §11-7)."""
+    """Fail closed (exit 2) if any lingering `sv_gc_trg_%` trigger or `sv_gc_fn_%` function exists (N2 / K4)."""
     found = find_lingering_capture_objects(conn_or_cur, schema=schema)
     trgs = found["triggers"]
     fns = found["functions"]
@@ -486,9 +644,10 @@ def assert_no_lingering_capture_triggers(
         sample = [f"{t['table']}.{t['trigger']}" for t in trgs[:5]] or [f["function"] for f in fns[:5]]
         err = GapReloadError(
             f"REFUSED: Found {len(trgs)} lingering capture trigger(s) and {len(fns)} capture function(s) "
-            f"in schema {schema!r} (sample={sample}). Run "
+            f"in schema {schema!r} (sample={sample}). First confirm NO gap_reload_learning.py process is "
+            "currently running, then run "
             f"`python3 scripts/cloudsql/gap_reload_learning.py --cleanup-capture --schema-name {schema}` "
-            "before continuing (N2 / SPEC §11-7)."
+            "before continuing (N2 / K4 / SPEC §11-7 / §14-3)."
         )
         err.exit_code = EXIT_REFUSED
         raise err
@@ -501,49 +660,83 @@ def cleanup_capture_triggers(
     require_sslrootcert_exists: bool = False,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Safely drop ONLY `sv_gc_trg_%` triggers and `sv_gc_fn_%` functions in `schema_name` (N2 / §11-7)."""
+    """Safely drop ONLY `sv_gc_trg_%` triggers and `sv_gc_fn_%` functions in `schema_name` (N2 / K4 / §14-3).
+
+    K4 (SPEC §14-3): Acquires PG advisory lock `5810014` (`GAP_RELOAD_ADVISORY_LOCK_KEY`) first so
+    running `--cleanup-capture` while a `gap_reload_learning.py` run is active exits 2 without
+    dropping live capture triggers.
+    """
     validate_safe_pg_dsn(dsn, env=env, require_sslrootcert_exists=require_sslrootcert_exists)
     q_schema = _safe_ident(schema_name)
 
     import psycopg  # type: ignore
 
-    with psycopg.connect(dsn) as conn:
-        found = find_lingering_capture_objects(conn, schema=schema_name)
-        dropped_triggers: list[dict[str, str]] = []
-        dropped_functions: list[str] = []
-        with conn.cursor() as cur:
-            for item in found["triggers"]:
-                tname = item["table"]
-                trg_name = item["trigger"]
-                if not trg_name.startswith(CAPTURE_TRIGGER_PREFIX):
-                    raise GapReloadError(f"REFUSED: Refusing to drop non-capture trigger {trg_name!r}")
-                cur.execute(
-                    f"DROP TRIGGER IF EXISTS {_safe_ident(trg_name)} ON {q_schema}.{_safe_ident(tname)}"
-                )
-                dropped_triggers.append({"table": tname, "trigger": trg_name})
-            for item in found["functions"]:
-                fn_name = item["function"]
-                if not fn_name.startswith(CAPTURE_FUNCTION_PREFIX):
-                    raise GapReloadError(f"REFUSED: Refusing to drop non-capture function {fn_name!r}")
-                cur.execute(f"DROP FUNCTION IF EXISTS {q_schema}.{_safe_ident(fn_name)}()")
-                dropped_functions.append(fn_name)
-        conn.commit()
-
-        after = find_lingering_capture_objects(conn, schema=schema_name)
-        if after["triggers"] or after["functions"]:
-            raise GapReloadError(
-                f"CLEANUP_CAPTURE_READBACK_FAIL: {len(after['triggers'])} trigger(s) and "
-                f"{len(after['functions'])} function(s) still remain after cleanup"
+    lock_conn = None
+    lock_held = False
+    try:
+        lock_conn = psycopg.connect(dsn, autocommit=True)
+        with lock_conn.cursor() as lcur:
+            lcur.execute("SELECT pg_try_advisory_lock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
+            lrow = lcur.fetchone()
+            lock_held = bool(lrow[0]) if lrow else False
+        if not lock_held:
+            err = GapReloadError(
+                f"REFUSED: Could not acquire PG advisory lock {GAP_RELOAD_ADVISORY_LOCK_KEY} — "
+                "a gap_reload or #748 catch-up is currently running. First confirm NO gap_reload is running "
+                "before executing --cleanup-capture (K4 / SPEC §14-3)."
             )
+            err.exit_code = EXIT_REFUSED
+            raise err
 
-        return {
-            "status": "CLEANUP_CAPTURE_OK",
-            "schema": schema_name,
-            "dropped_triggers": dropped_triggers,
-            "dropped_functions": dropped_functions,
-            "remaining_triggers": 0,
-            "remaining_functions": 0,
-        }
+        with psycopg.connect(dsn) as conn:
+            found = find_lingering_capture_objects(conn, schema=schema_name)
+            dropped_triggers: list[dict[str, str]] = []
+            dropped_functions: list[str] = []
+            with conn.cursor() as cur:
+                for item in found["triggers"]:
+                    tname = item["table"]
+                    trg_name = item["trigger"]
+                    if not trg_name.startswith(CAPTURE_TRIGGER_PREFIX):
+                        raise GapReloadError(f"REFUSED: Refusing to drop non-capture trigger {trg_name!r}")
+                    cur.execute(
+                        f"DROP TRIGGER IF EXISTS {_safe_ident(trg_name)} ON {q_schema}.{_safe_ident(tname)}"
+                    )
+                    dropped_triggers.append({"table": tname, "trigger": trg_name})
+                for item in found["functions"]:
+                    fn_name = item["function"]
+                    if not fn_name.startswith(CAPTURE_FUNCTION_PREFIX):
+                        raise GapReloadError(f"REFUSED: Refusing to drop non-capture function {fn_name!r}")
+                    cur.execute(f"DROP FUNCTION IF EXISTS {q_schema}.{_safe_ident(fn_name)}()")
+                    dropped_functions.append(fn_name)
+            conn.commit()
+
+            after = find_lingering_capture_objects(conn, schema=schema_name)
+            if after["triggers"] or after["functions"]:
+                raise GapReloadError(
+                    f"CLEANUP_CAPTURE_READBACK_FAIL: {len(after['triggers'])} trigger(s) and "
+                    f"{len(after['functions'])} function(s) still remain after cleanup"
+                )
+
+            return {
+                "status": "CLEANUP_CAPTURE_OK",
+                "schema": schema_name,
+                "dropped_triggers": dropped_triggers,
+                "dropped_functions": dropped_functions,
+                "remaining_triggers": 0,
+                "remaining_functions": 0,
+            }
+    finally:
+        if lock_conn is not None:
+            if lock_held:
+                try:
+                    with lock_conn.cursor() as lcur:
+                        lcur.execute("SELECT pg_advisory_unlock(%s)", (GAP_RELOAD_ADVISORY_LOCK_KEY,))
+                except Exception:
+                    pass
+            try:
+                lock_conn.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +886,7 @@ class OutboxStoreProtocol(Protocol):
     ) -> bool: ...
 
 
-_OVERLOAD_D1_ERROR_CODES = frozenset({7429, 7500})
+_OVERLOAD_D1_ERROR_CODES = frozenset({7429})  # SPEC §14-11: 7500 is general SQL error, not overload
 
 
 class CloudflareRestOpsD1Executor:
@@ -928,6 +1121,69 @@ def _normalize_outbox_entry(entry: Any) -> dict[str, Any]:
         "created_at": str(getattr(entry, "created_at", "") or ""),
         "malformed_reason": getattr(entry, "malformed_reason", None),
     }
+
+
+def list_ops_needs_weekend_reload(
+    ops_store: OutboxStoreProtocol | None,
+    *,
+    limit: int = 500,
+) -> list[dict[str, Any]]:
+    """K3 (SPEC §14-2): List learning ops outbox entries escalated to `needs_weekend_reload`.
+
+    In S1-4 `#748`, `catchup.py` marks weekend-reload-required outbox entries with
+    `state='dirty_recorded'` and `error_class='needs_weekend_reload'` (or they may still be
+    `state='pending'` with `error_class='needs_weekend_reload'`). Mutations remain strictly
+    delegated to `ops_store.mark(...)` (N4 single-owner discipline).
+    """
+    if ops_store is None:
+        return []
+    seen: dict[str, dict[str, Any]] = {}
+
+    if hasattr(ops_store, "list_needs_weekend_reload"):
+        for raw in ops_store.list_needs_weekend_reload(limit=limit):  # type: ignore[attr-defined]
+            e = _normalize_outbox_entry(raw)
+            if e["domain"] == "learning" and e["flush_id"]:
+                seen[e["flush_id"]] = e
+    elif hasattr(ops_store, "_exec"):
+        rows = ops_store._exec.query(  # type: ignore[attr-defined]
+            """
+            SELECT flush_id, domain, source, kind, tables_json, keys_json,
+                   entry_count, payload_parts, payload_mac, error_class,
+                   state, attempts, created_at, last_attempt_at, resolved_at
+              FROM pg_mirror_outbox_v1
+             WHERE state IN ('dirty_recorded', 'pending')
+               AND error_class = 'needs_weekend_reload'
+             ORDER BY created_at ASC, flush_id ASC
+             LIMIT ?
+            """,
+            [max(1, int(limit))],
+        )
+        for row in rows:
+            e = _normalize_outbox_entry(row)
+            if e["domain"] == "learning" and e["flush_id"]:
+                seen[e["flush_id"]] = e
+    elif hasattr(ops_store, "_headers") and isinstance(getattr(ops_store, "_headers"), dict):
+        for raw in getattr(ops_store, "_headers").values():
+            e = _normalize_outbox_entry(raw)
+            if (
+                e["domain"] == "learning"
+                and e["state"] in ("dirty_recorded", "pending")
+                and e["error_class"] == "needs_weekend_reload"
+                and e["flush_id"]
+            ):
+                seen[e["flush_id"]] = e
+
+    for raw in ops_store.list_pending(limit=limit):
+        e = _normalize_outbox_entry(raw)
+        if (
+            e["domain"] == "learning"
+            and e["error_class"] == "needs_weekend_reload"
+            and e["flush_id"]
+            and e["flush_id"] not in seen
+        ):
+            seen[e["flush_id"]] = e
+
+    return sorted(seen.values(), key=lambda x: (x["created_at"], x["flush_id"]))
 
 
 def _enqueue_abort_table_dirty(
@@ -1304,8 +1560,10 @@ def _reload_fk_group_copy(
         lock_list = ", ".join(f"{q_schema}.{_safe_ident(t)}" for t in sorted(group_tables))
         cur.execute(f"LOCK TABLE {lock_list} IN ACCESS EXCLUSIVE MODE")
 
-        # 2. Drop capture triggers INSIDE the exclusive lock (eliminates capture->COPY race window!)
+        # 2. K4 (SPEC §14-3): Verify EVERY table's capture trigger is STILL present inside the exclusive lock
+        #    BEFORE dropping triggers or running TRUNCATE+COPY! If any disappeared, abort fail-closed.
         if capture is not None:
+            capture.assert_capture_present_in_tx(cur, group_tables)
             capture.drop_capture_in_tx(cur, group_tables)
 
         # 3. Validate columns & disable remaining USER triggers on tables that have them
@@ -2221,6 +2479,171 @@ def _run_cross_group_tail_pass(
     }
 
 
+def _pg_query_active_reload_pending_in_conn(conn: Any) -> dict[str, Any] | None:
+    """K2 (SPEC §14-1): Read active `__reload_pending__` marker from PG `sv_mirror.parity_runs_v1`."""
+    m_schema = _safe_ident(MIRROR_SCHEMA)
+    latest_pending: dict[str, Any] | None = None
+    latest_pending_ts: dt.datetime | None = None
+    latest_cleared_ts: dt.datetime | None = None
+    latest_kill_ts: dt.datetime | None = None
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1
+              FROM information_schema.tables
+             WHERE table_schema = %s AND table_name = 'parity_runs_v1'
+            """,
+            (MIRROR_SCHEMA,),
+        )
+        if cur.fetchone() is None:
+            return None
+        cur.execute(
+            f"""
+            SELECT run_id, metrics_json
+              FROM {m_schema}.parity_runs_v1
+             WHERE table_name IN ('__reload_pending__', '__kill_switch__')
+             ORDER BY run_date DESC, run_id DESC
+            """
+        )
+        for run_id, metrics_raw in cur.fetchall():
+            metrics = json.loads(metrics_raw) if isinstance(metrics_raw, str) else (metrics_raw or {})
+            if not isinstance(metrics, dict):
+                continue
+            ev = str(metrics.get("event") or "").strip().lower()
+            if ev == "reload_pending":
+                raw_enable = metrics.get("enable_at")
+                ts = _parse_ts_safe(raw_enable)
+                if ts is None:
+                    err = GapReloadError(
+                        f"REFUSED: Active reload_pending row {run_id!r} in PG is missing valid enable_at (K2 / SPEC §14-1)"
+                    )
+                    err.exit_code = EXIT_REFUSED
+                    raise err
+                if latest_pending_ts is None or ts > latest_pending_ts:
+                    latest_pending_ts = ts
+                    latest_pending = {
+                        "run_id": str(run_id),
+                        "enable_at": ts.isoformat().replace("+00:00", "Z"),
+                        "enable_at_dt": ts,
+                        "last_kill_at": metrics.get("last_kill_at"),
+                        "release_ref": metrics.get("release_ref"),
+                    }
+            elif ev == "reload_pending_cleared" and metrics.get("cleared_at"):
+                ts = _parse_ts_safe(metrics["cleared_at"])
+                if ts is not None and (latest_cleared_ts is None or ts > latest_cleared_ts):
+                    latest_cleared_ts = ts
+            elif ev == "kill_switch" and metrics.get("killed_at"):
+                ts = _parse_ts_safe(metrics["killed_at"])
+                if ts is not None and (latest_kill_ts is None or ts > latest_kill_ts):
+                    latest_kill_ts = ts
+
+    if latest_pending is None or latest_pending_ts is None:
+        return None
+    if latest_cleared_ts is not None and latest_cleared_ts >= latest_pending_ts:
+        return None
+    if latest_kill_ts is not None and latest_kill_ts >= latest_pending_ts:
+        return None
+    return latest_pending
+
+
+def _assert_advisory_lock_still_held(lock_conn: Any) -> None:
+    """CR r4 Suggestion #4: Verify dedicated lock connection is still alive and holds advisory lock 5810014."""
+    with lock_conn.cursor() as lcur:
+        lcur.execute(
+            """
+            SELECT 1
+              FROM pg_locks
+             WHERE locktype = 'advisory'
+               AND granted
+               AND pid = pg_backend_pid()
+               AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = %s
+             LIMIT 1
+            """,
+            (GAP_RELOAD_ADVISORY_LOCK_KEY,),
+        )
+        if lcur.fetchone() is None:
+            err = GapReloadError(
+                f"REFUSED: PG advisory lock {GAP_RELOAD_ADVISORY_LOCK_KEY} was lost mid-reload; aborting fail-closed (SPEC §13-5)"
+            )
+            err.exit_code = EXIT_REFUSED
+            raise err
+
+
+def _clear_needs_weekend_reload_after_reload(
+    conn: Any,
+    *,
+    ops_store: OutboxStoreProtocol | None,
+    tracker: OutboxTableTracker,
+    per_table: Mapping[str, Mapping[str, Any]],
+    now_fn: Callable[[], dt.datetime] = utc_now,
+) -> dict[str, int]:
+    """K3 (SPEC §14-2): Mark pre-export `needs_weekend_reload` rows as `reconciled` for cleanly reloaded tables."""
+    m_schema = _safe_ident(MIRROR_SCHEMA)
+    now_d1 = utc_now_d1(now_fn)
+    clean_tables = {
+        t
+        for t, info in per_table.items()
+        if int(info.get("diff_count", 1)) == 0 and t in tracker.table_export_started_at
+    }
+    cleared_pg = 0
+    cleared_outbox = 0
+
+    if clean_tables:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'reconcile_queue_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is not None:
+                ids_to_clear: list[Any] = []
+                for tname in sorted(clean_tables):
+                    exp_ts = tracker.table_export_started_at[tname]
+                    cur.execute(
+                        f"""
+                        SELECT id, enqueued_at
+                          FROM {m_schema}.reconcile_queue_v1
+                         WHERE table_name = %s AND state = 'needs_weekend_reload'
+                        """,
+                        (tname,),
+                    )
+                    for q_id, enq_raw in cur.fetchall():
+                        enq_ts = _parse_ts_safe(enq_raw)
+                        if enq_ts is not None and enq_ts < exp_ts:
+                            ids_to_clear.append(q_id)
+                if ids_to_clear:
+                    cur.execute(
+                        f"UPDATE {m_schema}.reconcile_queue_v1 SET state = 'reconciled' WHERE id = ANY(%s)",
+                        (ids_to_clear,),
+                    )
+                    cleared_pg = len(ids_to_clear)
+        conn.commit()
+
+    if ops_store is not None and clean_tables:
+        for entry in list_ops_needs_weekend_reload(ops_store):
+            fid = entry["flush_id"]
+            req_tables = set(entry["tables"])
+            created_ts = _parse_ts_safe(entry.get("created_at"))
+            if not req_tables or created_ts is None:
+                continue
+            if all(
+                t in clean_tables and tracker.table_export_started_at[t] > created_ts
+                for t in req_tables
+            ):
+                ops_store.mark(fid, state="reconciled", resolved_at=now_d1, delete_parts=True)
+                tracker.marked_reconciled.add(fid)
+                cleared_outbox += 1
+
+    return {
+        "cleared_needs_weekend_pg_queue": cleared_pg,
+        "cleared_needs_weekend_outbox": cleared_outbox,
+    }
+
+
 def _record_receipt_in_pg(conn: Any, receipt: dict[str, Any]) -> bool:
     """Persist gap_reload receipt (with full tables_reloaded, tables_sha256, catchup_reconciled_rows) in `sv_mirror.parity_runs_v1`."""
     with conn.cursor() as cur:
@@ -2293,6 +2716,8 @@ def run_gap_reload(
     utc_now_fn: Callable[[], dt.datetime] = utc_now,
     sleep_fn: Callable[[float], None] = time.sleep,
     allow_holiday_date: str | None = None,
+    post_kill: bool = False,
+    quiesce_receipt_path: Path | None = None,
     catchup_runner: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     on_before_copy: Callable[[str], None] | None = None,
     on_after_copy: Callable[[str], None] | None = None,
@@ -2316,10 +2741,10 @@ def run_gap_reload(
                 f"REFUSED: --formal-target DSN dbname={dsn_info['dbname']!r} != {lpd.FORMAL_DB_ALLOWLIST!r}"
             )
     else:
-        if dsn_info["transport"] == "localhost_proxy" and "test" not in (dsn_info["dbname"] or "").lower():
+        if "test" not in (dsn_info["dbname"] or "").lower():
             raise GapReloadError(
-                f"REFUSED: Non-formal local target database {dsn_info['dbname']!r} must contain 'test' "
-                "(pass --formal-target for stockvision formal DB)"
+                f"REFUSED: Non-formal target database {dsn_info['dbname']!r} (transport={dsn_info['transport']}) "
+                "must contain 'test' (pass --formal-target for stockvision formal DB)"
             )
 
     # F5: Enforce positive non-None rows_read budget in production mode!
@@ -2428,6 +2853,45 @@ def run_gap_reload(
                 assert_no_lingering_capture_triggers(cur, schema=schema_name)
                 fk_edges = _query_schema_fk_edges(cur, schema_name)
 
+            # K2 (SPEC §14-1): When PG has active post-kill `reload_pending` (or `--post-kill` flag is set),
+            # require a valid, non-stale `--quiesce-receipt` from `pg_mirror_activate.py quiesce-check`!
+            active_pending = _pg_query_active_reload_pending_in_conn(conn)
+            quiesce_verified: dict[str, Any] | None = None
+            if post_kill and active_pending is None:
+                err = GapReloadError(
+                    "REFUSED: --post-kill requires an active reload_pending marker in PG "
+                    "(run `pg_mirror_activate.py enable --post-kill` first; K2 / SPEC §14-1)"
+                )
+                err.exit_code = EXIT_REFUSED
+                raise err
+            if active_pending is not None:
+                if quiesce_receipt_path is None:
+                    err = GapReloadError(
+                        "REFUSED: Active post-kill reload_pending detected in PG — --quiesce-receipt from "
+                        "`pg_mirror_activate.py quiesce-check` is mandatory before gap reload (K2 / SPEC §14-1)"
+                    )
+                    err.exit_code = EXIT_REFUSED
+                    raise err
+                quiesce_verified = validate_quiesce_receipt(
+                    quiesce_receipt_path,
+                    expected_enable_at_dt=active_pending["enable_at_dt"],
+                    now_fn=utc_now_fn,
+                )
+                min_start_dt = active_pending["enable_at_dt"] + dt.timedelta(seconds=QUIESCE_PROPAGATION_SEC)
+                if utc_now_fn().astimezone(dt.timezone.utc) < min_start_dt:
+                    err = GapReloadError(
+                        f"REFUSED: gap_reload started_at ({started_at}) < post-kill enable_at + "
+                        f"{QUIESCE_PROPAGATION_SEC}s ({min_start_dt.isoformat()}) (K2 / SPEC §14-1)"
+                    )
+                    err.exit_code = EXIT_REFUSED
+                    raise err
+            elif quiesce_receipt_path is not None:
+                quiesce_verified = validate_quiesce_receipt(
+                    quiesce_receipt_path,
+                    expected_enable_at_dt=None,
+                    now_fn=utc_now_fn,
+                )
+
             # F3: Plan FK connected components (parent-before-child topological sort!)
             fk_groups = plan_fk_reload_groups(
                 requested_tables=requested_names,
@@ -2439,6 +2903,8 @@ def run_gap_reload(
             capture = PgTriggerDirtyCapture(conn, schema=schema_name, table_metas=all_tables)
 
             for group_idx, group_tables in enumerate(fk_groups):
+                # CR r4 Suggestion #4: Confirm advisory lock 5810014 is still held before each FK group!
+                _assert_advisory_lock_still_held(lock_conn)
                 cap_started_dt = utc_now_fn().astimezone(dt.timezone.utc)
                 cap_started_iso = utc_now_iso(lambda: cap_started_dt)
                 capture.enable_capture(group_tables)
@@ -2586,6 +3052,16 @@ def run_gap_reload(
                 now_fn=utc_now_fn,
             )
 
+            # Step 6 (K3 / SPEC §14-2): Mark pre-export `needs_weekend_reload` rows as `reconciled`
+            # for every table that reloaded cleanly with diff_count == 0!
+            weekend_cleared = _clear_needs_weekend_reload_after_reload(
+                conn,
+                ops_store=ops_store,
+                tracker=tracker,
+                per_table=per_table,
+                now_fn=utc_now_fn,
+            )
+
             # Final sanity check: 0 lingering capture triggers after full run
             assert_no_lingering_capture_triggers(conn, schema=schema_name)
 
@@ -2611,6 +3087,9 @@ def run_gap_reload(
                 "fk_groups_count": len(fk_groups),
                 "max_rows_read_budget": effective_budget,
                 "catchup_reconciled_rows": int(tail_report["catchup_reconciled_rows"]),
+                "cleared_needs_weekend_pg_queue": int(weekend_cleared["cleared_needs_weekend_pg_queue"]),
+                "cleared_needs_weekend_outbox": int(weekend_cleared["cleared_needs_weekend_outbox"]),
+                "quiesce_receipt_sha256": quiesce_verified["receipt_sha256"] if quiesce_verified else None,
                 "tail_pass": tail_report,
                 "outbox_tracking": tracker.to_summary(),
                 "per_table": per_table,
@@ -2670,6 +3149,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--inflight-timeout-sec", type=int, default=DEFAULT_INFLIGHT_TIMEOUT_SEC)
     parser.add_argument("--allow-holiday-date", default=None, help="Approved holiday window YYYY-MM-DD (e.g. 2027-01-01).")
+    parser.add_argument(
+        "--post-kill",
+        action="store_true",
+        help="K2 (SPEC §14-1): Post-kill recovery mode (requires active PG reload_pending and --quiesce-receipt).",
+    )
+    parser.add_argument(
+        "--quiesce-receipt",
+        type=Path,
+        default=None,
+        help="K2 (SPEC §14-1): Path to `pg_mirror_activate.py quiesce-check` receipt JSON (mandatory in post-kill mode).",
+    )
     parser.add_argument("--allow-repo-schema", action="store_true")
     parser.add_argument("--formal-target", action="store_true")
     parser.add_argument("--formal-instance", default=None)
@@ -2808,6 +3298,8 @@ def main(argv: list[str] | None = None) -> int:
             max_rows_read_budget=args.max_rows_read_budget,
             inflight_timeout_sec=args.inflight_timeout_sec,
             allow_holiday_date=args.allow_holiday_date,
+            post_kill=args.post_kill,
+            quiesce_receipt_path=args.quiesce_receipt,
             catchup_runner=catchup_runner,
             require_sslrootcert_exists=True,
         )

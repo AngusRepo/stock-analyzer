@@ -64,9 +64,13 @@ def _write_json(path: Path, data: Any) -> Path:
     return path
 
 
+_UNSET: Any = object()
+
+
 def _make_receipt(
     *,
     receipt_type: str = "gap_reload",
+    started_at: Any = _UNSET,
     completed_at: str = "2026-12-30T12:00:00Z",
     status: str = "GAP_RELOAD_OK",
     diff_count: int = 0,
@@ -75,7 +79,15 @@ def _make_receipt(
     run_id: str = "run-test-1",
 ) -> dict[str, Any]:
     tbls = list(SAMPLE_TABLES) if tables_reloaded is None else list(tables_reloaded)
-    return {
+    if started_at is _UNSET:
+        try:
+            comp_dt = dt.datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
+            resolved_started: str | None = (comp_dt - dt.timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+        except Exception:
+            resolved_started = completed_at
+    else:
+        resolved_started = started_at
+    rec: dict[str, Any] = {
         "schema": grl.RECEIPT_SCHEMA_VERSION,
         "receipt_type": receipt_type,
         "domain": domain,
@@ -86,6 +98,9 @@ def _make_receipt(
         "tables_reloaded": tbls,
         "tables_sha256": grl.compute_tables_sha256(tbls),
     }
+    if resolved_started is not None:
+        rec["started_at"] = resolved_started
+    return rec
 
 
 def _fixed_clock(iso: str):
@@ -118,6 +133,16 @@ class _FakeOutboxStore:
 
     def __init__(self) -> None:
         self.entries: dict[str, _FakeOutboxEntry] = {}
+        self._headers = self.entries
+
+    def list_needs_weekend_reload(self, limit: int = 500) -> list[_FakeOutboxEntry]:
+        out = [
+            e
+            for e in self.entries.values()
+            if e.state in ("dirty_recorded", "pending") and e.error_class == "needs_weekend_reload"
+        ]
+        out.sort(key=lambda e: (e.created_at, e.flush_id))
+        return out[:limit]
 
     def put(self, entry: Any, parts: Sequence[str] = ()) -> bool:
         fid = str(getattr(entry, "flush_id"))
@@ -182,6 +207,7 @@ def _mock_pg_enable_patches(
     pg_applied_count: int = 0,
     pg_kill_count: int = 0,
     pending_reconcile_queue: int = 0,
+    needs_weekend_reconcile_queue: int = 0,
     active_reload_pending: dict[str, Any] | None = None,
 ):
     """Context manager stacking PG mocks for offline cmd_enable unit tests."""
@@ -210,6 +236,13 @@ def _mock_pg_enable_patches(
     )
     stack.enter_context(
         mock.patch.object(pma, "_pg_count_pending_reconcile_queue", return_value=pending_reconcile_queue)
+    )
+    stack.enter_context(
+        mock.patch.object(
+            pma,
+            "_pg_count_needs_weekend_reconcile_queue",
+            return_value=needs_weekend_reconcile_queue,
+        )
     )
     stack.enter_context(
         mock.patch.object(pma, "_pg_query_active_reload_pending", side_effect=lambda *_a, **_kw: pending_box["val"])
@@ -609,6 +642,322 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             self.assertTrue(res_ok["receipt_verified"]["pg_cross_checked"])
             self.assertEqual(res_ok["receipt_verified"]["tables_covered"], len(SAMPLE_TABLES))
             self.assertEqual(kv.get_json(pma.ROUTING_KV_KEY)["mode"], pma.MODE_DUAL_WRITE)
+
+    def test_k2_complete_post_kill_enforces_65s_and_requires_started_at(self) -> None:
+        """K2 (SPEC §14-1): --complete-post-kill rejects started_at < enable_at+65s and missing started_at."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            kv = pma.FileKVStore(tdp / "kv.json")
+            ledger = pma.FileStateLedger(tdp / "ledger.json")
+            lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
+
+            pma.cmd_kill(kv=kv, release_ref=FAKE_SHA, ledger=ledger, require_pg_record=False, now_fn=_fixed_clock("2026-12-30T12:00:00Z"))
+            enable_dt = dt.datetime(2026, 12, 30, 12, 1, 0, tzinfo=dt.timezone.utc)
+            with _mock_pg_enable_patches(pg_kill_count=1):
+                pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    ledger=ledger,
+                    pg_dsn=local_dsn,
+                    post_kill=True,
+                    now_fn=lambda: enable_dt,
+                )
+            active_pending = {
+                "run_id": "pk-1",
+                "enable_at": "2026-12-30T12:01:00Z",
+                "enable_at_dt": enable_dt,
+                "last_kill_at": "2026-12-30T12:00:00Z",
+                "release_ref": FAKE_SHA,
+            }
+
+            # 1. started_at only +10s after enable_at (< 65s) -> REFUSED!
+            early_obj = _make_receipt(
+                started_at="2026-12-30T12:01:10Z",
+                completed_at="2026-12-30T12:03:00Z",
+                run_id="gap-early-10s",
+            )
+            early_p = _write_json(tdp / "early.json", early_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-early-10s": early_obj}, active_reload_pending=active_pending):
+                with self.assertRaises(pma.ReceiptGateError) as cm_early:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=early_p,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        complete_post_kill=True,
+                        now_fn=_fixed_clock("2026-12-30T12:20:00Z"),
+                    )
+                self.assertIn("65s", str(cm_early.exception))
+
+            # 2. Missing started_at -> REFUSED (must NOT skip check)!
+            no_start_obj = _make_receipt(
+                started_at=None,
+                completed_at="2026-12-30T12:20:00Z",
+                run_id="gap-no-start",
+            )
+            no_start_p = _write_json(tdp / "no_start.json", no_start_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-no-start": no_start_obj}, active_reload_pending=active_pending):
+                with self.assertRaises(pma.ReceiptGateError) as cm_ns:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=no_start_p,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        complete_post_kill=True,
+                        now_fn=_fixed_clock("2026-12-30T12:25:00Z"),
+                    )
+                self.assertIn("started_at", str(cm_ns.exception))
+
+            # 3. started_at == enable_at + 65s (12:02:05Z), completed_at == 12:02:10Z -> ALLOWED!
+            ok_obj = _make_receipt(
+                started_at="2026-12-30T12:02:05Z",
+                completed_at="2026-12-30T12:02:10Z",
+                run_id="gap-65s-ok",
+            )
+            ok_p = _write_json(tdp / "ok65.json", ok_obj)
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-65s-ok": ok_obj}, active_reload_pending=active_pending):
+                res = pma.cmd_enable(
+                    kv=kv,
+                    release_ref=FAKE_SHA,
+                    logical_schema=lschema,
+                    receipt_path=ok_p,
+                    ledger=ledger,
+                    pg_dsn=local_dsn,
+                    complete_post_kill=True,
+                    now_fn=_fixed_clock("2026-12-30T12:25:00Z"),
+                )
+            self.assertEqual(res["status"], "ENABLE_OK")
+
+    def test_k2_quiesce_check_gates_and_receipt_no_project_id_leak(self) -> None:
+        """K2 (SPEC §14-1): quiesce-check enforces 65s+15m wait, 0 active pre-cutoff jobs, inventory mapping, and zero project_id leaks."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            inv_ok = _write_json(
+                tdp / "inv.json",
+                {
+                    "process_table_lists": {
+                        "worker": {"context": "W1", "runtime_learning_writes_possible": True},
+                        "controller:service": {"context": "C1", "runtime_learning_writes_possible": True},
+                        "controller:pipeline-v2": {"context": "C2", "runtime_learning_writes_possible": True},
+                        "controller:screener-v2": {
+                            "context": "C2",
+                            "runtime_learning_writes_possible": True,
+                            "node_child_process": "node:screener",
+                        },
+                        "node:screener": {"context": "W3", "runtime_learning_writes_possible": True},
+                        "controller:strategy-mining-research": {"context": "C2", "runtime_learning_writes_possible": False},
+                    }
+                },
+            )
+            ids_ok = _write_json(
+                tdp / "ids.json",
+                {"jobs": {"pipeline-v2": {}, "screener-v2": {}, "strategy-mining-research": {}}},
+            )
+            enable_iso = "2026-12-30T12:00:00Z"
+            out_p = tdp / "quiesce.json"
+
+            # 1. Checked before enable_at + 65s + 15min (e.g. +10min) -> REFUSED!
+            with self.assertRaises(pma.ReceiptGateError) as cm_15m:
+                pma.cmd_quiesce_check(
+                    inventory_path=inv_ok,
+                    identities_path=ids_ok,
+                    enable_at=enable_iso,
+                    out_path=out_p,
+                    list_executions_fn=lambda _j, _r: [],
+                    now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                )
+            self.assertIn("15-min", str(cm_15m.exception))
+            self.assertFalse(out_p.exists())
+
+            # 2. Active execution started BEFORE enable_at + 65s (no completionTime) -> REFUSED!
+            def _lister_old_running(job: str, _region: str) -> list[dict[str, Any]]:
+                if job == "pipeline-v2":
+                    return [{"createTime": "2026-12-30T11:55:00Z", "runningCount": 1}]
+                return []
+
+            with self.assertRaises(pma.ReceiptGateError) as cm_active:
+                pma.cmd_quiesce_check(
+                    inventory_path=inv_ok,
+                    identities_path=ids_ok,
+                    enable_at=enable_iso,
+                    out_path=out_p,
+                    list_executions_fn=_lister_old_running,
+                    now_fn=_fixed_clock("2026-12-30T12:20:00Z"),
+                )
+            self.assertIn("pipeline-v2", str(cm_active.exception))
+            self.assertFalse(out_p.exists())
+
+            # 3. Lister raises error -> REFUSED fail-closed!
+            with self.assertRaises(pma.ReceiptGateError):
+                pma.cmd_quiesce_check(
+                    inventory_path=inv_ok,
+                    identities_path=ids_ok,
+                    enable_at=enable_iso,
+                    list_executions_fn=lambda _j, _r: (_ for _ in ()).throw(RuntimeError("gcloud down")),
+                    now_fn=_fixed_clock("2026-12-30T12:20:00Z"),
+                )
+
+            # 4. Inventory contains unmapped job not in identities -> REFUSED fail-closed!
+            inv_bad = _write_json(
+                tdp / "inv_bad.json",
+                {
+                    "process_table_lists": {
+                        "controller:phantom-job": {"context": "C2", "runtime_learning_writes_possible": True},
+                    }
+                },
+            )
+            with self.assertRaises(pma.ReceiptGateError) as cm_unmapped:
+                pma.cmd_quiesce_check(
+                    inventory_path=inv_bad,
+                    identities_path=ids_ok,
+                    enable_at=enable_iso,
+                    list_executions_fn=lambda _j, _r: [],
+                    now_fn=_fixed_clock("2026-12-30T12:20:00Z"),
+                )
+            self.assertIn("phantom-job", str(cm_unmapped.exception))
+
+            # 5. Completed old job + still-running NEW job (started >= enable_at+65s) -> QUIESCE_OK!
+            def _lister_clean(job: str, _region: str) -> list[dict[str, Any]]:
+                if job == "pipeline-v2":
+                    return [
+                        {
+                            "createTime": "2026-12-30T11:50:00Z",
+                            "completionTime": "2026-12-30T11:58:00Z",
+                            "runningCount": 0,
+                        },
+                        {
+                            # Started AFTER cutoff (12:01:05Z) -> read dual_write_read_d1 -> safe!
+                            "createTime": "2026-12-30T12:05:00Z",
+                            "runningCount": 1,
+                        },
+                    ]
+                return []
+
+            rec = pma.cmd_quiesce_check(
+                inventory_path=inv_ok,
+                identities_path=ids_ok,
+                enable_at=enable_iso,
+                out_path=out_p,
+                list_executions_fn=_lister_clean,
+                now_fn=_fixed_clock("2026-12-30T12:20:00Z"),
+            )
+            self.assertEqual(rec["status"], "QUIESCE_OK")
+            self.assertEqual(rec["total_active_before_cutoff"], 0)
+            self.assertEqual(rec["per_job_active_before_cutoff"], {"pipeline-v2": 0, "screener-v2": 0})
+            self.assertTrue(out_p.is_file())
+            # Must pass gap_reload_learning.validate_quiesce_receipt!
+            v = grl.validate_quiesce_receipt(
+                out_p,
+                expected_enable_at_dt=dt.datetime(2026, 12, 30, 12, 0, 0, tzinfo=dt.timezone.utc),
+                now_fn=_fixed_clock("2026-12-30T12:21:00Z"),
+            )
+            self.assertEqual(v["receipt_sha256"], rec["receipt_sha256"])
+            # Receipt MUST NOT contain project_id key!
+            raw_text = out_p.read_text(encoding="utf-8")
+            self.assertNotIn("project_id", raw_text.lower())
+
+    def test_k3_enable_blocks_needs_weekend_reload_in_pg_and_ops_outbox(self) -> None:
+        """K3 (SPEC §14-2): enable refuses if PG reconcile_queue_v1 or ops outbox has needs_weekend_reload."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            kv = pma.FileKVStore(tdp / "kv.json")
+            lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
+            rec_obj = _make_receipt(completed_at="2026-12-30T12:05:00Z", run_id="gap-wk-1")
+            rec_p = _write_json(tdp / "wk.json", rec_obj)
+
+            # 1. PG reconcile_queue_v1 has needs_weekend_reload -> REFUSED!
+            with _mock_pg_enable_patches(
+                pg_receipts_map={"gap-wk-1": rec_obj},
+                needs_weekend_reconcile_queue=2,
+            ):
+                with self.assertRaises(pma.ReceiptGateError) as cm_pg:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=rec_p,
+                        pg_dsn=local_dsn,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("needs_weekend_reload", str(cm_pg.exception))
+
+            # 2. Ops outbox has state='dirty_recorded' + error_class='needs_weekend_reload' -> REFUSED!
+            ops = _FakeOutboxStore()
+            ops.put(
+                _FakeOutboxEntry(
+                    flush_id="wk-outbox-offline",
+                    domain="learning",
+                    source="controller:catchup",
+                    kind="table_dirty",
+                    tables=["predictions"],
+                    entry_count=1,
+                    error_class="needs_weekend_reload",
+                    created_at="2026-12-30 11:00:00",
+                    state="dirty_recorded",
+                )
+            )
+            with _mock_pg_enable_patches(pg_receipts_map={"gap-wk-1": rec_obj}):
+                with self.assertRaises(pma.ReceiptGateError) as cm_ops:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=rec_p,
+                        pg_dsn=local_dsn,
+                        ops_outbox=ops,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("needs_weekend_reload", str(cm_ops.exception))
+
+    def test_sugg3_complete_post_kill_refuses_when_kv_not_dual_write(self) -> None:
+        """CR r4 Suggestion #3: --complete-post-kill MUST refuse if KV effective_mode != dual_write_read_d1."""
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            kv = pma.FileKVStore(tdp / "kv.json")
+            ledger = pma.FileStateLedger(tdp / "ledger.json")
+            lschema = _sample_logical_schema()
+            local_dsn = f"{PG_SCHEME}://localhost:5432/testdb"
+
+            pma.cmd_kill(kv=kv, release_ref=FAKE_SHA, ledger=ledger, require_pg_record=False, now_fn=_fixed_clock("2026-12-30T12:00:00Z"))
+            enable_dt = dt.datetime(2026, 12, 30, 12, 1, 0, tzinfo=dt.timezone.utc)
+            active_pending = {
+                "run_id": "pk-kv-off",
+                "enable_at": "2026-12-30T12:01:00Z",
+                "enable_at_dt": enable_dt,
+                "last_kill_at": "2026-12-30T12:00:00Z",
+                "release_ref": FAKE_SHA,
+            }
+            rec_obj = _make_receipt(
+                started_at="2026-12-30T12:03:00Z",
+                completed_at="2026-12-30T12:05:00Z",
+                run_id="gap-kv-off",
+            )
+            rec_p = _write_json(tdp / "kv_off.json", rec_obj)
+            # KV is still d1_only even though active_pending exists -> MUST fail closed!
+            with _mock_pg_enable_patches(
+                pg_receipts_map={"gap-kv-off": rec_obj},
+                pg_kill_count=1,
+                active_reload_pending=active_pending,
+            ):
+                with self.assertRaises(pma.ReceiptGateError) as cm_kv:
+                    pma.cmd_enable(
+                        kv=kv,
+                        release_ref=FAKE_SHA,
+                        logical_schema=lschema,
+                        receipt_path=rec_p,
+                        ledger=ledger,
+                        pg_dsn=local_dsn,
+                        complete_post_kill=True,
+                        now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
+                    )
+                self.assertIn("dual_write_read_d1", str(cm_kv.exception))
 
     def test_sugg3_live_enable_requires_ops_outbox_fail_closed(self) -> None:
         """CR r3 Suggestion #3: Live enable MUST fail closed when ops outbox store is missing (never default to 0)."""
@@ -1140,7 +1489,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                         now_fn=_fixed_clock("2026-12-30T12:10:00Z"),
                     )
 
-                # 8. Valid full-coverage post-kill receipt in PG (> enable_at) -> clears reload_pending & enable succeeds!
+                # 8. Valid full-coverage post-kill receipt in PG (started_at >= enable_at + 65s) -> clears reload_pending & enable succeeds!
                 full_sha = grl.compute_tables_sha256(SAMPLE_TABLES)
                 with psycopg.connect(dsn) as conn:
                     with conn.cursor() as cur:
@@ -1154,7 +1503,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                                 json.dumps(
                                     {
                                         "receipt_type": "gap_reload",
-                                        "started_at": "2026-12-30T12:03:00Z",
+                                        "started_at": "2026-12-30T12:03:10Z",
                                         "completed_at": "2026-12-30T12:05:00Z",
                                         "tables_reloaded": SAMPLE_TABLES,
                                         "tables_sha256": full_sha,
@@ -1166,7 +1515,11 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
 
                 matching_file = _write_json(
                     tdp / "full.json",
-                    _make_receipt(completed_at="2026-12-30T12:05:00Z", run_id="gap-full-ok-1"),
+                    _make_receipt(
+                        started_at="2026-12-30T12:03:10Z",
+                        completed_at="2026-12-30T12:05:00Z",
+                        run_id="gap-full-ok-1",
+                    ),
                 )
                 en_res = pma.cmd_enable(
                     kv=kv,
@@ -1259,7 +1612,7 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                           key_json TEXT,
                           reason TEXT NOT NULL,
                           enqueued_at TEXT NOT NULL,
-                          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored'))
+                          state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'reconciled', 'ignored', 'needs_weekend_reload'))
                         );
                         CREATE TABLE sv_mirror.parity_runs_v1 (
                           run_id TEXT NOT NULL,
@@ -1287,10 +1640,11 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
 
             kv = pma.FileKVStore(tdp / "kv.json")
             try:
-                base_t = dt.datetime.now(dt.timezone.utc)
-                kill_t = base_t - dt.timedelta(seconds=20)
-                d1_only_reload_t = base_t - dt.timedelta(seconds=15)
-                post_kill_enable_t = base_t - dt.timedelta(seconds=10)
+                base_t = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+                kill_t = base_t - dt.timedelta(minutes=25)
+                d1_only_reload_t = base_t - dt.timedelta(minutes=22)
+                post_kill_enable_t = base_t - dt.timedelta(minutes=20)
+                quiesce_check_t = base_t - dt.timedelta(minutes=2)
 
                 # 1. Kill (flips KV=d1_only + records __kill_switch__ in PG)
                 pma.cmd_kill(kv=kv, release_ref=FAKE_SHA, pg_dsn=dsn, now_fn=lambda: kill_t)
@@ -1349,8 +1703,31 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                     )
                 self.assertIn("enable_at", str(cm_stale_pk.exception))
 
-                # 4. Positive K1 Step 2: Now routing is dual_write_read_d1! Run gap_reload under capture while
-                #    a new D1 row ('2026-12-22', '2454', 0.91) is written & mirrored to PG!
+                # 3c. K2 (SPEC §14-1): Run read-only quiesce-check at >= enable_at + 65s + 15m to produce receipt!
+                inv_p = _write_json(
+                    tdp / "inv_k1.json",
+                    {
+                        "process_table_lists": {
+                            "worker": {"context": "W1", "runtime_learning_writes_possible": True},
+                            "controller:service": {"context": "C1", "runtime_learning_writes_possible": True},
+                            "controller:pipeline-v2": {"context": "C2", "runtime_learning_writes_possible": True},
+                        }
+                    },
+                )
+                ids_p = _write_json(tdp / "ids_k1.json", {"jobs": {"pipeline-v2": {}}})
+                quiesce_p = tdp / "quiesce_k1.json"
+                q_res = pma.cmd_quiesce_check(
+                    inventory_path=inv_p,
+                    identities_path=ids_p,
+                    pg_dsn=dsn,
+                    out_path=quiesce_p,
+                    list_executions_fn=lambda _j, _r: [],
+                    now_fn=lambda: quiesce_check_t,
+                )
+                self.assertEqual(q_res["status"], "QUIESCE_OK")
+
+                # 4. Positive K1/K2 Step 3: Now routing is dual_write_read_d1 and quiesce-check passed!
+                #    Run gap_reload under capture while a new D1 row ('2026-12-22', '2454', 0.91) is written & mirrored to PG!
                 def _dual_write_during_capture(tname: str) -> None:
                     if tname == "persona_opinions":
                         c = sqlite3.connect(str(src_sqlite))
@@ -1372,6 +1749,8 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                     work_dir=tdp / "w_post_kill",
                     schema_name=schema_name,
                     local_mode=True,
+                    post_kill=True,
+                    quiesce_receipt_path=quiesce_p,
                     on_before_copy=_dual_write_during_capture,
                 )
                 self.assertEqual(rcpt_post["status"], "GAP_RELOAD_OK")

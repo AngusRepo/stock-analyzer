@@ -3,10 +3,12 @@
   "store": "gs://stockvision-config-private/kv-config/",
   "keys": {
     "trading:config": {
-      "digest": "665b8ae09245b1ad856c09d00f7b19a7e925899a00526dd9a674e5da867fe2c6",
+      "digest": "e855ddd900da0f9a6876b0a2870805eb0e9164ecfe737e35b02ae0fb77dc007a",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
-        "alphaFramework.allocation.opbArmPrior"
+        "alphaFramework.allocation.opbArmPrior",
+        "l4Distribution.artifact",
+        "l4Distribution.opb.approved_policy_identity"
       ],
       "fields": {
         "circuit.maxPositionPct": {

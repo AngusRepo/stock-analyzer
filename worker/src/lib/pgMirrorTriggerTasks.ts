@@ -34,9 +34,11 @@ import {
   PG_MIRROR_LOST_KEY_PREFIX,
 } from './pgMirrorSign'
 import {
+  mergeReasonCounts,
   mergeReloadPending,
   mergeWeeklyDiffDirection,
   PG_MIRROR_PARITY_MAX_DIFF_TABLES,
+  sanitizeReasonCounts,
   sanitizeReloadPending,
   writePgMirrorParitySummary,
   type PgMirrorReloadPendingSummary,
@@ -136,6 +138,7 @@ export interface PgMirrorParityKvState {
   diff_tables_truncated?: number
   skipped_tables?: string[]
   skipped_tables_truncated?: number
+  skipped_reason_counts?: Record<string, number>
   missing_tables?: string[]
   missing_tables_truncated?: number
   weekly_diff_direction?: PgMirrorWeeklyDiffDirection | null
@@ -692,6 +695,7 @@ async function readParityKvState(
     diff_tables_truncated: safeNonNegativeInt(obj.diff_tables_truncated),
     skipped_tables: safeTableList(obj.skipped_tables, PG_MIRROR_PARITY_MAX_DIFF_TABLES),
     skipped_tables_truncated: safeNonNegativeInt(obj.skipped_tables_truncated),
+    skipped_reason_counts: sanitizeReasonCounts(obj.skipped_reason_counts),
     missing_tables: safeTableList(obj.missing_tables, PG_MIRROR_PARITY_MAX_DIFF_TABLES),
     missing_tables_truncated: safeNonNegativeInt(obj.missing_tables_truncated),
     weekly_diff_direction: mergeWeeklyDiffDirection(null, obj.weekly_diff_direction),
@@ -908,6 +912,7 @@ export async function runPgMirrorParityTask(
   const diffTablesTruncatedSoFar = existing?.diff_tables_truncated ?? 0
   const skippedTablesSoFar = existing?.skipped_tables ?? []
   const skippedTablesTruncatedSoFar = existing?.skipped_tables_truncated ?? 0
+  const skippedReasonCountsSoFar = existing?.skipped_reason_counts ?? {}
   const missingTablesSoFar = existing?.missing_tables ?? []
   const missingTablesTruncatedSoFar = existing?.missing_tables_truncated ?? 0
   const weeklyDirSoFar = existing?.weekly_diff_direction ?? null
@@ -1193,6 +1198,7 @@ export async function runPgMirrorParityTask(
     parsed?.skipped_tables,
     parsed?.skipped_tables_truncated,
   )
+  const mergedSkippedReasons = mergeReasonCounts(skippedReasonCountsSoFar, parsed?.skipped_reason_counts)
   const mergedMissingTables = mergeTableNameList(
     missingTablesSoFar,
     missingTablesTruncatedSoFar,
@@ -1270,11 +1276,15 @@ export async function runPgMirrorParityTask(
     )
   }
 
-  // SPEC §15-7 (S3): Cloudflare API HTTP 429 rate-limit is distinct from D1 DB overload (7429).
-  // Preserve cursor and schedule continuation after 5 minutes (300s) instead of terminating or restarting from scratch!
+  // SPEC §15-7 (S3 / #750 F2): Cloudflare API HTTP 429 rate-limit is distinct from D1 DB overload (7429).
+  // Preserve cursor and ALL accumulated summary/reload_pending fields, and schedule continuation after 5m (300s)
+  // instead of terminating or restarting from scratch!
   if (errorClass === 'd1_http_429_rate_limited') {
     const resumeCursor = nextCursor ?? startCursor
-    const rawRetryAfter = safeNonNegativeInt(parsed?.retry_after_sec, PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS)
+    const rawRetryAfter = safeNonNegativeInt(
+      parsed?.retry_after_sec ?? parsed?.retry_after_seconds,
+      PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS,
+    )
     const delaySeconds = Math.max(60, Math.min(rawRetryAfter || PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS, 600))
     const madeProgress = nextCursor !== null && nextCursor !== startCursor
     const updatedSegments = madeProgress ? nextSegments : segmentsCompleted
@@ -1291,9 +1301,22 @@ export async function runPgMirrorParityTask(
       completed_cursors: updatedCompletedCursors,
       rows_read_total: rowsReadTotal,
       tables_checked_total: tablesCheckedTotal,
+      tables_skipped_total: tablesSkippedTotal,
+      tables_with_diff_total: tablesWithDiffTotal,
       diff_count_total: diffCountTotal,
+      reconcile_enqueued_total: reconcileEnqueuedTotal,
+      diff_tables: mergedDiffTables.items,
+      diff_tables_truncated: mergedDiffTables.truncated,
+      skipped_tables: mergedSkippedTables.items,
+      skipped_tables_truncated: mergedSkippedTables.truncated,
+      skipped_reason_counts: mergedSkippedReasons,
+      missing_tables: mergedMissingTables.items,
+      missing_tables_truncated: mergedMissingTables.truncated,
+      weekly_diff_direction: mergedWeeklyDir,
+      reload_pending: mergedReloadPending,
       had_error: priorHadError,
       first_error_class: priorFirstErrorClass,
+      acceptance: acceptanceSoFar,
       error_class: 'd1_http_429_rate_limited',
       updated_at: nowIso,
     })
@@ -1323,11 +1346,49 @@ export async function runPgMirrorParityTask(
         completed_cursors: updatedCompletedCursors,
         rows_read_total: rowsReadTotal,
         tables_checked_total: tablesCheckedTotal,
+        tables_skipped_total: tablesSkippedTotal,
+        tables_with_diff_total: tablesWithDiffTotal,
         diff_count_total: diffCountTotal,
+        reconcile_enqueued_total: reconcileEnqueuedTotal,
+        diff_tables: mergedDiffTables.items,
+        diff_tables_truncated: mergedDiffTables.truncated,
+        skipped_tables: mergedSkippedTables.items,
+        skipped_tables_truncated: mergedSkippedTables.truncated,
+        skipped_reason_counts: mergedSkippedReasons,
+        missing_tables: mergedMissingTables.items,
+        missing_tables_truncated: mergedMissingTables.truncated,
+        weekly_diff_direction: mergedWeeklyDir,
+        reload_pending: mergedReloadPending,
         had_error: priorHadError,
         first_error_class: priorFirstErrorClass,
+        acceptance: false,
         error_class: 'continuation_dispatch_failed',
         updated_at: nowIso,
+      })
+      await writePgMirrorParitySummary(env.KV, {
+        mode,
+        run_id: runId,
+        run_date: runDate,
+        finished_at: finishedAtIso,
+        nowMs,
+        status: 'error',
+        error_class: 'continuation_dispatch_failed',
+        tables_checked: tablesCheckedTotal,
+        tables_skipped: tablesSkippedTotal,
+        tables_with_diff: tablesWithDiffTotal,
+        diff_count: diffCountTotal,
+        reconcile_enqueued: reconcileEnqueuedTotal,
+        rows_read: rowsReadTotal,
+        diff_tables: mergedDiffTables.items,
+        diff_tables_truncated: mergedDiffTables.truncated,
+        skipped_tables: mergedSkippedTables.items,
+        skipped_tables_truncated: mergedSkippedTables.truncated,
+        skipped_reason_counts: mergedSkippedReasons,
+        missing_tables: mergedMissingTables.items,
+        missing_tables_truncated: mergedMissingTables.truncated,
+        weekly_diff_direction: mergedWeeklyDir,
+        reload_pending: mergedReloadPending,
+        acceptance: false,
       })
       const msg = err instanceof Error ? err.message : String(err)
       if (/\bmode=(daily|weekly)\b/.test(msg)) throw err
@@ -1339,7 +1400,7 @@ export async function runPgMirrorParityTask(
     return (
       `${PG_MIRROR_PARITY_TASK} status=partial mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
       + `segment=${updatedSegments} next_cursor=${resumeCursor ?? 'start'} error_class=d1_http_429_rate_limited `
-      + `tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal} `
+      + `tables_checked=${tablesCheckedTotal} tables_skipped=${tablesSkippedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal} `
       + `continuation=enqueued_429_backoff delay_sec=${delaySeconds}`
     )
   }
@@ -1572,6 +1633,7 @@ export async function runPgMirrorParityTask(
       diff_tables_truncated: mergedDiffTables.truncated,
       skipped_tables: mergedSkippedTables.items,
       skipped_tables_truncated: mergedSkippedTables.truncated,
+      skipped_reason_counts: mergedSkippedReasons,
       missing_tables: mergedMissingTables.items,
       missing_tables_truncated: mergedMissingTables.truncated,
       weekly_diff_direction: mergedWeeklyDir,
@@ -1702,6 +1764,7 @@ export async function runPgMirrorParityTask(
     diff_tables_truncated: mergedDiffTables.truncated,
     skipped_tables: mergedSkippedTables.items,
     skipped_tables_truncated: mergedSkippedTables.truncated,
+    skipped_reason_counts: mergedSkippedReasons,
     missing_tables: mergedMissingTables.items,
     missing_tables_truncated: mergedMissingTables.truncated,
     weekly_diff_direction: mergedWeeklyDir,
@@ -1731,6 +1794,7 @@ export async function runPgMirrorParityTask(
     diff_tables_truncated: mergedDiffTables.truncated,
     skipped_tables: mergedSkippedTables.items,
     skipped_tables_truncated: mergedSkippedTables.truncated,
+    skipped_reason_counts: mergedSkippedReasons,
     missing_tables: mergedMissingTables.items,
     missing_tables_truncated: mergedMissingTables.truncated,
     weekly_diff_direction: mergedWeeklyDir,
@@ -1758,6 +1822,6 @@ export async function runPgMirrorParityTask(
 
   return (
     `${PG_MIRROR_PARITY_TASK} status=complete mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
-    + `acceptance=${finalAcceptance} segments=${nextSegments} tables_checked=${tablesCheckedTotal} diff_count=0 rows_read=${rowsReadTotal}`
+    + `acceptance=${finalAcceptance} segments=${nextSegments} tables_checked=${tablesCheckedTotal} diff_count=0 rows_read=${rowsReadTotal} tables_skipped=${tablesSkippedTotal}`
   )
 }

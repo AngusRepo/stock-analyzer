@@ -40,6 +40,7 @@ from pg_mirror.d1_reader import (
     CatchupError,
     D1OverloadStopError,
     D1QueryResult,
+    D1RateLimit429Error,
     D1SqlError,
     ExplainGateError,
     GuardedD1Reader,
@@ -78,8 +79,9 @@ DEFAULT_WEEKLY_MAX_ROWS_READ_PER_RUN = 10_000_000
 DEFAULT_SLOW_QUERY_THRESHOLD_SEC = 5.0
 DEFAULT_SLOW_QUERY_COOLDOWN_SEC = 60.0
 DEFAULT_L2_PK_FETCH_LIMIT = 50_000
-# CR r4 F1 / SPEC §14-11: Cloudflare D1 hard cap is 100 result columns per SELECT.
+# CR r4 F1 / SPEC §14-11: Cloudflare D1 hard cap is 100 result columns & 100 bound params per SELECT.
 D1_MAX_RESULT_COLUMNS = 100
+D1_MAX_BOUND_PARAMS = 100
 DEFAULT_L1_MAX_COLUMNS_PER_QUERY = 90
 # CR r4 F2 / SPEC §14-11: Cloudflare D1 hard cap is 50 MB per response; cap weekly pages at
 # <= 1,000 rows and adaptively target <= 20 MB per page so wide JSON tables never trip code 7500.
@@ -466,11 +468,14 @@ class ParityRunReport:
     rows_read: int = 0
     reconcile_enqueued: int = 0
     explain_plans_verified: int = 0
+    explain_cache_hits: int = 0
     complete: bool = True
     next_cursor: str | None = None
+    retry_after_sec: int | None = None
     elapsed_sec: float = 0.0
     diff_tables: list[str] = field(default_factory=list)
     skipped_tables: list[str] = field(default_factory=list)
+    skipped_reason_counts: dict[str, int] = field(default_factory=dict)
     missing_tables: list[str] = field(default_factory=list)
     weekly_diff_direction: str | None = None
     reload_pending: dict[str, Any] | None = None
@@ -501,13 +506,16 @@ class ParityRunReport:
             "rows_read": self.rows_read,
             "reconcile_enqueued": self.reconcile_enqueued,
             "explain_plans_verified": self.explain_plans_verified,
+            "explain_cache_hits": self.explain_cache_hits,
             "complete": self.complete,
             "next_cursor": self.next_cursor,
+            "retry_after_sec": self.retry_after_sec,
             "elapsed_sec": round(self.elapsed_sec, 3),
             "diff_tables": capped_diff,
             "diff_tables_truncated": diff_truncated,
             "skipped_tables": capped_skipped,
             "skipped_tables_truncated": skipped_truncated,
+            "skipped_reason_counts": dict(sorted(self.skipped_reason_counts.items())),
             "missing_tables": capped_missing,
             "missing_tables_truncated": missing_truncated,
             "weekly_diff_direction": self.weekly_diff_direction,
@@ -1174,10 +1182,30 @@ def compare_cell_values(
 
     pg_t = col_spec.pg_type
     if pg_t == "BIGINT":
-        try:
-            i1 = int(d1_val) if not isinstance(d1_val, bool) else (1 if d1_val else 0)
-            i2 = int(pg_val) if not isinstance(pg_val, bool) else (1 if pg_val else 0)
-        except (ValueError, TypeError):
+        # CR r5 S3: Never silently truncate non-integer float/Decimal (e.g. 1.5 vs 1) in a BIGINT column.
+        def _parse_exact_bigint(v: Any) -> int | None:
+            if isinstance(v, bool):
+                return 1 if v else 0
+            if isinstance(v, int):
+                return v
+            if isinstance(v, float):
+                if not math.isfinite(v) or not v.is_integer():
+                    return None
+                return int(v)
+            if isinstance(v, Decimal):
+                if not v.is_finite() or v != int(v):
+                    return None
+                return int(v)
+            if isinstance(v, str):
+                s = v.strip()
+                if re.fullmatch(r"[+-]?\d+", s):
+                    return int(s)
+                return None
+            return None
+
+        i1 = _parse_exact_bigint(d1_val)
+        i2 = _parse_exact_bigint(pg_val)
+        if i1 is None or i2 is None:
             return False, "int_parse_mismatch", {}
         return (True, None, {}) if i1 == i2 else (False, "value_mismatch", {})
 
@@ -1259,7 +1287,9 @@ def canonicalize_cell_bytes(value: Any, col_spec: ColumnSpec) -> bytes:
     if pg_t == "BIGINT":
         if isinstance(value, bool):
             return b"I:1" if value else b"I:0"
-        if isinstance(value, (int, Decimal)):
+        if isinstance(value, int):
+            return f"I:{value}".encode("ascii")
+        if isinstance(value, Decimal) and value.is_finite() and value == int(value):
             return f"I:{int(value)}".encode("ascii")
         if isinstance(value, float) and math.isfinite(value) and value.is_integer():
             return f"I:{int(value)}".encode("ascii")
@@ -1504,17 +1534,31 @@ def compute_sqlite_table_checksum(
     offset = 0
 
     while True:
+        page_allow_scan = True
         if can_keyset and last_pk is not None:
             if len(pk_cols) == 1:
                 pk0 = pk_cols[0]
-                coll = "COLLATE BINARY" if (col_map.get(pk0) and col_map[pk0].pg_type == "TEXT") else ""
                 sql = (
                     f"SELECT {select_cols} FROM {_q(spec.name)} "
-                    f"WHERE {_q(pk0)} {coll} > ? ORDER BY {order_sql} LIMIT ?"
+                    f"WHERE {_q(pk0)} > ? ORDER BY {order_sql} LIMIT ?"
                 )
                 params: tuple[Any, ...] = (last_pk[0], int(cur_page_size))
+                page_allow_scan = last_pk[0] is None
+            elif all(v is not None for v in last_pk):
+                # CR r5 F1: Direct B-tree row-value seek `("a", "b", ...) > (?, ?, ...)` so SQLite/D1
+                # starts at the exact cursor tuple instead of scanning from row 0 on every page
+                # (keeps per-page rows_read <= 2 * page_size and enables GuardedD1Reader EXPLAIN cache).
+                pk_lhs = ", ".join(_q(pk) for pk in pk_cols)
+                pk_rhs = ", ".join("?" for _ in pk_cols)
+                sql = (
+                    f"SELECT {select_cols} FROM {_q(spec.name)} "
+                    f"WHERE ({pk_lhs}) > ({pk_rhs}) ORDER BY {order_sql} LIMIT ?"
+                )
+                params = (*last_pk, int(cur_page_size))
+                page_allow_scan = False
             else:
-                # Lexicographic disjunction preserves exact COLLATE BINARY order on composite PKs.
+                # Defensive fallback if a composite PK tuple ever contains NULL: anchor leading PK with >=
+                # where non-null to preserve lexicographic progress.
                 disjuncts: list[str] = []
                 key_params: list[Any] = []
                 for idx, pk in enumerate(pk_cols):
@@ -1545,7 +1589,7 @@ def compute_sqlite_table_checksum(
                 d1_reader,
                 sql,
                 params,
-                allow_scan=True,
+                allow_scan=page_allow_scan,
                 table_name=spec.name,
             )
         except D1SqlError:
@@ -2163,7 +2207,7 @@ def _fetch_rows_by_pks(
 
     if len(spec.pk_columns) == 1:
         pk_col = _q(spec.pk_columns[0])
-        batch_size = 50
+        batch_size = D1_MAX_BOUND_PARAMS
         for i in range(0, len(pks), batch_size):
             batch = pks[i : i + batch_size]
             in_phs = ", ".join(ph for _ in batch)
@@ -2171,11 +2215,12 @@ def _fetch_rows_by_pks(
             params = tuple(pk[0] for pk in batch)
             if dialect == "sqlite":
                 assert d1_reader is not None
+                # Primary-key IN lookup always uses the PK index (0 SCAN) and hits EXPLAIN template cache!
                 res = _d1_query(
                     d1_reader,
                     sql,
                     params,
-                    allow_scan=allow_scan,
+                    allow_scan=False,
                     table_name=spec.name,
                 )
                 rows_read += res.rows_read
@@ -2185,23 +2230,29 @@ def _fetch_rows_by_pks(
             for r in rows:
                 out[_pk_tuple(r, spec.pk_columns)] = r
     else:
-        # Composite PK: single-tuple indexed PK lookup keeps EXPLAIN strictly SEARCH (0 SCAN).
-        cond = " AND ".join(f"{_q(pk)} = {ph}" for pk in spec.pk_columns)
-        sql = f"SELECT {select_cols} FROM {tbl} WHERE {cond}"
-        for pk_vals in pks:
+        # CR r5 F2 (SPEC §15-7): Batch composite-PK L2 lookups via `(a=? AND b=?) OR ...` strictly
+        # within Cloudflare D1's 100-parameter hard cap (`max(1, 100 // len(pk_columns))` tuples/batch).
+        # SQLite uses MULTI-INDEX OR (SEARCH, 0 SCAN) and GuardedD1Reader caches EXPLAIN per batch template!
+        tuple_cond = "(" + " AND ".join(f"{_q(pk)} = {ph}" for pk in spec.pk_columns) + ")"
+        batch_size = max(1, D1_MAX_BOUND_PARAMS // len(spec.pk_columns))
+        for i in range(0, len(pks), batch_size):
+            batch = pks[i : i + batch_size]
+            where_or = " OR ".join(tuple_cond for _ in batch)
+            sql = f"SELECT {select_cols} FROM {tbl} WHERE {where_or}"
+            params = tuple(val for pk_vals in batch for val in pk_vals)
             if dialect == "sqlite":
                 assert d1_reader is not None
                 res = _d1_query(
                     d1_reader,
                     sql,
-                    pk_vals,
-                    allow_scan=allow_scan,
+                    params,
+                    allow_scan=False,
                     table_name=spec.name,
                 )
                 rows_read += res.rows_read
                 rows = res.rows
             else:
-                rows = _pg_query_dicts(pg_conn, sql, pk_vals)
+                rows = _pg_query_dicts(pg_conn, sql, params)
             for r in rows:
                 out[_pk_tuple(r, spec.pk_columns)] = r
 
@@ -2866,6 +2917,7 @@ def run_parity(
             table_reconcile_reason = ""
             table_reconcile_key: dict[str, Any] | None = None
             table_checked = False
+            table_skip_reason: str | None = None
 
             if norm_mode == "daily":
                 layer_runners: tuple[tuple[str, Callable[[], LayerResult]], ...] = (
@@ -2936,7 +2988,13 @@ def run_parity(
             for level_name, runner in layer_runners:
                 try:
                     lres = runner()
-                except (ExplainGateError, RowsReadCircuitBreakerError, D1OverloadStopError, RowsReadUnavailableError):
+                except (
+                    ExplainGateError,
+                    RowsReadCircuitBreakerError,
+                    D1RateLimit429Error,
+                    D1OverloadStopError,
+                    RowsReadUnavailableError,
+                ):
                     raise
                 except CatchupError as exc:
                     if exc.error_class == "rows_read_unavailable":
@@ -3021,8 +3079,18 @@ def run_parity(
                             table_reconcile_reason = f"parity_weekly_{w_dir}"
                         else:
                             table_reconcile_reason = table_reconcile_reason or f"parity_{lres.level}_diff"
-                elif lres.status == "error" and report.error_class is None:
-                    report.error_class = lres.error_class or "parity_layer_error"
+                elif lres.status == "error":
+                    if report.error_class is None:
+                        report.error_class = lres.error_class or "parity_layer_error"
+                    if table_skip_reason is None:
+                        table_skip_reason = "layer_error"
+                elif lres.status == "skipped" and table_skip_reason is None:
+                    raw_reason = lres.metrics.get("reason")
+                    table_skip_reason = (
+                        str(raw_reason).strip().lower()[:64]
+                        if isinstance(raw_reason, str) and re.fullmatch(r"[a-z0-9_]{1,64}", raw_reason.strip().lower())
+                        else "skipped"
+                    )
 
                 logger.info(
                     "[pg_mirror.parity] layer_complete run_id=%s table=%s level=%s status=%s diff_count=%d rows_read=%d",
@@ -3039,6 +3107,8 @@ def run_parity(
             else:
                 report.tables_skipped += 1
                 report.skipped_tables.append(spec.name)
+                reason_key = table_skip_reason or "skipped"
+                report.skipped_reason_counts[reason_key] = report.skipped_reason_counts.get(reason_key, 0) + 1
 
             if table_had_diff:
                 report.tables_with_diff += 1
@@ -3082,6 +3152,7 @@ def run_parity(
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
+        report.explain_cache_hits = guarded_d1.explain_cache_hits
         report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.error(
             "[pg_mirror.parity] rows_read_unavailable_stop run_id=%s mode=%s error_class=%s exit_code=%d",
@@ -3104,6 +3175,7 @@ def run_parity(
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
+        report.explain_cache_hits = guarded_d1.explain_cache_hits
         report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.error(
             "[pg_mirror.parity] rows_read_breaker_stop run_id=%s mode=%s status=%s error_class=%s rows_read=%d rows_read_so_far=%d cap=%d",
@@ -3116,6 +3188,29 @@ def run_parity(
             total_cap,
         )
         return report
+    except D1RateLimit429Error as exc:
+        # CR r5 F2 (SPEC §15-7): Cloudflare API HTTP 429 is resumable after 5m backoff (NOT terminal overload stop).
+        report.status = "rate_limited"
+        report.error_class = exc.error_class
+        report.retry_after_sec = exc.retry_after_seconds
+        report.exit_code = exc.exit_code
+        report.complete = False
+        report.acceptance = False
+        report.next_cursor = last_completed_table
+        report.rows_read = guarded_d1.total_rows_read
+        report.explain_plans_verified = guarded_d1.explain_checks
+        report.explain_cache_hits = guarded_d1.explain_cache_hits
+        report.elapsed_sec = max(0.0, clock_fn() - t_start)
+        logger.warning(
+            "[pg_mirror.parity] d1_http_429_rate_limited run_id=%s mode=%s next_cursor=%s retry_after_sec=%d tables_checked=%d rows_read=%d",
+            eff_run_id,
+            norm_mode,
+            report.next_cursor or "start",
+            report.retry_after_sec,
+            report.tables_checked,
+            report.rows_read,
+        )
+        return report
     except (ExplainGateError, D1OverloadStopError) as exc:
         report.status = "stopped"
         report.error_class = exc.error_class
@@ -3125,6 +3220,7 @@ def run_parity(
         report.next_cursor = last_completed_table
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
+        report.explain_cache_hits = guarded_d1.explain_cache_hits
         report.elapsed_sec = max(0.0, clock_fn() - t_start)
         logger.error(
             "[pg_mirror.parity] hard_gate_stop run_id=%s mode=%s error_class=%s exit_code=%d rows_read=%d",
@@ -3138,6 +3234,7 @@ def run_parity(
 
     report.rows_read = guarded_d1.total_rows_read
     report.explain_plans_verified = guarded_d1.explain_checks
+    report.explain_cache_hits = guarded_d1.explain_cache_hits
     report.elapsed_sec = max(0.0, clock_fn() - t_start)
     if len(weekly_directions) == 1:
         report.weekly_diff_direction = next(iter(weekly_directions))

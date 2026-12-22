@@ -915,3 +915,114 @@ test('CR r4 F5 (§14-7 & #748 F3): d1_only skips with 0 fetches + summary skippe
   assert.equal(errSummary.summary?.tables_checked, 144)
   assert.equal(errSummary.summary?.acceptance, false)
 })
+
+test('CR r5 F2 (§15-7) + S1: HTTP 429 rate-limit preserves cursor/skipped_reason_counts/reload_pending, enqueues delaySeconds=300 continuation, and completes; 7429 overload still stops terminally', async () => {
+  // 1) Segment 1 checks 23 tables (skipping 3), sees reload_pending, then hits HTTP 429 rate-limit ->
+  //    MUST NOT throw, MUST NOT write terminal KV summary yet, MUST enqueue 300s continuation with cursor='tbl_23'!
+  const kv = new MemoryKv()
+  const enqueued: Array<{ msg: any; opts: any }> = []
+  const env = makeWorkerEnv(kv, enqueued)
+  let callIdx = 0
+  const seenCursors: Array<string | null> = []
+  const fetchImpl: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    seenCursors.push(body.cursor ?? null)
+    callIdx += 1
+    if (callIdx === 1) {
+      return new Response(JSON.stringify({
+        status: 'rate_limited',
+        error_class: 'd1_http_429_rate_limited',
+        retry_after_sec: 300,
+        complete: false,
+        next_cursor: 'tbl_23',
+        tables_checked: 20,
+        tables_skipped: 3,
+        skipped_tables: ['skip_a', 'skip_b', 'skip_c'],
+        skipped_reason_counts: { no_indexed_window: 3 },
+        diff_count: 0,
+        rows_read: 120_000,
+        reload_pending: {
+          active: true,
+          marker_run_id: 'act-429-test',
+          enable_at: '2026-12-26T00:00:00Z',
+          needs_weekend_reload_tables: [],
+          needs_weekend_reload_truncated: 0,
+          read_error: null,
+        },
+        acceptance: false,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 89,
+      tables_skipped: 33,
+      skipped_tables: ['skip_d'],
+      skipped_reason_counts: { no_indexed_window: 33 },
+      diff_count: 0,
+      rows_read: 500_000,
+      reload_pending: null,
+      acceptance: true,
+    }), { status: 200 })
+  }
+
+  const s1 = await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl })
+  assert.match(s1, /status=partial.*error_class=d1_http_429_rate_limited.*delay_sec=300/)
+  assert.equal(enqueued.length, 1)
+  assert.equal(enqueued[0].opts?.delaySeconds, 300)
+  assert.equal(enqueued[0].msg.cursorKey, 'tbl_23')
+  assert.equal(enqueued[0].msg.cursor, 2)
+  // MUST NOT write premature terminal summary while paused for 429 backoff
+  assert.equal(kv.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY) ?? 0, 0)
+
+  // Segment 2 resumes from tbl_23 after 5m backoff and finishes all 145 tables (109 checked + 36 skipped)!
+  const s2 = await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    cursor: enqueued[0].msg.cursorKey,
+    segmentIndex: enqueued[0].msg.cursor,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 300,
+    fetchImpl,
+  })
+  assert.match(s2, /status=complete.*tables_checked=109.*tables_skipped=36/)
+  assert.equal(seenCursors[1], 'tbl_23')
+
+  const finalSummary = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 310) * 1000,
+  })
+  assert.equal(finalSummary.state, 'ok')
+  assert.ok(finalSummary.summary)
+  assert.equal(finalSummary.summary.tables_checked, 109)
+  assert.equal(finalSummary.summary.tables_skipped, 36)
+  assert.deepEqual(finalSummary.summary.skipped_reason_counts, { no_indexed_window: 36 })
+  // Segment 1's reload_pending MUST survive across the 429 backoff and keep acceptance=false!
+  assert.equal(finalSummary.summary.reload_pending?.marker_run_id, 'act-429-test')
+  assert.equal(finalSummary.summary.acceptance, false)
+
+  // 2) Contrast: D1 7429 overload STILL stops terminally (throws PgMirrorParityTerminalError & writes stopped summary)
+  const kv7429 = new MemoryKv()
+  const enqueued7429: Array<{ msg: any; opts: any }> = []
+  const env7429 = makeWorkerEnv(kv7429, enqueued7429)
+  const fetch7429: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'stopped',
+    error_class: 'd1_overload_7429',
+    complete: false,
+    next_cursor: 'tbl_10',
+    tables_checked: 10,
+    diff_count: 0,
+    rows_read: 5_000,
+  }), { status: 200 })
+  await assert.rejects(
+    () => runPgMirrorParityTask(env7429, { mode: 'daily', runDate: '2026-12-26', nowSeconds: TEST_TS, fetchImpl: fetch7429 }),
+    /status=stopped.*error_class=d1_overload_7429/,
+  )
+  assert.equal(enqueued7429.length, 0)
+  const sum7429 = await readPgMirrorParitySummary(kv7429 as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 10) * 1000,
+  })
+  assert.equal(sum7429.state, 'stopped')
+  assert.equal(sum7429.summary?.error_class, 'd1_overload_7429')
+  assert.equal(sum7429.summary?.acceptance, false)
+})

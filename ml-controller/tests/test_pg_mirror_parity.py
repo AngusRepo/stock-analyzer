@@ -2078,5 +2078,448 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             pg_raw.close()
 
 
+class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
+    """Comprehensive tests for CR r5 F1 (composite-PK seek + weekly page cap),
+    F2 (SPEC §15-7 EXPLAIN cache + <=100-param composite L2 batching + HTTP 429 resumable backoff),
+    and S1/S3 (skipped_reason_counts & BIGINT non-integer float guard)."""
+
+    def test_f1_composite_pk_weekly_seek_constant_per_page_scan_and_default_page_cap_1000(self) -> None:
+        """CR r5 F1: composite PK (2/3/4-col) weekly checksum uses direct row-value B-tree seek (0 SCAN),
+        keeps per-page scan work constant (<= 2x page 2, never growing linearly with page index),
+        and enforces default weekly page cap <= 1,000 (kills 50,000 mutation)."""
+        self.assertLessEqual(parity.DEFAULT_WEEKLY_PAGE_SIZE, 1_000)
+        self.assertLessEqual(parity.MAX_WEEKLY_PAGE_SIZE, 1_000)
+
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            # Seed 500+ rows across 2-col (`price_horizon_labels_v1`), 3-col (`selection_reference_snapshots_v1`),
+            # and 4-col (`canonical_selection_labels_v4`) composite-PK tables with repeating pk0 prefixes.
+            phl_cols = (
+                "stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor, "
+                "exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version"
+            )
+            seen_phl: set[tuple[int, str]] = set()
+            unique_phl = []
+            for idx in range(600):
+                sid = 2300 + (idx // 100)
+                day_num = idx % 100
+                pdate = f"2026-{(1 + day_num // 28):02d}-{(1 + day_num % 28):02d}"
+                if (sid, pdate) not in seen_phl:
+                    seen_phl.add((sid, pdate))
+                    unique_phl.append(
+                        (
+                            sid,
+                            pdate,
+                            "2026-12-21",
+                            100.0 + idx * 0.1,
+                            1.0,
+                            "2026-12-26",
+                            101.0 + idx * 0.1,
+                            1.0,
+                            "2026-12-26",
+                            "test",
+                            "v1",
+                        )
+                    )
+            phl_ph = ", ".join(["?"] * 11)
+            d1_conn.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", unique_phl)
+            pg_raw.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", unique_phl)
+
+            srs_cols = (
+                "signal_date, symbol, producer_run_id, hard_gate_passed, hard_gate_reason, "
+                "feature_available, strategy_labeled, strategy_selected, selection_stage, "
+                "strategy_registry_checksum, feature_contract_version"
+            )
+            srs_rows = [
+                (
+                    f"2026-12-{(1 + (i // 100)):02d}",
+                    f"23{(i % 20):02d}",
+                    f"run_{(i // 20) % 5}",
+                    1,
+                    "ok",
+                    1,
+                    1,
+                    1,
+                    "final",
+                    "chk_1",
+                    "fc_1",
+                )
+                for i in range(500)
+            ]
+            srs_ph = ", ".join(["?"] * 11)
+            d1_conn.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
+            pg_raw.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
+
+            csl_cols = (
+                "signal_date, symbol, producer_run_id, label_schema_version, "
+                "entry_date, exit_date, outcome_known_date, entry_raw_open, exit_raw_close, "
+                "entry_adjustment_factor, exit_adjustment_factor, gross_return, transaction_cost_bps, "
+                "absolute_return_net, benchmark_return_net, benchmark_scope, residual_return_net, "
+                "cross_section_rank, adjustment_source, reference_contract_version"
+            )
+            csl_rows = [
+                (
+                    f"2026-12-{(1 + (i // 100)):02d}",
+                    f"23{(i % 20):02d}",
+                    f"run_{(i // 20) % 5}",
+                    "v4",
+                    "2026-12-21",
+                    "2026-12-26",
+                    "2026-12-26",
+                    100.0,
+                    101.0 + i * 0.01,
+                    1.0,
+                    1.0,
+                    0.01,
+                    15.0,
+                    0.0085,
+                    0.002,
+                    "market",
+                    0.0065,
+                    0.5,
+                    "test",
+                    "rc_1",
+                )
+                for i in range(500)
+            ]
+            csl_ph = ", ".join(["?"] * 20)
+            d1_conn.executemany(f"INSERT INTO canonical_selection_labels_v4 ({csl_cols}) VALUES ({csl_ph})", csl_rows)
+            pg_raw.executemany(f"INSERT INTO canonical_selection_labels_v4 ({csl_cols}) VALUES ({csl_ph})", csl_rows)
+            d1_conn.commit()
+            pg_raw.commit()
+
+            class _StepCountingSqliteReader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    super().__init__(conn)
+                    self.page_steps: list[int] = []
+                    self.observed_limits: list[int] = []
+                    self.query_sqls: list[str] = []
+                    self.explain_calls = 0
+
+                def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+                    self.explain_calls += 1
+                    return super().explain(sql, params)
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.query_sqls.append(sql)
+                    if "LIMIT ?" in sql and params:
+                        self.observed_limits.append(int(params[-1]))
+                    ticks = [0]
+
+                    def _progress() -> int:
+                        ticks[0] += 1
+                        return 0
+
+                    self._conn.set_progress_handler(_progress, 10)
+                    try:
+                        res = super().query(sql, params)
+                    finally:
+                        self._conn.set_progress_handler(None, 0)
+                    self.page_steps.append(ticks[0])
+                    return res
+
+            for tbl, expected_cnt in (
+                ("price_horizon_labels_v1", len(unique_phl)),
+                ("selection_reference_snapshots_v1", len(srs_rows)),
+                ("canonical_selection_labels_v4", len(csl_rows)),
+            ):
+                reader = _StepCountingSqliteReader(d1_conn)
+                guarded = pg_d1_reader.GuardedD1Reader(reader, max_rows_read_per_run=1_000_000)
+                spec = parity.discover_table_specs_from_sqlite(d1_conn, tables=[tbl])[0]
+                d1_ck = parity.compute_sqlite_table_checksum(guarded, spec, page_size=50)
+                pg_ck = parity.compute_pg_table_checksum(_PgShimConnection(pg_raw), spec, page_size=50)
+
+                self.assertEqual(d1_ck.row_count, expected_cnt)
+                self.assertEqual(pg_ck.row_count, expected_cnt)
+                self.assertEqual(d1_ck.checksum, pg_ck.checksum)
+                # At least 10 pages executed; page 2+ MUST use row-value seek (NOT OR disjunction)
+                self.assertGreaterEqual(len(reader.page_steps), 10)
+                page2_plus_sqls = reader.query_sqls[1:]
+                self.assertTrue(all(") > (" in s for s in page2_plus_sqls), f"Expected row-value seek on {tbl}")
+                self.assertTrue(all(" OR " not in s for s in page2_plus_sqls), f"OR disjunction regressed on {tbl}")
+                # Constant per-page VM work: later pages MUST NOT grow linearly (old bug was >5x on page 10!)
+                # Compare full 50-row pages (page 2 vs penultimate full page)
+                baseline_steps = max(1, reader.page_steps[1])
+                later_full_steps = max(reader.page_steps[2:-1])
+                self.assertLessEqual(
+                    later_full_steps,
+                    baseline_steps * 2.0,
+                    f"{tbl} per-page VM steps grew linearly: page2={baseline_steps}, max_later={later_full_steps}, all={reader.page_steps}",
+                )
+                # EXPLAIN cache: 10+ pages share 1 page-2+ SQL template -> only 2 EXPLAINs total!
+                self.assertLessEqual(reader.explain_calls, 2)
+                self.assertGreaterEqual(guarded.explain_cache_hits, 8)
+
+            # Verify default page_size (NO explicit page_size override) enforces <= 1,000 LIMIT on a 1,500-row table!
+            d1_conn.execute("CREATE TABLE big_default_cap_tbl (id INTEGER PRIMARY KEY, v TEXT)")
+            d1_conn.executemany(
+                "INSERT INTO big_default_cap_tbl (id, v) VALUES (?, ?)",
+                [(i, f"row_{i}") for i in range(1, 1501)],
+            )
+            d1_conn.commit()
+            cap_reader = _StepCountingSqliteReader(d1_conn)
+            cap_guarded = pg_d1_reader.GuardedD1Reader(cap_reader, max_rows_read_per_run=1_000_000)
+            cap_spec = parity.discover_table_specs_from_sqlite(d1_conn, tables=["big_default_cap_tbl"])[0]
+            cap_ck = parity.compute_sqlite_table_checksum(cap_guarded, cap_spec)
+            self.assertEqual(cap_ck.row_count, 1500)
+            self.assertTrue(
+                all(lim <= 1_000 for lim in cap_reader.observed_limits),
+                f"Observed weekly LIMIT > 1,000: {cap_reader.observed_limits}",
+            )
+            self.assertGreaterEqual(len(cap_reader.observed_limits), 3)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f2_composite_pk_l2_batching_and_explain_cache_slash_d1_http_calls(self) -> None:
+        """CR r5 F2 (SPEC §15-7): 200-row L2 composite-PK sampling batches <= 100 bound params/query
+        (4 batches for 2-col, 7 for 3-col, 8 for 4-col), 0 SCAN, and caches EXPLAIN per SQL template."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            # 220 rows in 2-col PK (`price_horizon_labels_v1`) and 3-col PK (`selection_reference_snapshots_v1`)
+            phl_cols = (
+                "stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor, "
+                "exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version"
+            )
+            phl_rows = [
+                (2300 + i, "2026-12-20", "2026-12-21", 10.0 + i, 1.0, "2026-12-26", 11.0 + i, 1.0, "2026-12-26", "test", "v1")
+                for i in range(220)
+            ]
+            phl_ph = ", ".join(["?"] * 11)
+            d1_conn.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", phl_rows)
+            pg_raw.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", phl_rows)
+
+            srs_cols = (
+                "signal_date, symbol, producer_run_id, hard_gate_passed, hard_gate_reason, "
+                "feature_available, strategy_labeled, strategy_selected, selection_stage, "
+                "strategy_registry_checksum, feature_contract_version"
+            )
+            srs_rows = [
+                ("2026-12-20", f"23{(i % 220):03d}", "run_1", 1, "ok", 1, 1, 1, "final", "chk_1", "fc_1")
+                for i in range(220)
+            ]
+            srs_ph = ", ".join(["?"] * 11)
+            d1_conn.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
+            pg_raw.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
+            # Mutate 1 row in PG on selection_reference_snapshots_v1 to prove batched L2 still catches cell diffs!
+            pg_raw.execute(
+                "UPDATE selection_reference_snapshots_v1 SET hard_gate_reason = 'mutated_diff' "
+                "WHERE signal_date = '2026-12-20' AND symbol = '23005' AND producer_run_id = 'run_1'"
+            )
+            d1_conn.commit()
+            pg_raw.commit()
+
+            class _CountingReader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    super().__init__(conn)
+                    self.query_calls = 0
+                    self.explain_calls = 0
+                    self.max_params_seen = 0
+
+                def explain(self, sql: str, params: Sequence[Any]) -> list[dict[str, Any]]:
+                    self.explain_calls += 1
+                    self.max_params_seen = max(self.max_params_seen, len(params))
+                    return super().explain(sql, params)
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.query_calls += 1
+                    self.max_params_seen = max(self.max_params_seen, len(params))
+                    return super().query(sql, params)
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+
+            # 1) 2-col PK (200 sampled rows -> 4 batches of 50 = 100 params/batch, 1 cached EXPLAIN!)
+            r2 = _CountingReader(d1_conn)
+            g2 = pg_d1_reader.GuardedD1Reader(r2, max_rows_read_per_run=1_000_000)
+            spec2 = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides=ov, small_tables_allowlist=sm, tables=["price_horizon_labels_v1"]
+            )[0]
+            l2_2col = parity.run_table_l2(
+                spec2,
+                d1_reader=g2,
+                pg_conn=_PgShimConnection(pg_raw),
+                run_id="f2-2col",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                sample_size=200,
+            )
+            self.assertEqual(l2_2col.status, "ok")
+            self.assertEqual(l2_2col.metrics["sampled_rows"], 200)
+            self.assertLessEqual(r2.max_params_seen, 100)
+            # 1 PK-list query + 4 batched row fetches = 5 queries (vs 201 before!)
+            self.assertLessEqual(r2.query_calls, 5)
+            # 1 EXPLAIN for PK list + 1 EXPLAIN for 50-row batch template = 2 EXPLAINs (3 cache hits!)
+            self.assertLessEqual(r2.explain_calls, 2)
+            self.assertGreaterEqual(g2.explain_cache_hits, 3)
+
+            # 2) 3-col PK (200 sampled rows -> 7 batches: 6x33 + 1x2 = <=99 params/batch, 5 cache hits!)
+            r3 = _CountingReader(d1_conn)
+            g3 = pg_d1_reader.GuardedD1Reader(r3, max_rows_read_per_run=1_000_000)
+            spec3 = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides=ov, small_tables_allowlist=sm, tables=["selection_reference_snapshots_v1"]
+            )[0]
+            l2_3col = parity.run_table_l2(
+                spec3,
+                d1_reader=g3,
+                pg_conn=_PgShimConnection(pg_raw),
+                run_id="f2-3col",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                sample_size=200,
+            )
+            self.assertLessEqual(r3.max_params_seen, 100)
+            self.assertLessEqual(r3.query_calls, 8)
+            self.assertLessEqual(r3.explain_calls, 3)
+            self.assertGreaterEqual(g3.explain_cache_hits, 5)
+            # Verify mutated row is caught if sampled (with 220 rows and sample_size=220 -> 100% sampled)
+            l2_all = parity.run_table_l2(
+                spec3,
+                d1_reader=pg_d1_reader.GuardedD1Reader(pg_d1_reader.SqliteLearningD1Reader(d1_conn)),
+                pg_conn=_PgShimConnection(pg_raw),
+                run_id="f2-3col-diff",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+                sample_size=220,
+            )
+            self.assertEqual(l2_all.status, "diff")
+            self.assertEqual(l2_all.diff_count, 1)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f2_http_429_rate_limit_preserves_cursor_with_300s_retry_distinct_from_7429_overload(self) -> None:
+        """CR r5 F2 (SPEC §15-7): HTTP 429 (`D1RateLimit429Error`) returns status='rate_limited' with
+        next_cursor + retry_after_sec=300 and resumes cleanly, distinct from D1 7429 overload (`stopped`)."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, tables=["composite_labels", "predictions"])
+
+            class _RateLimitOnPredictionsReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "predictions" in sql:
+                        raise parity.D1RateLimit429Error(retry_after_seconds=300)
+                    return super().query(sql, params)
+
+            rep1 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_RateLimitOnPredictionsReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="f2-429-seg1",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep1.status, "rate_limited")
+            self.assertEqual(rep1.error_class, "d1_http_429_rate_limited")
+            self.assertEqual(rep1.retry_after_sec, 300)
+            self.assertFalse(rep1.complete)
+            self.assertFalse(rep1.acceptance)
+            self.assertEqual(rep1.tables_checked, 1)
+            self.assertEqual(rep1.next_cursor, "composite_labels")
+
+            # Resume from preserved cursor -> finishes `predictions` cleanly!
+            rep2 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="f2-429-seg2",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 5, 0, tzinfo=timezone.utc),
+                cursor=rep1.next_cursor,
+            )
+            self.assertEqual(rep2.status, "ok")
+            self.assertTrue(rep2.complete)
+            self.assertTrue(rep2.acceptance)
+            self.assertEqual(rep2.tables_checked, 1)
+
+            # Contrast: D1 7429 overload still returns status='stopped' with retry_after_sec=None
+            class _Overload7429Reader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "predictions" in sql:
+                        raise parity.D1OverloadStopError("d1_overload_7429")
+                    return super().query(sql, params)
+
+            rep_7429 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_Overload7429Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="f2-7429-stop",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_7429.status, "stopped")
+            self.assertEqual(rep_7429.error_class, "d1_overload_7429")
+            self.assertIsNone(rep_7429.retry_after_sec)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_s1_skipped_reason_counts_and_s3_bigint_non_integer_float_guard(self) -> None:
+        """CR r5 S1 & S3: report exposes skipped_reason_counts; BIGINT rejects non-integer float 1.5 vs 1."""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            d1_conn.execute("CREATE TABLE unindexed_s1 (id INTEGER PRIMARY KEY, note TEXT)")
+            pg_raw.execute("CREATE TABLE unindexed_s1 (id INTEGER PRIMARY KEY, note TEXT)")
+            d1_conn.commit()
+            pg_raw.commit()
+            pred_spec = parity.discover_table_specs_from_sqlite(d1_conn, tables=["predictions"])[0]
+            skip_spec = parity.TableParitySpec(
+                name="unindexed_s1",
+                pk_columns=("id",),
+                columns=(parity.ColumnSpec("id", "BIGINT", is_pk=True), parity.ColumnSpec("note", "TEXT")),
+                window=None,
+                allow_small_table_scan=False,
+            )
+            rep = parity.run_parity(
+                table_specs=[pred_spec, skip_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_date="2026-12-20",
+                now_utc=datetime(2026, 12, 20, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "ok")
+            self.assertEqual(rep.tables_checked, 1)
+            self.assertEqual(rep.tables_skipped, 1)
+            self.assertEqual(rep.skipped_reason_counts, {"no_indexed_window": 1})
+            self.assertEqual(rep.to_dict()["skipped_reason_counts"], {"no_indexed_window": 1})
+
+            # S3: BIGINT column MUST NOT truncate 1.5 -> 1 as equal, while exact 1.0 == 1 still passes
+            col_big = parity.ColumnSpec("qty", "BIGINT")
+            ok_int, _, _ = parity.compare_cell_values(1.0, 1, col_big)
+            self.assertTrue(ok_int)
+            ok_frac, reason_frac, _ = parity.compare_cell_values(1.5, 1, col_big)
+            self.assertFalse(ok_frac)
+            self.assertEqual(reason_frac, "int_parse_mismatch")
+            self.assertNotEqual(
+                parity.canonicalize_cell_bytes(1.5, col_big),
+                parity.canonicalize_cell_bytes(1, col_big),
+            )
+            self.assertEqual(
+                parity.canonicalize_cell_bytes(1.0, col_big),
+                parity.canonicalize_cell_bytes(1, col_big),
+            )
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+
 if __name__ == "__main__":
     unittest.main()

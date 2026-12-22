@@ -64,6 +64,7 @@ export interface PgMirrorParitySummaryV1 {
   diff_tables_truncated: number
   skipped_tables: string[]
   skipped_tables_truncated: number
+  skipped_reason_counts: Record<string, number>
   missing_tables: string[]
   missing_tables_truncated: number
   weekly_diff_direction: PgMirrorWeeklyDiffDirection | null
@@ -89,6 +90,7 @@ export interface PgMirrorParitySummaryInput {
   diff_tables_truncated?: unknown
   skipped_tables?: unknown
   skipped_tables_truncated?: unknown
+  skipped_reason_counts?: unknown
   missing_tables?: unknown
   missing_tables_truncated?: unknown
   weekly_diff_direction?: unknown
@@ -252,6 +254,34 @@ export function mergeReloadPending(
   }
 }
 
+export function sanitizeReasonCounts(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out: Record<string, number> = {}
+  let added = 0
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (added >= 20) break
+    const key = k.trim().toLowerCase()
+    if (!SAFE_ERROR_CLASS_RE.test(key)) continue
+    const count = safeNonNegativeInt(v, 0)
+    if (count > 0) {
+      out[key] = count
+      added += 1
+    }
+  }
+  return out
+}
+
+export function mergeReasonCounts(
+  prev: Record<string, number> | null | undefined,
+  nextRaw: unknown,
+): Record<string, number> {
+  const out: Record<string, number> = { ...sanitizeReasonCounts(prev) }
+  for (const [k, v] of Object.entries(sanitizeReasonCounts(nextRaw))) {
+    out[k] = (out[k] ?? 0) + v
+  }
+  return out
+}
+
 /**
  * Construct a strictly allowlisted v1 parity summary object safe for KV storage.
  */
@@ -281,6 +311,7 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
   const diff_count = safeNonNegativeInt(input.diff_count)
   const diffList = sanitizeTableNameList(input.diff_tables, input.diff_tables_truncated)
   const skippedList = sanitizeTableNameList(input.skipped_tables, input.skipped_tables_truncated)
+  const skippedReasonCounts = sanitizeReasonCounts(input.skipped_reason_counts)
   const missingList = sanitizeTableNameList(input.missing_tables, input.missing_tables_truncated)
   const reload_pending = sanitizeReloadPending(input.reload_pending)
 
@@ -311,6 +342,7 @@ export function buildPgMirrorParitySummary(input: PgMirrorParitySummaryInput): P
     diff_tables_truncated: diffList.truncated,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
+    skipped_reason_counts: skippedReasonCounts,
     missing_tables: missingList.items,
     missing_tables_truncated: missingList.truncated,
     weekly_diff_direction: mode === 'weekly' ? sanitizeWeeklyDiffDirection(input.weekly_diff_direction) : null,
@@ -425,6 +457,7 @@ export function parsePgMirrorParitySummary(
   }
 
   const skippedList = sanitizeTableNameList(obj.skipped_tables, obj.skipped_tables_truncated)
+  const skippedReasonCounts = sanitizeReasonCounts(obj.skipped_reason_counts)
   const missingList = sanitizeTableNameList(obj.missing_tables, obj.missing_tables_truncated)
   const reloadPending = 'reload_pending' in obj ? sanitizeReloadPending(obj.reload_pending) : null
   const rawAcceptance = typeof obj.acceptance === 'boolean' ? obj.acceptance : true
@@ -454,6 +487,7 @@ export function parsePgMirrorParitySummary(
     diff_tables_truncated: obj.diff_tables_truncated as number,
     skipped_tables: skippedList.items,
     skipped_tables_truncated: skippedList.truncated,
+    skipped_reason_counts: skippedReasonCounts,
     missing_tables: missingList.items,
     missing_tables_truncated: missingList.truncated,
     weekly_diff_direction: sanitizeWeeklyDiffDirection(obj.weekly_diff_direction),

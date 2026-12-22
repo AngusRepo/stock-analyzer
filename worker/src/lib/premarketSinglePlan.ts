@@ -2,7 +2,7 @@ import type { Bindings } from '../types'
 import { controllerJson } from './controllerClient'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { paperExecutionNow } from './paperExecutionScope'
+import { paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import { readL4PortfolioPlan,planIdFromWatchPoints } from './l4PortfolioPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
 import { sealDailyReview,persistDailyReview,type RiskRestriction } from './paperDailyPlan'
@@ -11,6 +11,7 @@ import { isReadyUSSignal } from './usLeading'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import type { PremarketPayload } from './premarketEventChain'
 import { verifyStoredPublication,type ServingPublication } from './premarketPublicationReceipt'
+import { loadTradingRestrictionBuckets, refreshPremarketTpexDisposition } from './tradingRestrictions'
 function stable(value:any):string {
   if(Array.isArray(value))return '['+value.map(stable).join(',')+']'
   if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+stable(value[k])).join(',')+'}'
@@ -96,6 +97,20 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  // A complete halted publication is a veto of new allocations, not a fabricated liquidation of missing holdings.
  if(state.meta?.status==='halted')for(const [symbol,t]of Object.entries(plan.targets))
    if(!t.locked&&t.current_weight===0)restrictions.push({symbol,maxWeight:0,reason:'premarket_halted'})
+ // board#802 (v1.3 R1, CR F4): refresh live TPEX disposition before 08:45 publication (fail-open) and
+ // strip effective disposition new-buy targets from today's review weights so A2 pooled legs take over.
+ // Skip the live external TPEX HTTP fetch inside sealed private-research replay (offline preopen contract).
+ if (!privateL4ResearchAllowed(env.KV)) {
+   await refreshPremarketTpexDisposition(env,date).catch(()=>{})
+ }
+ const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
+ if(restrictionPolicy?.hardBlockedSymbols.size) {
+   for(const [symbol,t]of Object.entries(plan.targets)) {
+     if(!t.locked&&t.current_weight===0&&restrictionPolicy.hardBlockedSymbols.has(symbol)) {
+       restrictions.push({symbol,maxWeight:0,reason:'premarket_disposition_restricted'})
+     }
+   }
+ }
  let review
  try {review=(await readL4ExecutionPlan(env))?.execution_review} catch(error) {
    if(!String(error).includes('daily_plan_not_finalized'))throw error

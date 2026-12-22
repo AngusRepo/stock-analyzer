@@ -40,8 +40,11 @@ import {
   CANONICAL_SELECTION_HORIZON_DAYS,
   CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
   CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,
-  withReferenceOverloadRetry,
 } from './canonicalSelectionLabels'
+import {
+  createLearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION, STRATEGY_REPLACEMENT_POLICY_V7 } from './strategyMarginalEdgeV4'
 import {
   classifyStrategyEvaluability,
@@ -2474,10 +2477,6 @@ export async function refreshStrategyLearningHeads(db: D1Database): Promise<numb
 // ~1000; each pass costs at least one query). Past it, consecutive dates share
 // a pass bounded by their date range, so every head date is still read.
 export const STRATEGY_REWARD_SOURCE_MAX_DATE_PASSES = 200
-// 289 pages of about 18.7k rows read each in one hour on 2026-11-06, issued
-// back to back, overloaded learning-db at reward_ledger. A pause between pages
-// (and between date passes) spreads the same reads over the 10-second budget.
-const STRATEGY_REWARD_SOURCE_PAGE_PAUSE_MS = 250
 // The finalizer reads with the largest page listStrategyRewardSourceRows allows.
 // The row-value cursor cannot seek inside a date (only signal_date=? is
 // indexed), so every page re-reads its whole date: 1000-row pages cost 190 pages
@@ -2487,11 +2486,24 @@ export const STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE = 5000
 
 export async function listStrategyRewardSourceRows(
   db: D1Database,
-  options: { startDate?: string; endDate?: string; limit?: number; canonicalRunIds?: Record<string, string>; maxDatePasses?: number; pagePauseMs?: number } = {},
+  options: {
+    startDate?: string
+    endDate?: string
+    limit?: number
+    canonicalRunIds?: Record<string, string>
+    maxDatePasses?: number
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+  } = {},
 ): Promise<StrategyRewardSourceRow[]> {
   const pageSize = Math.max(1, Math.min(options.limit ?? 1000, 5000))
-  const pagePauseMs = options.pagePauseMs ?? STRATEGY_REWARD_SOURCE_PAGE_PAUSE_MS
-  let pagesIssued = 0
+  const pacer = createLearningReadPacer({
+    ...options.pacing,
+    stage: 'reward_ledger',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
   const formalLabelerPlaceholders = STRATEGY_FORMAL_LABELER_VERSIONS.map(() => '?').join(',')
   const rows: StrategyRewardSourceRow[] = []
   let cursorDate = ''
@@ -2504,102 +2516,106 @@ export async function listStrategyRewardSourceRows(
   // date's head: a row can only match the head keyed by its own date, and a
   // date whose head is not a ready matrix run has no rows, so the
   // concatenated pages are unchanged.
-  const canonicalRunIds = options.canonicalRunIds
-  let signalDates: string[] | null = null
-  if (canonicalRunIds) {
-    const candidates = Object.keys(canonicalRunIds)
-      .filter((date) => (!options.startDate || date >= options.startDate) && (!options.endDate || date <= options.endDate))
-    const ready = candidates.length ? await db.prepare(`
-      SELECT DISTINCT producer_run_id FROM strategy_label_matrix_runs_v4
-       WHERE status='ready' AND producer_run_id IN (SELECT value FROM json_each(?))
-    `).bind(JSON.stringify(candidates.map((date) => canonicalRunIds[date]))).all<{ producer_run_id: string }>() : { results: [] }
-    const readyRunIds = new Set((ready.results ?? []).map((row) => row.producer_run_id))
-    signalDates = candidates.filter((date) => readyRunIds.has(canonicalRunIds[date])).sort()
-  }
-  const maxPasses = Math.max(1, options.maxDatePasses ?? STRATEGY_REWARD_SOURCE_MAX_DATE_PASSES)
-  const passSize = signalDates ? Math.max(1, Math.ceil(signalDates.length / maxPasses)) : 0
-  const passes: Array<string[] | null> = signalDates
-    ? Array.from({ length: Math.ceil(signalDates.length / passSize) }, (_, i) => signalDates!.slice(i * passSize, (i + 1) * passSize))
-    : [null]
-  for (const passDates of passes) for (;;) {
-    if (pagesIssued > 0 && pagePauseMs > 0) await new Promise((resolve) => setTimeout(resolve, pagePauseMs))
-    pagesIssued += 1
-    const clauses = [
-      'm.strategy_hit = 1',
-      'm.evaluable = 1',
-      `m.reference_contract_version IN (${SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.map(() => '?').join(',')})`,
-      'm.reference_contract_version = r.feature_contract_version',
-      "l.label_schema_version = 'canonical-strategy-selection-label-v4'",
-      `m.labeler_version IN (${formalLabelerPlaceholders})`,
-      'r.strategy_labeler_version = m.labeler_version',
-      "NOT EXISTS (SELECT 1 FROM strategy_evidence_gap_dispositions_v1 d WHERE d.signal_date=m.signal_date AND d.status='excluded_missing_source')",
-      `EXISTS (
-        SELECT 1 FROM strategy_label_matrix_runs_v4 mr
-         WHERE mr.producer_run_id=m.producer_run_id AND mr.status='ready'
-           AND mr.labeler_version=m.labeler_version
-      )`,
-      '(m.signal_date, m.strategy_id, m.symbol, m.strategy_version) > (?, ?, ?, ?)',
-    ]
-    const binds: unknown[] = [
-      ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS, ...STRATEGY_FORMAL_LABELER_VERSIONS,
-      cursorDate, cursorStrategyId, cursorSymbol, cursorStrategyVersion,
-    ]
-    if (options.canonicalRunIds) {
-      clauses.push("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
-      binds.push(JSON.stringify(passDates
-        ? Object.fromEntries(passDates.map((date) => [date, options.canonicalRunIds![date]]))
-        : options.canonicalRunIds))
-    } else {
-      clauses.push("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
+  let completed = false
+  try {
+    const canonicalRunIds = options.canonicalRunIds
+    let signalDates: string[] | null = null
+    if (canonicalRunIds) {
+      const candidates = Object.keys(canonicalRunIds)
+        .filter((date) => (!options.startDate || date >= options.startDate) && (!options.endDate || date <= options.endDate))
+      const ready = candidates.length ? await pacer.runAuxQuery(() => db.prepare(`
+        SELECT DISTINCT producer_run_id FROM strategy_label_matrix_runs_v4
+         WHERE status='ready' AND producer_run_id IN (SELECT value FROM json_each(?))
+      `).bind(JSON.stringify(candidates.map((date) => canonicalRunIds[date]))).all<{ producer_run_id: string }>()) : { results: [] }
+      const readyRunIds = new Set((ready.results ?? []).map((row) => row.producer_run_id))
+      signalDates = candidates.filter((date) => readyRunIds.has(canonicalRunIds[date])).sort()
     }
-    if (options.startDate) { clauses.push('m.signal_date >= ?'); binds.push(options.startDate) }
-    if (options.endDate) {
-      clauses.push('m.signal_date <= ?', 'l.outcome_known_date IS NOT NULL', 'l.outcome_known_date <= ?')
-      binds.push(options.endDate, options.endDate)
+    const maxPasses = Math.max(1, options.maxDatePasses ?? STRATEGY_REWARD_SOURCE_MAX_DATE_PASSES)
+    const passSize = signalDates ? Math.max(1, Math.ceil(signalDates.length / maxPasses)) : 0
+    const passes: Array<string[] | null> = signalDates
+      ? Array.from({ length: Math.ceil(signalDates.length / passSize) }, (_, i) => signalDates!.slice(i * passSize, (i + 1) * passSize))
+      : [null]
+    for (const passDates of passes) for (;;) {
+      const clauses = [
+        'm.strategy_hit = 1',
+        'm.evaluable = 1',
+        `m.reference_contract_version IN (${SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS.map(() => '?').join(',')})`,
+        'm.reference_contract_version = r.feature_contract_version',
+        "l.label_schema_version = 'canonical-strategy-selection-label-v4'",
+        `m.labeler_version IN (${formalLabelerPlaceholders})`,
+        'r.strategy_labeler_version = m.labeler_version',
+        "NOT EXISTS (SELECT 1 FROM strategy_evidence_gap_dispositions_v1 d WHERE d.signal_date=m.signal_date AND d.status='excluded_missing_source')",
+        `EXISTS (
+          SELECT 1 FROM strategy_label_matrix_runs_v4 mr
+           WHERE mr.producer_run_id=m.producer_run_id AND mr.status='ready'
+             AND mr.labeler_version=m.labeler_version
+        )`,
+        '(m.signal_date, m.strategy_id, m.symbol, m.strategy_version) > (?, ?, ?, ?)',
+      ]
+      const binds: unknown[] = [
+        ...SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS, ...STRATEGY_FORMAL_LABELER_VERSIONS,
+        cursorDate, cursorStrategyId, cursorSymbol, cursorStrategyVersion,
+      ]
+      if (options.canonicalRunIds) {
+        clauses.push("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
+        binds.push(JSON.stringify(passDates
+          ? Object.fromEntries(passDates.map((date) => [date, options.canonicalRunIds![date]]))
+          : options.canonicalRunIds))
+      } else {
+        clauses.push("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
+      }
+      if (options.startDate) { clauses.push('m.signal_date >= ?'); binds.push(options.startDate) }
+      if (options.endDate) {
+        clauses.push('m.signal_date <= ?', 'l.outcome_known_date IS NOT NULL', 'l.outcome_known_date <= ?')
+        binds.push(options.endDate, options.endDate)
+      }
+      if (passDates?.length === 1) {
+        // Bound both join sides: the planner drives from r and does not carry m's equality over.
+        clauses.push('m.signal_date = ?', 'r.signal_date = ?')
+        binds.push(passDates[0], passDates[0])
+      } else if (passDates) {
+        clauses.push('m.signal_date BETWEEN ? AND ?', 'r.signal_date BETWEEN ? AND ?')
+        binds.push(passDates[0], passDates.at(-1), passDates[0], passDates.at(-1))
+      }
+      binds.push(pageSize)
+      const page = await pacer.runPage(() => db.prepare(`
+        SELECT m.signal_date date,
+               m.symbol,
+               m.strategy_id,
+               m.strategy_version,
+               m.strategy_status,
+               m.alpha_bucket,
+               r.market_segment,
+               NULL alpha_context,
+               l.absolute_return_net,
+               l.residual_return_net,
+               l.cross_section_rank,
+               l.benchmark_scope
+          FROM strategy_label_matrix_v4 m
+          JOIN selection_reference_snapshots_v1 r
+            ON r.signal_date = m.signal_date
+           AND r.symbol = m.symbol
+           AND r.producer_run_id = m.producer_run_id
+          JOIN canonical_selection_labels_v4 l
+            ON l.signal_date = m.signal_date
+           AND l.symbol = m.symbol
+           AND l.producer_run_id = m.producer_run_id
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY m.signal_date, m.strategy_id, m.symbol, m.strategy_version
+         LIMIT ?
+      `).bind(...binds).all<StrategyRewardSourceRow>())
+      const pageRows = page.results ?? []
+      rows.push(...pageRows)
+      if (pageRows.length < pageSize) break
+      const last = pageRows.at(-1)!
+      cursorDate = last.date
+      cursorStrategyId = last.strategy_id
+      cursorSymbol = last.symbol
+      cursorStrategyVersion = last.strategy_version
     }
-    if (passDates?.length === 1) {
-      // Bound both join sides: the planner drives from r and does not carry m's equality over.
-      clauses.push('m.signal_date = ?', 'r.signal_date = ?')
-      binds.push(passDates[0], passDates[0])
-    } else if (passDates) {
-      clauses.push('m.signal_date BETWEEN ? AND ?', 'r.signal_date BETWEEN ? AND ?')
-      binds.push(passDates[0], passDates.at(-1), passDates[0], passDates.at(-1))
-    }
-    binds.push(pageSize)
-    const page = await withReferenceOverloadRetry(() => db.prepare(`
-      SELECT m.signal_date date,
-             m.symbol,
-             m.strategy_id,
-             m.strategy_version,
-             m.strategy_status,
-             m.alpha_bucket,
-             r.market_segment,
-             NULL alpha_context,
-             l.absolute_return_net,
-             l.residual_return_net,
-             l.cross_section_rank,
-             l.benchmark_scope
-        FROM strategy_label_matrix_v4 m
-        JOIN selection_reference_snapshots_v1 r
-          ON r.signal_date = m.signal_date
-         AND r.symbol = m.symbol
-         AND r.producer_run_id = m.producer_run_id
-        JOIN canonical_selection_labels_v4 l
-          ON l.signal_date = m.signal_date
-         AND l.symbol = m.symbol
-         AND l.producer_run_id = m.producer_run_id
-       WHERE ${clauses.join(' AND ')}
-       ORDER BY m.signal_date, m.strategy_id, m.symbol, m.strategy_version
-       LIMIT ?
-    `).bind(...binds).all<StrategyRewardSourceRow>())
-    const pageRows = page.results ?? []
-    rows.push(...pageRows)
-    if (pageRows.length < pageSize) break
-    const last = pageRows.at(-1)!
-    cursorDate = last.date
-    cursorStrategyId = last.strategy_id
-    cursorSymbol = last.symbol
-    cursorStrategyVersion = last.strategy_version
+    completed = true
+  } finally {
+    pacer.finish(completed ? 'ok' : 'error')
   }
   return rows
 }
@@ -3369,7 +3385,16 @@ export async function loadStrategyDecisionEvidenceHealth(
 
 export async function refreshStrategyRewardLedger(
   db: D1Database,
-  options: { startDate?: string; endDate?: string; limit?: number; dryRun?: boolean; canonicalRunIds?: Record<string, string> } = {},
+  options: {
+    startDate?: string
+    endDate?: string
+    limit?: number
+    dryRun?: boolean
+    canonicalRunIds?: Record<string, string>
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+  } = {},
 ): Promise<{
   success: boolean
   mode: 'dry_run' | 'persisted'
@@ -3394,6 +3419,7 @@ export async function refreshStrategyRewardLedger(
     ?? (options.endDate ? isoDateMinusCalendarDays(options.endDate, STRATEGY_DAILY_RECONCILIATION_CALENDAR_DAYS) : null)
   const dailyStatsRows = buildStrategyRewardDailyStatsRows(sourceRows, { refreshRunId })
     .filter((row) => dailyProjectionStart == null || row.date >= dailyProjectionStart)
+  if (!dryRun) await options.assertLease?.()
   const dailyDecisionRows = !dryRun && options.endDate
     ? await materializeStrategyDecisionDailyStats(db, options.endDate, {
         canonicalProducerRunId: options.canonicalRunIds?.[options.endDate],
@@ -5714,7 +5740,11 @@ export async function finalizeStrategyLearningEvidenceV5(
   const rewards = await runStrategyLearningFinalizerStage(
     'reward_ledger',
     () => refreshStrategyRewardLedger(db, {
-      endDate: date, dryRun: false, canonicalRunIds, limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,
+      endDate: date,
+      dryRun: false,
+      canonicalRunIds,
+      limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,
+      assertLease: options.assertLease ? () => options.assertLease!('reward_ledger') : undefined,
     }),
     options,
   )
@@ -5732,6 +5762,7 @@ export async function finalizeStrategyLearningEvidenceV5(
     () => refreshStrategyMarginalEdgeV4(db, date, {
       allowPromotion: options.allowPromotion === true,
       canonicalRunIds,
+      assertLease: options.assertLease ? () => options.assertLease!('marginal_edge') : undefined,
     }),
     options,
   )

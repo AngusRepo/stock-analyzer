@@ -8,12 +8,15 @@ import {
   attachFundamentalRevisionPersistence,
   attachMaximumAdverseExcursions,
   computeStrategyEvidenceMetricRows,
+  joinStrategyEvidenceObservations,
   loadObservations,
   loadObservationsAcrossDatabases,
   newStrategyEvidenceMarketCache,
   strategyEvidenceRegimeProjectionSql,
   STRATEGY_EVIDENCE_EMPTY_REGIME_PROJECTION,
+  type StrategyEvidenceMatrixRow,
   type StrategyEvidenceObservation,
+  type StrategyEvidenceOutcomeRow,
 } from './strategyEvidenceMetrics'
 import { loadDateReturns } from './strategyEvidenceOwnerCalibration'
 import { ensureStrategyLearningTables } from './strategyLearning'
@@ -157,6 +160,60 @@ async function legacyObservations(
   return output
 }
 
+function legacyObservationsAcrossDatabases(
+  db: DatabaseSync, asOf: string, heads: Record<string, string>,
+): StrategyEvidenceObservation[] {
+  const outcomeRows = (db.prepare(`
+    SELECT o.rowid source_row_id, o.signal_date, o.symbol, o.producer_run_id,
+           o.horizon_days, o.outcome_known_date, o.entry_date, o.exit_date,
+           o.absolute_return_net, o.benchmark_return_net, o.residual_return_net, o.cross_section_rank,
+           (SELECT ${strategyEvidenceRegimeProjectionSql('a.alpha_context')} FROM allocator_ev_feature_snapshots a
+             WHERE a.snapshot_date=o.signal_date AND a.symbol=o.symbol
+             ORDER BY a.generated_at DESC LIMIT 1) alpha_context
+      FROM canonical_selection_outcomes_v1 o
+     WHERE o.outcome_known_date<=?
+     ORDER BY o.rowid
+  `).all(asOf) as unknown as Array<StrategyEvidenceOutcomeRow & { source_row_id: number }>)
+    .filter((row) => Object.prototype.hasOwnProperty.call(heads, row.signal_date) && heads[row.signal_date] === row.producer_run_id)
+  const matrixRows: Array<StrategyEvidenceMatrixRow & { source_row_id: number }> = []
+  let matrixRowId = 0
+  for (;;) {
+    const rows = db.prepare(`
+      SELECT m.rowid source_row_id, m.signal_date, m.symbol, m.producer_run_id,
+             m.strategy_id, m.strategy_version, m.strategy_status, m.alpha_bucket,
+             m.affinity, m.affinity_version, m.affinity_evidence_count,
+             m.challenger_affinity, m.challenger_affinity_version, m.position_weight, m.overlap
+        FROM strategy_label_matrix_v4 m
+        JOIN selection_reference_snapshots_v1 r
+          ON r.signal_date=m.signal_date AND r.symbol=m.symbol AND r.producer_run_id=m.producer_run_id
+        JOIN strategy_label_matrix_runs_v4 mr
+          ON mr.producer_run_id=m.producer_run_id
+       WHERE m.strategy_hit=1 AND m.evaluable=1 AND m.rowid>?
+         AND ${COMPAT.sql}
+         AND r.feature_contract_version=m.reference_contract_version
+         AND r.strategy_matrix_status='ready'
+         AND r.strategy_labeler_version=m.labeler_version
+         AND r.strategy_registry_checksum=m.strategy_registry_checksum
+         AND mr.status='ready'
+         AND mr.expected_cell_count>0
+         AND mr.persisted_cell_count=mr.expected_cell_count
+         AND mr.labeler_version=m.labeler_version
+         AND mr.strategy_registry_checksum=m.strategy_registry_checksum
+         AND mr.reference_contract_version=m.reference_contract_version
+         AND EXISTS (
+           SELECT 1 FROM json_each(?) h
+            WHERE h.key=m.signal_date AND h.value=m.producer_run_id
+         )
+       ORDER BY m.rowid
+       LIMIT 2000
+    `).all(matrixRowId, ...COMPAT.binds, JSON.stringify(heads)) as unknown as Array<StrategyEvidenceMatrixRow & { source_row_id: number }>
+    matrixRows.push(...rows)
+    if (rows.length < 2000) break
+    matrixRowId = Number(rows.at(-1)!.source_row_id)
+  }
+  return joinStrategyEvidenceObservations(matrixRows, outcomeRows)
+}
+
 function legacyDateReturns(db: DatabaseSync, strategyId: string, horizon: number, cutoff: string, heads: Record<string, string>) {
   return db.prepare(`
     SELECT v.signal_date, AVG(v.residual_return_net) residual_return_net, COUNT(*) sample_count
@@ -195,12 +252,16 @@ test('the empty regime projection is what SQLite projects for a NULL alpha_conte
 test('base-table observations equal the VIEW observations row for row, across pages', async () => {
   const { db, heads } = seed()
   try {
+    // Distinguish non-canonical stale-* outcomes so any leak mutates returned values.
+    db.prepare(`UPDATE canonical_selection_outcomes_v1 SET residual_return_net = residual_return_net + 0.5 WHERE producer_run_id LIKE 'stale-%'`).run()
     const spec = DEFAULT_STRATEGY_SPECS.find((item) => item.id === 'trend_following_seed_v1')!
     for (const profile of [{ strategy_id: 'alpha', strategy_version: 'v1' }, { strategy_id: 'beta', strategy_version: 'v1' }, undefined]) {
       for (const asOf of [AS_OF, day(20)]) {
         const expected = await legacyObservations(db, asOf, heads, profile)
         const actual = await loadObservations(d1(db), asOf, heads, profile)
         assert.deepEqual(withoutRegime(actual), expected)
+        assert.ok(!actual.some((row) => row.producer_run_id.startsWith('stale-')), 'non-canonical same-day runs must be excluded')
+        assert.ok(!actual.some((row) => row.signal_date === day(7)), 'missing canonical date must be excluded')
         if (asOf === AS_OF) assert.ok(expected.length > 5000, `fixture must span more than one page: ${expected.length}`)
         // The regime the metrics read is resolved from the same projection.
         const regimes = new Set(actual.map((row) => row.market_regime))
@@ -225,6 +286,7 @@ test('base-table observations equal the VIEW observations row for row, across pa
 test('cross-D1 observations resolve the same latest snapshot projection as the former subquery', async () => {
   const { db, heads } = seed()
   try {
+    db.prepare(`UPDATE canonical_selection_outcomes_v1 SET residual_return_net = residual_return_net + 0.5 WHERE producer_run_id LIKE 'stale-%'`).run()
     const expected = db.prepare(`
       SELECT o.signal_date, o.symbol, (SELECT ${strategyEvidenceRegimeProjectionSql('a.alpha_context')} FROM allocator_ev_feature_snapshots a
         WHERE a.snapshot_date=o.signal_date AND a.symbol=o.symbol ORDER BY a.generated_at DESC LIMIT 1) alpha_context
@@ -235,11 +297,102 @@ test('cross-D1 observations resolve the same latest snapshot projection as the f
     const actual = await loadObservationsAcrossDatabases(d1(db), d1(db), AS_OF, heads)
     assert.ok(actual.length > 5000)
     for (const row of actual) assert.equal(row.alpha_context, bySelection.get(`${row.signal_date}|${row.symbol}`))
+    // Exact row-for-row, column-for-column, and order equivalence against the pre-change json_each reader.
+    const legacyCrossDb = legacyObservationsAcrossDatabases(db, AS_OF, heads)
+    assert.deepEqual(withoutRegime(actual), legacyCrossDb)
+    assert.ok(!actual.some((row) => row.producer_run_id.startsWith('stale-')), 'non-canonical same-day runs must be excluded')
+    assert.ok(!actual.some((row) => row.signal_date === day(7)), 'missing canonical date must be excluded')
     // Matrix-side columns are unchanged; only the outcome-side projection moved.
     const viewRows = await legacyObservations(db, AS_OF, heads)
     const strip = (rows: StrategyEvidenceObservation[]) => rows.map((row) => [row.signal_date, row.symbol, row.producer_run_id,
       row.strategy_id, row.horizon_days, row.residual_return_net].join('|')).sort()
     assert.deepEqual(strip(actual), strip(viewRows))
+  } finally { db.close() }
+})
+
+test('loadObservations and loadObservationsAcrossDatabases paginate using raw page counts even when page 1 filters to fewer or 0 canonical rows', async () => {
+  const { db, heads } = seed()
+  try {
+    // lateHeads only includes dates from the tail of the table so page 1 of raw D1 rows
+    // contains 0 canonical rows, while later pages contain canonical rows.
+    const lateHeads = Object.fromEntries(Object.entries(heads).filter(([date]) => date >= day(30)))
+    // sparseHeads includes one early date (page 1 filters to 0 < count < PAGE_SIZE)
+    // and one late date (only reachable if pagination continues past page 1).
+    const sparseHeads: Record<string, string> = {
+      [day(0)]: heads[day(0)],
+      [day(34)]: heads[day(34)],
+    }
+    const profile = { strategy_id: 'alpha', strategy_version: 'v1' }
+
+    for (const [label, subsetHeads, expectPage1Zero] of [
+      ['page1-zero-canonical', lateHeads, true],
+      ['page1-partial-canonical', sparseHeads, false],
+    ] as const) {
+      // 1) loadObservations with profile and without profile (PAGE_SIZE = 5000)
+      for (const activeProfile of [profile, undefined]) {
+        const log: Recorded[] = []
+        const actual = await loadObservations(d1(db, log), AS_OF, subsetHeads, activeProfile)
+        const expected = await legacyObservations(db, AS_OF, subsetHeads, activeProfile)
+        const matrixPages = log.filter((entry) => entry.sql.includes('FROM strategy_label_matrix_v4 m'))
+        assert.ok(matrixPages.length >= 2, `${label} (profile=${activeProfile?.strategy_id ?? 'all'}) must span >= 2 pages, got ${matrixPages.length}`)
+        const page1Raw = db.prepare(matrixPages[0].sql).all(...(matrixPages[0].params as never[])) as Array<{ signal_date: string; producer_run_id: string }>
+        assert.equal(page1Raw.length, 5000, `${label}: page 1 raw D1 row count must hit LIMIT 5000`)
+        const page1Canonical = page1Raw.filter((row) => subsetHeads[row.signal_date] === row.producer_run_id)
+        if (expectPage1Zero) {
+          assert.equal(page1Canonical.length, 0, `${label}: page 1 must filter down to 0 canonical rows`)
+        } else {
+          assert.ok(page1Canonical.length > 0 && page1Canonical.length < 5000,
+            `${label}: page 1 must filter to 0 < n < 5000 canonical rows, got ${page1Canonical.length}`)
+          assert.ok(actual.some((row) => row.signal_date === day(34)), `${label}: later-page canonical date must still be read`)
+        }
+        assert.ok(actual.length > 0, `${label}: canonical rows on later pages must be returned`)
+        assert.deepEqual(withoutRegime(actual), expected)
+      }
+
+      // 2) loadObservationsAcrossDatabases (matrix PAGE_SIZE = 2000)
+      const crossLog: Recorded[] = []
+      const actualCross = await loadObservationsAcrossDatabases(d1(db, crossLog), d1(db), AS_OF, subsetHeads)
+      const expectedCross = legacyObservationsAcrossDatabases(db, AS_OF, subsetHeads)
+      const crossMatrixPages = crossLog.filter((entry) => entry.sql.includes('FROM strategy_label_matrix_v4 m'))
+      assert.ok(crossMatrixPages.length >= 2, `${label} cross-D1 must span >= 2 matrix pages, got ${crossMatrixPages.length}`)
+      const crossPage1Raw = db.prepare(crossMatrixPages[0].sql).all(...(crossMatrixPages[0].params as never[])) as Array<{ signal_date: string; producer_run_id: string }>
+      assert.equal(crossPage1Raw.length, 2000, `${label} cross-D1: page 1 raw D1 row count must hit LIMIT 2000`)
+      const crossPage1Canonical = crossPage1Raw.filter((row) => subsetHeads[row.signal_date] === row.producer_run_id)
+      if (expectPage1Zero) {
+        assert.equal(crossPage1Canonical.length, 0, `${label} cross-D1: page 1 must filter down to 0 canonical rows`)
+      } else {
+        assert.ok(crossPage1Canonical.length > 0 && crossPage1Canonical.length < 2000,
+          `${label} cross-D1: page 1 must filter to 0 < n < 2000 canonical rows, got ${crossPage1Canonical.length}`)
+        assert.ok(actualCross.some((row) => row.signal_date === day(34)), `${label} cross-D1: later-page canonical date must still be read`)
+      }
+      assert.ok(actualCross.length > 0, `${label} cross-D1: canonical rows on later pages must be returned`)
+      assert.deepEqual(withoutRegime(actualCross), expectedCross)
+    }
+  } finally { db.close() }
+})
+
+test('loadObservations and loadObservationsAcrossDatabases omit json_each and have zero SCAN, VIRTUAL TABLE, or TEMP B-TREE steps', async () => {
+  const { db, heads } = seed()
+  try {
+    const log: Recorded[] = []
+    await loadObservations(d1(db, log), AS_OF, heads, { strategy_id: 'alpha', strategy_version: 'v1' })
+    await loadObservations(d1(db, log), AS_OF, heads)
+    await loadObservationsAcrossDatabases(d1(db, log), d1(db, log), AS_OF, heads)
+    const uniqueQueries = [...new Map(log.map((entry) => [entry.sql, entry])).values()]
+      .filter((entry) => /FROM strategy_label_matrix_v4 m|FROM canonical_selection_outcomes_v1/.test(entry.sql))
+    assert.equal(uniqueQueries.length, 4, `expected 4 distinct observation/outcome queries, got ${uniqueQueries.length}`)
+    for (const { sql, params } of uniqueQueries) {
+      assert.doesNotMatch(sql, /\bjson_each\b/i, `observation reader must not use json_each:\n${sql}`)
+      const plan = (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...(params as never[])) as Array<{ detail: string }>)
+        .map((row) => row.detail)
+      const text = plan.join('\n')
+      assert.ok(plan.length > 0)
+      for (const detail of plan) {
+        assert.doesNotMatch(detail, /\bSCAN\b/i, `unexpected SCAN in observation plan:\n${text}`)
+        assert.doesNotMatch(detail, /\bVIRTUAL TABLE\b/i, `unexpected VIRTUAL TABLE in observation plan:\n${text}`)
+        assert.doesNotMatch(detail, /\bTEMP B-TREE\b/i, `unexpected TEMP B-TREE in observation plan:\n${text}`)
+      }
+    }
   } finally { db.close() }
 })
 
@@ -344,6 +497,7 @@ test('the rewritten readers never scan the big tables or resolve alpha_context p
       }
       for (const detail of plan) {
         assert.doesNotMatch(detail, /^SCAN (m|o|a|strategy_label_matrix_v4|canonical_selection_outcomes_v1|allocator_ev_feature_snapshots)\b/, text)
+        assert.doesNotMatch(detail, /\bSCAN\b.*\bVIRTUAL TABLE\b/i, text)
       }
       if (sql.includes('idx_strategy_label_matrix_v4_profile_evidence')) {
         assert.match(text, /SEARCH m USING INDEX idx_strategy_label_matrix_v4_profile_evidence \(strategy_id=\? AND strategy_version=\? AND strategy_hit=\? AND evaluable=\?/, text)

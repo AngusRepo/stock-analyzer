@@ -237,7 +237,10 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
       f.sqls.paper.exec("UPDATE paper_positions SET entry_price=18,tp1_price=19,tp1_hit=0,original_shares=4000,initial_stop=10,trailing_stop=10,trade_lifecycle_json=NULL")
       f.sqls.paper.exec("UPDATE paper_orders SET note='' WHERE side='buy'")
       f.sqls.paper.exec("CREATE TRIGGER fail_progress_receivable BEFORE INSERT ON paper_settlements WHEN NEW.side='sell' BEGIN SELECT RAISE(ABORT,'progress_rollback_probe'); END")
-      await assert.rejects(withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env)),/progress_rollback_probe/)
+      // board#802 (v1.3 R0b): per-holding sell exceptions are isolated into intraday_exit_holding_exception
+      // while the D1 sell batch still rolls back atomically (shares/lifecycle unchanged).
+      await withPaperExecutionScope(f.ports,()=>pollIntradayStopLoss(f.env))
+      assert.match(String(f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE reason='intraday_exit_holding_exception' ORDER BY id DESC LIMIT 1").get()?.detail_json ?? ''),/progress_rollback_probe/)
       assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,3999)
       assert.equal(f.sqls.paper.prepare('SELECT trade_lifecycle_json FROM paper_positions').get()?.trade_lifecycle_json,null)
       f.sqls.paper.exec('DROP TRIGGER fail_progress_receivable')
@@ -268,7 +271,10 @@ for (const modelFamily of ['anchor','full_mlp_median']) test(`native ${modelFami
       f.sqls.paper.exec('ROLLBACK TO multifill_exit_probe; RELEASE multifill_exit_probe')
     }
     f.sqls.paper.exec("CREATE TRIGGER fail_sell_receivable BEFORE INSERT ON paper_settlements WHEN NEW.side='sell' BEGIN SELECT RAISE(ABORT,'injected_settlement_failure'); END")
-    await assert.rejects(withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env)),/injected_settlement_failure/)
+    // board#802 (v1.3 R0b): single-holding sell rollback is isolated into intraday_exit_holding_exception
+    // without aborting the tick; atomic D1 rollback still preserves shares=3999 and 0 sell orders.
+    await withPaperExecutionScope(f.ports,()=>runIntradayCheck(f.env))
+    assert.match(String(f.sqls.paper.prepare("SELECT detail_json FROM paper_execution_events WHERE reason='intraday_exit_holding_exception' ORDER BY id DESC LIMIT 1").get()?.detail_json ?? ''),/injected_settlement_failure/)
     assert.equal(f.sqls.paper.prepare('SELECT shares FROM paper_positions').get()?.shares,3999)
     assert.equal(f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE side='sell'").get()?.n,0)
     f.sqls.paper.exec('DROP TRIGGER fail_sell_receivable')

@@ -263,6 +263,10 @@ export interface TradingConfig {
     // board#249 Part B/C：swing first-signal 結構常數與邊界分鐘 recheck 重試設定唯一 owner。
     // 不放進 DEFAULT_TRADING_CONFIG（保留 Paper grant identity）；缺值使用程式預設＋告警，型別錯逐欄驗證並 fail-closed（不擋整體 config 與無關交易）。
     swingEntry?: SwingEntryConfig
+    // board#802 (Wei 12/21 AQ, A2)：條件換股同計畫共用池 fallback 開關（預設關閉，不放進 DEFAULT_TRADING_CONFIG 以保留 Paper grant identity）。
+    l4Rotation?: L4RotationConfig
+    // board#802 (Wei 12/21 AQ, B)：連續買不到回饋禁買開關與視窗參數（預設關閉，不放進 DEFAULT_TRADING_CONFIG 以保留 Paper grant identity）。
+    l4UnfillableFeedback?: L4UnfillableFeedbackConfig
     // ── 2026-04-18 #36: calcRiskPct tiers 從 paper.ts hardcode 搬過來 ──────
     riskPctBaseline: number                // 預設一般信號 risk（預設 0.01 = 1%）
     riskPctBuy: number                     // BUY 且 conf≥buyConf 時（預設 0.015 = 1.5%）
@@ -2204,6 +2208,212 @@ export function resolveSwingEntryConfig(config?: Pick<TradingConfig, 'position'>
   }
 
   return { values, missingFields, errors, warnings, ok: errors.length === 0 }
+}
+
+/** board#802 (Wei 12/21 AQ, A2 + v1.2/v1.3 R2/R3): trading:config.position.l4Rotation (omitted from DEFAULT_TRADING_CONFIG). */
+export interface L4RotationConfig {
+  pooledFallback?: boolean
+  simtradeLookbackMinutes?: number
+  consecutiveAttentionDays?: number
+}
+
+export interface ResolvedL4RotationConfig {
+  pooledFallback: boolean
+  simtradeLookbackMinutes: number
+  consecutiveAttentionDays: number
+}
+
+export interface L4RotationConfigResolution {
+  values: ResolvedL4RotationConfig
+  warnings: SwingEntryFieldError[]
+}
+
+export const L4_ROTATION_CONFIG_DEFAULTS: Readonly<ResolvedL4RotationConfig> = Object.freeze({
+  pooledFallback: false,
+  simtradeLookbackMinutes: 15,
+  consecutiveAttentionDays: 2,
+})
+
+export const L4_ROTATION_CONFIG_BOUNDS = Object.freeze({
+  simtradeLookbackMinutes: [1, 120] as readonly [number, number],
+  consecutiveAttentionDays: [1, 10] as readonly [number, number],
+})
+
+const L4_ROTATION_CONFIG_KEYS = new Set<string>([
+  'pooledFallback',
+  'simtradeLookbackMinutes',
+  'consecutiveAttentionDays',
+])
+
+/**
+ * board#802 (A2 + R2/R3): per-field resolution of trading:config.position.l4Rotation.
+ * Absent or invalid fields degrade only that field to conservative defaults with warning;
+ * never fails validateTradingConfig or blocks unrelated trading.
+ */
+export function resolveL4RotationConfig(config?: Pick<TradingConfig, 'position'> | null): L4RotationConfigResolution {
+  const raw = config?.position?.l4Rotation as unknown
+  if (raw === undefined) {
+    return { values: { ...L4_ROTATION_CONFIG_DEFAULTS }, warnings: [] }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...L4_ROTATION_CONFIG_DEFAULTS },
+      warnings: [{ field: 'position.l4Rotation', reason: 'must be a plain object; degraded to defaults' }],
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const values: ResolvedL4RotationConfig = { ...L4_ROTATION_CONFIG_DEFAULTS }
+  const warnings: SwingEntryFieldError[] = []
+  for (const key of Object.keys(obj)) {
+    if (!L4_ROTATION_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `position.l4Rotation.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  if (obj.pooledFallback !== undefined) {
+    if (typeof obj.pooledFallback !== 'boolean') {
+      values.pooledFallback = false
+      warnings.push({ field: 'position.l4Rotation.pooledFallback', reason: 'must be boolean; degraded to false' })
+    } else {
+      values.pooledFallback = obj.pooledFallback
+    }
+  }
+  if (obj.simtradeLookbackMinutes !== undefined) {
+    if (
+      typeof obj.simtradeLookbackMinutes !== 'number'
+      || !Number.isSafeInteger(obj.simtradeLookbackMinutes)
+      || obj.simtradeLookbackMinutes < L4_ROTATION_CONFIG_BOUNDS.simtradeLookbackMinutes[0]
+      || obj.simtradeLookbackMinutes > L4_ROTATION_CONFIG_BOUNDS.simtradeLookbackMinutes[1]
+    ) {
+      values.simtradeLookbackMinutes = L4_ROTATION_CONFIG_DEFAULTS.simtradeLookbackMinutes
+      warnings.push({
+        field: 'position.l4Rotation.simtradeLookbackMinutes',
+        reason: 'must be an integer in [1, 120]; degraded to 15',
+      })
+    } else {
+      values.simtradeLookbackMinutes = obj.simtradeLookbackMinutes
+    }
+  }
+  if (obj.consecutiveAttentionDays !== undefined) {
+    if (
+      typeof obj.consecutiveAttentionDays !== 'number'
+      || !Number.isSafeInteger(obj.consecutiveAttentionDays)
+      || obj.consecutiveAttentionDays < L4_ROTATION_CONFIG_BOUNDS.consecutiveAttentionDays[0]
+      || obj.consecutiveAttentionDays > L4_ROTATION_CONFIG_BOUNDS.consecutiveAttentionDays[1]
+    ) {
+      values.consecutiveAttentionDays = L4_ROTATION_CONFIG_DEFAULTS.consecutiveAttentionDays
+      warnings.push({
+        field: 'position.l4Rotation.consecutiveAttentionDays',
+        reason: 'must be an integer in [1, 10]; degraded to 2',
+      })
+    } else {
+      values.consecutiveAttentionDays = obj.consecutiveAttentionDays
+    }
+  }
+  return { values, warnings }
+}
+
+/** board#802 (Wei 12/21 AQ, B): trading:config.position.l4UnfillableFeedback (omitted from DEFAULT_TRADING_CONFIG). */
+export interface L4UnfillableFeedbackConfig {
+  enabled?: boolean
+  consecutiveSessions?: number
+  blockSessions?: number
+}
+
+export interface ResolvedL4UnfillableFeedbackConfig {
+  enabled: boolean
+  consecutiveSessions: number
+  blockSessions: number
+}
+
+export interface L4UnfillableFeedbackConfigResolution {
+  values: ResolvedL4UnfillableFeedbackConfig
+  warnings: SwingEntryFieldError[]
+}
+
+export const L4_UNFILLABLE_FEEDBACK_DEFAULTS: Readonly<ResolvedL4UnfillableFeedbackConfig> = Object.freeze({
+  enabled: false,
+  consecutiveSessions: 2,
+  blockSessions: 3,
+})
+
+export const L4_UNFILLABLE_FEEDBACK_BOUNDS = Object.freeze({
+  consecutiveSessions: [1, 5] as readonly [number, number],
+  blockSessions: [1, 10] as readonly [number, number],
+})
+
+const L4_UNFILLABLE_FEEDBACK_KEYS = new Set<string>([
+  'enabled',
+  'consecutiveSessions',
+  'blockSessions',
+])
+
+/**
+ * board#802 (B): per-field resolution of trading:config.position.l4UnfillableFeedback.
+ * Absent or invalid fields degrade only that field to conservative defaults (enabled=false,
+ * consecutiveSessions=2, blockSessions=3) with warning; never fails validateTradingConfig.
+ */
+export function resolveL4UnfillableFeedbackConfig(
+  config?: Pick<TradingConfig, 'position'> | null,
+): L4UnfillableFeedbackConfigResolution {
+  const raw = config?.position?.l4UnfillableFeedback as unknown
+  if (raw === undefined) {
+    return { values: { ...L4_UNFILLABLE_FEEDBACK_DEFAULTS }, warnings: [] }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...L4_UNFILLABLE_FEEDBACK_DEFAULTS },
+      warnings: [{ field: 'position.l4UnfillableFeedback', reason: 'must be a plain object; degraded to defaults' }],
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const values: ResolvedL4UnfillableFeedbackConfig = { ...L4_UNFILLABLE_FEEDBACK_DEFAULTS }
+  const warnings: SwingEntryFieldError[] = []
+  for (const key of Object.keys(obj)) {
+    if (!L4_UNFILLABLE_FEEDBACK_KEYS.has(key)) {
+      warnings.push({ field: `position.l4UnfillableFeedback.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== 'boolean') {
+      values.enabled = false
+      warnings.push({ field: 'position.l4UnfillableFeedback.enabled', reason: 'must be boolean; degraded to false' })
+    } else {
+      values.enabled = obj.enabled
+    }
+  }
+  if (obj.consecutiveSessions !== undefined) {
+    if (
+      typeof obj.consecutiveSessions !== 'number'
+      || !Number.isSafeInteger(obj.consecutiveSessions)
+      || obj.consecutiveSessions < L4_UNFILLABLE_FEEDBACK_BOUNDS.consecutiveSessions[0]
+      || obj.consecutiveSessions > L4_UNFILLABLE_FEEDBACK_BOUNDS.consecutiveSessions[1]
+    ) {
+      values.consecutiveSessions = L4_UNFILLABLE_FEEDBACK_DEFAULTS.consecutiveSessions
+      warnings.push({
+        field: 'position.l4UnfillableFeedback.consecutiveSessions',
+        reason: 'must be an integer in [1, 5]; degraded to 2',
+      })
+    } else {
+      values.consecutiveSessions = obj.consecutiveSessions
+    }
+  }
+  if (obj.blockSessions !== undefined) {
+    if (
+      typeof obj.blockSessions !== 'number'
+      || !Number.isSafeInteger(obj.blockSessions)
+      || obj.blockSessions < L4_UNFILLABLE_FEEDBACK_BOUNDS.blockSessions[0]
+      || obj.blockSessions > L4_UNFILLABLE_FEEDBACK_BOUNDS.blockSessions[1]
+    ) {
+      values.blockSessions = L4_UNFILLABLE_FEEDBACK_DEFAULTS.blockSessions
+      warnings.push({
+        field: 'position.l4UnfillableFeedback.blockSessions',
+        reason: 'must be an integer in [1, 10]; degraded to 3',
+      })
+    } else {
+      values.blockSessions = obj.blockSessions
+    }
+  }
+  return { values, warnings }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

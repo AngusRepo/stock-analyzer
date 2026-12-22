@@ -21,7 +21,11 @@ assert.match(adminRead, /readLatestAuthorityBridgeMetricRows\(shadowLearningDb,\
 assert.match(evidenceProfilesRead, /STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION/)
 assert.match(
   evidenceProfilesRead,
-  /WHERE s\.status='ready'[\s\S]*?AND s\.source_mode='authority_bridge'[\s\S]*?json_extract\(m\.row_json,'\$\.definition_version'\)=\?[\s\S]*?ORDER BY s\.outcome_as_of_date DESC, datetime\(s\.created_at\) DESC, s\.snapshot_run_id DESC/,
+  /WHERE s\.outcome_as_of_date=\(\s*SELECT MAX\(r\.outcome_as_of_date\)\s*FROM strategy_evidence_metric_snapshot_runs_v2 r\s*\)[\s\S]*?AND s\.definition_version=\?[\s\S]*?AND s\.source_mode='authority_bridge'[\s\S]*?AND s\.status='ready'[\s\S]*?json_extract\(m\.row_json,'\$\.definition_version'\)=\?/,
+)
+assert.match(
+  evidenceProfilesRead,
+  /function compareSnapshotRunOrder[\s\S]*?outcome_as_of_date[\s\S]*?created_at_norm[\s\S]*?snapshot_run_id/,
 )
 assert.match(
   evidenceProfilesRead,

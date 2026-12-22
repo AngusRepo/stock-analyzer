@@ -92,16 +92,46 @@ export const LATEST_METRIC_V2_RUN_SQL = `
   SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
          datetime(s.created_at) AS created_at_norm
     FROM strategy_evidence_metric_snapshot_runs_v2 s
-   WHERE s.status='ready'
+   WHERE s.outcome_as_of_date=(
+     SELECT MAX(r.outcome_as_of_date)
+       FROM strategy_evidence_metric_snapshot_runs_v2 r
+   )
+     AND s.definition_version=?
      AND s.source_mode='authority_bridge'
+     AND s.status='ready'
      AND EXISTS (
        SELECT 1
          FROM strategy_evidence_metric_snapshot_rows_v2 m
         WHERE m.snapshot_run_id=s.snapshot_run_id
           AND json_extract(m.row_json,'$.definition_version')=?
      )
-   ORDER BY s.outcome_as_of_date DESC, datetime(s.created_at) DESC, s.snapshot_run_id DESC
-   LIMIT 1
+`
+
+export const LATEST_METRIC_V2_MAX_DATE_SQL = `
+  SELECT MAX(s.outcome_as_of_date) AS outcome_as_of_date
+    FROM strategy_evidence_metric_snapshot_runs_v2 s
+`
+
+export const LATEST_METRIC_V2_PREV_DATE_SQL = `
+  SELECT MAX(s.outcome_as_of_date) AS outcome_as_of_date
+    FROM strategy_evidence_metric_snapshot_runs_v2 s
+   WHERE s.outcome_as_of_date<?
+`
+
+export const LATEST_METRIC_V2_RUNS_FOR_DATE_SQL = `
+  SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
+         datetime(s.created_at) AS created_at_norm
+    FROM strategy_evidence_metric_snapshot_runs_v2 s
+   WHERE s.outcome_as_of_date=?
+     AND s.definition_version=?
+     AND s.source_mode='authority_bridge'
+     AND s.status='ready'
+     AND EXISTS (
+       SELECT 1
+         FROM strategy_evidence_metric_snapshot_rows_v2 m
+        WHERE m.snapshot_run_id=s.snapshot_run_id
+          AND json_extract(m.row_json,'$.definition_version')=?
+     )
 `
 
 export const LATEST_METRIC_V2_ROWS_SQL = `
@@ -157,7 +187,7 @@ type SnapshotRunCandidate = {
   snapshot_run_id: string
   outcome_as_of_date: string
   created_at: string
-  created_at_norm: string
+  created_at_norm: string | null
 }
 
 export function outcomeHorizonTargetDbLabel(
@@ -314,11 +344,54 @@ function compareBinaryString(left: string, right: string): number {
 function compareSnapshotRunOrder(left: SnapshotRunCandidate, right: SnapshotRunCandidate): number {
   const dateDiff = compareBinaryString(left.outcome_as_of_date, right.outcome_as_of_date)
   if (dateDiff !== 0) return dateDiff
-  const leftTime = left.created_at_norm ?? left.created_at ?? ''
-  const rightTime = right.created_at_norm ?? right.created_at ?? ''
+  const leftTime = left.created_at_norm ?? ''
+  const rightTime = right.created_at_norm ?? ''
   const timeDiff = compareBinaryString(leftTime, rightTime)
   if (timeDiff !== 0) return timeDiff
   return compareBinaryString(left.snapshot_run_id, right.snapshot_run_id)
+}
+
+function pickLatestSnapshotRun(candidates: SnapshotRunCandidate[]): SnapshotRunCandidate | null {
+  let best: SnapshotRunCandidate | null = null
+  for (const candidate of candidates) {
+    if (!best || compareSnapshotRunOrder(candidate, best) > 0) {
+      best = candidate
+    }
+  }
+  return best
+}
+
+async function readLatestV2AuthorityBridgeRun(
+  db: D1Database,
+  definitionVersion: string,
+): Promise<SnapshotRunCandidate | null> {
+  // Fast path: 1 index-seek query on the latest outcome_as_of_date via
+  // sqlite_autoindex_strategy_evidence_metric_snapshot_runs_v2_2
+  // (outcome_as_of_date, definition_version, source_mode, publication_scope).
+  const latestResult = await db.prepare(LATEST_METRIC_V2_RUN_SQL)
+    .bind(definitionVersion, definitionVersion)
+    .all<SnapshotRunCandidate>()
+  const fastWinner = pickLatestSnapshotRun(latestResult.results ?? [])
+  if (fastWinner) return fastWinner
+
+  // Rare fallback: latest date only had empty/other-definition/learning_target runs;
+  // step backward across distinct outcome_as_of_date values via covering index seeks.
+  const maxDateRow = await db.prepare(LATEST_METRIC_V2_MAX_DATE_SQL)
+    .first<{ outcome_as_of_date: string | null }>()
+  let cursorDate = maxDateRow?.outcome_as_of_date ?? null
+  while (cursorDate) {
+    const prevDateRow = await db.prepare(LATEST_METRIC_V2_PREV_DATE_SQL)
+      .bind(cursorDate)
+      .first<{ outcome_as_of_date: string | null }>()
+    cursorDate = prevDateRow?.outcome_as_of_date ?? null
+    if (!cursorDate) break
+    const candidatesResult = await db.prepare(LATEST_METRIC_V2_RUNS_FOR_DATE_SQL)
+      .bind(cursorDate, definitionVersion, definitionVersion)
+      .all<SnapshotRunCandidate>()
+    const winner = pickLatestSnapshotRun(candidatesResult.results ?? [])
+    if (winner) return winner
+  }
+  return null
 }
 
 function sortMetricApiRows(rows: StrategyEvidenceMetricApiRow[]): StrategyEvidenceMetricApiRow[] {
@@ -334,9 +407,7 @@ export async function readLatestAuthorityBridgeMetricRows(
   definitionVersion: string = STRATEGY_EVIDENCE_METRIC_DEFINITION_VERSION,
 ): Promise<LatestMetricRowsReadResult> {
   try {
-    const v2Winner = await db.prepare(LATEST_METRIC_V2_RUN_SQL)
-      .bind(definitionVersion)
-      .first<SnapshotRunCandidate>()
+    const v2Winner = await readLatestV2AuthorityBridgeRun(db, definitionVersion)
 
     const v1CandidatesResult = v2Winner
       ? await db.prepare(LATEST_METRIC_V1_RUNS_SINCE_SQL)

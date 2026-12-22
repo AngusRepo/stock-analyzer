@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "7c9a7e364b9b540ca05502dc8a495857ef4ddf38",
+  "production_baseline_source": "1f00f1fdd978a7196a1dffcf71dafd897cc53b4d",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "2faf620d5a3494e836f841418ae4c99b5b56736734a552c9ea075fc7d4b60730",
-  "prior_configuration_checksum": "decdff3f88cd83ab20d518930846bda039a9947392bb29d96481fd8274966f36",
+  "prior_approval_checksum": "33abc5493d3f7b45a33696d346629239e5d50a35ba71873f563f8de363aba3a7",
+  "prior_configuration_checksum": "cbe480028ac25f326ef617eb9f7c21b65f06c642a773f73a9fb3b95cebbc9e87",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "921df9ec26c851a692717808dc9f2a368cd976c35976113bfbaf6fb1f90decc7",
@@ -101,35 +101,6 @@
       "alpha_model_roster.py": "ba91b5350e52dcd02c4693408a7466cd0f531e8a99a4cf3284fa9cf4b58c57c6"
     }
   },
-  "execution_owner_version": "native-paper-v1:016454133014e0d7f8d0d5f8324d162ee1848ffc24f4cae5800ca31a21eddf11",
-  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "retired_frozen_kv": {
-    "ml:config.debate_max_rounds": null
-  },
-  "policy_activations": [
-    {
-      "schema_version": "l4-policy-swing-entry-change-v1",
-      "scope": "paper",
-      "maturity_transfer": false,
-      "account_reset": false,
-      "swing_entry_added_fields": {
-        "orWindowMinutes": 15,
-        "rsThreshold": 0,
-        "atrMultiplier": 1.5,
-        "firstSignalStart": "09:20",
-        "orTouchToleranceTicks": 0,
-        "rsBetaAdjusted": false,
-        "backfillCutoff": null,
-        "signalRecheckMaxRetries": 1,
-        "signalRecheckMaxWaitMs": 2000
-      },
-      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
-      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
-      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
-      "previous_position_checksum": "71d842172eb1cb5ae2e1d2bfaab5e971c2f9523e38f93388bef29a9bc31a372e",
-      "next_position_checksum": "ea231002e2b7e02cc9c08a02f0bfb4d409bbc39ee5fad2176ad8f6aa95965cec",
-      "engineering_receipt_checksum": "2f0d54ee88973ab8f2ae6bf0ffd315d1e10dd8f43eb3dd8e0f50e27d32f57230",
-      "source_reference": "Wei 12/19 AQ「今晚一起寫 9 欄預設值」"
-    }
-  ]
+  "execution_owner_version": "native-paper-v1:6286918ad8f057171a7c0d4269eec0a6c13bb17084e3816ee470f9e4f03528ba",
+  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
 }

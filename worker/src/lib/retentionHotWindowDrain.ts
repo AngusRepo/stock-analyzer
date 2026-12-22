@@ -39,7 +39,6 @@ export const RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS = [
   'canonical_market_hot_v1',
   'execution_ledger_v1',
   'learning_lineage_v1',
-  'market_sessions_hot_v1',
   'price_horizon_ops_v1',
   'price_horizon_rejections_v1',
   'research_runs_v1',
@@ -47,6 +46,9 @@ export const RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS = [
 
 export const RETENTION_HOT_WINDOW_DRAIN_POLICY_IDS = [
   ...RETENTION_HOT_WINDOW_DRAIN_DEFAULT_POLICY_IDS,
+  // Card #874: retained in hot D1 (excluded from defaults); explicit calls still hit
+  // loadPolicy's fail-closed `retention_hot_drain_action_not_archive_delete` check.
+  'market_sessions_hot_v1',
   'paper_process_hot_v1',
   'ops_funnel_hot_v1',
   'market_short_hot_v1',

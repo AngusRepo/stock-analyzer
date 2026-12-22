@@ -437,6 +437,183 @@ class RepoHygieneTests(unittest.TestCase):
                 (root / bad).unlink()
             self.assertEqual(hygiene.run_all_checks(root), [])
 
+    def test_blocks_miniflare_sync_proxy_bypass_a_mixed_local_and_fixture_alias(self) -> None:
+        """Card #835 bypass (a): file imports createLocalBindings + startFixture, aliases fx.mf to m (or shadows mf)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # Exact PR #762 CR bypass (a): same file imports createLocalBindings + startFixture, aliases fx.mf
+            _write(
+                root,
+                "worker/src/lib/bypassA.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "import { startFixture } from '../monitoring/monitoringFixture.testSupport'\n"
+                "const localMf = createLocalBindings({ d1Databases: ['DB'] })\n"
+                "const localDb = await localMf.getD1Database('DB')\n"
+                "const fx = await startFixture()\n"
+                "const m = fx.mf\n"
+                "const badDb = await m.getD1Database('DB')\n",
+            )
+            # Bypass (a) variant: shadows the same variable name `mf` in a later block
+            _write(
+                root,
+                "worker/src/lib/bypassAShadow.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "import { startFixture } from '../monitoring/monitoringFixture.testSupport'\n"
+                "async function t1() {\n"
+                "  const mf = createLocalBindings({ d1Databases: ['DB'] })\n"
+                "  await mf.getD1Database('DB')\n"
+                "}\n"
+                "async function t2() {\n"
+                "  const fx = await startFixture()\n"
+                "  const mf = fx.mf\n"
+                "  await mf.getD1Database('DB')\n"
+                "}\n",
+            )
+            # Bypass (a) variant: destructuring assignment + optional chaining + method tear-off
+            _write(
+                root,
+                "worker/src/lib/bypassAVariants.test.ts",
+                "import { createLocalBindings } from './sqliteTestHarness.testSupport'\n"
+                "import { createWorkerdBindings } from './workerdD1.testSupport'\n"
+                "const wb = createWorkerdBindings({ d1Databases: ['DB'] })\n"
+                "const local = createLocalBindings({ d1Databases: ['DB'] })\n"
+                "await local.getD1Database('DB')\n"
+                "const m = wb.mf\n"
+                "await m?.getKVNamespace('KV')\n"
+                "const fn = m.getR2Bucket\n"
+                "await fn('R2')\n",
+            )
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassA.test.ts calls .getD1Database(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassAShadow.test.ts calls .getD1Database(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassAVariants.test.ts calls .getKVNamespace(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassAVariants.test.ts calls .getR2Bucket(", joined)
+
+    def test_blocks_miniflare_sync_proxy_bypass_b_external_helper_without_miniflare_import(self) -> None:
+        """Card #835 bypass (b): test gets Miniflare from another testSupport helper without importing miniflare."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # Exact PR #762 CR bypass (b): no miniflare import, no createLocalBindings
+            _write(
+                root,
+                "worker/src/lib/bypassB.test.ts",
+                "import { makeMf } from './rogueHelper.testSupport'\n"
+                "const m = await makeMf()\n"
+                "const db = await m.getD1Database('DB')\n",
+            )
+            # Bypass (b) variants: inline await call, bracket access, destructured proxy method, spoofed import
+            _write(
+                root,
+                "worker/src/lib/bypassBInline.test.ts",
+                "import { makeMf } from './rogueHelper.testSupport'\n"
+                "const db = await (await makeMf()).getD1Database('DB')\n"
+                "const kv = await (await makeMf())['getKVNamespace']('KV')\n"
+                "const { getR2Bucket } = await makeMf()\n"
+                "await getR2Bucket('R2')\n",
+            )
+            _write(
+                root,
+                "worker/src/lib/bypassBSpoof.test.ts",
+                "import { makeMf as createLocalBindings } from './rogueHelper.testSupport'\n"
+                "const mf = createLocalBindings()\n"
+                "const kv = await mf.getKVNamespace('KV')\n",
+            )
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassB.test.ts calls .getD1Database(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassBInline.test.ts calls .getD1Database(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassBInline.test.ts calls .getKVNamespace(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassBInline.test.ts calls .getR2Bucket(", joined)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/bypassBSpoof.test.ts calls .getKVNamespace(", joined)
+
+    def test_blocks_new_miniflare_outside_allowlist_and_preserves_safe_patterns(self) -> None:
+        """Card #835: new Miniflare( / miniflare value imports require allowlist; regex+comment & aliased local pass."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # Clean controls:
+            # 1) Allowlisted new Miniflare file using dispatchFetch only -> passes
+            _write(
+                root,
+                "worker/src/lib/nativePaperWorkerd.test.ts",
+                "import { Miniflare } from 'miniflare'\n"
+                "const mf = new Miniflare({ modules: true, script: '', d1Databases: ['DB'] })\n"
+                "await mf.dispatchFetch('http://localhost/test')\n",
+            )
+            # 2) Regex literal containing odd quotes/backticks before JSDoc mentioning new Miniflare / getD1Database
+            _write(
+                root,
+                "worker/src/lib/okRegexComment.testSupport.ts",
+                'const RE = /(?:"((?:[^"]|"")+)"|`((?:[^`]|``)+)`)/g\n'
+                "/** Drop-in for `new Miniflare({ d1Databases: ['DB'] })` and `mf.getD1Database('DB')` */\n"
+                "export const ok = RE\n",
+            )
+            # 3) Aliased createLocalBindings from sqliteTestHarness.testSupport -> passes
+            _write(
+                root,
+                "worker/src/lib/okAliasedLocal.test.ts",
+                "import { createLocalBindings as makeLocal } from './sqliteTestHarness.testSupport'\n"
+                "const local = makeLocal({ d1Databases: ['DB'] })\n"
+                "const db = await local.getD1Database('DB')\n",
+            )
+            # 4) Type-only import from miniflare -> passes
+            _write(
+                root,
+                "worker/src/lib/okTypeOnly.testSupport.ts",
+                "import type { Miniflare } from 'miniflare'\n"
+                "export type MfRef = Miniflare\n",
+            )
+            self.assertEqual(hygiene.run_all_checks(root), [])
+
+            # Non-allowlisted new Miniflare helper (even without calling .getD1Database inside the helper)
+            _write(
+                root,
+                "worker/src/lib/rogueHelper.testSupport.ts",
+                "import { Miniflare } from 'miniflare'\n"
+                "export const makeMf = () => new Miniflare({ modules: true, script: '', d1Databases: ['DB'] })\n",
+            )
+            # Non-allowlisted aliased miniflare value import in tools testSupport
+            _write(
+                root,
+                "tools/rogueAlias.testSupport.ts",
+                "import { Miniflare as MF } from 'miniflare'\n"
+                "export const makeMf = () => new MF({ modules: true, script: '' })\n",
+            )
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("miniflare-sync-proxy: worker/src/lib/rogueHelper.testSupport.ts calls new Miniflare(", joined)
+            self.assertIn("miniflare-sync-proxy: tools/rogueAlias.testSupport.ts imports miniflare", joined)
+            self.assertNotIn("nativePaperWorkerd.test.ts", joined)
+            self.assertNotIn("okRegexComment.testSupport.ts", joined)
+            self.assertNotIn("okAliasedLocal.test.ts", joined)
+            self.assertNotIn("okTypeOnly.testSupport.ts", joined)
+
+            # Even an allowlisted new Miniflare file must still turn red if it calls .getD1Database(
+            _write(
+                root,
+                "worker/src/lib/nativePaperWorkerd.test.ts",
+                "import { Miniflare } from 'miniflare'\n"
+                "const mf = new Miniflare({ modules: true, script: '', d1Databases: ['DB'] })\n"
+                "const db = await mf.getD1Database('DB')\n",
+            )
+            findings_allowlisted_proxy = hygiene.run_all_checks(root)
+            self.assertTrue(
+                any(
+                    "miniflare-sync-proxy: worker/src/lib/nativePaperWorkerd.test.ts calls .getD1Database(" in f
+                    for f in findings_allowlisted_proxy
+                ),
+                f"Expected allowlisted file proxy call to fail, got: {findings_allowlisted_proxy}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

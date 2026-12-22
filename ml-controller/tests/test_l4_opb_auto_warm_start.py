@@ -668,12 +668,26 @@ def test_live_inputs_load_from_the_learning_row_and_the_pinned_bundle(monkeypatc
     row = {'payload_json': json.dumps(ensemble), 'payload_checksum': ensemble['payload_checksum']}
     learning = type('L', (), {'query': lambda self, sql, params: [row]})()
     ops = type('O', (), {'query': lambda self, sql, params: []})()
+    seen_schemes = []
     monkeypatch.setattr(warm, 'live_bundle', lambda ens, *, bucket: {'bundle_of': ens['cohort_id']})
-    monkeypatch.setattr(warm, 'load_warm_inputs', lambda bundle, *, bucket, ops_query: {'from': bundle})
+    monkeypatch.setattr(
+        warm, 'load_warm_inputs',
+        lambda bundle, *, bucket, ops_query, score_weighting_schemes=(): (
+            seen_schemes.append(list(score_weighting_schemes)), {'from': bundle}
+        )[1],
+    )
     raw = {'l4Distribution': policy, 'fees': {'commission': .001425, 'tax': .003}, 'alphaFramework': {'x': 1}}
     out = warm._load_live_inputs(policy, clients={'learning': learning, 'ops': ops}, raw_config=raw, bucket=object())
     assert out['ensemble'] == ensemble and out['inputs'] == {'from': {'bundle_of': ensemble['cohort_id']}}
     assert out['admission'] == warm.admission_inputs(raw) and out['clients']['ops'] is ops
+    assert seen_schemes == [[]]
+
+    # When a policy declares a score_weighting arm, _load_live_inputs forwards it to load_warm_inputs.
+    policy_sw = deepcopy(policy)
+    policy_sw['opb']['arms'] = [*policy_sw['opb']['arms'], {'id': 'fam_eq', 'score_weighting': 'family_equal'}]
+    raw_sw = {**raw, 'l4Distribution': policy_sw}
+    warm._load_live_inputs(policy_sw, clients={'learning': learning, 'ops': ops}, raw_config=raw_sw, bucket=object())
+    assert seen_schemes == [[], ['family_equal']]
 
 
 def test_tool_and_nightly_write_the_same_rows_without_stubs(monkeypatch, tmp_path, capsys):
@@ -763,8 +777,11 @@ def test_tool_and_nightly_write_the_same_rows_without_stubs(monkeypatch, tmp_pat
               'oof_rows': [{'prediction_date': day, 'symbol': s, 'model_name': m, 'raw_score': raws[s][m] + .01 * k,
                             'fold_id': 'w1'} for k, day in enumerate((d1, d2)) for s in symbols for m in MODELS]}
 
-    def load_warm_inputs(bundle_, *, bucket, ops_query):
+    seen_schemes = []
+
+    def load_warm_inputs(bundle_, *, bucket, ops_query, score_weighting_schemes=()):
         assert bundle_ == bundle
+        seen_schemes.append(list(score_weighting_schemes))
         return inputs
     monkeypatch.setattr(warm, 'load_warm_inputs', load_warm_inputs)
     solves = []
@@ -835,6 +852,7 @@ def test_tool_and_nightly_write_the_same_rows_without_stubs(monkeypatch, tmp_pat
     assert {d: r['status'] for d, r in out['days'].items()} == {d1: 'materialized', d2: 'materialized'}
 
     rows = ledger(by_tool)
+    assert seen_schemes == [[], []]
     assert len(rows) == 2 * len(replay._arms(policy)) * HORIZON_SESSIONS and rows == ledger(by_nightly)
     assert {(r['context_identity'], r['row_kind'], r['score_source']) for r in rows} == \
         {(context, ROW_CUTOVER_WARM_START, 'fold_oof')}

@@ -299,16 +299,20 @@ def verify_serving(approval, admission, ensemble):
         raise _fail('serving_requires_cutover_evidence')
     if evidence is not None:
         validate_against_ensemble(evidence, ensemble)
-        policy = ((admission.get('strategy_bundle') or {}).get('candidate_trading_config') or {}).get('l4Distribution') or {}
-        sw_cals = (policy.get('opb') or {}).get('score_weighting_calibrations')
-        if sw_cals is not None:
-            from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
-            try:
-                check_score_weighting_calibrations_against_ensemble(
-                    sw_cals,
-                    model_order=ensemble['model_order'],
-                    source_calibration_checksum=ensemble['source_bundle']['source_calibration_checksum'],
-                    variant=ensemble['variant'],
-                )
-            except ValueError as exc:
-                raise _fail('score_weighting_calibrations:' + str(exc)) from exc
+        from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
+        checked_policies = (
+            ((admission.get('strategy_bundle') or {}).get('candidate_trading_config') or {}).get('l4Distribution') or {},
+            ((approval.get('configuration') or {}).get('trading_config') or {}).get('l4Distribution') or {},
+        )
+        for policy in checked_policies:
+            sw_cals = (policy.get('opb') or {}).get('score_weighting_calibrations')
+            if sw_cals is not None:
+                try:
+                    check_score_weighting_calibrations_against_ensemble(
+                        sw_cals,
+                        model_order=ensemble['model_order'],
+                        source_calibration_checksum=ensemble['source_bundle']['source_calibration_checksum'],
+                        variant=ensemble['variant'],
+                    )
+                except ValueError as exc:
+                    raise _fail('score_weighting_calibrations:' + str(exc)) from exc

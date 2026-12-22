@@ -879,13 +879,16 @@ def _same_book(left, right):
                for a, b in zip(left, right, strict=True))
 
 
-def _v3_series(config, arms, ledger, *, context, signal_date):
+def _v3_series(config, arms, ledger, *, context, signal_date, after_known_date=None):
     """Session series per arm from admitted, complete v2- or v3-ledger rows.
 
     For each session, the arm's delta is the mean over the signal days whose
     hold covers it. Warm-start rows (the new L3's fold-OOF replay of
     pre-cutover days, same context) count only when admitted, and only for
-    the most recent `max_observations` signal days.
+    the most recent `max_observations` signal days. When `after_known_date`
+    is set (SPEC §10 #2, active ten-year prior), rows with `known_date <=
+    after_known_date` are excluded so live and cutover_warm_start evidence
+    cannot be double-counted with the prior.
 
     Each value is (deltas, market pieces, session dates, identical flags). For v2
     rows, a row whose S-day book equals base's row of the same signal day and
@@ -911,6 +914,7 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
                     and base_digest is not None and row.get('arm_digest') == base_digest):
                 base_books[(row.get('signal_date'), row.get('session_offset'))] = _book(row, parsed)
     kept, seen, market, conflicts = [], set(), {}, set()
+    excluded_by_prior_cutoff = 0
     for row in ledger:
         if row.get('context_identity') != context or row.get('status') != 'complete':
             continue
@@ -952,6 +956,9 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
         # A barely invested arm would have its piece multiplied by E_base/E_arm.
         thin = not base_exposure > 0 or arm_exposure < floor * base_exposure
         if row['row_kind'] in admitted and arm_id is not None and not thin:
+            if after_known_date is not None and known <= after_known_date:
+                excluded_by_prior_cutoff += 1
+                continue
             if exec_aware:
                 identical = bool(raw_exec_identical)
             else:
@@ -967,6 +974,8 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
     sessions = {arm['id']: {} for arm in arms}
     counted = {kind: 0 for kind in ROW_KINDS}
     counted['conflicting_signal_days'] = len(conflicts)
+    if after_known_date is not None:
+        counted['excluded_by_prior_evidence_through'] = excluded_by_prior_cutoff
     admitted_exit_windows = []
     for kind, arm_id, day, known, offset, value, piece, identical, row_exit_window in kept:
         if kind == ROW_CUTOVER_WARM_START and day not in allowed_warm:
@@ -1074,7 +1083,26 @@ def select_arm(policy, arms, ledger, *, identity, context, signal_date, envelope
 def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, window, half_life, lag,
                unavailable_arms=None):
     exec_aware = config.get('reward') == REWARD_EXECUTION_AWARE
-    series, any_rows, counted = _v3_series(config, arms, ledger, context=context, signal_date=signal_date)
+    unavailable = {k: str(v) for k, v in (unavailable_arms or {}).items() if k != 'base'}
+    prior_cfg = config.get('prior')
+    after_known_date = None
+    if prior_cfg is not None:
+        reward_matches = (prior_cfg['reward'] == config['reward'])
+        evidence_through = prior_cfg['evidence_through']
+        evidence_through_ok = (evidence_through < signal_date)
+        prior_global_ok = bool(reward_matches and evidence_through_ok)
+        prior_arms_map = prior_cfg['arms'] if prior_global_ok else {}
+        if prior_global_ok and any(
+            arm['id'] != 'base' and arm['id'] not in unavailable and arm['definition_digest'] in prior_arms_map
+            for arm in arms
+        ):
+            # SPEC §10 #2: when merging with a matched ten-year prior, exclude live & warm rows
+            # with known_date <= evidence_through so the same sessions are never counted twice.
+            after_known_date = evidence_through
+    series, any_rows, counted = _v3_series(
+        config, arms, ledger, context=context, signal_date=signal_date,
+        after_known_date=after_known_date,
+    )
     if exec_aware:
         exit_window = counted.get('max_exit_window')
         if exit_window is None:
@@ -1084,7 +1112,6 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
     else:
         lag = config['hac_lag_sessions']
         overlap_sessions = 1
-    unavailable = {k: str(v) for k, v in (unavailable_arms or {}).items() if k != 'base'}
     # Per challenger, over the sessions the statistic reads: how many are base's book.
     # Without a matched prior, an arm that is base's book in every session has no edge to
     # test, so it is no candidate and does not widen the family-wise critical value (an arm
@@ -1107,7 +1134,6 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         evidence.update(exit_window=exit_window, overlap_sessions=overlap_sessions)
     if unavailable:
         evidence['unavailable_arms'] = dict(sorted(unavailable.items()))
-    prior_cfg = config.get('prior')
     if prior_cfg is None:
         challengers = [arm for arm in arms
                        if arm['id'] != 'base' and arm['id'] not in unavailable
@@ -1146,13 +1172,8 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
             return chosen('base', 'tied_paired_edge', statistics)
         return chosen(leaders[0], 'learned_policy', statistics)
 
-    # Prior path (SPEC §4.1 & §8 #1, #4, #5, #9): fail-closed on reward, evidence_through, or digest mismatch.
-    reward_matches = (prior_cfg['reward'] == config['reward'])
-    evidence_through = prior_cfg['evidence_through']
-    evidence_through_ok = (evidence_through < signal_date)
-    prior_global_ok = bool(reward_matches and evidence_through_ok)
+    # Prior path (SPEC §4.1, §8 #1/#4/#5/#9, §10 #2): fail-closed on reward, evidence_through, or digest mismatch.
     eq_sessions = int(prior_cfg['equivalent_sessions'])
-    prior_arms_map = prior_cfg['arms'] if prior_global_ok else {}
 
     # Available non-base arms with a matched prior stay candidates even if all live days were identical_to_base (F1).
     def _is_prior_candidate(arm):

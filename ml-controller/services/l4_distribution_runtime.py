@@ -172,13 +172,12 @@ def choose_opb(policy, ledger, identity, signal_date):
     return policies[selected], {**evidence,'status':'learned_policy','arm_id':selected}
 
 
-def validate_opb_policy(policy, identity, signal_date, *, ensemble=None,
-                        source_calibration_checksum=None, variant=None):
+def validate_opb_policy(policy, identity, signal_date, *, ensemble=None):
     """Release-time validation for either policy shape; reads no rewards.
 
-    When `opb.score_weighting_calibrations` is present (SPEC §8 #6 / CR r1 F2),
-    requires `ensemble` (or explicit `source_calibration_checksum` and `variant`)
-    and fails closed if any calibration's roster, variant, or source checksum disagrees.
+    When `opb.score_weighting_calibrations` is present (SPEC §8 #6 / CR r2 N2),
+    requires the live `ensemble` matching `policy['artifact']` and fails closed if any
+    calibration's roster, variant, or source checksum disagrees.
     """
     if not is_v2(policy):
         choose_opb(policy, [], identity, signal_date)
@@ -194,18 +193,21 @@ def validate_opb_policy(policy, identity, signal_date, *, ensemble=None,
         artifact = policy.get('artifact')
         if artifact is not None and not is_r33_bundle(artifact):
             raise ValueError('l4_distribution_opb_v3_score_weighting_requires_r33')
-        if ensemble is not None:
-            if artifact is not None and ensemble.get('payload_checksum') != (artifact.get('model') or {}).get('ensemble_payload_checksum'):
-                raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_mismatch')
-            exp_source = (ensemble.get('source_bundle') or {}).get('source_calibration_checksum')
-            exp_variant = ensemble.get('variant')
-            exp_roster = list(ensemble.get('model_order') or ())
-        elif source_calibration_checksum is not None and variant is not None:
-            exp_source = source_calibration_checksum
-            exp_variant = variant
-            exp_roster = list(((artifact or {}).get('model') or {}).get('model_order') or ())
-        else:
+        if not isinstance(ensemble, dict):
             raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_required')
+        if artifact is not None:
+            model = artifact.get('model') or {}
+            l3_id = artifact.get('l3_identity') or {}
+            if (ensemble.get('payload_checksum') != model.get('ensemble_payload_checksum')
+                    or ensemble.get('artifact_id') != l3_id.get('artifact_id')
+                    or ensemble.get('cohort_id') != l3_id.get('cohort_id')
+                    or ensemble.get('base_artifact_set_checksum') != l3_id.get('base_artifact_set_checksum')
+                    or list(ensemble.get('model_order') or ()) != list(model.get('model_order') or ())
+                    or (ensemble.get('serving_calibration') or {}).get('payload_checksum') != model.get('calibration_checksum')):
+                raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_mismatch')
+        exp_source = (ensemble.get('source_bundle') or {}).get('source_calibration_checksum')
+        exp_variant = ensemble.get('variant')
+        exp_roster = list(ensemble.get('model_order') or ())
         if not exp_roster or not exp_source or not exp_variant:
             raise ValueError('l4_distribution_opb_v3_score_weighting_ensemble_required')
         check_score_weighting_calibrations_against_ensemble(

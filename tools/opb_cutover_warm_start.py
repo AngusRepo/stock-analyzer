@@ -135,7 +135,12 @@ def main(argv=None):
     if not args.write:
         clients['learning'] = DryRunLearning(clients['learning'])
     bucket = storage.Client().bucket(os.environ.get('GCS_BUCKET_NAME', 'stockvision-models'))
-    inputs = load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query)
+    schemes = sorted({
+        arm['score_weighting'] for arm in (live.get('opb') or {}).get('arms') or ()
+        if isinstance(arm, dict) and arm.get('score_weighting')
+    })
+    inputs = load_warm_inputs(bundle, bucket=bucket, ops_query=clients['ops'].query,
+                              score_weighting_schemes=schemes)
     oof_days = inputs['oof_days']
     if args.dates:
         plans = [d.strip() for d in str(args.dates).split(',') if d.strip()]

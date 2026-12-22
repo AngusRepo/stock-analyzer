@@ -823,19 +823,24 @@ def main():
         })
         sw_receipt = None
         sw_ensemble = None
-        sw_source_cs = None
-        sw_variant = None
+        needs_sw_verify = (args.r33_bundle is not None or 'score_weighting_calibrations' in opb or bool(declared_schemes))
+        if needs_sw_verify:
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+            from services.l4_opb_cutover_warm_start import live_ensemble, verify_live_bundle_bytes
+            l3_id = ((base_merged.get('l4Distribution') or {}).get('artifact') or {}).get('l3_identity') or {}
+            sw_ensemble = live_ensemble(client_proxy_for_domain(D1DataDomain.LEARNING).query, l3_id)
         if args.r33_bundle is not None:
             from google.cloud import storage
-            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
             from services.r33_crossfit_serving import build_score_weighting_calibrations_from_bundle
             schemes_to_fit = sorted(set(declared_schemes) | set((opb.get('score_weighting_calibrations') or {}).keys()))
             if not schemes_to_fit:
                 raise SystemExit('--r33-bundle requires at least one score_weighting arm or calibration scheme in --opb-file')
             gcs_bucket = storage.Client().bucket(args.r33_bucket)
             bundle_path = Path(args.r33_bundle)
-            bundle_obj = (json.loads(bundle_path.read_bytes()) if bundle_path.is_file()
-                          else json.loads(gcs_bucket.blob(args.r33_bundle).download_as_bytes()))
+            bundle_raw = (bundle_path.read_bytes() if bundle_path.is_file()
+                          else gcs_bucket.blob(args.r33_bundle).download_as_bytes())
+            # Fail closed unless the supplied bundle's exact bytes & identity match live_ensemble['source_bundle'] (CR r2 N2).
+            bundle_obj = verify_live_bundle_bytes(bundle_raw, sw_ensemble)
             fitted_cals, sw_receipt = build_score_weighting_calibrations_from_bundle(
                 bundle_obj, schemes=schemes_to_fit, bucket=gcs_bucket,
                 ops_query=client_proxy_for_domain(D1DataDomain.OPS).query)
@@ -844,19 +849,11 @@ def main():
                     raise RuntimeError('prepare_opb_score_weighting_calibrations_mismatch_rebuilt')
             else:
                 opb['score_weighting_calibrations'] = fitted_cals
-            sw_source_cs = sw_receipt['source_calibration_checksum']
-            sw_variant = sw_receipt['variant']
             save(out, 'score-weighting-receipt.json', sw_receipt)
-        elif 'score_weighting_calibrations' in opb:
-            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
-            from services.l4_opb_cutover_warm_start import live_ensemble
-            l3_id = ((base_merged.get('l4Distribution') or {}).get('artifact') or {}).get('l3_identity') or {}
-            sw_ensemble = live_ensemble(client_proxy_for_domain(D1DataDomain.LEARNING).query, l3_id)
         packet = prepare_policy_opb_packet(
             raw_config=base_raw, merged_config=base_merged, risk_config=base_risk, opb=opb,
             engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference,
-            ensemble=sw_ensemble, source_calibration_checksum=sw_source_cs, variant=sw_variant,
-            score_weighting_calibrations_receipt=sw_receipt)
+            ensemble=sw_ensemble, score_weighting_calibrations_receipt=sw_receipt)
         if previous is None and (read('trading:config') != raw or read('trading:risk_config') != risk):
             raise RuntimeError('configuration_changed_during_prepare')
         packet['controller_source_sha'] = release['source_sha']
@@ -1088,10 +1085,24 @@ def main():
     # A step writes only trading/risk config (or ml:adaptive_params for adaptive-meta links); everything else the target grant pins (sources, native
     # owner, Worker variables) must already be live, or the KV writes below land and the readback
     # check fails after them (e.g. a Worker variable the release retires is still deployed).
+    target_config = grants[target - 1]['configuration'] if target else source_config
     pinned_before_write(
-        grants[target - 1]['configuration'] if target else source_config,
+        target_config,
         include_adaptive=('ml:adaptive_params' in active_keys),
     )
+    target_l4 = (target_config.get('trading_config') or {}).get('l4Distribution') or {}
+    target_sw_cals = (target_l4.get('opb') or {}).get('score_weighting_calibrations')
+    if target_sw_cals is not None:
+        from services.l4_opb_cutover_warm_start import live_ensemble
+        from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
+        target_l3_id = (target_l4.get('artifact') or {}).get('l3_identity') or {}
+        target_ens = live_ensemble(client_for_domain('learning').query, target_l3_id)
+        check_score_weighting_calibrations_against_ensemble(
+            target_sw_cals,
+            model_order=list(target_ens.get('model_order') or ()),
+            source_calibration_checksum=(target_ens.get('source_bundle') or {}).get('source_calibration_checksum'),
+            variant=target_ens.get('variant'),
+        )
     plan = {'mode': 'execute' if args.execute else 'dry_run', 'from': label(start), 'to': label(target),
             'writes': [{'key': key, 'from_checksum': digest(frm), 'to_checksum': digest(to)} for key, frm, to in pending],
             'controller_source': release['source_sha'],

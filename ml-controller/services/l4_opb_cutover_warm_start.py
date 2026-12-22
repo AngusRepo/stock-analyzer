@@ -1024,12 +1024,11 @@ def live_ensemble(learning_query, l3_identity):
     return ensemble
 
 
-def live_bundle(ensemble, *, bucket):
-    """The sealed monthly bundle the ensemble was built from, byte-checked against the ensemble."""
+def verify_live_bundle_bytes(raw, ensemble):
+    """Verify raw bundle bytes against the live R33 ensemble's sealed source_bundle (sha256 + identity)."""
     import hashlib
     import json
     source = ensemble['source_bundle']
-    raw = bucket.blob(source['path']).download_as_bytes()
     if hashlib.sha256(raw).hexdigest() != source['sha256']:
         raise ValueError('l4_opb_warm_start_bundle_checksum_mismatch')
     bundle = json.loads(raw)
@@ -1037,6 +1036,12 @@ def live_bundle(ensemble, *, bucket):
             or (bundle.get('calibration') or {}).get('payload_checksum') != source['source_calibration_checksum']):
         raise ValueError('l4_opb_warm_start_bundle_identity_mismatch')
     return bundle
+
+
+def live_bundle(ensemble, *, bucket):
+    """The sealed monthly bundle the ensemble was built from, byte-checked against the ensemble."""
+    raw = bucket.blob(ensemble['source_bundle']['path']).download_as_bytes()
+    return verify_live_bundle_bytes(raw, ensemble)
 
 
 def _cutover_plan_with_digests(paper_query, l3_identity, *, through, scan_days, cover_days=None):

@@ -50,7 +50,12 @@ from services.l4_opb_selection import (
     validate_arms,
     validate_prior,
 )
-from services.l4_policy_activation import next_opb_policy
+from services.l4_policy_activation import (
+    expected_configuration,
+    next_opb_policy,
+    opb_change_document,
+    validate_activation_chain,
+)
 from services.l4_release_packet import prepare_policy_opb_packet
 from services.r33_calibration_job import POOL_SOURCE, fit_calibration, pool_score_table
 from services.r33_crossfit_serving import (
@@ -331,9 +336,33 @@ def _make_ledger_rows(policy, l3_identity, *, arm_deltas: dict[str, list[float]]
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 1 (+ §8 #10 / F9): No prior, no new keys => byte-identical to PR #717 golden
-# (covers BOTH cold_start_base AND learned_policy; kills M1 mutation!)
+# SPEC §4.3 Test 1 (+ §8 #10 / F9 / CR r2 N1): No prior, no new keys => byte-identical to PR #717 golden
+# (covers BOTH cold_start_base AND learned_policy; kills M1 mutation; cross-platform solver gap safe!)
 # ---------------------------------------------------------------------------
+_PROOF_FLOAT_KEYS = ('absolute_objective_gap', 'global_utility_upper_bound', 'objective_utility')
+
+
+def _assert_matches_717_golden(actual_plan: dict, golden_plan: dict) -> None:
+    """Compare against PR #717 golden: verify plan_id integrity + proof float tolerance, then
+    compare EVERY remaining field byte-for-byte (Mac vs Linux solver gap can differ by ~1e-21)."""
+    assert actual_plan['plan_id'] == digest({k: v for k, v in actual_plan.items() if k != 'plan_id'})
+    assert actual_plan['proof']['within_tolerance'] is True
+    for fk in _PROOF_FLOAT_KEYS:
+        assert math.isclose(
+            float(actual_plan['proof'][fk]), float(golden_plan['proof'][fk]),
+            rel_tol=1e-12, abs_tol=1e-12,
+        ), f'proof.{fk} mismatch: actual={actual_plan["proof"][fk]} golden={golden_plan["proof"][fk]}'
+
+    def _strip(plan: dict) -> dict:
+        out = {k: deepcopy(v) for k, v in plan.items() if k != 'plan_id'}
+        out['proof'] = {k: v for k, v in out['proof'].items() if k not in _PROOF_FLOAT_KEYS}
+        return out
+
+    assert json.dumps(_strip(actual_plan), sort_keys=True, separators=(',', ':')) == json.dumps(
+        _strip(golden_plan), sort_keys=True, separators=(',', ':')
+    )
+
+
 def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
     monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-c2a2db0b'})
     golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))
@@ -361,9 +390,7 @@ def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
     assert 'score_weighting' not in plan_cold['r33_projection']
     for arm_stat in plan_cold['opb']['arm_statistics'].values():
         assert 'prior' not in arm_stat and 'live' not in arm_stat and 'posterior' not in arm_stat
-    assert json.dumps(plan_cold, sort_keys=True, separators=(',', ':')) == json.dumps(
-        golden['cold_start_base'], sort_keys=True, separators=(',', ':')
-    )
+    _assert_matches_717_golden(plan_cold, golden['cold_start_base'])
     assert plan_cold['opb']['status'] == 'cold_start_base'
     assert plan_cold['opb']['arm_id'] == 'base'
 
@@ -376,9 +403,7 @@ def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
     plan_learned = out_learned[0]['_l4_portfolio_plan']
     assert plan_learned['opb']['status'] == 'learned_policy'
     assert plan_learned['opb']['arm_id'] == 'ra_3p5'
-    assert json.dumps(plan_learned, sort_keys=True, separators=(',', ':')) == json.dumps(
-        golden['learned_policy'], sort_keys=True, separators=(',', ':')
-    )
+    _assert_matches_717_golden(plan_learned, golden['learned_policy'])
 
 
 # ---------------------------------------------------------------------------
@@ -860,11 +885,24 @@ def test_f2_f6_cutover_and_prepare_opb_block_stale_calibration_and_fit_receipt(m
         risk_config={'position': {'maxPerSector': 2}},
         opb={**opb_in, 'score_weighting_calibrations': cals},
         engineering_receipt={'ok': True}, source_reference='test-f6',
-        source_calibration_checksum=sw_receipt['source_calibration_checksum'],
-        variant=sw_receipt['variant'],
+        ensemble=ens2,
         score_weighting_calibrations_receipt=sw_receipt,
     )
     assert pkt['score_weighting_calibrations_receipt']['source_calibration_checksum'] == src2['payload_checksum']
+    # Passing stale ens1 against policy bound to ens2 MUST fail closed!
+    with pytest.raises(ValueError, match='opb_change_score_weighting_ensemble_mismatch'):
+        prepare_policy_opb_packet(
+            raw_config={'l4Distribution': deepcopy(q)}, merged_config={'l4Distribution': deepcopy(q)},
+            risk_config={'position': {'maxPerSector': 2}},
+            opb={**opb_in, 'score_weighting_calibrations': {'family_equal': fam1}},
+            engineering_receipt={'ok': True}, source_reference='test-n2-wrong-ens',
+            ensemble=ens1,
+        )
+    # Unverified self-asserted source_calibration_checksum/variant bypass MUST NOT exist (CR r2 N2).
+    with pytest.raises(TypeError):
+        next_opb_policy(q, {**opb_in, 'score_weighting_calibrations': {'family_equal': fam1}},
+                        source_calibration_checksum=fam1['inputs']['source_calibration_checksum'],
+                        variant='mean_z')
 
     # F2 end-to-end: real r33_switch.prepare MUST block cutover when live OPB carries stale calibration
     # and MUST succeed when refreshed score_weighting_calibrations matching the new serving_table are passed.
@@ -1182,3 +1220,329 @@ def test_9_downstream_ehat_consistent_extreme_vol_and_pipeline_node_recommend_ki
         assert ev2['weight_semantic'] == 'r33_family_equal_weight_denominator_roster'
         assert math.isclose(ev2['weights']['GNN'], 0.25, rel_tol=1e-6)
         assert ev2['signal_status'] == ('market_hold' if ev2['signal'] == 'HOLD' else 'qualified')
+
+
+# ---------------------------------------------------------------------------
+# CR r2 N2 (SPEC §8 #6): prepare-opb --r33-bundle & activation reapply MUST verify against live L3!
+# ---------------------------------------------------------------------------
+def test_n2_prepare_opb_cli_and_activation_reapply_reject_wrong_bundle_and_stale_source(monkeypatch, tmp_path, capsys):
+    import hashlib
+    import types
+    import activate_l4_policy
+    from services import r33_cutover
+
+    # Build two distinct cohorts with identical roster: OLD (2026-12) and LIVE NEW (2027-01).
+    oof1, pool1 = _make_oof_and_pool(n_days=25)
+    src1 = fit_calibration(oof=oof1, pool_by_date=pool1, round_trip_cost=0.004,
+                           inputs={'manifest_checksum': '1' * 64}, models=MODELS_9, variant='mean_z')
+    serving1 = build_serving_table(source=src1, oof=oof1, pool_by_date=pool1, estimator=HINGE_ESTIMATOR)
+    fam1 = build_score_weighting_hinge(source=src1, oof=oof1, pool_by_date=pool1, score_weighting='family_equal')
+    bundle1_obj = {
+        'cohort_id': '2026-12', 'manifest_checksum': '1' * 64,
+        'calibration': {'payload_checksum': src1['payload_checksum']},
+    }
+    bundle1_raw = json.dumps(bundle1_obj, sort_keys=True).encode('utf-8')
+    bundle1_path = tmp_path / 'old_bundle.json'
+    bundle1_path.write_bytes(bundle1_raw)
+
+    oof2, pool2 = _make_oof_and_pool(n_days=24)
+    src2 = fit_calibration(oof=oof2, pool_by_date=pool2, round_trip_cost=0.004,
+                           inputs={'manifest_checksum': '2' * 64}, models=MODELS_9, variant='mean_z')
+    serving2 = build_serving_table(source=src2, oof=oof2, pool_by_date=pool2, estimator=HINGE_ESTIMATOR)
+    fam2 = build_score_weighting_hinge(source=src2, oof=oof2, pool_by_date=pool2, score_weighting='family_equal')
+    bundle2_obj = {
+        'cohort_id': '2027-01', 'manifest_checksum': '2' * 64,
+        'calibration': {'payload_checksum': src2['payload_checksum']},
+    }
+    bundle2_raw = json.dumps(bundle2_obj, sort_keys=True).encode('utf-8')
+    bundle2_path = tmp_path / 'new_bundle.json'
+    bundle2_path.write_bytes(bundle2_raw)
+    bundle2_tampered_path = tmp_path / 'tampered_bundle.json'
+    bundle2_tampered_path.write_bytes(bundle2_raw + b' ')
+
+    base_artifacts = {m: {'artifact_id': f'{m}:v1', 'version': 'v1', 'checksum': checksum({'m': m})} for m in MODELS_9}
+    ens2 = build_ensemble(
+        cohort_id='2027-01',
+        base_artifacts=base_artifacts,
+        source_bundle={
+            'path': 'r33/monthly_candidates/2027-01/bundle.json',
+            'sha256': hashlib.sha256(bundle2_raw).hexdigest(),
+            'manifest_checksum': '2' * 64,
+            'oof_checks_checksum': 'c' * 64,
+            'source_calibration_checksum': src2['payload_checksum'],
+        },
+        serving_calibration=serving2,
+        validation={'decision': 'PASS', 'oof_checks_status': 'pass', 'pit_certified': True, 'pit_certification_sha256': 'd' * 64},
+    )
+    l3_2 = {
+        'schema_version': 'paired-nav-formal-ml-baseline-v1',
+        'artifact_id': ens2['artifact_id'], 'cohort_id': ens2['cohort_id'],
+        'payload_checksum': ens2['payload_checksum'], 'base_artifact_set_checksum': ens2['base_artifact_set_checksum'],
+    }
+    rel2_raw = l3_equal_weight_bundle.build_bundle(l3_identity=l3_2, ensemble=ens2, training_label_known_max='2026-11-30')
+    rel2 = prepare_paper_release(rel2_raw, {
+        'schema_version': 'l4-paper-acceptance-v1', 'acceptance_mode': 'paper_experiment',
+        'efficacy_status': 'unproven', 'model_checksum': rel2_raw['model_checksum'],
+        'l3_identity_checksum': digest(l3_2), 'feature_schema': rel2_raw['feature_schema'],
+        'checks': {k: True for k in ACCEPTANCE_CHECKS}, 'source_evidence_checksum': 'e' * 64,
+        'experiment_authorization': {'scope': 'paper', 'approved': True, 'source_reference': 'n2', 'model_checksum': rel2_raw['model_checksum']},
+    }, signal_date=DAY)
+    pred2, snap2 = _make_predictions_and_pool(ens2, l3_2)
+    base_pol = _make_runtime_policy(rel2, l3_2, pred2, snap2, arms=[{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}])
+    live_l4 = {k: v for k, v in base_pol.items() if k != 'runtime'}
+    live_l4['opb']['market_proxy'] = '0050'
+    live_l4['opb']['migration'] = {'source_policy_identity': 'a' * 64}
+    live_l4['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(live_l4, l3_2)
+    live_trading = {'l4Distribution': live_l4}
+    live_risk = {'position': {'maxPerSector': 2}}
+    opb_base = {k: v for k, v in live_l4['opb'].items() if k not in ('approved_policy_identity', 'migration')}
+    opb_no_cals = {**opb_base, 'arms': [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}]}
+    opb_no_cals_file = tmp_path / 'opb_no_cals.json'
+    opb_no_cals_file.write_text(json.dumps(opb_no_cals), encoding='utf-8')
+    opb_stale_file = tmp_path / 'opb_stale.json'
+    opb_stale_file.write_text(json.dumps({**opb_base, 'score_weighting_calibrations': {'family_equal': fam1}}), encoding='utf-8')
+    opb_fresh_file = tmp_path / 'opb_fresh.json'
+    opb_fresh_file.write_text(json.dumps({**opb_base, 'score_weighting_calibrations': {'family_equal': fam2}}), encoding='utf-8')
+    receipt_file = tmp_path / 'eng_receipt.json'
+    receipt_file.write_text(json.dumps({'ok': True}), encoding='utf-8')
+
+    # Wire local-only stubs for tools/activate_l4_policy.py (ZERO cloud/prod calls).
+    kv_store = {'trading:config': deepcopy(live_trading), 'trading:risk_config': deepcopy(live_risk)}
+    fake_rc = types.SimpleNamespace(
+        load_environment=lambda: {'source_sha': 'abc1234'},
+        kv_get=lambda key: {'http_status': 200, 'body': deepcopy(kv_store[key])},
+        request=lambda *a, **kw: {'http_status': 200, 'body': {}},
+        gc=lambda *a, **kw: '[]',
+    )
+    monkeypatch.setitem(sys.modules, 'runtime_context', fake_rc)
+    monkeypatch.setenv('STOCKVISION_WORKER_URL', 'http://localhost:8787')
+    monkeypatch.setenv('STOCKVISION_AUTH_TOKEN', 'local-test')
+    monkeypatch.setattr('services.worker_config_client.load_active_trading_config', lambda: deepcopy(live_trading))
+    ens2_row = {'payload_json': json.dumps(ens2), 'payload_checksum': ens2['payload_checksum']}
+    fake_domains = {
+        'learning': types.SimpleNamespace(query=lambda sql, params: [ens2_row]),
+        'ops': types.SimpleNamespace(query=lambda sql, params: []),
+    }
+    monkeypatch.setattr(
+        'services.d1_domain_client.client_proxy_for_domain',
+        lambda dom: fake_domains[dom.value if hasattr(dom, 'value') else str(dom)],
+    )
+    storage_mod = types.SimpleNamespace(Client=lambda: types.SimpleNamespace(bucket=lambda name: object()))
+    import google.cloud
+    monkeypatch.setitem(sys.modules, 'google.cloud.storage', storage_mod)
+    monkeypatch.setattr(google.cloud, 'storage', storage_mod, raising=False)
+    monkeypatch.setattr(
+        r33_crossfit_serving, 'load_bundle_inputs',
+        lambda bundle, **kw: (src1, oof1, pool1) if bundle['cohort_id'] == '2026-12' else (src2, oof2, pool2),
+    )
+
+    def _run_prepare_opb(out_dir, opb_path, extra_args=()):
+        argv = [
+            'prepare-opb', '--workspace-root', str(ROOT), '--out', str(out_dir), '--opb-file', str(opb_path),
+            '--engineering-receipt', str(receipt_file), '--source-reference', 'test-n2',
+            *extra_args,
+        ]
+        monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', *argv])
+        activate_l4_policy.main()
+
+    # N2-1: Live is NEW L3 (2027-01), operator passes OLD cohort bundle (2026-12) via --r33-bundle -> MUST FAIL CLOSED!
+    with pytest.raises(ValueError, match='l4_opb_warm_start_bundle_checksum_mismatch'):
+        _run_prepare_opb(tmp_path / 'out_old_bundle', opb_no_cals_file, ['--r33-bundle', str(bundle1_path)])
+
+    # N2-2: Tampered bundle bytes (even matching cohort/manifest/cal fields) -> MUST FAIL CLOSED on sha256!
+    with pytest.raises(ValueError, match='l4_opb_warm_start_bundle_checksum_mismatch'):
+        _run_prepare_opb(tmp_path / 'out_tampered', opb_no_cals_file, ['--r33-bundle', str(bundle2_tampered_path)])
+
+    # N2-3: Live is NEW L3 (2027-01), operator passes matching NEW bundle -> PASSES!
+    # (Note: v3 -> v3 changes optional field `score_weighting_calibrations`, not arms+optional simultaneously.)
+    opb_sw_only = {**opb_base, 'score_weighting_calibrations': {'family_equal': fam2}}
+    opb_sw_only_file = tmp_path / 'opb_sw_only.json'
+    opb_sw_only_file.write_text(json.dumps(opb_sw_only), encoding='utf-8')
+    out_ok = tmp_path / 'out_ok'
+    _run_prepare_opb(out_ok, opb_sw_only_file, ['--r33-bundle', str(bundle2_path)])
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out['status'] == 'prepared_locally'
+    chain_ok = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert chain_ok[0]['activation']['score_weighting_source'] == {
+        'ensemble_payload_checksum': ens2['payload_checksum'],
+        'source_calibration_checksum': src2['payload_checksum'],
+        'variant': 'mean_z',
+    }
+    assert (out_ok / 'score-weighting-receipt.json').is_file()
+
+    # N2-4: Without --r33-bundle, stale fam1 in --opb-file -> MUST FAIL CLOSED against live_ensemble!
+    with pytest.raises(ValueError, match='score_weighting_source_mismatch:family_equal'):
+        _run_prepare_opb(tmp_path / 'out_stale', opb_stale_file)
+
+    # N2-5: Without --r33-bundle, fresh fam2 in --opb-file -> PASSES against live_ensemble!
+    out_fresh = tmp_path / 'out_fresh'
+    _run_prepare_opb(out_fresh, opb_fresh_file)
+    assert json.loads(capsys.readouterr().out)['status'] == 'prepared_locally'
+
+    # N2-6: Activation document re-application MUST verify against live ensemble/cutover_evidence, NEVER trust self-claimed values!
+    valid_act, next_trading = opb_change_document(
+        live_trading, opb=opb_sw_only, engineering_receipt_checksum='e' * 64,
+        source_reference='test-n2', ensemble=ens2,
+    )
+    state2 = {'trading_config': deepcopy(live_trading), 'risk_config': deepcopy(live_risk)}
+    cutover_ev2 = {
+        'ensemble': {'artifact_id': ens2['artifact_id'], 'payload_checksum': ens2['payload_checksum']},
+        'calibration': {
+            'source_payload_checksum': src2['payload_checksum'],
+            'serving_table_checksum': serving2['payload_checksum'],
+        },
+    }
+    # Without live ensemble or cutover_evidence -> MUST fail closed!
+    with pytest.raises(ValueError, match='opb_change_score_weighting_source_unverified'):
+        expected_configuration(state2, valid_act)
+    # With live ensemble or cutover_evidence -> PASSES!
+    assert expected_configuration(state2, valid_act, ensemble=ens2) == (next_trading, live_risk)
+    assert expected_configuration(state2, valid_act, cutover_evidence=cutover_ev2) == (next_trading, live_risk)
+
+    # Forged activation document with stale fam1 + forged score_weighting_source claiming ens2's payload_checksum + OLD S1:
+    forged_opb = {**opb_base, 'score_weighting_calibrations': {'family_equal': fam1}}
+    forged_l4 = deepcopy(live_l4)
+    forged_l4['opb'] = {**deepcopy(forged_opb), 'migration': deepcopy(live_l4['opb']['migration'])}
+    forged_l4['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(forged_l4, l3_2)
+    forged_act = {
+        **deepcopy(valid_act),
+        'opb': forged_opb,
+        'next_policy_checksum': digest(forged_l4),
+        'next_policy_identity': forged_l4['opb']['approved_policy_identity'],
+        'score_weighting_source': {
+            'ensemble_payload_checksum': ens2['payload_checksum'],
+            'source_calibration_checksum': src1['payload_checksum'],
+            'variant': 'mean_z',
+        },
+    }
+    with pytest.raises(ValueError, match='opb_change_score_weighting_source_unverified'):
+        expected_configuration(state2, forged_act)
+    with pytest.raises(ValueError, match='score_weighting_source_mismatch:family_equal'):
+        expected_configuration(state2, forged_act, ensemble=ens2)
+    with pytest.raises(ValueError, match='opb_change_score_weighting_ensemble_mismatch'):
+        expected_configuration(state2, forged_act, cutover_evidence=cutover_ev2)
+    before2 = {'trading_config': deepcopy(live_trading), 'risk_config': deepcopy(live_risk),
+               'native_execution_policy': {'variables': {'LIVE_EXECUTION_CLIENT_ENABLED': '0', 'LIVE_EXECUTION_SUBMIT_GUARD_ENABLED': '0'}}}
+    after_forged = {**deepcopy(before2), 'trading_config': {'l4Distribution': forged_l4}}
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before2, after_forged, [forged_act], ensemble=ens2)
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before2, after_forged, [forged_act], cutover_evidence=cutover_ev2)
+
+    # N2-7: r33_cutover.verify_serving MUST check approval's OPB score_weighting_calibrations (post-cutover P1/P2 grant),
+    # not just admission's cutover-time OPB block!
+    fake_ev_full = {
+        'ensemble': {'artifact_id': ens2['artifact_id'], 'payload_checksum': ens2['payload_checksum']},
+        'artifacts': ens2['base_artifacts'],
+        'base_artifact_set_checksum': ens2['base_artifact_set_checksum'],
+        'candidate_bundle': {
+            'cohort_id': ens2['cohort_id'],
+            'path': ens2['source_bundle']['path'],
+            'sha256': ens2['source_bundle']['sha256'],
+            'manifest_checksum': ens2['source_bundle']['manifest_checksum'],
+            'oof_checks_checksum': ens2['source_bundle']['oof_checks_checksum'],
+            'oof_checks_status': 'pass',
+            'pit_certified': True,
+        },
+        'calibration': {
+            'source_payload_checksum': src2['payload_checksum'],
+            'serving_table_checksum': serving2['payload_checksum'],
+            'serving_table_path': f"r33/monthly_candidates/{ens2['cohort_id']}/crossfit_serving_table.{HINGE_ESTIMATOR}.json",
+        },
+    }
+    admission2 = {'strategy_bundle': {'candidate_trading_config': deepcopy(live_trading)}}
+    approval_stale = {
+        'admission': admission2,
+        'approved_r33_cutover': fake_ev_full,
+        'configuration': {'trading_config': {'l4Distribution': forged_l4}},
+    }
+    approval_fresh = {
+        'admission': admission2,
+        'approved_r33_cutover': fake_ev_full,
+        'configuration': {'trading_config': deepcopy(next_trading)},
+    }
+    with pytest.raises(RuntimeError, match='r33_cutover_invalid:score_weighting_calibrations'):
+        r33_cutover.verify_serving(approval_stale, admission2, ens2)
+    r33_cutover.verify_serving(approval_fresh, admission2, ens2)
+
+
+# ---------------------------------------------------------------------------
+# SPEC §10 #2 (CR r2 suggestion): No double-counting prior & live/warm rows (known_date <= evidence_through excluded!)
+# ---------------------------------------------------------------------------
+def test_spec10_no_double_count_excludes_known_date_le_evidence_through():
+    ensemble, l3_identity, released, _ = _build_r33_fixture()
+    predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
+    arms = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
+    d_3p5 = digest({'risk_aversion': 3.5})
+
+    # Build a 30-day live ledger spanning known_date 2026-10-02 .. 2026-11-11 with strongly NEGATIVE deltas (-0.02).
+    prior_base = {
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'a' * 64,
+        'evidence_through': '2026-11-11',  # Exact last known_date of the 30-day live ledger!
+        'reward': REWARD_EXPOSURE_NORMALIZED,
+        'allocator_note': 'spec10-no-double-count',
+        'equivalent_sessions': 250,
+        'arms': {d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2000}},
+    }
+    pol_full_overlap = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=prior_base)
+    pol_full_overlap['opb']['cutover_warm_start'] = {'enabled': True, 'max_observations': 10}
+    pol_full_overlap['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(
+        pol_full_overlap, l3_identity,
+    )
+    rng = np.random.default_rng(1010)
+    n_days = 30
+    market = list(rng.normal(0.0, 0.01, n_days))
+    neg_deltas = list(-0.02 + rng.normal(0.0, 0.001, n_days))
+    ledger_30 = _make_ledger_rows(pol_full_overlap, l3_identity, arm_deltas={'ra_3p5': neg_deltas}, market=market)
+    assert max(r['known_date'] for r in ledger_30) == '2026-11-11'
+    # Mark first 5 days as cutover_warm_start so BOTH live and warm rows are tested!
+    warm_days = sorted({r['signal_date'] for r in ledger_30})[:5]
+    for r in ledger_30:
+        if r['signal_date'] in warm_days:
+            r['row_kind'] = ROW_CUTOVER_WARM_START
+
+    # Case A (exact CR r2 repro): evidence_through == last known_date -> ALL 30 live+warm days MUST be excluded!
+    _, opb_all_excl = select_arm(
+        pol_full_overlap, arm_policies(pol_full_overlap, ENVELOPE), ledger_30,
+        identity=pol_full_overlap['opb']['approved_policy_identity'],
+        context=context_identity(pol_full_overlap, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    assert opb_all_excl['arm_id'] == 'ra_3p5'
+    assert opb_all_excl['decision_reason'] == 'prior_only_edge'
+    assert opb_all_excl['arm_statistics']['ra_3p5']['live']['samples'] == 0
+    assert opb_all_excl['rows_counted']['excluded_by_prior_evidence_through'] == len(ledger_30)
+    assert opb_all_excl['rows_counted'][ROW_LIVE] == 0
+    assert opb_all_excl['rows_counted'][ROW_CUTOVER_WARM_START] == 0
+
+    # Case B (exact boundary mutation test: known_date == evidence_through MUST be excluded, > included!):
+    # Set evidence_through = '2026-10-11' (exact known_date of day index 9).
+    # Days with known_date <= '2026-10-11' (10 days, incl. warm rows + exact boundary '2026-10-11') carry huge -0.05;
+    # days with known_date > '2026-10-11' (20 days) carry positive +0.004!
+    boundary_date = '2026-10-11'
+    prior_mid = {**deepcopy(prior_base), 'evidence_through': boundary_date}
+    pol_mid = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=prior_mid)
+    pol_mid['opb']['cutover_warm_start'] = {'enabled': True, 'max_observations': 10}
+    pol_mid['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(pol_mid, l3_identity)
+    deltas_split = [-0.05 if i < 10 else 0.004 + float(rng.normal(0.0, 0.0005)) for i in range(n_days)]
+    # Make sure the exact boundary day (i=9 -> known_date == '2026-10-11') has a massive -1.0 spike
+    # so weakening `known <= after_known_date` to `known < after_known_date` IMMEDIATELY fails this test!
+    deltas_split[9] = -1.0
+    ledger_split = _make_ledger_rows(pol_mid, l3_identity, arm_deltas={'ra_3p5': deltas_split}, market=market)
+    assert ledger_split[9 * 2]['known_date'] == boundary_date
+    for r in ledger_split:
+        if r['known_date'] <= '2026-10-06' or r['known_date'] == boundary_date:
+            r['row_kind'] = ROW_CUTOVER_WARM_START
+    _, opb_mid = select_arm(
+        pol_mid, arm_policies(pol_mid, ENVELOPE), ledger_split,
+        identity=pol_mid['opb']['approved_policy_identity'],
+        context=context_identity(pol_mid, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    assert opb_mid['arm_id'] == 'ra_3p5'
+    assert opb_mid['decision_reason'] == 'posterior_edge'
+    st_mid = opb_mid['arm_statistics']['ra_3p5']
+    assert st_mid['live']['samples'] == 20  # strictly 20 days after 2026-10-11, NOT 21 and NOT 30!
+    assert st_mid['live']['mean'] > 0.002   # boundary -1.0 spike was strictly excluded!
+    assert opb_mid['rows_counted']['excluded_by_prior_evidence_through'] == 20  # 10 days x 2 arms
+    assert opb_mid['rows_counted'][ROW_CUTOVER_WARM_START] == 0
+    assert opb_mid['rows_counted'][ROW_LIVE] == 40  # 20 days x 2 arms

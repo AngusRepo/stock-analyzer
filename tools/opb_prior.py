@@ -13,13 +13,20 @@ SPEC §4.1 + §8 #1-#3 + §11 #2-#4 / CR r1 F5 / CR r3 F1:
   included `known_date` <= cutoff_date) in the prior payload.
 - `--append` rejects any overlapping, duplicate, or non-increasing dates (`min_date <= existing.evidence_through`)
   and fails closed if any arm has insufficient new sessions (never silently drops short-day arms while
-  advancing `evidence_through`).
+  advancing `evidence_through`), or if an arm is identical to base across the entire segment
+  (all diffs == 0, reported distinctly as `opb_prior_append_arm_identical_to_base_zero_diff`).
+- Minimum new trading days per arm before running `--append` is `lag + 3` (`lag + REGRESSION_PARAMETERS + 1`):
+  - `execution_aware_exposure_normalized_market_neutral_daily_v1` (H = 20 -> lag = 19): **>= 22 trading days**
+    per arm. Because a single calendar month often has only 18-21 trading days, wait until at least 22 matured
+    trading days have accumulated before running `--append` (un-appended days remain counted live without loss).
+  - `exposure_normalized_market_neutral_daily_v1` (H = 5 -> lag = 4): **>= 7 trading days** per arm.
 - Emits exact canonical evidence bytes to `--evidence-out` whose sha256 equals `evidence_sha256`
+  and whose top-level `arms`, `evidence_through`, `reward`, and `arm_reference_exposure_cap` match the prior
   for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
 - Derives Bartlett HAC `lag` strictly from the reward's holding window (NO default 4):
   - `exposure_normalized_market_neutral_daily_v1`: H = 5 -> lag = 4
   - `execution_aware_exposure_normalized_market_neutral_daily_v1`: H = exit_window (e.g. 20) -> lag = H - 1 (19)
-  Always reports the derived `hac_lag` and `holding_window`.
+  Always reports the derived `hac_lag`, `holding_window`, and `min_sessions_per_arm`.
 
 Usage:
   # Build initial prior from per-arm daily series JSON (or replay ledger rows JSON):
@@ -33,7 +40,8 @@ Usage:
     --out prior.json \
     --evidence-out prior-evidence.json
 
-  # Monthly prepare-opb: append matured daily diffs from the previous context into existing prior:
+  # Periodic prepare-opb (once >= 22 matured trading days have accumulated for H=20 exec-aware):
+  # append matured daily diffs from the previous context into existing prior:
   python3 tools/opb_prior.py build \
     --input prev_context_matured_rows.json \
     --policy opb_policy.json \
@@ -360,8 +368,11 @@ def build_prior(
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
+    min_sessions = use_lag + REGRESSION_PARAMETERS + 1
     arms_out: dict[str, dict[str, Any]] = {}
     short_arms: list[str] = []
+    zero_diff_arms: list[str] = []
+    zero_se_arms: list[str] = []
     evidence_input: dict[str, Any] = {
         'mode': 'build',
         'reward': reward,
@@ -379,7 +390,12 @@ def build_prior(
             continue
         est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
-            short_arms.append(f'{arm_digest}(n={len(deltas)},need>{use_lag + REGRESSION_PARAMETERS})')
+            if len(deltas) < min_sessions:
+                short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
+            elif all(float(d) == 0.0 for d in deltas):
+                zero_diff_arms.append(f'{arm_digest}(n={len(deltas)},all_zero_deltas)')
+            else:
+                zero_se_arms.append(f'{arm_digest}(n={len(deltas)},non_positive_hac_se)')
             continue
         arms_out[arm_digest] = est
         if clean_dates and (latest_date is None or clean_dates[-1] > latest_date):
@@ -392,9 +408,19 @@ def build_prior(
         }
     if short_arms:
         raise ValueError('opb_prior_build_insufficient_arm_sessions:' + ','.join(short_arms))
+    if zero_diff_arms:
+        raise ValueError('opb_prior_build_arm_identical_to_base_zero_diff:' + ','.join(zero_diff_arms))
+    if zero_se_arms:
+        raise ValueError('opb_prior_build_arm_zero_se:' + ','.join(zero_se_arms))
     if latest_date is None:
         raise ValueError('opb_prior_no_evidence')
-    evidence_payload = {'evidence': evidence_input, 'evidence_through': latest_date, 'arms': arms_out}
+    evidence_payload = {
+        'evidence': evidence_input,
+        'evidence_through': latest_date,
+        'reward': reward,
+        'arm_reference_exposure_cap': eref,
+        'arms': arms_out,
+    }
     evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
     prior = validate_prior({
         'schema': PRIOR_SCHEMA,
@@ -449,10 +475,13 @@ def append_to_prior(
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
+    min_sessions = use_lag + REGRESSION_PARAMETERS + 1
 
     merged_arms: dict[str, dict[str, Any]] = deepcopy(prev['arms'])
     appended_meta: dict[str, Any] = {}
     short_arms: list[str] = []
+    zero_diff_arms: list[str] = []
+    zero_se_arms: list[str] = []
     latest_date: str | None = None
     for arm_digest, (deltas, market, dates) in sorted(new_arm_series.items()):
         if base_digest is not None and arm_digest == base_digest:
@@ -464,7 +493,12 @@ def append_to_prior(
             raise ValueError('opb_prior_append_date_overlap')
         est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
-            short_arms.append(f'{arm_digest}(n={len(deltas)},need>{use_lag + REGRESSION_PARAMETERS})')
+            if len(deltas) < min_sessions:
+                short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
+            elif all(float(d) == 0.0 for d in deltas):
+                zero_diff_arms.append(f'{arm_digest}(n={len(deltas)},all_zero_deltas)')
+            else:
+                zero_se_arms.append(f'{arm_digest}(n={len(deltas)},non_positive_hac_se)')
             continue
         if latest_date is None or clean_dates[-1] > latest_date:
             latest_date = clean_dates[-1]
@@ -499,6 +533,10 @@ def append_to_prior(
 
     if short_arms:
         raise ValueError('opb_prior_append_insufficient_arm_sessions:' + ','.join(short_arms))
+    if zero_diff_arms:
+        raise ValueError('opb_prior_append_arm_identical_to_base_zero_diff:' + ','.join(zero_diff_arms))
+    if zero_se_arms:
+        raise ValueError('opb_prior_append_arm_zero_se:' + ','.join(zero_se_arms))
     if not appended_meta or latest_date is None:
         raise ValueError('opb_prior_append_empty')
 
@@ -534,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser('build', help='Build a new prior or append matured sessions to an existing one.')
     p_build.add_argument('--input', required=True, help='JSON file of ledger rows or {reward, arms: {digest: {deltas, market, dates}}}')
     p_build.add_argument('--policy', default=None, help='OPB v3 policy JSON (trading:config, l4Distribution, or opb block) providing min_exposure_ratio, arm_reference_exposure_cap, and reward')
-    p_build.add_argument('--append', default=None, help='Existing l4-opb-prior-v1 JSON to append matured diffs into')
+    p_build.add_argument('--append', default=None, help='Existing l4-opb-prior-v1 JSON to append matured diffs into (wait until >= lag+3 trading days per arm, e.g. >= 22 trading days for H=20 exec-aware)')
     p_build.add_argument('--reward', default=None, help='Reward semantic (required unless --append or --policy provides it)')
     p_build.add_argument('--arm-reference-exposure-cap', type=float, default=None, help='Reference exposure cap E_ref in (0, 1] (required unless --append or --policy provides it)')
     p_build.add_argument('--allocator-note', default=None, help='Allocator/run provenance note (required unless --append)')
@@ -649,6 +687,7 @@ def main(argv: list[str] | None = None) -> int:
         'min_exposure_ratio': eff_min_exposure,
         'holding_window': holding_window,
         'derived_hac_lag': derived_lag,
+        'min_sessions_per_arm': derived_lag + REGRESSION_PARAMETERS + 1,
         'cutoff_date': args.cutoff_date,
         'evidence_through': result['evidence_through'],
         'evidence_sha256': result['evidence_sha256'],

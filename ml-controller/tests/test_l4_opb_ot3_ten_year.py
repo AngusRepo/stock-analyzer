@@ -345,31 +345,97 @@ def _make_ledger_rows(policy, l3_identity, *, arm_deltas: dict[str, list[float]]
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 1 (+ §8 #10 / F9 / CR r2 N1): No prior, no new keys => byte-identical to PR #717 golden
-# (covers BOTH cold_start_base AND learned_policy; kills M1 mutation; cross-platform solver gap safe!)
+# SPEC §4.3 Test 1 (+ §8 #10 / F9 / CR r2 N1 / CR r4 F1): No prior, no new keys => matches PR #717 golden
+# (covers BOTH cold_start_base AND learned_policy; kills M1 mutation; cross-CPU float tolerant!)
 # ---------------------------------------------------------------------------
-_PROOF_FLOAT_KEYS = ('absolute_objective_gap', 'global_utility_upper_bound', 'objective_utility')
+_GOLDEN_FLOAT_REL_TOL = 1e-9
+_GOLDEN_FLOAT_ABS_TOL = 1e-12
+
+
+def _assert_recursive_golden_equal(actual, expected, *, path: str = '$') -> None:
+    """Recursively compare actual against golden: keys, strings, ints, bools, None exact;
+    floats compared with math.isclose(rel_tol=1e-9, abs_tol=1e-12) so cross-CPU ULP noise
+    in arm_statistics/proof never flakes while any behavioral change fails immediately."""
+    assert type(actual) is type(expected), (
+        f'{path}: type mismatch actual={type(actual).__name__}({actual!r}) '
+        f'expected={type(expected).__name__}({expected!r})'
+    )
+    if isinstance(actual, dict):
+        assert set(actual.keys()) == set(expected.keys()), (
+            f'{path}: keys mismatch extra={sorted(set(actual) - set(expected))} '
+            f'missing={sorted(set(expected) - set(actual))}'
+        )
+        for key in sorted(actual.keys()):
+            _assert_recursive_golden_equal(actual[key], expected[key], path=f'{path}.{key}')
+    elif isinstance(actual, list):
+        assert len(actual) == len(expected), f'{path}: list len actual={len(actual)} expected={len(expected)}'
+        for idx, (a_item, e_item) in enumerate(zip(actual, expected, strict=True)):
+            _assert_recursive_golden_equal(a_item, e_item, path=f'{path}[{idx}]')
+    elif isinstance(actual, float):
+        assert math.isfinite(actual) and math.isfinite(expected), (
+            f'{path}: non-finite float actual={actual!r} expected={expected!r}'
+        )
+        assert math.isclose(actual, expected, rel_tol=_GOLDEN_FLOAT_REL_TOL, abs_tol=_GOLDEN_FLOAT_ABS_TOL), (
+            f'{path}: float mismatch actual={actual!r} expected={expected!r} '
+            f'diff={abs(actual - expected)!r}'
+        )
+    else:
+        assert actual == expected, f'{path}: value mismatch actual={actual!r} expected={expected!r}'
 
 
 def _assert_matches_717_golden(actual_plan: dict, golden_plan: dict) -> None:
-    """Compare against PR #717 golden: verify plan_id integrity + proof float tolerance, then
-    compare EVERY remaining field byte-for-byte (Mac vs Linux solver gap can differ by ~1e-21)."""
+    """Compare against PR #717 golden: verify plan_id self-integrity and recursively compare
+    EVERY remaining field (including proof and opb.arm_statistics) with exact non-float equality
+    and math.isclose(rel_tol=1e-9, abs_tol=1e-12) for floats."""
     assert actual_plan['plan_id'] == digest({k: v for k, v in actual_plan.items() if k != 'plan_id'})
     assert actual_plan['proof']['within_tolerance'] is True
-    for fk in _PROOF_FLOAT_KEYS:
-        assert math.isclose(
-            float(actual_plan['proof'][fk]), float(golden_plan['proof'][fk]),
-            rel_tol=1e-12, abs_tol=1e-12,
-        ), f'proof.{fk} mismatch: actual={actual_plan["proof"][fk]} golden={golden_plan["proof"][fk]}'
+    actual_body = {k: v for k, v in actual_plan.items() if k != 'plan_id'}
+    golden_body = {k: v for k, v in golden_plan.items() if k != 'plan_id'}
+    _assert_recursive_golden_equal(actual_body, golden_body)
 
-    def _strip(plan: dict) -> dict:
-        out = {k: deepcopy(v) for k, v in plan.items() if k != 'plan_id'}
-        out['proof'] = {k: v for k, v in out['proof'].items() if k not in _PROOF_FLOAT_KEYS}
+
+def test_1_golden_comparator_float_tolerance_boundaries():
+    """CR r4 F1: 1e-14 ULP noise passes; 1e-6 behavioral drift and any non-float mismatch fail."""
+    golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))['learned_policy']
+
+    def _with_plan_id(plan: dict) -> dict:
+        out = deepcopy(plan)
+        out['plan_id'] = digest({k: v for k, v in out.items() if k != 'plan_id'})
         return out
 
-    assert json.dumps(_strip(actual_plan), sort_keys=True, separators=(',', ':')) == json.dumps(
-        _strip(golden_plan), sort_keys=True, separators=(',', ':')
-    )
+    # 1e-14 perturbation in arm_statistics (cross-CPU ULP noise) -> PASSES
+    tiny = deepcopy(golden)
+    tiny['opb']['arm_statistics']['base']['effective_samples'] += 1e-14
+    tiny['opb']['arm_statistics']['ra_3p5']['effective_samples'] -= 1e-14
+    tiny['opb']['arm_statistics']['ra_3p5']['standard_error'] += 1e-19
+    _assert_matches_717_golden(_with_plan_id(tiny), golden)
+
+    # 1e-6 perturbation in arm_statistics -> FAILS (stats are NOT skipped!)
+    drift_eff = deepcopy(golden)
+    drift_eff['opb']['arm_statistics']['ra_3p5']['effective_samples'] += 1e-6
+    with pytest.raises(AssertionError, match=r'arm_statistics\.ra_3p5\.effective_samples'):
+        _assert_matches_717_golden(_with_plan_id(drift_eff), golden)
+
+    drift_se = deepcopy(golden)
+    drift_se['opb']['arm_statistics']['ra_3p5']['standard_error'] += 1e-6
+    with pytest.raises(AssertionError, match=r'arm_statistics\.ra_3p5\.standard_error'):
+        _assert_matches_717_golden(_with_plan_id(drift_se), golden)
+
+    # Non-float mismatches (bool/int/string/key) -> FAIL strictly
+    bad_str = deepcopy(golden)
+    bad_str['opb']['arm_id'] = 'base'
+    with pytest.raises(AssertionError, match=r'opb\.arm_id'):
+        _assert_matches_717_golden(_with_plan_id(bad_str), golden)
+
+    bad_bool_int = deepcopy(golden)
+    bad_bool_int['opb']['arm_statistics']['ra_3p5']['samples'] = True
+    with pytest.raises(AssertionError, match=r'type mismatch'):
+        _assert_matches_717_golden(_with_plan_id(bad_bool_int), golden)
+
+    extra_key = deepcopy(golden)
+    extra_key['opb']['prior'] = {'used': False}
+    with pytest.raises(AssertionError, match=r'keys mismatch'):
+        _assert_matches_717_golden(_with_plan_id(extra_key), golden)
 
 
 def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
@@ -1039,12 +1105,18 @@ def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapsh
     arms_s3 = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}, {'id': 'sector_3', 'max_per_sector': 3}]
     d_s3 = digest({'max_per_sector': 3})
     import hashlib
-    s3_ev_bytes = b'{"test":"sector_cap_8"}'
+    s3_arms = {d_s3: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}}
+    s3_ev_bytes = json.dumps({
+        'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arm_reference_exposure_cap': 0.45,
+        'arms': s3_arms,
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')
     prior_s3 = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': hashlib.sha256(s3_ev_bytes).hexdigest(), 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250,
-        'arms': {d_s3: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
+        'arms': s3_arms,
     }
 
     # Absent maxPerSectorRange (pre-OT-3 snapshot): live decision STILL rejects
@@ -1776,6 +1848,36 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     # Mismatched prior.arm_reference_exposure_cap vs opb.arm_reference_exposure_cap rejected
     with pytest.raises(ValueError, match='opb_change_prior_arm_reference_exposure_cap_mismatch'):
         _run_prepare(tmp_path / 'out_wrong_eref', opb_wrong_eref_file, ['--prior-evidence', str(built_ev_path)])
+    # CR r4 Suggestion 3 (mutation killer for _next_opb_policy prior.reward != opb.reward check):
+    with pytest.raises(ValueError, match='opb_change_prior_reward_mismatch'):
+        next_opb_policy(live_l4, {**opb_base, 'prior': {**built_prior, 'reward': REWARD_EXECUTION_AWARE}})
+    opb_wrong_reward_file = tmp_path / 'opb_wrong_reward.json'
+    opb_wrong_reward_file.write_text(
+        json.dumps({**opb_base, 'prior': {**built_prior, 'reward': REWARD_EXECUTION_AWARE}}),
+        encoding='utf-8',
+    )
+    with pytest.raises(ValueError, match='opb_change_prior_reward_mismatch'):
+        _run_prepare(tmp_path / 'out_wrong_reward', opb_wrong_reward_file, ['--prior-evidence', str(built_ev_path)])
+    # CR r4 Suggestion 1 (exact repro): keep evidence_sha256 and evidence file untouched, but tamper
+    # arm numbers (mean=0.05, standard_error=1e-5) or evidence_through/arm_reference_exposure_cap -> MUST REJECT!
+    tampered_prior_arms = deepcopy(built_prior)
+    tampered_prior_arms['arms'][d_3p5]['mean'] = 0.05
+    tampered_prior_arms['arms'][d_3p5]['standard_error'] = 1e-5
+    opb_tampered_arms_file = tmp_path / 'opb_tampered_arms.json'
+    opb_tampered_arms_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_arms}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
+        _run_prepare(tmp_path / 'out_tampered_arms', opb_tampered_arms_file, ['--prior-evidence', str(built_ev_path)])
+    tampered_prior_et = {**deepcopy(built_prior), 'evidence_through': '2026-08-01'}
+    opb_tampered_et_file = tmp_path / 'opb_tampered_et.json'
+    opb_tampered_et_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_et}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:evidence_through'):
+        _run_prepare(tmp_path / 'out_tampered_et', opb_tampered_et_file, ['--prior-evidence', str(built_ev_path)])
+    # Tamper BOTH opb.arm_reference_exposure_cap and prior.arm_reference_exposure_cap to 0.30 while keeping 0.45 evidence file
+    opb_both_eref_030 = {**opb_base, 'arm_reference_exposure_cap': 0.30, 'prior': {**deepcopy(built_prior), 'arm_reference_exposure_cap': 0.30}}
+    opb_both_eref_030_file = tmp_path / 'opb_both_eref_030.json'
+    opb_both_eref_030_file.write_text(json.dumps(opb_both_eref_030), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arm_reference_exposure_cap'):
+        _run_prepare(tmp_path / 'out_both_eref_030', opb_both_eref_030_file, ['--prior-evidence', str(built_ev_path)])
     # Valid prior + matching evidence file SUCCEEDS
     capsys.readouterr()
     out_ok = tmp_path / 'out_ok_prior'
@@ -1785,6 +1887,34 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     assert cli_out['prior_evidence_sha256'] == built_prior['evidence_sha256']
     chain = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
     assert chain[0]['prior_evidence_sha256'] == built_prior['evidence_sha256']
+
+    # Appended prior + its evidence file also PASSES content verification and REJECTS tampered numbers!
+    app_prior, app_ev_bytes = opb_prior.append_to_prior(
+        built_prior,
+        new_arm_series={
+            d_3p5: (
+                list(0.002 + rng.normal(0.0, 0.001, 10)),
+                list(rng.normal(0.0, 0.01, 10)),
+                [f'2026-09-{i+1:02d}' for i in range(10)],
+            ),
+        },
+        cutoff_date='2026-09-30',
+        arm_reference_exposure_cap=0.45,
+        return_evidence=True,
+    )
+    app_ev_path = tmp_path / 'appended_evidence.json'
+    app_ev_path.write_bytes(app_ev_bytes)
+    opb_app_file = tmp_path / 'opb_app_prior.json'
+    opb_app_file.write_text(json.dumps({**opb_base, 'prior': app_prior}), encoding='utf-8')
+    capsys.readouterr()
+    _run_prepare(tmp_path / 'out_ok_app', opb_app_file, ['--prior-evidence', str(app_ev_path)])
+    assert json.loads(capsys.readouterr().out)['prior_evidence_sha256'] == app_prior['evidence_sha256']
+    tampered_app = deepcopy(app_prior)
+    tampered_app['arms'][d_3p5]['mean'] = 0.05
+    opb_app_bad_file = tmp_path / 'opb_app_bad.json'
+    opb_app_bad_file.write_text(json.dumps({**opb_base, 'prior': tampered_app}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
+        _run_prepare(tmp_path / 'out_bad_app', opb_app_bad_file, ['--prior-evidence', str(app_ev_path)])
 
 
 # ---------------------------------------------------------------------------
@@ -1907,3 +2037,113 @@ def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_rew
             'build', '--input', str(ledger_path), '--policy', str(bad_eref_pol_path), '--append', str(prior_path),
             '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'bad_eref.json'),
         ])
+
+
+# ---------------------------------------------------------------------------
+# CR r4 Suggestion 2: Exec-aware 22-day minimum append + distinct zero-diff arm error
+# ---------------------------------------------------------------------------
+def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    rng = np.random.default_rng(20261223)
+
+    existing_exec_prior = {
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': '2' * 64,
+        'evidence_through': '2026-09-30',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'exec-22d-test',
+        'equivalent_sessions': 250,
+        'arms': {
+            d_3p5: {'mean': 0.002, 'standard_error': 0.0003, 'sessions': 2000},
+            d_8: {'mean': 0.001, 'standard_error': 0.0003, 'sessions': 2000},
+        },
+    }
+
+    def _dates(n: int) -> list[str]:
+        out = []
+        m, d = 10, 1
+        for _ in range(n):
+            out.append(f'2026-{m:02d}-{d:02d}')
+            d += 1
+            if d > 28:
+                d = 1
+                m += 1
+        return out
+
+    # 1. Exec-aware H=20 (lag=19): 21 trading days fails with min_sessions=22; 22 trading days succeeds!
+    mkt_22 = list(rng.normal(0.0, 0.01, 22))
+    d1_22 = list(0.002 + rng.normal(0.0, 0.001, 22))
+    d2_22 = list(0.001 + rng.normal(0.0, 0.001, 22))
+    dt_22 = _dates(22)
+    with pytest.raises(ValueError, match=r'opb_prior_append_insufficient_arm_sessions:.*min_sessions=22'):
+        opb_prior.append_to_prior(
+            existing_exec_prior,
+            new_arm_series={
+                d_3p5: (d1_22[:21], mkt_22[:21], dt_22[:21]),
+                d_8: (d2_22[:21], mkt_22[:21], dt_22[:21]),
+            },
+            cutoff_date='2026-12-31',
+            arm_reference_exposure_cap=0.45,
+            exit_window=20,
+        )
+    # CLI run with 22 days succeeds and reports min_sessions_per_arm == 22
+    exec_pol_path = tmp_path / 'exec_policy.json'
+    exec_pol_path.write_text(json.dumps({
+        'reward': REWARD_EXECUTION_AWARE,
+        'min_exposure_ratio': 0.30,
+        'arm_reference_exposure_cap': 0.45,
+    }), encoding='utf-8')
+    exec_prior_path = tmp_path / 'exec_prior.json'
+    exec_prior_path.write_text(json.dumps(existing_exec_prior), encoding='utf-8')
+    exec_in_22 = tmp_path / 'exec_in_22.json'
+    exec_in_22.write_text(json.dumps({
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'exit_window': 20,
+        'arms': {
+            d_3p5: {'deltas': d1_22, 'market': mkt_22, 'dates': dt_22},
+            d_8: {'deltas': d2_22, 'market': mkt_22, 'dates': dt_22},
+        },
+    }), encoding='utf-8')
+    rep_22 = tmp_path / 'rep_22.json'
+    assert opb_prior.main([
+        'build', '--input', str(exec_in_22), '--policy', str(exec_pol_path),
+        '--append', str(exec_prior_path), '--cutoff-date', '2026-12-31',
+        '--out', str(tmp_path / 'out_22.json'), '--report-out', str(rep_22),
+    ]) == 0
+    rep = json.loads(rep_22.read_text(encoding='utf-8'))
+    assert rep['derived_hac_lag'] == 19
+    assert rep['holding_window'] == 20
+    assert rep['min_sessions_per_arm'] == 22
+
+    # 2. 30 trading days where one arm is identical to base (all deltas == 0.0):
+    # MUST report distinct `arm_identical_to_base_zero_diff` reason, NOT `insufficient_arm_sessions`!
+    mkt_30 = list(rng.normal(0.0, 0.01, 30))
+    d1_30 = list(0.002 + rng.normal(0.0, 0.001, 30))
+    dt_30 = _dates(30)
+    with pytest.raises(ValueError, match=r'opb_prior_append_arm_identical_to_base_zero_diff:.*all_zero_deltas'):
+        opb_prior.append_to_prior(
+            existing_exec_prior,
+            new_arm_series={
+                d_3p5: (d1_30, mkt_30, dt_30),
+                d_8: ([0.0] * 30, mkt_30, dt_30),
+            },
+            cutoff_date='2026-12-31',
+            arm_reference_exposure_cap=0.45,
+            exit_window=20,
+        )
+    with pytest.raises(ValueError, match=r'opb_prior_build_arm_identical_to_base_zero_diff:.*all_zero_deltas'):
+        opb_prior.build_prior(
+            arm_series={
+                d_3p5: (d1_30, mkt_30, dt_30),
+                d_8: ([0.0] * 30, mkt_30, dt_30),
+            },
+            reward=REWARD_EXECUTION_AWARE,
+            arm_reference_exposure_cap=0.45,
+            allocator_note='zero-diff-build',
+            equivalent_sessions=250,
+            cutoff_date='2026-12-31',
+            exit_window=20,
+        )

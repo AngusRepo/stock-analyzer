@@ -333,6 +333,79 @@ def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_r
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
+def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
+    """Verify attached prior evidence file sha256 AND contents match opb.prior (SPEC §11 #4 + CR r4)."""
+    import hashlib
+    import json
+    import math
+    if prior_evidence_bytes is None:
+        raise ValueError('l4_policy_opb_prior_evidence_required')
+    if not isinstance(prior_evidence_bytes, (bytes, bytearray)) or not prior_evidence_bytes:
+        raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
+    actual_sha = hashlib.sha256(prior_evidence_bytes).hexdigest()
+    if actual_sha != prior['evidence_sha256']:
+        raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
+
+    def _no_dup_pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError('l4_policy_opb_prior_evidence_invalid')
+        return dict(items)
+
+    def _no_nonfinite(name):
+        raise ValueError('l4_policy_opb_prior_evidence_invalid')
+
+    try:
+        ev_doc = json.loads(
+            bytes(prior_evidence_bytes).decode('utf-8'),
+            object_pairs_hook=_no_dup_pairs,
+            parse_constant=_no_nonfinite,
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise ValueError('l4_policy_opb_prior_evidence_invalid') from exc
+    if not isinstance(ev_doc, dict):
+        raise ValueError('l4_policy_opb_prior_evidence_invalid')
+
+    nested_ev = ev_doc.get('evidence') if isinstance(ev_doc.get('evidence'), dict) else {}
+    ev_through = ev_doc.get('evidence_through')
+    if not isinstance(ev_through, str) or ev_through != prior['evidence_through']:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:evidence_through')
+
+    ev_reward = ev_doc.get('reward')
+    if not isinstance(ev_reward, str) or ev_reward != prior['reward']:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:reward')
+    if 'reward' in nested_ev and nested_ev['reward'] != prior['reward']:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:reward')
+
+    ev_eref = ev_doc.get('arm_reference_exposure_cap')
+    if (isinstance(ev_eref, bool) or not isinstance(ev_eref, (int, float))
+            or not math.isfinite(ev_eref) or float(ev_eref) != float(prior['arm_reference_exposure_cap'])):
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arm_reference_exposure_cap')
+    if 'arm_reference_exposure_cap' in nested_ev:
+        n_eref = nested_ev['arm_reference_exposure_cap']
+        if (isinstance(n_eref, bool) or not isinstance(n_eref, (int, float))
+                or not math.isfinite(n_eref) or float(n_eref) != float(prior['arm_reference_exposure_cap'])):
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arm_reference_exposure_cap')
+
+    ev_arms = ev_doc.get('arms')
+    pr_arms = prior['arms']
+    if not isinstance(ev_arms, dict) or set(ev_arms) != set(pr_arms):
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+    for arm_digest, pr_entry in pr_arms.items():
+        ev_entry = ev_arms[arm_digest]
+        if not isinstance(ev_entry, dict) or set(ev_entry) != set(pr_entry):
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+        if type(ev_entry.get('sessions')) is not int or ev_entry['sessions'] != pr_entry['sessions']:
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+        for fkey in ('mean', 'standard_error', 'residual_std'):
+            if fkey in pr_entry:
+                ev_val = ev_entry.get(fkey)
+                if (isinstance(ev_val, bool) or not isinstance(ev_val, (int, float))
+                        or not math.isfinite(ev_val) or float(ev_val) != float(pr_entry[fkey])):
+                    raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+    return actual_sha
+
+
 def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference,
                               ensemble=None,score_weighting_calibrations_receipt=None,prior_evidence_bytes=None):
     """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
@@ -341,7 +414,6 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     link reads the live raw/merged trading:config and raw trading:risk_config; a later link (or
     one continuing packet k of a live chain) passes that packet's next_config /
     next_merged_config / next_risk_config."""
-    import hashlib
     from services.l4_policy_activation import opb_change_document
     from services.l4_opb_selection import max_per_sector_bounds
     from services.paired_nav_journal import digest as approval_digest
@@ -350,17 +422,11 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     activation,next_merged=opb_change_document(merged_config,opb=opb,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference,
         ensemble=ensemble)
-    # SPEC §11 #4: when opb.prior is present, verify the attached evidence file's sha256 matches evidence_sha256.
+    # SPEC §11 #4 + CR r4: when opb.prior is present, verify both the attached evidence file's sha256
+    # AND that its contents (arms, evidence_through, reward, arm_reference_exposure_cap) match opb.prior.
     verified_prior_sha = None
     if 'prior' in opb:
-        if prior_evidence_bytes is None:
-            raise ValueError('l4_policy_opb_prior_evidence_required')
-        if not isinstance(prior_evidence_bytes, (bytes, bytearray)) or not prior_evidence_bytes:
-            raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
-        actual_sha = hashlib.sha256(prior_evidence_bytes).hexdigest()
-        if actual_sha != opb['prior']['evidence_sha256']:
-            raise ValueError('l4_policy_opb_prior_evidence_sha256_mismatch')
-        verified_prior_sha = actual_sha
+        verified_prior_sha = _verify_prior_evidence_bytes(opb['prior'], prior_evidence_bytes)
     elif prior_evidence_bytes is not None:
         raise ValueError('l4_policy_opb_prior_evidence_unexpected')
     # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.

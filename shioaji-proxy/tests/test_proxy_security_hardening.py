@@ -526,3 +526,51 @@ def test_stop_breach_webhook_uses_dedicated_token_when_configured(
     resp = client.get("/health", headers={"Authorization": f"Bearer {service_token}"})
     assert resp.status_code == 200
     assert resp.json()["stop_breach_webhook"] == "configured"
+
+
+def test_token_comparison_uses_constant_time_compare_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proxy = _load_proxy(
+        monkeypatch,
+        "shioaji_proxy_const_time",
+        ENVIRONMENT="production",
+        PROXY_SERVICE_TOKEN="svc-const-time-token",
+        PROXY_HEALTH_READ_TOKEN="read-const-time-token",
+    )
+    calls: list[tuple[bytes, bytes]] = []
+    real_compare = proxy.hmac.compare_digest
+
+    def _spy_compare(a, b):
+        calls.append((a, b))
+        return real_compare(a, b)
+
+    monkeypatch.setattr(proxy.hmac, "compare_digest", _spy_compare)
+
+    assert proxy._token_matches("Bearer svc-const-time-token", proxy.SERVICE_TOKEN) is True
+    assert proxy._token_matches("Bearer wrong-token", proxy.SERVICE_TOKEN) is False
+    assert proxy._is_authorized_health_request("Bearer read-const-time-token") is True
+    assert len(calls) >= 4
+    assert all(isinstance(a, bytes) and isinstance(b, bytes) for a, b in calls)
+
+
+def test_deploy_shioaji_declares_proxy_health_read_token_for_proxy_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    mod_name = "deploy_shioaji_contract_check"
+    deploy_spec = importlib.util.spec_from_file_location(
+        mod_name, repo_root / "tools" / "deploy_shioaji.py"
+    )
+    assert deploy_spec and deploy_spec.loader
+    ds = importlib.util.module_from_spec(deploy_spec)
+    monkeypatch.setitem(sys.modules, mod_name, ds)
+    deploy_spec.loader.exec_module(ds)
+
+    assert ds.SERVICES["proxy"].declared_secrets.get("PROXY_HEALTH_READ_TOKEN") == (
+        "stockvision-shioaji-proxy-health-read-token",
+        "latest",
+    )
+    assert "PROXY_HEALTH_READ_TOKEN" not in ds.SERVICES["research"].declared_secrets

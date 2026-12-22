@@ -99,6 +99,11 @@ def _evidence(row: dict, *, signal_date: str, pool_checksum: str, calibration_ch
 IDENTITY_FIELDS = ("artifact_id", "cohort_id", "payload_checksum", "base_artifact_set_checksum")
 
 
+def _is_scheme_data_unavailable(exc: ValueError) -> bool:
+    msg = str(exc)
+    return msg.startswith("r33_family_equal_family_absent:") or msg == "r33_pool_no_score_dispersion"
+
+
 def _scheme_rows(*, scheme: str, scheme_cal: dict, models: tuple[str, ...], variant: str, source_checksum: str,
                  pool_raw, pool_available, z, out_z, scored: list[str], out_scored: list[str],
                  all_symbols: list[str]) -> dict:
@@ -108,22 +113,41 @@ def _scheme_rows(*, scheme: str, scheme_cal: dict, models: tuple[str, ...], vari
         raise ValueError("r33_rank_pool_weighting_calibration_mismatch:" + scheme)
     if (scheme_cal.get("inputs") or {}).get("score_weighting") != scheme:
         raise ValueError("r33_rank_pool_weighting_calibration_mismatch:" + scheme)
+    # Always validate serving calibration contract & source_checksum up front (config mismatch fails closed).
+    from services.r33_crossfit_serving import validate_serving
+    validate_serving(scheme_cal, source_checksum=source_checksum)
     weights = family_equal_weights(models)
     w_vec = np.asarray(weights, dtype=float)
-    scheme_score, _, _ = pool_scores(pool_raw, pool_available, variant=variant, models=models,
-                                     weights=w_vec, require_all_families=True)
-    scheme_out = out_z @ w_vec
-    if variant == "mean_z_restandardized" and len(out_scored):
-        plain = z @ w_vec
-        spread = plain.std()
-        if not spread > 0:
-            raise ValueError("r33_pool_no_score_dispersion")
-        scheme_out = (scheme_out - plain.mean()) / spread
+    try:
+        scheme_score, _, _ = pool_scores(pool_raw, pool_available, variant=variant, models=models,
+                                         weights=w_vec, require_all_families=True)
+        scheme_out = out_z @ w_vec
+        if variant == "mean_z_restandardized" and len(out_scored):
+            plain = z @ w_vec
+            spread = plain.std()
+            if not spread > 0:
+                raise ValueError("r33_pool_no_score_dispersion")
+            scheme_out = (scheme_out - plain.mean()) / spread
+    except ValueError as exc:
+        if not _is_scheme_data_unavailable(exc):
+            raise
+        # SPEC §8 #5 / CR r1 F3: scheme unavailability (e.g. single-member family absent/uninformative)
+        # marks ONLY this scheme unavailable in the snapshot so base and other arms still run cleanly.
+        return {
+            "score_weighting": scheme,
+            "available": False,
+            "unavailable_reason": str(exc),
+            "weights": {m: float(weights[i]) for i, m in enumerate(models)},
+            "calibration_checksum": scheme_cal["payload_checksum"],
+            "rows": {},
+        }
     scheme_ehat = serving_expected_excess(scheme_cal, np.r_[scheme_score, scheme_out], source_checksum=source_checksum)
     computed = {s: (float(scheme_score[i]), float(scheme_ehat[i])) for i, s in enumerate(scored)}
     computed.update({s: (float(scheme_out[i]), float(scheme_ehat[len(scored) + i])) for i, s in enumerate(out_scored)})
     return {
         "score_weighting": scheme,
+        "available": True,
+        "unavailable_reason": None,
         "weights": {m: float(weights[i]) for i, m in enumerate(models)},
         "calibration_checksum": scheme_cal["payload_checksum"],
         "rows": {
@@ -242,9 +266,18 @@ def validate_rank_pool(snapshot: dict, predictions: dict[str, dict] | None = Non
                     or entry.get("score_weighting") != scheme
                     or not isinstance(entry.get("weights"), dict)
                     or set(entry["weights"]) != set(snapshot["model_order"])
-                    or not isinstance(entry.get("rows"), dict)
-                    or set(entry["rows"]) != expected_symbols):
+                    or not isinstance(entry.get("rows"), dict)):
                 raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            avail = entry.get("available", True)
+            if type(avail) is not bool:
+                raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            if avail:
+                if set(entry["rows"]) != expected_symbols:
+                    raise ValueError("r33_rank_pool_weighting_schemes_invalid")
+            else:
+                reason = entry.get("unavailable_reason")
+                if not isinstance(reason, str) or not reason.strip() or entry["rows"]:
+                    raise ValueError("r33_rank_pool_weighting_schemes_invalid")
     evidence = {row["symbol"]: _evidence(row, signal_date=snapshot["signal_date"], pool_checksum=snapshot["pool_checksum"],
                                          calibration_checksum=snapshot["calibration_checksum"])
                 for row in snapshot["rows"]}

@@ -103,10 +103,19 @@ const OPB_ARM_LABELS: Record<string, string> = {
 }
 const OPB_REASON_LABELS: Record<string, string> = {
   prior_only_edge: '依十年先驗（live 樣本不足）',
+  prior_only_identical_live: '依十年先驗（live 與基準相同）',
   posterior_edge: '先驗＋live 後驗達門檻',
   posterior_below_threshold: '後驗未達門檻',
   live_only_edge: '依 live 樣本達門檻',
   tied_paired_edge: '優勢持平',
+  'prior_rejected_reward_semantic_mismatch:cold_start_base': '先驗 reward 語意不符，退回冷啟動基準',
+  'prior_rejected_reward_semantic_mismatch:no_calibrated_edge': '先驗 reward 語意不符，無統計確認優勢',
+  'prior_rejected_evidence_through_not_before_signal:cold_start_base': '先驗資料截止日未早於訊號日，退回冷啟動基準',
+  'prior_rejected_evidence_through_not_before_signal:no_calibrated_edge': '先驗資料截止日未早於訊號日，無統計確認優勢',
+  'prior_rejected_definition_digest_mismatch:cold_start_base': '先驗臂定義摘要不符，退回冷啟動基準',
+  'prior_rejected_definition_digest_mismatch:no_calibrated_edge': '先驗臂定義摘要不符，無統計確認優勢',
+  'prior_rejected_all_arms_unavailable:cold_start_base': '挑戰臂當日不可用，退回冷啟動基準',
+  'prior_rejected_all_arms_unavailable:no_calibrated_edge': '挑戰臂當日不可用，無統計確認優勢',
 }
 
 const FUNNEL_STATUS: Record<string, string> = { success: '成功', error: '失敗或重跑中', running: '執行中', failed: '失敗' }

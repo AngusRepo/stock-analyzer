@@ -295,7 +295,7 @@ OPB_V3_OPTIONAL_KEYS = frozenset({'arm_reference_exposure_cap', 'prior', 'score_
 OPB_V3_MUTABLE_KEYS = OPB_V3_OPTIONAL_KEYS | {'arms'}
 
 
-def next_opb_policy(l4, opb):
+def next_opb_policy(l4, opb, *, ensemble=None, source_calibration_checksum=None, variant=None):
     """The v2 (or v3) policy with its OPB block replaced by the v3 block `opb`; identity recomputed.
 
     `opb` must write out every v3 knob (no code default stands in, the market proxy
@@ -309,6 +309,10 @@ def next_opb_policy(l4, opb):
     Every other knob stays byte-identical (`digest`) to the source, and the source keeps its
     migration record after its stored identity is checked. Everything outside the OPB block
     stays as it is.
+
+    When `score_weighting_calibrations` is present (SPEC §8 #6 / CR r1 F2), requires `ensemble`
+    (or explicit `source_calibration_checksum` and `variant`) and verifies roster, variant, and
+    source_calibration_checksum against the active R33 bundle; fails closed on mismatch or omission.
     """
     from services.l4_distribution_runtime import distribution_policy_identity
     from services.l4_opb_selection import (OPB_SCHEMA, OPB_SCHEMA_V3, V3_CONFIG_KEYS, context_identity, is_v2,
@@ -356,12 +360,34 @@ def next_opb_policy(l4, opb):
     target_arms = validate_arms(policy)          # v3: validate_v3_config, then every arm
     if 'score_weighting_calibrations' in policy['opb']:
         from services.l3_equal_weight_bundle import is_r33_bundle
+        from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
         if not is_r33_bundle(policy.get('artifact')):
             raise _fail('opb_change_score_weighting_requires_r33')
         roster = list(policy['artifact']['model']['model_order'])
-        for scheme, cal in policy['opb']['score_weighting_calibrations'].items():
-            if list(cal.get('model_order') or ()) != roster:
-                raise _fail('opb_change_score_weighting_roster_mismatch:' + scheme)
+        if ensemble is not None:
+            if ensemble.get('payload_checksum') != policy['artifact']['model']['ensemble_payload_checksum']:
+                raise _fail('opb_change_score_weighting_ensemble_mismatch')
+            exp_source = (ensemble.get('source_bundle') or {}).get('source_calibration_checksum')
+            exp_variant = ensemble.get('variant')
+            exp_roster = list(ensemble.get('model_order') or ())
+            if exp_roster != roster:
+                raise _fail('opb_change_score_weighting_ensemble_mismatch')
+        elif source_calibration_checksum is not None and variant is not None:
+            exp_source = source_calibration_checksum
+            exp_variant = variant
+        else:
+            raise _fail('opb_change_score_weighting_source_unverified')
+        if not exp_source or not exp_variant:
+            raise _fail('opb_change_score_weighting_source_unverified')
+        try:
+            check_score_weighting_calibrations_against_ensemble(
+                policy['opb']['score_weighting_calibrations'],
+                model_order=roster,
+                source_calibration_checksum=exp_source,
+                variant=exp_variant,
+            )
+        except ValueError as exc:
+            raise _fail('opb_change_' + str(exc)) from exc
     if source_schema == OPB_SCHEMA_V3:
         source_arms = validate_arms(l4)
         source_pairs = {(arm_id, def_digest) for arm_id, _, def_digest in source_arms}
@@ -420,9 +446,11 @@ def allocation_removal_document(trading_config, *, engineering_receipt_checksum,
     return activation, config
 
 
-def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, source_reference):
+def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, source_reference,
+                        ensemble=None, source_calibration_checksum=None, variant=None):
     old = trading_config.get('l4Distribution')
-    l4 = next_opb_policy(old, opb)
+    l4 = next_opb_policy(old, opb, ensemble=ensemble,
+                         source_calibration_checksum=source_calibration_checksum, variant=variant)
     if not engineering_receipt_checksum or not source_reference:
         raise _fail('review_reference')
     activation = {'schema_version': OPB_CHANGE_SCHEMA, 'scope': 'paper', 'maturity_transfer': False,
@@ -430,6 +458,15 @@ def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, so
         'previous_policy_checksum': digest(old), 'next_policy_checksum': digest(l4),
         'next_policy_identity': l4['opb']['approved_policy_identity'],
         'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    if 'score_weighting_calibrations' in l4['opb']:
+        exp_source = ((ensemble.get('source_bundle') or {}).get('source_calibration_checksum')
+                      if ensemble is not None else source_calibration_checksum)
+        exp_variant = ensemble.get('variant') if ensemble is not None else variant
+        activation['score_weighting_source'] = {
+            'ensemble_payload_checksum': l4['artifact']['model']['ensemble_payload_checksum'],
+            'source_calibration_checksum': exp_source,
+            'variant': exp_variant,
+        }
     return activation, {**deepcopy(trading_config), 'l4Distribution': l4}
 
 
@@ -1118,7 +1155,18 @@ def expected_configuration(state, activation):
         l4 = next_constraints_policy(trading.get('l4Distribution'), activation.get('changes'))
         config, next_risk = {**deepcopy(trading), 'l4Distribution': l4}, deepcopy(risk)
     elif activation.get('schema_version') == OPB_CHANGE_SCHEMA:
-        l4 = next_opb_policy(trading.get('l4Distribution'), activation.get('opb'))
+        sw_src = activation.get('score_weighting_source')
+        if isinstance(sw_src, dict):
+            cur_l4 = trading.get('l4Distribution') or {}
+            if sw_src.get('ensemble_payload_checksum') != ((cur_l4.get('artifact') or {}).get('model') or {}).get('ensemble_payload_checksum'):
+                raise _fail('opb_change_score_weighting_ensemble_mismatch')
+            l4 = next_opb_policy(
+                cur_l4, activation.get('opb'),
+                source_calibration_checksum=sw_src.get('source_calibration_checksum'),
+                variant=sw_src.get('variant'),
+            )
+        else:
+            l4 = next_opb_policy(trading.get('l4Distribution'), activation.get('opb'))
         config, next_risk = {**deepcopy(trading), 'l4Distribution': l4}, deepcopy(risk)
     elif activation.get('schema_version') == ALLOCATION_REMOVAL_SCHEMA:
         config, removed = next_allocation_config(trading)

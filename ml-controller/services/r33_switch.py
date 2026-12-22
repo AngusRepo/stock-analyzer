@@ -529,13 +529,14 @@ def next_raw_config(raw, next_merged):
     The policy block has no Worker default, so the raw block must already be the whole merged one.
     A CONFIG_CHANGE_PATHS path may be absent: the Worker merges it only when trading:config stores it.
     """
-    from services.r33_cutover import CONFIG_CHANGE_PATHS, SCOPE_PATHS, _ABSENT, _get, _set, changed_paths
+    from services.r33_cutover import CONFIG_CHANGE_PATHS, OPTIONAL_SCOPE_PATHS, SCOPE_PATHS, _ABSENT, _get, _set, changed_paths
     if raw.get('l4Distribution') is None:
         raise _fail('raw_policy_missing')
     result = deepcopy(raw)
+    optional_paths = set(CONFIG_CHANGE_PATHS) | set(OPTIONAL_SCOPE_PATHS)
     for path in SCOPE_PATHS:
         value = _get(next_merged, path)
-        if value is _ABSENT and path not in CONFIG_CHANGE_PATHS:
+        if value is _ABSENT and path not in optional_paths:
             raise _fail('next_config_missing:' + path)
         if _get(result, path) != value:
             _set(result, path, value)
@@ -547,7 +548,8 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
             bundle_sha256, serving_table, training_label_known_max, source_evidence, exit_rules, business_date,
             effective_signal_date, wei_approval, source_reference, approved_at, runtime_key, runtime_before,
             archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None,
-            config_changes=None, nonregression_receipt=None, nonregression_sha256=None, probability_table=None):
+            config_changes=None, nonregression_receipt=None, nonregression_sha256=None, probability_table=None,
+            score_weighting_calibrations=None):
     """Every value the five steps write, validated with the same owners serving uses.
 
     serving_sanity is r33_crossfit_serving.serving_curve_sanity of this serving table at the
@@ -598,6 +600,8 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
                              training_label_known_max=training_label_known_max)
     policy = merged_config['l4Distribution']
     opb = {k: v for k, v in policy['opb'].items() if k != 'approved_policy_identity'}
+    if score_weighting_calibrations is not None:
+        opb['score_weighting_calibrations'] = deepcopy(score_weighting_calibrations)
     shape = {'policy_schema': policy['policy_schema']} if policy.get('policy_schema') is not None else {}
     opb['approved_policy_identity'] = distribution_policy_identity(
         {**shape, 'artifact': candidate, 'constraints': policy['constraints'], 'opb': opb}, identity)
@@ -616,14 +620,16 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
     packet = prepare_packet(current_config=merged_config, candidate=candidate, acceptance=acceptance,
                             source_evidence=source, l3_identity=identity, constraints=policy['constraints'],
                             signal_date=business_date, current_l3_identity=l3_identity(pointer),
-                            current_plan_id=current_plan_id)
+                            current_plan_id=current_plan_id, ensemble=ensemble)
     released = packet['next_config']['l4Distribution']
     next_policy = deepcopy(policy)
     next_policy.update(artifact=deepcopy(released['artifact']), operating_mode=released['operating_mode'],
                        strategy_role=released['strategy_role'])
+    if score_weighting_calibrations is not None:
+        next_policy['opb']['score_weighting_calibrations'] = deepcopy(score_weighting_calibrations)
     next_policy['opb']['approved_policy_identity'] = distribution_policy_identity(next_policy, identity)
     validate_model_mode(next_policy)
-    validate_opb_policy(next_policy, next_policy['opb']['approved_policy_identity'], business_date)
+    validate_opb_policy(next_policy, next_policy['opb']['approved_policy_identity'], business_date, ensemble=ensemble)
     next_merged = deepcopy(merged_config)
     next_merged['l4Distribution'] = next_policy
     next_merged['exit'] = {**next_merged.get('exit', {}), **exit_rules}

@@ -69,16 +69,48 @@ def validate(bundle: dict, *, l3_identity: dict, signal_date: str) -> None:
         raise ValueError("r33_bundle_training_after_signal")
 
 
+SCHEME_UNAVAILABLE_PREFIXES = (
+    "r33_family_equal_family_absent:",
+    "r33_score_weighting_unavailable:",
+    "r33_score_weighting_warm_start_past_only_missing:",
+)
+
+
+def is_scheme_unavailable_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return msg == "r33_pool_no_score_dispersion" or any(msg.startswith(p) for p in SCHEME_UNAVAILABLE_PREFIXES)
+
+
+def scheme_availability(snapshot: dict, *, score_weighting: str, score_weighting_calibrations: dict | None,
+                        models: list[str]) -> tuple[bool, str | None]:
+    """Check whether `score_weighting` is available on `snapshot` without raising for data gaps (SPEC §8 #5).
+
+    Contract/config mismatches still raise ValueError (fail closed); data availability gaps
+    (absent/uninformative family, zero score dispersion, missing warm-start past-only curve)
+    return `(False, reason)` so selection excludes ONLY that arm.
+    """
+    try:
+        _scheme_values(snapshot, score_weighting=score_weighting,
+                       score_weighting_calibrations=score_weighting_calibrations, models=models)
+        return True, None
+    except ValueError as exc:
+        if is_scheme_unavailable_error(exc):
+            return False, str(exc)
+        raise
+
+
 def _scheme_values(snapshot: dict, *, score_weighting: str, score_weighting_calibrations: dict | None,
                    models: list[str]) -> tuple[dict[str, tuple[float | None, float | None]], str]:
     """Resolve (symbol -> (score, expected_excess), calibration_checksum) for an alternative weighting scheme.
 
-    Uses pre-computed `snapshot['weighting_schemes'][score_weighting]` when present (and checks its
-    calibration checksum against `score_weighting_calibrations`); otherwise computes from the snapshot's
-    attested per-model z/availability and the sealed hinge curve, failing closed if any family is absent.
+    Uses pre-computed `snapshot['weighting_schemes'][score_weighting]` when present; on a
+    warm-start snapshot (SPEC §8 #7 / CR r1 F4), refuses to fall back to the full-sample
+    `scheme_cal` and requires a stored past-only curve (`ehat_source == 'past_only_purged_hinge_v1'`).
+    When a scheme is unavailable on this day (absent/uninformative family or zero dispersion),
+    raises a scheme-unavailable ValueError so callers exclude ONLY this arm (SPEC §8 #5 / F3).
     """
     import numpy as np
-    from services.r33_crossfit_serving import serving_expected_excess
+    from services.r33_crossfit_serving import serving_expected_excess, validate_serving
     from services.r33_isotonic_calibration import family_equal_weights
 
     if score_weighting != "family_equal":
@@ -92,22 +124,45 @@ def _scheme_values(snapshot: dict, *, score_weighting: str, score_weighting_cali
         raise ValueError("r33_score_weighting_calibration_mismatch:" + score_weighting)
     cal_checksum = scheme_cal["payload_checksum"]
     source_checksum = snapshot.get("source_calibration_checksum")
+    # Always verify serving calibration contract & source_checksum before checking availability.
+    validate_serving(scheme_cal, source_checksum=source_checksum)
+
+    stored = (snapshot.get("weighting_schemes") or {}).get(score_weighting)
+    is_warm = isinstance(snapshot.get("warm_start"), dict)
+    if is_warm:
+        if not isinstance(stored, dict):
+            raise ValueError("r33_score_weighting_warm_start_past_only_missing:" + score_weighting)
+        if stored.get("available") is False:
+            raise ValueError("r33_score_weighting_unavailable:" + str(stored.get("unavailable_reason") or "unavailable"))
+        if stored.get("ehat_source") != "past_only_purged_hinge_v1":
+            raise ValueError("r33_score_weighting_warm_start_past_only_missing:" + score_weighting)
+        out = {}
+        for sym, vals in (stored.get("rows") or {}).items():
+            out[sym] = (vals.get("score"), vals.get("expected_excess"))
+        return out, str(stored.get("calibration_checksum") or cal_checksum)
+
+    if isinstance(stored, dict):
+        if stored.get("calibration_checksum") != cal_checksum:
+            raise ValueError("r33_score_weighting_snapshot_calibration_mismatch:" + score_weighting)
+        if stored.get("available") is False:
+            raise ValueError("r33_score_weighting_unavailable:" + str(stored.get("unavailable_reason") or "unavailable"))
+        # Also confirm family presence against snapshot metadata (defense in depth).
+        uninformative = set(snapshot.get("uninformative_models") or ())
+        by_model = (snapshot.get("coverage") or {}).get("by_model") or {}
+        informative = [m for m in models if int(by_model.get(m, 0)) > 0 and m not in uninformative]
+        family_equal_weights(models, available_models=informative)
+        out = {}
+        for sym, vals in (stored.get("rows") or {}).items():
+            out[sym] = (vals.get("score"), vals.get("expected_excess"))
+        return out, cal_checksum
+
     # Fail-closed check: every family in the roster must have at least one informative pool model today.
     uninformative = set(snapshot.get("uninformative_models") or ())
     by_model = (snapshot.get("coverage") or {}).get("by_model") or {}
     informative = [m for m in models if int(by_model.get(m, 0)) > 0 and m not in uninformative]
     weights = family_equal_weights(models, available_models=informative)
 
-    stored = (snapshot.get("weighting_schemes") or {}).get(score_weighting)
-    if isinstance(stored, dict):
-        if stored.get("calibration_checksum") != cal_checksum:
-            raise ValueError("r33_score_weighting_snapshot_calibration_mismatch:" + score_weighting)
-        out = {}
-        for sym, vals in (stored.get("rows") or {}).items():
-            out[sym] = (vals.get("score"), vals.get("expected_excess"))
-        return out, cal_checksum
-
-    # Compute deterministically from attested per-model z when replaying an older snapshot.
+    # Compute deterministically from attested per-model z when replaying an older non-warm snapshot.
     w_vec = np.asarray(weights, dtype=float)
     pool_scored = [r for r in snapshot["rows"] if r["role"] == "pool" and r["score"] is not None]
     out_scored = [r for r in snapshot["rows"] if r["role"] != "pool" and r["score"] is not None]

@@ -407,6 +407,17 @@ def prepare(args):
         bucket=bucket,
         ops_query=client_proxy_for_domain(D1DataDomain.OPS).query,
     )
+    live_opb = ((merged.get('l4Distribution') or {}).get('opb') or {})
+    live_schemes = sorted(set((live_opb.get('score_weighting_calibrations') or {}).keys())
+                          | {a['score_weighting'] for a in (live_opb.get('arms') or ())
+                             if isinstance(a, dict) and a.get('score_weighting')})
+    sw_cals = None
+    sw_receipt = None
+    if live_schemes:
+        from services.r33_crossfit_serving import build_score_weighting_calibrations_from_bundle
+        sw_cals, sw_receipt = build_score_weighting_calibrations_from_bundle(
+            bundle, schemes=live_schemes, bucket=bucket,
+            ops_query=client_proxy_for_domain(D1DataDomain.OPS).query)
     packet = r33_switch.prepare(
         raw_config=raw, merged_config=merged, prior=prior, old_admission=old_admission, pointer=pointers[0],
         current_plan_id=heads[0]['plan_id'], bundle=bundle, bundle_path=args.bundle_path,
@@ -419,7 +430,10 @@ def prepare(args):
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
         config_changes=config_changes, nonregression_receipt=nonregression_raw,
-        nonregression_sha256=nonregression_sha256, probability_table=probability_table)
+        nonregression_sha256=nonregression_sha256, probability_table=probability_table,
+        score_weighting_calibrations=sw_cals)
+    if sw_receipt is not None:
+        packet['score_weighting_calibrations_receipt'] = sw_receipt
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']

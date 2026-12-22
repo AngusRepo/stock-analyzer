@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Build or append OPB v3 ten-year prior (l4-opb-prior-v1) for KV trading:config.l4Distribution.opb.prior.
 
+SPEC §4.1 + §8 #1-#3 / CR r1 F5:
+- Reuses live `_v3_series` filters (thin-exposure exclusion, identical-to-base delta=0,
+  reward/schema contract, duplicate/conflict checks), enforces a single `context_identity`,
+  and explicitly excludes `cutover_warm_start` rows.
+- Requires `--cutoff-date` (YYYY-MM-DD) and records `evidence_through` (the latest
+  included `known_date` <= cutoff_date) in the prior payload.
+- `--append` rejects any overlapping, duplicate, or non-increasing dates (`min_date <= existing.evidence_through`).
+- Derives Bartlett HAC `lag` strictly from the reward's holding window (NO default 4):
+  - `exposure_normalized_market_neutral_daily_v1`: H = 5 -> lag = 4
+  - `execution_aware_exposure_normalized_market_neutral_daily_v1`: H = exit_window (e.g. 20) -> lag = H - 1 (19)
+  Always reports the derived `hac_lag` and `holding_window`.
+
 Usage:
   # Build initial prior from per-arm daily series JSON (or replay ledger rows JSON):
   python3 tools/opb_prior.py build \
@@ -8,7 +20,8 @@ Usage:
     --reward execution_aware_exposure_normalized_market_neutral_daily_v1 \
     --allocator-note "ten-year-2018-2026-ot5-exec-checked" \
     --equivalent-sessions 250 \
-    --lag 19 \
+    --exit-window 20 \
+    --cutoff-date 2026-04-26 \
     --out prior.json
 
   # Monthly prepare-opb: append matured daily diffs from the previous context into existing prior:
@@ -23,7 +36,6 @@ Pure local tool: never reads or writes prod KV/D1/GCS.
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
 from copy import deepcopy
 from datetime import date
 import hashlib
@@ -40,13 +52,22 @@ CONTROLLER_DIR = REPO_ROOT / 'ml-controller'
 if str(CONTROLLER_DIR) not in sys.path:
     sys.path.insert(0, str(CONTROLLER_DIR))
 
+from services.l4_distribution import digest
 from services.l4_opb_selection import (
+    HORIZON_SESSIONS,
+    MAX_EXIT_WINDOW,
     PRIOR_SCHEMA,
     REGRESSION_PARAMETERS,
+    REWARD_EXECUTION_AWARE,
+    REWARD_EXPOSURE_NORMALIZED,
+    ROW_CUTOVER_WARM_START,
     _intercept_statistics,
     _live_residual_std,
+    _v3_series,
     validate_prior,
 )
+
+BASE_DEFINITION_DIGEST = digest({})
 
 
 def _canonical_json(value: Any) -> str:
@@ -55,6 +76,49 @@ def _canonical_json(value: Any) -> str:
 
 def _sha256_canonical(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode('utf-8')).hexdigest()
+
+
+def _validate_iso_date(value: Any, *, err: str) -> str:
+    if not isinstance(value, str) or len(value) != 10:
+        raise ValueError(err)
+    try:
+        if date.fromisoformat(value).isoformat() != value:
+            raise ValueError(err)
+    except ValueError:
+        raise ValueError(err) from None
+    return value
+
+
+def _validate_strictly_increasing_dates(dates: list[str], *, cutoff_date: str | None = None) -> list[str]:
+    cleaned = [_validate_iso_date(d, err='opb_prior_date_invalid') for d in dates]
+    for i in range(1, len(cleaned)):
+        if cleaned[i] <= cleaned[i - 1]:
+            raise ValueError('opb_prior_dates_not_strictly_increasing')
+    if cutoff_date is not None:
+        _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+        if any(d > cutoff_date for d in cleaned):
+            raise ValueError('opb_prior_date_after_cutoff')
+    return cleaned
+
+
+def derive_hac_lag(*, reward: str, exit_window: int | None = None) -> tuple[int, int]:
+    """Derive `(hac_lag, holding_window)` strictly from the reward semantic & holding window (SPEC §8 #3).
+
+    Never falls back to a hardcoded default lag:
+    - exposure-normalized v1: holding_window = HORIZON_SESSIONS (5), lag = 4.
+    - execution-aware v1: requires `exit_window` in [1, MAX_EXIT_WINDOW], lag = exit_window - 1.
+    """
+    if reward == REWARD_EXPOSURE_NORMALIZED:
+        if exit_window is not None and (type(exit_window) is not int or exit_window != HORIZON_SESSIONS):
+            raise ValueError('opb_prior_exit_window_invalid_for_reward')
+        return HORIZON_SESSIONS - 1, HORIZON_SESSIONS
+    if reward == REWARD_EXECUTION_AWARE:
+        if exit_window is None:
+            raise ValueError('opb_prior_exit_window_required')
+        if type(exit_window) is not int or not 1 <= exit_window <= MAX_EXIT_WINDOW:
+            raise ValueError('opb_prior_exit_window_invalid')
+        return exit_window - 1, exit_window
+    raise ValueError('opb_prior_reward_unknown')
 
 
 def estimate_arm_prior(deltas: list[float], market: list[float], *, lag: int) -> dict[str, Any] | None:
@@ -90,56 +154,149 @@ def series_from_ledger_rows(
     rows: list[dict[str, Any]],
     *,
     reward: str,
-    cutoff_date: str | None = None,
-) -> dict[str, tuple[list[float], list[float], list[str]]]:
-    """Aggregate matured complete replay ledger rows into per-arm (deltas, market, known_dates)."""
-    if cutoff_date is not None:
-        date.fromisoformat(cutoff_date)
-    by_arm_session: dict[str, dict[str, list[tuple[float, float]]]] = defaultdict(lambda: defaultdict(list))
+    cutoff_date: str,
+    context: str | None = None,
+    min_exposure_ratio: float = 0.5,
+    include_inert_counterfactual: bool = False,
+    base_digest: str | None = None,
+    after_date: str | None = None,
+) -> tuple[dict[str, tuple[list[float], list[float], list[str]]], dict[str, Any]]:
+    """Aggregate matured complete replay ledger rows via live `_v3_series` filters (SPEC §8 #1-#3).
+
+    Enforces:
+    - Mandatory `cutoff_date` (YYYY-MM-DD); rows with `known_date > cutoff_date` are excluded.
+    - Single `context_identity` across input rows (rejects mixed contexts fail-closed).
+    - Explicit exclusion of `cutover_warm_start` rows (never enters prior).
+    - Identical thin-exposure (`min_exposure_ratio`), identical-to-base (`delta=0`),
+      reward/schema contract, duplicate, and market-conflict checks as live `_v3_series`.
+    - When `after_date` is provided (`--append`), rejects any kept non-warm row with `known_date <= after_date`.
+    Returns `(arm_series, meta)` where `meta` carries `context_identity`, `max_exit_window`, and `rows_counted`.
+    """
+    _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    if after_date is not None:
+        _validate_iso_date(after_date, err='opb_prior_after_date_invalid')
+    if isinstance(min_exposure_ratio, bool) or not isinstance(min_exposure_ratio, (int, float)) or not 0 < min_exposure_ratio <= 1:
+        raise ValueError('opb_prior_min_exposure_ratio_invalid')
+
+    contexts = {r.get('context_identity') for r in rows if isinstance(r, dict) and r.get('context_identity') is not None}
+    if context is not None:
+        target_ctx = str(context)
+        if contexts - {target_ctx}:
+            raise ValueError('opb_prior_multiple_contexts')
+    else:
+        if not contexts:
+            raise ValueError('opb_prior_context_missing')
+        if len(contexts) > 1:
+            raise ValueError('opb_prior_multiple_contexts')
+        target_ctx = next(iter(contexts))
+
+    base_d = base_digest if base_digest is not None else BASE_DEFINITION_DIGEST
+    # Filter to rows known on/before cutoff_date and explicitly exclude warm-start rows before
+    # handing to `_v3_series` (so future rows after cutoff_date do not trip `_v3_series`'s
+    # `known <= signal_date` contract check, while every row <= cutoff_date is strictly validated).
+    filtered_rows: list[dict[str, Any]] = []
+    warm_excluded = 0
+    all_digests: set[str] = set()
     for row in rows:
-        if row.get('status') != 'complete':
-            continue
-        row_reward = row.get('reward_semantic')
-        if row_reward is not None and row_reward != reward:
-            continue
-        known = row.get('known_date')
-        arm_digest = row.get('arm_digest')
-        if not isinstance(known, str) or not isinstance(arm_digest, str):
+        if not isinstance(row, dict):
             raise ValueError('opb_prior_ledger_row_invalid')
-        date.fromisoformat(known)
-        if cutoff_date is not None and known > cutoff_date:
+        if row.get('context_identity') != target_ctx or row.get('status') != 'complete':
             continue
-        delta = float(row['delta'])
-        mp = float(row['market_piece'])
-        if not (math.isfinite(delta) and math.isfinite(mp)):
-            raise ValueError('opb_prior_ledger_row_nonfinite')
-        by_arm_session[arm_digest][known].append((delta, mp))
-    series: dict[str, tuple[list[float], list[float], list[str]]] = {}
-    for arm_digest, by_session in sorted(by_arm_session.items()):
-        ordered_dates = sorted(by_session)
-        deltas = [sum(p[0] for p in by_session[d]) / len(by_session[d]) for d in ordered_dates]
-        market = [sum(p[1] for p in by_session[d]) / len(by_session[d]) for d in ordered_dates]
-        series[arm_digest] = (deltas, market, ordered_dates)
-    return series
+        if row.get('row_kind') == ROW_CUTOVER_WARM_START:
+            warm_excluded += 1
+            continue
+        known = _validate_iso_date(row.get('known_date'), err='opb_prior_ledger_row_invalid')
+        if known > cutoff_date:
+            continue
+        if after_date is not None and known <= after_date:
+            raise ValueError('opb_prior_append_date_overlap')
+        arm_d = row.get('arm_digest')
+        if not isinstance(arm_d, str) or not arm_d:
+            raise ValueError('opb_prior_ledger_row_invalid')
+        all_digests.add(arm_d)
+        filtered_rows.append(row)
+
+    arms = [{'id': 'base' if d == base_d else d, 'definition_digest': d} for d in sorted(all_digests)]
+    if base_d not in all_digests:
+        arms.insert(0, {'id': 'base', 'definition_digest': base_d})
+
+    cfg = {
+        'reward': reward,
+        'min_exposure_ratio': float(min_exposure_ratio),
+        'inert_counterfactual': {'enabled': bool(include_inert_counterfactual)},
+        'cutover_warm_start': {'enabled': False, 'max_observations': 0},
+    }
+    raw_series, _, counted = _v3_series(cfg, arms, filtered_rows, context=target_ctx, signal_date=cutoff_date)
+    id_to_digest = {a['id']: a['definition_digest'] for a in arms}
+    out: dict[str, tuple[list[float], list[float], list[str]]] = {}
+    for arm_id, (deltas, market, dates, _flags) in sorted(raw_series.items()):
+        arm_d = id_to_digest[arm_id]
+        if arm_d == base_d or not dates:
+            continue
+        _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
+        out[arm_d] = (deltas, market, dates)
+    meta = {
+        'context_identity': target_ctx,
+        'warm_start_rows_excluded': warm_excluded,
+        'max_exit_window': counted.get('max_exit_window'),
+        'rows_counted': counted,
+    }
+    return out, meta
 
 
-def parse_series_input(raw: Any, *, reward: str, cutoff_date: str | None = None) -> dict[str, tuple[list[float], list[float], list[str]]]:
-    """Accept either a list of ledger rows OR `{arms: {<digest>: {deltas, market, dates?}}}`."""
+def parse_series_input(
+    raw: Any,
+    *,
+    reward: str,
+    cutoff_date: str,
+    context: str | None = None,
+    min_exposure_ratio: float = 0.5,
+    include_inert_counterfactual: bool = False,
+    base_digest: str | None = None,
+    after_date: str | None = None,
+) -> tuple[dict[str, tuple[list[float], list[float], list[str]]], dict[str, Any]]:
+    """Accept either a list of ledger rows OR `{arms: {<digest>: {deltas, market, dates}}}`."""
+    _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    if after_date is not None:
+        _validate_iso_date(after_date, err='opb_prior_after_date_invalid')
     if isinstance(raw, list):
-        return series_from_ledger_rows(raw, reward=reward, cutoff_date=cutoff_date)
+        return series_from_ledger_rows(
+            raw,
+            reward=reward,
+            cutoff_date=cutoff_date,
+            context=context,
+            min_exposure_ratio=min_exposure_ratio,
+            include_inert_counterfactual=include_inert_counterfactual,
+            base_digest=base_digest,
+            after_date=after_date,
+        )
     if isinstance(raw, dict) and isinstance(raw.get('arms'), dict):
+        if 'reward' in raw and raw['reward'] != reward:
+            raise ValueError('opb_prior_input_reward_mismatch')
         out: dict[str, tuple[list[float], list[float], list[str]]] = {}
         for arm_digest, payload in sorted(raw['arms'].items()):
+            if not isinstance(payload, dict):
+                raise ValueError('opb_prior_input_format_invalid')
+            raw_dates = payload.get('dates')
+            if not isinstance(raw_dates, list) or not raw_dates:
+                raise ValueError('opb_prior_dates_required')
             deltas = [float(x) for x in payload['deltas']]
             market = [float(x) for x in payload['market']]
-            dates = list(payload.get('dates') or [str(i) for i in range(len(deltas))])
-            if cutoff_date is not None and payload.get('dates'):
-                filtered = [(d, m, dt) for d, m, dt in zip(deltas, market, dates, strict=True) if dt <= cutoff_date]
-                deltas = [x[0] for x in filtered]
-                market = [x[1] for x in filtered]
-                dates = [x[2] for x in filtered]
-            out[arm_digest] = (deltas, market, dates)
-        return out
+            if not (len(deltas) == len(market) == len(raw_dates)):
+                raise ValueError('opb_prior_series_length_mismatch')
+            dates = _validate_strictly_increasing_dates(list(raw_dates))
+            filtered = [(d, m, dt) for d, m, dt in zip(deltas, market, dates, strict=True) if dt <= cutoff_date]
+            if after_date is not None and any(dt <= after_date for _, _, dt in filtered):
+                raise ValueError('opb_prior_append_date_overlap')
+            if filtered:
+                out[arm_digest] = ([x[0] for x in filtered], [x[1] for x in filtered], [x[2] for x in filtered])
+        meta = {
+            'context_identity': raw.get('context_identity'),
+            'warm_start_rows_excluded': 0,
+            'max_exit_window': raw.get('exit_window'),
+            'rows_counted': None,
+        }
+        return out, meta
     raise ValueError('opb_prior_input_format_invalid')
 
 
@@ -149,28 +306,42 @@ def build_prior(
     reward: str,
     allocator_note: str,
     equivalent_sessions: int,
-    lag: int = 4,
+    cutoff_date: str,
+    lag: int | None = None,
+    exit_window: int | None = None,
     base_digest: str | None = None,
 ) -> dict[str, Any]:
     """Build a new validated l4-opb-prior-v1 payload from per-arm daily series."""
+    _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    derived_lag, _ = derive_hac_lag(reward=reward, exit_window=exit_window)
+    if lag is not None and lag != derived_lag:
+        raise ValueError('opb_prior_lag_mismatch_holding_window')
+    use_lag = derived_lag
     arms_out: dict[str, dict[str, Any]] = {}
-    evidence_input: dict[str, Any] = {'mode': 'build', 'reward': reward, 'lag': lag, 'arms': {}}
+    evidence_input: dict[str, Any] = {'mode': 'build', 'reward': reward, 'lag': use_lag, 'cutoff_date': cutoff_date, 'arms': {}}
+    latest_date: str | None = None
     for arm_digest, (deltas, market, dates) in sorted(arm_series.items()):
         if base_digest is not None and arm_digest == base_digest:
             continue
-        est = estimate_arm_prior(deltas, market, lag=lag)
+        clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
+        est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
             continue
         arms_out[arm_digest] = est
+        if clean_dates and (latest_date is None or clean_dates[-1] > latest_date):
+            latest_date = clean_dates[-1]
         evidence_input['arms'][arm_digest] = {
             'sessions': len(deltas),
-            'first_date': dates[0] if dates else None,
-            'last_date': dates[-1] if dates else None,
-            'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market}),
+            'first_date': clean_dates[0],
+            'last_date': clean_dates[-1],
+            'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
         }
+    if latest_date is None:
+        raise ValueError('opb_prior_no_evidence')
     prior = {
         'schema': PRIOR_SCHEMA,
-        'evidence_sha256': _sha256_canonical({'evidence': evidence_input, 'arms': arms_out}),
+        'evidence_sha256': _sha256_canonical({'evidence': evidence_input, 'evidence_through': latest_date, 'arms': arms_out}),
+        'evidence_through': latest_date,
         'reward': reward,
         'allocator_note': allocator_note,
         'equivalent_sessions': int(equivalent_sessions),
@@ -183,31 +354,53 @@ def append_to_prior(
     existing_prior: dict[str, Any],
     *,
     new_arm_series: dict[str, tuple[list[float], list[float], list[str]]],
-    lag: int = 4,
+    cutoff_date: str,
+    lag: int | None = None,
+    exit_window: int | None = None,
     allocator_note: str | None = None,
     equivalent_sessions: int | None = None,
     base_digest: str | None = None,
 ) -> dict[str, Any]:
     """Precision-weight merge newly matured previous-context sessions into an existing prior.
 
-    Recomputes `evidence_sha256` deterministically from the prior's previous `evidence_sha256`
-    and the newly appended series checksums. Arms without sufficient new sessions keep their
-    existing prior unchanged (never drops or degrades them).
+    SPEC §8 #1-#3:
+    - Every new session date must be strictly after `existing_prior['evidence_through']`
+      and <= `cutoff_date`; overlapping, duplicate, or non-increasing dates fail closed.
+    - Recomputes `evidence_sha256` and advances `evidence_through`.
+    - Derives `lag` strictly from the holding window (never defaults to 4).
+    - Rejects an empty append (no arms with sufficient new sessions) so repeated runs fail closed.
     """
     prev = validate_prior(existing_prior)
+    _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
+    prev_through = prev['evidence_through']
+    if cutoff_date <= prev_through:
+        raise ValueError('opb_prior_append_cutoff_not_after_evidence_through')
+    derived_lag, _ = derive_hac_lag(reward=prev['reward'], exit_window=exit_window)
+    if lag is not None and lag != derived_lag:
+        raise ValueError('opb_prior_lag_mismatch_holding_window')
+    use_lag = derived_lag
+
     merged_arms: dict[str, dict[str, Any]] = deepcopy(prev['arms'])
     appended_meta: dict[str, Any] = {}
+    latest_date: str | None = None
     for arm_digest, (deltas, market, dates) in sorted(new_arm_series.items()):
         if base_digest is not None and arm_digest == base_digest:
             continue
-        est = estimate_arm_prior(deltas, market, lag=lag)
+        clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
+        if not clean_dates:
+            continue
+        if clean_dates[0] <= prev_through:
+            raise ValueError('opb_prior_append_date_overlap')
+        est = estimate_arm_prior(deltas, market, lag=use_lag)
         if est is None:
             continue
+        if latest_date is None or clean_dates[-1] > latest_date:
+            latest_date = clean_dates[-1]
         appended_meta[arm_digest] = {
             'sessions': len(deltas),
-            'first_date': dates[0] if dates else None,
-            'last_date': dates[-1] if dates else None,
-            'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market}),
+            'first_date': clean_dates[0],
+            'last_date': clean_dates[-1],
+            'series_sha256': _sha256_canonical({'deltas': deltas, 'market': market, 'dates': clean_dates}),
         }
         old = merged_arms.get(arm_digest)
         if old is None:
@@ -232,17 +425,24 @@ def append_to_prior(
             combined['residual_std'] = float(rs0)
         merged_arms[arm_digest] = combined
 
+    if not appended_meta or latest_date is None:
+        raise ValueError('opb_prior_append_empty')
+
     evidence_payload = {
         'mode': 'append',
         'previous_evidence_sha256': prev['evidence_sha256'],
+        'previous_evidence_through': prev_through,
+        'evidence_through': latest_date,
+        'cutoff_date': cutoff_date,
         'reward': prev['reward'],
-        'lag': lag,
+        'lag': use_lag,
         'appended': appended_meta,
         'arms': merged_arms,
     }
     next_prior = {
         'schema': PRIOR_SCHEMA,
         'evidence_sha256': _sha256_canonical(evidence_payload),
+        'evidence_through': latest_date,
         'reward': prev['reward'],
         'allocator_note': allocator_note if allocator_note is not None else prev['allocator_note'],
         'equivalent_sessions': int(equivalent_sessions) if equivalent_sessions is not None else int(prev['equivalent_sessions']),
@@ -255,51 +455,97 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Build or append OPB v3 prior (l4-opb-prior-v1).')
     sub = parser.add_subparsers(dest='command', required=True)
     p_build = sub.add_parser('build', help='Build a new prior or append matured sessions to an existing one.')
-    p_build.add_argument('--input', required=True, help='JSON file of ledger rows or {arms: {digest: {deltas, market}}}')
+    p_build.add_argument('--input', required=True, help='JSON file of ledger rows or {arms: {digest: {deltas, market, dates}}}')
     p_build.add_argument('--append', default=None, help='Existing l4-opb-prior-v1 JSON to append matured diffs into')
     p_build.add_argument('--reward', default=None, help='Reward semantic (required unless --append is given)')
     p_build.add_argument('--allocator-note', default=None, help='Allocator/run provenance note (required unless --append)')
     p_build.add_argument('--equivalent-sessions', type=int, default=None, help='Effective session cap for prior s0')
-    p_build.add_argument('--lag', type=int, default=4, help='Bartlett HAC lag sessions (default 4)')
-    p_build.add_argument('--cutoff-date', default=None, help='Optional YYYY-MM-DD max known_date filter')
-    p_build.add_argument('--base-digest', default=None, help='Optional base arm definition_digest to exclude')
+    p_build.add_argument('--cutoff-date', required=True, help='Required YYYY-MM-DD max known_date filter')
+    p_build.add_argument('--exit-window', type=int, default=None, help='Holding window H (inferred from exec-aware ledger rows if present; 5 for exposure-normalized)')
+    p_build.add_argument('--lag', type=int, default=None, help='Optional explicit Bartlett HAC lag (must match derived holding_window - 1)')
+    p_build.add_argument('--context', default=None, help='Optional single context_identity assertion for ledger rows')
+    p_build.add_argument('--min-exposure-ratio', type=float, default=0.5, help='Thin-exposure filter ratio matching live _v3_series (default 0.5)')
+    p_build.add_argument('--include-inert-counterfactual', action='store_true', help='Admit counterfactual_inert rows matching live inert_counterfactual.enabled')
+    p_build.add_argument('--base-digest', default=None, help='Optional base arm definition_digest to exclude (defaults to digest({}))')
     p_build.add_argument('--out', default=None, help='Write output JSON to this path (stdout if omitted)')
+    p_build.add_argument('--report-out', default=None, help='Optional path to write build/append report JSON (includes derived_hac_lag)')
     args = parser.parse_args(argv)
 
     raw_input = json.loads(Path(args.input).read_text(encoding='utf-8'))
     if args.append:
-        existing = json.loads(Path(args.append).read_text(encoding='utf-8'))
-        existing = validate_prior(existing)
+        existing = validate_prior(json.loads(Path(args.append).read_text(encoding='utf-8')))
         if args.reward is not None and args.reward != existing['reward']:
             raise ValueError('opb_prior_append_reward_mismatch')
         reward = existing['reward']
-        series = parse_series_input(raw_input, reward=reward, cutoff_date=args.cutoff_date)
+        series, meta = parse_series_input(
+            raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
+            min_exposure_ratio=args.min_exposure_ratio,
+            include_inert_counterfactual=args.include_inert_counterfactual,
+            base_digest=args.base_digest, after_date=existing['evidence_through'],
+        )
+        eff_exit_window = args.exit_window if args.exit_window is not None else meta.get('max_exit_window')
+        if eff_exit_window is not None and meta.get('max_exit_window') is not None and meta['max_exit_window'] > eff_exit_window:
+            raise ValueError('opb_prior_exit_window_below_ledger_max')
+        derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=eff_exit_window)
         result = append_to_prior(
             existing,
             new_arm_series=series,
+            cutoff_date=args.cutoff_date,
             lag=args.lag,
+            exit_window=eff_exit_window,
             allocator_note=args.allocator_note,
             equivalent_sessions=args.equivalent_sessions,
             base_digest=args.base_digest,
         )
+        mode = 'append'
     else:
         if not args.reward or not args.allocator_note or args.equivalent_sessions is None:
             parser.error('build without --append requires --reward, --allocator-note, and --equivalent-sessions')
-        series = parse_series_input(raw_input, reward=args.reward, cutoff_date=args.cutoff_date)
-        result = build_prior(
-            arm_series=series,
-            reward=args.reward,
-            allocator_note=args.allocator_note,
-            equivalent_sessions=args.equivalent_sessions,
-            lag=args.lag,
+        reward = args.reward
+        series, meta = parse_series_input(
+            raw_input, reward=reward, cutoff_date=args.cutoff_date, context=args.context,
+            min_exposure_ratio=args.min_exposure_ratio,
+            include_inert_counterfactual=args.include_inert_counterfactual,
             base_digest=args.base_digest,
         )
+        eff_exit_window = args.exit_window if args.exit_window is not None else meta.get('max_exit_window')
+        if eff_exit_window is not None and meta.get('max_exit_window') is not None and meta['max_exit_window'] > eff_exit_window:
+            raise ValueError('opb_prior_exit_window_below_ledger_max')
+        derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=eff_exit_window)
+        result = build_prior(
+            arm_series=series,
+            reward=reward,
+            allocator_note=args.allocator_note,
+            equivalent_sessions=args.equivalent_sessions,
+            cutoff_date=args.cutoff_date,
+            lag=args.lag,
+            exit_window=eff_exit_window,
+            base_digest=args.base_digest,
+        )
+        mode = 'build'
+
+    report = {
+        'mode': mode,
+        'reward': reward,
+        'holding_window': holding_window,
+        'derived_hac_lag': derived_lag,
+        'cutoff_date': args.cutoff_date,
+        'evidence_through': result['evidence_through'],
+        'evidence_sha256': result['evidence_sha256'],
+        'arms': sorted(result['arms']),
+        'context_identity': meta.get('context_identity'),
+        'warm_start_rows_excluded': meta.get('warm_start_rows_excluded', 0),
+    }
+    if args.report_out:
+        Path(args.report_out).write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + '\n', encoding='utf-8')
 
     text = json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
     if args.out:
         Path(args.out).write_text(text, encoding='utf-8')
+        sys.stdout.write(json.dumps(report, ensure_ascii=False, sort_keys=True) + '\n')
     else:
         sys.stdout.write(text)
+        sys.stderr.write(json.dumps(report, ensure_ascii=False, sort_keys=True) + '\n')
     return 0
 
 

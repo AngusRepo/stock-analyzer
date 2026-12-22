@@ -345,6 +345,47 @@ def build_score_weighting_hinge(*, source: dict, oof, pool_by_date, score_weight
                     knot_quantiles=list(KNOT_QUANTILES), cv_folds=CV_FOLDS))
 
 
+def build_score_weighting_calibrations_from_bundle(
+    bundle: dict,
+    *,
+    schemes,
+    bucket,
+    ops_query,
+) -> tuple[dict[str, dict], dict]:
+    """Fit sealed hinge calibrations for OPB `score_weighting` schemes from a cohort's sealed bundle.
+
+    Called by `prepare-opb` (tools/activate_l4_policy.py) and `r33_cutover_switch.py` (SPEC §4.2 / CR r1 F6).
+    Returns `(calibrations, receipt)` where `receipt` records source_calibration_checksum, variant,
+    model_order, manifest_checksum, and per-scheme payload_checksum.
+    """
+    ordered = sorted(set(schemes or ()))
+    if not ordered:
+        raise ValueError("r33_score_weighting_schemes_empty")
+    source, oof, pool = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
+    calibrations: dict[str, dict] = {}
+    scheme_receipts: dict[str, dict] = {}
+    for scheme in ordered:
+        cal = build_score_weighting_hinge(source=source, oof=oof, pool_by_date=pool, score_weighting=scheme)
+        calibrations[scheme] = cal
+        scheme_receipts[scheme] = {
+            "payload_checksum": cal["payload_checksum"],
+            "source_calibration_checksum": cal["inputs"]["source_calibration_checksum"],
+            "variant": cal["variant"],
+            "model_order": list(cal["model_order"]),
+            "curve": dict(cal["curve"]),
+        }
+    receipt = {
+        "schema_version": "r33-score-weighting-calibrations-receipt-v1",
+        "cohort_id": bundle.get("cohort_id"),
+        "manifest_checksum": bundle.get("manifest_checksum"),
+        "source_calibration_checksum": source["payload_checksum"],
+        "variant": source["variant"],
+        "model_order": list(source["model_order"]),
+        "schemes": scheme_receipts,
+    }
+    return calibrations, receipt
+
+
 def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HINGE_ESTIMATOR,
                         admission: dict | None = None) -> dict:
     """`admission` (prices, price_receipt, params, round_trip_cost) adds the extreme-vol E* gate,

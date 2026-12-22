@@ -7,7 +7,7 @@ from services.l4_distribution_runtime import distribution_policy_identity,valida
 from services.l4_opb_selection import POLICY_SCHEMA,is_v2,validate_constraints
 
 
-def prepare_packet(*,current_config,candidate,acceptance,source_evidence,l3_identity,constraints,signal_date,current_l3_identity=None,current_plan_id=None,nav_candidate=False):
+def prepare_packet(*,current_config,candidate,acceptance,source_evidence,l3_identity,constraints,signal_date,current_l3_identity=None,current_plan_id=None,nav_candidate=False,ensemble=None):
     if acceptance.get('source_evidence_checksum')!=digest(source_evidence):
         raise ValueError('l4_release_source_evidence_checksum_mismatch')
     allowed_scope = ('native_engineering_paper_execution' if acceptance.get('acceptance_mode')=='paper_experiment'
@@ -57,7 +57,7 @@ def prepare_packet(*,current_config,candidate,acceptance,source_evidence,l3_iden
         raise ValueError('l4_release_evaluated_opb_policy_required')
     shape={'policy_schema':POLICY_SCHEMA} if v2 else {}
     identity=distribution_policy_identity({**shape,'artifact':release,'constraints':constraints,'opb':opb},l3_identity)
-    validate_opb_policy({**shape,'constraints':constraints,'opb':opb},identity,signal_date)
+    validate_opb_policy({**shape,'artifact':release,'constraints':constraints,'opb':opb},identity,signal_date,ensemble=ensemble)
     config=deepcopy(current_config)
     config['l4Distribution']={**shape,'scope':'paper','artifact':release,'constraints':deepcopy(constraints),'opb':opb}
     from services.l4_mlp_median import SCHEMA as MEDIAN_SCHEMA
@@ -333,7 +333,9 @@ def prepare_policy_change_packet(previous,*,changes,engineering_receipt,source_r
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
 
 
-def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference):
+def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,engineering_receipt,source_reference,
+                              ensemble=None,source_calibration_checksum=None,variant=None,
+                              score_weighting_calibrations_receipt=None):
     """A link that replaces the v2 relative-arms (or v3) OPB block with the explicit v3 block `opb`.
 
     Only trading:config is written; risk_config and every other policy field stay. The first
@@ -346,7 +348,8 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
         raise ValueError('l4_policy_opb_raw_policy_not_merged_policy')
     activation,next_merged=opb_change_document(merged_config,opb=opb,
-        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference,
+        ensemble=ensemble,source_calibration_checksum=source_calibration_checksum,variant=variant)
     # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.
     pos_risk = (risk_config or {}).get('position') if isinstance(risk_config, dict) else None
     if any(isinstance(arm, dict) and 'max_per_sector' in arm for arm in (opb.get('arms') or [])):
@@ -359,7 +362,7 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
             if 'max_per_sector' in arm and (bounds is None or not bounds[0] <= arm['max_per_sector'] <= bounds[1]):
                 raise ValueError('l4_distribution_opb_max_per_sector_out_of_range')
     next_raw={**deepcopy(raw_config),'l4Distribution':deepcopy(next_merged['l4Distribution'])}
-    return {'schema_version':'l4-policy-opb-packet-v1','activation':activation,
+    packet = {'schema_version':'l4-policy-opb-packet-v1','activation':activation,
         'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
         'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
         'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
@@ -368,6 +371,9 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
         'write_order':['trading:config'],'rollback_order':['trading:config'],
         'engineering_receipt':deepcopy(engineering_receipt),
         'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+    if score_weighting_calibrations_receipt is not None:
+        packet['score_weighting_calibrations_receipt'] = deepcopy(score_weighting_calibrations_receipt)
+    return packet
 
 
 def prepare_policy_allocation_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):

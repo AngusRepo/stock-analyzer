@@ -23,6 +23,9 @@ CONFIG_CHANGE_PATHS = (
     'trading:config.alphaFramework.riskOverlay.extremeVolSkipConfidenceMin',
     'trading:config.circuit.lossGuard',
 )
+OPTIONAL_SCOPE_PATHS = (
+    'trading:config.l4Distribution.opb.score_weighting_calibrations',
+)
 # The only trading_config paths an R33 cutover may change; the evidence names the ones it does.
 SCOPE_PATHS = (
     'trading:config.l4Distribution.artifact',
@@ -32,7 +35,7 @@ SCOPE_PATHS = (
     # R28: the swing stop (NEW-H1d owner) and holding limit the decay exit reads (Worker swingExitRules).
     'trading:config.exit.swingHardStopPct',
     'trading:config.exit.swingMaxHoldSessions',
-) + CONFIG_CHANGE_PATHS
+) + OPTIONAL_SCOPE_PATHS + CONFIG_CHANGE_PATHS
 _FIELDS = {'schema_version', 'mode', 'candidate_bundle', 'artifacts', 'base_artifact_set_checksum', 'ensemble',
            'calibration', 'rank_pool_schema', 'feature_schema', 'l4_model_checksum', 'economics_change_scope',
            'first_night', 'wei_approval'}
@@ -130,6 +133,15 @@ def validate_evidence(evidence, admission):
         raise _fail('artifacts')
     if (policy.get('opb') or {}).get('approved_policy_identity') != distribution_policy_identity(policy, identity):
         raise _fail('opb_policy_identity')
+    sw_cals = (policy.get('opb') or {}).get('score_weighting_calibrations')
+    if sw_cals is not None:
+        roster = list(artifact['model']['model_order'])
+        if not isinstance(sw_cals, dict) or not sw_cals:
+            raise _fail('score_weighting_calibrations')
+        for scheme, cal in sw_cals.items():
+            if (not isinstance(cal, dict) or list(cal.get('model_order') or ()) != roster
+                    or (cal.get('inputs') or {}).get('source_calibration_checksum') != calibration['source_payload_checksum']):
+                raise _fail('score_weighting_calibrations')
     exit_rules = bundle['candidate_trading_config'].get('exit') or {}
     stop, age = exit_rules.get('swingHardStopPct'), exit_rules.get('swingMaxHoldSessions')
     if type(stop) not in (int, float) or not -1 < stop < 0 or type(age) is not int or age < 1:
@@ -287,3 +299,16 @@ def verify_serving(approval, admission, ensemble):
         raise _fail('serving_requires_cutover_evidence')
     if evidence is not None:
         validate_against_ensemble(evidence, ensemble)
+        policy = ((admission.get('strategy_bundle') or {}).get('candidate_trading_config') or {}).get('l4Distribution') or {}
+        sw_cals = (policy.get('opb') or {}).get('score_weighting_calibrations')
+        if sw_cals is not None:
+            from services.l4_opb_selection import check_score_weighting_calibrations_against_ensemble
+            try:
+                check_score_weighting_calibrations_against_ensemble(
+                    sw_cals,
+                    model_order=ensemble['model_order'],
+                    source_calibration_checksum=ensemble['source_bundle']['source_calibration_checksum'],
+                    variant=ensemble['variant'],
+                )
+            except ValueError as exc:
+                raise _fail('score_weighting_calibrations:' + str(exc)) from exc

@@ -499,6 +499,10 @@ def main():
                         help='prepare-swing-entry-value: an existing trading:config.position.swingEntry field change FROM:TO')
     parser.add_argument('--opb-file', type=Path, metavar='OPB_V3_JSON',
                         help='prepare-opb: the complete v3 opb block (approved_policy_identity is derived)')
+    parser.add_argument('--r33-bundle', default=None,
+                        help='prepare-opb: GCS path or local JSON of the sealed R33 cohort bundle for fitting score_weighting_calibrations (SPEC §4.2 / F6)')
+    parser.add_argument('--r33-bucket', default='stockvision-models',
+                        help='prepare-opb: GCS bucket for --r33-bundle (default stockvision-models)')
     parser.add_argument('--to', help='source, or the 1-based grant index to step to')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--continue-from', type=Path, metavar='POLICY_CHAIN_JSON',
@@ -522,6 +526,8 @@ def main():
         raise SystemExit('--risk-nested-set / --risk-nested-file go with prepare-risk-nested-add, and prepare-risk-nested-add needs at least one')
     if (args.opb_file is None) != (args.command != 'prepare-opb'):
         raise SystemExit('--opb-file goes with prepare-opb, and prepare-opb needs it')
+    if args.r33_bundle is not None and args.command != 'prepare-opb':
+        raise SystemExit('--r33-bundle goes with prepare-opb only')
     if args.command in ('grant', 'activate'):
         if not args.admission_dir:
             raise SystemExit(args.command + ' needs --admission-dir (sets NATIVE_PAPER_RUNNER to the release bundle)')
@@ -805,14 +811,54 @@ def main():
             from services.worker_config_client import load_active_trading_config
             raw, risk = read('trading:config'), read('trading:risk_config')
             merged = load_active_trading_config()
-            packet = prepare_policy_opb_packet(raw_config=raw, merged_config=merged, risk_config=risk, opb=opb,
-                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
-            if read('trading:config') != raw or read('trading:risk_config') != risk:
-                raise RuntimeError('configuration_changed_during_prepare')
+            base_raw, base_merged, base_risk = raw, merged, risk
         else:
-            packet = prepare_policy_opb_packet(raw_config=previous['next_config'],
-                merged_config=previous['next_merged_config'], risk_config=previous['next_risk_config'], opb=opb,
-                engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference)
+            raw = merged = risk = None
+            base_raw = previous['next_config']
+            base_merged = previous['next_merged_config']
+            base_risk = previous['next_risk_config']
+        declared_schemes = sorted({
+            arm['score_weighting'] for arm in (opb.get('arms') or ())
+            if isinstance(arm, dict) and arm.get('score_weighting')
+        })
+        sw_receipt = None
+        sw_ensemble = None
+        sw_source_cs = None
+        sw_variant = None
+        if args.r33_bundle is not None:
+            from google.cloud import storage
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+            from services.r33_crossfit_serving import build_score_weighting_calibrations_from_bundle
+            schemes_to_fit = sorted(set(declared_schemes) | set((opb.get('score_weighting_calibrations') or {}).keys()))
+            if not schemes_to_fit:
+                raise SystemExit('--r33-bundle requires at least one score_weighting arm or calibration scheme in --opb-file')
+            gcs_bucket = storage.Client().bucket(args.r33_bucket)
+            bundle_path = Path(args.r33_bundle)
+            bundle_obj = (json.loads(bundle_path.read_bytes()) if bundle_path.is_file()
+                          else json.loads(gcs_bucket.blob(args.r33_bundle).download_as_bytes()))
+            fitted_cals, sw_receipt = build_score_weighting_calibrations_from_bundle(
+                bundle_obj, schemes=schemes_to_fit, bucket=gcs_bucket,
+                ops_query=client_proxy_for_domain(D1DataDomain.OPS).query)
+            if 'score_weighting_calibrations' in opb:
+                if digest(opb['score_weighting_calibrations']) != digest(fitted_cals):
+                    raise RuntimeError('prepare_opb_score_weighting_calibrations_mismatch_rebuilt')
+            else:
+                opb['score_weighting_calibrations'] = fitted_cals
+            sw_source_cs = sw_receipt['source_calibration_checksum']
+            sw_variant = sw_receipt['variant']
+            save(out, 'score-weighting-receipt.json', sw_receipt)
+        elif 'score_weighting_calibrations' in opb:
+            from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
+            from services.l4_opb_cutover_warm_start import live_ensemble
+            l3_id = ((base_merged.get('l4Distribution') or {}).get('artifact') or {}).get('l3_identity') or {}
+            sw_ensemble = live_ensemble(client_proxy_for_domain(D1DataDomain.LEARNING).query, l3_id)
+        packet = prepare_policy_opb_packet(
+            raw_config=base_raw, merged_config=base_merged, risk_config=base_risk, opb=opb,
+            engineering_receipt=load(args.engineering_receipt), source_reference=args.source_reference,
+            ensemble=sw_ensemble, source_calibration_checksum=sw_source_cs, variant=sw_variant,
+            score_weighting_calibrations_receipt=sw_receipt)
+        if previous is None and (read('trading:config') != raw or read('trading:risk_config') != risk):
+            raise RuntimeError('configuration_changed_during_prepare')
         packet['controller_source_sha'] = release['source_sha']
         packet['opb_file_sha256'] = hashlib.sha256(args.opb_file.read_bytes()).hexdigest()
         if args.continue_from:
@@ -821,7 +867,8 @@ def main():
         save(out, 'policy-chain.json', [*chain, packet])
         print(json.dumps({'status': 'prepared_locally', 'cloud_writes': 0, 'chain_length': len(chain) + 1,
                           'opb_schema_version': opb['schema_version'],
-                          'next_policy_identity': packet['approved_policy_identity']}))
+                          'next_policy_identity': packet['approved_policy_identity'],
+                          **({'score_weighting_calibrations_receipt': sw_receipt} if sw_receipt is not None else {})}))
         return
     if args.command == 'prepare-allocation':
         from services.l4_release_packet import prepare_policy_allocation_packet

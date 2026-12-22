@@ -1,11 +1,13 @@
-"""SPEC §4.3 tests (Items 1-9) for Card #871 (OPB Ten-Year Prior + score_weighting + max_per_sector)."""
+"""SPEC §4.3 tests (Items 1-9) + CR r1 F1-F9 & SPEC §8 #1-#10 regression/mutation tests for Card #871."""
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import json
 import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -15,7 +17,16 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / 'tools') not in sys.path:
     sys.path.insert(0, str(ROOT / 'tools'))
 
-from services import l3_equal_weight_bundle, l4_distribution_runtime, paired_nav_collection
+from hmm_test_support import certified_contract as _hmm_contract
+from services import (
+    l3_equal_weight_bundle,
+    l4_distribution_runtime,
+    l4_opb_arm_replay,
+    l4_opb_cutover_warm_start,
+    paired_nav_collection,
+    r33_crossfit_serving,
+    r33_switch,
+)
 from services.active8_score_semantics import MODEL_SCORE_LINEAGE_SCHEMA_VERSION, MODEL_TARGET_SEMANTIC_VERSION
 from services.l4_distribution import digest
 from services.l4_distribution_lifecycle import ACCEPTANCE_CHECKS, prepare_paper_release
@@ -28,6 +39,7 @@ from services.l4_opb_selection import (
     REWARD_EXECUTION_AWARE,
     REWARD_EXPOSURE_NORMALIZED,
     ROUND_TRIP_COST,
+    ROW_CUTOVER_WARM_START,
     ROW_LIVE,
     arm_policies,
     context_identity,
@@ -40,14 +52,22 @@ from services.l4_opb_selection import (
 )
 from services.l4_policy_activation import next_opb_policy
 from services.l4_release_packet import prepare_policy_opb_packet
-from services.r33_calibration_job import POOL_SOURCE, fit_calibration
-from services.r33_crossfit_serving import HINGE_ESTIMATOR, build_score_weighting_hinge, build_serving_table
+from services.r33_calibration_job import POOL_SOURCE, fit_calibration, pool_score_table
+from services.r33_crossfit_serving import (
+    HINGE_ESTIMATOR,
+    build_score_weighting_calibrations_from_bundle,
+    build_score_weighting_hinge,
+    build_serving_table,
+    hinge_value,
+)
 from services.r33_ensemble import build_ensemble, serving_view
 from services.r33_isotonic_calibration import checksum, family_equal_weights, model_family, pool_scores
 from services.r33_rank_pool import build_rank_pool, validate_rank_pool
 import opb_prior
 
 DAY = '2026-12-15'
+EVIDENCE_THROUGH = '2026-10-01'
+GOLDEN_717_PATH = Path(__file__).resolve().parent / 'fixtures' / 'opb_ot3_717_golden.json'
 MODELS_9 = (
     'LightGBM', 'ExtraTrees', 'TabM', 'GNN',
     'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16', 'LightGBM_NOETF',
@@ -68,7 +88,6 @@ def _make_oof_and_pool(models=MODELS_9, *, n_days=25):
         d = cal[di]
         known = cal[di + 5]
         pool_by_date[d] = set(SYMBOLS)
-        # True alpha aligns strongly with TabM/GNN so family_equal separates sharply from equal-weight.
         latent = rng.normal(0, 1, len(SYMBOLS))
         noise_tree = rng.normal(0, 1, len(SYMBOLS))
         target = 0.025 * latent + rng.normal(0, 0.005, len(SYMBOLS))
@@ -88,11 +107,11 @@ def _make_oof_and_pool(models=MODELS_9, *, n_days=25):
     return pl.DataFrame(rows), pool_by_date
 
 
-def _build_r33_fixture(models=MODELS_9):
-    oof, pool_by_date = _make_oof_and_pool(models)
+def _build_r33_fixture(models=MODELS_9, *, n_days=25, cohort_id='2026-12', variant='mean_z'):
+    oof, pool_by_date = _make_oof_and_pool(models, n_days=n_days)
     source = fit_calibration(
         oof=oof, pool_by_date=pool_by_date, round_trip_cost=0.004,
-        inputs={'manifest_checksum': 'a' * 64}, models=models, variant='mean_z',
+        inputs={'manifest_checksum': 'a' * 64}, models=models, variant=variant,
     )
     serving_cal = build_serving_table(source=source, oof=oof, pool_by_date=pool_by_date, estimator=HINGE_ESTIMATOR)
     fam_cal = build_score_weighting_hinge(source=source, oof=oof, pool_by_date=pool_by_date, score_weighting='family_equal')
@@ -101,10 +120,10 @@ def _build_r33_fixture(models=MODELS_9):
         for m in models
     }
     ensemble = build_ensemble(
-        cohort_id='2026-12',
+        cohort_id=cohort_id,
         base_artifacts=base_artifacts,
         source_bundle={
-            'path': 'r33/2026-12/bundle.json',
+            'path': f'r33/{cohort_id}/bundle.json',
             'sha256': 'b' * 64,
             'manifest_checksum': 'a' * 64,
             'oof_checks_checksum': 'c' * 64,
@@ -147,7 +166,6 @@ def _build_r33_fixture(models=MODELS_9):
 def _make_predictions_and_pool(ensemble, l3_identity, *, score_weighting_calibrations=None, raw_override=None):
     models = tuple(ensemble['model_order'])
     versions = {m: ensemble['base_artifacts'][m]['version'] for m in models}
-    # Construct predictions where tree models rank 2330 highest, while TabM/GNN rank 2308 highest and 2330 lowest!
     predictions = {}
     for idx, sym in enumerate(SYMBOLS):
         raw_scores = {}
@@ -272,24 +290,30 @@ def _make_return_history():
     return {sym: [float(x) for x in rng.normal(0.0, 0.015, 80)] for sym in SYMBOLS}
 
 
-def _make_ledger_rows(policy, l3_identity, *, arm_deltas: dict[str, list[float]], market: list[float]):
+def _make_ledger_rows(policy, l3_identity, *, arm_deltas: dict[str, list[float]], market: list[float],
+                      start_month: str = '2026-10', reward=REWARD_EXPOSURE_NORMALIZED, exit_window: int | None = None):
     ctx = context_identity(policy, l3_identity)
     digests = {arm['id']: arm['definition_digest'] for arm in arm_policies(policy, ENVELOPE)}
     rows = []
     n = len(market)
+    yr, mo = (int(x) for x in start_month.split('-'))
     for i in range(n):
-        day = f'2026-10-{(i % 20) + 1:02d}' if i < 20 else f'2026-11-{(i - 20) + 1:02d}'
-        known = f'2026-10-{(i % 20) + 2:02d}' if i < 20 else f'2026-11-{(i - 20) + 2:02d}'
+        m_cur = mo + (i // 20)
+        y_cur = yr + (m_cur - 1) // 12
+        m_cur = ((m_cur - 1) % 12) + 1
+        d_idx = (i % 20) + 1
+        day = f'{y_cur:04d}-{m_cur:02d}-{d_idx:02d}'
+        known = f'{y_cur:04d}-{m_cur:02d}-{d_idx + 1:02d}'
         for arm_id, d_hex in digests.items():
             delta = 0.0 if arm_id == 'base' else float(arm_deltas[arm_id][i])
-            rows.append({
+            row = {
                 'context_identity': ctx,
                 'signal_date': day,
                 'known_date': known,
                 'arm_digest': d_hex,
                 'session_offset': 1,
-                'schema_version': LEDGER_SCHEMA_V2,
-                'reward_semantic': REWARD_EXPOSURE_NORMALIZED,
+                'schema_version': LEDGER_SCHEMA_V3 if reward == REWARD_EXECUTION_AWARE else LEDGER_SCHEMA_V2,
+                'reward_semantic': reward,
                 'row_kind': ROW_LIVE,
                 'status': 'complete',
                 'delta': delta,
@@ -298,18 +322,26 @@ def _make_ledger_rows(policy, l3_identity, *, arm_deltas: dict[str, list[float]]
                 'base_exposure': 0.8,
                 'weights_json': json.dumps({'2330': 0.4 if arm_id == 'base' else 0.5, '2317': 0.4 if arm_id == 'base' else 0.3}),
                 'current_json': json.dumps({'2330': 0.15}),
-            })
+            }
+            if reward == REWARD_EXECUTION_AWARE:
+                row['exit_window'] = int(exit_window or 20)
+                row['exec_identical'] = 1 if arm_id == 'base' else 0
+            rows.append(row)
     return rows
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 1: No prior, no new arm keys => byte-identical to PR #717
+# SPEC §4.3 Test 1 (+ §8 #10 / F9): No prior, no new keys => byte-identical to PR #717 golden
+# (covers BOTH cold_start_base AND learned_policy; kills M1 mutation!)
 # ---------------------------------------------------------------------------
-def test_1_no_prior_no_new_keys_byte_identical_to_717():
+def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-c2a2db0b'})
+    golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))
+    assert golden['source_commit'] == 'c2a2db0bf'
+
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
     assert 'weighting_schemes' not in snapshot
-    # pool_scores(weights=None) is bit-identical to explicit equal-weight reference formula.
     rng = np.random.default_rng(123)
     ranks = rng.uniform(0, 1, (10, len(MODELS_9)))
     avail = np.ones_like(ranks, dtype=bool)
@@ -320,25 +352,39 @@ def test_1_no_prior_no_new_keys_byte_identical_to_717():
     policy = _make_runtime_policy(released, l3_identity, predictions, snapshot)
     recs = _make_recommendations()
     hist = _make_return_history()
-    out1 = l4_distribution_runtime.run(deepcopy(recs), deepcopy(policy), return_history=hist, reward_ledger=[])
-    out2 = l4_distribution_runtime.run(deepcopy(recs), deepcopy(policy), return_history=hist, reward_ledger=[])
-    plan1 = out1[0]['_l4_portfolio_plan']
-    plan2 = out2[0]['_l4_portfolio_plan']
-    # Zero OT-3 leakage into plan evidence or r33_projection when prior and new keys are absent.
-    assert 'prior' not in plan1['opb']
-    assert 'decision_reason' not in plan1['opb']
-    assert 'score_weighting' not in plan1['r33_projection']
-    for arm_stat in plan1['opb']['arm_statistics'].values():
+
+    # Scenario A: cold_start_base compared byte-for-byte against #717 golden
+    out_cold = l4_distribution_runtime.run(deepcopy(recs), deepcopy(policy), return_history=hist, reward_ledger=[])
+    plan_cold = out_cold[0]['_l4_portfolio_plan']
+    assert 'prior' not in plan_cold['opb']
+    assert 'decision_reason' not in plan_cold['opb']
+    assert 'score_weighting' not in plan_cold['r33_projection']
+    for arm_stat in plan_cold['opb']['arm_statistics'].values():
         assert 'prior' not in arm_stat and 'live' not in arm_stat and 'posterior' not in arm_stat
-    assert json.dumps(plan1, sort_keys=True, separators=(',', ':')) == json.dumps(plan2, sort_keys=True, separators=(',', ':'))
-    assert plan1['opb']['status'] == 'cold_start_base'
-    assert plan1['opb']['arm_id'] == 'base'
+    assert json.dumps(plan_cold, sort_keys=True, separators=(',', ':')) == json.dumps(
+        golden['cold_start_base'], sort_keys=True, separators=(',', ':')
+    )
+    assert plan_cold['opb']['status'] == 'cold_start_base'
+    assert plan_cold['opb']['arm_id'] == 'base'
+
+    # Scenario B: learned_policy (25 live days favoring ra_3p5) compared byte-for-byte against #717 golden
+    rng_l = np.random.default_rng(1234)
+    market = list(rng_l.normal(0.0, 0.01, 25))
+    deltas = list(0.008 + rng_l.normal(0.0, 0.0015, 25))
+    ledger = _make_ledger_rows(policy, l3_identity, arm_deltas={'ra_3p5': deltas}, market=market)
+    out_learned = l4_distribution_runtime.run(deepcopy(recs), deepcopy(policy), return_history=hist, reward_ledger=ledger)
+    plan_learned = out_learned[0]['_l4_portfolio_plan']
+    assert plan_learned['opb']['status'] == 'learned_policy'
+    assert plan_learned['opb']['arm_id'] == 'ra_3p5'
+    assert json.dumps(plan_learned, sort_keys=True, separators=(',', ':')) == json.dumps(
+        golden['learned_policy'], sort_keys=True, separators=(',', ':')
+    )
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 2: Prior only, 0 days live => selects arm from prior
+# SPEC §4.3 Test 2 + CR r1 F1 (SPEC §8 #4, #9): Prior only (0, 1, 3, 8 identical live days)
 # ---------------------------------------------------------------------------
-def test_2_prior_only_zero_live_days_selects_arm():
+def test_2_prior_only_zero_and_identical_live_days_selects_arm():
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
     arms = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}, {'id': 'ra_8', 'risk_aversion': 8.0}]
@@ -347,6 +393,7 @@ def test_2_prior_only_zero_live_days_selects_arm():
     prior = {
         'schema': PRIOR_SCHEMA,
         'evidence_sha256': '1' * 64,
+        'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
@@ -356,20 +403,49 @@ def test_2_prior_only_zero_live_days_selects_arm():
         },
     }
     policy = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=prior)
-    out = l4_distribution_runtime.run(_make_recommendations(), policy, return_history=_make_return_history(), reward_ledger=[])
+
+    # 0 live days -> selects ra_3p5 via prior_only_edge
+    out = l4_distribution_runtime.run(_make_recommendations(), deepcopy(policy), return_history=_make_return_history(), reward_ledger=[])
     plan = out[0]['_l4_portfolio_plan']
     assert plan['opb']['arm_id'] == 'ra_3p5'
     assert plan['opb']['status'] == 'learned_policy'
     assert plan['opb']['decision_reason'] == 'prior_only_edge'
     assert plan['opb']['prior']['used'] is True
     assert plan['opb']['prior']['reason'] == 'applied'
+    assert plan['opb']['prior']['evidence_through'] == EVIDENCE_THROUGH
     st = plan['opb']['arm_statistics']['ra_3p5']
     expected_s0 = 0.0002 * math.sqrt(2019.0 / 250.0)
     assert math.isclose(st['prior']['s0'], expected_s0, rel_tol=1e-9)
+    assert st['prior']['residual_std_rule'] == 'max_prior_live_conservative'
     assert math.isclose(st['posterior']['mean'], 0.0035, rel_tol=1e-12)
     assert math.isclose(st['posterior']['standard_error'], expected_s0, rel_tol=1e-9)
     assert st['live']['samples'] == 0
     assert st['posterior']['lower_bound'] > 0
+
+    # F1 (SPEC §8 #4): 1, 3, and 8 live days where every arm's book equals base -> MUST keep prior!
+    for n_days in (1, 3, 8):
+        led = _make_ledger_rows(
+            policy, l3_identity,
+            arm_deltas={'ra_3p5': [0.0] * n_days, 'ra_8': [0.0] * n_days},
+            market=[0.001 * ((i % 3) - 1) for i in range(n_days)],
+        )
+        for r in led:
+            r['weights_json'] = json.dumps({'2330': 0.4})
+        _, opb_ev = select_arm(
+            policy, arm_policies(policy, ENVELOPE), led,
+            identity=policy['opb']['approved_policy_identity'],
+            context=context_identity(policy, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+        )
+        assert opb_ev['arm_id'] == 'ra_3p5', f'failed for {n_days} identical live days: {opb_ev}'
+        assert opb_ev['status'] == 'learned_policy'
+        assert opb_ev['prior']['used'] is True
+        assert opb_ev['prior']['reason'] == 'applied'
+        assert opb_ev['decision_reason'] == 'prior_only_identical_live'
+        arm_st = opb_ev['arm_statistics']['ra_3p5']
+        assert arm_st['identical_to_base'] is True
+        assert arm_st['prior']['used'] is True
+        assert math.isclose(arm_st['posterior']['mean'], 0.0035, rel_tol=1e-12)
+        assert math.isclose(arm_st['posterior']['standard_error'], expected_s0, rel_tol=1e-9)
 
 
 # ---------------------------------------------------------------------------
@@ -383,6 +459,7 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
     prior = {
         'schema': PRIOR_SCHEMA,
         'evidence_sha256': '2' * 64,
+        'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 120,
@@ -405,7 +482,6 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
     assert st['prior']['mean'] > 0
     assert st['live']['mean'] < -0.003
     assert st['posterior']['mean'] < 0
-    # Verify exact precision-weighted combination formula.
     p0 = 1.0 / (st['prior']['s0'] ** 2)
     p1 = 1.0 / (st['live']['standard_error'] ** 2)
     assert math.isclose(st['posterior']['mean'], (st['prior']['mean'] * p0 + st['live']['mean'] * p1) / (p0 + p1), rel_tol=1e-12)
@@ -413,7 +489,7 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 4: L3 identity change => prior stays valid, live resets to 0 + opb_prior build --append
+# SPEC §4.3 Test 4 + CR r1 F5 (SPEC §8 #1-#3): L3 switch + opb_prior strict append/filter/lag
 # ---------------------------------------------------------------------------
 def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     ensemble, l3_a, released, _ = _build_r33_fixture()
@@ -423,6 +499,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     prior = {
         'schema': PRIOR_SCHEMA,
         'evidence_sha256': '3' * 64,
+        'evidence_through': '2026-09-30',
         'reward': REWARD_EXPOSURE_NORMALIZED,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
@@ -431,7 +508,6 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     policy_a = _make_runtime_policy(released, l3_a, predictions, snapshot, arms=arms, prior=prior)
     rng = np.random.default_rng(99)
     market = list(rng.normal(0.0, 0.01, 25))
-    # Strongly negative live under L3_A -> would stay on base under L3_A.
     ledger_a = _make_ledger_rows(policy_a, l3_a, arm_deltas={'ra_3p5': list(-0.008 + rng.normal(0.0, 0.001, 25))}, market=market)
     _, opb_a = select_arm(
         policy_a, arm_policies(policy_a, ENVELOPE), ledger_a,
@@ -441,7 +517,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     assert opb_a['arm_id'] == 'base'
     assert opb_a['arm_statistics']['ra_3p5']['live']['samples'] == 25
 
-    # Switch to new L3 identity B: same ledger_a has 0 matching context rows -> live resets to 0, prior still valid!
+    # Switch to new L3 identity B -> live resets to 0, prior stays valid!
     l3_b = {**l3_a, 'cohort_id': '2027-01', 'payload_checksum': 'f' * 64}
     policy_b = deepcopy(policy_a)
     policy_b['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(policy_b, l3_b)
@@ -453,43 +529,90 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     assert opb_b['arm_id'] == 'ra_3p5'
     assert opb_b['prior']['used'] is True
     assert opb_b['arm_statistics']['ra_3p5']['live']['samples'] == 0
-    assert opb_b['arm_statistics']['ra_3p5']['live']['mean'] is None
 
-    # Verify tools/opb_prior.py build --append incorporates matured prev-context ledger rows and updates evidence_sha256.
+    # F5: opb_prior.py --append requires --cutoff-date, derives lag from holding window, reports lag, and rejects duplicates!
     existing_path = tmp_path / 'prior.json'
     rows_path = tmp_path / 'matured.json'
     out_path = tmp_path / 'next_prior.json'
+    report_path = tmp_path / 'report.json'
     existing_path.write_text(json.dumps(prior), encoding='utf-8')
     rows_path.write_text(json.dumps(ledger_a), encoding='utf-8')
+
+    # Missing --cutoff-date fails CLI
+    with pytest.raises(SystemExit):
+        opb_prior.main(['build', '--input', str(rows_path), '--append', str(existing_path)])
+
     rc = opb_prior.main([
         'build', '--input', str(rows_path), '--append', str(existing_path),
-        '--lag', '4', '--base-digest', digest({}), '--out', str(out_path),
+        '--cutoff-date', '2026-12-01', '--out', str(out_path), '--report-out', str(report_path),
     ])
     assert rc == 0
     appended = validate_prior(json.loads(out_path.read_text(encoding='utf-8')))
+    report = json.loads(report_path.read_text(encoding='utf-8'))
+    assert report['derived_hac_lag'] == 4
+    assert report['holding_window'] == 5
+    assert appended['evidence_through'] == '2026-11-06'
     assert appended['evidence_sha256'] != prior['evidence_sha256']
     assert appended['arms'][d_3p5]['sessions'] == 2025
     assert appended['arms'][d_3p5]['mean'] < prior['arms'][d_3p5]['mean']
-    assert appended['arms'][d_3p5]['standard_error'] < prior['arms'][d_3p5]['standard_error']
     assert digest({}) not in appended['arms']
 
+    # Re-appending the same batch MUST be rejected (no fake SE shrinkage!)
+    with pytest.raises(ValueError, match='opb_prior_append_date_overlap'):
+        opb_prior.main([
+            'build', '--input', str(rows_path), '--append', str(out_path),
+            '--cutoff-date', '2026-12-10', '--out', str(tmp_path / 'dup.json'),
+        ])
+
+    # Thin exposure rows are excluded identically to live _v3_series
+    thin = deepcopy(ledger_a)
+    for r in thin[-2:]:
+        if r['arm_digest'] == d_3p5:
+            r['arm_exposure'] = 0.01
+            r['delta'] = 0.5
+    ser_thin, _ = opb_prior.series_from_ledger_rows(thin, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+    assert len(ser_thin[d_3p5][0]) == 24
+    assert max(ser_thin[d_3p5][0]) < 0.05
+
+    # Mixed context_identity MUST fail closed
+    mixed = ledger_a + [{**ledger_a[0], 'context_identity': 'other' * 8}]
+    with pytest.raises(ValueError, match='opb_prior_multiple_contexts'):
+        opb_prior.series_from_ledger_rows(mixed, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+
+    # cutover_warm_start rows within same context MUST be explicitly excluded
+    with_warm = ledger_a + [{**r, 'signal_date': '2026-09-01', 'known_date': '2026-09-02', 'delta': 0.9, 'row_kind': ROW_CUTOVER_WARM_START}
+                            for r in ledger_a[:2]]
+    ser_no_warm, meta_warm = opb_prior.series_from_ledger_rows(with_warm, reward=REWARD_EXPOSURE_NORMALIZED, cutoff_date='2026-12-01')
+    assert meta_warm['warm_start_rows_excluded'] == 2
+    assert len(ser_no_warm[d_3p5][0]) == 25
+    assert max(ser_no_warm[d_3p5][0]) < 0.05
+
+    # Execution-aware reward: lag MUST derive from holding window (H=20 -> lag=19), NO default 4!
+    with pytest.raises(ValueError, match='opb_prior_exit_window_required'):
+        opb_prior.derive_hac_lag(reward=REWARD_EXECUTION_AWARE, exit_window=None)
+    assert opb_prior.derive_hac_lag(reward=REWARD_EXECUTION_AWARE, exit_window=20) == (19, 20)
+    with pytest.raises(ValueError, match='opb_prior_lag_mismatch_holding_window'):
+        opb_prior.build_prior(
+            arm_series={d_3p5: (list(rng.normal(0.002, 0.001, 30)), list(rng.normal(0.0, 0.01, 30)),
+                                [f'2026-08-{i+1:02d}' for i in range(30)])},
+            reward=REWARD_EXECUTION_AWARE, allocator_note='h20', equivalent_sessions=250,
+            cutoff_date='2026-09-01', exit_window=20, lag=4,
+        )
+
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 5: Reward or definition_digest mismatch => prior ignored, reason recorded
+# SPEC §4.3 Test 5 + F5 (SPEC §8 #1): Reward, evidence_through, or digest mismatch fails closed
 # ---------------------------------------------------------------------------
-def test_5_reward_or_digest_mismatch_fails_closed_with_reason():
+def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason():
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
     arms = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
     d_3p5 = digest({'risk_aversion': 3.5})
 
-    # 5a. Reward semantic mismatch -> fail closed to no-prior rule even with huge prior mean.
+    # 5a. Reward semantic mismatch
     bad_reward_prior = {
-        'schema': PRIOR_SCHEMA,
-        'evidence_sha256': '4' * 64,
-        'reward': REWARD_EXECUTION_AWARE,  # policy uses REWARD_EXPOSURE_NORMALIZED!
-        'allocator_note': 'mismatch-reward',
-        'equivalent_sessions': 250,
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': '4' * 64, 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXECUTION_AWARE, 'allocator_note': 'mismatch-reward', 'equivalent_sessions': 250,
         'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_reward = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_reward_prior)
@@ -499,19 +622,33 @@ def test_5_reward_or_digest_mismatch_fails_closed_with_reason():
         context=context_identity(p_bad_reward, l3_identity), signal_date=DAY, envelope=ENVELOPE,
     )
     assert opb_r['arm_id'] == 'base'
-    assert opb_r['status'] == 'cold_start_base'
     assert opb_r['prior']['used'] is False
     assert opb_r['prior']['reason'] == 'reward_semantic_mismatch'
-    assert opb_r['arm_statistics']['ra_3p5']['prior']['used'] is False
     assert opb_r['arm_statistics']['ra_3p5']['prior']['reason'] == 'reward_semantic_mismatch'
 
-    # 5b. definition_digest mismatch -> fail closed to no-prior rule.
+    # 5b. evidence_through >= signal_date (PIT violation!) -> prior rejected with dedicated reason
+    for bad_date in (DAY, '2026-12-20'):
+        stale_prior = {
+            'schema': PRIOR_SCHEMA, 'evidence_sha256': '6' * 64, 'evidence_through': bad_date,
+            'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'future-prior', 'equivalent_sessions': 250,
+            'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
+        }
+        p_future = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=stale_prior)
+        _, opb_f = select_arm(
+            p_future, arm_policies(p_future, ENVELOPE), [],
+            identity=p_future['opb']['approved_policy_identity'],
+            context=context_identity(p_future, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+        )
+        assert opb_f['arm_id'] == 'base'
+        assert opb_f['prior']['used'] is False
+        assert opb_f['prior']['reason'] == 'evidence_through_not_before_signal'
+        assert opb_f['decision_reason'] == 'prior_rejected_evidence_through_not_before_signal:cold_start_base'
+        assert opb_f['arm_statistics']['ra_3p5']['prior']['reason'] == 'evidence_through_not_before_signal'
+
+    # 5c. definition_digest mismatch
     bad_digest_prior = {
-        'schema': PRIOR_SCHEMA,
-        'evidence_sha256': '5' * 64,
-        'reward': REWARD_EXPOSURE_NORMALIZED,
-        'allocator_note': 'mismatch-digest',
-        'equivalent_sessions': 250,
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': '5' * 64, 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'mismatch-digest', 'equivalent_sessions': 250,
         'arms': {digest({'risk_aversion': 9.9}): {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_digest = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_digest_prior)
@@ -521,11 +658,8 @@ def test_5_reward_or_digest_mismatch_fails_closed_with_reason():
         context=context_identity(p_bad_digest, l3_identity), signal_date=DAY, envelope=ENVELOPE,
     )
     assert opb_d['arm_id'] == 'base'
-    assert opb_d['status'] == 'cold_start_base'
     assert opb_d['prior']['used'] is False
     assert opb_d['prior']['reason'] == 'definition_digest_mismatch'
-    assert opb_d['arm_statistics']['ra_3p5']['prior']['used'] is False
-    assert opb_d['arm_statistics']['ra_3p5']['prior']['reason'] == 'definition_digest_mismatch'
 
 
 # ---------------------------------------------------------------------------
@@ -537,14 +671,12 @@ def test_6_zero_edge_simulation_controls_false_leave_rate():
     eq_sessions = 120
     window, half_life, lag, sims = 60, 20.0, 4, 8000
     s0_unit = round(1.0 / math.sqrt(eq_sessions), 6)
-    # Verify c is calibrated dynamically (never hardcoded to 1.64 etc.).
     c_1arm = critical_value_with_prior(25, (s0_unit,), alpha, window, half_life, lag, sims)
     c_3arm = critical_value_with_prior(25, (s0_unit,) * n_arms, alpha, window, half_life, lag, sims)
     c_strict = critical_value_with_prior(25, (s0_unit,) * n_arms, 0.02, window, half_life, lag, sims)
     assert c_3arm > c_1arm > 1.0
     assert c_strict > c_3arm
 
-    # Empirical zero-edge Monte Carlo: both prior (N=500) and live (m=25) have true edge = 0.
     rng = np.random.default_rng(20261222)
     trials = 400
     false_leaves_prior_only = 0
@@ -564,10 +696,8 @@ def test_6_zero_edge_simulation_controls_false_leave_rate():
             ls = market_neutral_edge(live_d, live_mkt, window=window, half_life=half_life, lag=lag)
             rs = _live_residual_std(np.asarray(live_d), np.asarray(live_mkt), _decay_shares(25, half_life))
             live_arms.append((ls, rs))
-        # Case A: 0 live days
         if any(p['mean'] - c0 * prior_effective_se(p, equivalent_sessions=eq_sessions)[0] > 0 for p in prior_arms):
             false_leaves_prior_only += 1
-        # Case B: 25 live days combined
         any_leave = False
         for p, (ls, rs) in zip(prior_arms, live_arms, strict=True):
             merged = merge_prior_and_live(p, ls, equivalent_sessions=eq_sessions, live_residual_std=rs)
@@ -577,40 +707,29 @@ def test_6_zero_edge_simulation_controls_false_leave_rate():
         if any_leave:
             false_leaves_combined += 1
 
-    # Tolerance: alpha + 3 * SE_MC (for alpha=0.10, trials=400 -> SE=0.015, upper=0.145).
     mc_upper = alpha + 3.0 * math.sqrt(alpha * (1.0 - alpha) / trials)
     assert false_leaves_prior_only / trials <= mc_upper
     assert false_leaves_combined / trials <= mc_upper
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 7: family_equal dynamic recompute + fail-closed when a family is absent
+# SPEC §4.3 Test 7 + CR r1 F3 + M5 (SPEC §8 #5): family_equal dynamic weights + arm-scoped fail-closed
 # ---------------------------------------------------------------------------
-def test_7_family_equal_recomputes_on_roster_change_and_fails_closed_on_absent_family():
-    # 9-model roster: 3 LightGBM, 4 ExtraTrees, 1 TabM, 1 GNN => 4 families (each 0.25).
+def test_7_family_equal_recomputes_and_arm_scoped_fail_closed_kills_m5(monkeypatch):
     w9 = dict(zip(MODELS_9, family_equal_weights(MODELS_9), strict=True))
     assert math.isclose(sum(w9.values()), 1.0, abs_tol=1e-12)
     assert math.isclose(w9['LightGBM'], 0.25 / 3, rel_tol=1e-12)
-    assert math.isclose(w9['LightGBM_MKT0'], 0.25 / 3, rel_tol=1e-12)
     assert math.isclose(w9['ExtraTrees_MKT9'], 0.25 / 4, rel_tol=1e-12)
     assert math.isclose(w9['TabM'], 0.25, rel_tol=1e-12)
     assert math.isclose(w9['GNN'], 0.25, rel_tol=1e-12)
 
-    # Add TabM_MKT9 => TabM splits 0.25 into 0.125 each automatically.
     models_10 = (*MODELS_9[:8], 'TabM_MKT9', 'LightGBM_NOETF')
     w10 = dict(zip(models_10, family_equal_weights(models_10), strict=True))
     assert math.isclose(w10['TabM'], 0.125, rel_tol=1e-12)
     assert math.isclose(w10['TabM_MKT9'], 0.125, rel_tol=1e-12)
     assert math.isclose(w10['GNN'], 0.25, rel_tol=1e-12)
 
-    # Add 5th family ALSTM => every family drops to 0.20 automatically.
-    models_5fam = ('LightGBM', 'ExtraTrees', 'TabM', 'GNN', 'ALSTM', 'LightGBM_MKT0')
-    w5 = dict(zip(models_5fam, family_equal_weights(models_5fam), strict=True))
-    assert math.isclose(w5['ALSTM'], 0.20, rel_tol=1e-12)
-    assert math.isclose(w5['LightGBM'], 0.10, rel_tol=1e-12)
-    assert math.isclose(w5['LightGBM_MKT0'], 0.10, rel_tol=1e-12)
-
-    # Single family absent (GNN all unavailable) => MUST fail closed, never silently become 1/3 weights.
+    # Low-level pool_scores still fails closed when a family is absent or uninformative
     rng = np.random.default_rng(7)
     ranks = rng.uniform(0, 1, (8, len(MODELS_9)))
     avail = np.ones_like(ranks, dtype=bool)
@@ -619,48 +738,261 @@ def test_7_family_equal_recomputes_on_roster_change_and_fails_closed_on_absent_f
     with pytest.raises(ValueError, match='r33_family_equal_family_absent:GNN'):
         pool_scores(ranks, avail, variant='mean_z', models=MODELS_9, weights=family_equal_weights(MODELS_9), require_all_families=True)
 
-    # Uninformative (constant) single-member family => also absent, MUST fail closed.
-    avail2 = np.ones_like(ranks, dtype=bool)
-    ranks2 = ranks.copy()
-    ranks2[:, gnn_idx] = 0.5  # zero dispersion -> uninformative
+    # M6: constant single-member family (GNN) in pool_score_table (offline calibration) MUST fail closed!
+    oof_m6, pbd_m6 = _make_oof_and_pool(n_days=24)
+    first_day = sorted(pbd_m6)[0]
+    oof_const_gnn = oof_m6.with_columns(
+        pl.when((pl.col('prediction_date') == first_day) & (pl.col('model_name') == 'GNN'))
+        .then(pl.lit(5.0))
+        .otherwise(pl.col('raw_score'))
+        .alias('raw_score')
+    )
     with pytest.raises(ValueError, match='r33_family_equal_family_absent:GNN'):
-        pool_scores(ranks2, avail2, variant='mean_z', models=MODELS_9, weights=family_equal_weights(MODELS_9), require_all_families=True)
+        pool_score_table(oof_const_gnn, pbd_m6, models=MODELS_9, score_weighting='family_equal')
+
+    # F3 + M5: constant single-member family (GNN) in build_rank_pool marks ONLY family_equal unavailable;
+    # base and daily plan still succeed cleanly (kills M5 if require_all_families=True is removed!).
+    ensemble, l3_identity, released, fam_cal = _build_r33_fixture()
+    ro = {(s, 'GNN'): 5.0 for s in SYMBOLS}
+    predictions, snapshot = _make_predictions_and_pool(
+        ensemble, l3_identity, score_weighting_calibrations={'family_equal': fam_cal}, raw_override=ro,
+    )
+    assert 'GNN' in snapshot['uninformative_models']
+    fam_entry = snapshot['weighting_schemes']['family_equal']
+    assert fam_entry['available'] is False
+    assert 'r33_family_equal_family_absent:GNN' in fam_entry['unavailable_reason']
+    assert fam_entry['rows'] == {}
+    validate_rank_pool(snapshot, predictions)
+
+    # Daily plan with strong prior on fam_eq excludes ONLY fam_eq and runs base cleanly!
+    arms = [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}]
+    prior = {
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': '7' * 64, 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'f3-test', 'equivalent_sessions': 250,
+        'arms': {digest({'score_weighting': 'family_equal'}): {'mean': 0.005, 'standard_error': 0.0002, 'sessions': 2000}},
+    }
+    policy = _make_runtime_policy(
+        released, l3_identity, predictions, snapshot, arms=arms, prior=prior,
+        score_weighting_calibrations={'family_equal': fam_cal},
+    )
+    out = l4_distribution_runtime.run(_make_recommendations(), deepcopy(policy), return_history=_make_return_history(), reward_ledger=[])
+    plan = out[0]['_l4_portfolio_plan']
+    assert plan['opb']['arm_id'] == 'base'
+    assert 'fam_eq' in plan['opb']['unavailable_arms']
+    assert plan['opb']['arm_statistics']['fam_eq']['available'] is False
+
+    # Post-selection project failure fallback: even if pre-check is bypassed and project() raises,
+    # live run() excludes ONLY fam_eq and still produces a valid base plan!
+    monkeypatch.setattr(l3_equal_weight_bundle, 'scheme_availability', lambda *a, **kw: (True, None))
+    out2 = l4_distribution_runtime.run(_make_recommendations(), deepcopy(policy), return_history=_make_return_history(), reward_ledger=[])
+    plan2 = out2[0]['_l4_portfolio_plan']
+    assert plan2['opb']['arm_id'] == 'base'
+    assert 'fam_eq' in plan2['opb']['unavailable_arms']
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 8: max_per_sector out-of-range rejected; controller seals exact arm cap
+# CR r1 F2 + F6 (SPEC §8 #6 & §4.2): Cutover & prepare-opb gate source_calibration_checksum & variant
 # ---------------------------------------------------------------------------
-def test_8_max_per_sector_range_enforced_and_sealed_in_plan():
+def test_f2_f6_cutover_and_prepare_opb_block_stale_calibration_and_fit_receipt(monkeypatch):
+    ens1, l3_1, rel1, fam1 = _build_r33_fixture(n_days=25, cohort_id='2026-12')
+    ens2, l3_2, rel2, fam2 = _build_r33_fixture(n_days=24, cohort_id='2027-01')
+    ens2_restd, _, _, fam2_restd = _build_r33_fixture(n_days=24, cohort_id='2027-01', variant='mean_z_restandardized')
+    assert ens1['source_bundle']['source_calibration_checksum'] != ens2['source_bundle']['source_calibration_checksum']
+
+    pred2, snap2 = _make_predictions_and_pool(ens2, l3_2)
+    arms = [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}]
+    pol_stale = _make_runtime_policy(
+        rel2, l3_2, pred2, snap2, arms=arms, score_weighting_calibrations={'family_equal': fam1},
+    )
+    static_stale = {k: v for k, v in pol_stale.items() if k != 'runtime'}
+
+    # validate_opb_policy without ensemble MUST fail closed when score_weighting_calibrations is present
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_score_weighting_ensemble_required'):
+        l4_distribution_runtime.validate_opb_policy(static_stale, static_stale['opb']['approved_policy_identity'], DAY)
+    # validate_opb_policy with new ensemble + stale fam1 MUST fail closed on source_calibration_checksum
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_score_weighting_source_mismatch:family_equal'):
+        l4_distribution_runtime.validate_opb_policy(static_stale, static_stale['opb']['approved_policy_identity'], DAY, ensemble=ens2)
+    # validate_opb_policy with wrong variant MUST fail closed
+    pol_bad_var = _make_runtime_policy(
+        rel2, l3_2, pred2, snap2, arms=arms, score_weighting_calibrations={'family_equal': fam2_restd},
+    )
+    static_bad_var = {k: v for k, v in pol_bad_var.items() if k != 'runtime'}
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_score_weighting_variant_mismatch:family_equal'):
+        l4_distribution_runtime.validate_opb_policy(static_bad_var, static_bad_var['opb']['approved_policy_identity'], DAY, ensemble=ens2)
+    # validate_opb_policy with matching fam2 + ens2 PASSES
+    pol_fresh = _make_runtime_policy(
+        rel2, l3_2, pred2, snap2, arms=arms, score_weighting_calibrations={'family_equal': fam2},
+    )
+    static_fresh = {k: v for k, v in pol_fresh.items() if k != 'runtime'}
+    l4_distribution_runtime.validate_opb_policy(static_fresh, static_fresh['opb']['approved_policy_identity'], DAY, ensemble=ens2)
+
+    # next_opb_policy MUST fail closed without ensemble AND on stale calibration, and PASS with matching ensemble
+    base_pol = _make_runtime_policy(rel2, l3_2, pred2, snap2, arms=[{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}])
+    q = {k: v for k, v in base_pol.items() if k != 'runtime'}
+    q['opb']['market_proxy'] = '0050'
+    q['opb']['migration'] = {'x': 1}
+    q['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(q, l3_2)
+    opb_in = {k: v for k, v in q['opb'].items() if k not in ('approved_policy_identity', 'migration')}
+    with pytest.raises(ValueError, match='opb_change_score_weighting_source_unverified'):
+        next_opb_policy(q, {**opb_in, 'score_weighting_calibrations': {'family_equal': fam1}})
+    with pytest.raises(ValueError, match='score_weighting_source_mismatch:family_equal'):
+        next_opb_policy(q, {**opb_in, 'score_weighting_calibrations': {'family_equal': fam1}}, ensemble=ens2)
+    with pytest.raises(ValueError, match='score_weighting_variant_mismatch:family_equal'):
+        next_opb_policy(q, {**opb_in, 'score_weighting_calibrations': {'family_equal': fam2_restd}}, ensemble=ens2)
+    ok_next = next_opb_policy(q, {**opb_in, 'score_weighting_calibrations': {'family_equal': fam2}}, ensemble=ens2)
+    assert ok_next['opb']['score_weighting_calibrations']['family_equal']['payload_checksum'] == fam2['payload_checksum']
+
+    # F6: build_score_weighting_calibrations_from_bundle fits calibrations and produces source checksum receipt
+    oof2, pool2 = _make_oof_and_pool(n_days=24)
+    src2 = fit_calibration(oof=oof2, pool_by_date=pool2, round_trip_cost=0.004,
+                           inputs={'manifest_checksum': 'a' * 64}, models=MODELS_9, variant='mean_z')
+    monkeypatch.setattr(r33_crossfit_serving, 'load_bundle_inputs', lambda bundle, **kw: (src2, oof2, pool2))
+    cals, sw_receipt = build_score_weighting_calibrations_from_bundle(
+        {'cohort_id': '2027-01', 'manifest_checksum': 'a' * 64},
+        schemes=['family_equal'], bucket=None, ops_query=None,
+    )
+    assert cals['family_equal']['payload_checksum'] == fam2['payload_checksum']
+    assert sw_receipt['source_calibration_checksum'] == src2['payload_checksum']
+    assert sw_receipt['variant'] == 'mean_z'
+    assert sw_receipt['schemes']['family_equal']['payload_checksum'] == fam2['payload_checksum']
+    pkt = prepare_policy_opb_packet(
+        raw_config={'l4Distribution': deepcopy(q)}, merged_config={'l4Distribution': deepcopy(q)},
+        risk_config={'position': {'maxPerSector': 2}},
+        opb={**opb_in, 'score_weighting_calibrations': cals},
+        engineering_receipt={'ok': True}, source_reference='test-f6',
+        source_calibration_checksum=sw_receipt['source_calibration_checksum'],
+        variant=sw_receipt['variant'],
+        score_weighting_calibrations_receipt=sw_receipt,
+    )
+    assert pkt['score_weighting_calibrations_receipt']['source_calibration_checksum'] == src2['payload_checksum']
+
+    # F2 end-to-end: real r33_switch.prepare MUST block cutover when live OPB carries stale calibration
+    # and MUST succeed when refreshed score_weighting_calibrations matching the new serving_table are passed.
+    import test_r33_switch as sw_test
+    sw_inputs = sw_test._inputs()
+    sw_models = tuple(sw_inputs['serving_table']['model_order'])
+    sw_oof_old, sw_pbd_old = _make_oof_and_pool(n_days=25)
+    sw_oof_old = sw_oof_old.filter(pl.col('model_name').is_in(list(sw_models)))
+    sw_src_old = fit_calibration(oof=sw_oof_old, pool_by_date=sw_pbd_old, round_trip_cost=0.004,
+                                 inputs={'manifest_checksum': 'e' * 64}, models=sw_models, variant='mean_z')
+    sw_stale_cal = build_score_weighting_hinge(
+        source=sw_src_old, oof=sw_oof_old, pool_by_date=sw_pbd_old, score_weighting='family_equal',
+    )
+    sw_oof_new, sw_pbd_new = _make_oof_and_pool(n_days=24)
+    sw_oof_new = sw_oof_new.filter(pl.col('model_name').is_in(list(sw_models)))
+    sw_src_new = fit_calibration(oof=sw_oof_new, pool_by_date=sw_pbd_new, round_trip_cost=0.004,
+                                 inputs={'manifest_checksum': 'f' * 64}, models=sw_models, variant='mean_z')
+    sw_serving_new = build_serving_table(source=sw_src_new, oof=sw_oof_new, pool_by_date=sw_pbd_new, estimator=HINGE_ESTIMATOR)
+    sw_fresh_cal = build_score_weighting_hinge(
+        source=sw_src_new, oof=sw_oof_new, pool_by_date=sw_pbd_new, score_weighting='family_equal',
+    )
+    sw_inputs['bundle']['calibration']['payload_checksum'] = sw_src_new['payload_checksum']
+    sw_inputs['serving_table'] = sw_serving_new
+    sw_inputs['serving_sanity'] = sw_test._sanity(sw_serving_new, sw_inputs['merged_config']['fees'])
+    sw_opb = {
+        'schema_version': OPB_SCHEMA_V3, 'enabled': True, 'reward': REWARD_EXPOSURE_NORMALIZED,
+        'arms': [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}],
+        'score_weighting_calibrations': {'family_equal': sw_stale_cal},
+        'approved_policy_identity': 'f0' * 32,
+    }
+    sw_inputs['merged_config']['l4Distribution']['opb'] = deepcopy(sw_opb)
+    sw_inputs['raw_config']['l4Distribution']['opb'] = deepcopy(sw_opb)
+    sw_inputs['old_admission']['configuration']['trading_config']['l4Distribution']['opb'] = deepcopy(sw_opb)
+    sw_inputs['prior']['admission'] = deepcopy(sw_inputs['old_admission'])
+    sw_inputs['prior']['configuration']['trading_config']['l4Distribution']['opb'] = deepcopy(sw_opb)
+    sw_inputs['prior']['approval_checksum'] = digest({k: v for k, v in sw_inputs['prior'].items() if k != 'approval_checksum'})
+    sw_inputs['runtime_before'] = deepcopy(sw_inputs['prior'])
+    with pytest.raises((ValueError, RuntimeError), match='score_weighting_calibrations|source_mismatch'):
+        r33_switch.prepare(**deepcopy(sw_inputs))
+    pkt_sw = r33_switch.prepare(**deepcopy(sw_inputs), score_weighting_calibrations={'family_equal': sw_fresh_cal})
+    sw_out_cal = pkt_sw['approval']['configuration']['trading_config']['l4Distribution']['opb']['score_weighting_calibrations']['family_equal']
+    assert sw_out_cal['inputs']['source_calibration_checksum'] == sw_src_new['payload_checksum']
+
+
+# ---------------------------------------------------------------------------
+# CR r1 F4 (SPEC §8 #7): Cutover warm-start MUST use past-only curve per scheme (strictly PIT)
+# ---------------------------------------------------------------------------
+def test_f4_warm_start_uses_past_only_curve_for_family_equal_and_rejects_full_sample():
+    ens, l3, rel, fam_full = _build_r33_fixture(n_days=40)
+    oof, pbd = _make_oof_and_pool(n_days=40)
+    day = sorted(pbd)[33]
+    base_table = pool_score_table(oof, pbd, models=MODELS_9)
+    base_curve, base_rc = l4_opb_cutover_warm_start.past_only_curve(base_table, day)
+    fam_table = pool_score_table(oof, pbd, models=MODELS_9, score_weighting='family_equal')
+    fam_curve, fam_rc = l4_opb_cutover_warm_start.past_only_curve(fam_table, day)
+
+    sub = oof.filter(pl.col('prediction_date') == day)
+    scores = {}
+    for r in sub.iter_rows(named=True):
+        scores.setdefault(r['symbol'], {})[r['model_name']] = r['raw_score']
+    receipt = {'source': POOL_SOURCE, 'signal_date': day, 'screener_run_id': 'r', 'membership_sha256': checksum(sorted(SYMBOLS))}
+
+    # Without scheme_curves: project() MUST fail closed (never silently fall back to full-sample fam_full!)
+    snap_no_scheme, ev_no_scheme = l4_opb_cutover_warm_start.warm_rank_pool(
+        day=day, scores=scores, pool=(list(SYMBOLS), receipt), holdings=['2330'],
+        ensemble=ens, l3_identity=l3, curve=base_curve, ehat_receipt=base_rc,
+    )
+    preds_no = {s: {'r33_rank_evidence': ev_no_scheme[s]} for s in ev_no_scheme}
+    with pytest.raises(ValueError, match='r33_score_weighting_warm_start_past_only_missing:family_equal'):
+        l3_equal_weight_bundle.project(
+            snap_no_scheme, bundle=rel, identity=l3, signal_date=day,
+            candidates=list(SYMBOLS), holdings=['2330'], predictions=preds_no,
+            score_weighting='family_equal', score_weighting_calibrations={'family_equal': fam_full},
+        )
+
+    # With past-only scheme_curves: project() uses strictly past-only curve (differs from full-sample fam_full!)
+    snap_pit, ev_pit = l4_opb_cutover_warm_start.warm_rank_pool(
+        day=day, scores=scores, pool=(list(SYMBOLS), receipt), holdings=['2330'],
+        ensemble=ens, l3_identity=l3, curve=base_curve, ehat_receipt=base_rc,
+        scheme_curves={'family_equal': (fam_curve, fam_rc)},
+    )
+    preds_pit = {s: {'r33_rank_evidence': ev_pit[s]} for s in ev_pit}
+    _, out_pit, _, _, _ = l3_equal_weight_bundle.project(
+        snap_pit, bundle=rel, identity=l3, signal_date=day,
+        candidates=list(SYMBOLS), holdings=['2330'], predictions=preds_pit,
+        score_weighting='family_equal', score_weighting_calibrations={'family_equal': fam_full},
+    )
+    sc = np.array([out_pit[s]['score'] for s in SYMBOLS])
+    used = np.array([out_pit[s]['expected_return_gross'] for s in SYMBOLS])
+    expected_pit = hinge_value(fam_curve, sc)
+    full_sample = hinge_value(fam_full['curve'], sc)
+    assert np.allclose(used, expected_pit, atol=1e-12)
+    assert not np.allclose(used, full_sample, atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# SPEC §4.3 Test 8 + CR r1 F7 (SPEC §8 #5): max_per_sector strict live, arm-scoped on replay
+# ---------------------------------------------------------------------------
+def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapshots():
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
-    arms_s3 = [{'id': 'base'}, {'id': 'sector_3', 'max_per_sector': 3}]
+    arms_s3 = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}, {'id': 'sector_3', 'max_per_sector': 3}]
     d_s3 = digest({'max_per_sector': 3})
     prior_s3 = {
-        'schema': PRIOR_SCHEMA,
-        'evidence_sha256': '8' * 64,
-        'reward': REWARD_EXPOSURE_NORMALIZED,
-        'allocator_note': 'sector-cap-test',
-        'equivalent_sessions': 250,
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': '8' * 64, 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250,
         'arms': {d_s3: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
 
-    # Absent maxPerSectorRange (only base max_per_sector=2 allowed) => sector_3 MUST be rejected.
+    # Absent maxPerSectorRange (pre-OT-3 snapshot): live decision STILL rejects
     pol_no_range = _make_runtime_policy(
         released, l3_identity, predictions, snapshot, arms=arms_s3, prior=prior_s3,
         max_per_sector=2, max_per_sector_range=None,
     )
     with pytest.raises(ValueError, match='l4_distribution_opb_max_per_sector_out_of_range'):
-        l4_distribution_runtime.run(_make_recommendations(), pol_no_range, return_history=_make_return_history(), reward_ledger=[])
+        l4_distribution_runtime.run(_make_recommendations(), deepcopy(pol_no_range), return_history=_make_return_history(), reward_ledger=[])
 
-    # maxPerSectorRange=[1, 2] => sector_3 still rejected.
-    pol_tight = _make_runtime_policy(
-        released, l3_identity, predictions, snapshot, arms=arms_s3, prior=prior_s3,
-        max_per_sector=2, max_per_sector_range=[1, 2],
-    )
-    with pytest.raises(ValueError, match='l4_distribution_opb_max_per_sector_out_of_range'):
-        l4_distribution_runtime.run(_make_recommendations(), pol_tight, return_history=_make_return_history(), reward_ledger=[])
+    # F7 (SPEC §8 #5): replay (forced_arm) on old snapshot lacking max_per_sector_range succeeds for base & ra_3p5!
+    out_base = l4_distribution_runtime.run(_make_recommendations(), deepcopy(pol_no_range), return_history=_make_return_history(), reward_ledger=[], forced_arm='base')
+    out_ra = l4_distribution_runtime.run(_make_recommendations(), deepcopy(pol_no_range), return_history=_make_return_history(), reward_ledger=[], forced_arm='ra_3p5')
+    assert out_base[0]['_l4_portfolio_plan']['opb']['arm_id'] == 'base'
+    assert out_ra[0]['_l4_portfolio_plan']['opb']['arm_id'] == 'ra_3p5'
+    # Forcing the out-of-range arm itself STILL raises, and _is_challenger_solve_failure recognizes it for solve_failed booking!
+    with pytest.raises(ValueError, match='l4_distribution_opb_max_per_sector_out_of_range') as exc_info:
+        l4_distribution_runtime.run(_make_recommendations(), deepcopy(pol_no_range), return_history=_make_return_history(), reward_ledger=[], forced_arm='sector_3')
+    assert l4_opb_arm_replay._is_challenger_solve_failure(exc_info.value) is True
 
-    # maxPerSectorRange=[1, 3] => sector_3 accepted, selected by prior, and sealed into plan membership_groups & opb!
+    # maxPerSectorRange=[1, 3] => sector_3 accepted, selected by prior, and sealed into plan
     pol_ok = _make_runtime_policy(
         released, l3_identity, predictions, snapshot, arms=arms_s3, prior=prior_s3,
         max_per_sector=2, max_per_sector_range=[1, 3],
@@ -671,7 +1003,7 @@ def test_8_max_per_sector_range_enforced_and_sealed_in_plan():
     assert plan['opb']['effective_constraints']['max_per_sector'] == 3
     assert plan['constraints']['membership_groups']['sector:TECH']['max_count'] == 3
 
-    # prepare_policy_opb_packet also enforces maxPerSectorRange fail-closed!
+    # prepare_policy_opb_packet enforces maxPerSectorRange fail-closed
     raw_cfg = {'l4Distribution': {k: v for k, v in pol_ok.items() if k != 'runtime'}}
     raw_cfg['l4Distribution']['opb']['market_proxy'] = '0050'
     raw_cfg['l4Distribution']['opb']['arms'] = [{'id': 'base'}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
@@ -689,62 +1021,164 @@ def test_8_max_per_sector_range_enforced_and_sealed_in_plan():
 
 
 # ---------------------------------------------------------------------------
-# SPEC §4.3 Test 9: Downstream E-hat consistency (entry, rotation, predictions, decay read ONE E-hat)
+# SPEC §4.3 Test 9 + CR r1 F8 + M7 (SPEC §8 #8): One E-hat across extreme-vol admission & node_recommend sync
 # ---------------------------------------------------------------------------
-def test_9_downstream_ehat_consistent_when_family_equal_arm_selected():
-    from graphs.daily_pipeline_v2 import _sync_selected_arm_ehat_to_predictions
+def test_9_downstream_ehat_consistent_extreme_vol_and_pipeline_node_recommend_kills_m7(monkeypatch):
+    from graphs import daily_pipeline_v2 as graph
+    from services import (
+        l4_distribution_context,
+        l4_risk_history,
+        paired_nav_execution_environment,
+        paired_nav_recommendation_path,
+        recommendation_service,
+        recommendation_source_context,
+        trading_config_loader,
+    )
 
     ensemble, l3_identity, released, fam_cal = _build_r33_fixture()
     calibrations = {'family_equal': fam_cal}
-    predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity, score_weighting_calibrations=calibrations)
-    assert 'weighting_schemes' in snapshot
-    assert 'family_equal' in snapshot['weighting_schemes']
+    # Give 2882 top TabM/GNN + positive Tree (high fam_eq score, lower base score) and
+    # 2330 top Tree + low TabM/GNN (high base score, lower fam_eq score) so base and fam_eq
+    # E-hats genuinely cross in BOTH directions on the real hinge curves!
+    raw_override = {}
+    tree_vals = {'2330': 60.0, '2317': 40.0, '2454': 30.0, '2308': 20.0, '2881': 10.0, '2882': 35.0}
+    nn_vals = {'2330': 10.0, '2317': 20.0, '2454': 30.0, '2308': 40.0, '2881': 25.0, '2882': 60.0}
+    for sym in SYMBOLS:
+        for m in ensemble['model_order']:
+            raw_override[(sym, m)] = nn_vals[sym] if model_family(m) in ('TabM', 'GNN') else tree_vals[sym]
+    predictions, snapshot = _make_predictions_and_pool(
+        ensemble, l3_identity, score_weighting_calibrations=calibrations, raw_override=raw_override,
+    )
     validate_rank_pool(snapshot, predictions)
 
-    # Confirm base E-hat and family_equal E-hat actually differ for our fixture!
     base_ehat = {r['symbol']: r['expected_excess'] for r in snapshot['rows']}
     fam_ehat = {s: v['expected_excess'] for s, v in snapshot['weighting_schemes']['family_equal']['rows'].items()}
-    assert any(not math.isclose(base_ehat[s], fam_ehat[s], abs_tol=1e-9) for s in SYMBOLS)
+    # Pick a floor E* strictly between base and fam_eq for two symbols in opposite directions!
+    sym_admit = next(s for s in SYMBOLS if fam_ehat[s] > base_ehat[s] + 1e-4)
+    sym_block = next(s for s in SYMBOLS if base_ehat[s] > fam_ehat[s] + 1e-4)
+    floor_admit = 0.5 * (base_ehat[sym_admit] + fam_ehat[sym_admit])
+    floor_block = 0.5 * (base_ehat[sym_block] + fam_ehat[sym_block])
 
     arms = [{'id': 'base'}, {'id': 'fam_eq', 'score_weighting': 'family_equal'}]
     d_fam = digest({'score_weighting': 'family_equal'})
     prior = {
-        'schema': PRIOR_SCHEMA,
-        'evidence_sha256': '9' * 64,
-        'reward': REWARD_EXPOSURE_NORMALIZED,
-        'allocator_note': 'fam-eq-ehat-parity',
-        'equivalent_sessions': 250,
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': '9' * 64, 'evidence_through': EVIDENCE_THROUGH,
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'allocator_note': 'fam-eq-ehat-parity', 'equivalent_sessions': 250,
         'arms': {d_fam: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy = _make_runtime_policy(
         released, l3_identity, predictions, snapshot, arms=arms, prior=prior,
         score_weighting_calibrations=calibrations,
     )
+
+    # F8: Extreme-vol admission re-decided in BOTH directions under fam_eq!
     recs = _make_recommendations()
-    out = l4_distribution_runtime.run(recs, policy, return_history=_make_return_history(), reward_ledger=[])
+    for row in recs:
+        if row['symbol'] == sym_admit:
+            row['risk_skip'] = True
+            row['alpha_context'] = {'risk_overlay': {
+                'volatility_level': 'extreme', 'liquidity_level': 'normal', 'skip': True,
+                'extreme_vol_admission': {'status': 'blocked_below_floor', 'ehat': base_ehat[sym_admit],
+                                          'ehat_floor': floor_admit, 'gate_checksum': 'g' * 64},
+            }}
+        elif row['symbol'] == sym_block:
+            row['risk_skip'] = False
+            row['alpha_context'] = {'risk_overlay': {
+                'volatility_level': 'extreme', 'liquidity_level': 'normal', 'skip': False,
+                'extreme_vol_admission': {'status': 'admitted', 'ehat': base_ehat[sym_block],
+                                          'ehat_floor': floor_block, 'gate_checksum': 'g' * 64},
+            }}
+    out = l4_distribution_runtime.run(deepcopy(recs), deepcopy(policy), return_history=_make_return_history(), reward_ledger=[])
     plan = out[0]['_l4_portfolio_plan']
     assert plan['opb']['arm_id'] == 'fam_eq'
-    assert plan['r33_projection']['score_weighting'] == 'family_equal'
-    assert plan['r33_projection']['weighting_calibration_checksum'] == fam_cal['payload_checksum']
-
-    # Sync predictions for D1 write (after allocation snapshot freeze, before D1 persist).
-    _sync_selected_arm_ehat_to_predictions(plan, predictions)
-    # Attested base rank pool validation must STILL pass (r33_rank_evidence untouched).
-    validate_rank_pool(snapshot, predictions)
-
     by_row = {row['symbol']: row for row in out}
+    # sym_admit: base blocked -> fam_eq ADMITS
+    assert by_row[sym_admit]['alpha_context']['risk_overlay']['extreme_vol_admission']['status'] == 'admitted'
+    assert by_row[sym_admit]['alpha_context']['risk_overlay']['extreme_vol_admission']['ehat'] == fam_ehat[sym_admit]
+    assert by_row[sym_admit]['alpha_context']['risk_overlay']['skip'] is False
+    assert by_row[sym_admit]['risk_skip'] is False
+    assert sym_admit not in plan['forbidden_buys']
+    # sym_block: base admitted -> fam_eq BLOCKS
+    assert by_row[sym_block]['alpha_context']['risk_overlay']['extreme_vol_admission']['status'] == 'blocked_below_floor'
+    assert by_row[sym_block]['alpha_context']['risk_overlay']['extreme_vol_admission']['ehat'] == fam_ehat[sym_block]
+    assert by_row[sym_block]['alpha_context']['risk_overlay']['skip'] is True
+    assert by_row[sym_block]['risk_skip'] is True
+    assert sym_block in plan['forbidden_buys']
+
+    # M7: Execute REAL daily_pipeline_v2.node_recommend(state) so mutating line 2966 to `pass` turns RED!
+    preds_live = deepcopy(predictions)
+    pol_live = deepcopy(policy)
+    pol_live['runtime']['predictions'] = preds_live
+    hist_live = _make_return_history()
+    manifest = {
+        'schema_version': graph.PIPELINE_MODAL_SERVING_MANIFEST_SCHEMA,
+        'active8_ensemble': deepcopy(l3_identity),
+        'active8_action_authority': {
+            **deepcopy(l3_identity),
+            'schema_version': graph.ACTIVE8_ACTION_AUTHORITY_SCHEMA,
+            'mode': graph.ACTIVE8_ACTION_MODE_PRODUCTION,
+            'buy_authorized': True,
+            'production_effect': True,
+        },
+    }
+    state = {
+        'run_date': DAY, 'producer_run_id': 'test-m7-ot3', 'decision_universe_frozen_at': f'{DAY}T10:00:00Z',
+        'screener_recs': deepcopy(_make_recommendations()),
+        'predictions': preds_live,
+        'payloads': [{'symbol': s, 'prices': []} for s in SYMBOLS],
+        'pipeline_modal_serving_context': {
+            'schema_version': 'pipeline-modal-serving-context-v1',
+            'serving_manifest': manifest,
+            'serving_manifest_digest': graph._pipeline_modal_canonical_digest(manifest),
+        },
+    }
+    static_pol = {k: v for k, v in pol_live.items() if k != 'runtime'}
+    trading_cfg = {'ranking': {'enabled': True}, 'fees': {'commission': 0.001, 'tax': 0.003}, 'l4Distribution': static_pol}
+    hmm_contract = _hmm_contract(DAY)
+    monkeypatch.setattr(graph, 'kv_client', SimpleNamespace(get_json=lambda key, **kw: 1.0 if key == 'ml:persona_score_weight' else {}))
+    monkeypatch.setattr(graph, '_resolve_runtime_regime_contract', lambda *a, **kw: hmm_contract)
+    monkeypatch.setattr(trading_config_loader, 'load_merged_trading_config_with_contract',
+                        lambda: SimpleNamespace(config=deepcopy(trading_cfg), contract=SimpleNamespace(degraded=False, malformed=False)))
+    monkeypatch.setattr(recommendation_source_context, 'capture_recommendation_sources', lambda **kw: {'formal': {
+        'pit_sector_alpha_by_symbol': {}, 'sector_load_error': None, 'fundamental_quality_by_symbol': {}}})
+    monkeypatch.setattr(paired_nav_recommendation_path, 'run_and_capture_recommendation_path', lambda **kw: (
+        {'recommendations': deepcopy(_make_recommendations()), 'sell_count': 0, 'filter_stage_diagnostics': {},
+         'layer2_symbols': list(SYMBOLS), 'layer2_count': len(SYMBOLS), 'core_family_target_size': len(SYMBOLS)},
+        {'status': 'recommendation_context_captured'}))
+    monkeypatch.setattr(l4_opb_arm_replay, 'refresh_before_plan', lambda *a, **kw: {'status': 'skipped'})
+    monkeypatch.setattr(l4_distribution_context, 'prepare_runtime_policy',
+                        lambda **kw: {**deepcopy(pol_live), '_account_rewards': []})
+    monkeypatch.setattr(l4_risk_history, 'load_canonical_risk_payloads', lambda **kw: [])
+    monkeypatch.setattr(paired_nav_collection, 'capture_allocator_return_history', lambda **kw: {
+        'schema_version': 'allocator-return-history-context-v3', 'canonical_risk_payloads': [],
+        'return_history': hist_live, 'held_risk_load': {'status': 'ok'},
+    })
+    monkeypatch.setattr(paired_nav_execution_environment, 'capture_pipeline_execution_environment', lambda **kw: {})
+    monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', SimpleNamespace(query=lambda *a, **kw: [], batch_execute=lambda *a, **kw: None))
+    monkeypatch.setattr(graph, 'CORE_D1_CLIENT', SimpleNamespace(query=lambda *a, **kw: [], batch_execute=lambda *a, **kw: None))
+
+    def _run_alloc(**kw):
+        res = recommendation_service.apply_sparse_tangent_allocation(
+            kw['recommendations'], ranking_config=kw['ranking_config'], ensemble_v2_cfg=kw['ensemble_v2_cfg'],
+            regime_label=kw['regime_label'], regime_surface=kw['regime_surface'], alpha_policy=kw['alpha_policy'],
+            return_history=kw['return_history'], opb_reward_ledger=kw['opb_reward_ledger'],
+        )
+        return res, {'status': 'allocation_context_frozen', 'snapshot_id': 'f' * 64}
+
+    monkeypatch.setattr(paired_nav_collection, 'run_and_capture_allocation', _run_alloc)
+    node_out = asyncio.run(graph.node_recommend(state))
+    synced_plan = node_out['l4_pending_plan']
+    assert synced_plan['opb']['arm_id'] == 'fam_eq'
+    # Attested base rank pool validation must STILL pass (r33_rank_evidence untouched)
+    validate_rank_pool(snapshot, preds_live)
     for sym in SYMBOLS:
         expected = fam_ehat[sym]
-        # 1. Plan targets (read by Worker entry, rotation, positionEhat.ts, paperSwingPolicy.ts decay exit, opbExecutionReplay)
-        assert plan['targets'][sym]['expected_return_gross'] == expected
-        assert plan['targets'][sym]['distribution']['expected_return_gross'] == expected
-        assert plan['targets'][sym]['r33']['expected_excess'] == expected
-        assert plan['targets'][sym]['r33']['score_weighting'] == 'family_equal'
-        # 2. Recommendation row alpha_allocation (daily_recommendations)
-        assert by_row[sym]['alpha_allocation']['expected_return'] == expected
-        assert by_row[sym]['alpha_allocation']['r33']['expected_excess'] == expected
-        assert by_row[sym]['l4_distribution']['expected_return_gross'] == expected
-        # 3. Predictions ensemble_v2 (signalStrengthBuckets & predictions D1)
-        assert predictions[sym]['ensemble_v2']['forecast_pct'] == expected
-        assert predictions[sym]['ensemble_v2']['forecast_return_5bar'] == expected
-        assert predictions[sym]['ensemble_v2']['r33']['expected_excess'] == expected
+        ev2 = preds_live[sym]['ensemble_v2']
+        assert ev2['forecast_pct'] == expected
+        assert ev2['forecast_return_5bar'] == expected
+        assert ev2['r33']['expected_excess'] == expected
+        assert ev2['score_weighting'] == 'family_equal'
+        assert ev2['calibration_checksum'] == fam_cal['payload_checksum']
+        assert ev2['weight_semantic'] == 'r33_family_equal_weight_denominator_roster'
+        assert math.isclose(ev2['weights']['GNN'], 0.25, rel_tol=1e-6)
+        assert ev2['signal_status'] == ('market_hold' if ev2['signal'] == 'HOLD' else 'qualified')

@@ -42,15 +42,22 @@ const V3_ARM_RANGES: Record<string, 'non_negative' | 'unit' | 'score_weighting' 
   score_weighting: 'score_weighting', max_per_sector: 'positive_int',
 }
 const HEX64 = /^[0-9a-f]{64}$/
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
+const validIsoDate = (v: unknown): v is string => {
+  if (typeof v !== 'string' || !ISO_DATE.test(v)) return false
+  const parsed = new Date(`${v}T00:00:00Z`)
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === v
+}
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const int = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi
 
 function priorError(prior: any): boolean {
   if (!prior || typeof prior !== 'object' || Array.isArray(prior)) return true
   const keys = Object.keys(prior).sort().join(',')
-  if (keys !== 'allocator_note,arms,equivalent_sessions,evidence_sha256,reward,schema') return true
+  if (keys !== 'allocator_note,arms,equivalent_sessions,evidence_sha256,evidence_through,reward,schema') return true
   if (prior.schema !== L4_OPB_PRIOR_SCHEMA) return true
   if (typeof prior.evidence_sha256 !== 'string' || !HEX64.test(prior.evidence_sha256)) return true
+  if (!validIsoDate(prior.evidence_through)) return true
   if (typeof prior.reward !== 'string' || !prior.reward.trim()) return true
   if (typeof prior.allocator_note !== 'string' || !prior.allocator_note.trim()) return true
   if (!int(prior.equivalent_sessions, 1, 10_000)) return true

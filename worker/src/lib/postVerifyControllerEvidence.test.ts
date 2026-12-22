@@ -142,3 +142,29 @@ for (const [kind,result] of [['failed',{success:false,results:[]}],['missing',{s
     f.sql.close()
   })
 }
+
+test('design-disabled artifact-auto-promotion skip receipt verifies without false failure while model-ic-rolling stays fail-closed',async()=>{
+  const f=fixture()
+  const skipProof=await capturePostVerifyControllerEvidence(f.env,'artifact-auto-promotion',date,{
+    status:'skipped',
+    reason:'design_disabled_r33_auto_promotion',
+    summary:'disabled_by_design:r33_auto_promotion; artifact-auto-promotion does not run in the post-close chain',
+  })
+  assert.equal(skipProof.skipped,true)
+  assert.equal(skipProof.reason,'design_disabled_r33_auto_promotion')
+  assert.deepEqual(skipProof.artifacts,[])
+  assert.deepEqual(skipProof.ensembles,[])
+  assert.equal(await verifyPostVerifyControllerEvidence(f.env,skipProof),true)
+  assert.equal(await verifyPostVerifyControllerEvidence(f.env,{...skipProof,reason:'tampered'}),false)
+  assert.equal(await verifyPostVerifyControllerEvidence(f.env,{...skipProof,businessDate:'2026-10-15'}),false)
+  assert.equal(await verifyPostVerifyControllerEvidence(f.env,{...skipProof,task:'model-ic-rolling'}),false)
+  await assert.rejects(
+    capturePostVerifyControllerEvidence(f.env,'artifact-auto-promotion',date,{status:'skipped',reason:'arbitrary_skip'}),
+    /post_verify_controller_skip_reason_invalid/,
+  )
+  await assert.rejects(
+    capturePostVerifyControllerEvidence(f.env,'model-ic-rolling',date,{status:'skipped',reason:'design_disabled_r33_auto_promotion'}),
+    /post_verify_controller_response_not_complete/,
+  )
+  f.sql.close()
+})

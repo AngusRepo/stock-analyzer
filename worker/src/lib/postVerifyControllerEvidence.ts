@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { R33_AUTO_PROMOTION_DESIGN_DISABLED, isDesignDisabledSummary } from './designDisabledSteps'
 
 type Task = 'model-ic-rolling' | 'artifact-auto-promotion'
 type Row = Record<string, any>
@@ -7,7 +8,7 @@ type Artifact = { artifactId: string; modelName: string; version: string; checks
   kind: 'ic' | 'promotion' | 'decision'; witness: string; effectiveAt?: string; ensembleId?: string; ensembleChecksum?: string; promotionEventId?: string }
 type Ensemble = { artifactId: string; trainingRunId: string; payloadChecksum: string; witness: string }
 export type PostVerifyControllerEvidence = { schema: 'post-verify-controller-evidence-v1'; task: Task
-  businessDate: string; responseChecksum: string; artifacts: Artifact[]; ensembles: Ensemble[]; checksum: string }
+  businessDate: string; responseChecksum: string; artifacts: Artifact[]; ensembles: Ensemble[]; skipped?: true; reason?: string; checksum: string }
 
 function canonical(value: any): string {
   const sorted = (v: any): any => Array.isArray(v) ? v.map(sorted)
@@ -99,6 +100,23 @@ async function ensemble(env: Bindings,id: string) {
 export async function capturePostVerifyControllerEvidence(env: Bindings,task: Task,businessDate: string,response: unknown): Promise<PostVerifyControllerEvidence> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(businessDate)) throw new Error('post_verify_controller_date_invalid')
   const body=response as Row
+  if (task === 'artifact-auto-promotion' && body && body.status === 'skipped') {
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : ''
+    if (!reason.startsWith('design_disabled') && !isDesignDisabledSummary(body.summary)) {
+      throw new Error('post_verify_controller_skip_reason_invalid')
+    }
+    const value = {
+      schema: 'post-verify-controller-evidence-v1' as const,
+      task,
+      businessDate,
+      skipped: true as const,
+      reason: reason || R33_AUTO_PROMOTION_DESIGN_DISABLED,
+      responseChecksum: await digest(body),
+      artifacts: [] as Artifact[],
+      ensembles: [] as Ensemble[],
+    }
+    return { ...value, checksum: await digest(value) }
+  }
   if (!body || body.status !== 'ok') throw new Error('post_verify_controller_response_not_complete')
   const artifacts:Artifact[]=[], ensembles:Ensemble[]=[]
   if (task === 'model-ic-rolling') {
@@ -181,6 +199,11 @@ export async function verifyPostVerifyControllerEvidence(env:Bindings,evidence:P
         || !/^\d{4}-\d{2}-\d{2}$/.test(evidence.businessDate) || await digest(body) !== hash
         || !Array.isArray(evidence.artifacts) || evidence.artifacts.length > 128 || !Array.isArray(evidence.ensembles)
         || (evidence.task==='model-ic-rolling'&&evidence.ensembles.length!==0)) return false
+    if (evidence.skipped !== undefined) {
+      return evidence.task === 'artifact-auto-promotion' && evidence.skipped === true
+        && typeof evidence.reason === 'string' && evidence.reason.length > 0
+        && evidence.artifacts.length === 0 && evidence.ensembles.length === 0
+    }
     for (const item of evidence.artifacts) {
       if (!(evidence.task==='model-ic-rolling' ? item.kind==='ic' : ['promotion','decision'].includes(item.kind))
           || await artifactWitness(env,item) !== item.witness) return false

@@ -1,3 +1,23 @@
+/** Upstream evening-chain DAG stages that must complete before L3 seal and overnight retention. */
+export const EVENING_CHAIN_UPSTREAM_STAGES = [
+  'finlab_market',
+  'finlab_sequence',
+  'screener_v2',
+  'post_screener_continuation',
+] as const
+
+/**
+ * Evening-chain DAG stages that must reach evening-terminal state before overnight retention writes:
+ * the upstream evening stages plus `pipeline_execution` (L3-sealed `waiting/awaiting_premarket` or terminal).
+ * Downstream research stages (`post_pipeline_chain`, `verify_v2`, `post_verify_chain`) run on D+1 afternoon.
+ */
+export const EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES = [
+  ...EVENING_CHAIN_UPSTREAM_STAGES,
+  'pipeline_execution',
+] as const
+
+const EVENING_CHAIN_UPSTREAM_STAGE_SQL_LIST = EVENING_CHAIN_UPSTREAM_STAGES.map((stage) => `'${stage}'`).join(',')
+
 /** Accept an authenticated, validated L3 seal for the current canonical run.
  * Release drift and an earlier unfinished input attempt can be false failures
  * after recovery. Only these exact errors yield to a genuine same-run L3 seal.
@@ -39,8 +59,8 @@ export async function acceptEveningRootL3Wait(
         AND stage='pipeline_execution' AND canonical_run_id=?
         AND status='waiting' AND last_error='awaiting_premarket')
       AND (SELECT COUNT(*) FROM pipeline_stage_runs WHERE business_date=?
-        AND stage IN ('finlab_market','finlab_sequence','screener_v2','post_screener_continuation')
-        AND status='success')=4
+        AND stage IN (${EVENING_CHAIN_UPSTREAM_STAGE_SQL_LIST})
+        AND status='success')=${EVENING_CHAIN_UPSTREAM_STAGES.length}
       AND NOT EXISTS (SELECT 1 FROM pipeline_stage_runs WHERE business_date=?
         AND canonical_run_id=? AND stage IN ('post_pipeline_chain','verify_v2','post_verify_chain')
         AND status IN ('error','blocked','skipped'))

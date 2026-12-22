@@ -5,7 +5,7 @@ import { readL1NoNewEntriesDay } from './l1NoNewEntriesDay'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runAdaptiveUpdate } from './adaptiveEngine'
-import { expectedVerifyProducerRunId, runArtifactAutoPromotion, runModelIcRollingRefresh, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
+import { expectedVerifyProducerRunId, runModelIcRollingRefresh, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
 import { ensureMetaLearningResearchRegistry } from './metaLearningResearchTrack'
 import { runNeuralMetaShadow } from './metaLearningShadowRunner'
 import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDecisions'
@@ -17,6 +17,7 @@ import {
   LINUCB_RETIRED_DESIGN_DISABLED,
   META_LEARNING_RETIRED_DESIGN_DISABLED,
   OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  R33_AUTO_PROMOTION_DESIGN_DISABLED,
   R33_MONTHLY_PROMOTION_DESIGN_DISABLED,
 } from './designDisabledSteps'
 import { recordWorkerTaskComputeProfile } from './computeProfileEvents'
@@ -209,6 +210,7 @@ export async function logChainedTask(
 }
 
 const RETIRED_DESIGN_DISABLED_TOKEN = {
+  design_disabled_r33_auto_promotion: R33_AUTO_PROMOTION_DESIGN_DISABLED,
   linucb_retired: LINUCB_RETIRED_DESIGN_DISABLED,
   obsidian_retired: OBSIDIAN_RETIRED_DESIGN_DISABLED,
   daily_report_retired: DAILY_REPORT_RETIRED_DESIGN_DISABLED,
@@ -891,7 +893,7 @@ export async function runPostVerifyCallbackChain(
         const structured=raw&&typeof raw==='object'&&'summary' in raw&&'evidence' in raw?raw as {summary:string;evidence:Record<string,unknown>}:null
         const summary = structured?.summary??normalizeSummary(raw)
         const result:PostVerifyTaskResult={ task, summary, status: classifySchedulerSummary(summary), critical: options.critical !== false }
-        const registryTask=task==='model-ic-rolling'||task==='artifact-auto-promotion'
+        const registryTask=task==='model-ic-rolling'||(task==='artifact-auto-promotion'&&result.status!=='skipped')
         if(result.status!=='error')result.evidence=structured?.evidence??(registryTask
           ? await capturePostVerifyControllerEvidence(scoped,task,String(ctx.runDate),postVerifyControllerResponse(scoped,
             task==='model-ic-rolling'?'/model_pool/compute_weekly_ic':'/model_pool/artifact_registry/auto_promote')) as unknown as Record<string,unknown>
@@ -914,7 +916,7 @@ export async function runPostVerifyCallbackChain(
         if(task==='strategy-multi-horizon-outcomes')return verifyPostVerifyLabelEvidence(env,result.evidence as any)
         if(['strategy-evidence-current','strategy-evidence-metric-backfill'].includes(task))return verifyPostVerifyMetricEvidence(env,result.evidence as any)
         if(task==='adapt')return verifyPostVerifyAdaptiveEvidence(env,task,String(ctx.runDate),result.evidence as any)
-        if(task==='model-ic-rolling'||task==='artifact-auto-promotion')return verifyPostVerifyControllerEvidence(env,result.evidence as any)
+        if(task==='model-ic-rolling'||(task==='artifact-auto-promotion'&&result.status!=='skipped'&&(result.evidence as any)?.schema!=='post-verify-no-effect-decision-v1'))return verifyPostVerifyControllerEvidence(env,result.evidence as any)
         return verifyPostVerifyOwnerEvidence(env,task,String(ctx.runDate),result)
       } })
     await assertChainStageAuthority(ctx, `${task}:after_checkpoint`)
@@ -1029,11 +1031,9 @@ export async function runPostVerifyCallbackChain(
     const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!)
     return bucketRes.summary
   }, { critical: false, timeoutMs: 60_000 }))
-  if (productionEligible) {
-    results.push(await runTask('artifact-auto-promotion', env => runArtifactAutoPromotion(env), { critical: false }))
-  } else {
-    results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'r33_monthly_promotion'))
-  }
+  // Legacy nightly artifact-auto-promotion disabled by design (Wei 12/05 #8, board#842): R33 monthly
+  // auto-promotion owns serving-pointer promotion; always record a skip receipt without calling controller.
+  results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'design_disabled_r33_auto_promotion'))
   results.push(await runTask('s12-replay-backfill', env => closeAllocatorEvLifecycleTask(env, ctx), {
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))

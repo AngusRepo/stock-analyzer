@@ -791,7 +791,7 @@ def test_circuit_scales_link_policy_chain_passes_runtime_approval(source_grant):
     from services.active8_paper_admission import runtime_configuration_identity
     from services.l4_policy_activation import circuit_scales_change_document
     admission, source, manifest, s, _ = _opb_attack_world(source_grant)
-    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/archive/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
     loss_guard = cutover['set']['trading:config.circuit.lossGuard']
     # Source grant S (and its prior grant) already carries both lossGuard and transition 4-key positionScales (prod S state).
     source['prior_runtime_approval']['configuration']['trading_config']['circuit']['lossGuard'] = deepcopy(loss_guard)

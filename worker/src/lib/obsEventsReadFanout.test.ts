@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
 import { twToday } from './dateUtils'
 import { toSingleLineExecSql } from './sqliteTestHarness.testSupport'
+import { createWorkerdBindings } from './workerdD1.testSupport'
 
 // One /obs events request must read the scheduler status and the data-quality report once,
 // not once more inside the deploy gate. Rows are Miniflare D1 meta.rows_read.
@@ -67,15 +67,13 @@ function counting(db: any, counter: Counter): any {
 }
 
 async function obsFixture() {
-  const mf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
+  const wb = createWorkerdBindings({
     d1Databases: DOMAINS.map((domain) => `${domain.toUpperCase()}_DB`),
   })
   try {
     const raw: Record<string, any> = {}
     for (const domain of DOMAINS) {
-      const db = raw[domain] = await mf.getD1Database(`${domain.toUpperCase()}_DB`)
+      const db = raw[domain] = wb.getD1(`${domain.toUpperCase()}_DB`)
       const ddl = toSingleLineExecSql(domainSchema(domain))
       if (ddl) await db.exec(`${ddl};`)
     }
@@ -134,9 +132,9 @@ async function obsFixture() {
         priceLatest: counter.statements.filter((query) => PRICE_LATEST.test(query)).length,
       }
     }
-    return { env, raw, today, measure, close: () => mf.dispose() }
+    return { env, raw, today, measure, close: () => wb.dispose() }
   } catch (error) {
-    await mf.dispose()
+    await wb.dispose()
     throw error
   }
 }

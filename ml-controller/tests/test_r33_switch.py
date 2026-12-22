@@ -532,7 +532,7 @@ def test_activation_refuses_a_recalibration_from_another_bundle_even_with_a_cons
 def _changes():
     import json
     from pathlib import Path
-    return json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text())
+    return json.loads((Path(__file__).resolve().parents[2] / 'tools/archive/r33_cutover_config_changes_20261207.json').read_text())
 
 
 RETIRED = ('trading:config.alphaFramework.riskOverlay.liquidityLowVolume',

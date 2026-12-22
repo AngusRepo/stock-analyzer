@@ -4,7 +4,9 @@
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
 /**
- * Returns the oldest trading session to keep (N sessions inclusive ending on or before businessDate).
+ * Returns the oldest trading session to keep (N sessions inclusive ending on or before businessDate),
+ * or null when `market_trading_sessions` has fewer than N trading sessions on or before businessDate
+ * (meaning no rows exceed the hot window and 0 rows are eligible for deletion).
  * Retention deletes rows with date < returned cutoffDate.
  * Expected EXPLAIN: SEARCH market_trading_sessions USING COVERING INDEX
  * sqlite_autoindex_market_trading_sessions_1 (session_date<?)
@@ -19,7 +21,7 @@ export async function resolveSessionCutoffDate(
   marketDb: D1Database,
   businessDate: string,
   sessions: number,
-): Promise<string> {
+): Promise<string | null> {
   if (!ISO_DATE.test(businessDate)) {
     throw new Error(`retention_session_cutoff_date_invalid:${businessDate}`)
   }
@@ -30,7 +32,10 @@ export async function resolveSessionCutoffDate(
     .prepare(SESSION_CUTOFF_SQL)
     .bind(businessDate, sessions - 1)
     .first<{ session_date: string | null }>()
-  const cutoff = String(row?.session_date ?? '').trim()
+  if (!row) {
+    return null
+  }
+  const cutoff = String(row.session_date ?? '').trim()
   if (!ISO_DATE.test(cutoff)) {
     throw new Error(`retention_session_cutoff_unavailable:${businessDate}:${sessions}`)
   }

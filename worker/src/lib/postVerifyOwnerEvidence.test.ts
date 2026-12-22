@@ -21,11 +21,26 @@ test('queue ACK never substitutes a completed artifact status',async()=>{
 })
 
 test('HTTP200 owner response without verified semantic contract is rejected',async()=>{
-  const evidence={schema:'post-verify-owner-operation-ack-v1',...ackProof('artifact-auto-promotion',[
-    {kind:'controller',operation:'/model_pool/artifact_registry/auto_promote',owner:{owner_contract_verified:false,response_status:200}},
+  const evidence={schema:'post-verify-owner-operation-ack-v1',...ackProof('model-ic-rolling',[
+    {kind:'controller',operation:'/model_pool/compute_weekly_ic',owner:{owner_contract_verified:false,response_status:200}},
+  ])}
+  assert.equal(await verifyPostVerifyOwnerEvidence({} as any,'model-ic-rolling','2026-10-16',
+    {task:'model-ic-rolling',summary:'HTTP200',status:'success',evidence}),false)
+})
+
+test('design-disabled artifact-auto-promotion accepts skip no-effect proof and rejects success controller proofs',async()=>{
+  const summary='disabled_by_design:r33_auto_promotion; artifact-auto-promotion does not run in the post-close chain; run_date=2026-10-16 run_scope=live_canonical'
+  const skipResult={task:'artifact-auto-promotion',summary,status:'skipped' as const}
+  const skipEvidence=await capturePostVerifyOwnerEvidence({} as any,'artifact-auto-promotion','2026-10-16',skipResult)
+  assert.equal(skipEvidence.schema,'post-verify-no-effect-decision-v1')
+  assert.equal(await verifyPostVerifyOwnerEvidence({} as any,'artifact-auto-promotion','2026-10-16',{...skipResult,evidence:skipEvidence}),true)
+  assert.equal(await verifyPostVerifyOwnerEvidence({} as any,'artifact-auto-promotion','2026-10-16',{...skipResult,summary:'tampered',evidence:skipEvidence}),false)
+
+  const legacyEvidence={schema:'post-verify-owner-operation-ack-v1',...ackProof('artifact-auto-promotion',[
+    {kind:'controller',operation:'/model_pool/artifact_registry/auto_promote',owner:{owner_contract_verified:true,response_status:200}},
   ])}
   assert.equal(await verifyPostVerifyOwnerEvidence({} as any,'artifact-auto-promotion','2026-10-16',
-    {task:'artifact-auto-promotion',summary:'HTTP200',status:'success',evidence}),false)
+    {task:'artifact-auto-promotion',summary:'promoted=1',status:'success',evidence:legacyEvidence}),false)
 })
 
 test('retired daily-report has no owner evidence adapter and rejects legacy report proofs',async()=>{

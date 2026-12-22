@@ -83,13 +83,18 @@ def test_existing_nav_commit_can_still_recover_without_requalification(bundle, m
 
 
 def test_generic_auto_promotion_empty_queue_does_not_delegate_to_nav(offline_bundle, monkeypatch):
+    from fastapi import HTTPException
     bundle = offline_bundle
     db, rows, *_ = bundle
     monkeypatch.setattr(model_pool, 'list_artifact_registry', lambda **kw: rows)
     monkeypatch.setattr(model_pool, 'build_promotion_queue', lambda *a, **kw: {'queue': []})
     monkeypatch.setattr(model_pool.discord_alert, 'alert_lifecycle', lambda *a, **kw: None)
     before = state(db)
-    result = asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(model_pool.artifact_registry_auto_promote(model_pool.AutoPromotionRequest(confirm=True)))
+    assert exc.value.status_code == 409 and exc.value.detail == 'artifact_auto_promotion_design_disabled'
+    assert db.batches == 0 and state(db) == before
+    result = model_pool._run_artifact_registry_auto_promote_sync(model_pool.AutoPromotionRequest(confirm=True))
     assert result['promoted'] == 0, result
     assert result['results'] == []
     assert db.batches == 0 and state(db) == before

@@ -1213,7 +1213,7 @@ def test_allocation_removal_drops_every_raw_alias_the_worker_merge_reads():
 def _circuit_scales_world():
     import json
     raw, merged, risk = _v2_world()
-    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    cutover = json.loads((Path(__file__).resolve().parents[2] / 'tools/archive/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
     loss_guard = cutover['set']['trading:config.circuit.lossGuard']
     scales = {'highVol': 0.5, 'severeHighVol': 0.5, 'momentumZone': {'RED': 0.3, 'YELLOW': 0.7}, 'lossStreak': loss_guard['scale']}
     for config in (raw, merged):

@@ -1,6 +1,6 @@
 import { closeHandedOffIndicatorRun } from './indicatorQueueDispatch'
 import { R33_MONTHLY_PROMOTION_DESIGN_DISABLED } from './designDisabledSteps'
-import { readOfficialRestrictionReadiness } from './tradingRestrictionReadiness'
+import { readOfficialRestrictionReadiness, type OfficialRefresh } from './tradingRestrictionReadiness'
 import { withIndicatorFinalizeLease } from './indicatorFinalizeLease'
 import {
   INDICATOR_FINALIZE_STAGES,
@@ -547,6 +547,33 @@ export function officialTradingRestrictionsRefreshComplete(
     && refresh.checked_at === checkedAt
 }
 
+/**
+ * board#866: honor #753's 5-minute per-source failure backoff (`OFFICIAL_SOURCE_FAILURE_BACKOFF_MS`)
+ * before retrying a full official refresh from evening continuations, so 2-minute continuation ticks
+ * do not hammer failing official feeds.
+ */
+export function officialTradingRestrictionsInFailureBackoff(
+  refresh: OfficialRefresh | null,
+  targetDate: string,
+  nowMs: number,
+  backoffMs: number,
+): boolean {
+  if (!refresh || refresh.trade_date !== targetDate) return false
+  const failedTimestamps: string[] = []
+  if (refresh.source_failed_at) {
+    for (const iso of Object.values(refresh.source_failed_at)) {
+      if (iso) failedTimestamps.push(iso)
+    }
+  }
+  if (failedTimestamps.length === 0 && refresh.status === 'error' && refresh.checked_at) {
+    failedTimestamps.push(refresh.checked_at)
+  }
+  return failedTimestamps.some((iso) => {
+    const failedAtMs = Date.parse(iso)
+    return Number.isFinite(failedAtMs) && nowMs - failedAtMs < backoffMs
+  })
+}
+
 async function tradingRestrictionsDailyReadinessCheck(
   env: Bindings,
   targetDate: string,
@@ -652,7 +679,11 @@ async function ensureTradingRestrictionsDailyReadiness(
 ): Promise<ReadinessCheck> {
   let readiness = await tradingRestrictionsDailyReadinessCheck(env, targetDate)
   if (readiness.ok || isHistoricalReplayDate(targetDate)) return readiness
-  const { refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
+  const { OFFICIAL_SOURCE_FAILURE_BACKOFF_MS, refreshOfficialTradingRestrictions } = await import('./tradingRestrictions')
+  const { refresh } = await readOfficialRestrictionReadiness(env.KV, targetDate)
+  if (officialTradingRestrictionsInFailureBackoff(refresh, targetDate, Date.now(), OFFICIAL_SOURCE_FAILURE_BACKOFF_MS)) {
+    return readiness
+  }
   try {
     await refreshOfficialTradingRestrictions(env, targetDate)
   } catch (error) {
@@ -3034,6 +3065,13 @@ async function continueAfterFinLabBackfillWork(
     return waitForOfficialSourceOrCutoff(env, twDate, officialMarketSummary,
       `source waiting; queued official market summary retry for ${twDate}; ${officialMarketSummary}`)
   }
+  // board#866: give official restriction feeds one retry chance (subject to #753's 5m backoff)
+  // before assertFinLabCanonicalReadinessReady; failure falls through to waitForFinLabCanonicalOrCutoff.
+  try {
+    await ensureTradingRestrictionsDailyReadiness(env, twDate)
+  } catch (e) {
+    console.warn(`[FinLab] Official trading restrictions refresh failed before canonical readiness check for ${twDate}; falling back to readiness wait: ${e instanceof Error ? e.message : String(e)}`)
+  }
   let canonicalSummary: string
   try {
     canonicalSummary = await assertFinLabCanonicalReadinessReady(env, twDate)
@@ -3041,7 +3079,6 @@ async function continueAfterFinLabBackfillWork(
     if (!isFinLabCanonicalReadinessError(e)) throw e
     return waitForFinLabCanonicalOrCutoff(env, twDate, e)
   }
-  await ensureTradingRestrictionsDailyReadiness(env, twDate)
   let bulkSummary: string
   try {
     await guard('before_bulk_fetch')

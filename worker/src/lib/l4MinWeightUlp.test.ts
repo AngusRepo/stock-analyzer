@@ -4,7 +4,7 @@
 // Worker comparison stays strict — single responsibility lives in the Python planner.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { resolve } from 'node:path'
+import { delimiter, resolve } from 'node:path'
 import test from 'node:test'
 import { l4TargetExecutionDecision, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { riskNameCap } from './riskPositionSizing'
@@ -20,7 +20,7 @@ const ML_CONTROLLER_PY_ENV = {
     process.env.PYTHONPATH ?? '',
   ]
     .filter(Boolean)
-    .join(':'),
+    .join(delimiter),
 }
 
 const makePlan = (weight: number, minWeight: number, nameCap: number, nav = PROD_CLIFF_NAV): L4PortfolioPlan => ({

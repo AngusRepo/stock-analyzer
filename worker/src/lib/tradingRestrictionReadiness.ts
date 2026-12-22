@@ -1,4 +1,10 @@
-type OfficialRefresh = { status?: string; trade_date?: string; checked_at?: string; source_counts?: Record<string, number> }
+export type OfficialRefresh = {
+  status?: string
+  trade_date?: string
+  checked_at?: string
+  source_counts?: Record<string, number>
+  source_failed_at?: Record<string, string>
+}
 
 /** Historical recovery receipts must not freshen the current execution cache. */
 export async function readOfficialRestrictionReadiness(kv: KVNamespace, date: string) {

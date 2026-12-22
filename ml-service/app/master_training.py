@@ -182,8 +182,8 @@ def train_master_universal(
         base_mkt2 = _extract_base_mkt2_by_day(X, feature_names, row_day_idx, len(dates_vocab))
         blocks = payload.get("market_conditioner_blocks")
         if blocks is None and bucket is not None:
-            from .market_conditioner import build_blocks_from_gcs
-            blocks = build_blocks_from_gcs(bucket, manifest)
+            from .market_conditioner import build_blocks
+            blocks = build_blocks(bucket, manifest)
         mkt16_by_day, _, mkt_receipt = fam.extract_mkt16_by_day(
             dates_vocab,
             base_mkt2_by_day=base_mkt2,

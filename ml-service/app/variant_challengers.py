@@ -361,3 +361,27 @@ def serving_transform_batch(
     if expected_cols is not None and list(expected_cols) != list(names_cur):
         raise ValueError("variant_challenger_serving_feature_names_mismatch")
     return X_cur, names_cur, {"alias": alias, "steps": list(steps), "step_receipts": step_receipts}
+
+
+def expected_feature_names(alias: str) -> list[str]:
+    """Static column list of a variant's transform chain (derived strictly from contracts, never the run receipt)."""
+    from .formal_feature_contract import FEATURES131
+    from .market_conditioner import arm_columns
+
+    family, _variant, transform = variant_base(alias)
+    if family == "MASTER":
+        raise ValueError(f"variant_challenger_non_tabular_family:{alias}")
+    names = list(FEATURES131)
+    for step in transform_steps(transform):
+        if step == "exclude_etf" or step == "daily_rank_gauss" or step.startswith("label_horizon:") or step == "label_resid3":
+            continue
+        if step.startswith("market_block:"):
+            add, drop = arm_columns(step.split(":", 1)[1])
+            drop_set = set(drop)
+            names = [n for n in names if n not in drop_set] + list(add)
+        elif step.startswith("feature_pool:"):
+            from .variant_transforms import select_feature_pool
+            _x, names, _r = select_feature_pool(np.zeros((1, len(names)), dtype=np.float32), names, step.split(":", 1)[1])
+        else:
+            raise ValueError(f"variant_challenger_expected_feature_names_step_unknown:{step}")
+    return names

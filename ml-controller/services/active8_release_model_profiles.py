@@ -414,6 +414,14 @@ VARIANT_DATA_TRANSFORMS = {
     "h20": "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
     "resid3": "label_resid3",
 }
+# Feature counts for tabular data-variant challengers (a test pins this equal to
+# ml-service variant_challengers.expected_feature_names).
+VARIANT_FEATURE_COUNTS = {
+    "noetf": 131,
+    "notech": 54,
+    "chipfund": 37,
+    "h20": 145,
+}
 VARIANT_ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 
 
@@ -555,6 +563,8 @@ def challenger_profiles(*, execution_profile: str | None = None,
             profile["runtime"].update(challenger_base=family, data_variant=arm)
             profile["payload_config"].update(challenger_model=family, oof_model_alias=alias, data_transform=transform)
             profile["required_effective_config"].update(data_transform=transform)
+            if family in {"LightGBM", "ExtraTrees"}:
+                profile["required_effective_config"]["feature_count"] = VARIANT_FEATURE_COUNTS[arm]
             if family == "MASTER" and arm == "resid3":
                 profile["payload_config"].update(target_mode="resid3", gate_mode="mkt16")
                 profile["required_effective_config"].update(target="resid3", gate_mode="mkt16")

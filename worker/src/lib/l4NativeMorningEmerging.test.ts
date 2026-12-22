@@ -34,7 +34,7 @@ async function morningWithEmergingTarget(heldShares = 0) {
   f.cfg.l4Distribution={policy_schema:L4_POLICY_V2,scope:'private_research',constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,
     return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},artifact,
     opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}} as any
-  f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}} as any
+  f.cfg.circuit={...f.cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}} as any
   delete (f.cfg.position as any).maxPctOfPortfolio
   f.kvs.set('trading:config',JSON.stringify(f.cfg))
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,listing_market) VALUES(1,'6999','fixture','OTC','ROTC')")

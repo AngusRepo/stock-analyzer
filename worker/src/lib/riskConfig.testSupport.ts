@@ -1,11 +1,13 @@
 import { DEFAULT_RISK_CONFIG, type RiskConfig } from './riskConfig'
 
 /**
- * The KV-owned trading:risk_config.portfolio fields (board#736): what production KV holds since 12/16 (#256
- * values). Tests provide them explicitly; the program has no default for them.
+ * The KV-owned trading:risk_config.portfolio fields (board#736, board#688): what production KV holds since 12/16 (#256
+ * values + #687 drawdownHalt). Tests provide them explicitly; the program has no default for them.
  */
 export const KV_OWNED_PORTFOLIO_FIXTURE: Pick<RiskConfig['portfolio'], 'slotFloorCapByLevel' | 'blackHaltsNewBuys'
-  | 'factorPacketPolicy' | 'riskLevelThresholds' | 'storedRiskV2' | 'regimeConfirmSessions' | 'storedBlackRequiresFastConfirmation'> = {
+  | 'factorPacketPolicy' | 'riskLevelThresholds' | 'storedRiskV2' | 'regimeConfirmSessions' | 'storedBlackRequiresFastConfirmation'
+  | 'drawdownHalt'> = {
+  drawdownHalt: 0.15,
   slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45, black: 0 },
   blackHaltsNewBuys: true,
   factorPacketPolicy: {
@@ -37,6 +39,6 @@ export const KV_OWNED_PORTFOLIO_FIXTURE: Pick<RiskConfig['portfolio'], 'slotFloo
 /** A complete `trading:risk_config`. The KV-owned fields have no program default (K16a, C28-01, Card #589, board#736). */
 export const RISK_CONFIG_FIXTURE: RiskConfig = {
   ...DEFAULT_RISK_CONFIG,
-  portfolio: { ...DEFAULT_RISK_CONFIG.portfolio, ...structuredClone(KV_OWNED_PORTFOLIO_FIXTURE), drawdownHalt: 0.15 },
+  portfolio: { ...DEFAULT_RISK_CONFIG.portfolio, ...structuredClone(KV_OWNED_PORTFOLIO_FIXTURE) },
   position: { ...DEFAULT_RISK_CONFIG.position, maxSingleNamePct: 0.25, minCorrelationOverlap: 20 },
 }

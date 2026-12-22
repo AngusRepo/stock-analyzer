@@ -30,6 +30,8 @@ def test_field_list_is_parsed_from_the_typescript_source():
     """One source: the Python list is what riskConfig.ts exports (node evaluates the TS module)."""
     fields = owned.kv_owned_fields()
     assert len(fields) == len(set(fields)) and fields[0].startswith('position.') and fields[-1].startswith('portfolio.')
+    assert 'portfolio.drawdownHalt' in fields
+    assert len(fields) == 10
     tsx = ROOT / 'worker' / 'node_modules' / 'tsx'
     if shutil.which('node') is None or not tsx.exists():
         pytest.skip('node / worker node_modules not installed (the Worker suite runs the same contract)')

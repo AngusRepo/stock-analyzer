@@ -10,7 +10,7 @@ export function useV2PrivatePolicy(cfg:any, artifact:any) {
   cfg.l4Distribution={policy_schema:'l4-distribution-policy-v2',scope:'private_research',artifact,
     constraints:{risk_aversion:2,alpha_strength:1,turnover_penalty:0,l2_penalty:0,return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
     opb:{schema_version:'l4-opb-relative-arms-v2',enabled:false,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}}
-  cfg.circuit={...cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}}
+  cfg.circuit={...cfg.circuit,positionScales:{highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}}
   delete cfg.position.maxPctOfPortfolio
 }
 export function l4NativeFixture() {

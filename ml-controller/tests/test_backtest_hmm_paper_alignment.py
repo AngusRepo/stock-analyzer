@@ -381,7 +381,7 @@ def test_the_entry_simulation_has_no_confidence_gate_inputs(kv_position_risk, re
 
 
 def test_the_drawdown_halt_still_stops_every_entry(kv_position_risk):
-    circuit = {**GATE, 'drawdownHalt': .15, 'drawdownScaleStart': .03, 'mddMultFloor': 1.0}
+    circuit = {**GATE, 'drawdownScaleStart': .03, 'mddMultFloor': 1.0}
     attempt, account = entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.151)
     assert attempt.status == 'skipped_circuit_halt' and not account.positions
     assert entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.15)[0].status == 'filled'
@@ -395,18 +395,21 @@ def test_drawdown_halt_owner_contract_and_conflict_rules(kv_position_risk):
     assert attempt_halt.status == 'skipped_circuit_halt' and not acct_halt.positions
     assert entry(contract_12, conf=.9, circuit=circuit_no_halt, drawdown=.12)[0].status == 'filled'
 
-    # (2) Contract (0.12) and circuit (0.15) disagree -> fail closed
-    with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_conflict'):
-        entry(contract_12, conf=.9, circuit={**GATE, 'drawdownHalt': .15}, drawdown=.05)
+    # (2) Retired circuit.drawdownHalt present (different OR equal) -> fail closed (board#688 Phase 3)
+    for val in (.15, .12):
+        with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_conflict:trading_config_present'):
+            entry(contract_12, conf=.9, circuit={**GATE, 'drawdownHalt': val}, drawdown=.05)
 
-    # (3) Neither contract nor circuit has drawdownHalt -> fail closed (no 0.15 fallback)
+    # (3) Pre-12/16 frozen contract without drawdownHalt -> fail closed even if circuit carries drawdownHalt (Wei 12/21 Q2=a)
     contract_none = {**kv_position_risk, 'drawdownHalt': None}
     with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_missing'):
         entry(contract_none, conf=.9, circuit=dict(GATE), drawdown=.05)
+    with pytest.raises(engine.PositionRiskContractMissing, match='backtest_drawdown_halt_owner_missing:drawdown_halt_owner_conflict:trading_config_present'):
+        entry(contract_none, conf=.9, circuit={**GATE, 'drawdownHalt': .15}, drawdown=.05)
 
 
 def test_the_drawdown_position_scale_still_shrinks_the_size(kv_position_risk):
-    circuit = {**GATE, 'drawdownHalt': .15, 'drawdownScaleStart': .03, 'mddMultFloor': .2}
+    circuit = {**GATE, 'drawdownScaleStart': .03, 'mddMultFloor': .2}
     full = shares(entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.03)[1])
     scaled = shares(entry(kv_position_risk, conf=.9, circuit=circuit, drawdown=.09)[1])
     assert 0 < scaled < full

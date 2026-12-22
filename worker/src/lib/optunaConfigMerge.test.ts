@@ -79,7 +79,7 @@ assert.equal(candidate.config.screener.minPrice, 25)
 assert.equal(candidate.config.screener.minAvgVolume, DEFAULT_TRADING_CONFIG.screener.minAvgVolume, 'retired share-volume gate must ignore stale Optuna output')
 assert.equal(candidate.config.screener.minDailyTurnover, DEFAULT_TRADING_CONFIG.screener.minDailyTurnover, 'execution-universe capacity floor must not be changed by alpha Optuna')
 assert.equal((candidate.config.L2_formula as any).conformal_coverage, 0.93)
-assert.equal(candidate.config.circuit.drawdownHalt, DEFAULT_TRADING_CONFIG.circuit.drawdownHalt)
+assert.equal('drawdownHalt' in candidate.config.circuit, false)
 assert.equal(candidate.config.circuit.maxPositionPct, DEFAULT_TRADING_CONFIG.circuit.maxPositionPct)
 assert.equal(candidate.config.position.riskPctPerTrade, 0.012)
 assert.ok(!candidate.updatedFields.some((field) => /drawdownHalt|maxPositionPct/i.test(field)))
@@ -219,7 +219,6 @@ assert.throws(
 
   // 1) Hostile composite (research_sweep): poison EVERY composite source with drawdown_halt/drawdownHalt/max_position_pct/maxPositionPct
   const current = structuredClone(DEFAULT_TRADING_CONFIG)
-  current.circuit.drawdownHalt = 0.15
   current.circuit.maxPositionPct = 0.08
   const hostileCircuit = {
     drawdown_halt: 0.09,
@@ -237,7 +236,7 @@ assert.throws(
     poisonedSources,
     mergeAlphaFrameworkConfig,
   )
-  assert.equal(hostileComposite.config.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in hostileComposite.config.circuit, false)
   assert.equal(hostileComposite.config.circuit.maxPositionPct, 0.08)
   assert.equal(hostileComposite.config.position.riskPctPerTrade, 0.014)
   assert.deepEqual(hostileComposite.skippedFields, [
@@ -262,7 +261,7 @@ assert.throws(
     },
     mergeAlphaFrameworkConfig,
   )
-  assert.equal(l2Merged.config.circuit.drawdownHalt, 0.15)
+  assert.equal('drawdownHalt' in l2Merged.config.circuit, false)
   assert.equal(l2Merged.config.circuit.maxPositionPct, 0.08)
   assert.equal(l2Merged.config.circuit.drawdownScaleStart, 0.04)
   assert.equal((l2Merged.config.L2_formula as any).night_drop_severe_pct, -0.02)

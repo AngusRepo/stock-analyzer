@@ -160,7 +160,6 @@ export interface TradingConfig {
     maxPositionPct: number       // 正常最大單一部位佔比（預設 0.08）
     buyConfThreshold: number     // 正常買入信心門檻（預設 0.60）
     sellConfThreshold: number    // 正常賣出信心門檻（預設 0.65）
-    drawdownHalt?: number        // transition only; owner = trading:risk_config.portfolio.drawdownHalt (Wei 10/28 NEW-H1e)
     drawdownReducedPosPct: number // 回撤時縮減部位（預設 0.04）
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
     // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
@@ -1364,17 +1363,14 @@ export async function setTradingConfig(
   beforeWrite?: () => Promise<void>,
 ): Promise<{ snapshotId: string | null; skipped: boolean }> {
   // Read current raw trading:config and trading:risk_config once for owner-guard checks
-  // before writing any snapshot or mutating KV (Card #589 Phase 2).
+  // before writing any snapshot or mutating KV (Card #589 Phase 2, board#688 Phase 3).
   const stored = await kv.get(KV_KEY, 'json') as Record<string, any> | null
   const rawRisk = await kv.get('trading:risk_config', 'json') as Record<string, any> | null
-  const riskHalt = rawRisk?.portfolio?.drawdownHalt
-  const hasRiskHalt = riskHalt !== undefined && riskHalt !== null
-  const currentHasDrawdownHalt = stored?.circuit?.drawdownHalt !== undefined && stored?.circuit?.drawdownHalt !== null
-  const candidateHasDrawdownHalt = config?.circuit?.drawdownHalt !== undefined && config?.circuit?.drawdownHalt !== null
-  if (hasRiskHalt && !currentHasDrawdownHalt && candidateHasDrawdownHalt) {
+  if ((config?.circuit as Record<string, unknown> | undefined)?.drawdownHalt !== undefined) {
     throw new Error('trading_config_owner_guard:circuit.drawdownHalt_moved')
   }
-  if (hasRiskHalt || candidateHasDrawdownHalt) {
+  const riskHalt = rawRisk?.portfolio?.drawdownHalt
+  if (riskHalt !== undefined && riskHalt !== null) {
     const { resolveDrawdownHalt } = await import('./riskChecks/p1Mdd')
     try {
       resolveDrawdownHalt(config?.circuit, rawRisk?.portfolio)
@@ -2420,7 +2416,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
   } else if (config.l4Distribution?.scope === 'paper') {
     errors.push('circuit.lossGuard is required in the Paper scope (sole P5 owner)')
   }
-  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW} in (0,1]; lossStreak transition-only')}
+  try {circuitPositionScales(config.circuit)} catch {errors.push('circuit.positionScales requires highVol/severeHighVol/momentumZone{RED,YELLOW} in (0,1]')}
   // The swing exit (stop and holding limit) reads these in every operating mode. validateTradingConfig has no
   // env, so it cannot see PAPER_INTRADAY_ENTRY_OWNER; Paper's deployed owner is the swing policy, so a config
   // without them is never runnable and is rejected at write and load time instead of at the first exit.
@@ -2539,15 +2535,10 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('momentum.avgVolumeLookbackDays must be an integer between 1 and 120')
   if (!isFiniteNumber(config.momentum.intradayVolumeLotSize) || config.momentum.intradayVolumeLotSize <= 0 || config.momentum.intradayVolumeLotSize > 10_000)
     errors.push('momentum.intradayVolumeLotSize must be >0 and <=10000')
-  // Cross-field: when transition circuit.drawdownHalt is present, validate (0, 1) and
-  // drawdownScaleStart < drawdownHalt (otherwise MDD formula produces NaN/Infinity).
+  // board#688 Phase 3: circuit.drawdownHalt is retired; sole owner is trading:risk_config.portfolio.drawdownHalt.
   const cc = config.circuit
-  if (cc.drawdownHalt !== undefined && cc.drawdownHalt !== null) {
-    if (!isFiniteNumber(cc.drawdownHalt) || cc.drawdownHalt <= 0 || cc.drawdownHalt >= 1) {
-      errors.push(`circuit.drawdownHalt (${cc.drawdownHalt}) must be in (0, 1)`)
-    } else if (cc.drawdownScaleStart != null && cc.drawdownScaleStart >= cc.drawdownHalt) {
-      errors.push(`drawdownScaleStart (${cc.drawdownScaleStart}) must be < drawdownHalt (${cc.drawdownHalt})`)
-    }
+  if ((cc as Record<string, unknown>).drawdownHalt !== undefined) {
+    errors.push('circuit.drawdownHalt is retired: owner is trading:risk_config.portfolio.drawdownHalt (board#688)')
   }
   // mddMultFloor sanity (FinLab formula: 0 = full halt, 1 = no scaling)
   if (cc.mddMultFloor != null && (cc.mddMultFloor < 0.05 || cc.mddMultFloor > 0.95))

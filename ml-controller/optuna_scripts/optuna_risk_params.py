@@ -6,8 +6,8 @@ Search spaces:
   Trailing: 3-stage switch points profit%[2-5, 4-8], per-stage mult[1.5-3.5]
   Replacement: riskPct[0.01-0.025], min_hold_days[3-7]
 
-Risk-owner limits (NOT searched; Wei 10/28 NEW-H1e / Card #132 Q1=A):
-  drawdown_halt is read from live trading:config.circuit.drawdownHalt by the caller
+Risk-owner limits (NOT searched; Wei 10/28 NEW-H1e / Card #132 Q1=A / board#688 Phase 3):
+  drawdown_halt is read from live trading:risk_config.portfolio.drawdownHalt by the caller
   and passed in as a fixed simulation constraint; max_position_pct is also excluded.
 
 Objective: Risk-adjusted Sharpe ratio from backtest

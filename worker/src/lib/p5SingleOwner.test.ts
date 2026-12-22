@@ -84,14 +84,14 @@ function paperScopeConfig(overrides: { lossGuard?: P5LossGuardPolicy; positionSc
   return cfg
 }
 
-// A3.1(a): lossGuard.scale=0.4 overrides transition lossStreak=0.5 in both riskChain and checkP5Losses.
-test('A3.1(a): P5 uses circuit.lossGuard.scale=0.4 and ignores transition positionScales.lossStreak=0.5', async () => {
+// A3.1(a): P5 uses circuit.lossGuard.scale=0.4 with 3-key positionScales; retired lossStreak is rejected in Phase 3 (board#688).
+test('A3.1(a): P5 uses circuit.lossGuard.scale=0.4 and Phase 3 rejects retired positionScales.lossStreak', async () => {
   const f = l4NativeFixture()
   try {
     seedRisk(f)
     const policy: P5LossGuardPolicy = { ...structuredClone(R33_LOSS_GUARD), scale: 0.4 }
     f.cfg.circuit.lossGuard = policy
-    ;(f.cfg.circuit as any).positionScales = structuredClone(FOUR_KEY_SCALES)
+    ;(f.cfg.circuit as any).positionScales = structuredClone(THREE_KEY_SCALES)
     const sessions = await p5WindowSessions(f.env.CORE_DB, f.env.KV, policy, f.ports.nowMs)
     windowSell(f, '2330', '2026-08-20', `${sessions[3]} 05:00:00`, -500, 'hard_stop')
     windowSell(f, '2317', '2026-08-21', `${sessions[2]} 05:00:00`, -600, 'hard_stop')
@@ -104,18 +104,18 @@ test('A3.1(a): P5 uses circuit.lossGuard.scale=0.4 and ignores transition positi
     assert.equal(result.halt, false)
     assert.ok(Math.abs(result.maxPositionPct - deps.defaults.maxPositionPct * 0.4) < 1e-12)
     assert.equal(result.exposureInputs?.P5, 0.4)
-    assert.equal('lossStreak' in (circuitPositionScales(f.cfg.circuit) as any), false)
+    assert.throws(() => circuitPositionScales({ positionScales: FOUR_KEY_SCALES }), /circuit_position_scales_invalid/)
   } finally { f.close() }
 })
 
-// A3.1(b): 3-key positionScales passes validateTradingConfig and yields identical P3/P4/P6 results as 4-key.
-test('A3.1(b): three-key positionScales validates cleanly and matches four-key P3/P4/P6 caps', async () => {
+// A3.1(b): 3-key positionScales passes validateTradingConfig and drives P3/P4/P6; 4-key with retired lossStreak is rejected.
+test('A3.1(b): three-key positionScales validates cleanly and four-key with lossStreak is rejected', async () => {
   const baseCfg = withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 } })) as any
   baseCfg.circuit.lossGuard = structuredClone(R33_LOSS_GUARD)
   const cfg3 = { ...structuredClone(baseCfg), circuit: { ...structuredClone(baseCfg.circuit), positionScales: structuredClone(THREE_KEY_SCALES) } }
   const cfg4 = { ...structuredClone(baseCfg), circuit: { ...structuredClone(baseCfg.circuit), positionScales: structuredClone(FOUR_KEY_SCALES) } }
   assert.deepEqual(validateTradingConfig(cfg3), [])
-  assert.deepEqual(validateTradingConfig(cfg4), [])
+  assert.ok(validateTradingConfig(cfg4).some(e => e.includes('circuit.positionScales')), '4-key with lossStreak must fail validateTradingConfig')
   assert.deepEqual(
     validateTradingConfig(paperScopeConfig({ lossGuard: R33_LOSS_GUARD, positionScales: THREE_KEY_SCALES }))
       .filter(e => /lossGuard|positionScales/.test(e)),
@@ -128,13 +128,11 @@ test('A3.1(b): three-key positionScales validates cleanly and matches four-key P
   }) as any
   for (const level of ['orange', 'red']) {
     const p3Three = await checkP3MarketRisk(risk(level), cfg3, deps)
-    const p3Four = await checkP3MarketRisk(risk(level), cfg4, deps)
     assert.equal(p3Three?.halt, false)
-    assert.deepEqual(p3Three, p3Four)
+    await assert.rejects(() => checkP3MarketRisk(risk(level), cfg4, deps), /circuit_position_scales_invalid/)
     const p4Three = await checkP4Breadth(risk('green', level), cfg3, deps)
-    const p4Four = await checkP4Breadth(risk('green', level), cfg4, deps)
     assert.equal(p4Three?.halt, false)
-    assert.deepEqual(p4Three, p4Four)
+    await assert.rejects(() => checkP4Breadth(risk('green', level), cfg4, deps), /circuit_position_scales_invalid/)
   }
   const marketDb = {
     prepare: () => ({
@@ -144,10 +142,11 @@ test('A3.1(b): three-key positionScales validates cleanly and matches four-key P
     }),
   } as unknown as D1Database
   const p6Three = await checkP6Momentum(marketDb, deps, cfg3.circuit)
-  const p6Four = await checkP6Momentum(marketDb, deps, cfg4.circuit)
   assert.equal(p6Three?.halt, false)
   assert.ok(Math.abs((p6Three?.maxPositionPct ?? 0) - deps.defaults.maxPositionPct * 0.3) < 1e-12)
-  assert.deepEqual(p6Three, p6Four)
+  const p6Four = await checkP6Momentum(marketDb, deps, cfg4.circuit)
+  assert.equal(p6Four?.halt, true, 'P6 must fail closed on retired lossStreak')
+  assert.match(p6Four?.reason ?? '', /circuit_position_scales_invalid/)
 })
 
 // A3.1(c): Paper scope without circuit.lossGuard fails validateTradingConfig and throws in getTradingConfig.

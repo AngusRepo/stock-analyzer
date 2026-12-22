@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { buildCanonicalMarketRiskContext } from './marketRiskRuntime'
-import { KV_OWNED_PORTFOLIO_FIELDS, getRiskConfig, riskScoringPolicy } from './riskConfig'
+import { KV_OWNED_PORTFOLIO_FIELDS, buildRiskConfigRepairPlan, getRiskConfig, riskScoringPolicy } from './riskConfig'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { factorPacketBandScore, validFactorPacketPolicy } from './marketRegimeFactorPacket'
 import { DEFAULT_TRADING_CONFIG } from './tradingConfig'
 import { checkCanonicalMarketRestriction } from './riskChecks/canonicalMarketRestriction'
+import { resolveDrawdownHalt } from './riskChecks/p1Mdd'
 import { buildPortfolioDeRiskPlan } from './portfolioDeRisk'
 import { fixtureQuality, fixtureProvenance, fixtureStoredRiskV2 } from './riskProtocol.testSupport'
 
@@ -137,8 +138,8 @@ void (async () => {
   console.log('outage-only de-risk policy contract PASS')
 })().catch(error => { console.error(error); process.exit(1) })
 
-// board#736 F1: a KV-owned portfolio field of the wrong type blocks new buys on the runtime blocker path, the same
-// path the six other fields already used (the KV value is present, so it is not the outage path).
+// board#736 F1 / board#688 S3: every KV-owned portfolio field of the wrong type blocks new buys on its runtime check
+// (the 7 market-risk fields on buildCanonicalMarketRiskContext; drawdownHalt on P1 resolveDrawdownHalt + repair plan).
 void (async () => {
   const blockerFor: Record<string, string> = {
     slotFloorCapByLevel: 'slot_floor_policy_invalid', blackHaltsNewBuys: 'black_halt_policy_invalid',
@@ -146,9 +147,9 @@ void (async () => {
     storedRiskV2: 'risk_level_policy_invalid', regimeConfirmSessions: 'regime_confirmation_policy_invalid',
     storedBlackRequiresFastConfirmation: 'risk_level_policy_invalid',
   }
-  assert.deepEqual(Object.keys(blockerFor).sort(), [...KV_OWNED_PORTFOLIO_FIELDS].sort())
+  assert.deepEqual([...Object.keys(blockerFor), 'drawdownHalt'].sort(), [...KV_OWNED_PORTFOLIO_FIELDS].sort())
   let cases = 0
-  for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
+  for (const key of Object.keys(blockerFor)) {
     // 5 is a valid type for regimeConfirmSessions, so it gets a numeric string instead.
     const wrong: unknown[] = ['x', key === 'regimeConfirmSessions' ? '2' : 5, [], {}]
     for (const value of wrong) {
@@ -164,6 +165,14 @@ void (async () => {
       }
       cases++
     }
+  }
+  for (const value of ['x', 5, [], {}] as unknown[]) {
+    const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); raw.portfolio.drawdownHalt = value
+    const cfg = await getRiskConfig({ get: async () => raw } as any)
+    assert.throws(() => resolveDrawdownHalt(DEFAULT_TRADING_CONFIG.circuit, cfg.portfolio), /p1_drawdown_halt_owner_invalid:risk_config/)
+    const plan = await buildRiskConfigRepairPlan({ get: async () => raw } as any)
+    assert.ok(plan.needsRepair && plan.repairReasons.includes('invalid_portfolio.drawdownHalt'))
+    cases++
   }
   assert.equal(cases, KV_OWNED_PORTFOLIO_FIELDS.length * 4)
   console.log('wrong-typed KV-owned portfolio field blocks new buys PASS')

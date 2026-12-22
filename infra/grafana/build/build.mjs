@@ -382,59 +382,108 @@ const BILLING_DAY = `TIMESTAMP(DATE(usage_start_time, 'Asia/Taipei'), 'Asia/Taip
 const TODAY_TW = `CURRENT_DATE('Asia/Taipei')`
 const TWD = 'prefix:NT$'
 const MONTH = 'now/M'
-const BILLING_NOTE = 'BigQuery 帳單明細匯出（新台幣，已扣抵免）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。'
+const BILLING_NOTE = 'BigQuery 帳單明細匯出（新台幣，抵免前實際花費；實付見累計圖／tooltip）；資料晚幾小時到一兩天才齊，最近一天偏低。不含 Cloudflare、Modal。'
 
 /** Cost panels over the billing export; the fixture build reads `mock` (mock.mjs) in the same columns. Tables (format 1)
  * in both builds, so the panels and their transformations are the same. */
-/** A service keeps its colour whatever its rank; a service not listed here takes the 其他 grey (its name is still in the legend). */
-/** Each service its colour on every page; 其他 (the rest, summed) and a service not named take their own, neither white
- * (Wei 11/28: the bars were all white). */
+/** Each service keeps its colour on every page (Wei 11/28); Cloud SQL gets its own cool aqua slot (AQ-2, 12/21).
+ * 其他 (the rest, summed) and a service not named take their own, neither white. */
 const SERVICE_COLORS = [['Cloud Run', COOL.cat[0]], ['Cloud Storage', COOL.cat[1]], ['Artifact Registry', COOL.cat[2]], ['Cloud Build', COOL.cat[3]],
-  ['Cloud Scheduler', COOL.service]]
+  ['Cloud Scheduler', COOL.service], ['Cloud SQL', '#64dfdf']]
 const SERVICE_OTHER = COOL.calm
+/** Services shown as rows in the daily service × day cost heatmap (top to bottom); anything else folds into 其他. */
+const HEATMAP_SERVICES = [['cloud_run', 'Cloud Run'], ['cloud_storage', 'Cloud Storage'], ['cloud_build', 'Cloud Build'],
+  ['cloud_scheduler', 'Cloud Scheduler'], ['artifact_registry', 'Artifact Registry'], ['secret_manager', 'Secret Manager'],
+  ['cloud_sql', 'Cloud SQL'], ['other', null]]
+const HEATMAP_NAMED_SQL = HEATMAP_SERVICES.filter(([, name]) => name).map(([, name]) => `'${name}'`).join(', ')
+/** Hide net / credit from the plotted geometry while keeping them in tooltip and legend (SPEC §1.3). */
+const HIDE_FROM_VIZ = (name) => ({ matcher: { id: 'byName', options: name },
+  properties: [{ id: 'custom.hideFrom', value: { viz: true, legend: false, tooltip: false } }] })
+const BILLING_DAILY_ORGANIZE = { id: 'organize', options: { renameByName: { gross: '實際花費', net: '實付', credit: '抵免' },
+  indexByName: { time: 0, gross: 1, net: 2, credit: 3 } } }
 function costPanels(q, mode) {
   // Only the fixture build draws authored rows; the previews read the same BigQuery billing export as the live page.
   const real = mode !== 'fixture'
   const billing = (rawSql, mock, columns) => (real
     ? { refId: 'A', datasource: BIGQUERY_DS, editorMode: 'code', rawQuery: true, format: 1, project: GCP_PROJECT, rawSql: rawSql.replace(/\s+/g, ' ').trim() }
     : q(mock, { root: 'rows', columns }))
-  const perDay = (mock) => billing(`SELECT ${BILLING_DAY} AS time, SUM(cost) + SUM(${CREDITS}) AS net FROM ${BILLING} WHERE ${BILLING_RANGE} GROUP BY time ORDER BY time`,
-    mock, [T('time', 'time'), N('net', 'net')])
+  const perDay = (mock) => billing(`SELECT ${BILLING_DAY} AS time, SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit
+    FROM ${BILLING} WHERE ${BILLING_RANGE} GROUP BY time ORDER BY time`,
+  mock, [T('time', 'time'), N('gross', 'gross'), N('net', 'net'), N('credit', 'credit')])
+  const grossSpark = ([number, line]) => {
+    number.transformations = [BILLING_DAILY_ORGANIZE]
+    number.options = { ...number.options, reduceOptions: { ...number.options.reduceOptions, fields: '/^實際花費$/' } }
+    line.transformations = [BILLING_DAILY_ORGANIZE]
+    line.options = { ...line.options, tooltip: { mode: 'multi' } }
+    line.fieldConfig.overrides = [HIDE_FROM_VIZ('實付'), HIDE_FROM_VIZ('抵免')]
+    return [number, line]
+  }
+  const forecastPanel = spark('月底預估', billing(
+    `SELECT SUM(cost) / EXTRACT(DAY FROM ${TODAY_TW}) * EXTRACT(DAY FROM LAST_DAY(${TODAY_TW})) AS forecast, SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit
+      FROM ${BILLING} WHERE ${BILLING_RANGE}`, 'mock:billing-forecast', [N('forecast', 'forecast'), N('gross', 'gross'), N('net', 'net'), N('credit', 'credit')]), 5, 0, 5, 4,
+  { line: false, unit: TWD, timeFrom: MONTH, desc: `本月實際花費累計 ÷ 今天是本月第幾天 × 本月天數（最近一天帳單不齊，會略偏低）。${BILLING_NOTE}` })
+  forecastPanel.transformations = [{ id: 'organize', options: { renameByName: { forecast: '月底預估', gross: '實際花費', net: '實付', credit: '抵免' },
+    indexByName: { forecast: 0, gross: 1, net: 2, credit: 3 } } }]
+  forecastPanel.options = { ...forecastPanel.options, reduceOptions: { ...forecastPanel.options.reduceOptions, fields: '/^月底預估$/' } }
+  forecastPanel.fieldConfig.overrides = [HIDE_FROM_VIZ('實際花費'), HIDE_FROM_VIZ('實付'), HIDE_FROM_VIZ('抵免')]
   return {
-    month: spark('本月累計', perDay('mock:billing-month-daily'), 0, 0, 5, 4, { calc: 'sum', unit: TWD, timeFrom: MONTH, desc: `本月 1 日至今的 GCP 淨額；折線＝每天。${BILLING_NOTE}` }),
-    forecast: spark('月底預估', billing(`SELECT (SUM(cost) + SUM(${CREDITS})) / EXTRACT(DAY FROM ${TODAY_TW}) * EXTRACT(DAY FROM LAST_DAY(${TODAY_TW})) AS forecast
-      FROM ${BILLING} WHERE ${BILLING_RANGE}`, 'mock:billing-forecast', [N('forecast', 'forecast')]), 5, 0, 5, 4,
-    { line: false, unit: TWD, timeFrom: MONTH, desc: `本月累計 ÷ 今天是本月第幾天 × 本月天數（最近一天帳單不齊，會略偏低）。${BILLING_NOTE}` }),
-    latest: spark('最近一天', perDay('mock:billing-recent-daily'), 10, 0, 5, 4, { unit: TWD, desc: `帳單裡最新一天的淨額；折線＝所選時間每天。${BILLING_NOTE}` }),
-    // The four largest services by name, the rest as 其他 (at most five colours in one chart).
+    month: grossSpark(spark('本月累計', perDay('mock:billing-month-daily'), 0, 0, 5, 4,
+      { calc: 'sum', unit: TWD, timeFrom: MONTH, desc: `本月 1 日至今的 GCP 實際花費（抵免前）；折線＝每天。${BILLING_NOTE}` })),
+    forecast: forecastPanel,
+    latest: grossSpark(spark('最近一天', perDay('mock:billing-recent-daily'), 10, 0, 5, 4,
+      { unit: TWD, desc: `帳單裡最新一天的實際花費（抵免前）；折線＝所選時間每天。${BILLING_NOTE}` })),
+    // Top 4 services by gross + Cloud SQL pinned as its own row (even if ranked outside top 4, never duplicated) + 其他 last.
     byServiceDonut: Object.assign(donut('本月成本（依服務）', real
-      ? billing(`WITH s AS (SELECT service.description AS svc, SUM(cost) + SUM(${CREDITS}) AS net FROM ${BILLING} WHERE ${BILLING_RANGE} GROUP BY svc HAVING net > 0),
-        r AS (SELECT IF(ROW_NUMBER() OVER (ORDER BY net DESC) <= 4, svc, '其他') AS label, net, ROW_NUMBER() OVER (ORDER BY net DESC) AS rk FROM s)
-        SELECT label AS svc, SUM(net) AS net FROM r GROUP BY label ORDER BY MIN(rk)`)
-      : q('mock:billing-month-by-service', { root: `($r := rows; $append($r[[0..3]], $count($r) > 4 ? [{ 'svc': '其他', 'net': $sum($r[[4..999]].net) }] : []))`,
-        columns: [S('svc', 'svc'), N('net', 'net')] }), 0, 10, 8, 8,
-    { byRow: ['svc', 'net'], unit: TWD, colors: [...SERVICE_COLORS, ['其他', SERVICE_OTHER]], fallback: COOL.unnamed,
-      desc: `本月 1 日至今各服務的 GCP 淨額占比：前四大服務，其餘併成「其他」。${BILLING_NOTE}` }), { timeFrom: MONTH, hideTimeOverride: true, gridPos: gp(8, 9, 7, 8) }),
+      ? billing(`WITH s AS (SELECT service.description AS svc, SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit FROM ${BILLING} WHERE ${BILLING_RANGE} GROUP BY svc HAVING gross > 0),
+        r AS (SELECT svc, gross, net, credit, ROW_NUMBER() OVER (ORDER BY gross DESC, svc ASC) AS rk FROM s),
+        g AS (SELECT IF(rk <= 4 OR svc = 'Cloud SQL', svc, '其他') AS label, gross, net, credit, rk FROM r)
+        SELECT label AS svc, SUM(gross) AS gross, SUM(net) AS net, SUM(credit) AS credit FROM g GROUP BY label ORDER BY IF(label = '其他', 1, 0), MIN(rk)`)
+      : q('mock:billing-month-by-service', { root: `($r := rows[gross > 0]; $top4 := $r[[0..3]]; $t4 := [$top4.svc];
+          $csql := $r[svc = 'Cloud SQL' and $not(svc in $t4)];
+          $kept := $count($csql) > 0 ? $append($top4, $csql) : $top4; $kn := [$kept.svc];
+          $rest := $r[$not(svc in $kn)];
+          $count($rest) > 0 ? $append($kept, [{ 'svc': '其他', 'gross': $round($sum([$rest.gross]), 2), 'net': $round($sum([$rest.net]), 2), 'credit': $round($sum([$rest.credit]), 2) }]) : $kept)`,
+        columns: [S('svc', 'svc'), N('gross', 'gross'), N('net', 'net'), N('credit', 'credit')] }), 0, 10, 8, 8,
+    { byRow: ['svc', 'gross'], unit: TWD, colors: [...SERVICE_COLORS, ['其他', SERVICE_OTHER]], fallback: COOL.unnamed,
+      desc: `本月 1 日至今各服務的 GCP 實際花費（抵免前）：前四大服務＋Cloud SQL 固定一列，其餘併成「其他」；實付與抵免見 tooltip。${BILLING_NOTE}` }), { timeFrom: MONTH, hideTimeOverride: true, gridPos: gp(8, 9, 7, 8) }),
     // Day of month on x (a trend panel), so the projection can run past today to the month's last day.
+    // Three plotted lines: actual cumulative gross (solid), month-end gross projection (dashed), cumulative net (third colour); cumulative credit in tooltip/legend.
     cumulative: { type: 'trend', title: '本月累計成本', gridPos: gp(15, 9, 9, 8), timeFrom: MONTH, hideTimeOverride: true,
       // No budget line until Wei sets a monthly budget (a placeholder 2,000 was drawn here, 示範值; out 11/28 with the live switch).
-      description: `實線＝本月每天的累計淨額，虛線＝照目前日均推到月底。${BILLING_NOTE}`,
-      targets: [billing(`WITH d AS (SELECT EXTRACT(DAY FROM DATE(usage_start_time, 'Asia/Taipei')) AS day, SUM(cost) + SUM(${CREDITS}) AS net FROM ${BILLING}
-        WHERE ${BILLING_RANGE} GROUP BY day), c AS (SELECT day, SUM(net) OVER (ORDER BY day) AS actual FROM d), k AS (SELECT MAX(day) AS last, MAX(actual) AS mtd FROM c)
-        SELECT g AS day, c.actual, IF(g >= k.last, k.mtd / k.last * g, NULL) AS forecast FROM k, UNNEST(GENERATE_ARRAY(1, EXTRACT(DAY FROM LAST_DAY(${TODAY_TW})))) AS g
-        LEFT JOIN c ON c.day = g ORDER BY day`, 'mock:billing-month-cumulative', [N('day', 'day'), N('actual', '實際累計'), N('forecast', '月底預估')])],
-      // BigQuery names the fields by their SQL alias; the authored rows are already in the words.
-      transformations: [{ id: 'organize', options: { renameByName: { actual: '實際累計', forecast: '月底預估' } } }],
+      description: `實線＝本月每天的實際花費累計（抵免前），虛線＝照目前日均推到月底，第三條線＝扣抵免後的實付累計；抵免累計見 tooltip。${BILLING_NOTE}`,
+      targets: [billing(`WITH d AS (SELECT EXTRACT(DAY FROM DATE(usage_start_time, 'Asia/Taipei')) AS day, SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit FROM ${BILLING}
+        WHERE ${BILLING_RANGE} GROUP BY day), c AS (SELECT day, SUM(gross) OVER (ORDER BY day) AS gross, SUM(net) OVER (ORDER BY day) AS net, SUM(credit) OVER (ORDER BY day) AS credit FROM d),
+        k AS (SELECT MAX(day) AS last, MAX(gross) AS mtd FROM c)
+        SELECT g AS day, c.gross, IF(g >= k.last, k.mtd / k.last * g, NULL) AS forecast, c.net, c.credit FROM k, UNNEST(GENERATE_ARRAY(1, EXTRACT(DAY FROM LAST_DAY(${TODAY_TW})))) AS g
+        LEFT JOIN c ON c.day = g ORDER BY day`, 'mock:billing-month-cumulative', [N('day', 'day'), N('gross', 'gross'), N('forecast', 'forecast'), N('net', 'net'), N('credit', 'credit')])],
+      transformations: [{ id: 'organize', options: { renameByName: { gross: '實際累計', forecast: '月底預估', net: '實付累計', credit: '抵免累計' },
+        indexByName: { day: 0, gross: 1, forecast: 2, net: 3, credit: 4 } } }],
       options: { xField: 'day', legend: { showLegend: true, displayMode: 'list', placement: 'bottom', calcs: [] }, tooltip: { mode: 'multi' } },
       fieldConfig: { defaults: { unit: TWD, decimals: 0, min: 0, noValue: NO_SOURCE, color: { mode: 'fixed', fixedColor: COOL.cat[0] },
         custom: { drawStyle: 'line', lineWidth: 2, fillOpacity: 12, showPoints: 'never', spanNulls: false } },
       overrides: [{ matcher: { id: 'byName', options: '月底預估' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: COOL.cat[2] } },
         { id: 'custom.lineStyle', value: { fill: 'dash', dash: [6, 4] } }, { id: 'custom.fillOpacity', value: 0 }] },
+      { matcher: { id: 'byName', options: '實付累計' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: COOL.service } },
+        { id: 'custom.fillOpacity', value: 0 }] },
+      HIDE_FROM_VIZ('抵免累計'),
       { matcher: { id: 'byName', options: 'day' }, properties: [{ id: 'unit', value: 'none' }, { id: 'custom.axisLabel', value: '本月第幾天' }] }] } },
+    // Service × day gross cost heatmap (AQ-3, same form as the D1 heatmaps on ③; sqrt scale keeps smaller services like Cloud SQL visible).
+    byServiceHeatmap: Object.assign(heatmap('GCP 每日成本（服務 × 日）', billing(
+      `SELECT ${BILLING_DAY} AS time, ${HEATMAP_SERVICES.map(([alias, name]) => (name
+        ? `NULLIF(GREATEST(SUM(IF(service.description = '${name}', cost, 0)), 0), 0) AS ${alias}`
+        : `NULLIF(GREATEST(SUM(IF(service.description NOT IN (${HEATMAP_NAMED_SQL}), cost, 0)), 0), 0) AS ${alias}`)).join(', ')}
+       FROM ${BILLING} WHERE ${BILLING_RANGE} GROUP BY time ORDER BY time`,
+      'mock:billing-daily-service-grid', [T('time', 'time'), ...HEATMAP_SERVICES.map(([alias]) => N(alias, alias))]),
+    0, 20, 24, 8, { fill: COOL.seq.latency, steps: 5, exponent: 0.5, unit: TWD, dec: 0, min: 0, top: true,
+      desc: `一格＝一個服務一天（台灣時間）的實際花費（抵免前），越亮越高（沒花費＝空白）；色階採平方根刻度，讓小額服務（如 Cloud SQL）也看得到。${BILLING_NOTE}` }),
+    { transformations: [{ id: 'organize', options: { excludeByName: {},
+      indexByName: Object.fromEntries(['time', ...HEATMAP_SERVICES.map(([alias]) => alias)].map((k, i) => [k, i])),
+      renameByName: Object.fromEntries(HEATMAP_SERVICES.map(([alias, name]) => [alias, name ?? '其他'])) } }] }),
     byService: { type: 'timeseries', title: '每日成本（依服務堆疊）', description: BILLING_NOTE, gridPos: gp(0, 4, 14, 9),
-      targets: [billing(`SELECT ${BILLING_DAY} AS time, service.description AS svc, SUM(cost) + SUM(${CREDITS}) AS net FROM ${BILLING} WHERE ${BILLING_RANGE}
-        GROUP BY time, svc ORDER BY time`, 'mock:billing-by-service', [T('time', 'time'), S('svc', 'svc'), N('net', 'net')])],
-      transformations: [{ id: 'partitionByValues', options: { fields: ['svc'], keepFields: false, naming: { asLabels: true } } }],
+      targets: [billing(`SELECT ${BILLING_DAY} AS time, service.description AS svc, SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit FROM ${BILLING} WHERE ${BILLING_RANGE}
+        GROUP BY time, svc ORDER BY time`, 'mock:billing-by-service', [T('time', 'time'), S('svc', 'svc'), N('gross', 'gross'), N('net', 'net'), N('credit', 'credit')])],
+      transformations: [{ id: 'organize', options: { excludeByName: { net: true, credit: true } } },
+        { id: 'partitionByValues', options: { fields: ['svc'], keepFields: false, naming: { asLabels: true } } }],
       options: { legend: { showLegend: true, displayMode: 'table', placement: 'right', calcs: ['sum', 'mean'] }, tooltip: { mode: 'multi', sort: 'desc' } },
       fieldConfig: { defaults: { displayName: '${__field.labels.svc}', unit: TWD, decimals: 0, noValue: NO_SOURCE, color: { mode: 'palette-classic' },
         custom: { drawStyle: 'bars', barAlignment: 0, fillOpacity: 85, lineWidth: 0, stacking: { mode: 'normal' } } }, overrides: [] } },
@@ -957,40 +1006,49 @@ function resources5(q, mode) {
       { unit: 'percent', dec: 1, softMin: 0, softMax: 100, th: th([C.ok, null], [C.warn, 100]),
         desc: 'Workers Paid 方案每個帳單週期（依續約日，不是每月 1 日）內含的用量。請求、讀寫列＝照本期到目前的速度，到期末會用掉內含量的幾成；儲存＝最新一天的大小 ÷ 內含量。超過 100% 的部分照量計費（琥珀）。內含量：Workers 1,000 萬請求；D1 讀 250 億列、寫 5,000 萬列、存 5 GB；KV 讀 1,000 萬、寫 100 萬、存 1 GB。' }),
     // No Cloudflare 上期各項 beside it since 11/28: a paid bill's items change no decision, and Cloudflare 內含額度 already
-    // shows what runs over. Each bar in its service's colour, as on the donut (SERVICE_COLORS).
-    // BigQuery names the amount by its SQL alias; the tooltip shows the field's name.
-    Object.assign(hbars('GCP 本月各服務', cost.byServiceDonut.targets[0], 'svc', 8, 12, 8, 8, { unit: TWD, desc: cost.byServiceDonut.description,
-      colorBy: 'svc', th: th([COOL.unnamed, null]), overrides: [{ matcher: { id: 'byName', options: 'svc' }, properties: [{ id: 'mappings', value: [{ type: 'value',
-        options: Object.fromEntries([...SERVICE_COLORS, ['其他', SERVICE_OTHER]].map(([name, color], index) => [name, { color, index }])) }] }] }] }),
-      { timeFrom: MONTH, hideTimeOverride: true, transformations: [{ id: 'organize', options: { renameByName: { net: '淨額' } } }] }),
+    // shows what runs over. Each bar keeps its service's colour (Wei 11/28 + Cloud SQL aqua, no dual-colour stacking);
+    // net and credit stay in the multi-field tooltip (HIDE_FROM_VIZ).
+    (() => {
+      const panel = hbars('GCP 本月各服務', cost.byServiceDonut.targets[0], 'svc', 8, 12, 8, 8, { unit: TWD, desc: cost.byServiceDonut.description,
+        colorBy: 'svc', th: th([COOL.unnamed, null]), overrides: [
+          { matcher: { id: 'byName', options: 'svc' }, properties: [{ id: 'mappings', value: [{ type: 'value',
+            options: Object.fromEntries([...SERVICE_COLORS, ['其他', SERVICE_OTHER]].map(([name, color], index) => [name, { color, index }])) }] }] },
+          HIDE_FROM_VIZ('實付'), HIDE_FROM_VIZ('抵免'),
+        ] })
+      panel.options.tooltip = { mode: 'multi' }
+      return Object.assign(panel, { timeFrom: MONTH, hideTimeOverride: true,
+        transformations: [{ id: 'organize', options: { renameByName: { gross: '實際花費', net: '實付', credit: '抵免' },
+          indexByName: { svc: 0, gross: 1, net: 2, credit: 3 } } }] })
+    })(),
     Object.assign(cost.cumulative, { title: 'GCP 本月累計成本', gridPos: gp(16, 12, 8, 8) }),
-    heatmap('D1 讀取列（日 × 時）', d1Grid('r', 'rowsRead'), 0, 20, 8, 8, { fill: COOL.seq.reads, steps: 5, unit: 'short', top: true,
+    cost.byServiceHeatmap,
+    heatmap('D1 讀取列（日 × 時）', d1Grid('r', 'rowsRead'), 0, 28, 8, 8, { fill: COOL.seq.reads, steps: 5, unit: 'short', top: true,
       desc: '一格＝一天的一個小時（台灣時間），所有 D1 庫讀取的列數合計，越亮越多（沒有讀取＝與背景同色）；看晚鏈 21:45–23:30 的尖峰是否變寬或變亮。來源：Cloudflare GraphQL Analytics。' }),
-    heatmap('D1 寫入列（日 × 時）', d1Grid('w', 'rowsWritten'), 8, 20, 8, 8, { fill: COOL.seq.writes, steps: 5, unit: 'short', top: true,
+    heatmap('D1 寫入列（日 × 時）', d1Grid('w', 'rowsWritten'), 8, 28, 8, 8, { fill: COOL.seq.writes, steps: 5, unit: 'short', top: true,
       desc: '一格＝一天的一個小時（台灣時間），所有 D1 庫寫入的列數合計，越亮越多。來源：Cloudflare GraphQL Analytics。' }),
-    // Percentiles, not a bucket heatmap: the distribution has 103 buckets and about 22k requests in 30 days, so even daily
-    // cells are 62 % empty and the 0 ms bucket alone holds 40 % of the requests (measured 2026-11-26).
-    { type: 'timeseries', title: 'Cloud Run 延遲 p50／p95', gridPos: gp(16, 20, 8, 8), datasource: GCP_DS,
-      description: '所有 Cloud Run 服務每 6 小時的請求延遲中位數（p50）與 p95（Cloud Monitoring distribution 合併後取百分位）；縱軸是對數。看 p95 有沒有往上長、和 p50 差距有沒有拉大。',
-      targets: [gcpSeries('A', LATENCIES, null, 'ALIGN_DELTA', '+21600s', 'p50', 'REDUCE_PERCENTILE_50'),
-        gcpSeries('B', LATENCIES, null, 'ALIGN_DELTA', '+21600s', 'p95', 'REDUCE_PERCENTILE_95')],
+    // Per-service p95 only (AQ-4, 4 lines): p50 + p95 across 4 services would draw 8 overlapping lines.
+    { type: 'timeseries', title: 'Cloud Run 延遲 p95', gridPos: gp(16, 28, 8, 8), datasource: GCP_DS,
+      description: '各 Cloud Run 服務每 6 小時的請求延遲 p95（Cloud Monitoring distribution 依服務分組取 95 百分位，共 4 條：ml-controller、shioaji-proxy、shioaji-research、stockvision-execution-gateway）；縱軸是對數。',
+      targets: [gcpSeries('A', LATENCIES, 'resource.label.service_name', 'ALIGN_DELTA', '+21600s', '{{resource.label.service_name}}', 'REDUCE_PERCENTILE_95')],
       options: { legend: { showLegend: true, displayMode: 'list', placement: 'bottom', calcs: [] }, tooltip: { mode: 'multi' } },
-      fieldConfig: { defaults: { unit: 'ms', decimals: 0, noValue: NO_SOURCE, custom: { drawStyle: 'line', lineWidth: 2, fillOpacity: 0, showPoints: 'never', spanNulls: true,
-        scaleDistribution: { type: 'log', log: 10 } } },
-      overrides: [['A', COOL.cat[0]], ['B', COOL.cat[2]]].map(([refId, color]) => ({ matcher: { id: 'byFrameRefID', options: refId }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) } },
-    gcpStates('Cloud Run 服務執行個體', gcpSeries('A', INSTANCES, 'resource.label.service_name', 'ALIGN_MAX', '+3600s', '{{resource.label.service_name}}'), 0, 28, 12, 7,
+      fieldConfig: { defaults: { unit: 'ms', decimals: 0, noValue: NO_SOURCE, color: { mode: 'palette-classic' },
+        custom: { drawStyle: 'line', lineWidth: 2, fillOpacity: 0, showPoints: 'never', spanNulls: true, scaleDistribution: { type: 'log', log: 10 } } },
+      overrides: [['ml-controller', COOL.cat[0]], ['shioaji-proxy', COOL.cat[1]], ['shioaji-research', COOL.cat[2]],
+        ['stockvision-execution-gateway', COOL.cat[3]]].map(([name, color]) => ({ matcher: { id: 'byName', options: name },
+        properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) } },
+    gcpStates('Cloud Run 服務執行個體', gcpSeries('A', INSTANCES, 'resource.label.service_name', 'ALIGN_MAX', '+3600s', '{{resource.label.service_name}}'), 0, 36, 12, 7,
       { on: '有執行個體', empty: '沒有', desc: '每個服務每小時有沒有執行個體醒著（沒有流量時會縮到 0 個；藍＝那一小時有執行個體在跑）。滑鼠停在色段上看持續多久。' }),
     // Cloud Run Jobs and Scheduler over Cloud Monitoring (moved from the old GCP 執行狀態 page, 11/28; the planned
     // per-run source never came).
-    gcpStates('Cloud Run Job 執行時段', gcpSeries('A', RUNNING, 'resource.label.job_name', 'ALIGN_MAX', '+3600s', '{{resource.label.job_name}}'), 12, 28, 12, 7,
+    gcpStates('Cloud Run Job 執行時段', gcpSeries('A', RUNNING, 'resource.label.job_name', 'ALIGN_MAX', '+3600s', '{{resource.label.job_name}}'), 12, 36, 12, 7,
       { on: '執行中', timeFrom: '14d', empty: '14 天內沒有 Job 執行', desc: '每個 Cloud Run Job 一列、每小時一格：藍＝那一小時有執行中的 Job。滑鼠停在色段上看持續多久。' }),
     Object.assign(gcpTimeseries('Cloud Run Job 每日成敗', [gcpSeries('A', jobRuns('succeeded'), null, 'ALIGN_SUM', '+86400s', '成功'),
       gcpSeries('B', jobRuns('failed'), null, 'ALIGN_SUM', '+86400s', '失敗')], { bars: true, legend: 'list', calcs: [], timeFrom: '14d',
       desc: '所有 Cloud Run Job 每天結束的執行次數：青＝成功、紅＝失敗。', overrides: [['A', C.ok], ['B', C.bad]].map(([refId, color]) =>
         ({ matcher: { id: 'byFrameRefID', options: refId }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })) }),
-      { gridPos: gp(0, 35, 8, 9), hideTimeOverride: true }),
-    failedJobs(8, 35, 8, 9),
-    gcpTotals('Scheduler 錯誤日誌（14 天）', gcpSeries('A', SCHEDULER_ERRORS, 'resource.label.job_id', 'ALIGN_SUM', '+86400s', '{{resource.label.job_id}}'), 16, 35, 8, 9,
+      { gridPos: gp(0, 43, 8, 9), hideTimeOverride: true }),
+    failedJobs(8, 43, 8, 9),
+    gcpTotals('Scheduler 錯誤日誌（14 天）', gcpSeries('A', SCHEDULER_ERRORS, 'resource.label.job_id', 'ALIGN_SUM', '+86400s', '{{resource.label.job_id}}'), 16, 43, 8, 9,
       { name: '排程', color: C.warn, empty: '14 天內沒有錯誤日誌', desc: '14 天內每個排程寫出的錯誤日誌筆數，最多的在上。錯誤日誌不一定是最終失敗（重試後成功也會留一筆），要看最終結果請對照 ② 執行品質。' }),
   ]
 }

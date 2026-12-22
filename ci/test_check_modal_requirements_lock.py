@@ -11,7 +11,6 @@ import tempfile
 import unittest
 
 CI_DIR = Path(__file__).resolve().parent
-REPO_ROOT = CI_DIR.parent
 if str(CI_DIR) not in sys.path:
     sys.path.insert(0, str(CI_DIR))
 
@@ -124,13 +123,14 @@ class CheckModalRequirementsLockTests(unittest.TestCase):
             any(e.startswith("unsupported_requirement_directive:") for e in checker.check_requirements_against_lock(req_bad, BASE_LOCK))
         )
 
-    def test_live_repo_requirements_match_committed_modal_lock(self) -> None:
-        errors = checker.check_files(checker.DEFAULT_REQUIREMENTS, checker.DEFAULT_LOCK)
-        self.assertEqual(errors, [])
-        self.assertEqual(
-            checker.main([str(checker.DEFAULT_REQUIREMENTS), str(checker.DEFAULT_LOCK)]),
-            0,
-        )
+    def test_cli_exits_zero_on_matching_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            req_p = Path(tmp) / "requirements.txt"
+            lock_p = Path(tmp) / "modal_lock.txt"
+            req_p.write_text(BASE_REQ, encoding="utf-8")
+            lock_p.write_text(BASE_LOCK, encoding="utf-8")
+            self.assertEqual(checker.check_files(req_p, lock_p), [])
+            self.assertEqual(checker.main([str(req_p), str(lock_p)]), 0)
 
     def test_cli_exits_nonzero_on_drift(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

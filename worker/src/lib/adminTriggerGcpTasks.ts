@@ -97,10 +97,21 @@ export function buildAdminGcpTriggerTaskMap(
     'active8-oof-monthly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'monthly', schedulerContext),
     'r33-auto-promotion': async () => {
       const assumeLiveCohort = c.req.query('assume_live_cohort')?.trim() || undefined
+      const rehearsalCohortId = c.req.query('rehearsal_cohort_id')?.trim() || undefined
+      const rehearsal = (assumeLiveCohort || rehearsalCohortId)
+        ? {
+            ...(assumeLiveCohort ? { assume_live_cohort: assumeLiveCohort } : {}),
+            ...(rehearsalCohortId ? { cohort_id: rehearsalCohortId } : {}),
+          }
+        : undefined
       return runR33AutoPromotion(
         c.env,
         requestedRunDate(),
-        assumeLiveCohort ? { rehearsal: { assume_live_cohort: assumeLiveCohort } } : {},
+        {
+          schedulerTicketId: schedulerContext.schedulerTicketId,
+          schedulerRunId: schedulerContext.schedulerRunId,
+          ...(rehearsal ? { rehearsal } : {}),
+        },
       )
     },
     'meta-learning-shadow': async () => {

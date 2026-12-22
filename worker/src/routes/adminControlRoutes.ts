@@ -1628,11 +1628,123 @@ async function handleSchedulerCallback(c: any) {
     Object.assign(body, await completeFinLabTaxonomyRefresh(c.env, String(body.summary ?? '')))
   }
 
+  let r33CallbackSupersedePrevious = false
+  let r33CallbackSeverity: 'normal' | 'critical' | undefined
+  if (body.task === 'r33-auto-promotion') {
+    const rawEngineResult = (
+      callbackMetadata?.engine_result && typeof callbackMetadata.engine_result === 'object' && !Array.isArray(callbackMetadata.engine_result)
+        ? callbackMetadata.engine_result as Record<string, unknown>
+        : body.result && typeof body.result === 'object' && !Array.isArray(body.result)
+          ? body.result as Record<string, unknown>
+          : null
+    )
+    if (rawEngineResult && typeof rawEngineResult.status === 'string') {
+      const [{ classifyR33AutoPromotionOutcome }, { twToday }] = await Promise.all([
+        import('../lib/controllerDailyWorkflows'),
+        import('../lib/dateUtils'),
+      ])
+      const outcome = classifyR33AutoPromotionOutcome(rawEngineResult, callbackRunDate ?? twToday())
+      body.status = outcome.schedulerStatus
+      body.summary = outcome.summary
+      if (outcome.notification !== 'none') {
+        body.error = body.error != null ? String(body.error) : outcome.summary
+      }
+      if (outcome.notification === 'critical') {
+        r33CallbackSeverity = 'critical'
+      }
+    } else {
+      const explicitCritical = String(body.severity ?? callbackMetadata?.severity ?? '').trim().toLowerCase() === 'critical'
+      if (explicitCritical) {
+        r33CallbackSeverity = 'critical'
+        if (!/\bseverity=critical\b/i.test(String(body.summary ?? ''))) {
+          body.summary = `${String(body.summary ?? '')} severity=critical`.trim()
+        }
+      }
+    }
+
+    if (['success', 'error', 'skipped'].includes(String(body.status))) {
+      const hasTicketIdentity = Boolean(callbackSchedulerTicketId || callbackSchedulerRunId)
+      if (hasTicketIdentity && !(callbackSchedulerTicketId && callbackSchedulerRunId)) {
+        return c.json({
+          ok: false,
+          retryable: true,
+          error: 'r33_auto_promotion_callback_ticket_identity_incomplete',
+        }, 400)
+      }
+      if (callbackSchedulerTicketId && callbackSchedulerRunId) {
+        const opsDb = databaseForDataDomain(c.env, 'ops')
+        const ticket = await opsDb.prepare(`
+          SELECT task, business_date, run_id, status, last_error
+            FROM scheduler_execution_tickets_v1
+           WHERE ticket_id=?
+           LIMIT 1
+        `).bind(callbackSchedulerTicketId).first<{
+          task: string
+          business_date: string
+          run_id: string
+          status: string
+          last_error: string | null
+        }>()
+        if (
+          !ticket
+          || ticket.task !== 'r33-auto-promotion'
+          || ticket.run_id !== callbackSchedulerRunId
+          || (callbackRunDate && ticket.business_date !== callbackRunDate)
+        ) {
+          return c.json({
+            ok: false,
+            ignored: true,
+            error: 'r33_auto_promotion_callback_ticket_identity_mismatch',
+          }, 409)
+        }
+        const alreadyTimedOut = ticket.status === 'error'
+          && typeof ticket.last_error === 'string'
+          && ticket.last_error.includes('outcome=controller_timeout')
+        if (alreadyTimedOut) {
+          // Late callback after 45m watchdog timeout: keep recording the real outcome and any critical alert.
+          r33CallbackSupersedePrevious = true
+          if (body.status === 'success') {
+            const { updateSchedulerExecutionTicket } = await import('../lib/schedulerExecutionTickets')
+            await updateSchedulerExecutionTicket(opsDb, {
+              ticketId: callbackSchedulerTicketId,
+              runId: callbackSchedulerRunId,
+              status: 'success',
+              authority: 'scheduler_http',
+              summary: String(body.summary ?? 'success'),
+              recoverTerminalFailure: true,
+            }).catch((err) => console.warn('[scheduler-callback] r33 late success ticket recovery failed:', err))
+          }
+        } else {
+          try {
+            const { updateSchedulerExecutionTicket } = await import('../lib/schedulerExecutionTickets')
+            await updateSchedulerExecutionTicket(opsDb, {
+              ticketId: callbackSchedulerTicketId,
+              runId: callbackSchedulerRunId,
+              status: body.status as 'success' | 'error' | 'skipped',
+              authority: 'scheduler_http',
+              summary: String(body.summary ?? body.status),
+              error: body.status === 'error' ? String(body.error ?? body.summary ?? body.status) : undefined,
+            })
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            return c.json({
+              ok: false,
+              retryable: true,
+              error: 'r33_auto_promotion_scheduler_ticket_settlement_failed',
+              detail: message,
+            }, 503)
+          }
+        }
+      }
+    }
+  }
+
   const logAcceptedCallbackTask = () => logSchedulerResult(c.env.KV, String(body.task), {
-    supersedePrevious: acceptedPipelineL3Seal,
+    supersedePrevious: acceptedPipelineL3Seal || r33CallbackSupersedePrevious,
     status: body.status,
     summary: String(body.summary ?? ''),
     duration_ms: Number(body.duration_ms ?? 0),
+    severity: r33CallbackSeverity,
     error: body.error != null ? String(body.error) : undefined,
     run_id: callbackRunId,
     attempt_id: callbackAttemptId,

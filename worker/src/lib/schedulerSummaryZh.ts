@@ -2083,6 +2083,8 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     const cohortLabel = cohort && cohort !== 'none' && !/[a-z][a-z0-9]*(?:_[a-z0-9]+)+/i.test(cohort)
       ? `（梯次 ${cohort}）`
       : ''
+    if (outcome === 'triggered') return 'R33 自動升降已派發背景執行，等待回報'
+    if (outcome === 'already_running') return 'R33 自動升降已有執行中的工作，略過重複觸發'
     if (outcome === 'off') return 'R33 自動升降已關閉，未執行寫入'
     if (outcome === 'verified') return `R33 自動升降健康檢查通過並完成驗證${cohortLabel}`
     if (outcome === 'dry_run') return `R33 自動升降演練模式完成${cohortLabel}`
@@ -2097,6 +2099,9 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     if (outcome === 'rollback_failed' || outcome === 'critical') return `R33 自動升降緊急異常：回滾失敗（原因見明細）${cohortLabel}`
     if (outcome === 'inconclusive') return `R33 自動升降健康檢查結果不明確，未回滾，下個交易日再判${cohortLabel}`
     if (outcome === 'halted_by_kill_switch') return `R33 自動升降因緊急開關關閉而中止${cohortLabel}`
+    if (outcome === 'lock_lost') return `R33 自動升降失去互斥鎖，已中止（原因見明細）${cohortLabel}`
+    if (outcome === 'controller_timeout') return `R33 自動升降等待回報或控制器逾時（目前狀態見明細）${cohortLabel}`
+    if (outcome === 'controller_unreachable') return `R33 自動升降無法連線至控制器（原因見明細）${cohortLabel}`
     if (p.map.get('status') === 'error') return `R33 自動升降執行異常（原因見明細）${cohortLabel}`
     return undefined
   },

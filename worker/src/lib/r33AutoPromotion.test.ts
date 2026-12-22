@@ -3,9 +3,12 @@ import fs from 'node:fs'
 import { test } from 'node:test'
 import { createLocalBindings } from './sqliteTestHarness.testSupport'
 import {
+  R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS,
+  checkR33AutoPromotionCallbackTimeout,
   classifyR33AutoPromotionOutcome,
   runR33AutoPromotion,
 } from './controllerDailyWorkflows'
+import { processUpdateBatch } from './updateOrchestrator'
 import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
 import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
 import { adminControlRoutes } from '../routes/adminControlRoutes'
@@ -46,7 +49,12 @@ function makeMemoryKv(initial: Record<string, string> = {}) {
 
 async function withTestEnv<T>(
   kvInitial: Record<string, string>,
-  run: (ctx: { env: any; kv: ReturnType<typeof makeMemoryKv>; opsDb: D1Database }) => Promise<T>,
+  run: (ctx: {
+    env: any
+    kv: ReturnType<typeof makeMemoryKv>
+    opsDb: D1Database
+    queued: Array<{ message: any; options: any }>
+  }) => Promise<T>,
 ): Promise<T> {
   const mf = createLocalBindings({ d1Databases: ['OPS'] })
   try {
@@ -64,6 +72,7 @@ async function withTestEnv<T>(
       'market:twse_adhoc_closure_check:v1:2027-02-08': 'open',
       ...kvInitial,
     })
+    const queued: Array<{ message: any; options: any }> = []
     const env = {
       ML_CONTROLLER_URL: CONTROLLER_URL,
       ML_CONTROLLER_SECRET: 'ctrl-secret-123456',
@@ -76,8 +85,13 @@ async function withTestEnv<T>(
       CORE_DB: opsDb,
       PAPER_DB: opsDb,
       LEARNING_DB: opsDb,
+      UPDATE_QUEUE: {
+        send: async (message: any, options?: any) => {
+          queued.push({ message, options: options ?? null })
+        },
+      },
     } as any
-    return await run({ env, kv, opsDb })
+    return await run({ env, kv, opsDb, queued })
   } finally {
     await mf.dispose()
   }
@@ -91,7 +105,7 @@ function assertCleanChineseSummary(summary: string) {
   assert.doesNotMatch(zh!, /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/i, `summaryZh must not leak snake_case: ${zh}`)
 }
 
-test('r33-auto-promotion calls POST /r33/auto_promotion/run with { as_of } and optional rehearsal', async () => {
+test('r33-auto-promotion calls POST /r33/auto_promotion/run with { as_of, run_id, callback_task } and rehearsal (assume_live_cohort + rehearsal_cohort_id)', async () => {
   const origFetch = globalThis.fetch
   const requests: Array<{ url: string; method: string; body: any }> = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -109,23 +123,55 @@ test('r33-auto-promotion calls POST /r33/auto_promotion/run with { as_of } and o
 
   try {
     await withTestEnv({}, async ({ env }) => {
-      const summary1 = await runR33AutoPromotion(env, '2027-02-08')
+      const summary1 = await runR33AutoPromotion(env, '2027-02-08', {
+        schedulerTicketId: 'ticket-1',
+        schedulerRunId: 'run-1',
+      })
       assert.equal(requests.length, 1)
       assert.equal(requests[0].url, `${CONTROLLER_URL}/r33/auto_promotion/run`)
       assert.equal(requests[0].method, 'POST')
-      assert.deepEqual(requests[0].body, { as_of: '2027-02-08' })
+      assert.deepEqual(requests[0].body, {
+        as_of: '2027-02-08',
+        run_id: 'run-1',
+        callback_task: 'r33-auto-promotion',
+        scheduler_ticket_id: 'ticket-1',
+        scheduler_run_id: 'run-1',
+      })
       assert.equal(classifySchedulerRunSummary(summary1), 'success')
       assertCleanChineseSummary(summary1)
 
-      const summary2 = await runR33AutoPromotion(env, '2027-02-08', {
-        rehearsal: { assume_live_cohort: '2026-11' },
+      // F3 (SPEC §14-1): rehearsal supports both assume_live_cohort and cohort_id via admin trigger query params
+      const routes = createAdminTriggerRoutes({
+        buildTaskMap: (c, schedulerContext) => buildAdminGcpTriggerTaskMap(c, {} as any, schedulerContext),
       })
-      assert.equal(requests.length, 2)
-      assert.deepEqual(requests[1].body, {
-        as_of: '2027-02-08',
-        rehearsal: { assume_live_cohort: '2026-11' },
+      const respBoth = await routes.request(
+        '/api/admin/trigger/r33-auto-promotion?sync=1&date=2027-02-08&force=1&assume_live_cohort=2026-11&rehearsal_cohort_id=2026-12',
+        { method: 'POST', headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+        env,
+      )
+      assert.equal(respBoth.status, 200)
+      assert.deepEqual(requests[1].body.rehearsal, {
+        assume_live_cohort: '2026-11',
+        cohort_id: '2026-12',
       })
-      assert.equal(classifySchedulerRunSummary(summary2), 'success')
+      assert.ok(requests[1].body.scheduler_ticket_id, 'trigger must forward scheduler_ticket_id')
+      assert.ok(requests[1].body.scheduler_run_id, 'trigger must forward scheduler_run_id')
+
+      const respCohortOnly = await routes.request(
+        '/api/admin/trigger/r33-auto-promotion?sync=1&date=2027-02-08&force=1&rehearsal_cohort_id=2026-12',
+        { method: 'POST', headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+        env,
+      )
+      assert.equal(respCohortOnly.status, 200)
+      assert.deepEqual(requests[2].body.rehearsal, { cohort_id: '2026-12' })
+
+      const respAssumeOnly = await routes.request(
+        '/api/admin/trigger/r33-auto-promotion?sync=1&date=2027-02-08&force=1&assume_live_cohort=2026-11',
+        { method: 'POST', headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+        env,
+      )
+      assert.equal(respAssumeOnly.status, 200)
+      assert.deepEqual(requests[3].body.rehearsal, { assume_live_cohort: '2026-11' })
     })
   } finally {
     globalThis.fetch = origFetch
@@ -191,6 +237,12 @@ test('r33-auto-promotion notification paths: every alerting status triggers oper
       name: 'halted_by_kill_switch',
       payload: { status: 'halted_by_kill_switch', cohort_id: '2027-02', mode: 'off', reason: 'mode_flipped_off_step_3' },
       expectedOutcome: 'halted_by_kill_switch',
+      expectCritical: false,
+    },
+    {
+      name: 'lock_lost',
+      payload: { status: 'lock_lost', cohort_id: '2027-02', mode: 'on', reason: 'lease_generation_mismatch' },
+      expectedOutcome: 'lock_lost',
       expectCritical: false,
     },
     {
@@ -470,16 +522,27 @@ test('r33-auto-promotion rejects async trigger without sync=1 and honors trading
 
     // Manifest + dependency map + display name contracts
     const manifest = JSON.parse(fs.readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8')) as {
-      jobs: Array<{ id: string; task: string; schedule: string; query?: string; desiredState?: string }>
+      jobs: Array<{ id: string; task: string; schedule: string; query?: string; attemptDeadline?: string; desiredState?: string }>
     }
     const job = manifest.jobs.find((entry) => entry.id === 'r33-auto-promotion')
     assert.ok(job, 'r33-auto-promotion must exist in infra/gcp-scheduler-jobs.json')
     assert.equal(job!.task, 'r33-auto-promotion')
     assert.equal(job!.schedule, '30 12 * * 1-5')
     assert.equal(job!.query, 'sync=1')
+    assert.equal(job!.attemptDeadline, '300s')
     assert.equal(job!.desiredState, 'PAUSED')
     assert.ok(SCHEDULER_DEPENDENCY_MAP['r33-auto-promotion'])
     assert.equal(getTaskDisplayName('r33-auto-promotion'), 'R33 Auto Promotion')
+
+    // S1: wait summary carries reason (bundle_not_sealed / outside_window / lock_busy) without alerting
+    const waitOutcome = classifyR33AutoPromotionOutcome(
+      { status: 'wait', cohort_id: '2027-02', mode: 'on', reason: 'bundle_not_sealed' },
+      '2027-02-08',
+    )
+    assert.equal(waitOutcome.notification, 'none')
+    assert.equal(waitOutcome.schedulerStatus, 'skipped')
+    assert.match(waitOutcome.summary, /\breason=bundle_not_sealed\b/)
+    assertCleanChineseSummary(waitOutcome.summary)
 
     // Direct logSchedulerRunResult smoke check for non-alerting status never writes alert dedup key
     await logSchedulerRunResult(kv as any, 'r33-auto-promotion', {
@@ -490,4 +553,377 @@ test('r33-auto-promotion rejects async trigger without sync=1 and honors trading
     }, env)
     assert.equal(kv.store.get('cron:alert:r33-auto-promotion:2027-02-08'), undefined)
   })
+})
+
+test('F1 (SPEC §14-7): async 202 Cloud Run Job dispatch settles ticket as triggered, enqueues 45m watchdog, and closes via scheduler-callback', async () => {
+  const origFetch = globalThis.fetch
+  const alertsSent: string[] = []
+  let runCalls = 0
+  let statusCalls = 0
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/run`) {
+      runCalls += 1
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      return new Response(JSON.stringify({
+        status: 'triggered',
+        backend: 'cloud_run_job',
+        run_id: body.run_id,
+        execution_id: 'exec-r33-001',
+      }), { status: 202, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/status`) {
+      statusCalls += 1
+      return new Response(JSON.stringify({ mode: 'on', cohort_id: '2027-02', record: { status: 'verified' } }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    if (url === DISCORD_WEBHOOK_URL) {
+      alertsSent.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+      return new Response(null, { status: 204 })
+    }
+    throw new Error(`unexpected fetch url: ${url}`)
+  }) as typeof fetch
+
+  try {
+    await withTestEnv({}, async ({ env, kv, opsDb, queued }) => {
+      const routes = createAdminTriggerRoutes({
+        buildTaskMap: (c, schedulerContext) => buildAdminGcpTriggerTaskMap(c, {} as any, schedulerContext),
+      })
+      const triggerResp = await withOpsRuntimeScope(env, () =>
+        routes.request(
+          '/api/admin/trigger/r33-auto-promotion?sync=1&date=2027-02-08&force=1',
+          { method: 'POST', headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+          env,
+        ),
+      )
+      assert.equal(triggerResp.status, 200)
+      const triggerJson = await triggerResp.json() as any
+      assert.equal(runCalls, 1)
+      assert.equal(alertsSent.length, 0)
+      assertCleanChineseSummary(triggerJson.result)
+
+      const ticketAfterTrigger = await opsDb.prepare(
+        'SELECT status, run_id FROM scheduler_execution_tickets_v1 WHERE ticket_id=?',
+      ).bind(triggerJson.ticket_id).first<{ status: string; run_id: string }>()
+      assert.equal(ticketAfterTrigger?.status, 'triggered', 'ticket must remain triggered until callback')
+
+      const runLogAfterTrigger = await kv.get('scheduler:run:r33-auto-promotion:2027-02-08', 'json') as SchedulerRunLogEntry | null
+      assert.equal(runLogAfterTrigger?.status, 'triggered')
+
+      assert.equal(queued.length, 1, 'must enqueue 45m callback timeout watchdog')
+      assert.equal(queued[0].message.type, 'r33_auto_promotion_timeout_check')
+      assert.equal(queued[0].message.schedulerTicketId, triggerJson.ticket_id)
+      assert.equal(queued[0].message.schedulerRunId, triggerJson.run_id)
+      assert.equal(queued[0].options?.delaySeconds, R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS)
+
+      // Callback closes ticket with engine_result -> verified -> success, 0 alerts
+      const cbResp = await withOpsRuntimeScope(env, () =>
+        adminControlRoutes.request(
+          '/api/admin/scheduler-callback',
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${SERVICE_TOKEN}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              task: 'r33-auto-promotion',
+              status: 'success',
+              run_date: '2027-02-08',
+              run_id: triggerJson.run_id,
+              scheduler_ticket_id: triggerJson.ticket_id,
+              scheduler_run_id: triggerJson.run_id,
+              duration_ms: 95_000,
+              metadata: {
+                engine_result: { status: 'verified', cohort_id: '2027-02', mode: 'on' },
+              },
+            }),
+          },
+          env,
+        ),
+      )
+      assert.equal(cbResp.status, 200)
+      assert.equal(alertsSent.length, 0)
+      const ticketAfterCb = await opsDb.prepare(
+        'SELECT status FROM scheduler_execution_tickets_v1 WHERE ticket_id=?',
+      ).bind(triggerJson.ticket_id).first<{ status: string }>()
+      assert.equal(ticketAfterCb?.status, 'success')
+
+      // When 45m watchdog fires after callback already settled, it is a no-op (0 status probes, 0 alerts)
+      await processUpdateBatch(queued[0].message, env, {} as any)
+      assert.equal(statusCalls, 0, 'watchdog must not probe controller after callback settled ticket')
+      assert.equal(alertsSent.length, 0)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('F1 (SPEC §14-7): 45m callback timeout probes GET /r33/auto_promotion/status and alerts outcome=controller_timeout', async () => {
+  const origFetch = globalThis.fetch
+  const alertsSent: string[] = []
+  let statusCalls = 0
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/run`) {
+      const body = JSON.parse(String(init?.body ?? '{}'))
+      return new Response(JSON.stringify({
+        status: 'triggered',
+        run_id: body.run_id,
+        execution_id: 'exec-r33-stalled',
+      }), { status: 202, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/status`) {
+      statusCalls += 1
+      return new Response(JSON.stringify({
+        mode: 'on',
+        cohort_id: '2027-02',
+        record: { cohort_id: '2027-02', status: 'applying', current_step: 3 },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url === DISCORD_WEBHOOK_URL) {
+      alertsSent.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+      return new Response(null, { status: 204 })
+    }
+    throw new Error(`unexpected fetch url: ${url}`)
+  }) as typeof fetch
+
+  try {
+    await withTestEnv({}, async ({ env, opsDb, queued }) => {
+      const routes = createAdminTriggerRoutes({
+        buildTaskMap: (c, schedulerContext) => buildAdminGcpTriggerTaskMap(c, {} as any, schedulerContext),
+      })
+      const triggerResp = await withOpsRuntimeScope(env, () =>
+        routes.request(
+          '/api/admin/trigger/r33-auto-promotion?sync=1&date=2027-02-08&force=1',
+          { method: 'POST', headers: { Authorization: `Bearer ${SERVICE_TOKEN}` } },
+          env,
+        ),
+      )
+      assert.equal(triggerResp.status, 200)
+      const triggerJson = await triggerResp.json() as any
+      assert.equal(queued.length, 1)
+
+      // No callback arrives within 45m -> watchdog fires
+      const result = await checkR33AutoPromotionCallbackTimeout(env, queued[0].message)
+      assert.equal(result.timedOut, true)
+      assert.equal(statusCalls, 1)
+      assert.equal(alertsSent.length, 1)
+      assert.match(alertsSent[0], /outcome=controller_timeout/)
+      assert.doesNotMatch(alertsSent[0], /outcome=controller_unreachable/)
+      assert.match(alertsSent[0], /controller_status=applying/)
+      assert.match(alertsSent[0], /cohort=2027-02/)
+      assertCleanChineseSummary(result.summary!)
+
+      const ticketAfterTimeout = await opsDb.prepare(
+        'SELECT status, last_error FROM scheduler_execution_tickets_v1 WHERE ticket_id=?',
+      ).bind(triggerJson.ticket_id).first<{ status: string; last_error: string | null }>()
+      assert.equal(ticketAfterTimeout?.status, 'error')
+      assert.match(String(ticketAfterTimeout?.last_error ?? ''), /outcome=controller_timeout/)
+
+      // F2 + late callback: rollback_failed arrives AFTER 45m timeout alert on the SAME day -> 2nd alert MUST be sent!
+      const lateCb = await withOpsRuntimeScope(env, () =>
+        adminControlRoutes.request(
+          '/api/admin/scheduler-callback',
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${SERVICE_TOKEN}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              task: 'r33-auto-promotion',
+              status: 'error',
+              run_date: '2027-02-08',
+              run_id: triggerJson.run_id,
+              scheduler_ticket_id: triggerJson.ticket_id,
+              scheduler_run_id: triggerJson.run_id,
+              duration_ms: 2800_000,
+              metadata: {
+                engine_result: {
+                  status: 'rollback_failed',
+                  cohort_id: '2027-02',
+                  mode: 'on',
+                  error: 'reinstate_rejected',
+                },
+              },
+            }),
+          },
+          env,
+        ),
+      )
+      assert.equal(lateCb.status, 200)
+      assert.equal(alertsSent.length, 2, 'critical rollback_failed after same-day timeout MUST send 2nd alert')
+      assert.match(alertsSent[1], /severity=critical/)
+      assert.match(alertsSent[1], /outcome=rollback_failed/)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('F1: dispatch HTTP timeout sends POST once (no retry), classifies outcome=controller_timeout (not controller_unreachable), and includes GET /status state in alert', async () => {
+  const origFetch = globalThis.fetch
+  const alertsSent: string[] = []
+  let postCalls = 0
+  let statusCalls = 0
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/run`) {
+      postCalls += 1
+      return await new Promise<Response>((_, reject) => {
+        // Node's AbortSignal.timeout() uses an unref'd timer; keep the test event loop alive until abort fires.
+        const keepAlive = setTimeout(() => reject(new Error('test_timeout_did_not_fire')), 5_000)
+        init?.signal?.addEventListener('abort', () => {
+          clearTimeout(keepAlive)
+          const err = new Error('The operation was aborted due to timeout')
+          err.name = 'TimeoutError'
+          reject(err)
+        }, { once: true })
+      })
+    }
+    if (url === `${CONTROLLER_URL}/r33/auto_promotion/status`) {
+      statusCalls += 1
+      return new Response(JSON.stringify({
+        mode: 'on',
+        cohort_id: '2027-02',
+        receipts: { decision_present: true, decision_status: 'applied_unverified' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    }
+    if (url === DISCORD_WEBHOOK_URL) {
+      alertsSent.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+      return new Response(null, { status: 204 })
+    }
+    throw new Error(`unexpected fetch url: ${url}`)
+  }) as typeof fetch
+
+  try {
+    await withTestEnv({}, async ({ env, kv }) => {
+      await assert.rejects(
+        () => runR33AutoPromotion(env, '2027-02-08', {
+          schedulerRunId: 'run-timeout-1',
+          dispatchTimeoutMs: 25,
+          statusTimeoutMs: 500,
+        }),
+        (err: Error) => {
+          assert.match(err.message, /outcome=controller_timeout/)
+          assert.doesNotMatch(err.message, /outcome=controller_unreachable/)
+          assert.match(err.message, /controller_status=applied_unverified/)
+          assertCleanChineseSummary(err.message)
+          return true
+        },
+      )
+      assert.equal(postCalls, 1, 'timeout must NOT retry POST /r33/auto_promotion/run')
+      assert.equal(statusCalls, 1, 'timeout must probe GET /r33/auto_promotion/status once')
+
+      // Verify logging that thrown timeout summary emits alert with controller_status
+      await logSchedulerRunResult(kv as any, 'r33-auto-promotion', {
+        status: 'error',
+        summary: 'r33-auto-promotion status=error outcome=controller_timeout cohort=2027-02 mode=on as_of=2027-02-08 run_id=run-timeout-1 controller_status=applied_unverified reason=dispatch_timeout',
+        duration_ms: 25,
+        run_date: '2027-02-08',
+      }, env)
+      assert.equal(alertsSent.length, 1)
+      assert.match(alertsSent[0], /outcome=controller_timeout/)
+      assert.match(alertsSent[0], /controller_status=applied_unverified/)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('F1: already_running (HTTP 200/409) does not resend, enqueues no watchdog, and sends 0 alerts; connection failure stays controller_unreachable', async () => {
+  const origFetch = globalThis.fetch
+  try {
+    for (const statusCode of [200, 409]) {
+      let postCalls = 0
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        if (String(input) === `${CONTROLLER_URL}/r33/auto_promotion/run`) {
+          postCalls += 1
+          return new Response(JSON.stringify({
+            status: 'already_running',
+            run_id: 'existing-job-1',
+            mode: 'on',
+          }), { status: statusCode, headers: { 'Content-Type': 'application/json' } })
+        }
+        throw new Error(`unexpected fetch url: ${String(input)}`)
+      }) as typeof fetch
+
+      await withTestEnv({}, async ({ env, queued }) => {
+        const summary = await runR33AutoPromotion(env, '2027-02-08')
+        assert.equal(postCalls, 1)
+        assert.equal(queued.length, 0)
+        assert.equal(classifySchedulerRunSummary(summary), 'skipped')
+        assert.match(summary, /outcome=already_running/)
+        assertCleanChineseSummary(summary)
+      })
+    }
+
+    // Connection failure (non-timeout) -> controller_unreachable, single attempt, no status probe
+    let connCalls = 0
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input) === `${CONTROLLER_URL}/r33/auto_promotion/run`) {
+        connCalls += 1
+        throw new TypeError('fetch failed: ECONNREFUSED')
+      }
+      throw new Error(`unexpected fetch url: ${String(input)}`)
+    }) as typeof fetch
+
+    await withTestEnv({}, async ({ env }) => {
+      await assert.rejects(
+        () => runR33AutoPromotion(env, '2027-02-08'),
+        (err: Error) => {
+          assert.match(err.message, /outcome=controller_unreachable/)
+          assertCleanChineseSummary(err.message)
+          return true
+        },
+      )
+      assert.equal(connCalls, 1)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('F2 (SPEC §14-8): same-day alert then severity=critical (rollback_failed) sends 2 alerts, while duplicate non-critical alerts still dedup to 1', async () => {
+  const origFetch = globalThis.fetch
+  const alertsSent: string[] = []
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input) === DISCORD_WEBHOOK_URL) {
+      alertsSent.push(String(JSON.parse(String(init?.body ?? '{}')).content ?? ''))
+      return new Response(null, { status: 204 })
+    }
+    throw new Error(`unexpected fetch url: ${String(input)}`)
+  }) as typeof fetch
+
+  try {
+    await withTestEnv({}, async ({ env, kv }) => {
+      // 1. First alert of the day (non-critical timeout)
+      await logSchedulerRunResult(kv as any, 'r33-auto-promotion', {
+        status: 'error',
+        summary: 'r33-auto-promotion status=error outcome=controller_timeout cohort=2027-02 mode=on as_of=2027-02-08 run_id=r1 controller_status=applying reason=callback_timeout_45m',
+        duration_ms: 2700_000,
+        run_date: '2027-02-08',
+      }, env)
+      assert.equal(alertsSent.length, 1)
+
+      // 2. Duplicate non-critical alert on the same day -> suppressed by daily dedup
+      await logSchedulerRunResult(kv as any, 'r33-auto-promotion', {
+        status: 'error',
+        summary: 'r33-auto-promotion status=error outcome=hold cohort=2027-02 mode=on as_of=2027-02-08 reason=opb_warm_start_disabled',
+        duration_ms: 1000,
+        run_date: '2027-02-08',
+      }, env)
+      assert.equal(alertsSent.length, 1, 'non-critical same-day duplicate must remain deduplicated')
+
+      // 3. Same-day rollback_failed (severity=critical) -> MUST bypass daily dedup and send 2nd alert!
+      await logSchedulerRunResult(kv as any, 'r33-auto-promotion', {
+        status: 'error',
+        summary: 'r33-auto-promotion status=error severity=critical outcome=rollback_failed cohort=2027-02 mode=on as_of=2027-02-08 reason=reinstate_rejected',
+        duration_ms: 1200,
+        run_date: '2027-02-08',
+      }, env)
+      assert.equal(alertsSent.length, 2, 'severity=critical must bypass daily dedup')
+      assert.match(alertsSent[1], /outcome=rollback_failed/)
+      assert.match(alertsSent[1], /severity=critical/)
+    })
+  } finally {
+    globalThis.fetch = origFetch
+  }
 })

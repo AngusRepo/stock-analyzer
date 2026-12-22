@@ -43,7 +43,14 @@ from services.active8_release_training_contract import (
     normalize_release_execution_scope,
 )
 from services.training_calendar import monthly_revenue_available_date, normalize_daily_source_date, shareholding_available_date
-from services.training_policy import R33_FEATURE_WARMUP_SESSIONS, TrainingPolicy
+from services.training_policy import (
+    DEFAULT_PRICE_LOOKBACK_SESSIONS,
+    R33_FEATURE_WARMUP_SESSIONS,
+    TrainingLookback,
+    TrainingPolicy,
+    load_trading_config_for_lookback,
+    resolve_training_lookback,
+)
 from services.pit_certification import CONTRACT_VERSION as PIT_CONTRACT_VERSION
 from services.modal_client import prep_universal_batch, train_universal, shap_audit
 
@@ -188,7 +195,8 @@ class UniversalRetrainTriggerRequest(BaseModel):
 
 def _verified_prep_only_receipt(bucket: object, prefix: str, run_date: str, *,
                                 expected_producer_source_sha: str | None = None,
-                                expected_feature_semantic: str = LEGACY_SEMANTIC) -> dict[str, Any] | None:
+                                expected_feature_semantic: str = LEGACY_SEMANTIC,
+                                expected_price_lookback_sessions: int | None = None) -> dict[str, Any] | None:
     # Default admission remains bound to the current runtime. Durable input
     # callbacks pass the producer from their checksum-validated immutable stage.
     expected_source = _runtime_source_sha() if expected_producer_source_sha is None else expected_producer_source_sha
@@ -208,6 +216,19 @@ def _verified_prep_only_receipt(bucket: object, prefix: str, run_date: str, *,
         or receipt.get("receipt_checksum") != actual_checksum
     ):
         raise ValueError("prep_only_sealed_receipt_invalid")
+    if expected_price_lookback_sessions is not None:
+        raw_lookback = receipt.get("price_lookback_sessions")
+        if raw_lookback is None:
+            # Legacy receipts predating board#214 only ever produced 1280-session preps.
+            receipt_lookback = DEFAULT_PRICE_LOOKBACK_SESSIONS
+        elif isinstance(raw_lookback, int) and not isinstance(raw_lookback, bool):
+            receipt_lookback = raw_lookback
+        else:
+            raise ValueError(f"prep_only_lookback_mismatch:invalid={raw_lookback!r}")
+        if receipt_lookback != expected_price_lookback_sessions:
+            raise ValueError(
+                f"prep_only_lookback_mismatch:receipt={receipt_lookback}:expected={expected_price_lookback_sessions}"
+            )
     checksums = receipt.get("output_checksums") or {}
     if not isinstance(checksums, dict) or not checksums:
         raise ValueError("prep_only_sealed_inventory_missing")
@@ -232,7 +253,7 @@ def _verified_prep_only_receipt(bucket: object, prefix: str, run_date: str, *,
 _PREP_RECEIPT_REJECTIONS = (
     "prep_only_sealed_receipt_invalid", "prep_only_sealed_inventory_missing",
     "prep_only_sealed_batch_inventory_invalid", "prep_only_sealed_checksum_mismatch",
-    "prep_only_feature_names_missing",
+    "prep_only_feature_names_missing", "prep_only_lookback_mismatch",
 )
 
 
@@ -1381,7 +1402,11 @@ async def _dispatch_prebuilt_oof_full_fit(
                 model_profile_schema_version=req.model_profile_schema_version,
             )
 
-        training_policy = TrainingPolicy.from_env()
+        lookback = resolve_training_lookback(
+            load_trading_config_for_lookback(),
+            req.model_profile_schema_version,
+        )
+        training_policy = TrainingPolicy.from_lookback(lookback)
         release_groups, release_targets = normalize_release_execution_scope(
             req.train_model_groups,
             req.artifact_lifecycle_targets,
@@ -1623,6 +1648,7 @@ async def _trigger_universal_retrain_impl(
     if not req.prep_only and not req.prebuilt_prep_gcs_prefix:
         return {"status":"rejected", "error":"training_requires_verified_canonical_prep"}
     prep_bucket = None
+    prep_lookback: Optional[TrainingLookback] = None
     if req.prep_only:
         def _check_prep_only_receipt_sync():
             from google.cloud import storage as _prep_storage
@@ -1630,10 +1656,20 @@ async def _trigger_universal_retrain_impl(
             prep_bucket = _prep_storage.Client().bucket(
                 os.environ.get("GCS_BUCKET_NAME", "stockvision-models")
             )
+            resolved_lookback = resolve_training_lookback(
+                load_trading_config_for_lookback(),
+                req.model_profile_schema_version,
+            )
             try:
-                sealed = _verified_prep_only_receipt(prep_bucket, prep_output_gcs_prefix, run_date, expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version))
+                sealed = _verified_prep_only_receipt(
+                    prep_bucket,
+                    prep_output_gcs_prefix,
+                    run_date,
+                    expected_feature_semantic=semantic_for_profile(req.model_profile_schema_version),
+                    expected_price_lookback_sessions=resolved_lookback.sessions,
+                )
             except (ValueError, json.JSONDecodeError) as exc:
-                return prep_bucket, {
+                return prep_bucket, resolved_lookback, {
                     "status": "rejected",
                     "error": _rejection(exc, run_id, "prep_only_sealed_receipt_unreadable", _PREP_RECEIPT_REJECTIONS),
                     "output_gcs_prefix": prep_output_gcs_prefix,
@@ -1641,27 +1677,27 @@ async def _trigger_universal_retrain_impl(
                 }
             if sealed is not None:
                 if not sealed.get("global_capture"):
-                    return prep_bucket, {"status":"rejected", "error":"prep_only_global_capture_required"}
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"prep_only_global_capture_required"}
                 if not sealed.get("long_source_capture"):
-                    return prep_bucket, {"status":"rejected", "error":"prep_only_long_source_capture_required"}
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"prep_only_long_source_capture_required"}
                 if not sealed.get("auxiliary_capture"):
-                    return prep_bucket, {"status":"rejected", "error":"prep_only_auxiliary_capture_required"}
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"prep_only_auxiliary_capture_required"}
                 if not req.inference_only and sealed["auxiliary_capture"].get("schema_version") == "inference-auxiliary-composition-binding-v1":
-                    return prep_bucket, {"status":"rejected", "error":"inference_composition_cannot_train"}
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"inference_composition_cannot_train"}
                 if not sealed.get("market_cap_capture"):
-                    return prep_bucket, {"status":"rejected", "error":"prep_only_market_cap_capture_required"}
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"prep_only_market_cap_capture_required"}
                 from services.training_source_preflight import _sealed_manifest
                 sequence = _sealed_manifest(prep_bucket, req.sequence_gcs_prefix, "sequence_manifest.json", compact=True)
                 if (sealed.get("price_capture") or {}).get("sequence_manifest_checksum") != sequence["manifest_checksum"]:
-                    return prep_bucket, {"status":"rejected", "error":"prep_only_price_capture_binding_mismatch"}
-                return prep_bucket, {
+                    return prep_bucket, resolved_lookback, {"status":"rejected", "error":"prep_only_price_capture_binding_mismatch"}
+                return prep_bucket, resolved_lookback, {
                     **sealed,
                     "status": "idempotent_ready",
                     "receipt_path": f"{prep_output_gcs_prefix}/prep/immutable_receipt.json",
                 }
-            return prep_bucket, None
+            return prep_bucket, resolved_lookback, None
 
-        prep_bucket, _early_receipt_resp = await asyncio.to_thread(_check_prep_only_receipt_sync)
+        prep_bucket, prep_lookback, _early_receipt_resp = await asyncio.to_thread(_check_prep_only_receipt_sync)
         if _early_receipt_resp is not None:
             return _early_receipt_resp
     if req.prep_only and req.inference_only:
@@ -1813,16 +1849,24 @@ async def _trigger_universal_retrain_impl(
         market_env, _adaptive, barrier_params, _lifecycle, _tc = load_market_env(run_date)
         logger.info("[retrain/universal] market env loaded seconds=%.1f", time.time() - market_env_started)
 
-        # 2a. B-lite regime-conditional training window.
-        # VIX + TWII bias proxy decides prices lookback via TrainingPolicy.
-        # Future HMM/KV regime source should only replace TrainingPolicy inputs.
-        training_policy = TrainingPolicy.from_env()
-        vix = getattr(market_env, "us_vix", 18) or 18
-        twii_bias = getattr(market_env, "twii_bias", 0) or 0
-        regime, prices_lookback = training_policy.resolve_history(vix=float(vix), twii_bias=float(twii_bias), model_profile_schema_version=req.model_profile_schema_version)
+        # 2a. Fixed training price lookback from trading:config (board#214).
+        # On prep_only, reuse prep_lookback resolved once during receipt verification so
+        # receipt comparison and batch build length cannot diverge on mid-run config drift.
+        lookback = (
+            prep_lookback
+            if prep_lookback is not None
+            else resolve_training_lookback(_tc, req.model_profile_schema_version)
+        )
+        training_policy = TrainingPolicy.from_lookback(lookback)
+        prices_lookback = lookback.sessions
         if r33_prep:
             prices_lookback += R33_FEATURE_WARMUP_SESSIONS  # warmup rows are sliced off after features
-        logger.info(f"[retrain/universal] Regime={regime} (VIX={vix:.1f}, bias={twii_bias:.3f}) -> prices_lookback={prices_lookback}d")
+        logger.info(
+            "[retrain/universal] prices_lookback=%d source=%s profile=%s",
+            prices_lookback,
+            lookback.source,
+            lookback.profile,
+        )
 
         # Native retrain is research/drift only. Formal releases enter through the immutable OOF full-fit dispatcher.
         release_training_contract = None
@@ -2375,6 +2419,7 @@ async def _trigger_universal_retrain_impl(
         await asyncio.to_thread(defer_prep, payloads=event_payloads, lock_key=lock_key, lock_run_id=run_id, pit_variants=pit_variants,
                    receipt_template={**source_bindings, 'schema_version': ACTIVE8_PREP_RECEIPT_SCHEMA_VERSION,
                      'run_id': run_id, 'business_date': run_date, 'output_gcs_prefix': prep_output_gcs_prefix,
+                     'price_lookback_sessions': training_policy.price_lookback_sessions,
                      'feature_semantic_version': semantic_for_profile(req.model_profile_schema_version),
                      'feature_imputation_semantic': ACTIVE8_FEATURE_IMPUTATION_SEMANTIC_VERSION,
                      'producer_source_sha': _runtime_source_sha()})
@@ -2494,6 +2539,7 @@ async def _trigger_universal_retrain_impl(
                 "run_id": run_id,
                 "business_date": run_date,
                 "output_gcs_prefix": prep_output_gcs_prefix,
+                "price_lookback_sessions": training_policy.price_lookback_sessions,
                 "batch_count": batch_count,
                 "batch_rows": [int(row.get("rows") or 0) for row in prep_results],
                 "output_rows": total_rows,

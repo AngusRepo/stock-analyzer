@@ -1042,6 +1042,29 @@ def _read_gcs_json(bucket: Any, path: str) -> tuple[Any, str]:
     return json.loads(raw.decode("utf-8").lstrip("\ufeff")), _sha256_bytes(raw)
 
 
+def _is_object_not_found(exc: BaseException) -> bool:
+    """Return True only for genuine missing-object errors (GCS 404 NotFound / FileNotFoundError).
+
+    Transient read failures (5xx, timeouts, connection errors) and content/checksum/schema
+    errors return False so callers propagate them unchanged for retry or diagnosis (SPEC §14-2/§14-10).
+    """
+    if isinstance(exc, FileNotFoundError):
+        return True
+    try:
+        from google.api_core.exceptions import NotFound as _GcsNotFound
+    except Exception:  # pragma: no cover - optional google-api-core in lightweight envs
+        _GcsNotFound = ()
+    if _GcsNotFound and isinstance(exc, _GcsNotFound):
+        return True
+    if type(exc).__name__ == "NotFound":
+        return True
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val == 404 and not isinstance(val, bool):
+            return True
+    return False
+
+
 def _load_serving_model_order(
     serving_snapshot: Any,
     *,
@@ -1190,7 +1213,9 @@ def build_for_cohort(
     try:
         prev_bundle, prev_bundle_sha = _read_gcs_json(gcs, f"{prev_prefix}/bundle.json")
     except Exception as exc:
-        raise ValueError(f"prior_oof_missing:bundle_unreadable:{prev_prefix}/bundle.json") from exc
+        if _is_object_not_found(exc):
+            raise ValueError(f"prior_oof_missing:bundle_not_found:{prev_prefix}/bundle.json") from exc
+        raise
     new_oof_checks, new_oof_checks_sha = _read_gcs_json(gcs, f"{new_prefix}/oof_checks.json")
     new_selection, new_selection_sha = _read_gcs_json(gcs, f"{new_prefix}/roster_selection.json")
 
@@ -1218,11 +1243,16 @@ def build_for_cohort(
     try:
         prev_manifest, prev_oof, prev_prices, prev_price_receipt = loader(gcs, prev_bundle)
     except ValueError as exc:
-        if "prior_oof_missing" in str(exc):
+        msg = str(exc)
+        if "prior_oof_missing" in msg:
             raise
-        raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        if msg.startswith("cohort_oof_empty"):
+            raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        raise
     except Exception as exc:
-        raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        if _is_object_not_found(exc):
+            raise ValueError(f"prior_oof_missing:{prior_id}:{exc}") from exc
+        raise
 
     if prev_oof is None or prev_oof.height == 0:
         raise ValueError(f"prior_oof_missing:{prior_id}")
@@ -1332,4 +1362,5 @@ def build_for_cohort(
         "policy_sha256": policy_sha,
         "would_block_cutover": diag_payload.get("would_block_cutover"),
         "blocking_series": diag_payload.get("blocking_series", []),
+        "recipe_members": diag_payload.get("recipe_members", {}),
     }

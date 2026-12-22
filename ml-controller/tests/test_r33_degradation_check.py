@@ -1086,6 +1086,7 @@ def test_wei_1205_item15_all_five_cases_via_build_for_cohort():
     )
     assert [s for s in res_all_new["series"]["series"] if s["check"] == "recipe"] == []
     assert res_all_new["diagnostics"]["recipe_members"]["ALSTM"]["status"] == "no_prior_oof"
+    assert res_all_new["recipe_members"]["ALSTM"]["status"] == "no_prior_oof"
     assert not any("kind_missing:recipe" in n for n in res_all_new["diagnostics"]["notes"])
     raw_all_new = json.dumps(res_all_new["series"], sort_keys=True).encode("utf-8")
     rec_all_new = r33_switch.check_nonregression_receipt(
@@ -1141,8 +1142,179 @@ def test_wei_1205_item15_all_five_cases_via_build_for_cohort():
         )
 
 
+def test_build_for_cohort_error_classification_not_found_vs_transient_and_integrity():
+    """SPEC §14-2 / §14-10 (CR r1 F1): distinguish genuine NotFound/empty from transient GCS errors & checksum/schema errors.
+
+    - Only object NotFound (404 / FileNotFoundError), empty OOF data, or missing prior_cohort
+      map to ValueError('prior_oof_missing:...').
+    - Transient read errors (GCS 503 ServiceUnavailable, TimeoutError, ConnectionError) propagate
+      unchanged at BOTH prior bundle.json read and prior OOF load so the auto-promotion engine
+      retries instead of permanently marking the month held.
+    - Checksum / schema / JSON corruption errors preserve their original error codes unchanged.
+    """
+    from google.api_core.exceptions import NotFound, ServiceUnavailable
+
+    policy = _sample_auto_promo_policy()
+
+    class _FaultInjectingBlob:
+        def __init__(self, inner: _FakeBlob, fault: BaseException | None):
+            self._inner = inner
+            self._fault = fault
+
+        def download_as_bytes(self) -> bytes:
+            if self._fault is not None:
+                raise self._fault
+            return self._inner.download_as_bytes()
+
+    class _FaultInjectingBucket:
+        def __init__(self, inner: _FakeBucket, faults: dict[str, BaseException]):
+            self._inner = inner
+            self._faults = faults
+            self.name = inner.name
+
+        def blob(self, path: str):
+            return _FaultInjectingBlob(self._inner.blob(path), self._faults.get(path))
+
+    prev_bundle_path = "r33/monthly_candidates/c-prev/bundle.json"
+
+    # 1. Missing prior_cohort arg -> prior_oof_missing
+    bucket0, pool0, loader0 = _make_cohort_store_fixture()
+    with pytest.raises(ValueError, match="prior_oof_missing:prior_cohort_required"):
+        dc.build_for_cohort(
+            "c-new", "", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket0, policy=policy, pool_by_date=pool0, cohort_loader=loader0,
+        )
+
+    # 2. Prior bundle.json: GCS NotFound (404) -> prior_oof_missing:bundle_not_found
+    bucket_nf, pool_nf, loader_nf = _make_cohort_store_fixture()
+    fb_nf = _FaultInjectingBucket(bucket_nf, {prev_bundle_path: NotFound("404 No such object")})
+    with pytest.raises(ValueError, match="prior_oof_missing:bundle_not_found"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=fb_nf, policy=policy, pool_by_date=pool_nf, cohort_loader=loader_nf,
+        )
+
+    # 3. Prior bundle.json: GCS 503 ServiceUnavailable -> propagates original ServiceUnavailable
+    bucket_503, pool_503, loader_503 = _make_cohort_store_fixture()
+    err_503_bundle = ServiceUnavailable("503 backend transient error")
+    fb_503 = _FaultInjectingBucket(bucket_503, {prev_bundle_path: err_503_bundle})
+    with pytest.raises(ServiceUnavailable) as exc_info:
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=fb_503, policy=policy, pool_by_date=pool_503, cohort_loader=loader_503,
+        )
+    assert exc_info.value is err_503_bundle
+
+    # 4. Prior bundle.json: TimeoutError / ConnectionError -> propagates unchanged
+    for transient in (TimeoutError("gcs read timeout"), ConnectionError("connection reset")):
+        bucket_t, pool_t, loader_t = _make_cohort_store_fixture()
+        fb_t = _FaultInjectingBucket(bucket_t, {prev_bundle_path: transient})
+        with pytest.raises(type(transient)) as exc_t:
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=fb_t, policy=policy, pool_by_date=pool_t, cohort_loader=loader_t,
+            )
+        assert exc_t.value is transient
+
+    # 5. Prior bundle.json: corrupt JSON -> preserves json.JSONDecodeError (NOT prior_oof_missing)
+    bucket_bad_json, pool_bj, loader_bj = _make_cohort_store_fixture()
+    bucket_bad_json._store[prev_bundle_path] = b"{corrupt-json"
+    with pytest.raises(json.JSONDecodeError):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_bad_json, policy=policy, pool_by_date=pool_bj, cohort_loader=loader_bj,
+        )
+
+    # 6. Prior OOF load: GCS NotFound (404) & FileNotFoundError -> prior_oof_missing
+    for missing_exc in (NotFound("404 oof shard missing"), FileNotFoundError("oof.npz")):
+        bucket_onf, pool_onf, base_loader = _make_cohort_store_fixture()
+
+        def _loader_not_found(bucket, bundle, _base=base_loader, _exc=missing_exc):
+            if bundle["cohort_id"] == "c-prev":
+                raise _exc
+            return _base(bucket, bundle)
+
+        with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_onf, policy=policy, pool_by_date=pool_onf, cohort_loader=_loader_not_found,
+            )
+
+    # 7. Prior OOF load: empty OOF (cohort_oof_empty ValueError & empty DataFrame) -> prior_oof_missing
+    bucket_emp1, pool_emp1, base_loader_e1 = _make_cohort_store_fixture()
+
+    def _loader_empty_err(bucket, bundle):
+        if bundle["cohort_id"] == "c-prev":
+            raise ValueError("cohort_oof_empty:c-prev")
+        return base_loader_e1(bucket, bundle)
+
+    with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_emp1, policy=policy, pool_by_date=pool_emp1, cohort_loader=_loader_empty_err,
+        )
+
+    bucket_emp2, pool_emp2, base_loader_e2 = _make_cohort_store_fixture()
+
+    def _loader_empty_df(bucket, bundle):
+        m, oof, prices, receipt = base_loader_e2(bucket, bundle)
+        if bundle["cohort_id"] == "c-prev":
+            return m, oof.head(0), prices, receipt
+        return m, oof, prices, receipt
+
+    with pytest.raises(ValueError, match="prior_oof_missing:c-prev"):
+        dc.build_for_cohort(
+            "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+            gcs=bucket_emp2, policy=policy, pool_by_date=pool_emp2, cohort_loader=_loader_empty_df,
+        )
+
+    # 8. Prior OOF load: GCS 503 ServiceUnavailable / TimeoutError / ConnectionError -> propagates original exception
+    for transient in (
+        ServiceUnavailable("503 oof read transient"),
+        TimeoutError("oof read timed out"),
+        ConnectionError("oof connection dropped"),
+    ):
+        bucket_o503, pool_o503, base_loader_503 = _make_cohort_store_fixture()
+
+        def _loader_transient(bucket, bundle, _base=base_loader_503, _exc=transient):
+            if bundle["cohort_id"] == "c-prev":
+                raise _exc
+            return _base(bucket, bundle)
+
+        with pytest.raises(type(transient)) as exc_o:
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_o503, policy=policy, pool_by_date=pool_o503, cohort_loader=_loader_transient,
+            )
+        assert exc_o.value is transient
+
+    # 9. Prior OOF load: checksum / schema mismatch ValueError -> preserves original error code (NOT prior_oof_missing)
+    for integrity_code in (
+        "active8_oof_manifest_checksum_mismatch",
+        "active8_oof_manifest_schema_invalid",
+        "active8_oof_artifact_checksum_mismatch:LightGBM:w1",
+    ):
+        bucket_ic, pool_ic, base_loader_ic = _make_cohort_store_fixture()
+
+        def _loader_integrity(bucket, bundle, _base=base_loader_ic, _code=integrity_code):
+            if bundle["cohort_id"] == "c-prev":
+                raise ValueError(_code)
+            return _base(bucket, bundle)
+
+        with pytest.raises(ValueError, match=f"^{integrity_code}$"):
+            dc.build_for_cohort(
+                "c-new", "c-prev", {"model_order": ["LightGBM", "ExtraTrees"]},
+                gcs=bucket_ic, policy=policy, pool_by_date=pool_ic, cohort_loader=_loader_integrity,
+            )
+
+
 def test_script_thin_wrapper_output_byte_identical_to_main(tmp_path: Path, monkeypatch):
-    """Card #841 AC #1: thin wrapper script output is byte-identical to origin/main script on the same fixture."""
+    """Card #841 AC #1: thin wrapper script output is byte-identical to origin/main script on the same fixture.
+
+    NOTE (CR r1 S2): This comparison loads the pre-refactor script from ``origin/main`` and is
+    only meaningful prior to merging PR #780 into ``main``; after merge, ``origin/main`` is the
+    thin wrapper itself so this test becomes a self-consistency check.
+    """
     try:
         main_src = subprocess.check_output(
             ["git", "show", "origin/main:ml-controller/scripts/build_l3_nonregression_series.py"],

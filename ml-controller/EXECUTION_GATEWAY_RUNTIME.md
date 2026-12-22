@@ -26,10 +26,36 @@ is enabled. With both features disabled, the service remains `min=0`.
 - `LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED=1`
 - `LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED=1`
 - `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS=5`
-- `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500`
 - `LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS=5`
 - `LIVE_EXECUTION_RECONCILE_SECONDS=30` (callback-first; reconcile ambiguous legs, degraded trade cache, and unverified fill lot types)
 - `LIVE_EXECUTION_HUB_TIMEOUT_SECONDS=0.75`
+
+### Quote freshness contract (board#236)
+
+Quote freshness ceilings have a single owner: KV
+`trading:config.position.executionQuoteMaxAgeMs` (Wei 2026-12-22 AQ: unified at
+`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms). Worker resolves the
+configured limits and signs them into the execution/shadow packet under
+`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot" }`).
+
+- The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
+  `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 60000]` ms, with
+  `book <= l5_board` and `book <= l5_odd_lot`) and fails closed when limits are
+  missing or out of bounds — there is no hardcoded Gateway default.
+- Rollout compatibility (PR-A before PR-B): packets without top-level
+  `execution_quote_max_age_ms` are accepted via the signed per-snapshot
+  `execution_snapshots.<lot>.max_age_ms` (and bounded proxy
+  `static_source_max_age_ms` for `symbol_event`), or an explicit bounded
+  `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var for legacy callers without
+  per-snapshot `max_age_ms`.
+- Last-moment Market Data Hub revalidation matches Worker semantics:
+  `confirmation_mode=quote_session_static_book` verifies
+  `stream_heartbeat_age_ms <= 10000` ms (fail-closed when missing, invalid, or
+  stale), fresh `confirmed_at <= book`, same Taiwan trading day, non-future
+  `source_time <= confirmed_at`, and unchanged `session_epoch`;
+  `confirmation_mode=symbol_event` verifies `source_time` against `l5_board` /
+  `l5_odd_lot`; unconfirmed books verify `quote_age_ms`, `source_time`, and
+  `received_at` against `book`.
 
 Worker live-submit also remains fail-closed unless all three values are enabled
 for the same bounded approval window:

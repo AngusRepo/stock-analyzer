@@ -621,3 +621,286 @@ def test_per_table_memory_log_emitted_and_not_leaked_to_manifest(monkeypatch, ca
     assert "parquet_bytes" not in raw_manifest
     assert "process_peak_bytes" not in raw_manifest
     assert "estimated_bytes" not in json.dumps(result["component_meta"])
+
+
+# ---------------------------------------------------------------------------
+# Card #823 S-1: Batched cold archive conversion with explicit schema
+# ---------------------------------------------------------------------------
+
+
+def _normalize_manifest_for_parity(manifest: dict) -> dict:
+    out = {k: v for k, v in manifest.items() if k != "metadata_json"}
+    meta = json.loads(manifest["metadata_json"])
+    meta.pop("exported_at", None)
+    # Intentionally omit sort_keys so component key order regressions are caught.
+    out["metadata_json_normalized"] = json.dumps(meta, ensure_ascii=False)
+    return out
+
+
+def _make_s1_signals_fixture(*, hot_rows: int, cold_rows: int, null_da_prefix: int, pad_len: int):
+    pad_h = "h" * pad_len
+    pad_c = "c" * pad_len
+    hot_df = (
+        pl.DataFrame()
+        if hot_rows == 0
+        else pl.DataFrame(
+            {
+                "id": [cold_rows + i + 1 for i in range(hot_rows)],
+                "stock_id": [(i % 5) + 1 for i in range(hot_rows)],
+                "generated_at": [f"2026-10-07T13:{(i % 60):02d}:00Z" for i in range(hot_rows)],
+                "prediction_date": ["2026-10-07"] * hot_rows,
+                "trade_signal": [["BUY", "HOLD", "SELL"][i % 3] for i in range(hot_rows)],
+                "direction_accuracy": [0.5 + (i % 40) * 0.01 for i in range(hot_rows)],
+                "entry_price": [100.0 + (i % 25) * 0.5 for i in range(hot_rows)],
+                "stop_loss": [95.0 + (i % 10) * 0.25 for i in range(hot_rows)],
+                "target1": [110.0 + (i % 15) * 0.5 for i in range(hot_rows)],
+                "target2": [120.0 + (i % 15) * 0.5 for i in range(hot_rows)],
+                "forecast_data": [f'{{"id":{cold_rows + i + 1},"src":"hot","p":"{pad_h}"}}' for i in range(hot_rows)],
+            }
+        )
+    )
+
+    def iter_cold():
+        dates = ("2026-10-01", "2026-10-02", "2026-10-05")
+        sigs = ("BUY", "HOLD", "SELL")
+        for i in range(cold_rows):
+            rid = i + 1
+            d = dates[i % 3]
+            yield {
+                "id": rid,
+                "stock_id": (i % 5) + 1,
+                "generated_at": f"{d}T13:{(i % 60):02d}:00Z",
+                "prediction_date": d,
+                "trade_signal": sigs[i % 3],
+                "direction_accuracy": None if i < null_da_prefix else round(0.51 + (i % 35) * 0.01, 4),
+                "entry_price": 98.0 + (i % 20) * 0.5,
+                "stop_loss": None if i % 7 == 0 else 92.0 + (i % 10) * 0.25,
+                "target1": 108.0 + (i % 10) * 0.5,
+                "target2": 118.0 + (i % 10) * 0.5,
+                "forecast_data": f'{{"id":{rid},"src":"cold","p":"{pad_c}"}}',
+            }
+
+    return hot_df, iter_cold
+
+
+def _legacy_merge_signals(hot_signals: pl.DataFrame, cold_rows) -> pl.DataFrame:
+    """Pre-S-1 reference algorithm: materialize cold list[dict] + _frame + diagonal_relaxed."""
+    all_cols = list(exporter._ENSEMBLE_SIGNAL_ALL_COLUMNS)
+    cold = [{key: row.get(key) for key in all_cols} for row in cold_rows]
+    if cold:
+        frames = [frame for frame in (hot_signals, exporter._frame(cold)) if not frame.is_empty()]
+        return pl.concat(frames, how="diagonal_relaxed")
+    return hot_signals
+
+
+@pytest.mark.parametrize(
+    ("variant", "hot_rows", "cold_rows", "null_da_prefix", "pad_len", "include_signals", "with_corp"),
+    [
+        # V1: balanced export_daily_research_snapshots (backtest_dataset + price_history)
+        ("V1", 30, 45, 25, 64, True, False),
+        # V2: include_signals=False (inference-input path)
+        ("V2", 0, 0, 0, 0, False, False),
+        # V3: signals-heavy with full-batch all-None direction_accuracy segment (tasks 2.0.2 / 2.2.1)
+        ("V3", 40, 120, 45, 512, True, False),
+        # V3_corp: corporate_history_records path (ga_research_dataset)
+        ("V3_corp", 25, 45, 25, 64, True, True),
+    ],
+)
+def test_s1_signals_batched_export_byte_identical_across_v1_v2_v3(
+    monkeypatch,
+    variant,
+    hot_rows,
+    cold_rows,
+    null_da_prefix,
+    pad_len,
+    include_signals,
+    with_corp,
+):
+    # Use a small batch size so multiple cold batches (including >=2 all-None direction_accuracy
+    # batches in V1/V3) are exercised deterministically in unit tests.
+    monkeypatch.setattr(exporter, "_ENSEMBLE_SIGNAL_COLD_BATCH_ROWS", 20)
+    hot_df, iter_cold = _make_s1_signals_fixture(
+        hot_rows=hot_rows,
+        cold_rows=cold_rows,
+        null_da_prefix=null_da_prefix,
+        pad_len=pad_len,
+    )
+
+    def run_export(*, use_legacy: bool):
+        bucket = _FakeBucket()
+        manifests: list[dict] = []
+        _install_fake_sources(
+            monkeypatch,
+            bucket=bucket,
+            manifests=manifests,
+            with_corporate_history=with_corp,
+        )
+        orig_date_range = exporter._query_date_range
+
+        def patched_date_range(sql: str, *args, **kwargs):
+            if "FROM predictions" in sql:
+                return hot_df.clone(), 1
+            return orig_date_range(sql, *args, **kwargs)
+
+        monkeypatch.setattr(exporter, "_query_date_range", patched_date_range)
+        monkeypatch.setattr(retention_history, "archived_predictions", lambda *a, **k: iter_cold())
+        if use_legacy:
+            monkeypatch.setattr(
+                exporter,
+                "_merge_archived_ensemble_signals",
+                lambda hot, cold, **kw: _legacy_merge_signals(hot, cold),
+            )
+
+        req_kwargs = dict(
+            business_date="2026-10-07",
+            start_date="2026-10-01",
+            end_date="2026-10-07",
+            producer_run_id=f"s1-parity-{variant}",
+            include_signals=include_signals,
+        )
+        if with_corp:
+            req = exporter.DatasetSnapshotExportRequest(
+                **req_kwargs,
+                corporate_history_path="/fake/corp.parquet",
+                corporate_history_checksum="sha256:fake",
+            )
+            res = exporter.export_backtest_dataset_snapshot(req)
+            d1_counts = res["d1_query_counts"]
+        elif include_signals:
+            req = exporter.DatasetSnapshotExportRequest(**req_kwargs)
+            res = exporter.export_daily_research_snapshots(req)
+            d1_counts = {
+                "backtest_dataset": res["snapshots"]["backtest_dataset"]["d1_query_counts"],
+                "price_history": res["snapshots"]["price_history"]["d1_query_counts"],
+            }
+        else:
+            req = exporter.DatasetSnapshotExportRequest(**req_kwargs)
+            res = exporter.export_backtest_dataset_snapshot(req)
+            d1_counts = res["d1_query_counts"]
+
+        return {
+            "uploads": dict(bucket.uploads),
+            "manifests": [_normalize_manifest_for_parity(m) for m in manifests],
+            "d1_query_counts": d1_counts,
+        }
+
+    s1_out = run_export(use_legacy=False)
+    legacy_out = run_export(use_legacy=True)
+
+    assert sorted(s1_out["uploads"].keys()) == sorted(legacy_out["uploads"].keys())
+    for obj_name, s1_bytes in s1_out["uploads"].items():
+        legacy_bytes = legacy_out["uploads"][obj_name]
+        assert s1_bytes == legacy_bytes, f"{variant} parquet bytes drifted for {obj_name}"
+        assert hashlib.sha256(s1_bytes).hexdigest() == hashlib.sha256(legacy_bytes).hexdigest()
+    assert s1_out["manifests"] == legacy_out["manifests"]
+    assert s1_out["d1_query_counts"] == legacy_out["d1_query_counts"]
+
+
+def test_s1_signals_cold_streaming_never_retains_full_list_of_dicts(monkeypatch):
+    hot_df, iter_cold = _make_s1_signals_fixture(hot_rows=5, cold_rows=45, null_da_prefix=25, pad_len=32)
+    yielded = 0
+
+    def tracked_cold():
+        nonlocal yielded
+        for row in iter_cold():
+            yielded += 1
+            yield row
+
+    batch_observations: list[tuple[int, int, dict]] = []
+    orig_build = exporter._build_signals_cold_batch_frame
+
+    def spy_build(batch_columns, schema):
+        batch_len = len(batch_columns["id"])
+        batch_observations.append((batch_len, yielded, dict(schema) if schema is not None else {}))
+        return orig_build(batch_columns, schema)
+
+    monkeypatch.setattr(exporter, "_build_signals_cold_batch_frame", spy_build)
+    merged = exporter._merge_archived_ensemble_signals(hot_df, tracked_cold(), batch_rows=10)
+
+    assert len(merged) == 50
+    assert [obs[0] for obs in batch_observations] == [10, 10, 10, 10, 5]
+    # Lazy streaming proof: when batch 1 is converted, only 10 rows have been pulled from the generator.
+    assert [obs[1] for obs in batch_observations] == [10, 20, 30, 40, 45]
+    for _, _, seen_schema in batch_observations:
+        assert seen_schema == dict(exporter._ENSEMBLE_SIGNAL_DEFAULT_SCHEMA)
+
+
+def test_s1_signals_schema_resolution_handles_empty_hot_and_null_or_int_hot_columns(tmp_path):
+    # Case A: hot_signals is empty; cold has all-None direction_accuracy batch followed by float batch.
+    _, iter_cold = _make_s1_signals_fixture(hot_rows=0, cold_rows=45, null_da_prefix=25, pad_len=32)
+    s1_empty_hot = (
+        exporter._merge_archived_ensemble_signals(pl.DataFrame(), iter_cold(), batch_rows=20)
+        .sort(["stock_id", "generated_at", "id"])
+        .select(list(exporter._ENSEMBLE_SIGNAL_COLUMNS))
+    )
+    legacy_empty_hot = (
+        _legacy_merge_signals(pl.DataFrame(), iter_cold())
+        .sort(["stock_id", "generated_at", "id"])
+        .select(list(exporter._ENSEMBLE_SIGNAL_COLUMNS))
+    )
+    p1, p2 = tmp_path / "s1_empty_hot.parquet", tmp_path / "legacy_empty_hot.parquet"
+    s1_empty_hot.write_parquet(p1)
+    legacy_empty_hot.write_parquet(p2)
+    assert p1.read_bytes() == p2.read_bytes()
+    assert s1_empty_hot.schema["direction_accuracy"] == pl.Float64
+
+    # Case B: hot_signals has Null direction_accuracy and Int64 entry_price; cold has fractional floats.
+    hot_edge = pl.DataFrame(
+        {
+            "id": [10],
+            "stock_id": [1],
+            "generated_at": ["2026-10-07T13:00:00Z"],
+            "prediction_date": ["2026-10-07"],
+            "trade_signal": ["BUY"],
+            "direction_accuracy": [None],
+            "entry_price": [100],
+            "stop_loss": [95],
+            "target1": [110],
+            "target2": [120],
+            "forecast_data": ['{"hot":true}'],
+        }
+    )
+    cold_edge = [
+        {
+            "id": 1,
+            "stock_id": 1,
+            "generated_at": "2026-10-01T13:00:00Z",
+            "prediction_date": "2026-10-01",
+            "trade_signal": "HOLD",
+            "direction_accuracy": 0.65,
+            "entry_price": 99.5,
+            "stop_loss": 94.25,
+            "target1": 108.75,
+            "target2": 115.5,
+            "forecast_data": '{"cold":true}',
+        }
+    ]
+    merged_edge = exporter._merge_archived_ensemble_signals(hot_edge, iter(cold_edge), batch_rows=20).sort("id")
+    assert merged_edge.schema["direction_accuracy"] == pl.Float64
+    assert merged_edge.schema["entry_price"] == pl.Float64
+    assert merged_edge["direction_accuracy"].to_list() == [0.65, None]
+    assert merged_edge["entry_price"].to_list() == [99.5, 100.0]
+
+    # Case C: empty cold iterator returns hot frame unchanged.
+    same = exporter._merge_archived_ensemble_signals(hot_edge, iter(()), batch_rows=20)
+    assert same is hot_edge
+
+
+def test_s1_dropping_explicit_schema_fails_on_v3_all_none_batch_mutation(monkeypatch):
+    """Mutation guard (tasks 2.2.3): removing S-1's explicit schema MUST turn V3 red."""
+    monkeypatch.setattr(exporter, "_ENSEMBLE_SIGNAL_COLD_BATCH_ROWS", 20)
+    hot_df, iter_cold = _make_s1_signals_fixture(hot_rows=20, cold_rows=60, null_da_prefix=25, pad_len=64)
+
+    # First prove the unmutated S-1 path succeeds and preserves Float64 direction_accuracy.
+    ok_df = exporter._merge_archived_ensemble_signals(hot_df, iter_cold(), batch_rows=20)
+    assert len(ok_df) == 80
+    assert ok_df.schema["direction_accuracy"] == pl.Float64
+
+    # Now mutate S-1 by dropping the explicit schema argument when building cold batches.
+    monkeypatch.setattr(
+        exporter,
+        "_build_signals_cold_batch_frame",
+        lambda batch_columns, schema: pl.DataFrame(batch_columns),
+    )
+    with pytest.raises(pl.exceptions.SchemaError, match="direction_accuracy"):
+        exporter._merge_archived_ensemble_signals(hot_df, iter_cold(), batch_rows=20)

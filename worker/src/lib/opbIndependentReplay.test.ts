@@ -616,3 +616,58 @@ test('board#824 PR-1: legacy markers, deploy-order fallbacks (404 / pre-0088 D1)
     assert.equal(opbReplayAttention({ deferred: ['d1'] }), ' attention=opb_replay_deferred:1')
   } finally { globalThis.fetch = original }
 })
+
+test('board#824 CR r1 F1: /context tolerates cold-start latency > 12s (20s) and still dispatches POST, failing only beyond 45s', async () => {
+  const originalFetch = globalThis.fetch
+  const originalTimeout = AbortSignal.timeout
+  try {
+    const recordedTimeouts: number[] = []
+    Object.defineProperty(AbortSignal, 'timeout', {
+      configurable: true,
+      writable: true,
+      value: (ms: number) => {
+        recordedTimeouts.push(ms)
+        const ac = new AbortController()
+        ;(ac.signal as any).__timeoutMs = ms
+        return ac.signal
+      },
+    })
+
+    const makeDelayedContextHarness = (delayMs: number) => {
+      const h = harness(() => Response.json({ status: 'spawned', execution_id: 'exec-cold', context_identity: CTX_A }))
+      const innerFetch = globalThis.fetch
+      globalThis.fetch = async (url: any, init: any) => {
+        if (/\/l4_distribution\/opb-arm-replay\/context$/.test(String(url))) {
+          const timeoutMs = Number((init?.signal as any)?.__timeoutMs ?? 0)
+          if (delayMs >= timeoutMs) {
+            throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })
+          }
+          return Response.json({ status: 'ok', context_identity: CTX_A })
+        }
+        return innerFetch(url, init)
+      }
+      return h
+    }
+
+    assert.equal(OPB_REPLAY_CONTEXT_TIMEOUT_MS, 45_000)
+
+    // 20s cold start (> old 12s timeout, < 45s budget) succeeds and dispatches POST.
+    const coldOk = makeDelayedContextHarness(20_000)
+    assert.equal(await dispatchIndependentOpbReplay(coldOk.env, '2026-12-18'), 'opb_replay=spawned')
+    assert.equal(recordedTimeouts[0], OPB_REPLAY_CONTEXT_TIMEOUT_MS)
+    assert.deepEqual(coldOk.bodies, [{ business_date: '2026-12-18' }])
+
+    // 46s latency (> 45s budget) times out on /context and fails closed without sending POST.
+    const coldTimeout = makeDelayedContextHarness(46_000)
+    assert.equal(await dispatchIndependentOpbReplay(coldTimeout.env, '2026-12-18'),
+      'opb_replay=dispatch_failed attention=opb_replay_dispatch_failed')
+    assert.equal(coldTimeout.bodies.length, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+    Object.defineProperty(AbortSignal, 'timeout', {
+      configurable: true,
+      writable: true,
+      value: originalTimeout,
+    })
+  }
+})

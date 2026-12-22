@@ -4,9 +4,11 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { writeSystemLog } from './notify'
 
 // The controller only starts a Cloud Run Job execution (l4_opb_replay_dispatch), so the
-// call returns in seconds; the replay itself (~2 min solve and a 0.8-2.4 GB snapshot per
-// new day) never runs inside the Scheduler delivery. Not trading parameters.
-export const OPB_REPLAY_CONTEXT_TIMEOUT_MS = 12_000
+// warm call returns in seconds, while a nightly Cloud Run cold start takes 15-26s; the replay
+// itself (~2 min solve and a 0.8-2.4 GB snapshot per new day) never runs inside the Scheduler
+// delivery. Both context lookup and dispatch carry 45s budgets (45 + 45 + 60 <= 150s half-deadline).
+// Not trading parameters.
+export const OPB_REPLAY_CONTEXT_TIMEOUT_MS = 45_000
 export const OPB_REPLAY_DISPATCH_TIMEOUT_MS = 45_000
 const CONTEXT_IDENTITY_RE = /^[a-f0-9]{64}$/
 const BUSINESS_DATE_RE = /^\d{4}-\d{2}-\d{2}$/

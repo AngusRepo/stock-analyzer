@@ -475,6 +475,9 @@ test('queued Active-8 awaiting premarket parks its ticket and acknowledges witho
   let requests = 0, replays = 0
   globalThis.fetch = (async (url: any) => {
     // Without the OOF job tonight the OPB arm replay is booked on its own (research evidence only).
+    if (String(url).endsWith('/l4_distribution/opb-arm-replay/context')) {
+      return Response.json({ status: 'ok', context_identity: 'a'.repeat(64) })
+    }
     if (String(url).endsWith('/l4_distribution/opb-arm-replay')) { replays++; throw new Error('controller down') }
     requests++; throw new Error('unexpected dispatch')
   }) as typeof fetch

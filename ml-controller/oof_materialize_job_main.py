@@ -83,8 +83,11 @@ async def _execute_lifecycle(**kwargs) -> dict[str, Any]:
                 from services.l4_opb_replay_dispatch import _policy_is_v3, current_context_identity
                 if _policy_is_v3(config):
                     replay_result['context_identity'] = current_context_identity(config)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    '[OofMaterializeJob] failed to resolve opb replay context_identity error_type=%s error=%s',
+                    type(exc).__name__, str(exc)[:200],
+                )
     result['opb_arm_replay'] = replay_result
     result['forward_learning_data'] = data_result['forward_learning_data']
     if data_result.get('status') == 'failed':

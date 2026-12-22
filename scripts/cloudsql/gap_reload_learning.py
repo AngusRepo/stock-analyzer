@@ -1128,38 +1128,20 @@ def list_ops_needs_weekend_reload(
     *,
     limit: int = 500,
 ) -> list[dict[str, Any]]:
-    """K3 (SPEC §14-2): List learning ops outbox entries escalated to `needs_weekend_reload`.
+    """K3 / S1 (SPEC §14-2 / §15-3): List learning ops outbox entries escalated to `needs_weekend_reload`.
 
-    In S1-4 `#748`, `catchup.py` marks weekend-reload-required outbox entries with
-    `state='dirty_recorded'` and `error_class='needs_weekend_reload'` (or they may still be
-    `state='pending'` with `error_class='needs_weekend_reload'`). Mutations remain strictly
-    delegated to `ops_store.mark(...)` (N4 single-owner discipline).
+    PG `sv_mirror.reconcile_queue_v1` is the single source of truth for `needs_weekend_reload`
+    (SPEC §15-3). For backwards compatibility and outbox cleanup on reload, this helper queries
+    `#748` `OutboxStore.list_weekend_reload(limit=limit)` directly (ZERO private `_exec` access
+    or hand-rolled outbox SQL) and delegates mutations strictly to `ops_store.mark(...)`.
     """
     if ops_store is None:
         return []
     seen: dict[str, dict[str, Any]] = {}
 
-    if hasattr(ops_store, "list_needs_weekend_reload"):
-        for raw in ops_store.list_needs_weekend_reload(limit=limit):  # type: ignore[attr-defined]
+    if hasattr(ops_store, "list_weekend_reload"):
+        for raw in ops_store.list_weekend_reload(limit=limit):  # type: ignore[attr-defined]
             e = _normalize_outbox_entry(raw)
-            if e["domain"] == "learning" and e["flush_id"]:
-                seen[e["flush_id"]] = e
-    elif hasattr(ops_store, "_exec"):
-        rows = ops_store._exec.query(  # type: ignore[attr-defined]
-            """
-            SELECT flush_id, domain, source, kind, tables_json, keys_json,
-                   entry_count, payload_parts, payload_mac, error_class,
-                   state, attempts, created_at, last_attempt_at, resolved_at
-              FROM pg_mirror_outbox_v1
-             WHERE state IN ('dirty_recorded', 'pending')
-               AND error_class = 'needs_weekend_reload'
-             ORDER BY created_at ASC, flush_id ASC
-             LIMIT ?
-            """,
-            [max(1, int(limit))],
-        )
-        for row in rows:
-            e = _normalize_outbox_entry(row)
             if e["domain"] == "learning" and e["flush_id"]:
                 seen[e["flush_id"]] = e
     elif hasattr(ops_store, "_headers") and isinstance(getattr(ops_store, "_headers"), dict):

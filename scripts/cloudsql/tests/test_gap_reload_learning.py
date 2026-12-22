@@ -152,11 +152,18 @@ class _FakeOutboxStore:
         self._headers = self.entries
         self.parts: dict[str, list[str]] = {}
 
-    def list_needs_weekend_reload(self, limit: int = 500) -> list[_FakeOutboxEntry]:
+    def list_weekend_reload(
+        self,
+        *,
+        created_before: str | None = None,
+        limit: int = 500,
+    ) -> list[_FakeOutboxEntry]:
         out = [
             e
             for e in self.entries.values()
-            if e.state in ("dirty_recorded", "pending") and e.error_class == "needs_weekend_reload"
+            if e.state in ("dirty_recorded", "pending")
+            and e.error_class == "needs_weekend_reload"
+            and (created_before is None or e.created_at < created_before)
         ]
         out.sort(key=lambda e: (e.created_at, e.flush_id))
         return out[:limit]
@@ -678,6 +685,34 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                     formal_target=False,
                 )
             self.assertIn("must contain 'test'", str(cm.exception))
+
+    def test_s1_list_ops_needs_weekend_reload_calls_748_list_weekend_reload(self) -> None:
+        """CR r5 S1: list_ops_needs_weekend_reload uses `#748` OutboxStore.list_weekend_reload (no private _exec)."""
+        called: list[int] = []
+
+        class _Strict748Store:
+            def list_weekend_reload(self, *, created_before: str | None = None, limit: int = 500) -> list[Any]:
+                called.append(limit)
+                return [
+                    _FakeOutboxEntry(
+                        flush_id="wk-s1",
+                        domain="learning",
+                        source="controller:catchup",
+                        kind="table_dirty",
+                        tables=["predictions"],
+                        entry_count=1,
+                        error_class="needs_weekend_reload",
+                        created_at="2026-12-22 01:00:00",
+                        state="dirty_recorded",
+                    )
+                ]
+
+            def list_pending(self, limit: int = 100, *, kind: str | None = None) -> list[Any]:
+                return []
+
+        items = grl.list_ops_needs_weekend_reload(_Strict748Store(), limit=123)  # type: ignore[arg-type]
+        self.assertEqual(called, [123])
+        self.assertEqual([i["flush_id"] for i in items], ["wk-s1"])
 
 
 @_live_pg

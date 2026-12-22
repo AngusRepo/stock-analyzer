@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r5): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r6): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
-OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, §14-1..§14-6, S-G)
+OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, §14-1..§14-6, §15-3..§15-4, S-G)
 ==============================================================================
 
 1. Routing KV Contract (SPEC §3.7, D2):
@@ -544,6 +544,112 @@ def _pg_count_needs_weekend_reconcile_queue(pg_dsn: str) -> int:
 # ---------------------------------------------------------------------------
 # PG Helper Queries (DSN gated via grl.validate_safe_pg_dsn; lazy psycopg import)
 # ---------------------------------------------------------------------------
+def _pg_query_prior_activation_signals(pg_dsn: str) -> dict[str, Any]:
+    """F1 (SPEC §15-4): Detect whether PG has prior non-canary flushes or prior enable history.
+
+    Used to detect implicit kills (KV == `d1_only` with no `__kill_switch__` row in PG — e.g. PG
+    was down during `kill` or KV was manually flipped to `d1_only`) so direct `enable` is blocked
+    and `--post-kill` is allowed and backfills `__kill_switch__`.
+    """
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    non_canary_applied = 0
+    has_prior_enable_in_pg = False
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'applied_flush_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is not None:
+                cur.execute(f"SELECT COUNT(*) FROM {m_schema}.applied_flush_v1 WHERE source <> 'canary'")
+                non_canary_applied = int(cur.fetchone()[0])
+
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'parity_runs_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is not None:
+                cur.execute(
+                    f"""
+                    SELECT 1
+                      FROM {m_schema}.parity_runs_v1
+                     WHERE table_name IN ('__enable__', '__reload_pending__')
+                     LIMIT 1
+                    """
+                )
+                has_prior_enable_in_pg = cur.fetchone() is not None
+
+    return {
+        "non_canary_applied_count": non_canary_applied,
+        "has_prior_enable_in_pg": has_prior_enable_in_pg,
+    }
+
+
+def _pg_record_enable_event(
+    pg_dsn: str,
+    *,
+    enabled_at: str,
+    release_ref: str,
+    initial_activation: bool,
+) -> bool:
+    """F1 (SPEC §15-4): Record `__enable__` event in PG `sv_mirror.parity_runs_v1` so future implicit kills are always detected."""
+    grl.validate_safe_pg_dsn(pg_dsn)
+    import psycopg  # type: ignore
+
+    m_schema = grl._safe_ident(MIRROR_SCHEMA)
+    with psycopg.connect(pg_dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT 1
+                  FROM information_schema.tables
+                 WHERE table_schema = %s AND table_name = 'parity_runs_v1'
+                """,
+                (MIRROR_SCHEMA,),
+            )
+            if cur.fetchone() is None:
+                return False
+            run_id = f"enable-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+            cur.execute(
+                f"""
+                INSERT INTO {m_schema}.parity_runs_v1
+                  (run_id, run_date, table_name, level, metrics_json, diff_count, status)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    run_id,
+                    enabled_at[:10],
+                    "__enable__",
+                    "L0",
+                    json.dumps(
+                        {
+                            "event": "enable",
+                            "enabled_at": enabled_at,
+                            "release_ref": release_ref,
+                            "initial_activation": bool(initial_activation),
+                        },
+                        separators=(",", ":"),
+                    ),
+                    0,
+                    "ok",
+                ),
+            )
+        conn.commit()
+    return True
+
+
 def _pg_query_receipt_and_kill_history(
     pg_dsn: str,
 ) -> tuple[dt.datetime | None, dict[str, Any] | None, dict[str, dict[str, Any]], int, int]:
@@ -1178,6 +1284,7 @@ def cmd_enable(
     kv_raw = kv.get_json(ROUTING_KV_KEY)
     parsed_kv = parse_routing_value(kv_raw)
     pg_kill, pg_receipt, pg_receipts_map, pg_applied_count, pg_kill_count = _pg_query_receipt_and_kill_history(pg_dsn)
+    prior_signals = _pg_query_prior_activation_signals(pg_dsn)
     active_pending = _pg_query_active_reload_pending(pg_dsn)
 
     has_explicit_kill, last_kill_at = resolve_last_kill_timestamp(
@@ -1188,14 +1295,61 @@ def cmd_enable(
         allow_initial_activation=allow_initial_activation,
     )
 
-    # K1 Step 1 (`enable --post-kill`, SPEC §13-3): flip routing to dual_write_read_d1 + write reload_pending!
+    # F1 (SPEC §15-4): Implicit kill detection — if KV is valid `d1_only` AND mirror was previously
+    # activated (non-canary rows in `applied_flush_v1` OR prior enable recorded in PG/ledger) even
+    # when PG has 0 `__kill_switch__` rows (e.g. PG was down during `kill` or KV was manually edited
+    # to `d1_only`), treat as killed: refuse direct `enable` and allow `--post-kill` (backfilling
+    # `__kill_switch__` in PG from KV's `updated_at`)!
+    has_prior_enable_in_ledger = bool(
+        ledger is not None
+        and any(ev.get("action") in ("enable", "enable_post_kill") for ev in ledger.read_events())
+    )
+    kv_is_valid_d1_only = bool(parsed_kv["valid"] and parsed_kv["raw_mode"] == MODE_D1_ONLY)
+    was_previously_active = (
+        int(prior_signals.get("non_canary_applied_count") or 0) > 0
+        or bool(prior_signals.get("has_prior_enable_in_pg"))
+        or has_prior_enable_in_ledger
+    )
+    implicit_kill_detected = kv_is_valid_d1_only and was_previously_active and not (has_explicit_kill or pg_kill_count > 0)
+    has_effective_kill = has_explicit_kill or pg_kill_count > 0 or implicit_kill_detected
+
+    # K1 Step 1 (`enable --post-kill`, SPEC §13-3 / §15-4): flip routing to dual_write_read_d1 + write reload_pending!
     if post_kill:
-        if not (has_explicit_kill or pg_kill_count > 0):
+        if not has_effective_kill:
             raise ReceiptGateError(
-                "REFUSED: --post-kill requires a recorded prior kill event (in PG __kill_switch__ or ledger); "
-                "use --initial-activation for first-ever enable."
+                "REFUSED: --post-kill requires a recorded prior kill event (or implicit kill: KV=d1_only with "
+                "prior non-canary flushes or enable history); use --initial-activation for first-ever enable."
             )
-        now_iso = utc_now_iso(now_fn)
+        now_dt = now_fn().astimezone(dt.timezone.utc)
+        now_iso = utc_now_iso(lambda: now_dt)
+
+        implicit_kill_backfilled = False
+        backfilled_killed_at: str | None = None
+        if implicit_kill_detected:
+            # F1 (SPEC §15-4): Backfill `__kill_switch__` into PG using KV's `updated_at` (strictly < enable_at
+            # so `_pg_query_active_reload_pending` never mistakes the backfilled kill for a newer kill).
+            kv_upd_raw = parsed_kv.get("updated_at")
+            killed_dt: dt.datetime
+            if kv_upd_raw:
+                kv_upd_dt = parse_utc_ts(kv_upd_raw, field_name="kv.d1_only.updated_at")
+                if kv_upd_dt > now_dt + dt.timedelta(seconds=MAX_FUTURE_CLOCK_SKEW_SEC):
+                    raise ReceiptGateError(
+                        f"REFUSED: KV d1_only updated_at ({kv_upd_dt.isoformat()}) is in the future beyond clock skew"
+                    )
+                killed_dt = kv_upd_dt if kv_upd_dt < now_dt else (now_dt - dt.timedelta(seconds=1))
+            else:
+                killed_dt = now_dt - dt.timedelta(seconds=1)
+            backfilled_killed_at = killed_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+            _pg_record_kill_event(
+                pg_dsn,
+                killed_at=backfilled_killed_at,
+                release_ref=sha,
+                reason="implicit_kill_backfill_from_kv_d1_only",
+            )
+            implicit_kill_backfilled = True
+            if last_kill_at is None or killed_dt > last_kill_at:
+                last_kill_at = killed_dt
+
         last_kill_iso = last_kill_at.isoformat().replace("+00:00", "Z") if last_kill_at else None
         # Write reload_pending to PG FIRST so parity/enable never see dual_write_read_d1 without reload_pending!
         pending_run_id = _pg_record_reload_pending(
@@ -1222,6 +1376,8 @@ def cmd_enable(
                     "release_ref": sha,
                     "pending_run_id": pending_run_id,
                     "reload_pending": True,
+                    "implicit_kill_backfilled": implicit_kill_backfilled,
+                    "backfilled_killed_at": backfilled_killed_at,
                 }
             )
         return {
@@ -1233,10 +1389,13 @@ def cmd_enable(
             "enable_at": now_iso,
             "pending_run_id": pending_run_id,
             "last_kill_at": last_kill_iso,
+            "implicit_kill_backfilled": implicit_kill_backfilled,
+            "backfilled_killed_at": backfilled_killed_at,
             "next_step": (
-                "Drain >= 65s, run gap_reload_learning.py under capture (holds advisory lock 5810014), "
-                "then run `pg_mirror_activate.py enable --complete-post-kill --logical-schema ... --receipt ...` "
-                "to verify receipt (completed_at > enable_at) and clear reload_pending."
+                "Wait >= 65s + 15min and run `pg_mirror_activate.py quiesce-check --out <quiesce.json>`, "
+                "run `gap_reload_learning.py --post-kill --quiesce-receipt <quiesce.json>` under capture "
+                "(holds advisory lock 5810014), then run `pg_mirror_activate.py enable --complete-post-kill "
+                "--logical-schema ... --receipt ...` to verify receipt (started_at >= enable_at + 65s) and clear reload_pending."
             ),
         }
 
@@ -1247,17 +1406,17 @@ def cmd_enable(
             "(set CF_ACCOUNT_ID + CF_D1_OPS_DB_ID + CF_API_TOKEN)"
         )
 
-    # F4b: --initial-activation MUST prove via PG that mirror was NEVER enabled (applied_flush_v1==0) and NEVER killed!
+    # F4b / F1 (§15-4): --initial-activation MUST prove via PG that mirror was NEVER enabled and NEVER killed!
     if allow_initial_activation:
-        if has_explicit_kill or pg_kill_count > 0:
+        if has_effective_kill:
             raise ReceiptGateError(
-                "REFUSED: --initial-activation cannot be used after a kill event has been recorded (F4b); "
-                "use the K1 two-step sequence: `enable --post-kill` -> gap_reload -> `enable --complete-post-kill`."
+                "REFUSED: --initial-activation cannot be used after a kill event (or implicit KV=d1_only kill) "
+                "(F4b / F1 §15-4); use `enable --post-kill` -> quiesce-check -> gap_reload -> `enable --complete-post-kill`."
             )
-        if pg_applied_count != 0:
+        if pg_applied_count != 0 or was_previously_active:
             raise ReceiptGateError(
                 f"REFUSED: --initial-activation blocked because {MIRROR_SCHEMA}.applied_flush_v1 already has "
-                f"{pg_applied_count} row(s) (mirror was previously activated; F4b)"
+                f"{pg_applied_count} row(s) or prior activation history exists (mirror was previously activated; F4b / F1)"
             )
 
     if complete_post_kill and active_pending is None:
@@ -1266,16 +1425,17 @@ def cmd_enable(
             "`pg_mirror_activate.py enable --post-kill` (K1 / SPEC §13-3)"
         )
 
-    # K1 HARD GATE (SPEC §13-3): After ANY kill, operator MUST have run `enable --post-kill` first
-    # (turning on dual_write_read_d1 + marking reload_pending) BEFORE running gap_reload!
-    # Running gap_reload while still in d1_only drops writes between COPY and enable -> REFUSED!
+    # K1 / F1 HARD GATE (SPEC §13-3 / §15-4): After ANY kill (explicit OR implicit KV=d1_only with prior activation),
+    # operator MUST have run `enable --post-kill` first (turning on dual_write_read_d1 + marking reload_pending)
+    # BEFORE running gap_reload! Running gap_reload while still in d1_only drops writes -> REFUSED!
     min_enable_at: dt.datetime | None = None
-    if not allow_initial_activation and (has_explicit_kill or pg_kill_count > 0):
+    if not allow_initial_activation and has_effective_kill:
         if active_pending is None:
             raise ReceiptGateError(
-                "REFUSED: Post-kill recovery MUST follow K1 two-step sequence (SPEC §13-3): "
-                "first run `pg_mirror_activate.py enable --post-kill` to enable dual_write_read_d1 and write "
-                "`reload_pending`, then run `gap_reload_learning.py` under capture, then run "
+                "REFUSED: Post-kill recovery (including implicit kill where KV=d1_only after prior activation) "
+                "MUST follow SPEC §13-3 / §14-1 / §15-4: first run `pg_mirror_activate.py enable --post-kill` "
+                "to enable dual_write_read_d1 and write `reload_pending`, wait >= 65s+15m for `quiesce-check`, "
+                "run `gap_reload_learning.py --post-kill --quiesce-receipt ...` under capture, then run "
                 "`pg_mirror_activate.py enable --complete-post-kill` (running gap_reload while in d1_only drops writes)."
             )
         if parsed_kv["effective_mode"] != MODE_DUAL_WRITE:
@@ -1308,7 +1468,7 @@ def cmd_enable(
     verified = _validate_receipt_payload(
         receipt_obj,
         expected_tables=req_tables,
-        has_prior_kill=(has_explicit_kill or pg_kill_count > 0),
+        has_prior_kill=has_effective_kill,
         last_kill_at=last_kill_at,
         allow_initial_activation=allow_initial_activation,
         pg_receipts_by_run_id=pg_receipts_map,
@@ -1403,6 +1563,14 @@ def cmd_enable(
     rb = parse_routing_value(kv.get_json(ROUTING_KV_KEY))
     if not rb["valid"] or rb["effective_mode"] != MODE_DUAL_WRITE:
         raise ActivateError(f"ENABLE_READBACK_FAIL: expected {MODE_DUAL_WRITE!r}, got {rb!r}")
+
+    # F1 (SPEC §15-4): Record `__enable__` event in PG so future manual KV=d1_only flips are detected even with 0 flushes.
+    _pg_record_enable_event(
+        pg_dsn,
+        enabled_at=now_iso,
+        release_ref=sha,
+        initial_activation=allow_initial_activation,
+    )
 
     if ledger is not None:
         ledger.append_event(

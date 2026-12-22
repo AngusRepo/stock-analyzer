@@ -123,18 +123,16 @@ def test_dead_default_artifact_path_removed_from_both_resolvers():
     assert not hasattr(modal_resolver, "_default_artifact_path")
 
 
-def test_stage1_leaves_path_builders_unchanged():
-    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM"] == "joblib"
-    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["ExtraTrees"] == "joblib"
-    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM_MKT0"] == "joblib"
-    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM_NOETF"] == "joblib"
-    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["ExtraTrees_MKT9"] == "joblib"
-    assert registry.model_artifact_path("LightGBM", "v1") == "universal/lightgbm/v1.joblib"
-    assert registry.model_artifact_path("ExtraTrees", "v1") == "universal/extratrees/v1.joblib"
-    assert controller_resolver.ARTIFACT_EXTENSIONS["LightGBM"] == "joblib"
-    assert controller_resolver.ARTIFACT_EXTENSIONS["ExtraTrees"] == "joblib"
-    assert modal_resolver.ARTIFACT_EXTENSIONS["LightGBM"] == "joblib"
-    assert modal_resolver.ARTIFACT_EXTENSIONS["ExtraTrees"] == "joblib"
+def test_stage2_path_builders_emit_no_pickle_tree_extensions():
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM"] == "txt"
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["ExtraTrees"] == "npz"
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["XGBoost"] == "joblib"
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM_MKT0"] == "txt"
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["LightGBM_NOETF"] == "txt"
+    assert registry.PRODUCTION_ARTIFACT_EXTENSIONS["ExtraTrees_MKT9"] == "npz"
+    assert registry.model_artifact_path("LightGBM", "v1") == "universal/lightgbm/v1.txt"
+    assert registry.model_artifact_path("ExtraTrees", "v1") == "universal/extratrees/v1.npz"
+    assert registry.model_artifact_path("XGBoost", "v1") == "universal/xgboost/v1.joblib"
 
 
 @pytest.mark.parametrize("model_name", sorted(EXPECTED_ALLOWED))

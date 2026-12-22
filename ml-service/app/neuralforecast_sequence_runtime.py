@@ -804,10 +804,9 @@ def _train_dense_purged_oof(
         )
         # Content addressing makes research recovery possible without overwriting
         # any serving model or a previously completed fold.
-        with tempfile.TemporaryDirectory(prefix="nf_oof_replay_") as tmp:
-            model_dir = Path(tmp) / "model"
-            nf.save(path=str(model_dir), overwrite=True, save_dataset=False)
-            raw_model = _zip_dir(model_dir)
+        from .nf_artifact_safe import serialize_nf_safetensors_zip
+
+        raw_model = serialize_nf_safetensors_zip(nf)
         model_checksum = hashlib.sha256(raw_model).hexdigest()
         model_path = f"{fold_prefix}/{out_name.lower()}.{model_checksum}.zip"
         model_blob = bucket.blob(model_path)
@@ -1262,11 +1261,10 @@ def _unzip_bytes(raw: bytes, path: Path) -> None:
 
 
 def _save_nf_artifact(bucket: Any, nf: Any, *, model_name: str, version: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    from .nf_artifact_safe import serialize_nf_safetensors_zip
+
     cfg = _require_model(model_name)
-    with tempfile.TemporaryDirectory(prefix=f"nf_{model_name.lower()}_") as tmp:
-        model_dir = Path(tmp) / "model"
-        nf.save(path=str(model_dir), overwrite=True, save_dataset=False)
-        raw = _zip_dir(model_dir)
+    raw = serialize_nf_safetensors_zip(nf)
     artifact_path = f"{cfg['gcs_prefix']}/{version}.zip"
     metadata_path = f"{cfg['gcs_prefix']}/metadata_{version}.json"
     checksum = "sha256:" + hashlib.sha256(raw).hexdigest()

@@ -15,6 +15,11 @@ from .oof_lineage import OOF_PREDICTION_SCHEMA_VERSION, OOF_TARGET_SEMANTIC_VERS
 
 
 TREE_MODELS = {"XGBoost", "ExtraTrees", "LightGBM"}
+_TREE_RECOVERY_EXTENSIONS: dict[str, tuple[str, ...]] = {
+    "LightGBM": ("txt", "joblib"),
+    "ExtraTrees": ("npz", "joblib"),
+    "XGBoost": ("joblib",),
+}
 SEQUENCE_MODELS = {"PatchTST", "iTransformer"}
 OOF_FOLD_MODEL_EVIDENCE_SCHEMA_VERSION = "active8-oof-fold-model-evidence-v1"
 MODEL_SLUGS = {
@@ -197,7 +202,20 @@ def _verify_model_source(
         raise ValueError(f"oof_artifact_recovery_target_semantic_mismatch:{model_name}")
 
     if model_name in TREE_MODELS:
-        artifact_path = f"{prep_prefix}/frozen_models/{slug}/{version}.joblib"
+        allowed_paths = tuple(
+            f"{prep_prefix}/frozen_models/{slug}/{version}.{ext}"
+            for ext in _TREE_RECOVERY_EXTENSIONS[model_name]
+        )
+        declared_path = str(metadata.get("artifact_path") or "").strip()
+        if declared_path:
+            if declared_path not in allowed_paths:
+                raise ValueError(f"oof_artifact_recovery_model_source_reference_invalid:{model_name}")
+            artifact_path = declared_path
+        else:
+            artifact_path = next(
+                (candidate for candidate in allowed_paths if bucket.blob(candidate).exists()),
+                allowed_paths[0],
+            )
         expected_checksum = _normalize_sha256(metadata.get("artifact_checksum"))
     else:
         artifact_path = str(metadata.get("artifact_path") or "")

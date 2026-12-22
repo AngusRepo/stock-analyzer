@@ -97,9 +97,9 @@ ArtifactState = Literal[
 ]
 
 PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
-    "LightGBM": "joblib",
+    "LightGBM": "txt",
     "XGBoost": "joblib",
-    "ExtraTrees": "joblib",
+    "ExtraTrees": "npz",
     "TabM": "pt",
     "GNN": "pt",
     "DLinear": "pt",
@@ -117,8 +117,8 @@ from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
 MARKET_CHALLENGER_ARTIFACT_NAMES = frozenset(_CHALLENGER_BASE)
 PRODUCTION_ARTIFACT_EXTENSIONS.update({
     alias: PRODUCTION_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
-# C13 Stage 1 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
-# extensions for tree families while PRODUCTION_ARTIFACT_EXTENSIONS / model_artifact_path stay unchanged.
+# C13 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
+# extensions for tree families while path builders emit the zero-pickle formats.
 ALLOWED_ARTIFACT_EXTENSIONS: dict[str, frozenset[str]] = {
     model: frozenset({ext}) for model, ext in PRODUCTION_ARTIFACT_EXTENSIONS.items()
 }

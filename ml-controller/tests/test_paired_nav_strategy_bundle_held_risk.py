@@ -18,6 +18,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +29,7 @@ from services import (
     l4_distribution_context,
     l4_opb_arm_replay,
     l4_risk_history,
+    paired_nav_cold,
     paired_nav_collection,
     paired_nav_execution_environment,
     paired_nav_native_holdings,
@@ -53,11 +56,14 @@ from test_l4_held_risk_load_failure import (
     _plan,
     _raise,
 )
+from test_paired_nav_cold import Objects as ColdObjectsStub
 from test_paired_nav_journal import DB
 
-# Recorded from unmodified origin/main (1f00f1fdd) on the deterministic fixture below
-# with strategy_bundle_account['observed_at'] normalized to 'FIXED_OBSERVED_AT'.
-MAIN_GOLDEN_SHA256 = '0dfbeeb882f4681692680979107f3da0197903a12b5fe5f878b2beaf651eb656'
+# Recorded from unmodified origin/main (4a5f99bcf) on the deterministic fixture below
+# with strategy_bundle_account['observed_at'] normalized to 'FIXED_OBSERVED_AT' and
+# source-hash metadata (source_identity, content_checksum) stripped from
+# strategy_bundle_risk_context so unrelated allocator edits do not break this golden.
+MAIN_GOLDEN_SHA256 = '163f4eaeab6560d00a516615340a881701a5ab18bcbd05f487e5d29f9afa5d81'
 OVERLOADED = "D1 request unsuccessful: [{'message': 'D1 DB is overloaded. Requests queued for too long.'}]"
 NETWORK_ERR = 'D1 request failed: network error: ConnectTimeout https://api.example'
 CANDIDATE_CHECKSUM = 'a' * 64
@@ -130,6 +136,9 @@ def _call_capture(*, formal_risk_context=None):
 def _normalized_digest(result):
     normalized = deepcopy(result)
     normalized['strategy_bundle_account']['observed_at'] = 'FIXED_OBSERVED_AT'
+    risk_ctx = normalized['strategy_bundle_risk_context']
+    risk_ctx.pop('source_identity', None)
+    risk_ctx.pop('content_checksum', None)
     raw = json.dumps(normalized, sort_keys=True, separators=(',', ':'))
     return hashlib.sha256(raw.encode('utf-8')).hexdigest()
 
@@ -167,13 +176,23 @@ def test_capture_strategy_context_d1_normal_matches_main_golden(monkeypatch):
     (NETWORK_ERR, 'network_error'),
 ])
 def test_capture_strategy_context_degrades_on_transient_d1_error_with_identical_plan(
-    monkeypatch, message, code
+    monkeypatch, caplog, message, code
 ):
     _stub_bundle_sources(monkeypatch)
     ok = _call_capture()
 
     _stub_bundle_sources(monkeypatch, core=_raise(RuntimeError(message)))
-    degraded = _call_capture()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger='services.l4_held_risk_degrade'):
+        degraded = _call_capture()
+
+    warnings = [
+        record for record in caplog.records
+        if record.name == 'services.l4_held_risk_degrade' and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].getMessage() == f'[Pipeline V2] l4_held_risk_d1_load_failed held_symbols=1 error={code}'
+    assert 'api.example' not in warnings[0].getMessage() and 'SELECT' not in warnings[0].getMessage()
 
     held = degraded['strategy_bundle_risk_context']['held_payloads']
     assert held == [{
@@ -417,6 +436,14 @@ def _run_node_recommend_e2e(monkeypatch, *, core, with_bundle):
         'l3_candidate_selection': _selection() if with_bundle else {'candidates': []},
     }
     db = DB(legacy_assessments=False)
+    repo_root = Path(__file__).resolve().parents[2]
+    cold_migration = repo_root / 'worker/domain-migrations/learning/0048_paired_nav_cold_storage.sql'
+    if cold_migration.exists():
+        db.conn.executescript(cold_migration.read_text(encoding='utf-8'))
+    paper_migration = repo_root / 'worker/domain-migrations/paper/0016_premarket_serving_authority.sql'
+    if paper_migration.exists():
+        db.conn.executescript(paper_migration.read_text(encoding='utf-8'))
+    cold_objects = ColdObjectsStub()
 
     monkeypatch.setattr(
         graph,
@@ -474,11 +501,10 @@ def _run_node_recommend_e2e(monkeypatch, *, core, with_bundle):
         'capture_pipeline_execution_environment',
         lambda **kw: _valid_execution_environment(),
     )
-    monkeypatch.setattr(
-        graph,
-        'LEARNING_D1_CLIENT',
-        SimpleNamespace(query=db.query, batch_execute=db.writer),
-    )
+    monkeypatch.setattr(paired_nav_cold, 'production_store', lambda: cold_objects)
+    d1_stub = SimpleNamespace(query=db.query, batch_execute=db.writer)
+    monkeypatch.setattr(graph, 'LEARNING_D1_CLIENT', d1_stub)
+    monkeypatch.setattr(graph, 'PAPER_D1_CLIENT', d1_stub)
 
     bundle_calls = []
 
@@ -493,12 +519,13 @@ def _run_node_recommend_e2e(monkeypatch, *, core, with_bundle):
     )
 
     result = asyncio.run(graph.node_recommend(state))
-    return result, db, bundle_calls
+    frozen = read_snapshot(db.query, result['paired_nav_collection']['snapshot_id'])['payload']['content']
+    return result, frozen, bundle_calls
 
 
 def test_node_recommend_e2e_with_strategy_bundle_degrades_without_seal_failure(monkeypatch):
-    ok, db_ok, calls_ok = _run_node_recommend_e2e(monkeypatch, core=None, with_bundle=True)
-    failed, db_failed, calls_failed = _run_node_recommend_e2e(
+    ok, frozen_ok, calls_ok = _run_node_recommend_e2e(monkeypatch, core=None, with_bundle=True)
+    failed, frozen_failed, calls_failed = _run_node_recommend_e2e(
         monkeypatch, core=_raise(RuntimeError(TRANSIENT)), with_bundle=True
     )
 
@@ -516,8 +543,6 @@ def test_node_recommend_e2e_with_strategy_bundle_degrades_without_seal_failure(m
         ok['l4_pending_plan'], sort_keys=True
     )
 
-    frozen_failed = read_snapshot(db_failed.query, failed['paired_nav_collection']['snapshot_id'])['payload']['content']
-    frozen_ok = read_snapshot(db_ok.query, ok['paired_nav_collection']['snapshot_id'])['payload']['content']
     assert frozen_failed['strategy_bundle_risk_context']['held_payloads'][0]['load_error'] == 'http_503'
     assert frozen_failed['strategy_bundle_risk_context']['return_history'] == (
         frozen_ok['strategy_bundle_risk_context']['return_history']

@@ -736,8 +736,113 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
             "pg_ls_dir",
             "pg_terminate_backend",
             "json_patch",
+            "round",
         ):
             self.assertNotIn(dangerous, ALLOWED_FUNCTIONS)
+
+    def test_f7_f8_f9_semantic_parity_and_fail_closed_guards(self) -> None:
+        # F7 (SPEC §14-4): ROUND (1-arg and 2-arg) must return unsupported with table populated
+        for rsql, rparams in (
+            ("UPDATE strategy_label_matrix_v4 SET challenger_affinity = ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3) WHERE signal_date = ?", [75.0, "2026-12-20"]),
+            ("UPDATE model_accuracy SET accuracy = ROUND(accuracy) WHERE id = ?", [1]),
+        ):
+            r = translate_dml(rsql, rparams, schema=self.schema)
+            self.assertEqual(r.status, "unsupported")
+            self.assertEqual(r.reason, "function_not_whitelisted")
+            self.assertIsNotNone(r.table)
+            self.assertEqual(r.tables, (r.table,))
+
+        # F8: Non-integral float bound to BIGINT INSERT/UPDATE/WHERE fails closed; integral float (2.0) allowed
+        for bad_val in (1.5, 2.5, 0.4, "1.5"):
+            r_ins = translate_dml(
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_is_window_dress, created_at) VALUES (?, ?, ?, ?, ?)",
+                ["2026-12-20", "2330", "bull", bad_val, "2026-12-20 00:00:00"],
+                schema=self.schema,
+            )
+            self.assertEqual(r_ins.status, "unsupported", f"Non-integral {bad_val!r} slipped into BIGINT INSERT")
+            self.assertEqual(r_ins.reason, "non_integral_for_bigint")
+            self.assertEqual(r_ins.table, "persona_opinions")
+
+            r_cmp = translate_dml(
+                "DELETE FROM persona_opinions WHERE trust_is_window_dress > ?",
+                [bad_val],
+                schema=self.schema,
+            )
+            self.assertEqual(r_cmp.status, "unsupported", f"Non-integral {bad_val!r} slipped into BIGINT WHERE")
+            self.assertEqual(r_cmp.reason, "non_integral_for_bigint")
+            self.assertEqual(r_cmp.table, "persona_opinions")
+
+        r_int_ok = translate_dml(
+            "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_is_window_dress, created_at) VALUES (?, ?, ?, ?, ?)",
+            ["2026-12-20", "2330", "bull", 2.0, "2026-12-20 00:00:00"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_int_ok.status, "ok")
+        self.assertEqual(r_int_ok.statements[0].params[3], 2)
+
+        # F8 arithmetic: CAST(... AS INTEGER) * float_param binds DOUBLE PRECISION (never forced to BIGINT)
+        r_mul = translate_dml(
+            "UPDATE persona_opinions SET trust_strength = CAST(trust_reason AS INTEGER) * ? WHERE date = ? AND symbol = ?",
+            [0.25, "2026-12-20", "2330"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_mul.status, "ok")
+        self.assertIn("$1::double precision", r_mul.statements[0].sql)
+        self.assertEqual(r_mul.statements[0].params[0], 0.25)
+
+        # F9: All 5 semantic divergence guards
+        r_asc = translate_dml(
+            "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) "
+            "SELECT 'a', 'learning', trust_signal, created_at FROM persona_opinions ORDER BY trust_strength ASC LIMIT 1",
+            [],
+            schema=self.schema,
+        )
+        self.assertEqual(r_asc.status, "ok")
+        self.assertIn("ORDER BY trust_strength ASC NULLS FIRST", r_asc.statements[0].sql)
+
+        r_desc = translate_dml(
+            "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) "
+            "SELECT 'b', 'learning', trust_signal, created_at FROM persona_opinions ORDER BY trust_strength DESC LIMIT 1",
+            [],
+            schema=self.schema,
+        )
+        self.assertEqual(r_desc.status, "ok")
+        self.assertIn("ORDER BY trust_strength DESC NULLS LAST", r_desc.statements[0].sql)
+
+        for mod in ("+1 month", "-1 month", "+2 months", "+1 year", "-1 years"):
+            rm = translate_dml(
+                f"INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '{mod}'), ?)",
+                ["p", "learning", "2026-12-20"],
+                schema=self.schema,
+            )
+            self.assertEqual(rm.status, "unsupported", f"Modifier {mod} must be unsupported")
+            self.assertEqual(rm.reason, "unsupported_datetime_modifier")
+
+        r_cat = translate_dml(
+            "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, 1 + 2 || '5', ?)",
+            ["p", "learning", "2026-12-20"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_cat.status, "unsupported")
+        self.assertEqual(r_cat.reason, "text_in_numeric_arithmetic")
+
+        for sci in (1e16, -1e16, 1e-5):
+            rs = translate_dml(
+                "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+                ["p", "learning", sci, "2026-12-20"],
+                schema=self.schema,
+            )
+            self.assertEqual(rs.status, "unsupported", f"Scientific float {sci} for TEXT must be unsupported")
+            self.assertEqual(rs.reason, "scientific_float_for_text")
+
+        r_bool = translate_dml(
+            "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, (1=1), ?)",
+            ["p", "learning", "2026-12-20"],
+            schema=self.schema,
+        )
+        self.assertEqual(r_bool.status, "ok")
+        self.assertIn("'1'::text", r_bool.statements[0].sql)
+        self.assertIn("'0'::text", r_bool.statements[0].sql)
 
 
 @pytest.mark.live_pg
@@ -1094,3 +1199,27 @@ class TestPgMirrorTranslateLivePg(unittest.TestCase):
         self.assertEqual(len(pg_pred), 1)
         self.assertEqual(len(pg_cold), 1)
         self.assertEqual(pg_rec[0]["row_count"], 1)
+
+    def test_10_f8_f9_dual_run_parity_pg16(self) -> None:
+        """F8 + F9 live PG16 dual-run assertions: CAST(... AS INTEGER) * 0.25 -> 2.5,
+        ORDER BY nullable ASC NULLS FIRST / DESC NULLS LAST, and boolean -> TEXT '1'/'0'/NULL."""
+        c_mul = next(c for c in self.corpus["cases"] if c["id"] == "f8_mul_cast_int_by_float_param_parity")
+        s_mul, p_mul = self._run_dual_case(c_mul)
+        _assert_rows_parity(self, c_mul["id"], s_mul, p_mul, [])
+        self.assertAlmostEqual(p_mul[0]["trust_strength"], 2.5)
+
+        c_asc = next(c for c in self.corpus["cases"] if c["id"] == "f9_order_by_nullable_asc_limit_1")
+        s_asc, p_asc = self._run_dual_case(c_asc)
+        _assert_rows_parity(self, c_asc["id"], s_asc, p_asc, [])
+        self.assertEqual(p_asc[0]["payload"], "b_null")
+
+        c_desc = next(c for c in self.corpus["cases"] if c["id"] == "f9_order_by_nullable_desc_limit_1")
+        s_desc, p_desc = self._run_dual_case(c_desc)
+        _assert_rows_parity(self, c_desc["id"], s_desc, p_desc, [])
+        self.assertEqual(p_desc[0]["payload"], "a_nonnull")
+
+        c_bool = next(c for c in self.corpus["cases"] if c["id"] == "f9_boolean_expr_to_text_parity")
+        s_bool, p_bool = self._run_dual_case(c_bool)
+        _assert_rows_parity(self, c_bool["id"], s_bool, p_bool, [])
+        by_sym = {r["symbol"]: r["trust_reason"] for r in p_bool}
+        self.assertEqual(by_sym, {"b-true": "1", "b-false": "0", "b-null": None})

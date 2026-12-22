@@ -1,7 +1,7 @@
 {
   "schema_version": "stockvision-pg-mirror-corpus-v1",
   "target_schema": "learning",
-  "case_count": 91,
+  "case_count": 102,
   "cases": [
     {
       "id": "a3_or_ignore_conflict_noop",
@@ -873,9 +873,9 @@
       ]
     },
     {
-      "id": "a8_ifnull_scalar_max_min_round_cast",
+      "id": "a8_ifnull_scalar_max_min_cast",
       "category": "a8_types",
-      "description": "A8: IFNULL->COALESCE, scalar MAX/MIN->GREATEST/LEAST, ROUND(..., 3), CAST(... AS REAL)",
+      "description": "A8: IFNULL->COALESCE, scalar MAX/MIN->GREATEST/LEAST, CAST(... AS REAL) (F7: ROUND removed)",
       "setup_sqlite_sql": [
         {
           "sql": "INSERT INTO model_accuracy (id, stock_id, model_name, period, total_count, correct_count, accuracy, avg_price_error, last_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -892,7 +892,7 @@
           ]
         }
       ],
-      "input_sql": "UPDATE model_accuracy SET accuracy = ROUND(MIN(1.0, MAX(0.0, CAST(correct_count AS REAL) / IFNULL(total_count, 1) * ?)), 3), avg_price_error = IFNULL(avg_price_error, ?) WHERE id = ?",
+      "input_sql": "UPDATE model_accuracy SET accuracy = MIN(1.0, MAX(0.0, CAST(correct_count AS REAL) / IFNULL(total_count, 1) * ?)), avg_price_error = IFNULL(avg_price_error, ?) WHERE id = ?",
       "input_params": [
         1.1111,
         0.05,
@@ -909,7 +909,7 @@
       "expected_injected_identity": false,
       "expected_pg_statements": [
         {
-          "sql": "UPDATE learning.model_accuracy SET accuracy = ROUND(((CASE WHEN ((CASE WHEN (((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision) IS NULL) THEN NULL ELSE GREATEST(0.0, ((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision)) END) IS NULL) THEN NULL ELSE LEAST(1.0, (CASE WHEN (((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision) IS NULL) THEN NULL ELSE GREATEST(0.0, ((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision)) END)) END))::numeric, (3)::integer)::double precision, avg_price_error = COALESCE(avg_price_error, $2::double precision) WHERE id = $3::bigint",
+          "sql": "UPDATE learning.model_accuracy SET accuracy = (CASE WHEN ((CASE WHEN (((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision) IS NULL) THEN NULL ELSE GREATEST(0.0, ((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision)) END) IS NULL) THEN NULL ELSE LEAST(1.0, (CASE WHEN (((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision) IS NULL) THEN NULL ELSE GREATEST(0.0, ((CAST(correct_count AS DOUBLE PRECISION) / COALESCE(total_count, 1)) * $1::double precision)) END)) END), avg_price_error = COALESCE(avg_price_error, $2::double precision) WHERE id = $3::bigint",
           "params": [
             1.1111,
             0.05,
@@ -930,7 +930,7 @@
           "period": "2026-12",
           "total_count": 10,
           "correct_count": 7,
-          "accuracy": 0.778,
+          "accuracy": 0.77777,
           "avg_price_error": 0.05,
           "last_updated": "2026-12-20 00:00:00",
           "accuracy_in_low_risk": null,
@@ -945,6 +945,270 @@
           "hit_target_rate": null,
           "hit_stop_rate": null,
           "expectancy": null
+        }
+      ]
+    },
+    {
+      "id": "f8_mul_cast_int_by_float_param_parity",
+      "category": "a8_types",
+      "description": "F8: CAST(text_col AS INTEGER) * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, trust_reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-20",
+            "2330",
+            "bull",
+            0.0,
+            "10",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "UPDATE persona_opinions SET trust_strength = CAST(trust_reason AS INTEGER) * ? WHERE date = ? AND symbol = ?",
+      "input_params": [
+        0.25,
+        "2026-12-20",
+        "2330"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "UPDATE learning.persona_opinions SET trust_strength = (trunc((trust_reason)::numeric)::bigint * $1::double precision) WHERE (date = $2::text AND symbol = $3::text)",
+          "params": [
+            0.25,
+            "2026-12-20",
+            "2330"
+          ]
+        }
+      ],
+      "verify_table": "persona_opinions",
+      "verify_order_by": [
+        "date",
+        "symbol"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "date": "2026-12-20",
+          "symbol": "2330",
+          "trust_signal": "bull",
+          "trust_strength": 2.5,
+          "trust_reason": "10",
+          "trust_is_window_dress": 0,
+          "retail_signal": null,
+          "retail_strength": null,
+          "retail_reason": null,
+          "created_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "f9_order_by_nullable_asc_limit_1",
+      "category": "a8_types",
+      "description": "F9: ORDER BY nullable col ASC emits NULLS FIRST so SQLite and PG16 both pick the NULL row",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, created_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-20",
+            "2330",
+            "a_nonnull",
+            0.1,
+            "2026-12-20 00:00:00",
+            "2026-12-20",
+            "2317",
+            "b_null",
+            null,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'ord-asc', 'learning', trust_signal, created_at FROM persona_opinions ORDER BY trust_strength ASC LIMIT 1",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [
+        "persona_opinions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'ord-asc', 'learning', trust_signal, created_at FROM learning.persona_opinions ORDER BY trust_strength ASC NULLS FIRST LIMIT 1",
+          "params": []
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "ord-asc",
+          "domain": "learning",
+          "payload": "b_null",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "f9_order_by_nullable_desc_limit_1",
+      "category": "a8_types",
+      "description": "F9: ORDER BY nullable col DESC emits NULLS LAST so SQLite and PG16 both pick the max non-NULL row",
+      "setup_sqlite_sql": [
+        {
+          "sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_strength, created_at) VALUES (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)",
+          "params": [
+            "2026-12-20",
+            "2330",
+            "a_nonnull",
+            0.9,
+            "2026-12-20 00:00:00",
+            "2026-12-20",
+            "2317",
+            "b_null",
+            null,
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'ord-desc', 'learning', trust_signal, created_at FROM persona_opinions ORDER BY trust_strength DESC LIMIT 1",
+      "input_params": [],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [
+        "persona_opinions"
+      ],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'ord-desc', 'learning', trust_signal, created_at FROM learning.persona_opinions ORDER BY trust_strength DESC NULLS LAST LIMIT 1",
+          "params": []
+        }
+      ],
+      "verify_table": "data_domain_cutover_probe_canary",
+      "verify_order_by": [
+        "probe_id"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "probe_id": "ord-desc",
+          "domain": "learning",
+          "payload": "a_nonnull",
+          "updated_at": "2026-12-20 00:00:00"
+        }
+      ]
+    },
+    {
+      "id": "f9_boolean_expr_to_text_parity",
+      "category": "a8_types",
+      "description": "F9: Boolean expressions written to nullable TEXT columns yield '1'/'0'/NULL matching SQLite (not PG 'true'/'false')",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_reason, created_at) VALUES (?, ?, ?, (1=1), ?), (?, ?, ?, (1=2), ?), (?, ?, ?, (NULL=1), ?)",
+      "input_params": [
+        "2026-12-20",
+        "b-true",
+        "bull",
+        "2026-12-20 00:00:00",
+        "2026-12-20",
+        "b-false",
+        "bull",
+        "2026-12-20 00:00:00",
+        "2026-12-20",
+        "b-null",
+        "bull",
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "ok",
+      "expected_reason": null,
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [
+        {
+          "sql": "INSERT INTO learning.persona_opinions (date, symbol, trust_signal, trust_reason, created_at) VALUES ($1::text, $2::text, $3::text, (CASE WHEN ((1 = 1)) IS NULL THEN NULL WHEN (1 = 1) THEN '1'::text ELSE '0'::text END), $4::text), ($5::text, $6::text, $7::text, (CASE WHEN ((1 = 2)) IS NULL THEN NULL WHEN (1 = 2) THEN '1'::text ELSE '0'::text END), $8::text), ($9::text, $10::text, $11::text, (CASE WHEN ((NULL = 1)) IS NULL THEN NULL WHEN (NULL = 1) THEN '1'::text ELSE '0'::text END), $12::text)",
+          "params": [
+            "2026-12-20",
+            "b-true",
+            "bull",
+            "2026-12-20 00:00:00",
+            "2026-12-20",
+            "b-false",
+            "bull",
+            "2026-12-20 00:00:00",
+            "2026-12-20",
+            "b-null",
+            "bull",
+            "2026-12-20 00:00:00"
+          ]
+        }
+      ],
+      "verify_table": "persona_opinions",
+      "verify_order_by": [
+        "date",
+        "symbol"
+      ],
+      "clock_columns": [],
+      "expected_rows": [
+        {
+          "date": "2026-12-20",
+          "symbol": "b-false",
+          "trust_signal": "bull",
+          "trust_strength": null,
+          "trust_reason": "0",
+          "trust_is_window_dress": 0,
+          "retail_signal": null,
+          "retail_strength": null,
+          "retail_reason": null,
+          "created_at": "2026-12-20 00:00:00"
+        },
+        {
+          "date": "2026-12-20",
+          "symbol": "b-null",
+          "trust_signal": "bull",
+          "trust_strength": null,
+          "trust_reason": null,
+          "trust_is_window_dress": 0,
+          "retail_signal": null,
+          "retail_strength": null,
+          "retail_reason": null,
+          "created_at": "2026-12-20 00:00:00"
+        },
+        {
+          "date": "2026-12-20",
+          "symbol": "b-true",
+          "trust_signal": "bull",
+          "trust_strength": null,
+          "trust_reason": "1",
+          "trust_is_window_dress": 0,
+          "retail_signal": null,
+          "retail_strength": null,
+          "retail_reason": null,
+          "created_at": "2026-12-20 00:00:00"
         }
       ]
     },
@@ -5006,6 +5270,188 @@
       "expected_table": "predictions",
       "expected_tables": [
         "predictions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f7_round_strategy_label_matrix_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (function_not_whitelisted)",
+      "setup_sqlite_sql": [],
+      "input_sql": "UPDATE strategy_label_matrix_v4 SET challenger_affinity = ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3) WHERE signal_date = ?",
+      "input_params": [
+        75.0,
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "function_not_whitelisted",
+      "expected_table": "strategy_label_matrix_v4",
+      "expected_tables": [
+        "strategy_label_matrix_v4"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f8_insert_non_integral_float_to_bigint_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_integral_for_bigint)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_is_window_dress, created_at) VALUES (?, ?, ?, ?, ?)",
+      "input_params": [
+        "2026-12-20",
+        "2330",
+        "bull",
+        1.5,
+        "2026-12-20 00:00:00"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_integral_for_bigint",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f8_compare_non_integral_float_to_bigint_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (non_integral_for_bigint)",
+      "setup_sqlite_sql": [],
+      "input_sql": "DELETE FROM persona_opinions WHERE trust_is_window_dress > ?",
+      "input_params": [
+        1.5
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "non_integral_for_bigint",
+      "expected_table": "persona_opinions",
+      "expected_tables": [
+        "persona_opinions"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f9_date_month_modifier_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_modifier)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '+1 month'), ?)",
+      "input_params": [
+        "p-m1",
+        "learning",
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f9_date_year_modifier_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (unsupported_datetime_modifier)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '-1 year'), ?)",
+      "input_params": [
+        "p-y1",
+        "learning",
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "unsupported_datetime_modifier",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f9_concat_plus_precedence_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (text_in_numeric_arithmetic)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, 1 + 2 || '5', ?)",
+      "input_params": [
+        "p-c1",
+        "learning",
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "text_in_numeric_arithmetic",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
+      ],
+      "expected_read_tables": [],
+      "expected_injected_identity": false,
+      "expected_pg_statements": [],
+      "verify_table": null,
+      "verify_order_by": [],
+      "clock_columns": [],
+      "expected_rows": null
+    },
+    {
+      "id": "f9_scientific_float_to_text_unsupported",
+      "category": "unsupported_syntax",
+      "description": "Unsupported SQL construct fails closed (scientific_float_for_text)",
+      "setup_sqlite_sql": [],
+      "input_sql": "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)",
+      "input_params": [
+        "p-s1",
+        "learning",
+        1e+16,
+        "2026-12-20"
+      ],
+      "d1_meta": null,
+      "expected_status": "unsupported",
+      "expected_reason": "scientific_float_for_text",
+      "expected_table": "data_domain_cutover_probe_canary",
+      "expected_tables": [
+        "data_domain_cutover_probe_canary"
       ],
       "expected_read_tables": [],
       "expected_injected_identity": false,

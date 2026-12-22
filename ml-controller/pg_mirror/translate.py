@@ -96,7 +96,6 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "count",
         "sum",
         "abs",
-        "round",
         "changes",
         "datetime",
         "date",
@@ -137,8 +136,10 @@ _STRFTIME_FORMAT_MAP: dict[str, str] = {
     "%Y-%m-%d": "YYYY-MM-DD",
 }
 
+# F9: Only exact fixed-length units allowed; month/year modifiers diverge between SQLite and PG
+# (e.g. date('2026-01-31', '+1 month') -> SQLite '2026-03-03' vs PG '2026-02-28').
 _INTERVAL_MODIFIER_RE = re.compile(
-    r"^\s*([+-]?\d+)\s+(seconds?|minutes?|hours?|days?|months?|years?)\s*$",
+    r"^\s*([+-]?\d+)\s+(seconds?|minutes?|hours?|days?)\s*$",
     re.IGNORECASE,
 )
 
@@ -553,12 +554,14 @@ def normalize_param(value: Any, pg_type: str | None = None) -> Any:
         if isinstance(value, float):
             if math.isfinite(value) and value.is_integer():
                 return int(value)
-            # Non-integral float bound to BIGINT column: leave as float so PG rejects/surfaces anomaly
-            return value
+            # F8: Never let PG `$n::bigint` silently round non-integral floats (e.g. 1.5 -> 2).
+            raise _UnsupportedSQL("non_integral_for_bigint")
         if isinstance(value, str):
             s = value.strip()
             if _INT_STR_RE.match(s):
                 return int(s)
+            if _FLOAT_STR_RE.match(s):
+                raise _UnsupportedSQL("non_integral_for_bigint")
             return value
         return value
 
@@ -584,7 +587,12 @@ def normalize_param(value: Any, pg_type: str | None = None) -> Any:
         if isinstance(value, float):
             if math.isinf(value):
                 return "Infinity" if value > 0 else "-Infinity"
-            return str(value)
+            rendered = str(value)
+            # F9: SQLite formats large/tiny floats differently from Python/PG scientific notation
+            # (e.g. 1e16 -> SQLite '10000000000000000.0' vs PG '1e+16'). Fail closed.
+            if "e" in rendered or "E" in rendered:
+                raise _UnsupportedSQL("scientific_float_for_text")
+            return rendered
         if isinstance(value, bytes):
             return value.decode("utf-8", errors="strict")
         return str(value)
@@ -858,6 +866,12 @@ class _ParamCollector:
             self._out_params[idx] = normalize_param(self._out_params[idx], pg_type)
             self._out_types[idx] = pg_type
 
+    def slot_value(self, slot: int) -> Any:
+        idx = slot - 1
+        if 0 <= idx < len(self._out_params):
+            return self._out_params[idx]
+        return None
+
     def finalize_check(self) -> tuple[Any, ...]:
         return tuple(self._out_params)
 
@@ -996,7 +1010,12 @@ def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) ->
     if expr.pg_type == "TEXT" and target_pg_type == "DOUBLE PRECISION":
         return f"({expr.sql})::double precision"
     if expr.pg_type == "BOOLEAN" and target_pg_type == "BIGINT":
-        return f"(CASE WHEN {expr.sql} THEN 1::bigint ELSE 0::bigint END)"
+        return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN 1::bigint ELSE 0::bigint END)"
+    if expr.pg_type == "BOOLEAN" and target_pg_type == "TEXT":
+        # F9: SQLite writes boolean expressions like `(1=1)` to TEXT as '1'/'0', whereas PG writes 'true'/'false'.
+        return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN '1'::text ELSE '0'::text END)"
+    if expr.pg_type == "BOOLEAN" and target_pg_type == "DOUBLE PRECISION":
+        return f"(CASE WHEN ({expr.sql}) IS NULL THEN NULL WHEN {expr.sql} THEN 1.0::double precision ELSE 0.0::double precision END)"
     return expr.sql
 
 
@@ -2069,12 +2088,23 @@ class _Parser:
             oitems: list[str] = []
             while True:
                 oexpr = self._parse_expr(select_scope, expected_type=None, in_select=True)
-                direction = ""
+                direction = "ASC"
                 if self._match_kw("ASC"):
-                    direction = " ASC"
+                    direction = "ASC"
                 elif self._match_kw("DESC"):
-                    direction = " DESC"
-                oitems.append(oexpr.sql + direction)
+                    direction = "DESC"
+                if self._match_kw("NULLS"):
+                    if self._match_kw("FIRST"):
+                        nulls_clause = "NULLS FIRST"
+                    elif self._match_kw("LAST"):
+                        nulls_clause = "NULLS LAST"
+                    else:
+                        raise _UnsupportedSQL("unexpected_order_by_nulls")
+                else:
+                    # F9: SQLite treats NULL as smallest (ASC -> NULLS FIRST, DESC -> NULLS LAST),
+                    # whereas PostgreSQL defaults to NULL as largest. Always emit explicit NULLS order.
+                    nulls_clause = "NULLS FIRST" if direction == "ASC" else "NULLS LAST"
+                oitems.append(f"{oexpr.sql} {direction} {nulls_clause}")
                 if not self._match_punc(","):
                     break
             order_sql = " ORDER BY " + ", ".join(oitems)
@@ -2519,33 +2549,91 @@ class _Parser:
             return left.sql, _cast_expr_sql(right, "TEXT", self.params)
         return left.sql, right.sql
 
+    def _infer_arithmetic_param_type(self, expr: _Expr, other_type: str | None) -> str:
+        """Infer PG numeric type for an untyped `?` inside arithmetic (F8).
+
+        Never forces a float bind (e.g. `0.25`) to `BIGINT` just because the sibling operand
+        is `BIGINT` (e.g. `CAST(payload AS INTEGER) * ?`).
+        """
+        assert expr.param_slot is not None
+        val = self.params.slot_value(expr.param_slot)
+        if isinstance(val, float):
+            return "DOUBLE PRECISION"
+        if isinstance(val, str):
+            s = val.strip()
+            if _FLOAT_STR_RE.match(s) and not _INT_STR_RE.match(s):
+                return "DOUBLE PRECISION"
+        if other_type == "DOUBLE PRECISION":
+            return "DOUBLE PRECISION"
+        return "BIGINT"
+
+    def _align_arithmetic_operands(self, left: _Expr, right: _Expr) -> tuple[str, str, str | None, str | None]:
+        """Align operands for numeric arithmetic (+, -, *, /, %, |, &).
+
+        - Rejects TEXT operands (e.g. `1 + 2 || '5'` parsed as `1 + (2 || '5')`, F9) fail-closed.
+        - Infers untyped `?` parameter type from its actual runtime value instead of forcing BIGINT (F8).
+        """
+        if left.pg_type == "TEXT" or right.pg_type == "TEXT":
+            raise _UnsupportedSQL("text_in_numeric_arithmetic", table=self.primary_table)
+        lsql, rsql = left.sql, right.sql
+        ltype, rtype = left.pg_type, right.pg_type
+        if left.is_param and ltype is None:
+            ltype = self._infer_arithmetic_param_type(left, rtype)
+            lsql = _cast_expr_sql(left, ltype, self.params)
+        if right.is_param and rtype is None:
+            rtype = self._infer_arithmetic_param_type(right, ltype)
+            rsql = _cast_expr_sql(right, rtype, self.params)
+        return lsql, rsql, ltype, rtype
+
     def _parse_additive(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
         left = self._parse_multiplicative(scope, expected_type=expected_type, in_select=in_select)
-        while self._peek().kind == "OP" and self._peek().value in ("+", "-", "||", "|", "&"):
+        while self._peek().kind == "OP" and self._peek().value in ("+", "-", "|", "&"):
             op = self._advance().value
-            rhs_expected = "TEXT" if op == "||" else (left.pg_type or expected_type)
-            right = self._parse_multiplicative(scope, expected_type=rhs_expected, in_select=in_select)
-            lsql, rsql = self._align_binary_types(left, right)
-            res_type = "TEXT" if op == "||" else (
+            # F8: Do not force RHS `?` to inherit LHS BIGINT in arithmetic; infer from runtime value
+            right = self._parse_multiplicative(scope, expected_type=None, in_select=in_select)
+            lsql, rsql, ltype, rtype = self._align_arithmetic_operands(left, right)
+            res_type = (
                 "DOUBLE PRECISION"
-                if "DOUBLE PRECISION" in (left.pg_type, right.pg_type)
-                else (left.pg_type or right.pg_type)
+                if "DOUBLE PRECISION" in (ltype, rtype)
+                else (ltype or rtype)
             )
             left = _Expr(sql=f"({lsql} {op} {rsql})", pg_type=res_type)
         return left
 
     def _parse_multiplicative(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
-        left = self._parse_unary(scope, expected_type=expected_type, in_select=in_select)
+        left = self._parse_concat(scope, expected_type=expected_type, in_select=in_select)
         while self._peek().kind == "OP" and self._peek().value in ("*", "/", "%"):
             op = self._advance().value
-            right = self._parse_unary(scope, expected_type=left.pg_type or expected_type, in_select=in_select)
-            lsql, rsql = self._align_binary_types(left, right)
+            # F8: Do not force RHS `?` to inherit LHS BIGINT in arithmetic; infer from runtime value
+            right = self._parse_concat(scope, expected_type=None, in_select=in_select)
+            lsql, rsql, ltype, rtype = self._align_arithmetic_operands(left, right)
             res_type = (
                 "DOUBLE PRECISION"
-                if "DOUBLE PRECISION" in (left.pg_type, right.pg_type)
-                else (left.pg_type or right.pg_type)
+                if "DOUBLE PRECISION" in (ltype, rtype)
+                else (ltype or rtype)
             )
             left = _Expr(sql=f"({lsql} {op} {rsql})", pg_type=res_type)
+        return left
+
+    def _parse_concat(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
+        """F9: SQLite `||` binds tighter than `* / % + -` (higher precedence layer)."""
+        left = self._parse_unary(scope, expected_type=expected_type, in_select=in_select)
+        while self._peek().kind == "OP" and self._peek().value == "||":
+            self._advance()
+            right = self._parse_unary(scope, expected_type="TEXT", in_select=in_select)
+            if left.is_param or left.pg_type == "BOOLEAN":
+                lsql = _cast_expr_sql(left, "TEXT", self.params)
+            elif left.pg_type != "TEXT" and not left.is_null_literal:
+                lsql = f"({left.sql})::text"
+            else:
+                lsql = left.sql
+            if right.is_param or right.pg_type == "BOOLEAN":
+                rsql = _cast_expr_sql(right, "TEXT", self.params)
+            elif right.pg_type != "TEXT" and not right.is_null_literal:
+                rsql = f"({right.sql})::text"
+            else:
+                rsql = right.sql
+            left = _Expr(sql=f"({lsql} || {rsql})", pg_type="TEXT")
         return left
 
     def _parse_unary(self, scope: _Scope, *, expected_type: str | None, in_select: bool) -> _Expr:
@@ -2908,19 +2996,6 @@ class _Parser:
                 raise _UnsupportedSQL("invalid_function_arity")
             dist = "DISTINCT " if distinct_arg else ""
             return _Expr(sql=f"SUM({dist}{args[0].sql})", pg_type=args[0].pg_type or "DOUBLE PRECISION")
-
-        if fn == "round":
-            if len(args) == 1:
-                return _Expr(
-                    sql=f"ROUND(({args[0].sql})::numeric)::double precision",
-                    pg_type="DOUBLE PRECISION",
-                )
-            if len(args) == 2:
-                return _Expr(
-                    sql=f"ROUND(({args[0].sql})::numeric, ({args[1].sql})::integer)::double precision",
-                    pg_type="DOUBLE PRECISION",
-                )
-            raise _UnsupportedSQL("invalid_function_arity")
 
         # Clock / Date / Time functions (SPEC §3.4 & §5 A9)
         if fn == "datetime":

@@ -878,9 +878,9 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
 
     cases.append(
         _build_case(
-            case_id="a8_ifnull_scalar_max_min_round_cast",
+            case_id="a8_ifnull_scalar_max_min_cast",
             category="a8_types",
-            description="A8: IFNULL->COALESCE, scalar MAX/MIN->GREATEST/LEAST, ROUND(..., 3), CAST(... AS REAL)",
+            description="A8: IFNULL->COALESCE, scalar MAX/MIN->GREATEST/LEAST, CAST(... AS REAL) (F7: ROUND removed)",
             setup_sqlite_sql=[
                 {
                     "sql": (
@@ -893,13 +893,123 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
             ],
             input_sql=(
                 "UPDATE model_accuracy "
-                "SET accuracy = ROUND(MIN(1.0, MAX(0.0, CAST(correct_count AS REAL) / IFNULL(total_count, 1) * ?)), 3), "
+                "SET accuracy = MIN(1.0, MAX(0.0, CAST(correct_count AS REAL) / IFNULL(total_count, 1) * ?)), "
                 "avg_price_error = IFNULL(avg_price_error, ?) "
                 "WHERE id = ?"
             ),
             input_params=[1.1111, 0.05, 201],
             verify_table="model_accuracy",
             verify_order_by=["id"],
+            schema=schema,
+        )
+    )
+
+    # F8: CAST(text_col AS INTEGER) * float_param must infer DOUBLE PRECISION for `?` (not BIGINT -> 0)
+    cases.append(
+        _build_case(
+            case_id="f8_mul_cast_int_by_float_param_parity",
+            category="a8_types",
+            description="F8: CAST(text_col AS INTEGER) * ? with float 0.25 binds $n::double precision so SQLite and PG16 both yield 2.5",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO persona_opinions "
+                        "(date, symbol, trust_signal, trust_strength, trust_reason, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)"
+                    ),
+                    "params": ["2026-12-20", "2330", "bull", 0.0, "10", "2026-12-20 00:00:00"],
+                }
+            ],
+            input_sql=(
+                "UPDATE persona_opinions "
+                "SET trust_strength = CAST(trust_reason AS INTEGER) * ? "
+                "WHERE date = ? AND symbol = ?"
+            ),
+            input_params=[0.25, "2026-12-20", "2330"],
+            verify_table="persona_opinions",
+            verify_order_by=["date", "symbol"],
+            schema=schema,
+        )
+    )
+
+    # F9: ORDER BY nullable column ASC LIMIT 1 (NULLS FIRST) & DESC LIMIT 1 (NULLS LAST)
+    cases.append(
+        _build_case(
+            case_id="f9_order_by_nullable_asc_limit_1",
+            category="a8_types",
+            description="F9: ORDER BY nullable col ASC emits NULLS FIRST so SQLite and PG16 both pick the NULL row",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO persona_opinions "
+                        "(date, symbol, trust_signal, trust_strength, created_at) VALUES "
+                        "(?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        "2026-12-20", "2330", "a_nonnull", 0.1, "2026-12-20 00:00:00",
+                        "2026-12-20", "2317", "b_null", None, "2026-12-20 00:00:00",
+                    ],
+                }
+            ],
+            input_sql=(
+                "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) "
+                "SELECT 'ord-asc', 'learning', trust_signal, created_at "
+                "FROM persona_opinions ORDER BY trust_strength ASC LIMIT 1"
+            ),
+            input_params=[],
+            verify_table="data_domain_cutover_probe_canary",
+            verify_order_by=["probe_id"],
+            schema=schema,
+        )
+    )
+
+    cases.append(
+        _build_case(
+            case_id="f9_order_by_nullable_desc_limit_1",
+            category="a8_types",
+            description="F9: ORDER BY nullable col DESC emits NULLS LAST so SQLite and PG16 both pick the max non-NULL row",
+            setup_sqlite_sql=[
+                {
+                    "sql": (
+                        "INSERT INTO persona_opinions "
+                        "(date, symbol, trust_signal, trust_strength, created_at) VALUES "
+                        "(?, ?, ?, ?, ?), (?, ?, ?, ?, ?)"
+                    ),
+                    "params": [
+                        "2026-12-20", "2330", "a_nonnull", 0.9, "2026-12-20 00:00:00",
+                        "2026-12-20", "2317", "b_null", None, "2026-12-20 00:00:00",
+                    ],
+                }
+            ],
+            input_sql=(
+                "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) "
+                "SELECT 'ord-desc', 'learning', trust_signal, created_at "
+                "FROM persona_opinions ORDER BY trust_strength DESC LIMIT 1"
+            ),
+            input_params=[],
+            verify_table="data_domain_cutover_probe_canary",
+            verify_order_by=["probe_id"],
+            schema=schema,
+        )
+    )
+
+    # F9: Boolean expression written into TEXT column converts to '1'/'0'/NULL (never PG 'true'/'false')
+    cases.append(
+        _build_case(
+            case_id="f9_boolean_expr_to_text_parity",
+            category="a8_types",
+            description="F9: Boolean expressions written to nullable TEXT columns yield '1'/'0'/NULL matching SQLite (not PG 'true'/'false')",
+            input_sql=(
+                "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_reason, created_at) VALUES "
+                "(?, ?, ?, (1=1), ?), (?, ?, ?, (1=2), ?), (?, ?, ?, (NULL=1), ?)"
+            ),
+            input_params=[
+                "2026-12-20", "b-true", "bull", "2026-12-20 00:00:00",
+                "2026-12-20", "b-false", "bull", "2026-12-20 00:00:00",
+                "2026-12-20", "b-null", "bull", "2026-12-20 00:00:00",
+            ],
+            verify_table="persona_opinions",
+            verify_order_by=["date", "symbol"],
             schema=schema,
         )
     )
@@ -1988,6 +2098,16 @@ def build_golden_cases(schema: LearningSchemaCatalog, learning_sql: str) -> list
         ("unsup_json_patch", "UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, ?) WHERE date = ?", ['{}', '2026-12-20'], "function_not_whitelisted"),
         ("unsup_union_in_insert_select", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) SELECT 'a','learning','x','t' UNION SELECT 'b','learning','y','t'", [], "compound_select_unsupported"),
         ("unsup_changes_outside_receipt_guard", "UPDATE predictions SET actual_price = changes() WHERE id = ?", [1], "changes_outside_receipt_guard"),
+        # F7 (SPEC §14-4): ROUND diverges between SQLite & PG and is excluded from §3.4 whitelist
+        ("f7_round_strategy_label_matrix_unsupported", "UPDATE strategy_label_matrix_v4 SET challenger_affinity = ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3) WHERE signal_date = ?", [75.0, "2026-12-20"], "function_not_whitelisted"),
+        # F8: Non-integral float bound to BIGINT column/comparison fails closed (never silently rounded by PG)
+        ("f8_insert_non_integral_float_to_bigint_unsupported", "INSERT INTO persona_opinions (date, symbol, trust_signal, trust_is_window_dress, created_at) VALUES (?, ?, ?, ?, ?)", ["2026-12-20", "2330", "bull", 1.5, "2026-12-20 00:00:00"], "non_integral_for_bigint"),
+        ("f8_compare_non_integral_float_to_bigint_unsupported", "DELETE FROM persona_opinions WHERE trust_is_window_dress > ?", [1.5], "non_integral_for_bigint"),
+        # F9 (SPEC §14-4): month/year date modifiers, `||` + numeric arithmetic, scientific float -> TEXT
+        ("f9_date_month_modifier_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '+1 month'), ?)", ["p-m1", "learning", "2026-12-20"], "unsupported_datetime_modifier"),
+        ("f9_date_year_modifier_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, date('2026-01-31', '-1 year'), ?)", ["p-y1", "learning", "2026-12-20"], "unsupported_datetime_modifier"),
+        ("f9_concat_plus_precedence_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, 1 + 2 || '5', ?)", ["p-c1", "learning", "2026-12-20"], "text_in_numeric_arithmetic"),
+        ("f9_scientific_float_to_text_unsupported", "INSERT INTO data_domain_cutover_probe_canary (probe_id, domain, payload, updated_at) VALUES (?, ?, ?, ?)", ["p-s1", "learning", 1e16, "2026-12-20"], "scientific_float_for_text"),
         ("unsup_empty_sql", "   ", [], "empty_sql"),
     ]
     for cid, isql, iparams, ereason in unsupported_cases:

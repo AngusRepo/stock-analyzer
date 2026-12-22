@@ -48,7 +48,7 @@ function seedCoreAndMarket(f: ReturnType<typeof l4NativeFixture>) {
   f.sqls.paper.exec(readDomainSchema('paper'))
 }
 
-test('#738 T4 (SPEC v1.2): k=3 (neededBlocks=2) with research tail < 2 blocks falls back to tick (blocks=4); both failing throws and keeps unknown+barError', async () => {
+test('#738 T4 (SPEC v1.2): k=3 (neededBlocks=2) with research tail < 2 blocks falls back to tick (blocks=2); both failing throws and keeps unknown+barError', async () => {
   clearAtrPriorWarmupMemo()
   const f = l4NativeFixture()
   try {
@@ -64,21 +64,21 @@ test('#738 T4 (SPEC v1.2): k=3 (neededBlocks=2) with research tail < 2 blocks fa
       if (s.includes('/kbars/2330')) {
         researchCalls += 1
         // Missing 13:18 minute (end label 13:19) -> only 1 contiguous tail block (13:19..13:24),
-        // insufficient for k=3 (neededBlocks=2) -> must fall back to tick blocks=4.
+        // insufficient for k=3 (neededBlocks=2) -> must fall back to tick blocks=2.
         const rows = endLabelTailRows(PREV_SESSION, 21).filter((r) => !r.ts.includes('T13:19:00'))
         return Response.json({ data: rows })
       }
       if (s.includes('/atr-warmup/2330')) {
         tickCalls += 1
-        assert.ok(s.includes('blocks=4'), `tick fallback must request blocks=4, got ${s}`)
+        assert.ok(s.includes('blocks=2'), `tick fallback must request blocks=2 for neededBlocks=2, got ${s}`)
         if (tickMode === 'fail') return new Response('broker down', { status: 503 })
         return Response.json({
           status: 'ok',
           source: 'shioaji_ticks_atr_warmup_v1',
           completed_only: true,
-          blocks: 4,
-          count: 21,
-          data: endLabelTailRows(PREV_SESSION, 21, (i) => ({ o: 100, h: 102, l: 100, c: 100, v: i === 0 ? 5 : 0 })),
+          blocks: 2,
+          count: 11,
+          data: endLabelTailRows(PREV_SESSION, 11, (i) => ({ o: 100, h: 102, l: 100, c: 100, v: i === 0 ? 5 : 0 })),
         })
       }
       throw new Error(`unexpected url: ${s}`)
@@ -90,13 +90,13 @@ test('#738 T4 (SPEC v1.2): k=3 (neededBlocks=2) with research tail < 2 blocks fa
     assert.equal(warmup.source, 'shioaji_ticks')
     assert.equal(warmup.rawClose, 100)
     // Raw TR = 2.0 per block, scaled by reference/rawClose = 50/100 = 1.0
-    assert.deepEqual(warmup.blocks, [{ tr: 1 }, { tr: 1 }, { tr: 1 }, { tr: 1 }])
+    assert.deepEqual(warmup.blocks, [{ tr: 1 }, { tr: 1 }])
 
     // Reference basis rescaling on cached/memoized entry does not hit upstream or D1 again.
     const rescaled = (await withPaperExecutionScope(f.ports, () => loadAtrPriorWarmup(f.env, '2330', PREV_SESSION, 100, 2))).result
     assert.equal(researchCalls, 1)
     assert.equal(tickCalls, 1)
-    assert.deepEqual(rescaled.blocks, [{ tr: 2 }, { tr: 2 }, { tr: 2 }, { tr: 2 }])
+    assert.deepEqual(rescaled.blocks, [{ tr: 2 }, { tr: 2 }])
 
     // Now test both research and tick failing on a fresh fixture -> throws so caller records barError and keeps unknown.
     const f2 = l4NativeFixture()
@@ -224,7 +224,7 @@ test('#738 T5 & KV bad-JSON recovery: legacy 6-row research response fails close
       }
       if (s.includes('/atr-warmup/2330')) {
         if (serveLegacy6) {
-          // Legacy research server ignores blocks=4 and returns only 6 rows!
+          // Legacy research server ignores blocks=2 and returns only 6 rows!
           return Response.json({
             status: 'ok',
             source: 'shioaji_ticks_atr_warmup_v1',
@@ -233,13 +233,14 @@ test('#738 T5 & KV bad-JSON recovery: legacy 6-row research response fails close
             data: endLabelTailRows(PREV_SESSION, 6),
           })
         }
+        assert.ok(s.includes('blocks=2'), `k=3 repair must request blocks=2, got ${s}`)
         return Response.json({
           status: 'ok',
           source: 'shioaji_ticks_atr_warmup_v1',
           completed_only: true,
-          blocks: 4,
-          count: 21,
-          data: endLabelTailRows(PREV_SESSION, 21, () => ({ o: 100, h: 100, l: 100, c: 100, v: 5 })),
+          blocks: 2,
+          count: 11,
+          data: endLabelTailRows(PREV_SESSION, 11, () => ({ o: 100, h: 100, l: 100, c: 100, v: 5 })),
         })
       }
       throw new Error(`unexpected url: ${s}`)
@@ -519,13 +520,15 @@ test('#738 SPEC v1.2 cache upgrade: shorter cached tail serves k=4 and re-fetche
       }
       if (s.includes('/atr-warmup/2330')) {
         tickCalls += 1
+        const reqBlocks = Number(new URL(s).searchParams.get('blocks') ?? '1')
+        const rowCount = 5 * reqBlocks + 1
         return Response.json({
           status: 'ok',
           source: 'shioaji_ticks_atr_warmup_v1',
           completed_only: true,
-          blocks: 4,
-          count: 21,
-          data: endLabelTailRows(PREV_SESSION, 21, () => ({ o: 100, h: 102, l: 100, c: 100, v: 5 })),
+          blocks: reqBlocks,
+          count: rowCount,
+          data: endLabelTailRows(PREV_SESSION, rowCount, () => ({ o: 100, h: 102, l: 100, c: 100, v: 5 })),
         })
       }
       throw new Error(`unexpected url: ${s}`)
@@ -548,21 +551,32 @@ test('#738 SPEC v1.2 cache upgrade: shorter cached tail serves k=4 and re-fetche
     assert.equal(researchCalls, 1)
     assert.equal(tickCalls, 0)
 
-    // Step 3: neededBlocks=3 (k=2) finds cached blockCount=2 insufficient -> re-fetches, falls back to tick blocks=4,
-    // overwrites KV v4 with blockCount=4, and reuses cached rawClose (no extra D1 read).
+    // Step 3: neededBlocks=3 (k=2) finds cached blockCount=2 insufficient -> re-fetches, falls back to tick blocks=3,
+    // overwrites KV v4 with blockCount=3, and reuses cached rawClose (no extra D1 read).
     const w3 = (await withPaperExecutionScope(f.ports, () => loadAtrPriorWarmup(f.env, '2330', PREV_SESSION, 100, 3))).result
     assert.equal(w3.source, 'shioaji_ticks')
-    assert.equal(w3.blocks.length, 4)
+    assert.equal(w3.blocks.length, 3)
     assert.equal(tickCalls, 1)
     assert.equal(d1Reads, 1, 'cache upgrade reuses verified rawClose without extra D1 read')
     const cached2 = JSON.parse(f.kvs.get(`${ATR_PRIOR_WARMUP_KV_PREFIX}:${PREV_SESSION}:2330`)!)
-    assert.equal(cached2.blockCount, 4)
-    assert.equal(cached2.minutes.length, 21)
+    assert.equal(cached2.blockCount, 3)
+    assert.equal(cached2.minutes.length, 16)
 
-    // Step 4: neededBlocks=4 (k=1) now hits the upgraded 4-block cache directly (0 extra upstream calls).
+    // Step 4: neededBlocks=4 (k=1) finds cached blockCount=3 insufficient -> upgrades to tick blocks=4,
+    // overwrites KV v4 with blockCount=4, still reusing cached rawClose (0 extra D1 read).
     const w4 = (await withPaperExecutionScope(f.ports, () => loadAtrPriorWarmup(f.env, '2330', PREV_SESSION, 100, 4))).result
+    assert.equal(w4.source, 'shioaji_ticks')
     assert.equal(w4.blocks.length, 4)
-    assert.equal(tickCalls, 1)
+    assert.equal(tickCalls, 2)
+    assert.equal(d1Reads, 1, 'second cache upgrade also reuses verified rawClose without extra D1 read')
+    const cached3 = JSON.parse(f.kvs.get(`${ATR_PRIOR_WARMUP_KV_PREFIX}:${PREV_SESSION}:2330`)!)
+    assert.equal(cached3.blockCount, 4)
+    assert.equal(cached3.minutes.length, 21)
+
+    // Step 5: subsequent neededBlocks=4 call hits the upgraded 4-block cache directly (0 extra upstream calls).
+    const w5 = (await withPaperExecutionScope(f.ports, () => loadAtrPriorWarmup(f.env, '2330', PREV_SESSION, 100, 4))).result
+    assert.equal(w5.blocks.length, 4)
+    assert.equal(tickCalls, 2)
   } finally {
     f.close()
   }
@@ -583,4 +597,102 @@ test('#738 zero-volume tail minute: prior-day tail with 0-volume minutes produce
   assert.equal(extracted?.minutes.length, 21)
   const blocks = computeAtrPriorBlocks(bars, PREV_SESSION, 100, 100)
   assert.deepEqual(blocks, [{ tr: 0 }, { tr: 0 }, { tr: 0 }, { tr: 2 }])
+})
+
+test('#738 CR r2 (thinly traded stock): k=4 sends blocks=1 (not blocks=4) on tick fallback so 13:05-seed-missing stock succeeds instead of 502', async () => {
+  clearAtrPriorWarmupMemo()
+  const f = l4NativeFixture()
+  try {
+    seedCoreAndMarket(f)
+    const planId = '3'.repeat(64)
+    await seedPlanReady(f, planId)
+    f.env.SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+    f.env.S12_RESEARCH_KBARS_URL = 'https://research.invalid'
+    f.env.PROXY_SERVICE_TOKEN = 'test-token'
+
+    const openMs = Date.parse(`${TRADE_DATE}T09:00:00+08:00`)
+    f.ports.nowMs = openMs + 20 * MIN
+    const requestedTickUrls: string[] = []
+    f.ports.fetchFrozen = async (url) => {
+      const s = String(url)
+      if (s.includes('/kbars/0050')) {
+        return Response.json({
+          status: 'ok',
+          source: 'streaming_tick_accumulator',
+          completed_only: true,
+          subscribed_at: `${TRADE_DATE}T08:55:00.000+08:00`,
+          data: Array.from({ length: 20 }, (_, i) => ({
+            ts: new Date(openMs + i * MIN).toISOString(),
+            open: 100, high: 100, low: 100, close: 100, volume: 100,
+          })),
+        })
+      }
+      if (s.includes('proxy.invalid/kbars/2330')) {
+        // Normal open (09:00..09:19 -> k=4 blocks -> neededBlocks=1).
+        return Response.json({
+          status: 'ok',
+          source: 'streaming_tick_accumulator',
+          completed_only: true,
+          subscribed_at: `${TRADE_DATE}T08:55:00.000+08:00`,
+          data: Array.from({ length: 20 }, (_, i) => {
+            const c = i < 15 ? 100 : 102
+            return {
+              ts: new Date(openMs + i * MIN).toISOString(),
+              open: c, high: c, low: c, close: c, volume: 100,
+            }
+          }),
+        })
+      }
+      if (s.includes('research.invalid/kbars/2330')) {
+        // Thinly traded stock: research kbars missing tail -> forces tick warmup fallback.
+        return Response.json({ data: [] })
+      }
+      if (s.includes('/atr-warmup/2330')) {
+        requestedTickUrls.push(s)
+        const reqBlocks = Number(new URL(s).searchParams.get('blocks') ?? '1')
+        // No prior trade before 13:05 (only after 13:15): blocks > 1 fails with 502 seed_missing, blocks=1 succeeds!
+        if (reqBlocks > 1) {
+          return new Response('atr_warmup_seed_missing', { status: 502 })
+        }
+        return Response.json({
+          status: 'ok',
+          source: 'shioaji_ticks_atr_warmup_v1',
+          completed_only: true,
+          blocks: 1,
+          count: 6,
+          data: endLabelTailRows(PREV_SESSION, 6, () => ({ o: 100, h: 100, l: 100, c: 100, v: 5 })),
+        })
+      }
+      throw new Error(`unexpected url: ${s}`)
+    }
+
+    const pending = { symbol: '2330', name: 'tsmc', watch_points: [`l4_plan:${planId}`] } as any
+    const quote = {
+      last: 102, open: 100, high: 102, low: 100, close: 102, volume: 2000, referencePrice: 100,
+      quoteTime: `${TRADE_DATE}T09:20:00+08:00`, source: 'shioaji',
+    } as any
+    const receipt = (await withPaperExecutionScope(f.ports, async () => {
+      const assessor = createSwingEntryAssessor(f.env, TRADE_DATE, 0.05, {
+        entryDeadlineMs: Date.parse(`${TRADE_DATE}T13:20:00+08:00`),
+        quoteMaxAgeMs: 90_000,
+      })
+      return assessor(pending, 102, quote)
+    })).result
+
+    assert.equal(requestedTickUrls.length, 1, 'must make exactly one tick warmup request')
+    const effectiveBlocks = Number(new URL(requestedTickUrls[0]).searchParams.get('blocks') ?? '1')
+    assert.equal(effectiveBlocks, 1, `k=4 must request blocks=1, got ${requestedTickUrls[0]}`)
+    assert.ok(!requestedTickUrls[0].includes('blocks=4'), `k=4 must NOT request blocks=4, got ${requestedTickUrls[0]}`)
+    assert.equal(receipt.barError, null)
+    assert.equal(receipt.assessment.action, 'pass')
+    assert.equal(receipt.assessment.atrOnce?.status, 'passed')
+    assert.deepEqual(receipt.assessment.atrOnce?.warmup, {
+      priorBlocks: 1,
+      priorCloses: 0,
+      deltaBase: 'session_close3',
+      source: 'shioaji_ticks',
+    })
+  } finally {
+    f.close()
+  }
 })

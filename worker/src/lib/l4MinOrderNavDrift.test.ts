@@ -31,6 +31,7 @@ import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { assessSecondBreakout, authorizeSecondBreakout } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { persistDailyReview } from './paperDailyPlan'
 import { hmmLineage } from './hmmLifecycle'
@@ -764,7 +765,7 @@ test('SPEC §5-3 + T2: real runIntradayCheck replay of 12/18 10:16 tick clears b
         planReady: true,
         candidateAllowed: true,
       }
-      const latched = authorizeSecondBreakout(swingSignal, assessSecondBreakout(swingSignal, 0))
+      const latched = authorizeSecondBreakout(swingSignal, assessSecondBreakout(swingSignal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
       assert.ok(latched.authorization, 'precondition: swing authorization active at 10:16')
       await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, T, '1216', latched))
 
@@ -980,7 +981,7 @@ test('SPEC v1.2: real checkL4RotationGate E2E prepares 388 shares (30,031.2 gros
       planReady: true,
       candidateAllowed: true,
     }
-    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
     assert.ok(saved.authorization, 'precondition: second breakout must authorize 1216')
     await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, T, '1216', saved))
     f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {

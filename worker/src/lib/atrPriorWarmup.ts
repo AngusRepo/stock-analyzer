@@ -252,7 +252,7 @@ function materialize(entry: CachedAtrPriorWarmup, reference: number): AtrPriorWa
 /**
  * Single owner loader for previous-session ATR5 warmup (up to last 4 five-minute blocks, 13:04..13:24; SPEC v1.2).
  * Accepts neededBlocks = max(0, 5 - k) (clamped to >= 1 when 0): uses the longest contiguous usable tail from
- * research kbars directly whenever it has >= neededBlocks, falling back to tick warmup (blocks=4) only when
+ * research kbars directly whenever it has >= neededBlocks, falling back to tick warmup (blocks=requiredBlocks) only when
  * research tail is insufficient. Shorter tails are cached with blockCount and upgraded if a later call needs more.
  */
 export async function loadAtrPriorWarmup(
@@ -312,7 +312,7 @@ export async function loadAtrPriorWarmup(
       env,
       symbol,
       previousSession,
-      ATR_PRIOR_WARMUP_BLOCKS,
+      requiredBlocks,
       requiredBlocks,
     )
     const candidate = extractMaxAtrPriorMinutes(tickBars, previousSession, ATR_PRIOR_WARMUP_BLOCKS)

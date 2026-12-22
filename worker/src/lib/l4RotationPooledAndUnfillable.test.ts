@@ -64,6 +64,7 @@ import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { assessSecondBreakout, authorizeSecondBreakout } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 
@@ -290,7 +291,7 @@ async function setupLive1221ReadinessFixture(opts?: {
     boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     quoteMaxAgeMs: 90_000, entryDeadlineMs: at('13:20:00'),
   }
-  const saved = authorizeSecondBreakout(sig, assessSecondBreakout(sig, 0))
+  const saved = authorizeSecondBreakout(sig, assessSecondBreakout(sig, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   assert.ok(saved.authorization, 'fixture second breakout authorization must be active')
   await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '8932', saved))
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {

@@ -1,6 +1,6 @@
 """Gate G-C3 checker: controller external full-fit branch with FakeD1Client, 0 webhooks, 0 Modal calls.
 
-Implements SPEC §5.3 G-C3 (board#888):
+Implements SPEC §5.3 G-C3 (board#888) and CR r1 fix S3:
 - Reuses `FakeD1Client` and `FakeBucket` directly from `ml-controller/tests/test_external_producer_c4.py`.
 - Invokes the real controller `dispatch_oof_full_fit_training(..., full_fit_producer="colab", allow_new_dispatch=False)`
   and real `_repair_completed_oof_registry_owner` against `FakeD1Client` and `FakeBucket`.
@@ -14,7 +14,9 @@ Implements SPEC §5.3 G-C3 (board#888):
   * `candidate_registry_complete(release_registry, release_models) is True`
   * `artifacts_missing_pit_binding(...) == []`
   * Updated receipt carries `terminal_payload_path` & `terminal_payload_checksum` and NO `function_call_id`
-- Supports `--candidates` / `--candidates-file` so 12/27's 7 new candidates run identically.
+- S3: Explicitly discloses in `details["unverified_components"]`, `details["stub_disclosure"]`, and
+  `inferred_notes` that `build_oof_full_fit_dispatch_plan` and `full_fit_input_identity` are stubbed
+  in this offline harness and therefore NOT verified here.
 """
 from __future__ import annotations
 
@@ -46,6 +48,15 @@ from .common import (
 _INSERT_ARTIFACT_COLS_RE = re.compile(
     r"insert\s+into\s+model_artifact_registry\s*\(([^)]+)\)",
     re.IGNORECASE | re.DOTALL,
+)
+
+GC3_UNVERIFIED_STUBS: tuple[str, ...] = (
+    "build_oof_full_fit_dispatch_plan",
+    "full_fit_input_identity",
+)
+GC3_STUB_DISCLOSURE = (
+    "G-C3 離線檢查以固定函式替代 dispatch plan (build_oof_full_fit_dispatch_plan) 與 "
+    "input_identity (full_fit_input_identity)，這兩項沒有驗到。"
 )
 
 
@@ -117,7 +128,6 @@ def _isolated_controller_external_runtime(
         except Exception:
             return {}
 
-    # Save originals so we ALWAYS restore cleanly.
     orig_sys_modal = sys.modules.get("services.modal_client")
     orig_svc_modal = getattr(services, "modal_client", None)
     orig_wf_learning = wf.LEARNING_D1_CLIENT
@@ -183,21 +193,16 @@ def check_gc3(
     input_dir: Path,
     *,
     candidates: Sequence[str] | None = None,
+    live_sha: str | None = None,
+    cohort_id: str | None = None,
+    run_key: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run Gate G-C3 external full-fit branch verification using real controller code + FakeD1Client.
-
-    Expected layout under `input_dir`:
-    - `manifest.json`: cohort manifest summary (`cohort_id`, `manifest_checksum`, `end_date`, `model_profile_schema_version`)
-    - `receipt.json`: dispatched external full-fit receipt (`run_id`, `cohort_id`, `knowledge_cutoff_date`,
-      `release_models`, `dispatch.orchestrator_result.producer == "colab"`, NO `function_call_id`)
-    - `terminal.json`: canonical `sort_keys=True` full-fit terminal payload
-    - `pit_certification.json`: `{ "receipt_sha256": "...", "receipt": { "contract_version": "..." } }`
-    - `selection_stamp.json`: `{ "cohort_id": "...", "manifest_checksum": "...", "receipt_checksum": "..." }`
-    - `expected_release_registry.json`: verifier's expected `release_registry` structure
-    - `artifacts/`: directory tree of artifact metadata JSON blobs referenced by `terminal.json`
-    """
+    """Run Gate G-C3 external full-fit branch verification using real controller code + FakeD1Client."""
     base = Path(input_dir)
+    resolved_cohort: str | None = cohort_id
+    resolved_live_sha: str | None = live_sha
+    resolved_run_key: str | None = run_key
     try:
         if not base.is_dir():
             raise ValueError(f"missing_input_dir:{base}")
@@ -227,11 +232,18 @@ def check_gc3(
         if not artifacts_dir.is_dir():
             raise ValueError("missing_directory:artifacts")
 
-        cohort_id = str(manifest.get("cohort_id") or receipt.get("cohort_id") or "").strip()
+        resolved_cohort = str(cohort_id or manifest.get("cohort_id") or receipt.get("cohort_id") or "").strip()
         cutoff = str(receipt.get("knowledge_cutoff_date") or "").strip()
         run_id = str(receipt.get("run_id") or "").strip()
-        if not cohort_id or not cutoff or not run_id:
+        if not resolved_cohort or not cutoff or not run_id:
             raise ValueError("gc3_identity_fields_missing")
+
+        resolved_live_sha = (
+            live_sha
+            or str(manifest.get("producer_source_sha") or (manifest.get("prep_manifest") or {}).get("producer_source_sha") or receipt.get("live_sha") or "").strip()
+            or None
+        )
+        resolved_run_key = run_key or str(receipt.get("run_key") or "").strip() or None
 
         release_models = (
             list(candidates)
@@ -241,7 +253,9 @@ def check_gc3(
         if not release_models:
             raise ValueError("gc3_release_models_empty")
 
-        input_identity = str(receipt.get("input_identity") or f"gc3-{cohort_id}-{run_id}")
+        input_identity = str(receipt.get("input_identity") or "").strip()
+        if not input_identity:
+            raise ValueError("gc3_receipt_input_identity_missing")
         receipt_copy = {**receipt, "input_identity": input_identity}
 
         plan = {
@@ -261,8 +275,8 @@ def check_gc3(
         learning_d1 = _make_column_aware_fake_d1(FakeD1Client)
         ops_d1 = _make_column_aware_fake_d1(FakeD1Client)
 
-        receipt_gcs_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.json"
-        terminal_gcs_path = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/{cutoff}.{run_id}.terminal.json"
+        receipt_gcs_path = f"walk_forward/oof_cohorts/{resolved_cohort}/full_fit/{cutoff}.json"
+        terminal_gcs_path = f"walk_forward/oof_cohorts/{resolved_cohort}/full_fit/{cutoff}.{run_id}.terminal.json"
         bucket.store[receipt_gcs_path] = json.dumps(receipt_copy, sort_keys=True).encode("utf-8")
 
         failures: list[str] = []
@@ -374,28 +388,51 @@ def check_gc3(
                 "webhooks_sent": webhooks_sent,
                 "modal_calls": modal_calls,
                 "fake_d1_artifact_rows_written": len(learning_d1.artifact_rows),
+                "unverified_stub_count": len(GC3_UNVERIFIED_STUBS),
             },
             details={
-                "cohort_id": cohort_id,
+                "cohort_id": resolved_cohort,
                 "run_id": run_id,
                 "cutoff": cutoff,
                 "terminal_payload_path": updated_receipt.get("terminal_payload_path"),
                 "terminal_payload_checksum": updated_receipt.get("terminal_payload_checksum"),
                 "missing_pit_models": missing_pit,
+                "unverified_components": list(GC3_UNVERIFIED_STUBS),
+                "stub_disclosure": GC3_STUB_DISCLOSURE,
             },
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gc3", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gc3",
+            input_dir=base,
+            gates=[row],
+            inferred_notes=[GC3_STUB_DISCLOSURE],
+            live_sha=resolved_live_sha,
+            cohort_id=resolved_cohort,
+            run_key=resolved_run_key,
+        )
 
     except Exception as exc:  # noqa: BLE001 - fail-closed
         row = GateRow(
             gate="G-C3",
             passed=False,
             reason=f"gc3_check_failed:{type(exc).__name__}:{exc}",
-            details={"error": str(exc)},
+            details={
+                "error": str(exc),
+                "unverified_components": list(GC3_UNVERIFIED_STUBS),
+                "stub_disclosure": GC3_STUB_DISCLOSURE,
+            },
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gc3", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gc3",
+            input_dir=base,
+            gates=[row],
+            inferred_notes=[GC3_STUB_DISCLOSURE],
+            live_sha=resolved_live_sha,
+            cohort_id=resolved_cohort,
+            run_key=resolved_run_key,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -406,6 +443,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with manifest/receipt/terminal/artifacts")
     parser.add_argument("--candidates", default=None, help="Optional comma-separated release model list override")
     parser.add_argument("--candidates-file", type=Path, default=None, help="Optional file containing release model list")
+    parser.add_argument("--live-sha", default=None, help="Optional live SHA provenance tag")
+    parser.add_argument("--cohort-id", default=None, help="Optional cohort_id provenance tag")
+    parser.add_argument("--run-key", default=None, help="Optional run_key provenance tag")
     parser.add_argument("--output", type=Path, default=None, help="Output JSON path (stdout if omitted)")
     return parser
 
@@ -422,13 +462,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             script="check_gc3",
             input_dir=args.input_dir,
             gates=[GateRow(gate="G-C3", passed=False, reason=str(exc))],
+            live_sha=args.live_sha,
+            cohort_id=args.cohort_id,
+            run_key=args.run_key,
         )
         text = write_gate_report(report, args.output)
         if args.output is None:
             sys.stdout.write(text)
         return 1
 
-    report = check_gc3(args.input_dir, candidates=candidates)
+    report = check_gc3(
+        args.input_dir,
+        candidates=candidates,
+        live_sha=args.live_sha,
+        cohort_id=args.cohort_id,
+        run_key=args.run_key,
+    )
     text = write_gate_report(report, args.output)
     if args.output is None:
         sys.stdout.write(text)

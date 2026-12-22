@@ -1,14 +1,14 @@
 """Gate G-B1 checker: live-roster OOF artifact count (N x 7), coverage, attestation, formal lineage.
 
-Implements SPEC §5.2 G-B1 + V2 (board#888):
+Implements SPEC §5.2 G-B1 + V2 (board#888) and CR r1 fix F4:
+- `--live-sha` is MANDATORY (fail-closed) and enforces a strict 3-way SHA match:
+    1. `--live-sha` (explicitly passed rehearsal target SHA)
+    2. Current git checkout `HEAD` (`git rev-parse HEAD`)
+    3. Artifact `producer_source_sha` (anchored across prep, windows, npz metadata, and code tar commit)
 - Dynamically imports live roster from `ml-controller/services/alpha_model_roster.py`
   (`len(R33_CANDIDATE_MODELS)` minus any configured exclusions) — NEVER hardcodes 15/21/23/30.
-- Supports `--candidates` / `--candidates-file` so 12/27's 7 new candidates run with the exact same CLI.
-- Reuses `verify_oof_outbox` from `scripts/r33_colab/verify_publish/oof_verifier.py` directly
-  (runs `load_verified_oof_manifest(require_formal_lineage=True)`, `load_oof_prediction_rows`,
-  `r33_roster_selection.family_attestations`, `candidate_oof`, 4-way SHA, 100% row coverage,
-  and 0 cancelled challengers).
-- Fail-closed on missing files, unreadable JSON/npz, unknown candidates, or count mismatch.
+- Reuses `verify_oof_outbox` from `scripts/r33_colab/verify_publish/oof_verifier.py` directly.
+- Emits rehearsal provenance (`live_sha`, `cohort_id`, `run_key`, `generated_at`) for `report.py`.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from typing import Any, Sequence
 from scripts.r33_colab.verify_publish.common import (
     ExecutionMetadata,
     VerificationError,
+    is_hex40,
     normalize_rel_path,
 )
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
@@ -31,6 +32,7 @@ from .common import (
     load_json_strict,
     load_live_roster,
     parse_candidate_list,
+    resolve_git_head_sha,
     write_gate_report,
 )
 
@@ -59,25 +61,30 @@ def _load_execution_metadata(run_meta: dict[str, Any]) -> tuple[ExecutionMetadat
 def check_gb1(
     input_dir: Path,
     *,
+    live_sha: str,
     candidates: Sequence[str] | None = None,
     expected_folds: int = DEFAULT_EXPECTED_FOLDS,
     disabled_families: Sequence[str] | None = None,
     explicit_challenger_slots: Sequence[str] | None = None,
     challengers_disabled: bool = False,
+    run_key: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run Gate G-B1 verification on a rehearsal input directory.
 
-    Expected layout under `input_dir`:
-    - `outbox/` (local OOF outbox with manifest.json and fold .npz files)
-    - `staged/` (optional read-only staged inputs containing `<prep_prefix>/prep/manifest.json`)
-    - `oof_request.json`
-    - `vm_sha256_manifest.json`
-    - `run_meta.json` (contains `expected_request_sha256`, `code_tar_commit_sha`,
-      `lock_sha256`, `code_tar_sha256`, `shim_sha256`, `elapsed_s`, `cu_delta`/`cu_before`/`cu_after`,
-      optional `expected_producer_sha`, `expected_rows_per_family`, `producer_runtime`, `wall_clock_by_config`)
+    Enforces F4 3-way SHA match: `live_sha == git HEAD == artifact producer_source_sha`.
     """
     base = Path(input_dir)
+    norm_live_sha = str(live_sha or "").strip().lower()
+    if not is_hex40(norm_live_sha):
+        row = GateRow(
+            gate="G-B1",
+            passed=False,
+            reason=f"invalid_or_missing_live_sha:{live_sha!r}",
+            metrics={"formal_lineage_verified": False},
+        )
+        return build_gate_report(script="check_gb1", input_dir=base, gates=[row], run_key=run_key)
+
     if expected_folds <= 0:
         row = GateRow(
             gate="G-B1",
@@ -85,11 +92,27 @@ def check_gb1(
             reason=f"invalid_expected_folds:{expected_folds}",
             metrics={"expected_folds": expected_folds},
         )
-        return build_gate_report(script="check_gb1", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb1",
+            input_dir=base,
+            gates=[row],
+            live_sha=norm_live_sha,
+            run_key=run_key,
+        )
+
+    resolved_cohort_id: str | None = None
+    resolved_run_key: str | None = run_key
 
     try:
         if not base.is_dir():
             raise ValueError(f"missing_input_dir:{base}")
+
+        # F4: Verify `--live-sha` matches current git checkout HEAD before reading roster or artifacts.
+        checkout_head_sha = resolve_git_head_sha(repo_root)
+        if norm_live_sha != checkout_head_sha:
+            raise ValueError(
+                f"live_sha_mismatch_checkout_head:live_sha={norm_live_sha}:checkout_head={checkout_head_sha}"
+            )
 
         roster = load_live_roster(
             repo_root,
@@ -121,22 +144,38 @@ def check_gb1(
         vm_manifest = load_json_strict(base / "vm_sha256_manifest.json", label="vm_sha256_manifest")
         run_meta = load_json_strict(base / "run_meta.json", label="run_meta")
 
+        resolved_cohort_id = str(oof_request.get("cohort_id") or "").strip() or None
+        resolved_run_key = (
+            run_key
+            or str(run_meta.get("run_key") or oof_request.get("run_key") or "").strip()
+            or None
+        )
+
         expected_request_sha256 = str(run_meta.get("expected_request_sha256") or oof_request.get("request_sha256") or "").strip()
-        code_tar_commit_sha = str(run_meta.get("code_tar_commit_sha") or "").strip()
+        code_tar_commit_sha = str(run_meta.get("code_tar_commit_sha") or "").strip().lower()
         if not expected_request_sha256:
             raise ValueError("missing_run_meta_field:expected_request_sha256")
         if not code_tar_commit_sha:
             raise ValueError("missing_run_meta_field:code_tar_commit_sha")
+        if code_tar_commit_sha != norm_live_sha:
+            raise ValueError(
+                f"code_tar_commit_sha_mismatch_live_sha:code_tar={code_tar_commit_sha}:live_sha={norm_live_sha}"
+            )
+
+        meta_expected_sha = str(run_meta.get("expected_producer_sha") or "").strip().lower()
+        if meta_expected_sha and meta_expected_sha != norm_live_sha:
+            raise ValueError(
+                f"run_meta_expected_producer_sha_mismatch_live_sha:run_meta={meta_expected_sha}:live_sha={norm_live_sha}"
+            )
 
         exec_meta, expected_runtime = _load_execution_metadata(run_meta)
-        expected_producer_sha = str(run_meta.get("expected_producer_sha") or "").strip() or None
         expected_rows_per_family = (
             int(run_meta["expected_rows_per_family"])
             if run_meta.get("expected_rows_per_family") is not None
             else None
         )
 
-        # Call REAL C5 OOF verifier (formal lineage, row coverage, attestations, 0 cancelled challengers).
+        # Anchor verify_oof_outbox strictly to `norm_live_sha` (NEVER fail-open if run_meta omits expected_producer_sha).
         verified = verify_oof_outbox(
             outbox_dir=outbox_dir,
             oof_request=oof_request,
@@ -144,13 +183,19 @@ def check_gb1(
             vm_sha256_manifest=vm_manifest,
             code_tar_commit_sha=code_tar_commit_sha,
             execution_meta=exec_meta,
-            expected_producer_source_sha=expected_producer_sha,
+            expected_producer_source_sha=norm_live_sha,
             expected_producer_runtime=expected_runtime,
             expected_fold_count=expected_folds,
             expected_rows_per_family=expected_rows_per_family,
             staged_inputs_dir=staged_arg,
             repo_root=repo_root,
         )
+        resolved_cohort_id = verified.cohort_id
+
+        if verified.producer_source_sha.lower() != norm_live_sha:
+            raise ValueError(
+                f"artifact_producer_sha_mismatch_live_sha:artifact={verified.producer_source_sha}:live_sha={norm_live_sha}"
+            )
 
         # Inspect manifest artifacts directly to verify exact candidate x fold artifact count.
         manifest_doc = load_json_strict(outbox_dir / verified.manifest_rel_path, label="manifest")
@@ -193,7 +238,6 @@ def check_gb1(
 
         failures: list[str] = []
         if roster_source == "explicit_candidates" and unknown:
-            # Explicit candidates unknown to live roster still fail-closed unless they exist in verified manifest.
             observed_models = set(verified.family_models) | set(verified.challenger_models)
             unrecognized = sorted(set(unknown) - observed_models)
             if unrecognized:
@@ -212,7 +256,9 @@ def check_gb1(
         passed = not failures
         reason = "all_gb1_checks_passed" if passed else ";".join(failures)
         metrics = {
-            "live_sha": verified.producer_source_sha,
+            "live_sha": norm_live_sha,
+            "checkout_head_sha": checkout_head_sha,
+            "artifact_producer_sha": verified.producer_source_sha,
             "roster_source": roster_source,
             "expected_candidate_count": len(expected_candidates),
             "expected_folds": expected_folds,
@@ -249,7 +295,14 @@ def check_gb1(
             details=details,
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gb1", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb1",
+            input_dir=base,
+            gates=[row],
+            live_sha=norm_live_sha,
+            cohort_id=resolved_cohort_id,
+            run_key=resolved_run_key,
+        )
 
     except VerificationError as exc:
         row = GateRow(
@@ -260,7 +313,14 @@ def check_gb1(
             details={"error": str(exc), "verifier_details": exc.details},
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gb1", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb1",
+            input_dir=base,
+            gates=[row],
+            live_sha=norm_live_sha,
+            cohort_id=resolved_cohort_id,
+            run_key=resolved_run_key,
+        )
     except Exception as exc:  # noqa: BLE001 - fail-closed gate report
         row = GateRow(
             gate="G-B1",
@@ -270,7 +330,14 @@ def check_gb1(
             details={"error": str(exc)},
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gb1", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb1",
+            input_dir=base,
+            gates=[row],
+            live_sha=norm_live_sha,
+            cohort_id=resolved_cohort_id,
+            run_key=resolved_run_key,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -279,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="G-B1 rehearsal checker: live-roster N x 7 OOF artifacts, coverage, attestation, formal lineage",
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Rehearsal input directory")
+    parser.add_argument("--live-sha", required=True, help="REQUIRED 40-hex live SHA (must match git HEAD and artifact producer SHA)")
     parser.add_argument("--output", type=Path, default=None, help="Output JSON path (stdout if omitted)")
     parser.add_argument("--candidates", default=None, help="Optional comma-separated candidate list override")
     parser.add_argument("--candidates-file", type=Path, default=None, help="Optional file containing candidate list")
@@ -286,6 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disabled-families", default=None, help="Comma-separated R33_FAMILY_DISABLED list")
     parser.add_argument("--challenger-slots", default=None, help="Comma-separated explicit R33_OOF_CHALLENGER_MODELS list")
     parser.add_argument("--challengers-disabled", action="store_true", default=False, help="R33_OOF_CHALLENGERS_DISABLED=1")
+    parser.add_argument("--run-key", default=None, help="Optional rehearsal run_key provenance tag")
     return parser
 
 
@@ -301,6 +370,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             script="check_gb1",
             input_dir=args.input_dir,
             gates=[GateRow(gate="G-B1", passed=False, reason=str(exc))],
+            live_sha=args.live_sha,
+            run_key=args.run_key,
         )
         text = write_gate_report(report, args.output)
         if args.output is None:
@@ -312,11 +383,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     report = check_gb1(
         args.input_dir,
+        live_sha=args.live_sha,
         candidates=candidates,
         expected_folds=args.expected_folds,
         disabled_families=disabled_fams,
         explicit_challenger_slots=challenger_slots,
         challengers_disabled=bool(args.challengers_disabled),
+        run_key=args.run_key,
     )
     text = write_gate_report(report, args.output)
     if args.output is None:

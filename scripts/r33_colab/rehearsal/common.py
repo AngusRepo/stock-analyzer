@@ -3,23 +3,29 @@
 Design invariants:
 - Reuse existing repo validators, roster definitions, and C4 FakeD1Client/FakeBucket.
 - Fail-closed on missing files, unreadable JSON/artifacts, or unrecognized types.
-- Support explicit candidate-list parameterization so 12/27's 7 new candidates run
-  through the exact same CLI without editing code.
+- Carry full rehearsal provenance (`live_sha`, `cohort_id`, `run_key`, `generated_at`)
+  on every gate report JSON so `report.py` can prove all gates belong to one rehearsal.
+- Support explicit candidate-list parameterization where allowed (e.g. D7 / 12-27 new candidates).
 - Never print or persist GCS bucket names, tokens, or TOTP codes.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any, Mapping, Sequence
+
+import numpy as np
 
 from scripts.r33_colab.poller.redact import redact_sensitive_text
 from scripts.r33_colab.verify_publish.common import (
     ensure_controller_on_sys_path,
+    is_hex40,
     normalize_rel_path,
     redact_bucket_references,
     sanitize_structure,
@@ -65,6 +71,49 @@ def default_repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
+def resolve_git_head_sha(repo_root: Path | None = None) -> str:
+    """Return the 40-char lowercase hex git HEAD commit SHA of `repo_root` (fail-closed)."""
+    root = Path(repo_root).resolve() if repo_root is not None else default_repo_root()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"checkout_head_sha_unresolvable:{exc}") from exc
+    sha = proc.stdout.strip().lower()
+    if not is_hex40(sha):
+        raise ValueError(f"checkout_head_sha_invalid:{sha!r}")
+    return sha
+
+
+def compute_manifest_checksum(manifest: Mapping[str, Any]) -> str:
+    """Compute canonical cohort manifest checksum matching `active8_oof_cohort_materializer._manifest_checksum`."""
+    unsigned = {key: value for key, value in manifest.items() if key != "manifest_checksum"}
+    payload = json.dumps(unsigned, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def assert_finite_array_payload(payload: Any, *, label: str) -> None:
+    """Fail-closed check that `raw_scores`, optional `rank_scores`, and optional `targets` are all finite.
+
+    Guards against identical NaN/Inf arrays short-circuiting to byte-identical Grade E.
+    """
+    for field_name in ("raw_scores", "rank_scores", "targets"):
+        arr = getattr(payload, field_name, None)
+        if arr is None:
+            continue
+        arr_f = np.asarray(arr, dtype=np.float64).reshape(-1)
+        if arr_f.size == 0:
+            raise ValueError(f"empty_array_values:{label}:{field_name}")
+        if not bool(np.all(np.isfinite(arr_f))):
+            non_finite_count = int(np.sum(~np.isfinite(arr_f)))
+            raise ValueError(f"non_finite_values:{label}:{field_name}:count={non_finite_count}")
+
+
 def sanitize_report_payload(payload: Any, *, bucket_name: str | None = None) -> Any:
     """Redact bucket names, tokens, and TOTP codes recursively from any JSON payload."""
     cleaned = sanitize_structure(payload, bucket_name=bucket_name)
@@ -91,15 +140,26 @@ def build_gate_report(
     gates: Sequence[GateRow],
     inferred_notes: Sequence[str] = (),
     metadata: Mapping[str, Any] | None = None,
+    live_sha: str | None = None,
+    cohort_id: str | None = None,
+    run_key: str | None = None,
+    generated_at: str | None = None,
     bucket_name: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the canonical structured JSON report emitted by every gate script."""
     gate_dicts = [g.to_dict() for g in gates]
     overall_passed = bool(gate_dicts) and all(g["passed"] for g in gate_dicts)
+    ts = str(generated_at).strip() if generated_at is not None and str(generated_at).strip() else datetime.now(timezone.utc).isoformat()
+    norm_live_sha = str(live_sha).strip().lower() if live_sha is not None and str(live_sha).strip() else None
+    norm_cohort = str(cohort_id).strip() if cohort_id is not None and str(cohort_id).strip() else None
+    norm_run_key = str(run_key).strip() if run_key is not None and str(run_key).strip() else None
     payload: dict[str, Any] = {
         "schema_version": GATE_REPORT_SCHEMA_VERSION,
         "script": str(script),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": ts,
+        "live_sha": norm_live_sha,
+        "cohort_id": norm_cohort,
+        "run_key": norm_run_key,
         "input_dir": str(input_dir) if input_dir is not None else None,
         "overall_passed": overall_passed,
         "overall_status": "PASS" if overall_passed else "FAIL",

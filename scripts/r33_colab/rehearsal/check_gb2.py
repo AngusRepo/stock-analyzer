@@ -1,11 +1,13 @@
 """Gate G-B2 checker: controller dry_run read of shadow manifest with FakeD1Client (0 D1 writes).
 
-Implements SPEC §5.2 G-B2 (board#888):
+Implements SPEC §5.2 G-B2 (board#888) and CR r1 fix S2:
 - Invokes the real controller `run_r33_monthly_lifecycle(..., dry_run=True)` against the shadow
   manifest and a `FakeD1Client` reused from `ml-controller/tests/test_external_producer_c4.py`.
 - Verifies `status == "dry_run"`, `index_rows == manifest_rows`, `fold_artifact_rows == windows x families`,
   `declared_end_matches_physical is True`, and `D1 writes == 0`.
-- Supports `--candidates` / `--candidates-file` to assert expected candidates are present in the manifest.
+- S2: Default mode is `strict` (`evidence_level=verified` / 【已證實】). When `manifest-only` is used
+  (skipping sequence manifest preflight), `evidence_level` is explicitly downgraded to `inferred`
+  (【推論】) with an explicit `inferred_notes` disclosure.
 - Never mutates disk, never writes D1, never calls Modal.
 """
 from __future__ import annotations
@@ -26,6 +28,7 @@ from scripts.r33_colab.verify_publish.common import (
 )
 
 from .common import (
+    EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
     GateRow,
     build_gate_report,
@@ -127,16 +130,24 @@ def check_gb2(
     as_of: str | None = None,
     candidates: Sequence[str] | None = None,
     source_preflight_mode: str = "strict",
+    live_sha: str | None = None,
+    run_key: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Run Gate G-B2 using real controller dry_run code against local shadow files + FakeD1Client.
-
-    Expected layout under `input_dir`:
-    - `shadow/` (or `input_dir` itself containing `walk_forward/oof_cohorts/<cohort>/manifest.json`
-      or `<shadow_prefix>/walk_forward/oof_cohorts/<cohort>/manifest.json` plus fold `.npz` and `prep/manifest.json`)
-    - Optional `gb2_config.json` with `cohort_id`, `as_of`, `shadow_prefix`, `producer_source_sha`
-    """
+    """Run Gate G-B2 using real controller dry_run code against local shadow files + FakeD1Client."""
     base = Path(input_dir)
+    # S2: manifest-only skips sequence preflight -> strictly marked 【推論】 (inferred), NEVER 【已證實】.
+    ev_level = EVIDENCE_VERIFIED if source_preflight_mode == "strict" else EVIDENCE_INFERRED
+    inferred_notes: list[str] = []
+    if source_preflight_mode == "manifest-only":
+        inferred_notes.append(
+            "G-B2 使用 manifest-only 模式跳過 sequence manifest 檢查，結果標記為【推論】；正式演練應以 strict 模式執行。"
+        )
+
+    resolved_cohort_id: str | None = cohort_id
+    resolved_live_sha: str | None = live_sha
+    resolved_run_key: str | None = run_key
+
     try:
         if not base.is_dir():
             raise ValueError(f"missing_input_dir:{base}")
@@ -150,6 +161,7 @@ def check_gb2(
         eff_shadow_prefix = shadow_prefix if shadow_prefix is not None else cfg.get("shadow_prefix")
         eff_cohort_id = cohort_id or (str(cfg.get("cohort_id")).strip() if cfg.get("cohort_id") else None)
         eff_as_of = as_of or (str(cfg.get("as_of")).strip() if cfg.get("as_of") else None)
+        resolved_run_key = run_key or (str(cfg.get("run_key")).strip() if cfg.get("run_key") else None)
 
         shadow_root = base / "shadow" if (base / "shadow").is_dir() else base
         bucket = hydrate_fake_bucket_from_dir(
@@ -171,10 +183,12 @@ def check_gb2(
             raise ValueError("shadow_manifest_as_of_missing")
 
         producer_sha = str(
-            cfg.get("producer_source_sha")
+            live_sha
+            or cfg.get("producer_source_sha")
             or (raw_manifest.get("prep_manifest") or {}).get("producer_source_sha")
             or ""
-        ).strip()
+        ).strip().lower()
+        resolved_live_sha = producer_sha or resolved_live_sha
 
         manifest_rows, expected_fold_artifact_rows = _compute_manifest_declared_rows(raw_manifest, bucket)
         FakeD1Client, _ = load_c4_fakes(repo_root)
@@ -231,7 +245,6 @@ def check_gb2(
         if d1_write_count != 0:
             failures.append(f"d1_writes_nonzero:{d1_write_count}")
 
-        # Optional candidate-list presence check (for 12/27's 7 new candidates).
         missing_candidates: list[str] = []
         if candidates is not None:
             present_models = set(str(m) for m in (raw_manifest.get("model_set") or ()))
@@ -260,6 +273,7 @@ def check_gb2(
                 "d1_write_count": d1_write_count,
                 "d1_query_count": d1_query_count,
                 "declared_end_matches_physical": bool(coverage.get("declared_end_matches_physical")),
+                "source_preflight_mode": source_preflight_mode,
             },
             details={
                 "cohort_id": resolved_cohort_id,
@@ -268,9 +282,17 @@ def check_gb2(
                 "shadow_prefix": eff_shadow_prefix,
                 "missing_candidates": missing_candidates,
             },
-            evidence_level=EVIDENCE_VERIFIED,
+            evidence_level=ev_level,
         )
-        return build_gate_report(script="check_gb2", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb2",
+            input_dir=base,
+            gates=[row],
+            inferred_notes=inferred_notes,
+            live_sha=resolved_live_sha,
+            cohort_id=resolved_cohort_id,
+            run_key=resolved_run_key,
+        )
 
     except Exception as exc:  # noqa: BLE001 - fail-closed
         row = GateRow(
@@ -279,9 +301,17 @@ def check_gb2(
             reason=f"gb2_check_failed:{type(exc).__name__}:{exc}",
             metrics={"d1_write_count": None},
             details={"error": str(exc), "source_preflight_mode": source_preflight_mode},
-            evidence_level=EVIDENCE_VERIFIED,
+            evidence_level=ev_level,
         )
-        return build_gate_report(script="check_gb2", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb2",
+            input_dir=base,
+            gates=[row],
+            inferred_notes=inferred_notes,
+            live_sha=resolved_live_sha,
+            cohort_id=resolved_cohort_id,
+            run_key=resolved_run_key,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -296,11 +326,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--as-of", default=None, help="Optional explicit knowledge_cutoff_date (YYYY-MM-DD)")
     parser.add_argument("--candidates", default=None, help="Optional comma-separated candidate list to assert present")
     parser.add_argument("--candidates-file", type=Path, default=None, help="Optional file containing candidate list")
+    parser.add_argument("--live-sha", default=None, help="Optional live SHA provenance tag")
+    parser.add_argument("--run-key", default=None, help="Optional rehearsal run_key provenance tag")
     parser.add_argument(
         "--source-preflight-mode",
         choices=("strict", "manifest-only"),
         default="strict",
-        help="strict runs full controller require_oof_training_sources; manifest-only verifies prep/manifest.json checksum",
+        help="strict runs full controller require_oof_training_sources (【已證實】); manifest-only skips sequence check (【推論】)",
     )
     return parser
 
@@ -317,6 +349,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             script="check_gb2",
             input_dir=args.input_dir,
             gates=[GateRow(gate="G-B2", passed=False, reason=str(exc))],
+            live_sha=args.live_sha,
+            cohort_id=args.cohort_id,
+            run_key=args.run_key,
         )
         text = write_gate_report(report, args.output)
         if args.output is None:
@@ -330,6 +365,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         as_of=args.as_of,
         candidates=candidates,
         source_preflight_mode=args.source_preflight_mode,
+        live_sha=args.live_sha,
+        run_key=args.run_key,
     )
     text = write_gate_report(report, args.output)
     if args.output is None:

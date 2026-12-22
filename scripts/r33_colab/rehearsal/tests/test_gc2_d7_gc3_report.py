@@ -1,12 +1,17 @@
-"""Pass, fail, and mutation fixture tests for Modal ephemeral loader, G-C2, D7, G-C3, and report.py (board#888)."""
+"""Pass, fail, and mutation fixture tests for Modal ephemeral loader (F1), G-C2/D7 (F2 & S1), G-C3 (S3), and report.py (F3)."""
 from __future__ import annotations
 
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from typing import Any
 
+import numpy as np
 import pytest
 
 from scripts.r33_colab.rehearsal import (
@@ -16,7 +21,6 @@ from scripts.r33_colab.rehearsal import (
     report,
 )
 from scripts.r33_colab.rehearsal.common import (
-    EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
     GateRow,
     build_gate_report,
@@ -26,31 +30,32 @@ from scripts.r33_colab.rehearsal.common import (
 from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
     BUDGET_CAP_704_USD,
     BUDGET_CAP_726_USD,
+    CPU_FUNCTION_NAME,
+    D7_DEC29_NEW_ALIASES,
+    D7_REQUIRED_NEW_ALIASES,
+    GPU_FUNCTION_NAME,
+    V3_REQUIRED_ALIASES,
     BudgetCapExceededError,
     UnknownModelTypeError,
-    V3_DEFAULT_18_ALIASES,
+    _load_serving_in_modal_container,
+    _load_serving_in_modal_cpu,
+    _load_serving_in_modal_gpu,
+    compute_modal_cost_usd,
+    resolve_verified_image_id,
     run_ephemeral_modal_load,
 )
+from scripts.r33_colab.rehearsal.report import DEFAULT_EXPECTED_GATES
 from scripts.r33_colab.rehearsal.tests.conftest import (
+    DEFAULT_TEST_RUN_KEY,
     REPO_ROOT,
     build_gc2_d7_fixture,
+    live_head_sha,
     make_forward_json_payload,
-)
-
-# 12/27's 7 new candidates parameterized via --candidates / --candidates-file.
-DEC27_SEVEN_NEW_CANDIDATES: tuple[str, ...] = (
-    "ModernNCA",
-    "MASTER",
-    "MASTER_RESID3",
-    "LightGBM_NOTECH",
-    "LightGBM_CHIPFUND",
-    "LightGBM_H20",
-    "ExtraTrees_MKT16O",
 )
 
 
 # ---------------------------------------------------------------------------
-# Fake Modal harness for offline testing (deploy() poison-pilled!)
+# Fake Modal harness that ACTUALLY EXECUTES the registered container function!
 # ---------------------------------------------------------------------------
 
 
@@ -70,10 +75,20 @@ class _FakeModalImage:
 
 
 class _FakeModalApp:
-    def __init__(self, name: str, *, per_call_cost_usd: float = 0.03) -> None:
+    def __init__(
+        self,
+        name: str,
+        *,
+        execute_real_fn: bool = True,
+        override_return: dict[str, Any] | None = None,
+        extra_billed_cost_usd: float | None = None,
+    ) -> None:
         self.name = name
-        self.per_call_cost_usd = per_call_cost_usd
+        self.execute_real_fn = execute_real_fn
+        self.override_return = override_return
+        self.extra_billed_cost_usd = extra_billed_cost_usd
         self.run_entered = 0
+        self.registered_fn_names: list[str] = []
         self.remote_calls: list[dict[str, Any]] = []
 
     def deploy(self, *args: Any, **kwargs: Any) -> Any:
@@ -88,18 +103,22 @@ class _FakeModalApp:
         app = self
 
         def _decorator(fn):
+            fn_name = str(kwargs.get("name") or fn.__name__)
+            if fn_name in app.registered_fn_names:
+                raise RuntimeError(f"function name collision: {fn_name}")
+            app.registered_fn_names.append(fn_name)
+
             class _RemoteHandle:
                 def remote(self_inner, payload: dict[str, Any]) -> dict[str, Any]:
-                    app.remote_calls.append({"fn_kwargs": kwargs, "payload": payload})
-                    return {
-                        "alias": payload["alias"],
-                        "loaded_ok": True,
-                        "elapsed_s": 1.25,
-                        "cost_usd": app.per_call_cost_usd,
-                        "weights_only_loaded": True,
-                        "forward_output": make_forward_json_payload(seed=7),
-                        "invariants": {"loaded_in_fake_modal": True},
-                    }
+                    app.remote_calls.append({"fn_name": fn_name, "fn_kwargs": kwargs, "payload": payload})
+                    if app.override_return is not None:
+                        return dict(app.override_return)
+                    if app.execute_real_fn:
+                        res = fn(payload)
+                        if app.extra_billed_cost_usd is not None:
+                            res["billed_cost_usd"] = app.extra_billed_cost_usd
+                        return res
+                    raise AssertionError("execute_real_fn=False without override_return")
 
             return _RemoteHandle()
 
@@ -107,8 +126,16 @@ class _FakeModalApp:
 
 
 class _FakeModalModule:
-    def __init__(self, *, per_call_cost_usd: float = 0.03) -> None:
-        self.per_call_cost_usd = per_call_cost_usd
+    def __init__(
+        self,
+        *,
+        execute_real_fn: bool = True,
+        override_return: dict[str, Any] | None = None,
+        extra_billed_cost_usd: float | None = None,
+    ) -> None:
+        self.execute_real_fn = execute_real_fn
+        self.override_return = override_return
+        self.extra_billed_cost_usd = extra_billed_cost_usd
         self.apps: list[_FakeModalApp] = []
 
     class Image:
@@ -117,60 +144,376 @@ class _FakeModalModule:
             return _FakeModalImage(image_id)
 
     def App(self, name: str) -> _FakeModalApp:
-        app = _FakeModalApp(name, per_call_cost_usd=self.per_call_cost_usd)
+        app = _FakeModalApp(
+            name,
+            execute_real_fn=self.execute_real_fn,
+            override_return=self.override_return,
+            extra_billed_cost_usd=self.extra_billed_cost_usd,
+        )
         self.apps.append(app)
         return app
 
 
-def _write_load_manifest(root: Path, aliases: tuple[str, ...], *, est_cost: float = 0.03) -> Path:
+def _build_real_tiny_artifacts_manifest(
+    root: Path,
+    *,
+    est_cost: float = 0.03,
+) -> tuple[Path, np.ndarray, np.ndarray]:
+    """Create REAL tiny ExtraTrees (.npz via app.extratrees_npz) artifacts for offline loader tests."""
+    from sklearn.ensemble import ExtraTreesRegressor
+
+    from app.extratrees_npz import save_extratrees_npz
+
     root.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(42)
+    n_rows, n_feat_et, n_feat_16o = 12, 5, 145
+    x_et = rng.normal(0.0, 1.0, size=(n_rows, n_feat_et)).astype(np.float32)
+    y_et = (x_et[:, 0] * 0.7 - x_et[:, 1] * 0.3).astype(np.float64)
+    et_model = ExtraTreesRegressor(n_estimators=4, max_depth=3, random_state=42, n_jobs=1)
+    et_model.fit(x_et, y_et)
+    expected_et_preds = et_model.predict(x_et).astype(np.float64)
+
+    et_bytes = save_extratrees_npz(et_model)
+    et_path = root / "artifacts" / "ExtraTrees.npz"
+    et_path.parent.mkdir(parents=True, exist_ok=True)
+    et_path.write_bytes(et_bytes)
+    et_meta = {
+        "model_name": "ExtraTrees",
+        "version": "v-test",
+        "checksum": "sha256:" + hashlib.sha256(et_bytes).hexdigest(),
+        "feature_names": [f"f{i}" for i in range(n_feat_et)],
+    }
+    (root / "artifacts" / "ExtraTrees.meta.json").write_text(json.dumps(et_meta, sort_keys=True), encoding="utf-8")
+
+    # Second real ExtraTrees_MKT16O artifact with 145 features & official_flow block.
+    x_16o = rng.normal(0.0, 1.0, size=(n_rows, n_feat_16o)).astype(np.float32)
+    y_16o = (x_16o[:, 0] * 0.5 + x_16o[:, -1] * 0.25).astype(np.float64)
+    et16_model = ExtraTreesRegressor(n_estimators=3, max_depth=3, random_state=7, n_jobs=1)
+    et16_model.fit(x_16o, y_16o)
+    expected_16o_preds = et16_model.predict(x_16o).astype(np.float64)
+
+    et16_bytes = save_extratrees_npz(et16_model)
+    et16_path = root / "artifacts" / "ExtraTrees_MKT16O.npz"
+    et16_path.write_bytes(et16_bytes)
+    feat_names_16o = [f"f{i}" for i in range(n_feat_16o - 1)] + ["oflow_net_buy"]
+    et16_meta = {
+        "model_name": "ExtraTrees_MKT16O",
+        "version": "v-test",
+        "checksum": "sha256:" + hashlib.sha256(et16_bytes).hexdigest(),
+        "feature_names": feat_names_16o,
+        "market_blocks": ["mkt16", "official_flow"],
+    }
+    (root / "artifacts" / "ExtraTrees_MKT16O.meta.json").write_text(
+        json.dumps(et16_meta, sort_keys=True), encoding="utf-8"
+    )
+
+    symbols = [f"{2300 + i:04d}" for i in range(n_rows)]
     manifest = {
+        "live_sha": live_head_sha(),
+        "cohort_id": "c-loader-test",
+        "run_key": DEFAULT_TEST_RUN_KEY,
         "artifacts": {
-            alias: {
-                "artifact_path": f"models/candidates/v1/{alias}.bin",
-                "metadata_path": f"models/candidates/v1/{alias}.meta.json",
+            "ExtraTrees": {
+                "artifact_path": "artifacts/ExtraTrees.npz",
+                "metadata_path": "artifacts/ExtraTrees.meta.json",
                 "estimated_cost_usd": est_cost,
-            }
-            for alias in aliases
+            },
+            "ExtraTrees_MKT16O": {
+                "artifact_path": "artifacts/ExtraTrees_MKT16O.npz",
+                "metadata_path": "artifacts/ExtraTrees_MKT16O.meta.json",
+                "estimated_cost_usd": est_cost,
+            },
         },
-        "serving_fixture": {"keys": ["2330", "2317"], "as_of": "2026-12-04"},
+        "serving_fixture": {
+            "as_of": "2026-12-04",
+            "symbols": symbols,
+            "by_alias": {
+                "ExtraTrees": {
+                    "symbols": symbols,
+                    "feature_names": [f"f{i}" for i in range(n_feat_et)],
+                    "features": x_et.tolist(),
+                },
+                "ExtraTrees_MKT16O": {
+                    "symbols": symbols,
+                    "feature_names": feat_names_16o,
+                    "features": x_16o.tolist(),
+                },
+            },
+        },
     }
     (root / "load_manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-    return root
+    return root, expected_et_preds, expected_16o_preds
 
 
 # ---------------------------------------------------------------------------
-# Modal ephemeral loader tests (fake Modal ONLY, hard budget caps in code)
+# F1: Modal ephemeral loader — real artifact loading, forward, billing, distinct fn names
 # ---------------------------------------------------------------------------
 
 
-def test_modal_ephemeral_loader_runs_with_fake_modal_never_deploys(tmp_path: Path) -> None:
-    in_dir = _write_load_manifest(tmp_path / "loader_in", DEC27_SEVEN_NEW_CANDIDATES, est_cost=0.04)
+def test_f1_modal_ephemeral_loader_actually_loads_and_forwards_real_artifacts(tmp_path: Path) -> None:
+    in_dir, expected_et, expected_16o = _build_real_tiny_artifacts_manifest(
+        tmp_path / "loader_real", est_cost=0.40
+    )
     out_dir = tmp_path / "loader_out"
-    fake_modal = _FakeModalModule(per_call_cost_usd=0.04)
+    fake_modal = _FakeModalModule(execute_real_fn=True)
 
     receipt = run_ephemeral_modal_load(
         input_dir=in_dir,
         output_dir=out_dir,
         card_id="704",
-        candidates=DEC27_SEVEN_NEW_CANDIDATES,
+        candidates=("ExtraTrees", "ExtraTrees_MKT16O"),
         repo_root=REPO_ROOT,
         modal_module=fake_modal,
     )
     assert receipt["ephemeral_only"] is True
     assert receipt["deployed"] is False
     assert receipt["budget_cap_usd"] == BUDGET_CAP_704_USD == 1.00
-    assert receipt["total_cost_usd"] == pytest.approx(0.28)
     assert len(fake_modal.apps) == 1
     assert fake_modal.apps[0].run_entered == 1
-    assert len(fake_modal.apps[0].remote_calls) == 7
-    assert (out_dir / "modal_load_receipts.json").is_file()
-    assert (out_dir / "modal_forward" / "ModernNCA.json").is_file()
+    assert fake_modal.apps[0].registered_fn_names == [CPU_FUNCTION_NAME, GPU_FUNCTION_NAME]
+    assert [c["fn_name"] for c in fake_modal.apps[0].remote_calls] == [CPU_FUNCTION_NAME, CPU_FUNCTION_NAME]
+
+    # Verify REAL forward outputs match local model predictions bit-for-bit!
+    et_fwd = json.loads((out_dir / "modal_forward" / "ExtraTrees.json").read_text(encoding="utf-8"))
+    et16_fwd = json.loads((out_dir / "modal_forward" / "ExtraTrees_MKT16O.json").read_text(encoding="utf-8"))
+    np.testing.assert_allclose(et_fwd["raw_scores"], expected_et, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(et16_fwd["raw_scores"], expected_16o, rtol=0.0, atol=1e-12)
+
+    # Verify V3 invariants were read DIRECTLY from loaded model objects!
+    et_rec = receipt["receipts"]["ExtraTrees"]
+    et16_rec = receipt["receipts"]["ExtraTrees_MKT16O"]
+    assert et_rec["invariants"]["feature_count"] == 5
+    assert et16_rec["invariants"]["feature_count"] == 145
+    assert et16_rec["invariants"]["official_flow_block_present"] is True
+
+    # Verify actual cost is computed from real elapsed_s (<< $0.40 pre-call estimate)!
+    assert et_rec["cost_source"] == "elapsed_rate_billing"
+    assert et_rec["cost_usd"] == compute_modal_cost_usd(elapsed_s=et_rec["elapsed_s"], requires_gpu=False)
+    assert et_rec["cost_usd"] < 0.05
+    assert receipt["total_cost_usd"] == pytest.approx(et_rec["cost_usd"] + et16_rec["cost_usd"])
+
+
+def test_f1_torch_weights_only_and_real_modal_zero_function_collision_isolated(tmp_path: Path) -> None:
+    """Run real PyTorch `weights_only=True` ModernNCA forward + real `modal.App` zero-collision check
+    in an isolated subprocess (ZERO Modal network calls, zero sys.modules side effects on shim tests)."""
+    script = f"""
+from contextlib import contextmanager
+import hashlib, io, json, warnings
+from pathlib import Path
+import numpy as np
+import torch
+import modal
+
+from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
+    CPU_FUNCTION_NAME,
+    GPU_FUNCTION_NAME,
+    _load_serving_in_modal_cpu,
+    _load_serving_in_modal_gpu,
+    compute_modal_cost_usd,
+    resolve_verified_image_id,
+    run_ephemeral_modal_load,
+)
+
+repo_root = Path({str(REPO_ROOT)!r})
+work = Path({str(tmp_path)!r})
+
+# 1. Real local modal.App construction (NO .run(), NO network): prove ZERO function name collision!
+image_id = resolve_verified_image_id(repo_root=repo_root)
+real_app = modal.App("stockvision-r33-ephemeral-collision-test")
+dep_image = modal.Image.from_id(image_id)
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    cpu_h = real_app.function(name=CPU_FUNCTION_NAME, image=dep_image, cpu=2, timeout=300)(_load_serving_in_modal_cpu)
+    gpu_h = real_app.function(name=GPU_FUNCTION_NAME, image=dep_image, gpu="L4", cpu=2, timeout=300)(_load_serving_in_modal_gpu)
+collisions = [w for w in caught if "collision" in str(w.message).lower() or "overrid" in str(w.message).lower()]
+assert collisions == [], f"Unexpected collision warnings: {{collisions}}"
+assert cpu_h is not gpu_h
+assert CPU_FUNCTION_NAME in repr(cpu_h)
+assert GPU_FUNCTION_NAME in repr(gpu_h)
+
+# 2. Real PyTorch .pt checkpoint loaded via app.torch_safe_load (weights_only=True) with 8192-row bank!
+torch.manual_seed(42)
+rng = np.random.default_rng(42)
+n_rows, n_feat = 10, 4
+x = rng.normal(0.0, 1.0, size=(n_rows, n_feat)).astype(np.float32)
+linear = torch.nn.Linear(n_feat, 1)
+with torch.inference_mode():
+    expected_preds = linear(torch.from_numpy(x)).reshape(-1).numpy().astype(np.float64)
+bank_x = torch.zeros((8192, n_feat), dtype=torch.float32)
+bank_sha = hashlib.sha256(np.ascontiguousarray(bank_x.numpy()).tobytes()).hexdigest()
+
+buf = io.BytesIO()
+torch.save({{
+    "architecture": {{"type": "torch_linear_v1", "n_features": n_feat}},
+    "state_dict": linear.state_dict(),
+    "bank_x": bank_x,
+    "bank_sha256": bank_sha,
+}}, buf)
+pt_bytes = buf.getvalue()
+in_dir = work / "torch_in"
+(in_dir / "artifacts").mkdir(parents=True, exist_ok=True)
+(in_dir / "artifacts" / "ModernNCA.pt").write_bytes(pt_bytes)
+(in_dir / "artifacts" / "ModernNCA.meta.json").write_text(json.dumps({{
+    "model_name": "ModernNCA",
+    "version": "v-test",
+    "checksum": "sha256:" + hashlib.sha256(pt_bytes).hexdigest(),
+    "rg_universe_complete": True,
+    "bank_sha256": bank_sha,
+}}), encoding="utf-8")
+symbols = [f"{{2300 + i:04d}}" for i in range(n_rows)]
+(in_dir / "load_manifest.json").write_text(json.dumps({{
+    "artifacts": {{
+        "ModernNCA": {{
+            "artifact_path": "artifacts/ModernNCA.pt",
+            "metadata_path": "artifacts/ModernNCA.meta.json",
+            "estimated_cost_usd": 0.40,
+        }}
+    }},
+    "serving_fixture": {{
+        "as_of": "2026-12-04",
+        "symbols": symbols,
+        "features": x.tolist(),
+    }},
+}}), encoding="utf-8")
+
+class _Img:
+    def env(self, _m): return self
+    def add_local_dir(self, _l, *, remote_path): return self
+
+class _App:
+    def __init__(self, _n):
+        self.fns = []
+        self.called = []
+    @contextmanager
+    def run(self): yield
+    def function(self, **kw):
+        def _dec(fn):
+            name = kw.get("name") or fn.__name__
+            assert name not in self.fns
+            self.fns.append(name)
+            class _H:
+                def remote(_self, p):
+                    self.called.append(name)
+                    return fn(p)
+            return _H()
+        return _dec
+
+class _Mod:
+    class Image:
+        @staticmethod
+        def from_id(_id): return _Img()
+    def __init__(self): self.app = None
+    def App(self, n):
+        self.app = _App(n)
+        return self.app
+
+fake = _Mod()
+out_dir = work / "torch_out"
+rec = run_ephemeral_modal_load(
+    input_dir=in_dir,
+    output_dir=out_dir,
+    card_id="704",
+    candidates=("ModernNCA",),
+    repo_root=repo_root,
+    modal_module=fake,
+)
+assert fake.app.called == [GPU_FUNCTION_NAME]
+fwd = json.loads((out_dir / "modal_forward" / "ModernNCA.json").read_text(encoding="utf-8"))
+np.testing.assert_allclose(fwd["raw_scores"], expected_preds, rtol=0.0, atol=1e-6)
+r_nca = rec["receipts"]["ModernNCA"]
+assert r_nca["weights_only_loaded"] is True
+assert r_nca["invariants"]["bank_rows"] == 8192
+assert r_nca["invariants"]["bank_sha256"] == bank_sha
+assert r_nca["cost_usd"] == compute_modal_cost_usd(elapsed_s=r_nca["elapsed_s"], requires_gpu=True)
+assert r_nca["cost_usd"] < 0.05
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = f"{REPO_ROOT}:{REPO_ROOT / 'ml-controller'}:{REPO_ROOT / 'ml-service'}"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"Isolated F1 torch/modal check failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def test_f1_mutations_missing_artifact_and_incomplete_remote_result_fail_closed(tmp_path: Path) -> None:
+    # 1. Direct container call with non-existent artifact paths MUST raise FileNotFoundError!
+    with pytest.raises(FileNotFoundError, match="missing_artifact_file"):
+        _load_serving_in_modal_container({
+            "alias": "ExtraTrees",
+            "artifact_path": str(tmp_path / "no_such.npz"),
+            "metadata_path": str(tmp_path / "no_such.meta.json"),
+            "fixture_payload": {"as_of": "2026-12-04", "symbols": ["2330", "2317"], "features": [[1.0], [2.0]]},
+        })
+
+    # 2. Host loader fails BEFORE Modal if artifact file on disk is missing!
+    in_dir, _, _ = _build_real_tiny_artifacts_manifest(tmp_path / "missing_art")
+    (in_dir / "artifacts" / "ExtraTrees.npz").unlink()
+    fake_modal = _FakeModalModule(execute_real_fn=True)
+    with pytest.raises(FileNotFoundError, match="missing_artifact_file"):
+        run_ephemeral_modal_load(
+            input_dir=in_dir,
+            output_dir=tmp_path / "out_missing",
+            card_id="704",
+            candidates=("ExtraTrees",),
+            repo_root=REPO_ROOT,
+            modal_module=fake_modal,
+        )
+    assert fake_modal.apps == []
+
+    # 3. Remote result missing `loaded_ok` -> FAIL (never defaults to True)!
+    in_dir2, _, _ = _build_real_tiny_artifacts_manifest(tmp_path / "bad_remote")
+    bad_no_loaded = _FakeModalModule(
+        execute_real_fn=False,
+        override_return={"alias": "ExtraTrees", "elapsed_s": 1.0, "forward_output": make_forward_json_payload(n=12)},
+    )
+    with pytest.raises(RuntimeError, match="modal_remote_load_not_ok"):
+        run_ephemeral_modal_load(
+            input_dir=in_dir2,
+            output_dir=tmp_path / "out_bad1",
+            card_id="704",
+            candidates=("ExtraTrees",),
+            repo_root=REPO_ROOT,
+            modal_module=bad_no_loaded,
+        )
+
+    # 4. Remote result missing `forward_output` -> FAIL!
+    bad_no_fwd = _FakeModalModule(
+        execute_real_fn=False,
+        override_return={"alias": "ExtraTrees", "loaded_ok": True, "elapsed_s": 1.0},
+    )
+    with pytest.raises(ValueError, match="modal_forward_output_missing"):
+        run_ephemeral_modal_load(
+            input_dir=in_dir2,
+            output_dir=tmp_path / "out_bad2",
+            card_id="704",
+            candidates=("ExtraTrees",),
+            repo_root=REPO_ROOT,
+            modal_module=bad_no_fwd,
+        )
+
+    # 5. Remote result missing `elapsed_s` -> FAIL!
+    bad_no_elapsed = _FakeModalModule(
+        execute_real_fn=False,
+        override_return={"alias": "ExtraTrees", "loaded_ok": True, "forward_output": make_forward_json_payload(n=12)},
+    )
+    with pytest.raises(ValueError, match="modal_remote_elapsed_s_missing"):
+        run_ephemeral_modal_load(
+            input_dir=in_dir2,
+            output_dir=tmp_path / "out_bad3",
+            card_id="704",
+            candidates=("ExtraTrees",),
+            repo_root=REPO_ROOT,
+            modal_module=bad_no_elapsed,
+        )
 
 
 def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tmp_path: Path) -> None:
-    in_dir = _write_load_manifest(tmp_path / "cap_in", ("LightGBM", "ModernNCA"), est_cost=0.60)
-    fake_modal = _FakeModalModule(per_call_cost_usd=0.60)
+    in_dir, _, _ = _build_real_tiny_artifacts_manifest(tmp_path / "cap_in", est_cost=0.60)
+    fake_modal = _FakeModalModule(execute_real_fn=True)
 
     # 1. Attempting to override cap above #704 US$1.00 or #726 US$2.00 MUST fail closed!
     with pytest.raises(BudgetCapExceededError, match="budget_override_exceeds_hard_cap"):
@@ -179,7 +522,7 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
             output_dir=tmp_path / "out_over704",
             card_id="704",
             max_budget_usd=1.01,
-            candidates=("LightGBM",),
+            candidates=("ExtraTrees",),
             repo_root=REPO_ROOT,
             modal_module=fake_modal,
         )
@@ -189,7 +532,7 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
             output_dir=tmp_path / "out_over726",
             card_id="726",
             max_budget_usd=2.01,
-            candidates=("LightGBM",),
+            candidates=("ExtraTrees",),
             repo_root=REPO_ROOT,
             modal_module=fake_modal,
         )
@@ -201,21 +544,21 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
             input_dir=in_dir,
             output_dir=tmp_path / "out_cum704",
             card_id="704",
-            candidates=("LightGBM", "ModernNCA"),
+            candidates=("ExtraTrees", "ExtraTrees_MKT16O"),
             repo_root=REPO_ROOT,
             modal_module=fake_modal,
         )
     assert fake_modal.apps == []
 
-    # 3. Runtime post-call spend exceeds cap -> stops immediately!
-    in_dir_low_est = _write_load_manifest(tmp_path / "low_est", ("LightGBM", "ModernNCA"), est_cost=0.20)
-    expensive_modal = _FakeModalModule(per_call_cost_usd=0.75)
+    # 3. Runtime post-call metered spend exceeds cap -> stops immediately!
+    in_dir_low, _, _ = _build_real_tiny_artifacts_manifest(tmp_path / "low_est", est_cost=0.20)
+    expensive_modal = _FakeModalModule(execute_real_fn=True, extra_billed_cost_usd=0.75)
     with pytest.raises(BudgetCapExceededError, match="post_call_budget_cap_exceeded"):
         run_ephemeral_modal_load(
-            input_dir=in_dir_low_est,
+            input_dir=in_dir_low,
             output_dir=tmp_path / "out_post",
             card_id="704",
-            candidates=("LightGBM", "ModernNCA"),
+            candidates=("ExtraTrees", "ExtraTrees_MKT16O"),
             repo_root=REPO_ROOT,
             modal_module=expensive_modal,
         )
@@ -223,7 +566,7 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
     # 4. Unknown model type -> UnknownModelTypeError BEFORE touching Modal!
     with pytest.raises(UnknownModelTypeError):
         run_ephemeral_modal_load(
-            input_dir=in_dir_low_est,
+            input_dir=in_dir_low,
             output_dir=tmp_path / "out_unk",
             card_id="726",
             candidates=("UnrecognizedModel999",),
@@ -233,13 +576,17 @@ def test_modal_ephemeral_loader_hard_budget_caps_704_and_726_and_unknown_type(tm
 
 
 # ---------------------------------------------------------------------------
-# G-C2 & D7: All V3 #1-#18 types + 12/27 7 new candidates + mutations
+# G-C2 & D7 (F2 & S1): All V3 #1-#18 types (incl. 16O & 18O) + ALL F2 mutations
 # ---------------------------------------------------------------------------
 
 
-def test_gc2_pass_all_18_v3_types_and_d7_pass_7_new_candidates(tmp_path: Path) -> None:
-    assert len(V3_DEFAULT_18_ALIASES) == 18
-    gc2_dir = build_gc2_d7_fixture(tmp_path / "gc2_18", aliases=V3_DEFAULT_18_ALIASES, card_id="704", per_model_cost=0.04)
+def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> None:
+    # S1: V3_REQUIRED_ALIASES covers all 18 rows incl. both ExtraTrees_MKT16O & ExtraTrees_MKT18O (19 aliases).
+    assert len(V3_REQUIRED_ALIASES) == 19
+    assert "ExtraTrees_MKT16O" in V3_REQUIRED_ALIASES
+    assert "ExtraTrees_MKT18O" in V3_REQUIRED_ALIASES
+
+    gc2_dir = build_gc2_d7_fixture(tmp_path / "gc2_all", aliases=V3_REQUIRED_ALIASES, card_id="704", per_model_cost=0.04)
     out_gc2 = tmp_path / "gc2_out.json"
     rc = check_gc2_d7.main(["--input-dir", str(gc2_dir), "--gate", "G-C2", "--output", str(out_gc2)])
     assert rc == 0
@@ -247,17 +594,18 @@ def test_gc2_pass_all_18_v3_types_and_d7_pass_7_new_candidates(tmp_path: Path) -
     gate = rep["gates"][0]
     assert gate["gate"] == "G-C2"
     assert gate["passed"] is True
-    assert gate["metrics"]["expected_model_type_count"] == 18
-    assert gate["metrics"]["grade_E_count"] == 18
+    assert gate["metrics"]["expected_model_type_count"] == 19
+    assert gate["metrics"]["grade_E_count"] == 19
     assert gate["metrics"]["grade_D_count"] == 0
     assert gate["metrics"]["validate_release_artifact_receipts_ok"] is True
     assert gate["metrics"]["artifacts_missing_pit_binding_empty"] is True
     assert gate["metrics"]["total_cost_usd"] <= 1.00
+    assert gate["metrics"]["summed_per_model_cost_usd"] == pytest.approx(gate["metrics"]["total_cost_usd"])
 
-    # D7 with 12/27's 7 new candidates via --candidates-file under $2.00 cap.
-    d7_dir = build_gc2_d7_fixture(tmp_path / "d7_7", aliases=DEC27_SEVEN_NEW_CANDIDATES, card_id="726", per_model_cost=0.20)
-    cands_file = tmp_path / "dec27_7.json"
-    cands_file.write_text(json.dumps(list(DEC27_SEVEN_NEW_CANDIDATES)), encoding="utf-8")
+    # D7 with default v3-new (8 aliases) under $2.00 cap.
+    d7_dir = build_gc2_d7_fixture(tmp_path / "d7_v3new", aliases=D7_REQUIRED_NEW_ALIASES, card_id="726", per_model_cost=0.15)
+    cands_file = tmp_path / "d7_v3new.json"
+    cands_file.write_text(json.dumps(list(D7_REQUIRED_NEW_ALIASES)), encoding="utf-8")
     out_d7 = tmp_path / "d7_out.json"
     rc_d7 = check_gc2_d7.main([
         "--input-dir", str(d7_dir),
@@ -270,57 +618,158 @@ def test_gc2_pass_all_18_v3_types_and_d7_pass_7_new_candidates(tmp_path: Path) -
     assert rep_d7["gates"][0]["gate"] == "D7"
     assert rep_d7["gates"][0]["passed"] is True
     assert rep_d7["gates"][0]["metrics"]["budget_cap_usd"] == 2.00
-    assert rep_d7["gates"][0]["metrics"]["compared_count"] == 7
+    assert rep_d7["gates"][0]["metrics"]["compared_count"] == len(D7_REQUIRED_NEW_ALIASES)
+
+    # D7 with 12/29 PR-2b + #805 scope (7 aliases).
+    d7_dec29_dir = build_gc2_d7_fixture(tmp_path / "d7_dec29", aliases=D7_DEC29_NEW_ALIASES, card_id="726", per_model_cost=0.15)
+    rc_d7_29 = check_gc2_d7.main([
+        "--input-dir", str(d7_dec29_dir),
+        "--gate", "D7",
+        "--d7-scope", "dec29-new",
+        "--candidates", ",".join(D7_DEC29_NEW_ALIASES),
+    ])
+    assert rc_d7_29 == 0
 
 
-def test_gc2_d7_mutations_drift_unknown_type_modernnca_bank_and_pit_binding_fail(tmp_path: Path) -> None:
+def test_gc2_d7_f2_all_six_false_pass_mutations_fail(tmp_path: Path) -> None:
+    # F2-1: `--candidates LightGBM` on G-C2 -> MUST FAIL (G-C2 requires ALL V3 types)!
+    gc2_dir = build_gc2_d7_fixture(tmp_path / "f2_1", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    rep_narrow_gc2 = check_gc2_d7.check_gc2_d7(gc2_dir, gate="G-C2", candidates=("LightGBM",))
+    assert rep_narrow_gc2["overall_passed"] is False
+    assert "gc2_candidates_override_disallowed" in rep_narrow_gc2["gates"][0]["reason"]
+
+    # F2-1b: `--candidates LightGBM` on D7 -> MUST FAIL (missing required D7 new types)!
+    rep_narrow_d7 = check_gc2_d7.check_gc2_d7(gc2_dir, gate="D7", candidates=("LightGBM",))
+    assert rep_narrow_d7["overall_passed"] is False
+    assert "d7_missing_required_new_types" in rep_narrow_d7["gates"][0]["reason"]
+
+    # F2-2: Release receipts only cover 5 models while G-C2 compares all 19 -> MUST FAIL!
+    d_rec5 = build_gc2_d7_fixture(tmp_path / "f2_2", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    b_path = d_rec5 / "release_receipts_bundle.json"
+    bundle = json.loads(b_path.read_text(encoding="utf-8"))
+    keep5 = list(bundle["receipts"].keys())[:5]
+    bundle["receipts"] = {k: bundle["receipts"][k] for k in keep5}
+    b_path.write_text(json.dumps(bundle), encoding="utf-8")
+    rep_rec5 = check_gc2_d7.check_gc2_d7(d_rec5, gate="G-C2")
+    assert rep_rec5["overall_passed"] is False
+    assert "release_receipts_missing_compared_models" in rep_rec5["gates"][0]["reason"]
+
+    # F2-3a: Modal receipt `image_id` changed to another image -> MUST FAIL!
+    d_img = build_gc2_d7_fixture(tmp_path / "f2_3", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    r_path = d_img / "modal_load_receipts.json"
+    rec = json.loads(r_path.read_text(encoding="utf-8"))
+    rec["image_id"] = "im-WRONGIMAGE999"
+    for entry in rec["receipts"].values():
+        entry["image_id"] = "im-WRONGIMAGE999"
+    r_path.write_text(json.dumps(rec), encoding="utf-8")
+    rep_img = check_gc2_d7.check_gc2_d7(d_img, gate="G-C2")
+    assert rep_img["overall_passed"] is False
+    assert "modal_consolidated_image_id_mismatch" in rep_img["gates"][0]["reason"]
+
+    # F2-3b: Consolidated `image_id` valid, but ONE per-model receipt `image_id` altered -> MUST FAIL!
+    d_img2 = build_gc2_d7_fixture(tmp_path / "f2_3b", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    r2_path = d_img2 / "modal_load_receipts.json"
+    rec2 = json.loads(r2_path.read_text(encoding="utf-8"))
+    rec2["receipts"]["MASTER"]["image_id"] = "im-OTHERIMAGE777"
+    r2_path.write_text(json.dumps(rec2), encoding="utf-8")
+    rep_img2 = check_gc2_d7.check_gc2_d7(d_img2, gate="G-C2")
+    assert rep_img2["overall_passed"] is False
+    assert "modal_image_id_mismatch" in str(rep_img2["gates"][0]["details"]["invariant_failures"])
+
+    # F2-4: BOTH colab_forward and modal_forward all NaN -> MUST FAIL (NOT Grade E)!
+    d_nan = build_gc2_d7_fixture(tmp_path / "f2_4", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    for side in ("colab_forward", "modal_forward"):
+        fp = d_nan / side / "LightGBM.json"
+        doc = json.loads(fp.read_text(encoding="utf-8"))
+        doc["raw_scores"] = [float("nan")] * len(doc["raw_scores"])
+        fp.write_text(json.dumps(doc), encoding="utf-8")
+    rep_nan = check_gc2_d7.check_gc2_d7(d_nan, gate="G-C2")
+    assert rep_nan["overall_passed"] is False
+    assert "non_finite_values" in rep_nan["gates"][0]["reason"]
+
+    # F2-5: BOTH colab_forward and modal_forward only 1 row -> MUST FAIL (NOT Grade E)!
+    d_1row = build_gc2_d7_fixture(tmp_path / "f2_5", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    for side in ("colab_forward", "modal_forward"):
+        fp = d_1row / side / "LightGBM.json"
+        doc = json.loads(fp.read_text(encoding="utf-8"))
+        for k in ("dates", "symbols", "raw_scores", "rank_scores"):
+            doc[k] = doc[k][:1]
+        fp.write_text(json.dumps(doc), encoding="utf-8")
+    rep_1row = check_gc2_d7.check_gc2_d7(d_1row, gate="G-C2")
+    assert rep_1row["overall_passed"] is False
+    assert "forward_row_count_mismatch" in rep_1row["gates"][0]["reason"]
+
+    # F2-6: Per-model costs sum to US$90 while `total_cost_usd` claims 0.36 -> MUST FAIL!
+    d_cost = build_gc2_d7_fixture(tmp_path / "f2_6", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    rc_path = d_cost / "modal_load_receipts.json"
+    rc_doc = json.loads(rc_path.read_text(encoding="utf-8"))
+    for entry in rc_doc["receipts"].values():
+        entry["cost_usd"] = 5.0  # 19 * $5 = $95 >> $1 cap
+    rc_doc["total_cost_usd"] = 0.36
+    rc_path.write_text(json.dumps(rc_doc), encoding="utf-8")
+    rep_cost = check_gc2_d7.check_gc2_d7(d_cost, gate="G-C2")
+    assert rep_cost["overall_passed"] is False
+    assert "modal_summed_cost_exceeds_cap" in rep_cost["gates"][0]["reason"]
+    assert "modal_total_cost_mismatch_sum" in rep_cost["gates"][0]["reason"]
+
+
+def test_gc2_d7_mutations_drift_unknown_type_modernnca_bank_18o_and_pit_binding_fail(tmp_path: Path) -> None:
     # Mutation 1: D-grade drift on MASTER -> FAIL + aq_required=True (Wei D6)!
-    d_drift = build_gc2_d7_fixture(tmp_path / "mut_drift", aliases=DEC27_SEVEN_NEW_CANDIDATES, card_id="726")
+    d_drift = build_gc2_d7_fixture(tmp_path / "mut_drift", aliases=D7_REQUIRED_NEW_ALIASES, card_id="726")
     modal_master = d_drift / "modal_forward" / "MASTER.json"
     doc = json.loads(modal_master.read_text(encoding="utf-8"))
     doc["raw_scores"] = list(reversed(doc["raw_scores"]))
     modal_master.write_text(json.dumps(doc), encoding="utf-8")
-    rep_drift = check_gc2_d7.check_gc2_d7(d_drift, gate="D7", candidates=DEC27_SEVEN_NEW_CANDIDATES)
+    rep_drift = check_gc2_d7.check_gc2_d7(d_drift, gate="D7", candidates=D7_REQUIRED_NEW_ALIASES)
     assert rep_drift["overall_passed"] is False
     assert rep_drift["gates"][0]["metrics"]["grade_D_count"] == 1
     assert rep_drift["gates"][0]["metrics"]["aq_required"] is True
 
     # Mutation 2: ModernNCA bank_rows != 8192 -> FAIL!
-    d_nca = build_gc2_d7_fixture(tmp_path / "mut_nca", aliases=DEC27_SEVEN_NEW_CANDIDATES, card_id="704")
+    d_nca = build_gc2_d7_fixture(tmp_path / "mut_nca", aliases=V3_REQUIRED_ALIASES, card_id="704")
     rec_path = d_nca / "modal_load_receipts.json"
     rec = json.loads(rec_path.read_text(encoding="utf-8"))
     rec["receipts"]["ModernNCA"]["invariants"]["bank_rows"] = 4096
     rec_path.write_text(json.dumps(rec), encoding="utf-8")
-    rep_nca = check_gc2_d7.check_gc2_d7(d_nca, gate="G-C2", candidates=DEC27_SEVEN_NEW_CANDIDATES)
+    rep_nca = check_gc2_d7.check_gc2_d7(d_nca, gate="G-C2")
     assert rep_nca["overall_passed"] is False
     assert "modernnca_bank_rows_invalid" in str(rep_nca["gates"][0]["details"]["invariant_failures"])
 
-    # Mutation 3: Unrecognized model type -> FAIL!
-    rep_unk = check_gc2_d7.check_gc2_d7(d_nca, gate="G-C2", candidates=("LightGBM", "MysteryModelV99"))
+    # Mutation 3 (S1): ExtraTrees_MKT18O wrong feature_count (145 instead of 147) -> FAIL!
+    d_18o = build_gc2_d7_fixture(tmp_path / "mut_18o", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    r18_path = d_18o / "modal_load_receipts.json"
+    r18 = json.loads(r18_path.read_text(encoding="utf-8"))
+    r18["receipts"]["ExtraTrees_MKT18O"]["invariants"]["feature_count"] = 145
+    r18_path.write_text(json.dumps(r18), encoding="utf-8")
+    rep_18o = check_gc2_d7.check_gc2_d7(d_18o, gate="G-C2")
+    assert rep_18o["overall_passed"] is False
+    assert "official_flow_feature_count_mismatch" in str(rep_18o["gates"][0]["details"]["invariant_failures"])
+
+    # Mutation 4: Unrecognized model type on D7 -> FAIL!
+    rep_unk = check_gc2_d7.check_gc2_d7(
+        d_drift,
+        gate="D7",
+        candidates=(*D7_REQUIRED_NEW_ALIASES, "MysteryModelV99"),
+    )
     assert rep_unk["overall_passed"] is False
     assert "unknown_model_types" in rep_unk["gates"][0]["reason"]
 
-    # Mutation 4: Budget cap exceeded ($1.05 > $1.00 on #704) -> FAIL!
-    d_cap = build_gc2_d7_fixture(tmp_path / "mut_cap", aliases=("LightGBM",), card_id="704", per_model_cost=1.05)
-    rep_cap = check_gc2_d7.check_gc2_d7(d_cap, gate="G-C2", candidates=("LightGBM",))
-    assert rep_cap["overall_passed"] is False
-    assert "modal_budget_cap_exceeded" in rep_cap["gates"][0]["reason"]
-
-    # Mutation 5: Broken PIT binding in artifact metadata -> FAIL!
-    d_pit = build_gc2_d7_fixture(tmp_path / "mut_pit", aliases=("LightGBM",), card_id="704")
+    # Mutation 5: Broken PIT binding in ModernNCA metadata (not just LightGBM!) -> FAIL!
+    d_pit = build_gc2_d7_fixture(tmp_path / "mut_pit", aliases=V3_REQUIRED_ALIASES, card_id="704")
     bundle = json.loads((d_pit / "release_receipts_bundle.json").read_text(encoding="utf-8"))
-    first_meta_rel = next(iter(bundle["receipts"].values()))["metadata_path"]
-    meta_file = d_pit / "artifacts" / first_meta_rel
+    nca_meta_rel = bundle["receipts"]["ModernNCA"]["metadata_path"]
+    meta_file = d_pit / "artifacts" / nca_meta_rel
     meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
     meta_doc["point_in_time_vintage_certified"] = False
     meta_file.write_text(json.dumps(meta_doc), encoding="utf-8")
-    rep_pit = check_gc2_d7.check_gc2_d7(d_pit, gate="G-C2", candidates=("LightGBM",))
+    rep_pit = check_gc2_d7.check_gc2_d7(d_pit, gate="G-C2")
     assert rep_pit["overall_passed"] is False
     assert rep_pit["gates"][0]["metrics"]["artifacts_missing_pit_binding_empty"] is False
+    assert "ModernNCA" in rep_pit["gates"][0]["reason"]
 
 
 # ---------------------------------------------------------------------------
-# G-C3: Controller external full-fit branch with FakeD1Client & 0 webhooks
+# G-C3 (S3): Controller external full-fit branch with FakeD1Client & 0 webhooks
 # ---------------------------------------------------------------------------
 
 
@@ -349,6 +798,7 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
         "manifest_checksum": manifest_checksum,
         "end_date": "2026-11-27",
         "model_profile_schema_version": R33_PROFILE,
+        "producer_source_sha": live_head_sha(),
     }
     pit_cert = {"receipt": {"contract_version": pit_contract}, "receipt_sha256": pit_sha}
     selection_stamp = {"cohort_id": cohort_id, "manifest_checksum": manifest_checksum, "receipt_checksum": "9" * 64}
@@ -418,15 +868,12 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
             "knowledge_cutoff_date": cutoff,
             "cadence": "monthly",
         },
-        "stages": {
-            "train": {
-                "artifact_registrations": train_regs,
-            }
-        },
+        "stages": {"train": {"artifact_registrations": train_regs}},
     }
 
     receipt = {
         "schema_version": "active8-oof-full-fit-receipt-v1",
+        "run_key": DEFAULT_TEST_RUN_KEY,
         "input_identity": f"gc3-{cohort_id}-{run_id}",
         "status": "dispatched",
         "cohort_id": cohort_id,
@@ -448,7 +895,6 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
         },
     }
 
-    # Compute expected release_registry via the real registry record builder + _release_registry.
     FakeD1Client, _ = load_c4_fakes(REPO_ROOT)
     preview_d1 = FakeD1Client()
     records = build_artifact_records_from_retrain_followup(terminal_payload)
@@ -490,7 +936,7 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
     return root
 
 
-def test_gc3_pass_external_full_fit_branch_fake_d1_zero_webhooks(tmp_path: Path) -> None:
+def test_gc3_pass_external_full_fit_branch_and_s3_stub_disclosure(tmp_path: Path) -> None:
     gc3_dir = _build_gc3_fixture(tmp_path)
     out_json = tmp_path / "gc3_out.json"
     rc = check_gc3.main(["--input-dir", str(gc3_dir), "--output", str(out_json)])
@@ -505,12 +951,18 @@ def test_gc3_pass_external_full_fit_branch_fake_d1_zero_webhooks(tmp_path: Path)
     assert gate["metrics"]["artifacts_missing_pit_binding_count"] == 0
     assert gate["metrics"]["webhooks_sent"] == 0
     assert gate["metrics"]["modal_calls"] == 0
+    # S3: Explicitly discloses that dispatch plan & input_identity are stubbed / not verified!
+    assert gate["details"]["unverified_components"] == [
+        "build_oof_full_fit_dispatch_plan",
+        "full_fit_input_identity",
+    ]
+    assert "這兩項沒有驗到" in gate["details"]["stub_disclosure"]
+    assert any("這兩項沒有驗到" in note for note in rep["inferred_notes"])
 
 
 def test_gc3_mutation_registry_mismatch_and_noncanonical_terminal_fail(tmp_path: Path) -> None:
     gc3_dir = _build_gc3_fixture(tmp_path)
 
-    # Mutation 1: verifier expected_release_registry differs -> MUST FAIL!
     exp_path = gc3_dir / "expected_release_registry.json"
     exp_doc = json.loads(exp_path.read_text(encoding="utf-8"))
     exp_doc["training_run_id"] = "tampered-run-id"
@@ -519,7 +971,6 @@ def test_gc3_mutation_registry_mismatch_and_noncanonical_terminal_fail(tmp_path:
     assert rep1["overall_passed"] is False
     assert "release_registry_mismatch_verifier_expectation" in rep1["gates"][0]["reason"]
 
-    # Mutation 2: terminal.json not canonical sort_keys -> MUST FAIL!
     gc3_dir2 = _build_gc3_fixture(tmp_path / "case2")
     t_path = gc3_dir2 / "terminal.json"
     t_path.write_text(json.dumps(json.loads(t_path.read_text(encoding="utf-8")), indent=2), encoding="utf-8")
@@ -527,86 +978,153 @@ def test_gc3_mutation_registry_mismatch_and_noncanonical_terminal_fail(tmp_path:
     assert rep2["overall_passed"] is False
     assert "terminal_json_not_canonical_sort_keys" in rep2["gates"][0]["reason"]
 
-    # Mutation 3: missing terminal.json -> MUST FAIL!
     t_path.unlink()
     assert check_gc3.check_gc3(gc3_dir2)["overall_passed"] is False
 
 
 # ---------------------------------------------------------------------------
-# report.py: Plain-language FIRST sentence + 【已證實】/【推論】 separation
+# report.py (F3): Default all-11 gates incl. G-C1, provenance, freshness, no duplicates
 # ---------------------------------------------------------------------------
 
 
-def test_report_pass_first_sentence_and_verified_inferred_separation(tmp_path: Path) -> None:
-    gates_dir = tmp_path / "gates"
-    gates_dir.mkdir()
-    write_gate_report(
-        build_gate_report(
-            script="check_gb1",
-            input_dir=tmp_path,
-            gates=[GateRow(gate="G-B1", passed=True, reason="ok", metrics={"actual_artifact_count": 105}, evidence_level=EVIDENCE_VERIFIED)],
-        ),
-        gates_dir / "gb1.json",
+def _write_gate_file(
+    folder: Path,
+    filename: str,
+    *,
+    gate: str,
+    passed: bool = True,
+    reason: str = "ok",
+    metrics: dict[str, Any] | None = None,
+    inferred_notes: list[str] | None = None,
+    live_sha: str | None = None,
+    cohort_id: str = "c-rehearsal-20261224",
+    run_key: str = DEFAULT_TEST_RUN_KEY,
+    generated_at: str | None = None,
+) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    ts = generated_at or datetime.now(timezone.utc).isoformat()
+    rep = build_gate_report(
+        script=f"check_{gate.lower().replace('-', '')}",
+        input_dir=folder,
+        gates=[
+            GateRow(
+                gate=gate,
+                passed=passed,
+                reason=reason,
+                metrics=metrics or {},
+                evidence_level=EVIDENCE_VERIFIED,
+            )
+        ],
+        inferred_notes=inferred_notes or (),
+        live_sha=live_sha if live_sha is not None else live_head_sha(),
+        cohort_id=cohort_id,
+        run_key=run_key,
+        generated_at=ts,
     )
-    write_gate_report(
-        build_gate_report(
-            script="check_gc2_d7",
-            input_dir=tmp_path,
-            gates=[GateRow(gate="G-C2", passed=True, reason="ok", metrics={"grade_E_count": 18, "grade_D_count": 0})],
-            inferred_notes=["推估 1 月月訓 Part 2 約需 3-10 CU。"],
-        ),
-        gates_dir / "gc2.json",
-    )
+    target = folder / filename
+    write_gate_report(rep, target)
+    return target
+
+
+def test_report_pass_all_11_default_gates_and_verified_inferred_separation(tmp_path: Path) -> None:
+    gates_dir = tmp_path / "gates_all11"
+    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
+        _write_gate_file(
+            gates_dir,
+            f"{idx:02d}_{g}.json",
+            gate=g,
+            metrics={"checked": True},
+            inferred_notes=["推估 1 月月訓 Part 2 約需 3-10 CU。"] if g == "G-C2" else None,
+        )
 
     out_md = tmp_path / "REPORT.md"
     out_sum = tmp_path / "summary.json"
+    # Default CLI WITHOUT --expected-gates requires all 11 gates incl. G-C1!
     rc = report.main([
         "--input-dir", str(gates_dir),
-        "--expected-gates", "G-B1,G-C2",
         "--output", str(out_md),
         "--summary-json", str(out_sum),
     ])
     assert rc == 0
 
+    summary = json.loads(out_sum.read_text(encoding="utf-8"))
+    assert summary["overall_passed"] is True
+    assert summary["passed_count"] == 11
+    assert summary["total_count"] == 11
+    assert summary["part2_decidable"] is True
+    assert summary["gc1_present"] is True
+
     md_text = out_md.read_text(encoding="utf-8")
     first_line = md_text.splitlines()[0]
-    assert first_line.startswith("結論：")
-    assert "2/2" in first_line and "通過" in first_line
+    assert first_line.startswith("結論：本次演練全部 11/11 個 gate 通過")
     assert "## 【已證實】" in md_text
     assert "## 【推論】" in md_text
     assert md_text.index("## 【已證實】") < md_text.index("## 【推論】")
     assert "推估 1 月月訓 Part 2 約需 3-10 CU。" in md_text[md_text.index("## 【推論】"):]
 
 
-def test_report_fail_missing_expected_gate_corrupt_json_and_failed_gate(tmp_path: Path) -> None:
-    gates_dir = tmp_path / "gates_fail"
-    gates_dir.mkdir()
-    write_gate_report(
-        build_gate_report(
-            script="check_gc2_d7",
-            input_dir=tmp_path,
-            gates=[GateRow(gate="G-C2", passed=False, reason="drift_grade_D_requires_wei_aq:MASTER", metrics={"aq_required": True})],
-        ),
-        gates_dir / "gc2.json",
-    )
+def test_report_f3_all_false_pass_mutations_fail(tmp_path: Path) -> None:
+    # F3-1: Only 1 gate JSON (G-B1 PASS) with default args -> MUST FAIL (never "全部 1/1 通過")!
+    d_one = tmp_path / "f3_one"
+    _write_gate_file(d_one, "gb1.json", gate="G-B1", metrics={"actual_artifact_count": 161})
+    sum1, md1 = report.merge_gate_reports(input_dir=d_one)
+    assert sum1["overall_passed"] is False
+    assert "G-C1" in sum1["missing_expected_gates"]
+    assert sum1["part2_decidable"] is False
+    assert md1.splitlines()[0].startswith("結論：本次演練未通過")
+    assert "還缺 G-C1，不能判定 Part 2" in md1
 
-    out_md = tmp_path / "REPORT_FAIL.md"
-    # Expected G-B1 is missing AND G-C2 failed -> exit 1!
-    rc = report.main([
-        "--input-dir", str(gates_dir),
-        "--expected-gates", "G-B1,G-C2",
-        "--output", str(out_md),
-    ])
-    assert rc == 1
-    md_text = out_md.read_text(encoding="utf-8")
-    first_line = md_text.splitlines()[0]
-    assert first_line.startswith("結論：本次演練未通過")
-    assert "D 級漂移" in first_line
-    assert "G-B1" in first_line and "G-C2" in first_line
-    assert "Wei D1 降級規則" in md_text[md_text.index("## 【推論】"):]
+    # F3-2: All 10 non-G-C1 gates PASS, missing ONLY G-C1 -> MUST FAIL & state cannot decide Part 2!
+    d_no_gc1 = tmp_path / "f3_no_gc1"
+    for idx, g in enumerate(g for g in DEFAULT_EXPECTED_GATES if g != "G-C1"):
+        _write_gate_file(d_no_gc1, f"{idx:02d}_{g}.json", gate=g)
+    sum2, md2 = report.merge_gate_reports(input_dir=d_no_gc1)
+    assert sum2["overall_passed"] is False
+    assert sum2["missing_expected_gates"] == ["G-C1"]
+    assert sum2["part2_decidable"] is False
+    assert "還缺 G-C1，不能判定 Part 2" in md2.splitlines()[0]
 
-    # Corrupt JSON -> exit 1!
-    (gates_dir / "broken.json").write_text("{not valid json", encoding="utf-8")
-    summary, _ = report.merge_gate_reports(input_dir=gates_dir)
-    assert summary["overall_passed"] is False
-    assert any("unreadable_gate_json" in e for e in summary["errors"])
+    # F3-3: All 11 gates PASS, but G-B1 generated_at is stale 2026-01-01 -> MUST FAIL!
+    d_stale = tmp_path / "f3_stale"
+    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
+        ts = "2026-01-01T00:00:00+00:00" if g == "G-B1" else None
+        _write_gate_file(d_stale, f"{idx:02d}_{g}.json", gate=g, generated_at=ts)
+    sum3, _ = report.merge_gate_reports(input_dir=d_stale)
+    assert sum3["overall_passed"] is False
+    assert any("stale_gate_timestamp" in e for e in sum3["errors"])
+    assert any("rehearsal_timestamp_span_exceeded" in e for e in sum3["errors"])
+
+    # F3-4: Duplicate G-B1 (both PASS: artifact_count=161 vs artifact_count=7) -> MUST FAIL!
+    d_dup = tmp_path / "f3_dup"
+    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
+        _write_gate_file(d_dup, f"{idx:02d}_{g}.json", gate=g, metrics={"actual_artifact_count": 161})
+    _write_gate_file(d_dup, "99_G-B1_dup.json", gate="G-B1", metrics={"actual_artifact_count": 7})
+    sum4, _ = report.merge_gate_reports(input_dir=d_dup)
+    assert sum4["overall_passed"] is False
+    assert "G-B1" in sum4["duplicate_gates"]
+    assert any("duplicate_gate:G-B1" in e for e in sum4["errors"])
+
+    # F3-5: Mismatched live_sha across gates -> MUST FAIL!
+    d_sha = tmp_path / "f3_sha"
+    other_sha = "a" * 40 if live_head_sha() != "a" * 40 else "b" * 40
+    for idx, g in enumerate(DEFAULT_EXPECTED_GATES):
+        _write_gate_file(d_sha, f"{idx:02d}_{g}.json", gate=g, live_sha=other_sha if g == "G-B2" else None)
+    sum5, _ = report.merge_gate_reports(input_dir=d_sha)
+    assert sum5["overall_passed"] is False
+    assert any("live_sha_mismatch_across_gates" in e for e in sum5["errors"])
+
+    # F3-6: `passed: "true"` (string instead of bool) -> MUST FAIL!
+    d_str = tmp_path / "f3_str_passed"
+    p = _write_gate_file(d_str, "gb1.json", gate="G-B1")
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["gates"][0]["passed"] = "true"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    sum6, _ = report.merge_gate_reports(input_dir=d_str, expected_gates=["G-B1"])
+    assert sum6["overall_passed"] is False
+    assert any("invalid_passed_type" in e for e in sum6["errors"])
+
+    # Corrupt JSON -> MUST FAIL!
+    (d_str / "broken.json").write_text("{not valid json", encoding="utf-8")
+    sum7, _ = report.merge_gate_reports(input_dir=d_str, expected_gates=["G-B1"])
+    assert sum7["overall_passed"] is False
+    assert any("unreadable_gate_json" in e for e in sum7["errors"])

@@ -1,38 +1,38 @@
 """Gate G-B6 checker: write-once upload idempotency and manifest-last ordering invariant.
 
-Implements SPEC §5.2 G-B6 (board#888):
-- Reuses `verify_oof_outbox`, `verify_full_fit_outbox`, `build_publish_plan`, `publish_verified_outbox`,
-  and `PublishConflictError` from `scripts/r33_colab/verify_publish/`.
-- Supports two fail-closed verification modes:
-  1. `logs`: inspects real rehearsal `upload_run1.json` + `upload_run2.json` outputs produced by
-     `verify_publish --upload` (e.g. M1-c's interrupted upload + idempotent rerun), verifying:
-     * Identical `planned_targets` across runs
-     * `execution_receipt.json` scheduled immediately before commit object
-     * `manifest.json` (or `terminal.json`) strictly LAST in `planned_targets` and actual upload order
-     * Run 2 skips identical objects from Run 1 and finishes with identical commit checksum
-  2. `simulate`: verifies a local outbox with `verify_oof_outbox`, then executes an interrupted
-     write-once publish (aborting mid-stream on a recording FakeBucket) followed by a full resume
-     re-upload and an idempotent third pass, proving:
-     * Already-uploaded files are skipped with matching sha256
-     * Remaining files complete cleanly with `manifest.json` strictly LAST
-     * Full idempotent re-run uploads 0 new files and skips 100% of planned objects
-     * Zero bucket names leaked in output.
+Implements SPEC §5.2 G-B6 (board#888) and CR r1 fixes F6 & S4:
+- `auto` mode REQUIRES real upload logs (`upload_run1.json` + `upload_run2.json`) and NEVER silently
+  falls back to in-memory FakeBucket simulation (fail-closed if upload logs are missing).
+- `logs` mode verifies a real mid-upload interruption followed by an idempotent rerun:
+    * BOTH Run 1 and Run 2 MUST be live uploads (`dry_run is False`)
+    * Run 1 MUST have uploaded >= 1 file AND MUST NOT have uploaded the commit object (`manifest.json`
+      or `.terminal.json`) and MUST be partial (`len(uploaded1) < len(planned1)`)
+    * Run 2 MUST skip all Run 1 uploaded objects as identical, upload the remaining objects, and
+      upload the commit object strictly LAST (`uploaded2[-1] == final_commit`)
+    * `execution_receipt.json` MUST be scheduled immediately before the commit object (`planned[-2]`)
+    * BOTH Run 1 and Run 2 MUST include valid, identical `execution_receipt` objects (with commit
+      checksum and non-empty `file_sha256_map`)
+- `simulate` mode exercises local FakeBucket interruption/resume mechanics (verifying every remote
+  object's sha256 against local `build_publish_plan` sha256 per S4), but NEVER passes Gate G-B6
+  (`passed=False`, `evidence_level=inferred`, `metrics["accepted_for_gb6"]=False`).
 """
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
 import sys
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from scripts.r33_colab.verify_publish.common import ExecutionMetadata, sha256_bytes
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 from scripts.r33_colab.verify_publish.publisher import (
     PublishTransportError,
+    build_publish_plan,
     publish_verified_outbox,
 )
 
 from .common import (
+    EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
     GateRow,
     build_gate_report,
@@ -104,7 +104,15 @@ def _is_valid_receipt_target(target_path: str, run_mode: str) -> bool:
     return False
 
 
-def _check_gb6_logs(input_dir: Path) -> GateRow:
+def _extract_receipt_checksum(rec: Mapping[str, Any], run_mode: str) -> str:
+    if run_mode == "full_fit":
+        val = rec.get("terminal_checksum") or rec.get("manifest_checksum")
+    else:
+        val = rec.get("manifest_checksum")
+    return str(val or "").strip().lower()
+
+
+def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
     run1 = load_json_strict(input_dir / "upload_run1.json", label="upload_run1")
     run2 = load_json_strict(input_dir / "upload_run2.json", label="upload_run2")
 
@@ -123,6 +131,9 @@ def _check_gb6_logs(input_dir: Path) -> GateRow:
     elif planned1 != planned2:
         failures.append("planned_targets_changed_across_rerun")
 
+    # F6: BOTH Run 1 and Run 2 MUST be real live uploads (dry_run is False).
+    if p1.get("dry_run") is not False:
+        failures.append("run1_must_be_live_upload_not_dry_run")
     if p2.get("dry_run") is not False:
         failures.append("run2_must_be_live_upload_not_dry_run")
 
@@ -135,37 +146,73 @@ def _check_gb6_logs(input_dir: Path) -> GateRow:
         if len(planned2) < 2 or receipt_target != planned2[-2] or not _is_valid_receipt_target(receipt_target, run_mode):
             failures.append(f"execution_receipt_not_before_commit:receipt={receipt_target}")
 
+    uploaded1 = list(p1.get("uploaded_targets") or [])
     uploaded2 = list(p2.get("uploaded_targets") or [])
     skipped2 = list(p2.get("skipped_identical_targets") or [])
+
+    # F6: Prove a real mid-upload interruption actually happened in Run 1!
+    if len(uploaded1) < 1:
+        failures.append("run1_uploaded_nothing_no_interruption_proven")
+    if final_commit and final_commit in uploaded1:
+        failures.append("run1_already_uploaded_commit_no_interruption")
+    if planned1 and len(uploaded1) >= len(planned1):
+        failures.append("run1_completed_all_targets_no_interruption")
+
     if set(uploaded2) & set(skipped2):
         failures.append("overlap_between_uploaded_and_skipped")
     if set(uploaded2) | set(skipped2) != set(planned2):
         failures.append("run2_incomplete_coverage_of_planned_targets")
 
-    # If run 1 already uploaded files, run 2 MUST have skipped them as identical (idempotency).
-    uploaded1 = list(p1.get("uploaded_targets") or [])
+    # Run 2 MUST skip everything Run 1 uploaded (idempotency).
     if uploaded1 and not set(uploaded1).issubset(set(skipped2)):
         missing_skips = sorted(set(uploaded1) - set(skipped2))
         failures.append(f"run1_objects_not_skipped_idempotently:{len(missing_skips)}")
 
-    # Actual upload order: if final_commit was uploaded in run 2, it MUST be the last element of uploaded2.
-    if final_commit in uploaded2 and uploaded2[-1] != final_commit:
+    # Actual upload order: Run 2 MUST upload final_commit and it MUST be strictly LAST.
+    if final_commit not in uploaded2:
+        failures.append("run2_did_not_upload_final_commit")
+    elif uploaded2[-1] != final_commit:
         failures.append("manifest_not_last_in_actual_upload_order")
-    if final_commit in uploaded1 and uploaded1[-1] != final_commit:
-        failures.append("manifest_not_last_in_run1_upload_order")
+    if receipt_target in uploaded2 and final_commit in uploaded2:
+        if uploaded2.index(receipt_target) > uploaded2.index(final_commit):
+            failures.append("execution_receipt_uploaded_after_commit")
 
-    # Check receipt checksum equality if both outputs include execution_receipt.
+    # F6: BOTH Run 1 and Run 2 MUST carry valid, matching execution_receipt objects.
     r1_rec = run1.get("execution_receipt")
     r2_rec = run2.get("execution_receipt")
-    if isinstance(r1_rec, dict) and isinstance(r2_rec, dict):
-        if r1_rec.get("manifest_checksum") != r2_rec.get("manifest_checksum"):
+    if not isinstance(r1_rec, dict) or not r1_rec:
+        failures.append("run1_missing_execution_receipt")
+    if not isinstance(r2_rec, dict) or not r2_rec:
+        failures.append("run2_missing_execution_receipt")
+    if isinstance(r1_rec, dict) and isinstance(r2_rec, dict) and r1_rec and r2_rec:
+        c1 = _extract_receipt_checksum(r1_rec, run_mode)
+        c2 = _extract_receipt_checksum(r2_rec, run_mode)
+        if not c1 or not c2:
+            failures.append("execution_receipt_missing_commit_checksum")
+        elif c1 != c2:
             failures.append("manifest_checksum_changed_across_rerun")
-        if r1_rec.get("file_sha256_map") != r2_rec.get("file_sha256_map"):
+        map1 = r1_rec.get("file_sha256_map")
+        map2 = r2_rec.get("file_sha256_map")
+        if not isinstance(map1, dict) or not map1 or not isinstance(map2, dict) or not map2:
+            failures.append("execution_receipt_missing_file_sha256_map")
+        elif map1 != map2:
             failures.append("file_sha256_map_changed_across_rerun")
+
+    prov = {
+        "live_sha": (r2_rec.get("producer_source_sha") if isinstance(r2_rec, dict) else None)
+        or run2.get("live_sha")
+        or run1.get("live_sha"),
+        "cohort_id": (r2_rec.get("cohort_id") if isinstance(r2_rec, dict) else None)
+        or run2.get("cohort_id")
+        or run1.get("cohort_id"),
+        "run_key": (r2_rec.get("run_key") if isinstance(r2_rec, dict) else None)
+        or run2.get("run_key")
+        or run1.get("run_key"),
+    }
 
     passed = not failures
     reason = "gb6_idempotent_rerun_and_manifest_last_verified" if passed else ";".join(failures)
-    return GateRow(
+    row = GateRow(
         gate="G-B6",
         passed=passed,
         reason=reason,
@@ -176,7 +223,8 @@ def _check_gb6_logs(input_dir: Path) -> GateRow:
             "run1_uploaded_count": len(uploaded1),
             "run2_uploaded_count": len(uploaded2),
             "run2_skipped_identical_count": len(skipped2),
-            "manifest_uploaded_last": bool(planned2 and final_commit == planned2[-1]),
+            "manifest_uploaded_last": bool(uploaded2 and final_commit == uploaded2[-1]),
+            "accepted_for_gb6": passed,
         },
         details={
             "execution_receipt_target": receipt_target,
@@ -184,6 +232,7 @@ def _check_gb6_logs(input_dir: Path) -> GateRow:
         },
         evidence_level=EVIDENCE_VERIFIED,
     )
+    return row, prov
 
 
 def _check_gb6_simulate(
@@ -192,7 +241,7 @@ def _check_gb6_simulate(
     shadow_prefix: str | None = None,
     interrupt_after: int = 2,
     repo_root: Path | None = None,
-) -> GateRow:
+) -> tuple[GateRow, dict[str, Any]]:
     outbox_dir = input_dir / "outbox"
     if not outbox_dir.is_dir():
         raise ValueError("missing_directory:outbox")
@@ -235,6 +284,10 @@ def _check_gb6_simulate(
     raw_bucket = FakeBucket()
     eff_prefix = shadow_prefix if shadow_prefix is not None else run_meta.get("shadow_prefix")
 
+    # S4: Derive exact expected sha256 per target from canonical publish plan!
+    _, plan_items = build_publish_plan(verified, shadow_prefix=eff_prefix)
+    expected_sha_by_target = {item.target_path: item.sha256 for item in plan_items}
+
     # Pass 1: interrupted mid-upload after `interrupt_after` files.
     pass1_bucket = _RecordingInterruptibleBucket(raw_bucket, fail_after_writes=interrupt_after)
     interrupted = False
@@ -252,60 +305,76 @@ def _check_gb6_simulate(
     res3 = publish_verified_outbox(verified, bucket=pass3_bucket, upload=True, shadow_prefix=eff_prefix)
 
     combined_write_order = [*pass1_bucket.write_log, *pass2_bucket.write_log]
-    failures: list[str] = []
+    sim_failures: list[str] = []
     if not interrupted:
-        failures.append("pass1_did_not_interrupt_as_expected")
+        sim_failures.append("pass1_did_not_interrupt_as_expected")
     if len(pass1_bucket.write_log) != interrupt_after:
-        failures.append(f"pass1_write_count_unexpected:{len(pass1_bucket.write_log)}")
+        sim_failures.append(f"pass1_write_count_unexpected:{len(pass1_bucket.write_log)}")
     if len(res2.skipped_identical_targets) != interrupt_after:
-        failures.append(
+        sim_failures.append(
             f"pass2_skipped_count_mismatch:actual={len(res2.skipped_identical_targets)}:expected={interrupt_after}"
         )
     if len(res3.uploaded_targets) != 0 or len(res3.skipped_identical_targets) != len(res3.planned_targets):
-        failures.append(
+        sim_failures.append(
             f"pass3_not_fully_idempotent:uploaded={len(res3.uploaded_targets)}:skipped={len(res3.skipped_identical_targets)}"
         )
     if not combined_write_order or combined_write_order[-1] != res2.final_commit_target:
-        failures.append("manifest_not_uploaded_strictly_last")
+        sim_failures.append("manifest_not_uploaded_strictly_last")
     if len(combined_write_order) < 2 or combined_write_order[-2] != res2.execution_receipt_target:
-        failures.append("execution_receipt_not_immediately_before_manifest")
+        sim_failures.append("execution_receipt_not_immediately_before_manifest")
     if not _is_valid_commit_target(res2.final_commit_target, res2.run_mode):
-        failures.append(f"invalid_final_commit_target:{res2.final_commit_target}")
+        sim_failures.append(f"invalid_final_commit_target:{res2.final_commit_target}")
 
-    # Verify every stored remote object sha256 matches local verified map.
-    remote_sha_mismatches = 0
+    # S4: Verify every stored remote object's sha256 matches local verified sha256!
+    remote_sha_mismatches: list[str] = []
     for target in res2.planned_targets:
+        expected_sha = expected_sha_by_target.get(target)
         if target not in raw_bucket.store:
-            remote_sha_mismatches += 1
-        elif sha256_bytes(raw_bucket.store[target]) == "":
-            remote_sha_mismatches += 1
+            remote_sha_mismatches.append(f"missing:{target}")
+        elif not expected_sha or sha256_bytes(raw_bucket.store[target]) != expected_sha:
+            remote_sha_mismatches.append(f"sha_mismatch:{target}")
     if remote_sha_mismatches:
-        failures.append(f"remote_objects_missing:{remote_sha_mismatches}")
+        sim_failures.append(f"remote_sha_mismatches:{len(remote_sha_mismatches)}")
 
-    passed = not failures
-    reason = "gb6_simulated_interrupted_upload_idempotent_manifest_last_passed" if passed else ";".join(failures)
-    return GateRow(
+    simulation_passed = not sim_failures
+    # F6: simulate mode NEVER counts as G-B6 PASS (must supply real upload logs for G-B6).
+    reason = (
+        "gb6_simulate_only_not_accepted_as_live_rehearsal_pass"
+        if simulation_passed
+        else ";".join(sim_failures)
+    )
+    prov = {
+        "live_sha": verified.producer_source_sha,
+        "cohort_id": verified.cohort_id,
+        "run_key": run_meta.get("run_key"),
+    }
+    row = GateRow(
         gate="G-B6",
-        passed=passed,
+        passed=False,
         reason=reason,
         metrics={
             "mode": "simulate",
             "run_mode": res2.run_mode,
+            "simulation_passed": simulation_passed,
+            "accepted_for_gb6": False,
             "planned_count": len(res2.planned_targets),
             "pass1_uploaded_before_interrupt": len(pass1_bucket.write_log),
             "pass2_skipped_identical": len(res2.skipped_identical_targets),
             "pass2_uploaded_remaining": len(res2.uploaded_targets),
             "pass3_uploaded": len(res3.uploaded_targets),
             "pass3_skipped_identical": len(res3.skipped_identical_targets),
+            "remote_sha_mismatch_count": len(remote_sha_mismatches),
             "manifest_uploaded_last": bool(combined_write_order and combined_write_order[-1] == res2.final_commit_target),
         },
         details={
             "execution_receipt_target": res2.execution_receipt_target,
             "final_commit_target": res2.final_commit_target,
             "shadow_prefix": res2.shadow_prefix,
+            "remote_sha_mismatches": remote_sha_mismatches[:5],
         },
-        evidence_level=EVIDENCE_VERIFIED,
+        evidence_level=EVIDENCE_INFERRED,
     )
+    return row, prov
 
 
 def check_gb6(
@@ -314,35 +383,48 @@ def check_gb6(
     mode: str = "auto",
     shadow_prefix: str | None = None,
     interrupt_after: int = 2,
+    live_sha: str | None = None,
+    cohort_id: str | None = None,
+    run_key: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run Gate G-B6 idempotent upload + manifest-last check."""
     base = Path(input_dir)
+    inferred_notes: list[str] = []
     try:
         if not base.is_dir():
             raise ValueError(f"missing_input_dir:{base}")
         if mode == "auto":
-            if (base / "upload_run1.json").is_file() or (base / "upload_run2.json").is_file():
-                eff_mode = "logs"
-            elif (base / "outbox").is_dir():
-                eff_mode = "simulate"
-            else:
-                raise ValueError("missing_gb6_inputs:expected_upload_logs_or_outbox")
+            # F6: auto mode REQUIRES real upload logs — NEVER silently falls back to simulate!
+            if not (base / "upload_run1.json").is_file() or not (base / "upload_run2.json").is_file():
+                raise ValueError("missing_gb6_upload_logs:expected_upload_run1_and_upload_run2")
+            eff_mode = "logs"
         elif mode in {"logs", "simulate"}:
             eff_mode = mode
         else:
             raise ValueError(f"invalid_mode:{mode}")
 
         if eff_mode == "logs":
-            row = _check_gb6_logs(base)
+            row, prov = _check_gb6_logs(base)
         else:
-            row = _check_gb6_simulate(
+            row, prov = _check_gb6_simulate(
                 base,
                 shadow_prefix=shadow_prefix,
                 interrupt_after=interrupt_after,
                 repo_root=repo_root,
             )
-        return build_gate_report(script="check_gb6", input_dir=base, gates=[row])
+            inferred_notes.append(
+                "G-B6 simulate 模式僅在記憶體假 bucket 驗證上傳邏輯，依 fail-closed 規定不得作為 G-B6 通過證據。"
+            )
+        return build_gate_report(
+            script="check_gb6",
+            input_dir=base,
+            gates=[row],
+            inferred_notes=inferred_notes,
+            live_sha=live_sha or prov.get("live_sha"),
+            cohort_id=cohort_id or prov.get("cohort_id"),
+            run_key=run_key or prov.get("run_key"),
+        )
     except Exception as exc:  # noqa: BLE001 - fail-closed
         row = GateRow(
             gate="G-B6",
@@ -351,7 +433,14 @@ def check_gb6(
             details={"error": str(exc)},
             evidence_level=EVIDENCE_VERIFIED,
         )
-        return build_gate_report(script="check_gb6", input_dir=base, gates=[row])
+        return build_gate_report(
+            script="check_gb6",
+            input_dir=base,
+            gates=[row],
+            live_sha=live_sha,
+            cohort_id=cohort_id,
+            run_key=run_key,
+        )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -359,10 +448,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="check_gb6",
         description="G-B6 rehearsal checker: idempotent write-once re-upload and manifest-last ordering",
     )
-    parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with upload_run1/2.json or outbox/")
-    parser.add_argument("--mode", choices=("auto", "logs", "simulate"), default="auto", help="Verification mode")
+    parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with upload_run1.json & upload_run2.json")
+    parser.add_argument("--mode", choices=("auto", "logs", "simulate"), default="auto", help="Verification mode (auto requires logs; simulate never passes G-B6)")
     parser.add_argument("--shadow-prefix", default=None, help="Optional outer shadow prefix for simulate mode")
     parser.add_argument("--interrupt-after", type=int, default=2, help="Simulated interrupt count in simulate mode")
+    parser.add_argument("--live-sha", default=None, help="Optional live SHA provenance tag")
+    parser.add_argument("--cohort-id", default=None, help="Optional cohort_id provenance tag")
+    parser.add_argument("--run-key", default=None, help="Optional run_key provenance tag")
     parser.add_argument("--output", type=Path, default=None, help="Output JSON path (stdout if omitted)")
     return parser
 
@@ -374,6 +466,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         mode=args.mode,
         shadow_prefix=args.shadow_prefix,
         interrupt_after=args.interrupt_after,
+        live_sha=args.live_sha,
+        cohort_id=args.cohort_id,
+        run_key=args.run_key,
     )
     text = write_gate_report(report, args.output)
     if args.output is None:

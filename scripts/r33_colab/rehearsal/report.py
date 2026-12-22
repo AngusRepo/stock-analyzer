@@ -1,8 +1,18 @@
 """Rehearsal report aggregator: merges gate JSONs into REPORT.md with plain-language first sentence.
 
-Implements board#888 + SPEC §5.3 / SUBCARDS C8-C10 reporting contract:
-- Reads gate JSON files from `--input-dir` (or explicit `--gate-json` list).
-- Fail-closed if any expected gate is missing, any file is unreadable/invalid JSON, or any gate failed.
+Implements board#888 + SPEC §5.3 / SUBCARDS C8-C10 reporting contract and CR r1 fix F3:
+- By default requires ALL 11 rehearsal gates:
+    G-B1, G-B2, G-B3, G-B4, G-B5, G-B6, G-C1, G-C2, G-C3, G-C4, D7
+  (NEVER reports "全部通過" when only 1 gate JSON is supplied or when G-C1 is absent!).
+- Whenever G-C1 is missing, explicitly states "還缺 G-C1，不能判定 Part 2" and marks `part2_decidable=False`.
+- Duplicate gate appearance (even if both are PASS!) -> FAIL-CLOSED (`duplicate_gate:<gate>`).
+- Rehearsal coherence & freshness checks on EVERY gate JSON:
+    * Required provenance: valid 40-hex `live_sha`, non-empty `cohort_id`, non-empty `run_key`,
+      and valid ISO-8601 `generated_at`.
+    * All gate JSONs MUST belong to the same rehearsal (`live_sha`, `cohort_id`, `run_key` identical).
+    * Timestamp span across gates MUST be <= `max_span_hours` (default 168 h / 7 d) and every gate
+      MUST be within `max_age_hours` (default 336 h / 14 d) of `now` (catches stale 2026-01-01 files!).
+- Strict boolean check on `passed` (`isinstance(val, bool)` — never accepts string `"true"`).
 - Outputs `REPORT.md` where:
   1. The VERY FIRST LINE is a plain-language zh-TW verdict (白話結論).
   2. Verified findings (`【已證實】`) and inferences (`【推論】`) are strictly separated.
@@ -11,11 +21,14 @@ Implements board#888 + SPEC §5.3 / SUBCARDS C8-C10 reporting contract:
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 from typing import Any, Sequence
+
+from scripts.r33_colab.verify_publish.common import is_hex40
 
 from .common import (
     EVIDENCE_INFERRED,
@@ -24,18 +37,24 @@ from .common import (
     sanitize_report_payload,
 )
 
-_GATE_ORDER: tuple[str, ...] = (
+DEFAULT_EXPECTED_GATES: tuple[str, ...] = (
     "G-B1",
     "G-B2",
     "G-B3",
     "G-B4",
     "G-B5",
     "G-B6",
+    "G-C1",
     "G-C2",
     "G-C3",
     "G-C4",
     "D7",
 )
+
+_GATE_ORDER: tuple[str, ...] = DEFAULT_EXPECTED_GATES
+DEFAULT_MAX_SPAN_HOURS: float = 168.0  # 7 days across C8-C10 rehearsal window
+DEFAULT_MAX_AGE_HOURS: float = 336.0   # 14 days freshness ceiling
+_MAX_FUTURE_SKEW_SECONDS: float = 600.0
 
 
 def _gate_sort_key(gate_name: str) -> tuple[int, str]:
@@ -59,18 +78,45 @@ def _summarize_metrics(metrics: dict[str, Any]) -> str:
     return ", ".join(parts) if parts else "—"
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def merge_gate_reports(
     *,
     input_dir: Path | None = None,
     gate_json_paths: Sequence[Path] | None = None,
     expected_gates: Sequence[str] | None = None,
     title: str = "R33 Colab 演練報告",
+    max_span_hours: float = DEFAULT_MAX_SPAN_HOURS,
+    max_age_hours: float = DEFAULT_MAX_AGE_HOURS,
+    now: datetime | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Merge gate JSONs into `(summary_dict, report_markdown)`.
 
-    Fail-closed: unreadable JSON, wrong schema, empty input, duplicate conflicting gates,
-    or missing `expected_gates` all force `overall_passed=False`.
+    Fail-closed on: missing expected gates (defaults to all 11 gates incl. G-C1),
+    duplicate gates, missing/conflicting rehearsal provenance (`live_sha`, `cohort_id`,
+    `run_key`), stale or out-of-window `generated_at`, unreadable JSON, wrong schema,
+    or any failed gate.
     """
+    ref_now = (now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc))
+    effective_expected: tuple[str, ...] = (
+        tuple(dict.fromkeys(str(g).strip() for g in expected_gates if str(g).strip()))
+        if expected_gates is not None
+        else DEFAULT_EXPECTED_GATES
+    )
+
     files: list[Path] = []
     errors: list[str] = []
 
@@ -97,6 +143,11 @@ def merge_gate_reports(
     inferred_notes: list[str] = []
     source_files: list[str] = []
 
+    live_shas: dict[str, str] = {}
+    cohort_ids: dict[str, str] = {}
+    run_keys: dict[str, str] = {}
+    timestamps: list[tuple[str, datetime]] = []
+
     for fp in files:
         if not fp.is_file():
             errors.append(f"missing_gate_json:{fp.name}")
@@ -113,10 +164,47 @@ def merge_gate_reports(
         if not isinstance(raw_gates, list) or not raw_gates:
             errors.append(f"empty_gates_in_file:{fp.name}")
             continue
+
+        # F3: Strict provenance checks on every gate JSON (live_sha, cohort_id, run_key, generated_at).
+        doc_live_sha = str(doc.get("live_sha") or "").strip().lower()
+        doc_cohort = str(doc.get("cohort_id") or "").strip()
+        doc_run_key = str(doc.get("run_key") or "").strip()
+        doc_ts = _parse_iso_utc(doc.get("generated_at"))
+
+        if not is_hex40(doc_live_sha):
+            errors.append(f"missing_or_invalid_live_sha:{fp.name}")
+        else:
+            live_shas[fp.name] = doc_live_sha
+
+        if not doc_cohort:
+            errors.append(f"missing_cohort_id:{fp.name}")
+        else:
+            cohort_ids[fp.name] = doc_cohort
+
+        if not doc_run_key:
+            errors.append(f"missing_run_key:{fp.name}")
+        else:
+            run_keys[fp.name] = doc_run_key
+
+        if doc_ts is None:
+            errors.append(f"missing_or_invalid_generated_at:{fp.name}")
+        else:
+            timestamps.append((fp.name, doc_ts))
+            age_hours = (ref_now - doc_ts).total_seconds() / 3600.0
+            if age_hours > max_age_hours:
+                errors.append(
+                    f"stale_gate_timestamp:{fp.name}:{doc.get('generated_at')}:age_h={round(age_hours, 2)}"
+                )
+            elif (doc_ts - ref_now).total_seconds() > _MAX_FUTURE_SKEW_SECONDS:
+                errors.append(f"future_gate_timestamp:{fp.name}:{doc.get('generated_at')}")
+
         source_files.append(fp.name)
         for g in raw_gates:
             if not isinstance(g, dict) or "gate" not in g or "passed" not in g:
                 errors.append(f"malformed_gate_row:{fp.name}")
+                continue
+            if not isinstance(g.get("passed"), bool):
+                errors.append(f"invalid_passed_type:{fp.name}:{g.get('gate')}:{type(g.get('passed')).__name__}")
                 continue
             row = dict(g)
             row["_source_file"] = fp.name
@@ -126,24 +214,52 @@ def merge_gate_reports(
             if clean_note:
                 inferred_notes.append(clean_note)
 
-    # Check expected gates coverage (fail-closed if any expected gate is missing).
+    # F3: Cross-file rehearsal coherence checks (same live_sha, cohort_id, run_key, and bounded time span).
+    unique_shas = sorted(set(live_shas.values()))
+    unique_cohorts = sorted(set(cohort_ids.values()))
+    unique_run_keys = sorted(set(run_keys.values()))
+    if len(unique_shas) > 1:
+        errors.append(f"live_sha_mismatch_across_gates:{','.join(unique_shas)}")
+    if len(unique_cohorts) > 1:
+        errors.append(f"cohort_id_mismatch_across_gates:{','.join(unique_cohorts)}")
+    if len(unique_run_keys) > 1:
+        errors.append(f"run_key_mismatch_across_gates:{','.join(unique_run_keys)}")
+
+    if len(timestamps) >= 2:
+        min_ts = min(ts for _, ts in timestamps)
+        max_ts = max(ts for _, ts in timestamps)
+        span_hours = (max_ts - min_ts).total_seconds() / 3600.0
+        if span_hours > max_span_hours:
+            errors.append(
+                f"rehearsal_timestamp_span_exceeded:span_h={round(span_hours, 2)}:max_h={max_span_hours}"
+            )
+
+    # F3: Duplicate gate appearance ALWAYS fails closed (even if both rows are PASS!).
+    gate_counts = Counter(str(r["gate"]) for r in gate_rows)
+    duplicate_gates = sorted(g for g, cnt in gate_counts.items() if cnt > 1)
+    for dup in duplicate_gates:
+        errors.append(f"duplicate_gate:{dup}:count={gate_counts[dup]}")
+
+    # F3: Check expected gates coverage (defaults to all 11 gates incl. G-C1).
     seen_gates = {str(r["gate"]) for r in gate_rows}
     missing_expected: list[str] = []
-    if expected_gates:
-        for g_name in expected_gates:
-            clean = str(g_name).strip()
-            if clean and clean not in seen_gates:
-                missing_expected.append(clean)
-                gate_rows.append({
-                    "gate": clean,
-                    "passed": False,
-                    "status": "FAIL",
-                    "evidence_level": EVIDENCE_VERIFIED,
-                    "metrics": {},
-                    "reason": f"missing_gate_json_for:{clean}",
-                    "details": {},
-                    "_source_file": "missing",
-                })
+    for g_name in effective_expected:
+        if g_name not in seen_gates:
+            missing_expected.append(g_name)
+            gate_rows.append({
+                "gate": g_name,
+                "passed": False,
+                "status": "FAIL",
+                "evidence_level": EVIDENCE_VERIFIED,
+                "metrics": {},
+                "reason": (
+                    "missing_gate_json_for:G-C1（還缺 G-C1，不能判定 Part 2）"
+                    if g_name == "G-C1"
+                    else f"missing_gate_json_for:{g_name}"
+                ),
+                "details": {},
+                "_source_file": "missing",
+            })
 
     gate_rows.sort(key=lambda r: _gate_sort_key(str(r.get("gate") or "")))
 
@@ -156,29 +272,53 @@ def merge_gate_reports(
         if isinstance(r.get("metrics"), dict) and r["metrics"].get("aq_required") is True
     ]
 
-    overall_passed = (total > 0) and (not failed_rows) and (not errors) and (not missing_expected)
+    # Determine G-C1 / Part 2 decidability explicitly (F3 + Wei D1).
+    gc1_present = "G-C1" in seen_gates
+    gc1_passed = any(r["gate"] == "G-C1" and r.get("passed") is True for r in gate_rows) and ("G-C1" not in duplicate_gates)
+    has_any_gc = any(str(r["gate"]).startswith("G-C") for r in gate_rows)
+    part2_gates_all_present = all(g in seen_gates for g in ("G-C1", "G-C2", "G-C3", "G-C4"))
+    part2_decidable = gc1_present and part2_gates_all_present and (not errors)
+    gc1_missing_notice = (not gc1_present) and (has_any_gc or "G-C1" in effective_expected)
 
-    # Plain-language verdict as the VERY FIRST SENTENCE (board#888 requirement).
+    overall_passed = (
+        (total > 0)
+        and (not failed_rows)
+        and (not errors)
+        and (not missing_expected)
+        and (not duplicate_gates)
+    )
+
+    # Plain-language verdict as the VERY FIRST SENTENCE (board#888 + F3 requirement).
     if overall_passed:
-        first_sentence = (
-            f"結論：本次演練全部 {len(passed_rows)}/{total} 個 gate 通過，各項實測證據達標，可依計畫往下一階段推進。"
-        )
+        if gc1_missing_notice:
+            first_sentence = (
+                f"結論：目前子集 {len(passed_rows)}/{total} 個 gate 通過，但還缺 G-C1，不能判定 Part 2。"
+            )
+        else:
+            first_sentence = (
+                f"結論：本次演練全部 {len(passed_rows)}/{total} 個 gate 通過，各項實測證據達標，可依計畫往下一階段推進。"
+            )
     else:
         failed_names = "、".join(str(r["gate"]) for r in failed_rows) if failed_rows else "輸入檢核失敗"
-        aq_hint = f"（{ '、'.join(aq_rows) } 出現 D 級漂移，須依 Wei D6 立即開 AQ）" if aq_rows else ""
+        aq_hint = f"（{'、'.join(aq_rows)} 出現 D 級漂移，須依 Wei D6 立即開 AQ）" if aq_rows else ""
+        gc1_hint = "；還缺 G-C1，不能判定 Part 2" if gc1_missing_notice else ""
         first_sentence = (
-            f"結論：本次演練未通過（{len(passed_rows)}/{total} 個通過，失敗：{failed_names}）{aq_hint}，"
+            f"結論：本次演練未通過（{len(passed_rows)}/{total} 個通過，失敗：{failed_names}）{aq_hint}{gc1_hint}，"
             f"依 fail-closed 原則不得推進，須先排除異常。"
         )
 
     # Derive explicit inferred operational notes (strictly separated into 【推論】).
     gc_gates = {r["gate"]: r.get("passed") is True for r in gate_rows if str(r["gate"]).startswith("G-C")}
-    if gc_gates and not all(gc_gates.values()):
+    if gc1_missing_notice:
+        inferred_notes.append(
+            "還缺 G-C1（由 C8 產出），目前不能判定 Part 2；依 Wei D1 降級規則，未齊備前不得啟用 Colab full-fit。"
+        )
+    elif gc_gates and (not all(gc_gates.values()) or not gc1_passed):
         inferred_notes.append(
             "依 Wei D1 降級規則：若 12/28 判定前 G-C 未全過，1 月月訓將只上 Part 1（oof_producer=colab），"
             "full-fit 維持 Modal（full_fit_producer=modal）。"
         )
-    elif gc_gates and all(gc_gates.values()) and overall_passed:
+    elif gc_gates and all(gc_gates.values()) and gc1_passed and overall_passed:
         inferred_notes.append(
             "依目前演練通過項目推估，若 12/28 全數 G-C1–G-C4 維持通過，1 月月訓可啟用 Part 1＋Part 2（Colab full-fit）。"
         )
@@ -188,13 +328,19 @@ def merge_gate_reports(
     verified_rows = [r for r in gate_rows if r.get("evidence_level", EVIDENCE_VERIFIED) == EVIDENCE_VERIFIED]
     inferred_rows = [r for r in gate_rows if r.get("evidence_level") == EVIDENCE_INFERRED]
 
+    resolved_live_sha = unique_shas[0] if len(unique_shas) == 1 else None
+    resolved_cohort = unique_cohorts[0] if len(unique_cohorts) == 1 else None
+    resolved_run_key = unique_run_keys[0] if len(unique_run_keys) == 1 else None
+
     md_lines: list[str] = [
         first_sentence,
         "",
         f"# {title}",
         "",
-        f"- 產生時間（UTC）：`{datetime.now(timezone.utc).isoformat()}`",
+        f"- 產生時間（UTC）：`{ref_now.isoformat()}`",
         f"- 整體判定：**{'PASS' if overall_passed else 'FAIL'}**（通過 {len(passed_rows)} / {total}）",
+        f"- 演練身分：live_sha=`{resolved_live_sha or '<mismatch/missing>'}`、cohort=`{resolved_cohort or '<mismatch/missing>'}`、run_key=`{resolved_run_key or '<mismatch/missing>'}`",
+        f"- Part 2 可否判定：{'是' if part2_decidable else '否（還缺 G-C1，不能判定 Part 2）' if gc1_missing_notice else '否'}",
         f"- 來源檔案數：{len(source_files)}",
         "",
         "## Gate 總表",
@@ -214,6 +360,8 @@ def merge_gate_reports(
         "## 【已證實】",
         "",
     ])
+    if gc1_missing_notice:
+        md_lines.append("- **Part 2 缺件**：還缺 G-C1，不能判定 Part 2。")
     if errors:
         for err in errors:
             md_lines.append(f"- 報告彙整錯誤（fail-closed）：`{err}`")
@@ -239,11 +387,18 @@ def merge_gate_reports(
 
     summary = sanitize_report_payload({
         "schema_version": "r33-colab-rehearsal-summary-v1",
-        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "generated_at": ref_now.isoformat(),
         "title": title,
         "first_sentence": first_sentence,
         "overall_passed": overall_passed,
         "overall_status": "PASS" if overall_passed else "FAIL",
+        "live_sha": resolved_live_sha,
+        "cohort_id": resolved_cohort,
+        "run_key": resolved_run_key,
+        "part2_decidable": part2_decidable,
+        "gc1_present": gc1_present,
+        "expected_gates": list(effective_expected),
+        "duplicate_gates": duplicate_gates,
         "passed_count": len(passed_rows),
         "total_count": total,
         "failed_gates": [str(r["gate"]) for r in failed_rows],
@@ -256,7 +411,6 @@ def merge_gate_reports(
     })
 
     rendered_md = "\n".join(md_lines)
-    # Apply the exact same redaction pass to markdown text.
     rendered_md = str(sanitize_report_payload(rendered_md))
     return summary, rendered_md
 
@@ -270,7 +424,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gate-json", action="append", type=Path, default=None, help="Explicit gate JSON file(s)")
     parser.add_argument("--output", required=True, type=Path, help="Output REPORT.md path")
     parser.add_argument("--summary-json", type=Path, default=None, help="Optional merged summary JSON output path")
-    parser.add_argument("--expected-gates", default=None, help="Optional comma-separated expected gates (fail-closed if missing)")
+    parser.add_argument(
+        "--expected-gates",
+        default=None,
+        help="Optional comma-separated expected gates (defaults to all 11 gates: G-B1..G-B6,G-C1,G-C2..G-C4,D7)",
+    )
+    parser.add_argument("--max-span-hours", type=float, default=DEFAULT_MAX_SPAN_HOURS, help="Max allowed time span across gate JSONs (hours)")
+    parser.add_argument("--max-age-hours", type=float, default=DEFAULT_MAX_AGE_HOURS, help="Max allowed age of any gate JSON (hours)")
     parser.add_argument("--title", default="R33 Colab 演練報告", help="Report title")
     return parser
 
@@ -287,6 +447,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         gate_json_paths=args.gate_json,
         expected_gates=expected,
         title=args.title,
+        max_span_hours=args.max_span_hours,
+        max_age_hours=args.max_age_hours,
     )
     out_md = Path(args.output)
     out_md.parent.mkdir(parents=True, exist_ok=True)

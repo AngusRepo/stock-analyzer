@@ -1,4 +1,4 @@
-"""Pass, fail, and mutation fixture tests for G-B1, G-B2, and G-B6 (board#888)."""
+"""Pass, fail, and mutation fixture tests for G-B1 (F4), G-B2 (S2), and G-B6 (F6 & S4)."""
 from __future__ import annotations
 
 import hashlib
@@ -9,10 +9,15 @@ import shutil
 import pytest
 
 from scripts.r33_colab.rehearsal import check_gb1, check_gb2, check_gb6
-from scripts.r33_colab.rehearsal.common import load_live_roster
+from scripts.r33_colab.rehearsal.common import (
+    EVIDENCE_INFERRED,
+    EVIDENCE_VERIFIED,
+    load_live_roster,
+)
 from scripts.r33_colab.rehearsal.tests.conftest import (
     REPO_ROOT,
     build_rehearsal_oof_dir,
+    live_head_sha,
 )
 from scripts.r33_colab.verify_publish.common import sha256_bytes
 
@@ -32,24 +37,31 @@ def _resign_manifest(fx: dict, manifest: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# G-B1: Live roster x 7 count, coverage, attestation, formal lineage
+# G-B1 (F4): Live roster x 7 count + 3-way live SHA check
 # ---------------------------------------------------------------------------
 
 
-def test_gb1_pass_live_roster_dynamic_count(tmp_path: Path) -> None:
-    fx = build_rehearsal_oof_dir(tmp_path / "gb1_pass")
+def test_gb1_pass_live_roster_dynamic_count_and_3way_live_sha(tmp_path: Path) -> None:
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(tmp_path / "gb1_pass", producer_sha=head)
     roster = load_live_roster(REPO_ROOT)
     expected_total = len(roster["all_candidates"]) * 7
 
     out_json = tmp_path / "gb1_out.json"
-    rc = check_gb1.main(["--input-dir", str(fx["root"]), "--output", str(out_json)])
+    rc = check_gb1.main(["--input-dir", str(fx["root"]), "--live-sha", head, "--output", str(out_json)])
     assert rc == 0
 
     rep = json.loads(out_json.read_text(encoding="utf-8"))
     assert rep["overall_passed"] is True
+    assert rep["live_sha"] == head
+    assert rep["cohort_id"] == fx["cohort_id"]
+    assert rep["run_key"] == fx["run_meta"]["run_key"]
     gate = rep["gates"][0]
     assert gate["gate"] == "G-B1"
     assert gate["passed"] is True
+    assert gate["metrics"]["live_sha"] == head
+    assert gate["metrics"]["checkout_head_sha"] == head
+    assert gate["metrics"]["artifact_producer_sha"] == head
     assert gate["metrics"]["roster_source"] == "live_import"
     assert gate["metrics"]["expected_candidate_count"] == len(roster["all_candidates"])
     assert gate["metrics"]["expected_artifact_count"] == expected_total
@@ -59,49 +71,82 @@ def test_gb1_pass_live_roster_dynamic_count(tmp_path: Path) -> None:
     assert gate["metrics"]["formal_lineage_verified"] is True
 
 
+def test_gb1_f4_mutations_old_sha_missing_live_sha_and_checkout_mismatch_fail(tmp_path: Path) -> None:
+    head = live_head_sha()
+    old_sha = "f" * 40 if head != "f" * 40 else "e" * 40
+
+    # F4 Mutation 1: CLI omits required `--live-sha` -> argparse exits non-zero!
+    fx_ok = build_rehearsal_oof_dir(tmp_path / "gb1_req_sha", producer_sha=head)
+    with pytest.raises(SystemExit) as exc_info:
+        check_gb1.main(["--input-dir", str(fx_ok["root"])])
+    assert exc_info.value.code != 0
+
+    # F4 Mutation 2: Entire outbox produced with old SHA while --live-sha is checkout HEAD -> FAIL!
+    fx_old = build_rehearsal_oof_dir(tmp_path / "gb1_old_outbox", producer_sha=old_sha)
+    rep_old = check_gb1.check_gb1(fx_old["root"], live_sha=head)
+    assert rep_old["overall_passed"] is False
+    assert rep_old["gates"][0]["passed"] is False
+
+    # F4 Mutation 3: Remove `expected_producer_sha` from run_meta.json on old-SHA outbox -> STILL FAILS!
+    rm_path = fx_old["root"] / "run_meta.json"
+    rm = json.loads(rm_path.read_text(encoding="utf-8"))
+    rm.pop("expected_producer_sha", None)
+    rm_path.write_text(json.dumps(rm, sort_keys=True), encoding="utf-8")
+    rep_no_exp = check_gb1.check_gb1(fx_old["root"], live_sha=head)
+    assert rep_no_exp["overall_passed"] is False
+
+    # F4 Mutation 4: `--live-sha` matches old outbox SHA, but differs from current checkout HEAD -> FAIL!
+    rep_head_mismatch = check_gb1.check_gb1(fx_old["root"], live_sha=old_sha)
+    assert rep_head_mismatch["overall_passed"] is False
+    assert "live_sha_mismatch_checkout_head" in rep_head_mismatch["gates"][0]["reason"]
+
+
 def test_gb1_mutation_missing_artifact_and_cancelled_challenger_fail(tmp_path: Path) -> None:
+    head = live_head_sha()
     # Mutation 1: delete one fold challenger npz -> FAIL
-    fx1 = build_rehearsal_oof_dir(tmp_path / "gb1_missing_art")
+    fx1 = build_rehearsal_oof_dir(tmp_path / "gb1_missing_art", producer_sha=head)
     first_slot = sorted(fx1["manifest"]["windows"][0]["challenger_metrics"])[0]
     art_rel = fx1["manifest"]["windows"][0]["challenger_metrics"][first_slot]["oof_artifact"]
     (fx1["outbox_dir"] / art_rel).unlink()
-    rep1 = check_gb1.check_gb1(fx1["root"])
+    rep1 = check_gb1.check_gb1(fx1["root"], live_sha=head)
     assert rep1["overall_passed"] is False
     assert rep1["gates"][0]["passed"] is False
 
     # Mutation 2: mark challenger cancelled -> FAIL
-    fx2 = build_rehearsal_oof_dir(tmp_path / "gb1_cancelled")
+    fx2 = build_rehearsal_oof_dir(tmp_path / "gb1_cancelled", producer_sha=head)
     m2 = fx2["manifest"]
     m2["windows"][0]["challenger_metrics"][first_slot]["status"] = "cancelled"
     m2["windows"][0]["challenger_metrics"][first_slot]["reason"] = "tail_cap_exceeded"
     _resign_manifest(fx2, m2)
-    rep2 = check_gb1.check_gb1(fx2["root"])
+    rep2 = check_gb1.check_gb1(fx2["root"], live_sha=head)
     assert rep2["overall_passed"] is False
     assert "verifier_rejected" in rep2["gates"][0]["reason"]
 
 
 def test_gb1_fail_missing_dir_unreadable_json_and_unrecognized_candidate(tmp_path: Path) -> None:
+    head = live_head_sha()
     # Missing directory -> FAIL
-    rep_missing = check_gb1.check_gb1(tmp_path / "does_not_exist")
+    rep_missing = check_gb1.check_gb1(tmp_path / "does_not_exist", live_sha=head)
     assert rep_missing["overall_passed"] is False
 
     # Corrupt JSON -> FAIL
-    fx = build_rehearsal_oof_dir(tmp_path / "gb1_corrupt")
+    fx = build_rehearsal_oof_dir(tmp_path / "gb1_corrupt", producer_sha=head)
     (fx["root"] / "oof_request.json").write_text("{corrupt", encoding="utf-8")
-    assert check_gb1.check_gb1(fx["root"])["overall_passed"] is False
+    assert check_gb1.check_gb1(fx["root"], live_sha=head)["overall_passed"] is False
 
     # Unrecognized explicit candidate -> FAIL
-    fx_unk = build_rehearsal_oof_dir(tmp_path / "gb1_unknown_cand")
+    fx_unk = build_rehearsal_oof_dir(tmp_path / "gb1_unknown_cand", producer_sha=head)
     cand_file = tmp_path / "cands.json"
     cand_file.write_text(json.dumps(["LightGBM", "NonExistentModelXYZ"]), encoding="utf-8")
-    rc = check_gb1.main(["--input-dir", str(fx_unk["root"]), "--candidates-file", str(cand_file)])
+    rc = check_gb1.main(["--input-dir", str(fx_unk["root"]), "--live-sha", head, "--candidates-file", str(cand_file)])
     assert rc == 1
 
 
 def test_gb1_candidate_list_parameterization_subset_passes_when_matching(tmp_path: Path) -> None:
-    # Parameterize via --candidates-file (same CLI path used for 12/27's 7 new candidates).
+    head = live_head_sha()
     fx = build_rehearsal_oof_dir(
         tmp_path / "gb1_param",
+        producer_sha=head,
         challenger_slots={"et_mkt16": "ExtraTrees_MKT16", "lgbm_noetf": "LightGBM_NOETF"},
     )
     expected = [*fx["families"], "ExtraTrees_MKT16", "LightGBM_NOETF"]
@@ -111,6 +156,7 @@ def test_gb1_candidate_list_parameterization_subset_passes_when_matching(tmp_pat
     out_json = tmp_path / "gb1_param_out.json"
     rc = check_gb1.main([
         "--input-dir", str(fx["root"]),
+        "--live-sha", head,
         "--candidates-file", str(cand_file),
         "--output", str(out_json),
     ])
@@ -121,12 +167,21 @@ def test_gb1_candidate_list_parameterization_subset_passes_when_matching(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# G-B2: Controller dry_run shadow manifest read with FakeD1Client (0 writes)
+# G-B2 (S2): Controller dry_run shadow manifest read with FakeD1Client (0 writes)
 # ---------------------------------------------------------------------------
 
 
-def _prepare_gb2_shadow_dir(tmp_path: Path, *, shadow_prefix: str | None = "shadow/r33-20261224") -> tuple[Path, dict]:
-    fx = build_rehearsal_oof_dir(tmp_path / "src_oof", window_ids=(0, 1))
+def _prepare_gb2_shadow_dir(
+    tmp_path: Path,
+    *,
+    shadow_prefix: str | None = "shadow/r33-20261224",
+    include_sequence_manifest: bool = False,
+) -> tuple[Path, dict]:
+    fx = build_rehearsal_oof_dir(
+        tmp_path / "src_oof",
+        window_ids=(0, 1),
+        include_sequence_manifest=include_sequence_manifest,
+    )
     gb2_root = tmp_path / "gb2_input"
     shadow_dir = gb2_root / "shadow"
     for src_root in (fx["outbox_dir"], fx["staged_dir"]):
@@ -140,7 +195,7 @@ def _prepare_gb2_shadow_dir(tmp_path: Path, *, shadow_prefix: str | None = "shad
     return gb2_root, fx
 
 
-def test_gb2_pass_controller_dry_run_index_matches_manifest_zero_d1_writes(tmp_path: Path) -> None:
+def test_gb2_s2_manifest_only_marked_inferred_and_strict_verified(tmp_path: Path) -> None:
     gb2_root, fx = _prepare_gb2_shadow_dir(tmp_path)
     out_json = tmp_path / "gb2_out.json"
     rc = check_gb2.main([
@@ -154,6 +209,9 @@ def test_gb2_pass_controller_dry_run_index_matches_manifest_zero_d1_writes(tmp_p
     assert rep["overall_passed"] is True
     gate = rep["gates"][0]
     assert gate["gate"] == "G-B2"
+    # S2: manifest-only MUST be marked inferred (【推論】), NEVER verified (【已證實】)!
+    assert gate["evidence_level"] == EVIDENCE_INFERRED
+    assert any("manifest-only" in note for note in rep["inferred_notes"])
     assert gate["metrics"]["index_rows"] == fx["total_family_rows"]
     assert gate["metrics"]["manifest_rows"] == fx["total_family_rows"]
     assert gate["metrics"]["d1_write_count"] == 0
@@ -161,7 +219,7 @@ def test_gb2_pass_controller_dry_run_index_matches_manifest_zero_d1_writes(tmp_p
 
 
 def test_gb2_mutation_corrupt_manifest_checksum_and_strict_missing_sequence_fail(tmp_path: Path) -> None:
-    # Mutation 1: strict mode fails closed when sequence_manifest.json is missing.
+    # Mutation 1: strict mode fails closed when sequence_manifest.json is missing (and keeps verified level).
     gb2_root, fx = _prepare_gb2_shadow_dir(tmp_path)
     rep_strict = check_gb2.check_gb2(
         gb2_root,
@@ -169,6 +227,7 @@ def test_gb2_mutation_corrupt_manifest_checksum_and_strict_missing_sequence_fail
         source_preflight_mode="strict",
     )
     assert rep_strict["overall_passed"] is False
+    assert rep_strict["gates"][0]["evidence_level"] == EVIDENCE_VERIFIED
 
     # Mutation 2: tamper manifest_checksum -> controller load_verified_oof_manifest rejects!
     manifest_path = gb2_root / "shadow" / "shadow/r33-20261224" / fx["manifest_rel_path"]
@@ -195,40 +254,25 @@ def test_gb2_mutation_corrupt_manifest_checksum_and_strict_missing_sequence_fail
 
 
 # ---------------------------------------------------------------------------
-# G-B6: Idempotent re-upload & manifest strictly LAST
+# G-B6 (F6 & S4): Idempotent re-upload & manifest strictly LAST
 # ---------------------------------------------------------------------------
 
 
-def test_gb6_pass_simulate_interrupted_upload_and_idempotent_rerun(tmp_path: Path) -> None:
-    fx = build_rehearsal_oof_dir(tmp_path / "gb6_sim", window_ids=(0, 1), shadow_prefix="shadow/r33-test")
-    out_json = tmp_path / "gb6_sim_out.json"
-    rc = check_gb6.main([
-        "--input-dir", str(fx["root"]),
-        "--mode", "simulate",
-        "--interrupt-after", "3",
-        "--output", str(out_json),
-    ])
-    assert rc == 0
-    rep = json.loads(out_json.read_text(encoding="utf-8"))
-    gate = rep["gates"][0]
-    assert gate["gate"] == "G-B6"
-    assert gate["passed"] is True
-    assert gate["metrics"]["pass1_uploaded_before_interrupt"] == 3
-    assert gate["metrics"]["pass2_skipped_identical"] == 3
-    assert gate["metrics"]["pass3_uploaded"] == 0
-    assert gate["metrics"]["manifest_uploaded_last"] is True
-    assert gate["details"]["final_commit_target"].endswith("/manifest.json")
-
-
-def test_gb6_pass_and_mutation_logs_mode_manifest_not_last_fails(tmp_path: Path) -> None:
-    logs_dir = tmp_path / "gb6_logs"
-    logs_dir.mkdir()
+def _make_valid_gb6_logs(logs_dir: Path) -> tuple[dict, dict, list[str]]:
+    logs_dir.mkdir(parents=True, exist_ok=True)
     planned = [
-        "shadow/walk_forward/oof_cohorts/c1/folds/w0/LightGBM.npz",
-        "shadow/walk_forward/oof_cohorts/c1/folds/w0/ExtraTrees.npz",
+        "shadow/walk_forward/oof_cohorts/c1/w0/lightgbm.npz",
+        "shadow/walk_forward/oof_cohorts/c1/w0/extratrees.npz",
         "shadow/walk_forward/oof_cohorts/c1/execution_receipt.json",
         "shadow/walk_forward/oof_cohorts/c1/manifest.json",
     ]
+    rec = {
+        "cohort_id": "c1",
+        "producer_source_sha": live_head_sha(),
+        "run_key": "rk-gb6",
+        "manifest_checksum": "a" * 64,
+        "file_sha256_map": {"w0/lightgbm.npz": "1" * 64, "w0/extratrees.npz": "2" * 64},
+    }
     run1 = {
         "publish": {
             "run_mode": "oof",
@@ -239,7 +283,7 @@ def test_gb6_pass_and_mutation_logs_mode_manifest_not_last_fails(tmp_path: Path)
             "execution_receipt_target": planned[-2],
             "final_commit_target": planned[-1],
         },
-        "execution_receipt": {"manifest_checksum": "a" * 64, "file_sha256_map": {"x": "1" * 64}},
+        "execution_receipt": rec,
     }
     run2 = {
         "publish": {
@@ -251,15 +295,91 @@ def test_gb6_pass_and_mutation_logs_mode_manifest_not_last_fails(tmp_path: Path)
             "execution_receipt_target": planned[-2],
             "final_commit_target": planned[-1],
         },
-        "execution_receipt": {"manifest_checksum": "a" * 64, "file_sha256_map": {"x": "1" * 64}},
+        "execution_receipt": rec,
     }
     (logs_dir / "upload_run1.json").write_text(json.dumps(run1), encoding="utf-8")
     (logs_dir / "upload_run2.json").write_text(json.dumps(run2), encoding="utf-8")
+    return run1, run2, planned
 
-    rep_ok = check_gb6.check_gb6(logs_dir, mode="logs")
+
+def test_gb6_f6_s4_auto_without_logs_fails_and_simulate_never_passes_gb6(tmp_path: Path) -> None:
+    fx = build_rehearsal_oof_dir(tmp_path / "gb6_sim", window_ids=(0, 1), shadow_prefix="shadow/r33-test")
+
+    # F6 Mutation 1: `auto` mode with ONLY outbox/ (no upload logs) MUST FAIL CLOSED!
+    rep_auto = check_gb6.check_gb6(fx["root"], mode="auto")
+    assert rep_auto["overall_passed"] is False
+    assert "missing_gb6_upload_logs" in rep_auto["gates"][0]["reason"]
+
+    # F6 + S4: `simulate` mode verifies remote sha256 against local plan (S4),
+    #          but NEVER counts as G-B6 PASS (`passed=False`, `accepted_for_gb6=False`, `inferred`)!
+    out_json = tmp_path / "gb6_sim_out.json"
+    rc = check_gb6.main([
+        "--input-dir", str(fx["root"]),
+        "--mode", "simulate",
+        "--interrupt-after", "3",
+        "--output", str(out_json),
+    ])
+    assert rc == 1
+    rep = json.loads(out_json.read_text(encoding="utf-8"))
+    assert rep["overall_passed"] is False
+    gate = rep["gates"][0]
+    assert gate["gate"] == "G-B6"
+    assert gate["passed"] is False
+    assert gate["evidence_level"] == EVIDENCE_INFERRED
+    assert gate["metrics"]["simulation_passed"] is True
+    assert gate["metrics"]["accepted_for_gb6"] is False
+    assert gate["metrics"]["remote_sha_mismatch_count"] == 0
+    assert gate["metrics"]["pass1_uploaded_before_interrupt"] == 3
+    assert gate["metrics"]["pass2_skipped_identical"] == 3
+    assert gate["metrics"]["pass3_uploaded"] == 0
+    assert gate["metrics"]["manifest_uploaded_last"] is True
+
+
+def test_gb6_f6_logs_pass_and_all_no_interruption_mutations_fail(tmp_path: Path) -> None:
+    logs_dir = tmp_path / "gb6_logs"
+    run1, run2, planned = _make_valid_gb6_logs(logs_dir)
+
+    rep_ok = check_gb6.check_gb6(logs_dir, mode="auto")
     assert rep_ok["overall_passed"] is True
+    assert rep_ok["gates"][0]["metrics"]["accepted_for_gb6"] is True
 
-    # Mutation: manifest uploaded BEFORE execution_receipt -> MUST FAIL!
+    # F6 Mutation 1: Run 1 was dry_run=True, Run 2 was first live upload -> MUST FAIL!
+    d1 = tmp_path / "mut_dry1"
+    r1, r2, _ = _make_valid_gb6_logs(d1)
+    r1["publish"]["dry_run"] = True
+    r1["publish"]["uploaded_targets"] = []
+    r2["publish"]["uploaded_targets"] = list(planned)
+    r2["publish"]["skipped_identical_targets"] = []
+    (d1 / "upload_run1.json").write_text(json.dumps(r1), encoding="utf-8")
+    (d1 / "upload_run2.json").write_text(json.dumps(r2), encoding="utf-8")
+    rep_dry = check_gb6.check_gb6(d1, mode="logs")
+    assert rep_dry["overall_passed"] is False
+    assert "run1_must_be_live_upload_not_dry_run" in rep_dry["gates"][0]["reason"]
+
+    # F6 Mutation 2: Run 1 already uploaded ALL targets including manifest (no interruption) -> MUST FAIL!
+    d2 = tmp_path / "mut_full1"
+    r1, r2, _ = _make_valid_gb6_logs(d2)
+    r1["publish"]["uploaded_targets"] = list(planned)
+    r2["publish"]["uploaded_targets"] = []
+    r2["publish"]["skipped_identical_targets"] = list(planned)
+    (d2 / "upload_run1.json").write_text(json.dumps(r1), encoding="utf-8")
+    (d2 / "upload_run2.json").write_text(json.dumps(r2), encoding="utf-8")
+    rep_full1 = check_gb6.check_gb6(d2, mode="logs")
+    assert rep_full1["overall_passed"] is False
+    assert "run1_already_uploaded_commit_no_interruption" in rep_full1["gates"][0]["reason"]
+
+    # F6 Mutation 3: Both logs missing execution_receipt -> MUST FAIL!
+    d3 = tmp_path / "mut_no_rec"
+    r1, r2, _ = _make_valid_gb6_logs(d3)
+    r1.pop("execution_receipt")
+    r2.pop("execution_receipt")
+    (d3 / "upload_run1.json").write_text(json.dumps(r1), encoding="utf-8")
+    (d3 / "upload_run2.json").write_text(json.dumps(r2), encoding="utf-8")
+    rep_norec = check_gb6.check_gb6(d3, mode="logs")
+    assert rep_norec["overall_passed"] is False
+    assert "run1_missing_execution_receipt" in rep_norec["gates"][0]["reason"]
+
+    # Mutation 4: manifest uploaded BEFORE execution_receipt -> MUST FAIL!
     bad_run2 = json.loads(json.dumps(run2))
     bad_run2["publish"]["uploaded_targets"] = [planned[-1], planned[-2]]
     (logs_dir / "upload_run2.json").write_text(json.dumps(bad_run2), encoding="utf-8")
@@ -267,6 +387,6 @@ def test_gb6_pass_and_mutation_logs_mode_manifest_not_last_fails(tmp_path: Path)
     assert rep_bad["overall_passed"] is False
     assert "manifest_not_last_in_actual_upload_order" in rep_bad["gates"][0]["reason"]
 
-    # Mutation 2: missing upload_run2.json -> FAIL
+    # Mutation 5: missing upload_run2.json -> FAIL
     (logs_dir / "upload_run2.json").unlink()
     assert check_gb6.check_gb6(logs_dir, mode="logs")["overall_passed"] is False

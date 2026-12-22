@@ -1,17 +1,19 @@
 """Gates G-B4 & G-B5 checker + executable rehearsal runbook generator.
 
-Implements SPEC §5.2 G-B4 & G-B5 (board#888):
+Implements SPEC §5.2 G-B4 & G-B5 (board#888) and CR r1 fix F7:
 - G-B4:
-  * Verifies CU cap stop behavior via real `DualCuMeter` & `resolve_stage_cu_cap` (`runner/ledger.py`)
-    AND inspects rehearsal evidence (`gb4_cu_cap.json`, `gb4_poller_offline.json`):
+  * Verifies CU cap stop behavior via real `DualCuMeter`, `STAGE_CU_CAPS`, & `resolve_stage_cu_cap`
+    (`runner/ledger.py`) AND inspects rehearsal evidence (`gb4_cu_cap.json`, `gb4_poller_offline.json`):
     - CU cap triggers stop and leaves 0 active Colab sessions.
+    - F7: Effective CU at stop MUST NOT exceed the SPEC §5.4 stage cap in `STAGE_CU_CAPS[stage]`
+      (e.g., `smoke` <= 15.0 CU); overshoot FAILS CLOSED!
     - Poller paused >= 30 min while VM keeps running; reconnect restores heartbeat & outbox sync.
 - G-B5:
   * Reuses real `AuthStateStore`, `SingleSessionRunnerGuard`, and `generate_totp` from
-    `scripts/r33_colab/poller/` (same negative-case matrix as `poller/tests/test_auth_store_gb5_d5.py`)
-    to self-verify all mandatory rejection cases in an isolated temp state file.
+    `scripts/r33_colab/poller/` to self-verify all mandatory rejection cases in an isolated temp state file.
   * Inspects rehearsal negative-case evidence (`gb5_auth_negative_evidence.json`) ensuring every
-    required rejection case was rejected with 0 sessions created and 0 leaked secrets/TOTPs.
+    required rejection case was rejected with explicit `sessions_created == 0` (F7: missing or non-int
+    `sessions_created` FAILS CLOSED — NEVER defaults to 0!) and 0 leaked secrets/TOTPs.
 - Runbook emitter (`--emit-runbook <path>`): writes copy-pasteable rehearsal steps and expected
   outputs for G-B4 & G-B5 (zero secrets, zero bucket names).
 """
@@ -21,6 +23,7 @@ import argparse
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -45,7 +48,11 @@ from scripts.r33_colab.poller.poller import (
     SingleSessionRunnerGuard,
 )
 from scripts.r33_colab.poller.totp import generate_totp, time_step_for_timestamp
-from scripts.r33_colab.runner.ledger import DualCuMeter, resolve_stage_cu_cap
+from scripts.r33_colab.runner.ledger import (
+    STAGE_CU_CAPS,
+    DualCuMeter,
+    resolve_stage_cu_cap,
+)
 from scripts.r33_colab.runner.transport import ColabUsageSnapshot
 
 from .common import (
@@ -154,7 +161,6 @@ def run_gb5_live_code_matrix() -> dict[str, dict[str, Any]]:
         tampered_sha = hashlib.sha256(b"tampered-request").hexdigest()
         _expect_reject("request_sha_tampered", RequestDigestMismatchError, body=f"go {run_key} {valid_code}", comment_id="m6", actual_sha=tampered_sha)
 
-        # Consume valid code once, then test TOTP replay + D5 second session reuse.
         grant = store.authorize_comment(
             author_login=AUTHORIZED_AUTHOR_LOGIN,
             comment_body=f"go {run_key} {valid_code}",
@@ -219,6 +225,7 @@ def build_gb4_gb5_runbook() -> dict[str, Any]:
                     "cu_cap_triggered": True,
                     "colab_stop_executed": True,
                     "remaining_sessions_after_stop": 0,
+                    "effective_cu_at_stop_lte_spec_stage_cap": 15.0,
                     "limiting_source_in": ["wall_clock", "colab_usage", "tied"],
                 },
                 "evidence_file": "gb4_cu_cap.json",
@@ -251,7 +258,7 @@ def build_gb4_gb5_runbook() -> dict[str, Any]:
                     "執行 `OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 MKL_NUM_THREADS=1 "
                     "PYTHONPATH=$PWD:$PWD/ml-controller:$PWD/ml-service pytest "
                     "scripts/r33_colab/poller/tests/test_auth_store_gb5_d5.py -v`，"
-                    "並於演練紀錄檔 `gb5_auth_negative_evidence.json` 記錄 8 項負向案例結果。"
+                    "並於演練紀錄檔 `gb5_auth_negative_evidence.json` 記錄 8 項負向案例結果（每項必含 rejected 與 sessions_created）。"
                 ),
                 "expected_output": {
                     "required_cases_all_rejected": list(REQUIRED_GB5_NEGATIVE_CASES),
@@ -287,22 +294,35 @@ def render_gb4_gb5_runbook_markdown(runbook: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _check_gb4(input_dir: Path) -> GateRow:
+def _check_gb4(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
+    prov: dict[str, Any] = {}
     try:
         if not input_dir.is_dir():
             raise ValueError(f"missing_input_dir:{input_dir}")
         cu_doc = load_json_strict(input_dir / "gb4_cu_cap.json", label="gb4_cu_cap")
         off_doc = load_json_strict(input_dir / "gb4_poller_offline.json", label="gb4_poller_offline")
+        prov = {
+            "live_sha": cu_doc.get("live_sha") or off_doc.get("live_sha"),
+            "cohort_id": cu_doc.get("cohort_id") or off_doc.get("cohort_id"),
+            "run_key": cu_doc.get("run_key") or off_doc.get("run_key"),
+        }
 
         failures: list[str] = []
 
-        # Validate CU cap via real runner/ledger DualCuMeter + resolve_stage_cu_cap.
+        # Validate CU cap via real runner/ledger DualCuMeter + resolve_stage_cu_cap + STAGE_CU_CAPS.
         stage = str(cu_doc.get("stage") or "").strip()
         if not stage:
             raise ValueError("gb4_cu_cap_missing_stage")
         override_cap = float(cu_doc["stage_cu_cap"]) if cu_doc.get("stage_cu_cap") is not None else None
         resolved_cap = resolve_stage_cu_cap(stage, override_cap=override_cap)
-        wall_s = float(cu_doc["wall_s"]) if cu_doc.get("wall_s") is not None else 0.0
+        spec_stage_cap = float(STAGE_CU_CAPS[stage])
+
+        raw_wall_s = cu_doc.get("wall_s")
+        if raw_wall_s is None or isinstance(raw_wall_s, bool):
+            raise ValueError("gb4_cu_cap_missing_wall_s")
+        wall_s = float(raw_wall_s)
+        if not math.isfinite(wall_s) or wall_s < 0.0:
+            raise ValueError(f"gb4_cu_cap_invalid_wall_s:{wall_s}")
         prior_cu = float(cu_doc.get("cumulative_prior_cu") or 0.0)
 
         usage_start = None
@@ -322,18 +342,29 @@ def _check_gb4(input_dir: Path) -> GateRow:
             failures.append(
                 f"cu_cap_not_reached_by_dual_meter:effective={cu_check.total_effective_cu}:cap={resolved_cap}"
             )
+        # F7: Stopping usage MUST NOT exceed the SPEC §5.4 stage cap in runner/ledger.py!
+        if cu_check.total_effective_cu > spec_stage_cap + 1e-9:
+            failures.append(
+                f"cu_at_stop_exceeds_spec_stage_cap:effective={cu_check.total_effective_cu}:"
+                f"spec_stage_cap={spec_stage_cap}:stage={stage}"
+            )
         if cu_doc.get("cu_cap_triggered") is not True:
             failures.append("cu_cap_triggered_not_true")
         if cu_doc.get("colab_stop_executed") is not True:
             failures.append("colab_stop_not_executed")
         remaining_sessions = cu_doc.get("remaining_sessions_after_stop")
-        if remaining_sessions is None or int(remaining_sessions) != 0:
+        if remaining_sessions is None or isinstance(remaining_sessions, bool) or int(remaining_sessions) != 0:
             failures.append(f"sessions_remaining_after_stop:{remaining_sessions}")
 
         # Validate 30-min poller offline reconnect evidence.
-        offline_min = float(off_doc["offline_duration_minutes"]) if off_doc.get("offline_duration_minutes") is not None else -1.0
-        if offline_min < MIN_OFFLINE_RECONNECT_MINUTES:
-            failures.append(f"offline_duration_below_30m:{offline_min}")
+        raw_offline = off_doc.get("offline_duration_minutes")
+        if raw_offline is None or isinstance(raw_offline, bool):
+            offline_min = -1.0
+            failures.append("offline_duration_minutes_missing")
+        else:
+            offline_min = float(raw_offline)
+            if not math.isfinite(offline_min) or offline_min < MIN_OFFLINE_RECONNECT_MINUTES:
+                failures.append(f"offline_duration_below_30m:{offline_min}")
         for flag in (
             "vm_continued_running",
             "stale_heartbeat_detected",
@@ -346,16 +377,17 @@ def _check_gb4(input_dir: Path) -> GateRow:
 
         passed = not failures
         reason = "gb4_cu_cap_stop_and_30m_offline_reconnect_passed" if passed else ";".join(failures)
-        return GateRow(
+        row = GateRow(
             gate="G-B4",
             passed=passed,
             reason=reason,
             metrics={
                 "stage": stage,
                 "stage_cu_cap": resolved_cap,
+                "spec_stage_cu_cap": spec_stage_cap,
                 "effective_cu_at_stop": cu_check.total_effective_cu,
                 "limiting_source": cu_check.limiting_source,
-                "remaining_sessions_after_stop": int(remaining_sessions) if remaining_sessions is not None else -1,
+                "remaining_sessions_after_stop": int(remaining_sessions) if (remaining_sessions is not None and not isinstance(remaining_sessions, bool)) else -1,
                 "offline_duration_minutes": offline_min,
                 "reconnected": bool(off_doc.get("reconnected")),
             },
@@ -375,21 +407,29 @@ def _check_gb4(input_dir: Path) -> GateRow:
             },
             evidence_level=EVIDENCE_VERIFIED,
         )
+        return row, prov
     except Exception as exc:  # noqa: BLE001 - fail-closed
-        return GateRow(
+        row = GateRow(
             gate="G-B4",
             passed=False,
             reason=f"gb4_check_failed:{type(exc).__name__}:{exc}",
             details={"error": str(exc)},
             evidence_level=EVIDENCE_VERIFIED,
         )
+        return row, prov
 
 
-def _check_gb5(input_dir: Path) -> GateRow:
+def _check_gb5(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
+    prov: dict[str, Any] = {}
     try:
         if not input_dir.is_dir():
             raise ValueError(f"missing_input_dir:{input_dir}")
         ev_doc = load_json_strict(input_dir / "gb5_auth_negative_evidence.json", label="gb5_auth_negative_evidence")
+        prov = {
+            "live_sha": ev_doc.get("live_sha"),
+            "cohort_id": ev_doc.get("cohort_id"),
+            "run_key": ev_doc.get("run_key"),
+        }
         cases_obj = ev_doc.get("cases")
         if not isinstance(cases_obj, dict):
             raise ValueError("gb5_evidence_cases_not_object")
@@ -402,7 +442,7 @@ def _check_gb5(input_dir: Path) -> GateRow:
             if live_entry.get("rejected") is not True:
                 failures.append(f"live_code_failed_to_reject:{case_id}")
 
-        # 2. Verify rehearsal evidence file recorded rejection for every mandatory negative case.
+        # 2. Verify rehearsal evidence file recorded rejection AND explicit sessions_created == 0 (F7).
         rejected_count = 0
         sessions_created = 0
         for case_id in REQUIRED_GB5_NEGATIVE_CASES:
@@ -414,17 +454,24 @@ def _check_gb5(input_dir: Path) -> GateRow:
                 failures.append(f"evidence_case_not_rejected:{case_id}")
             else:
                 rejected_count += 1
-            created = int(entry.get("sessions_created") or 0)
-            sessions_created += created
-            if created != 0:
-                failures.append(f"session_created_on_negative_case:{case_id}:{created}")
+            # F7: missing / None / bool / non-int sessions_created MUST FAIL CLOSED (NEVER default to 0!).
+            if "sessions_created" not in entry:
+                failures.append(f"missing_sessions_created_field:{case_id}")
+                continue
+            raw_created = entry["sessions_created"]
+            if raw_created is None or isinstance(raw_created, bool) or not isinstance(raw_created, int):
+                failures.append(f"invalid_sessions_created_field:{case_id}:{raw_created!r}")
+                continue
+            sessions_created += raw_created
+            if raw_created != 0:
+                failures.append(f"session_created_on_negative_case:{case_id}:{raw_created}")
 
         if ev_doc.get("totp_leaked_in_logs") is not False:
             failures.append("totp_leak_check_not_clean")
 
         passed = not failures
         reason = "gb5_all_negative_auth_cases_rejected" if passed else ";".join(failures)
-        return GateRow(
+        row = GateRow(
             gate="G-B5",
             passed=passed,
             reason=reason,
@@ -441,20 +488,25 @@ def _check_gb5(input_dir: Path) -> GateRow:
             },
             evidence_level=EVIDENCE_VERIFIED,
         )
+        return row, prov
     except Exception as exc:  # noqa: BLE001 - fail-closed
-        return GateRow(
+        row = GateRow(
             gate="G-B5",
             passed=False,
             reason=f"gb5_check_failed:{type(exc).__name__}:{exc}",
             details={"error": str(exc)},
             evidence_level=EVIDENCE_VERIFIED,
         )
+        return row, prov
 
 
 def check_gb4_gb5(
     input_dir: Path,
     *,
     emit_runbook_path: Path | None = None,
+    live_sha: str | None = None,
+    cohort_id: str | None = None,
+    run_key: str | None = None,
 ) -> dict[str, Any]:
     """Run G-B4 and G-B5 checks and optionally write the executable rehearsal runbook."""
     base = Path(input_dir)
@@ -467,12 +519,16 @@ def check_gb4_gb5(
         else:
             target.write_text(render_gb4_gb5_runbook_markdown(runbook), encoding="utf-8")
 
-    gates = [_check_gb4(base), _check_gb5(base)]
+    gb4_row, p4 = _check_gb4(base)
+    gb5_row, p5 = _check_gb5(base)
     return build_gate_report(
         script="check_gb4_gb5",
         input_dir=base,
-        gates=gates,
+        gates=[gb4_row, gb5_row],
         metadata={"runbook": runbook},
+        live_sha=live_sha or p4.get("live_sha") or p5.get("live_sha"),
+        cohort_id=cohort_id or p4.get("cohort_id") or p5.get("cohort_id"),
+        run_key=run_key or p4.get("run_key") or p5.get("run_key"),
     )
 
 
@@ -483,6 +539,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with gb4_*.json & gb5_*.json")
     parser.add_argument("--output", type=Path, default=None, help="Output JSON path (stdout if omitted)")
+    parser.add_argument("--live-sha", default=None, help="Optional live SHA provenance tag")
+    parser.add_argument("--cohort-id", default=None, help="Optional cohort_id provenance tag")
+    parser.add_argument("--run-key", default=None, help="Optional run_key provenance tag")
     parser.add_argument(
         "--emit-runbook",
         type=Path,
@@ -494,7 +553,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(list(argv) if argv is not None else None)
-    report = check_gb4_gb5(args.input_dir, emit_runbook_path=args.emit_runbook)
+    report = check_gb4_gb5(
+        args.input_dir,
+        emit_runbook_path=args.emit_runbook,
+        live_sha=args.live_sha,
+        cohort_id=args.cohort_id,
+        run_key=args.run_key,
+    )
     text = write_gate_report(report, args.output)
     if args.output is None:
         sys.stdout.write(text)

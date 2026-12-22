@@ -126,6 +126,8 @@ def test_t16_v13_master_precheck_aliases_and_early_report_include_o_arms():
 
 
 def test_t17_roster_and_validation_policy_files_are_byte_identical():
+    import re
+
     svc_roster = (REPO_ROOT / "ml-service/app/alpha_model_roster.py").read_bytes()
     ctl_roster = (REPO_ROOT / "ml-controller/services/alpha_model_roster.py").read_bytes()
     assert svc_roster == ctl_roster
@@ -134,17 +136,79 @@ def test_t17_roster_and_validation_policy_files_are_byte_identical():
     ctl_pol = (REPO_ROOT / "ml-controller/services/model_validation_policy.py").read_bytes()
     assert svc_pol == ctl_pol
 
+    # TS <-> Python roster parity guard (closes PR #755 / #807 S2): worker/src/lib/alphaModelRoster.ts
+    ts_text = (REPO_ROOT / "worker/src/lib/alphaModelRoster.ts").read_text(encoding="utf-8")
+    m_ch = re.search(r"export const R33_CHALLENGER_ALPHA_MODELS\s*=\s*\[(.*?)\]", ts_text, re.DOTALL)
+    assert m_ch is not None
+    ts_challengers = tuple(re.findall(r"'([^']+)'", m_ch.group(1)))
+    assert ts_challengers == roster.R33_CHALLENGER_MODELS
+
+    m_add = re.search(r"export const R33_FAMILY_ADDITION_ALPHA_MODELS\s*=\s*\[(.*?)\]", ts_text, re.DOTALL)
+    assert m_add is not None
+    ts_additions = tuple(re.findall(r"'([^']+)'", m_add.group(1)))
+    assert ts_additions == roster.R33_FAMILY_ADDITIONS
+
+
+def _fake_deployment_epochs(aliases: tuple[str, ...]) -> dict[str, dict]:
+    fold_vals = [3, 4, 4, 5, 6, 7, 9]
+    return {
+        alias: {
+            "fold_values": list(fold_vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": 5,
+        }
+        for alias in aliases
+    }
+
 
 def test_t17_release_contract_attestation_and_serving_resolver_for_all_six_o_arms(monkeypatch):
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "c" * 40)
+    models_with_nn = ["LightGBM", "ModernNCA", "MASTER", *SIX_O_ALIASES]
+    nn_aliases = ("ModernNCA", "MASTER", "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O")
+
+    # Fail-closed (#892 F1): omitting deployment_epochs or any of the 3 NN O-arm aliases MUST fail closed
+    with pytest.raises(ValueError, match="release_training_deployment_epochs_missing"):
+        contract_mod.build_release_training_contract(
+            run_date="2026-12-26",
+            dataset_snapshot={"business_date": "2026-12-26", "snapshot_id": "s:2026-12-26"},
+            producer_source_sha="c" * 40,
+            model_profile_schema_version=R33_PROFILE,
+            models=models_with_nn,
+        )
+    full_dep = _fake_deployment_epochs(nn_aliases)
+    for drop_alias in ("ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"):
+        partial_dep = {k: v for k, v in full_dep.items() if k != drop_alias}
+        with pytest.raises(ValueError, match=f"release_training_deployment_epochs_missing:{drop_alias}"):
+            contract_mod.build_release_training_contract(
+                run_date="2026-12-26",
+                dataset_snapshot={"business_date": "2026-12-26", "snapshot_id": "s:2026-12-26"},
+                producer_source_sha="c" * 40,
+                model_profile_schema_version=R33_PROFILE,
+                models=models_with_nn,
+                deployment_epochs=partial_dep,
+            )
+
     contract = contract_mod.build_release_training_contract(
         run_date="2026-12-26",
         dataset_snapshot={"business_date": "2026-12-26", "snapshot_id": "s:2026-12-26"},
         producer_source_sha="c" * 40,
         model_profile_schema_version=R33_PROFILE,
-        models=["LightGBM", "ModernNCA", "MASTER", *SIX_O_ALIASES],
+        models=models_with_nn,
+        deployment_epochs=full_dep,
     )
     assert contract_mod.validate_release_training_contract(contract) is contract
+
+    # Formal payload assembly injects fold_early_stop_epochs (ZERO full_fit_epochs) for all 3 NN O-arms,
+    # and keeps LightGBM O-arms untouched (no fold_early_stop_epochs).
+    for alias in ("ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"):
+        p = contract_mod.release_model_payload_from_contract(contract, alias)
+        assert p["fold_early_stop_epochs"] == [3, 4, 4, 5, 6, 7, 9]
+        assert "full_fit_epochs" not in p
+    for alias in ("LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O"):
+        p = contract_mod.release_model_payload_from_contract(contract, alias)
+        assert "fold_early_stop_epochs" not in p
+        assert "full_fit_epochs" not in p
 
     ch_profiles = profiles_mod.challenger_profiles(schema_version=R33_PROFILE)
     for alias in SIX_O_ALIASES:

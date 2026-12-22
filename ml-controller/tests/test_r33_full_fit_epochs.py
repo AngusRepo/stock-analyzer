@@ -339,13 +339,16 @@ def test_non_nn_roster_contract_checksum_and_payload_hashes_are_byte_identical()
     snap = {"business_date": "2026-12-22", "snapshot_id": "s:2026-12-22"}
     non_nn_challengers = [m for m in roster.R33_CHALLENGER_MODELS if not ff_epochs.requires_fold_early_stop_epochs(m)]
     non_nn_roster = [*roster.R33_EIGHT_FAMILY_MODELS, *non_nn_challengers]
+    # Exact 20-model baseline roster from 16ad8bb7a stays byte-identical; any newer non-NN challengers
+    # (e.g. PR-2b tree O-arms) are verified below to also emit no deployment_epochs.
+    baseline_non_nn_roster = [m for m in non_nn_roster if m in EXPECTED_PAYLOAD_HASHES]
 
     contract = build_release_training_contract(
         run_date="2026-12-22",
         dataset_snapshot=snap,
         producer_source_sha=PRODUCER_SHA,
         model_profile_schema_version=R33_PROFILE,
-        models=non_nn_roster,
+        models=baseline_non_nn_roster,
     )
     assert "deployment_epochs" not in contract
     assert validate_release_training_contract(contract) is contract
@@ -355,12 +358,23 @@ def test_non_nn_roster_contract_checksum_and_payload_hashes_are_byte_identical()
     ).hexdigest()
     assert actual_bytes_sha == EXPECTED_CONTRACT_BYTES_SHA
 
-    for model in non_nn_roster:
+    for model in baseline_non_nn_roster:
         payload = release_model_payload_from_contract(contract, model)
         actual_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
         assert actual_hash == EXPECTED_PAYLOAD_HASHES[model], f"payload drift for {model}"
+
+    if len(non_nn_roster) > len(baseline_non_nn_roster):
+        full_non_nn_contract = build_release_training_contract(
+            run_date="2026-12-22",
+            dataset_snapshot=snap,
+            producer_source_sha=PRODUCER_SHA,
+            model_profile_schema_version=R33_PROFILE,
+            models=non_nn_roster,
+        )
+        assert "deployment_epochs" not in full_non_nn_contract
+        assert validate_release_training_contract(full_non_nn_contract) is full_non_nn_contract
     # ALSTM fixed 2 untouched
     assert release_model_payload_from_contract(contract, "ALSTM")["full_fit_epochs"] == 2
 

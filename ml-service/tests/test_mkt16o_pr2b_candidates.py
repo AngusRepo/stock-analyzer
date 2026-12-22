@@ -545,20 +545,47 @@ def test_real_fold_saves_artifacts_for_modernnca_master_and_master_resid3_o_arms
     assert master_metadata_blocker(resid3_res["metadata"], expected_model_name="MASTER_RESID3_MKT16O") is None
 
 
-# ── T17: End-to-end serving fixture forward pass for ALL 6 O-arm candidates ──────────────────────
+# ── T17 + CR r1 F1: Real 7-fold median epochs -> formal release full-fit -> receipt -> serving ──
 
 
 def test_t17_serving_forward_pass_all_six_o_arm_candidates(monkeypatch, small_market):
-    """T17: Every one of the 6 O-arm candidates succeeds end-to-end on a serving fixture,
-    and alias mismatch (e.g. mkt16 artifact under mkt16o alias) fails closed."""
+    """T17 + CR r1 F1:
+    - 3 LightGBM O-arm variants succeed end-to-end on serving fixture.
+    - All 3 NN O-arm candidates (`ModernNCA_MKT16O`, `MASTER_MKT16O`, `MASTER_RESID3_MKT16O`) go through
+      the REAL #892 7-fold early-stop median epoch pipeline with ZERO manual `full_fit_epochs`:
+      1. Real fold runs (`save=True`) -> verify `producer_source_sha`, `fit_report.mode='fold'`,
+         `metrics.median_best_epochs_trained`, and `oof_challengers.challenger_metric` metadata_path.
+      2. 7-fold cohort manifest -> controller `resolve_fold_early_stop_epochs` ->
+         `build_release_training_contract` -> `validate_release_training_contract`.
+      3. Formal release payload assembly via `variants.release_children` + `release_model_payload_from_contract`.
+      4. Real full-fit trainers (`save=True`) -> saved artifact & metadata agree on epochs and
+         `fold_early_stop_epochs`, metadata blockers pass, `validate_release_artifact_receipts` returns complete.
+      5. Serving forward pass (`modernnca_batch_predict` / `master_batch_predict`) on those exact formal
+         full-fit artifacts + wrong-alias fail-closed.
+      6. Fail-closed mutations for ALL 3 O-arm NN candidates (missing `fold_early_stop_epochs`,
+         forbidden `full_fit_epochs`, tampered saved metadata epochs, and <7-fold manifest).
+    """
     from types import SimpleNamespace
+    import modal_app
     from app import batch_prediction
+    from app import model_store
     from app import r33_prep_rows
+    from app import training_reproducibility as trp
+    from app.oof_challengers import challenger_metric
+    from services import active8_release_model_profiles as prof
+    from services import r33_full_fit_epochs as ff_epochs
+    from services.active8_release_training_contract import (
+        build_release_training_contract,
+        release_model_payload_from_contract,
+        validate_release_artifact_receipts,
+        validate_release_training_contract,
+    )
 
+    producer_sha = "f" * 40
     full_blocks, cut_strs = _full_blocks_with_official(sessions(150))
-    days = cut_strs[-30:]
+    days = cut_strs[-90:]
     sig_day = days[-1]
-    n_syms = 24
+    n_syms = 30
     bucket, _batch_bytes, prep_manifest, syms, _cal = _sealed_synthetic_prep(days, n_syms=n_syms, etf_count=0, seed=97)
     rows, feat_names, _man, _chk = nca_tr.load_prep_matrix(lambda p: bucket.values[p], "universal", 1)
 
@@ -597,6 +624,11 @@ def test_t17_serving_forward_pass_all_six_o_arm_candidates(monkeypatch, small_ma
         }
     }
     monkeypatch.setattr(mcr, "serving_blocks", lambda v, bucket_factory=None: full_blocks)
+    monkeypatch.setattr(mc, "build_blocks", lambda b, m: full_blocks)
+    monkeypatch.setattr(model_store, "_get_bucket", lambda: bucket)
+    monkeypatch.setattr(modal_app, "_setup_env", lambda: None)
+    monkeypatch.setattr(modal_app, "_prepare_training_input_cache_for_payload", lambda payload: {})
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", producer_sha)
 
     # 1-3: LightGBM_NOTECH_MKT16O, LightGBM_CHIPFUND_MKT16O, LightGBM_H20_MKT16O via batch_prediction
     class _DummyTreeModel:
@@ -657,92 +689,257 @@ def test_t17_serving_forward_pass_all_six_o_arm_candidates(monkeypatch, small_ma
             r33_prep_rows.PREP_VIEWS.reset(token)
         assert all(alias in c.rank_scores and not c.model_errors for c in ctxs), (alias, [c.model_errors for c in ctxs[:3]])
 
-    # 4: ModernNCA_MKT16O via modernnca_batch_predict
+    # 4-6: Real #892 7-fold early-stop median epoch pipeline for ModernNCA_MKT16O, MASTER_MKT16O, MASTER_RESID3_MKT16O
+    # Keep real production architecture dims so build_model_training_config_attestation checks real release profiles;
+    # only cap steps_per_epoch for fast CPU execution on 90d x 30-symbol synthetic prep.
     orig_nca_cfg = copy.deepcopy(nca_fam.DEFAULT_CONFIG)
     monkeypatch.setattr(
         nca_fam,
         "DEFAULT_CONFIG",
-        {**orig_nca_cfg, "d_embed": 16, "d_hidden": 32, "batch_size": 32, "train_bank_size": 24,
-         "eval_bank_size": 32, "steps_per_epoch_min": 1, "steps_per_epoch_max": 1},
+        {**orig_nca_cfg, "steps_per_epoch_min": 1, "steps_per_epoch_max": 2},
     )
-    nca_out = nca_tr.train_modernnca_universal(
-        {
-            "oof_model_alias": "ModernNCA_MKT16O",
-            "variant_market_arm": "mkt16o",
-            "generation_mode": "oof_full_fit_release",
-            "deployment_full_fit": True,
-            "full_fit_epochs": 1,
-            "n_seeds": 1,
-            "gcs_prefix": prep_prefix,
-            "batch_count": 1,
-            "output_model_version": "v-serve-o",
-            "as_of_date": "2099-01-01",
-            "signal_date_max": days[-1],
-            "label_known_at_max": "2099-01-01",
-            "market_conditioner_blocks": full_blocks,
-            "device": "cpu",
-        },
-        bucket=bucket,
-        save=True,
-    )
-    payloads = [{"symbol": s} for s in day_syms[:6]]
-    nca_entry = {
-        "model_name": "ModernNCA_MKT16O",
-        "version": "v-serve-o",
-        "gcs_path": nca_out["artifact_path"],
-        "checksum": nca_out["checksum"],
-    }
-    nca_pred = nca_tr.modernnca_batch_predict(payloads, signal_date=sig_day, entry=nca_entry, bucket=bucket, views=views)
-    assert nca_pred["n_success"] == len(payloads)
-    assert all(r["available"] and np.isfinite(r["rank_score"]) for r in nca_pred["results"])
 
-    # 5-6: MASTER_MKT16O and MASTER_RESID3_MKT16O via master_batch_predict
-    orig_master_cfg = copy.deepcopy(master_fam.DEFAULT_CONFIG)
-    monkeypatch.setattr(master_fam, "DEFAULT_CONFIG", {**orig_master_cfg, "d_model": 16, "nhead": 4, "min_stocks_per_day": 10})
+    # Phase A: Real fold runs (save=True) for all 3 NN O-arm candidates
+    window = {"window_id": 0, "train_start": days[0], "train_end": days[64], "test_start": days[72], "test_end": days[-1]}
+    fold = modal_app._wf_fold_train_payload(
+        {"prep_gcs_prefix": prep_prefix},
+        window,
+        cohort_id="c887f1",
+        batch_count=1,
+        full137=True,
+        feature_semantic=FEATURE131_SEMANTIC,
+        generation_mode="purged_oof",
+    )
+
+    nn_o_specs = (
+        ("ModernNCA_MKT16O", "modernnca_mkt16o", "ModernNCA", modal_app.train_modernnca_universal),
+        ("MASTER_MKT16O", "master_mkt16o", "MASTER", modal_app.train_master_universal),
+        ("MASTER_RESID3_MKT16O", "master_resid3_mkt16o", "MASTER", modal_app.train_master_universal),
+    )
+    fold_results: dict[str, dict] = {}
+    for alias, slot, base_family, modal_fn in nn_o_specs:
+        res = _raw(modal_fn)({
+            **fold,
+            **release_model_payload(base_family, schema_version=R33_PROFILE),
+            **variants.LIFECYCLE_SLOTS[slot]["payload_config"],
+            "oof_challenger": True,
+            "device": "cpu",
+            "max_epochs": 2,
+            "early_stop": 1,
+            "n_seeds": 1,
+        })
+        assert "error" not in res, (alias, res)
+        assert res["metadata"]["producer_source_sha"] == producer_sha
+        assert res["metadata"]["fit_report"]["mode"] == "fold"
+        assert isinstance(res["metadata"]["metrics"]["median_best_epochs_trained"], int)
+        cm = challenger_metric(res)
+        assert cm["status"] == "ready"
+        assert cm["metadata_path"] == res["metadata_path"]
+        fold_results[alias] = res
+
+    # Phase B: 7-fold manifest -> controller resolve_fold_early_stop_epochs -> build & validate release contract
+    fold_ep_seq = [1, 1, 2, 2, 2, 3, 3]  # median == 2 (runs 2 real epochs on CPU, ZERO manual full_fit_epochs!)
+    windows = []
+    for wid in range(7):
+        w_row = {
+            "window_id": wid,
+            "source_producer_source_sha": producer_sha,
+            "oof_fold_ready": True,
+            "model_metrics": {},
+            "challenger_metrics": {},
+        }
+        for alias, slot, _base_family, _modal_fn in nn_o_specs:
+            base_fold = fold_results[alias]
+            m_copy = copy.deepcopy(base_fold["metadata"])
+            m_copy["fit_report"]["window_id"] = wid
+            m_copy["fit_report"]["median_best_epochs_trained"] = fold_ep_seq[wid]
+            m_copy["metrics"]["median_best_epochs_trained"] = fold_ep_seq[wid]
+            m_path = f"{prep_prefix}/{alias.lower()}/metadata_c887f1-w{wid}.json"
+            bucket.values[m_path] = json.dumps(m_copy, sort_keys=True).encode("utf-8")
+            w_row["challenger_metrics"][slot] = challenger_metric({**base_fold, "metadata_path": m_path})
+        windows.append(w_row)
+
+    manifest = {
+        "cohort_id": "c887f1",
+        "model_profile_schema_version": R33_PROFILE,
+        "prep_manifest": {"producer_source_sha": producer_sha},
+        "windows": windows,
+        "aggregate": {"n_windows_total": 7, "oof_ready_folds": 7},
+    }
+    nn_o_aliases = ["ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]
+    dep_epochs = ff_epochs.resolve_fold_early_stop_epochs(
+        manifest,
+        nn_o_aliases,
+        ff_epochs.bucket_json_reader(bucket),
+    )
+    for alias in nn_o_aliases:
+        assert dep_epochs[alias]["fold_values"] == fold_ep_seq
+        assert dep_epochs[alias]["epochs"] == 2
+
+    # Mutation check (manifest <7 folds): fails closed RED for all 3 NN O-arm candidates
+    short_manifest = {
+        **manifest,
+        "windows": windows[:6],
+        "aggregate": {"n_windows_total": 6, "oof_ready_folds": 6},
+    }
+    with pytest.raises(ff_epochs.FullFitEpochsError, match="window_count_below_min"):
+        ff_epochs.resolve_fold_early_stop_epochs(
+            short_manifest,
+            nn_o_aliases,
+            ff_epochs.bucket_json_reader(bucket),
+        )
+
+    snapshot = {
+        "business_date": "2026-12-26",
+        "snapshot_id": "snap-20261226-o",
+        "prep_manifest_checksum": prep_manifest["manifest_checksum"],
+    }
+    contract = build_release_training_contract(
+        run_date="2026-12-26",
+        dataset_snapshot=snapshot,
+        producer_source_sha=producer_sha,
+        model_profile_schema_version=R33_PROFILE,
+        models=nn_o_aliases,
+        deployment_epochs=dep_epochs,
+    )
+    verified_contract = validate_release_training_contract(contract)
+
+    # Normalize only CUDA/reproducibility strings + 1 seed on CPU-only host (ZERO epoch overrides!)
+    monkeypatch.setattr(trp, "configure_training_reproducibility", lambda seed: {**prof._CUDA_REPRODUCIBILITY, "seed": seed})
+    orig_attest = tp.build_model_training_config_attestation
+
+    def _cpu_attest(name, payload, cfg, *a, **kw):
+        return orig_attest(name, payload, {**cfg, "device": "cuda", "n_seeds": 3}, *a, **kw)
+
+    monkeypatch.setattr(tp, "build_model_training_config_attestation", _cpu_attest)
+    orig_nca_full = nca_fam.train_full
+    orig_m_full = master_fam.train_full
+    monkeypatch.setattr(
+        nca_fam,
+        "train_full",
+        lambda *a, **kw: orig_nca_full(*a, **{**kw, "config": {**(kw.get("config") or {}), "n_seeds": 1}}),
+    )
+    monkeypatch.setattr(
+        master_fam,
+        "train_full",
+        lambda *a, **kw: orig_m_full(*a, **{**kw, "config": {**(kw.get("config") or {}), "n_seeds": 1}}),
+    )
+
+    # Phase C: Formal payload assembly via variants.release_children + release_model_payload_from_contract
+    base_release = {
+        "gcs_prefix": prep_prefix,
+        "batch_count": 1,
+        "output_model_version": "v-rel-887-o",
+        "run_date": "2026-12-26",
+        "candidate_type": "oof_full_fit_release",
+        "generation_mode": "oof_full_fit_release",
+        "release_training_contract": verified_contract,
+        "dataset_snapshot": snapshot,
+        "as_of_date": "2030-01-02",
+        "label_horizon_days": 5,
+    }
+    children = variants.release_children(
+        nn_o_aliases,
+        tree_payload=base_release,
+        model_payload=lambda a: release_model_payload_from_contract(verified_contract, a),
+    )
+    assert children["ModernNCA_MKT16O"]["function"] == variants.MODERNNCA_FUNCTION
+    assert children["MASTER_MKT16O"]["function"] == variants.MASTER_FUNCTION
+    assert children["MASTER_RESID3_MKT16O"]["function"] == variants.MASTER_FUNCTION
+
+    # Phase D: Real full-fit trainers (save=True) -> verify saved artifacts, metadata, receipts, & serving!
+    payloads = [{"symbol": s} for s in day_syms[:6]]
     monkeypatch.setattr(
         "app.timexer_inference.feature_receipt",
         lambda b, src, sd, expected_semantic=None: {**rec_body, "receipt_checksum": rec_sha},
     )
-    for alias, target_mode in (("MASTER_MKT16O", "5d"), ("MASTER_RESID3_MKT16O", "resid3")):
-        m_out = master_tr.train_master_universal(
-            {
-                "oof_model_alias": alias,
-                "gate_mode": "mkt16o",
-                "target_mode": target_mode,
-                "generation_mode": "oof_full_fit_release",
-                "deployment_full_fit": True,
-                "full_fit_epochs": 1,
-                "n_seeds": 1,
-                "gcs_prefix": prep_prefix,
-                "batch_count": 1,
-                "output_model_version": f"v-serve-{alias.lower()}",
-                "as_of_date": "2099-01-01",
-                "signal_date_max": days[-1],
-                "label_known_at_max": "2099-01-01",
-                "market_conditioner_blocks": full_blocks,
-                "device": "cpu",
-            },
-            bucket=bucket,
-            save=True,
-        )
-        m_entry = {
-            "model_name": alias,
-            "version": f"v-serve-{alias.lower()}",
-            "gcs_path": m_out["artifact_path"],
-            "checksum": m_out["checksum"],
-        }
-        m_pred = master_tr.master_batch_predict(
-            payloads, signal_date=sig_day, entry=m_entry, source=source, bucket=bucket, views=views
-        )
-        assert m_pred["n_success"] == len(payloads)
-        assert m_pred["receipt"]["gate_mode"] == "mkt16o"
-        assert m_pred["receipt"]["mkt16_receipt"]["arm"] == "mkt16o"
-        assert all(r["available"] and np.isfinite(r["rank_score"]) for r in m_pred["results"])
 
-        # Fail closed if wrong alias is passed for that artifact
-        wrong_alias = "MASTER_RESID3_MKT16O" if alias == "MASTER_MKT16O" else "MASTER_MKT16O"
-        with pytest.raises(ValueError, match="master_alias_config_mismatch"):
-            master_tr.master_batch_predict(
-                payloads, signal_date=sig_day, entry={**m_entry, "model_name": wrong_alias},
-                source=source, bucket=bucket, views=views,
+    receipts: dict[str, dict] = {}
+    formal_payloads: dict[str, dict] = {}
+    for alias in nn_o_aliases:
+        rel_payload = {**children[alias]["payload"], "device": "cpu"}
+        assert "full_fit_epochs" not in rel_payload
+        assert rel_payload["fold_early_stop_epochs"] == fold_ep_seq
+        formal_payloads[alias] = rel_payload
+
+        if alias == "ModernNCA_MKT16O":
+            out = nca_tr.train_modernnca_universal(rel_payload, bucket=bucket, save=True, research_device="cpu")
+        else:
+            out = master_tr.train_master_universal(rel_payload, bucket=bucket, save=True, research_device="cpu")
+        assert out["status"] == "ok", (alias, out)
+        assert out["artifact_path"] in bucket.values
+        assert out["metadata_path"] in bucket.values
+        saved_meta = json.loads(bucket.values[out["metadata_path"]].decode("utf-8"))
+        assert saved_meta["deployment_fit"]["epochs"] == 2
+        assert saved_meta["fit_report"]["full_fit_epochs"] == 2
+        assert saved_meta["fit_report"]["fold_early_stop_epochs"] == fold_ep_seq
+        assert market_challenger_metadata_blocker(alias, saved_meta) is None
+        if alias == "ModernNCA_MKT16O":
+            assert modernnca_metadata_blocker(saved_meta, expected_model_name=alias) is None
+        else:
+            assert master_metadata_blocker(saved_meta, expected_model_name=alias) is None
+
+        receipts[alias] = {
+            "version": out["version"],
+            "artifact_path": out["artifact_path"],
+            "metadata_path": out["metadata_path"],
+            "checksum": out["checksum"],
+            "metadata": saved_meta,
+        }
+
+        # Serving forward pass directly on the formal full-fit saved artifact
+        entry = {
+            "model_name": alias,
+            "version": out["version"],
+            "gcs_path": out["artifact_path"],
+            "checksum": out["checksum"],
+        }
+        if alias == "ModernNCA_MKT16O":
+            pred = nca_tr.modernnca_batch_predict(payloads, signal_date=sig_day, entry=entry, bucket=bucket, views=views)
+            assert pred["n_success"] == len(payloads)
+            assert all(r["available"] and np.isfinite(r["rank_score"]) for r in pred["results"])
+        else:
+            pred = master_tr.master_batch_predict(
+                payloads, signal_date=sig_day, entry=entry, source=source, bucket=bucket, views=views
             )
+            assert pred["n_success"] == len(payloads)
+            assert pred["receipt"]["gate_mode"] == "mkt16o"
+            assert pred["receipt"]["mkt16_receipt"]["arm"] == "mkt16o"
+            assert all(r["available"] and np.isfinite(r["rank_score"]) for r in pred["results"])
+
+            wrong_alias = "MASTER_RESID3_MKT16O" if alias == "MASTER_MKT16O" else "MASTER_MKT16O"
+            with pytest.raises(ValueError, match="master_alias_config_mismatch"):
+                master_tr.master_batch_predict(
+                    payloads, signal_date=sig_day, entry={**entry, "model_name": wrong_alias},
+                    source=source, bucket=bucket, views=views,
+                )
+
+    completion = validate_release_artifact_receipts(contract=verified_contract, receipts=receipts)
+    assert completion["status"] == "complete"
+    assert completion["models_completed"] == 3
+
+    # Phase E: Fail-closed mutation checks for ALL 3 NN O-arm candidates (every mutation MUST fail RED!)
+    for alias in nn_o_aliases:
+        trainer_fn = nca_tr.train_modernnca_universal if alias == "ModernNCA_MKT16O" else master_tr.train_master_universal
+        fam_prefix = "modernnca" if alias == "ModernNCA_MKT16O" else "master"
+
+        # 1. Stripping fold_early_stop_epochs -> *_full_fit_epochs_missing
+        no_ep_payload = {k: v for k, v in formal_payloads[alias].items() if k != "fold_early_stop_epochs"}
+        with pytest.raises(ValueError, match=f"{fam_prefix}_full_fit_epochs_missing"):
+            trainer_fn(no_ep_payload, bucket=bucket, save=False, research_device="cpu")
+
+        # 2. Injecting manual full_fit_epochs into release payload -> *_release_full_fit_epochs_forbidden
+        with pytest.raises(ValueError, match=f"{fam_prefix}_release_full_fit_epochs_forbidden"):
+            trainer_fn({**formal_payloads[alias], "full_fit_epochs": 1}, bucket=bucket, save=False, research_device="cpu")
+
+        # 3. Tampering saved metadata deployment_fit.epochs -> receipt mismatch
+        tampered_ep = copy.deepcopy(receipts)
+        tampered_ep[alias]["metadata"]["deployment_fit"]["epochs"] = 9
+        with pytest.raises(ValueError, match=f"release_artifact_receipt_deployment_epochs_mismatch:{alias}"):
+            validate_release_artifact_receipts(contract=verified_contract, receipts=tampered_ep)
+
+        # 4. Tampering saved metadata fit_report.fold_early_stop_epochs -> receipt fold mismatch
+        tampered_folds = copy.deepcopy(receipts)
+        tampered_folds[alias]["metadata"]["fit_report"]["fold_early_stop_epochs"] = [2, 2, 2, 2, 2, 2, 2]
+        with pytest.raises(ValueError, match=f"release_artifact_receipt_fold_epochs_mismatch:{alias}"):
+            validate_release_artifact_receipts(contract=verified_contract, receipts=tampered_folds)

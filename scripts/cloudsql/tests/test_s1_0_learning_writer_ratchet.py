@@ -364,9 +364,18 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         self.assertTrue(vers["atomic_population_read_only"]["is_read_only_on_learning"])
         self.assertFalse(vers["atomic_population_read_only"]["escalation_to_sa_required"])
         self.assertTrue(vers["runtime_ddl_in_pg_ddl"]["all_present_in_pg_ddl"])
+        self.assertIn("只比名稱，沒比欄位定義", vers["runtime_ddl_in_pg_ddl"]["confidence_label_zh"])
         self.assertTrue(vers["node_runner_ops_d1_env"]["has_ops_d1_env_in_deploy_and_node"])
         self.assertFalse(vers["controller_kv_write_client"]["has_existing_kv_write_client"])
         self.assertEqual(vers["multi_row_idless_inserts_s10_5"]["rowid_alias_multi_row_idless_sites"], [])
+
+        # All 7 verification items MUST carry explicit confidence labels (`【已證實` or `【推論】`).
+        for key, block in vers.items():
+            label = block.get("confidence_label_zh", "")
+            self.assertTrue(
+                label.startswith("【已證實") or label.startswith("【推論】"),
+                f"Verification item `{key}` missing confidence_label_zh: {label!r}",
+            )
         dyn_review = vers["multi_row_idless_inserts_s10_5"]["dynamic_multi_row_rowid_alias_review"]
         self.assertTrue(
             any(r["file"] == "worker/src/lib/dataDomainShadowBackfill.ts" and not r["omits_rowid_alias_pk"] for r in dyn_review)
@@ -485,38 +494,41 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
         )
 
     def test_10_catchup_keyrange_overrides_valid_and_zero_scan_in_sqlite_explain(self) -> None:
+        # 1. Full schema, PK exact columns, citation ±3-line table-name proximity, rewrite-cap floor,
+        #    daily_window_days=28 (8 late-maturing tables), and zero stale 20-session wording.
+        ov_res = slw.validate_catchup_keyrange_overrides(REPO_ROOT)
+        self.assertTrue(ov_res["ok"], f"catchup_keyrange_overrides validation failed: {ov_res['errors']}")
+
         tables = self.overrides["tables"]
         self.assertGreaterEqual(len(tables), 20)
-        path_re = re.compile(r"((?:worker|ml-controller|scripts|tools)/[^\s():]+):(\d+)")
 
+        # Verify expected window_days & daily_window_days on the 8 late-maturing tables (Card #784 SA 12/22).
+        for tbl in (
+            "price_horizon_labels_v2",
+            "price_horizon_label_rejections_v2",
+            "canonical_selection_outcomes_v1",
+        ):
+            self.assertEqual(tables[tbl]["window_days"], 127)
+            self.assertEqual(tables[tbl]["daily_window_days"], 28)
+        for tbl in (
+            "price_horizon_labels_v1",
+            "price_horizon_label_rejections_v1",
+            "canonical_selection_labels_v4",
+            "canonical_selection_label_rejections_v4",
+        ):
+            self.assertEqual(tables[tbl]["window_days"], 190)
+            self.assertEqual(tables[tbl]["daily_window_days"], 28)
+        self.assertEqual(tables["meta_shadow_decisions"]["window_days"], 365)
+        self.assertEqual(tables["meta_shadow_decisions"]["daily_window_days"], 28)
+
+        # 2. SQLite EXPLAIN QUERY PLAN: MUST use SEARCH with 0 full-table SCANs on all 20 tables.
         conn = sqlite3.connect(":memory:")
         try:
             conn.executescript(
                 (REPO_ROOT / "worker/domain-schemas/learning.sql").read_text(encoding="utf-8")
             )
             for tbl, spec in tables.items():
-                self.assertIn(tbl, self.schema_info["tables"], f"Override table not in learning schema: {tbl}")
-                self.assertEqual(spec["catchup_class"], "full")
                 col = spec["window_column"]
-                self.assertIn(col, self.schema_info["columns_by_table"][tbl], f"Invalid window_column {tbl}.{col}")
-                self.assertTrue(spec["supporting_indexes"], f"Missing supporting_indexes for {tbl}")
-                for idx_name in spec["supporting_indexes"]:
-                    if idx_name.startswith("PRIMARY KEY"):
-                        continue
-                    self.assertIn(idx_name.lower(), self.schema_info["indexes_by_name"], f"Unknown index {idx_name}")
-                    self.assertEqual(
-                        self.schema_info["indexes_by_name"][idx_name.lower()]["table"].lower(),
-                        tbl,
-                        f"Index {idx_name} does not belong to {tbl}",
-                    )
-                self.assertTrue(spec["where_evidence"], f"Missing where_evidence for {tbl}")
-                for ev in spec["where_evidence"]:
-                    m = path_re.search(ev)
-                    self.assertIsNotNone(m, f"where_evidence lacks path:line citation: {ev}")
-                    assert m is not None
-                    self.assertTrue((REPO_ROOT / m.group(1)).is_file(), f"Cited file missing: {m.group(1)}")
-
-                # SQLite EXPLAIN QUERY PLAN: MUST use SEARCH with 0 full-table SCANs.
                 mode = spec["window_mode"]
                 if mode == "date_lookback_dual_partial_index":
                     sql = (
@@ -526,7 +538,7 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                     )
                     params: tuple[object, ...] = ("2026-12-01", "2026-12-01")
                 elif mode == "horizon_date_lookback":
-                    sql = f"SELECT * FROM {tbl} WHERE horizon_days IN (5, 10, 20) AND {col} >= ?"
+                    sql = f"SELECT * FROM {tbl} WHERE horizon_days IN (3, 5, 10) AND {col} >= ?"
                     params = ("2026-12-01",)
                 elif mode == "cohort_keyrange":
                     sql = f"SELECT * FROM {tbl} WHERE {col} = ?"
@@ -545,6 +557,45 @@ class TestS10LearningWriterRatchet(unittest.TestCase):
                 )
         finally:
             conn.close()
+
+        # 3. Mutations: bad citation line (table name absent nearby), undersized window_days (< rewrite cap),
+        #    and truncated PK column list MUST all fail `validate_catchup_keyrange_overrides`.
+        with tempfile.TemporaryDirectory() as td:
+            # Mutation A: wrong line number with no table name nearby -> FAIL
+            mut_bad_line = json.loads(slw.DEFAULT_OVERRIDES_PATH.read_text(encoding="utf-8"))
+            mut_bad_line["tables"]["strategy_label_matrix_v4"]["where_evidence"][4] = (
+                "worker/src/lib/strategyLearning.ts:10 (bad shifted line)"
+            )
+            p_line = Path(td) / "bad_line.json"
+            p_line.write_text(json.dumps(mut_bad_line), encoding="utf-8")
+            r_line = slw.validate_catchup_keyrange_overrides(REPO_ROOT, overrides_path=p_line)
+            self.assertFalse(r_line["ok"], "Wrong citation line without table name nearby MUST fail")
+            self.assertIn("strategy_label_matrix_v4", "\n".join(r_line["errors"]))
+
+            # Mutation B: window_days smaller than programmatic rewrite cap -> FAIL
+            mut_small_win = json.loads(slw.DEFAULT_OVERRIDES_PATH.read_text(encoding="utf-8"))
+            mut_small_win["tables"]["price_horizon_labels_v2"]["window_days"] = 35
+            mut_small_win["tables"]["canonical_selection_labels_v4"]["window_days"] = 127
+            mut_small_win["tables"]["meta_shadow_decisions"]["window_days"] = 180
+            p_win = Path(td) / "small_win.json"
+            p_win.write_text(json.dumps(mut_small_win), encoding="utf-8")
+            r_win = slw.validate_catchup_keyrange_overrides(REPO_ROOT, overrides_path=p_win)
+            self.assertFalse(r_win["ok"], "window_days below programmatic rewrite cap MUST fail")
+            joined_win = "\n".join(r_win["errors"])
+            self.assertIn("price_horizon_labels_v2", joined_win)
+            self.assertIn("canonical_selection_labels_v4", joined_win)
+            self.assertIn("meta_shadow_decisions", joined_win)
+
+            # Mutation C: missing 4th PK column on canonical_selection_labels_v4 -> FAIL
+            mut_pk = json.loads(slw.DEFAULT_OVERRIDES_PATH.read_text(encoding="utf-8"))
+            mut_pk["tables"]["canonical_selection_labels_v4"]["supporting_indexes"][0] = (
+                "PRIMARY KEY (signal_date, symbol, producer_run_id)"
+            )
+            p_pk = Path(td) / "bad_pk.json"
+            p_pk.write_text(json.dumps(mut_pk), encoding="utf-8")
+            r_pk = slw.validate_catchup_keyrange_overrides(REPO_ROOT, overrides_path=p_pk)
+            self.assertFalse(r_pk["ok"], "Truncated PRIMARY KEY column list MUST fail")
+            self.assertIn("PRIMARY KEY mismatch", "\n".join(r_pk["errors"]))
 
     def test_11_pg_mirror_pg_side_sql_allowed_and_learning_d1_write_forbidden(self) -> None:
         self.assertEqual(slw.scan_pg_mirror_forbidden_learning_d1_writes(REPO_ROOT), [])

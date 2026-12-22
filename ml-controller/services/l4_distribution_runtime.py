@@ -280,14 +280,32 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         # The explicit private packet grants this isolated policy identity only;
         # existing formal rewards do not acquire a new-model identity.
         policy={**policy,'opb':{**(policy.get('opb') or {}),'approved_policy_identity':policy_identity}}
+    arm_max_per_sector = None
+    arm_score_weighting = None
     if v2:
         # Risk owns the envelope; the arm only scales it. No clip, no fallback.
         validate_constraints(policy['constraints'])
         envelope=risk_envelope(account,nav)
         hard=account['risk_limits']
-        constraints, opb = select_arm(policy,arm_policies(policy,envelope),reward_ledger,
+        constraints, opb = select_arm(policy,arm_policies(policy,envelope,risk_limits=hard),reward_ledger,
             identity=policy_identity,context=context_identity(policy,identity),
             signal_date=signal_date,envelope=envelope,forced_arm=forced_arm)
+        arm_max_per_sector = constraints.pop('max_per_sector', None)
+        arm_score_weighting = constraints.pop('score_weighting', None)
+        if arm_score_weighting is not None:
+            if not r33_bundle:
+                raise ValueError('l4_distribution_score_weighting_requires_r33')
+            from services.l3_equal_weight_bundle import project
+            feature_rows, outputs, r33_unscored, r33_evidence, r33_projection = project(
+                runtime.get('r33_rank_pool') or {}, bundle=bundle, identity=identity, signal_date=signal_date,
+                candidates=by_symbol, holdings=holdings, predictions=predictions,
+                score_weighting=arm_score_weighting,
+                score_weighting_calibrations=(policy.get('opb') or {}).get('score_weighting_calibrations'))
+            unavailable = {s: reasons for s, reasons in r33_unscored.items() if s in by_symbol}
+            held_outside_projected = {s for s in held_outside & set(outputs)
+                                      if outputs[s].get('role') == 'holding_outside_pool'}
+            locked = set(account.get('locked_symbols') or []) | (held_outside - held_outside_projected) | (set(unavailable) & set(holdings))
+            modeled = sorted(set(by_symbol) - set(unavailable))
     else:
         constraints, opb = choose_opb(policy,reward_ledger,policy_identity,signal_date)
         # v1 is reachable from frozen v1 contexts only; it keeps the knob defaults it was solved with.
@@ -336,7 +354,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                 or isinstance(overlay, dict) and overlay.get('skip') is True):
             forbidden.add(symbol)
     from services.l4_position_constraints import position_constraints
-    membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
+    effective_hard = {**hard, 'max_per_sector': arm_max_per_sector} if arm_max_per_sector is not None else hard
+    membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,effective_hard)
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance
     execution_config,trade_uncertainty,buy_extra,sell_extra=execution_inputs(policy,runtime,symbols,allocation_model_checksum,signal_date,horizon)
     if execution_config and execution_config.get('require_matched_risk_horizon') and 'five_session_risk_evidence' not in runtime:

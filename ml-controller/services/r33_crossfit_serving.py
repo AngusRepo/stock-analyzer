@@ -315,6 +315,36 @@ def _extreme_vol_admission(table: dict, ehat, oof, admission: dict) -> dict:
                          price_receipt=admission["price_receipt"], serving_estimator=HINGE_ESTIMATOR)
 
 
+def build_score_weighting_hinge(*, source: dict, oof, pool_by_date, score_weighting: str) -> dict:
+    """Fit a purged-CV hinge serving table for an OPB score_weighting scheme (e.g. 'family_equal')
+    from the bundle's archived OOF and pool receipt without changing the monthly calibration job.
+
+    Sealed with `payload_checksum` and `inputs.score_weighting = score_weighting` so prepare-opb
+    can embed it into `l4Distribution.opb.score_weighting_calibrations`.
+    """
+    from services.l4_opb_selection import SCORE_WEIGHTING_SCHEMES
+    if score_weighting not in SCORE_WEIGHTING_SCHEMES:
+        raise ValueError("r33_score_weighting_unknown:" + str(score_weighting))
+    validate_payload(source)
+    inputs = source["inputs"]
+    cost = inputs["round_trip_cost"]
+    table = pool_score_table(oof, pool_by_date, models=source["model_order"], variant=source["variant"],
+                             score_weighting=score_weighting)
+    curve, cv = fit_hinge(table)
+    heldout, heldout_scores = hinge_heldout(table)
+    every = np.concatenate([table["day_rows"][d] for d in sorted(table["day_rows"])])
+    diagnostics = dict(knot_cv=cv, purged_leave_one_day_out=heldout_scores,
+                       crossfit_above_cost=_above_cost(table, heldout, cost),
+                       serving_above_cost=_above_cost(table, hinge_value(curve, table["score"]), cost))
+    return _build_hinge_payload(
+        curve=curve, variant=source["variant"], horizon_sessions=source["horizon_sessions"],
+        model_order=source["model_order"], diagnostics=diagnostics,
+        score_quantiles=_weighted_quantiles(table["score"][every], table["weight"][every], SCORE_QUANTILE_PROBS),
+        inputs=dict(inputs, estimator=HINGE_ESTIMATOR, score_weighting=score_weighting,
+                    source_calibration_checksum=source["payload_checksum"],
+                    knot_quantiles=list(KNOT_QUANTILES), cv_folds=CV_FOLDS))
+
+
 def build_serving_table(*, source: dict, oof, pool_by_date, estimator: str = HINGE_ESTIMATOR,
                         admission: dict | None = None) -> dict:
     """`admission` (prices, price_receipt, params, round_trip_cost) adds the extreme-vol E* gate,

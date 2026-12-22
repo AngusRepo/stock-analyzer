@@ -11,8 +11,8 @@ import numpy as np
 import polars as pl
 
 from services.alpha_model_roster import validate_r33_roster
-from services.r33_isotonic_calibration import (PAVA_TIE_RULE, PAVA_TIE_RULES, build_payload, checksum, pava,
-                                               pool_scores, predict)
+from services.r33_isotonic_calibration import (PAVA_TIE_RULE, PAVA_TIE_RULES, build_payload, checksum,
+                                               family_equal_weights, pava, pool_scores, predict)
 
 POOL_SOURCE = "ops.screener_funnel_items:final_selection"
 # Every isotonic block must carry at least one full day of evidence (days weigh
@@ -59,10 +59,20 @@ def measured_horizon(dates, label_known) -> tuple[int, dict[str, int]]:
 
 
 def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None, *, models,
-                     variant: str = "mean_z") -> dict:
+                     variant: str = "mean_z", score_weighting: str | None = None) -> dict:
     """Wide per (date, symbol) table of the `models` roster score inside each day's pool (whole universe
-    when pool is None). `models` is caller-owned: the roster under test, never a module constant."""
+    when pool is None). `models` is caller-owned: the roster under test, never a module constant.
+
+    `score_weighting=None` preserves the monthly calibration job's equal-weight scoring bit-for-bit.
+    `score_weighting="family_equal"` uses `family_equal_weights(models)` (used by prepare-opb hinge fit).
+    """
     models = validate_r33_roster(models)
+    if score_weighting is None:
+        scheme_weights = None
+    elif score_weighting == "family_equal":
+        scheme_weights = family_equal_weights(models)
+    else:
+        raise ValueError("r33_score_weighting_unknown:" + str(score_weighting))
     horizon, calendar_index = measured_horizon(oof["prediction_date"].to_numpy().astype(str),
                                                oof["label_known_date"].to_numpy().astype(str))
     wide = (oof.filter(pl.col("model_name").is_in(list(models)))
@@ -89,7 +99,11 @@ def pool_score_table(oof: pl.DataFrame, pool_by_date: dict[str, set[str]] | None
     day_rows, uninformative = {}, {}
     for day in sorted(set(dates)):
         rows = np.flatnonzero(dates == day)
-        score[rows], _, dropped = pool_scores(ranks[rows], available[rows], variant=variant, models=models)
+        if scheme_weights is None:
+            score[rows], _, dropped = pool_scores(ranks[rows], available[rows], variant=variant, models=models)
+        else:
+            score[rows], _, dropped = pool_scores(ranks[rows], available[rows], variant=variant, models=models,
+                                                  weights=scheme_weights, require_all_families=True)
         if dropped:
             uninformative[day] = dropped
         kept = rows[buyable[rows]]

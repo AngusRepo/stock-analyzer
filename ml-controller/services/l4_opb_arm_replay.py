@@ -351,7 +351,8 @@ def _solve_arms(*, live, signal_date, entry, arms, paper, learning, run, now, co
         # The arm's limits as the runtime resolves them (same policy, same frozen account).
         from services.l4_opb_selection import arm_policies, risk_envelope
         account = runtime['account']
-        resolved = {a['id']: a['effective_digest'] for a in arm_policies(policy, risk_envelope(account, float(account['nav'])))}
+        resolved = {a['id']: a['effective_digest'] for a in arm_policies(
+            policy, risk_envelope(account, float(account['nav'])), risk_limits=account.get('risk_limits'))}
         base_current = solved[dict(arms)['base']]['current']
         for arm_id, arm_digest in arms:
             if arm_digest in failed:

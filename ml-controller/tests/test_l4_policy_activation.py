@@ -872,7 +872,7 @@ def test_a_v3_source_arms_link_enforces_kept_knobs_and_rejects_noop():
                  {'id': 'risk_tilt', 'risk_aversion': 8.}, {'id': 'ra_3p5', 'risk_aversion': 3.5}]
     # F4: pin OPB_V3_MUTABLE_KEYS and auto-enumerate every locked v3 knob (including inert_counterfactual & warm_start).
     assert OPB_V3_MUTABLE_KEYS == frozenset({'arms', *OPB_V3_OPTIONAL_KEYS})
-    locked_keys = V3_CONFIG_KEYS - {'arms', 'arm_reference_exposure_cap', 'approved_policy_identity', 'migration'}
+    locked_keys = V3_CONFIG_KEYS - OPB_V3_MUTABLE_KEYS - {'approved_policy_identity', 'migration'}
     perturbations = {
         'schema_version': 'l4-opb-relative-arms-v2',
         'enabled': False,

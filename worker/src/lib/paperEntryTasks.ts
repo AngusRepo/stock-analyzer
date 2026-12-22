@@ -9,7 +9,7 @@ import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan
 import { selectL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
-import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { assertL4PlanCurrentPolicy, planEffectiveMaxPerSector, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, scopedPaperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
@@ -1487,6 +1487,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       throw new Error('l4_distribution_execution_plan_expired')
     }
     if (plan) await assertL4PlanCurrentPolicy(env,plan,cfg)
+    const effectiveMaxPerSector = plan ? planEffectiveMaxPerSector(plan, riskCfg) : riskCfg.position.maxPerSector
     const continuation=plan?.execution_review ? await readL4EntryContinuation(env,today,pending.symbol,plan.plan_id,plan.execution_review.checksum) : null
     const planTargetFloor = plan ? l4ExecutionTargetForSymbol({
       plan, symbol: pending.symbol, nav: account.totalPortfolio,
@@ -1510,6 +1511,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         l4_entry_continuation: continuation,
         plan_min_floor: planTargetFloor ? (planTargetFloor.planMinFloor ? 1 : 0) : null,
         nav_at_decision: plan ? Math.round(plan.nav_at_decision * 100) / 100 : null,
+        l4_effective_max_per_sector: effectiveMaxPerSector,
         settled_cash: Math.round(settledCash),
         available_cash: Math.round(account.cash),
         safe_buying_power: Math.round(account.cash),
@@ -2433,8 +2435,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
 
     const recSector = (await databaseForDataDomain(env, 'core').prepare('SELECT sector FROM stocks WHERE symbol=?').bind(pending.symbol).first<any>())?.sector ?? 'UNKNOWN'
-    if ((sectorCountMap.get(recSector) ?? 0) >= riskCfg.position.maxPerSector && allocatorDecision.action!=='add') {
-      const detail = `sector=${recSector};holdings=${sectorCountMap.get(recSector) ?? 0};cap=${riskCfg.position.maxPerSector}`
+    const effectiveMaxPerSector = typeof allocatorPlan.context.l4_effective_max_per_sector === 'number'
+      ? allocatorPlan.context.l4_effective_max_per_sector
+      : riskCfg.position.maxPerSector
+    if ((sectorCountMap.get(recSector) ?? 0) >= effectiveMaxPerSector && allocatorDecision.action!=='add') {
+      const detail = `sector=${recSector};holdings=${sectorCountMap.get(recSector) ?? 0};cap=${effectiveMaxPerSector}`
       console.log(`[Intraday] ${pending.symbol}: sector cap reached, skip (${detail})`)
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'position_sector_cap', detail)
       continue

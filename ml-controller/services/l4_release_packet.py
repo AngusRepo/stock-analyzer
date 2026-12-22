@@ -341,11 +341,23 @@ def prepare_policy_opb_packet(*,raw_config,merged_config,risk_config,opb,enginee
     one continuing packet k of a live chain) passes that packet's next_config /
     next_merged_config / next_risk_config."""
     from services.l4_policy_activation import opb_change_document
+    from services.l4_opb_selection import max_per_sector_bounds
     from services.paired_nav_journal import digest as approval_digest
     if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
         raise ValueError('l4_policy_opb_raw_policy_not_merged_policy')
     activation,next_merged=opb_change_document(merged_config,opb=opb,
         engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    # Enforce trading:risk_config.position.maxPerSectorRange at prepare-opb time when any arm declares max_per_sector.
+    pos_risk = (risk_config or {}).get('position') if isinstance(risk_config, dict) else None
+    if any(isinstance(arm, dict) and 'max_per_sector' in arm for arm in (opb.get('arms') or [])):
+        bounds = max_per_sector_bounds({
+            'max_per_sector': (pos_risk or {}).get('maxPerSector'),
+            **({'max_per_sector_range': pos_risk['maxPerSectorRange']}
+               if isinstance(pos_risk, dict) and 'maxPerSectorRange' in pos_risk else {}),
+        })
+        for arm in opb.get('arms') or []:
+            if 'max_per_sector' in arm and (bounds is None or not bounds[0] <= arm['max_per_sector'] <= bounds[1]):
+                raise ValueError('l4_distribution_opb_max_per_sector_out_of_range')
     next_raw={**deepcopy(raw_config),'l4Distribution':deepcopy(next_merged['l4Distribution'])}
     return {'schema_version':'l4-policy-opb-packet-v1','activation':activation,
         'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),

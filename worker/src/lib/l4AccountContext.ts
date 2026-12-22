@@ -3,7 +3,7 @@ import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
 import { decisionFees, getTradingConfig, resolveL4UnfillableFeedbackConfig } from './tradingConfig'
-import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable, validMaxPerSectorRange } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { riskNameCap } from './riskPositionSizing'
 import { isTwIntradayTradingMinute } from './twMarketSession'
@@ -122,6 +122,9 @@ export async function captureL4AccountContext(
         halt: false,
         newBuyMinValue: { minPositionValue: cfg.position.minPositionValue, nav },
       })
+  if (risk.position.maxPerSectorRange !== undefined && !validMaxPerSectorRange(risk.position.maxPerSectorRange, risk.position.maxPerSector)) {
+    throw new Error('l4_account_max_per_sector_range_invalid')
+  }
   const riskLimits = {
     exposure_cap: exposureCap,
     name_cap: nameCap,
@@ -129,6 +132,7 @@ export async function captureL4AccountContext(
     min_trade_value: cfg.position.minPositionValue,
     buys_halted: cb.halt || risk.system.killSwitch || holdOnly,
     max_per_sector: risk.position.maxPerSector,
+    ...(risk.position.maxPerSectorRange !== undefined ? { max_per_sector_range: risk.position.maxPerSectorRange } : {}),
     correlation_threshold: risk.position.correlationThreshold,
     correlation_window: risk.position.correlationWindow,
     min_correlation_overlap: risk.position.minCorrelationOverlap,

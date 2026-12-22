@@ -71,6 +71,7 @@ export interface RiskConfig {
   }
   position: {
     maxPerSector: number                    // N1: max holdings per sector
+    maxPerSectorRange?: [number, number]    // OT-3 (#871): optional allowed [min, max] for OPB max_per_sector arms; absent = [maxPerSector, maxPerSector]
     maxSingleNamePct: number                // N2: fraction of portfolio
     correlationThreshold: number            // N3: pairwise 60d return corr
     correlationWindow: number               // trading days
@@ -275,6 +276,34 @@ function validMinCorrelationOverlap(value: unknown, position: Record<string, unk
   return typeof value === 'number' && Number.isInteger(value) && value >= 3 && value <= Number(position.correlationWindow)
 }
 
+/** OT-3 (#871): validate optional trading:risk_config.position.maxPerSectorRange ([lo, hi] integers, 1 <= lo <= maxPerSector <= hi). */
+export function validMaxPerSectorRange(value: unknown, maxPerSector: unknown): value is [number, number] {
+  if (!Array.isArray(value) || value.length !== 2) return false
+  const [lo, hi] = value
+  if (!Number.isSafeInteger(lo) || !Number.isSafeInteger(hi) || lo < 1 || lo > hi) return false
+  if (Number.isSafeInteger(maxPerSector) && (maxPerSector as number) >= 1) {
+    return lo <= (maxPerSector as number) && (maxPerSector as number) <= hi
+  }
+  return true
+}
+
+/** Allowed [lo, hi] for OPB max_per_sector arms; absent maxPerSectorRange permits only current maxPerSector (SPEC §2). */
+export function resolvedMaxPerSectorRange(
+  position: Pick<RiskConfig['position'], 'maxPerSector' | 'maxPerSectorRange'>,
+): [number, number] {
+  const base = position.maxPerSector
+  if (!Number.isSafeInteger(base) || base < 1) {
+    throw new Error('risk_config_max_per_sector_invalid')
+  }
+  if (position.maxPerSectorRange === undefined) {
+    return [base, base]
+  }
+  if (!validMaxPerSectorRange(position.maxPerSectorRange, base)) {
+    throw new Error('risk_config_max_per_sector_range_invalid')
+  }
+  return [position.maxPerSectorRange[0], position.maxPerSectorRange[1]]
+}
+
 const VALID_OWNED_POSITION_FIELD: Record<KvOwnedPositionField, (value: unknown, position: Record<string, unknown>) => boolean> = {
   maxSingleNamePct: validSingleNameCap,
   minCorrelationOverlap: validMinCorrelationOverlap,
@@ -355,6 +384,10 @@ function collectMissingFields(raw: unknown): string[] {
       if (!(key in raw.position)) reasons.push(`missing_position.${key}`)
       else if (!VALID_OWNED_POSITION_FIELD[key](raw.position[key], merged)) reasons.push(`invalid_position.${key}`)
     }
+    if ('maxPerSectorRange' in raw.position && raw.position.maxPerSectorRange !== undefined
+      && !validMaxPerSectorRange(raw.position.maxPerSectorRange, merged.maxPerSector)) {
+      reasons.push('invalid_position.maxPerSectorRange')
+    }
   }
   if (isRecord(raw.portfolio)) {
     for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
@@ -372,7 +405,12 @@ function cloneRiskConfig(cfg: RiskConfig): RiskConfig {
   return {
     system: { ...cfg.system },
     portfolio: structuredClone(cfg.portfolio),
-    position: { ...cfg.position },
+    position: {
+      ...cfg.position,
+      ...(cfg.position.maxPerSectorRange !== undefined
+        ? { maxPerSectorRange: [...cfg.position.maxPerSectorRange] as [number, number] }
+        : {}),
+    },
     order: { ...cfg.order },
   }
 }

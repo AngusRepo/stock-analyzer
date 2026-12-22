@@ -288,8 +288,9 @@ def opb_v3_migration(l4):
         'replaced_v2_arms': deepcopy(source_opb.get('arms')), 'v2_migration': deepcopy(source_opb.get('migration'))}
 
 
-# v3 knobs whose absence is a switch, not a default (absent arm_reference_exposure_cap: no D1b).
-OPB_V3_OPTIONAL_KEYS = frozenset({'arm_reference_exposure_cap'})
+# v3 knobs whose absence is a switch, not a default (absent arm_reference_exposure_cap: no D1b;
+# absent prior: no ten-year prior; absent score_weighting_calibrations: equal-weight only).
+OPB_V3_OPTIONAL_KEYS = frozenset({'arm_reference_exposure_cap', 'prior', 'score_weighting_calibrations'})
 # v3 knobs a v3 -> v3 OPB link may change without starting a new schema migration.
 OPB_V3_MUTABLE_KEYS = OPB_V3_OPTIONAL_KEYS | {'arms'}
 
@@ -353,6 +354,14 @@ def next_opb_policy(l4, opb):
     policy['opb'] = {**deepcopy(opb), 'migration': migration}
     validate_constraints(policy['constraints'])
     target_arms = validate_arms(policy)          # v3: validate_v3_config, then every arm
+    if 'score_weighting_calibrations' in policy['opb']:
+        from services.l3_equal_weight_bundle import is_r33_bundle
+        if not is_r33_bundle(policy.get('artifact')):
+            raise _fail('opb_change_score_weighting_requires_r33')
+        roster = list(policy['artifact']['model']['model_order'])
+        for scheme, cal in policy['opb']['score_weighting_calibrations'].items():
+            if list(cal.get('model_order') or ()) != roster:
+                raise _fail('opb_change_score_weighting_roster_mismatch:' + scheme)
     if source_schema == OPB_SCHEMA_V3:
         source_arms = validate_arms(l4)
         source_pairs = {(arm_id, def_digest) for arm_id, _, def_digest in source_arms}
@@ -424,13 +433,14 @@ def opb_change_document(trading_config, *, opb, engineering_receipt_checksum, so
     return activation, {**deepcopy(trading_config), 'l4Distribution': l4}
 
 
-FORMAL_POSITION_FIELDS = frozenset({'maxPerSector', 'maxSingleNamePct', 'correlationThreshold',
+FORMAL_POSITION_FIELDS = frozenset({'maxPerSector', 'maxPerSectorRange', 'maxSingleNamePct', 'correlationThreshold',
                                     'correlationWindow', 'minCorrelationOverlap'})
 
 
 def validate_added_risk_ranges(risk, fields):
     """A risk-only link that adds a formal position field must leave a position the replay and
-    the Worker accept (FormalPositionRiskParams: e.g. 3 <= minCorrelationOverlap <= correlationWindow)."""
+    the Worker accept (FormalPositionRiskParams: e.g. 3 <= minCorrelationOverlap <= correlationWindow;
+    maxPerSectorRange: [lo, hi] integers with 1 <= lo <= maxPerSector <= hi)."""
     if not any(path.partition('.')[0] == 'position' and path.partition('.')[2] in FORMAL_POSITION_FIELDS
                for path in fields):
         return
@@ -439,6 +449,14 @@ def validate_added_risk_ranges(risk, fields):
         FormalPositionRiskParams.from_config(risk.get('position'))
     except (TypeError, ValueError) as exc:
         raise _fail('risk_position_range:' + str(exc)) from exc
+    position = risk.get('position') or {}
+    if 'maxPerSectorRange' in position and position['maxPerSectorRange'] is not None:
+        from services.l4_opb_selection import max_per_sector_bounds
+        try:
+            max_per_sector_bounds({'max_per_sector': position.get('maxPerSector'),
+                                   'max_per_sector_range': position['maxPerSectorRange']})
+        except ValueError as exc:
+            raise _fail('risk_position_range:' + str(exc)) from exc
 
 
 def risk_change_document(trading_config, risk_config, *, risk_fields, engineering_receipt_checksum,

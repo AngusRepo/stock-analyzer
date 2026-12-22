@@ -18,10 +18,12 @@ export const L4_OPB_V2 = 'l4-opb-relative-arms-v2'
 export const L4_OPB_V3 = 'l4-opb-selection-arms-v3'
 export const L4_OPB_V3_REWARD = 'exposure_normalized_market_neutral_daily_v1'
 export const L4_OPB_V3_REWARD_EXEC_AWARE = 'execution_aware_exposure_normalized_market_neutral_daily_v1'
+export const L4_OPB_PRIOR_SCHEMA = 'l4-opb-prior-v1'
+export const L4_OPB_SCORE_WEIGHTING_SCHEMES: ReadonlySet<string> = new Set(['family_equal'])
 const V3_KEYS = new Set(['schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
   'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
   'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
-  'arm_reference_exposure_cap'])
+  'arm_reference_exposure_cap', 'prior', 'score_weighting_calibrations'])
 // opb.market_proxy (mirrors l4_opb_selection.MARKET_PROXY_PATTERN): a TW ETF code only,
 // because the five-session label calendar stays on 0050.
 // Optional; absent means the controller's schema default (l4_opb_selection.MARKET_PROXY_DEFAULT),
@@ -34,10 +36,52 @@ export const L4_OPB_MARKET_PROXY_PATTERN = /^00[0-9]{2,4}$/
 // (no default). Owner trading:config, never searched by Optuna.
 // Mirrors l4_opb_selection.MAX_SIMULATION_CELLS (simulations x arms x window).
 const MAX_SIMULATION_CELLS = 60_000_000
-const V3_ARM_RANGES: Record<string, 'non_negative' | 'unit'> = { risk_aversion: 'non_negative', l2_penalty: 'non_negative',
-  max_cluster_weight: 'unit', sector_concentration_cap: 'unit', turnover_penalty: 'non_negative' }
+const V3_ARM_RANGES: Record<string, 'non_negative' | 'unit' | 'score_weighting' | 'positive_int'> = {
+  risk_aversion: 'non_negative', l2_penalty: 'non_negative',
+  max_cluster_weight: 'unit', sector_concentration_cap: 'unit', turnover_penalty: 'non_negative',
+  score_weighting: 'score_weighting', max_per_sector: 'positive_int',
+}
+const HEX64 = /^[0-9a-f]{64}$/
 const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
 const int = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (v as number) >= lo && (v as number) <= hi
+
+function priorError(prior: any): boolean {
+  if (!prior || typeof prior !== 'object' || Array.isArray(prior)) return true
+  const keys = Object.keys(prior).sort().join(',')
+  if (keys !== 'allocator_note,arms,equivalent_sessions,evidence_sha256,reward,schema') return true
+  if (prior.schema !== L4_OPB_PRIOR_SCHEMA) return true
+  if (typeof prior.evidence_sha256 !== 'string' || !HEX64.test(prior.evidence_sha256)) return true
+  if (typeof prior.reward !== 'string' || !prior.reward.trim()) return true
+  if (typeof prior.allocator_note !== 'string' || !prior.allocator_note.trim()) return true
+  if (!int(prior.equivalent_sessions, 1, 10_000)) return true
+  if (!prior.arms || typeof prior.arms !== 'object' || Array.isArray(prior.arms)) return true
+  for (const [digestKey, entry] of Object.entries<any>(prior.arms)) {
+    if (!HEX64.test(digestKey) || !entry || typeof entry !== 'object' || Array.isArray(entry)) return true
+    const entryKeys = Object.keys(entry)
+    if (!['mean', 'standard_error', 'sessions'].every(k => k in entry)) return true
+    if (entryKeys.some(k => !['mean', 'standard_error', 'sessions', 'residual_std'].includes(k))) return true
+    if (!num(entry.mean) || !num(entry.standard_error) || entry.standard_error <= 0
+      || !int(entry.sessions, 1, 100_000)) return true
+    if ('residual_std' in entry && (!num(entry.residual_std) || entry.residual_std <= 0)) return true
+  }
+  return false
+}
+
+function scoreWeightingCalibrationsError(cals: any): boolean {
+  if (!cals || typeof cals !== 'object' || Array.isArray(cals) || !Object.keys(cals).length) return true
+  for (const [scheme, payload] of Object.entries<any>(cals)) {
+    if (!L4_OPB_SCORE_WEIGHTING_SCHEMES.has(scheme)) return true
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return true
+    if (payload.schema_version !== 'r33-roster-hinge-excess-v1') return true
+    if (typeof payload.payload_checksum !== 'string' || !HEX64.test(payload.payload_checksum)) return true
+    if (payload.inputs?.score_weighting !== scheme) return true
+    const curve = payload.curve
+    if (!curve || typeof curve !== 'object' || curve.kind !== 'hinge'
+      || !num(curve.intercept) || !num(curve.slope) || curve.slope < 0
+      || !num(curve.knot) || !num(curve.score_cap) || curve.knot > curve.score_cap) return true
+  }
+  return false
+}
 
 export function l4OpbV3Error(opb: any): string | null {
   if (!opb || typeof opb !== 'object' || Object.keys(opb).some(k => !V3_KEYS.has(k))) return 'unknown_field'
@@ -65,6 +109,9 @@ export function l4OpbV3Error(opb: any): string | null {
   if (!warm || typeof warm !== 'object' || Object.keys(warm).sort().join() !== 'enabled,max_observations'
     || typeof warm.enabled !== 'boolean' || !int(warm.max_observations, 0, opb.reward_window_observations))
     return 'cutover_warm_start'
+  if ('prior' in opb && priorError(opb.prior)) return 'prior'
+  if ('score_weighting_calibrations' in opb && scoreWeightingCalibrationsError(opb.score_weighting_calibrations))
+    return 'score_weighting_calibrations'
   const arms = opb.arms
   if (!Array.isArray(arms) || arms[0]?.id !== 'base' || Object.keys(arms[0]).length !== 1) return 'arms'
   if (opb.critical_value_simulations * arms.length * opb.reward_window_observations > MAX_SIMULATION_CELLS)
@@ -81,7 +128,15 @@ export function l4OpbV3Error(opb: any): string | null {
     for (const [key, value] of Object.entries(arm)) {
       if (key === 'id') continue
       const range = V3_ARM_RANGES[key]
-      if (!range || !num(value) || value < 0 || (range === 'unit' && (value <= 0 || value > 1))) return 'arms'
+      if (!range) return 'arms'
+      if (range === 'score_weighting') {
+        if (typeof value !== 'string' || !L4_OPB_SCORE_WEIGHTING_SCHEMES.has(value)) return 'arms'
+        if (!opb.score_weighting_calibrations?.[value]) return 'score_weighting_calibrations'
+      } else if (range === 'positive_int') {
+        if (!Number.isSafeInteger(value) || (value as number) < 1) return 'arms'
+      } else if (!num(value) || value < 0 || (range === 'unit' && (value <= 0 || value > 1))) {
+        return 'arms'
+      }
     }
   }
   return null

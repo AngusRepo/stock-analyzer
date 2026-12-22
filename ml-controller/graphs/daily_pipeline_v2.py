@@ -1767,9 +1767,11 @@ def _r33_serving_inputs(state, *, payloads, predictions, ensemble, serving_manif
     from services.paired_nav_collection import baseline_model_identity
     from services.r33_rank_pool import build_rank_pool, load_serving_pool
     pool = load_serving_pool(ops_query, signal_date=run_date, screener_run_id=str(state.get('screener_run_id') or ''))
+    opb_cfg = (((state.get('trading_config') or {}).get('l4Distribution') or {}).get('opb') or {})
     rank_pool = build_rank_pool(signal_date=run_date, pool=pool, predictions=predictions,
         holdings=state.get('r33_holdings') or [], ensemble=ensemble,
-        l3_identity=baseline_model_identity(serving_manifest), stale=stale)
+        l3_identity=baseline_model_identity(serving_manifest), stale=stale,
+        score_weighting_calibrations=opb_cfg.get('score_weighting_calibrations'))
     cost = round_trip_cost((state.get('trading_config') or {})['fees'])
     logger.info("[Pipeline V2] R33 rank pool: %s", rank_pool['coverage'] | {'unscored': len(rank_pool['coverage']['unscored'])})
     from services.r33_serving_inputs import require_full_day_coverage, write_coverage_log
@@ -1777,6 +1779,38 @@ def _r33_serving_inputs(state, *, payloads, predictions, ensemble, serving_manif
     require_full_day_coverage(write_coverage_log(ops_execute, rank_pool, row_errors=dict(row_errors or {}), logger=logger,
                                                  model_errors=model_errors))
     return r33, staleness, rank_pool, cost
+
+
+def _sync_selected_arm_ehat_to_predictions(plan: dict, predictions: dict) -> None:
+    """Propagate the selected OPB score_weighting arm's E-hat to predictions.ensemble_v2
+    (after the base allocation snapshot is frozen, before D1 writes) so downstream D1 readers
+    (signalStrengthBuckets, daily_recommendations) and the L4 plan share one E-hat per symbol.
+    Does not touch r33_rank_evidence so validate_rank_pool remains intact."""
+    scheme = (plan.get('r33_projection') or {}).get('score_weighting')
+    if not scheme:
+        return
+    for symbol, target in (plan.get('targets') or {}).items():
+        pred = predictions.get(symbol)
+        if not isinstance(pred, dict) or not isinstance(pred.get('ensemble_v2'), dict):
+            continue
+        ev2 = pred['ensemble_v2']
+        ehat = target.get('expected_return_gross')
+        ev2['forecast_pct'] = ehat
+        ev2['forecast_return_5bar'] = ehat
+        ev2['score_weighting'] = scheme
+        if isinstance(target.get('r33'), dict):
+            ev2['r33'] = dict(target['r33'])
+        cost = (ev2.get('signal_policy') or {}).get('round_trip_cost')
+        if ehat is None:
+            sig = 'NO_SIGNAL'
+        elif isinstance(cost, (int, float)) and cost > 0:
+            sig = 'BUY' if ehat > cost else 'SELL' if ehat <= 0 else 'HOLD'
+        else:
+            sig = ev2.get('signal')
+        if sig is not None:
+            ev2['signal'] = sig
+            ev2['unqualified_signal'] = sig
+            ev2['advisory_signal'] = sig
 
 
 def _attach_formal_ensemble(row, ensemble, pool_models, *, r33, r33_cost, nav_authority):
@@ -2989,6 +3023,8 @@ async def node_recommend(state: PipelineStateV2) -> dict:
     # Atomic allocations run once, after formal D1 writes, inside
     # node_paired_nav_setup (collect_atomic_allocations). Running them here
     # duplicated that work and decoded the sealed parent inside the L4 phase.
+    if l4_pending_plan is not None and (l4_pending_plan.get('r33_projection') or {}).get('score_weighting'):
+        _sync_selected_arm_ehat_to_predictions(l4_pending_plan, state.get('predictions') or {})
     for row in final:
         allocation = row.get("alpha_allocation")
         if isinstance(allocation, dict):

@@ -15,6 +15,8 @@ import { PAPER_ACCOUNT_ID } from './paperNav'
 const PLANS_SQL = `SELECT plan_id, signal_date, activated, created_at,
        json_extract(payload_json, '$.opb.enabled') AS enabled, json_extract(payload_json, '$.opb.arm_id') AS arm_id,
        json_extract(payload_json, '$.opb.status') AS status, json_extract(payload_json, '$.opb.arm_inert') AS arm_inert,
+       json_extract(payload_json, '$.opb.decision_reason') AS decision_reason,
+       payload_json -> '$.opb.prior' AS prior_json,
        json_array_length(payload_json, '$.opb.effective_groups') AS effective_groups,
        json_extract(payload_json, '$.opb.context_identity') AS context_identity,
        json_extract(payload_json, '$.opb.schema_version') AS schema_version,
@@ -69,9 +71,9 @@ export function replayTableForSchema(
 }
 
 type PlanRow = { plan_id: string; signal_date: string; activated: number; created_at: string; enabled: number | null
-  arm_id: string | null; status: string | null; arm_inert: number | null; effective_groups: number | null
-  context_identity: string | null; schema_version: string | null; reward: string | null; arm_statistics_json: string | null }
-type ArmStatistics = Record<string, { samples?: number; effective_samples?: number; mean?: number | null; lower_bound?: number | null }>
+  arm_id: string | null; status: string | null; arm_inert: number | null; decision_reason: string | null; prior_json: string | null
+  effective_groups: number | null; context_identity: string | null; schema_version: string | null; reward: string | null; arm_statistics_json: string | null }
+type ArmStatistics = Record<string, { samples?: number; effective_samples?: number; mean?: number | null; lower_bound?: number | null; critical_value?: number | null; prior?: Record<string, unknown> | null; live?: Record<string, unknown> | null; posterior?: Record<string, unknown> | null }>
 type LedgerRow = { arm_id: string; context_hash: string; samples: number; reward_sum: number; reward_mean: number | null
   last_reward_at: string | null; updated_at: string }
 
@@ -79,6 +81,14 @@ const ratio = (part: number, whole: number) => whole > 0 ? Math.round(part / who
 
 function armStatistics(text: string | null): ArmStatistics {
   try { return text ? JSON.parse(text) as ArmStatistics : {} } catch { return {} }
+}
+
+function parseJsonObject(text: string | null | undefined): Record<string, unknown> | null {
+  if (!text) return null
+  try {
+    const v = JSON.parse(text)
+    return v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null
+  } catch { return null }
 }
 
 /** arm_inert / fixed_policy / forced plans store `$.opb.arm_statistics = {}`: the statistics are the newest plan's that
@@ -131,7 +141,8 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
     const armCount = Object.keys(armStatistics(plan.arm_statistics_json)).length
     return {
       signal_date: plan.signal_date, plan_id: plan.plan_id, activated: plan.activated === 1, enabled: plan.enabled === 1,
-      arm_id: plan.arm_id, status: plan.status, arm_inert: plan.arm_inert === 1, effective_groups: plan.effective_groups,
+      arm_id: plan.arm_id, status: plan.status, decision_reason: plan.decision_reason ?? null,
+      arm_inert: plan.arm_inert === 1, effective_groups: plan.effective_groups,
       arm_count: armCount || null, context_identity: plan.context_identity, schema_version: plan.schema_version, plans_on_date:
         (plans.results ?? []).filter((row) => row.signal_date === plan.signal_date).length,
     }
@@ -163,7 +174,8 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
     },
     summary: {
       plan_days: rows.length, latest_signal_date: latest?.signal_date ?? null, latest_arm_id: latest?.arm_id ?? null,
-      latest_status: latest?.status ?? null, arm_inert_days: inertDays, clip_rate: ratio(inertDays, rows.length),
+      latest_status: latest?.status ?? null, latest_decision_reason: latest?.decision_reason ?? null,
+      latest_prior: parseJsonObject(latest?.prior_json), arm_inert_days: inertDays, clip_rate: ratio(inertDays, rows.length),
       receipts: windowReceipts.length, complete_receipts: completeReceipts, receipt_coverage: ratio(windowReceipts.length, rows.length),
       replay_table: replayTable,
       replay_rows_current_context: replay.length,
@@ -182,6 +194,10 @@ export async function opbReport(env: MonitoringEnv, nowMs: number, days: number)
       .sort((a, b) => b.plan_days - a.plan_days || a.arm_id.localeCompare(b.arm_id)),
     latest_arm_statistics: Object.entries(latestStats).map(([arm_id, stats]) => ({
       arm_id, samples: stats.samples ?? null, effective_samples: stats.effective_samples ?? null, mean: stats.mean ?? null, lower_bound: stats.lower_bound ?? null,
+      ...(stats.critical_value !== undefined ? { critical_value: stats.critical_value } : {}),
+      ...(stats.prior !== undefined ? { prior: stats.prior } : {}),
+      ...(stats.live !== undefined ? { live: stats.live } : {}),
+      ...(stats.posterior !== undefined ? { posterior: stats.posterior } : {}),
     })),
     receipts: windowReceipts,
     replay: replay.sort((a, b) => String(a.signal_date).localeCompare(String(b.signal_date))

@@ -34,8 +34,43 @@ def checksum(value) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def pool_scores(ranks, available, *, variant, models):
-    """Score one day's pool over `models` (columns). Returns (score, z, uninformative_models)."""
+def model_family(name: str) -> str:
+    """Derive model family from roster name prefix (e.g. ExtraTrees_MKT9 -> ExtraTrees).
+
+    Families are never hardcoded to fixed weights: adding or removing roster members
+    automatically recomputes per-model weights via `family_equal_weights`.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("r33_model_name_invalid")
+    return name.split("_", 1)[0]
+
+
+def family_equal_weights(models, *, available_models=None) -> tuple[float, ...]:
+    """Equal weight per model family, equal weight among roster members within each family.
+
+    Fail-closed when `available_models` is supplied and any family represented in `models`
+    has zero available members (never silently re-weights remaining families).
+    """
+    ordered = validate_r33_roster(models)
+    members_by_family: dict[str, list[str]] = {}
+    for model in ordered:
+        members_by_family.setdefault(model_family(model), []).append(model)
+    if available_models is not None:
+        present = set(available_models)
+        absent = [fam for fam, members in members_by_family.items() if not any(m in present for m in members)]
+        if absent:
+            raise ValueError("r33_family_equal_family_absent:" + ",".join(absent))
+    n_families = len(members_by_family)
+    return tuple((1.0 / n_families) / len(members_by_family[model_family(m)]) for m in ordered)
+
+
+def pool_scores(ranks, available, *, variant, models, weights=None, require_all_families=False):
+    """Score one day's pool over `models` (columns). Returns (score, z, uninformative_models).
+
+    When `weights` is None, preserves the exact equal-weight formula `z.sum(axis=1) / len(models)`
+    bit-for-bit. When `weights` is provided, computes `z @ weights`; with `require_all_families=True`,
+    fails closed if any family in `models` has no available informative model in this pool.
+    """
     if variant not in VARIANTS:
         raise ValueError("r33_score_variant_unknown:" + str(variant))
     ranks = np.asarray(ranks, dtype=float)
@@ -45,8 +80,16 @@ def pool_scores(ranks, available, *, variant, models):
         raise ValueError("r33_pool_shape_invalid")
     if not np.isfinite(ranks[available]).all():
         raise ValueError("r33_available_rank_not_finite")
+    weight_vec = None
+    if weights is not None:
+        weight_vec = np.asarray(weights, dtype=float)
+        if (weight_vec.ndim != 1 or len(weight_vec) != len(models)
+                or not np.isfinite(weight_vec).all() or (weight_vec <= 0).any()
+                or abs(float(weight_vec.sum()) - 1.0) > 1e-9):
+            raise ValueError("r33_pool_weights_invalid")
     z = np.zeros(ranks.shape)
     uninformative = []
+    informative = []
     for i, model in enumerate(models):
         mask = available[:, i]
         if not mask.any():
@@ -57,7 +100,13 @@ def pool_scores(ranks, available, *, variant, models):
             uninformative.append(model)
             continue
         z[mask, i] = (position - position.mean()) / spread
-    score = z.sum(axis=1) / len(models)
+        informative.append(model)
+    if require_all_families:
+        family_equal_weights(models, available_models=informative)
+    if weight_vec is None:
+        score = z.sum(axis=1) / len(models)
+    else:
+        score = z @ weight_vec
     if variant == "mean_z_restandardized":
         spread = score.std()
         if not spread > 0:

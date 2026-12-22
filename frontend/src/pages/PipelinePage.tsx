@@ -88,12 +88,25 @@ const OPB_ARM_LABELS: Record<string, string> = {
   liquidity_diversified: '分散（重流動性）',
   conservative_diversified: '保守分散',
   high_score_conservative: '高分保守',
-  // v3 挑戰臂（l4-opb-selection-arms-v3；#579 換臂後加 l2_0p04、ra_3p5）
+  // v3 挑戰臂（l4-opb-selection-arms-v3；#579 換臂後加 l2_0p04、ra_3p5；#871 OT-3 十年候選臂）
   alpha_tilt: '偏重 alpha',
   ridge: '收縮（L2 0.02）',
   risk_tilt: '偏重風險控制',
   l2_0p04: '收縮（L2 0.04）',
   ra_3p5: '風險厭惡 3.5',
+  ra_8: '風險厭惡 8',
+  ra2_eref: '基準風險厭惡（曝險縮放）',
+  fam_eq: '模型家族等權',
+  fam_ra3p5: '家族等權＋風險厭惡 3.5',
+  sector_3: '同產業上限 3 檔',
+  sector_1: '同產業上限 1 檔',
+}
+const OPB_REASON_LABELS: Record<string, string> = {
+  prior_only_edge: '依十年先驗（live 樣本不足）',
+  posterior_edge: '先驗＋live 後驗達門檻',
+  posterior_below_threshold: '後驗未達門檻',
+  live_only_edge: '依 live 樣本達門檻',
+  tied_paired_edge: '優勢持平',
 }
 
 const FUNNEL_STATUS: Record<string, string> = { success: '成功', error: '失敗或重跑中', running: '執行中', failed: '失敗' }
@@ -717,7 +730,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
                     <span>· 訊號日 {formatDate(plan.signal_date)} · 完整候選池 {countText(plan.proof?.evaluated_candidate_count)} 檔</span>
                     {plan.prediction_coverage && <span>· 有效 L3 預測 {plan.prediction_coverage.available}／{plan.prediction_coverage.candidate_count}</span>}
                     <span>· 目標現金 {pctText(plan.cash_weight)} · 曝險上限 {pctText(plan.constraints?.exposure_cap)}</span>
-                    <span>· OPB {humanizeId(plan.opb?.status, OPB_STATUS_LABELS, '狀態不明')}／{humanizeId(plan.opb?.arm_id, OPB_ARM_LABELS, '替代配置組')}</span>
+                    <span>· OPB {humanizeId(plan.opb?.status, OPB_STATUS_LABELS, '狀態不明')}／{humanizeId(plan.opb?.arm_id, OPB_ARM_LABELS, '替代配置組')}{plan.opb?.decision_reason ? `（${humanizeId(plan.opb.decision_reason, OPB_REASON_LABELS, plan.opb.decision_reason)}）` : ''}</span>
                     <ShortHashCopy value={plan.model_checksum} prefix="模型版本" />
                   </div>
                 )}

@@ -24,6 +24,7 @@ from copy import deepcopy
 from datetime import date
 from functools import lru_cache
 import math
+import re
 import sys
 
 import numpy as np
@@ -72,11 +73,17 @@ ROW_CUTOVER_WARM_START = 'cutover_warm_start'
 ROW_KINDS = (ROW_LIVE, ROW_COUNTERFACTUAL_INERT, ROW_CUTOVER_WARM_START)
 # v3 arms override allocator selection parameters only. Exposure and the
 # single-name cap stay with risk (a smaller name cap would shrink a 5-slot book).
-V3_ARM_KEYS = ('risk_aversion', 'l2_penalty', 'max_cluster_weight', 'sector_concentration_cap', 'turnover_penalty')
+# OT-3 (#871): adds score_weighting ("family_equal") and max_per_sector (bounded by
+# trading:risk_config.position.maxPerSectorRange; absent range = current maxPerSector only).
+PRIOR_SCHEMA = 'l4-opb-prior-v1'
+SCORE_WEIGHTING_SCHEMES = ('family_equal',)
+_HEX64 = re.compile(r'^[0-9a-f]{64}$')
+V3_ARM_KEYS = ('risk_aversion', 'l2_penalty', 'max_cluster_weight', 'sector_concentration_cap', 'turnover_penalty',
+               'score_weighting', 'max_per_sector')
 V3_CONFIG_KEYS = frozenset({'schema_version', 'enabled', 'reward_window_observations', 'reward_half_life_observations',
     'arms', 'migration', 'approved_policy_identity', 'reward', 'family_error_rate', 'critical_value_simulations',
     'inert_counterfactual', 'cutover_warm_start', 'hac_lag_sessions', 'min_exposure_ratio', 'market_proxy',
-    'arm_reference_exposure_cap'})
+    'arm_reference_exposure_cap', 'prior', 'score_weighting_calibrations'})
 # D1b (Wei 2026-12-08): the v3 objective per unit of exposure is mu'x - (ra*E) x'Sigma x and
 # name_cap scales with E, so an arm's fixed risk_aversion / l2_penalty is a different
 # rule under every risk light. With KV trading:config l4Distribution.opb.
@@ -255,9 +262,104 @@ def _non_negative(value, field):
     return number
 
 
+def _score_weighting(value, field):
+    if not isinstance(value, str) or value not in SCORE_WEIGHTING_SCHEMES:
+        raise ValueError('l4_distribution_opb_v3_arm_invalid:' + field)
+    return value
+
+
+def _positive_int(value, field):
+    if type(value) is not int or value < 1:
+        raise ValueError('l4_distribution_opb_v3_arm_invalid:' + field)
+    return value
+
+
 V3_ARM_VALIDATORS = {'risk_aversion': _non_negative, 'l2_penalty': _non_negative,
                      'max_cluster_weight': _unit_interval, 'sector_concentration_cap': _unit_interval,
-                     'turnover_penalty': _non_negative}
+                     'turnover_penalty': _non_negative, 'score_weighting': _score_weighting,
+                     'max_per_sector': _positive_int}
+
+
+def validate_prior(prior):
+    """Validate KV trading:config.l4Distribution.opb.prior (l4-opb-prior-v1).
+
+    Structural validation only: a reward mismatch against opb.reward is intentionally
+    allowed through schema validation so selection fails closed by ignoring the prior
+    and recording `reward_semantic_mismatch` instead of aborting the daily plan.
+    """
+    required = {'schema', 'evidence_sha256', 'reward', 'allocator_note', 'equivalent_sessions', 'arms'}
+    if not isinstance(prior, dict) or set(prior) != required:
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    if prior['schema'] != PRIOR_SCHEMA:
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    if not isinstance(prior['evidence_sha256'], str) or _HEX64.fullmatch(prior['evidence_sha256']) is None:
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    if not isinstance(prior['reward'], str) or not prior['reward'].strip():
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    if not isinstance(prior['allocator_note'], str) or not prior['allocator_note'].strip():
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    eq = prior['equivalent_sessions']
+    if type(eq) is not int or not 1 <= eq <= 10_000:
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    arms = prior['arms']
+    if not isinstance(arms, dict):
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    for arm_digest, entry in arms.items():
+        if not isinstance(arm_digest, str) or _HEX64.fullmatch(arm_digest) is None or not isinstance(entry, dict):
+            raise ValueError('l4_distribution_opb_v3_prior_invalid')
+        if not {'mean', 'standard_error', 'sessions'} <= set(entry) or set(entry) - {'mean', 'standard_error', 'sessions', 'residual_std'}:
+            raise ValueError('l4_distribution_opb_v3_prior_invalid')
+        mean = entry['mean']
+        se = entry['standard_error']
+        sessions = entry['sessions']
+        if (isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean)
+                or isinstance(se, bool) or not isinstance(se, (int, float)) or not math.isfinite(se) or se <= 0
+                or type(sessions) is not int or sessions < 1):
+            raise ValueError('l4_distribution_opb_v3_prior_invalid')
+        if 'residual_std' in entry:
+            rs = entry['residual_std']
+            if isinstance(rs, bool) or not isinstance(rs, (int, float)) or not math.isfinite(rs) or rs <= 0:
+                raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    return prior
+
+
+def validate_score_weighting_calibrations(calibrations):
+    """Validate optional opb.score_weighting_calibrations (scheme -> sealed hinge payload)."""
+    if not isinstance(calibrations, dict) or not calibrations or set(calibrations) - set(SCORE_WEIGHTING_SCHEMES):
+        raise ValueError('l4_distribution_opb_v3_score_weighting_calibrations_invalid')
+    from services.r33_crossfit_serving import HINGE_SCHEMA, validate_serving
+    for scheme, payload in calibrations.items():
+        if not isinstance(payload, dict) or payload.get('schema_version') != HINGE_SCHEMA:
+            raise ValueError('l4_distribution_opb_v3_score_weighting_calibrations_invalid')
+        try:
+            validate_serving(payload)
+        except ValueError as exc:
+            raise ValueError('l4_distribution_opb_v3_score_weighting_calibrations_invalid') from exc
+        if (payload.get('inputs') or {}).get('score_weighting') != scheme:
+            raise ValueError('l4_distribution_opb_v3_score_weighting_calibrations_invalid')
+    return calibrations
+
+
+def max_per_sector_bounds(risk_limits):
+    """Allowed [lo, hi] for arm max_per_sector from trading:risk_config.position.
+
+    Absent max_per_sector_range => only the current max_per_sector value is allowed (SPEC §2).
+    """
+    if not isinstance(risk_limits, dict):
+        return None
+    base_cap = risk_limits.get('max_per_sector')
+    if base_cap is not None and (type(base_cap) is not int or base_cap < 1):
+        raise ValueError('l4_distribution_opb_max_per_sector_range_invalid')
+    if 'max_per_sector_range' not in risk_limits or risk_limits['max_per_sector_range'] is None:
+        return None if base_cap is None else (base_cap, base_cap)
+    raw = risk_limits['max_per_sector_range']
+    if (not isinstance(raw, (list, tuple)) or len(raw) != 2
+            or type(raw[0]) is not int or type(raw[1]) is not int
+            or raw[0] < 1 or raw[0] > raw[1]):
+        raise ValueError('l4_distribution_opb_max_per_sector_range_invalid')
+    if base_cap is not None and not raw[0] <= base_cap <= raw[1]:
+        raise ValueError('l4_distribution_opb_max_per_sector_range_invalid')
+    return (raw[0], raw[1])
 
 
 def arm_definition_v3(arm):
@@ -322,6 +424,10 @@ def validate_v3_config(config):
             or not isinstance(warm['enabled'], bool) or type(warm['max_observations']) is not int
             or not 0 <= warm['max_observations'] <= config['reward_window_observations']):
         raise ValueError('l4_distribution_opb_v3_cutover_warm_start_invalid')
+    if 'prior' in config:
+        validate_prior(config['prior'])
+    if 'score_weighting_calibrations' in config:
+        validate_score_weighting_calibrations(config['score_weighting_calibrations'])
 
 
 def validate_arms(policy):
@@ -349,8 +455,11 @@ def validate_arms(policy):
     if any(set(arm) - allowed for arm in arms):
         raise ValueError('l4_distribution_opb_forbidden_override')
     resolved, definitions = [], set()
+    calibrations = config.get('score_weighting_calibrations') or {} if v3 else {}
     for arm in arms:
         definition = arm_definition_v3(arm) if v3 else arm_definition(arm)
+        if v3 and 'score_weighting' in definition and definition['score_weighting'] not in calibrations:
+            raise ValueError('l4_distribution_opb_v3_score_weighting_calibration_missing:' + definition['score_weighting'])
         definition_digest = digest(definition)
         if definition_digest in definitions:
             raise ValueError('l4_distribution_opb_duplicate_arm_definition')
@@ -359,13 +468,17 @@ def validate_arms(policy):
     return resolved
 
 
-def arm_policies(policy, envelope):
+def arm_policies(policy, envelope, *, risk_limits=None):
     """Resolve each validated arm's effective limits inside the risk envelope."""
     allocator = {k: v for k, v in policy['constraints'].items() if k not in NON_OPTIMIZER_KEYS}
     resolved = []
     if is_v3(policy):
         reference, exposure = arm_reference_exposure_cap(policy), envelope['exposure_cap']
+        sector_bounds = max_per_sector_bounds(risk_limits) if risk_limits is not None else None
         for arm_id, definition, definition_digest in validate_arms(policy):
+            if 'max_per_sector' in definition:
+                if sector_bounds is None or not sector_bounds[0] <= definition['max_per_sector'] <= sector_bounds[1]:
+                    raise ValueError('l4_distribution_opb_max_per_sector_out_of_range')
             effective = {**deepcopy(allocator), **envelope, **definition}
             # D1b: E <= 0 is the halt/inert envelope (select_arm stays on base), no scaling.
             if reference is not None and arm_id != 'base' and exposure > 0:
@@ -428,6 +541,14 @@ def context_identity(policy, l3_identity):
         reference = arm_reference_exposure_cap(config)
         if reference is not None:
             body['arm_reference_exposure_cap'] = reference
+        # Alternative score-weighting hinge curves change what a weighting arm's row means;
+        # absent keeps every existing context bit-identical. Prior is NOT part of context_identity
+        # because prior binds arm definition_digest across L3 retrains (SPEC §4.1).
+        if 'score_weighting_calibrations' in config:
+            body['score_weighting_calibrations'] = {
+                scheme: cal['payload_checksum']
+                for scheme, cal in sorted(config['score_weighting_calibrations'].items())
+            }
     return digest(body)
 
 
@@ -507,6 +628,127 @@ def market_neutral_edge(deltas, market, *, window, half_life, lag):
     alpha, beta, error = _intercept_statistics(np.asarray(recent, float), np.asarray(proxy, float), shares, lag)
     return {'samples': n, 'effective_samples': effective, 'mean': float(alpha), 'beta': float(beta),
             'standard_error': float(error)}
+
+
+def _live_residual_std(series, market, shares):
+    """Weighted residual standard deviation of series regressed on [1, market]."""
+    a = shares
+    sw = float(a.sum())
+    mx = float((a * market).sum()) / sw
+    my = float((a * series).sum()) / sw
+    dx = market - mx
+    sxx = float((a * dx * dx).sum())
+    slope = float((a * dx * (series - my)).sum()) / sxx if sxx > 0 else 0.0
+    intercept = my - slope * mx
+    resid = series - intercept - slope * market
+    return float(math.sqrt(max(0.0, float((a * resid * resid).sum()) / sw)))
+
+
+def prior_effective_se(prior_arm, *, equivalent_sessions, live_residual_std=None):
+    """Effective prior SD s0 = max(standard_error, residual_std / sqrt(equivalent_sessions))."""
+    se_prior = float(prior_arm['standard_error'])
+    sessions = int(prior_arm['sessions'])
+    implied_std = (float(prior_arm['residual_std']) if 'residual_std' in prior_arm
+                   else se_prior * math.sqrt(float(sessions)))
+    if live_residual_std is not None and math.isfinite(live_residual_std) and live_residual_std > 0:
+        resid_std = max(implied_std, float(live_residual_std))
+    else:
+        resid_std = implied_std
+    s0 = max(se_prior, resid_std / math.sqrt(float(equivalent_sessions)))
+    return float(s0), float(resid_std)
+
+
+def merge_prior_and_live(prior_arm, live_stats, *, equivalent_sessions, live_residual_std=None):
+    """Precision-weighted combination of prior and live market-neutral edge (SPEC §4.1)."""
+    prior_mean = float(prior_arm['mean'])
+    s0, resid_std = prior_effective_se(prior_arm, equivalent_sessions=equivalent_sessions,
+                                       live_residual_std=live_residual_std)
+    live_mean = live_stats.get('mean')
+    live_se = live_stats.get('standard_error')
+    if live_mean is None or live_se is None:
+        return {'mean': prior_mean, 'standard_error': s0, 's0': s0, 'residual_std': resid_std,
+                'live_used': False}
+    if live_se <= 0:
+        # Degenerate zero-variance live series: avoid division by zero; preserve sign if non-zero.
+        if live_mean == 0:
+            return {'mean': prior_mean, 'standard_error': s0, 's0': s0, 'residual_std': resid_std,
+                    'live_used': False}
+        return {'mean': float(live_mean), 'standard_error': 0.0, 's0': s0, 'residual_std': resid_std,
+                'live_used': True}
+    p0 = 1.0 / (s0 * s0)
+    p1 = 1.0 / (live_se * live_se)
+    post_mean = (prior_mean * p0 + float(live_mean) * p1) / (p0 + p1)
+    post_se = 1.0 / math.sqrt(p0 + p1)
+    return {'mean': float(post_mean), 'standard_error': float(post_se), 's0': s0,
+            'residual_std': resid_std, 'live_used': True}
+
+
+@lru_cache(maxsize=512)
+def critical_value_with_prior(observations, prior_s0_units, family_error_rate, window, half_life, lag,
+                              simulations, overlap_sessions=1):
+    """(1 - alpha) quantile of max arm posterior t-stat under zero edge (prior + live combined).
+
+    `prior_s0_units`: tuple of per-challenger s0 / sigma (float > 0) or None for challengers
+    without a matched prior. When every entry is None, delegates directly to `critical_value`.
+    Under zero edge, each arm's prior draw is conservatively N(0, s0_j^2) (since s0 >= SE_prior)
+    and its live series follows the same null (iid or MA(overlap - 1)) as `critical_value`.
+    """
+    arms = len(prior_s0_units)
+    if arms < 1:
+        return None
+    if all(v is None for v in prior_s0_units):
+        return critical_value(observations, arms, family_error_rate, window, half_life, lag,
+                              simulations, overlap_sessions=overlap_sessions)
+    overlap = int(overlap_sessions)
+    if overlap < 1:
+        raise ValueError('l4_distribution_opb_v3_overlap_invalid')
+    m = min(int(observations), int(window))
+    has_live = False
+    shares = None
+    if m >= 1:
+        shares = _decay_shares(m, half_life)
+        has_live = (1. / float((shares * shares).sum()) > lag + REGRESSION_PARAMETERS)
+    rng = np.random.Generator(np.random.PCG64(CRITICAL_VALUE_SEED))
+    statistic, left = [], int(simulations)
+    if not has_live:
+        prior_arms = sum(1 for v in prior_s0_units if v is not None)
+        while left:
+            size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // max(1, prior_arms)))
+            draws = rng.standard_normal((size, prior_arms))
+            statistic.append(draws.max(axis=1))
+            left -= size
+        return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
+    s0_arr = np.array([0.0 if v is None else float(v) for v in prior_s0_units], dtype=float)[None, :]
+    p0_arr = np.array([0.0 if v is None else 1.0 / (float(v) * float(v)) for v in prior_s0_units], dtype=float)[None, :]
+    if overlap == 1:
+        while left:
+            size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (arms * m)))
+            series = rng.standard_normal((size, arms, m))
+            market = rng.standard_normal((size, 1, m))
+            alpha, _, error = _intercept_statistics(series, market, shares, lag)
+            prior_draw = rng.standard_normal((size, arms)) * s0_arr
+            p1 = 1.0 / (error * error)
+            prec = p0_arr + p1
+            t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
+            statistic.append(t_stat.max(axis=1))
+            left -= size
+    else:
+        span = m + overlap - 1
+        scale = 1. / math.sqrt(overlap)
+        while left:
+            size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (arms * span)))
+            innovations = rng.standard_normal((size, arms, span))
+            cs = np.concatenate([np.zeros((size, arms, 1)), np.cumsum(innovations, axis=-1)], axis=-1)
+            series = (cs[..., overlap:] - cs[..., :-overlap]) * scale
+            market = rng.standard_normal((size, 1, m))
+            alpha, _, error = _intercept_statistics(series, market, shares, lag)
+            prior_draw = rng.standard_normal((size, arms)) * s0_arr
+            p1 = 1.0 / (error * error)
+            prec = p0_arr + p1
+            t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
+            statistic.append(t_stat.max(axis=1))
+            left -= size
+    return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
 
 
 @lru_cache(maxsize=512)
@@ -809,32 +1051,158 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                     cutover_warm_start=deepcopy(config['cutover_warm_start']))
     if exec_aware:
         evidence.update(exit_window=exit_window, overlap_sessions=overlap_sessions)
-    statistics = {}
+    prior_cfg = config.get('prior')
+    if prior_cfg is None:
+        statistics = {}
+        for arm in arms:
+            deltas, market, sessions, _ = series[arm['id']]
+            stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
+            candidate = arm['id'] != 'base' and not overlap.get(arm['id'], {}).get('identical_to_base')
+            if candidate and stats['mean'] is not None:
+                critical = (critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
+                                           config['critical_value_simulations'], overlap_sessions=overlap_sessions)
+                            if exec_aware else
+                            critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
+                                           config['critical_value_simulations']))
+            else:
+                critical = None
+            stats.update(critical_value=critical, last_session=sessions[-1] if sessions else None,
+                         lower_bound=(stats['mean'] - critical * stats['standard_error'] if critical is not None else None),
+                         **overlap.get(arm['id'], {}))
+            statistics[arm['id']] = {**stats, 'definition_digest': arm['definition_digest'],
+                                     'effective_digest': arm['effective_digest']}
+        if not any_rows:
+            return chosen('base', 'cold_start_base', statistics)
+        bounds = [(stat['lower_bound'], arm_id) for arm_id, stat in statistics.items()
+                  if arm_id != 'base' and stat['lower_bound'] is not None and stat['lower_bound'] > 0]
+        if not bounds:
+            return chosen('base', 'no_calibrated_edge', statistics)
+        best = max(bound for bound, _ in bounds)
+        leaders = [arm_id for bound, arm_id in bounds if bound == best]
+        if len(leaders) != 1:
+            return chosen('base', 'tied_paired_edge', statistics)
+        return chosen(leaders[0], 'learned_policy', statistics)
+
+    # Prior path (SPEC §4.1): fail-closed on reward or arm definition_digest mismatch.
+    reward_matches = (prior_cfg['reward'] == config['reward'])
+    eq_sessions = int(prior_cfg['equivalent_sessions'])
+    prior_arms_map = prior_cfg['arms'] if reward_matches else {}
+    live_by_arm = {}
+    live_resid_by_arm = {}
     for arm in arms:
         deltas, market, sessions, _ = series[arm['id']]
-        stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
-        candidate = arm['id'] != 'base' and not overlap.get(arm['id'], {}).get('identical_to_base')
-        if candidate and stats['mean'] is not None:
-            critical = (critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
-                                       config['critical_value_simulations'], overlap_sessions=overlap_sessions)
-                        if exec_aware else
-                        critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
-                                       config['critical_value_simulations']))
+        live_stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
+        live_by_arm[arm['id']] = (live_stats, sessions)
+        if live_stats['mean'] is not None:
+            recent = np.asarray(list(deltas)[-window:], float)
+            proxy_arr = np.asarray(list(market)[-window:], float)
+            live_resid_by_arm[arm['id']] = _live_residual_std(recent, proxy_arr, _decay_shares(len(recent), half_life))
         else:
-            critical = None
-        stats.update(critical_value=critical, last_session=sessions[-1] if sessions else None,
-                     lower_bound=(stats['mean'] - critical * stats['standard_error'] if critical is not None else None),
-                     **overlap.get(arm['id'], {}))
-        statistics[arm['id']] = {**stats, 'definition_digest': arm['definition_digest'],
-                                 'effective_digest': arm['effective_digest']}
-    if not any_rows:
+            live_resid_by_arm[arm['id']] = None
+
+    matched_arms, unmatched_arms = [], []
+    merged_by_arm = {}
+    for arm in challengers:
+        arm_id = arm['id']
+        prior_arm = prior_arms_map.get(arm['definition_digest'])
+        if reward_matches and prior_arm is not None:
+            matched_arms.append(arm_id)
+            merged_by_arm[arm_id] = merge_prior_and_live(
+                prior_arm, live_by_arm[arm_id][0], equivalent_sessions=eq_sessions,
+                live_residual_std=live_resid_by_arm[arm_id])
+        else:
+            unmatched_arms.append(arm_id)
+            merged_by_arm[arm_id] = None
+
+    prior_used = bool(reward_matches and matched_arms)
+    prior_reason = ('applied' if prior_used
+                    else 'reward_semantic_mismatch' if not reward_matches
+                    else 'definition_digest_mismatch')
+    evidence['prior'] = {
+        'schema': prior_cfg['schema'],
+        'evidence_sha256': prior_cfg['evidence_sha256'],
+        'reward': prior_cfg['reward'],
+        'allocator_note': prior_cfg['allocator_note'],
+        'equivalent_sessions': eq_sessions,
+        'used': prior_used,
+        'reason': prior_reason,
+        'matched_arms': sorted(matched_arms),
+        'unmatched_arms': sorted(unmatched_arms),
+    }
+
+    # Build per-challenger unit-scale s0 vector for joint family-wise critical value calibration.
+    def _s0_unit_for(arm):
+        arm_id = arm['id']
+        merged = merged_by_arm.get(arm_id)
+        if merged is None:
+            return None
+        live_rs = live_resid_by_arm.get(arm_id)
+        if live_rs is not None and live_rs > 0:
+            return round(merged['s0'] / live_rs, 6)
+        return round(merged['s0'] / merged['residual_std'], 6) if merged['residual_std'] > 0 else round(1.0 / math.sqrt(eq_sessions), 6)
+
+    prior_s0_units = tuple(_s0_unit_for(arm) for arm in challengers)
+    statistics = {}
+    for arm in arms:
+        arm_id = arm['id']
+        live_stats, sessions = live_by_arm[arm_id]
+        candidate = arm_id != 'base' and not overlap.get(arm_id, {}).get('identical_to_base')
+        merged = merged_by_arm.get(arm_id) if candidate else None
+        prior_arm = prior_arms_map.get(arm['definition_digest']) if (reward_matches and candidate) else None
+        if merged is not None:
+            eff_mean = merged['mean']
+            eff_se = merged['standard_error']
+            critical = critical_value_with_prior(
+                live_stats['samples'], prior_s0_units, alpha, window, half_life, lag,
+                config['critical_value_simulations'], overlap_sessions=overlap_sessions)
+            lower = eff_mean - critical * eff_se if critical is not None else None
+            prior_ev = {'used': True, 'mean': float(prior_arm['mean']),
+                        'standard_error': float(prior_arm['standard_error']),
+                        's0': merged['s0'], 'sessions': int(prior_arm['sessions']),
+                        'residual_std': merged['residual_std'], 'reason': None}
+        else:
+            eff_mean = live_stats['mean']
+            eff_se = live_stats['standard_error']
+            if candidate and live_stats['mean'] is not None:
+                critical = critical_value_with_prior(
+                    live_stats['samples'], prior_s0_units, alpha, window, half_life, lag,
+                    config['critical_value_simulations'], overlap_sessions=overlap_sessions)
+                lower = eff_mean - critical * eff_se if critical is not None else None
+            else:
+                critical = None
+                lower = None
+            prior_ev = {'used': False,
+                        'reason': ('base_arm' if arm_id == 'base'
+                                   else 'identical_to_base' if not candidate
+                                   else 'reward_semantic_mismatch' if not reward_matches
+                                   else 'definition_digest_mismatch')}
+        live_ev = {**live_stats, 'residual_std': live_resid_by_arm[arm_id]}
+        post_ev = {'mean': eff_mean, 'standard_error': eff_se, 'critical_value': critical, 'lower_bound': lower}
+        stats = {**live_stats, 'mean': eff_mean, 'standard_error': eff_se,
+                 'critical_value': critical, 'last_session': sessions[-1] if sessions else None,
+                 'lower_bound': lower, 'prior': prior_ev, 'live': live_ev, 'posterior': post_ev,
+                 **overlap.get(arm_id, {})}
+        statistics[arm_id] = {**stats, 'definition_digest': arm['definition_digest'],
+                              'effective_digest': arm['effective_digest']}
+
+    if not any_rows and not prior_used:
+        evidence['decision_reason'] = f'prior_rejected_{prior_reason}:cold_start_base'
         return chosen('base', 'cold_start_base', statistics)
     bounds = [(stat['lower_bound'], arm_id) for arm_id, stat in statistics.items()
               if arm_id != 'base' and stat['lower_bound'] is not None and stat['lower_bound'] > 0]
     if not bounds:
+        evidence['decision_reason'] = ('posterior_below_threshold' if prior_used
+                                       else f'prior_rejected_{prior_reason}:no_calibrated_edge')
         return chosen('base', 'no_calibrated_edge', statistics)
     best = max(bound for bound, _ in bounds)
     leaders = [arm_id for bound, arm_id in bounds if bound == best]
     if len(leaders) != 1:
+        evidence['decision_reason'] = 'tied_paired_edge'
         return chosen('base', 'tied_paired_edge', statistics)
-    return chosen(leaders[0], 'learned_policy', statistics)
+    winner = leaders[0]
+    winner_merged = merged_by_arm.get(winner)
+    if winner_merged is not None:
+        evidence['decision_reason'] = 'posterior_edge' if winner_merged['live_used'] else 'prior_only_edge'
+    else:
+        evidence['decision_reason'] = 'live_only_edge'
+    return chosen(winner, 'learned_policy', statistics)

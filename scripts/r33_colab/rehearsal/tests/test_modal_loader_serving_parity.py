@@ -20,6 +20,8 @@ import io
 import json
 import os
 from pathlib import Path
+import pickle
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -27,8 +29,12 @@ from typing import Any
 import numpy as np
 import pytest
 
+from scripts.r33_colab.rehearsal.check_gc2_d7 import _check_v3_type_invariants
 from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
     _load_serving_in_modal_container,
+    build_modal_image_mounts,
+    resolve_model_type_spec,
+    resolve_verified_image_id,
 )
 from scripts.r33_colab.rehearsal.tests.conftest import REPO_ROOT
 
@@ -565,7 +571,9 @@ def test_parity_timexer_pt_load_checkpoint_and_predict_inputs_zero_diff() -> Non
 
 
 def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
-    """CR r2 F1: ModernNCA uses `load_artifact_bytes` + `predict_bundle`; skips cleanly until merged on main."""
+    """CR r2 F1 + CR r3 F2: ModernNCA uses live `predict_serving_universe` with `expected_universe_symbols`
+    (no fabricated `rg_universe_complete` metadata key!) and fails on incomplete universe.
+    """
     _require_deps("torch", "scipy")
     if importlib.util.find_spec("app.modernnca_family") is None:
         pytest.skip("app.modernnca_family not yet merged to main (PR #720 / #815); parity test runs automatically once merged")
@@ -576,7 +584,7 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
     torch.manual_seed(31)
     rng = np.random.default_rng(108)
     feat_names = [f"f{i}" for i in range(6)]
-    n_rows, n_bank = 6, 32
+    n_rows, n_bank = 8, 8192
     x_bank = torch.from_numpy(rng.normal(0.0, 1.0, size=(n_bank, len(feat_names))).astype(np.float32))
     y_bank = torch.from_numpy(rng.normal(0.0, 1.0, size=(n_bank,)).astype(np.float32))
     x_query = rng.normal(0.0, 1.0, size=(n_rows, len(feat_names))).astype(np.float32)
@@ -589,28 +597,37 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
     bundle = {
         "schema_version": mf.ARTIFACT_SCHEMA,
         "feature_names": feat_names,
-        "transform_config": mf.build_transform_config(use_rg=False),
+        "transform_config": mf.build_transform_config(use_rg=True),
         "architecture": arch,
         "scaler": mf.fit_scaler(x_bank.numpy()),
         "target_stats": {"mean": 0.0, "std": 1.0},
         "bank_sha256": bank_sha,
         "seeds": seeds,
     }
-    art_bytes, checksum = mf.serialize_artifact(bundle, metadata={"rg_universe_complete": True})
-
-    loaded = mf.load_artifact_bytes(art_bytes, expected_checksum=checksum)
-    expected = np.asarray(mf.predict_bundle(loaded, x_query, feature_names=feat_names, device="cpu"), dtype=np.float64)
+    art_bytes, checksum = mf.serialize_artifact(bundle, metadata={})
 
     symbols = [f"{2300 + i:04d}" for i in range(n_rows)]
+    loaded = mf.load_artifact_bytes(art_bytes, expected_checksum=checksum)
+    exp_rows, _ = mf.predict_serving_universe(
+        loaded,
+        x_query,
+        signal_date="2026-12-04",
+        symbols=symbols,
+        feature_names=feat_names,
+        expected_universe_symbols=symbols,
+        device="cpu",
+    )
+    expected = np.asarray([float(r["raw_score"]) for r in exp_rows], dtype=np.float64)
+
+    # Real metadata only (NO fabricated `rg_universe_complete` key!).
     meta = {
         "model_name": "ModernNCA",
         "version": "v-parity",
         "checksum": checksum,
         "feature_names": feat_names,
-        "rg_universe_complete": True,
         "bank_sha256": bank_sha,
     }
-    res = _load_serving_in_modal_container({
+    req = {
         "alias": "ModernNCA",
         "base_family": "ModernNCA",
         "artifact_filename": "ModernNCA.pt",
@@ -619,28 +636,53 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
         "fixture_payload": {
             "as_of": "2026-12-04",
             "symbols": symbols,
+            "expected_universe_symbols": symbols,
             "feature_names": feat_names,
             "features": x_query.tolist(),
         },
-    })
+    }
+    res = _load_serving_in_modal_container(req)
     assert res["loaded_ok"] is True
     assert res["weights_only_loaded"] is True
-    assert res["loaded_via"] == "app.modernnca_family.load_artifact_bytes+predict_bundle"
-    assert res["invariants"]["bank_rows"] == n_bank
+    assert res["loaded_via"] == "app.modernnca_family.load_artifact_bytes+predict_serving_universe"
+    assert res["invariants"]["bank_rows"] == 8192
     assert res["invariants"]["bank_sha256"] == bank_sha
+    assert res["invariants"]["rg_universe_complete"] is True
     actual = np.asarray(res["forward_output"]["raw_scores"], dtype=np.float64)
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0)
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+    v3_errs = _check_v3_type_invariants(
+        resolve_model_type_spec("ModernNCA"),
+        {**res, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+        expected_image_id=expected_image_id,
+    )
+    assert v3_errs == [], f"ModernNCA V3 invariants must pass cleanly, got {v3_errs}"
+
+    # Mutation: incomplete serving universe MUST raise `variant_rg_universe_incomplete`!
+    incomplete_req = {
+        **req,
+        "fixture_payload": {
+            **req["fixture_payload"],
+            "expected_universe_symbols": [*symbols, "9999"],
+        },
+    }
+    with pytest.raises(ValueError, match="variant_rg_universe_incomplete"):
+        _load_serving_in_modal_container(incomplete_req)
 
 
 @pytest.mark.parametrize("alias,target_mode", [("MASTER", "5d"), ("MASTER_RESID3", "resid3")])
 def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) -> None:
-    """CR r2 F1: MASTER/MASTER_RESID3 use `load_artifact_bytes` + `predict_serving_universe`; skip cleanly until merged."""
+    """CR r2 F1 + CR r3 F2: MASTER/MASTER_RESID3 use `load_artifact_bytes` + `predict_serving_universe`
+    and real `artifact_variant_metadata` for MASTER_RESID3; skip cleanly until merged.
+    """
     _require_deps("torch", "scipy")
     if importlib.util.find_spec("app.master_family") is None:
         pytest.skip("app.master_family not yet merged to main (PR #721 / #815); parity test runs automatically once merged")
 
     import torch
     from app import master_family as mmf
+    from app.variant_challengers import artifact_variant_metadata
 
     torch.manual_seed(41)
     rng = np.random.default_rng(109)
@@ -669,7 +711,7 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
         "mkt_scaler": mmf.fit_mkt_scaler(mkt_tr),
         "seeds": [{"seed": 0, "state_dict": m.state_dict()}],
     }
-    art_bytes, checksum = mmf.serialize_artifact(bundle, metadata={"data_variant": target_mode})
+    art_bytes, checksum = mmf.serialize_artifact(bundle, metadata={})
 
     symbols = [f"{2300 + i:04d}" for i in range(n_syms)]
     x_seq = rng.normal(0.0, 1.0, size=(n_syms, seq_len, n_ch)).astype(np.float32)
@@ -680,12 +722,21 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
     exp_rows, _ = mmf.predict_serving_universe(loaded, serving_window, mkt16_vec=mkt16_vec, device="cpu")
     expected = np.asarray([float(r["raw_score"]) for r in exp_rows], dtype=np.float64)
 
-    meta = {
+    meta: dict[str, Any] = {
         "model_name": alias,
         "version": "v-parity",
         "checksum": checksum,
-        "data_variant": target_mode,
+        "artifact_schema": mmf.ARTIFACT_SCHEMA,
+        "input_contract_version": mmf.INPUT_CONTRACT_VERSION,
     }
+    if alias == "MASTER_RESID3":
+        meta["variant_challenger"] = artifact_variant_metadata({
+            "alias": "MASTER_RESID3",
+            "model": "MASTER",
+            "variant": "resid3",
+            "data_transform": "label_resid3",
+            "receipt": {"transform": "label_resid3", "rows_in": 100, "rows_out": 95},
+        })
     res = _load_serving_in_modal_container({
         "alias": alias,
         "base_family": "MASTER",
@@ -716,6 +767,365 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
     assert res["invariants"]["history_sessions"] == 20
     actual = np.asarray(res["forward_output"]["raw_scores"], dtype=np.float64)
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0)
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+    v3_errs = _check_v3_type_invariants(
+        resolve_model_type_spec(alias),
+        {**res, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+        expected_image_id=expected_image_id,
+    )
+    assert v3_errs == [], f"{alias} V3 invariants must pass cleanly, got {v3_errs}"
+
+
+@pytest.mark.parametrize(
+    "alias,variant,data_transform,pool_name,is_h20",
+    [
+        ("LightGBM_NOTECH", "notech", "market_block:mkt16+feature_pool:notech38+daily_rank_gauss", "notech38", False),
+        ("LightGBM_CHIPFUND", "chipfund", "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss", "chipfund21", False),
+        (
+            "LightGBM_H20",
+            "h20",
+            "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
+            "all131",
+            True,
+        ),
+    ],
+)
+def test_parity_lightgbm_rg_variants_and_h20_when_merged_zero_diff(
+    alias: str,
+    variant: str,
+    data_transform: str,
+    pool_name: str,
+    is_h20: bool,
+) -> None:
+    """CR r3 F2: LightGBM RG variants run live `variant_challengers.serving_transform_batch` with
+    `expected_universe_symbols` on pre-transform raw features, pass `_check_v3_type_invariants`, and fail
+    with `variant_rg_universe_incomplete` when a universe symbol is missing; skips cleanly until PR #736/#815 merges.
+    """
+    from app import variant_challengers as vc
+
+    if not hasattr(vc, "serving_transform_batch"):
+        pytest.skip(
+            "app.variant_challengers.serving_transform_batch not yet merged to main (PR #736 / #815); "
+            "parity test runs automatically once merged"
+        )
+    _require_deps("lightgbm", "scipy", allow_oserror_local=True)
+
+    import lightgbm as lgb
+    from app.formal_feature_contract import FEATURES131
+    from app.market_conditioner import BLOCK_SCHEMA, _block_sha, _declared, arm_columns, conditioner_for_arm
+
+    rng = np.random.default_rng(205)
+    n_rows = 24
+    raw_names = list(FEATURES131)
+    x_raw = rng.normal(0.0, 1.0, size=(n_rows, len(raw_names))).astype(np.float64)
+    symbols = [f"{2300 + i:04d}" for i in range(n_rows)]
+    signal_date = "2026-12-04"
+
+    add_cols, _drop = arm_columns("mkt16")
+    declared = _declared()
+    by_source: dict[str, list[str]] = {}
+    for col in add_cols:
+        by_source.setdefault(str(declared[col]["block"]), []).append(col)
+    blocks: dict[str, Any] = {}
+    for src_name, cols in by_source.items():
+        vals = {signal_date: [float(0.1 * (i + 1)) for i in range(len(cols))]}
+        blocks[src_name] = {
+            "schema_version": BLOCK_SCHEMA,
+            "block": src_name,
+            "columns": cols,
+            "values": vals,
+            "block_sha256": _block_sha(cols, vals),
+        }
+    conditioner, cond_err = conditioner_for_arm("mkt16", blocks)
+    assert cond_err is None and conditioner is not None
+
+    x_tx, tx_names, tx_rec = vc.serving_transform_batch(
+        alias,
+        x_raw,
+        raw_names,
+        signal_date=signal_date,
+        symbols=symbols,
+        conditioner=conditioner,
+        expected_universe_symbols=symbols,
+    )
+    y = (x_tx[:, 0] * 0.5 - x_tx[:, 1] * 0.3).astype(np.float64)
+    booster = lgb.train(
+        {"objective": "regression", "num_leaves": 4, "min_data_in_leaf": 2, "verbose": -1, "seed": 42, "num_threads": 1},
+        lgb.Dataset(x_tx.astype(np.float32), label=y),
+        num_boost_round=4,
+    )
+    art_bytes = booster.model_to_string().encode("utf-8")
+    expected = np.asarray(booster.predict(x_tx.astype(np.float32)), dtype=np.float64).reshape(-1)
+
+    step_receipts: list[dict[str, Any]] = []
+    if is_h20:
+        step_receipts.append({
+            "transform": "label_horizon:20",
+            "horizon": 20,
+            "rows_in": n_rows,
+            "rows_out": n_rows,
+            "label_known_date_max": "2026-12-04",
+        })
+    step_receipts.extend([
+        {"transform": "market_block:mkt16", "arm": "mkt16", "rows_in": n_rows, "rows_out": n_rows},
+        {"transform": f"feature_pool:{pool_name}", "pool": pool_name},
+        {"transform": "daily_rank_gauss", "rows_in": n_rows, "rows_out": n_rows},
+    ])
+    meta = {
+        "model_name": alias,
+        "version": "v-parity",
+        "checksum": _sha256_prefixed(art_bytes),
+        "feature_names": list(tx_names),
+        "variant_challenger": vc.artifact_variant_metadata({
+            "alias": alias,
+            "model": "LightGBM",
+            "variant": variant,
+            "data_transform": data_transform,
+            "receipt": {
+                "transform": data_transform,
+                "steps": data_transform.split("+"),
+                "rows_in": n_rows,
+                "rows_out": n_rows,
+                "feature_names": list(tx_names),
+                "step_receipts": step_receipts,
+            },
+        }),
+    }
+    req = {
+        "alias": alias,
+        "base_family": "LightGBM",
+        "requires_rg_transform_checks": True,
+        "artifact_filename": f"{alias}.txt",
+        "artifact_bytes": art_bytes,
+        "metadata_bytes": json.dumps(meta).encode("utf-8"),
+        "fixture_payload": {
+            "as_of": signal_date,
+            "symbols": symbols,
+            "expected_universe_symbols": symbols,
+            "feature_names": raw_names,
+            "features": x_raw.tolist(),
+            "conditioner": conditioner,
+        },
+    }
+    res = _load_serving_in_modal_container(req)
+    assert res["loaded_ok"] is True
+    assert res["loaded_via"].startswith("app.variant_challengers.serving_transform_batch+")
+    assert res["invariants"]["transform_receipt_verified"] is True
+    assert res["invariants"]["rg_universe_complete"] is True
+    actual = np.asarray(res["forward_output"]["raw_scores"], dtype=np.float64)
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0)
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+    v3_errs = _check_v3_type_invariants(
+        resolve_model_type_spec(alias),
+        {**res, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+        expected_image_id=expected_image_id,
+    )
+    assert v3_errs == [], f"{alias} V3 invariants must pass cleanly, got {v3_errs}"
+
+    # Mutation: missing universe symbol -> MUST raise `variant_rg_universe_incomplete`!
+    incomplete_req = {
+        **req,
+        "fixture_payload": {
+            **req["fixture_payload"],
+            "expected_universe_symbols": [*symbols, "9999"],
+        },
+    }
+    with pytest.raises(ValueError, match="variant_rg_universe_incomplete"):
+        _load_serving_in_modal_container(incomplete_req)
+
+
+@pytest.mark.parametrize("alias,arm,expected_fc", [("ExtraTrees_MKT16O", "mkt16o", 145), ("ExtraTrees_MKT18O", "mkt18o", 147)])
+def test_v3_invariants_official_flow_artifact_conditioner_metadata_when_merged(
+    alias: str,
+    arm: str,
+    expected_fc: int,
+) -> None:
+    """CR r3 F2: Official flow ExtraTrees_MKT16O/18O use real `artifact_conditioner_metadata` and pass V3 invariants."""
+    _require_deps("sklearn", "scipy")
+    from app.market_conditioner import arm_feature_names, load_contract
+    from app.market_conditioner_release import artifact_conditioner_metadata
+
+    if arm not in (load_contract().get("arms") or {}):
+        pytest.skip(
+            f"market_conditioner arm {arm!r} not yet merged to main (PR #801 / #815); "
+            "runs automatically once merged"
+        )
+
+    from sklearn.ensemble import ExtraTreesRegressor
+    from app.extratrees_npz import save_extratrees_npz
+
+    names = arm_feature_names(arm)
+    assert len(names) == expected_fc
+    rng = np.random.default_rng(206)
+    n_rows = 10
+    x = rng.normal(0.0, 1.0, size=(n_rows, expected_fc)).astype(np.float32)
+    y = (x[:, 0] * 0.4 + x[:, -1] * 0.2).astype(np.float64)
+    model = ExtraTreesRegressor(n_estimators=3, max_depth=3, random_state=42, n_jobs=1).fit(x, y)
+    art_bytes = save_extratrees_npz(model)
+
+    names_sha = hashlib.sha256(json.dumps(list(names), separators=(",", ":")).encode("utf-8")).hexdigest()
+    mc_block = artifact_conditioner_metadata({
+        "alias": alias,
+        "model": "ExtraTrees",
+        "arm": arm,
+        "receipt": {"arm": arm, "feature_names_sha256": names_sha},
+    })
+    meta = {
+        "model_name": alias,
+        "version": "v-parity",
+        "checksum": _sha256_prefixed(art_bytes),
+        "feature_names": list(names),
+        "market_conditioner": mc_block,
+    }
+    symbols = [f"{2300 + i:04d}" for i in range(n_rows)]
+    res = _load_serving_in_modal_container({
+        "alias": alias,
+        "base_family": "ExtraTrees",
+        "artifact_filename": f"{alias}.npz",
+        "artifact_bytes": art_bytes,
+        "metadata_bytes": json.dumps(meta).encode("utf-8"),
+        "fixture_payload": {
+            "as_of": "2026-12-04",
+            "symbols": symbols,
+            "feature_names": list(names),
+            "features": x.tolist(),
+        },
+    })
+    assert res["loaded_ok"] is True
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+    v3_errs = _check_v3_type_invariants(
+        resolve_model_type_spec(alias),
+        {**res, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+        expected_image_id=expected_image_id,
+    )
+    assert v3_errs == [], f"{alias} V3 invariants must pass cleanly, got {v3_errs}"
+
+
+def test_cr_r3_f1_isolated_container_patchtst_requires_feature_registry_mount(tmp_path: Path) -> None:
+    """CR r3 F1 (Layer 1 + Layer 2): PatchTST (`app.features` -> `formal137_registry`) runs inside a staged
+    container directory containing ONLY `build_modal_image_mounts` + `scripts` (NO `ml-controller/`),
+    passes with 0 diff, and turns RED (`formal137_registry_unavailable`) when `data/feature_registry` is dropped!
+    """
+    _require_deps("torch", "neuralforecast", "safetensors", "pandas", "scipy", "polars")
+    import pandas as pd
+    import torch
+    from neuralforecast import NeuralForecast
+    from neuralforecast.models import PatchTST
+
+    from app.neuralforecast_sequence_runtime import _predict_horizon_by_id_with_column
+    from app.nf_artifact_safe import load_nf_artifact_safe, serialize_nf_safetensors_zip
+
+    torch.manual_seed(19)
+    rng = np.random.default_rng(119)
+    symbols = ["2330", "2317", "2454"]
+    seq_len, pred_len = 8, 2
+    rows: list[dict[str, Any]] = []
+    for s_i, sym in enumerate(symbols):
+        for t in range(16):
+            rows.append({"unique_id": sym, "ds": int(t), "y": float(100.0 + s_i * 4.0 + t * 0.3 + rng.normal(0.0, 0.1))})
+    train_df = pd.DataFrame(rows)
+
+    nf = NeuralForecast(
+        models=[
+            PatchTST(
+                h=pred_len,
+                input_size=seq_len,
+                patch_len=4,
+                stride=2,
+                hidden_size=8,
+                n_heads=2,
+                encoder_layers=1,
+                max_steps=1,
+                batch_size=3,
+                random_seed=42,
+                accelerator="cpu",
+                devices=1,
+                enable_progress_bar=False,
+                enable_model_summary=False,
+                logger=False,
+            )
+        ],
+        freq=1,
+    )
+    nf.fit(df=train_df)
+    zip_bytes = serialize_nf_safetensors_zip(nf)
+    reloaded = load_nf_artifact_safe(zip_bytes)
+    pred_by_id, _ = _predict_horizon_by_id_with_column(reloaded, train_df, horizon_idx=pred_len, model_name="PatchTST")
+    expected = np.asarray([float(pred_by_id[s]) for s in symbols], dtype=np.float64)
+
+    meta = {
+        "model_name": "PatchTST",
+        "version": "v-stage",
+        "seq_len": seq_len,
+        "pred_len": pred_len,
+        "checksum": _sha256_prefixed(zip_bytes),
+    }
+    payload = {
+        "alias": "PatchTST",
+        "base_family": "PatchTST",
+        "artifact_filename": "PatchTST.zip",
+        "artifact_bytes": zip_bytes,
+        "metadata_bytes": json.dumps(meta).encode("utf-8"),
+        "fixture_payload": {
+            "as_of": "2026-12-04",
+            "symbols": symbols,
+            "by_alias": {"PatchTST": {"symbols": symbols, "horizon_idx": pred_len, "nf_dataframe": json.loads(json.dumps(rows))}},
+        },
+    }
+
+    stage_root = tmp_path / "container_stage"
+    stage_root.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(
+        REPO_ROOT / "scripts",
+        stage_root / "scripts",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+    )
+    mounts = build_modal_image_mounts(REPO_ROOT)
+    for local_dir, remote_path in mounts:
+        rel = remote_path.removeprefix("/root/").lstrip("/")
+        shutil.copytree(
+            local_dir,
+            stage_root / rel,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+        )
+    assert not (stage_root / "ml-controller").exists()
+    assert not (stage_root / "ml-service").exists()
+
+    payload_file = tmp_path / "patchtst_payload.pkl"
+    result_file = tmp_path / "patchtst_result.pkl"
+    payload_file.write_bytes(pickle.dumps(payload))
+
+    def _run_in_stage(root_dir: Path) -> subprocess.CompletedProcess[str]:
+        if result_file.exists():
+            result_file.unlink()
+        code = (
+            "import pickle, sys\n"
+            "from scripts.r33_colab.rehearsal.modal_container_worker import _load_serving_in_modal_gpu\n"
+            "assert 'scripts.r33_colab.verify_publish' not in sys.modules\n"
+            f"payload = pickle.loads(open({str(payload_file)!r}, 'rb').read())\n"
+            "res = _load_serving_in_modal_gpu(payload)\n"
+            f"open({str(result_file)!r}, 'wb').write(pickle.dumps(res))\n"
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(root_dir)
+        return subprocess.run([sys.executable, "-c", code], cwd=str(root_dir), env=env, capture_output=True, text=True, timeout=90)
+
+    # 1. Full staged container -> PASS with 0 diff!
+    proc_ok = _run_in_stage(stage_root)
+    assert proc_ok.returncode == 0, f"Staged PatchTST container failed:\nSTDOUT:\n{proc_ok.stdout}\nSTDERR:\n{proc_ok.stderr}"
+    res_ok = pickle.loads(result_file.read_bytes())
+    assert res_ok["loaded_ok"] is True
+    np.testing.assert_allclose(res_ok["forward_output"]["raw_scores"], expected, rtol=0.0, atol=0.0)
+
+    # 2. Drop `data/feature_registry` -> MUST turn RED with `formal137_registry_unavailable`!
+    mut_no_reg = tmp_path / "mut_no_reg"
+    shutil.copytree(stage_root, mut_no_reg)
+    shutil.rmtree(mut_no_reg / "data" / "feature_registry")
+    proc_no_reg = _run_in_stage(mut_no_reg)
+    assert proc_no_reg.returncode != 0
+    assert "formal137_registry_unavailable" in proc_no_reg.stderr
 
 
 def test_real_modal_app_zero_function_collision_and_gpu_tabm_weights_only_isolated(tmp_path: Path) -> None:

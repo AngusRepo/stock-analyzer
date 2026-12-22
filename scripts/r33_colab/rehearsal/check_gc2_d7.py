@@ -174,8 +174,9 @@ def _check_v3_type_invariants(
             errs.append("rg_universe_incomplete")
 
     if spec.requires_h20_checks:
-        if int(inv.get("label_horizon_days") or 0) != 20:
-            errs.append(f"h20_label_horizon_invalid:{inv.get('label_horizon_days')}")
+        raw_horizon = inv.get("label_horizon_days")
+        if isinstance(raw_horizon, bool) or not isinstance(raw_horizon, int) or raw_horizon != 20:
+            errs.append(f"h20_label_horizon_invalid:{raw_horizon}")
         if inv.get("label_known_dates_verified") is not True:
             errs.append("h20_label_known_dates_unverified")
 

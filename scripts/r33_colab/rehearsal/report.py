@@ -532,9 +532,24 @@ def merge_gate_reports(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    gc1_help_epilog = (
+        "Manual G-C1 gate JSON schema (required when G-C1 is included; no script auto-generates G-C1):\n"
+        f"  schema_version : {GATE_REPORT_SCHEMA_VERSION!r}\n"
+        "  generated_at   : ISO-8601 UTC timestamp within --max-age-hours (default 336h / 14 days)\n"
+        "  live_sha       : 40-hex December baseline commit SHA (MUST match --gc1-sha)\n"
+        "  cohort_id      : December baseline cohort_id (MUST match --gc1-cohort)\n"
+        "  run_key        : valid run_key (4-81 chars matching ^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$,\n"
+        "                   e.g. derive_run_key(cohort_id, 'oof', request_sha256))\n"
+        "  gates          : [{\"gate\": \"G-C1\", \"passed\": true|false, \"status\": \"PASS\"|\"FAIL\",\n"
+        "                    \"evidence_level\": \"verified\", \"reason\": \"...\", \"metrics\": {...}}]\n"
+        "\n"
+        "When G-C1 is present, you MUST also pass both --gc1-sha <40-hex> and --gc1-cohort <cohort_id>."
+    )
     parser = argparse.ArgumentParser(
         prog="report",
         description="Merge R33 Colab rehearsal gate JSONs into REPORT.md (plain-language first sentence + 【已證實】/【推論】)",
+        epilog=gc1_help_epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", type=Path, default=None, help="Directory containing gate JSON outputs")
     parser.add_argument("--gate-json", action="append", type=Path, default=None, help="Explicit gate JSON file(s)")

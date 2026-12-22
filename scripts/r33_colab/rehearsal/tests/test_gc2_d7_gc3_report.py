@@ -5,7 +5,11 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 from typing import Any
 
 import numpy as np
@@ -43,6 +47,7 @@ from scripts.r33_colab.rehearsal.modal_ephemeral_loader import (
     _load_serving_in_modal_cpu,
     _load_serving_in_modal_gpu,
     compute_modal_cost_usd,
+    resolve_model_type_spec,
     resolve_verified_image_id,
     run_ephemeral_modal_load,
 )
@@ -197,7 +202,9 @@ def _build_real_tiny_artifacts_manifest(
     }
     (root / "artifacts" / "ExtraTrees.meta.json").write_text(json.dumps(et_meta, sort_keys=True), encoding="utf-8")
 
-    # Second real ExtraTrees_MKT16O artifact with 145 features & official_flow block.
+    # Second real ExtraTrees_MKT16O artifact with 145 features & real `market_conditioner` schema (no fake keys!).
+    from app.formal_feature_contract import FEATURES131
+
     x_16o = rng.normal(0.0, 1.0, size=(n_rows, n_feat_16o)).astype(np.float32)
     y_16o = (x_16o[:, 0] * 0.5 + x_16o[:, -1] * 0.25).astype(np.float64)
     et16_model = ExtraTreesRegressor(n_estimators=3, max_depth=3, random_state=7, n_jobs=1)
@@ -207,13 +214,44 @@ def _build_real_tiny_artifacts_manifest(
     et16_bytes = save_extratrees_npz(et16_model)
     et16_path = root / "artifacts" / "ExtraTrees_MKT16O.npz"
     et16_path.write_bytes(et16_bytes)
-    feat_names_16o = [f"f{i}" for i in range(n_feat_16o - 1)] + ["oflow_net_buy"]
+    mkt16o_add = [
+        "market_return_1d",
+        "market_return_5d",
+        "market_bias_20d",
+        "us_vix",
+        "us_sox_return",
+        "us_gspc_return",
+        "us_dxy_return",
+        "limit_down_count",
+        "limit_down_pct",
+        "adl_value",
+        "adl_trend_numeric",
+        "bull_alignment_pct",
+        "foreign_net_5d_market_official",
+        "foreign_consecutive_sell_official",
+    ]
+    feat_names_16o = list(FEATURES131) + mkt16o_add
+    assert len(feat_names_16o) == 145
+    names_16o_sha = hashlib.sha256(
+        json.dumps(feat_names_16o, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
     et16_meta = {
         "model_name": "ExtraTrees_MKT16O",
         "version": "v-test",
         "checksum": "sha256:" + hashlib.sha256(et16_bytes).hexdigest(),
         "feature_names": feat_names_16o,
-        "market_blocks": ["mkt16", "official_flow"],
+        "market_conditioner": {
+            "schema_version": "market-conditioner-artifact-v1",
+            "alias": "ExtraTrees_MKT16O",
+            "base_model": "ExtraTrees",
+            "arm": "mkt16o",
+            "release_mode": "market_conditioner_ablation_v1",
+            "feature_names": feat_names_16o,
+            "receipt": {
+                "arm": "mkt16o",
+                "feature_names_sha256": names_16o_sha,
+            },
+        },
     }
     (root / "artifacts" / "ExtraTrees_MKT16O.meta.json").write_text(
         json.dumps(et16_meta, sort_keys=True), encoding="utf-8"
@@ -291,12 +329,21 @@ def test_f1_modal_ephemeral_loader_actually_loads_and_forwards_real_artifacts(tm
     np.testing.assert_allclose(et_fwd["raw_scores"], expected_et, rtol=0.0, atol=1e-12)
     np.testing.assert_allclose(et16_fwd["raw_scores"], expected_16o, rtol=0.0, atol=1e-12)
 
-    # Verify V3 invariants were read DIRECTLY from loaded model objects!
+    # Verify V3 invariants were read DIRECTLY from loaded model objects & real market_conditioner schema!
     et_rec = receipt["receipts"]["ExtraTrees"]
     et16_rec = receipt["receipts"]["ExtraTrees_MKT16O"]
     assert et_rec["invariants"]["feature_count"] == 5
     assert et16_rec["invariants"]["feature_count"] == 145
     assert et16_rec["invariants"]["official_flow_block_present"] is True
+    assert et16_rec["invariants"]["market_conditioner_arm"] == "mkt16o"
+    assert (
+        check_gc2_d7._check_v3_type_invariants(
+            modal_ephemeral_loader.resolve_model_type_spec("ExtraTrees_MKT16O"),
+            et16_rec,
+            expected_image_id=resolve_verified_image_id(repo_root=REPO_ROOT),
+        )
+        == []
+    )
 
     # Verify actual cost is computed from real elapsed_s (<< $0.40 pre-call estimate)!
     assert et_rec["cost_source"] == "elapsed_rate_billing"
@@ -1344,3 +1391,587 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         "--output", str(tmp_path / "FAIL_REPORT.md"),
     ])
     assert rc_fail == 1
+
+
+# ---------------------------------------------------------------------------
+# CR r3 F1: Isolated container staging test (real add_local_dir copy + subprocess PYTHONPATH)
+# ---------------------------------------------------------------------------
+
+
+def _run_staged_container_subprocess(
+    stage_root: Path,
+    *,
+    fn_module: str,
+    fn_name: str,
+    payload: dict[str, Any],
+) -> subprocess.CompletedProcess[str]:
+    """Run the registered Modal container function in a subprocess with ONLY `stage_root` on PYTHONPATH."""
+    import pickle
+
+    payload_file = stage_root.parent / f"payload_{fn_name}.pkl"
+    result_file = stage_root.parent / f"result_{fn_name}.pkl"
+    payload_file.write_bytes(pickle.dumps(payload))
+    if result_file.exists():
+        result_file.unlink()
+
+    driver = (
+        "import importlib, pickle, sys\n"
+        f"mod = importlib.import_module({fn_module!r})\n"
+        "assert 'scripts.r33_colab.verify_publish' not in sys.modules, 'verify_publish must never import in container'\n"
+        f"fn = getattr(mod, {fn_name!r})\n"
+        f"with open({str(payload_file)!r}, 'rb') as fh: payload = pickle.load(fh)\n"
+        "res = fn(payload)\n"
+        f"with open({str(result_file)!r}, 'wb') as fh: pickle.dump(res, fh)\n"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(stage_root)
+    return subprocess.run(
+        [sys.executable, "-c", driver],
+        cwd=str(stage_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+
+
+def test_cr_r3_f1_isolated_container_mounts_stage_and_drop_each_mount_fails(tmp_path: Path) -> None:
+    """CR r3 F1: Fake `add_local_dir` actually copies files to a staged container root (+ `scripts`, NO `ml-controller/`),
+    executes the registered function in a subprocess with ONLY that root as `PYTHONPATH`, and proves dropping
+    ANY single mounted directory (`/root/services`, `/root/data/feature_registry`, `/root/app`) turns RED!
+    """
+    import pickle
+
+    in_dir, expected_et, expected_16o = _build_real_tiny_artifacts_manifest(
+        tmp_path / "f1_stage_in", est_cost=0.10
+    )
+    stage_root = tmp_path / "fake_modal_container_root"
+    stage_root.mkdir(parents=True, exist_ok=True)
+    # Modal auto-mounts `scripts` (NOT `ml-controller`, NOT `ml-service`).
+    shutil.copytree(
+        REPO_ROOT / "scripts",
+        stage_root / "scripts",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+    )
+
+    staged_mounts: list[tuple[str, str]] = []
+    registered_fns: list[tuple[str, str, str]] = []
+    captured_payloads: list[dict[str, Any]] = []
+
+    class _StagingModalImage:
+        def __init__(self, image_id: str) -> None:
+            self.image_id = image_id
+
+        def env(self, _mapping: dict[str, str]) -> "_StagingModalImage":
+            return self
+
+        def add_local_dir(self, local_path: str, *, remote_path: str) -> "_StagingModalImage":
+            staged_mounts.append((local_path, remote_path))
+            rel = remote_path.removeprefix("/root/").lstrip("/")
+            dst = stage_root / rel
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(
+                local_path,
+                dst,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+            )
+            return self
+
+    class _StagingModalApp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        @contextmanager
+        def run(self):
+            yield
+
+        def function(self, **kwargs: Any):
+            def _dec(fn):
+                fn_name = str(kwargs.get("name") or fn.__name__)
+                registered_fns.append((fn_name, fn.__module__, fn.__name__))
+
+                class _Handle:
+                    def remote(self_inner, payload: dict[str, Any]) -> dict[str, Any]:
+                        captured_payloads.append(payload)
+                        proc = _run_staged_container_subprocess(
+                            stage_root,
+                            fn_module=fn.__module__,
+                            fn_name=fn.__name__,
+                            payload=payload,
+                        )
+                        if proc.returncode != 0:
+                            raise RuntimeError(
+                                f"staged_container_failed:rc={proc.returncode}:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                            )
+                        return pickle.loads((stage_root.parent / f"result_{fn.__name__}.pkl").read_bytes())
+
+                return _Handle()
+
+            return _dec
+
+    class _StagingModalModule:
+        class Image:
+            @staticmethod
+            def from_id(image_id: str) -> _StagingModalImage:
+                return _StagingModalImage(image_id)
+
+        def App(self, name: str) -> _StagingModalApp:
+            return _StagingModalApp(name)
+
+    out_dir = tmp_path / "f1_stage_out"
+    receipt = run_ephemeral_modal_load(
+        input_dir=in_dir,
+        output_dir=out_dir,
+        card_id="704",
+        candidates=("ExtraTrees", "ExtraTrees_MKT16O"),
+        repo_root=REPO_ROOT,
+        modal_module=_StagingModalModule(),
+    )
+
+    # 1. Verify container isolation: NO `ml-controller` or `ml-service` directory exists in staged container!
+    assert not (stage_root / "ml-controller").exists()
+    assert not (stage_root / "ml-service").exists()
+    remote_paths = [rp for _, rp in staged_mounts]
+    assert remote_paths == ["/root/services", "/root/data/feature_registry", "/root/app"]
+    assert all(mod == "scripts.r33_colab.rehearsal.modal_container_worker" for _, mod, _ in registered_fns)
+
+    # 2. Verify forward predictions matched bit-for-bit inside the isolated container!
+    et_fwd = json.loads((out_dir / "modal_forward" / "ExtraTrees.json").read_text(encoding="utf-8"))
+    et16_fwd = json.loads((out_dir / "modal_forward" / "ExtraTrees_MKT16O.json").read_text(encoding="utf-8"))
+    np.testing.assert_allclose(et_fwd["raw_scores"], expected_et, rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(et16_fwd["raw_scores"], expected_16o, rtol=0.0, atol=1e-12)
+    assert receipt["receipts"]["ExtraTrees_MKT16O"]["invariants"]["official_flow_block_present"] is True
+
+    # 3. Mutation: drop EACH mounted directory one at a time -> isolated container subprocess MUST turn RED!
+    cpu_mod, cpu_fn = registered_fns[0][1], registered_fns[0][2]
+    sample_payload = captured_payloads[0]
+    for _local, remote_path in staged_mounts:
+        rel = remote_path.removeprefix("/root/").lstrip("/")
+        mut_stage = tmp_path / f"mut_drop_{rel.replace('/', '_')}"
+        shutil.copytree(stage_root, mut_stage)
+        shutil.rmtree(mut_stage / rel)
+        proc = _run_staged_container_subprocess(
+            mut_stage,
+            fn_module=cpu_mod,
+            fn_name=cpu_fn,
+            payload=sample_payload,
+        )
+        assert proc.returncode != 0, f"Dropping mount {remote_path} MUST fail in isolated container!"
+
+
+# ---------------------------------------------------------------------------
+# CR r3 F2: Real V3 invariant extraction (`artifact_variant_metadata`, `market_conditioner`) & mutations
+# ---------------------------------------------------------------------------
+
+
+def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
+    """CR r3 F2: Verify real `artifact_variant_metadata` & `market_conditioner` schemas pass `_check_v3_type_invariants`,
+    while fabricated legacy keys (`rg_universe_complete`, `transform_receipt`, `label_known_dates_verified`,
+    `official_flow_block_present`) and broken real fields ALL FAIL RED!
+    """
+    from app.formal_feature_contract import FEATURES131
+    from app.market_conditioner import arm_feature_names
+    from app.market_conditioner_release import artifact_conditioner_metadata
+    from app.variant_challengers import artifact_variant_metadata
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+
+    def _wrap_receipt(alias: str, invariants: dict[str, Any], *, weights_only: bool | None = None) -> dict[str, Any]:
+        return {
+            "alias": alias,
+            "loaded_ok": True,
+            "ephemeral_only": True,
+            "deployed": False,
+            "image_id": expected_image_id,
+            "weights_only_loaded": weights_only,
+            "invariants": invariants,
+        }
+
+    # 1. Real `artifact_variant_metadata` for LightGBM_NOTECH, LightGBM_CHIPFUND, LightGBM_H20, MASTER_RESID3.
+    variant_cases = [
+        (
+            "LightGBM_NOTECH",
+            "LightGBM",
+            "notech",
+            "market_block:mkt16+feature_pool:notech38+daily_rank_gauss",
+            [
+                {"transform": "market_block:mkt16", "arm": "mkt16", "rows_in": 120, "rows_out": 120},
+                {"transform": "feature_pool:notech38", "pool": "notech38"},
+                {"transform": "daily_rank_gauss", "rows_in": 120, "rows_out": 120},
+            ],
+        ),
+        (
+            "LightGBM_CHIPFUND",
+            "LightGBM",
+            "chipfund",
+            "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss",
+            [
+                {"transform": "market_block:mkt16", "arm": "mkt16", "rows_in": 120, "rows_out": 120},
+                {"transform": "feature_pool:chipfund21", "pool": "chipfund21"},
+                {"transform": "daily_rank_gauss", "rows_in": 120, "rows_out": 120},
+            ],
+        ),
+        (
+            "LightGBM_H20",
+            "LightGBM",
+            "h20",
+            "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
+            [
+                {
+                    "transform": "label_horizon:20",
+                    "horizon": 20,
+                    "rows_in": 120,
+                    "rows_out": 110,
+                    "label_known_date_max": "2026-12-04",
+                },
+                {"transform": "market_block:mkt16", "arm": "mkt16", "rows_in": 110, "rows_out": 110},
+                {"transform": "feature_pool:all131", "pool": "all131"},
+                {"transform": "daily_rank_gauss", "rows_in": 110, "rows_out": 110},
+            ],
+        ),
+    ]
+
+    for alias, base, var, tx, step_receipts in variant_cases:
+        vc_block = artifact_variant_metadata({
+            "alias": alias,
+            "model": base,
+            "variant": var,
+            "data_transform": tx,
+            "receipt": {
+                "transform": tx,
+                "steps": tx.split("+"),
+                "rows_in": 120,
+                "rows_out": 110,
+                "step_receipts": step_receipts,
+            },
+        })
+        meta = {"model_name": alias, "variant_challenger": vc_block}
+        inv = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=meta,
+            weights_only_loaded=None,
+            feature_count_loaded=52,
+            fixture_payload={},
+            base_family=base,
+            rg_universe_complete_verified=True,
+        )
+        errs = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv),
+            expected_image_id=expected_image_id,
+        )
+        assert errs == [], f"{alias} with real artifact_variant_metadata must pass, got {errs}"
+
+        # Mutation A: serving RG check NOT verified -> MUST FAIL `rg_universe_incomplete`!
+        inv_no_rg = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata={**meta, "rg_universe_complete": True},  # fabricated metadata key must be IGNORED!
+            weights_only_loaded=None,
+            feature_count_loaded=52,
+            fixture_payload={},
+            base_family=base,
+            rg_universe_complete_verified=None,
+        )
+        errs_no_rg = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv_no_rg),
+            expected_image_id=expected_image_id,
+        )
+        assert "rg_universe_incomplete" in errs_no_rg
+
+        # Mutation B: drop `daily_rank_gauss` from step_receipts -> MUST FAIL `rg_transform_receipt_unverified`!
+        bad_meta = {
+            "model_name": alias,
+            "variant_challenger": {
+                **vc_block,
+                "receipt": {**vc_block["receipt"], "step_receipts": step_receipts[:-1]},
+            },
+        }
+        inv_bad_steps = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=bad_meta,
+            weights_only_loaded=None,
+            feature_count_loaded=52,
+            fixture_payload={},
+            base_family=base,
+            rg_universe_complete_verified=True,
+        )
+        errs_bad_steps = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv_bad_steps),
+            expected_image_id=expected_image_id,
+        )
+        assert "rg_transform_receipt_unverified" in errs_bad_steps
+
+    # 2. H20-specific mutations: wrong horizon (5) & missing `label_known_date_max` MUST FAIL!
+    h20_alias, h20_base, h20_var, h20_tx, h20_steps = variant_cases[2]
+    bad_h20_horizon_steps = [{**h20_steps[0], "horizon": 5}, *h20_steps[1:]]
+    bad_h20_meta = {
+        "model_name": h20_alias,
+        "variant_challenger": artifact_variant_metadata({
+            "alias": h20_alias,
+            "model": h20_base,
+            "variant": h20_var,
+            "data_transform": h20_tx,
+            "receipt": {"transform": h20_tx, "rows_out": 110, "step_receipts": bad_h20_horizon_steps},
+        }),
+    }
+    inv_bad_h = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias=h20_alias,
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata=bad_h20_meta,
+        weights_only_loaded=None,
+        feature_count_loaded=145,
+        fixture_payload={},
+        base_family="LightGBM",
+        rg_universe_complete_verified=True,
+    )
+    errs_bad_h = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("LightGBM_H20"),
+        _wrap_receipt("LightGBM_H20", inv_bad_h),
+        expected_image_id=expected_image_id,
+    )
+    assert any("h20_label_horizon_invalid:5" in e for e in errs_bad_h)
+
+    bad_h20_lkd_steps = [{**h20_steps[0], "label_known_date_max": None}, *h20_steps[1:]]
+    bad_h20_lkd_meta = {
+        "model_name": h20_alias,
+        "variant_challenger": artifact_variant_metadata({
+            "alias": h20_alias,
+            "model": h20_base,
+            "variant": h20_var,
+            "data_transform": h20_tx,
+            "receipt": {"transform": h20_tx, "rows_out": 110, "step_receipts": bad_h20_lkd_steps},
+        }),
+    }
+    inv_bad_lkd = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias=h20_alias,
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata=bad_h20_lkd_meta,
+        weights_only_loaded=None,
+        feature_count_loaded=145,
+        fixture_payload={},
+        base_family="LightGBM",
+        rg_universe_complete_verified=True,
+    )
+    errs_bad_lkd = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("LightGBM_H20"),
+        _wrap_receipt("LightGBM_H20", inv_bad_lkd),
+        expected_image_id=expected_image_id,
+    )
+    assert "h20_label_known_dates_unverified" in errs_bad_lkd
+
+    # 3. Fabricated legacy metadata keys ONLY (without real `variant_challenger`) MUST FAIL ALL H20/RG checks!
+    fake_legacy_h20_meta = {
+        "model_name": "LightGBM_H20",
+        "transform_receipt": {"ok": True},
+        "rg_universe_complete": True,
+        "label_horizon_days": 20,
+        "label_known_dates_verified": True,
+    }
+    inv_fake_h20 = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="LightGBM_H20",
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata=fake_legacy_h20_meta,
+        weights_only_loaded=None,
+        feature_count_loaded=145,
+        fixture_payload={},
+        base_family="LightGBM",
+        rg_universe_complete_verified=None,
+    )
+    errs_fake_h20 = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("LightGBM_H20"),
+        _wrap_receipt("LightGBM_H20", inv_fake_h20),
+        expected_image_id=expected_image_id,
+    )
+    assert "rg_transform_receipt_unverified" in errs_fake_h20
+    assert "rg_universe_incomplete" in errs_fake_h20
+    assert "h20_label_horizon_invalid:None" in errs_fake_h20
+    assert "h20_label_known_dates_unverified" in errs_fake_h20
+
+    # 4. Official flow: real `mkt16o` (145) & `mkt18o` (147) pass; real `artifact_conditioner_metadata` of `mkt16` fails!
+    mkt16_names = arm_feature_names("mkt16")
+    mkt16_sha = hashlib.sha256(json.dumps(mkt16_names, separators=(",", ":")).encode("utf-8")).hexdigest()
+    real_mkt16_mc = artifact_conditioner_metadata({
+        "alias": "ExtraTrees_MKT16",
+        "model": "ExtraTrees",
+        "arm": "mkt16",
+        "receipt": {"arm": "mkt16", "feature_names_sha256": mkt16_sha},
+    })
+    # Passing non-official `mkt16` into `ExtraTrees_MKT16O` check MUST FAIL `official_flow_block_missing`!
+    inv_non_official = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="ExtraTrees_MKT16O",
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata={"model_name": "ExtraTrees_MKT16O", "feature_names": mkt16_names, "market_conditioner": real_mkt16_mc},
+        weights_only_loaded=None,
+        feature_count_loaded=145,
+        fixture_payload={},
+    )
+    errs_non_official = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("ExtraTrees_MKT16O"),
+        _wrap_receipt("ExtraTrees_MKT16O", inv_non_official),
+        expected_image_id=expected_image_id,
+    )
+    assert "official_flow_block_missing" in errs_non_official
+
+    # Valid `mkt16o` (145) and `mkt18o` (147) using exact `artifact_conditioner_metadata` schema -> PASS!
+    mkt16o_names = [
+        "foreign_net_5d_market_official"
+        if c == "foreign_net_5d_market"
+        else ("foreign_consecutive_sell_official" if c == "foreign_consecutive_sell" else c)
+        for c in mkt16_names
+    ]
+    mkt18o_names = [*mkt16o_names, "us_hy_proxy_chg_5d", "us_hy_proxy_chg_20d"]
+    assert len(mkt16o_names) == 145 and len(mkt18o_names) == 147
+    for alias, arm, names in (
+        ("ExtraTrees_MKT16O", "mkt16o", mkt16o_names),
+        ("ExtraTrees_MKT18O", "mkt18o", mkt18o_names),
+    ):
+        n_sha = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode("utf-8")).hexdigest()
+        mc_meta = {
+            "model_name": alias,
+            "feature_names": names,
+            "market_conditioner": {
+                "schema_version": "market-conditioner-artifact-v1",
+                "alias": alias,
+                "base_model": "ExtraTrees",
+                "arm": arm,
+                "release_mode": "market_conditioner_ablation_v1",
+                "feature_names": names,
+                "receipt": {"arm": arm, "feature_names_sha256": n_sha},
+            },
+        }
+        inv_ok = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=mc_meta,
+            weights_only_loaded=None,
+            feature_count_loaded=len(names),
+            fixture_payload={},
+        )
+        assert (
+            check_gc2_d7._check_v3_type_invariants(
+                resolve_model_type_spec(alias),
+                _wrap_receipt(alias, inv_ok),
+                expected_image_id=expected_image_id,
+            )
+            == []
+        )
+
+        # Mutation: tamper feature_names_sha256 -> FAIL `official_flow_block_missing`!
+        tampered = json.loads(json.dumps(mc_meta))
+        tampered["market_conditioner"]["receipt"]["feature_names_sha256"] = "0" * 64
+        inv_tamp = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=tampered,
+            weights_only_loaded=None,
+            feature_count_loaded=len(names),
+            fixture_payload={},
+        )
+        assert "official_flow_block_missing" in check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv_tamp),
+            expected_image_id=expected_image_id,
+        )
+
+    # Fabricated legacy official_flow keys ONLY -> MUST FAIL `official_flow_block_missing`!
+    inv_fake_of = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="ExtraTrees_MKT16O",
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata={
+            "model_name": "ExtraTrees_MKT16O",
+            "feature_names": [*list(FEATURES131), *[f"oflow_{i}" for i in range(14)]],
+            "market_blocks": ["mkt16", "official_flow"],
+            "official_flow_block_present": True,
+        },
+        weights_only_loaded=None,
+        feature_count_loaded=145,
+        fixture_payload={},
+    )
+    assert "official_flow_block_missing" in check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("ExtraTrees_MKT16O"),
+        _wrap_receipt("ExtraTrees_MKT16O", inv_fake_of),
+        expected_image_id=expected_image_id,
+    )
+
+    # 5. ModernNCA: fake `metadata.rg_universe_complete=True` MUST BE IGNORED when serving didn't verify it!
+    inv_nca_unverified = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="ModernNCA",
+        model_obj=None,
+        checkpoint_payload={"seeds": [{"x_bank": np.zeros((8192, 4), dtype=np.float32)}], "bank_sha256": "a" * 64},
+        metadata={"model_name": "ModernNCA", "rg_universe_complete": True},
+        weights_only_loaded=True,
+        feature_count_loaded=4,
+        fixture_payload={},
+        base_family="ModernNCA",
+        rg_universe_complete_verified=None,
+    )
+    assert "modernnca_rg_universe_incomplete" in check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("ModernNCA"),
+        _wrap_receipt("ModernNCA", inv_nca_unverified, weights_only=True),
+        expected_image_id=expected_image_id,
+    )
+
+    # 6. MASTER_RESID3 with real `artifact_variant_metadata` -> PASS!
+    master_resid3_vc = artifact_variant_metadata({
+        "alias": "MASTER_RESID3",
+        "model": "MASTER",
+        "variant": "resid3",
+        "data_transform": "label_resid3",
+        "receipt": {"transform": "label_resid3", "rows_in": 200, "rows_out": 190},
+    })
+    inv_mr3 = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="MASTER_RESID3",
+        model_obj=None,
+        checkpoint_payload={"schema_version": "torch_master_v1", "target": "resid3"},
+        metadata={
+            "model_name": "MASTER_RESID3",
+            "artifact_schema": "torch_master_v1",
+            "input_contract_version": "master-panel28-t20-v1",
+            "variant_challenger": master_resid3_vc,
+        },
+        weights_only_loaded=True,
+        feature_count_loaded=28,
+        fixture_payload={},
+        history_sessions_loaded=20,
+        base_family="MASTER",
+    )
+    assert (
+        check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec("MASTER_RESID3"),
+            _wrap_receipt("MASTER_RESID3", inv_mr3, weights_only=True),
+            expected_image_id=expected_image_id,
+        )
+        == []
+    )
+
+
+def test_cr_r3_s1_report_help_documents_manual_gc1_required_fields() -> None:
+    """CR r3 S1: `report.py --help` explicitly documents every required field of manually assembled G-C1 gate JSON."""
+    help_text = report.build_parser().format_help()
+    for token in (
+        "G-C1",
+        "schema_version",
+        "generated_at",
+        "live_sha",
+        "cohort_id",
+        "run_key",
+        "--gc1-sha",
+        "--gc1-cohort",
+    ):
+        assert token in help_text, f"Missing {token!r} in report.py --help"

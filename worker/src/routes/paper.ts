@@ -85,6 +85,7 @@ import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } fr
 import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
 import { loadBarHealth } from '../lib/paperBarHealth'
 import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
+import { isAccountRiskStateCacheable, loadAccountRiskState } from '../lib/accountRiskState'
 import {
   computePortfolioRisk,
   drawdownCheckCacheKeyPath,
@@ -1469,6 +1470,34 @@ paper.get('/portfolio-risk', async (c) => {
   } catch (error) {
     console.warn('[paper/portfolio-risk] read failed:', error)
     return c.json({ status: 'error', error: 'portfolio_risk_unavailable' }, 503)
+  }
+})
+
+// GET /api/paper/account-risk-state — read-only P1/P5/P8/P9 + post-exit cooldowns + stop-day freeze (Card #812).
+// Memory-only 60s cache (never writes KV), and skips caching whenever any layer or KV read fails.
+paper.get('/account-risk-state', async (c) => {
+  c.header('Cache-Control', 'no-store')
+  const today = twToday()
+  const intraday = isTwIntradayTradingMinute() ? 1 : 0
+  try {
+    const result = await cachedPaperRead(
+      c,
+      'paper:account-risk-state:v1',
+      `acct=${ACCOUNT_ID}&date=${today}&intraday=${intraday}`,
+      60,
+      () => loadAccountRiskState({
+        paperDb: paperDomainDatabase(c.env),
+        coreDb: databaseForDataDomain(c.env, 'core'),
+        kv: c.env.KV,
+        accountId: ACCOUNT_ID,
+      }),
+      isAccountRiskStateCacheable,
+      { memoryOnly: true },
+    )
+    return c.json(result)
+  } catch (error) {
+    console.warn('[paper/account-risk-state] read failed:', error)
+    return c.json({ status: 'error', error: 'account_risk_state_unavailable' }, 503)
   }
 })
 

@@ -2231,6 +2231,120 @@ export const costsApi = {
   month: () => get<CostsMonth>('/admin/costs/month'),
 }
 
+export type AccountRiskLayerStatus = 'ok' | 'warn' | 'fail' | 'na'
+export type AccountRiskTriggerKind = 'none' | 'scale' | 'breach' | 'fail_closed' | 'na'
+
+export interface AccountRiskStateResponse {
+  status: 'success'
+  as_of: string
+  trade_date: string
+  cutoff_mode: 'intraday_before_open' | 'post_close_or_off_session'
+  overall: {
+    status: AccountRiskLayerStatus
+    new_buy_halt: boolean
+    halt_layers: string[]
+    account_exposure_scale: number
+    p9_target_exposure_pct: number | null
+    de_risk_existing_positions: boolean
+    triggered_layers: string[]
+    halt_reasons: string[]
+  }
+  p1: {
+    status: AccountRiskLayerStatus
+    trigger_kind: AccountRiskTriggerKind
+    new_buy_halt: boolean
+    read_error: string | null
+    drawdown: number | null
+    scale_start: number | null
+    halt_threshold: number | null
+    mdd_mult_floor: number | null
+    exposure_scale: number | null
+    peak_nav_30d: number | null
+    current_nav: number | null
+    nav_date: string | null
+    expected_nav_date?: string | null
+    threshold_source: string | null
+    reason_code: string
+    reason_detail: string | null
+  }
+  p5: {
+    status: AccountRiskLayerStatus
+    trigger_kind: AccountRiskTriggerKind
+    triggered: boolean
+    new_buy_halt: boolean
+    read_error: string | null
+    channel: 'stopouts' | 'net_pnl' | null
+    losses: number | null
+    total: number | null
+    min_closed_trades: number | null
+    max_closed_trades: number | null
+    lookback_sessions: number | null
+    release_after_sessions: number | null
+    age_sessions: number | null
+    remaining_release_sessions: number | null
+    policy_scale: number | null
+    exposure_scale: number | null
+    reason_code: string
+    reason_detail: string | null
+  }
+  p8: {
+    status: AccountRiskLayerStatus
+    trigger_kind: AccountRiskTriggerKind
+    new_buy_halt: boolean
+    read_error: string | null
+    basis: 'p9_last_nav' | 'daily_snapshot' | 'awaiting_session' | 'error'
+    pnl: number | null
+    pnl_pct: number | null
+    limit_abs: number | null
+    limit_pct: number | null
+    hit_abs: boolean
+    hit_pct: boolean
+    previous_session: string | null
+    previous_nav: number | null
+    current_nav: number | null
+    updated_at?: string | null
+    reason_code: string
+    reason_detail: string | null
+  }
+  p9: {
+    status: AccountRiskLayerStatus
+    trigger_kind: AccountRiskTriggerKind
+    new_buy_halt: boolean
+    read_error: string | null
+    latched: boolean
+    de_risk_existing_positions: boolean
+    target_exposure_pct: number | null
+    drawdown: number | null
+    halt_threshold: number | null
+    peak_nav: number | null
+    last_nav: number | null
+    updated_at: string | null
+    reason_code: string
+    reason_detail: string | null
+  }
+  cooldowns_state: {
+    status: 'ok' | 'error'
+    error: string | null
+    items: Array<{
+      symbol: string
+      name: string
+      category: string
+      days: number | null
+      set_at: string | null
+      expires_at: string | null
+      expires_date_tw: string | null
+    }>
+  }
+  stop_day_freeze: {
+    status: 'ok' | 'error'
+    error: string | null
+    active: boolean
+    trigger_symbol: string | null
+    category: string | null
+    set_at: string | null
+  }
+}
+
 export const paperApi = {
   rotationAudit: () => get<any>('/paper/rotation-audit'),
   account:         () => get<any>('/paper/account'),
@@ -2247,6 +2361,7 @@ export const paperApi = {
   barHealth: () => get<BarHealthResponse>('/paper/bar-health'),
   drawdownCheck: () => get<DrawdownCheckResponse>('/paper/drawdown-check'),
   portfolioRisk: () => get<PortfolioRiskResponse>('/paper/portfolio-risk'),
+  accountRiskState: () => get<AccountRiskStateResponse>('/paper/account-risk-state'),
 }
 
 export const adaptiveApi = {

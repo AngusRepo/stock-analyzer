@@ -57,11 +57,13 @@ from .ledger import (
     MAX_VM_WALL_S,
     MonthlyCuBudgetExceededError,
     POLL_INTERVAL_SECONDS,
+    SiblingRunsRootError,
     append_ledger_event,
     check_monthly_cu_budget,
     compute_wall_cu,
     resolve_stage_cu_cap,
     to_taipei_year_month,
+    validate_and_scan_sibling_runs_roots,
     write_or_verify_run_json,
 )
 from .outbox_filter import (
@@ -512,6 +514,14 @@ class RunnerConfig:
     venv_setup_poll_interval_s: float = float(DEFAULT_VENV_SETUP_POLL_INTERVAL_S)
     venv_setup_timeout_s: float = float(DEFAULT_VENV_SETUP_TIMEOUT_S)
     venv_setup_keepalive_interval_s: float = float(DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S)
+    sibling_runs_roots: tuple[Path, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw_siblings = self.sibling_runs_roots
+        if isinstance(raw_siblings, (str, bytes, os.PathLike)):
+            raise ValueError("sibling_runs_roots_must_be_sequence")
+        normalized = tuple(Path(p) for p in (raw_siblings or ()))
+        object.__setattr__(self, "sibling_runs_roots", normalized)
 
     @property
     def run_dir(self) -> Path:
@@ -2397,10 +2407,12 @@ class R33ColabRunner:
                 elapsed_s = max(0.0, (self.now_fn().astimezone(timezone.utc) - started_dt).total_seconds())
                 wall_s = min(float(self.config.max_vm_wall_s), elapsed_s)
 
+        sibling_prior_cu = float(session_doc.get("sibling_prior_cu") or 0.0)
         meter = DualCuMeter(
             stage_cu_cap=stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=prior_run_cu,
+            sibling_prior_cu=sibling_prior_cu,
             foreign_sessions_present=bool(session_doc.get("foreign_sessions_present")),
         )
         chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
@@ -2413,6 +2425,7 @@ class R33ColabRunner:
             started_at_iso=started_at_iso or None,
             monotonic_floor=True,
         )
+        booked_combined = round(booked_total + sibling_prior_cu, 6)
         effective_check = CuCheckResult(
             wall_s=chk.wall_s,
             wall_cu=chk.wall_cu,
@@ -2421,8 +2434,10 @@ class R33ColabRunner:
             cumulative_prior_cu=round(prior_run_cu, 6),
             total_effective_cu=booked_total,
             stage_cu_cap=chk.stage_cu_cap,
-            exceeded=booked_total >= chk.stage_cu_cap,
+            exceeded=booked_combined >= chk.stage_cu_cap,
             limiting_source=chk.limiting_source,
+            sibling_prior_cu=round(sibling_prior_cu, 6),
+            combined_effective_cu=booked_combined,
         )
         append_ledger_event(
             self.config.run_dir,
@@ -2710,10 +2725,10 @@ class R33ColabRunner:
             current_run_month_cu: float | None = (
                 float(raw_monthly.get(attempt_month) or 0.0) if raw_monthly else None
             )
-            # S1 / SPEC §9: Re-verify calendar-month total CU budget before EVERY `create_session`
-            # attempt using `attempt_month` (protects cross-month D9 waits e.g. Dec 31 -> Jan 1).
+            # S1 / SPEC §9 / Card #915: Re-verify calendar-month & combined-stage CU budget before
+            # EVERY `create_session` attempt using `attempt_month` (protects cross-month D9 waits).
             try:
-                check_monthly_cu_budget(
+                attempt_budget = check_monthly_cu_budget(
                     self.config.runs_root,
                     stage=self.config.stage,
                     stage_cu_cap=effective_stage_cu_cap,
@@ -2721,17 +2736,24 @@ class R33ColabRunner:
                     current_run_key=self.config.run_key,
                     current_run_prior_cu=prior_run_cu,
                     current_run_month_cu=current_run_month_cu,
+                    sibling_runs_roots=self.config.sibling_runs_roots,
                 )
-            except MonthlyCuBudgetExceededError as exc:
+            except (MonthlyCuBudgetExceededError, SiblingRunsRootError) as exc:
                 state["pending_session"] = None
                 self._save_state(state)
+                alert_code = (
+                    "sibling_runs_root_invalid"
+                    if isinstance(exc, SiblingRunsRootError)
+                    else "monthly_cu_budget_exceeded"
+                )
                 self._emit_alert(
-                    code="monthly_cu_budget_exceeded",
+                    code=alert_code,
                     message=str(exc),
                     session_name=session_name,
                     details={"stage": self.config.stage, "year_month": attempt_month, "attempt": attempt},
                 )
                 raise
+            attempt_sibling_prior_cu = float(attempt_budget.get("sibling_same_stage_cu") or 0.0)
             usage_start_dict = (
                 {
                     "remaining_cu": usage_baseline.remaining_cu,
@@ -2748,6 +2770,7 @@ class R33ColabRunner:
                 "session_month": attempt_month,
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
+                "sibling_prior_cu": attempt_sibling_prior_cu,
                 "pre_sessions_snapshot": sorted(pre_create_snapshot),
                 "foreign_sessions_present": foreign_sessions_present,
                 "usage_start": usage_start_dict,
@@ -2959,6 +2982,7 @@ class R33ColabRunner:
                 "session_month": session_month,
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
+                "sibling_prior_cu": attempt_sibling_prior_cu,
                 "last_session_effective_cu": 0.0,
                 "foreign_sessions_present": foreign_sessions_present,
                 "pre_sessions_snapshot": sorted(pre_create_snapshot),
@@ -3688,6 +3712,7 @@ class R33ColabRunner:
                 "session_month": session_month,
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
+                "sibling_prior_cu": round(float(cu_meter.sibling_prior_cu), 6),
                 "last_session_effective_cu": round(float(session_eff_cu), 6),
                 "foreign_sessions_present": cu_meter.foreign_sessions_present,
                 "usage_start": (
@@ -3812,6 +3837,8 @@ class R33ColabRunner:
                     final_status = "stopped_cu_cap"
                     final_detail = (
                         f"cu_cap_exceeded:effective={last_cu_check.total_effective_cu}"
+                        f":combined={last_cu_check.combined_effective_cu}"
+                        f":sibling_prior={last_cu_check.sibling_prior_cu}"
                         f":cap={last_cu_check.stage_cu_cap}:source={last_cu_check.limiting_source}"
                     )
                     try:
@@ -4143,6 +4170,26 @@ class R33ColabRunner:
         resolved_entrypoint = self.config.resolved_vm_entrypoint
         resolved_probe_cmd = self.config.resolved_env_probe_command
 
+        # 0b. Card #915 fail-closed pre-VM sibling runs_root validation (before writing run.json or colab new).
+        if self.config.sibling_runs_roots:
+            pre_ym = to_taipei_year_month(self.now_fn().astimezone(timezone.utc))
+            try:
+                validate_and_scan_sibling_runs_roots(
+                    self.config.runs_root,
+                    self.config.sibling_runs_roots,
+                    year_month=pre_ym,
+                    stage=self.config.stage,
+                    current_run_key=self.config.run_key,
+                )
+            except SiblingRunsRootError as exc:
+                self._emit_alert(
+                    code="sibling_runs_root_invalid",
+                    message=str(exc),
+                    session_name=session_name,
+                    details={"stage": self.config.stage, "year_month": pre_ym},
+                )
+                raise
+
         # 1. Pre-VM D3 zero-credential check.
         assert_zero_vm_credentials(
             vm_env=vm_env or {},
@@ -4275,7 +4322,7 @@ class R33ColabRunner:
             stage_cu_cap=persisted_record.stage_cu_cap,
         )
 
-        # 4b. F2 / SPEC §9: Enforce calendar-month total CU cap across ALL stages using Taiwan time of session start.
+        # 4b. F2 / SPEC §9 / Card #915: Enforce calendar-month & combined-stage CU cap across self + sibling roots.
         year_month = to_taipei_year_month(now_utc)
         raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
         current_run_prior_cu = float(state.get("cumulative_cu") or 0.0)
@@ -4283,7 +4330,7 @@ class R33ColabRunner:
             float(raw_monthly.get(year_month) or 0.0) if raw_monthly else None
         )
         try:
-            check_monthly_cu_budget(
+            budget_summary = check_monthly_cu_budget(
                 self.config.runs_root,
                 stage=self.config.stage,
                 stage_cu_cap=persisted_record.stage_cu_cap,
@@ -4291,10 +4338,16 @@ class R33ColabRunner:
                 current_run_key=self.config.run_key,
                 current_run_prior_cu=current_run_prior_cu,
                 current_run_month_cu=current_run_month_cu,
+                sibling_runs_roots=self.config.sibling_runs_roots,
             )
-        except MonthlyCuBudgetExceededError as exc:
+        except (MonthlyCuBudgetExceededError, SiblingRunsRootError) as exc:
+            alert_code = (
+                "sibling_runs_root_invalid"
+                if isinstance(exc, SiblingRunsRootError)
+                else "monthly_cu_budget_exceeded"
+            )
             self._emit_alert(
-                code="monthly_cu_budget_exceeded",
+                code=alert_code,
                 message=str(exc),
                 session_name=session_name,
                 details={"stage": self.config.stage, "year_month": year_month},
@@ -4392,14 +4445,18 @@ class R33ColabRunner:
         state["resumed_staged_rel_paths"] = list(resume_plan.staged_rel_paths)
         self._save_state(state)
 
+        active_session_meta = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
+        sibling_prior_cu = (
+            float(active_session_meta["sibling_prior_cu"])
+            if active_session_meta.get("sibling_prior_cu") is not None
+            else float(budget_summary.get("sibling_same_stage_cu") or 0.0)
+        )
         cu_meter = DualCuMeter(
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
-            foreign_sessions_present=bool(
-                isinstance(state.get("active_session"), Mapping)
-                and state["active_session"].get("foreign_sessions_present")
-            ),
+            sibling_prior_cu=sibling_prior_cu,
+            foreign_sessions_present=bool(active_session_meta.get("foreign_sessions_present")),
         )
         append_ledger_event(
             self.config.run_dir,
@@ -4753,10 +4810,26 @@ class R33ColabRunner:
             if active.get("prior_cumulative_cu") is not None
             else float(state.get("cumulative_cu") or 0.0)
         )
+        recorded_sibling_prior_cu = float(active.get("sibling_prior_cu") or 0.0)
+        if self.config.sibling_runs_roots:
+            rec_ym = str(active.get("session_month") or "") or to_taipei_year_month(
+                self.now_fn().astimezone(timezone.utc)
+            )
+            sib_scan = validate_and_scan_sibling_runs_roots(
+                self.config.runs_root,
+                self.config.sibling_runs_roots,
+                year_month=rec_ym,
+                stage=self.config.stage,
+                current_run_key=self.config.run_key,
+            )
+            reconnect_sibling_prior_cu = max(recorded_sibling_prior_cu, sib_scan.same_stage_cu)
+        else:
+            reconnect_sibling_prior_cu = recorded_sibling_prior_cu
         cu_meter = DualCuMeter(
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
+            sibling_prior_cu=reconnect_sibling_prior_cu,
             foreign_sessions_present=bool(active.get("foreign_sessions_present")),
         )
         append_ledger_event(

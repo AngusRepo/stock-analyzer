@@ -1,6 +1,12 @@
 """R33 Colab runner package (`#663-C3`, Card `#697`)."""
 from __future__ import annotations
 
+from .cli import (
+    add_sibling_runs_root_argument,
+    build_arg_parser,
+    main as cli_main,
+    runner_config_from_args,
+)
 from .ledger import (
     CuCheckResult,
     DECEMBER_TOTAL_CU_CAP,
@@ -21,6 +27,8 @@ from .ledger import (
     RUN_RECORD_SCHEMA_VERSION,
     RunRecordCorruptError,
     STAGE_CU_CAPS,
+    SiblingRunsRootError,
+    SiblingRunsRootScanResult,
     TAIPEI_TZ,
     append_ledger_event,
     check_monthly_cu_budget,
@@ -31,6 +39,7 @@ from .ledger import (
     resolve_stage_cu_cap,
     stage_budget_pool,
     to_taipei_year_month,
+    validate_and_scan_sibling_runs_roots,
     write_or_verify_run_json,
 )
 from .outbox_filter import (
@@ -199,6 +208,8 @@ __all__ = [
     "SessionCreationTimeoutError",
     "ShimTarResult",
     "ShimVerificationError",
+    "SiblingRunsRootError",
+    "SiblingRunsRootScanResult",
     "StageItem",
     "StagingVerificationError",
     "TAIPEI_TZ",
@@ -207,12 +218,15 @@ __all__ = [
     "WatchdogExecResult",
     "ZeroCredentialViolationError",
     "_redact_secrets",
+    "add_sibling_runs_root_argument",
     "append_ledger_event",
     "assert_zero_vm_credentials",
+    "build_arg_parser",
     "build_frozen_shim_tar",
     "build_producer_code_tar",
     "check_monthly_cu_budget",
     "classify_outbox_path",
+    "cli_main",
     "compute_allowed_outbox_prefixes_sha256",
     "compute_canonical_request_sha256",
     "compute_env_tree_sha256",
@@ -239,6 +253,7 @@ __all__ = [
     "resolve_monthly_total_cu_cap",
     "resolve_required_oof_models_from_request",
     "resolve_stage_cu_cap",
+    "runner_config_from_args",
     "select_full_fit_resume_artifacts",
     "select_oof_resume_artifacts",
     "should_include_outbox_path",
@@ -246,6 +261,7 @@ __all__ = [
     "sha256_file",
     "stage_budget_pool",
     "to_taipei_year_month",
+    "validate_and_scan_sibling_runs_roots",
     "validate_pinned_venv_python",
     "verify_image_id_matches_lock",
     "write_or_verify_run_json",

@@ -12,7 +12,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ERROR_FALLBACK, WATCHERS, chainCanvas, wideChainElements, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
+import { ERROR_FALLBACK, WATCHERS, chainCanvas, channelStripCanvas, channelStripPivot, wideChainElements, CHAIN_PIVOT, DOTS_PIVOT, laneCanvas, laneSlots, readinessCanvas, readinessPivot, SHORT_LABELS, slowPivot } from './canvas.mjs'
 import { ALERT_KIND, BIGQUERY_DS, C, CF_DS, COOL, STATUS, TONE, GCP_DS, KPI_KEY, N, NO_SOURCE, READINESS_VOCAB, S, STATUS_LABELS_JSONATA, T, dashboard, donut, gauges, gp, grid, hbars, heatmap, kpi, lcd,
   cloudflareGet, cloudflareQuery, lit, marked, querySource, spark, stackedBars, states, statusMappings, table, th } from './lib.mjs'
 import { mockResponses } from './mock.mjs'
@@ -1331,18 +1331,25 @@ function largerText(panel) {
 }
 /** ①'s 要處理: rows shown before the last row counts the rest. */
 const TODO6_ROWS = 8
+/** ①'s trading channel strip height (grid units): one compact row of 5 cards right above the chain. */
+const CHANNEL6_H = 3
 /** ①'s chain height (grid units): four bands of two box rows (wideChainElements). */
 const CHAIN6_H = 22
-/** ① v6, as Wei laid it out on 12/2: what needs doing at the top (要處理 with every row; beside it the numbers in one strip
- * and 資料就緒), then the chain (one phase per band, larger type) and the last two nights. L3 收尾 and 失敗站次 (② has their
- * 14 days), T+5 guard (④ has it) and 耗時 ÷ 平常 (the chain's +Xm tags; ② has its 14 days) are not on ①. */
+/** ① v6, as Wei laid it out on 12/2 (plus #800-C trading channel health strip, 12/21 AQ-8): what needs doing at the top
+ * (要處理 with every row; beside it the numbers in one strip and 資料就緒), then the trading channel health strip, the
+ * chain (one phase per band, larger type) and the last two nights. L3 收尾 and 失敗站次 (② has their 14 days), T+5 guard
+ * (④ has it) and 耗時 ÷ 平常 (the chain's +Xm tags; ② has its 14 days) are not on ①. */
 function today6(q) {
   const [, , chain, todo, readiness] = today(q, TODO6_ROWS)
   const top = tableUnits(TODO6_ROWS)
   const stageName = `($n := $lookup(${SLACK_NAMES}, stage_id); $n ? $n : $lookup(${NAMES}, stage_id))`
+  const channel = channelStripCanvas('交易通道健康', q(TRADING_CHANNEL, { root: channelStripPivot }), 0, top, 24, CHANNEL6_H, {
+    desc: '即時監看 Shioaji 交易通道狀態（券商連線、報價連線、毒化狀態、試撮狀態、五檔新鮮度）；畫面上只列短值，詳細原因與檢查時間請滑鼠停在任一卡片上看 tooltip。'
+      + '非交易時段（台灣時間 08:30–13:30 以外或休市日）不喚醒 proxy，顯示非盤中；尚未設定 proxy 位址與金鑰時顯示未設定。憑證到期倒數不在此列（另卡處理）。',
+  })
   const timeline = states('state-timeline', '最近兩晚各站時間軸', q('/v1/chain/timeline?days=2', { root: `${byChainOrder('rows', 'transition_at')}.{
       'time': transition_at, 'stage': ${stageName}, 'status': to_status }`, columns: [T('time', 'time'), S('stage', 'stage'), S('status', 'status')] }),
-  'stage', 0, top + CHAIN6_H, 24, 14, { mappings: TIMELINE_MAPPINGS, legend: true, timeFrom: '36h', opts: { rowHeight: 0.8, mergeValues: true },
+  'stage', 0, top + CHANNEL6_H + CHAIN6_H, 24, 14, { mappings: TIMELINE_MAPPINGS, legend: true, timeFrom: '36h', opts: { rowHeight: 0.8, mergeValues: true },
     desc: '最近兩個業務日每一站的狀態變化（前一晚完整、今晚進行中），一列一站（順序同流程鏈）：藍＝執行中（藍色那段的長度＝耗時）、深青＝已完成（延續到下一次狀態變化）、紅＝失敗或中止、灰＝未開始。滑鼠停在色帶上看起訖。' })
   // Background-coloured numbers: muted teal when nothing needs doing, amber / red when something does.
   const strip = kpi('現在', [
@@ -1397,8 +1404,8 @@ function today6(q) {
   const cards = largerText(readinessCanvas(readiness.title, readiness.targets[0], READINESS_SLOTS, 12, 3, 12, top - 3, { cols: 5, desc: readiness.description }))
   chain.options.root.elements = wideChainElements(dag, CHAIN6_H)
   chain.description = chain.description.replace('右上圓點＝', '方塊右上圓點＝').replace('由左到右＝先後', '一段一排，由左到右＝先後，下排＝旁支（不擋主線）')
-  Object.assign(chain, { gridPos: gp(0, top, 24, CHAIN6_H) })
-  return [todo, strip, cards, chain, timeline]
+  Object.assign(chain, { gridPos: gp(0, top + CHANNEL6_H, 24, CHAIN6_H) })
+  return [todo, strip, cards, channel, chain, timeline]
 }
 
 /** v6 ②: the deadline-margin grid becomes duration ÷ usual (Wei 11/26: 餘裕看不出資訊), same rows and cells. */
@@ -1449,6 +1456,7 @@ const SERVING = '/v1/models/serving'
 const SIGNAL_BUCKETS = '/v1/models/signal-buckets'
 const GUARD = '/v1/serving-guard'
 const D1_OVERLOADED = '/v1/d1/overloaded'
+const TRADING_CHANNEL = '/v1/trading/channel-health'
 /** Worker routes this checkout serves that prod does not yet: preview6live draws them over mock.mjs (示範資料).
  * Remove a path once the monitoring Worker that serves it is deployed (seal, ledger, serving, serving-guard and d1/overloaded
  * since monitoring ee37596f, 11/28; data-quality/sources since cdc173f6, 11/29). */

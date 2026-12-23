@@ -32,6 +32,10 @@ enabled = true
 #                                    without it /v1/cicd/status reports status=unconfigured (not in REQUIRED_SECRETS)
 #   MONITORING_CONTROLLER_READ_TOKEN optional: dedicated read-only token for controller GET /deploy/consistency
 #                                    (header X-Monitoring-Read-Token); without it jobs/Modal show unreported (not in REQUIRED_SECRETS)
+#   SHIOAJI_PROXY_URL                optional: HTTPS origin of shioaji-proxy for /v1/trading/channel-health;
+#                                    without it (or SHIOAJI_PROXY_SERVICE_TOKEN) reports status=unconfigured (not in REQUIRED_SECRETS)
+#   SHIOAJI_PROXY_SERVICE_TOKEN      optional: bearer token for shioaji-proxy GET /health (matches proxy SERVICE_TOKEN);
+#                                    without it /v1/trading/channel-health reports status=unconfigured (not in REQUIRED_SECRETS)
 # Optional var: CHAIN_ROOT_EXPECTED_BY_TW = "HH:MM" overrides the contract's 18:30 (Taiwan) no-chain-rows deadline.
 
 # Same databases as the main Worker. No migrations_dir: this Worker never applies migrations,

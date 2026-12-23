@@ -1,6 +1,11 @@
 import { METRIC_ROWS_BEFORE_CUTOFF_SQL } from './strategyMetricSnapshots'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import {
+  createLearningReadPacer,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 import { listStrategyEvidenceProfiles } from './strategyEvidenceProfile'
 import { listStrategySpecsForLearning } from './strategyLearning'
 import { buildStrategyFormalMatureCompatibilitySql } from './selectionReferenceEvidence'
@@ -322,20 +327,40 @@ async function canonicalRunIdsBefore(db: D1Database, cutoffDate: string): Promis
   ]))
 }
 
+export type StrategyEvidenceOwnerCalibrationPacingOptions = Omit<
+  LearningReadPacingOptions,
+  'stage' | 'pagePauseMs' | 'assertLease'
+>
+
 export async function loadDateReturns(
   db: D1Database,
   profiles: readonly StrategyEvidenceCalibrationProfile[],
   cutoffDate: string,
   canonicalRunIds: Record<string, string>,
+  options: {
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: StrategyEvidenceOwnerCalibrationPacingOptions
+    pacer?: LearningReadPacer
+  } = {},
 ): Promise<StrategyEvidenceDateReturn[]> {
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'owner_calibration',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
   const output: StrategyEvidenceDateReturn[] = []
-  for (const profile of profiles.filter((row) => row.strategy_status === 'active')) {
-    // The base tables of strategy_evidence_observations_v1, driven from the
-    // profile's matrix cells. Through the VIEW the planner drove from
-    // idx_canonical_selection_outcomes_v1_known and nested-looped the matrix.
-    // Canonical run filtering is applied in TypeScript rather than json_each(?)
-    // so SQLite never scans the date->run virtual table once per matrix hit.
-    const result = await db.prepare(`
+  let completed = false
+  try {
+    for (const profile of profiles.filter((row) => row.strategy_status === 'active')) {
+      // The base tables of strategy_evidence_observations_v1, driven from the
+      // profile's matrix cells. Through the VIEW the planner drove from
+      // idx_canonical_selection_outcomes_v1_known and nested-looped the matrix.
+      // Canonical run filtering is applied in TypeScript rather than json_each(?)
+      // so SQLite never scans the date->run virtual table once per matrix hit.
+      const result = await pacer.runPage(() => db.prepare(`
       SELECT m.signal_date, m.producer_run_id,
              AVG(o.residual_return_net) residual_return_net, COUNT(*) sample_count
         FROM strategy_label_matrix_v4 m INDEXED BY idx_strategy_label_matrix_v4_profile_evidence
@@ -360,31 +385,41 @@ export async function loadDateReturns(
          )
        GROUP BY m.signal_date, m.producer_run_id ORDER BY m.signal_date, m.producer_run_id
     `).bind(
-      profile.strategy_id,
-      profile.strategy_version,
-      profile.primary_horizon_days,
-      cutoffDate,
-      ...FORMAL_MATRIX_COMPATIBILITY.binds,
-    ).all<{ signal_date: string; producer_run_id: string; residual_return_net: number | string; sample_count: number | string }>()
-    for (const row of result.results ?? []) {
-      if (Object.prototype.hasOwnProperty.call(canonicalRunIds, row.signal_date)
-        && canonicalRunIds[row.signal_date] === row.producer_run_id) {
-        output.push({
-          signal_date: row.signal_date,
-          strategy_id: profile.strategy_id,
-          strategy_version: profile.strategy_version,
-          residual_return_net: Number(row.residual_return_net),
-          sample_count: Number(row.sample_count),
-        })
+        profile.strategy_id,
+        profile.strategy_version,
+        profile.primary_horizon_days,
+        cutoffDate,
+        ...FORMAL_MATRIX_COMPATIBILITY.binds,
+      ).all<{ signal_date: string; producer_run_id: string; residual_return_net: number | string; sample_count: number | string }>())
+      for (const row of result.results ?? []) {
+        if (Object.prototype.hasOwnProperty.call(canonicalRunIds, row.signal_date)
+          && canonicalRunIds[row.signal_date] === row.producer_run_id) {
+          output.push({
+            signal_date: row.signal_date,
+            strategy_id: profile.strategy_id,
+            strategy_version: profile.strategy_version,
+            residual_return_net: Number(row.residual_return_net),
+            sample_count: Number(row.sample_count),
+          })
+        }
       }
     }
+    completed = true
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
   return output
 }
 
 export async function refreshStrategyEvidenceOwnerCalibration(
   env: Bindings,
-  input: { knowledgeCutoffDate: string; allowPromotion?: boolean },
+  input: {
+    knowledgeCutoffDate: string
+    allowPromotion?: boolean
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: StrategyEvidenceOwnerCalibrationPacingOptions
+  },
 ): Promise<{ runId: string; result: StrategyEvidenceOwnerCalibrationResult }> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.knowledgeCutoffDate)) {
     throw new Error('invalid_strategy_evidence_owner_calibration_cutoff')
@@ -397,15 +432,29 @@ export async function refreshStrategyEvidenceOwnerCalibration(
     specs.filter((spec) => spec.status !== 'retired'),
     { availableOutcomeHorizonDays: [3, 5, 10] },
   ).filter((profile) => profile.strategy_status === 'active' || profile.strategy_status === 'shadow')
-  const metricQuery = await db.prepare(`${METRIC_ROWS_BEFORE_CUTOFF_SQL}
+  const pacer = createLearningReadPacer({
+    ...input.pacing,
+    stage: 'owner_calibration',
+    pagePauseMs: input.pagePauseMs,
+    assertLease: input.assertLease,
+  })
+  let metricQuery: D1Result<StrategyEvidenceCalibrationMetricRow>
+  let dateReturns: StrategyEvidenceDateReturn[]
+  let readCompleted = false
+  try {
+    metricQuery = await pacer.runPage(() => db.prepare(`${METRIC_ROWS_BEFORE_CUTOFF_SQL}
     SELECT strategy_id, strategy_version, primary_horizon_days, metric_name,
            metric_value, metric_status, outcome_as_of_date, definition_version
       FROM metric_revisions
      WHERE snapshot_rank=1 AND definition_version='strategy-evidence-metrics-v4'
      ORDER BY outcome_as_of_date,strategy_id,strategy_version,metric_name
-  `).bind(input.knowledgeCutoffDate,input.knowledgeCutoffDate).all<StrategyEvidenceCalibrationMetricRow>()
-  const canonical = await canonicalRunIdsBefore(databaseForDataDomain(env, 'ops'), input.knowledgeCutoffDate)
-  const dateReturns = await loadDateReturns(db, profiles, input.knowledgeCutoffDate, canonical)
+  `).bind(input.knowledgeCutoffDate,input.knowledgeCutoffDate).all<StrategyEvidenceCalibrationMetricRow>())
+    const canonical = await canonicalRunIdsBefore(databaseForDataDomain(env, 'ops'), input.knowledgeCutoffDate)
+    dateReturns = await loadDateReturns(db, profiles, input.knowledgeCutoffDate, canonical, { pacer })
+    readCompleted = true
+  } finally {
+    pacer.finish(readCompleted ? 'ok' : 'error')
+  }
   const result = await evaluateStrategyEvidenceOwnerCalibration({
     profiles,
     metricRows: metricQuery.results ?? [],
@@ -473,6 +522,7 @@ export async function refreshStrategyEvidenceOwnerCalibration(
     `).bind(runId, result.artifactChecksum, input.knowledgeCutoffDate))
   }
   if (statements.length > 100) throw new Error('strategy_evidence_owner_calibration_atomic_batch_too_large')
+  await input.assertLease?.()
   await db.batch(statements)
   const readback = await db.prepare(`
     SELECT r.status, r.artifact_checksum, COUNT(a.artifact_id) artifact_count

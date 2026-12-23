@@ -1002,6 +1002,7 @@ export async function runPostVerifyCallbackChain(
     const calibration = await refreshStrategyEvidenceOwnerCalibration(env, {
       knowledgeCutoffDate: ctx.runDate!,
       allowPromotion: productionEligible,
+      assertLease: () => assertChainStageAuthority(ctx, 'strategy-evidence-owner-calibration:read-pacing'),
     })
     stageMs.strategy_evidence_owner_calibration = Date.now() - stageStartedAt
     const evidence=await capturePostVerifyMetricEvidence(env,{task:'strategy-evidence-current',businessDate:ctx.runDate!,

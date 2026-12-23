@@ -105,6 +105,16 @@ ARTIFACT_EXTENSIONS = {
 # N13: a market-conditioner challenger artifact is its base family's artifact type.
 from app.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
 ARTIFACT_EXTENSIONS.update({alias: ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
+# C13 Stage 1 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
+# extensions for tree families while path builders stay unchanged until Stage 2.
+ALLOWED_ARTIFACT_EXTENSIONS: dict[str, frozenset[str]] = {
+    model: frozenset({ext}) for model, ext in ARTIFACT_EXTENSIONS.items()
+}
+ALLOWED_ARTIFACT_EXTENSIONS["LightGBM"] = frozenset({"joblib", "txt"})
+ALLOWED_ARTIFACT_EXTENSIONS["ExtraTrees"] = frozenset({"joblib", "npz"})
+ALLOWED_ARTIFACT_EXTENSIONS.update({
+    alias: ALLOWED_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()
+})
 
 
 class ServingPoolResolutionError(RuntimeError):
@@ -834,10 +844,6 @@ def _folder(model_name: str) -> str:
     return model_name.lower().replace("-", "_")
 
 
-def _default_artifact_path(model_name: str, version: str) -> str:
-    return f"universal/{_folder(model_name)}/{version}.{ARTIFACT_EXTENSIONS.get(model_name, 'joblib')}"
-
-
 def _default_metadata_path(model_name: str, version: str) -> str:
     return f"universal/{_folder(model_name)}/metadata_{version}.json"
 
@@ -865,10 +871,11 @@ def _artifact_block_reason(artifact: dict[str, Any] | None, *, model_name: str, 
         _require_manifest_checksum(artifact.get("checksum"), model_name=model_name)
     except ServingPoolResolutionError:
         return "invalid_artifact_checksum"
-    expected_ext = str(ARTIFACT_EXTENSIONS.get(model_name) or "").strip().lower()
+    allowed_exts = ALLOWED_ARTIFACT_EXTENSIONS.get(model_name)
     actual_ext = artifact_path.rsplit(".", 1)[-1].lower() if "." in artifact_path else ""
-    if expected_ext and actual_ext != expected_ext:
-        return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_ext}"
+    if allowed_exts and actual_ext not in allowed_exts:
+        expected_label = "|".join(sorted(allowed_exts))
+        return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_label}"
     if model_name in SERVABLE_MODELS:
         if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
             return "artifact_candidate_type_not_canonical_oof_release"

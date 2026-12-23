@@ -365,10 +365,28 @@ def test_build_colab_venv_invokes_two_stage_uv_and_writes_env_script(
     # Modal env vars exported during build & written to env script
     for k, v in build_lock.REQUIRED_MODAL_ENV_VARS.items():
         assert recorded[0][1][k] == v
+    # Build-time CYTHON_FORCE_REGEN=1 exported to every uv step (incl. scikit-learn-extra sdist)
+    for _, step_env in recorded:
+        assert step_env["CYTHON_FORCE_REGEN"] == "1"
     env_sh = Path(res["env_script"]).read_text(encoding="utf-8")
     assert 'export PYTHONHASHSEED="42"' in env_sh
     assert 'export CUBLAS_WORKSPACE_CONFIG=":4096:8"' in env_sh
     assert 'export TORCH_FLOAT32_MATMUL_PRECISION="high"' in env_sh
+    assert "CYTHON_FORCE_REGEN" not in env_sh
+
+    # Overrides pre-existing CYTHON_FORCE_REGEN=0 in caller environment
+    monkeypatch.setenv("CYTHON_FORCE_REGEN", "0")
+    recorded.clear()
+    res_override = build_lock.build_colab_venv(
+        venv_dir=venv_dir,
+        lock_path=LOCK_FILE,
+        lock_sha256_path=LOCK_SHA_FILE,
+        uv_bin=str(fake_uv),
+    )
+    assert res_override["ok"] is True
+    assert len(recorded) == 4
+    assert recorded[2][1]["CYTHON_FORCE_REGEN"] == "1"
+    assert "CYTHON_FORCE_REGEN" not in build_lock.REQUIRED_MODAL_ENV_VARS
 
     # Fail-closed before running uv when expected_lock_sha256 mismatches
     recorded.clear()

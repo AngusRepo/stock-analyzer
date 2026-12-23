@@ -312,16 +312,38 @@ _default_writable_prefixes = default_writable_prefixes
 
 
 def _resolve_request_path(staged_dir: Path, run_mode: str, cohort_id: str) -> Path:
+    if run_mode not in {"oof", "full_fit"}:
+        raise ValueError(f"unsupported_run_mode:{run_mode!r}")
     if run_mode == "oof":
         candidates = [
             staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json",
             staged_dir / "oof_request.json",
         ]
-    else:
-        candidates = [
-            staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/full_fit_request.json",
-            staged_dir / "full_fit_request.json",
-        ]
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        raise FileNotFoundError(f"r33_request_json_missing:mode={run_mode}:cohort={cohort_id}")
+
+    ff_dir = staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/full_fit"
+    if ff_dir.is_dir():
+        ff_matches = sorted(
+            p
+            for p in ff_dir.iterdir()
+            if p.is_file() and p.name.endswith(".request.json") and len(p.name) > len(".request.json")
+        )
+        if len(ff_matches) == 1:
+            return ff_matches[0]
+        if len(ff_matches) > 1:
+            raise ValueError(
+                f"r33_request_json_ambiguous:mode={run_mode}:cohort={cohort_id}:"
+                f"matches={[p.name for p in ff_matches]}"
+            )
+
+    candidates = [
+        ff_dir / "full_fit_request.json",
+        staged_dir / f"walk_forward/oof_cohorts/{cohort_id}/full_fit_request.json",
+        staged_dir / "full_fit_request.json",
+    ]
     for cand in candidates:
         if cand.is_file():
             return cand

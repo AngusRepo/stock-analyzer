@@ -348,9 +348,10 @@ async function hasSessionPriceOrVolumeInMarketDb(
 }
 
 /**
- * Card #208 (r1 F2 / SPEC Appendix #4): in EOD mode, prove that the target exchange's closing
- * prices for `sessionDate` have actually been written to `stock_prices` before interpreting a
- * missing row for a candidate symbol as zero price & zero volume.
+ * Card #208 (r1 F2 / SPEC Appendix #4 & r2 suggestion #1): in EOD mode, prove that a strict
+ * majority (>50%) of sampled active stocks on the target exchange have written closing prices
+ * for `sessionDate` in `stock_prices` before interpreting a missing row for a candidate symbol
+ * as zero price & zero volume (prevents partial 50-row batch writes from faking a halt).
  *
  * Uses `idx_prices_date_stock(date, stock_id)` (0 table SCAN).
  */
@@ -359,6 +360,7 @@ async function hasMarketSessionCloseWritten(
   marketDb: D1Database,
   sessionDate: string,
   expectedSource: OfficialHaltSource,
+  excludeStockIds: ReadonlySet<number>,
   memo: Map<OfficialHaltSource, boolean>,
 ): Promise<boolean> {
   const cached = memo.get(expectedSource)
@@ -406,14 +408,15 @@ async function hasMarketSessionCloseWritten(
     }
   }
   if (lastCoreError) throw lastCoreError
-  if (marketStockIds.length === 0) {
+  const eligibleSampleIds = marketStockIds.filter((id) => !excludeStockIds.has(id))
+  if (eligibleSampleIds.length === 0) {
     memo.set(expectedSource, false)
     return false
   }
 
-  const placeholders = marketStockIds.map(() => '?').join(', ')
+  const placeholders = eligibleSampleIds.map(() => '?').join(', ')
   const marketRow = await marketDb.prepare(`
-    SELECT 1 AS present
+    SELECT COUNT(*) AS cnt
       FROM stock_prices
      WHERE date = ?
        AND stock_id IN (${placeholders})
@@ -421,9 +424,10 @@ async function hasMarketSessionCloseWritten(
        AND close > 0
        AND volume IS NOT NULL
        AND volume > 0
-     LIMIT 1
-  `).bind(sessionDate, ...marketStockIds).first<{ present: number }>()
-  const written = Boolean(marketRow?.present)
+  `).bind(sessionDate, ...eligibleSampleIds).first<{ cnt: number }>()
+  const writtenCount = Number(marketRow?.cnt ?? 0)
+  // Strict majority (>50%) of sampled non-halted stocks in this exchange must have session closes.
+  const written = writtenCount * 2 > eligibleSampleIds.length
   memo.set(expectedSource, written)
   return written
 }
@@ -884,6 +888,9 @@ export async function resolveConfirmedHaltedHoldings(
     }
 
     const marketCloseWrittenMemo = new Map<OfficialHaltSource, boolean>()
+    const candidateStockIds = new Set<number>(
+      [...identities.values()].map((ident) => Number(ident.id)).filter((id) => Number.isSafeInteger(id) && id > 0),
+    )
 
     for (const symbol of candidateSymbols) {
       const makeEntry = (
@@ -973,7 +980,14 @@ export async function resolveConfirmedHaltedHoldings(
       // prices for sessionDate have actually been written before treating a missing row as 0 volume.
       if (input.mode === 'eod') {
         try {
-          const closeWritten = await hasMarketSessionCloseWritten(coreDb, marketDb, sessionDate, expectedSource, marketCloseWrittenMemo)
+          const closeWritten = await hasMarketSessionCloseWritten(
+            coreDb,
+            marketDb,
+            sessionDate,
+            expectedSource,
+            candidateStockIds,
+            marketCloseWrittenMemo,
+          )
           if (!closeWritten) {
             // Transient until evening close arrives: do not cache and do not confirm as halted.
             resolvedEntries.set(symbol, makeEntry(null, null, {
@@ -1194,4 +1208,36 @@ export async function recordHaltedHoldingNoOrderEventOnce(
   })
   await env.KV.put(dedupKey, '1', { expirationTtl: HALTED_NO_ORDER_DEDUP_TTL_SECONDS }).catch(() => {})
   return true
+}
+
+/**
+ * Card #208 (r2 F2 & F3 / SPEC Appendix #12 & #13):
+ * Re-evaluate confirmed halted status against `previousSession` (historical `[start_date, end_date]`
+ * without requiring `active = 1`) for stocks that are NOT halted today yet lack a `previousSession`
+ * close because they were still halted yesterday (e.g. resumption day before first live quote or
+ * capital-reduction resumption morning corporate-action calculation).
+ *
+ * Returns valuation-safe `HaltedHoldingRecord` entries ONLY. Callers MUST NOT lock orders or emit
+ * `halted_holding_no_order` from this fallback.
+ */
+export async function resolvePriorSessionHaltedValuationFallback(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  input: {
+    previousSession: string
+    symbols: readonly string[]
+    refreshTradeDate?: string
+  },
+): Promise<Map<string, HaltedHoldingRecord>> {
+  const unique = [...new Set(input.symbols.map((s) => String(s ?? '').trim()).filter(Boolean))]
+  if (unique.length === 0 || !isIsoDate(input.previousSession)) return new Map()
+  const resolved = await resolveConfirmedHaltedHoldings(env, {
+    sessionDate: input.previousSession,
+    symbols: unique,
+    mode: 'eod',
+    reuseIntradayCache: true,
+    refreshIfStale: true,
+    refreshTradeDate: input.refreshTradeDate ?? twToday(),
+    includeInactiveHistorical: true,
+  })
+  return resolved.halted
 }

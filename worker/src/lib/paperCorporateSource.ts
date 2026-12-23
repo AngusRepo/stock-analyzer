@@ -5,6 +5,12 @@ import { paperExecutionNow, scopedPaperAccountId } from './paperExecutionScope'
 import { validateCorporateSnapshot, type CorporateActionSnapshot } from './paperCorporateActions'
 import { readCorporateCashDiscoveryDates } from './paperCorporateOpeningBasis'
 
+/**
+ * Card #208 (r2 F1 / SPEC Appendix #11): retain daily corporate-action snapshots for 30 days
+ * so post-long-holiday mornings (e.g. Lunar New Year > 7 days) never expire the prior trading day's snapshot.
+ */
+export const CORPORATE_ACTIONS_SNAPSHOT_TTL_SECONDS = 30 * 86400
+
 /** Existing formal account is 1; private accounts consume their sealed source
  * in the host and may never call this publisher or mutate the shared KV key. */
 export async function ensurePaperCorporateSource(env: Bindings, sessionDate: string): Promise<void> {
@@ -50,6 +56,6 @@ export async function ensurePaperCorporateSource(env: Bindings, sessionDate: str
     throw new Error('paper_corporate_source_receipt_coverage_missing')
   }
   const raw = JSON.stringify(receipt.snapshot)
-  await env.KV.put(key, raw, { expirationTtl: 7 * 86400 })
+  await env.KV.put(key, raw, { expirationTtl: CORPORATE_ACTIONS_SNAPSHOT_TTL_SECONDS })
   if (await env.KV.get(key) !== raw) throw new Error('paper_corporate_source_publish_not_visible')
 }

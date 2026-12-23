@@ -92,6 +92,7 @@ import { loadTradingRestrictionBuckets } from './tradingRestrictions'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
+  resolvePriorSessionHaltedValuationFallback,
   type HaltedHoldingBlocker,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
@@ -1071,6 +1072,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   for (const [symbol, record] of posHaltedResolution.halted) {
     posFallbackPriceMap.set(symbol, record.last_close)
+  }
+  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the stock is no longer halted
+  // today (premarket set end_date=previousSession, active=0), has no live quote yet, and has no
+  // previousSession close because it was halted yesterday, re-evaluate against previousSession
+  // for VALUATION ONLY (never lock orders or emit halted_holding_no_order on a resumed stock).
+  const resumeFallbackCandidates = quoteMissingPosSymbols.filter(
+    (symbol: string) =>
+      !posFallbackPriceMap.has(symbol)
+      && !posHaltedResolution.halted.has(symbol)
+      && !posHaltedResolution.confirmedHaltSymbols.has(symbol)
+      && !posHaltedBlockedSymbols.has(symbol),
+  )
+  if (resumeFallbackCandidates.length > 0) {
+    const priorHaltedMarks = await resolvePriorSessionHaltedValuationFallback(env, {
+      previousSession,
+      symbols: resumeFallbackCandidates,
+      refreshTradeDate: today,
+    })
+    for (const [symbol, record] of priorHaltedMarks) {
+      posFallbackPriceMap.set(symbol, record.last_close)
+    }
   }
   if (posHaltedResolution.halted.size > 0) {
     await Promise.all([...posHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {

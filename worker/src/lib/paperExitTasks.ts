@@ -17,7 +17,7 @@ import {
   getPrevTradingDay,
   isDayTradeAllowed,
 } from './paperMarketData'
-import { batchGetAtrByDomain } from './paperMarketDomainData'
+import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { loadPreviousMarketCloseBySymbols } from './stockIdentityMarketBridge'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
@@ -55,6 +55,7 @@ import { assessOr15VwapHolding } from './or15VwapHolding'
 import {
   recordHaltedHoldingNoOrderEventOnce,
   resolveConfirmedHaltedHoldings,
+  resolvePriorSessionHaltedValuationFallback,
   type HaltedHoldingRecord,
 } from './haltedHoldings'
 
@@ -885,8 +886,26 @@ export async function runEODExit(env: Bindings): Promise<void> {
   for (const [symbol, record] of eodHaltedMap) {
     eodEffectivePriceMap.set(symbol, record.last_close)
   }
-  const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
+  // Card #208 (r2 F2 / SPEC Appendix #12): resume-day unquoted holding valuation fallback (valuation ONLY, not locked).
+  const eodResumeCandidates = missingEodQuoteSymbols.filter(
+    (symbol: string) => !eodEffectivePriceMap.has(symbol) && !eodHaltedRes.confirmedHaltSymbols.has(symbol),
+  )
+  if (eodResumeCandidates.length > 0) {
+    const eodPrevCloses = await batchGetClosingPricesByDomain(env, eodResumeCandidates, prevDay).catch(() => new Map<string, number>())
+    const eodNoPrevClose = eodResumeCandidates.filter((symbol: string) => !eodPrevCloses.has(symbol))
+    if (eodNoPrevClose.length > 0) {
+      const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+        previousSession: prevDay,
+        symbols: eodNoPrevClose,
+        refreshTradeDate: eodToday,
+      })
+      for (const [symbol, record] of priorHalted) {
+        eodEffectivePriceMap.set(symbol, record.last_close)
+      }
+    }
+  }
+  const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
 
   let eodDeRiskPlan: PortfolioDeRiskPlan | null = null
@@ -1324,6 +1343,27 @@ export async function pollIntradayStopLoss(
   const effectivePriceMap = new Map<string, number>()
   for (const [symbol, quote] of quoteMap) effectivePriceMap.set(symbol, Number(quote.last))
   for (const [symbol, record] of confirmedHaltedMap) effectivePriceMap.set(symbol, record.last_close)
+  // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the holding has no live quote yet
+  // and no previous-session close because it was halted yesterday, mark at prior halted last close
+  // for VALUATION / P9 ONLY (do NOT add to confirmedHaltedSymbols or emit halted_holding_no_order).
+  const resumeValuationCandidates = missingQuotePositions
+    .map((pos: any) => String(pos.symbol))
+    .filter((symbol) => !effectivePriceMap.has(symbol) && !intradayHaltedResult.confirmedHaltSymbols.has(symbol))
+  if (resumeValuationCandidates.length > 0) {
+    const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, intradayToday)
+    const prevCloses = await batchGetClosingPricesByDomain(env, resumeValuationCandidates, prevTradingDay).catch(() => new Map<string, number>())
+    const noPrevCloseSymbols = resumeValuationCandidates.filter((symbol) => !prevCloses.has(symbol))
+    if (noPrevCloseSymbols.length > 0) {
+      const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+        previousSession: prevTradingDay,
+        symbols: noPrevCloseSymbols,
+        refreshTradeDate: intradayToday,
+      })
+      for (const [symbol, record] of priorHalted) {
+        effectivePriceMap.set(symbol, record.last_close)
+      }
+    }
+  }
   const recordMissingHoldingQuote = async (pos: any): Promise<void> => {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
     const recent = await paperDomainDatabase(env).prepare(`
@@ -1363,7 +1403,7 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
-  if (quoteMap.size === 0 && confirmedHaltedSymbols.size === 0) {
+  if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }

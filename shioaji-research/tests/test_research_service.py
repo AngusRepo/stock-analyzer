@@ -189,6 +189,101 @@ def test_warmup_endpoint_requires_auth_and_a_completed_previous_session(monkeypa
     assert exc.value.status_code == 400
 
 
+def test_atr_warmup_blocks_1_legacy_snapshot_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(research, "SERVICE_TOKEN", "test-token")
+    payload = {
+        "ts": ["2026-10-06T13:19:30+08:00", "2026-10-06T13:23:10+08:00", "2026-10-06T13:24:20+08:00"],
+        "close": [122.0, 121.5, 121.5],
+        "volume": [1, 1, 7],
+    }
+    monkeypatch.setattr(research, "api", FakeApi())
+    monkeypatch.setattr(research, "connected", True)
+    monkeypatch.setattr(research, "_query_warmup_ticks", lambda symbol, date: payload)
+
+    body = research.atr_warmup_endpoint("3004", "2026-10-06", authorization="Bearer test-token")
+    assert set(body.keys()) == {"status", "symbol", "date", "source", "completed_only", "count", "data"}
+    assert "blocks" not in body
+    assert body["status"] == "ok"
+    assert body["symbol"] == "3004"
+    assert body["date"] == "2026-10-06"
+    assert body["source"] == "shioaji_ticks_atr_warmup_v1"
+    assert body["completed_only"] is True
+    assert body["count"] == 6
+    assert len(body["data"]) == 6
+    assert body["data"][0]["ts"] == "2026-10-06T13:20:00+08:00"
+    assert body["data"][-1]["ts"] == "2026-10-06T13:25:00+08:00"
+
+
+def test_atr_warmup_blocks_4_returns_21_rows_with_seed_forward_fill_and_simtrade_exclusion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(research, "SERVICE_TOKEN", "test-token")
+    payload = {
+        "ts": [
+            "2026-10-06T12:58:00+08:00",  # real seed trade before 13:04
+            "2026-10-06T13:03:00+08:00",  # simtrade must be ignored
+            "2026-10-06T13:05:10+08:00",  # block 1 (13:05-13:09)
+            "2026-10-06T13:11:30+08:00",  # block 2 (13:10-13:14)
+            "2026-10-06T13:19:45+08:00",  # block 3 (13:15-13:19)
+            "2026-10-06T13:24:15+08:00",  # block 4 (13:20-13:24)
+            "2026-10-06T13:30:00+08:00",  # closing auction excluded
+        ],
+        "close": [100.0, 999.0, 102.0, 101.0, 103.5, 104.0, 500.0],
+        "volume": [5, 50, 2, 3, 4, 6, 1000],
+        "simtrade": [0, 1, 0, 0, 0, 0, 0],
+    }
+    monkeypatch.setattr(research, "api", FakeApi())
+    monkeypatch.setattr(research, "connected", True)
+    monkeypatch.setattr(research, "_query_warmup_ticks", lambda symbol, date: payload)
+
+    body = research.atr_warmup_endpoint("3004", "2026-10-06", blocks=4, authorization="Bearer test-token")
+    assert body["status"] == "ok"
+    assert body["source"] == "shioaji_ticks_atr_warmup_v1"
+    assert body["completed_only"] is True
+    assert body["blocks"] == 4
+    assert body["count"] == 21
+    rows = body["data"]
+    assert len(rows) == 21
+    assert rows[0]["ts"] == "2026-10-06T13:05:00+08:00"  # end-label for 13:04 start
+    assert rows[-1]["ts"] == "2026-10-06T13:25:00+08:00"  # end-label for 13:24 start
+    # 13:04 minute forward-filled from 12:58 seed (100.0), ignoring 13:03 simtrade (999.0)
+    assert rows[0]["close"] == 100.0 and rows[0]["volume"] == 0.0
+    # 13:05 has real trade 102.0; 13:06..13:10 forward-fill 102.0 with volume 0
+    assert rows[1]["close"] == 102.0 and rows[1]["volume"] == 2.0
+    assert all(rows[i]["close"] == 102.0 and rows[i]["volume"] == 0.0 for i in range(2, 7))
+    # 13:11 has 101.0, 13:19 has 103.5, 13:24 has 104.0; auction 500.0 never leaks
+    assert rows[7]["close"] == 101.0 and rows[7]["volume"] == 3.0
+    assert rows[15]["close"] == 103.5 and rows[15]["volume"] == 4.0
+    assert rows[20]["close"] == 104.0 and rows[20]["volume"] == 6.0
+    assert max(r["high"] for r in rows) == 104.0
+
+
+@pytest.mark.parametrize("blocks,expected_count,first_ts", [
+    (2, 11, "2026-10-06T13:15:00+08:00"),
+    (3, 16, "2026-10-06T13:10:00+08:00"),
+])
+def test_atr_warmup_intermediate_block_counts(blocks: int, expected_count: int, first_ts: str) -> None:
+    rows = research.warmup_bars_from_ticks({
+        "ts": ["2026-10-06T13:00:00+08:00"],
+        "close": [50.0],
+        "volume": [10],
+    }, "2026-10-06", blocks=blocks)
+    assert len(rows) == expected_count
+    assert rows[0]["ts"] == first_ts
+    assert rows[-1]["ts"] == "2026-10-06T13:25:00+08:00"
+
+
+@pytest.mark.parametrize("bad_blocks", [0, -1, 5, 99, True])
+def test_atr_warmup_rejects_out_of_range_blocks_with_400(monkeypatch: pytest.MonkeyPatch, bad_blocks: int) -> None:
+    monkeypatch.setattr(research, "SERVICE_TOKEN", "test-token")
+    with pytest.raises(HTTPException) as exc:
+        research.atr_warmup_endpoint("3004", "2026-10-06", blocks=bad_blocks, authorization="Bearer test-token")
+    assert exc.value.status_code == 400
+    with pytest.raises(HTTPException) as exc2:
+        research.warmup_bars_from_ticks({"ts": [], "close": [], "volume": []}, "2026-10-06", blocks=bad_blocks)
+    assert exc2.value.status_code == 400
+
+
 class ShioajiConnectionError(Exception):
     """Same class name as the SDK error raised after a broker-side session reset."""
 

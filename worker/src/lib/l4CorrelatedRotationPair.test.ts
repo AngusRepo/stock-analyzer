@@ -6,10 +6,15 @@ import { readDomainSchema } from './domainSchemaReplay.testSupport'
 import { hmmLineage } from './hmmLifecycle'
 import { L4_ACCEPTANCE_CHECKS, L4_FEATURE_SCHEMA } from './l4ReleaseEvidence'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
-import { l4TargetExecutionDecision, storeL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { l4TargetExecutionDecision, storeL4PortfolioPlan, validateL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { flushL4Replans } from './l4Replan'
-import { checkL4RotationGate } from './l4RotationGate'
-import { correlationHoldingSymbolsForRotationGate, isPeerBoundFullExitForBuy, isPeerScheduledFullExit } from './l4CorrelatedExitGuard'
+import { checkL4RotationGate, pooledRotationAllocation } from './l4RotationGate'
+import {
+  correlationHoldingSymbolsForRotationGate,
+  evaluateCorrelatedFullExitTrigger,
+  isPeerBoundFullExitForBuy,
+  isPeerScheduledFullExit,
+} from './l4CorrelatedExitGuard'
 import { buildMarketRegimeState } from './marketRegimeState'
 import { persistDailyReview, sealDailyReview } from './paperDailyPlan'
 import { readL4ExecutionPlan } from './paperDailyPlanRuntime'
@@ -487,6 +492,8 @@ type IntradayScenarioMode =
   | 'd3_other_leg_bound'
   | 'd1_many_to_one'
   | 'd2_sell_larger_than_correlated_buy'
+  | 'd2_202_shares_with_1216'
+  | 'd2_many_to_1_equal_split'
 
 async function run1223IntradayScenario(mode: IntradayScenarioMode) {
   const f = l4NativeFixture()
@@ -560,18 +567,20 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
   f.sqls.market.exec(`INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at) VALUES('${signalDate}','market-regime-factor-packet-v1',10,'green','[]','{}','{}','{}','{}','{}','${signalDate}T14:00:00Z')`)
   f.seedRiskQuality(signalDate)
 
-  f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,sector) VALUES(1,'3045','台灣大','TWSE','通信網路'),(2,'2412','中華電','TWSE','通信網路'),(3,'2880','華南金','TWSE','金融保險'),(4,'0050','台灣50','TWSE','ETF'),(5,'4904','遠傳','TWSE','資訊服務')")
+  f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,sector) VALUES(1,'3045','台灣大','TWSE','通信網路'),(2,'2412','中華電','TWSE','通信網路'),(3,'2880','華南金','TWSE','金融保險'),(4,'0050','台灣50','TWSE','ETF'),(5,'4904','遠傳','TWSE','資訊服務'),(6,'1216','統一','TWSE','食品工業')")
   const dates = build1223Dates(62)
-  const priceRows = makeCorrelatedSeries(['3045', '2412', '2880', '4904'], dates, BASE_RETURNS.slice(0, dates.length - 1), {
+  const priceRows = makeCorrelatedSeries(['3045', '2412', '2880', '4904', '1216'], dates, BASE_RETURNS.slice(0, dates.length - 1), {
     '3045': 1.0,
     '2412': 0.95, // corr >= 0.70 with 3045
     '4904': 0.92, // corr >= 0.70 with 3045
     '2880': -0.8,
+    '1216': -0.7,
   })
-  const idBySym: Record<string, number> = { '3045': 1, '2412': 2, '2880': 3, '4904': 5 }
+  const idBySym: Record<string, number> = { '3045': 1, '2412': 2, '2880': 3, '4904': 5, '1216': 6 }
   // Scale each symbol's entire series cleanly so its final signalDate close matches its nominal price
   // without introducing an artificial last-day return cliff that distorts 60-day Pearson correlation.
-  const targetLastClose: Record<string, number> = { '3045': 112, '2412': 120, '4904': 90, '2880': 25 }
+  const px2412Nominal = mode === 'd2_202_shares_with_1216' ? 450 : 120
+  const targetLastClose: Record<string, number> = { '3045': 112, '2412': px2412Nominal, '4904': 90, '2880': 25, '1216': 80 }
   const rawLastClose: Record<string, number> = {}
   for (const row of priceRows) {
     if (row.date === signalDate) rawLastClose[row.symbol] = row.close
@@ -589,17 +598,24 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
   const nav = 952_130
   const isD1 = mode === 'd1_many_to_one'
   const isD2 = mode === 'd2_sell_larger_than_correlated_buy'
-  const shares2412 = isD2 ? 950 : 300
-  const shares4904 = isD1 ? 300 : 0
-  const posVal = shares2412 * 120 + shares4904 * 90
+  const isD2_202 = mode === 'd2_202_shares_with_1216'
+  const isD2ManyTo1 = mode === 'd2_many_to_1_equal_split'
+  const shares2412 = isD2 ? 950 : isD2_202 ? 202 : isD2ManyTo1 ? 500 : 300
+  const shares4904 = isD1 ? 300 : isD2ManyTo1 ? 667 : 0
+  const shares1216 = isD2_202 ? 400 : 0
+  const posVal = shares2412 * px2412Nominal + shares4904 * 90 + shares1216 * 80
   const cash = nav - posVal
 
   f.sqls.paper.exec(`UPDATE paper_accounts SET cash=${cash},initial_cash=${nav} WHERE id=1`)
   f.sqls.paper.prepare(`INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price)
-    VALUES(1,'2412','中華電',?,120,'2026-12-10',120)`).run(shares2412)
+    VALUES(1,'2412','中華電',?,?,'2026-12-10',?)`).run(shares2412, px2412Nominal, px2412Nominal)
   if (shares4904 > 0) {
     f.sqls.paper.prepare(`INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price)
       VALUES(1,'4904','遠傳',?,90,'2026-12-10',90)`).run(shares4904)
+  }
+  if (shares1216 > 0) {
+    f.sqls.paper.prepare(`INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price)
+      VALUES(1,'1216','統一',?,80,'2026-12-10',80)`).run(shares1216)
   }
   f.sqls.paper.exec(`INSERT INTO paper_daily_snapshots(account_id,date,cash,positions_value,total_value,pnl,pnl_pct) VALUES(1,'${signalDate}',${cash},${posVal},${nav},0,0)`)
 
@@ -718,6 +734,145 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
       proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 3 },
       opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
     })
+  } else if (isD2_202) {
+    // SPEC Appendix D2: 2412 holds 202 shares @ 450 (~90.9k > 3045 5% ~47.6k), plus uncorrelated incumbent 1216 (400 @ 80 = 32k).
+    // 2412 binds 3045:[0, cap3045] + 2880:[0, spill2412]; 1216 binds 2880:[spill2412, spill2412 + need1216] (disjoint, D5).
+    const w2412 = (shares2412 * px2412Nominal) / nav
+    const w1216 = (shares1216 * 80) / nav
+    const need2412 = shares2412 * px2412Nominal * (1 - 0.004425) / (1 + 0.001425)
+    const need1216 = shares1216 * 80 * (1 - 0.004425) / (1 + 0.001425)
+    const cap3045 = 0.05 * nav
+    const spill2412 = need2412 - cap3045
+    envelope = makeSignedPlan({
+      schema_version: 'l4-portfolio-plan-v1',
+      owner: 'l4_distribution',
+      account_id: 1,
+      signal_date: signalDate,
+      parent_plan_id: null,
+      model_checksum: modelChecksum,
+      policy_identity: policyIdentity,
+      l3_identity: l3,
+      nav_at_decision: nav,
+      account_anchor: {
+        order_watermark: 0,
+        cash,
+        positions: [{ symbol: '2412', shares: shares2412 }, { symbol: '1216', shares: shares1216 }],
+        settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+      },
+      weights: { '1216': 0, '2412': 0, '2880': 0.10, '3045': 0.05 },
+      targets: {
+        '1216': { weight: 0, current_weight: w1216, locked: false, expected_return_gross: 0.003 },
+        '2412': { weight: 0, current_weight: w2412, locked: false, expected_return_gross: 0.004 },
+        '2880': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.030 },
+        '3045': { weight: 0.05, current_weight: 0, locked: false, expected_return_gross: 0.022 },
+      },
+      constraints: {
+        exposure_cap: 0.80,
+        name_cap: 0.25,
+        min_weight: 0.03,
+        max_positions: 5,
+        excluded_pairs: [['2412', '3045']],
+      },
+      sealed_execution: {
+        schema_version: 'l4-sealed-execution-v1',
+        rotation_mode: 'selected_ready_or_filled',
+        expiry: 'retain_until_next_seal',
+        exit_rules: {
+          '2412': {
+            mode: 'selected_ready_or_filled',
+            reason: 'positive_incumbent_conditional_rotation',
+            expiry: 'retain_until_next_seal',
+            release: 'proportional_v1',
+            credits: [
+              { symbol: '3045', credit_start: 0, credit_end: cap3045 },
+              { symbol: '2880', credit_start: 0, credit_end: spill2412 },
+            ],
+          },
+          '1216': {
+            mode: 'selected_ready_or_filled',
+            reason: 'positive_incumbent_conditional_rotation',
+            expiry: 'retain_until_next_seal',
+            release: 'proportional_v1',
+            credits: [
+              { symbol: '2880', credit_start: spill2412, credit_end: spill2412 + need1216 },
+            ],
+          },
+        },
+      },
+      proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 4 },
+      opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    })
+  } else if (isD2ManyTo1) {
+    // SPEC Appendix D1 + D2: 2412 (500 @ 120 = 60k) + 4904 (667 @ 90 = 60.03k), both target 0 & correlated with 3045 (5% = 47.6k).
+    // Equal-split on 3045 ([0, half] and [half, cap3045]) + disjoint spill into unbuyable 2880 (10% = 95.2k).
+    const w2412 = (shares2412 * 120) / nav
+    const w4904 = (shares4904 * 90) / nav
+    const need2412 = shares2412 * 120 * (1 - 0.004425) / (1 + 0.001425)
+    const need4904 = shares4904 * 90 * (1 - 0.004425) / (1 + 0.001425)
+    const cap3045 = 0.05 * nav
+    const half3045 = cap3045 / 2
+    const spill2412 = need2412 - half3045
+    const spill4904 = need4904 - half3045
+    envelope = makeSignedPlan({
+      schema_version: 'l4-portfolio-plan-v1',
+      owner: 'l4_distribution',
+      account_id: 1,
+      signal_date: signalDate,
+      parent_plan_id: null,
+      model_checksum: modelChecksum,
+      policy_identity: policyIdentity,
+      l3_identity: l3,
+      nav_at_decision: nav,
+      account_anchor: {
+        order_watermark: 0,
+        cash,
+        positions: [{ symbol: '2412', shares: shares2412 }, { symbol: '4904', shares: shares4904 }],
+        settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 },
+      },
+      weights: { '2412': 0, '4904': 0, '2880': 0.10, '3045': 0.05 },
+      targets: {
+        '2412': { weight: 0, current_weight: w2412, locked: false, expected_return_gross: 0.004 },
+        '4904': { weight: 0, current_weight: w4904, locked: false, expected_return_gross: 0.005 },
+        '2880': { weight: 0.10, current_weight: 0, locked: false, expected_return_gross: 0.030 },
+        '3045': { weight: 0.05, current_weight: 0, locked: false, expected_return_gross: 0.022 },
+      },
+      constraints: {
+        exposure_cap: 0.80,
+        name_cap: 0.25,
+        min_weight: 0.03,
+        max_positions: 5,
+        excluded_pairs: [['2412', '3045'], ['4904', '3045']],
+      },
+      sealed_execution: {
+        schema_version: 'l4-sealed-execution-v1',
+        rotation_mode: 'selected_ready_or_filled',
+        expiry: 'retain_until_next_seal',
+        exit_rules: {
+          '2412': {
+            mode: 'selected_ready_or_filled',
+            reason: 'positive_incumbent_conditional_rotation',
+            expiry: 'retain_until_next_seal',
+            release: 'proportional_v1',
+            credits: [
+              { symbol: '3045', credit_start: 0, credit_end: half3045 },
+              { symbol: '2880', credit_start: 0, credit_end: spill2412 },
+            ],
+          },
+          '4904': {
+            mode: 'selected_ready_or_filled',
+            reason: 'positive_incumbent_conditional_rotation',
+            expiry: 'retain_until_next_seal',
+            release: 'proportional_v1',
+            credits: [
+              { symbol: '3045', credit_start: half3045, credit_end: cap3045 },
+              { symbol: '2880', credit_start: spill2412, credit_end: spill2412 + spill4904 },
+            ],
+          },
+        },
+      },
+      proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 4 },
+      opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+    })
   } else {
     envelope = make1223Plan({
       bind2412To: mode === 'd3_other_leg_bound' ? '2880' : '3045',
@@ -747,7 +902,7 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
     }
   }
 
-  const bidDepthBySym: Record<string, number> = { '2412': 10_000, '4904': 10_000 }
+  const bidDepthBySym: Record<string, number> = { '2412': 10_000, '4904': 10_000, '1216': 10_000 }
   const makeQuote = (symbol: string, px: number, odd: boolean) => {
     const time = new Date(f.ports.nowMs).toISOString()
     const bidVol = Object.hasOwn(bidDepthBySym, symbol) ? bidDepthBySym[symbol] : (odd ? 10_000 : 100)
@@ -778,7 +933,7 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
       ask_volumes: Array(5).fill(odd ? 10_000 : 100),
     }
   }
-  const pxFor = (sym: string) => (sym === '3045' ? 113 : sym === '2412' ? 120 : sym === '4904' ? 90 : sym === '2880' ? 25.5 : 100)
+  const pxFor = (sym: string) => (sym === '3045' ? 113 : sym === '2412' ? px2412Nominal : sym === '4904' ? 90 : sym === '2880' ? 25.5 : sym === '1216' ? 80 : 100)
   const openMs = Date.parse(`${tradeDate}T09:00:00+08:00`)
 
   f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -789,19 +944,20 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
       return Response.json({
         data: {
           '3045': makeQuote('3045', 113, odd),
-          '2412': makeQuote('2412', 120, odd),
+          '2412': makeQuote('2412', px2412Nominal, odd),
           '4904': makeQuote('4904', 90, odd),
           '2880': makeQuote('2880', 25.5, odd),
+          '1216': makeQuote('1216', 80, odd),
           '0050': makeQuote('0050', 100, odd),
         },
       })
     }
     if (url.includes('/orderbook/')) {
-      const sym = url.includes('2412') ? '2412' : url.includes('4904') ? '4904' : url.includes('2880') ? '2880' : '3045'
+      const sym = url.includes('2412') ? '2412' : url.includes('4904') ? '4904' : url.includes('2880') ? '2880' : url.includes('1216') ? '1216' : '3045'
       return Response.json({ data: makeQuote(sym, pxFor(sym), odd) })
     }
     if (url.includes('/snapshot/')) {
-      const sym = url.includes('2412') ? '2412' : url.includes('4904') ? '4904' : url.includes('2880') ? '2880' : '3045'
+      const sym = url.includes('2412') ? '2412' : url.includes('4904') ? '4904' : url.includes('2880') ? '2880' : url.includes('1216') ? '1216' : '3045'
       return Response.json({ data: makeQuote(sym, pxFor(sym), odd) })
     }
     if (url.includes('/l5-market-data')) {
@@ -1090,28 +1246,186 @@ test('SPEC Appendix D1 (F1): many-to-1 correlated exits (2412 + 4904 -> 3045) br
   }
 })
 
-test('SPEC Appendix D2 (F2) repro baseline: 2412 (950 shares) > correlated 3045 (5%) with 2880 unbuyable across 6 ticks (awaiting Wei AQ (a) vs (b))', async () => {
-  // TODO(Card #916 D2): Wei AQ pending on option (a) vs (b).
-  // Once Wei decides, implement D2 and flip these assertions to verify the chosen option:
-  //   - Option (a): 2412 exits all 950 shares when 3045 is ready, then 3045 buys.
-  //   - Option (b): 2412 sells 0 shares while 2880 is unbuyable (no partial sell), 3045 buys 0 shares.
-  const { f } = await run1223IntradayScenario('d2_sell_larger_than_correlated_buy')
-  try {
-    for (let tick = 0; tick < 6; tick += 1) {
-      if (tick > 0) f.ports.nowMs += 60_000
-      await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+test('SPEC Appendix D2 (Wei AQ option a — 「一次賣完留現金」): unit trigger + live runIntradayCheck (202 shares + no D5 credit reuse + 1 sell order, 950 shares F2, and many-to-1 equal-split)', async () => {
+  // 0. Pure unit tests for evaluateCorrelatedFullExitTrigger
+  const basePlan = make1223Plan({ bind2412To: '3045', target2412: 0 }).plan
+  const splitCredits = [
+    { symbol: '3045', credit_start: 0, credit_end: 47_600 },
+    { symbol: '2880', credit_start: 0, credit_end: 66_000 },
+  ]
+  const now = 1_000_000
+  // Correlated leg 3045 ready (even 1-share rounding below credit_end: 47,573 >= 30,000) -> triggers full exit!
+  const hit = evaluateCorrelatedFullExitTrigger({
+    plan: basePlan,
+    symbol: '2412',
+    credits: splitCredits,
+    evidence: {
+      '3045': { grossCredit: 0, preparedGross: 47_573, validUntilMs: now + 60_000 },
+      '2880': { grossCredit: 0, preparedGross: 0 },
+    },
+    nowMs: now,
+    minPositionValue: 30_000,
+  })
+  assert.equal(hit.triggered, true)
+  assert.equal(hit.confirmedOnly, false)
+  assert.equal(hit.validUntilMs, now + 60_000)
+  assert.deepEqual(hit.readySymbols, ['3045'])
+
+  // Uncorrelated leg 2880 ready, correlated leg 3045 NOT ready -> does NOT trigger D2
+  const uncorrOnly = evaluateCorrelatedFullExitTrigger({
+    plan: basePlan,
+    symbol: '2412',
+    credits: splitCredits,
+    evidence: {
+      '3045': { grossCredit: 0, preparedGross: 0 },
+      '2880': { grossCredit: 0, preparedGross: 66_000, validUntilMs: now + 60_000 },
+    },
+    nowMs: now,
+    minPositionValue: 30_000,
+  })
+  assert.equal(uncorrOnly.triggered, false)
+
+  // Tiny 1-share depth (< minPositionValue and < slice) -> does NOT trigger D2
+  const tinyDepth = evaluateCorrelatedFullExitTrigger({
+    plan: basePlan,
+    symbol: '2412',
+    credits: splitCredits,
+    evidence: {
+      '3045': { grossCredit: 0, preparedGross: 113, validUntilMs: now + 60_000 },
+      '2880': { grossCredit: 0, preparedGross: 0 },
+    },
+    nowMs: now,
+    minPositionValue: 30_000,
+  })
+  assert.equal(tinyDepth.triggered, false)
+
+  // Expired validUntilMs -> does NOT trigger D2
+  const expired = evaluateCorrelatedFullExitTrigger({
+    plan: basePlan,
+    symbol: '2412',
+    credits: splitCredits,
+    evidence: {
+      '3045': { grossCredit: 0, preparedGross: 47_600, validUntilMs: now },
+      '2880': { grossCredit: 0, preparedGross: 0 },
+    },
+    nowMs: now,
+    minPositionValue: 30_000,
+  })
+  assert.equal(expired.triggered, false)
+
+  // Non-zero target on 2412 -> does NOT trigger D2
+  const nonZeroPlan = make1223Plan({ bind2412To: '3045', target2412: 0.03 }).plan
+  const nonZero = evaluateCorrelatedFullExitTrigger({
+    plan: nonZeroPlan,
+    symbol: '2412',
+    credits: splitCredits,
+    evidence: {
+      '3045': { grossCredit: 0, preparedGross: 47_600, validUntilMs: now + 60_000 },
+      '2880': { grossCredit: 0, preparedGross: 0 },
+    },
+    nowMs: now,
+    minPositionValue: 30_000,
+  })
+  assert.equal(nonZero.triggered, false)
+
+  // 1. Live runIntradayCheck — 202 shares sold all at once, excess NOT reused as credit for 1216 (D5), no 2nd sell order!
+  {
+    const { f, plan } = await run1223IntradayScenario('d2_202_shares_with_1216')
+    try {
+      // Strict D5 contract validation on the sealed plan (0 credit overlap across 2412 and 1216).
+      assert.doesNotThrow(() => validateL4PortfolioPlan(plan))
+      const initialCash = Number((f.sqls.paper.prepare('SELECT cash FROM paper_accounts WHERE id=1').get() as any).cash)
+
+      for (let tick = 0; tick < 6; tick += 1) {
+        if (tick > 0) f.ports.nowMs += 60_000
+        await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+      }
+
+      const sellOrders2412 = f.sqls.paper.prepare(
+        "SELECT shares, price FROM paper_orders WHERE symbol='2412' AND side='sell' ORDER BY id",
+      ).all() as Array<{ shares: number; price: number }>
+      const rem2412 = Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2412'").get() as any)?.shares ?? 0)
+      const buyOrders3045 = f.sqls.paper.prepare(
+        "SELECT shares, price FROM paper_orders WHERE symbol='3045' AND side='buy' ORDER BY id",
+      ).all() as Array<{ shares: number; price: number }>
+      const sellOrders1216 = f.sqls.paper.prepare(
+        "SELECT shares FROM paper_orders WHERE symbol='1216' AND side='sell'",
+      ).all() as Array<{ shares: number }>
+      const rem1216 = Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='1216'").get() as any)?.shares ?? 0)
+      const finalCash = Number((f.sqls.paper.prepare('SELECT cash FROM paper_accounts WHERE id=1').get() as any).cash)
+      const unsettledSell = Number((f.sqls.paper.prepare("SELECT COALESCE(SUM(amount),0) s FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='sell'").get() as any).s)
+      const unsettledBuy = Number((f.sqls.paper.prepare("SELECT COALESCE(SUM(amount),0) s FROM paper_settlements WHERE account_id=1 AND settled=0 AND side='buy'").get() as any).s)
+      const netCashAfterT2 = finalCash + unsettledSell - unsettledBuy
+
+      // (a) All 202 shares sold in ONE single sell order; NO second sell order across all 6 ticks!
+      assert.equal(sellOrders2412.length, 1, `2412 must place exactly 1 sell order all day, got ${sellOrders2412.length}`)
+      assert.equal(sellOrders2412[0].shares, 202, `2412 must sell all 202 shares in one shot, got ${sellOrders2412[0].shares}`)
+      assert.equal(rem2412, 0, '2412 must have 0 remaining shares')
+      // (b) 3045 buys cleanly once 2412 is at 0 shares; excess proceeds stay cash (T+2 net cash > initial + 30k)!
+      assert.ok(buyOrders3045.length >= 1 && buyOrders3045[0].shares > 0, '3045 must buy after 2412 exits all 202 shares')
+      assert.ok(netCashAfterT2 > initialCash + 30_000, `excess proceeds must stay cash (initial=${initialCash}, netAfterT2=${netCashAfterT2})`)
+      // (c) Excess amount from 2412 is NOT reused as credit for another leg (D5):
+      //     uncorrelated 1216 (bound to unbuyable 2880 after 2412's reserved slice) sells 0 shares,
+      //     and pooledRotationAllocation assigns 0 pooled credit to 1216 after 3045's fill.
+      assert.equal(sellOrders1216.length, 0, '1216 must NOT receive credit from 2412 excess cash while 2880 is unbuyable')
+      assert.equal(rem1216, 400, '1216 holding must remain untouched at 400 shares')
+      const filled3045Gross = buyOrders3045.reduce((sum, o) => sum + o.shares * o.price, 0)
+      const pooledAfter = pooledRotationAllocation(plan, plan.sealed_execution!.exit_rules, { '3045': filled3045Gross, '2880': 0 })
+      assert.equal(pooledAfter['1216']?.pooledAmount ?? 0, 0, '1216 must get 0 pooled credit from 3045 fill / 2412 excess')
+      assert.equal(Number((f.sqls.paper.prepare('SELECT COUNT(*) n FROM l4_replan_outbox_v1').get() as any).n), 0)
+    } finally {
+      f.close()
     }
-    const rem2412 = Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2412'").get() as any)?.shares ?? 0)
-    const sold2412 = (f.sqls.paper.prepare("SELECT shares FROM paper_orders WHERE symbol='2412' AND side='sell'").all() as Array<{ shares: number }>)
-      .reduce((acc, r) => acc + r.shares, 0)
-    const buys3045 = Number((f.sqls.paper.prepare("SELECT COUNT(*) n FROM paper_orders WHERE symbol='3045' AND side='buy'").get() as any).n)
-    // Pre-decision baseline repro: proportional_v1 releases ~42% of 2412 (~398 shares) and stops with ~552 shares left;
-    // 3045 remains blocked by 2412's remaining shares and buys 0 shares (waits via position_correlation_waiting_exit).
-    assert.ok(sold2412 > 0 && sold2412 < 950, `expected partial sell of 2412 in D2 repro, got sold=${sold2412}`)
-    assert.equal(rem2412, 950 - sold2412)
-    assert.equal(buys3045, 0, '3045 must not buy while 2412 still holds remaining shares')
-    assert.equal(Number((f.sqls.paper.prepare('SELECT COUNT(*) n FROM l4_replan_outbox_v1').get() as any).n), 0)
-  } finally {
-    f.close()
+  }
+
+  // 2. Live runIntradayCheck — F2 950-share scenario: all 950 shares sold in 1 order, 3045 buys, no 2nd sell order!
+  {
+    const { f } = await run1223IntradayScenario('d2_sell_larger_than_correlated_buy')
+    try {
+      for (let tick = 0; tick < 6; tick += 1) {
+        if (tick > 0) f.ports.nowMs += 60_000
+        await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+      }
+      const sellOrders2412 = f.sqls.paper.prepare(
+        "SELECT shares FROM paper_orders WHERE symbol='2412' AND side='sell' ORDER BY id",
+      ).all() as Array<{ shares: number }>
+      const rem2412 = Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2412'").get() as any)?.shares ?? 0)
+      const buys3045 = f.sqls.paper.prepare(
+        "SELECT shares FROM paper_orders WHERE symbol='3045' AND side='buy'",
+      ).all() as Array<{ shares: number }>
+      assert.equal(sellOrders2412.length, 1, '2412 must place exactly 1 sell order all day')
+      assert.equal(sellOrders2412[0].shares, 950, '2412 must sell all 950 shares in one shot')
+      assert.equal(rem2412, 0)
+      assert.ok(buys3045.length >= 1 && buys3045[0].shares > 0, '3045 must buy after 2412 sells all 950 shares')
+      assert.equal(Number((f.sqls.paper.prepare('SELECT COUNT(*) n FROM l4_replan_outbox_v1').get() as any).n), 0)
+    } finally {
+      f.close()
+    }
+  }
+
+  // 3. Live runIntradayCheck — F1 + F2 many-to-1 equal-split (2412 500sh + 4904 667sh > 3045 5%, spilling to unbuyable 2880):
+  //    BOTH 2412 and 4904 exit 100% in 1 order each, then 3045 buys cleanly, excess stays cash!
+  {
+    const { f, plan } = await run1223IntradayScenario('d2_many_to_1_equal_split')
+    try {
+      assert.doesNotThrow(() => validateL4PortfolioPlan(plan))
+      for (let tick = 0; tick < 6; tick += 1) {
+        if (tick > 0) f.ports.nowMs += 60_000
+        await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+      }
+      const sells2412 = f.sqls.paper.prepare("SELECT shares FROM paper_orders WHERE symbol='2412' AND side='sell'").all() as Array<{ shares: number }>
+      const sells4904 = f.sqls.paper.prepare("SELECT shares FROM paper_orders WHERE symbol='4904' AND side='sell'").all() as Array<{ shares: number }>
+      const buys3045 = f.sqls.paper.prepare("SELECT shares FROM paper_orders WHERE symbol='3045' AND side='buy'").all() as Array<{ shares: number }>
+      assert.equal(sells2412.length, 1, '2412 must place exactly 1 sell order all day')
+      assert.equal(sells2412[0].shares, 500, '2412 must sell all 500 shares in one shot')
+      assert.equal(sells4904.length, 1, '4904 must place exactly 1 sell order all day')
+      assert.equal(sells4904[0].shares, 667, '4904 must sell all 667 shares in one shot')
+      assert.equal(Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='2412'").get() as any)?.shares ?? 0), 0)
+      assert.equal(Number((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE symbol='4904'").get() as any)?.shares ?? 0), 0)
+      assert.ok(buys3045.length >= 1 && buys3045[0].shares > 0, '3045 must buy once both 2412 and 4904 exit completely')
+      assert.equal(Number((f.sqls.paper.prepare('SELECT COUNT(*) n FROM l4_replan_outbox_v1').get() as any).n), 0)
+    } finally {
+      f.close()
+    }
   }
 })

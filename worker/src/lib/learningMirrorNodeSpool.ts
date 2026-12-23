@@ -28,8 +28,10 @@ import * as path from 'node:path'
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import {
+  applyMarkerBudgetClient,
   createEmptyLearningMirrorMetrics,
   createLearningMirrorD1,
+  D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
   LearningMirrorRecorder,
   utf8ByteLength,
   writeOpsOutboxRecord,
@@ -54,6 +56,7 @@ export interface NodeSpoolMirrorSinkOptions {
   kv?: KVNamespace | null
   atomicCheckpointDir?: string | null
   maxSpoolBytes?: number
+  markerTimeoutMs?: number
   now?: () => number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
@@ -110,12 +113,17 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   const logger = options.logger ?? console
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   const now = options.now ?? Date.now
+  const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
 
+  // SPEC 12/23 補二 #4 / CR r4 F3: dedicated 1-attempt, 0-retry, 0-429-sleep REST clients
+  // bounded by a single 15s total deadline across ops D1 + KV fallback for ALL node markers
+  // (including `inflight`, `d1_commit_unknown`, `budget`, `ddl_seen`, `unmirrored_context`).
   const outboxOpts: OpsOutboxWriterOptions = {
-    opsDb: options.opsDb ?? null,
-    kv: options.kv ?? null,
+    opsDb: applyMarkerBudgetClient(options.opsDb ?? null, markerTimeoutMs),
+    kv: applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs),
     hmacKey: null, // Node child never holds PG_MIRROR_HMAC_KEY (SPEC §3.6, §10-3).
     fallbackContextTables: effectiveJobTables,
+    totalTimeoutMs: markerTimeoutMs,
     now,
     logger,
     metrics,
@@ -392,6 +400,7 @@ export interface WithNodeSpoolLearningMirrorOptions {
   spoolPath?: string | null
   atomicCheckpointDir?: string | null
   maxSpoolBytes?: number
+  markerTimeoutMs?: number
   now?: () => number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
@@ -438,6 +447,7 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
     kv: baseEnv.KV ?? null,
     atomicCheckpointDir,
     maxSpoolBytes: options.maxSpoolBytes,
+    markerTimeoutMs: options.markerTimeoutMs,
     now: options.now,
     logger: options.logger,
     metrics,
@@ -450,6 +460,7 @@ export async function withNodeSpoolLearningMirror<TEnv extends LearningMirrorEnv
     source: options.source,
     sink,
     contextTables: options.jobTables,
+    markerTimeoutMs: options.markerTimeoutMs,
     logger: options.logger,
     metrics,
   })

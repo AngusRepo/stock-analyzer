@@ -13,6 +13,7 @@
  */
 
 import type { Bindings } from '../types'
+import d1CommitOutcomeRulesJson from '../../../scripts/cloudsql/d1_commit_outcome_rules.json'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import {
   NODE_ATOMIC_LEARNING_WRITE_TABLES,
@@ -406,122 +407,279 @@ function resolveEffectiveMarkerTables(
   return allowEmpty ? [] : ['__unknown_learning__']
 }
 
-// ── D1 write error outcome classifier (SPEC 12/23 補「D1 結果不明」) ──────────
+// ── D1 write error outcome classifier (SPEC 12/23 補 & 補二, shared JSON) ────
 
 export type D1WriteErrorOutcome = 'deterministic_rejected' | 'commit_unknown'
 
-const UNKNOWN_OUTCOME_ERROR_RE = new RegExp(
-  [
-    // HTTP 5xx / 408
-    '\\bhttp\\s*(?:5\\d\\d|408)\\b',
-    '\\bstatus(?:\\s*code)?\\s*[:=]?\\s*(?:5\\d\\d|408)\\b',
-    // Timeouts & aborts
-    '\\b(?:timed?\\s*out|timeout|etimedout|aborted|aborterror|deadline\\s+exceeded)\\b',
-    // Network / dropped connections
-    '\\b(?:fetch\\s+failed|network\\s*error|econnreset|econnrefused|econnclosed|epipe|ehostunreach|enotfound|enetunreach|und_err_[a-z0-9_]+|premature\\s+close|broken\\s+pipe)\\b',
-    '\\b(?:socket\\s*(?:hang\\s*up|closed|error)|connection\\s*(?:reset|closed|refused|dropped|lost|aborted|broken))\\b',
-    // Unparseable / malformed / gateway responses
-    '\\b(?:unexpected\\s+token|unexpected\\s+end\\s+of\\s+json|invalid\\s+json|json\\.?parse|malformed\\s+response|bad\\s+gateway|service\\s+unavailable|gateway\\s+timeout)\\b',
-    // D1 overload / internal / transient failures
-    '\\b(?:d1_internal_error|d1_overloaded|d1_timeout|overloaded|internal\\s+error|temporarily\\s+unavailable|starting\\s+up|reset\\s+because\\s+its\\s+code\\s+was\\s+updated|cannot\\s+be\\s+resolved|7429|7502)\\b',
-  ].join('|'),
-  'i',
-)
+export interface D1CommitOutcomeRules {
+  schema_version: number
+  marker_policy: {
+    max_attempts: number
+    max_total_timeout_seconds: number
+    error_class: string
+    kind: string
+  }
+  unknown_substrings: readonly string[]
+  unknown_d1_error_codes: readonly number[]
+  capacity_substrings: readonly string[]
+  preflight_prefixes: readonly string[]
+  definite_http_statuses: readonly number[]
+  http_400_requires_concrete_sql_or_capacity: boolean
+  unknown_http_statuses: readonly number[]
+  definite_sql_substrings: readonly string[]
+  forbidden_definite_substrings: readonly string[]
+}
 
-const DETERMINISTIC_NON_COMMIT_ERROR_RE = new RegExp(
-  [
-    // SQLite / D1 deterministic SQL, schema, constraint, type, or misuse rejections
-    '\\bSQLITE_(?:CONSTRAINT|ERROR|MISMATCH|ABORT|READONLY|MISUSE|RANGE|TOOBIG|SCHEMA|AUTH|FORMAT|NOTADB|CORRUPT)\\b',
-    '\\bD1_(?:CONSTRAINT_FAILED|TYPE_ERROR|COLUMN_NOTFOUND)\\b',
-    '\\b(?:UNIQUE|NOT\\s+NULL|FOREIGN\\s+KEY|CHECK|PRIMARY\\s+KEY)\\s+constraint\\s+failed\\b',
-    '\\bconstraint\\s+failed\\b',
-    '\\bsyntax\\s+error\\b',
-    '\\bno\\s+such\\s+(?:table|column|index|function|trigger|view)\\b',
-    '\\bhas\\s+no\\s+column\\s+named\\b',
-    '\\btable\\s+\\S+\\s+has\\s+\\d+\\s+columns\\s+but\\s+\\d+\\s+values\\b',
-    '\\b(?:ambiguous|duplicate)\\s+column\\s+name\\b',
-    '\\btable\\s+\\S+\\s+already\\s+exists\\b',
-    '\\bdatatype\\s+mismatch\\b',
-    '\\bwrong\\s+number\\s+of\\s+arguments\\b',
-    '\\battempt\\s+to\\s+write\\s+a\\s+readonly\\s+database\\b',
-    '\\btoo\\s+many\\s+(?:sql\\s+variables|terms\\s+in\\s+compound\\s+select|columns)\\b',
-    '\\b(?:string\\s+or\\s+blob\\s+too\\s+big|statement\\s+too\\s+long|bind\\s+or\\s+column\\s+index\\s+out\\s+of\\s+range)\\b',
-    // D1 capacity / storage full rejections (SPEC 12/23: confirmed non-commit)
-    '\\bSQLITE_FULL\\b',
-    '\\bD1_STORAGE_LIMIT\\b',
-    '\\b(?:database|disk)\\s+(?:or\\s+disk\\s+)?is\\s+full\\b',
-    '\\b(?:exceeded\\s+maximum\\s+(?:db|database)\\s+size|maximum\\s+(?:db|database)\\s+size\\s+exceeded|database\\s+size\\s+limit|storage\\s+limit\\s+exceeded|storage\\s+quota\\s+exceeded|maximum\\s+storage\\s+limit)\\b',
-  ].join('|'),
+/** Single-owner shared rules loaded from `scripts/cloudsql/d1_commit_outcome_rules.json` (Card #925 / F4). */
+export const D1_COMMIT_OUTCOME_RULES: D1CommitOutcomeRules = {
+  schema_version: d1CommitOutcomeRulesJson.schema_version,
+  marker_policy: { ...d1CommitOutcomeRulesJson.marker_policy },
+  unknown_substrings: d1CommitOutcomeRulesJson.unknown_substrings.map((s) => s.toLowerCase()),
+  unknown_d1_error_codes: [...d1CommitOutcomeRulesJson.unknown_d1_error_codes],
+  capacity_substrings: d1CommitOutcomeRulesJson.capacity_substrings.map((s) => s.toLowerCase()),
+  preflight_prefixes: d1CommitOutcomeRulesJson.preflight_prefixes.map((s) => s.toLowerCase()),
+  definite_http_statuses: [...d1CommitOutcomeRulesJson.definite_http_statuses],
+  http_400_requires_concrete_sql_or_capacity: d1CommitOutcomeRulesJson.http_400_requires_concrete_sql_or_capacity,
+  unknown_http_statuses: [...d1CommitOutcomeRulesJson.unknown_http_statuses],
+  definite_sql_substrings: d1CommitOutcomeRulesJson.definite_sql_substrings.map((s) => s.toLowerCase()),
+  forbidden_definite_substrings: d1CommitOutcomeRulesJson.forbidden_definite_substrings.map((s) => s.toLowerCase()),
+}
+
+/** SPEC 12/23 補二 #4: single total cap across ops D1 + KV fallback marker write (15 s). */
+export const D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS =
+  Math.max(1, Number(D1_COMMIT_OUTCOME_RULES.marker_policy.max_total_timeout_seconds || 15)) * 1000
+
+const DEFINITE_HTTP_STATUS_SET = new Set<number>(D1_COMMIT_OUTCOME_RULES.definite_http_statuses)
+const UNKNOWN_D1_ERROR_CODE_RE = new RegExp(
+  `['"]?code['"]?\\s*[:=]\\s*(?:${D1_COMMIT_OUTCOME_RULES.unknown_d1_error_codes.join('|')})\\b`,
   'i',
 )
+const D1_HTTP_STATUS_MSG_RE = /\bD1(?:\s+REST)?\s+HTTP\s+(\d{3})\s*:\s*([\s\S]*)$/i
+const D1_UNSUCCESSFUL_MSG_RE = /\bD1\s+(?:REST|raw\s+query)\s+unsuccessful\s*:\s*([\s\S]*)$/i
+const TRANSPORT_ERROR_CODES = new Set([
+  'ETIMEDOUT',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNCLOSED',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENOTFOUND',
+  'ENETUNREACH',
+])
 
 /**
- * Classify a D1 learning-write error per SPEC appendix `12/23 補「D1 結果不明」`:
- * - Returns `'deterministic_rejected'` ONLY when D1 responded and explicitly reported
- *   a SQL error or capacity/storage full error (certain the write did NOT commit).
- * - Returns `'commit_unknown'` for connection drops, timeouts, HTTP 5xx, unparseable
- *   responses, D1 overload/internal errors, or ANY ambiguous/unclassified error
- *   (fail-safe rule #3: "分不清是哪一類時，當成結果不明").
+ * Classify a D1 write error message + optional HTTP status using the exact shared rule table
+ * (`scripts/cloudsql/d1_commit_outcome_rules.json`) and fixed classification order
+ * (SPEC 12/23 補二 #7, 1:1 parity with `ml-controller/pg_mirror/hook.py:classify_d1_error_message`).
+ */
+export function classifyD1ErrorMessage(options: {
+  message: string
+  httpStatus?: number | null
+  priorAttemptUnknown?: boolean
+}): D1WriteErrorOutcome {
+  if (options.priorAttemptUnknown === true) return 'commit_unknown'
+
+  const text = options.message ?? ''
+  const lowered = text.toLowerCase()
+  const strippedLower = lowered.trim()
+
+  // 1. Unknown list ALWAYS checked BEFORE definite SQL / capacity / HTTP status (SPEC 補二 #7).
+  for (const sub of D1_COMMIT_OUTCOME_RULES.unknown_substrings) {
+    if (lowered.includes(sub)) return 'commit_unknown'
+  }
+  if (UNKNOWN_D1_ERROR_CODE_RE.test(text)) return 'commit_unknown'
+
+  // 2. Explicit D1 storage capacity exhaustion (even wrapped in HTTP 500) -> definite no-commit.
+  for (const sub of D1_COMMIT_OUTCOME_RULES.capacity_substrings) {
+    if (lowered.includes(sub)) return 'deterministic_rejected'
+  }
+
+  // 3. Local pre-flight errors before any HTTP request left the process -> definite no-commit.
+  for (const prefix of D1_COMMIT_OUTCOME_RULES.preflight_prefixes) {
+    if (strippedLower.startsWith(prefix)) return 'deterministic_rejected'
+  }
+
+  const hasConcreteSqlError = (): boolean => {
+    for (const sub of D1_COMMIT_OUTCOME_RULES.definite_sql_substrings) {
+      if (lowered.includes(sub)) return true
+    }
+    return false
+  }
+
+  // 4. HTTP status rules.
+  const httpStatus = options.httpStatus
+  if (httpStatus !== null && httpStatus !== undefined) {
+    if (DEFINITE_HTTP_STATUS_SET.has(httpStatus)) return 'deterministic_rejected'
+    if (httpStatus === 400) {
+      return hasConcreteSqlError() ? 'deterministic_rejected' : 'commit_unknown'
+    }
+    if (httpStatus !== 200) return 'commit_unknown'
+  }
+
+  // 5. Concrete SQL error (for status null/undefined or 200).
+  if (hasConcreteSqlError()) return 'deterministic_rejected'
+
+  // 6. SPEC 12/23 rule #3: when uncertain, treat as unknown outcome.
+  return 'commit_unknown'
+}
+
+function collectErrorCauseChain(error: unknown): unknown[] {
+  const chain: unknown[] = []
+  const seen = new Set<unknown>()
+  let cur: unknown = error
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
+    if (seen.has(cur)) break
+    seen.add(cur)
+    chain.push(cur)
+    if (typeof cur === 'object') {
+      cur = (cur as Record<string, unknown>).cause
+    } else {
+      break
+    }
+  }
+  return chain
+}
+
+/**
+ * Classify a D1 learning-write error per SPEC appendices `12/23 補` & `12/23 補二`:
+ * 1. `d1PriorAttemptUnknown` (from `fetchWithRetry` / `RestD1Database.batch` chunking) wins unconditionally.
+ * 2. Transport / timeout / `SyntaxError` / socket error codes -> `'commit_unknown'`.
+ * 3. Shared `unknown_substrings` & `unknown_d1_error_codes` across explicit cause chain win BEFORE definite rules.
+ * 4. Structured HTTP / D1 unsuccessful / plain messages evaluated via `classifyD1ErrorMessage`.
+ * 5. Ambiguous / unrecognized errors default to `'commit_unknown'`.
  *
  * Diagnostic text is inspected strictly in memory and NEVER logged (S-F).
  */
 export function classifyD1WriteErrorOutcome(error: unknown): D1WriteErrorOutcome {
   if (error === null || error === undefined) return 'commit_unknown'
+  const chain = collectErrorCauseChain(error)
 
-  const parts: string[] = []
-  const seen = new Set<unknown>()
-  let cur: unknown = error
-
-  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
-    if (seen.has(cur)) break
-    seen.add(cur)
-
-    if (typeof cur === 'string') {
-      parts.push(cur)
-      break
+  // 1. CR r4 F1 / S2: any prior retried attempt or prior committed batch chunk with unknown outcome wins.
+  for (const item of chain) {
+    if (typeof item === 'object' && item !== null) {
+      const rec = item as Record<string, unknown>
+      if (rec.d1PriorAttemptUnknown === true || rec.d1_prior_attempt_unknown === true) {
+        return 'commit_unknown'
+      }
     }
+  }
 
-    if (cur instanceof SyntaxError) return 'commit_unknown'
-
-    if (typeof cur === 'object') {
-      const rec = cur as Record<string, unknown>
+  // 2. Explicit transport / timeout / JSON parse exceptions are always unknown outcome.
+  for (const item of chain) {
+    if (item instanceof SyntaxError) return 'commit_unknown'
+    if (typeof item === 'object' && item !== null) {
+      const rec = item as Record<string, unknown>
       const name = typeof rec.name === 'string' ? rec.name : ''
       if (name === 'SyntaxError' || name === 'AbortError' || name === 'TimeoutError') {
         return 'commit_unknown'
       }
-      const status =
-        typeof rec.status === 'number'
-          ? rec.status
-          : typeof rec.statusCode === 'number'
-            ? rec.statusCode
-            : null
-      if (status !== null && (status >= 500 || status === 408)) {
+      const code = typeof rec.code === 'string' ? rec.code.toUpperCase() : ''
+      if (code && (TRANSPORT_ERROR_CODES.has(code) || code.startsWith('UND_ERR_'))) {
         return 'commit_unknown'
       }
-      if (name) parts.push(name)
-      if (typeof rec.code === 'string' || typeof rec.code === 'number') {
-        parts.push(String(rec.code))
-      }
-      if (typeof rec.message === 'string') parts.push(rec.message)
-      cur = rec.cause
-      continue
     }
-
-    parts.push(String(cur))
-    break
   }
 
-  const combined = parts.join(' ').trim()
-  if (!combined) return 'commit_unknown'
+  // 3. SPEC 補二 #7: unknown substrings / D1 unknown codes across entire explicit cause chain win first.
+  for (const item of chain) {
+    const msg =
+      typeof item === 'string'
+        ? item
+        : typeof item === 'object' && item !== null && typeof (item as Record<string, unknown>).message === 'string'
+          ? String((item as Record<string, unknown>).message)
+          : String(item)
+    const lowered = msg.toLowerCase()
+    for (const sub of D1_COMMIT_OUTCOME_RULES.unknown_substrings) {
+      if (lowered.includes(sub)) return 'commit_unknown'
+    }
+    if (UNKNOWN_D1_ERROR_CODE_RE.test(msg)) return 'commit_unknown'
+  }
 
-  // Unknown-outcome / transport / HTTP 5xx / timeout / overload always wins over body heuristics.
-  if (UNKNOWN_OUTCOME_ERROR_RE.test(combined)) return 'commit_unknown'
+  // 4. Evaluate structured HTTP / D1 unsuccessful / direct messages against shared rule table.
+  for (const item of chain) {
+    const rec = typeof item === 'object' && item !== null ? (item as Record<string, unknown>) : null
+    const msg =
+      typeof item === 'string'
+        ? item
+        : rec && typeof rec.message === 'string'
+          ? rec.message
+          : String(item)
+    const explicitStatus =
+      rec && typeof rec.status === 'number'
+        ? rec.status
+        : rec && typeof rec.statusCode === 'number'
+          ? rec.statusCode
+          : null
 
-  // Confirmed non-commit only on explicit SQL or D1 capacity/storage full errors.
-  if (DETERMINISTIC_NON_COMMIT_ERROR_RE.test(combined)) return 'deterministic_rejected'
+    const mHttp = D1_HTTP_STATUS_MSG_RE.exec(msg)
+    if (mHttp) {
+      return classifyD1ErrorMessage({
+        message: mHttp[2],
+        httpStatus: Number(mHttp[1]),
+        priorAttemptUnknown: false,
+      })
+    }
+    const mUnsuc = D1_UNSUCCESSFUL_MSG_RE.exec(msg)
+    if (mUnsuc) {
+      return classifyD1ErrorMessage({
+        message: mUnsuc[1],
+        httpStatus: explicitStatus ?? 200,
+        priorAttemptUnknown: false,
+      })
+    }
+    if (explicitStatus !== null) {
+      return classifyD1ErrorMessage({
+        message: msg,
+        httpStatus: explicitStatus,
+        priorAttemptUnknown: false,
+      })
+    }
+    if (
+      classifyD1ErrorMessage({
+        message: msg,
+        httpStatus: null,
+        priorAttemptUnknown: false,
+      }) === 'deterministic_rejected'
+    ) {
+      return 'deterministic_rejected'
+    }
+  }
 
-  // SPEC 12/23 rule #3: when unsure, treat as unknown outcome.
   return 'commit_unknown'
+}
+
+export async function raceWithMarkerTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const boundedMs = Math.max(1, Math.floor(timeoutMs))
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`pg_mirror_marker_timeout:${label}`)
+      err.name = 'TimeoutError'
+      reject(err)
+    }, boundedMs)
+    if (typeof (timer as { unref?: () => void }).unref === 'function') {
+      ;(timer as { unref: () => void }).unref()
+    }
+  })
+  try {
+    return await Promise.race([promise, timeoutPromise])
+  } finally {
+    if (timer !== null) clearTimeout(timer)
+  }
+}
+
+export function applyMarkerBudgetClient<T>(client: T, timeoutMs: number): T {
+  if (client && typeof client === 'object') {
+    const candidate = client as unknown as { withMarkerBudget?: (ms: number) => T }
+    if (typeof candidate.withMarkerBudget === 'function') {
+      return candidate.withMarkerBudget(timeoutMs)
+    }
+  }
+  return client
 }
 
 // ── Parameter normalization (SPEC §3.3, S1-3 apply.py) ───────────────────────
@@ -716,19 +874,36 @@ export interface OpsOutboxWriterOptions {
   invocationPayloadBytesCounter?: { total: number }
   /** Per-invocation cached global pending payload byte estimate (CR r1 S1). */
   invocationPendingBytesCache?: { fetched: boolean; bytes: number | null }
+  /** Single total deadline across ops D1 + KV fallback (SPEC 12/23 補二 #4 / CR r4 F3). */
+  totalTimeoutMs?: number
 }
 
 async function writeKvLostFallbackMarker(
   kv: KVNamespace | null | undefined,
   tables: readonly string[],
   context: { flushId: string; source: string; errorClass: CanonicalOutboxErrorClass },
-  options: { now?: () => number; logger?: LearningMirrorLogger; metrics?: LearningMirrorMetrics; allowEmptyTables?: boolean },
+  options: {
+    now?: () => number
+    logger?: LearningMirrorLogger
+    metrics?: LearningMirrorMetrics
+    allowEmptyTables?: boolean
+    timeoutMs?: number | null
+  },
 ): Promise<boolean> {
   const logger = options.logger ?? console
   const nowMs = (options.now ?? Date.now)()
   const cleanTables = sanitizePgMirrorTableNames(tables)
   const effectiveTables =
     cleanTables.length > 0 ? cleanTables : options.allowEmptyTables ? [] : ['__unknown_learning__']
+
+  if (options.timeoutMs !== undefined && options.timeoutMs !== null && options.timeoutMs <= 0) {
+    if (options.metrics) options.metrics.kvLostMarkerFailures += 1
+    logger.error(
+      `[pg_mirror] kv_lost_marker_failed flush_id=${context.flushId} source=${context.source} ` +
+      `error_class=${context.errorClass} reason=marker_timeout table_count=${effectiveTables.length}`,
+    )
+    return false
+  }
 
   if (!kv || typeof kv.put !== 'function') {
     if (options.metrics) options.metrics.kvLostMarkerFailures += 1
@@ -742,18 +917,25 @@ async function writeKvLostFallbackMarker(
   const kvKey = buildPgMirrorLostKvKey(utcDateCompact(nowMs))
   const kvVal = serializePgMirrorLostValue(effectiveTables)
   try {
-    await kv.put(kvKey, kvVal, { expirationTtl: PG_MIRROR_LOST_TTL_SECONDS })
+    const putPromise = kv.put(kvKey, kvVal, { expirationTtl: PG_MIRROR_LOST_TTL_SECONDS })
+    if (options.timeoutMs !== undefined && options.timeoutMs !== null) {
+      await raceWithMarkerTimeout(putPromise, options.timeoutMs, 'kv_lost')
+    } else {
+      await putPromise
+    }
     if (options.metrics) options.metrics.kvLostMarkerWrites += 1
     logger.warn(
       `[pg_mirror] kv_lost_marker_written key=${kvKey} flush_id=${context.flushId} ` +
       `source=${context.source} error_class=${context.errorClass} table_count=${effectiveTables.length}`,
     )
     return true
-  } catch {
+  } catch (err) {
     if (options.metrics) options.metrics.kvLostMarkerFailures += 1
+    const reason =
+      err instanceof Error && err.name === 'TimeoutError' ? 'marker_timeout' : 'kv_put_error'
     logger.error(
       `[pg_mirror] kv_lost_marker_failed flush_id=${context.flushId} source=${context.source} ` +
-      `error_class=${context.errorClass} reason=kv_put_error table_count=${effectiveTables.length}`,
+      `error_class=${context.errorClass} reason=${reason} table_count=${effectiveTables.length}`,
     )
     return false
   }
@@ -796,7 +978,13 @@ export async function writeOpsOutboxRecord(
   options: OpsOutboxWriterOptions,
 ): Promise<{ persistedToOutbox: boolean; persistedToKv: boolean; effectiveKind: WriteOutboxInput['kind'] }> {
   const logger = options.logger ?? console
-  const nowMs = (options.now ?? Date.now)()
+  const nowFn = options.now ?? Date.now
+  const nowMs = nowFn()
+  const deadlineMs =
+    options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
+      ? nowMs + options.totalTimeoutMs
+      : null
+  const remainingBudgetMs = (): number | null => (deadlineMs === null ? null : deadlineMs - nowFn())
   const maxPartBytes = options.maxPartBytes ?? OUTBOX_MAX_PART_BYTES
   const maxInvPayloadBytes = options.maxInvocationPayloadBytes ?? OUTBOX_MAX_INVOCATION_PAYLOAD_BYTES
   const globalPendingCapBytes = options.globalPendingCapBytes ?? OUTBOX_GLOBAL_PENDING_CAP_BYTES
@@ -855,48 +1043,68 @@ export async function writeOpsOutboxRecord(
       options.kv,
       effectiveTables,
       { flushId: input.flushId, source: input.source, errorClass: input.errorClass },
-      { now: options.now, logger, metrics: options.metrics, allowEmptyTables: options.allowEmptyTables },
+      {
+        now: options.now,
+        logger,
+        metrics: options.metrics,
+        allowEmptyTables: options.allowEmptyTables,
+        timeoutMs: remainingBudgetMs(),
+      },
     )
     return { persistedToOutbox: false, persistedToKv: kvOk, effectiveKind }
   }
 
   try {
-    const headerStmt = opsDb.prepare(
-      `INSERT OR IGNORE INTO pg_mirror_outbox_v1
-        (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
-         payload_parts, payload_mac, error_class, state, attempts, created_at)
-       VALUES (?, 'learning', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
-    ).bind(
-      input.flushId,
-      input.source,
-      effectiveKind,
-      tablesJson,
-      keysJson,
-      Math.max(0, Math.floor(input.entryCount)),
-      parts.length,
-      payloadMac,
-      input.errorClass,
-      createdAt,
-    )
-
-    if (parts.length > 0 && typeof opsDb.batch === 'function') {
-      const partStmts = parts.map((partText, idx) =>
-        opsDb.prepare(
-          `INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1
-            (flush_id, part_no, payload_text)
-           VALUES (?, ?, ?)`,
-        ).bind(input.flushId, idx, partText),
+    const opsWriteTask = async (): Promise<void> => {
+      const headerStmt = opsDb.prepare(
+        `INSERT OR IGNORE INTO pg_mirror_outbox_v1
+          (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
+           payload_parts, payload_mac, error_class, state, attempts, created_at)
+         VALUES (?, 'learning', ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)`,
+      ).bind(
+        input.flushId,
+        input.source,
+        effectiveKind,
+        tablesJson,
+        keysJson,
+        Math.max(0, Math.floor(input.entryCount)),
+        parts.length,
+        payloadMac,
+        input.errorClass,
+        createdAt,
       )
-      await opsDb.batch([headerStmt, ...partStmts])
-    } else {
-      await headerStmt.run()
-      for (let idx = 0; idx < parts.length; idx += 1) {
-        await opsDb.prepare(
-          `INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1
-            (flush_id, part_no, payload_text)
-           VALUES (?, ?, ?)`,
-        ).bind(input.flushId, idx, parts[idx]).run()
+
+      if (parts.length > 0 && typeof opsDb.batch === 'function') {
+        const partStmts = parts.map((partText, idx) =>
+          opsDb.prepare(
+            `INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1
+              (flush_id, part_no, payload_text)
+             VALUES (?, ?, ?)`,
+          ).bind(input.flushId, idx, partText),
+        )
+        await opsDb.batch([headerStmt, ...partStmts])
+      } else {
+        await headerStmt.run()
+        for (let idx = 0; idx < parts.length; idx += 1) {
+          await opsDb.prepare(
+            `INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1
+              (flush_id, part_no, payload_text)
+             VALUES (?, ?, ?)`,
+          ).bind(input.flushId, idx, parts[idx]).run()
+        }
       }
+    }
+
+    const opsRem = remainingBudgetMs()
+    if (opsRem !== null) {
+      if (opsRem <= 0) {
+        const timeoutErr = new Error('pg_mirror_marker_timeout:ops_d1')
+        timeoutErr.name = 'TimeoutError'
+        throw timeoutErr
+      }
+      await raceWithMarkerTimeout(opsWriteTask(), opsRem, 'ops_d1')
+    } else {
+      await opsWriteTask()
     }
 
     if (options.metrics) {
@@ -904,16 +1112,23 @@ export async function writeOpsOutboxRecord(
       if (effectiveKind === 'table_dirty') options.metrics.outboxTableDirtyWrites += 1
     }
     return { persistedToOutbox: true, persistedToKv: false, effectiveKind }
-  } catch {
+  } catch (err) {
+    const reasonTag = err instanceof Error && err.name === 'TimeoutError' ? ' reason=marker_timeout' : ''
     logger.error(
       `[pg_mirror] outbox_write_failed flush_id=${input.flushId} source=${input.source} ` +
-      `kind=${effectiveKind} error_class=${input.errorClass} table_count=${effectiveTables.length}`,
+      `kind=${effectiveKind} error_class=${input.errorClass}${reasonTag} table_count=${effectiveTables.length}`,
     )
     const kvOk = await writeKvLostFallbackMarker(
       options.kv,
       effectiveTables,
       { flushId: input.flushId, source: input.source, errorClass: input.errorClass },
-      { now: options.now, logger, metrics: options.metrics, allowEmptyTables: options.allowEmptyTables },
+      {
+        now: options.now,
+        logger,
+        metrics: options.metrics,
+        allowEmptyTables: options.allowEmptyTables,
+        timeoutMs: remainingBudgetMs(),
+      },
     )
     return { persistedToOutbox: false, persistedToKv: kvOk, effectiveKind }
   }
@@ -998,6 +1213,7 @@ export interface WorkerHttpMirrorSinkOptions {
   httpTimeoutMs?: number
   retryDelayMs?: number
   invocationBudgetMs?: number
+  markerTimeoutMs?: number
   maxPartBytes?: number
   maxInvocationPayloadBytes?: number
   globalPendingCapBytes?: number
@@ -1039,6 +1255,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   const httpTimeoutMs = options.httpTimeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   const retryDelayMs = options.retryDelayMs ?? DEFAULT_HTTP_RETRY_DELAY_MS
   const invocationBudgetMs = options.invocationBudgetMs ?? DEFAULT_INVOCATION_BUDGET_MS
+  const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
   const now = options.now ?? Date.now
   const sleep = options.sleep ?? defaultSleep
   const logger = options.logger ?? console
@@ -1408,7 +1625,10 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
           errorClass: 'd1_commit_unknown',
           payload: null,
         },
-        outboxWriterOpts,
+        {
+          ...outboxWriterOpts,
+          totalTimeoutMs: markerTimeoutMs,
+        },
       )
       const persisted = res.persistedToOutbox || res.persistedToKv
       logger.error(
@@ -1432,6 +1652,7 @@ export interface LearningMirrorRecorderOptions {
   executionCtx?: Pick<ExecutionContext, 'waitUntil'> | null
   maxBufferEntries?: number
   maxBufferBytes?: number
+  markerTimeoutMs?: number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
 }
@@ -1444,6 +1665,7 @@ export class LearningMirrorRecorder {
   private readonly executionCtx: Pick<ExecutionContext, 'waitUntil'> | null
   private readonly maxBufferEntries: number
   private readonly maxBufferBytes: number
+  private readonly markerTimeoutMs: number
   private readonly logger: LearningMirrorLogger
   readonly metrics: LearningMirrorMetrics
 
@@ -1465,6 +1687,7 @@ export class LearningMirrorRecorder {
     this.executionCtx = options.executionCtx ?? null
     this.maxBufferEntries = Math.max(1, options.maxBufferEntries ?? DEFAULT_BUFFER_MAX_ENTRIES)
     this.maxBufferBytes = Math.max(256, options.maxBufferBytes ?? DEFAULT_BUFFER_MAX_BYTES)
+    this.markerTimeoutMs = Math.max(1, options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS)
     this.logger = options.logger ?? console
     this.metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   }
@@ -1636,10 +1859,15 @@ export class LearningMirrorRecorder {
     }
 
     try {
-      await this.sink.onD1CommitUnknown(tables)
-    } catch {
+      await raceWithMarkerTimeout(
+        this.sink.onD1CommitUnknown(tables),
+        this.markerTimeoutMs,
+        'd1_commit_unknown',
+      )
+    } catch (err) {
+      const reason = err instanceof Error && err.name === 'TimeoutError' ? 'marker_timeout' : 'sink_error'
       this.logger.error(
-        `[pg_mirror] d1_commit_unknown_marker_failed source=${this.source} table_count=${tables.length}`,
+        `[pg_mirror] d1_commit_unknown_marker_failed source=${this.source} reason=${reason} table_count=${tables.length}`,
       )
     }
   }
@@ -1713,11 +1941,35 @@ function extractD1Meta(result: unknown): LearningMirrorD1Meta {
   }
 }
 
-function isD1ResultFailure(result: unknown): { failed: boolean; error: unknown } {
-  if (!result || typeof result !== 'object') return { failed: false, error: undefined }
-  const rec = result as { success?: unknown; error?: unknown }
-  if (rec.success === false) return { failed: true, error: rec.error }
-  return { failed: false, error: undefined }
+function isD1ResultFailure(result: unknown): {
+  failed: boolean
+  error: unknown
+  priorAttemptUnknown: boolean
+} {
+  if (!result || typeof result !== 'object') {
+    return { failed: false, error: undefined, priorAttemptUnknown: false }
+  }
+  const rec = result as {
+    success?: unknown
+    error?: unknown
+    d1PriorAttemptUnknown?: unknown
+    d1_prior_attempt_unknown?: unknown
+  }
+  const priorAttemptUnknown =
+    rec.d1PriorAttemptUnknown === true || rec.d1_prior_attempt_unknown === true
+  if (rec.success === false) {
+    return { failed: true, error: rec.error, priorAttemptUnknown }
+  }
+  return { failed: false, error: undefined, priorAttemptUnknown }
+}
+
+function buildD1ResultFailureError(failure: { error: unknown; priorAttemptUnknown: boolean }): unknown {
+  const base = failure.error ?? 'd1_result_unsuccessful'
+  if (!failure.priorAttemptUnknown) return base
+  if (base && typeof base === 'object') {
+    return Object.assign(Object.create(Object.getPrototypeOf(base)), base, { d1PriorAttemptUnknown: true })
+  }
+  return Object.assign(new Error(String(base)), { d1PriorAttemptUnknown: true })
 }
 
 function wrapPreparedStatement(
@@ -1752,7 +2004,7 @@ function wrapPreparedStatement(
           if (sqlKind !== 'read') {
             const failure = isD1ResultFailure(result)
             if (failure.failed) {
-              await recorder.recordD1WriteError([sql], failure.error ?? 'd1_result_unsuccessful')
+              await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else {
               try {
                 recorder.recordSingle(sql, params, extractD1Meta(result))
@@ -1778,7 +2030,7 @@ function wrapPreparedStatement(
           if (sqlKind !== 'read') {
             const failure = isD1ResultFailure(result)
             if (failure.failed) {
-              await recorder.recordD1WriteError([sql], failure.error ?? 'd1_result_unsuccessful')
+              await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else {
               try {
                 recorder.recordSingle(sql, params, extractD1Meta(result))
@@ -1904,7 +2156,7 @@ async function wrapBatchCall(
       if (failure.failed) {
         if (
           classifyLearningSql(st.sql) !== 'read' &&
-          classifyD1WriteErrorOutcome(failure.error ?? 'd1_result_unsuccessful') === 'commit_unknown'
+          classifyD1WriteErrorOutcome(buildD1ResultFailureError(failure)) === 'commit_unknown'
         ) {
           unknownFailedWriteSqls.push(st.sql)
         }
@@ -2072,6 +2324,7 @@ export interface WorkerLearningMirrorRunOptions {
   httpTimeoutMs?: number
   retryDelayMs?: number
   invocationBudgetMs?: number
+  markerTimeoutMs?: number
   now?: () => number
   sleep?: (ms: number) => Promise<void>
   logger?: LearningMirrorLogger
@@ -2108,6 +2361,7 @@ export async function withWorkerLearningMirror<TEnv extends LearningMirrorEnv, T
     httpTimeoutMs: options.httpTimeoutMs,
     retryDelayMs: options.retryDelayMs,
     invocationBudgetMs: options.invocationBudgetMs,
+    markerTimeoutMs: options.markerTimeoutMs,
     now: options.now,
     sleep: options.sleep,
     logger: options.logger,
@@ -2120,6 +2374,7 @@ export async function withWorkerLearningMirror<TEnv extends LearningMirrorEnv, T
     sink,
     contextTables: WORKER_LEARNING_WRITE_TABLES,
     executionCtx: ctx ?? null,
+    markerTimeoutMs: options.markerTimeoutMs,
     logger: options.logger,
     metrics,
   })
@@ -2145,6 +2400,7 @@ export async function withWorkerLearningMirror<TEnv extends LearningMirrorEnv, T
 export interface AtomicReadOnlyDetectionOptions {
   source?: string
   kv?: KVNamespace | null
+  markerTimeoutMs?: number
   now?: () => number
   logger?: LearningMirrorLogger
   metrics?: LearningMirrorMetrics
@@ -2178,14 +2434,16 @@ export function createAtomicReadOnlyDetectionD1(
   const logger = options.logger ?? console
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   const now = options.now ?? Date.now
+  const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
   const pendingMarkers: Promise<void>[] = []
 
   const outboxOpts: OpsOutboxWriterOptions = {
-    opsDb,
-    kv: options.kv ?? null,
+    opsDb: applyMarkerBudgetClient(opsDb, markerTimeoutMs),
+    kv: applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs),
     hmacKey: null, // Atomic node never holds HMAC key and never writes payloads.
     fallbackContextTables: NODE_ATOMIC_LEARNING_WRITE_TABLES, // SPEC §11-11: S1-0 inventory (atomic = 0 tables)
     allowEmptyTables: true,
+    totalTimeoutMs: markerTimeoutMs,
     now,
     logger,
     metrics,

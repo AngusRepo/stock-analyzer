@@ -2,15 +2,19 @@ import assert from 'node:assert/strict'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
+  classifyD1ErrorMessage,
   classifyD1WriteErrorOutcome,
   classifyLearningSql,
   createAtomicReadOnlyDetectionD1,
   createEmptyLearningMirrorMetrics,
   createLearningMirrorD1,
   createWorkerHttpMirrorSink,
+  D1_COMMIT_OUTCOME_RULES,
+  D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
   extractLearningTableHints,
   LearningMirrorRecorder,
   MirrorCircuitBreaker,
@@ -21,6 +25,11 @@ import {
   type LearningMirrorFlushPayload,
   type LearningMirrorLogger,
 } from './learningMirrorRecorder'
+import {
+  CLOUDFLARE_API_RATE_LIMIT_POLICY,
+  RestD1Database,
+  RestKVNamespace,
+} from '../node-runner/cloudflareRestBindings'
 import {
   createNodeSpoolMirrorSink,
   NODE_SPOOL_MAX_BYTES,
@@ -256,7 +265,7 @@ function createFakeLearningD1(options: { onEvent?: (ev: string) => void } = {}) 
     calls.push({ op, sql, params: [...params], ...(extra !== undefined ? { arg: extra } : {}) })
     options.onEvent?.(`learning_d1:${op}:${sql.trim().split(/\s+/)[0].toUpperCase()}`)
     if (sql.includes('TRIGGER_D1_ERROR')) {
-      throw new Error('D1_CONSTRAINT_FAILED: unique violation')
+      throw new Error('D1_ERROR: UNIQUE constraint failed: predictions.symbol: SQLITE_CONSTRAINT')
     }
     const isWrite = classifyLearningSql(sql) !== 'read'
     const rowId = isWrite ? ++nextRowId : 0
@@ -2011,4 +2020,738 @@ test('SPEC 12/23: node-runner spool sink writes d1_commit_unknown on D1 timeout/
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+// ── 15. CR r4 F2 + F4 + S4: Shared JSON rules & 47-case cross-end parity ─────
+
+test('CR r4 F2/F4/S4: Worker classifier matches scripts/cloudsql/d1_commit_outcome_rules.json 100% across all 47 cases', () => {
+  const rulesPath = new URL('../../../scripts/cloudsql/d1_commit_outcome_rules.json', import.meta.url)
+  const rawJson = JSON.parse(fs.readFileSync(rulesPath, 'utf8')) as {
+    schema_version: number
+    marker_policy: {
+      max_attempts: number
+      max_total_timeout_seconds: number
+      error_class: string
+      kind: string
+    }
+    unknown_substrings: string[]
+    unknown_d1_error_codes: number[]
+    capacity_substrings: string[]
+    preflight_prefixes: string[]
+    definite_http_statuses: number[]
+    http_400_requires_concrete_sql_or_capacity: boolean
+    unknown_http_statuses: number[]
+    definite_sql_substrings: string[]
+    forbidden_definite_substrings: string[]
+    cases: Array<{
+      id: string
+      http_status: number | null
+      message: string
+      prior_attempt_unknown: boolean
+      expected_outcome: 'unknown' | 'definite_no_commit'
+    }>
+  }
+
+  // 1. Exact rule-table parity between TS export and shared JSON (which PR #853 asserts == Python hook.py)
+  assert.equal(D1_COMMIT_OUTCOME_RULES.schema_version, rawJson.schema_version)
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.marker_policy, rawJson.marker_policy)
+  assert.equal(D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS, rawJson.marker_policy.max_total_timeout_seconds * 1000)
+  assert.equal(D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS, 15_000)
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.unknown_substrings, rawJson.unknown_substrings.map((s) => s.toLowerCase()))
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.unknown_d1_error_codes, rawJson.unknown_d1_error_codes)
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.capacity_substrings, rawJson.capacity_substrings.map((s) => s.toLowerCase()))
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.preflight_prefixes, rawJson.preflight_prefixes.map((s) => s.toLowerCase()))
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.definite_http_statuses, rawJson.definite_http_statuses)
+  assert.equal(
+    D1_COMMIT_OUTCOME_RULES.http_400_requires_concrete_sql_or_capacity,
+    rawJson.http_400_requires_concrete_sql_or_capacity,
+  )
+  assert.deepEqual(D1_COMMIT_OUTCOME_RULES.unknown_http_statuses, rawJson.unknown_http_statuses)
+  assert.deepEqual(
+    D1_COMMIT_OUTCOME_RULES.definite_sql_substrings,
+    rawJson.definite_sql_substrings.map((s) => s.toLowerCase()),
+  )
+  assert.deepEqual(
+    D1_COMMIT_OUTCOME_RULES.forbidden_definite_substrings,
+    rawJson.forbidden_definite_substrings.map((s) => s.toLowerCase()),
+  )
+
+  // 2. Forbidden definite tokens (bare sqlite_error, d1_column_notfound, 7500) must NEVER appear in definite list
+  for (const forbidden of rawJson.forbidden_definite_substrings) {
+    assert.equal(
+      D1_COMMIT_OUTCOME_RULES.definite_sql_substrings.includes(forbidden.toLowerCase()),
+      false,
+      `Forbidden definite substring must not be in definite_sql_substrings: ${forbidden}`,
+    )
+  }
+
+  // 3. All 47 shared cases must match BOTH classifyD1ErrorMessage AND classifyD1WriteErrorOutcome
+  assert.ok(rawJson.cases.length >= 47, `Expected at least 47 shared cases, got ${rawJson.cases.length}`)
+  for (const c of rawJson.cases) {
+    const expected = c.expected_outcome === 'unknown' ? 'commit_unknown' : 'deterministic_rejected'
+    const direct = classifyD1ErrorMessage({
+      message: c.message,
+      httpStatus: c.http_status,
+      priorAttemptUnknown: c.prior_attempt_unknown,
+    })
+    assert.equal(direct, expected, `classifyD1ErrorMessage mismatch on case ${c.id}`)
+
+    // Also test wrapped Error forms emitted by Worker D1 and RestD1Database
+    let wrappedErr: Error
+    if (c.http_status !== null && c.http_status !== 200) {
+      wrappedErr = Object.assign(new Error(`D1 REST HTTP ${c.http_status}: ${c.message}`), {
+        status: c.http_status,
+        d1PriorAttemptUnknown: c.prior_attempt_unknown,
+      })
+    } else if (c.http_status === 200) {
+      wrappedErr = Object.assign(new Error(`D1 REST unsuccessful: ${c.message}`), {
+        status: 200,
+        d1PriorAttemptUnknown: c.prior_attempt_unknown,
+      })
+    } else {
+      wrappedErr = Object.assign(new Error(c.message), {
+        d1PriorAttemptUnknown: c.prior_attempt_unknown,
+      })
+    }
+    const viaError = classifyD1WriteErrorOutcome(wrappedErr)
+    assert.equal(viaError, expected, `classifyD1WriteErrorOutcome mismatch on case ${c.id}`)
+  }
+})
+
+// ── 16. CR r4 F1 + S2: Real RestD1Database + real 0036 SQLite ops outbox ─────
+
+function createReal0036OpsD1(): { db: D1Database; sqlite: DatabaseSync; queryRows: () => OutboxRow[] } {
+  const sqlite = new DatabaseSync(':memory:')
+  const ddlPath = new URL('../../domain-migrations/ops/0036_pg_mirror_outbox.sql', import.meta.url)
+  sqlite.exec(fs.readFileSync(ddlPath, 'utf8'))
+
+  const makeStmt = (sql: string, params: unknown[] = []): D1PreparedStatement => ({
+    bind(...values: unknown[]) {
+      return makeStmt(sql, [...values])
+    },
+    async run() {
+      const stmt = sqlite.prepare(sql)
+      const info = stmt.run(...(params as any[]))
+      return {
+        results: [],
+        success: true,
+        meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) },
+      } as unknown as D1Result<any>
+    },
+    async all() {
+      const stmt = sqlite.prepare(sql)
+      const rows = stmt.all(...(params as any[]))
+      return { results: rows, success: true, meta: {} } as unknown as D1Result<any>
+    },
+    async first<T>() {
+      const stmt = sqlite.prepare(sql)
+      const row = stmt.get(...(params as any[]))
+      return (row ?? null) as T | null
+    },
+    async raw() {
+      return []
+    },
+  } as unknown as D1PreparedStatement)
+
+  const db = {
+    prepare(sql: string) {
+      return makeStmt(sql, [])
+    },
+    async batch(stmts: D1PreparedStatement[]) {
+      const out = []
+      for (const s of stmts) out.push(await s.run())
+      return out
+    },
+  } as unknown as D1Database
+
+  const queryRows = () =>
+    sqlite
+      .prepare('SELECT * FROM pg_mirror_outbox_v1 ORDER BY created_at ASC, flush_id ASC')
+      .all() as unknown as OutboxRow[]
+
+  return { db, sqlite, queryRows }
+}
+
+test('CR r4 F1 & S2: real RestD1Database prior-attempt-unknown & chunked batch partial commit emit d1_commit_unknown on real 0036 schema', async () => {
+  const origFetch = globalThis.fetch
+  const origWarn = console.warn
+  const origRandom = Math.random
+  console.warn = () => undefined
+  Math.random = () => 0
+
+  const makeRestLearning = (opts: { maxRetries?: number; rateLimitPolicy?: any } = {}) =>
+    new RestD1Database({
+      accountId: 'acc-test',
+      databaseId: 'learning-db-test',
+      apiToken: 'tok-test',
+      maxRetries: opts.maxRetries ?? 1,
+      rateLimitPolicy: opts.rateLimitPolicy ?? {
+        budgetMs: 1_000,
+        maxDelayMs: 0,
+        baseDelayMs: 0,
+        jitterMs: 0,
+        maxAttempts: 5,
+      },
+    })
+
+  const runRestCase = async (
+    label: string,
+    handlers: Array<() => Promise<Response> | Response>,
+    action: (db: D1Database) => Promise<void>,
+    restOpts?: { maxRetries?: number; rateLimitPolicy?: any },
+  ): Promise<OutboxRow[]> => {
+    const ops0036 = createReal0036OpsD1()
+    const kv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-f1-'))
+    const spoolPath = path.join(tmpDir, 'events.jsonl')
+    let callIdx = 0
+    globalThis.fetch = (async () => {
+      const fn = handlers[Math.min(callIdx, handlers.length - 1)]
+      callIdx += 1
+      return await fn()
+    }) as typeof fetch
+
+    try {
+      await withNodeSpoolLearningMirror(
+        {
+          KV: kv.kv,
+          LEARNING_DB: makeRestLearning(restOpts),
+          OPS_DB: ops0036.db,
+          MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+          MULTI_D1_STRICT: 'true',
+        },
+        {
+          source: 'node:screener',
+          runId: `f1-${label}`,
+          jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
+          spoolPath,
+          logger: createCapturingLogger().logger,
+        },
+        async (env) => {
+          await action(env.LEARNING_DB!)
+        },
+      )
+      return ops0036.queryRows().filter((r) => r.error_class === 'd1_commit_unknown')
+    } finally {
+      ops0036.sqlite.close()
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+
+  try {
+    const uniqueBody = JSON.stringify({
+      success: false,
+      errors: [{ code: 7500, message: 'UNIQUE constraint failed: strategy_decision_log.id' }],
+    })
+
+    // Cell 1: attempt 1 commits to real learning SQLite then disconnects -> attempt 2 HTTP 400 UNIQUE => 1 marker
+    const learningSqlite = new DatabaseSync(':memory:')
+    learningSqlite.exec('CREATE TABLE strategy_decision_log (id INTEGER PRIMARY KEY)')
+    const cell1 = await runRestCase(
+      'cell1-disconnect-400',
+      [
+        () => {
+          learningSqlite.prepare('INSERT INTO strategy_decision_log (id) VALUES (1)').run()
+          throw new TypeError('fetch failed')
+        },
+        () => new Response(uniqueBody, { status: 400 }),
+      ],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).run(),
+          /D1 REST HTTP 400/,
+        )
+      },
+    )
+    assert.equal((learningSqlite.prepare('SELECT COUNT(*) AS c FROM strategy_decision_log').get() as { c: number }).c, 1)
+    learningSqlite.close()
+    assert.equal(cell1.length, 1, 'Cell 1 (disconnect -> HTTP 400 UNIQUE) MUST write 1 d1_commit_unknown marker')
+    assert.deepEqual(JSON.parse(cell1[0].tables_json), ['strategy_decision_log'])
+
+    // Cell 2a: attempt 1 HTTP 503 -> attempt 2 HTTP 200 { success: false, errors: UNIQUE } => 1 marker
+    const cell2a = await runRestCase(
+      'cell2a-503-200-envelope-false',
+      [
+        () => new Response('Service Unavailable', { status: 503 }),
+        () => new Response(uniqueBody, { status: 200 }),
+      ],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(2).run(),
+          /D1 REST unsuccessful/,
+        )
+      },
+    )
+    assert.equal(cell2a.length, 1, 'Cell 2a (503 -> HTTP 200 success:false UNIQUE) MUST write 1 marker')
+
+    // Cell 2b: attempt 1 HTTP 503 -> attempt 2 HTTP 200 { success: true, result: [{ success: false, error: UNIQUE }] } => 1 marker
+    const cell2b = await runRestCase(
+      'cell2b-503-200-item-false',
+      [
+        () => new Response('Service Unavailable', { status: 503 }),
+        () => new Response(JSON.stringify({
+          success: true,
+          result: [{ success: false, error: 'UNIQUE constraint failed: strategy_decision_log.id' }],
+        }), { status: 200 }),
+      ],
+      async (db) => {
+        const res = await db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(3).run()
+        assert.equal(res.success, false)
+      },
+    )
+    assert.equal(cell2b.length, 1, 'Cell 2b (503 -> HTTP 200 item.success:false UNIQUE) MUST write 1 marker')
+
+    // Cell 3: attempt 1 HTTP 503 -> attempt 2 HTTP 403 Forbidden => 1 marker
+    const cell3 = await runRestCase(
+      'cell3-503-403',
+      [
+        () => new Response('Service Unavailable', { status: 503 }),
+        () => new Response('Forbidden', { status: 403 }),
+      ],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(4).run(),
+          /D1 REST HTTP 403/,
+        )
+      },
+    )
+    assert.equal(cell3.length, 1, 'Cell 3 (503 -> HTTP 403) MUST write 1 marker')
+
+    // Cell 4: attempt 1 HTTP 503 -> attempt 2 HTTP 500 Exceeded maximum DB size => 1 marker (prior unknown overrides capacity!)
+    const cell4 = await runRestCase(
+      'cell4-503-500',
+      [
+        () => new Response('Service Unavailable', { status: 503 }),
+        () => new Response('D1_ERROR: Exceeded maximum DB size (code: 7500)', { status: 500 }),
+      ],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(5).run(),
+          /D1 REST HTTP 500/,
+        )
+      },
+    )
+    assert.equal(cell4.length, 1, 'Cell 4 (503 -> HTTP 500) MUST write 1 marker')
+
+    // Control A: single-shot HTTP 400 UNIQUE -> 0 markers
+    const ctrlSingle = await runRestCase(
+      'ctrl-single-unique',
+      [() => new Response(uniqueBody, { status: 400 })],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(6).run(),
+          /D1 REST HTTP 400/,
+        )
+      },
+    )
+    assert.equal(ctrlSingle.length, 0, 'Control A (single-shot UNIQUE) must write 0 markers')
+
+    // Control B: attempt 1 HTTP 429 (SQL never ran!) -> attempt 2 HTTP 400 UNIQUE -> 0 markers
+    const ctrl429 = await runRestCase(
+      'ctrl-429-then-unique',
+      [
+        () => new Response('rate limited', { status: 429, headers: { 'Retry-After': '0' } }),
+        () => new Response(uniqueBody, { status: 400 }),
+      ],
+      async (db) => {
+        await assert.rejects(
+          () => db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(7).run(),
+          /D1 REST HTTP 400/,
+        )
+      },
+    )
+    assert.equal(ctrl429.length, 0, 'Control B (429 then UNIQUE) must write 0 markers because 429 rejects before SQL runs')
+
+    // S2: 300-statement chunked batch (chunk 1 = 250 ok -> chunk 2 = 50 HTTP 400 UNIQUE) => 1 marker!
+    const chunk1Ok = JSON.stringify({
+      success: true,
+      result: Array.from({ length: 250 }, () => ({ success: true, results: [], meta: { changes: 1 } })),
+    })
+    const s2Chunked = await runRestCase(
+      's2-chunked-batch-300',
+      [
+        () => new Response(chunk1Ok, { status: 200 }),
+        () => new Response(uniqueBody, { status: 400 }),
+      ],
+      async (db) => {
+        const stmts = Array.from({ length: 300 }, (_, i) =>
+          db.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(i + 1),
+        )
+        await assert.rejects(() => db.batch(stmts), /D1 REST HTTP 400/)
+      },
+      { maxRetries: 0 },
+    )
+    assert.equal(s2Chunked.length, 1, 'S2 (300-stmt chunked batch: chunk1 ok + chunk2 UNIQUE) MUST write 1 marker')
+    assert.deepEqual(JSON.parse(s2Chunked[0].tables_json), ['strategy_decision_log'])
+  } finally {
+    globalThis.fetch = origFetch
+    console.warn = origWarn
+    Math.random = origRandom
+  }
+})
+
+// ── 17. CR r4 F3: 15s single total cap + dedicated maxRetries:0 / no-429 client ─
+
+test('CR r4 F3: Worker & node-runner enforce single total marker deadline across ops + KV and zero 429 retries (ops hang, ops 429, KV hang)', async () => {
+  const origFetch = globalThis.fetch
+  const origWarn = console.warn
+  console.warn = () => undefined
+
+  try {
+    // 1. Worker: ops D1 hangs forever -> rethrows original error within single deadline (no second KV wait)
+    const workerHangOps = {
+      prepare() {
+        const stmt: any = {
+          bind() { return stmt },
+          run() { return new Promise(() => undefined) },
+        }
+        return stmt
+      },
+    } as unknown as D1Database
+    const workerKv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+    const workerLogs = createCapturingLogger()
+    const origErr1 = new Error('D1_ERROR: Network connection lost.')
+    const t0 = Date.now()
+    await assert.rejects(
+      () => withWorkerLearningMirror(
+        {
+          KV: workerKv.kv,
+          LEARNING_DB: {
+            prepare() {
+              const s: any = { bind() { return s }, async run() { throw origErr1 } }
+              return s
+            },
+          } as unknown as D1Database,
+          OPS_DB: workerHangOps,
+          MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+          MULTI_D1_STRICT: 'true',
+        },
+        null,
+        async (env) => {
+          await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run()
+        },
+        { markerTimeoutMs: 120, logger: workerLogs.logger },
+      ),
+      (e: unknown) => e === origErr1,
+    )
+    const elapsed1 = Date.now() - t0
+    assert.ok(elapsed1 < 800, `Worker ops hang must abort near markerTimeoutMs (120ms), took ${elapsed1}ms`)
+    assert.equal(workerKv.getCounts().putCalls, 0, 'Once ops exhausted full total budget, KV fallback must not start a new wait')
+    assert.ok(workerLogs.lines.some((l) => l.includes('marker_timeout')))
+
+    // 2. Worker: ops fails fast -> KV hangs forever -> rethrows original error within SAME total deadline
+    const fastFailOps = createFakeOpsD1({ failAll: true })
+    const hangKv = {
+      async get(key: string) {
+        return key === LEARNING_ROUTING_KV_KEY ? JSON.stringify({ mode: 'dual_write_read_d1' }) : null
+      },
+      put() {
+        return new Promise<void>(() => undefined)
+      },
+    } as unknown as KVNamespace
+    const origErr2 = new Error('D1 REST HTTP 503: Service Unavailable')
+    const t1 = Date.now()
+    await assert.rejects(
+      () => withWorkerLearningMirror(
+        {
+          KV: hangKv,
+          LEARNING_DB: {
+            prepare() {
+              const s: any = { bind() { return s }, async run() { throw origErr2 } }
+              return s
+            },
+          } as unknown as D1Database,
+          OPS_DB: fastFailOps.db,
+          MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+          MULTI_D1_STRICT: 'true',
+        },
+        null,
+        async (env) => {
+          await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(2).run()
+        },
+        { markerTimeoutMs: 120, logger: createCapturingLogger().logger },
+      ),
+      (e: unknown) => e === origErr2,
+    )
+    const elapsed2 = Date.now() - t1
+    assert.ok(elapsed2 < 800, `Worker KV hang must abort near markerTimeoutMs (120ms), took ${elapsed2}ms`)
+
+    // 3. Node-runner with REAL RestD1Database + RestKVNamespace (default 330s 429 policy + maxRetries: 3):
+    //    Case 3a: ops & KV return HTTP 429 Retry-After:120 -> withMarkerBudget disables 429 wait & retries (strictly 1 attempt each, < 500ms!)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-f3-'))
+    try {
+      const makeDefaultRestOps = () =>
+        new RestD1Database({
+          accountId: 'acc-f3',
+          databaseId: 'ops-db-f3',
+          apiToken: 'tok-f3',
+          maxRetries: 3,
+          rateLimitPolicy: CLOUDFLARE_API_RATE_LIMIT_POLICY,
+        })
+      const makeDefaultRestKv = () =>
+        new RestKVNamespace({
+          accountId: 'acc-f3',
+          namespaceId: 'kv-f3',
+          apiToken: 'tok-f3',
+          maxRetries: 3,
+          rateLimitPolicy: CLOUDFLARE_API_RATE_LIMIT_POLICY,
+        })
+
+      const opsCalls429: string[] = []
+      const kvCalls429: string[] = []
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url)
+        if (u.includes('/kv/namespaces/kv-f3/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ mode: 'dual_write_read_d1' }), { status: 200 })
+        }
+        if (u.includes('/d1/database/ops-db-f3/')) {
+          opsCalls429.push(u)
+          return new Response('rate limited', { status: 429, headers: { 'Retry-After': '120' } })
+        }
+        if (u.includes('/kv/namespaces/kv-f3/values/') && init?.method === 'PUT') {
+          kvCalls429.push(u)
+          return new Response('rate limited', { status: 429, headers: { 'Retry-After': '120' } })
+        }
+        throw new Error(`Unexpected URL in F3 429 test: ${u}`)
+      }) as typeof fetch
+
+      const origErr3 = new Error('D1 REST HTTP 503: Service Unavailable')
+      const t2 = Date.now()
+      await assert.rejects(
+        () => withNodeSpoolLearningMirror(
+          {
+            KV: makeDefaultRestKv(),
+            LEARNING_DB: {
+              prepare() {
+                const s: any = { bind() { return s }, async run() { throw origErr3 } }
+                return s
+              },
+            } as unknown as D1Database,
+            OPS_DB: makeDefaultRestOps(),
+            MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+            MULTI_D1_STRICT: 'true',
+          },
+          {
+            source: 'node:screener',
+            runId: 'f3-429',
+            jobTables: ['strategy_decision_log'],
+            spoolPath: path.join(tmpDir, 'f3-429.jsonl'),
+            markerTimeoutMs: 150,
+            logger: createCapturingLogger().logger,
+          },
+          async (env) => {
+            await env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).run()
+          },
+        ),
+        (e: unknown) => e === origErr3,
+      )
+      const elapsed3 = Date.now() - t2
+      assert.ok(elapsed3 < 800, `Node ops+KV 429 must NOT sleep 330s; took ${elapsed3}ms`)
+      // 1 attempt for inflight + 1 attempt for d1_commit_unknown = strictly 2 ops calls & 2 KV fallback calls (0 retries!)
+      assert.equal(opsCalls429.length, 2, `Expected strictly 1 attempt per marker (inflight + d1_commit_unknown), got ${opsCalls429.length}`)
+      assert.equal(kvCalls429.length, 2, `Expected strictly 1 KV fallback attempt per marker, got ${kvCalls429.length}`)
+
+      // Case 3b: Node ops hangs forever (aborted via AbortSignal / deadline) -> rethrows original error within deadline
+      let opsAborted = false
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url)
+        if (u.includes('/kv/namespaces/kv-f3/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ mode: 'dual_write_read_d1' }), { status: 200 })
+        }
+        if (u.includes('/d1/database/ops-db-f3/')) {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              opsAborted = true
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+            })
+          })
+        }
+        return new Response('ok', { status: 200 })
+      }) as typeof fetch
+
+      const origErr4 = new Error('D1_ERROR: Network connection lost.')
+      const t3 = Date.now()
+      await assert.rejects(
+        () => withNodeSpoolLearningMirror(
+          {
+            KV: makeDefaultRestKv(),
+            LEARNING_DB: {
+              prepare() {
+                const s: any = { bind() { return s }, async run() { throw origErr4 } }
+                return s
+              },
+            } as unknown as D1Database,
+            OPS_DB: makeDefaultRestOps(),
+            MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+            MULTI_D1_STRICT: 'true',
+          },
+          {
+            source: 'node:screener',
+            runId: 'f3-ops-hang',
+            jobTables: ['strategy_decision_log'],
+            spoolPath: path.join(tmpDir, 'f3-ops-hang.jsonl'),
+            markerTimeoutMs: 120,
+            logger: createCapturingLogger().logger,
+          },
+          async (env) => {
+            await env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).run()
+          },
+        ),
+        (e: unknown) => e === origErr4,
+      )
+      const elapsed4 = Date.now() - t3
+      assert.equal(opsAborted, true, 'RestD1Database.withMarkerBudget must abort hanging fetch via AbortSignal')
+      assert.ok(elapsed4 < 900, `Node ops hang (inflight + d1_commit_unknown) must finish within budget, took ${elapsed4}ms`)
+
+      // Case 3c: Node ops fails fast (503), KV hangs forever -> aborted within SAME total deadline!
+      let kvAborted = false
+      globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url)
+        if (u.includes('/kv/namespaces/kv-f3/values/') && (!init?.method || init.method === 'GET')) {
+          return new Response(JSON.stringify({ mode: 'dual_write_read_d1' }), { status: 200 })
+        }
+        if (u.includes('/d1/database/ops-db-f3/')) {
+          return new Response('Service Unavailable', { status: 503 })
+        }
+        if (u.includes('/kv/namespaces/kv-f3/values/') && init?.method === 'PUT') {
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              kvAborted = true
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+            })
+          })
+        }
+        throw new Error(`Unexpected URL in F3 KV hang test: ${u}`)
+      }) as typeof fetch
+
+      const origErr5 = new Error('D1 REST HTTP 504: Gateway Timeout')
+      const t4 = Date.now()
+      await assert.rejects(
+        () => withNodeSpoolLearningMirror(
+          {
+            KV: makeDefaultRestKv(),
+            LEARNING_DB: {
+              prepare() {
+                const s: any = { bind() { return s }, async run() { throw origErr5 } }
+                return s
+              },
+            } as unknown as D1Database,
+            OPS_DB: makeDefaultRestOps(),
+            MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+            MULTI_D1_STRICT: 'true',
+          },
+          {
+            source: 'node:screener',
+            runId: 'f3-kv-hang',
+            jobTables: ['strategy_decision_log'],
+            spoolPath: path.join(tmpDir, 'f3-kv-hang.jsonl'),
+            markerTimeoutMs: 120,
+            logger: createCapturingLogger().logger,
+          },
+          async (env) => {
+            await env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).run()
+          },
+        ),
+        (e: unknown) => e === origErr5,
+      )
+      const elapsed5 = Date.now() - t4
+      assert.equal(kvAborted, true, 'RestKVNamespace.withMarkerBudget must abort hanging KV PUT via AbortSignal')
+      assert.ok(elapsed5 < 900, `Node KV hang must finish within budget, took ${elapsed5}ms`)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  } finally {
+    globalThis.fetch = origFetch
+    console.warn = origWarn
+  }
+})
+
+// ── 18. CR r4 S3: .run()/.all() success:false & batch unwrapped statement ────
+
+test('CR r4 S3: .run()/.all() receiving success:false handle unknown vs definite outcomes, and batch with unwrapped statement marks full context tables', async () => {
+  const ops = createFakeOpsD1()
+  const kv = createFakeKv()
+  const flushed: LearningMirrorFlushPayload[] = []
+
+  let nextRunResult: D1Result<any> = { results: [], success: true, meta: {} }
+  let nextAllResult: D1Result<any> = { results: [], success: true, meta: {} }
+  let batchShouldThrow: Error | null = null
+
+  const rawLearningDb = {
+    prepare(sql: string) {
+      const s: any = {
+        __rawSql: sql,
+        bind() { return s },
+        async run() { return nextRunResult },
+        async all() { return nextAllResult },
+      }
+      return s
+    },
+    async batch() {
+      if (batchShouldThrow) {
+        const err = batchShouldThrow
+        batchShouldThrow = null
+        throw err
+      }
+      return []
+    },
+  } as unknown as D1Database
+
+  const sink = createWorkerHttpMirrorSink({
+    env: { KV: kv.kv, OPS_DB: ops.db },
+    opsDb: ops.db,
+    contextTables: WORKER_LEARNING_WRITE_TABLES,
+    logger: createCapturingLogger().logger,
+  })
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink: {
+      async sendFlush(payload) {
+        flushed.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      onD1CommitUnknown: sink.onD1CommitUnknown,
+      onUnmirroredContext: sink.onUnmirroredContext,
+    },
+    contextTables: WORKER_LEARNING_WRITE_TABLES,
+  })
+  const proxied = createLearningMirrorD1(rawLearningDb, recorder)
+
+  // 1. .run() returning { success: false, error: 'mystery failure' } -> 1 d1_commit_unknown marker, 0 flushed writes
+  nextRunResult = { results: [], success: false, meta: {}, error: 'mystery runtime failure' }
+  const r1 = await proxied.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run()
+  assert.equal(r1.success, false)
+
+  // 2. .all() returning { success: false, error: 'connection lost' } -> 1 d1_commit_unknown marker, 0 flushed writes
+  nextAllResult = { results: [], success: false, meta: {}, error: 'Network connection lost.' }
+  const r2 = await proxied.prepare('UPDATE strategy_decision_log SET score = ? WHERE id = ?').bind(1, 1).all()
+  assert.equal(r2.success, false)
+
+  // 3. .run() and .all() returning { success: false, error: 'UNIQUE constraint failed' } -> 0 additional markers, 0 flushed writes
+  nextRunResult = { results: [], success: false, meta: {}, error: 'UNIQUE constraint failed: predictions.id' }
+  await proxied.prepare('INSERT INTO predictions (id) VALUES (?)').bind(2).run()
+  nextAllResult = { results: [], success: false, meta: {}, error: 'NOT NULL constraint failed: predictions.symbol' }
+  await proxied.prepare('INSERT INTO predictions (id) VALUES (?)').bind(3).all()
+
+  // 4. batch() with an UNWRAPPED raw statement failing with 503 -> marks FULL contextTables (80 tables!)
+  const unwrappedRawStmt = rawLearningDb.prepare('INSERT INTO predictions (id) VALUES (99)')
+  const err503 = new Error('D1 REST HTTP 503: Service Unavailable')
+  batchShouldThrow = err503
+  await assert.rejects(
+    () => proxied.batch([unwrappedRawStmt]),
+    (e: unknown) => e === err503,
+  )
+
+  await recorder.finishInvocation()
+  assert.equal(flushed.length, 0, 'Failed { success: false } writes must NOT be flushed as applied entries')
+
+  const unknownRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'd1_commit_unknown')
+  assert.equal(unknownRows.length, 3)
+  assert.deepEqual(JSON.parse(unknownRows[0].tables_json), ['predictions'])
+  assert.deepEqual(JSON.parse(unknownRows[1].tables_json), ['strategy_decision_log'])
+  assert.equal(
+    (JSON.parse(unknownRows[2].tables_json) as string[]).length,
+    WORKER_LEARNING_WRITE_TABLES.length,
+    'Unwrapped statement in failing batch must mark FULL context table list (80 tables)',
+  )
 })

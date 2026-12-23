@@ -156,3 +156,115 @@ def test_lot_type_mismatch_fails_closed() -> None:
 def test_shadow_disabled_stops_before_control_plane() -> None:
     result = run_finlab_execution_shadow(packet=_packet(), signature="bad", env={"LIVE_EXECUTION_SHADOW_ENABLED": "0"})
     assert result["reason"] == "execution_shadow_disabled"
+
+
+def test_1221_1216_four_odd_lot_static_book_replays_transition_from_blocked_to_partial() -> None:
+    """SPEC acceptance #2: 12/21 stock 1216 (4 odd-lot orders with 24-26s static source_time) -> partial."""
+    from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
+
+    replay_now = datetime(2026, 12, 21, 2, 15, 30, tzinfo=timezone.utc)
+    env = {
+        "LIVE_EXECUTION_SHADOW_ENABLED": "1",
+        "LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED": "0",
+        "LIVE_EXECUTION_SHADOW_SCOPE": "paper-parity-v1",
+        "LIVE_EXECUTION_HMAC_SECRET": "shadow-secret",
+        "EXECUTION_GATEWAY_SERVICE_ROLE": "dedicated_execution_gateway",
+        "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": "5",
+        "SHIOAJI_PROXY_URL": "https://hub.invalid",
+        "PROXY_SERVICE_TOKEN": "test-token",
+    }
+
+    for idx, (source_age_ms, quote_age_ms, heartbeat_ms, with_header) in enumerate(
+        [
+            (24_100, 120, 280, False),  # pre-PR-B packet (signed snapshot max_age_ms=1500)
+            (24_800, 820, 410, False),  # pre-PR-B packet with 820ms > old 500ms cap
+            (25_400, 310, 620, True),   # PR-B packet with signed execution_quote_max_age_ms
+            (26_000, 1150, 950, True),  # PR-B packet with 1150ms <= 1500ms
+        ],
+        start=1,
+    ):
+        pkt = {
+            "schema_version": "stockvision-execution-shadow-packet-v1",
+            "idempotency_key": f"shadow-1216-buy-20261221-00{idx}",
+            "trade_date": "2026-12-21",
+            "generated_at": replay_now.isoformat(),
+            "expires_at": (replay_now + timedelta(seconds=3)).isoformat(),
+            "shadow_scope": "paper-parity-v1",
+            "controls": {
+                "risk_checks_passed": True,
+                "kill_switch_active": False,
+                "market_session_open": True,
+                "trading_day_confirmed": True,
+                "market_phase": "continuous",
+            },
+            "intent": {
+                "schemaVersion": "stockvision-order-intent-v1",
+                "accountId": 1,
+                "tradeDate": "2026-12-21",
+                "symbol": "1216",
+                "side": "buy",
+                "liveSubmitRequested": False,
+                "requestedShares": 200,
+                "limitPrice": 80.6,
+                "minPrice": 80.6,
+                "maxPrice": 80.6,
+                "orderLegs": [{"lotType": "odd_lot", "shares": 200, "finlabQuantity": 200, "oddLot": True}],
+            },
+            "execution_snapshots": {
+                "odd_lot": {
+                    "schema_version": "authoritative_execution_snapshot_v2",
+                    "status": "ready",
+                    "lot_type": "odd_lot",
+                    "selected_source": "shioaji_hub",
+                    "max_age_ms": 1500,
+                    "age_ms": quote_age_ms,
+                    "session_epoch": 3,
+                    "bid": 80.5,
+                    "ask": 80.6,
+                }
+            },
+            "market_reference": {"reference_price": 80.5, "limit_up": 88.5, "limit_down": 72.5},
+        }
+        if with_header:
+            pkt["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+
+        class HubResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    "status": "ok",
+                    "data": {
+                        "1216": {
+                            "lot_type": "odd_lot",
+                            "quote_age_ms": quote_age_ms,
+                            "bid_prices": [80.5],
+                            "ask_prices": [80.6],
+                            "bid_volumes": [150],
+                            "ask_volumes": [300],
+                            "source_time": (replay_now - timedelta(milliseconds=source_age_ms)).isoformat(),
+                            "received_at": (replay_now - timedelta(milliseconds=source_age_ms)).isoformat(),
+                            "confirmed_at": (replay_now - timedelta(milliseconds=quote_age_ms)).isoformat(),
+                            "confirmation_mode": "quote_session_static_book",
+                            "stream_heartbeat_age_ms": heartbeat_ms,
+                            "session_epoch": 3,
+                        }
+                    },
+                }
+
+        result = run_finlab_execution_shadow(
+            packet=pkt,
+            signature=sign_packet(pkt, env["LIVE_EXECUTION_HMAC_SECRET"]),
+            env=env,
+            repository=ReadOnlyRepo(),  # type: ignore[arg-type]
+            gateway=BrokerGateway(),
+            risk_loader=_risk,
+            snapshot_revalidator=lambda p: revalidate_authoritative_snapshots(
+                p, env=env, post_fn=lambda *a, **kw: HubResp(), now=replay_now
+            ),
+            now=replay_now,
+        )
+        assert result["status"] == "partial", (idx, result)
+        assert result["reason"] == "broker_truth_shadow_disabled", (idx, result)
+        assert result["market_risk_snapshot_passed"] is True
+        assert result["hub_observations"]["odd_lot"]["stream_heartbeat_age_ms"] == heartbeat_ms

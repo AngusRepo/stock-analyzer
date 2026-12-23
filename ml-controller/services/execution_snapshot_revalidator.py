@@ -2,19 +2,63 @@
 
 from __future__ import annotations
 
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo
 
 try:
     import httpx
 except ModuleNotFoundError:  # pragma: no cover
     httpx = None
 
-from services.broker_execution_contract import limit_price, order_legs
+from services.broker_execution_contract import (
+    EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS,
+    STREAM_HEARTBEAT_MAX_AGE_MS,
+    limit_price,
+    order_legs,
+    parse_time,
+    resolve_execution_quote_max_age_ms,
+)
 
 
 PostFn = Callable[..., Any]
+TW_TZ = ZoneInfo("Asia/Taipei")
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _resolve_symbol_event_source_max_age_ms(
+    current_lot: str,
+    quote_limits: Mapping[str, int | None],
+    observation: Mapping[str, Any],
+    book_max_age_ms: int,
+) -> int | None:
+    key = "l5_odd_lot" if current_lot == "odd_lot" else "l5_board"
+    signed_limit = quote_limits.get(key)
+    if signed_limit is not None:
+        return signed_limit
+    # Pre-PR-B transition packets omit top-level execution_quote_max_age_ms; accept
+    # shioaji-proxy's bounded static_source_max_age_ms rather than inventing a gateway default.
+    proxy_limit = _strict_int(observation.get("static_source_max_age_ms"))
+    if proxy_limit is None:
+        return None
+    low, high = EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS[key]
+    if not (low <= proxy_limit <= high) or proxy_limit < book_max_age_ms:
+        return None
+    return proxy_limit
 
 
 def revalidate_authoritative_snapshots(
@@ -22,8 +66,9 @@ def revalidate_authoritative_snapshots(
     *,
     env: Mapping[str, str] | None = None,
     post_fn: PostFn | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    values = env or os.environ
+    values = env if env is not None else os.environ
     base_url = str(values.get("SHIOAJI_PROXY_URL") or "").strip().rstrip("/")
     token = str(values.get("PROXY_SERVICE_TOKEN") or "").strip()
     if not base_url or not token:
@@ -33,11 +78,15 @@ def revalidate_authoritative_snapshots(
             return {"errors": ["authoritative_hub_http_client_unavailable"], "observations": {}}
         post_fn = httpx.post
 
+    quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=values)
+    if quote_limits is None or quote_limits.get("book") is None:
+        return {"errors": sorted(set(limit_errors or ["execution_quote_max_age_unavailable"])), "observations": {}}
+    max_age_ms = int(quote_limits["book"])
+
     intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
     symbol = str(intent.get("symbol") or "").strip()
     side = str(intent.get("side") or "").lower()
     price = limit_price(intent)
-    max_age_ms = max(100, int(values.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or 500))
     timeout = max(0.1, float(values.get("LIVE_EXECUTION_HUB_TIMEOUT_SECONDS") or 0.75))
     lot_types = []
     for leg in order_legs(intent):
@@ -64,16 +113,16 @@ def revalidate_authoritative_snapshots(
         except Exception as exc:
             errors.append(f"authoritative_hub_request_failed:{current_lot}:{exc.__class__.__name__}")
             continue
+        eval_now = now.astimezone(timezone.utc) if now is not None else datetime.now(timezone.utc)
+        eval_tw_date = eval_now.astimezone(TW_TZ).date()
         data = payload.get("data") if isinstance(payload, Mapping) else {}
         observation = data.get(symbol) if isinstance(data, Mapping) else None
         if not isinstance(observation, Mapping):
             errors.append(f"authoritative_hub_book_missing:{current_lot}")
             continue
-        age_ms = observation.get("quote_age_ms")
-        try:
-            age_ms = int(age_ms)
-        except (TypeError, ValueError):
-            age_ms = None
+        age_ms = _finite_number(observation.get("quote_age_ms"))
+        raw_heartbeat = observation.get("stream_heartbeat_age_ms")
+        heartbeat_age_ms = _finite_number(raw_heartbeat)
         bid_prices = observation.get("bid_prices") or []
         ask_prices = observation.get("ask_prices") or []
         bid = float(bid_prices[0]) if bid_prices else 0.0
@@ -87,6 +136,7 @@ def revalidate_authoritative_snapshots(
             "received_at": observation.get("received_at"),
             "confirmed_at": observation.get("confirmed_at"),
             "confirmation_mode": observation.get("confirmation_mode"),
+            "stream_heartbeat_age_ms": raw_heartbeat,
             "session_epoch": observation.get("session_epoch"),
             "bid_prices": bid_prices[:5],
             "ask_prices": ask_prices[:5],
@@ -98,40 +148,78 @@ def revalidate_authoritative_snapshots(
             errors.append(f"authoritative_hub_lot_type_mismatch:{current_lot}")
         if age_ms is None or age_ms < 0 or age_ms > max_age_ms:
             errors.append(f"authoritative_hub_book_stale:{current_lot}")
-        confirmed_book = observation.get("confirmation_mode") in {"quote_session_static_book", "symbol_event"}
-        source_max_age_ms = (10_000 if current_lot == "odd_lot" else 3_000) if confirmed_book else max_age_ms + 1000
-        source_time = str(observation.get("source_time") or "").strip()
-        parsed_time = None
-        try:
-            parsed_time = datetime.fromisoformat(source_time.replace("Z", "+00:00"))
-            if parsed_time.tzinfo is None:
-                parsed_time = parsed_time.replace(tzinfo=timezone.utc)
-            source_age_ms = (datetime.now(timezone.utc) - parsed_time).total_seconds() * 1000
-            if source_age_ms < 0 or source_age_ms > source_max_age_ms:
-                errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
-        except (TypeError, ValueError):
+
+        confirmation_mode = observation.get("confirmation_mode")
+        static_book = confirmation_mode == "quote_session_static_book"
+        symbol_event = confirmation_mode == "symbol_event"
+        confirmed_book = static_book or symbol_event
+
+        parsed_time = parse_time(observation.get("source_time"))
+        if parsed_time is None:
             errors.append(f"authoritative_hub_source_time_invalid:{current_lot}")
+        else:
+            source_age_ms = (eval_now - parsed_time).total_seconds() * 1000
+            if static_book:
+                # Worker #710 parity: unchanged same-session book is confirmed by active
+                # stream heartbeat rather than exchange source_time age, while still
+                # rejecting future timestamps and prior-session dates.
+                if source_age_ms < 0 or parsed_time.astimezone(TW_TZ).date() != eval_tw_date:
+                    errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
+            elif symbol_event:
+                source_max_age_ms = _resolve_symbol_event_source_max_age_ms(
+                    current_lot, quote_limits, observation, max_age_ms
+                )
+                if source_max_age_ms is None:
+                    errors.append(f"authoritative_hub_source_max_age_unavailable:{current_lot}")
+                elif (
+                    source_age_ms < 0
+                    or source_age_ms > source_max_age_ms
+                    or parsed_time.astimezone(TW_TZ).date() != eval_tw_date
+                ):
+                    errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
+            else:
+                if source_age_ms < 0 or source_age_ms > max_age_ms:
+                    errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
+
+        if static_book:
+            if raw_heartbeat is None:
+                errors.append(f"authoritative_hub_stream_heartbeat_missing:{current_lot}")
+            elif heartbeat_age_ms is None or heartbeat_age_ms < 0:
+                errors.append(f"authoritative_hub_stream_heartbeat_invalid:{current_lot}")
+            elif heartbeat_age_ms > STREAM_HEARTBEAT_MAX_AGE_MS:
+                errors.append(f"authoritative_hub_stream_heartbeat_stale:{current_lot}")
+
         if confirmed_book:
-            confirmed_at = str(observation.get("confirmed_at") or "").strip()
-            try:
-                confirmed_time = datetime.fromisoformat(confirmed_at.replace("Z", "+00:00"))
-                if confirmed_time.tzinfo is None:
-                    confirmed_time = confirmed_time.replace(tzinfo=timezone.utc)
-                confirmed_age_ms = (datetime.now(timezone.utc) - confirmed_time).total_seconds() * 1000
-                if confirmed_age_ms < 0 or confirmed_age_ms > max_age_ms or parsed_time is None or confirmed_time < parsed_time:
-                    errors.append(f"authoritative_hub_confirmation_stale:{current_lot}")
-            except (TypeError, ValueError):
+            confirmed_time = parse_time(observation.get("confirmed_at"))
+            if confirmed_time is None:
                 errors.append(f"authoritative_hub_confirmation_invalid:{current_lot}")
-        try:
-            current_epoch = int(observation.get("session_epoch"))
-            if current_epoch <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
+            else:
+                confirmed_age_ms = (eval_now - confirmed_time).total_seconds() * 1000
+                if (
+                    confirmed_age_ms < 0
+                    or confirmed_age_ms > max_age_ms
+                    or parsed_time is None
+                    or confirmed_time < parsed_time
+                    or confirmed_time.astimezone(TW_TZ).date() != eval_tw_date
+                    or parsed_time.astimezone(TW_TZ).date() != confirmed_time.astimezone(TW_TZ).date()
+                ):
+                    errors.append(f"authoritative_hub_confirmation_stale:{current_lot}")
+        elif observation.get("received_at") is not None:
+            received_time = parse_time(observation.get("received_at"))
+            if received_time is None:
+                errors.append(f"authoritative_hub_received_time_invalid:{current_lot}")
+            else:
+                received_age_ms = (eval_now - received_time).total_seconds() * 1000
+                if received_age_ms < 0 or received_age_ms > max_age_ms:
+                    errors.append(f"authoritative_hub_book_stale:{current_lot}")
+
+        current_epoch = _strict_int(observation.get("session_epoch"))
+        if current_epoch is None or current_epoch <= 0:
             current_epoch = None
             errors.append(f"authoritative_hub_session_epoch_invalid:{current_lot}")
         packet_snapshot = packet_snapshots.get(current_lot) if isinstance(packet_snapshots, Mapping) else None
-        packet_epoch = packet_snapshot.get("session_epoch") if isinstance(packet_snapshot, Mapping) else None
-        if packet_epoch is not None and current_epoch is not None and int(packet_epoch) != current_epoch:
+        packet_epoch = _strict_int(packet_snapshot.get("session_epoch")) if isinstance(packet_snapshot, Mapping) else None
+        if packet_epoch is not None and current_epoch is not None and packet_epoch != current_epoch:
             errors.append(f"authoritative_hub_session_epoch_changed:{current_lot}")
         if bid <= 0 or ask <= 0 or bid > ask:
             errors.append(f"authoritative_hub_book_invalid:{current_lot}")

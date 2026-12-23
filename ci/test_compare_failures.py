@@ -318,3 +318,299 @@ def test_ci_today_env_var_fallback_and_precedence(monkeypatch: pytest.MonkeyPatc
     # Explicit `today` parameter overrides CI_TODAY.
     blocked_override, _ = cf.evaluate_gate(artifacts, p9_script=p9, known_path=known, today=date(2026, 12, 12))
     assert blocked_override is False
+
+
+# ---------------------------------------------------------------------------
+# Test-count ratchet & REMOVED-TESTS waiver coverage (board#146)
+# ---------------------------------------------------------------------------
+
+DEFAULT_COUNTS: dict[str, tuple[int, int]] = {
+    "worker": (100, 2),
+    "controller": (500, 5),
+    "frontend": (80, 1),
+    "service": (60, 0),
+    "shioaji": (30, 0),
+    "r33_colab": (40, 1),
+}
+
+
+def _make_counts_fixture(
+    tmp_path: Path,
+    *,
+    head_counts: dict[str, tuple[int, int] | None] | None = None,
+    base_counts: dict[str, tuple[int, int] | None] | None = None,
+    pr_body: str | None = None,
+    raw_head_counts: dict[str, str] | None = None,
+) -> tuple[Path, Path, Path, Path | None]:
+    artifacts, p9, known = _make_fixture(tmp_path, known_lines=[])
+    h_map = dict(DEFAULT_COUNTS)
+    b_map = dict(DEFAULT_COUNTS)
+    if head_counts:
+        h_map.update(head_counts)  # type: ignore[arg-type]
+    if base_counts:
+        b_map.update(base_counts)  # type: ignore[arg-type]
+
+    for suite in DEFAULT_COUNTS:
+        for side, cmap in (("head", h_map), ("base", b_map)):
+            suite_dir = artifacts / f"failures-{suite}-{side}"
+            if side == "head" and raw_head_counts and suite in raw_head_counts:
+                (suite_dir / "counts.txt").write_text(raw_head_counts[suite], encoding="utf-8")
+                continue
+            val = cmap.get(suite)
+            if val is not None:
+                executed, skipped = val
+                (suite_dir / "counts.txt").write_text(
+                    f"{suite}: executed={executed} skipped={skipped}\n",
+                    encoding="utf-8",
+                )
+
+    pr_body_path: Path | None = None
+    if pr_body is not None:
+        pr_body_path = tmp_path / "pr_body.md"
+        pr_body_path.write_text(pr_body, encoding="utf-8")
+    return artifacts, p9, known, pr_body_path
+
+
+def test_counts_executed_drop_without_removed_tests_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "100" in proc.stdout and "99" in proc.stdout
+    assert "deficit=1" in proc.stdout or "-1" in proc.stdout
+
+
+def test_counts_executed_drop_with_matching_removed_tests_passes_with_warning(tmp_path: Path) -> None:
+    pr_body = (
+        "Summary of change.\n\n"
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/legacy.test.ts :: old path — feature retired in board#146\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "REMOVED-TESTS" in proc.stdout
+    assert "worker" in proc.stdout
+    assert "⚠️" in proc.stdout
+
+
+def test_counts_removed_tests_insufficient_entries_blocks(tmp_path: Path) -> None:
+    pr_body = (
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/a.test.ts :: test_one — deleted obsolete endpoint\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (98, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "deficit=2" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "bad_body",
+    [
+        # Missing <suite>: prefix
+        "REMOVED-TESTS:\n- src/lib/a.test.ts — retired\n",
+        # Unknown suite prefix
+        "REMOVED-TESTS:\n- bogus: src/lib/a.test.ts — retired\n",
+        # Missing em-dash and reason
+        "REMOVED-TESTS:\n- worker: src/lib/a.test.ts\n",
+        # Empty reason after em-dash
+        "REMOVED-TESTS:\n- worker: src/lib/a.test.ts —   \n",
+        # Empty test id before em-dash
+        "REMOVED-TESTS:\n- worker:   — retired\n",
+        # Wrong suite (controller entry cannot waive worker drop)
+        "REMOVED-TESTS:\n- controller: tests/test_x.py — retired\n",
+        # Inside fenced code block (documentation example must not count)
+        "```markdown\nREMOVED-TESTS:\n- worker: src/lib/a.test.ts — example\n```\n",
+    ],
+)
+def test_counts_malformed_removed_tests_lines_do_not_count(tmp_path: Path, bad_body: str) -> None:
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=bad_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, (bad_body, proc.stdout)
+
+
+def test_counts_skipped_increase_with_same_executed_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (100, 3)},
+        base_counts={"worker": (100, 2)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "worker" in proc.stdout
+    assert "skipped" in proc.stdout
+
+
+def test_counts_converting_one_test_to_skip_has_deficit_one_not_two(tmp_path: Path) -> None:
+    """Changing 1 test to test.skip causes executed -1 AND skipped +1; 1 REMOVED-TESTS entry covers it."""
+    pr_body = "REMOVED-TESTS:\n- worker: src/lib/foo.test.ts :: bar — temporarily skipped per board#999\n"
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (99, 3)},
+        base_counts={"worker": (100, 2)},
+        pr_body=pr_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "⚠️" in proc.stdout
+
+
+def test_counts_base_missing_passes_and_prints_unavailable(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        base_counts={"worker": None},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "counts: worker base unavailable" in proc.stdout
+
+
+def test_counts_head_missing_with_failures_present_blocks(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": None},
+        base_counts={"worker": None},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: worker head missing" in proc.stdout
+
+
+def test_counts_malformed_head_counts_file_blocks_as_missing(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        raw_head_counts={"worker": "corrupted garbage\n"},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: worker head missing" in proc.stdout
+
+
+def test_counts_controller_one_shard_missing_counts_treated_as_missing(tmp_path: Path) -> None:
+    """When 1 of 5 controller shards lacks counts.txt, merge_shards omits controller counts."""
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"controller": None},
+        base_counts={"controller": None},
+    )
+    # Remove pre-created merged controller dirs and let merge_shards.py build them from 5 shards.
+    for side in ("head", "base"):
+        merged_dir = artifacts / f"failures-controller-{side}"
+        for child in merged_dir.iterdir():
+            child.unlink()
+        merged_dir.rmdir()
+        for shard in range(1, 6):
+            sdir = artifacts / f"failures-controller-{shard}-{side}"
+            sdir.mkdir(parents=True)
+            (sdir / "failures.txt").write_text("", encoding="utf-8")
+            # On head: shard 3 is missing counts.txt; on base: all 5 shards have counts.txt.
+            if side == "base" or shard != 3:
+                (sdir / "counts.txt").write_text(f"controller-{shard}: executed=100 skipped=1\n", encoding="utf-8")
+
+    merge_proc = subprocess.run(
+        [sys.executable, str(CI_DIR / "merge_shards.py"), str(artifacts), "5"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert merge_proc.returncode == 0, merge_proc.stdout + merge_proc.stderr
+    assert (artifacts / "failures-controller-base" / "counts.txt").exists()
+    assert not (artifacts / "failures-controller-head" / "counts.txt").exists()
+
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "counts: controller head missing" in proc.stdout
+
+
+def test_counts_head_increase_passes(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (105, 1), "controller": (520, 5)},
+        base_counts={"worker": (100, 2), "controller": (500, 5)},
+    )
+    proc = _run_cli(artifacts, p9, known, "--check-counts", "--today", "2026-12-11")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "100" in proc.stdout and "105" in proc.stdout
+
+
+def test_counts_stacked_main_section_is_informational_only(tmp_path: Path) -> None:
+    artifacts, p9, known, _ = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (95, 2)},
+        base_counts={"worker": (95, 2)},
+    )
+    main_cache = tmp_path / "main-cache"
+    main_cache.mkdir()
+    for suite, (ex, sk) in DEFAULT_COUNTS.items():
+        if suite == "controller":
+            (main_cache / "failures-controller-1.txt").write_text("", encoding="utf-8")
+            (main_cache / "counts-controller-1.txt").write_text(
+                f"controller-1: executed={ex} skipped={sk}\n", encoding="utf-8"
+            )
+        else:
+            (main_cache / f"failures-{suite}.txt").write_text("", encoding="utf-8")
+            (main_cache / f"counts-{suite}.txt").write_text(
+                f"{suite}: executed={ex} skipped={sk}\n", encoding="utf-8"
+            )
+    (main_cache / "failures-hygiene.txt").write_text("", encoding="utf-8")
+
+    proc = _run_cli(
+        artifacts, p9, known, str(main_cache), "4dc09f56", "--check-counts", "--today", "2026-12-11"
+    )
+    # Head matches stack base (95 == 95), even though head < main (95 < 100): must NOT block!
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "## vs main 4dc09f56 (informational, not blocking)" in proc.stdout
+    assert "-5" in proc.stdout
+
+
+def test_counts_duplicate_removed_tests_entry_does_not_double_count(tmp_path: Path) -> None:
+    dup_body = (
+        "REMOVED-TESTS:\n"
+        "- worker: src/lib/a.test.ts :: test_one — retired\n"
+        "- worker: src/lib/a.test.ts :: test_one — retired\n"
+    )
+    artifacts, p9, known, pr_body_path = _make_counts_fixture(
+        tmp_path,
+        head_counts={"worker": (98, 2)},
+        base_counts={"worker": (100, 2)},
+        pr_body=dup_body,
+    )
+    assert pr_body_path is not None
+    proc = _run_cli(
+        artifacts, p9, known, "--check-counts", "--pr-body", str(pr_body_path), "--today", "2026-12-11"
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "entries=1" in proc.stdout

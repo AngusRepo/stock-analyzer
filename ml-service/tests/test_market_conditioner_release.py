@@ -59,8 +59,10 @@ def test_the_market_aliases_are_the_fold_slots_and_their_base_families():
     for alias in R33_MARKET_CHALLENGER_MODELS:
         family, arm = release.challenger_base(alias)
         assert mc.oof_alias(family, arm) == alias and release.RELEASE_FUNCTIONS[family]
-    # A data variant is a servable challenger but has no market arm.
-    assert set(R33_CHALLENGER_MODELS) - set(R33_MARKET_CHALLENGER_MODELS) == {"LightGBM_NOETF"}
+    # Data variants are servable challengers but have no market_conditioner arm slot.
+    assert set(R33_CHALLENGER_MODELS) - set(R33_MARKET_CHALLENGER_MODELS) == {
+        "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
+    }
     for name in ("LightGBM", "TabM", "GNN", "LightGBM_MKT1", "lightgbm_mkt0", "LightGBM_MKT18", "TabM_MKT18",
                  "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "LightGBM_NOETF"):
         with pytest.raises(ValueError, match="market_challenger_not_servable"):

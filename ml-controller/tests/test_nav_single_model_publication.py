@@ -28,9 +28,10 @@ def legacy_hotfix(monkeypatch, request):
         for row in tables[table]:
             db.insert(table, row)
     # N13: a market-conditioner challenger has no frozen production row; its base family's stands in.
-    # ALSTM (12/06) has no frozen production row either; GNN's (the same .pt runtime) stands in.
+    # ALSTM (12/06), ModernNCA & MASTER (#713-D4) have no frozen production row either; same-.pt runtimes stand in.
     # TimeXer (a32dc4fc) postdates this 2026-09-12 snapshot; DLinear's (same sequence .pt family) stands in.
-    base = registry._CHALLENGER_BASE.get(model, ({'ALSTM': 'GNN', 'TimeXer': 'DLinear'}.get(model, model), ''))[0]
+    raw_base = registry._CHALLENGER_BASE.get(model, (model, ''))[0]
+    base = {'ALSTM': 'GNN', 'TimeXer': 'DLinear', 'ModernNCA': 'TabM', 'MASTER': 'GNN'}.get(raw_base, raw_base)
     original = next(row for row in tables['model_artifact_registry']
                     if row['model_name'] == base and row['state'] == 'production')
     candidate = {**original, 'model_name': model, 'artifact_id': f'{model}:hotfix:manual_hotfix',

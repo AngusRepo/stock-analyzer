@@ -107,6 +107,8 @@ PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
     "PatchTST": "zip",
     "iTransformer": "zip",
     "ALSTM": "pt",
+    "ModernNCA": "pt",
+    "MASTER": "pt",
     "TimesFM": "json",
 }
 # N13: a servable market-conditioner challenger the roster selection admitted is a release artifact
@@ -2013,6 +2015,18 @@ def artifact_promotion_blockers(row: dict[str, Any], *, champion_version: str | 
         if reason:
             add("alstm_artifact_contract_invalid", "ALSTM Alpha360 window contract is unattested",
                 f"Register the metadata the ALSTM trainer wrote ({reason}); never relabel another artifact.")
+    if contract_required and model_name == "ModernNCA":
+        from services.active8_release_model_profiles import modernnca_metadata_blocker
+        reason = modernnca_metadata_blocker(metadata)
+        if reason:
+            add("modernnca_artifact_contract_invalid", "ModernNCA pool/bank contract is unattested",
+                f"Register the metadata the ModernNCA trainer wrote ({reason}); never relabel another artifact.")
+    if contract_required and model_name == "MASTER":
+        from services.active8_release_model_profiles import master_metadata_blocker
+        reason = master_metadata_blocker(metadata)
+        if reason:
+            add("master_artifact_contract_invalid", "MASTER 28ch x T20 contract is unattested",
+                f"Register the metadata the MASTER trainer wrote ({reason}); never relabel another artifact.")
     if contract_required and model_name == "TimeXer":
         from services.timexer_contract import metadata_contract
         try:

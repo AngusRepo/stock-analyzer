@@ -65,8 +65,10 @@ def test_oof_verifier_happy_path_and_deterministic_execution_receipt(tmp_path: P
     assert verified_1.execution_receipt_rel_path == f"walk_forward/oof_cohorts/{fx['cohort_id']}/execution_receipt.json"
     assert verified_1.producer_source_sha == PRODUCER_SHA
     assert verified_1.producer_runtime == RUNTIME_COLAB
+    from services.alpha_model_roster import R33_MODELS
+
     assert verified_1.window_ids == (0, 1, 2)
-    assert len(verified_1.family_models) == 8
+    assert len(verified_1.family_models) == len(R33_MODELS)
     assert set(verified_1.challenger_models) == {"ExtraTrees_MKT9", "LightGBM_NOETF"}
     assert all(count == fx["rows_per_fold"] * 3 for count in verified_1.rows_per_family.values())
     # LightGBM_NOETF excludes ETF symbol 0050 (3 of 4 symbols per date * 2 dates * 3 folds = 18 rows).
@@ -540,8 +542,8 @@ def test_oof_rejects_train_label_known_max_leakage(tmp_path: Path):
     assert exc_info.value.code == "oof_family_attestation_leakage"
 
 
-# F1 (CR r2): request omitting `challenger_models` under R33_PROFILE expects all 7 active challengers!
-def test_oof_f1_omitted_challenger_models_defaults_to_all_7_r33_challengers(tmp_path: Path):
+# F1 (CR r2): request omitting `challenger_models` under R33_PROFILE expects all active R33 challengers!
+def test_oof_f1_omitted_challenger_models_defaults_to_all_active_r33_challengers(tmp_path: Path):
     from services.alpha_model_roster import R33_CHALLENGER_SLOTS, R33_RETIRED_CHALLENGER_SLOTS
 
     all_active_slots = {
@@ -549,10 +551,11 @@ def test_oof_f1_omitted_challenger_models_defaults_to_all_7_r33_challengers(tmp_
         for slot, name in R33_CHALLENGER_SLOTS.items()
         if slot not in R33_RETIRED_CHALLENGER_SLOTS
     }
-    assert len(all_active_slots) == 7
+    expected_active = len(all_active_slots)
+    assert expected_active >= 7
 
-    # 1. Manifest with all 7 active challengers + request omitting `challenger_models` -> PASSES!
-    fx_full = build_oof_outbox_fixture(tmp_path / "full7", challenger_slots=all_active_slots)
+    # 1. Manifest with all active challengers + request omitting `challenger_models` -> PASSES!
+    fx_full = build_oof_outbox_fixture(tmp_path / "full_active", challenger_slots=all_active_slots)
     req_full = copy.deepcopy(fx_full["oof_request"])
     req_full.pop("challenger_models")
     req_full.pop("request_sha256", None)
@@ -560,33 +563,33 @@ def test_oof_f1_omitted_challenger_models_defaults_to_all_7_r33_challengers(tmp_
     req_full["request_sha256"] = sha_full
 
     verified = _run_verify(fx_full, oof_request=req_full, expected_request_sha256=sha_full)
-    assert len(verified.challenger_models) == 7
+    assert len(verified.challenger_models) == expected_active
     assert set(verified.challenger_models) == set(all_active_slots.values())
 
-    # 2. Request with explicit empty `challenger_models: []` (not disabled) also expects all 7 (modal_app.py:3959).
+    # 2. Request with explicit empty `challenger_models: []` (not disabled) also expects all active (modal_app.py:3959).
     req_empty_list = copy.deepcopy(req_full)
     req_empty_list["challenger_models"] = []
     req_empty_list.pop("request_sha256", None)
     sha_empty_list = compute_request_sha256(req_empty_list)
     req_empty_list["request_sha256"] = sha_empty_list
     verified_empty_list = _run_verify(fx_full, oof_request=req_empty_list, expected_request_sha256=sha_empty_list)
-    assert len(verified_empty_list.challenger_models) == 7
+    assert len(verified_empty_list.challenger_models) == expected_active
 
-    # 3. Manifest missing 1 challenger (only 6 of 7) when request omits `challenger_models` -> REJECTED!
-    six_slots = dict(list(sorted(all_active_slots.items()))[:-1])
-    assert len(six_slots) == 6
-    fx_six = build_oof_outbox_fixture(tmp_path / "only6", challenger_slots=six_slots)
-    req_six = copy.deepcopy(fx_six["oof_request"])
-    req_six.pop("challenger_models")
-    req_six.pop("request_sha256", None)
-    sha_six = compute_request_sha256(req_six)
-    req_six["request_sha256"] = sha_six
+    # 3. Manifest missing 1 challenger when request omits `challenger_models` -> REJECTED!
+    minus_one_slots = dict(list(sorted(all_active_slots.items()))[:-1])
+    assert len(minus_one_slots) == expected_active - 1
+    fx_minus_one = build_oof_outbox_fixture(tmp_path / "missing_one", challenger_slots=minus_one_slots)
+    req_minus_one = copy.deepcopy(fx_minus_one["oof_request"])
+    req_minus_one.pop("challenger_models")
+    req_minus_one.pop("request_sha256", None)
+    sha_minus_one = compute_request_sha256(req_minus_one)
+    req_minus_one["request_sha256"] = sha_minus_one
 
-    with pytest.raises(VerificationError) as exc_six:
-        _run_verify(fx_six, oof_request=req_six, expected_request_sha256=sha_six)
-    assert exc_six.value.code == "oof_request_challengers_mismatch"
-    assert len(exc_six.value.details["actual"]) == 6
-    assert len(exc_six.value.details["expected"]) == 7
+    with pytest.raises(VerificationError) as exc_minus_one:
+        _run_verify(fx_minus_one, oof_request=req_minus_one, expected_request_sha256=sha_minus_one)
+    assert exc_minus_one.value.code == "oof_request_challengers_mismatch"
+    assert len(exc_minus_one.value.details["actual"]) == expected_active - 1
+    assert len(exc_minus_one.value.details["expected"]) == expected_active
 
     # 4. `challenger_models_disabled=True` + 0 challengers -> PASSES!
     fx_disabled = build_oof_outbox_fixture(tmp_path / "disabled", challenger_slots={})

@@ -19,6 +19,8 @@ _ARTIFACT_TARGET_TO_FUNCTION = {
     "TabM": "train_tabm_universal",
     "iTransformer": "train_itransformer_universal",
     "ALSTM": "train_alstm_universal",
+    "ModernNCA": "train_modernnca_universal",
+    "MASTER": "train_master_universal",
 }
 
 

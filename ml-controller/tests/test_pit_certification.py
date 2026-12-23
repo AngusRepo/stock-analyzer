@@ -701,6 +701,8 @@ def test_the_metadata_ml_service_writes_passes_the_lifecycle_binding_check(monke
               "TabM": {"deployment_fit": {"input_scope": scope}},
               "GNN": {"deployment_fit": {"input_scope": scope}},
               "ALSTM": {"deployment_fit": {"input_scope": scope}},
+              "ModernNCA": {"deployment_fit": {"input_scope": scope}},
+              "MASTER": {"deployment_fit": {"input_scope": scope}},
               "PatchTST": {"input_scope": {**scope, "admitted_rows": 3}},
               "iTransformer": {"input_scope": scope},
               "TimeXer": {"input_scope": {**scope, "archive_source_feature_date_max": "2026-10-01"}}}

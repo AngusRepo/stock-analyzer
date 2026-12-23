@@ -1,17 +1,20 @@
 """Immutable model identities; TimeXer replaces, never aliases, DLinear. R33_MODELS is what
 the monthly lifecycle trains: every family except the retired XGBoost (Q5) - the cross-sectional
-LightGBM, ExtraTrees, TabM, GNN, the sequence TimeXer, PatchTST, iTransformer and the Alpha360
-window family ALSTM (Wei 2026-12-06; R33_FAMILY_ADDITIONS, slotted after the TimeXer slots) - plus the
+LightGBM, ExtraTrees, TabM, GNN, the sequence TimeXer, PatchTST, iTransformer, the Alpha360
+window family ALSTM (Wei 2026-12-06), and the formal decouple families ModernNCA and MASTER
+(Wei 2026-12-15 / Card #713; R33_FAMILY_ADDITIONS, slotted after the TimeXer slots) - plus the
 challengers R33_CHALLENGER_MODELS, an explicit allow-list (fold OOF only, never in model_set). The
 monthly roster selection (services.r33_roster_selection) admits any of these R33_CANDIDATE_MODELS
 that passes its absolute per-model gate (Wei 2026-11-29: every candidate that passes is selected).
 A published R33 roster is any non-empty R33_SLOT_ORDER-ordered subset (validate_r33_roster; no
 minimum size, Q3), read from the sealed object, not these constants. Challenger names are
-market_conditioner.oof_alias(model, arm) (e.g. ExtraTrees_MKT9); SUPPORTED_MODELS never holds
-them (challenger_identity rejects an alias that collides with a roster name), SERVABLE_MODELS
-does. model_order(complete=True) stays exact: an eight-model set or a cohort training model_set
-(R33_COHORT_MODEL_SETS: this checkout's R33_MODELS, the 2026-12 seven-family cohort's, or the 2026-11
-core4 cohort's; each stays live until a later cohort is cut over)."""
+market_conditioner.oof_alias(model, arm) (e.g. ExtraTrees_MKT9) or data-variant aliases
+(e.g. LightGBM_NOETF, LightGBM_NOTECH, LightGBM_CHIPFUND, LightGBM_H20, MASTER_RESID3);
+SUPPORTED_MODELS never holds them (challenger_identity rejects an alias that collides with a roster
+name), SERVABLE_MODELS does. model_order(complete=True) stays exact: an eight-model set or a cohort
+training model_set (R33_COHORT_MODEL_SETS: this checkout's R33_MODELS, the R33_FAMILY_DISABLED
+subsets over {ModernNCA, MASTER}, the 2026-12 seven-family cohort's, or the 2026-11 core4 cohort's;
+each stays live until a later cohort is cut over)."""
 from __future__ import annotations
 
 LEGACY_MODELS = ("LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN",
@@ -19,15 +22,24 @@ LEGACY_MODELS = ("LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN",
 TIMEXER_MODELS = tuple("TimeXer" if name == "DLinear" else name for name in LEGACY_MODELS)
 R33_EXCLUDED_MODELS = ("XGBoost",)
 # Families with no slot in the eight-model orders, appended after the TimeXer slots (R33 rosters only).
-R33_FAMILY_ADDITIONS = ("ALSTM",)
+R33_FAMILY_ADDITIONS = ("ALSTM", "ModernNCA", "MASTER")
 # The 2026-12 cohort trained the seven families before ALSTM; it stays complete until a later cohort.
 R33_SEVEN_FAMILY_MODELS = tuple(name for name in TIMEXER_MODELS if name not in R33_EXCLUDED_MODELS)
+# The 8-family R33 baseline (7 + ALSTM) and the 4 {ModernNCA, MASTER} disable combinations (SPEC §3.7).
+R33_EIGHT_FAMILY_MODELS = (*R33_SEVEN_FAMILY_MODELS, "ALSTM")
 R33_MODELS = (*R33_SEVEN_FAMILY_MODELS, *R33_FAMILY_ADDITIONS)
-# Cohort training model_sets a complete roster may name: the 2026-11 cohort trained core4 (published
-# 2026-11-24, R33_EXCLUDED_MODELS then also held the sequence families); its manifests, bundle and
-# ensemble keep naming that set until a later cohort is cut over, so it stays complete here.
+# Cohort training model_sets a complete roster may name: the 4 {ModernNCA, MASTER} combinations
+# (supporting R33_FAMILY_DISABLED without deploy), the 2026-12 seven-family cohort, and the 2026-11
+# core4 cohort (published 2026-11-24).
 R33_CORE4_MODELS = ("LightGBM", "ExtraTrees", "TabM", "GNN")
-R33_COHORT_MODEL_SETS = (R33_MODELS, R33_SEVEN_FAMILY_MODELS, R33_CORE4_MODELS)
+R33_COHORT_MODEL_SETS = (
+    R33_MODELS,
+    (*R33_EIGHT_FAMILY_MODELS, "ModernNCA"),
+    (*R33_EIGHT_FAMILY_MODELS, "MASTER"),
+    R33_EIGHT_FAMILY_MODELS,
+    R33_SEVEN_FAMILY_MODELS,
+    R33_CORE4_MODELS,
+)
 SUPPORTED_MODELS = frozenset((*LEGACY_MODELS, "TimeXer", *R33_FAMILY_ADDITIONS))
 # The neuralforecast families: trained and served from sequence records (close only), so they
 # read no daily feature prep and their full-fit scope sits at the metadata top level.
@@ -38,16 +50,27 @@ R33_CHALLENGER_BASE = {"LightGBM_MKT0": ("LightGBM", "mkt0"), "ExtraTrees_MKT0":
                        "ExtraTrees_MKT9": ("ExtraTrees", "mkt9"), "ExtraTrees_MKT16": ("ExtraTrees", "mkt16"),
                        "TabM_MKT9": ("TabM", "mkt9"), "ExtraTrees_MKT18": ("ExtraTrees", "mkt18")}
 R33_MARKET_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
-# Data-variant challengers (ml-service app/variant_challengers.py): the base family's own payload with one data
-# transform, alias -> (base family, variant). Servable like a market challenger, but no market block.
-R33_VARIANT_CHALLENGER_BASE = {"LightGBM_NOETF": ("LightGBM", "noetf")}
+# Data-variant challengers (ml-service app/variant_challengers.py): the base family's own payload with a
+# transform or transform chain (pool + market block + RG + target horizon/resid3), alias -> (base family, variant).
+# Mode (b) (D0 board#717, output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19): keep existing 7 slots + add pool/horizon/resid3 configs.
+R33_VARIANT_CHALLENGER_BASE = {
+    "LightGBM_NOETF": ("LightGBM", "noetf"),
+    "LightGBM_NOTECH": ("LightGBM", "notech"),
+    "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
+    "LightGBM_H20": ("LightGBM", "h20"),
+    "MASTER_RESID3": ("MASTER", "resid3"),
+}
 R33_CHALLENGER_BASE.update(R33_VARIANT_CHALLENGER_BASE)
 R33_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
 # Modal lifecycle slot key (market_conditioner.LIFECYCLE_SLOTS / variant_challengers.LIFECYCLE_SLOTS, cohort
 # challenger_metrics) -> name. The walk-forward trains exactly these slots.
-R33_CHALLENGER_SLOTS = {"lgbm_mkt0": "LightGBM_MKT0", "et_mkt0": "ExtraTrees_MKT0", "et_mkt9": "ExtraTrees_MKT9",
-                        "et_mkt16": "ExtraTrees_MKT16", "tabm_mkt9": "TabM_MKT9", "et_mkt18": "ExtraTrees_MKT18",
-                        "lgbm_noetf": "LightGBM_NOETF"}
+R33_CHALLENGER_SLOTS = {
+    "lgbm_mkt0": "LightGBM_MKT0", "et_mkt0": "ExtraTrees_MKT0", "et_mkt9": "ExtraTrees_MKT9",
+    "et_mkt16": "ExtraTrees_MKT16", "tabm_mkt9": "TabM_MKT9", "et_mkt18": "ExtraTrees_MKT18",
+    "lgbm_noetf": "LightGBM_NOETF",
+    "lgbm_notech": "LightGBM_NOTECH", "lgbm_chipfund": "LightGBM_CHIPFUND",
+    "lgbm_h20": "LightGBM_H20", "master_resid3": "MASTER_RESID3",
+}
 # Retired slots (Wei 2026-12-06: no longer trained, candidates, released or served). A cohort trained before
 # (2026-12) still holds their fold OOF in challenger_metrics and names them in its sealed selection receipt;
 # readers of such an object skip them. Never a slot, candidate or servable name again.

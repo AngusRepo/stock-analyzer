@@ -497,6 +497,22 @@ BACKLOG_POLL_S = 15
 # Wei 11/1: the champion results are final first, then the challengers finish on the freed GPUs. The tail
 # after champion_done is capped; whatever is still waiting or running then is cancelled.
 TAIL_CAP_S = 2700
+
+
+def resolve_tail_cap_s(payload: dict | None = None) -> float:
+    """Resolve challenger tail cap seconds from payload `challenger_tail_cap_s` or default `TAIL_CAP_S` (SPEC §4)."""
+    if not isinstance(payload, dict) or payload.get("challenger_tail_cap_s") is None:
+        return float(TAIL_CAP_S)
+    raw = payload["challenger_tail_cap_s"]
+    if isinstance(raw, bool):
+        raise ValueError("challenger_tail_cap_s_invalid")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("challenger_tail_cap_s_invalid") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError("challenger_tail_cap_s_invalid")
+    return val
 # L4 challenger inputs in flight once the champion is done (its 10 L4s are free); one before that.
 TAIL_GPU_PARALLEL = 7
 # Wei 11/2: a failed challenger call (exception, preemption, OOM, error result) is sent once more, inside the cap.
@@ -515,10 +531,11 @@ class GpuGate:
     champion_done; every challenger still waiting or running is cancelled then. Per window is not enough: a
     challenger started after one window's GPU calls would still take an L4 from another window's queued fold."""
 
-    def __init__(self, windows: int, *, backlog):
+    def __init__(self, windows: int, *, backlog, tail_cap_s: float | None = None):
         import asyncio
         self.gpu_free, self.champion_done, self.closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         self._backlog = backlog
+        self._tail_cap_s = None if tail_cap_s is None else float(tail_cap_s)
         self._left = windows
         self._tracked: set = set()
         self._tickets: list[tuple] = []
@@ -538,7 +555,8 @@ class GpuGate:
     async def _close_tail(self) -> None:
         import asyncio
         await self.champion_done.wait()
-        await asyncio.sleep(TAIL_CAP_S)
+        cap = TAIL_CAP_S if self._tail_cap_s is None else self._tail_cap_s
+        await asyncio.sleep(cap)
         self.closed.set()
 
     def _settle(self, done: int) -> None:

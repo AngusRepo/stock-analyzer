@@ -21,14 +21,24 @@ MODEL_FAMILY_BY_NAME: dict[str, str] = {
     "PatchTST": "learned_sequence",
     "iTransformer": "learned_sequence",
     "ALSTM": "learned_sequence",
+    "ModernNCA": "tabular_neural",
+    "MASTER": "learned_sequence",
     "TimesFM": "l2_feature_sidecar",
 }
 # N13: a market-conditioner challenger is validated under its base family's policy.
 MODEL_FAMILY_BY_NAME.update({f"{family}_MKT{arm}": MODEL_FAMILY_BY_NAME[family]
                              for family in ("LightGBM", "ExtraTrees", "TabM") for arm in ("0", "9", "16")})
-# Wei 2026-12-06: ExtraTrees_MKT18 and the data variant LightGBM_NOETF (alpha_model_roster allow-list).
-MODEL_FAMILY_BY_NAME.update(ExtraTrees_MKT18=MODEL_FAMILY_BY_NAME["ExtraTrees"],
-                            LightGBM_NOETF=MODEL_FAMILY_BY_NAME["LightGBM"])
+# Wei 2026-12-06 & 2026-12-15 (Card #713-D4): market & data-variant challengers (alpha_model_roster allow-list).
+MODEL_FAMILY_BY_NAME.update(
+    ExtraTrees_MKT18=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+    ExtraTrees_MKT16O=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+    ExtraTrees_MKT18O=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+    LightGBM_NOETF=MODEL_FAMILY_BY_NAME["LightGBM"],
+    LightGBM_NOTECH=MODEL_FAMILY_BY_NAME["LightGBM"],
+    LightGBM_CHIPFUND=MODEL_FAMILY_BY_NAME["LightGBM"],
+    LightGBM_H20=MODEL_FAMILY_BY_NAME["LightGBM"],
+    MASTER_RESID3=MODEL_FAMILY_BY_NAME["MASTER"],
+)
 
 _RESEARCH_STAGE_NAMES = {"research", "research_benchmark", "benchmark", "model_upgrade"}
 _PROMOTION_STAGE_NAMES = {"promotion", "final_promotion", "champion_promotion"}

@@ -27,9 +27,15 @@ ALIAS = "LightGBM_NOETF"
 
 
 def test_roster_allow_list_adds_exactly_the_two_aliases():
-    assert R33_CHALLENGER_MODELS[-2:] == ("ExtraTrees_MKT18", ALIAS)
+    assert R33_CHALLENGER_MODELS[5:9] == ("ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O", ALIAS)
     assert R33_CHALLENGER_BASE["ExtraTrees_MKT18"] == ("ExtraTrees", "mkt18")
-    assert R33_VARIANT_CHALLENGER_BASE == {ALIAS: ("LightGBM", "noetf")}
+    assert R33_VARIANT_CHALLENGER_BASE == {
+        ALIAS: ("LightGBM", "noetf"),
+        "LightGBM_NOTECH": ("LightGBM", "notech"),
+        "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
+        "LightGBM_H20": ("LightGBM", "h20"),
+        "MASTER_RESID3": ("MASTER", "resid3"),
+    }
     assert ALIAS not in R33_MARKET_CHALLENGER_MODELS and "ExtraTrees_MKT18" in R33_MARKET_CHALLENGER_MODELS
     for name in ("LightGBM_MKT18", "TabM_MKT18", "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "ExtraTrees_NOETF"):
         assert name not in SERVABLE_MODELS and name not in R33_SLOT_ORDER

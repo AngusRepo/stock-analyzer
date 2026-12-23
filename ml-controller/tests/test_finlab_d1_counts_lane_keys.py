@@ -195,6 +195,51 @@ def test_materialize_specs_queries_only_selected_lane_keys(monkeypatch, tmp_path
     )
     monkeypatch.setattr(tool, "login_finlab_sdk", lambda *_a: None)
     monkeypatch.setattr(tool, "d1_unavailable", lambda _step: False)
+    monkeypatch.delenv("FINLAB_OFFICIAL_HISTORY_CACHE_PREFIX", raising=False)
+
+    def fake_official_json_get(url: str, *, label: str, timeout: float = 30.0):
+        from urllib.parse import parse_qs, urlparse
+
+        parsed = urlparse(url)
+        query = parse_qs(parsed.query)
+        if "type=MS" in url:
+            day = query["date"][0]
+            return {
+                "stat": "OK",
+                "date": day,
+                "tables": [
+                    {
+                        "fields": ["類型", "整體市場", "股票"],
+                        "data": [["上漲", "90", "60"], ["下跌", "90", "40"]],
+                    }
+                ],
+            }
+        if parsed.hostname == "www.twse.com.tw" and "MI_5MINS_HIST" in parsed.path:
+            return {
+                "date": "20261101",
+                "stat": "OK",
+                "data": [
+                    ["115/11/26", "22500", "22600", "22400", "22550"],
+                    ["115/11/27", "22550", "22700", "22500", "22650"],
+                ],
+            }
+        if parsed.hostname == "www.tpex.org.tw" and "indexInfo/inx" in parsed.path:
+            rows = [
+                ["2026/11/26", "260", "262", "259", "261"],
+                ["2026/11/27", "261", "263", "260", "262"],
+            ]
+            return {
+                "date": "20261101",
+                "tables": [{"fields": ["日期"], "totalCount": len(rows), "data": rows}],
+            }
+        raise AssertionError(f"unexpected official url in test: {url} (label={label})")
+
+    monkeypatch.setattr(tool, "official_json_get", fake_official_json_get)
+    monkeypatch.setattr(tool.time, "sleep", lambda _seconds: None)
+    from services import training_us_capture, training_us_credit_capture
+
+    monkeypatch.setattr(training_us_capture, "write_us_quote_capture", lambda **_kw: None)
+    monkeypatch.setattr(training_us_credit_capture, "write_us_credit_capture_soft", lambda **_kw: None)
 
     calls: list[tuple[str, list]] = []
 

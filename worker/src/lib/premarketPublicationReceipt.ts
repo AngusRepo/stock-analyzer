@@ -13,10 +13,30 @@ export type ServingPublication = {
 }
 type Manifest = {source_run_id:string;signal_date:string;snapshot_kind:string}
 type Row = {symbol:string;alpha_allocation:string|null}
+export type ServingPredictionRow = {
+  stock_id:number;entry_price:number|null;stop_loss:number|null;target1:number|null;target2:number|null;forecast_data:string
+}
 function canonical(value:unknown):string {
   if(Array.isArray(value))return '['+value.map(canonical).join(',')+']'
   if(value && typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+canonical((value as Record<string,unknown>)[k])).join(',')+'}'
   return JSON.stringify(value)
+}
+async function sha256Hex(text:string):Promise<string> {
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))))
+    .map(x=>x.toString(16).padStart(2,'0')).join('')
+}
+export async function servingPredictionsChecksum(rows:ServingPredictionRow[]):Promise<string> {
+  const normalized=[...rows]
+    .sort((a,b)=>Number(a.stock_id)-Number(b.stock_id))
+    .map(row=>({
+      stock_id:Number(row.stock_id),
+      entry_price:row.entry_price ?? null,
+      stop_loss:row.stop_loss ?? null,
+      target1:row.target1 ?? null,
+      target2:row.target2 ?? null,
+      forecast_data:String(row.forecast_data),
+    }))
+  return sha256Hex(canonical(normalized))
 }
 const tally=(value:unknown)=>Number.isSafeInteger(value) && (value as number)>=0
 /** The one definition of a plan target that may lack a recommendation row: an existing holding outside
@@ -45,11 +65,10 @@ function verifyR33Closure(p:ServingPublication,plan:L4PortfolioPlan,rows:Row[]) 
     || (heldOutside as number)>outside.length)throw new Error('premarket_serving_receipt_closure_mismatch')
 }
 export async function verifyPublicationReceipt(input:{publication:ServingPublication;source:Source;context:Context;
-  plan:L4PortfolioPlan;storedSnapshot:string;manifest:Manifest|null;rows:Row[]}):Promise<void> {
-  const {publication:p,source,context,plan,manifest,rows}=input
+  plan:L4PortfolioPlan;storedSnapshot:string;manifest:Manifest|null;rows:Row[];servingPredictions?:ServingPredictionRow[]}):Promise<void> {
+  const {publication:p,source,context,plan,manifest,rows,servingPredictions}=input
   const {checksum,...body}=p
-  const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(body)))))
-    .map(x=>x.toString(16).padStart(2,'0')).join('')
+  const hash=await sha256Hex(canonical(body))
   if(hash!==checksum || p.schema_version!=='premarket-serving-publication-v1'
     || p.run_id!==source.run_id || p.signal_date!==source.run_date || p.l3_checksum!==source.checksum
     || p.context_checksum!==context.checksum || p.trade_date!==context.trade_date
@@ -68,6 +87,19 @@ export async function verifyPublicationReceipt(input:{publication:ServingPublica
     || c.recommendation_seed_rows!==rows.length || c.recommendation_closed_rows!==rows.length
     || c.recommendation_row_closure_passed!==true || !rows.length || !unservedTargetsAreHoldings(plan,rows)
     || new Set(rows.map(r=>r.symbol)).size!==rows.length)throw new Error('premarket_serving_receipt_closure_mismatch')
+  const hasServingFields=servingPredictions!==undefined
+    || 'predictions_persistence' in c || 'serving_predictions_checksum' in c || 'serving_predictions_count' in c
+  if(hasServingFields) {
+    const persistence=c.predictions_persistence
+    const expectedCount=c.serving_predictions_count
+    const expectedChecksum=c.serving_predictions_checksum
+    if((persistence!=='learning' && persistence!=='outbox')
+      || !Number.isSafeInteger(expectedCount) || (expectedCount as number)<=0
+      || typeof expectedChecksum!=='string' || !/^[a-f0-9]{64}$/.test(expectedChecksum)
+      || !Array.isArray(servingPredictions) || servingPredictions.length!==expectedCount
+      || (await servingPredictionsChecksum(servingPredictions))!==expectedChecksum)
+      throw new Error('premarket_serving_receipt_closure_mismatch')
+  }
   for(const row of rows) {
     const allocation=JSON.parse(row.alpha_allocation ?? 'null'), target=plan.targets[row.symbol]
     if(!target || !allocation || allocation.plan_id!==plan.plan_id || allocation.policy_identity!==plan.policy_identity
@@ -85,16 +117,29 @@ function unservedTargetsAreHoldings(plan:L4PortfolioPlan,rows:Row[]):boolean {
 }
 
 export async function verifyStoredPublication(env:Bindings,input:{publication:ServingPublication;source:Source;context:Context;plan:L4PortfolioPlan}) {
-  const stored=await paperDomainDatabase(env).prepare(
+  const paperDb=paperDomainDatabase(env)
+  const stored=await paperDb.prepare(
     'SELECT allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=? AND account_id=1 AND activated=1')
     .bind(input.plan.plan_id).first<{allocation_snapshot_id:string}>()
   if(!stored)throw new Error('premarket_serving_receipt_plan_missing')
-  const [manifest,result]=await Promise.all([
-    databaseForDataDomain(env,'learning').prepare(
-      'SELECT source_run_id,signal_date,snapshot_kind FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?')
+  // Card #200 Phase A: authoritative manifest and serving ensemble predictions live on Paper D1 (never read Learning D1).
+  const [manifest,result,servingPreds]=await Promise.all([
+    paperDb.prepare(
+      'SELECT source_run_id,signal_date,snapshot_kind FROM allocation_context_manifests_v1 WHERE snapshot_id=?')
       .bind(stored.allocation_snapshot_id).first<Manifest>(),
     databaseForDataDomain(env,'core').prepare('SELECT symbol,alpha_allocation FROM daily_recommendations WHERE date=?')
       .bind(input.source.run_date).all<Row>(),
+    paperDb.prepare(
+      'SELECT stock_id,entry_price,stop_loss,target1,target2,forecast_data '
+      + 'FROM premarket_serving_predictions_v1 '
+      + 'WHERE prediction_date=? AND producer_run_id=? AND model_name=? ORDER BY stock_id')
+      .bind(input.source.run_date,input.source.run_id,'ensemble').all<ServingPredictionRow>(),
   ])
-  await verifyPublicationReceipt({...input,storedSnapshot:stored.allocation_snapshot_id,manifest,rows:result.results ?? []})
+  await verifyPublicationReceipt({
+    ...input,
+    storedSnapshot:stored.allocation_snapshot_id,
+    manifest,
+    rows:result.results ?? [],
+    servingPredictions:servingPreds.results ?? [],
+  })
 }

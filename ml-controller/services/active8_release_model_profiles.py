@@ -353,26 +353,75 @@ def _r33_profiles() -> dict:
 ALSTM_SETTINGS = {"n_epochs": 200, "early_stop": 20, "full_fit_epochs": 2, "lr": 0.001, "batch_size": 800,
                   "hidden_size": 64, "num_layers": 2, "dropout": 0.0, "seq_len": 60, "seed": 0}
 
+# Wei 2026-12-15 (Card #713-D2/D3/D4): ModernNCA & MASTER join the R33 formal families.
+# Aligned with registrations/r33_decouple_713_r0_matrix.json and D2/D3 DEFAULT_CONFIG.
+MODERNNCA_SETTINGS = {
+    "d_embed": 128, "d_hidden": 256, "dropout": 0.2, "use_plr": True, "n_freq": 8, "plr_sigma": 0.2,
+    "lr": 1.5e-3, "weight_decay": 1e-4, "batch_size": 2048, "train_bank_size": 1024, "eval_bank_size": 8192,
+    "max_epochs": 12, "early_stop": 4, "n_seeds": 3, "use_bf16": False,
+}
+MASTER_SETTINGS = {
+    "d_model": 64, "nhead": 4, "dropout": 0.2, "seq_len": 20, "c_in": 28,
+    "lr": 4e-4, "weight_decay": 1e-4, "max_epochs": 25, "early_stop": 5, "n_seeds": 3,
+    "gate_mode": "mkt16", "target": "5d", "use_bf16": False,
+}
+
 
 def _r33_family_addition_profiles() -> dict:
-    return {"ALSTM": {
-        "runtime": {"executor": "modal_l4", "configuration_selection": "purged_inner_early_stop_then_fixed_epoch_full_fit"},
-        "payload_config": {"seed": ALSTM_SETTINGS["seed"], "device": "cuda", "n_epochs": ALSTM_SETTINGS["n_epochs"],
-                           "early_stop": ALSTM_SETTINGS["early_stop"], "full_fit_epochs": ALSTM_SETTINGS["full_fit_epochs"]},
-        "required_effective_config": {**ALSTM_SETTINGS, "device": "cuda",
-                                      "reproducibility": {**_CUDA_REPRODUCIBILITY, "seed": ALSTM_SETTINGS["seed"]},
-                                      "target_semantic_version": TARGET_SEMANTIC},
-    }}
+    return {
+        "ALSTM": {
+            "runtime": {"executor": "modal_l4", "configuration_selection": "purged_inner_early_stop_then_fixed_epoch_full_fit"},
+            "payload_config": {"seed": ALSTM_SETTINGS["seed"], "device": "cuda", "n_epochs": ALSTM_SETTINGS["n_epochs"],
+                               "early_stop": ALSTM_SETTINGS["early_stop"], "full_fit_epochs": ALSTM_SETTINGS["full_fit_epochs"]},
+            "required_effective_config": {**ALSTM_SETTINGS, "device": "cuda",
+                                          "reproducibility": {**_CUDA_REPRODUCIBILITY, "seed": ALSTM_SETTINGS["seed"]},
+                                          "target_semantic_version": TARGET_SEMANTIC},
+        },
+        "ModernNCA": {
+            "runtime": {"executor": "modal_l4", "configuration_selection": "purged_inner_early_stop_then_median_epoch_full_fit"},
+            "payload_config": {"device": "cuda", "max_epochs": MODERNNCA_SETTINGS["max_epochs"],
+                               "early_stop": MODERNNCA_SETTINGS["early_stop"], "n_seeds": MODERNNCA_SETTINGS["n_seeds"],
+                               "use_bf16": MODERNNCA_SETTINGS["use_bf16"]},
+            "required_effective_config": {**MODERNNCA_SETTINGS, "device": "cuda",
+                                          "reproducibility": {**_CUDA_REPRODUCIBILITY},
+                                          "target_semantic_version": TARGET_SEMANTIC},
+        },
+        "MASTER": {
+            "runtime": {"executor": "modal_l4", "configuration_selection": "purged_inner_early_stop_then_median_epoch_full_fit"},
+            "payload_config": {"device": "cuda", "max_epochs": MASTER_SETTINGS["max_epochs"],
+                               "early_stop": MASTER_SETTINGS["early_stop"], "n_seeds": MASTER_SETTINGS["n_seeds"],
+                               "gate_mode": MASTER_SETTINGS["gate_mode"], "target_mode": MASTER_SETTINGS["target"],
+                               "use_bf16": MASTER_SETTINGS["use_bf16"]},
+            "required_effective_config": {**MASTER_SETTINGS, "device": "cuda",
+                                          "reproducibility": {**_CUDA_REPRODUCIBILITY},
+                                          "target_semantic_version": TARGET_SEMANTIC},
+        },
+    }
 
 
 # Market-conditioner challengers (ml-service app/market_conditioner.py): the base family's R33
 # profile plus its arm. Feature counts are data/feature_registry/market_conditioner_contract_v1.json
 # arms[*].feature_count (a test pins the two equal).
 MARKET_CONDITIONER_RELEASE_MODE = "market_conditioner_ablation_v1"
-MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {"mkt0": 129, "mkt9": 138, "mkt16": 145, "mkt18": 147}
-# Data-variant challengers (ml-service app/variant_challengers.py): variant -> the data transform the fold and the
-# full-fit apply to the base family's loaded prep (and serving mirrors: an excluded row is unavailable).
-VARIANT_DATA_TRANSFORMS = {"noetf": "exclude_etf"}
+MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {
+    "mkt0": 129, "mkt9": 138, "mkt16": 145, "mkt18": 147, "mkt16o": 145, "mkt18o": 147,
+}
+# Data-variant challengers (ml-service app/variant_challengers.py): variant -> canonical transform key or chain.
+VARIANT_DATA_TRANSFORMS = {
+    "noetf": "exclude_etf",
+    "notech": "market_block:mkt16+feature_pool:notech38+daily_rank_gauss",
+    "chipfund": "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss",
+    "h20": "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
+    "resid3": "label_resid3",
+}
+# Feature counts for tabular data-variant challengers (a test pins this equal to
+# ml-service variant_challengers.expected_feature_names).
+VARIANT_FEATURE_COUNTS = {
+    "noetf": 131,
+    "notech": 54,
+    "chipfund": 37,
+    "h20": 145,
+}
 VARIANT_ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 
 
@@ -389,6 +438,10 @@ def _variant_metadata_blocker(model_name: str, metadata: dict[str, Any]) -> str 
     receipt = block.get("receipt") if isinstance(block.get("receipt"), dict) else {}
     if receipt.get("transform") != VARIANT_DATA_TRANSFORMS[variant] or not isinstance(receipt.get("rows_out"), int):
         return "receipt"
+    if family == "MASTER":
+        master_err = master_metadata_blocker(metadata, expected_model_name=model_name)
+        if master_err:
+            return f"master_{master_err}"
     return None
 
 
@@ -446,6 +499,48 @@ def alstm_metadata_blocker(metadata: dict[str, Any]) -> str | None:
     return None
 
 
+MODERNNCA_ARTIFACT_SCHEMA = "torch_modernnca_v1"
+MODERNNCA_INPUT_CONTRACT = "modernnca-tabular-bank-v1"
+MASTER_ARTIFACT_SCHEMA = "torch_master_v1"
+MASTER_INPUT_CONTRACT = "master-panel28-t20-v1"
+
+
+def modernnca_metadata_blocker(metadata: dict[str, Any]) -> str | None:
+    """Structural check of a ModernNCA artifact's metadata (ml-service modernnca_training / D2)."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("artifact_schema") != MODERNNCA_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != "ModernNCA":
+        return "artifact_schema"
+    if metadata.get("input_contract_version") != MODERNNCA_INPUT_CONTRACT:
+        return "input_contract"
+    tcfg = metadata.get("transform_config") if isinstance(metadata.get("transform_config"), dict) else {}
+    if not isinstance(tcfg.get("use_rg"), bool) or len(str(tcfg.get("pool_contract_sha256") or "")) != 64:
+        return "transform_config"
+    if len(str(metadata.get("bank_sha256") or "")) != 64 or int(metadata.get("n_seeds") or 0) < 1:
+        return "bank_binding"
+    return None
+
+
+def master_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: str = "MASTER") -> str | None:
+    """Structural check of a MASTER / MASTER_RESID3 artifact's metadata (ml-service master_training / D3)."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    if metadata.get("artifact_schema") != MASTER_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != expected_model_name:
+        return "artifact_schema"
+    if metadata.get("input_contract_version") != MASTER_INPUT_CONTRACT:
+        return "input_contract"
+    channels = metadata.get("channels")
+    if not isinstance(channels, list) or len(channels) != 28 or int(metadata.get("seq_len") or 0) != 20:
+        return "channel_contract"
+    expected_pair = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(expected_model_name)
+    if expected_pair is not None:
+        if (metadata.get("gate_mode"), metadata.get("target")) != expected_pair:
+            return "config_contract"
+    elif metadata.get("gate_mode") not in ("mkt16", "none") or metadata.get("target") not in ("5d", "resid3"):
+        return "config_contract"
+    if int(metadata.get("n_seeds") or 0) < 1:
+        return "seeds"
+    return None
+
+
 def challenger_profiles(*, execution_profile: str | None = None,
                         schema_version: str = MODEL_PROFILE_SCHEMA_VERSION) -> dict[str, dict[str, Any]]:
     """{alias: profile} for the servable challengers of a profile schema; only R33 has them.
@@ -468,6 +563,11 @@ def challenger_profiles(*, execution_profile: str | None = None,
             profile["runtime"].update(challenger_base=family, data_variant=arm)
             profile["payload_config"].update(challenger_model=family, oof_model_alias=alias, data_transform=transform)
             profile["required_effective_config"].update(data_transform=transform)
+            if family in {"LightGBM", "ExtraTrees"}:
+                profile["required_effective_config"]["feature_count"] = VARIANT_FEATURE_COUNTS[arm]
+            if family == "MASTER" and arm == "resid3":
+                profile["payload_config"].update(target_mode="resid3", gate_mode="mkt16")
+                profile["required_effective_config"].update(target="resid3", gate_mode="mkt16")
             out[alias] = profile
             continue
         profile["runtime"].update(challenger_base=family, market_conditioner_arm=arm)
@@ -564,10 +664,11 @@ def validate_profiles(profiles: dict[str, Any], *, execution_profile: str | None
     expected = model_profiles(execution_profile=execution_profile, schema_version=schema_version)
     if profiles == expected:
         return profiles
-    # An R33 contract built before ALSTM joined (the 2026-12 seven-family cohort) stays valid: the same
-    # profiles without the family additions, never any other difference.
+    # An R33 contract built for any valid R33_COHORT_MODEL_SETS subset (7-family, 8-family,
+    # 8+ModernNCA, 8+MASTER, or 10-family) stays valid; any other difference raises.
     if schema_version == R33_PROFILE:
-        from services.alpha_model_roster import R33_FAMILY_ADDITIONS
-        if profiles == {k: v for k, v in expected.items() if k not in R33_FAMILY_ADDITIONS}:
-            return profiles
+        from services.alpha_model_roster import R33_COHORT_MODEL_SETS
+        for cohort_set in R33_COHORT_MODEL_SETS:
+            if set(cohort_set) <= set(expected) and profiles == {k: expected[k] for k in cohort_set}:
+                return profiles
     raise ValueError("release_model_profiles_mismatch")

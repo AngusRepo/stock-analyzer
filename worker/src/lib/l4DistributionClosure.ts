@@ -46,7 +46,7 @@ export async function inspectL4DistributionClosure(env:Bindings,day:string,super
   const seedClosed=Number.isSafeInteger(seedCount) && allocations.filter(row=>target(row.symbol)!==null).length===seedCount
   const source=original ? await paperDomainDatabase(env).prepare('SELECT allocation_snapshot_id FROM l4_portfolio_plans_v1 WHERE plan_id=?')
     .bind(original.plan_id).first<{allocation_snapshot_id:string}>():null
-  const frozen=source ? await databaseForDataDomain(env,'learning').prepare('SELECT snapshot_id FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?')
+  const frozen=source ? await paperDomainDatabase(env).prepare('SELECT snapshot_id FROM allocation_context_manifests_v1 WHERE snapshot_id=?')
     .bind(source.allocation_snapshot_id).first<{snapshot_id:string}>():null
   const served=new Set(allocations.map(row=>row.symbol))
   const unservedValid=original ? Object.entries(original.targets).every(([symbol,t])=>served.has(symbol) || isUnservedHolding(t)) : false

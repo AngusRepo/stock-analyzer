@@ -445,8 +445,10 @@ def adjusted_technicals(data: dict, *, ctx: dict, columns: tuple[str, ...] | Non
         **({"pool_fallback_serial": pool_fallback} if pool_fallback else {})}
 
 
+from .variant_transforms import VARIANT_TRANSFORMS as _VARIANT_TRANSFORMS
+
 TRANSFORMS = {"exclude_etf": exclude_etf, "suspension_label": suspension_label,
-              "adjusted_technicals": adjusted_technicals}
+              "adjusted_technicals": adjusted_technicals, **_VARIANT_TRANSFORMS}
 
 
 # ── NEW-46: HMM regime split of a paired comparison (report side) ────────────────────────────────

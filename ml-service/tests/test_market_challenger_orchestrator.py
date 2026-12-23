@@ -179,7 +179,7 @@ def core4_roster(monkeypatch):
 
 
 def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_failures=None,
-            gnn_fail=lambda payload: False, backlog=lambda clock: 0, tree_seconds=0.01, cap=1.0, cancel_hangs=False,
+            gnn_fail=lambda payload: False, backlog=lambda clock: 0, tree_seconds=0.01, cap=1.6, cancel_hangs=False,
             slots=GRID):
     import google.cloud.storage as storage
     import modal_app
@@ -213,7 +213,14 @@ def install(monkeypatch, clock, *, windows=WINDOWS, tabm_failures=None, tree_fai
     monkeypatch.setattr(publisher, "publish_oof_manifest", publish)
 
     async def blocks(payload):
-        return {"history": history_block(), "capture_extra": extra_block(), "us_credit": credit_block()}
+        official_cols = ["foreign_net_5d_market_official", "foreign_consecutive_sell_official"]
+        official_vals = {d: [float(i + 1), float(-1 if i % 2 else 1)] for i, d in enumerate(sorted(history_block()["values"]))}
+        return {
+            "history": history_block(),
+            "capture_extra": extra_block(),
+            "us_credit": credit_block(),
+            "official_flow": mc.seal_block("official_flow", official_cols, official_vals),
+        }
     fakes = {"train_wf_hmm_window": champion(clock, "hmm", 0.0),
              "train_wf_tree_window": champion(clock, "tree", 0.05),
              "train_tabm_universal": champion(clock, "train_tabm_universal", 0.05),

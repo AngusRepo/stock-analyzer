@@ -263,9 +263,70 @@ def read_context_projection(query, snapshot_id, fields):
     return {'manifest': manifest, 'payload': payload, 'read_projection': 'validation_fields_v1'}
 
 
+def read_allocation_context_from_paper(paper_query: Query, snapshot_id: str, *, store=None) -> dict[str, Any]:
+    """Read an authoritative `allocation_context` snapshot from Paper D1 + GCS cold_locator.
+
+    Never reads Learning D1 (`paired_nav_frozen_manifests_v1` / `paired_nav_cold_objects_v1`).
+    """
+    rows = paper_query(
+        'SELECT snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,'
+        'cold_locator,payload_bytes,part_count,prospective,frozen_at,created_at '
+        'FROM allocation_context_manifests_v1 WHERE snapshot_id=?',
+        [snapshot_id],
+    )
+    if len(rows) != 1:
+        raise RuntimeError('paired_nav_paper_manifest_missing')
+    row = rows[0]
+    if row.get('snapshot_kind') != 'allocation_context':
+        raise RuntimeError('paired_nav_manifest_identity_mismatch')
+    from services.paired_nav_cold import load_from_locator
+    payload = load_from_locator(
+        object_key=row['cold_locator'],
+        checksum=row['manifest_checksum'],
+        byte_count=row['payload_bytes'],
+        snapshot_id=snapshot_id,
+        snapshot_kind='allocation_context',
+        store=store,
+    )
+    if (payload.get('signal_date') != row['signal_date']
+            or payload.get('source_run_id') != row['source_run_id']
+            or payload.get('snapshot_kind') != 'allocation_context'):
+        raise RuntimeError('paired_nav_manifest_identity_mismatch')
+    manifest = {
+        'snapshot_id': row['snapshot_id'],
+        'signal_date': row['signal_date'],
+        'source_run_id': row['source_run_id'],
+        'snapshot_kind': row['snapshot_kind'],
+        'payload_checksum': row['manifest_checksum'],
+        'manifest_checksum': row['manifest_checksum'],
+        'cold_locator': row['cold_locator'],
+        'payload_bytes': int(row['payload_bytes']),
+        'part_count': int(row['part_count']),
+        'prospective': int(row['prospective']),
+        'frozen_at': row['frozen_at'],
+        'created_at': row.get('created_at'),
+    }
+    return {'manifest': manifest, 'payload': payload}
+
+
+def _paper_allocation_manifest_row(paper_query: Query, snapshot_id: str) -> dict[str, Any] | None:
+    rows = paper_query(
+        'SELECT snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,'
+        'cold_locator,payload_bytes,part_count,prospective,frozen_at,created_at '
+        'FROM allocation_context_manifests_v1 WHERE snapshot_id=?',
+        [snapshot_id],
+    )
+    return rows[0] if len(rows) == 1 else None
+
+
 def freeze_snapshot(*, signal_date: str, source_run_id: str, snapshot_kind: str,
                     content: dict[str, Any], query: Query, writer: Writer,
-                    now: datetime | None = None) -> dict[str, Any]:
+                    now: datetime | None = None,
+                    paper_query: Query | None = None,
+                    paper_writer: Writer | None = None,
+                    store=None,
+                    outbox_client=None,
+                    learning_defer_sink: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Retry identical content only. Never silently replace a pre-outcome input.
 
     Historical contexts may be archived for diagnosis but are NOT prospective.
@@ -284,9 +345,148 @@ def freeze_snapshot(*, signal_date: str, source_run_id: str, snapshot_kind: str,
     payload = {'schema_version': SCHEMA, 'snapshot_kind': snapshot_kind,
                'signal_date': signal_date, 'source_run_id': source_run_id, 'content': content}
     from contextlib import ExitStack
-    from services.paired_nav_cold import production_store, packed, _canonical, seal, available, legacy_pieces
-    store = production_store()
+    from services.paired_nav_cold import (
+        production_store, packed, _canonical, seal, available, legacy_pieces,
+        upload_and_prepare_cold, write_cold_projection, load_from_locator,
+    )
+    use_paper_authority = (
+        snapshot_kind == 'allocation_context'
+        and paper_query is not None
+        and paper_writer is not None
+    )
+    store = store if store is not None else production_store()
     with ExitStack() as stack:
+        if use_paper_authority:
+            if store is None:
+                raise RuntimeError('paired_nav_cold_store_unavailable')
+            bundle = stack.enter_context(packed(_canonical(payload)))
+            checksum = bundle[1]
+            raw = None
+            snapshot_id = digest([snapshot_kind, signal_date, source_run_id])
+            # Authoritative reuse check reads Paper D1 + GCS cold_locator (never Learning D1).
+            existing_paper = _paper_allocation_manifest_row(paper_query, snapshot_id)
+            if existing_paper is not None:
+                if existing_paper['manifest_checksum'] != checksum:
+                    raise RuntimeError('paired_nav_immutable_input_conflict')
+                if (existing_paper['signal_date'] != signal_date
+                        or existing_paper['source_run_id'] != source_run_id
+                        or existing_paper['snapshot_kind'] != snapshot_kind):
+                    raise RuntimeError('paired_nav_manifest_identity_mismatch')
+                load_from_locator(
+                    object_key=existing_paper['cold_locator'],
+                    checksum=existing_paper['manifest_checksum'],
+                    byte_count=existing_paper['payload_bytes'],
+                    snapshot_id=snapshot_id,
+                    snapshot_kind=snapshot_kind,
+                    store=store,
+                    materialize=False,
+                )
+                return {
+                    'snapshot_id': existing_paper['snapshot_id'],
+                    'signal_date': existing_paper['signal_date'],
+                    'source_run_id': existing_paper['source_run_id'],
+                    'frozen_at': existing_paper['frozen_at'],
+                    'payload_checksum': existing_paper['manifest_checksum'],
+                    'manifest_checksum': existing_paper['manifest_checksum'],
+                    'cold_locator': existing_paper['cold_locator'],
+                    'payload_bytes': int(existing_paper['payload_bytes']),
+                    'part_count': int(existing_paper['part_count']),
+                    'prospective': int(existing_paper['prospective']),
+                    'snapshot_kind': existing_paper['snapshot_kind'],
+                    'parent_snapshot_id': None,
+                }
+            prospective = day == taipei.date() or (taipei.hour < 9 and day == taipei.date() - timedelta(days=1))
+            # 1. Upload gzipped payload to GCS with hold + SHA-256 readback (fail-closed).
+            cold_receipt, view_chunks = upload_and_prepare_cold(
+                snapshot_id=snapshot_id, payload=payload, store=store, stamp=stamp, packed_payload=bundle)
+            count = int(cold_receipt['original_part_count'])
+            frozen_at = stamp.isoformat()
+            # 2. Commit authoritative manifest row to Paper D1 + mandatory readback (fail-closed).
+            _write(paper_writer, [(
+                'INSERT INTO allocation_context_manifests_v1('
+                'snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,'
+                'cold_locator,payload_bytes,part_count,prospective,frozen_at'
+                ') VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING',
+                [
+                    snapshot_id, signal_date, source_run_id, snapshot_kind, checksum,
+                    cold_receipt['object_key'], int(cold_receipt['payload_bytes']),
+                    count, int(prospective), frozen_at,
+                ],
+            )])
+            saved_paper = _paper_allocation_manifest_row(paper_query, snapshot_id)
+            if (saved_paper is None
+                    or saved_paper['manifest_checksum'] != checksum
+                    or saved_paper['cold_locator'] != cold_receipt['object_key']
+                    or saved_paper['signal_date'] != signal_date
+                    or saved_paper['source_run_id'] != source_run_id
+                    or saved_paper['snapshot_kind'] != snapshot_kind):
+                raise RuntimeError('paired_nav_paper_manifest_readback_conflict')
+            manifest_row = {
+                'snapshot_id': saved_paper['snapshot_id'],
+                'signal_date': saved_paper['signal_date'],
+                'source_run_id': saved_paper['source_run_id'],
+                'frozen_at': saved_paper['frozen_at'],
+                'payload_checksum': saved_paper['manifest_checksum'],
+                'manifest_checksum': saved_paper['manifest_checksum'],
+                'cold_locator': saved_paper['cold_locator'],
+                'payload_bytes': int(saved_paper['payload_bytes']),
+                'part_count': int(saved_paper['part_count']),
+                'prospective': int(saved_paper['prospective']),
+                'snapshot_kind': saved_paper['snapshot_kind'],
+                'parent_snapshot_id': None,
+            }
+            # 3. Learning projection write (paired_nav_cold_views/cold_objects/frozen_manifests).
+            # On any Learning D1 failure, defer to GCS outbox preserving original stamps verbatim.
+            learning_written = False
+            try:
+                from services.paired_nav_schema import validate_paired_nav_schema
+                validate_paired_nav_schema(query)
+                write_cold_projection(
+                    query=query, writer=writer, cold_receipt=cold_receipt, view_chunks=view_chunks)
+                _write(writer, [(
+                    'INSERT INTO paired_nav_frozen_manifests_v1('
+                    'snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,'
+                    'part_count,prospective,snapshot_kind,parent_snapshot_id'
+                    ') VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(snapshot_id) DO NOTHING',
+                    [
+                        snapshot_id, signal_date, source_run_id, saved_paper['frozen_at'],
+                        checksum, count, int(saved_paper['prospective']), snapshot_kind, None,
+                    ],
+                )])
+                manifests = query('SELECT * FROM paired_nav_frozen_manifests_v1 WHERE snapshot_id=?', [snapshot_id])
+                if len(manifests) != 1 or manifests[0]['payload_checksum'] != checksum:
+                    raise RuntimeError('paired_nav_manifest_readback_conflict')
+                learning_written = True
+                if learning_defer_sink is not None:
+                    learning_defer_sink({'status': 'written', 'persistence': 'learning', 'snapshot_id': snapshot_id})
+                return _remember_published(manifests[0], payload)
+            except Exception as learning_exc:  # noqa: BLE001
+                from services.learning_write_outbox import (
+                    classify_learning_write_error,
+                    enqueue_allocation_context_projection,
+                )
+                receipt_outbox = enqueue_allocation_context_projection(
+                    snapshot_id=snapshot_id,
+                    signal_date=signal_date,
+                    source_run_id=source_run_id,
+                    manifest=manifest_row,
+                    cold_receipt=cold_receipt,
+                    view_chunks=view_chunks,
+                    error=learning_exc,
+                    client=outbox_client,
+                    now=stamp,
+                )
+                if learning_defer_sink is not None:
+                    learning_defer_sink({
+                        'status': 'deferred_to_outbox',
+                        'persistence': 'outbox',
+                        'snapshot_id': snapshot_id,
+                        'outbox': receipt_outbox,
+                        'error': classify_learning_write_error(learning_exc),
+                    })
+                # Do NOT populate _published_scope when Learning write was deferred so
+                # no Learning read_snapshot call can see a phantom in-memory manifest.
+                return manifest_row
         if store is not None:
             if not available(query):
                 raise RuntimeError('paired_nav_cold_migration_0048_missing')
@@ -757,7 +957,9 @@ def replay_session(*, previous: dict[str, Any], fills: list[dict[str, Any]],
 
 
 def materialize_pair(*, snapshot_id: str, session_date: str, execution: dict[str, Any],
-                     query: Query, writer: Writer, now: datetime | None = None) -> dict[str, Any]:
+                     query: Query, writer: Writer, now: datetime | None = None,
+                     overlay_out: dict[tuple[str, str], dict[str, Any]] | None = None,
+                     outbox_client=None) -> dict[str, Any]:
     """Consume complete paired execution receipts, with immutable hash chaining.
 
     This is accounting/maturity only, NOT a promotion test or execution-parity
@@ -797,6 +999,15 @@ def materialize_pair(*, snapshot_id: str, session_date: str, execution: dict[str
     if set(execution.get('arms', {})) != {'baseline', 'candidate'}:
         raise ValueError('paired_nav_both_arms_required')
     previous_rows = query('SELECT session_date,payload_json,payload_checksum FROM paired_nav_daily_journal_v1 WHERE pair_id=? AND session_date<? ORDER BY session_date DESC LIMIT 1', [packet['pair_id'], session_date])
+    if overlay_out:
+        overlay_prior = [
+            row for (p_id, s_date), row in overlay_out.items()
+            if p_id == packet['pair_id'] and s_date < session_date
+        ]
+        if overlay_prior:
+            latest_overlay = max(overlay_prior, key=lambda r: r['session_date'])
+            if not previous_rows or latest_overlay['session_date'] > previous_rows[0]['session_date']:
+                previous_rows = [latest_overlay]
     previous_checksum = None
     if previous_rows:
         previous_row = previous_rows[0]
@@ -865,17 +1076,43 @@ def materialize_pair(*, snapshot_id: str, session_date: str, execution: dict[str
         return result
     if future:
         raise RuntimeError('paired_nav_out_of_order_materialization')
-    _write(writer, [('''INSERT OR IGNORE INTO paired_nav_daily_journal_v1
-        (pair_id,session_date,snapshot_id,previous_checksum,payload_json,payload_checksum)
-        SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
-          SELECT 1 FROM paired_nav_daily_journal_v1 WHERE pair_id=? AND session_date>?
-        ) AND COALESCE((SELECT payload_checksum FROM paired_nav_daily_journal_v1
-          WHERE pair_id=? AND session_date<? ORDER BY session_date DESC LIMIT 1),'')=?''',
-        [packet['pair_id'], session_date, snapshot_id, previous_checksum, encode(result), result_checksum,
-         packet['pair_id'], session_date, packet['pair_id'], session_date, previous_checksum or ''])])
-    readback = query('SELECT payload_json,payload_checksum FROM paired_nav_daily_journal_v1 WHERE pair_id=? AND session_date=?', [packet['pair_id'], session_date])
-    if len(readback) != 1 or readback[0]['payload_json'] != encode(result) or readback[0]['payload_checksum'] != result_checksum:
-        raise RuntimeError('paired_nav_daily_readback_failed')
+    encoded_result = encode(result)
+    try:
+        _write(writer, [('''INSERT OR IGNORE INTO paired_nav_daily_journal_v1
+            (pair_id,session_date,snapshot_id,previous_checksum,payload_json,payload_checksum)
+            SELECT ?,?,?,?,?,? WHERE NOT EXISTS (
+              SELECT 1 FROM paired_nav_daily_journal_v1 WHERE pair_id=? AND session_date>?
+            ) AND COALESCE((SELECT payload_checksum FROM paired_nav_daily_journal_v1
+              WHERE pair_id=? AND session_date<? ORDER BY session_date DESC LIMIT 1),'')=?''',
+            [packet['pair_id'], session_date, snapshot_id, previous_checksum, encoded_result, result_checksum,
+             packet['pair_id'], session_date, packet['pair_id'], session_date, previous_checksum or ''])])
+        readback = query('SELECT payload_json,payload_checksum FROM paired_nav_daily_journal_v1 WHERE pair_id=? AND session_date=?', [packet['pair_id'], session_date])
+        if len(readback) != 1 or readback[0]['payload_json'] != encoded_result or readback[0]['payload_checksum'] != result_checksum:
+            raise RuntimeError('paired_nav_daily_readback_failed')
+    except Exception as write_exc:  # noqa: BLE001
+        if overlay_out is None:
+            raise
+        from services.learning_write_outbox import enqueue_daily_journal
+        # AQ-2: same-run verified memory overlay + durable GCS outbox (fail-closed if outbox fails).
+        enqueue_daily_journal(
+            pair_id=packet['pair_id'],
+            session_date=session_date,
+            snapshot_id=snapshot_id,
+            previous_checksum=previous_checksum,
+            payload_json=encoded_result,
+            payload_checksum=result_checksum,
+            error=write_exc,
+            client=outbox_client,
+            now=clock,
+        )
+        overlay_out[(packet['pair_id'], session_date)] = {
+            'pair_id': packet['pair_id'],
+            'session_date': session_date,
+            'snapshot_id': snapshot_id,
+            'previous_checksum': previous_checksum,
+            'payload_json': encoded_result,
+            'payload_checksum': result_checksum,
+        }
     return result
 
 
@@ -897,7 +1134,9 @@ def stage_execution_receipt(*, execution: dict[str, Any], query: Query, writer: 
 
 
 def materialize_staged_receipts(*, business_date: str, query: Query, writer: Writer,
-                               now: datetime | None = None, pair_id: str | None = None) -> int:
+                               now: datetime | None = None, pair_id: str | None = None,
+                               overlay_out: dict[tuple[str, str], dict[str, Any]] | None = None,
+                               outbox_client=None) -> int:
     """One accounting owner for nightly reconciliation and pre-session recovery.
 
     Scoped recovery consumes only receipts already captured for THAT pair. It
@@ -916,6 +1155,7 @@ def materialize_staged_receipts(*, business_date: str, query: Query, writer: Wri
         SELECT snapshot_id FROM paired_nav_frozen_manifests_v1
         WHERE snapshot_kind='execution_pair' AND source_run_id=?)''' if pair_id is not None else ''
     processed = 0
+    seen_receipts: set[str] = set()
     while True:
         pending = query('''SELECT m.snapshot_id,m.signal_date,m.parent_snapshot_id
             FROM paired_nav_frozen_manifests_v1 m
@@ -923,9 +1163,11 @@ def materialize_staged_receipts(*, business_date: str, query: Query, writer: Wri
             WHERE m.snapshot_kind='execution_receipt' AND m.signal_date<=? AND j.snapshot_id IS NULL'''
             + scope + ' ORDER BY m.signal_date,m.snapshot_id LIMIT 100',
             [business_date] + ([pair_id] if pair_id is not None else []))
+        pending = [row for row in pending if row['snapshot_id'] not in seen_receipts]
         if not pending:
             break
         for row in pending:
+            seen_receipts.add(row['snapshot_id'])
             saved = read_snapshot(query, row['snapshot_id'])
             execution = saved['payload']['content']
             if not _timestamp(execution['observed_at']) <= _timestamp(saved['manifest']['frozen_at']) <= clock:
@@ -935,7 +1177,8 @@ def materialize_staged_receipts(*, business_date: str, query: Query, writer: Wri
             if pair_id is not None and execution.get('pair_id') != pair_id:
                 raise RuntimeError('paired_nav_recovery_pair_mismatch')
             materialize_pair(snapshot_id=row['parent_snapshot_id'], session_date=row['signal_date'],
-                execution=execution, query=query, writer=writer, now=clock)
+                execution=execution, query=query, writer=writer, now=clock,
+                overlay_out=overlay_out, outbox_client=outbox_client)
             processed += 1
     return processed
 

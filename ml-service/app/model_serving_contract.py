@@ -34,6 +34,8 @@ MANAGED_MODELS = {
     "PatchTST": ("time_series_neuralforecast_patchtst", "time_series", "zip"),
     "iTransformer": ("time_series_neuralforecast_itransformer", "time_series", "zip"),
     "ALSTM": ("learned_sequence_alstm", "time_series", "pt"),
+    "ModernNCA": ("tabular_neural_modernnca", "feature", "pt"),
+    "MASTER": ("learned_sequence_master", "time_series", "pt"),
 }
 L2_FEATURE_SIDECARS = {
     "TimesFM": ("time_series_foundation", "timesfm_l2", "json"),

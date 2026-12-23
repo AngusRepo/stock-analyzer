@@ -114,7 +114,7 @@ def test_contract_declares_the_seven_columns_and_mkt16():
     assert names[:138] == mc.arm_feature_names("mkt9") and names[138:] == EXTRA and len(names) == 145
     # Wei 2026-12-06: mkt16 trains on ExtraTrees only; six allow-listed market slots in all.
     assert {slot for slot in mc.LIFECYCLE_SLOTS if slot.endswith("_mkt16")} == {"et_mkt16"}
-    assert len(mc.LIFECYCLE_SLOTS) == 6
+    assert len(mc.LIFECYCLE_SLOTS) == 8
 
 
 def test_mi_index_limit_down_is_read_from_the_decline_cell():

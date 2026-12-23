@@ -34,10 +34,9 @@ def build_capture_source(*, snapshot_id, packet, objects, domain_queries, kv_rea
     from services.native_paper_source_capture import NativeSourceCapture
     from services.native_paper_read_capabilities import NativeReadCapabilities
     from services.paired_native_sources import PairSourceKV
-    from services.paired_native_models import prediction_arms, ModelScopedReader, PairedModelCapture
-    from copy import copy
+    from services.paired_native_models import PairedModelCapture
     from services.paired_native_rescore_carry import rescore_prediction_arms
-    models = rescore_prediction_arms(packet)
+    rescore_prediction_arms(packet)
     context = packet['source_context']
     if context['variables'] != packet['variables']:
         raise ValueError('native_capture_worker_context_mismatch')
@@ -56,16 +55,7 @@ def build_capture_source(*, snapshot_id, packet, objects, domain_queries, kv_rea
             corporate_reader=corporate_reader, clock=clock))
     capture.inference_reads.update(capabilities.registered())
     if 'model_prediction_arms' in packet:
-        captures = {}
-        for arm, model in models.items():
-            scoped = copy(capabilities)
-            scoped.predictions = model['predictions']
-            from services.paired_nav_strategy_bundle import arm_configuration
-            scoped.trading_config=arm_configuration(packet['configuration'],arm,signal_date=packet['session_date'])
-            captures[arm] = NativeSourceCapture(objects=objects, domain_queries=domain_queries,
-                inference_reads={'frozen_fetch': ModelScopedReader(scoped, model['model_identity'],
-                    model.get('input_identity'))}, clock=clock)
-        return PairedModelCapture(capture, captures, capabilities.controller_url + '/intraday/rescore')
+        return PairedModelCapture(capture)
     return capture
 
 

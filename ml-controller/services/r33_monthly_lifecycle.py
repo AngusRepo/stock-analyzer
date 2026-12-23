@@ -245,16 +245,92 @@ def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, b
     return None
 
 
+MASTER_PRECHECK_ALIASES: tuple[str, ...] = ("MASTER", "MASTER_RESID3")
+MKT16_COVERAGE_EARLY_REPORT_SCHEMA = "r33-mkt16-coverage-early-report-v1"
+
+
+def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[str, str]:
+    """Build {alias: refusal_reason} for select_roster from N13 market block precheck results.
+
+    - Wei 2026-11-29 rule: base families (including MASTER) are NEVER refused by block precheck
+      (a missing mkt16 block fails closed at release full-fit rather than silently dropping MASTER).
+    - Wei 2026-12-20 AQ2: MASTER_RESID3 is checked directly by N13 over the full prep range
+      [signal_date_min, signal_date_max], NOT proxied by ExtraTrees_MKT16's shorter [start, through] range.
+    - Tree mkt16 data variants (LightGBM_NOTECH/CHIPFUND/H20, whose transforms declare `market_block:mkt16`)
+      inherit ExtraTrees_MKT16's [start, through] refusal; LightGBM_NOETF has no market block.
+    """
+    from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
+    from services.alpha_model_roster import R33_MODELS, R33_VARIANT_CHALLENGER_BASE
+
+    base_families = frozenset(R33_MODELS)
+    refusals = {
+        alias: reason
+        for alias, reason in (results or {}).items()
+        if reason is not None and alias not in base_families
+    }
+    mkt16_tree_failure = refusals.get("ExtraTrees_MKT16")
+    if mkt16_tree_failure is not None:
+        for alias, (_family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
+            transform = VARIANT_DATA_TRANSFORMS.get(variant, "")
+            if "market_block:mkt16" in transform:
+                refusals.setdefault(alias, mkt16_tree_failure)
+    return refusals
+
+
+def _build_master_mkt16_early_report(manifest: dict, *, through: str, results: dict[str, str | None]) -> dict:
+    """Summarize MASTER / MASTER_RESID3 full-prep mkt16 coverage status from an N13 precheck receipt."""
+    prep = manifest.get("prep_manifest") if isinstance(manifest.get("prep_manifest"), dict) else {}
+    snapshot = release_prep_snapshot(manifest)
+    master_reason = results.get("MASTER")
+    master_resid3_reason = results.get("MASTER_RESID3")
+    return {
+        "schema_version": MKT16_COVERAGE_EARLY_REPORT_SCHEMA,
+        "prep_manifest_checksum": snapshot["manifest_checksum"] or None,
+        "signal_date_min": str(prep.get("signal_date_min") or "")[:10] or None,
+        "signal_date_max": str(prep.get("signal_date_max") or "")[:10] or None,
+        "through": through,
+        "master_would_fail_closed": master_reason is not None,
+        "master_reason": master_reason,
+        "master_resid3_reason": master_resid3_reason,
+    }
+
+
+async def master_mkt16_coverage_early_report(manifest: dict, *, through: str, bucket_name: str) -> dict:
+    """Wei 2026-12-20 AQ2: read-only pre-trigger check reporting whether MASTER's full-prep mkt16
+    range [signal_date_min, signal_date_max] is covered before January monthly trigger."""
+    aliases = list(MASTER_PRECHECK_ALIASES)
+    snapshot = release_prep_snapshot(manifest)
+    record = {"schema_version": MKT16_COVERAGE_EARLY_REPORT_SCHEMA, "through": through,
+              "prep_manifest_checksum": snapshot["manifest_checksum"] or None}
+
+    def unavailable(detail: str) -> dict:
+        return {**record, "status": "unavailable", "reason": BLOCK_PRECHECK_UNAVAILABLE,
+                "detail": detail, "master_would_fail_closed": True}
+    try:
+        receipt = await asyncio.wait_for((BLOCK_PRECHECK_CALL or _modal_block_precheck)(
+            {"dataset_snapshot": snapshot, "through": through, "aliases": aliases}), timeout=BLOCK_PRECHECK_TIMEOUT_S)
+    except Exception as exc:  # noqa: BLE001
+        return unavailable(f"call_failed:{type(exc).__name__}")
+    problem = _block_precheck_problem(receipt, snapshot=snapshot, through=through, aliases=aliases,
+                                      bucket_name=bucket_name)
+    if problem:
+        return unavailable(f"receipt_invalid:{problem}")
+    results = {alias: receipt["results"][alias] for alias in aliases}
+    return {"status": "ok", "reason": None, **_build_master_mkt16_early_report(manifest, through=through, results=results)}
+
+
 async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name: str) -> dict:
-    """The block precheck of this run's market challenger aliases (R33_MARKET_CHALLENGER_MODELS).
+    """The block precheck of this run's market challenger aliases plus MASTER / MASTER_RESID3 full-prep
+    mkt16 coverage (Wei 2026-12-20 AQ2).
 
     status ok: N13 answered for this request; results{alias: None | "<market_challenger_precheck_*>:<detail>"}
-    are facts about the release prep (a refused alias is out; the record is sealed with the selection).
+    are facts about the release prep (a refused challenger is out; MASTER base family is never dropped
+    by precheck per Wei 11/29 and is surfaced in `master_mkt16_early_report`).
     status unavailable (Wei 11/29): the call failed, timed out, or returned no valid answer
     (reason r33_block_precheck_unavailable, detail says which). Nothing may be sealed on it: the lifecycle
     fails before the selection and the next run prechecks again."""
     from services.alpha_model_roster import R33_MARKET_CHALLENGER_MODELS
-    aliases = list(R33_MARKET_CHALLENGER_MODELS)  # a data variant (LightGBM_NOETF) has no market block to check
+    aliases = [*R33_MARKET_CHALLENGER_MODELS, *MASTER_PRECHECK_ALIASES]
     snapshot = release_prep_snapshot(manifest)
     record = {"schema_version": BLOCK_PRECHECK_SCHEMA, "through": through,
               "prep_manifest_checksum": snapshot["manifest_checksum"] or None}
@@ -274,8 +350,15 @@ async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name
         digest = hashlib.sha256(_canonical(receipt).encode("utf-8")).hexdigest()
     except (TypeError, ValueError):  # NaN or keys that do not sort: not a sealable answer
         return unavailable("receipt_invalid:not_canonical")
-    return {**record, "status": "ok", "reason": None, "receipt_sha256": digest,
-            "results": {alias: receipt["results"][alias] for alias in aliases}}
+    results = {alias: receipt["results"][alias] for alias in aliases}
+    return {
+        **record,
+        "status": "ok",
+        "reason": None,
+        "receipt_sha256": digest,
+        "results": results,
+        "master_mkt16_early_report": _build_master_mkt16_early_report(manifest, through=through, results=results),
+    }
 
 
 def register_candidates(rows: list[dict], *, release_models, expected_run_id: str, upsert=None,
@@ -987,7 +1070,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                 candidates=(*manifest["model_set"], *R33_CHALLENGER_MODELS), round_trip_cost=gate_cost["round_trip_cost"],
                 seed=r33_roster_selection.selection_seed(manifest["manifest_checksum"]),
                 serving=r33_roster_selection.serving_snapshot(learning_query),
-                block_precheck={alias: reason for alias, reason in precheck["results"].items() if reason is not None})
+                block_precheck=_effective_block_precheck_refusals(precheck["results"]))
             receipt.update(block_precheck_receipt=precheck, receipt_schema_version=SELECTION_RECEIPT_SCHEMA, cohort_id=cohort_id,
                            manifest_checksum=manifest["manifest_checksum"], knowledge_cutoff_date=as_of,
                            inputs=r33_roster_selection.receipt_inputs(

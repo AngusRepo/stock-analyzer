@@ -56,3 +56,70 @@ def tw_holiday_calendar(monkeypatch):
     monkeypatch.setattr(tw_trading_calendar, 'strict_kv_holiday',
                         lambda key: holidays.get(key.removeprefix('holiday:')))
     return SimpleNamespace(holidays=holidays, real=real)
+
+
+_OFFICIAL_SITE_SUFFIXES = ('twse.com.tw', 'tpex.org.tw')
+
+
+def _official_site_host(host) -> str | None:
+    if not host:
+        return None
+    if isinstance(host, (bytes, bytearray)):
+        host = host.decode('ascii', errors='ignore')
+    normalized = str(host).strip().rstrip('.').lower()
+    if normalized.startswith('[') and normalized.endswith(']'):
+        normalized = normalized[1:-1]
+    for suffix in _OFFICIAL_SITE_SUFFIXES:
+        if normalized == suffix or normalized.endswith('.' + suffix):
+            return normalized
+    return None
+
+
+def _reject_official_site_host(host) -> None:
+    blocked = _official_site_host(host)
+    if blocked is not None:
+        pytest.fail(f'official_site_access_in_test:{blocked}')
+
+
+@pytest.fixture(autouse=True)
+def block_official_site_network(monkeypatch):
+    """Fail immediately if a test attempts real network access to TWSE, TPEx, or MOPS."""
+    import http.client
+    import socket
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    real_urlopen = urllib.request.urlopen
+    real_http_connect = http.client.HTTPConnection.connect
+    real_create_connection = socket.create_connection
+    real_getaddrinfo = socket.getaddrinfo
+    real_gethostbyname = socket.gethostbyname
+
+    def guarded_urlopen(url, *args, **kwargs):
+        target = url.full_url if isinstance(url, urllib.request.Request) else str(url)
+        _reject_official_site_host(urlsplit(target).hostname)
+        return real_urlopen(url, *args, **kwargs)
+
+    def guarded_http_connect(self):
+        _reject_official_site_host(getattr(self, 'host', None))
+        _reject_official_site_host(getattr(self, '_tunnel_host', None))
+        return real_http_connect(self)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        if isinstance(address, (tuple, list)) and address:
+            _reject_official_site_host(address[0])
+        return real_create_connection(address, *args, **kwargs)
+
+    def guarded_getaddrinfo(host, *args, **kwargs):
+        _reject_official_site_host(host)
+        return real_getaddrinfo(host, *args, **kwargs)
+
+    def guarded_gethostbyname(hostname):
+        _reject_official_site_host(hostname)
+        return real_gethostbyname(hostname)
+
+    monkeypatch.setattr(urllib.request, 'urlopen', guarded_urlopen)
+    monkeypatch.setattr(http.client.HTTPConnection, 'connect', guarded_http_connect)
+    monkeypatch.setattr(socket, 'create_connection', guarded_create_connection)
+    monkeypatch.setattr(socket, 'getaddrinfo', guarded_getaddrinfo)
+    monkeypatch.setattr(socket, 'gethostbyname', guarded_gethostbyname)

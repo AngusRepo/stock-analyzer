@@ -30,11 +30,11 @@ assert(
 )
 assert(
   !cronOrchestrator.includes('executeRescoreSell('),
-  'intraday rescore must not be a second exit owner; it may only emit WARN/EXIT_SIGNAL evidence',
+  'intraday rescore must not be a second exit owner; it may only emit observe-only exit-rule alerts',
 )
 assert(
-  cronOrchestrator.includes('EXIT_SIGNAL') && cronOrchestrator.includes("execution_policy: 'observe_only'"),
-  'intraday rescore EXIT decisions must be persisted as observe-only evidence',
+  cronOrchestrator.includes('EXIT_PENDING') && cronOrchestrator.includes("execution_policy: 'observe_only'"),
+  'intraday exit-rule alerts must remain observe-only evidence',
 )
 assert(
   workerTasks.includes('resolveMarketSellFill'),

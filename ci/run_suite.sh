@@ -244,6 +244,43 @@ PY
         sed 's/^/hygiene: /' "$RUNNER_TEMP/repo-hygiene.txt" >> "$out"
       }
     fi
+    # Grafana dashboard generator tests + JSON drift check (board#834).
+    if ! command -v node >/dev/null 2>&1; then
+      fail "hygiene: grafana node not found"
+    else
+      grafana_tests=()
+      while IFS= read -r gf; do
+        [ -n "$gf" ] && grafana_tests+=("$gf")
+      done < <(find infra/grafana/build -maxdepth 1 -type f -name '*.test.mjs' 2>/dev/null | sort)
+      if [ "${#grafana_tests[@]}" -eq 0 ]; then
+        fail "hygiene: grafana no test files found"
+      else
+        echo "== hygiene grafana tests: ${#grafana_tests[@]} files"
+        rm -f "$RUNNER_TEMP/node-fail-grafana.txt"
+        grafana_test_rc=0
+        NODE_FAILURE_SUITE=hygiene node --test "$node_test_timeout" \
+          --test-reporter=spec --test-reporter-destination=stdout \
+          --test-reporter="$tools/node_failure_output_reporter.mjs" --test-reporter-destination=stdout \
+          --test-reporter="$tools/node_failures_reporter.mjs" --test-reporter-destination="$RUNNER_TEMP/node-fail-grafana.txt" \
+          "${grafana_tests[@]}" || grafana_test_rc=$?
+        if [ ! -f "$RUNNER_TEMP/node-fail-grafana.txt" ]; then
+          fail "hygiene: grafana test runner produced no report"
+        else
+          sort -u "$RUNNER_TEMP/node-fail-grafana.txt" >> "$out"
+          if [ "$grafana_test_rc" -ne 0 ] && ! grep -q '[^[:space:]]' "$RUNNER_TEMP/node-fail-grafana.txt"; then
+            fail "hygiene: grafana tests exited $grafana_test_rc without failure ids"
+          fi
+        fi
+      fi
+      node "$tools/check_grafana_dashboards.mjs" "$PWD" > "$RUNNER_TEMP/grafana-drift.txt" || {
+        cat "$RUNNER_TEMP/grafana-drift.txt"
+        if [ -s "$RUNNER_TEMP/grafana-drift.txt" ]; then
+          sed 's/^/hygiene: /' "$RUNNER_TEMP/grafana-drift.txt" >> "$out"
+        else
+          fail "hygiene: grafana json drift check failed"
+        fi
+      }
+    fi
     ;;
   *) echo "unknown suite $suite" >&2; exit 2 ;;
 esac

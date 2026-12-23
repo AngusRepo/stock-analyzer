@@ -8,11 +8,16 @@ manifest upserts, and terminal Worker scheduler callback.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import math
 import os
+import sys
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from routers.pipeline import _callback_worker
 from services.dataset_snapshot_exporter import (
@@ -27,6 +32,184 @@ from services.json_logging import configure_json_logging  # noqa: E402
 configure_json_logging(logging.INFO)
 logger = logging.getLogger("dataset_snapshot_job")
 CANONICAL_COMPUTE_SNAPSHOT_LOOKBACK_DAYS = 1280
+DEFAULT_POSTCLOSE_SUBPROCESS_TIMEOUT_SECONDS = 1800.0
+_POSTCLOSE_RECONSTRUCTABLE_EXCEPTIONS: dict[str, type[Exception]] = {
+    "ValueError": ValueError,
+    "RuntimeError": RuntimeError,
+    "TimeoutError": TimeoutError,
+    "TypeError": TypeError,
+    "OSError": OSError,
+}
+
+
+def _postclose_timeout_seconds() -> float:
+    raw = os.environ.get("DATASET_SNAPSHOT_POSTCLOSE_TIMEOUT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_POSTCLOSE_SUBPROCESS_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_POSTCLOSE_SUBPROCESS_TIMEOUT_SECONDS
+    if value <= 0 or not math.isfinite(value):
+        return DEFAULT_POSTCLOSE_SUBPROCESS_TIMEOUT_SECONDS
+    return value
+
+
+def _write_postclose_result(result_path: str, payload: dict) -> None:
+    target = Path(result_path)
+    tmp = target.with_suffix(target.suffix + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+    os.replace(tmp, target)
+
+
+def _build_postclose_worker_command(input_gcs_uri: str, result_path: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "dataset_snapshot_job_main",
+        "--postclose-worker",
+        input_gcs_uri,
+        result_path,
+    ]
+
+
+def _postclose_worker_env() -> dict[str, str]:
+    env = dict(os.environ)
+    controller_root = str(Path(__file__).resolve().parent)
+    existing = env.get("PYTHONPATH", "").strip()
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    if controller_root not in parts:
+        env["PYTHONPATH"] = os.pathsep.join([controller_root, *parts])
+    return env
+
+
+def _reconstruct_postclose_exception(error_type: str, error_message: str) -> Exception:
+    exc_cls = _POSTCLOSE_RECONSTRUCTABLE_EXCEPTIONS.get(error_type)
+    if exc_cls is not None:
+        return exc_cls(error_message)
+    return RuntimeError(f"postclose_subprocess_failed:{error_type}: {error_message}")
+
+
+async def _run_postclose_worker(input_gcs_uri: str, result_path: str) -> int:
+    from graphs.daily_pipeline_v2 import run_pipeline_v2_postclose
+    from services.runtime_phase_metrics import memory_bytes
+
+    logger.info(
+        "[DatasetSnapshotJob] Postclose worker starting pid=%d memory=%s",
+        os.getpid(),
+        memory_bytes(),
+    )
+    try:
+        result = await run_pipeline_v2_postclose(input_gcs_uri)
+        _write_postclose_result(
+            result_path,
+            {"ok": True, "pid": os.getpid(), "result": result},
+        )
+        logger.info(
+            "[DatasetSnapshotJob] Postclose worker finished pid=%d status=%s memory=%s",
+            os.getpid(),
+            result.get("status") if isinstance(result, dict) else "unknown",
+            memory_bytes(),
+        )
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "[DatasetSnapshotJob] Postclose worker failed pid=%d",
+            os.getpid(),
+        )
+        _write_postclose_result(
+            result_path,
+            {
+                "ok": False,
+                "pid": os.getpid(),
+                "error_type": type(exc).__name__,
+                "error_message": str(exc),
+            },
+        )
+        return 1
+
+
+async def _run_postclose_subprocess(
+    input_gcs_uri: str,
+    *,
+    timeout_seconds: float | None = None,
+) -> dict:
+    """Run after-close research in an isolated child process so the OS reclaims
+    all research-phase memory before dataset snapshot export begins.
+    """
+    from services.runtime_phase_metrics import memory_bytes
+
+    timeout_s = _postclose_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
+    logger.info(
+        "[DatasetSnapshotJob] Launching postclose subprocess timeout_s=%.1f parent_pid=%d memory=%s",
+        timeout_s,
+        os.getpid(),
+        memory_bytes(),
+    )
+    with tempfile.TemporaryDirectory(prefix="postclose-worker-") as tmpdir:
+        result_path = str(Path(tmpdir) / "result.json")
+        cmd = _build_postclose_worker_command(input_gcs_uri, result_path)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=_postclose_worker_env(),
+        )
+        try:
+            returncode = await asyncio.wait_for(proc.wait(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            logger.error(
+                "[DatasetSnapshotJob] Postclose subprocess timed out after %.1fs (child_pid=%s); killing",
+                timeout_s,
+                proc.pid,
+            )
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+            raise TimeoutError(f"postclose_subprocess_timeout:timeout_s={timeout_s}") from None
+        except BaseException:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+            raise
+
+        logger.info(
+            "[DatasetSnapshotJob] Postclose subprocess exited child_pid=%s returncode=%s memory=%s",
+            proc.pid,
+            returncode,
+            memory_bytes(),
+        )
+
+        payload: dict | None = None
+        result_file = Path(result_path)
+        if result_file.exists():
+            try:
+                parsed = json.loads(result_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except (OSError, ValueError):
+                payload = None
+
+        if returncode < 0:
+            sig = -returncode
+            raise RuntimeError(
+                f"postclose_subprocess_killed:signal={sig}:returncode={returncode}"
+            )
+        if returncode != 0:
+            if payload is not None and payload.get("ok") is False:
+                err_type = str(payload.get("error_type") or "RuntimeError")
+                err_msg = str(payload.get("error_message") or f"returncode={returncode}")
+                raise _reconstruct_postclose_exception(err_type, err_msg)
+            raise RuntimeError(f"postclose_subprocess_exit_nonzero:returncode={returncode}")
+        if payload is None or payload.get("ok") is not True or not isinstance(payload.get("result"), dict):
+            raise RuntimeError("postclose_subprocess_result_missing")
+        return payload["result"]
 
 
 def _snapshot_export_start_date(run_date: str) -> str:
@@ -161,11 +344,10 @@ async def _run() -> int:
             if input_only or premarket_input_uri:
                 raise ValueError("postclose_job_mode_conflict")
             from services.premarket_postclose import read_work
-            from graphs.daily_pipeline_v2 import run_pipeline_v2_postclose
             work = await asyncio.to_thread(read_work, postclose_uri)
             if work["signal_date"] != run_date or work["run_id"] != parent_run_id:
                 raise ValueError("postclose_job_identity_mismatch")
-            postclose_result = await run_pipeline_v2_postclose(work["input_gcs_uri"])
+            postclose_result = await _run_postclose_subprocess(work["input_gcs_uri"])
             deadline = os.environ.get("DATASET_SNAPSHOT_EXPORT_QUIET_DEADLINE", "").strip()
             if deadline and not _truthy_env("DATASET_SNAPSHOT_SKIP_EXPORT", "0"):
                 from services.premarket_postclose import wait_for_export_window
@@ -244,7 +426,11 @@ async def _run() -> int:
     return 0 if status == "success" else 1
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    args = sys.argv[1:] if argv is None else argv
+    if len(args) == 3 and args[0] == "--postclose-worker":
+        exit_code = asyncio.run(_run_postclose_worker(args[1], args[2]))
+        raise SystemExit(exit_code)
     exit_code = asyncio.run(_run())
     raise SystemExit(exit_code)
 

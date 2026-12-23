@@ -37,18 +37,26 @@ import io
 import json
 import math
 import numbers
+import os
 from typing import Any
 
 import numpy as np
 import polars as pl
 from scipy.stats import spearmanr
 
-SCHEMA = "r33-roster-selection-v2"
-# Receipts a registered artifact may carry (selection_admission): v1 = gate only (2026-11/12 cohorts).
-SCHEMAS = ("r33-roster-selection-v1", SCHEMA)
-# The D1 evidence row (learning 0076 CHECK, worker modelRoster.ts) is unchanged: v2 only adds fields.
+SCHEMA = "r33-roster-selection-v3"
+# Receipts a registered artifact may carry (selection_admission): v1 = gate only (2026-11/12 cohorts),
+# v2 = gate + stepwise (2026-12), v3 = gate + family_pick/dedup + stepwise.
+SCHEMAS = ("r33-roster-selection-v1", "r33-roster-selection-v2", SCHEMA)
+# The D1 evidence row (learning 0076 CHECK, worker modelRoster.ts) is unchanged: v3 only adds fields.
 EVIDENCE_SCHEMA = "r33-roster-selection-evidence-v1"
-RULE = "absolute-per-model-gate-then-bidirectional-stepwise-v2"
+SELECTION_MODES = ("family_pick", "dedup")
+# D0 (board#717, output/r33-decouple-20261215/D0_DECISION.md, 2026-12-19): mode (b) variants + dedup 0.90; Wei 2026-12-19 AQ Q1/Q2.
+SELECTION_MODE = "dedup"
+DEDUP_THRESHOLD = 0.90
+DEDUP_SENSITIVITY = (0.85, 0.95)
+DEDUP_DISABLED_ENV = "R33_ROSTER_DEDUP_DISABLED"
+RULE = f"absolute-per-model-gate-then-{SELECTION_MODE}-then-bidirectional-stepwise-v3"
 # The gate (and so its RW bootstrap seed) is unchanged from v1: the seed stays keyed to the v1 rule name.
 GATE_RULE = "absolute-per-model-gate-v1"
 STEPWISE_MAX_ROUNDS = 30
@@ -61,14 +69,26 @@ MIN_DAY_ROWS = 3  # a day's IC needs more than two rows
 MIN_SIGNAL_DAYS = 3  # a HAC bound needs three days
 
 
-def rule() -> dict:
-    return dict(rule=RULE, signal="pool_daily_spearman_ic", fwer="studentized_romano_wolf_stepdown",
+def rule(selection_mode: str | None = None) -> dict:
+    mode = SELECTION_MODE if selection_mode is None else str(selection_mode)
+    if mode not in SELECTION_MODES:
+        raise ValueError(f"r33_selection_mode_invalid:{mode}")
+    return dict(rule=f"absolute-per-model-gate-then-{mode}-then-bidirectional-stepwise-v3",
+                selection_mode=mode,
+                signal="pool_daily_spearman_ic", fwer="studentized_romano_wolf_stepdown",
                 alpha=ALPHA, hac_level=HAC_LEVEL, rw_bootstrap=RW_BOOTSTRAP, rw_block_length=RW_BLOCK_LENGTH,
                 rw_family="testable_candidates_common_days", min_signal_days=MIN_SIGNAL_DAYS,
                 tail_guard=dict(folds=TAIL_FOLDS, statistic="universe_daily_ic_hac90_upper", fail_below=0.0,
                                 min_days=3),
                 gate_rule=GATE_RULE,
-                stepwise=dict(start="gate_passers", candidates="gate_passers", order="removals_then_additions",
+                family_pick=dict(metric="signal.mean_ic",
+                                 tie=["signal.hac90_lower_desc", "incumbent_first", "r33_slot_order_asc"],
+                                 eligible="passed_all_gates", horizon_grouped_families=True),
+                dedup=dict(timing="post_gate_pre_stepwise", scope="cross_family", order="signal.mean_ic_desc",
+                           tie=["signal.hac90_lower_desc", "incumbent_first", "r33_slot_order_asc"],
+                           metric="common_pool_daily_raw_score_spearman_mean", threshold=DEDUP_THRESHOLD,
+                           sensitivity=list(DEDUP_SENSITIVITY), disabled_env=DEDUP_DISABLED_ENV),
+                stepwise=dict(start=f"{mode}_passers", candidates=f"{mode}_passers", order="removals_then_additions",
                               series="composite_equal_weight_mean_z_pool_day_series",
                               qualify=dict(d_ic="paired_daily_pool_ic_hac90_lower", d_ic_above=0.0,
                                            d_net="paired_daily_c2_net_of_cost_hac90_upper", d_net_at_least=0.0,
@@ -189,11 +209,21 @@ def fold_leakage(record: dict | None, folds) -> list[dict]:
     return out
 
 
+def _family_of(model: str) -> str:
+    """Selection family group: base family from R33_CHALLENGER_BASE, with 20d horizon targets
+    (LightGBM_H20 / *_H20*) grouped by architecture + horizon per AQ-B (SPEC Appendix C)."""
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
+    base = R33_CHALLENGER_BASE.get(model)
+    if model == "LightGBM_H20" or (base and str(base[1]).lower().startswith("h20")):
+        return f"{base[0]}_H20" if base else model
+    return base[0] if base else model
+
+
 def _identity(model: str) -> dict:
     from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_VARIANT_CHALLENGER_BASE
     base = R33_CHALLENGER_BASE.get(model)
     # A data variant (LightGBM_NOETF) reads no market block.
-    return dict(model_name=model, family=base[0] if base else model, is_challenger=base is not None,
+    return dict(model_name=model, family=_family_of(model), is_challenger=base is not None,
                 market_block=base[1] if base and model not in R33_VARIANT_CHALLENGER_BASE else None)
 
 
@@ -544,34 +574,315 @@ def selection_admission(*, model_name: str, stamp: dict, resume: dict, contract_
     return None
 
 
+# ------------------------------------------------------------------------------------------------ family_pick / dedup
+def _dedup_disabled() -> bool:
+    return str(os.environ.get(DEDUP_DISABLED_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _slot_index_map(models) -> dict[str, int]:
+    from services.alpha_model_roster import R33_SLOT_ORDER
+    index = {name: i for i, name in enumerate(R33_SLOT_ORDER)}
+    for offset, name in enumerate(models):
+        index.setdefault(name, len(R33_SLOT_ORDER) + offset)
+    return index
+
+
+def _order_by_slot(models, slot_idx: dict[str, int]) -> list[str]:
+    return sorted(dict.fromkeys(models), key=lambda m: (slot_idx.get(m, 10**9), m))
+
+
+def _passer_rank_key(model: str, gate_models: dict[str, dict], slot_idx: dict[str, int]) -> tuple:
+    """Descending priority key: signal.mean_ic -> signal.hac90_lower -> incumbent first -> slot order."""
+    row = gate_models[model]
+    sig = row.get("signal") or {}
+    mean_ic, hac_lo = sig.get("mean_ic"), sig.get("hac90_lower")
+    ic_val = float(mean_ic) if mean_ic is not None and np.isfinite(mean_ic) else -math.inf
+    lo_val = float(hac_lo) if hac_lo is not None and np.isfinite(hac_lo) else -math.inf
+    incumbent = 0 if row.get("is_challenger") else 1
+    return (ic_val, lo_val, incumbent, -slot_idx.get(model, 10**9), model)
+
+
+def family_pick_select(*, passers, gate_models: dict[str, dict],
+                       all_candidates=None) -> tuple[list[str], dict]:
+    """SPEC §3.4 step 2: among gate passers only, keep the single highest-IC config per family.
+
+    Tie-break: signal.hac90_lower desc -> incumbent priority -> R33_SLOT_ORDER asc.
+    A family with zero gate passers gets zero slots.
+    """
+    candidates_all = list(all_candidates) if all_candidates is not None else list(gate_models)
+    slot_idx = _slot_index_map(candidates_all)
+    ordered_passers = _order_by_slot(passers, slot_idx)
+    by_family_passers: dict[str, list[str]] = {}
+    for model in ordered_passers:
+        fam = str(gate_models[model].get("family") or _family_of(model))
+        by_family_passers.setdefault(fam, []).append(model)
+
+    all_families = sorted({str(gate_models[m].get("family") or _family_of(m)) for m in candidates_all})
+    kept_raw: list[str] = []
+    dropped: list[dict] = []
+    by_family: dict[str, dict] = {}
+    for fam in all_families:
+        members = by_family_passers.get(fam) or []
+        if not members:
+            by_family[fam] = dict(winner=None, passers=[], dropped=[], reason="no_gate_passer")
+            continue
+        ranked = sorted(members, key=lambda m: _passer_rank_key(m, gate_models, slot_idx), reverse=True)
+        winner = ranked[0]
+        losers = ranked[1:]
+        kept_raw.append(winner)
+        for loser in losers:
+            dropped.append(dict(model=loser, family=fam, winner=winner,
+                                reason=f"outperformed_in_family:{winner}"))
+        by_family[fam] = dict(winner=winner, passers=ranked, dropped=losers, reason=None)
+
+    kept = _order_by_slot(kept_raw, slot_idx)
+    report = dict(
+        mode="family_pick", applied=True, reason=None,
+        metric="signal.mean_ic",
+        tie_break=["signal.hac90_lower_desc", "incumbent_first", "r33_slot_order_asc"],
+        input_passers=ordered_passers, kept=kept, dropped=dropped, by_family=by_family,
+    )
+    return kept, report
+
+
+def pairwise_pool_spearman(oof: pl.DataFrame, pool_by_date: dict[str, set[str]], models,
+                           *, folds=None) -> dict[tuple[str, str], dict]:
+    """Mean daily cross-sectional Spearman rho of raw_score inside pool_by_date across common pool days."""
+    models = list(dict.fromkeys(models))
+    if len(models) < 2 or oof is None or not oof.height:
+        return {}
+    part = oof.filter(pl.col("model_name").is_in(models) & ~pl.col("entry_limit_up")
+                      & pl.col("raw_score").is_finite())
+    if folds is not None:
+        part = part.filter(pl.col("fold_id").is_in(list(folds)))
+    if not part.height:
+        return {}
+
+    m_idx = {m: i for i, m in enumerate(models)}
+    k = len(models)
+    rhos: dict[tuple[int, int], list[float]] = {(i, j): [] for i in range(k) for j in range(i + 1, k)}
+
+    for (day,), group in part.sort(["prediction_date", "symbol"]).group_by(["prediction_date"], maintain_order=True):
+        day_str = str(day)
+        pool_syms = pool_by_date.get(day_str) if pool_by_date is not None else None
+        if pool_by_date is not None:
+            if not pool_syms:
+                continue
+            group = group.filter(pl.col("symbol").is_in(list(pool_syms)))
+        if group.height < MIN_DAY_ROWS:
+            continue
+        syms = sorted(group["symbol"].unique().to_list())
+        if len(syms) < MIN_DAY_ROWS:
+            continue
+        s_idx = {s: idx for idx, s in enumerate(syms)}
+        mat = np.full((k, len(syms)), np.nan, dtype=float)
+        for m_name, sym, score in group.select("model_name", "symbol", "raw_score").iter_rows():
+            mat[m_idx[m_name], s_idx[sym]] = float(score)
+        for i in range(k):
+            fin_i = np.isfinite(mat[i])
+            if int(fin_i.sum()) < MIN_DAY_ROWS:
+                continue
+            for j in range(i + 1, k):
+                ok = fin_i & np.isfinite(mat[j])
+                if int(ok.sum()) < MIN_DAY_ROWS:
+                    continue
+                val = float(spearmanr(mat[i, ok], mat[j, ok])[0])
+                if np.isfinite(val):
+                    rhos[(i, j)].append(val)
+
+    out: dict[tuple[str, str], dict] = {}
+    for (i, j), vals in rhos.items():
+        mean_val = float(np.mean(vals)) if vals else None
+        out[(models[i], models[j])] = dict(mean_rho=_stat(mean_val), days=len(vals))
+    return out
+
+
+def _pair_rho(pairwise: dict[tuple[str, str], dict], a: str, b: str) -> float | None:
+    entry = pairwise.get((a, b)) or pairwise.get((b, a))
+    return None if entry is None else entry.get("mean_rho")
+
+
+def _greedy_dedup(ranked_passers: list[str], pairwise: dict[tuple[str, str], dict],
+                  threshold: float, slot_idx: dict[str, int]) -> dict:
+    kept: list[str] = []
+    dropped: list[dict] = []
+    per_model: dict[str, dict] = {}
+    for model in ranked_passers:
+        best_rho: float | None = None
+        best_match: str | None = None
+        for existing in kept:
+            rho = _pair_rho(pairwise, model, existing)
+            if rho is not None and (best_rho is None or rho > best_rho):
+                best_rho = rho
+                best_match = existing
+        if best_rho is not None and best_rho > threshold:
+            reason = f"rho_above_{threshold:.2f}_vs:{best_match}"
+            dropped.append(dict(model=model, matched_model=best_match, max_rho=best_rho, reason=reason))
+            per_model[model] = dict(kept=False, reason=reason, max_rho=best_rho, matched_model=best_match)
+        else:
+            kept.append(model)
+            per_model[model] = dict(kept=True, reason=None, max_rho=best_rho, matched_model=best_match)
+    return dict(threshold=float(threshold), kept=_order_by_slot(kept, slot_idx),
+                kept_priority_order=list(kept), dropped=dropped, per_model=per_model)
+
+
+def dedup_select(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], passers,
+                 gate_models: dict[str, dict], folds=None,
+                 threshold: float = DEDUP_THRESHOLD,
+                 sensitivity: tuple[float, ...] = DEDUP_SENSITIVITY,
+                 disabled: bool | None = None) -> tuple[list[str], dict]:
+    """SPEC §3.5: post-gate, pre-stepwise cross-family greedy deduplication ordered by signal.mean_ic desc.
+
+    Drops any candidate with mean daily pool raw_score Spearman rho > threshold against an already-kept
+    higher-IC model. Reports DEDUP_SENSITIVITY thresholds (0.85, 0.95) without altering the selected set.
+    Controlled by env R33_ROSTER_DEDUP_DISABLED=1.
+    """
+    is_disabled = _dedup_disabled() if disabled is None else bool(disabled)
+    slot_idx = _slot_index_map(list(gate_models))
+    ordered_passers = _order_by_slot(passers, slot_idx)
+    ranked_passers = sorted(ordered_passers, key=lambda m: _passer_rank_key(m, gate_models, slot_idx), reverse=True)
+    pairwise = pairwise_pool_spearman(oof, pool_by_date, ordered_passers, folds=folds)
+
+    primary = _greedy_dedup(ranked_passers, pairwise, threshold, slot_idx)
+    sens_reports = {}
+    for tau in sensitivity:
+        res = _greedy_dedup(ranked_passers, pairwise, float(tau), slot_idx)
+        sens_reports[f"{float(tau):.2f}"] = dict(
+            threshold=float(tau), kept=res["kept"], dropped=res["dropped"],
+        )
+
+    pairwise_json = {f"{a}|{b}": info for (a, b), info in sorted(pairwise.items())}
+    if is_disabled:
+        kept = list(ordered_passers)
+        per_model = {
+            m: dict(kept=True, reason=None, max_rho=primary["per_model"][m]["max_rho"],
+                    matched_model=primary["per_model"][m]["matched_model"])
+            for m in ordered_passers
+        }
+        report = dict(
+            mode="dedup", applied=False, disabled=True, disabled_env=DEDUP_DISABLED_ENV,
+            reason="dedup_disabled_by_env", threshold=float(threshold),
+            sensitivity_thresholds=[float(t) for t in sensitivity],
+            input_passers=ordered_passers, ranked_passers=ranked_passers,
+            kept=kept, dropped=[], would_drop_if_enabled=primary["dropped"],
+            per_model=per_model, sensitivity=sens_reports, pairwise_spearman=pairwise_json,
+        )
+        return kept, report
+
+    report = dict(
+        mode="dedup", applied=True, disabled=False, disabled_env=DEDUP_DISABLED_ENV,
+        reason=None, threshold=float(threshold),
+        sensitivity_thresholds=[float(t) for t in sensitivity],
+        input_passers=ordered_passers, ranked_passers=ranked_passers,
+        kept=primary["kept"], dropped=primary["dropped"],
+        per_model=primary["per_model"], sensitivity=sens_reports, pairwise_spearman=pairwise_json,
+    )
+    return primary["kept"], report
+
+
 def select_roster(*, oof: pl.DataFrame, pool_by_date: dict[str, set[str]], attestations: dict[str, dict],
                   candidates, round_trip_cost: float, seed, serving: dict | None = None,
-                  nested_report: dict | None = None, block_precheck: dict[str, str] | None = None) -> dict:
+                  nested_report: dict | None = None, block_precheck: dict[str, str] | None = None,
+                  selection_mode: str | None = None, dedup_disabled: bool | None = None) -> dict:
     """The roster selection receipt. `oof` is the long OOF of every candidate (prediction_date, symbol,
     model_name, raw_score, target_return, label_known_date, fold_id, entry_limit_up); fold order is the
     families' test_start order from `attestations`. `serving` is the published roster at selection time
     (what stays served when the selection fails closed); `nested_report` is report-only;
-    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused."""
+    `block_precheck` is {alias: reason} of the challengers the pre-seal block precheck refused.
+    `selection_mode` is test-only; prod callers MUST omit it so hardcoded `SELECTION_MODE` is used."""
     from services.alpha_model_roster import r33_slot_order
+
+    mode = SELECTION_MODE if selection_mode is None else str(selection_mode)
+    if mode not in SELECTION_MODES:
+        raise ValueError(f"r33_selection_mode_invalid:{mode}")
 
     candidates = list(r33_slot_order(candidates))
     folds = _folds(oof, attestations)
     rng = np.random.default_rng(seed)
     passed, gate = per_model_gate(oof=oof, pool_by_date=pool_by_date, attestations=attestations,
                                   candidates=candidates, folds=folds, rng=rng, block_precheck=block_precheck)
-    stepwise = (stepwise_select(oof=oof, pool_by_date=pool_by_date, passers=passed, round_trip_cost=round_trip_cost)
-                if passed else dict(start=[], candidates=[], final=[], steps=[], rounds=[],
-                                    stop_reason="not_evaluated_no_candidate_passed", evaluated_sets=0))
+
+    if mode == "family_pick":
+        if passed:
+            post_passers, family_pick = family_pick_select(passers=passed, gate_models=gate["models"],
+                                                           all_candidates=candidates)
+        else:
+            post_passers = []
+            family_pick = dict(mode="family_pick", applied=False, reason="not_evaluated_no_candidate_passed",
+                               metric="signal.mean_ic",
+                               tie_break=["signal.hac90_lower_desc", "incumbent_first", "r33_slot_order_asc"],
+                               input_passers=[], kept=[], dropped=[], by_family={})
+        dedup = dict(mode="dedup", applied=False, disabled=False, disabled_env=DEDUP_DISABLED_ENV,
+                     reason="not_evaluated_selection_mode_family_pick", threshold=DEDUP_THRESHOLD,
+                     sensitivity_thresholds=list(DEDUP_SENSITIVITY), input_passers=[], ranked_passers=[],
+                     kept=[], dropped=[], per_model={}, sensitivity={}, pairwise_spearman={})
+    else:
+        family_pick = dict(mode="family_pick", applied=False, reason="not_evaluated_selection_mode_dedup",
+                           metric="signal.mean_ic",
+                           tie_break=["signal.hac90_lower_desc", "incumbent_first", "r33_slot_order_asc"],
+                           input_passers=[], kept=[], dropped=[], by_family={})
+        if passed:
+            post_passers, dedup = dedup_select(oof=oof, pool_by_date=pool_by_date, passers=passed,
+                                               gate_models=gate["models"], folds=folds, disabled=dedup_disabled)
+        else:
+            post_passers = []
+            dedup = dict(mode="dedup", applied=False,
+                         disabled=_dedup_disabled() if dedup_disabled is None else bool(dedup_disabled),
+                         disabled_env=DEDUP_DISABLED_ENV, reason="not_evaluated_no_candidate_passed",
+                         threshold=DEDUP_THRESHOLD, sensitivity_thresholds=list(DEDUP_SENSITIVITY),
+                         input_passers=[], ranked_passers=[], kept=[], dropped=[], per_model={},
+                         sensitivity={}, pairwise_spearman={})
+
+    stepwise = (stepwise_select(oof=oof, pool_by_date=pool_by_date, passers=post_passers,
+                                round_trip_cost=round_trip_cost)
+                if post_passers else dict(start=[], candidates=[], final=[], steps=[], rounds=[],
+                                          stop_reason="not_evaluated_no_candidate_passed", evaluated_sets=0))
     final = list(stepwise["final"])
     composite = _composite(oof, pool_by_date, final, round_trip_cost)
     reasons = (["no_candidate_passed"] if not passed
                else [f"composite_{name}_failed" for name, c in composite["checks"].items() if not c["passed"]])
     status = "selected" if not reasons else "fail_closed"
+
+    fp_dropped_reason = {item["model"]: item["reason"] for item in (family_pick.get("dropped") or [])}
+    fp_kept_set = set(family_pick.get("kept") or [])
+    dedup_per_model = dedup.get("per_model") or {}
+
     for model, row in gate["models"].items():
+        if mode == "family_pick":
+            if model not in passed:
+                row["family_pick"] = None
+                row["family_pick_reason"] = "not_evaluated_gate_failed"
+            elif model in fp_kept_set:
+                row["family_pick"] = True
+                row["family_pick_reason"] = None
+            else:
+                row["family_pick"] = False
+                row["family_pick_reason"] = fp_dropped_reason.get(model, "outperformed_in_family")
+            row["dedup_kept"] = None
+            row["dedup_reason"] = "not_evaluated_selection_mode_family_pick"
+            row["dedup_max_rho"] = None
+            row["dedup_matched_model"] = None
+        else:
+            row["family_pick"] = None
+            row["family_pick_reason"] = "not_evaluated_selection_mode_dedup"
+            if model not in passed:
+                row["dedup_kept"] = None
+                row["dedup_reason"] = "not_evaluated_gate_failed"
+                row["dedup_max_rho"] = None
+                row["dedup_matched_model"] = None
+            else:
+                dm = dedup_per_model.get(model) or {}
+                row["dedup_kept"] = dm.get("kept")
+                row["dedup_reason"] = dm.get("reason")
+                row["dedup_max_rho"] = dm.get("max_rho")
+                row["dedup_matched_model"] = dm.get("matched_model")
         row["in_roster"] = status == "selected" and model in final
-        row["stepwise_removed"] = model in passed and model not in final
-    return _clean(dict(schema_version=SCHEMA, rule=rule(), seed=seed if isinstance(seed, int) else list(seed),
-                candidates=candidates, folds=folds, gate=gate, passed_per_model=passed, stepwise=stepwise,
+        row["stepwise_removed"] = model in post_passers and model not in final
+
+    return _clean(dict(schema_version=SCHEMA, rule=rule(mode), selection_mode=mode,
+                seed=seed if isinstance(seed, int) else list(seed),
+                candidates=candidates, folds=folds, gate=gate, passed_per_model=passed,
+                family_pick=family_pick, dedup=dedup, stepwise=stepwise,
                 block_precheck=dict(sorted((m, r["block_precheck"]["reason"]) for m, r in gate["models"].items()
                                            if r["first_failed_gate"] == "block_precheck")),
                 selected=final if status == "selected" else [], composite=composite, status=status,
@@ -593,15 +904,26 @@ def _clean(value):
     return value
 
 
+def _dedup_evidence(dedup: dict | None) -> dict | None:
+    if not isinstance(dedup, dict):
+        return None
+    return dict(mode=dedup.get("mode"), applied=dedup.get("applied"), disabled=dedup.get("disabled"),
+                reason=dedup.get("reason"), threshold=dedup.get("threshold"),
+                kept=dedup.get("kept"), dropped=dedup.get("dropped"),
+                sensitivity=dedup.get("sensitivity"))
+
+
 def evidence(receipt: dict) -> dict:
     """The per-candidate, per-gate evidence served by /v1/models/roster (Grafana). Every candidate has the
     same fields in slot order; a value that was not computed is null with a reason code."""
     gate = receipt["gate"]
     return _clean(dict(
         schema_version=EVIDENCE_SCHEMA, selection_schema_version=receipt["schema_version"],
+        selection_mode=receipt.get("selection_mode"),
         cohort_id=receipt.get("cohort_id"), manifest_checksum=receipt.get("manifest_checksum"),
         knowledge_cutoff_date=receipt.get("knowledge_cutoff_date"), status=receipt["status"],
         reasons=receipt["reasons"], selected=receipt["selected"], passed_per_model=receipt["passed_per_model"],
+        family_pick=receipt.get("family_pick"), dedup=_dedup_evidence(receipt.get("dedup")),
         stepwise=_stepwise_evidence(receipt.get("stepwise")),
         block_precheck=receipt.get("block_precheck") or {}, block_precheck_receipt=receipt.get("block_precheck_receipt"),
         rule=receipt["rule"], folds=receipt["folds"], signal_days=gate["signal_days"], rw_family=gate["rw_family"],

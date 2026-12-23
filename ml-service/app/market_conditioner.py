@@ -27,7 +27,7 @@ TABM_FUNCTION = "train_tabm_market_challenger"
 BLOCK_FUNCTION = "build_market_conditioner_block"
 # Budget of a challenger run without a gate; the orchestrator always passes one (TAIL_CAP_S bounds it).
 CHALLENGER_BUDGET_S = 10800
-ARMS = ("mkt9", "mkt0", "mkt16", "mkt18")
+ARMS = ("mkt9", "mkt0", "mkt16", "mkt18", "mkt16o", "mkt18o")
 FAMILIES = (("lgbm", "LightGBM", TREE_FUNCTION), ("et", "ExtraTrees", TREE_FUNCTION), ("tabm", "TabM", TABM_FUNCTION))
 
 
@@ -144,6 +144,14 @@ BULL_SYMBOL = re.compile(r"[1-9][0-9]{3}")
 ADL_SESSIONS, ADL_TREND_THRESHOLD = 5, 50
 BULL_SESSIONS, BULL_MIN_ELIGIBLE, BULL_MIN_SHARE = 60, 1000, 0.8
 FOREIGN_SESSIONS, FOREIGN_MIN_COVERAGE = 5, 0.90  # ~116 ETF/preferred symbols a day are vendor null
+OFFICIAL_FLOW_FOLDER = "institutional_amount_summary_full_vintage"
+OFFICIAL_FLOW_SCHEMA = "finlab-institutional-amount-summary-single-capture-v1"
+OFFICIAL_FLOW_COLUMNS = (
+    "上市外資及陸資(不含外資自營商)",
+    "上櫃外資及陸資(不含自營商)",
+)
+OFFICIAL_FLOW_UNIT = "TWD"
+OFFICIAL_FLOW_MAX_POST_WARMUP_NULL_DAYS = 10
 
 
 def _int(text: str) -> int:
@@ -217,6 +225,33 @@ def bull_alignment(days: list[str], symbols: list[str], close: np.ndarray) -> di
     return out
 
 
+def _foreign_5d_and_streak(
+    days: list[str],
+    daily: list[float | None],
+    *,
+    net_key: str,
+    streak_key: str,
+) -> dict[str, dict[str, float | None]]:
+    """Shared 5-session sum and consecutive-sell streak (Worker marketRisk.ts:183-216)."""
+    out = {}
+    for i, day in enumerate(days):
+        last = daily[max(0, i + 1 - FOREIGN_SESSIONS):i + 1]
+        if len(last) < FOREIGN_SESSIONS or any(v is None for v in last):
+            out[day] = {net_key: None, streak_key: None}
+            continue
+        streak = 0
+        for net in reversed(last):
+            if net < 0:
+                streak -= 1
+            elif net > 0:
+                streak = streak or 1
+                break
+            else:
+                break
+        out[day] = {net_key: float(sum(last)), streak_key: float(streak)}
+    return out
+
+
 def foreign_columns(days: list[str], close: np.ndarray, foreign: np.ndarray) -> dict[str, dict]:
     """Proxy of the Worker's foreign 5-day net (100M TWD) and consecutive-sell count (marketRisk.ts:183-216):
     foreign net shares x raw close, summed over the market."""
@@ -228,23 +263,12 @@ def foreign_columns(days: list[str], close: np.ndarray, foreign: np.ndarray) -> 
         coverage = both[i].sum() / traded[i].sum() if traded[i].sum() else 0.0
         daily.append(float(np.sum(np.where(both[i], shares[i] * prices[i], 0.0)) / 1e8)
                      if coverage >= FOREIGN_MIN_COVERAGE else None)
-    out = {}
-    for i, day in enumerate(days):
-        last = daily[max(0, i + 1 - FOREIGN_SESSIONS):i + 1]
-        if len(last) < FOREIGN_SESSIONS or any(v is None for v in last):
-            out[day] = {"foreign_net_5d_market": None, "foreign_consecutive_sell": None}
-            continue
-        streak = 0
-        for net in reversed(last):
-            if net < 0:
-                streak -= 1
-            elif net > 0:
-                streak = streak or 1
-                break
-            else:
-                break
-        out[day] = {"foreign_net_5d_market": float(sum(last)), "foreign_consecutive_sell": float(streak)}
-    return out
+    return _foreign_5d_and_streak(
+        days,
+        daily,
+        net_key="foreign_net_5d_market",
+        streak_key="foreign_consecutive_sell",
+    )
 
 
 def _wide(raw: bytes, expected_sha: str, label: str):
@@ -341,7 +365,144 @@ def build_us_credit_block(bucket, prep_manifest: dict) -> dict:
                               "us_credit_sources": proof["sources"]})
 
 
-BLOCK_BUILDERS = {"history": build_history_block, "capture_extra": build_extra_block, "us_credit": build_us_credit_block}
+def _official_flow_daily_map(raw: bytes, expected_sha: str) -> dict[str, float | None]:
+    """Read official TWSE+TPEx net_amount parquet, verify sha256 & exact columns, return {day: 100M TWD | None}."""
+    import io
+    import polars as pl
+    if not isinstance(expected_sha, str) or not expected_sha or hashlib.sha256(raw).hexdigest() != expected_sha:
+        raise ValueError("market_conditioner_official_flow_checksum_mismatch")
+    try:
+        frame = pl.read_parquet(io.BytesIO(raw))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("market_conditioner_official_flow_parquet_unreadable") from exc
+    if "date" not in frame.columns:
+        raise ValueError("market_conditioner_official_flow_dates_invalid")
+    value_cols = [c for c in frame.columns if c != "date"]
+    if value_cols != list(OFFICIAL_FLOW_COLUMNS):
+        raise ValueError("market_conditioner_official_flow_parquet_columns_mismatch")
+    frame = frame.with_columns(pl.col("date").cast(pl.String).str.slice(0, 10)).sort("date")
+    if frame["date"].is_duplicated().any() or frame["date"].null_count():
+        raise ValueError("market_conditioner_official_flow_dates_invalid")
+    listed_col, otc_col = OFFICIAL_FLOW_COLUMNS
+    listed_vals = frame.select(pl.col(listed_col).cast(pl.Float64, strict=False)).to_series().to_list()
+    otc_vals = frame.select(pl.col(otc_col).cast(pl.Float64, strict=False)).to_series().to_list()
+    day_vals = frame["date"].to_list()
+    daily_by_day: dict[str, float | None] = {}
+    for day, listed, otc in zip(day_vals, listed_vals, otc_vals):
+        if listed is None or otc is None:
+            daily_by_day[day] = None
+            continue
+        listed_f, otc_f = float(listed), float(otc)
+        if not (math.isfinite(listed_f) and math.isfinite(otc_f)):
+            daily_by_day[day] = None
+            continue
+        daily_by_day[day] = float((listed_f + otc_f) / 1e8)
+    return daily_by_day
+
+
+def build_official_flow_block(bucket, prep_manifest: dict) -> dict:
+    """Official TWSE BFI82U + TPEx summary foreign amount block (Card #747 / #801 PR-2a).
+
+    Reads optional capture sidecar raw/institutional_amount_summary_full_vintage/{manifest.json,net_amount.parquet}
+    on the official trading days of the capture's breadth receipt. Fails closed with market_conditioner_* ValueError
+    so only arms requiring official_flow become unavailable when the sidecar is absent or invalid."""
+    price, global_capture = prep_manifest.get("price_capture") or {}, prep_manifest.get("global_capture") or {}
+    price_manifest_path = price.get("capture_manifest_path")
+    if not isinstance(price_manifest_path, str) or not price_manifest_path:
+        raise ValueError("market_conditioner_prep_field_missing:price_capture.capture_manifest_path")
+    if not isinstance(price.get("capture_manifest_sha256"), str) or not price.get("capture_manifest_sha256"):
+        raise ValueError("market_conditioner_prep_field_missing:price_capture.capture_manifest_sha256")
+    if not isinstance(price.get("capture_id"), str) or not price.get("capture_id"):
+        raise ValueError("market_conditioner_prep_field_missing:price_capture.capture_id")
+    if not isinstance(global_capture.get("breadth_manifest_sha256"), str) or not global_capture.get("breadth_manifest_sha256"):
+        raise ValueError("market_conditioner_prep_field_missing:global_capture.breadth_manifest_sha256")
+
+    price_suffix = "daily_price_full_vintage/manifest.json"
+    if not price_manifest_path.endswith(price_suffix):
+        raise ValueError("market_conditioner_official_flow_price_path_invalid")
+    raw_root = price_manifest_path[:-len(price_suffix)].rstrip("/")
+    price_root = price_manifest_path.rsplit("/", 1)[0]
+    amount_root = f"{raw_root}/{OFFICIAL_FLOW_FOLDER}" if raw_root else OFFICIAL_FLOW_FOLDER
+
+    manifest_raw = bucket.blob(price_manifest_path).download_as_bytes()
+    if hashlib.sha256(manifest_raw).hexdigest() != price.get("capture_manifest_sha256"):
+        raise ValueError("market_conditioner_price_manifest_mismatch")
+    breadth_raw = bucket.blob(price_root + "/training_breadth.json").download_as_bytes()
+    if hashlib.sha256(breadth_raw).hexdigest() != global_capture.get("breadth_manifest_sha256"):
+        raise ValueError("market_conditioner_breadth_manifest_mismatch")
+    breadth = json.loads(breadth_raw)
+    if breadth.get("capture_id") != price.get("capture_id"):
+        raise ValueError("market_conditioner_breadth_identity_mismatch")
+    days = sorted({item["date"] for item in breadth.get("sources", [])})
+    if not days:
+        raise ValueError("market_conditioner_official_flow_breadth_days_empty")
+
+    amount_manifest_raw = bucket.blob(amount_root + "/manifest.json").download_as_bytes()
+    amount_manifest_sha = hashlib.sha256(amount_manifest_raw).hexdigest()
+    try:
+        amount_manifest = json.loads(amount_manifest_raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("market_conditioner_official_flow_manifest_invalid") from exc
+    if not isinstance(amount_manifest, dict):
+        raise ValueError("market_conditioner_official_flow_manifest_invalid")
+    if amount_manifest.get("schema_version") != OFFICIAL_FLOW_SCHEMA:
+        raise ValueError("market_conditioner_official_flow_schema_mismatch")
+    if amount_manifest.get("capture_id") != price.get("capture_id"):
+        raise ValueError("market_conditioner_official_flow_capture_id_mismatch")
+    if amount_manifest.get("columns") != list(OFFICIAL_FLOW_COLUMNS):
+        raise ValueError("market_conditioner_official_flow_columns_mismatch")
+    if amount_manifest.get("unit") != OFFICIAL_FLOW_UNIT:
+        raise ValueError("market_conditioner_official_flow_unit_mismatch")
+    checksums = amount_manifest.get("checksums")
+    expected_net_sha = checksums.get("net_amount") if isinstance(checksums, dict) else None
+    if not isinstance(expected_net_sha, str) or not expected_net_sha:
+        raise ValueError("market_conditioner_official_flow_checksum_missing")
+
+    net_raw = bucket.blob(amount_root + "/net_amount.parquet").download_as_bytes()
+    daily_by_day = _official_flow_daily_map(net_raw, expected_net_sha)
+    daily = [daily_by_day.get(day) for day in days]
+    per_day = _foreign_5d_and_streak(
+        days,
+        daily,
+        net_key="foreign_net_5d_market_official",
+        streak_key="foreign_consecutive_sell_official",
+    )
+
+    post_warmup = days[FOREIGN_SESSIONS - 1:]
+    null_days = sum(1 for day in post_warmup if per_day[day]["foreign_net_5d_market_official"] is None)
+    if null_days > OFFICIAL_FLOW_MAX_POST_WARMUP_NULL_DAYS:
+        raise ValueError(f"market_conditioner_official_flow_null_days_exceeded:{null_days}")
+    latest_day = days[-1]
+    if (per_day[latest_day]["foreign_net_5d_market_official"] is None
+            or per_day[latest_day]["foreign_consecutive_sell_official"] is None):
+        raise ValueError(f"market_conditioner_official_flow_latest_missing:{latest_day}")
+
+    declared = _declared()
+    columns = [name for name, row in declared.items()
+               if row.get("status") == "available" and row.get("block") == "official_flow"]
+    values = {day: [per_day[day].get(name) for name in columns] for day in days}
+    return seal_block(
+        "official_flow",
+        columns,
+        values,
+        capture_id=price.get("capture_id"),
+        amount_manifest_sha256=amount_manifest_sha,
+        net_amount_sha256=expected_net_sha,
+        breadth_manifest_sha256=global_capture.get("breadth_manifest_sha256"),
+        inputs={
+            "amount_manifest_sha256": amount_manifest_sha,
+            "net_amount_sha256": expected_net_sha,
+            "breadth_manifest_sha256": global_capture.get("breadth_manifest_sha256"),
+        },
+    )
+
+
+BLOCK_BUILDERS = {
+    "history": build_history_block,
+    "capture_extra": build_extra_block,
+    "us_credit": build_us_credit_block,
+    "official_flow": build_official_flow_block,
+}
 
 
 # 12/06: the history and capture_extra builders each read the capture's ~1,606 per-day breadth files and the
@@ -497,6 +658,22 @@ BACKLOG_POLL_S = 15
 # Wei 11/1: the champion results are final first, then the challengers finish on the freed GPUs. The tail
 # after champion_done is capped; whatever is still waiting or running then is cancelled.
 TAIL_CAP_S = 2700
+
+
+def resolve_tail_cap_s(payload: dict | None = None) -> float:
+    """Resolve challenger tail cap seconds from payload `challenger_tail_cap_s` or default `TAIL_CAP_S` (SPEC §4)."""
+    if not isinstance(payload, dict) or payload.get("challenger_tail_cap_s") is None:
+        return float(TAIL_CAP_S)
+    raw = payload["challenger_tail_cap_s"]
+    if isinstance(raw, bool):
+        raise ValueError("challenger_tail_cap_s_invalid")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("challenger_tail_cap_s_invalid") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError("challenger_tail_cap_s_invalid")
+    return val
 # L4 challenger inputs in flight once the champion is done (its 10 L4s are free); one before that.
 TAIL_GPU_PARALLEL = 7
 # Wei 11/2: a failed challenger call (exception, preemption, OOM, error result) is sent once more, inside the cap.
@@ -515,10 +692,11 @@ class GpuGate:
     champion_done; every challenger still waiting or running is cancelled then. Per window is not enough: a
     challenger started after one window's GPU calls would still take an L4 from another window's queued fold."""
 
-    def __init__(self, windows: int, *, backlog):
+    def __init__(self, windows: int, *, backlog, tail_cap_s: float | None = None):
         import asyncio
         self.gpu_free, self.champion_done, self.closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
         self._backlog = backlog
+        self._tail_cap_s = None if tail_cap_s is None else float(tail_cap_s)
         self._left = windows
         self._tracked: set = set()
         self._tickets: list[tuple] = []
@@ -538,7 +716,8 @@ class GpuGate:
     async def _close_tail(self) -> None:
         import asyncio
         await self.champion_done.wait()
-        await asyncio.sleep(TAIL_CAP_S)
+        cap = TAIL_CAP_S if self._tail_cap_s is None else self._tail_cap_s
+        await asyncio.sleep(cap)
         self.closed.set()
 
     def _settle(self, done: int) -> None:
@@ -609,7 +788,7 @@ GPU_CHALLENGER_FUNCTIONS = {TABM_FUNCTION}
 # left runs in the tail, up to 7 at a time.
 # mkt18 (X-DEC-HY, 12/2) runs last so it never delays the three existing arms. Since Wei 12/06 the only GPU
 # challenger slot is tabm_mkt9 (LIFECYCLE_SLOTS); the order only ranks tickets.
-GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0", "mkt18")
+GPU_ARM_ORDER = ("mkt16", "mkt9", "mkt0", "mkt18", "mkt16o", "mkt18o")
 
 
 async def _first(*awaitables) -> None:

@@ -2211,10 +2211,15 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
 }
 
 function rescore(raw: string): string | undefined {
-  if (raw === 'No open positions') return '目前沒有持股，無需重評'
+  if (raw === 'No open positions') return '目前沒有持股，無需執行出場規則檢查'
+  if (raw === 'SKIP: market_closed') return '休市日，略過出場規則檢查'
   if (raw === 'No intraday prices available') return '取不到盤中報價，未重評'
-  if (raw === 'SKIP: rescoreEnabled=false') return '盤中重評已停用（設定關閉）'
+  if (raw === 'SKIP: rescoreEnabled=false') return '出場規則檢查已停用（設定關閉）'
   if (raw === 'SKIP: no ML_CONTROLLER_URL') return '未設定 controller 位址，略過盤中重評'
+  const ruleMatch = /^(\d+) positions: (\d+) EXIT_PENDING, (\d+) EHAT_NEGATIVE, (\d+) HOLD, (\d+) NO_DATA$/.exec(raw)
+  if (ruleMatch) {
+    return `出場規則檢查 ${ruleMatch[1]} 檔持股：待出場 ${ruleMatch[2]}、Ê 轉負 ${ruleMatch[3]}、續抱 ${ruleMatch[4]}、無資料 ${ruleMatch[5]}`
+  }
   const m = /^(\d+) positions: (\d+) auto EXIT, (\d+) EXIT_SIGNAL, (\d+) WARN, (\d+) HOLD$/.exec(raw)
   if (!m) return undefined
   return `盤中重評 ${m[1]} 檔持股：自動出場 ${m[2]}、出場訊號 ${m[3]}（不自動賣出）、警示 ${m[4]}、續抱 ${m[5]}`

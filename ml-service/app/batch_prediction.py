@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 import os
 import time
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -848,21 +848,68 @@ def _apply_market_challenger_predictions(
                 _record_feature_error(ctx, f"{alias}: batch_contract_failed:{type(exc).__name__}: {exc}")
 
 
+def _extract_full_day_prep_matrix(
+    views: dict | None,
+    pit_version: str | None,
+) -> tuple[dict[str, Any], list[str], np.ndarray, list[str]]:
+    """Return `(view, day_symbols, day_matrix, feature_names)` for the exact artifact PIT version.
+
+    Never falls back to a different PIT version's view when the requested version failed (CR r2 S1).
+    """
+    if not isinstance(views, dict) or not views:
+        raise ValueError("variant_challenger_requires_r33_prep_views")
+    if pit_version not in views:
+        raise ValueError(f"variant_challenger_prep_view_missing:{pit_version}")
+    view = views[pit_version]
+    if not isinstance(view, dict):
+        raise ValueError(f"variant_challenger_prep_view_failed:{view}")
+    names = view.get("names")
+    if not isinstance(names, list) or not names:
+        raise ValueError("variant_rg_universe_incomplete:day_names_missing")
+    names_list = [str(n) for n in names]
+
+    raw_day_syms = view.get("day_universe_symbols")
+    day_matrix = view.get("day_matrix")
+    if raw_day_syms is None or day_matrix is None:
+        raise ValueError("variant_rg_universe_incomplete:day_universe_missing")
+    day_syms = [str(s).strip() for s in raw_day_syms if str(s).strip()]
+    mat = np.asarray(day_matrix, dtype=np.float64)
+    if (
+        not day_syms
+        or len(set(day_syms)) != len(day_syms)
+        or mat.ndim != 2
+        or mat.shape != (len(day_syms), len(names_list))
+    ):
+        raise ValueError("variant_rg_universe_incomplete:day_matrix_invalid")
+    return view, day_syms, mat, names_list
+
+
 def _apply_variant_challenger_predictions(
     contexts: list[_FeatureBatchContext],
     pool: dict | None,
     model_status: dict[str, str],
 ) -> None:
-    """Wei 12/06: score each data-variant challenger (app.variant_challengers) the published roster holds.
+    """Wei 12/06 & Card #713-D4: score each tabular data-variant challenger (app.variant_challengers)
+    the published roster holds.
 
-    Its artifact is its base tree family's, served on the same sealed prep row; a symbol its training transform
-    drops (an ETF for LightGBM_NOETF) is that alias's per-name error, never a score. A failure is that alias's
-    error for the day or the symbol, never another model's."""
+    Supports both row-exclusion variants (LightGBM_NOETF) and D1 transform-chain variants
+    (LightGBM_NOTECH, LightGBM_CHIPFUND, LightGBM_H20) with fail-closed full-universe RG checks.
+    Non-tabular variants (e.g. MASTER_RESID3) are served by their own runtime stage.
+    """
     from .alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
-    aliases = [name for name in R33_VARIANT_CHALLENGER_BASE if name in (model_status or {})]
+    from . import variant_challengers as variants
+
+    aliases = [
+        name for name in R33_VARIANT_CHALLENGER_BASE
+        if name in (model_status or {}) and variants.is_tree_variant(name)
+    ]
     if not aliases:
         return
-    from . import variant_challengers as variants
+    from . import market_conditioner_release as release
+    from .model_store import _get_bucket
+    from .r33_prep_rows import PREP_VIEWS
+    views = PREP_VIEWS.get()
+
     for alias in aliases:
         status = _require_model_status(model_status, alias)
         if status in ("retired", "challenger"):  # the families' rule
@@ -887,17 +934,83 @@ def _apply_variant_challenger_predictions(
             for ctx in contexts:
                 _record_feature_error(ctx, f"{alias}: {exc}")
             continue
-        scored = []
-        for ctx in contexts:
-            try:
-                reason = variants.serving_exclusion(alias, getattr(ctx.req, "symbol", None))
-            except Exception as exc:  # noqa: BLE001
-                reason = f"{type(exc).__name__}: {exc}"
-            if reason:
-                _record_feature_error(ctx, f"{alias}: {reason}")
-            else:
-                scored.append(ctx)
-        _apply_artifact_batch_predictions(scored, alias, model_obj, meta)
+
+        _family, _variant, transform = variants.variant_base(alias)
+        steps = variants.transform_steps(transform)
+        if len(steps) == 1 and steps[0] == "exclude_etf":
+            scored = []
+            for ctx in contexts:
+                try:
+                    reason = variants.serving_exclusion(alias, getattr(ctx.req, "symbol", None))
+                except Exception as exc:  # noqa: BLE001
+                    reason = f"{type(exc).__name__}: {exc}"
+                if reason:
+                    _record_feature_error(ctx, f"{alias}: {reason}")
+                else:
+                    scored.append(ctx)
+            _apply_artifact_batch_predictions(scored, alias, model_obj, meta)
+            continue
+
+        # Transform-chain variant (market_block / feature_pool / daily_rank_gauss):
+        # Compute transform & predictions ONCE per day on the full sealed prep universe (train == serve),
+        # cache on the day's view, then look up each chunk's context symbols by symbol (chunk & slate invariant).
+        try:
+            pit_version = _artifact_pit_version(meta)
+            view, day_syms, day_matrix, day_names = _extract_full_day_prep_matrix(views, pit_version)
+            signal_date = str(view.get("signal_date") or "")[:10]
+            if not signal_date and contexts:
+                signal_date = str(
+                    getattr(contexts[0].req, "as_of_date", "")
+                    or getattr(contexts[0].req, "signal_date", "")
+                    or ""
+                )[:10]
+
+            day_cache = view.setdefault("_variant_day_scores_cache", {})
+            cache_key = (
+                alias,
+                str(identity["artifact_id"]),
+                str(identity["checksum"]),
+                signal_date,
+                id(model_obj),
+            )
+            score_by_sym = day_cache.get(cache_key)
+            if score_by_sym is None:
+                arm = variants.variant_requires_market_block(alias)
+                conditioner = None
+                if arm:
+                    from .market_conditioner import conditioner_for_arm
+                    blocks = release.serving_blocks(views, bucket_factory=_get_bucket) if release.arm_blocks(arm) else {}
+                    conditioner, reason = conditioner_for_arm(arm, blocks)
+                    if reason or conditioner is None:
+                        raise ValueError(f"variant_challenger_serving_market_conditioner_failed:{reason or 'missing'}")
+                X_full, _out_names, _rec = variants.serving_transform_batch(
+                    alias,
+                    day_matrix,
+                    day_names,
+                    signal_date=signal_date,
+                    symbols=day_syms,
+                    meta=meta,
+                    conditioner=conditioner,
+                    min_universe_size=len(day_syms),
+                    expected_universe_symbols=day_syms,
+                )
+                preds_full = np.asarray(model_obj.predict(X_full), dtype=np.float64).reshape(-1)
+                if len(preds_full) != len(day_syms):
+                    raise ValueError(
+                        f"variant_challenger_serving_prediction_length_mismatch:{len(preds_full)}!={len(day_syms)}"
+                    )
+                score_by_sym = {sym: float(pred) for sym, pred in zip(day_syms, preds_full)}
+                day_cache[cache_key] = score_by_sym
+
+            for ctx in contexts:
+                sym = str(getattr(ctx.req, "symbol", "") or "").strip()
+                if sym not in score_by_sym:
+                    _record_feature_error(ctx, f"{alias}: variant_challenger_symbol_missing_from_prep:{sym}")
+                    continue
+                _record_feature_score(ctx, alias, score_by_sym[sym])
+        except Exception as exc:  # noqa: BLE001 - this alias only.
+            for ctx in contexts:
+                _record_feature_error(ctx, f"{alias}: {exc}")
 
 
 def _apply_active8_shadow_feature_predictions(

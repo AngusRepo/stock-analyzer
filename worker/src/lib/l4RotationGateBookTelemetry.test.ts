@@ -8,6 +8,7 @@ import { evaluateL4ExitDecision } from './paperExitTasks'
 import { runIntradayCheck } from './paperEntryTasks'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { assessSecondBreakout, authorizeSecondBreakout } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 import { L4_ENTRY_CONTINUATION_UNTIL_NOTE } from './l4EntryContinuation'
@@ -209,7 +210,7 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
       ...(opts.authDeadlineClock ? { entryDeadlineMs: at(opts.authDeadlineClock) } : {}),
       boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     }
-    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
     await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
   }
 
@@ -838,7 +839,7 @@ test('CARD-761 (entry authorization events): intraday_technical_decision and pap
       quote: { price: opts.price + 1, observedAtMs: at('09:20') }, limitUp: opts.price * 1.1, maxBuyPrice: opts.price + 3,
       boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     }
-    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
     await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2330', saved))
 
     f.ports.nowMs = at('09:30')

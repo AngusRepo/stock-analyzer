@@ -10,6 +10,7 @@ import { L4_ENTRY_CONTINUATION_UNTIL_NOTE, recordL4EntryCappedCompletion } from 
 import { readFileSync } from 'node:fs'
 import { sealDailyReview, persistDailyReview } from './paperDailyPlan'
 import { assessSecondBreakout, authorizeSecondBreakout } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
@@ -155,7 +156,7 @@ test('L4-FILL-WINDOW-EXTEND: a held replacement continues past the 30-minute rec
     previousClose:100,benchmarkPreviousClose:100,previousSession:'2026-10-15',
     benchmarkPriorCloses:Array.from({length:60},(_,i)=>({date:new Date(Date.UTC(2026,7,17+i)).toISOString().slice(0,10),close:i===59?100:98})),
     quote:{price:101,observedAtMs:at('09:20')},limitUp:110,maxBuyPrice:103,boughtToday:false,alreadyHeld:false,planReady:true,candidateAllowed:true}
-  const saved=authorizeSecondBreakout(signal,assessSecondBreakout(signal,0))
+  const saved=authorizeSecondBreakout(signal,assessSecondBreakout(signal,atrPriorWarmupFromTrs([0,0,0,0])))
   assert.equal(saved.authorization?.submitUntilMs,at('09:50'))
   await withPaperExecutionScope(f.ports,()=>latchSecondBreakout(f.env.PAPER_DB,1,day,'2327',saved))
   await withPaperExecutionScope(f.ports,()=>replacePendingBuyState(f.env,{tradeDate:day,sourceRecoDate:'2026-10-15',status:'ready',
@@ -292,7 +293,7 @@ test('Card #711 parity: rotation gate simulated buying power equals post-sell ge
     benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
     quote: { price: 100, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
   }
-  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
     tradeDate: day, sourceRecoDate: prevDay, status: 'ready',
@@ -401,7 +402,7 @@ test('#710 F2 rotation wiring (xH): checkL4RotationGate passes KV executionQuote
       benchmarkPriorCloses: Array.from({ length: 60 }, (_, i) => ({ date: new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10), close: i === 59 ? 100 : 98 })),
       quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103, boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     }
-    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+    const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
     await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
     await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
       tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',

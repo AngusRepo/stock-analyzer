@@ -26,6 +26,7 @@ SAFE_CLOCK = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)  # 17:00 TW, outs
 GRANT_KEY = 'ml:active8:paper_runtime_approval:v1:test-repin-20261214-p1'
 OWNER_FROM = 'native-paper-v1:' + '1' * 64
 OWNER_TO = 'native-paper-v1:' + '2' * 64
+DEFAULT_APPROVAL_OPTION = '核准上車 (Recommended)'
 
 
 def _tool():
@@ -40,7 +41,7 @@ def _load_live_consumer(tmp_path: Path):
 
     When `origin/live/r17-r21` exists locally (including CI with `fetch-depth: 0`),
     reads directly via `git show` and asserts byte-for-byte parity against
-    ml-controller/tests/fixtures/d12_live/ (synced to live/r17-r21 ccba3007).
+    ml-controller/tests/fixtures/d12_live/ (synced to live/r17-r21 PR #832 / Card #901).
     Falls back to the checked-in fixtures only in shallow/detached checkouts that
     lack `origin/live/r17-r21`.
     """
@@ -950,12 +951,14 @@ def test_end_to_end_with_live_d12_receipt_build_and_r4_gate_check(tmp_path):
         '--grant-key', GRANT_KEY,
         '--main-sha', 'c' * 40,
         '--effective-paper-day', '2026-12-14',
+        '--approval-option', DEFAULT_APPROVAL_OPTION,
         '--policy', str(policy_path),
         '--out', str(receipt_out),
     ])
     assert build_rc == 0
 
     built = json.loads(receipt_out.read_text(encoding='utf-8'))
+    assert built['receipt']['approval_option'] == DEFAULT_APPROVAL_OPTION
     day_pairs = json.loads(day_pairs_path.read_text(encoding='utf-8'))
     policy = gate.validate_policy(json.loads(policy_path.read_text(encoding='utf-8')))
     thresh = policy['d12_replay']['thresholds']['allocator_archive']
@@ -1128,11 +1131,13 @@ def test_all_pre_change_days_arm_absent_in_new_set_preserves_from_repro_and_buil
         '--grant-key', GRANT_KEY,
         '--main-sha', 'c' * 40,
         '--effective-paper-day', '2026-12-14',
+        '--approval-option', DEFAULT_APPROVAL_OPTION,
         '--policy', str(policy_path),
         '--out', str(receipt_out),
     ])
     assert build_rc == 0
     built = json.loads(receipt_out.read_text(encoding='utf-8'))
+    assert built['receipt']['approval_option'] == DEFAULT_APPROVAL_OPTION
     replay = built['receipt']['replays'][0]
     assert replay['day_pairs_sha256'] == gate.sha256_of(data)
     assert replay['metrics']['days_compared'] == 0
@@ -1386,6 +1391,7 @@ def test_card_894_reproduction_threshold_1e5_boundary_with_live_gate(
         '--grant-key', GRANT_KEY,
         '--main-sha', 'c' * 40,
         '--effective-paper-day', '2026-12-14',
+        '--approval-option', DEFAULT_APPROVAL_OPTION,
         '--policy', str(policy_path),
         '--out', str(receipt_out),
     ]
@@ -1492,6 +1498,7 @@ def test_card_894_e2e_na_day_00526_written_and_rejected_by_synced_d12_receipt(tm
             '--grant-key', GRANT_KEY,
             '--main-sha', 'c' * 40,
             '--effective-paper-day', '2026-12-15',
+            '--approval-option', DEFAULT_APPROVAL_OPTION,
             '--policy', str(policy_path),
             '--out', str(receipt_bad_out),
         ])
@@ -1525,6 +1532,7 @@ def test_card_894_e2e_na_day_00526_written_and_rejected_by_synced_d12_receipt(tm
         '--grant-key', GRANT_KEY,
         '--main-sha', 'c' * 40,
         '--effective-paper-day', '2026-12-15',
+        '--approval-option', DEFAULT_APPROVAL_OPTION,
         '--policy', str(policy_path),
         '--out', str(receipt_ok_out),
     ]) == 0
@@ -1551,3 +1559,104 @@ def test_card_894_synced_fixture_policy_only_threshold_changed_and_old_sha_rejec
     assert receipt['overall'] == 'FAIL'
     assert receipt['gates']['policy']['status'] == 'FAIL'
     assert receipt['gates']['policy']['error'] == 'EvidenceError:policy_sha256_not_the_approved_one'
+
+
+def test_card_901_synced_live_consumer_enforces_approval_option_and_pre_merge_confirm(tmp_path):
+    """Card #901 SPEC §9.3: synced d12_receipt.py + r4_gate_check.py require --approval-option on build
+    and enforce aq_options + answered_at < merged_at on confirm."""
+    tool = _tool()
+    world = _make_world(tmp_path, to_changes={'risk_aversion': 2.001})
+    p_08, s_08 = _solve_day(world, world['from_policy'], '2026-12-08', nav=1_000_000)
+    p_09, s_09 = _solve_day(world, world['from_policy'], '2026-12-09', nav=980_000)
+    p_10, s_10 = _solve_day(world, world['from_policy'], '2026-12-10', nav=960_000)
+    paper = FakePaperDb({
+        '2026-12-08': [_plan_row('p8', 's8', '2026-12-08T22:00:00Z', p_08)],
+        '2026-12-09': [_plan_row('p9', 's9', '2026-12-09T22:00:00Z', p_09)],
+        '2026-12-10': [_plan_row('p10', 's10', '2026-12-10T22:00:00Z', p_10)],
+    })
+    market = FakeMarketDb({'2026-12-08': '2026-12-09', '2026-12-09': '2026-12-10', '2026-12-10': '2026-12-11'})
+    snapshots = {'s8': s_08, 's9': s_09, 's10': s_10}
+    read_snapshot, _ = _make_read_snapshot(snapshots)
+
+    day_pairs_path = tmp_path / 'day_pairs.json'
+    tool_sha = 'b' * 40
+    assert tool.main(
+        _base_argv(world, day_pairs_path, effective_paper_day='2026-12-14', extra=['--tool-git-sha', tool_sha]),
+        clock=lambda: SAFE_CLOCK,
+        clients={'paper': paper, 'learning': FakeLearningDb(snapshots), 'market': market},
+        read_snapshot_fn=read_snapshot,
+    ) == 0
+
+    receipt_mod, gate, policy_path = _load_live_consumer(tmp_path)
+    # Only allocator_identity changes for this standalone allocator_archive confirm check
+    alloc_only_to_path = tmp_path / 'to_alloc_only.json'
+    alloc_only_to_path.write_text(
+        json.dumps({**world['to_id'], 'execution_owner_version': OWNER_FROM}), encoding='utf-8'
+    )
+    receipt_body = tmp_path / 'receipt_body.json'
+    common_build = [
+        'build',
+        '--day-pairs', str(day_pairs_path),
+        '--tool', tool.TOOL_PATH,
+        '--tool-git-sha', tool_sha,
+        '--from-identity', str(world['from_id_path']),
+        '--to-identity', str(alloc_only_to_path),
+        '--grant-key', GRANT_KEY,
+        '--main-sha', 'c' * 40,
+        '--effective-paper-day', '2026-12-14',
+        '--generated-at', '2026-12-13T16:00:00+08:00',
+        '--policy', str(policy_path),
+        '--out', str(receipt_body),
+    ]
+    with pytest.raises(gate.EvidenceError, match='missing_arg:approval_option'):
+        receipt_mod.main(common_build)
+
+    assert receipt_mod.main([*common_build, '--approval-option', DEFAULT_APPROVAL_OPTION]) == 0
+    built = json.loads(receipt_body.read_text(encoding='utf-8'))
+    sha = built['receipt_sha256']
+
+    q_path = tmp_path / 'aq_q.txt'
+    q_path.write_text(f'Approve train? receipt_sha256={sha}', encoding='utf-8')
+    opts_path = tmp_path / 'aq_opts.json'
+    opts_path.write_text(json.dumps([DEFAULT_APPROVAL_OPTION, '暫緩'], ensure_ascii=False), encoding='utf-8')
+    rel_path = tmp_path / 'release_row.json'
+    rel_path.write_text(json.dumps({
+        'effective_from': '2026-12-14',
+        'grant_key': GRANT_KEY,
+        'execution_owner_version': OWNER_FROM,
+        'manifest_commit': 'c' * 40,
+        'authorization': 'manifest note unrelated to AQ answer',
+        'source_ref': 'git:cccccccc',
+        'merged_at': '2026-12-13T20:00:00+08:00',
+    }), encoding='utf-8')
+
+    # Answered before merge (19:00 < 20:00) -> PASS
+    entry_ok = tmp_path / 'entry_ok.json'
+    assert receipt_mod.main([
+        'confirm',
+        '--receipt', str(receipt_body),
+        '--aq-question-file', str(q_path),
+        '--aq-options-file', str(opts_path),
+        '--aq-answer', DEFAULT_APPROVAL_OPTION,
+        '--answered-at', '2026-12-13T19:00:00+08:00',
+        '--aq-ref', 'output/aq-card-901.md',
+        '--release-row', str(rel_path),
+        '--policy', str(policy_path),
+        '--out', str(entry_ok),
+    ]) == 0
+
+    # Answered after merge (20:05 >= 20:00) -> FAIL
+    entry_late = tmp_path / 'entry_late.json'
+    assert receipt_mod.main([
+        'confirm',
+        '--receipt', str(receipt_body),
+        '--aq-question-file', str(q_path),
+        '--aq-options-file', str(opts_path),
+        '--aq-answer', DEFAULT_APPROVAL_OPTION,
+        '--answered-at', '2026-12-13T20:05:00+08:00',
+        '--aq-ref', 'output/aq-card-901.md',
+        '--release-row', str(rel_path),
+        '--policy', str(policy_path),
+        '--out', str(entry_late),
+    ]) == 1
+    assert not entry_late.exists()

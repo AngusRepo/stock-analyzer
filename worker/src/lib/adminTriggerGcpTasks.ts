@@ -153,6 +153,14 @@ export function buildAdminGcpTriggerTaskMap(
       const { runCorporateHistoryWeeklyExport } = await import('./corporateHistoryWeekly')
       return runCorporateHistoryWeeklyExport(c.env, requestedRunDate())
     },
+    'gcs-prep-retention-monthly': async () => {
+      const { parseGcsPrepRetentionDryRunQuery, runGcsPrepRetentionMonthly } = await import('./gcsPrepRetentionMonthly')
+      const rawExpectPath = c.req.query('expect_candidates_gcs_path')
+      return runGcsPrepRetentionMonthly(c.env, requestedRunDate(), {
+        dryRun: parseGcsPrepRetentionDryRunQuery(c.req.query('dry_run')),
+        expectCandidatesGcsPath: rawExpectPath?.trim() || undefined,
+      })
+    },
     'mops-openapi-archive': async () => {
       const { runMopsOpenapiArchive } = await import('./mopsOpenapiArchive')
       return runMopsOpenapiArchive(c.env, requestedRunDate())

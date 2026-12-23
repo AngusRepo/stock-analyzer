@@ -53,6 +53,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'alpha-quality', 'sector-leaders', 'optuna-queue',
   'weekly-backtest',
   'corporate-history-weekly',
+  'gcs-prep-retention-monthly',
   'mops-openapi-archive',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
@@ -193,6 +194,27 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const taskMap = deps.buildTaskMap(c, schedulerContext)
     const fn = taskMap[task]
     if (!fn) return c.json({ error: `Unknown task: ${task}`, available: Object.keys(taskMap) }, 400)
+
+    if (task === 'gcs-prep-retention-monthly') {
+      const rawDryRun = c.req.query('dry_run')
+      if (rawDryRun !== undefined && rawDryRun !== '0' && rawDryRun !== '1') {
+        return c.json({ success: false, error: 'gcs_prep_retention_dry_run_invalid:expected_0_or_1' }, 400)
+      }
+      const rawExpectPath = c.req.query('expect_candidates_gcs_path')
+      const expectPath = rawExpectPath?.trim() || undefined
+      if (rawExpectPath !== undefined && !expectPath) {
+        return c.json({ success: false, error: 'gcs_prep_retention_expect_path_invalid' }, 400)
+      }
+      if (expectPath) {
+        const { isValidGcsPrepRetentionCandidatesPath } = await import('../lib/gcsPrepRetentionMonthly')
+        if (!isValidGcsPrepRetentionCandidatesPath(expectPath)) {
+          return c.json({ success: false, error: 'gcs_prep_retention_expect_path_invalid' }, 400)
+        }
+      }
+      if (rawDryRun === '0' && !expectPath) {
+        return c.json({ success: false, error: 'execute_requires_approved_candidates' }, 400)
+      }
+    }
 
     if (['active8-oof-monthly', 'active8-oof-weekly', 'active8-oof-daily', 'active8-oof-lifecycle'].includes(task)) {
       const rawCadence = c.req.query('cadence')

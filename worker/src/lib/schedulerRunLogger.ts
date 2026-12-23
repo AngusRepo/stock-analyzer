@@ -122,6 +122,7 @@ const TASK_NAMES: Record<string, string> = {
   'external-evidence': 'External Evidence',
   'weekly-backtest': 'Weekly Backtest/MC',
   'corporate-history-weekly': 'Corporate History Weekly Export',
+  'gcs-prep-retention-monthly': 'GCS Prep Retention Monthly',
   'alpha-quality': 'Alpha Quality',
   'weekly-optuna': 'Weekly Optuna',
   'allocator-ev-feature-snapshot-backfill': 'Allocator EV Feature Snapshot Backfill',

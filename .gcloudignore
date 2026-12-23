@@ -72,6 +72,7 @@ ml-controller/scripts/*
 !ml-controller/scripts/fetch_corporate_history_sources.py
 !ml-controller/scripts/estimate_corporate_exclusion_share.py
 !ml-controller/scripts/export_corporate_history_snapshot.py
+!ml-controller/scripts/gcs_prep_retention.py
 !ml-service/scripts/
 !ml-service/scripts/**
 screen_*.png

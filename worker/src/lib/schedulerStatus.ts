@@ -145,6 +145,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'finlab-taxonomy-refresh', name: 'FinLab Taxonomy Refresh', schedule: 'Sunday 07:00', cron: '0 23 * * 6', group: 'weekly' },
   { id: 'monthly-optuna', name: 'Monthly Optuna', schedule: 'First Sat 16:00', cron: 'first saturday of month 16:00 taipei', group: 'monthly' },
   { id: 'active8-oof-monthly', name: 'Active-8 Monthly Release Train', schedule: 'First Sunday 02:00', cron: 'first sunday of month 02:00 taipei', group: 'monthly' },
+  { id: 'gcs-prep-retention-monthly', name: 'GCS Prep Retention Monthly', schedule: 'Second Sunday 04:30', cron: 'second sunday of month 04:30 taipei', group: 'monthly' },
 
   { id: 'monthly-strategy-mining', name: 'Monthly Strategy Mining', schedule: 'First Sat 10:00', cron: 'first saturday of month 10:00 taipei', group: 'monthly' },
   { id: 'monthly-readiness', name: 'Monthly Readiness', schedule: 'First Sunday 12:30', cron: 'first sunday of month 12:30 taipei', group: 'monthly' },

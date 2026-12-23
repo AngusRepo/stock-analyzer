@@ -72,6 +72,8 @@ RUN if [ "$NATIVE_IDENTITY_ASSERT" = 0 ]; then echo 'native identity assertion s
 RUN python -c "from scripts.l4_distribution_refresh_job import execute, training_recipe_signature; training_recipe_signature()"
 # The Saturday corporate-history job (dataset-snapshot-export, corporate_history_weekly mode) runs these scripts.
 RUN python -c "import scripts.compile_corporate_history, scripts.fetch_corporate_history_sources, scripts.estimate_corporate_exclusion_share, scripts.export_corporate_history_snapshot; from services.corporate_history_weekly import PIN_PATH; assert PIN_PATH.is_file(), PIN_PATH"
+# The monthly GCS prep retention job (dataset-snapshot-export, gcs_prep_retention_monthly mode) runs these modules.
+RUN python -c "import scripts.gcs_prep_retention, services.gcs_prep_retention_monthly"
 RUN mkdir -p /app/data/finlab_research
 COPY data/finlab_research/dagster_asset_graph.json /app/data/finlab_research/dagster_asset_graph.json
 RUN mkdir -p /app/data/feature_registry /app/output/feature_universe_triage /app/worker

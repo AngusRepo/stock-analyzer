@@ -209,6 +209,15 @@ foreach ($alias in $contract.bucket_object_admin) {
   )
 }
 
+foreach ($entry in $contract.bucket_metadata_readers.PSObject.Properties) {
+  $member = "serviceAccount:$(Get-ServiceAccount $entry.Name)"
+  $role = "projects/$project/roles/$([string]$entry.Value)"
+  Invoke-Gcloud @(
+    "storage", "buckets", "add-iam-policy-binding", "gs://$bucket",
+    "--member=$member", "--role=$role", "--quiet"
+  )
+}
+
 foreach ($entry in $contract.artifact_registry_readers.PSObject.Properties) {
   $member = "serviceAccount:$(Get-ServiceAccount $entry.Name)"
   foreach ($repository in $entry.Value) {

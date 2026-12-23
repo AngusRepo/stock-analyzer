@@ -1100,6 +1100,96 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_tue_reconciled_rerun.error_class, "parity_diff_detected")
             self.assertFalse(rep_tue_reconciled_rerun.acceptance)
             self.assertIn("multi_type_parity", rep_tue_reconciled_rerun.diff_tables)
+
+            # F. CR r11 S1 + F1 on live PG16:
+            #    1) write_parity_run_row upsert with same run_id NEVER downgrades `status='diff'` to `'ok'`.
+            #    2) Same-table L1 diff + L2 429 flushes diff immediately so reconcile + rerun stays `diff`!
+            parity.write_parity_run_row(
+                pg_conn,
+                parity.LayerResult(
+                    run_id="live-r12-s1-same-id",
+                    run_date="2026-12-21",
+                    table_name="multi_type_parity",
+                    level="L1",
+                    status="diff",
+                    diff_count=3,
+                    metrics={"origin": "diff"},
+                ),
+                mirror_schema=self.mirror_schema,
+            )
+            parity.write_parity_run_row(
+                pg_conn,
+                parity.LayerResult(
+                    run_id="live-r12-s1-same-id",
+                    run_date="2026-12-21",
+                    table_name="multi_type_parity",
+                    level="L1",
+                    status="ok",
+                    diff_count=0,
+                    metrics={"origin": "downgrade_attempt"},
+                ),
+                mirror_schema=self.mirror_schema,
+            )
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'SELECT status, diff_count FROM "{self.mirror_schema}"."parity_runs_v1" '
+                    "WHERE run_id = %s AND table_name = %s AND level = 'L1'",
+                    ("live-r12-s1-same-id", "multi_type_parity"),
+                )
+                row_s1 = cur.fetchone()
+            self.assertEqual(row_s1, ("diff", 3))
+
+            # Clean 2026-12-21 and verify same-table L1 diff + L2 429 stays diff on live PG16
+            # (row id=2 has signal_date='2026-12-18', inside 2026-12-21's daily window)
+            with pg_conn.cursor() as cur:
+                cur.execute(f'DELETE FROM "{self.mirror_schema}"."parity_runs_v1" WHERE run_date = %s', ("2026-12-21",))
+                cur.execute(f'UPDATE "{self.learning_schema}"."multi_type_parity" SET score = 9999.5 WHERE id = 2')
+            pg_conn.commit()
+
+            class _LiveFailL2_429(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Any) -> parity.D1QueryResult:
+                    if "ORDER BY" in sql and "LIMIT ?" in sql:
+                        raise parity.D1RateLimit429Error("d1_http_429_rate_limited")
+                    return super().query(sql, params)
+
+            rep_l2_429 = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=_LiveFailL2_429(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r12-f1-429-1",
+                run_date="2026-12-21",
+                now_utc=datetime(2026, 12, 21, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=lambda _k: None,
+            )
+            self.assertEqual(rep_l2_429.status, "rate_limited")
+            self.assertFalse(rep_l2_429.acceptance)
+
+            # Reconcile score back and rerun on same run_date -> MUST stay diff!
+            orig_score = sqlite_conn.execute("SELECT score FROM multi_type_parity WHERE id = 2").fetchone()[0]
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'UPDATE "{self.learning_schema}"."multi_type_parity" SET score = %s WHERE id = 2',
+                    (orig_score,),
+                )
+            pg_conn.commit()
+            rep_l2_rerun = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r12-f1-429-2",
+                run_date="2026-12-21",
+                now_utc=datetime(2026, 12, 21, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=lambda _k: None,
+            )
+            self.assertEqual(rep_l2_rerun.status, "diff")
+            self.assertFalse(rep_l2_rerun.acceptance)
+            self.assertIn("multi_type_parity", rep_l2_rerun.diff_tables)
         finally:
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)

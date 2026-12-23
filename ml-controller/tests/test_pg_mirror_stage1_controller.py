@@ -1982,6 +1982,7 @@ def test_r6_s1_catchup_route_returns_safe_summary_counts_and_weekend_tables(
         ("holiday_kv_unavailable", "error", 503),
         ("routing_kv_read_failed", "error", 503),
         ("rows_read_unavailable", "error", 503),
+        ("parity_ledger_read_failed", "error", 503),
         # Terminal config errors -> HTTP 200 (must fix config before re-running)
         ("overrides_missing", "error", 200),
         ("missing_tables", "error", 200),

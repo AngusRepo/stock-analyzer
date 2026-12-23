@@ -1302,8 +1302,6 @@ export async function runPgMirrorParityTask(
   const tablesCheckedTotal = tablesCheckedSoFar + segTablesChecked
   const tablesVacuousTotal = tablesVacuousSoFar + segTablesVacuous
   const tablesSkippedTotal = tablesSkippedSoFar + segTablesSkipped
-  const tablesWithDiffTotal = tablesWithDiffSoFar + segTablesWithDiff
-  const diffCountTotal = diffCountSoFar + segDiffCount
   const reconcileEnqueuedTotal = reconcileEnqueuedSoFar + segReconcileEnqueued
   const mergedDiffTables = mergeTableNameList(
     diffTablesSoFar,
@@ -1311,6 +1309,19 @@ export async function runPgMirrorParityTask(
     parsed?.diff_tables,
     parsed?.diff_tables_truncated,
   )
+  // CR r11 S2: When controller finalizes a segmented run and merges prior same-day diffs from
+  // `sv_mirror.parity_runs_v1`, `parsed.diff_tables` overlaps with `diffTablesSoFar` and
+  // `segDiffCount` is already the whole-day cumulative sum; avoid double-counting!
+  const segDiffTableNames = safeTableList(parsed?.diff_tables, PG_MIRROR_PARITY_MAX_DIFF_TABLES)
+  const hasOverlappingDiffTables = diffTablesSoFar.length > 0
+    && segDiffTableNames.some((t) => diffTablesSoFar.includes(t))
+  const mergedDiffTableTotal = mergedDiffTables.items.length + mergedDiffTables.truncated
+  const tablesWithDiffTotal = mergedDiffTableTotal > 0
+    ? Math.max(mergedDiffTableTotal, tablesWithDiffSoFar, segTablesWithDiff)
+    : (tablesWithDiffSoFar + segTablesWithDiff)
+  const diffCountTotal = hasOverlappingDiffTables
+    ? Math.max(diffCountSoFar, segDiffCount)
+    : (diffCountSoFar + segDiffCount)
   const mergedVacuousTables = mergeTableNameList(
     vacuousTablesSoFar,
     vacuousTablesTruncatedSoFar,
@@ -1347,7 +1358,12 @@ export async function runPgMirrorParityTask(
     ? mergeWeeklyDiffDirection(weeklyDirSoFar, parsed?.weekly_diff_direction)
     : null
   const mergedReloadPending = mergeReloadPending(reloadPendingSoFar, parsed?.reload_pending)
-  const isPartialSegment = segStatus === 'partial' || nextCursor !== null
+  // CR r11 S3: First-table HTTP 429 (`status='rate_limited'`, `next_cursor=null`) is a resumable
+  // pause, NOT a final failure — treat as partial so clean continuation can still achieve acceptance=true.
+  const isPartialSegment = segStatus === 'partial'
+    || segStatus === 'rate_limited'
+    || errorClass === 'd1_http_429_rate_limited'
+    || nextCursor !== null
   const hasMissingTables = mergedMissingTables.items.length > 0 || mergedMissingTables.truncated > 0
   const hasUnexpectedVacuous = mergedUnexpectedVacuousTables.items.length > 0
     || mergedUnexpectedVacuousTables.truncated > 0
@@ -1849,10 +1865,12 @@ export async function runPgMirrorParityTask(
 
   // Non-2xx HTTP responses: 5xx / 429 are transient (rethrow for Queue retry, preserve startCursor without advancing);
   // 4xx (except 429) are terminal config/auth errors (do NOT retry 8x).
-  // CR r8 F2: Transient non-2xx preserves accumulated `acceptance` and all vacuous/429 state fields
-  // in KV state while writing `acceptance: false` to the human-facing summary.
+  // CR r8 F2 & SPEC 12/23 Appendix #6 (CR r11 S4): Transient non-2xx preserves accumulated `acceptance`
+  // AND merges any `unexpected_vacuous_tables` observed in this failed segment (e.g. `rows_read_unavailable`
+  // HTTP 503 after an unexpected vacuous table) while discarding partial cursor/rows_read/tables_checked!
   if (!ok) {
     const isTerminal4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 429
+    const preservedAcceptance = isTerminal4xx ? false : (priorAcceptance && !hasUnexpectedVacuous)
     await writeParityKvState(env.KV, kvKey, {
       schema_version: 'pg_mirror_parity_state_v1',
       mode,
@@ -1873,8 +1891,8 @@ export async function runPgMirrorParityTask(
       diff_tables_truncated: diffTablesTruncatedSoFar,
       vacuous_tables: vacuousTablesSoFar,
       vacuous_tables_truncated: vacuousTablesTruncatedSoFar,
-      unexpected_vacuous_tables: unexpectedVacuousTablesSoFar,
-      unexpected_vacuous_tables_truncated: unexpectedVacuousTablesTruncatedSoFar,
+      unexpected_vacuous_tables: mergedUnexpectedVacuousTables.items,
+      unexpected_vacuous_tables_truncated: mergedUnexpectedVacuousTables.truncated,
       expected_empty_tables: expectedEmptyTablesSoFar,
       expected_empty_tables_truncated: expectedEmptyTablesTruncatedSoFar,
       vacuous_reason_counts: vacuousReasonCountsSoFar,
@@ -1888,7 +1906,7 @@ export async function runPgMirrorParityTask(
       had_error: priorHadError,
       first_error_class: priorFirstErrorClass,
       consecutive_429_no_progress: consecutive429SoFar,
-      acceptance: isTerminal4xx ? false : priorAcceptance,
+      acceptance: preservedAcceptance,
       error_class: errorClass,
       updated_at: nowIso,
     })
@@ -1911,8 +1929,8 @@ export async function runPgMirrorParityTask(
       diff_tables_truncated: diffTablesTruncatedSoFar,
       vacuous_tables: vacuousTablesSoFar,
       vacuous_tables_truncated: vacuousTablesTruncatedSoFar,
-      unexpected_vacuous_tables: unexpectedVacuousTablesSoFar,
-      unexpected_vacuous_tables_truncated: unexpectedVacuousTablesTruncatedSoFar,
+      unexpected_vacuous_tables: mergedUnexpectedVacuousTables.items,
+      unexpected_vacuous_tables_truncated: mergedUnexpectedVacuousTables.truncated,
       expected_empty_tables: expectedEmptyTablesSoFar,
       expected_empty_tables_truncated: expectedEmptyTablesTruncatedSoFar,
       vacuous_reason_counts: vacuousReasonCountsSoFar,

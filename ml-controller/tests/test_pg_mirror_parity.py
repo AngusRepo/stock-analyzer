@@ -3997,5 +3997,288 @@ class TestCrR10FixF1SameDayDiffTerminal(unittest.TestCase):
             pg_raw3.close()
 
 
+class TestCrR11FixesF1EarlyDiffFlushF2Ledger503AndS1Upsert(unittest.TestCase):
+    """CR r11 mandatory F1, F2, SPEC 12/23 Appendix #6-#8, S1 upsert non-downgrade, and `__` exclusion."""
+
+    def _make_single_table_dbs(self) -> tuple[sqlite3.Connection, sqlite3.Connection, list[parity.TableParitySpec]]:
+        ddl = """
+        CREATE TABLE a_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val REAL);
+        CREATE INDEX idx_a_tbl_sd ON a_tbl(signal_date);
+        """
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        _create_mirror_tables(pg_raw)
+        d1_conn.executescript(ddl)
+        pg_raw.executescript(ddl)
+        d1_conn.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+        pg_raw.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+        d1_conn.commit()
+        pg_raw.commit()
+        overrides = {"a_tbl": {"window_mode": "date_lookback", "window_column": "signal_date", "window_days": 3}}
+        specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides=overrides, tables=["a_tbl"])
+        return d1_conn, pg_raw, specs
+
+    def test_r12_f1_same_table_l1_diff_plus_l2_429_and_rows_read_unavailable_stay_diff_on_rerun(self) -> None:
+        """Same table L1 diff + L2 429 (and L2 rows_read_unavailable) flushes L0/L1 diff BEFORE L2,
+        so catch-up reconciliation + rerun on same run_date CANNOT become acceptance=True!"""
+        for label, exc_factory in (
+            ("l2_429", lambda: parity.D1RateLimit429Error("d1_http_429_rate_limited")),
+            ("l2_no_meta", lambda: parity.RowsReadUnavailableError("rows_read_unavailable")),
+        ):
+            d1_conn, pg_raw, specs = self._make_single_table_dbs()
+            try:
+                # Corrupt PG row so L1 detects diff (count matches, val sum differs!)
+                pg_raw.execute("UPDATE a_tbl SET val = 999.0 WHERE id = 1")
+                pg_raw.commit()
+
+                class _FailOnL2Reader(pg_d1_reader.SqliteLearningD1Reader):
+                    def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                        # L1 runs aggregate (`COUNT(*) AS __row_count`); L2 runs PK fetch (`ORDER BY ... LIMIT ?`).
+                        if "ORDER BY" in sql and "LIMIT ?" in sql:
+                            raise exc_factory()
+                        return super().query(sql, params)
+
+                now_utc = datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc)
+                rep1 = parity.run_parity(
+                    table_specs=specs,
+                    d1_reader=_FailOnL2Reader(d1_conn),
+                    pg_conn=_PgShimConnection(pg_raw),
+                    mode="daily",
+                    run_id=f"r12-f1-{label}-1",
+                    run_date="2026-12-18",
+                    now_utc=now_utc,
+                )
+                self.assertFalse(rep1.acceptance, label)
+                self.assertIn(rep1.status, {"rate_limited", "error"}, label)
+
+                # Verify L1 diff was ALREADY flushed to parity_runs_v1 before L2 aborted!
+                flushed = pg_raw.execute(
+                    "SELECT level, status FROM parity_runs_v1 WHERE run_date = '2026-12-18' AND table_name = 'a_tbl' AND status = 'diff'"
+                ).fetchall()
+                self.assertTrue(len(flushed) >= 1, f"{label}: L1 diff must be flushed before L2")
+                self.assertIn("L1", [r[0] for r in flushed])
+
+                # Reconcile PG so D1 == PG and rerun on same run_date -> MUST stay `diff`, `acceptance=False`!
+                pg_raw.execute("UPDATE a_tbl SET val = 10.0 WHERE id = 1")
+                pg_raw.commit()
+                rep2 = parity.run_parity(
+                    table_specs=specs,
+                    d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                    pg_conn=_PgShimConnection(pg_raw),
+                    mode="daily",
+                    run_id=f"r12-f1-{label}-2",
+                    run_date="2026-12-18",
+                    now_utc=now_utc,
+                )
+                self.assertEqual(rep2.status, "diff", label)
+                self.assertEqual(rep2.error_class, "parity_diff_detected", label)
+                self.assertFalse(rep2.acceptance, label)
+                self.assertIn("a_tbl", rep2.diff_tables, label)
+            finally:
+                d1_conn.close()
+                pg_raw.close()
+
+    def test_r12_f1_weekly_count_diff_plus_checksum_429_stays_diff_on_rerun(self) -> None:
+        """Weekly same-table COUNT mismatch flushes `weekly`/`diff` BEFORE checksum runs,
+        so checksum 429 + catch-up + rerun on same run_date CANNOT become acceptance=True!"""
+        d1_conn, pg_raw, specs = self._make_single_table_dbs()
+        try:
+            pg_raw.execute("DELETE FROM a_tbl WHERE id = 1")
+            pg_raw.commit()
+
+            class _FailOnChecksumReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "ORDER BY" in sql and "LIMIT ?" in sql:
+                        raise parity.D1RateLimit429Error("d1_http_429_rate_limited")
+                    return super().query(sql, params)
+
+            now_utc = datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc)
+            rep1 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_FailOnChecksumReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="r12-f1-weekly-429-1",
+                run_date="2026-12-19",
+                now_utc=now_utc,
+                enforce_maintenance_window=False,
+            )
+            self.assertEqual(rep1.status, "rate_limited")
+            self.assertFalse(rep1.acceptance)
+
+            # Reconcile PG so D1 == PG and rerun weekly on same run_date -> MUST stay `diff`, `acceptance=False`!
+            pg_raw.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+            pg_raw.commit()
+            rep2 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="r12-f1-weekly-429-2",
+                run_date="2026-12-19",
+                now_utc=now_utc,
+                enforce_maintenance_window=False,
+            )
+            self.assertEqual(rep2.status, "diff")
+            self.assertEqual(rep2.error_class, "parity_diff_detected")
+            self.assertFalse(rep2.acceptance)
+            self.assertIn("a_tbl", rep2.diff_tables)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_r12_f2_ledger_read_failed_fails_closed_with_original_cursor_and_recovers_on_retry(self) -> None:
+        """CR r11 F2: If `parity_runs_v1` ledger query fails, `run_parity` MUST fail closed with
+        `error_class='parity_ledger_read_failed'`, `complete=False`, original `cursor`, `acceptance=False`
+        (mapped to HTTP 503 by router); retrying once ledger is healthy succeeds with `acceptance=True`."""
+        d1_conn, pg_raw, specs = self._make_single_table_dbs()
+        try:
+            class _FailLedgerReadConn(_PgShimConnection):
+                def cursor(self) -> Any:
+                    cur = super().cursor()
+                    orig_exec = cur.execute
+
+                    def _exec(sql: str, params: Sequence[Any] = ()) -> Any:
+                        if "FROM" in sql and "parity_runs_v1" in sql and "status = 'diff'" in sql:
+                            raise RuntimeError("pg_connection_reset_during_ledger_read")
+                        return orig_exec(sql, params)
+
+                    cur.execute = _exec  # type: ignore[method-assign]
+                    return cur
+
+            now_utc = datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc)
+            rep_fail = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_FailLedgerReadConn(pg_raw),
+                mode="daily",
+                run_id="r12-f2-ledger-fail",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+                cursor="a_prev_cursor",
+            )
+            self.assertEqual(rep_fail.status, "error")
+            self.assertEqual(rep_fail.error_class, "parity_ledger_read_failed")
+            self.assertFalse(rep_fail.complete)
+            self.assertFalse(rep_fail.acceptance)
+            self.assertEqual(rep_fail.next_cursor, "a_prev_cursor")
+
+            # Retry with healthy PG ledger -> succeeds!
+            rep_ok = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r12-f2-ledger-retry-ok",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep_ok.status, "ok")
+            self.assertTrue(rep_ok.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_r12_s1_upsert_never_downgrades_diff_to_ok_and_control_rows_excluded(self) -> None:
+        """CR r11 S1 + control-row `__` exclusion mutation killer:
+        1) Upserting `status='ok'` for an existing `(run_id, table_name, level)` row that is already
+           `status='diff'` MUST NOT downgrade `status` or `diff_count`.
+        2) Control rows (`__*`, e.g. `__reload_pending__`) in `parity_runs_v1` MUST be ignored by
+           `query_prior_same_day_diffs` even if their status were `'diff'`."""
+        d1_conn, pg_raw, specs = self._make_single_table_dbs()
+        try:
+            shim = _PgShimConnection(pg_raw)
+            diff_row = parity.LayerResult(
+                run_id="same-run-id-s1",
+                run_date="2026-12-18",
+                table_name="a_tbl",
+                level="L1",
+                status="diff",
+                diff_count=7,
+                metrics={"note": "initial_diff"},
+            )
+            ok_row = parity.LayerResult(
+                run_id="same-run-id-s1",
+                run_date="2026-12-18",
+                table_name="a_tbl",
+                level="L1",
+                status="ok",
+                diff_count=0,
+                metrics={"note": "attempted_downgrade"},
+            )
+            parity.write_parity_run_row(shim, diff_row)
+            parity.write_parity_run_row(shim, ok_row)
+            stored = pg_raw.execute(
+                "SELECT status, diff_count, metrics_json FROM parity_runs_v1 "
+                "WHERE run_id = 'same-run-id-s1' AND table_name = 'a_tbl' AND level = 'L1'"
+            ).fetchone()
+            self.assertEqual(stored[0], "diff")
+            self.assertEqual(stored[1], 7)
+            self.assertIn("initial_diff", stored[2])
+
+            # 2) Control row `__custom_control__` with status='diff' MUST be excluded by query_prior_same_day_diffs!
+            pg_raw.execute("DELETE FROM parity_runs_v1")
+            pg_raw.execute(
+                "INSERT INTO parity_runs_v1 (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
+                "VALUES ('ctrl-1', '2026-12-18', '__custom_control__', 'L0', '{}', 1, 'diff')"
+            )
+            pg_raw.commit()
+            prior_tbls, prior_cnt = parity.query_prior_same_day_diffs(shim, run_date="2026-12-18", mode="daily")
+            self.assertEqual(prior_tbls, [])
+            self.assertEqual(prior_cnt, 0)
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=shim,
+                mode="daily",
+                run_id="r12-ctrl-excluded",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "ok")
+            self.assertTrue(rep.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_r12_s4_same_table_unexpected_vacuous_before_l2_503_preserved_in_report(self) -> None:
+        """SPEC 12/23 Appendix #6: Late-maturing table empty in L1 + L2 `rows_read_unavailable` MUST
+        still report the table in `unexpected_vacuous_tables` so Worker preserves it across 503 retry."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides=ov, small_tables_allowlist=sm, tables=["price_horizon_labels_v2"]
+            )
+
+            class _FailL2NoMetaReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "ORDER BY" in sql and "LIMIT ?" in sql:
+                        raise parity.RowsReadUnavailableError("rows_read_unavailable")
+                    return super().query(sql, params)
+
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_FailL2NoMetaReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r12-s4-vac-l2-503",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "error")
+            self.assertEqual(rep.error_class, "rows_read_unavailable")
+            self.assertIn("price_horizon_labels_v2", rep.unexpected_vacuous_tables)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -225,6 +225,7 @@ PARITY_TRANSIENT_503_ERROR_CLASSES: frozenset[str] = frozenset(
         "holiday_kv_unavailable",
         "routing_kv_read_failed",
         "rows_read_unavailable",
+        "parity_ledger_read_failed",
     }
 )
 

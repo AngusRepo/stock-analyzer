@@ -3143,6 +3143,8 @@ def run_table_weekly(
     weekly_checksum_max_rows: int = DEFAULT_WEEKLY_CHECKSUM_MAX_ROWS,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
     page_size: int = DEFAULT_WEEKLY_PAGE_SIZE,
+    write_results: bool = False,
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
 ) -> LayerResult:
     """Weekly mode (Saturday window): full-table exact COUNT + <200k full-table checksum."""
     d1_cnt_res = _d1_query(
@@ -3193,6 +3195,30 @@ def run_table_weekly(
     reconcile_keys: list[dict[str, Any]] = []
     diff_min_date: str | None = None
     diff_max_date: str | None = None
+
+    # SPEC 12/23 Appendix #7 (CR r11 F1): Persist weekly COUNT mismatch into `parity_runs_v1`
+    # IMMEDIATELY BEFORE running checksum or large-table date-range probe so a subsequent 429 /
+    # rows_read_unavailable / timeout cannot discard the detected count diff.
+    if write_results and count_delta != 0:
+        early_dir = "pg_extra" if pg_count > d1_count else "pg_missing"
+        early_metrics = dict(metrics)
+        early_metrics["diff_direction"] = early_dir
+        early_metrics["rows_read"] = rows_read
+        early_metrics["early_count_diff_flushed"] = True
+        write_parity_run_row(
+            pg_conn,
+            LayerResult(
+                run_id=run_id,
+                run_date=run_date,
+                table_name=spec.name,
+                level="weekly",
+                status="diff",
+                diff_count=diff_count,
+                metrics=early_metrics,
+                rows_read=rows_read,
+            ),
+            mirror_schema=mirror_schema,
+        )
 
     if checksum_eligible:
         rr_before = d1_reader.total_rows_read
@@ -3319,16 +3345,27 @@ def write_parity_run_row(
     *,
     mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
 ) -> None:
-    """Idempotently upsert one layer result into `<mirror_schema>.parity_runs_v1`."""
+    """Idempotently upsert one layer result into `<mirror_schema>.parity_runs_v1`.
+
+    SPEC 12/23 Appendix #8 (CR r11 S1): Once a row for `(run_id, table_name, level)` has
+    `status = 'diff'`, a subsequent upsert with a non-diff status (`ok`/`skipped`/`error`)
+    MUST NOT downgrade `status`, `diff_count`, or `metrics_json`.
+    """
     tbl = f"{_q(mirror_schema)}.{_q('parity_runs_v1')}"
     sql = (
         f"INSERT INTO {tbl} (run_id, run_date, table_name, level, metrics_json, diff_count, status) "
         f"VALUES (%s, %s, %s, %s, %s, %s, %s) "
         f"ON CONFLICT (run_id, table_name, level) DO UPDATE SET "
         f"run_date = EXCLUDED.run_date, "
-        f"metrics_json = EXCLUDED.metrics_json, "
-        f"diff_count = EXCLUDED.diff_count, "
-        f"status = EXCLUDED.status"
+        f"metrics_json = CASE "
+        f"WHEN \"parity_runs_v1\".status = 'diff' AND EXCLUDED.status <> 'diff' THEN \"parity_runs_v1\".metrics_json "
+        f"ELSE EXCLUDED.metrics_json END, "
+        f"diff_count = CASE "
+        f"WHEN \"parity_runs_v1\".status = 'diff' AND EXCLUDED.status <> 'diff' THEN \"parity_runs_v1\".diff_count "
+        f"ELSE EXCLUDED.diff_count END, "
+        f"status = CASE "
+        f"WHEN \"parity_runs_v1\".status = 'diff' THEN 'diff' "
+        f"ELSE EXCLUDED.status END"
     )
     with pg_conn.cursor() as cur:
         cur.execute(sql, result.to_db_tuple())
@@ -3348,6 +3385,12 @@ def query_prior_same_day_diffs(
       - `mode == 'daily'` inspects levels `('L0', 'L1', 'L2')`.
       - `mode == 'weekly'` inspects level `('weekly')`.
     Returns `(sorted_distinct_table_names, total_diff_count)` excluding control marker rows (`__*`).
+
+    Manual unblock runbook note (SPEC 12/23 Appendix #9): Same-day `diff` intentionally has no
+    automated unblock command and resets naturally on the next trading day. If M1-c must manually
+    unblock a date with audit record, BOTH the PG `<mirror_schema>.parity_runs_v1` diff rows for
+    `run_date` AND the Worker KV keys (`pg_mirror:parity:state:<mode>:<run_date>` and
+    `pg_mirror:parity:v1:<mode>`) must be cleared together.
     """
     tbl = f"{_q(mirror_schema)}.{_q('parity_runs_v1')}"
     levels = ("L0", "L1", "L2") if mode == "daily" else ("weekly",)
@@ -3654,6 +3697,12 @@ def run_parity(
                         clock_tolerance_seconds=clock_tolerance_seconds,
                     )
                     layer_results.extend((l0_res, l1_res))
+                    # SPEC 12/23 Appendix #7 (CR r11 F1): Persist any L0/L1 diff immediately BEFORE
+                    # running L2 so an L2 429 / rows_read_unavailable / timeout cannot drop the diff.
+                    if write_results:
+                        for early_res in (l0_res, l1_res):
+                            if early_res.status == "diff":
+                                write_parity_run_row(pg_conn, early_res, mirror_schema=mirror_schema)
                 except (
                     ExplainGateError,
                     RowsReadCircuitBreakerError,
@@ -3737,6 +3786,10 @@ def run_parity(
                         learning_schema=learning_schema,
                         clock_tolerance_seconds=clock_tolerance_seconds,
                     )
+                    # SPEC 12/23 Appendix #6 (CR r11 S4): Record unexpected vacuous BEFORE L2 so even a
+                    # same-table L2 429 or rows_read_unavailable (503) carries `unexpected_vacuous_tables`.
+                    if table_expected_empty_reason is None and spec.name not in report.unexpected_vacuous_tables:
+                        report.unexpected_vacuous_tables.append(spec.name)
 
                 # Execute L2
                 try:
@@ -3826,6 +3879,8 @@ def run_parity(
                         learning_schema=learning_schema,
                         weekly_checksum_max_rows=weekly_checksum_max_rows,
                         clock_tolerance_seconds=clock_tolerance_seconds,
+                        write_results=write_results,
+                        mirror_schema=mirror_schema,
                     )
                     layer_results.append(w_res)
                 except (
@@ -3964,7 +4019,8 @@ def run_parity(
                     report.expected_empty_tables.append(spec.name)
                 else:
                     reason_key = "window_empty_both_sides"
-                    report.unexpected_vacuous_tables.append(spec.name)
+                    if spec.name not in report.unexpected_vacuous_tables:
+                        report.unexpected_vacuous_tables.append(spec.name)
                 report.vacuous_reason_counts[reason_key] = report.vacuous_reason_counts.get(reason_key, 0) + 1
             else:
                 report.tables_skipped += 1
@@ -4123,6 +4179,9 @@ def run_parity(
                 except Exception:
                     pass
             report.error_class = "parity_ledger_read_failed"
+            report.complete = False
+            report.next_cursor = cursor_clean
+            report.acceptance = False
             logger.error(
                 "[pg_mirror.parity] prior_diff_ledger_read_failed run_id=%s run_date=%s mode=%s error_class=%s",
                 eff_run_id,

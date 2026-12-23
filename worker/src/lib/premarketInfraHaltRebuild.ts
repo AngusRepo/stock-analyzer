@@ -1,7 +1,15 @@
 import type { Bindings } from '../types'
 import { controllerJson } from './controllerClient'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
-import { validateL4PortfolioPlan, planIdFromWatchPoints, type L4PortfolioPlan } from './l4PortfolioPlan'
+import {
+  assertL4PlanPayloadWithinMaxBytes,
+  L4_PLAN_PAYLOAD_MAX_BYTES,
+  planIdFromWatchPoints,
+  utf8ByteLength,
+  validateL4PortfolioPlan,
+  warnIfL4PlanPayloadExceedsThreshold,
+  type L4PortfolioPlan,
+} from './l4PortfolioPlan'
 import { isMaintenanceLeaseBusy, runWithMaintenanceLease } from './maintenanceLease'
 import { verifyDailyReview, type DailyPlanReview, type RiskRestriction } from './paperDailyPlan'
 import { paperDomainDatabase } from './paperDomainDatabase'
@@ -327,6 +335,10 @@ async function sealRebuiltDailyReview(input: {
  */
 async function defaultCommitDualHeadSwap(input: DualHeadSwapInput): Promise<void> {
   const { paperDb, newPlan, newPlanPayload, allocationSnapshotId, oldPlan, oldReview, newReview, outboxRequestIds } = input
+  const payloadBytes = utf8ByteLength(newPlanPayload)
+  if (payloadBytes > L4_PLAN_PAYLOAD_MAX_BYTES) {
+    throw new PremarketRebuildError(409, 'l4_plan_payload_too_large', String(payloadBytes))
+  }
   const anchor = newPlan.account_anchor
   const reviewPayload = JSON.stringify(newReview)
 
@@ -860,6 +872,19 @@ export async function rebuildPremarketAfterInfraHalt(
         throw error
       }
 
+      let newPlanPayloadBytes: number
+      try {
+        newPlanPayloadBytes = await assertL4PlanPayloadWithinMaxBytes(env, newPlan, newPlanPayload, 'premarket_infra_halt_rebuild')
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        if (msg.startsWith('l4_plan_payload_too_large:')) {
+          return failBeforeSwap(
+            new PremarketRebuildError(409, 'l4_plan_payload_too_large', msg.slice('l4_plan_payload_too_large:'.length), { cause: error }),
+          )
+        }
+        throw error
+      }
+
       // 6. Re-check cutoff AFTER controller recompute (never extend 08:45 cutoff).
       const sealNowMs = nowMs()
       if (sealNowMs >= cutoffMs) {
@@ -1131,6 +1156,8 @@ export async function rebuildPremarketAfterInfraHalt(
         auditPending = true
         console.warn('[PremarketRebuild] post-commit audit write failed (rebuild remains committed):', auditErr)
       }
+      // Best-effort post-commit payload size warning (>1.6MB); runs AFTER commit so slow ops D1 never delays swap.
+      await warnIfL4PlanPayloadExceedsThreshold(env, newPlan, newPlanPayloadBytes, 'premarket_infra_halt_rebuild')
 
       return {
         status: 'rebuilt',

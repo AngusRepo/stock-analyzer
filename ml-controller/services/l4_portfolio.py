@@ -12,6 +12,7 @@ from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csc_matrix, eye, hstack, vstack
 from services.l4_quadratic_refinement import refine
 from services.l4_numeric_contract import WEIGHT_SUPPORT
+from services.l4_excluded_pairs import encode_excluded_pairs_v2
 
 # Outer-approximation engineering constants (solver numerics, not trading parameters):
 # static perspective cuts per name at k/8 of its cap, leading eigen-directions lifted,
@@ -100,7 +101,8 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
                 'objective_utility': 0., 'global_utility_upper_bound': 0., 'absolute_objective_gap': 0.,
                 'tolerance': tolerance, 'within_tolerance': True, 'rounds': 0, 'solution': 'empty_account_cash'},
             'constraints': {'exposure_cap': exposure_cap, 'name_cap': name_cap,
-                'min_weight': min_weight, 'max_positions': max_positions, 'name_caps': caps, 'exposure_groups': {}}}
+                'min_weight': min_weight, 'max_positions': max_positions, 'name_caps': caps, 'exposure_groups': {},
+                'excluded_pairs_v2': encode_excluded_pairs_v2([], [])}}
     # Variables: target weights, binary membership, positive trade, negative
     # trade, and an epigraph variable for w'Qw. Costs apply to trades once.
     identity = eye(n, format='csc')
@@ -342,4 +344,5 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
                       'lifted_directions': model['k']},
             'constraints': {'exposure_cap': exposure_cap, 'name_cap': name_cap,
                             'min_weight': min_weight, 'max_positions': max_positions, 'name_caps':caps,
-                            'exposure_groups':groups,'membership_groups':membership_evidence,'excluded_pairs':list(excluded_pairs)}}
+                            'exposure_groups':groups,'membership_groups':membership_evidence,
+                            'excluded_pairs_v2':encode_excluded_pairs_v2(symbols,excluded_pairs)}}

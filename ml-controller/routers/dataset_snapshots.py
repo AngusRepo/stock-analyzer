@@ -126,3 +126,80 @@ async def trigger_corporate_history_weekly(req: CorporateHistoryWeeklyRequest):
                                                      "message": f"{type(exc).__name__}: {exc}"[:300]}) from exc
     return {"status": "dispatched", "execution_id": execution.execution_id,
             "run_date": req.run_date, "run_id": req.run_id}
+
+
+class GcsPrepRetentionMonthlyRequest(BaseModel):
+    run_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    run_id: str = Field(
+        min_length=47,
+        max_length=75,
+        pattern=r"^gcs-prep-retention-monthly-\d{4}-\d{2}-\d{2}-[a-f0-9]{8,32}$",
+    )
+    dry_run: bool = False
+    expect_candidates_gcs_path: str | None = Field(default=None, max_length=512)
+
+
+@router.post("/gcs-prep-retention/monthly")
+async def trigger_gcs_prep_retention_monthly(req: GcsPrepRetentionMonthlyRequest):
+    """Hand the monthly oof_forward_prep_v2 retention cleanup to the dataset snapshot Job."""
+    import asyncio
+    import logging
+    import os
+    from fastapi import HTTPException
+    from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
+
+    if not req.run_id.startswith(f"gcs-prep-retention-monthly-{req.run_date}-"):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "gcs_prep_retention_monthly_run_id_date_mismatch",
+                "run_date": req.run_date,
+            },
+        )
+    if req.expect_candidates_gcs_path is not None:
+        clean = req.expect_candidates_gcs_path.strip()
+        if not clean or clean.startswith("/") or ".." in clean.split("/") or "://" in clean:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "gcs_prep_retention_monthly_expect_path_invalid"},
+            )
+    job_name = os.environ.get("DATASET_SNAPSHOT_JOB_NAME", "").strip()
+    if not job_name:
+        raise HTTPException(status_code=503, detail={"error": "dataset_snapshot_job_not_configured"})
+    env_overrides = {
+        "DATASET_SNAPSHOT_MODE": "gcs_prep_retention_monthly",
+        "DATASET_SNAPSHOT_RUN_DATE": req.run_date,
+        "DATASET_SNAPSHOT_PRODUCER_RUN_ID": req.run_id,
+        "GCS_PREP_RETENTION_FORCE_DRY_RUN": "1" if req.dry_run else "0",
+    }
+    if req.expect_candidates_gcs_path:
+        env_overrides["GCS_PREP_RETENTION_EXPECT_CANDIDATES_GCS_PATH"] = req.expect_candidates_gcs_path.strip()
+    try:
+        execution = await asyncio.to_thread(
+            CloudRunJobsClient(job_name=job_name, require_source_alignment=True).run_job,
+            env_overrides=env_overrides,
+            reject_if_running=True,
+        )
+    except JobAlreadyRunningError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "gcs_prep_retention_monthly_execution_already_running",
+                "execution_id": exc.execution.execution_id,
+            },
+        ) from exc
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger(__name__).exception("[GcsPrepRetentionMonthly] Job dispatch failed")
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "gcs_prep_retention_monthly_dispatch_failed",
+                "message": f"{type(exc).__name__}: {exc}"[:300],
+            },
+        ) from exc
+    return {
+        "status": "dispatched",
+        "execution_id": execution.execution_id,
+        "run_date": req.run_date,
+        "run_id": req.run_id,
+    }

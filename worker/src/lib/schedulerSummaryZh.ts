@@ -1051,7 +1051,7 @@ const TASK_ZH: Record<string, string> = {
   'retention-archive-only': '保留期封存', 'retention-hot-window-drain': '熱資料視窗清理', 'legacy-hot-data-retirement': '舊熱資料退役',
   'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
-  'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
+  'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'gcs-prep-retention-monthly': '每月 GCS Prep 清理', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
   'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
   'active8-oof-daily': 'Active-8 每日證據', 'monthly-strategy-mining': '每月策略挖掘', 'monthly-optuna': '每月 Optuna',
   'weekly-drift-retrain': '每週漂移重訓', 'weekly-cleanup': '每週清理', 'weekly-audit': '週稽核', 'alpha-quality': 'Alpha 品質檢查',
@@ -2102,6 +2102,41 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     }
     // The controller job writes `run_id=<id> <ExceptionType>: <message>`; FinLab auth stops raise SystemExit.
     if (/^run_id=\S+ (?:[A-Za-z]+(?:Error|Exception)|SystemExit)\b/.test(p.raw)) return `${head}匯出失敗（原因見明細）`
+    return undefined
+  },
+
+  'gcs-prep-retention-monthly': (p) => {
+    const head = 'GCS Prep 清理'
+    const failed = /^failed: gcs-prep-retention-monthly (.*)$/s.exec(p.raw)?.[1]
+    if (failed !== undefined) {
+      if (/^execution already running\b/.test(failed)) return `${head}未派送：已有工作在執行中`
+      if (/^run identity rejected HTTP 422\b/.test(failed)) return `${head}未派送：Controller 拒絕執行識別碼`
+      const http = /^controller dispatch HTTP (\d{3})\b/.exec(failed)?.[1]
+      if (http) return `${head}派送失敗（Controller 回應 HTTP ${http}）`
+      if (/^controller dispatch error\b/.test(failed)) return `${head}派送失敗（無法連上 Controller）`
+      return `${head}派送未確認（原因見明細）`
+    }
+    if (/ALERT\s+DeletionCapExceededError/.test(p.raw)) return `${head}中止告警：超過單次上限（刪除 0 筆）`
+    const mode = p.map.get('mode')
+    if (mode === 'dry_run') {
+      return join(
+        `${head}僅演練（刪除 0 筆）`,
+        clause(
+          p.map.has('candidate_runs') && `候選 ${n(p.map.get('candidate_runs'))} 個 run`,
+          p.map.has('candidate_gb') && `${p.map.get('candidate_gb')} GB`,
+        ),
+      )
+    }
+    if (mode === 'execute') {
+      return join(
+        `${head}完成`,
+        clause(
+          p.map.has('deleted') && `刪除 ${n(p.map.get('deleted'))} 個物件`,
+          p.map.has('candidate_gb') && `${p.map.get('candidate_gb')} GB`,
+        ),
+      )
+    }
+    if (/^run_id=\S+ (?:ALERT )?[A-Za-z]+(?:Error|Exception)\b/.test(p.raw)) return `${head}失敗（刪除 0 筆，原因見明細）`
     return undefined
   },
 

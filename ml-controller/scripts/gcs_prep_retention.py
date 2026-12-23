@@ -2,25 +2,38 @@
 
 Every trading day writes a full prep run (about 0.93 GB) under universal/oof_forward_prep_v2/<run>/.
 Readers use the same day's run, or a run something else names. A run is kept when any of these hold:
-  - its name date or its newest object's creation date is within --keep-days (default 90), so a
-    backfill written today under an old business date stays,
+  - its name date or its newest object's creation date is within --keep-days (default 90, min 30),
+    so a backfill written today under an old business date stays,
   - a repo pin file names it (active8_feature_sources.json and the other services/*.json pins),
   - a canonical_adjusted*/**/prep/manifest.json names it as its source (TimeXer training and forward
     extension read the source shards through that field),
-  - a learning-db path column or a cohort manifest names it,
+  - a learning-db path column or a cohort manifest (D1 or GCS walk_forward/oof_cohorts/*/manifest.json)
+    names it,
   - any of its objects carries a hold, or its name does not start with YYYY-MM-DD-.
+
 Only prep/batch_<n>.npz shards of the other runs are deleted; the receipt, feature names and cleaning
 reports stay as lineage. The receipt still says ready, so rerunning prep into the same prefix fails its
-checksum check; a rebuild needs a new prefix. If any reference source cannot be read, nothing is
-deleted. Exit status is 1 when any planned delete failed.
+checksum check; a rebuild needs a new prefix.
+
+Before --execute deletes anything, it enforces parity guards with gcs_universal_retention.py plus the
+per-run blast-radius cap:
+  - exact {(name, generation)} match against --expect-candidates (previous dry-run snapshot),
+  - per-run cap <= 60 runs AND <= 60 GB (aborts with 0 deleted on breach),
+  - bucket soft-delete retention >= 604800 seconds (7 days, reloaded live),
+  - monthly-training freeze guard: no walk_forward/oof_cohorts/*/dispatch.json has status == "spawned",
+and writes bucket-name-free execute_receipt.json into --out-dir.
+
+If any reference source, manifest, or precondition cannot be verified, nothing is deleted (fail-closed).
+Exit status is 1 when any planned delete failed.
 """
 from __future__ import annotations
 
 import argparse
-import json
-import re
 from datetime import date, datetime, timedelta, timezone
+import hashlib
+import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Iterable
 
@@ -29,7 +42,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 CONFIRM_PHRASE = 'delete-unreferenced-oof-prep-batches'
 PREFIX = 'universal/oof_forward_prep_v2/'
 CANONICAL_PREFIX = 'universal/canonical_adjusted'
+COHORT_PREFIX = 'walk_forward/oof_cohorts/'
 DEFAULT_KEEP_DAYS = 90
+MIN_KEEP_DAYS = 30
+MAX_KEEP_DAYS = 3650
+MIN_SOFT_DELETE_RETENTION_SECONDS = 604800
+MAX_CANDIDATE_RUNS = 60
+MAX_CANDIDATE_BYTES = 60_000_000_000
+KV_CONFIG_KEY = 'ops:gcs_prep_retention'
+GCS_RECEIPT_PREFIX = 'ops/gcs_prep_retention/runs/'
+REQUIRED_PIN_FILES = ('active8_feature_sources.json',)
+
 RUN_RE = re.compile(r'universal/oof_forward_prep_v2/([A-Za-z0-9._-]+)')
 DATE_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:-|$)')
 BATCH_RE = re.compile(r'^prep/batch_\d+\.npz$')
@@ -54,6 +77,33 @@ D1_PATH_COLUMNS = {
 Query = Callable[[str, list[Any]], list[dict]]
 
 
+class PrepRetentionError(RuntimeError):
+    """Named fail-closed stop; zero objects were deleted."""
+
+
+class DeletionCapExceededError(PrepRetentionError):
+    """Candidate set exceeds the per-run cap (60 runs or 60 GB); zero objects were deleted."""
+
+    def __init__(
+        self,
+        *,
+        candidate_runs: int,
+        max_runs: int,
+        candidate_bytes: int,
+        max_bytes: int,
+    ) -> None:
+        self.candidate_runs = candidate_runs
+        self.max_runs = max_runs
+        self.candidate_bytes = candidate_bytes
+        self.max_bytes = max_bytes
+        self.candidate_gb = round(candidate_bytes / 1e9, 2)
+        self.max_gb = round(max_bytes / 1e9, 2)
+        super().__init__(
+            f'prep_deletion_cap_exceeded:runs={candidate_runs}/{max_runs},'
+            f'gb={self.candidate_gb}/{self.max_gb}'
+        )
+
+
 def runs_named(texts: Iterable[str]) -> set[str]:
     return {m for t in texts if t for m in RUN_RE.findall(t)}
 
@@ -71,8 +121,32 @@ def created_date(blob) -> date | None:
     return (created.astimezone(timezone.utc) + timedelta(hours=8)).date() if created else None
 
 
-def pin_refs(pin_dir: Path = PIN_DIR) -> set[str]:
-    return runs_named(p.read_text(encoding='utf-8') for p in sorted(pin_dir.glob('*.json')))
+def _strip_bucket_uri(bucket, path: str) -> str:
+    prefix = f'gs://{bucket.name}/'
+    return path.removeprefix(prefix)
+
+
+def pin_refs(
+    pin_dir: Path = PIN_DIR,
+    *,
+    required_files: Iterable[str] = REQUIRED_PIN_FILES,
+) -> set[str]:
+    """Read repo pin JSON files under pin_dir; fail-closed if dir or required pin is missing/unreadable."""
+    if not pin_dir.is_dir():
+        raise PrepRetentionError(f'pin_dir_missing:{pin_dir}')
+    for required in required_files:
+        if not (pin_dir / required).is_file():
+            raise PrepRetentionError(f'pin_file_missing:{required}')
+    paths = sorted(pin_dir.glob('*.json'))
+    if not paths:
+        raise PrepRetentionError('pin_dir_empty')
+    texts: list[str] = []
+    for path in paths:
+        raw = path.read_text(encoding='utf-8')
+        # Parse JSON so a truncated/corrupt pin file fails closed instead of silently missing pins.
+        json.loads(raw.lstrip('\ufeff'))
+        texts.append(raw)
+    return runs_named(texts)
 
 
 def d1_refs(query: Query) -> tuple[set[str], list[str]]:
@@ -89,21 +163,264 @@ def d1_refs(query: Query) -> tuple[set[str], list[str]]:
 
 def manifest_refs(bucket, paths: Iterable[str]) -> set[str]:
     """Runs named in the given manifests; a missing or unreadable manifest raises."""
-    return runs_named(bucket.blob(p.removeprefix(f'gs://{bucket.name}/')).download_as_text() for p in paths)
+    return runs_named(bucket.blob(_strip_bucket_uri(bucket, p)).download_as_text() for p in paths)
 
 
 def canonical_manifests(bucket) -> list[str]:
     return [b.name for b in bucket.list_blobs(prefix=CANONICAL_PREFIX, match_glob='**/prep/manifest.json')]
 
 
+def list_single_depth_paths(bucket, prefix: str, filename: str) -> list[str]:
+    """List strictly single-depth <prefix><id>/<filename> objects (never deeper nested files)."""
+    norm_prefix = prefix if prefix.endswith('/') else f'{prefix}/'
+    out: list[str] = []
+    for blob in bucket.list_blobs(prefix=norm_prefix):
+        name = str(blob.name)
+        if not name.startswith(norm_prefix):
+            continue
+        parts = name.removeprefix(norm_prefix).split('/')
+        if len(parts) == 2 and parts[0] and parts[1] == filename:
+            out.append(name)
+    return sorted(out)
+
+
+def collect_references(
+    bucket,
+    query: Query,
+    *,
+    pin_dir: Path = PIN_DIR,
+    required_pin_files: Iterable[str] = REQUIRED_PIN_FILES,
+) -> tuple[dict[str, set[str]], dict[str, int]]:
+    """Load all reference sources (repo pins, D1, canonical manifests, D1+GCS cohort manifests).
+
+    Any unreadable or unavailable source raises immediately (fail-closed).
+    """
+    pins = pin_refs(pin_dir=pin_dir, required_files=required_pin_files)
+    d1_runs, d1_cohort_manifests = d1_refs(query)
+    canonical = canonical_manifests(bucket)
+    gcs_cohorts = list_single_depth_paths(bucket, COHORT_PREFIX, 'manifest.json')
+    cohort_manifests = sorted(
+        {_strip_bucket_uri(bucket, p) for p in d1_cohort_manifests} | set(gcs_cohorts)
+    )
+    referenced = {
+        'pin': pins,
+        'canonical_manifest': manifest_refs(bucket, canonical),
+        'd1': d1_runs,
+        'cohort_manifest': manifest_refs(bucket, cohort_manifests),
+    }
+    counts = {
+        'canonical': len(canonical),
+        'cohort': len(cohort_manifests),
+        'cohort_d1': len(d1_cohort_manifests),
+        'cohort_gcs': len(gcs_cohorts),
+    }
+    return referenced, counts
+
+
+def check_deletion_cap(
+    report: dict[str, Any],
+    *,
+    max_runs: int = MAX_CANDIDATE_RUNS,
+    max_bytes: int = MAX_CANDIDATE_BYTES,
+) -> None:
+    """Abort (delete 0) if planned deletions exceed max_runs or max_bytes."""
+    candidate_runs = report.get('candidate_runs') or {}
+    run_count = len(candidate_runs)
+    total_bytes = sum(int(entry.get('bytes') or 0) for entry in candidate_runs.values())
+    if run_count > max_runs or total_bytes > max_bytes:
+        raise DeletionCapExceededError(
+            candidate_runs=run_count,
+            max_runs=max_runs,
+            candidate_bytes=total_bytes,
+            max_bytes=max_bytes,
+        )
+
+
+def check_soft_delete_precondition(bucket) -> int:
+    """Reload bucket metadata and require >=7d soft-delete retention before any delete."""
+    bucket.reload()
+    policy = getattr(bucket, 'soft_delete_policy', None)
+    retention = getattr(policy, 'retention_duration_seconds', None) if policy is not None else None
+    if isinstance(retention, bool) or not isinstance(retention, int) or retention < MIN_SOFT_DELETE_RETENTION_SECONDS:
+        raise PrepRetentionError(
+            f'soft_delete_retention_insufficient:got={retention},min={MIN_SOFT_DELETE_RETENTION_SECONDS}'
+        )
+    return retention
+
+
+def check_monthly_training_freeze(bucket) -> int:
+    """Refuse deletion if any walk_forward/oof_cohorts/<id>/dispatch.json has status == 'spawned'."""
+    dispatch_paths = list_single_depth_paths(bucket, COHORT_PREFIX, 'dispatch.json')
+    active: list[str] = []
+    for path in dispatch_paths:
+        raw = bucket.blob(path).download_as_text()
+        payload = json.loads(raw.lstrip('\ufeff'))
+        if not isinstance(payload, dict):
+            raise PrepRetentionError(f'cohort_dispatch_not_object:{path}')
+        if payload.get('status') == 'spawned':
+            active.append(path)
+    if active:
+        raise PrepRetentionError(f'monthly_training_freeze_active:{",".join(active)}')
+    return len(dispatch_paths)
+
+
+def build_candidates_payload(candidate_blobs: Iterable[Any]) -> list[dict[str, Any]]:
+    """Build bucket-name-free candidates.json payload."""
+    return [
+        {
+            'name': str(b.name),
+            'generation': int(b.generation),
+            'size': int(b.size or 0),
+            'md5Hash': getattr(b, 'md5_hash', None),
+        }
+        for b in sorted(candidate_blobs, key=lambda x: str(x.name))
+    ]
+
+
+def build_protected_payload(protected_blobs: Iterable[Any]) -> list[dict[str, Any]]:
+    """Build bucket-name-free protected_snapshot.json payload."""
+    return [
+        {
+            'name': str(b.name),
+            'generation': int(b.generation),
+            'size': int(b.size or 0),
+        }
+        for b in sorted(protected_blobs, key=lambda x: str(x.name))
+    ]
+
+
+def parse_expected_candidates(raw: bytes) -> tuple[set[tuple[str, int]], str]:
+    """Validate serialized candidates JSON bytes; return ({(name, generation)}, sha256)."""
+    digest = hashlib.sha256(raw).hexdigest()
+    parsed = json.loads(raw.decode('utf-8'))
+    if not isinstance(parsed, list):
+        raise ValueError('expect_candidates_not_list')
+    expected: set[tuple[str, int]] = set()
+    for item in parsed:
+        if not isinstance(item, dict):
+            raise ValueError('expect_candidates_item_not_object')
+        name = item.get('name')
+        generation = item.get('generation')
+        if not isinstance(name, str) or not name or isinstance(generation, bool) or not isinstance(generation, int):
+            raise ValueError('expect_candidates_item_invalid')
+        pair = (name, generation)
+        if pair in expected:
+            raise ValueError('expect_candidates_duplicate_entry')
+        expected.add(pair)
+    return expected, digest
+
+
+def load_expected_candidates(path: Path) -> tuple[set[tuple[str, int]], str]:
+    """Load and validate an approved candidates.json file; return ({(name, generation)}, sha256)."""
+    return parse_expected_candidates(path.read_bytes())
+
+
+def verify_expected_candidates(candidate_blobs: Iterable[Any], expected: set[tuple[str, int]]) -> None:
+    """Require recomputed {(name, generation)} to exactly equal the approved dry-run candidate set."""
+    blobs_list = list(candidate_blobs)
+    actual = {(str(b.name), int(b.generation)) for b in blobs_list}
+    if len(actual) != len(blobs_list) or actual != expected:
+        raise PrepRetentionError(
+            f'execute_candidates_mismatch:missing={len(expected - actual)},unexpected={len(actual - expected)}'
+        )
+
+
+def write_snapshots(out_dir: Path, candidate_blobs: Iterable[Any], protected_blobs: Iterable[Any]) -> dict[str, str]:
+    """Write local candidate list and protected-set snapshot (no bucket names)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cand_path = out_dir / 'candidates.json'
+    prot_path = out_dir / 'protected_snapshot.json'
+    cand_path.write_text(
+        json.dumps(build_candidates_payload(candidate_blobs), indent=2, sort_keys=True) + '\n',
+        encoding='utf-8',
+    )
+    prot_path.write_text(
+        json.dumps(build_protected_payload(protected_blobs), indent=2, sort_keys=True) + '\n',
+        encoding='utf-8',
+    )
+    return {'candidates': str(cand_path), 'protected_snapshot': str(prot_path)}
+
+
+def build_execute_receipt(
+    *,
+    started_at: str,
+    finished_at: str,
+    planned_count: int,
+    planned_runs: int,
+    planned_gb: float,
+    keep_days: int,
+    executed: dict[str, Any],
+    expect_candidates_sha256: str,
+    soft_delete_retention_seconds: int,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Build bucket-name-free execution receipt payload."""
+    receipt: dict[str, Any] = {
+        'started_at': started_at,
+        'finished_at': finished_at,
+        'keep_days': keep_days,
+        'planned_count': planned_count,
+        'planned_runs': planned_runs,
+        'planned_gb': planned_gb,
+        'deleted_objects': executed['deleted_objects'],
+        'failed': executed['failed'],
+        'expect_candidates_sha256': expect_candidates_sha256,
+        'soft_delete_retention_seconds': soft_delete_retention_seconds,
+    }
+    if run_id:
+        receipt['run_id'] = run_id
+    return receipt
+
+
+def write_execute_receipt(out_dir: Path, receipt: dict[str, Any]) -> str:
+    """Write bucket-name-free execute_receipt.json into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = out_dir / 'execute_receipt.json'
+    receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+    return str(receipt_path)
+
+
+def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_CONFIG_KEY) -> tuple[int | None, str]:
+    """Resolve retention keep_days from KV.
+
+    Returns (keep_days, status):
+      - (int, 'configured') when KV holds a valid integer keep_days in [30, 3650] and dry_run is not True
+      - (None, 'kv_keep_days_missing') when KV key or keep_days field is absent/null
+      - (None, 'kv_dry_run_enabled') when KV explicitly sets dry_run=true
+      - (None, 'kv_keep_days_invalid') when KV payload or keep_days value is invalid/out-of-range
+    Transport/HTTP errors from reader propagate (fail-closed).
+    """
+    raw = reader(key)
+    if raw is None or not str(raw).strip():
+        return None, 'kv_keep_days_missing'
+    try:
+        parsed = json.loads(str(raw).lstrip('\ufeff'))
+    except json.JSONDecodeError:
+        return None, 'kv_keep_days_invalid'
+    if isinstance(parsed, dict):
+        if parsed.get('dry_run') is True:
+            return None, 'kv_dry_run_enabled'
+        value = parsed.get('keep_days')
+        if value is None:
+            return None, 'kv_keep_days_missing'
+    elif not isinstance(parsed, bool) and isinstance(parsed, int):
+        value = parsed
+    else:
+        return None, 'kv_keep_days_invalid'
+    if isinstance(value, bool) or not isinstance(value, int) or not (MIN_KEEP_DAYS <= value <= MAX_KEEP_DAYS):
+        return None, 'kv_keep_days_invalid'
+    return value, 'configured'
+
+
 def plan(blobs: Iterable[Any], referenced: dict[str, set[str]], today: date, keep_days: int) -> dict:
     """Group prep objects by run; return kept runs by reason and the batch shards to delete."""
-    if keep_days < 30:
+    if isinstance(keep_days, bool) or not isinstance(keep_days, int) or keep_days < MIN_KEEP_DAYS:
         raise ValueError('prep_keep_days_too_small')
     cutoff = today - timedelta(days=keep_days)
+    all_blobs = list(blobs)
     runs: dict[str, list] = {}
-    for blob in blobs:
-        run, _, rest = blob.name.removeprefix(PREFIX).partition('/')
+    for blob in all_blobs:
+        run, _, rest = str(blob.name).removeprefix(PREFIX).partition('/')
         if rest:
             runs.setdefault(run, []).append((rest, blob))
     kept: dict[str, list[str]] = {}
@@ -115,14 +432,21 @@ def plan(blobs: Iterable[Any], referenced: dict[str, set[str]], today: date, kee
             reasons.append('undated')
         elif day >= cutoff or max((created_date(b) or day for _, b in items), default=day) >= cutoff:
             reasons.append('recent')
-        if any(b.temporary_hold or b.event_based_hold for _, b in items):
+        if any(getattr(b, 'temporary_hold', False) or getattr(b, 'event_based_hold', False) for _, b in items):
             reasons.append('hold')
         if reasons:
             kept[run] = reasons
             continue
-        batches = [b for rest, b in items if BATCH_RE.match(rest)]
+        batches = sorted((b for rest, b in items if BATCH_RE.match(rest)), key=lambda b: str(b.name))
         if batches:
             candidates[run] = batches
+    candidate_blobs = [b for bs in candidates.values() for b in bs]
+    candidate_names = {str(b.name) for b in candidate_blobs}
+    protected_blobs = sorted(
+        (b for b in all_blobs if str(b.name) not in candidate_names),
+        key=lambda b: str(b.name),
+    )
+    candidate_bytes = sum(int(b.size or 0) for b in candidate_blobs)
     by_reason: dict[str, int] = {}
     for reasons in kept.values():
         for r in reasons:
@@ -135,9 +459,12 @@ def plan(blobs: Iterable[Any], referenced: dict[str, set[str]], today: date, kee
         'referenced_runs_missing': {k: sorted(v - set(runs)) for k, v in referenced.items() if v - set(runs)},
         'candidate_runs': {run: {'objects': len(bs), 'bytes': sum(int(b.size or 0) for b in bs)}
                            for run, bs in candidates.items()},
-        'candidate_objects': sum(len(bs) for bs in candidates.values()),
-        'candidate_gb': round(sum(int(b.size or 0) for bs in candidates.values() for b in bs) / 1e9, 2),
-        '_blobs': [b for bs in candidates.values() for b in bs],
+        'candidate_objects': len(candidate_blobs),
+        'candidate_bytes': candidate_bytes,
+        'candidate_gb': round(candidate_bytes / 1e9, 2),
+        'protected_objects': len(protected_blobs),
+        '_blobs': candidate_blobs,
+        '_protected_blobs': protected_blobs,
     }
 
 
@@ -158,30 +485,66 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--keep-days', type=int, default=DEFAULT_KEEP_DAYS)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm', default='')
+    parser.add_argument('--expect-candidates', default=None)
+    parser.add_argument('--out-dir', default=None)
+    parser.add_argument('--max-runs', type=int, default=MAX_CANDIDATE_RUNS)
+    parser.add_argument('--max-gb', type=float, default=MAX_CANDIDATE_BYTES / 1e9)
     args = parser.parse_args(argv)
-    if args.execute and args.confirm != CONFIRM_PHRASE:
-        parser.error(f'--execute requires --confirm {CONFIRM_PHRASE}')
+    if args.execute:
+        if args.confirm != CONFIRM_PHRASE:
+            parser.error(f'--execute requires --confirm {CONFIRM_PHRASE}')
+        if not args.expect_candidates:
+            parser.error('--execute requires --expect-candidates <candidates.json>')
+        if not args.out_dir:
+            parser.error('--execute requires --out-dir <dir>')
+
     from services.d1_domain_client import D1DataDomain, DomainD1Client
     from services.walk_forward_retrain import _get_bucket
     bucket = _get_bucket()
     if bucket is None:
         raise SystemExit('gcs_bucket_unavailable')
+
+    expected_candidates: set[tuple[str, int]] | None = None
+    expect_sha256: str | None = None
+    if args.execute:
+        expected_candidates, expect_sha256 = load_expected_candidates(Path(args.expect_candidates))
+
     # require_specific: never fall back to the legacy DB, which could answer with stale tables
     learning = DomainD1Client(D1DataDomain.LEARNING, require_specific=True)
-    d1_runs, cohort_manifests = d1_refs(learning.query)
-    canonical = canonical_manifests(bucket)
-    referenced = {
-        'pin': pin_refs(),
-        'canonical_manifest': manifest_refs(bucket, canonical),
-        'd1': d1_runs,
-        'cohort_manifest': manifest_refs(bucket, cohort_manifests),
-    }
+    referenced, manifest_counts = collect_references(bucket, learning.query)
     today = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
     report = plan(bucket.list_blobs(prefix=PREFIX), referenced, today, args.keep_days)
-    blobs = report.pop('_blobs')
-    report['manifests_read'] = {'canonical': len(canonical), 'cohort': len(cohort_manifests)}
+    candidate_blobs = report.pop('_blobs')
+    protected_blobs = report.pop('_protected_blobs')
+    report['manifests_read'] = manifest_counts
+    max_bytes = int(round(args.max_gb * 1e9))
     if args.execute:
-        report['executed'] = execute(blobs)
+        assert expected_candidates is not None and expect_sha256 is not None
+        verify_expected_candidates(candidate_blobs, expected_candidates)
+        check_deletion_cap(report, max_runs=args.max_runs, max_bytes=max_bytes)
+        retention_seconds = check_soft_delete_precondition(bucket)
+        check_monthly_training_freeze(bucket)
+        out_dir = Path(args.out_dir)
+        report['snapshots_written'] = write_snapshots(out_dir, candidate_blobs, protected_blobs)
+        started_at = datetime.now(timezone.utc).isoformat()
+        executed = execute(candidate_blobs)
+        finished_at = datetime.now(timezone.utc).isoformat()
+        report['executed'] = executed
+        report['soft_delete_retention_seconds'] = retention_seconds
+        receipt = build_execute_receipt(
+            started_at=started_at,
+            finished_at=finished_at,
+            planned_count=len(candidate_blobs),
+            planned_runs=len(report['candidate_runs']),
+            planned_gb=report['candidate_gb'],
+            keep_days=args.keep_days,
+            executed=executed,
+            expect_candidates_sha256=expect_sha256,
+            soft_delete_retention_seconds=retention_seconds,
+        )
+        report['execute_receipt'] = write_execute_receipt(out_dir, receipt)
+    elif args.out_dir:
+        report['snapshots_written'] = write_snapshots(Path(args.out_dir), candidate_blobs, protected_blobs)
     print(json.dumps(report, sort_keys=True))
     return 1 if report.get('executed', {}).get('failed') else 0
 

@@ -123,6 +123,7 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'weekly-cleanup': { kind: 'maintenance', holidayGated: false, description: 'weekly cleanup and lifecycle check; no retrain' },
   'weekly-readiness': { kind: 'maintenance', holidayGated: false, description: 'weekly cycle terminal closure and fail-close summary' },
   'corporate-history-weekly': { kind: 'research', holidayGated: false, description: 'Saturday research corporate-history snapshot export ahead of the Sunday weekly-backtest freshness gate' },
+  'gcs-prep-retention-monthly': { kind: 'maintenance', holidayGated: false, description: 'monthly reference-aware oof_forward_prep_v2 GCS batch shard retention with KV keep_days, 60-run/60-GB cap, soft-delete and freeze guards' },
   'weekly-backtest': { kind: 'research', holidayGated: false, description: 'weekly lightweight backtest, Monte Carlo, PBO validation' },
   'alpha-quality': { kind: 'research', holidayGated: false, description: 'weekly alpha quality research' },
   'weekly-optuna': { kind: 'research', holidayGated: false, description: 'weekly lightweight Optuna/GA calibration' },

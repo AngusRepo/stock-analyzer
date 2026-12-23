@@ -74,6 +74,7 @@ scripts/*
 scripts/cloudsql/*
 !scripts/cloudsql/learning_writer_inventory.json
 !scripts/cloudsql/catchup_keyrange_overrides.json
+!scripts/cloudsql/d1_commit_outcome_rules.json
 !ml-controller/scripts/
 ml-controller/scripts/*
 !ml-controller/scripts/repair_active8_source_and_evaluation.py

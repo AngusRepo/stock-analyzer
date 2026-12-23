@@ -69,9 +69,11 @@ DEFAULT_MIRROR_SCHEMA = "sv_mirror"
 
 # ── SPEC §4.3 / §9a Q2 / §14-8..11 / B2 / B6 / E2 / CR r6 F1 defaults ───────
 DEFAULT_DAILY_WINDOW_DAYS = 3
-# CR r6 F1 (SPEC 12/22 Supplement #1 & #4): 8 late-maturing tables require a 28-day daily window
-# (10 trading days + verification + Lunar New Year buffer) when `daily_window_days` is not set in
-# S1-0 `catchup_keyrange_overrides.json`. Explicit JSON `daily_window_days` always takes precedence.
+# CR r6 F1 (SPEC 12/22 Supplement #1 & #4) + CR r9 S1 (SPEC 12/23 Appendix #3):
+# 10 late-maturing tables require a 28-day daily window (10 trading days + verification + Lunar New
+# Year buffer; `strategy_evidence_rebuild_runs_v5` ~8d lag, `strategy_marginal_edge_dates_v4` ~7d lag)
+# when `daily_window_days` is not set in S1-0 `catchup_keyrange_overrides.json`. Explicit JSON
+# `daily_window_days` always takes precedence. All 10 are excluded from F1 vacuous exemption.
 DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS = 28
 DEFAULT_LATE_MATURING_TABLES: frozenset[str] = frozenset(
     {
@@ -83,6 +85,8 @@ DEFAULT_LATE_MATURING_TABLES: frozenset[str] = frozenset(
         "canonical_selection_labels_v4",
         "canonical_selection_label_rejections_v4",
         "meta_shadow_decisions",
+        "strategy_evidence_rebuild_runs_v5",
+        "strategy_marginal_edge_dates_v4",
     }
 )
 DEFAULT_L2_SAMPLE_SIZE = 200
@@ -3964,12 +3968,14 @@ def run_parity(
                     break
 
     except RowsReadUnavailableError as exc:
+        # SPEC Appendix 12/23 (CR r9 F1): Return original input cursor (`cursor_clean`), NEVER a
+        # mid-segment cursor, so Worker retries the whole segment cleanly without reusing partial data.
         report.status = "error"
         report.error_class = exc.error_class
         report.exit_code = exc.exit_code
         report.complete = False
         report.acceptance = False
-        report.next_cursor = last_completed_table
+        report.next_cursor = cursor_clean
         report.rows_read = guarded_d1.total_rows_read
         report.explain_plans_verified = guarded_d1.explain_checks
         report.explain_cache_hits = guarded_d1.explain_cache_hits

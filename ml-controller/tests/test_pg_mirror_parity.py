@@ -2568,7 +2568,7 @@ class TestCrR6FixF1DailyWindowAndVacuous(unittest.TestCase):
             specs = parity.discover_table_specs_from_sqlite(conn, overrides=ov, small_tables_allowlist=sm)
             by_name = {s.name: s for s in specs}
 
-            expected_8 = {
+            expected_10 = {
                 "price_horizon_labels_v1",
                 "price_horizon_labels_v2",
                 "price_horizon_label_rejections_v1",
@@ -2577,12 +2577,14 @@ class TestCrR6FixF1DailyWindowAndVacuous(unittest.TestCase):
                 "canonical_selection_labels_v4",
                 "canonical_selection_label_rejections_v4",
                 "meta_shadow_decisions",
+                "strategy_evidence_rebuild_runs_v5",
+                "strategy_marginal_edge_dates_v4",
             }
-            self.assertEqual(parity.DEFAULT_LATE_MATURING_TABLES, expected_8)
+            self.assertEqual(parity.DEFAULT_LATE_MATURING_TABLES, expected_10)
             self.assertEqual(parity.DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS, 28)
 
-            # All 8 late-maturing tables MUST resolve effective daily window = 28 days (not crushed to 3!)
-            for tbl in sorted(expected_8):
+            # All 10 late-maturing tables MUST resolve effective daily window = 28 days (not crushed to 3!)
+            for tbl in sorted(expected_10):
                 spec = by_name[tbl]
                 self.assertEqual(
                     parity.effective_daily_window_days(spec, daily_window_days=3),
@@ -2857,7 +2859,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
 
             # Seed:
             # - `predictions`: 1 active row in 3d window (2026-12-18) -> ok
-            # - `strategy_evidence_rebuild_runs_v5`: 1 historical row on 2026-12-10 in BOTH D1 & PG -> no_new_rows_since:2026-12-10
+            # - `model_health_daily`: 1 historical row on 2026-12-10 in BOTH D1 & PG -> no_new_rows_since:2026-12-10
             # - `ga_optimizer_shadow_runs_v1`: 0 rows in BOTH D1 & PG -> table_empty
             d1_conn.execute(
                 "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) "
@@ -2868,12 +2870,12 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
                 "VALUES (1, 2330, 'm1', '2026-12-18 05:00:00', '2026-12-18')"
             )
             d1_conn.execute(
-                "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) "
-                "VALUES ('r1', '2026-12-10')"
+                "INSERT INTO model_health_daily (date, model_name) "
+                "VALUES ('2026-12-10', 'm1')"
             )
             pg_raw.execute(
-                "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) "
-                "VALUES ('r1', '2026-12-10')"
+                "INSERT INTO model_health_daily (date, model_name) "
+                "VALUES ('2026-12-10', 'm1')"
             )
             d1_conn.commit()
             pg_raw.commit()
@@ -2887,7 +2889,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
                 overrides=ov,
                 small_tables_allowlist=sm,
                 estimated_rows_by_table={t: 0 for t in sm},
-                tables=["predictions", "strategy_marginal_edge_dates_v4", "ga_optimizer_shadow_runs_v1"],
+                tables=["predictions", "model_health_daily", "ga_optimizer_shadow_runs_v1"],
             )
             rep_ok = parity.run_parity(
                 table_specs=specs_ok,
@@ -2905,7 +2907,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             self.assertEqual(rep_ok.unexpected_vacuous_tables, [])
             self.assertEqual(
                 sorted(rep_ok.expected_empty_tables),
-                ["ga_optimizer_shadow_runs_v1", "strategy_marginal_edge_dates_v4"],
+                ["ga_optimizer_shadow_runs_v1", "model_health_daily"],
             )
             self.assertEqual(
                 rep_ok.vacuous_reason_counts,
@@ -2917,7 +2919,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
 
             # 2a) PG last date != D1 last date -> MUST block acceptance!
             pg_raw.execute(
-                "UPDATE strategy_marginal_edge_dates_v4 SET signal_date = '2026-12-08' WHERE run_id = 'r1'"
+                "UPDATE model_health_daily SET date = '2026-12-08' WHERE model_name = 'm1'"
             )
             pg_raw.commit()
             rep_mismatch = parity.run_parity(
@@ -2931,10 +2933,10 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             )
             self.assertEqual(rep_mismatch.status, "vacuous")
             self.assertFalse(rep_mismatch.acceptance)
-            self.assertEqual(rep_mismatch.unexpected_vacuous_tables, ["strategy_marginal_edge_dates_v4"])
+            self.assertEqual(rep_mismatch.unexpected_vacuous_tables, ["model_health_daily"])
 
             # 2b) One side empty while other side has historical row -> MUST block acceptance!
-            pg_raw.execute("DELETE FROM strategy_marginal_edge_dates_v4")
+            pg_raw.execute("DELETE FROM model_health_daily")
             pg_raw.commit()
             rep_one_empty = parity.run_parity(
                 table_specs=specs_ok,
@@ -2947,11 +2949,11 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             )
             self.assertEqual(rep_one_empty.status, "vacuous")
             self.assertFalse(rep_one_empty.acceptance)
-            self.assertEqual(rep_one_empty.unexpected_vacuous_tables, ["strategy_marginal_edge_dates_v4"])
+            self.assertEqual(rep_one_empty.unexpected_vacuous_tables, ["model_health_daily"])
             # Restore matching historical row
             pg_raw.execute(
-                "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) "
-                "VALUES ('r1', '2026-12-10')"
+                "INSERT INTO model_health_daily (date, model_name) "
+                "VALUES ('2026-12-10', 'm1')"
             )
             pg_raw.commit()
 
@@ -3089,8 +3091,16 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
                     (1, 2330, "m1", "2026-12-18 05:00:00", "2026-12-18"),
                 ),
                 (
-                    "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) VALUES (?,?)",
-                    ("hist-r1", "2026-12-10"),
+                    "INSERT INTO persona_opinions (date, symbol) VALUES (?,?)",
+                    ("2026-12-10", "2330"),
+                ),
+                (
+                    "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date, created_at) VALUES (?,?,?)",
+                    ("late-r1", "2026-12-10", "2026-12-18 05:00:00"),
+                ),
+                (
+                    "INSERT INTO strategy_evidence_rebuild_runs_v5 (signal_date, status, updated_at) VALUES (?,?,?)",
+                    ("2026-12-10", "success", "2026-12-18 05:00:00"),
                 ),
                 (
                     "INSERT INTO canonical_selection_label_rejections_v4 "
@@ -3182,7 +3192,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             self.assertEqual(rep.status, "ok", f"145-table daily failed: err={rep.error_class} unexp={rep.unexpected_vacuous_tables}")
             self.assertTrue(rep.acceptance)
             self.assertEqual(rep.diff_count, 0)
-            self.assertEqual(rep.tables_checked, 9)  # 8 late-maturing + predictions
+            self.assertEqual(rep.tables_checked, 11)  # 10 late-maturing + predictions
             self.assertEqual(rep.unexpected_vacuous_tables, [])
             self.assertEqual(rep.tables_checked + rep.tables_vacuous + rep.tables_skipped, 145)
             self.assertGreater(rep.vacuous_reason_counts.get("table_empty", 0), 100)
@@ -3396,15 +3406,15 @@ class TestCrR8FixesF1TradingDayWindowAndS3ProbeGuards(unittest.TestCase):
             # 4) Empty-table justification uses the SAME extended window start:
             #    On 2027-01-05 (cutoff=2026-12-31), a table whose last row is 2026-12-31 is NOT < cutoff,
             #    whereas last row 2026-12-30 IS < cutoff (`no_new_rows_since:2026-12-30`).
-            d1_conn.execute("INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) VALUES ('r1', '2026-12-30')")
-            pg_raw.execute("INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) VALUES ('r1', '2026-12-30')")
+            d1_conn.execute("INSERT INTO model_health_daily (date, model_name) VALUES ('2026-12-30', 'm1')")
+            pg_raw.execute("INSERT INTO model_health_daily (date, model_name) VALUES ('2026-12-30', 'm1')")
             d1_conn.commit()
             pg_raw.commit()
             hist_specs = parity.discover_table_specs_from_sqlite(
                 d1_conn,
                 overrides=ov,
                 small_tables_allowlist=sm,
-                tables=["predictions", "strategy_marginal_edge_dates_v4"],
+                tables=["predictions", "model_health_daily"],
             )
             rep_hist = parity.run_parity(
                 table_specs=hist_specs,
@@ -3586,6 +3596,161 @@ class TestCrR8FixesF1TradingDayWindowAndS3ProbeGuards(unittest.TestCase):
             self.assertEqual(rep_probe_err.unexpected_vacuous_tables, ["ts_quiet_tbl"])
             self.assertNotIn("table_empty", rep_probe_err.vacuous_reason_counts)
             self.assertEqual(rep_probe_err.expected_empty_tables, [])
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_r10_s1_strategy_evidence_rebuild_and_marginal_edge_28d_window_catch_8d_diff(self) -> None:
+        """CR r9 S1 (SPEC 12/23 Appendix #3): `strategy_evidence_rebuild_runs_v5` (~8d lag) and
+        `strategy_marginal_edge_dates_v4` (~7d lag) are in DEFAULT_LATE_MATURING_TABLES (10 tables total),
+        use 28-day daily window even without overrides JSON entry, catch 8-day-old missing rows as `diff`
+        (NEVER exempted as `no_new_rows_since`), and block acceptance when empty."""
+        self.assertEqual(len(parity.DEFAULT_LATE_MATURING_TABLES), 10)
+        self.assertIn("strategy_evidence_rebuild_runs_v5", parity.DEFAULT_LATE_MATURING_TABLES)
+        self.assertIn("strategy_marginal_edge_dates_v4", parity.DEFAULT_LATE_MATURING_TABLES)
+
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                tables=["strategy_evidence_rebuild_runs_v5", "strategy_marginal_edge_dates_v4"],
+            )
+            for s in specs:
+                self.assertEqual(parity.effective_daily_window_days(s), 28)
+
+            # 1) Empty in 28d window -> BOTH MUST stay unexpected vacuous (NEVER exempted as table_empty)!
+            rep_empty = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r10-s1-empty",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_empty.status, "vacuous")
+            self.assertFalse(rep_empty.acceptance)
+            self.assertEqual(
+                sorted(rep_empty.unexpected_vacuous_tables),
+                ["strategy_evidence_rebuild_runs_v5", "strategy_marginal_edge_dates_v4"],
+            )
+
+            # 2) Seed matching rows from 8 days ago (2026-12-10, run_date=2026-12-18) -> ok & acceptance=True!
+            d1_conn.execute(
+                "INSERT INTO strategy_evidence_rebuild_runs_v5 (signal_date, status, updated_at) "
+                "VALUES ('2026-12-10', 'success', '2026-12-18 05:00:00')"
+            )
+            pg_raw.execute(
+                "INSERT INTO strategy_evidence_rebuild_runs_v5 (signal_date, status, updated_at) "
+                "VALUES ('2026-12-10', 'success', '2026-12-18 05:00:00')"
+            )
+            d1_conn.execute(
+                "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date, created_at) "
+                "VALUES ('r1', '2026-12-10', '2026-12-18 05:00:00')"
+            )
+            pg_raw.execute(
+                "INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date, created_at) "
+                "VALUES ('r1', '2026-12-10', '2026-12-18 05:00:00')"
+            )
+            d1_conn.commit()
+            pg_raw.commit()
+
+            rep_ok = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r10-s1-8d-ok",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_ok.status, "ok")
+            self.assertTrue(rep_ok.acceptance)
+            self.assertEqual(rep_ok.tables_checked, 2)
+
+            # 3) Delete 8-day-old rows from PG -> MUST catch diff on BOTH tables (NOT no_new_rows_since)!
+            pg_raw.execute("DELETE FROM strategy_evidence_rebuild_runs_v5 WHERE signal_date = '2026-12-10'")
+            pg_raw.execute("DELETE FROM strategy_marginal_edge_dates_v4 WHERE signal_date = '2026-12-10'")
+            pg_raw.commit()
+            rep_diff = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r10-s1-8d-diff",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_diff.status, "diff")
+            self.assertFalse(rep_diff.acceptance)
+            self.assertEqual(
+                sorted(rep_diff.diff_tables),
+                ["strategy_evidence_rebuild_runs_v5", "strategy_marginal_edge_dates_v4"],
+            )
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_r10_f1_rows_read_unavailable_returns_original_cursor_for_whole_segment_retry(self) -> None:
+        """SPEC Appendix 12/23 (CR r9 F1): Mid-segment `rows_read_unavailable` MUST return the original
+        input `cursor` (not `last_completed_table`) so Worker retries the whole segment cleanly."""
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            ddl = """
+            CREATE TABLE a_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL);
+            CREATE INDEX idx_a_sd ON a_tbl(signal_date);
+            CREATE TABLE b_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL);
+            CREATE INDEX idx_b_sd ON b_tbl(signal_date);
+            CREATE TABLE c_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL);
+            CREATE INDEX idx_c_sd ON c_tbl(signal_date);
+            """
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl)
+            pg_raw.executescript(ddl)
+            for t in ("a_tbl", "b_tbl", "c_tbl"):
+                d1_conn.execute(f"INSERT INTO {t} (id, signal_date) VALUES (1, '2026-12-18')")
+                pg_raw.execute(f"INSERT INTO {t} (id, signal_date) VALUES (1, '2026-12-18')")
+            d1_conn.commit()
+            pg_raw.commit()
+
+            overrides = {
+                t: {"window_mode": "date_lookback", "window_column": "signal_date", "window_days": 3}
+                for t in ("a_tbl", "b_tbl", "c_tbl")
+            }
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides=overrides, tables=["a_tbl", "b_tbl", "c_tbl"])
+
+            class _MidSegmentNoMetaReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if '"c_tbl"' in sql:
+                        raise parity.RowsReadUnavailableError("rows_read_unavailable")
+                    return super().query(sql, params)
+
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_MidSegmentNoMetaReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r10-f1-no-meta-mid",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+                cursor="a_tbl",
+            )
+            self.assertEqual(rep.status, "error")
+            self.assertEqual(rep.error_class, "rows_read_unavailable")
+            self.assertFalse(rep.acceptance)
+            # b_tbl finished before c_tbl failed, but next_cursor MUST remain original input cursor 'a_tbl'!
+            self.assertEqual(rep.next_cursor, "a_tbl")
         finally:
             d1_conn.close()
             pg_raw.close()

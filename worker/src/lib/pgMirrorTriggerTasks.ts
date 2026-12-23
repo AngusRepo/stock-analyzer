@@ -920,6 +920,28 @@ export async function runPgMirrorParityTask(
     }
   }
 
+  // SPEC Appendix 12/23 (CR r9 F1): Terminal config errors stay no-op even on manual admin
+  // triggers until config is fixed; single-table `layer_error` (non-retrying for automatic Queue)
+  // MUST allow manual admin rerun (`resumeStopped: true` without continuation/cursor) to restart
+  // cleanly from scratch instead of returning `noop=1`.
+  const terminalConfigErrorClasses = new Set([
+    'overrides_missing',
+    'missing_tables',
+    'zero_tables_checked',
+  ])
+  const isManualAdminTopLevelTrigger = options.resumeStopped === true
+    && options.fromContinuation !== true
+    && options.cursor === undefined
+  const isCompletedLayerError = existing !== null
+    && existing.status === 'error'
+    && existing.cursor === null
+    && existing.segments_completed > 0
+    && existing.error_class !== 'd1_http_429_consecutive_limit_exceeded'
+    && !terminalConfigErrorClasses.has(existing.error_class ?? '')
+  if (isCompletedLayerError && isManualAdminTopLevelTrigger) {
+    existing = null
+  }
+
   const runId = options.runId ?? existing?.run_id ?? triggerId
   const startCursor = options.cursor !== undefined ? safeCursor(options.cursor) : (existing?.cursor ?? null)
   const cursorToken = startCursor ?? INITIAL_CURSOR_TOKEN
@@ -1651,7 +1673,7 @@ export async function runPgMirrorParityTask(
 
   // SPEC §13-1 (CR r3 H1): `stopped` (e.g. Saturday 11:00-13:00 TW maintenance window or D1 overload 7429)
   // preserves cursor for the next post-maintenance Scheduler trigger without causing 8x useless Queue retries.
-  if (segStatus === 'stopped') {
+  if (ok && segStatus === 'stopped') {
     const resumeCursor = nextCursor ?? startCursor
     const stoppedErrorClass = errorClass === 'none' ? 'stopped' : errorClass
     await writeParityKvState(env.KV, kvKey, {
@@ -1734,10 +1756,12 @@ export async function runPgMirrorParityTask(
     )
   }
 
-  const isBudgetExhausted = segStatus === 'budget_exhausted'
+  const isBudgetExhausted = ok && (
+    segStatus === 'budget_exhausted'
     || errorClass === 'budget_exhausted'
     || rowsReadTotal > maxRowsReadTotal
     || (rowsReadTotal >= maxRowsReadTotal && nextCursor !== null)
+  )
 
   if (isBudgetExhausted) {
     await writeParityKvState(env.KV, kvKey, {

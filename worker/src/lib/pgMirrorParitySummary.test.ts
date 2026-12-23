@@ -18,6 +18,7 @@ import {
   PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL,
   PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ_TOTAL,
   PG_MIRROR_ROUTING_KV_KEY,
+  PgMirrorParityTerminalError,
   pgMirrorParityStateKvKey,
   runPgMirrorParityTask,
   type PgMirrorParityKvState,
@@ -1689,4 +1690,352 @@ test('CR r8 S1 + S2: trailing expected-empty vacuous segment finalizes complete/
   assert.equal(sumS2.state, 'ok')
   assert.equal(sumS2.summary?.acceptance, true)
   assert.equal(sumS2.summary?.tables_checked, 91)
+})
+
+test('CR r9 F1 (SPEC 12/23 Appendix): HTTP 503 transient errors retry cleanly from original cursor; terminal 200 errors do not retry; layer_error blocks auto-retry but allows manual admin rerun', async () => {
+  // 1) `holiday_kv_unavailable` (HTTP 503) on Segment 1 -> retry succeeds -> acceptance=true
+  {
+    const kv = new MemoryKv()
+    const env = makeWorkerEnv(kv)
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          status: 'error',
+          error_class: 'holiday_kv_unavailable',
+          acceptance: false,
+          tables_checked: 0,
+          diff_count: 0,
+          rows_read: 0,
+        }), { status: 503 })
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        complete: true,
+        next_cursor: null,
+        tables_checked: 91,
+        tables_vacuous: 47,
+        tables_skipped: 7,
+        diff_count: 0,
+        rows_read: 800_000,
+        acceptance: true,
+      }), { status: 200 })
+    }
+    await assert.rejects(
+      () => runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl }),
+      (err: unknown) => !(err instanceof PgMirrorParityTerminalError) && /http=503.*holiday_kv_unavailable/.test(String(err)),
+    )
+    const retried = await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS + 30, fetchImpl })
+    assert.equal(calls, 2)
+    assert.doesNotMatch(retried, /noop=1/)
+    assert.match(retried, /status=complete mode=daily.*acceptance=true/)
+    const sum = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 40) * 1000 })
+    assert.equal(sum.state, 'ok')
+    assert.equal(sum.summary?.acceptance, true)
+  }
+
+  // 2) `holiday_kv_unavailable`, `routing_kv_read_failed`, and `rows_read_unavailable` (all HTTP 503)
+  //    on Segment 2 -> discard half-segment data, retry WHOLE segment from original cursor ('mid_table'), -> acceptance=true!
+  for (const errCls of ['holiday_kv_unavailable', 'routing_kv_read_failed', 'rows_read_unavailable'] as const) {
+    const kv = new MemoryKv()
+    const env = makeWorkerEnv(kv)
+    let calls = 0
+    const seenPayloads: Array<Record<string, unknown>> = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+      calls += 1
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          status: 'partial',
+          complete: false,
+          next_cursor: 'mid_table',
+          tables_checked: 45,
+          tables_vacuous: 0,
+          tables_skipped: 0,
+          diff_count: 0,
+          rows_read: 300_000,
+          acceptance: false,
+        }), { status: 200 })
+      }
+      if (calls === 2) {
+        // Deliberately include half-segment cursor/rows_read/tables_checked on 503 to verify Worker discards them!
+        return new Response(JSON.stringify({
+          status: 'error',
+          error_class: errCls,
+          complete: false,
+          next_cursor: 'halfway_table',
+          tables_checked: 12,
+          diff_count: 0,
+          rows_read: 900_000,
+          acceptance: false,
+        }), { status: 503 })
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        complete: true,
+        next_cursor: null,
+        tables_checked: 46,
+        tables_vacuous: 0,
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 350_000,
+        acceptance: true,
+      }), { status: 200 })
+    }
+
+    await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl })
+    await assert.rejects(
+      () => runPgMirrorParityTask(env, {
+        mode: 'daily',
+        runDate: '2026-12-18',
+        cursor: 'mid_table',
+        segmentIndex: 2,
+        fromContinuation: true,
+        nowSeconds: TEST_TS + 20,
+        fetchImpl,
+      }),
+      (err: unknown) => !(err instanceof PgMirrorParityTerminalError) && new RegExp(`http=503.*${errCls}`).test(String(err)),
+    )
+    const seg2Retry = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-18',
+      cursor: 'mid_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 50,
+      fetchImpl,
+    })
+    assert.equal(calls, 3, `expected 3 calls for ${errCls}`)
+    // Whole segment 2 retried from ORIGINAL cursor ('mid_table') with UNCHANGED rows_read_so_far (300_000)!
+    assert.equal(seenPayloads[2].cursor, 'mid_table', `${errCls}: must retry from original cursor`)
+    assert.equal(seenPayloads[2].rows_read_so_far, 300_000, `${errCls}: must discard half-segment rows_read`)
+    assert.match(seg2Retry, /status=complete mode=daily.*acceptance=true.*tables_checked=91.*rows_read=650000/)
+    const sum = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 60) * 1000 })
+    assert.equal(sum.state, 'ok')
+    assert.equal(sum.summary?.acceptance, true)
+    assert.equal(sum.summary?.tables_checked, 91)
+    assert.equal(sum.summary?.rows_read, 650_000)
+  }
+
+  // 3) Terminal HTTP 200 config errors & parity verdicts MUST NOT auto-retry and MUST no-op on subsequent triggers!
+  const terminalCases: Array<{
+    name: string
+    payload: Record<string, unknown>
+    expectsThrow: boolean
+  }> = [
+    {
+      name: 'overrides_missing',
+      payload: { status: 'error', error_class: 'overrides_missing', complete: false, next_cursor: null, tables_checked: 0, diff_count: 0, rows_read: 0, acceptance: false },
+      expectsThrow: true,
+    },
+    {
+      name: 'missing_tables',
+      payload: { status: 'error', error_class: 'missing_tables', complete: true, next_cursor: null, tables_checked: 144, missing_tables: ['predictions'], diff_count: 0, rows_read: 1000, acceptance: false },
+      expectsThrow: true,
+    },
+    {
+      name: 'zero_tables_checked',
+      payload: { status: 'error', error_class: 'zero_tables_checked', complete: true, next_cursor: null, tables_checked: 0, diff_count: 0, rows_read: 0, acceptance: false },
+      expectsThrow: true,
+    },
+    {
+      name: 'parity_diff_detected',
+      payload: { status: 'diff', error_class: 'parity_diff_detected', complete: true, next_cursor: null, tables_checked: 91, tables_with_diff: 1, diff_count: 3, diff_tables: ['predictions'], rows_read: 10_000, acceptance: false },
+      expectsThrow: true,
+    },
+    {
+      name: 'budget_exhausted',
+      payload: { status: 'budget_exhausted', error_class: 'budget_exhausted', complete: false, next_cursor: 'tbl_80', tables_checked: 80, diff_count: 0, rows_read: 1_000_001, acceptance: false },
+      expectsThrow: true,
+    },
+    {
+      name: 'vacuous_window',
+      payload: { status: 'vacuous', error_class: 'vacuous_window', complete: true, next_cursor: null, tables_checked: 0, tables_vacuous: 10, unexpected_vacuous_tables: ['predictions'], diff_count: 0, rows_read: 100, acceptance: false },
+      expectsThrow: false,
+    },
+  ]
+  for (const tc of terminalCases) {
+    const kv = new MemoryKv()
+    const env = makeWorkerEnv(kv)
+    let calls = 0
+    const fetchImpl: typeof fetch = async () => {
+      calls += 1
+      return new Response(JSON.stringify(tc.payload), { status: 200 })
+    }
+    if (tc.expectsThrow) {
+      await assert.rejects(
+        () => runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl }),
+        (err: unknown) => err instanceof PgMirrorParityTerminalError,
+        `${tc.name} must throw PgMirrorParityTerminalError (no auto-retry)`,
+      )
+    } else {
+      const res = await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl })
+      assert.match(res, /status=vacuous.*acceptance=false/)
+    }
+    assert.equal(calls, 1)
+    // Subsequent trigger (even with resumeStopped: true) MUST no-op cleanly without calling controller!
+    const dup = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-18',
+      resumeStopped: true,
+      nowSeconds: TEST_TS + 30,
+      fetchImpl,
+    })
+    assert.match(dup, /noop=1/, `${tc.name} must stay noop=1 without explicit forceRestart`)
+    assert.equal(calls, 1)
+  }
+
+  // 4) Single-table `layer_error` (both literal `layer_error` & underlying `d1_sql_error` on HTTP 200):
+  //    - Automatic Queue throws PgMirrorParityTerminalError (does NOT auto-retry) & auto retry returns noop=1.
+  //    - Manual admin rerun (`resumeStopped: true` without continuation/cursor) MUST re-run from scratch and succeed -> acceptance=true!
+  for (const layerErrCls of ['layer_error', 'd1_sql_error'] as const) {
+    const kv = new MemoryKv()
+    const env = makeWorkerEnv(kv)
+    let calls = 0
+    const seenPayloads: Array<Record<string, unknown>> = []
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      seenPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+      calls += 1
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          status: 'error',
+          error_class: layerErrCls,
+          complete: true,
+          next_cursor: null,
+          tables_checked: 90,
+          tables_skipped: 1,
+          skipped_tables: ['flaky_tbl'],
+          skipped_reason_counts: { layer_error: 1 },
+          diff_count: 0,
+          rows_read: 700_000,
+          acceptance: false,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        status: 'ok',
+        complete: true,
+        next_cursor: null,
+        tables_checked: 91,
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 710_000,
+        acceptance: true,
+      }), { status: 200 })
+    }
+
+    await assert.rejects(
+      () => runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl }),
+      (err: unknown) => err instanceof PgMirrorParityTerminalError,
+    )
+    assert.equal(calls, 1)
+
+    // Automatic delivery (without resumeStopped) MUST no-op (no auto-retry)
+    const autoDup = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-18',
+      nowSeconds: TEST_TS + 20,
+      fetchImpl,
+    })
+    assert.match(autoDup, /noop=1/)
+    assert.equal(calls, 1)
+
+    // Manual admin rerun (`resumeStopped: true`, as sent by adminTriggerGcpTasks.ts) MUST re-run cleanly!
+    const adminRerun = await runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-18',
+      resumeStopped: true,
+      nowSeconds: TEST_TS + 60,
+      fetchImpl,
+    })
+    assert.equal(calls, 2, `${layerErrCls}: manual admin rerun must call controller`)
+    assert.equal(seenPayloads[1].cursor, null)
+    assert.equal(seenPayloads[1].rows_read_so_far, 0)
+    assert.doesNotMatch(adminRerun, /noop=1/)
+    assert.match(adminRerun, /status=complete mode=daily.*acceptance=true.*tables_checked=91/)
+    const sum = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 70) * 1000 })
+    assert.equal(sum.state, 'ok')
+    assert.equal(sum.summary?.acceptance, true)
+    assert.equal(sum.summary?.tables_checked, 91)
+  }
+})
+
+test('CR r9 S2: segment-2 timeout preserves unexpected_vacuous_tables in KV state and finalizes vacuous/acceptance=false after retry', async () => {
+  const kv = new MemoryKv()
+  const env = makeWorkerEnv(kv)
+  let calls = 0
+  const fetchImpl: typeof fetch = async () => {
+    calls += 1
+    if (calls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'mid_table',
+        tables_checked: 40,
+        tables_vacuous: 1,
+        vacuous_tables: ['price_horizon_labels_v2'],
+        unexpected_vacuous_tables: ['price_horizon_labels_v2'],
+        expected_empty_tables: [],
+        vacuous_reason_counts: {},
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 100_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    if (calls === 2) {
+      const err = new Error('The operation was aborted due to timeout')
+      err.name = 'TimeoutError'
+      throw err
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 50,
+      tables_vacuous: 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 120_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+
+  await runPgMirrorParityTask(env, { mode: 'daily', runDate: '2026-12-18', nowSeconds: TEST_TS, fetchImpl })
+  await assert.rejects(
+    () => runPgMirrorParityTask(env, {
+      mode: 'daily',
+      runDate: '2026-12-18',
+      cursor: 'mid_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 20,
+      fetchImpl,
+    }),
+    /mode=daily.*error_class=timeout/,
+  )
+
+  // Inspect raw KV state directly after timeout: MUST preserve unexpected_vacuous_tables!
+  const rawState = kv.store.get('pg_mirror:parity:state:daily:2026-12-18')?.value
+  assert.ok(rawState)
+  const parsedState = JSON.parse(rawState)
+  assert.deepEqual(parsedState.unexpected_vacuous_tables, ['price_horizon_labels_v2'])
+  assert.equal(parsedState.tables_vacuous_total, 1)
+
+  // Retry segment 2 succeeds -> whole day MUST still finalize vacuous/acceptance=false with preserved table name!
+  const finalRes = await runPgMirrorParityTask(env, {
+    mode: 'daily',
+    runDate: '2026-12-18',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 50,
+    fetchImpl,
+  })
+  assert.equal(calls, 3)
+  assert.match(finalRes, /status=vacuous.*acceptance=false/)
+  const sum = await readPgMirrorParitySummary(kv as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 60) * 1000 })
+  assert.equal(sum.state, 'vacuous')
+  assert.equal(sum.summary?.acceptance, false)
+  assert.deepEqual(sum.summary?.unexpected_vacuous_tables, ['price_horizon_labels_v2'])
 })

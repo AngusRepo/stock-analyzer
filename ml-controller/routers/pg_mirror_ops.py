@@ -214,8 +214,21 @@ async def trigger_learning_catchup(
             "pending_remaining": int(result.get("pending_remaining") or 0),
             "trading_hours_deferred": bool(result.get("trading_hours_deferred", False)),
         }
-        return JSONResponse(status_code=200, content=content)
+        err_cls = content.get("error_class")
+        status_code = 503 if err_cls in PARITY_TRANSIENT_503_ERROR_CLASSES else 200
+        return JSONResponse(status_code=status_code, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})
+
+
+# SPEC Appendix 12/23 (CR r9 F1): Transient "temporarily unreadable" parity errors MUST return
+# HTTP 503 (body still carries `acceptance: False`) so Worker retries cleanly from original cursor.
+PARITY_TRANSIENT_503_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "holiday_kv_unavailable",
+        "routing_kv_read_failed",
+        "rows_read_unavailable",
+    }
+)
 
 
 @router.post("/parity")
@@ -299,5 +312,7 @@ async def trigger_learning_parity(
         ):
             if key in result:
                 content[key] = result[key]
-        return JSONResponse(status_code=200, content=content)
+        err_cls = content.get("error_class")
+        status_code = 503 if err_cls in PARITY_TRANSIENT_503_ERROR_CLASSES else 200
+        return JSONResponse(status_code=status_code, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})

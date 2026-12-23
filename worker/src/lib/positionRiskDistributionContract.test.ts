@@ -16,6 +16,14 @@ for (const source of [entry, rotation]) {
   assert.match(source, /minimumOverlappingReturns:\s*riskCfg\.position\.minCorrelationOverlap\s*[,}]/)
   assert.doesNotMatch(source, /minCorrelationOverlap\s*(\|\||\?\?)/)
   assert.doesNotMatch(source, /minimumOverlappingReturns:\s*\d/)
+  // Card #923: both Worker correlation checks must feed adj_close via positionPriceRowsFromAdjustedClose, never raw close.
+  assert.match(source, /positionPriceRowsFromAdjustedClose/)
 }
+const bridge = readFileSync('src/lib/stockIdentityMarketBridge.ts', 'utf8')
+assert.match(bridge, /sp\.adj_close/)
+const dist = readFileSync('src/lib/positionRiskDistribution.ts', 'utf8')
+const projMatch = dist.match(/export function positionPriceRowsFromAdjustedClose[\s\S]*?\n\}/)
+assert.ok(projMatch, 'positionPriceRowsFromAdjustedClose must exist')
+assert.doesNotMatch(projMatch[0], /row\.close\b/, 'adj_close projection must never substitute raw close')
 
 console.log('position risk distribution contract passed')

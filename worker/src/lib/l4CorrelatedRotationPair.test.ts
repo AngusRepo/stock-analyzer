@@ -588,8 +588,8 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
   for (const row of priceRows) {
     const scale = targetLastClose[row.symbol] / (rawLastClose[row.symbol] || 100)
     const c = Math.round(row.close * scale * 10000) / 10000
-    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?)')
-      .run(idBySym[row.symbol], row.date, c, c * 1.01, c * 0.99, c, c, 5_000_000)
+    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?,?)')
+      .run(idBySym[row.symbol], row.date, c, c * 1.01, c * 0.99, c, c, c, 5_000_000)
   }
   for (const d of dates) {
     f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(4,?,?)').run(d, d === signalDate ? 100 : 98)

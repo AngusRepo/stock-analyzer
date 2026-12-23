@@ -82,6 +82,7 @@ export type MarketPriceBridgeRow = {
   high: number | null
   low: number | null
   close: number | null
+  adj_close: number | null
   avg_price: number | null
   volume: number | null
 }
@@ -105,7 +106,7 @@ export function marketPriceHistorySql(bound: MarketPriceHistoryDateBound): strin
       ? 'AND recent.date <= ?'
       : ''
   return `
-      SELECT sp.stock_id, sp.date, sp.open, sp.high, sp.low, sp.close, sp.avg_price, sp.volume
+      SELECT sp.stock_id, sp.date, sp.open, sp.high, sp.low, sp.close, sp.adj_close, sp.avg_price, sp.volume
         FROM json_each(?) AS ids
         CROSS JOIN stock_prices AS sp
        WHERE sp.rowid IN (

@@ -15,6 +15,7 @@ from scripts.r33_colab.rehearsal.tests.conftest import (
     DEFAULT_TEST_RUN_KEY,
     REPO_ROOT,
     build_rehearsal_oof_dir,
+    build_shadow_b_runs_root,
     live_head_sha,
     make_forward_json_payload,
     write_c6_equivalence_table,
@@ -55,20 +56,53 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
 
     # Runner `run.json` + `session_state.json` for BOTH uninterrupted (grant-oof-ref-001) and resumed (grant-oof-001/002).
     (oof_dir / "uninterrupted" / "run.json").write_text(
-        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "oof"}, sort_keys=True),
+        json.dumps(
+            {
+                "run_key": DEFAULT_TEST_RUN_KEY,
+                "cohort_id": cohort_id,
+                "run_mode": "oof",
+                "stage": "shadow_b",
+                "created_at": "2026-12-23T08:00:00+08:00",
+            },
+            sort_keys=True,
+        ),
         encoding="utf-8",
     )
     (oof_dir / "uninterrupted" / "session_state.json").write_text(
-        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-ref-001"]}, sort_keys=True),
+        json.dumps(
+            {
+                "run_key": DEFAULT_TEST_RUN_KEY,
+                "stage": "shadow_b",
+                "used_grant_ids": ["grant-oof-ref-001"],
+                "cumulative_cu": 55.0,
+                "updated_at": "2026-12-23T10:00:00+08:00",
+            },
+            sort_keys=True,
+        ),
         encoding="utf-8",
     )
     (oof_dir / "resumed" / "run.json").write_text(
-        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "oof"}, sort_keys=True),
+        json.dumps(
+            {
+                "run_key": DEFAULT_TEST_RUN_KEY,
+                "cohort_id": cohort_id,
+                "run_mode": "oof",
+                "stage": "shadow_b",
+                "created_at": "2026-12-23T11:00:00+08:00",
+            },
+            sort_keys=True,
+        ),
         encoding="utf-8",
     )
     (oof_dir / "resumed" / "session_state.json").write_text(
         json.dumps(
-            {"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-001", "grant-oof-002"]},
+            {
+                "run_key": DEFAULT_TEST_RUN_KEY,
+                "stage": "shadow_b",
+                "used_grant_ids": ["grant-oof-001", "grant-oof-002"],
+                "cumulative_cu": 60.0,
+                "updated_at": "2026-12-23T13:00:00+08:00",
+            },
             sort_keys=True,
         ),
         encoding="utf-8",
@@ -165,6 +199,11 @@ def test_gb3_and_gc4_pass_both_modes_and_d7_candidate_param(tmp_path: Path) -> N
     assert by_gate["G-B3"]["metrics"]["recomputed_completed_windows_count"] == 0
     assert by_gate["G-B3"]["metrics"]["pre_resume_sha_verified_count"] == 2 * len(roster["all_candidates"])
     assert by_gate["G-B3"]["metrics"]["grade_D_count"] == 0
+    assert by_gate["G-B3"]["metrics"]["uninterrupted_cu"] == 55.0
+    assert by_gate["G-B3"]["metrics"]["resumed_cu"] == 60.0
+    assert by_gate["G-B3"]["metrics"]["shadow_b_total_cu"] == 115.0
+    assert by_gate["G-B3"]["metrics"]["shadow_b_cu_cap"] == 150.0
+    assert by_gate["G-B3"]["metrics"]["shadow_b_cu_within_cap"] is True
     assert by_gate["G-C4"]["passed"] is True
     assert by_gate["G-C4"]["metrics"]["full_rerun"] is True
     assert by_gate["G-C4"]["metrics"]["grade_E_count"] == len(roster["all_families"])
@@ -236,7 +275,7 @@ def test_gb3_f5_all_audit_window_manifest_pre_resume_and_c6_mutations_fail(tmp_p
         encoding="utf-8",
     )
     (root4 / "oof" / "uninterrupted" / "session_state.json").write_text(
-        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g-ref"]}),
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g-ref"], "cumulative_cu": 20.0}),
         encoding="utf-8",
     )
     (root4 / "oof" / "resumed" / "run.json").write_text(
@@ -244,7 +283,7 @@ def test_gb3_f5_all_audit_window_manifest_pre_resume_and_c6_mutations_fail(tmp_p
         encoding="utf-8",
     )
     (root4 / "oof" / "resumed" / "session_state.json").write_text(
-        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g1", "g2"]}),
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g1", "g2"], "cumulative_cu": 25.0}),
         encoding="utf-8",
     )
     for wid in (0, 1):
@@ -743,3 +782,82 @@ def test_gb5_f7_mutation_missing_sessions_created_or_unrejected_case_fails(tmp_p
     gb5_path.unlink()
     rep2 = check_gb4_gb5.check_gb4_gb5(root)
     assert {g["gate"]: g for g in rep2["gates"]}["G-B5"]["passed"] is False
+
+
+# ---------------------------------------------------------------------------
+# Card #917 Item 2: G-B3 checks combined Shadow-B CU <= 150 and records in receipt
+# ---------------------------------------------------------------------------
+
+
+def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: Path) -> None:
+    """Card #917 Item 2 on G-B3:
+    - uninterrupted + resumed == 149.9 -> G-B3 PASS with CU totals recorded in metrics/details.
+    - uninterrupted + resumed == 150.1 -> G-B3 FAIL (`gb3_shadow_b_cu_cap_exceeded`).
+    - extra sibling shadow_b run pushing total to 150.1 -> G-B3 FAIL.
+    - missing `cumulative_cu`, `{}` ledger, or open `active_session`/`pending_session` -> G-B3 FAIL.
+    """
+    # 1. 75.0 + 74.9 == 149.9 -> PASS!
+    root_ok, eq_ok = _build_gb3_gc4_fixture(tmp_path / "gb3_149_9")
+    for side, cu in (("uninterrupted", 75.0), ("resumed", 74.9)):
+        sp = root_ok / "oof" / side / "session_state.json"
+        sd = json.loads(sp.read_text(encoding="utf-8"))
+        sd["cumulative_cu"] = cu
+        sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
+    rep_ok = check_gb3_gc4.check_gb3_gc4(root_ok, mode="oof", equivalence_table_path=eq_ok, cu_month="2026-12")
+    assert rep_ok["overall_passed"] is True
+    m_ok = rep_ok["gates"][0]["metrics"]
+    assert m_ok["uninterrupted_cu"] == 75.0
+    assert m_ok["resumed_cu"] == 74.9
+    assert m_ok["shadow_b_total_cu"] == 149.9
+    assert m_ok["shadow_b_cu_within_cap"] is True
+
+    # 2. 75.1 + 75.0 == 150.1 -> FAIL!
+    root_over, eq_over = _build_gb3_gc4_fixture(tmp_path / "gb3_150_1")
+    for side, cu in (("uninterrupted", 75.1), ("resumed", 75.0)):
+        sp = root_over / "oof" / side / "session_state.json"
+        sd = json.loads(sp.read_text(encoding="utf-8"))
+        sd["cumulative_cu"] = cu
+        sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
+    rep_over = check_gb3_gc4.check_gb3_gc4(root_over, mode="oof", equivalence_table_path=eq_over, cu_month="2026-12")
+    assert rep_over["overall_passed"] is False
+    assert "gb3_shadow_b_cu_cap_exceeded" in rep_over["gates"][0]["reason"]
+    assert rep_over["gates"][0]["metrics"]["shadow_b_total_cu"] == 150.1
+    assert rep_over["gates"][0]["metrics"]["shadow_b_cu_within_cap"] is False
+
+    # 3. Extra sibling shadow_b run pushing total 70 + 70 + 10.1 == 150.1 -> FAIL!
+    root_sib, eq_sib = _build_gb3_gc4_fixture(tmp_path / "gb3_extra_sib")
+    for side in ("uninterrupted", "resumed"):
+        sp = root_sib / "oof" / side / "session_state.json"
+        sd = json.loads(sp.read_text(encoding="utf-8"))
+        sd["cumulative_cu"] = 70.0
+        sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
+    extra_root = build_shadow_b_runs_root(
+        tmp_path / "extra_sib_root",
+        runs=[{"run_key": "r33-oof-aborted-01", "cumulative_cu": 10.1}],
+        year_month="2026-12",
+    )
+    rep_sib = check_gb3_gc4.check_gb3_gc4(
+        root_sib,
+        mode="oof",
+        equivalence_table_path=eq_sib,
+        extra_shadow_b_runs_roots=[extra_root],
+        cu_month="2026-12",
+    )
+    assert rep_sib["overall_passed"] is False
+    assert "gb3_shadow_b_cu_cap_exceeded" in rep_sib["gates"][0]["reason"]
+
+    # 4. Missing `cumulative_cu`, null `cumulative_cu`, open `active_session`, open `pending_session` -> ALL FAIL!
+    for tag, mutator, expected_err in (
+        ("missing_cu", lambda d: d.pop("cumulative_cu", None), "gb3_shadow_b_cu_missing_cumulative_cu"),
+        ("null_cu", lambda d: d.__setitem__("cumulative_cu", None), "gb3_shadow_b_cu_missing_cumulative_cu"),
+        ("open_active", lambda d: d.__setitem__("active_session", {"vm": "colab-1"}), "gb3_shadow_b_cu_session_open"),
+        ("open_pending", lambda d: d.__setitem__("pending_session", {"grant_id": "g-open"}), "gb3_shadow_b_cu_session_open"),
+    ):
+        r_mut, eq_mut = _build_gb3_gc4_fixture(tmp_path / f"gb3_mut_{tag}")
+        sp = r_mut / "oof" / "resumed" / "session_state.json"
+        sd = json.loads(sp.read_text(encoding="utf-8"))
+        mutator(sd)
+        sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
+        rep_mut = check_gb3_gc4.check_gb3_gc4(r_mut, mode="oof", equivalence_table_path=eq_mut, cu_month="2026-12")
+        assert rep_mut["overall_passed"] is False, f"G-B3 mutation {tag} must FAIL"
+        assert expected_err in rep_mut["gates"][0]["reason"]

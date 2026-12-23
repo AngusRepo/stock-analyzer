@@ -65,6 +65,11 @@ from .modal_ephemeral_loader import (
     D7_REQUIRED_NEW_ALIASES,
     KNOWN_MODEL_TYPE_SPECS,
 )
+from .shadow_b_cu_guard import (
+    SHADOW_B_MONTHLY_CU_CAP,
+    ShadowBCuGuardError,
+    verify_shadow_b_cu_cap,
+)
 
 DEFAULT_EXPECTED_FOLDS = 7
 
@@ -398,6 +403,8 @@ def _check_gb3_oof(
     disabled_families: Sequence[str] | None = None,
     explicit_challenger_slots: Sequence[str] | None = None,
     challengers_disabled: bool = False,
+    extra_shadow_b_runs_roots: Sequence[Path | str] | None = None,
+    cu_month: str | None = None,
     repo_root: Path | None = None,
 ) -> tuple[GateRow, dict[str, Any]]:
     """Verify G-B3 OOF interrupted-resume parity and cryptographic no-recompute proof."""
@@ -568,6 +575,43 @@ def _check_gb3_oof(
         )
         failures.extend(evidence_failures)
 
+        # Card #917 / SPEC Appendix: Verify same-month `shadow_b` CU sum across uninterrupted + resumed
+        # (and any extra sibling shadow_b roots) is <= 150.0 CU, settled, with valid `cumulative_cu`.
+        cu_roots_to_check: list[Path | str] = [ref_run_dir, cand_run_dir, *(extra_shadow_b_runs_roots or ())]
+        shadow_b_cu_summary: dict[str, Any] | None = None
+        uninterrupted_cu: float | None = None
+        resumed_cu: float | None = None
+        shadow_b_total_cu: float | None = None
+        shadow_b_cu_within_cap = False
+        try:
+            shadow_b_cu_summary = verify_shadow_b_cu_cap(
+                cu_roots_to_check,
+                year_month=cu_month,
+                cap_cu=SHADOW_B_MONTHLY_CU_CAP,
+                check_locks=False,
+            )
+            shadow_b_total_cu = float(shadow_b_cu_summary["total_cu"])
+            shadow_b_cu_within_cap = bool(shadow_b_cu_summary["within_cap"])
+            ref_resolved = str(ref_run_dir.resolve(strict=True))
+            cand_resolved = str(cand_run_dir.resolve(strict=True))
+            for entry in shadow_b_cu_summary.get("runs") or ():
+                if entry.get("run_dir") == ref_resolved:
+                    uninterrupted_cu = float(entry["effective_cu"])
+                elif entry.get("run_dir") == cand_resolved:
+                    resumed_cu = float(entry["effective_cu"])
+        except ShadowBCuGuardError as exc:
+            failures.append(f"gb3_{exc.code}:{exc.message}")
+            shadow_b_cu_summary = {"error_code": exc.code, "error": exc.message, **exc.details}
+            if "total_cu" in exc.details:
+                shadow_b_total_cu = float(exc.details["total_cu"])
+            ref_resolved = str(ref_run_dir.resolve(strict=False))
+            cand_resolved = str(cand_run_dir.resolve(strict=False))
+            for entry in exc.details.get("runs") or ():
+                if entry.get("run_dir") == ref_resolved:
+                    uninterrupted_cu = float(entry["effective_cu"])
+                elif entry.get("run_dir") == cand_resolved:
+                    resumed_cu = float(entry["effective_cu"])
+
         # F5 #4: Cryptographic file-SHA no-recompute proof on mandatory `pre_resume_outbox/`.
         prep_prefix = str(ref_manifest.get("prep_gcs_prefix") or "universal").strip()
         sha_verified_count = 0
@@ -715,6 +759,11 @@ def _check_gb3_oof(
                 "pre_resume_sha_verified_count": sha_verified_count,
                 "uninterrupted_grant_count": len(ref_used_grants),
                 "resumed_grant_count": len(cand_used_grants),
+                "uninterrupted_cu": uninterrupted_cu,
+                "resumed_cu": resumed_cu,
+                "shadow_b_total_cu": shadow_b_total_cu,
+                "shadow_b_cu_cap": SHADOW_B_MONTHLY_CU_CAP,
+                "shadow_b_cu_within_cap": shadow_b_cu_within_cap,
                 "required_e_model_count": len(required_e_set),
                 "grade_E_count": grade_counts[GRADE_EXACT],
                 "grade_N_count": grade_counts[GRADE_NUMERIC],
@@ -734,6 +783,7 @@ def _check_gb3_oof(
                 "missing_files": missing_files[:10],
                 "non_e_violations": non_e_violations[:10],
                 "drift_pairs": drift_pairs[:10],
+                "shadow_b_cu_check": shadow_b_cu_summary,
                 "grades": grades,
             },
             evidence_level=EVIDENCE_VERIFIED,
@@ -976,6 +1026,8 @@ def check_gb3_gc4(
     disabled_families: Sequence[str] | None = None,
     explicit_challenger_slots: Sequence[str] | None = None,
     challengers_disabled: bool = False,
+    extra_shadow_b_runs_roots: Sequence[Path | str] | None = None,
+    cu_month: str | None = None,
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run G-B3 (OOF), G-C4 (full-fit), or both against `input_dir`."""
@@ -1006,6 +1058,8 @@ def check_gb3_gc4(
             disabled_families=disabled_families,
             explicit_challenger_slots=explicit_challenger_slots,
             challengers_disabled=challengers_disabled,
+            extra_shadow_b_runs_roots=extra_shadow_b_runs_roots,
+            cu_month=cu_month,
             repo_root=repo_root,
         )
         gates.append(row)
@@ -1039,10 +1093,10 @@ def build_parser() -> argparse.ArgumentParser:
         "Required files inside --input-dir (for G-B3 OOF under oof/ and G-C4 full-fit under full_fit/):\n"
         "  uninterrupted/outbox/             : uninterrupted reference OOF outbox (G-B3, distinct physical path)\n"
         "  uninterrupted/run.json            : runner run.json for uninterrupted run (run_key, cohort_id)\n"
-        "  uninterrupted/session_state.json  : runner session_state.json (run_key matching resumed, exactly 1 grant, disjoint from resumed)\n"
+        "  uninterrupted/session_state.json  : runner session_state.json (run_key matching resumed, exactly 1 grant, disjoint from resumed, settled cumulative_cu)\n"
         "  resumed/outbox/                   : resumed OOF outbox (G-B3, distinct physical path)\n"
         "  resumed/run.json                  : runner run.json for resumed run (run_key == uninterrupted, cohort_id)\n"
-        "  resumed/session_state.json        : runner session_state.json (run_key == uninterrupted, used_grant_ids == [s1_grant, s2_grant])\n"
+        "  resumed/session_state.json        : runner session_state.json (run_key == uninterrupted, used_grant_ids == [s1_grant, s2_grant], settled cumulative_cu; G-B3 total <= 150 CU)\n"
         "  pre_resume_outbox/                : snapshot of outbox taken BEFORE resume (G-B3, proves SHA no-recompute)\n"
         "  resumed/resume_audit.json         : assembled by M1-c from session_state.json + runner logs;\n"
         "    REQUIRED fields: interrupted_window_id (3rd window, G-B3), completed_windows_before_stop (G-B3),\n"
@@ -1068,6 +1122,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--disabled-families", default=None, help="Comma-separated R33_FAMILY_DISABLED list")
     parser.add_argument("--challenger-slots", default=None, help="Comma-separated explicit R33_OOF_CHALLENGER_MODELS list")
     parser.add_argument("--challengers-disabled", action="store_true", default=False, help="R33_OOF_CHALLENGERS_DISABLED=1")
+    parser.add_argument(
+        "--extra-shadow-b-runs-root",
+        action="append",
+        type=Path,
+        default=None,
+        help="Optional extra same-month shadow_b runs_root included in G-B3 <= 150 CU total check (repeatable)",
+    )
+    parser.add_argument("--cu-month", default=None, help="Optional YYYY-MM month (Asia/Taipei) for G-B3 Shadow-B CU check")
     parser.add_argument("--live-sha", default=None, help="Optional live SHA provenance tag")
     parser.add_argument("--cohort-id", default=None, help="Optional cohort_id provenance tag")
     parser.add_argument("--run-key", default=None, help="Optional run_key provenance tag")
@@ -1113,6 +1175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         disabled_families=disabled_fams,
         explicit_challenger_slots=challenger_slots,
         challengers_disabled=bool(args.challengers_disabled),
+        extra_shadow_b_runs_roots=args.extra_shadow_b_runs_root,
+        cu_month=args.cu_month,
     )
     text = write_gate_report(report, args.output)
     if args.output is None:

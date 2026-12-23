@@ -73,6 +73,7 @@ from scripts.r33_colab.rehearsal.tests.conftest import (
     build_gc2_d7_fixture,
     build_real_model_metadata,
     build_rehearsal_oof_dir,
+    build_shadow_b_runs_root,
     live_head_sha,
     make_forward_json_payload,
 )
@@ -243,10 +244,13 @@ def _build_real_tiny_artifacts_manifest(
     names_16o_sha = hashlib.sha256(
         json.dumps(feat_names_16o, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+    from app import serving_resolver
+
     et16_meta = {
         "model_name": "ExtraTrees_MKT16O",
         "version": "v-test",
         "checksum": "sha256:" + hashlib.sha256(et16_bytes).hexdigest(),
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "feature_names": feat_names_16o,
         "market_conditioner": {
             "schema_version": "market-conditioner-artifact-v1",
@@ -352,7 +356,11 @@ def test_f1_modal_ephemeral_loader_actually_loads_and_forwards_real_artifacts(tm
     if all_controller_blockers_merged(("ExtraTrees_MKT16O",)):
         assert et16_v3_errs == []
     else:
-        assert et16_v3_errs == ["controller_metadata_unverified:challenger_not_in_controller_roster:ExtraTrees_MKT16O"]
+        assert "controller_metadata_unverified:challenger_not_in_controller_roster:ExtraTrees_MKT16O" in et16_v3_errs
+        assert "serving_artifact_unverified:model_not_in_serving_resolver_servable_models:ExtraTrees_MKT16O" in et16_v3_errs
+        assert all(
+            e.startswith(("controller_metadata_unverified:", "serving_artifact_unverified:")) for e in et16_v3_errs
+        )
 
     # Verify actual cost is computed from real elapsed_s (<< $0.40 pre-call estimate)!
     assert et_rec["cost_source"] == "elapsed_rate_billing"
@@ -1390,6 +1398,11 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
     _, FakeBucket = load_c4_fakes(REPO_ROOT)
     bucket = FakeBucket()
     gb6_logs = tmp_path / "e2e_gb6_logs"
+    e2e_cu_root = build_shadow_b_runs_root(
+        tmp_path / "e2e_cu_runs",
+        runs=[{"run_key": real_oof_rk, "cumulative_cu": 65.0}],
+        year_month="2026-12",
+    )
     rc1 = gb6_upload_wrapper.main(
         [
             "--mode", "oof",
@@ -1400,6 +1413,8 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
             "--code-tar-commit-sha", head,
             "--run-meta-json", str(fx["root"] / "run_meta.json"),
             "--staged-inputs", str(fx["staged_dir"]),
+            "--runs-root", str(e2e_cu_root),
+            "--cu-month", "2026-12",
             "--upload",
             "--shadow-prefix", "shadow/r33-e2e",
             "--interrupt-after", "3",
@@ -1713,6 +1728,7 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
     while fabricated legacy keys (`rg_universe_complete`, `transform_receipt`, `label_known_dates_verified`,
     `official_flow_block_present`) and broken real fields ALL FAIL RED!
     """
+    from app import serving_resolver
     from app.formal_feature_contract import FEATURES131
     from app.market_conditioner import arm_feature_names
     from app.market_conditioner_release import artifact_conditioner_metadata
@@ -1789,7 +1805,11 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
                 "step_receipts": step_receipts,
             },
         })
-        meta = {"model_name": alias, "variant_challenger": vc_block}
+        meta = {
+            "model_name": alias,
+            "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
+            "variant_challenger": vc_block,
+        }
         inv = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
             alias=alias,
             model_obj=None,
@@ -1809,7 +1829,9 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         if all_controller_blockers_merged((alias,)):
             assert errs == [], f"{alias} with real artifact_variant_metadata must pass, got {errs}"
         else:
-            assert errs == [f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}"]
+            assert f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}" in errs
+            assert f"serving_artifact_unverified:model_not_in_serving_resolver_servable_models:{alias}" in errs
+            assert all(e.startswith(("controller_metadata_unverified:", "serving_artifact_unverified:")) for e in errs)
 
         # Mutation A: serving RG check NOT verified -> MUST FAIL `rg_universe_incomplete`!
         inv_no_rg = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
@@ -1987,6 +2009,7 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         n_sha = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode("utf-8")).hexdigest()
         mc_meta = {
             "model_name": alias,
+            "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
             "feature_names": names,
             "market_conditioner": {
                 "schema_version": "market-conditioner-artifact-v1",
@@ -2015,7 +2038,11 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         if all_controller_blockers_merged((alias,)):
             assert errs_of == []
         else:
-            assert errs_of == [f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}"]
+            assert f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}" in errs_of
+            assert f"serving_artifact_unverified:model_not_in_serving_resolver_servable_models:{alias}" in errs_of
+            assert all(
+                e.startswith(("controller_metadata_unverified:", "serving_artifact_unverified:")) for e in errs_of
+            )
 
         # Mutation: tamper feature_names_sha256 -> FAIL `official_flow_block_missing`!
         tampered = json.loads(json.dumps(mc_meta))
@@ -2088,6 +2115,7 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         checkpoint_payload={"schema_version": "torch_master_v1", "target": "resid3"},
         metadata={
             "model_name": "MASTER_RESID3",
+            "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
             "artifact_schema": "torch_master_v1",
             "input_contract_version": "master-panel28-t20-v1",
             "channels": [f"ch_{i:02d}" for i in range(28)],
@@ -2211,6 +2239,7 @@ def test_cr_r4_f6_f7_expected_universe_required_and_variant_identity_strict() ->
           `LightGBM_NOTECH` trained with `CHIPFUND` transform fails; live `R33_VARIANT_CHALLENGER_BASE`
           (`LightGBM_NOETF`) delegates directly to controller `_variant_metadata_blocker`.
     """
+    from app import serving_resolver
     from app.variant_challengers import artifact_variant_metadata
 
     expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
@@ -2257,6 +2286,7 @@ def test_cr_r4_f6_f7_expected_universe_required_and_variant_identity_strict() ->
         checkpoint_payload={"schema_version": "torch_master_v1", "target": "resid3"},
         metadata={
             "model_name": "MASTER_RESID3",
+            "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
             "artifact_schema": "torch_master_v1",
             "input_contract_version": "master-panel28-t20-v1",
         },
@@ -2545,3 +2575,190 @@ def test_cr_r5_f4_gc2_controller_metadata_blockers_reject_all_four_cases_and_unv
     rep_unver = check_gc2_d7.check_gc2_d7(gc2_unver_dir, gate="G-C2")
     assert rep_unver["overall_passed"] is False
     assert "ModernNCA" in rep_unver["gates"][0]["details"]["unverified_aliases"]
+
+
+# ---------------------------------------------------------------------------
+# Card #917 Item 1: G-C2 calls live `serving_resolver._artifact_block_reason` directly
+# ---------------------------------------------------------------------------
+
+
+def test_card917_gc2_serving_resolver_artifact_block_reason_checks_and_mutations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Card #917 Item 1 / PR #802 S1:
+    1. All merged V3 types pass live `serving_resolver._artifact_block_reason` cleanly with real
+       generated metadata (`build_real_model_metadata`).
+    2. Removing `target_semantic_version` -> G-C2 FAIL (both container receipt & release metadata!).
+    3. Removing `feature_semantic_version` on formal feature models (`LightGBM`, `ExtraTrees`, `TabM`, `GNN`) -> G-C2 FAIL!
+    4. Removing `graph_context` on `GNN` -> G-C2 FAIL!
+    5. Removing `seq_len` (or `rank_ic_semantic_version` / `timexer`) on `TimeXer`, `PatchTST`, `iTransformer` -> G-C2 FAIL!
+    6. Missing `serving_artifact_check` in receipt or missing `_artifact_block_reason` -> G-C2 FAIL!
+    """
+    from app import serving_resolver
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+
+    def _wrap_receipt(alias: str, invariants: dict[str, Any], *, weights_only: bool | None = None) -> dict[str, Any]:
+        return {
+            "alias": alias,
+            "loaded_ok": True,
+            "ephemeral_only": True,
+            "deployed": False,
+            "image_id": expected_image_id,
+            "weights_only_loaded": weights_only,
+            "invariants": invariants,
+        }
+
+    # 1. Every V3 alias currently in `serving_resolver.SERVABLE_MODELS` passes `_run_serving_artifact_block_reason` cleanly!
+    servable_v3 = [a for a in V3_REQUIRED_ALIASES if a in serving_resolver.SERVABLE_MODELS]
+    assert len(servable_v3) >= 11, f"Expected at least 11 servable V3 models, got {servable_v3}"
+    for alias in servable_v3:
+        meta = build_real_model_metadata(alias)
+        sac = modal_container_worker._run_serving_artifact_block_reason(
+            alias=alias,
+            metadata=meta,
+            artifact_filename=meta.get("artifact_path"),
+            artifact_sha256=meta.get("checksum"),
+        )
+        assert sac["status"] == "passed", f"{alias} failed _artifact_block_reason: {sac}"
+        assert sac["blocker"] is None
+
+    # 2. Removing `target_semantic_version` MUST FAIL for EVERY servable model (container receipt + end-to-end G-C2)!
+    for alias in ("LightGBM", "ALSTM", "TimeXer", "ExtraTrees_MKT16", "LightGBM_NOETF"):
+        meta_no_tsv = build_real_model_metadata(alias)
+        meta_no_tsv.pop("target_semantic_version", None)
+        inv = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=meta_no_tsv,
+            weights_only_loaded=True if alias in ("ALSTM", "TimeXer") else None,
+            feature_count_loaded=131,
+            fixture_payload={},
+        )
+        assert inv["serving_artifact_check"]["status"] == "blocked"
+        assert "artifact_target_semantic_missing" in str(inv["serving_artifact_check"]["blocker"])
+        errs = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv, weights_only=True if alias in ("ALSTM", "TimeXer") else None),
+            expected_image_id=expected_image_id,
+        )
+        assert any(e.startswith("serving_artifact_blocked:artifact_target_semantic_missing") for e in errs), (
+            f"{alias} missing target_semantic_version must fail _check_v3_type_invariants, got {errs}"
+        )
+
+    # End-to-end check_gc2_d7: missing `target_semantic_version` in release_receipts_bundle.json -> G-C2 FAIL!
+    gc2_tsv = build_gc2_d7_fixture(tmp_path / "c917_drop_tsv", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    b_tsv_p = gc2_tsv / "release_receipts_bundle.json"
+    b_tsv = json.loads(b_tsv_p.read_text(encoding="utf-8"))
+    b_tsv["receipts"]["LightGBM"]["metadata"].pop("target_semantic_version", None)
+    b_tsv_p.write_text(json.dumps(b_tsv, sort_keys=True), encoding="utf-8")
+    rep_tsv = check_gc2_d7.check_gc2_d7(gc2_tsv, gate="G-C2")
+    assert rep_tsv["overall_passed"] is False
+    assert "release_serving_artifact_blocked:LightGBM:artifact_target_semantic_missing" in rep_tsv["gates"][0]["reason"]
+
+    # End-to-end check_gc2_d7: missing `target_semantic_version` on modal_load_receipts.json receipt -> G-C2 FAIL!
+    gc2_tsv_rec = build_gc2_d7_fixture(tmp_path / "c917_drop_tsv_rec", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    r_p = gc2_tsv_rec / "modal_load_receipts.json"
+    r_doc = json.loads(r_p.read_text(encoding="utf-8"))
+    bad_lgbm = build_real_model_metadata("LightGBM")
+    bad_lgbm.pop("target_semantic_version", None)
+    r_doc["receipts"]["LightGBM"]["invariants"]["serving_artifact_check"] = (
+        modal_container_worker._run_serving_artifact_block_reason(alias="LightGBM", metadata=bad_lgbm)
+    )
+    r_p.write_text(json.dumps(r_doc, sort_keys=True), encoding="utf-8")
+    rep_tsv_rec = check_gc2_d7.check_gc2_d7(gc2_tsv_rec, gate="G-C2")
+    assert rep_tsv_rec["overall_passed"] is False
+    assert any(
+        e.startswith("serving_artifact_blocked:artifact_target_semantic_missing")
+        for e in rep_tsv_rec["gates"][0]["details"]["invariant_failures"]["LightGBM"]
+    )
+
+    # 3. Removing `feature_semantic_version` on LightGBM/ExtraTrees/TabM/GNN -> MUST FAIL!
+    for f_alias in ("LightGBM", "ExtraTrees", "TabM", "GNN"):
+        bad_f = build_real_model_metadata(f_alias)
+        bad_f.pop("feature_semantic_version", None)
+        inv_f = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=f_alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=bad_f,
+            weights_only_loaded=True if f_alias in ("TabM", "GNN") else None,
+            feature_count_loaded=131,
+            fixture_payload={},
+        )
+        assert inv_f["serving_artifact_check"]["status"] == "blocked"
+        assert "artifact_feature_semantic_missing" in str(inv_f["serving_artifact_check"]["blocker"])
+        errs_f = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(f_alias),
+            _wrap_receipt(f_alias, inv_f),
+            expected_image_id=expected_image_id,
+        )
+        assert any(e.startswith("serving_artifact_blocked:artifact_feature_semantic_missing") for e in errs_f)
+
+    # 4. Removing `graph_context` on GNN -> MUST FAIL!
+    bad_gnn = build_real_model_metadata("GNN")
+    bad_gnn.pop("graph_context", None)
+    inv_gnn = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="GNN",
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata=bad_gnn,
+        weights_only_loaded=True,
+        feature_count_loaded=131,
+        fixture_payload={},
+    )
+    assert inv_gnn["serving_artifact_check"]["status"] == "blocked"
+    assert "artifact_gnn_graph_semantic_missing" in str(inv_gnn["serving_artifact_check"]["blocker"])
+    errs_gnn = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("GNN"),
+        _wrap_receipt("GNN", inv_gnn, weights_only=True),
+        expected_image_id=expected_image_id,
+    )
+    assert any(e.startswith("serving_artifact_blocked:artifact_gnn_graph_semantic_missing") for e in errs_gnn)
+
+    # 5. Removing `seq_len` on TimeXer / PatchTST / iTransformer -> MUST FAIL!
+    for seq_alias in ("TimeXer", "PatchTST", "iTransformer"):
+        bad_seq = build_real_model_metadata(seq_alias)
+        bad_seq.pop("seq_len", None)
+        inv_seq = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=seq_alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=bad_seq,
+            weights_only_loaded=True if seq_alias == "TimeXer" else None,
+            feature_count_loaded=None,
+            fixture_payload={},
+        )
+        assert inv_seq["serving_artifact_check"]["status"] == "blocked"
+        assert inv_seq["serving_artifact_check"]["blocker"] == "artifact_sequence_contract_missing_or_invalid"
+        errs_seq = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(seq_alias),
+            _wrap_receipt(seq_alias, inv_seq),
+            expected_image_id=expected_image_id,
+        )
+        assert "serving_artifact_blocked:artifact_sequence_contract_missing_or_invalid" in errs_seq
+
+    # 6. Missing `serving_artifact_check` key in receipt -> FAIL (`serving_artifact_check_missing`)!
+    gc2_miss_sac = build_gc2_d7_fixture(tmp_path / "c917_miss_sac", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    r_miss_p = gc2_miss_sac / "modal_load_receipts.json"
+    r_miss_doc = json.loads(r_miss_p.read_text(encoding="utf-8"))
+    r_miss_doc["receipts"]["LightGBM"]["invariants"].pop("serving_artifact_check", None)
+    r_miss_p.write_text(json.dumps(r_miss_doc, sort_keys=True), encoding="utf-8")
+    rep_miss_sac = check_gc2_d7.check_gc2_d7(gc2_miss_sac, gate="G-C2")
+    assert rep_miss_sac["overall_passed"] is False
+    assert "serving_artifact_check_missing" in rep_miss_sac["gates"][0]["details"]["invariant_failures"]["LightGBM"]
+
+    # 7. Simulate missing `_artifact_block_reason` -> status == "unverified" -> G-C2 FAIL!
+    monkeypatch.delattr(serving_resolver, "_artifact_block_reason", raising=False)
+    unver_sac = modal_container_worker._run_serving_artifact_block_reason(
+        alias="LightGBM",
+        metadata=build_real_model_metadata("LightGBM"),
+    )
+    assert unver_sac["status"] == "unverified"
+    assert unver_sac["reason"] == "blocker_function_not_merged:_artifact_block_reason"
+    gc2_unver_sac = build_gc2_d7_fixture(tmp_path / "c917_unver_sac", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    rep_unver_sac = check_gc2_d7.check_gc2_d7(gc2_unver_sac, gate="G-C2")
+    assert rep_unver_sac["overall_passed"] is False
+    assert "LightGBM" in rep_unver_sac["gates"][0]["details"]["unverified_aliases"]

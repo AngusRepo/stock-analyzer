@@ -412,7 +412,8 @@ def _complete_prep(store, stage, path):
     from services import retrain_lock
     sealed = _verified_prep_only_receipt(store, prefix, template['business_date'],
                                          expected_producer_source_sha=template.get('producer_source_sha', ''),
-                                         expected_feature_semantic=template.get('feature_semantic_version', ''))
+                                         expected_feature_semantic=template.get('feature_semantic_version', ''),
+                                         expected_price_lookback_sessions=template.get('price_lookback_sessions'))
     if not sealed or sealed['output_checksums'] != checksums:
         raise ValueError('pipeline_input_prep_seal_mismatch')
     if spec.get('pit_variants'):

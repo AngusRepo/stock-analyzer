@@ -488,7 +488,17 @@ export interface TradingConfig {
     avgVolumeLookbackDays: number        // 量能基準最近 N 日（預設 20）
     intradayVolumeLotSize: number        // Shioaji total_volume 單位換算股數（預設 1000）
   }
+  // ── board#214: Fixed training price lookback (replaces VIX/TWII bias regime) ─
+  // Single fixed lookback across all profiles (sessions, excluding R33_FEATURE_WARMUP_SESSIONS=252).
+  // Deliberately omitted from DEFAULT_TRADING_CONFIG and from mergeConfig output unless raw KV
+  // sets a valid priceLookbackSessions, so absent/invalid KV leaves the merged config (Paper grant
+  // identity) unchanged. Callers needing the effective value use resolveMlTrainingConfig (default 1280).
+  mlTraining?: MlTrainingConfig
   alphaFramework: AlphaFrameworkConfig
+}
+
+export interface MlTrainingConfig {
+  priceLookbackSessions: number
 }
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
@@ -1137,6 +1147,13 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     // NEW-H1f: trading:config owns maxPositions; a missing value fails validation instead of taking a default.
     maxPositions: partial.position?.maxPositions,
   }
+  const resolvedMlTraining = resolveMlTrainingConfig(partial.mlTraining)
+  if (resolvedMlTraining.warnings.length > 0) {
+    console.warn(
+      '[tradingConfig] mlTraining field degraded:',
+      resolvedMlTraining.warnings.map((w) => `${w.field}: ${w.reason}`).join('; '),
+    )
+  }
   return {
     ...(partial.l4Distribution ? { l4Distribution: partial.l4Distribution } : {}),
     ...(partial.l4R2Learning ? { l4R2Learning: partial.l4R2Learning } : {}),
@@ -1160,6 +1177,7 @@ function mergeConfig(partial: Partial<any>): TradingConfig {
     risk: { ...d.risk, ...partial.risk },
     intraday: { ...d.intraday, ...partial.intraday },
     momentum: { ...d.momentum, ...partial.momentum },
+    ...(resolvedMlTraining.source === 'trading:config' ? { mlTraining: resolvedMlTraining.values } : {}),
     alphaFramework: mergeAlphaFrameworkConfig(partial.alphaFramework ?? partial.alpha_framework),
   }
 }
@@ -2400,6 +2418,90 @@ export function resolveL4UnfillableFeedbackConfig(
     }
   }
   return { values, warnings }
+}
+
+/** board#214: defaults for trading:config.mlTraining (omitted from DEFAULT_TRADING_CONFIG to preserve Paper grant identity). */
+export const ML_TRAINING_CONFIG_DEFAULTS: Readonly<MlTrainingConfig> = Object.freeze({
+  priceLookbackSessions: 1280,
+})
+
+export const ML_TRAINING_PRICE_LOOKBACK_BOUNDS = Object.freeze([252, 1600] as const)
+
+export interface MlTrainingFieldWarning {
+  field: string
+  reason: string
+}
+
+export interface MlTrainingConfigResolution {
+  values: MlTrainingConfig
+  warnings: MlTrainingFieldWarning[]
+  source: 'trading:config' | 'default'
+}
+
+const ML_TRAINING_CONFIG_KEYS = new Set<string>(['priceLookbackSessions'])
+
+/**
+ * board#214: field-level validation and resolution of trading:config.mlTraining.
+ * - Absent section or absent priceLookbackSessions -> falls back to ML_TRAINING_CONFIG_DEFAULTS (1280) without error.
+ * - Invalid section or invalid priceLookbackSessions (non-integer or outside [252, 1600]) -> degrades ONLY this field
+ *   to 1280 and records a warning, never failing validateTradingConfig or getTradingConfig.
+ * - Unknown keys -> recorded in warnings (forward-compatible).
+ */
+export function resolveMlTrainingConfig(raw: unknown): MlTrainingConfigResolution {
+  if (raw === undefined) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings: [],
+      source: 'default',
+    }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings: [{
+        field: 'mlTraining',
+        reason: `must be a plain object; degraded to default ${ML_TRAINING_CONFIG_DEFAULTS.priceLookbackSessions}`,
+      }],
+      source: 'default',
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const warnings: MlTrainingFieldWarning[] = []
+  for (const key of Object.keys(obj)) {
+    if (!ML_TRAINING_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `mlTraining.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  const rawSessions = obj.priceLookbackSessions
+  if (rawSessions === undefined) {
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings,
+      source: 'default',
+    }
+  }
+  const [minSessions, maxSessions] = ML_TRAINING_PRICE_LOOKBACK_BOUNDS
+  if (
+    typeof rawSessions !== 'number'
+    || !Number.isSafeInteger(rawSessions)
+    || rawSessions < minSessions
+    || rawSessions > maxSessions
+  ) {
+    warnings.push({
+      field: 'mlTraining.priceLookbackSessions',
+      reason: `must be an integer in [${minSessions}, ${maxSessions}]; degraded to default ${ML_TRAINING_CONFIG_DEFAULTS.priceLookbackSessions}`,
+    })
+    return {
+      values: { ...ML_TRAINING_CONFIG_DEFAULTS },
+      warnings,
+      source: 'default',
+    }
+  }
+  return {
+    values: { priceLookbackSessions: rawSessions },
+    warnings,
+    source: 'trading:config',
+  }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

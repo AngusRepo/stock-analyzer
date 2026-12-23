@@ -67,13 +67,23 @@ def test_v4_full_fit_cannot_accept_legacy_fs_consensus():
     assert build_oof_full_fit_feature_consensus(manifest)["status"] == "blocked"
 
 
-@pytest.mark.parametrize('vix,bias',[(35.,-.1),(20.,0.),(12.,.05)])
-def test_v4_prep_retains_expanded_history_in_every_regime(vix,bias):
-    from services.training_policy import TrainingPolicy
-    policy=TrainingPolicy()
-    for schema in [TIMEXER_PRICE_PROFILE_SCHEMA,TIMEXER_EXO_PROFILE_SCHEMA]:
-        assert policy.resolve_history(vix=vix,twii_bias=bias,model_profile_schema_version=schema)[1]==1280
-    assert policy.resolve_history(vix=vix,twii_bias=bias,model_profile_schema_version='active8-release-model-profiles-v3')==policy.resolve_regime(vix=vix,twii_bias=bias)
+@pytest.mark.parametrize('vix,bias', [(35., -.1), (20., 0.), (12., .05)])
+def test_v4_prep_retains_expanded_history_in_every_regime(vix, bias):
+    from services.formal_feature_contract import R33_PROFILE
+    from services.training_policy import resolve_training_lookback
+
+    all_profiles = [
+        TIMEXER_PRICE_PROFILE_SCHEMA,
+        TIMEXER_EXO_PROFILE_SCHEMA,
+        R33_PROFILE,
+        'active8-release-model-profiles-v3',
+    ]
+    # All profiles share one fixed lookback independent of VIX/TWII bias (board#214).
+    for schema in all_profiles:
+        default_res = resolve_training_lookback({}, schema)
+        assert default_res.sessions == 1280 and default_res.source == 'default'
+        kv_res = resolve_training_lookback({'mlTraining': {'priceLookbackSessions': 1000}}, schema)
+        assert kv_res.sessions == 1000 and kv_res.source == 'trading:config'
 
 
 

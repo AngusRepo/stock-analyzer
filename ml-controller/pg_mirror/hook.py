@@ -29,6 +29,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from pg_mirror import apply as pg_apply
@@ -39,6 +40,8 @@ ROUTING_KV_KEY = "db:routing:v1:learning"
 DUAL_WRITE_MODE = "dual_write_read_d1"
 D1_ONLY_MODE = "d1_only"
 D1_COMMIT_UNKNOWN_ERROR_CLASS = "d1_commit_unknown"
+D1_COMMIT_UNKNOWN_MARKER_MAX_ATTEMPTS = 1
+D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_SECONDS = 15.0
 SERVICE_ROUTING_TTL_SECONDS = 60.0
 ERROR_ROUTING_TTL_SECONDS = 5.0
 ROUTING_READ_MAX_RETRIES = 2
@@ -47,14 +50,10 @@ ROUTING_RETRY_DELAY_SECONDS = 0.05
 _IN_HOOK: ContextVar[bool] = ContextVar("pg_mirror_in_hook", default=False)
 _INSTALL_LOCK = threading.Lock()
 
-# Card #925 / SPEC Appendix 12/23 ("D1 結果不明"):
-# Keep capacity substrings aligned with `services.d1_client.D1_CAPACITY_EXHAUSTED_SUBSTRINGS`.
-_D1_CAPACITY_EXHAUSTED_SUBSTRINGS: tuple[str, ...] = (
-    "exceeded maximum db size",
-    "maximum account storage limit",
-    "sqlite_full",
-    "database or disk is full",
-)
+# Card #925 / SPEC Appendix 12/23 #1 & #2 ("D1 結果不明"):
+# Shared rule lists live in `scripts/cloudsql/d1_commit_outcome_rules.json` (single source
+# of truth shared with Worker / node-runner PR #752). Capacity substrings are imported
+# directly from `services.d1_client.D1_CAPACITY_EXHAUSTED_SUBSTRINGS` (CR S3).
 _D1_HTTP_STATUS_RE = re.compile(
     r"D1 (?:raw )?request failed: HTTP (\d{3}):(.*)",
     re.IGNORECASE | re.DOTALL,
@@ -67,41 +66,138 @@ _D1_NETWORK_OR_RETRY_RE = re.compile(
     r"D1 (?:raw )?request failed:\s*(?:network error:|exhausted retries)",
     re.IGNORECASE,
 )
-_D1_PREFLIGHT_PREFIXES: tuple[str, ...] = (
+
+_FALLBACK_UNKNOWN_SUBSTRINGS: tuple[str, ...] = (
+    "d1 db is overloaded",
+    "requests queued for too long",
+    "sqlite_busy",
+    "sqlite_locked",
+    "sqlite_ioerr",
+    "sqlite_protocol",
+    "database is locked",
+    "database table is locked",
+    "exceeded timeout",
+    "connection lost",
+    "was reset",
+    "to be reset",
+    "d1 db reset",
+    "db reset",
+    "transient issue",
+    "exceeded its cpu time limit",
+    "exceeded its memory limit",
+    "timed out",
+    "request timeout",
+    "gateway timeout",
+    "read timeout",
+    "connect timeout",
+    "internal server error",
+    "internal error",
+    "network error",
+    "exhausted retries",
+    "socket hang up",
+    "econnreset",
+    "etimedout",
+    "fetch failed",
+)
+_FALLBACK_UNKNOWN_D1_ERROR_CODES: tuple[int, ...] = (7429, 7403)
+_FALLBACK_PREFLIGHT_PREFIXES: tuple[str, ...] = (
     "missing env vars for d1 client:",
     "d1 request failed: httpx not installed",
     "d1 raw request failed: httpx not installed",
 )
-_D1_AMBIGUOUS_OR_OVERLOAD_RE = re.compile(
-    r"(?:"
-    r"d1 db is overloaded"
-    r"|requests queued for too long"
-    r"|sqlite_(?:busy|locked|ioerr|protocol)"
-    r"|\btimed\s+out\b"
-    r"|\b(?:request|gateway|read|connect)\s+timeout\b"
-    r"|['\"]?code['\"]?\s*[:=]\s*(?:7429|7403)\b"
-    r"|internal\s+(?:server\s+)?error"
-    r")",
-    re.IGNORECASE,
+_FALLBACK_DEFINITE_HTTP_STATUSES: frozenset[int] = frozenset({401, 403, 404, 413})
+_FALLBACK_DEFINITE_SQL_SUBSTRINGS: tuple[str, ...] = (
+    "sqlite_constraint",
+    "sqlite_mismatch",
+    "sqlite_range",
+    "sqlite_toobig",
+    "sqlite_readonly",
+    "sqlite_abort",
+    "sqlite_schema",
+    "d1_type_error",
+    "syntax error",
+    "no such table",
+    "no such column",
+    "no such function",
+    "no such index",
+    "no such trigger",
+    "has no column named",
+    "values were supplied",
+    "constraint failed",
+    "unique constraint",
+    "not null constraint",
+    "foreign key constraint",
+    "check constraint",
+    "datatype mismatch",
+    "too many sql variables",
+    "too many columns",
+    "like or glob pattern",
+    "wrong number of arguments",
+    "duplicate column name",
 )
-_D1_DEFINITE_SQL_ERROR_RE = re.compile(
-    r"(?:"
-    r"(?:['\"]?code['\"]?\s*[:=]\s*7500\b)"
-    r"|sqlite_(?:constraint|error|mismatch|range|toobig|readonly|abort|schema)"
-    r"|d1_(?:type_error|column_notfound)"
-    r"|syntax error"
-    r"|no such (?:table|column|function|index|trigger)"
-    r"|has no column named"
-    r"|constraint failed"
-    r"|(?:unique|not null|foreign key|check) constraint"
-    r"|datatype mismatch"
-    r"|too many (?:sql variables|columns)"
-    r"|like or glob pattern"
-    r"|values for \d+ columns"
-    r")",
-    re.IGNORECASE,
-)
-_DEFINITE_NO_COMMIT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 422})
+
+
+def _load_d1_capacity_substrings() -> tuple[str, ...]:
+    """Share canonical capacity substrings directly from `services.d1_client` (CR S3)."""
+    try:
+        from services.d1_client import D1_CAPACITY_EXHAUSTED_SUBSTRINGS
+
+        return tuple(str(s).lower() for s in D1_CAPACITY_EXHAUSTED_SUBSTRINGS)
+    except Exception:
+        return (
+            "exceeded maximum db size",
+            "maximum account storage limit",
+            "sqlite_full",
+            "database or disk is full",
+        )
+
+
+@functools.lru_cache(maxsize=1)
+def load_d1_commit_outcome_rules() -> dict[str, Any]:
+    """Load canonical D1 commit-outcome rules from `scripts/cloudsql/d1_commit_outcome_rules.json`."""
+    here = Path(__file__).resolve()
+    candidates = (
+        here.parents[2] / "scripts" / "cloudsql" / "d1_commit_outcome_rules.json",
+        here.parents[1] / "scripts" / "cloudsql" / "d1_commit_outcome_rules.json",
+        Path("/app/scripts/cloudsql/d1_commit_outcome_rules.json"),
+    )
+    raw: dict[str, Any] = {}
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                loaded = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw = loaded
+                    break
+            except Exception:
+                continue
+
+    unknown_substrings = tuple(
+        str(s).lower() for s in (raw.get("unknown_substrings") or _FALLBACK_UNKNOWN_SUBSTRINGS)
+    )
+    unknown_codes = tuple(
+        int(c) for c in (raw.get("unknown_d1_error_codes") or _FALLBACK_UNKNOWN_D1_ERROR_CODES)
+    )
+    preflight_prefixes = tuple(
+        str(s).lower() for s in (raw.get("preflight_prefixes") or _FALLBACK_PREFLIGHT_PREFIXES)
+    )
+    definite_http_statuses = frozenset(
+        int(c) for c in (raw.get("definite_http_statuses") or _FALLBACK_DEFINITE_HTTP_STATUSES)
+    )
+    definite_sql_substrings = tuple(
+        str(s).lower() for s in (raw.get("definite_sql_substrings") or _FALLBACK_DEFINITE_SQL_SUBSTRINGS)
+    )
+    code_alt = "|".join(str(c) for c in unknown_codes) if unknown_codes else "7429|7403"
+    unknown_code_re = re.compile(rf"['\"]?code['\"]?\s*[:=]\s*(?:{code_alt})\b", re.IGNORECASE)
+    return {
+        "unknown_substrings": unknown_substrings,
+        "unknown_d1_error_codes": unknown_codes,
+        "unknown_code_re": unknown_code_re,
+        "capacity_substrings": _load_d1_capacity_substrings(),
+        "preflight_prefixes": preflight_prefixes,
+        "definite_http_statuses": definite_http_statuses,
+        "definite_sql_substrings": definite_sql_substrings,
+    }
 
 
 @dataclass(frozen=True)
@@ -145,13 +241,13 @@ class _RoutingState:
         self._expires_at = 0.0
         self._warned_invalid = False
 
-    def _read_strict(self) -> Any:
+    def _read_strict(self, *, timeout: float = 5.0) -> Any:
         """Return parsed JSON dict, None if key absent (404), or raise on transport/HTTP/JSON error."""
         if self._provider is not None:
             return self._provider()
         from services import kv_client
 
-        raw = kv_client.get(ROUTING_KV_KEY, timeout=5.0, strict=True)
+        raw = kv_client.get(ROUTING_KV_KEY, timeout=max(0.1, float(timeout)), strict=True)
         if raw is None:
             return None
         try:
@@ -159,7 +255,12 @@ class _RoutingState:
         except (ValueError, TypeError) as exc:
             raise RuntimeError("kv_read_json_invalid") from exc
 
-    def current_mode(self) -> tuple[str, bool]:
+    def current_mode(
+        self,
+        *,
+        max_attempts_override: int | None = None,
+        deadline: float | None = None,
+    ) -> tuple[str, bool]:
         """Return `(mode, read_failed)`.
 
         `read_failed` is True ONLY when a fresh KV lookup failed after retries
@@ -179,14 +280,30 @@ class _RoutingState:
         # Network I/O strictly OUTSIDE lock (CR Suggestion 1)
         last_error: Exception | None = None
         raw: Any = None
-        for attempt in range(self._max_retries + 1):
+        total_attempts = (
+            max(1, int(max_attempts_override))
+            if max_attempts_override is not None
+            else (self._max_retries + 1)
+        )
+        attempts_made = 0
+        for attempt in range(total_attempts):
+            attempt_timeout = 5.0
+            if deadline is not None:
+                remaining = deadline - self._clock()
+                if remaining <= 0.1:
+                    last_error = TimeoutError("routing_kv_budget_exhausted")
+                    break
+                attempt_timeout = min(5.0, remaining)
+            attempts_made += 1
             try:
-                raw = self._read_strict()
+                raw = self._read_strict(timeout=attempt_timeout)
                 last_error = None
                 break
             except Exception as exc:
                 last_error = exc
-                if attempt < self._max_retries and self._retry_delay_seconds > 0.0:
+                if attempt + 1 < total_attempts and self._retry_delay_seconds > 0.0:
+                    if deadline is not None and (deadline - self._clock()) <= self._retry_delay_seconds:
+                        break
                     self._sleep_fn(self._retry_delay_seconds)
 
         now_after = self._clock()
@@ -198,7 +315,7 @@ class _RoutingState:
             logger.error(
                 "[pg_mirror] routing_kv_read_failed key=%s attempts=%d error_type=%s",
                 ROUTING_KV_KEY,
-                self._max_retries + 1,
+                attempts_made,
                 type(last_error).__name__,
             )
             return D1_ONLY_MODE, True
@@ -243,40 +360,105 @@ class _HookRuntime:
 _ACTIVE_HOOK: _HookRuntime | None = None
 
 
-def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+def _iter_explicit_cause_chain(exc: BaseException) -> list[BaseException]:
+    """Walk ONLY `exc` and explicit `exc.__cause__` (NEVER implicit `exc.__context__`).
+
+    CR r1 F2: walking `__context__` allows an unrelated earlier capacity exception
+    in the same `except` block to misclassify a subsequent HTTP 503 as definite no-commit.
+    """
     chain: list[BaseException] = []
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         chain.append(cur)
         seen.add(id(cur))
-        cur = cur.__cause__ or cur.__context__
+        cur = cur.__cause__
     return chain
 
 
+def classify_d1_error_message(
+    *,
+    message: str,
+    http_status: int | None = None,
+    prior_attempt_unknown: bool = False,
+) -> bool:
+    """Classify a D1 write error message/status using the shared JSON rule table.
+
+    Returns True when commit outcome is UNKNOWN (emit `d1_commit_unknown` marker),
+    False ONLY when D1 definitely did NOT commit (SPEC Appendix 12/23 #1 & #2).
+
+    Fixed order (SPEC Appendix 12/23 #2 rule 7):
+      1) `prior_attempt_unknown` -> True
+      2) `unknown_substrings` / `unknown_d1_error_codes` -> True
+      3) `capacity_substrings` -> False (even on HTTP 500)
+      4) `preflight_prefixes` -> False
+      5) `http_status` rules:
+           - in `definite_http_statuses` ({401, 403, 404, 413}) -> False
+           - == 400 -> False ONLY if `definite_sql_substrings` matches; else True
+           - any other non-200 status (408, 429, 5xx, ...) -> True
+      6) `definite_sql_substrings` (for status None or 200) -> False
+      7) Default -> True
+    """
+    if prior_attempt_unknown:
+        return True
+
+    rules = load_d1_commit_outcome_rules()
+    text = message or ""
+    lowered = text.lower()
+    stripped_lower = lowered.strip()
+
+    # Unknown list ALWAYS checked BEFORE definite SQL / capacity / HTTP status (SPEC 補二 #7).
+    if any(sub in lowered for sub in rules["unknown_substrings"]):
+        return True
+    if rules["unknown_code_re"].search(text):
+        return True
+
+    # Explicit D1 storage capacity exhaustion (even wrapped in HTTP 500) -> definite no-commit.
+    if any(sub in lowered for sub in rules["capacity_substrings"]):
+        return False
+
+    # Local pre-flight errors before any HTTP request left the process -> definite no-commit.
+    if any(stripped_lower.startswith(prefix) for prefix in rules["preflight_prefixes"]):
+        return False
+
+    def _has_concrete_sql_error() -> bool:
+        return any(sub in lowered for sub in rules["definite_sql_substrings"])
+
+    if http_status is not None:
+        if http_status in rules["definite_http_statuses"]:
+            return False
+        if http_status == 400:
+            return not _has_concrete_sql_error()
+        if http_status != 200:
+            return True
+
+    if _has_concrete_sql_error():
+        return False
+
+    return True
+
+
 def is_d1_commit_outcome_unknown(exc: BaseException) -> bool:
-    """Classify whether a D1 write exception has an unknown commit outcome (Card #925 / SPEC 12/23).
+    """Classify whether a D1 write exception has an unknown commit outcome (Card #925 / SPEC 12/23 #1 & #2).
 
-    Returns False ONLY when D1 definitely did NOT commit:
-      - Explicit D1/SQLite storage capacity exhaustion (even if wrapped in HTTP 500)
-      - Pre-flight local client errors (missing env vars / httpx missing before HTTP send)
-      - Explicit D1 HTTP 4xx rejection (excluding 408 timeout & 429 overload) without
-        overload/timeout indicators
-      - Explicit D1 SQL error (HTTP 200 `success: false` with SQL code 7500 / SQLite
-        constraint/syntax error, or direct SQLite SQL error without busy/locked/overload)
-
-    Returns True (fail-safe: record `table_dirty` with `error_class=d1_commit_unknown`)
-    for transport/network/timeout errors, HTTP 5xx (non-capacity), HTTP 408/429,
-    unparseable JSON responses, overload errors, and any unrecognized error (SPEC rule #3).
+    Checks ONLY `exc` and explicit `exc.__cause__` (never implicit `exc.__context__`).
+    `d1_prior_attempt_unknown=True` (set by `d1_client._post` / `_post_raw` when an earlier
+    retried attempt had an unknown commit outcome) always takes precedence (CR r1 F1).
     """
     try:
         import httpx as _httpx  # type: ignore[import-not-found]
     except Exception:
         _httpx = None
 
-    chain = _iter_exception_chain(exc)
+    chain = _iter_explicit_cause_chain(exc)
+    rules = load_d1_commit_outcome_rules()
 
-    # 1. Explicit transport / timeout / JSON parse exceptions are always unknown outcome.
+    # 1. CR r1 F1: Any prior retried attempt with unknown commit outcome wins unconditionally.
+    for item in chain:
+        if getattr(item, "d1_prior_attempt_unknown", False) is True:
+            return True
+
+    # 2. Explicit transport / timeout / JSON parse exceptions are always unknown outcome.
     for item in chain:
         if isinstance(item, (TimeoutError, ConnectionError, OSError, json.JSONDecodeError)):
             return True
@@ -285,54 +467,36 @@ def is_d1_commit_outcome_unknown(exc: BaseException) -> bool:
         if _D1_NETWORK_OR_RETRY_RE.search(str(item)):
             return True
 
-    # 2. Explicit D1 storage capacity exhaustion (even on HTTP 500) -> definitely NOT committed.
+    # 3. SPEC 補二 #7: Unknown substrings / codes across the entire explicit cause chain win first.
     for item in chain:
-        lowered = str(item).lower()
-        if any(sub in lowered for sub in _D1_CAPACITY_EXHAUSTED_SUBSTRINGS):
-            return False
+        msg = str(item)
+        lowered = msg.lower()
+        if any(sub in lowered for sub in rules["unknown_substrings"]):
+            return True
+        if rules["unknown_code_re"].search(msg):
+            return True
 
-    # 3. Local pre-flight errors before any HTTP request was sent -> definitely NOT committed.
-    for item in chain:
-        if isinstance(item, RuntimeError):
-            lowered = str(item).lower()
-            if any(lowered.startswith(prefix) for prefix in _D1_PREFLIGHT_PREFIXES):
-                return False
-
-    # 4. Explicit HTTP status response from D1 REST API.
+    # 4. Evaluate structured HTTP / D1 unsuccessful / direct messages against shared rule table.
     for item in chain:
         msg = str(item)
         m_http = _D1_HTTP_STATUS_RE.search(msg)
         if m_http:
-            status_code = int(m_http.group(1))
-            detail = m_http.group(2)
-            if status_code in _DEFINITE_NO_COMMIT_HTTP_STATUSES:
-                if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(detail):
-                    return True
-                return False
-            # HTTP 408, 429, 5xx (non-capacity), etc. -> unknown outcome.
-            return True
-
-    # 5. Explicit HTTP 200 `success: false` payload from D1 REST API.
-    for item in chain:
-        msg = str(item)
+            return classify_d1_error_message(
+                message=m_http.group(2),
+                http_status=int(m_http.group(1)),
+                prior_attempt_unknown=False,
+            )
         m_unsuc = _D1_UNSUCCESSFUL_RE.search(msg)
         if m_unsuc:
-            detail = m_unsuc.group(1)
-            if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(detail):
-                return True
-            if _D1_DEFINITE_SQL_ERROR_RE.search(detail):
-                return False
-            return True
-
-    # 6. Direct SQLite/D1 SQL error without HTTP wrapper (e.g. test stubs / direct driver).
-    for item in chain:
-        msg = str(item)
-        if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(msg):
-            return True
-        if _D1_DEFINITE_SQL_ERROR_RE.search(msg):
+            return classify_d1_error_message(
+                message=m_unsuc.group(1),
+                http_status=200,
+                prior_attempt_unknown=False,
+            )
+        if not classify_d1_error_message(message=msg, http_status=None, prior_attempt_unknown=False):
             return False
 
-    # 7. SPEC Appendix 12/23 rule #3: when uncertain, treat as unknown outcome.
+    # 5. SPEC Appendix 12/23 rule #3: when uncertain, treat as unknown outcome.
     return True
 
 
@@ -384,12 +548,35 @@ def _record_d1_commit_unknown_marker(
     """SPEC Appendix 12/23 (Card #925): write `table_dirty` (`error_class=d1_commit_unknown`)
     before rethrowing an unknown-outcome D1 learning write error under dual-write.
 
-    NEVER raises and NEVER masks the original D1 exception; logs S-F-safe ERROR on failure.
+    SPEC Appendix 12/23 #2 rule 4 (CR S1): single 15s total budget across KV check and
+    at-most-1-attempt ops D1 marker write. NEVER raises and NEVER masks the original D1
+    exception; logs S-F-safe ERROR on failure.
     """
     try:
-        mode, read_failed = runtime.routing.current_mode()
+        clock = runtime.routing._clock
+        deadline = clock() + D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_SECONDS
+        mode, read_failed = runtime.routing.current_mode(
+            max_attempts_override=D1_COMMIT_UNKNOWN_MARKER_MAX_ATTEMPTS,
+            deadline=deadline,
+        )
+        remaining = deadline - clock()
         if read_failed:
-            writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+            if remaining <= 0.1:
+                logger.error(
+                    "[pg_mirror] d1_commit_unknown_marker_budget_exhausted source=%s reason=routing_kv_read_failed error_type=%s",
+                    runtime.source,
+                    type(exc).__name__,
+                )
+                return
+            if runtime.outbox_writer is not None:
+                writer = runtime.outbox_writer
+            else:
+                bounded_timeout = min(D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_SECONDS, remaining)
+                writer = lambda **kw: pg_apply.write_outbox_entry(  # noqa: E731
+                    timeout=bounded_timeout,
+                    max_attempts=D1_COMMIT_UNKNOWN_MARKER_MAX_ATTEMPTS,
+                    **kw,
+                )
             _write_unmirrored_marker(
                 writer=writer,
                 source=runtime.source,
@@ -401,6 +588,13 @@ def _record_d1_commit_unknown_marker(
             )
             return
         if mode != DUAL_WRITE_MODE:
+            return
+        if remaining <= 0.1:
+            logger.error(
+                "[pg_mirror] d1_commit_unknown_marker_budget_exhausted source=%s error_type=%s",
+                runtime.source,
+                type(exc).__name__,
+            )
             return
 
         real_tables = pg_apply.resolve_real_learning_tables(
@@ -421,20 +615,34 @@ def _record_d1_commit_unknown_marker(
             return
 
         flush_id = f"d1-unknown-{uuid.uuid4().hex}"
-        writer = runtime.outbox_writer or pg_apply.write_outbox_entry
         token = _IN_HOOK.set(True)
         try:
-            ok = bool(
-                writer(
-                    flush_id=flush_id,
-                    source=runtime.source,
-                    kind="table_dirty",
-                    tables=real_tables,
-                    entry_count=entry_count,
-                    error_class=D1_COMMIT_UNKNOWN_ERROR_CLASS,
-                    payload=None,
+            if runtime.outbox_writer is not None:
+                ok = bool(
+                    runtime.outbox_writer(
+                        flush_id=flush_id,
+                        source=runtime.source,
+                        kind="table_dirty",
+                        tables=real_tables,
+                        entry_count=entry_count,
+                        error_class=D1_COMMIT_UNKNOWN_ERROR_CLASS,
+                        payload=None,
+                    )
                 )
-            )
+            else:
+                ok = bool(
+                    pg_apply.write_outbox_entry(
+                        flush_id=flush_id,
+                        source=runtime.source,
+                        kind="table_dirty",
+                        tables=real_tables,
+                        entry_count=entry_count,
+                        error_class=D1_COMMIT_UNKNOWN_ERROR_CLASS,
+                        payload=None,
+                        timeout=min(D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_SECONDS, remaining),
+                        max_attempts=D1_COMMIT_UNKNOWN_MARKER_MAX_ATTEMPTS,
+                    )
+                )
         finally:
             _IN_HOOK.reset(token)
 
@@ -802,9 +1010,17 @@ def install(
         )
 
         @functools.wraps(base_post)
-        def wrapped_post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
+        def wrapped_post(
+            body: dict,
+            timeout: float = 60.0,
+            database_id: str | None = None,
+            max_attempts: int | None = None,
+        ) -> dict:
+            kwargs: dict[str, Any] = {"timeout": timeout, "database_id": database_id}
+            if max_attempts is not None:
+                kwargs["max_attempts"] = max_attempts
             try:
-                data = base_post(body, timeout=timeout, database_id=database_id)
+                data = base_post(body, **kwargs)
             except Exception as exc:
                 if not _IN_HOOK.get():
                     try:

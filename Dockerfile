@@ -31,7 +31,8 @@ RUN python -c "import numpy; import pyarrow; from finlab import data; import pan
 
 # Worker screener job runtime. The Cloud Run Job compiles and runs the same
 # TypeScript screener code with D1/KV REST adapters instead of Worker bindings.
-RUN mkdir -p /app/worker /app/schemas /app/infra
+RUN mkdir -p /app/worker /app/schemas /app/infra /app/scripts/cloudsql
+COPY scripts/cloudsql/d1_commit_outcome_rules.json /app/scripts/cloudsql/d1_commit_outcome_rules.json
 COPY schemas/expected-return-contracts-v1.json /app/schemas/expected-return-contracts-v1.json
 # ROSTER-PREP-60 owner: the screener (worker-dist) and controller services read the same file.
 COPY schemas/price-history-eligibility-v1.json /app/schemas/price-history-eligibility-v1.json

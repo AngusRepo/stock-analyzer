@@ -1065,8 +1065,19 @@ def _split_utf8_parts(text: str, max_bytes: int = OUTBOX_MAX_PART_BYTES) -> list
     return parts
 
 
-def _ops_d1_post(sql: str, params: list[Any], *, env: Mapping[str, str] | None = None) -> None:
-    """Write directly to ops D1 without recursing into the learning hook."""
+def _ops_d1_post(
+    sql: str,
+    params: list[Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 15.0,
+    max_attempts: int | None = 1,
+) -> None:
+    """Write directly to ops D1 without recursing into the learning hook.
+
+    SPEC Appendix 12/23 #4 (S1): marker/outbox writes attempt AT MOST ONCE and are
+    bounded to <= 15s so a failing D1/ops API never adds retry minutes to caller paths.
+    """
     source = os.environ if env is None else env
     ops_db_id = (source.get("CF_D1_OPS_DB_ID") or "").strip()
     if not ops_db_id:
@@ -1074,7 +1085,20 @@ def _ops_d1_post(sql: str, params: list[Any], *, env: Mapping[str, str] | None =
     from services import d1_client
 
     raw_post = getattr(d1_client._post, "__wrapped__", d1_client._post)
-    raw_post({"sql": sql, "params": params}, timeout=15.0, database_id=ops_db_id)
+    effective_timeout = max(0.1, min(float(timeout), 15.0))
+    if max_attempts is not None:
+        try:
+            raw_post(
+                {"sql": sql, "params": params},
+                timeout=effective_timeout,
+                database_id=ops_db_id,
+                max_attempts=max(1, int(max_attempts)),
+            )
+            return
+        except TypeError:
+            # Test stub `_post` without `max_attempts` parameter.
+            pass
+    raw_post({"sql": sql, "params": params}, timeout=effective_timeout, database_id=ops_db_id)
 
 
 def write_outbox_entry(
@@ -1089,6 +1113,8 @@ def write_outbox_entry(
     keys: Sequence[dict[str, Any]] | None = None,
     env: Mapping[str, str] | None = None,
     d1_post: Callable[[str, list[Any]], Any] | None = None,
+    timeout: float | None = None,
+    max_attempts: int | None = None,
 ) -> bool:
     """Persist an outbox record to ops D1 per SPEC §3.6 (with `payload_mac` for payloads).
 
@@ -1126,7 +1152,17 @@ def write_outbox_entry(
 
     created_at = utc_now_text()
     tables_json = json.dumps(dedup_tables, separators=(",", ":"), ensure_ascii=False)
-    poster = d1_post if d1_post is not None else (lambda s, p: _ops_d1_post(s, p, env=env))
+    if d1_post is not None:
+        poster = d1_post
+    elif timeout is not None or max_attempts is not None:
+        post_kwargs: dict[str, Any] = {"env": env}
+        if timeout is not None:
+            post_kwargs["timeout"] = timeout
+        if max_attempts is not None:
+            post_kwargs["max_attempts"] = max_attempts
+        poster = lambda s, p: _ops_d1_post(s, p, **post_kwargs)  # noqa: E731
+    else:
+        poster = lambda s, p: _ops_d1_post(s, p, env=env)  # noqa: E731
 
     try:
         poster(

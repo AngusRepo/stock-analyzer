@@ -74,28 +74,29 @@ def test_risk_params_objective_uses_injected_drawdown_halt():
 
 
 @pytest.mark.parametrize(
-    "bad_config",
+    "bad_portfolio",
     [
+        None,
         {},
-        {"circuit": {}},
-        {"circuit": {"drawdownHalt": None}},
-        {"circuit": {"drawdownHalt": 0}},
-        {"circuit": {"drawdownHalt": 1.0}},
-        {"circuit": {"drawdownHalt": -0.05}},
-        {"circuit": {"drawdownHalt": float("nan")}},
-        {"circuit": {"drawdownHalt": True}},
-        {"circuit": {"drawdownHalt": "0.15"}},
+        {"drawdownHalt": None},
+        {"drawdownHalt": 0},
+        {"drawdownHalt": 1.0},
+        {"drawdownHalt": -0.05},
+        {"drawdownHalt": float("nan")},
+        {"drawdownHalt": True},
+        {"drawdownHalt": "0.15"},
     ],
 )
-def test_run_risk_params_fails_closed_when_owner_drawdown_halt_unavailable(monkeypatch, bad_config):
+def test_run_risk_params_fails_closed_when_owner_drawdown_halt_unavailable(monkeypatch, bad_portfolio):
     from routers import optuna
     from services import kv_client, trading_config_loader
 
-    monkeypatch.setattr(kv_client, "get_json", lambda key, default=None, timeout=30.0, strict=False: None)
+    risk_cfg = None if bad_portfolio is None else {"portfolio": bad_portfolio}
+    monkeypatch.setattr(kv_client, "get_json", lambda key, default=None, timeout=30.0, strict=False: risk_cfg)
     monkeypatch.setattr(
         trading_config_loader,
         "load_merged_trading_config_with_contract",
-        lambda: SimpleNamespace(config=bad_config, contract=SimpleNamespace(degraded=False)),
+        lambda: SimpleNamespace(config={"circuit": {"drawdownScaleStart": 0.03}}, contract=SimpleNamespace(degraded=False)),
     )
     pnl_called = False
 
@@ -114,10 +115,10 @@ def test_run_risk_params_fails_closed_when_owner_drawdown_halt_unavailable(monke
     assert pnl_called is False
 
 
-def test_run_risk_params_forwards_live_drawdown_halt_from_trading_config(monkeypatch):
+def test_run_risk_params_rejects_retired_trading_config_drawdown_halt(monkeypatch):
+    """board#688 Phase 3: trading:config-only transition state is rejected with 409."""
     from routers import optuna
     from services import kv_client, trading_config_loader
-    import optuna_risk_params  # type: ignore
 
     monkeypatch.setattr(kv_client, "get_json", lambda key, default=None, timeout=30.0, strict=False: {"portfolio": {}})
     monkeypatch.setattr(
@@ -125,6 +126,41 @@ def test_run_risk_params_forwards_live_drawdown_halt_from_trading_config(monkeyp
         "load_merged_trading_config_with_contract",
         lambda: SimpleNamespace(
             config={"circuit": {"drawdownHalt": 0.15, "maxPositionPct": 0.08}},
+            contract=SimpleNamespace(degraded=False),
+        ),
+    )
+    pnl_called = False
+
+    def _boom_load_daily_pnl(*args, **kwargs):
+        nonlocal pnl_called
+        pnl_called = True
+        raise AssertionError("_load_daily_pnl must not be called on retired circuit.drawdownHalt")
+
+    monkeypatch.setattr(optuna, "_load_daily_pnl", _boom_load_daily_pnl)
+
+    with pytest.raises(HTTPException) as exc:
+        optuna.run_risk_params(optuna.OptunaReq(push_kv=False, dry_run=True))
+
+    assert exc.value.status_code == 409
+    assert "drawdown_halt_owner_conflict:trading_config_present" in str(exc.value.detail)
+    assert pnl_called is False
+
+
+def test_run_risk_params_forwards_live_drawdown_halt_from_risk_config(monkeypatch):
+    from routers import optuna
+    from services import kv_client, trading_config_loader
+    import optuna_risk_params  # type: ignore
+
+    monkeypatch.setattr(
+        kv_client,
+        "get_json",
+        lambda key, default=None, timeout=30.0, strict=False: {"portfolio": {"drawdownHalt": 0.15}},
+    )
+    monkeypatch.setattr(
+        trading_config_loader,
+        "load_merged_trading_config_with_contract",
+        lambda: SimpleNamespace(
+            config={"circuit": {"drawdownScaleStart": 0.03, "maxPositionPct": 0.08}},
             contract=SimpleNamespace(degraded=False),
         ),
     )
@@ -147,6 +183,6 @@ def test_run_risk_params_forwards_live_drawdown_halt_from_trading_config(monkeyp
     assert captured == {"len": 40, "drawdown_halt": 0.15}
     assert resp["status"] == "completed"
     assert resp["source"] == "risk_params"
-    assert resp["drawdown_halt_source"] == "trading:config.circuit.drawdownHalt"
+    assert resp["drawdown_halt_source"] == "trading:risk_config.portfolio.drawdownHalt"
     assert "drawdown_halt" not in resp["best_params"]
     assert "max_position_pct" not in resp["best_params"]

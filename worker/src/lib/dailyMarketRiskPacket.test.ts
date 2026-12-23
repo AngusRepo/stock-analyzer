@@ -9,19 +9,26 @@ import { buildDailyMarketRiskPacket, riskPacketChecksum } from './dailyMarketRis
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 import { DEFAULT_RISK_CONFIG } from './riskConfig'
 import { KV_OWNED_PORTFOLIO_FIXTURE } from './riskConfig.testSupport'
+import { buildChampionTradingConfig, validateTradingConfig } from './tradingConfig'
 // 2026-10-07 canonical inputs and the trading:config / trading:risk_config readback of that day,
 // copied from the dynamic-risk P9 audit so the test runs on any machine and on CI.
 const fixtures=new URL('../../test-fixtures/daily-market-risk/',import.meta.url)
 const raw=JSON.parse(fs.readFileSync(new URL('risk-canonical-inputs.json',fixtures),'utf8'))
 const policy=JSON.parse(fs.readFileSync(new URL('policy-source-readback.json',fixtures),'utf8'))
+// board#688 Phase 3: the immutable 2026-10-07 historical readback still carries retired circuit.drawdownHalt,
+// so validating it unmodified MUST be rejected in Phase 3 before lifting it to the current schema.
+assert.ok(
+  validateTradingConfig(buildChampionTradingConfig(policy['trading:config'])).some(e => e.includes('circuit.drawdownHalt is retired')),
+  'historical 2026-10-07 fixture with circuit.drawdownHalt must be rejected in Phase 3',
+)
 // The 10/07 readback predates the KV swing exit fields (the ORL exit then kept -8%/20 in code);
 // the Worker now requires them in every mode.
 policy['trading:config']=withR33LossGuard(withSwingExit(policy['trading:config']))
-// The 10/07 readback also predates the #256 KV-owned portfolio fields (board#736: no program default), which
-// prod KV holds since 12/16 with these values.
+// The 10/07 readback also predates the #256/#687 KV-owned portfolio fields (board#736/board#688: no program default),
+// which prod KV holds since 12/16 with these values.
 policy['trading:risk_config']={...policy['trading:risk_config'],portfolio:{...policy['trading:risk_config'].portfolio,...structuredClone(KV_OWNED_PORTFOLIO_FIXTURE)}}
-// The 10-07 readback predates policy v2. NEW-H1f retires v1, so lift it to v2 with the same allocator values
-// (the v1 packet read them from alphaFramework.allocation and its code defaults) and the circuit scales v2 requires.
+// The 10-07 readback predates policy v2 and Phase 3 owner retirement (NEW-H1f, board#688): lift it to v2 with
+// 3-key circuit.positionScales (no lossStreak) and remove retired circuit.drawdownHalt (owned by trading:risk_config).
 {const tc=policy['trading:config'],old=tc.l4Distribution.constraints
  tc.l4Distribution={...tc.l4Distribution,policy_schema:'l4-distribution-policy-v2',
   constraints:{risk_aversion:old.risk_aversion,alpha_strength:old.alpha_strength,turnover_penalty:old.turnover_penalty,l2_penalty:old.l2_penalty,
@@ -30,7 +37,8 @@ policy['trading:risk_config']={...policy['trading:risk_config'],portfolio:{...po
    return_history_lookback_sessions:252,cost_objective:'entry_round_trip_v1'},
   opb:{schema_version:'l4-opb-relative-arms-v2',enabled:true,reward_window_observations:60,reward_half_life_observations:20,arms:[{id:'base'}]}}
  delete tc.position.maxPctOfPortfolio
- tc.circuit.positionScales={highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7},lossStreak:.5}}
+ delete tc.circuit.drawdownHalt
+ tc.circuit.positionScales={highVol:.5,severeHighVol:.5,momentumZone:{RED:.3,YELLOW:.7}}}
 raw.breadth[0].bull_alignment_pct=60
 raw.breadth[0].advance_ratio=.6
 const patchedState=JSON.parse(raw.hmm[0].state_json)

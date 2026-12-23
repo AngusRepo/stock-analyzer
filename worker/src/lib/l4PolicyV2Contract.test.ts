@@ -40,21 +40,18 @@ async function run(): Promise<void> {
   // A new baseline moves the scaled caps with it.
   const wider = await checkP3MarketRisk(risk('orange'), config(0.12, SCALES), deps(0.12))
   assert.equal(wider!.maxPositionPct, 0.06)
-  // Three-key positionScales (and transition 4-key with ignored lossStreak) validate identically and strip lossStreak.
+  // Three-key positionScales validates cleanly; retired lossStreak key is rejected in Phase 3 (board#688).
   assert.deepEqual(circuitPositionScales({ positionScales: SCALES }), SCALES)
-  assert.deepEqual(circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }), SCALES)
-  assert.equal('lossStreak' in (circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }) as any), false)
+  assert.throws(() => circuitPositionScales({ positionScales: SCALES_WITH_TRANSITION }), /circuit_position_scales_invalid/)
   assert.equal(circuitPositionScales({}), null)
   for (const level of ['orange', 'red']) {
-    assert.equal(
-      (await checkP3MarketRisk(risk(level), config(0.08, SCALES), deps(0.08)))!.maxPositionPct,
-      (await checkP3MarketRisk(risk(level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)))!.maxPositionPct,
-      `P3 3-key vs 4-key ${level}`,
+    await assert.rejects(
+      () => checkP3MarketRisk(risk(level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)),
+      /circuit_position_scales_invalid/,
     )
-    assert.equal(
-      (await checkP4Breadth(risk('green', level), config(0.08, SCALES), deps(0.08)))!.maxPositionPct,
-      (await checkP4Breadth(risk('green', level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)))!.maxPositionPct,
-      `P4 3-key vs 4-key ${level}`,
+    await assert.rejects(
+      () => checkP4Breadth(risk('green', level), config(0.08, SCALES_WITH_TRANSITION as any), deps(0.08)),
+      /circuit_position_scales_invalid/,
     )
   }
   const mockMarketDb = {
@@ -65,11 +62,12 @@ async function run(): Promise<void> {
     }),
   } as unknown as D1Database
   const p6Three = await checkP6Momentum(mockMarketDb, deps(0.08), config(0.08, SCALES).circuit)
-  const p6Four = await checkP6Momentum(mockMarketDb, deps(0.08), config(0.08, SCALES_WITH_TRANSITION as any).circuit)
   assert.equal(p6Three?.halt, false)
   assert.ok(Math.abs((p6Three?.maxPositionPct ?? 0) - 0.08 * 0.3) < 1e-12)
-  assert.equal(p6Three?.maxPositionPct, p6Four?.maxPositionPct, 'P6 3-key vs 4-key')
-  for (const bad of [{ ...SCALES, lossStreak: 0 }, { ...SCALES, highVol: 1.2 }, { ...SCALES, extra: 1 },
+  const p6Four = await checkP6Momentum(mockMarketDb, deps(0.08), config(0.08, SCALES_WITH_TRANSITION as any).circuit)
+  assert.equal(p6Four?.halt, true, 'P6 must fail closed on retired lossStreak')
+  assert.match(p6Four?.reason ?? '', /circuit_position_scales_invalid/)
+  for (const bad of [SCALES_WITH_TRANSITION, { ...SCALES, lossStreak: 0 }, { ...SCALES, highVol: 1.2 }, { ...SCALES, extra: 1 },
     { ...SCALES, momentumZone: { RED: 0.3 } }]) {
     assert.throws(() => circuitPositionScales({ positionScales: bad }), /circuit_position_scales_invalid/)
   }

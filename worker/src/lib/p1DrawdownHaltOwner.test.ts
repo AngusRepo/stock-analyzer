@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { adminConfigWorkflowRoutes } from '../routes/adminConfigWorkflowRoutes'
 import type { Bindings } from '../types'
 import { preserveRiskOwnerFields } from './configPromotionOwners'
@@ -11,7 +13,6 @@ import {
   checkP1Mdd,
   resolveDrawdownHalt,
   RISK_CONFIG_DRAWDOWN_HALT_SOURCE,
-  TRADING_CONFIG_DRAWDOWN_HALT_SOURCE,
 } from './riskChecks/p1Mdd'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import type { LegacyLayerDeps } from './riskTypes'
@@ -19,8 +20,10 @@ import { withSwingExit } from './swingExitConfig.testSupport'
 import {
   buildChampionTradingConfig,
   DEFAULT_TRADING_CONFIG,
+  getTradingConfig,
   invalidateConfigCache,
   setTradingConfig,
+  validateTradingConfig,
   writeSandbox,
 } from './tradingConfig'
 
@@ -151,7 +154,6 @@ test('B3.1(a): risk_config alone owns drawdownHalt (0.12) and tags source', asyn
   const f = l4NativeFixture()
   try {
     const cfg = structuredClone(f.cfg)
-    delete cfg.circuit.drawdownHalt
     const risk = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, drawdownHalt: 0.12 } }
     const deps = makeDeps(cfg)
 
@@ -169,71 +171,82 @@ test('B3.1(a): risk_config alone owns drawdownHalt (0.12) and tags source', asyn
   }
 })
 
-test('B3.1(b): transition state (trading:config only) preserves main behavior', async () => {
+test('B3.1(b): Phase 3 rejects trading:config-only transition state fail-closed', async () => {
   const f = l4NativeFixture()
   try {
-    const cfg = structuredClone(f.cfg)
+    const cfg = structuredClone(f.cfg) as any
     cfg.circuit.drawdownHalt = 0.15
-    const riskNoHalt = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }
+    const riskNoHalt: any = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }
     delete riskNoHalt.portfolio.drawdownHalt
-    const deps = makeDeps(cfg)
 
-    const resolved = resolveDrawdownHalt(cfg.circuit, riskNoHalt.portfolio)
-    assert.deepEqual(resolved, { value: 0.15, source: TRADING_CONFIG_DRAWDOWN_HALT_SOURCE })
-
-    seedSnapshots(f, 0.155)
-    const halted = await checkP1Mdd(f.env.PAPER_DB, cfg, deps, null, riskNoHalt)
-    assert.equal(halted?.halt, true)
-    assert.ok(halted?.reason?.includes(TRADING_CONFIG_DRAWDOWN_HALT_SOURCE))
-  } finally {
-    f.close()
-  }
-})
-
-test('B3.1(c): both risk_config and trading:config equal (0.15) passes with risk_config source', async () => {
-  const f = l4NativeFixture()
-  try {
-    const cfg = structuredClone(f.cfg)
-    cfg.circuit.drawdownHalt = 0.15
-    const resolved = resolveDrawdownHalt(cfg.circuit, RISK_CONFIG_FIXTURE.portfolio)
-    assert.deepEqual(resolved, { value: 0.15, source: RISK_CONFIG_DRAWDOWN_HALT_SOURCE })
+    assert.throws(
+      () => resolveDrawdownHalt(cfg.circuit, riskNoHalt.portfolio),
+      /p1_drawdown_halt_owner_conflict:trading_config_present/,
+    )
 
     seedSnapshots(f, 0.02)
-    const res = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, RISK_CONFIG_FIXTURE)
-    assert.equal(res, null)
+    const halted = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, riskNoHalt)
+    assert.equal(halted?.halt, true)
+    assert.ok(halted?.reason?.includes('p1_drawdown_halt_owner_conflict:trading_config_present'), String(halted?.reason))
   } finally {
     f.close()
   }
 })
 
-test('B3.1(d): conflict between risk_config (0.12) and trading:config (0.15) fails closed', async () => {
+test('B3.1(c): Phase 3 rejects trading:config circuit.drawdownHalt even when equal to risk_config (or null)', async () => {
   const f = l4NativeFixture()
   try {
-    const cfg = structuredClone(f.cfg)
+    for (const val of [0.15, null] as unknown[]) {
+      const cfg = structuredClone(f.cfg) as any
+      cfg.circuit.drawdownHalt = val
+      assert.throws(
+        () => resolveDrawdownHalt(cfg.circuit, RISK_CONFIG_FIXTURE.portfolio),
+        /p1_drawdown_halt_owner_conflict:trading_config_present/,
+      )
+      seedSnapshots(f, 0.02)
+      const res = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, RISK_CONFIG_FIXTURE)
+      assert.equal(res?.halt, true)
+      assert.ok(res?.reason?.includes('p1_drawdown_halt_owner_conflict:trading_config_present'), String(res?.reason))
+    }
+  } finally {
+    f.close()
+  }
+})
+
+test('B3.1(d): conflict between risk_config (0.12) and trading:config (0.15) fails closed with trading_config_present', async () => {
+  const f = l4NativeFixture()
+  try {
+    const cfg = structuredClone(f.cfg) as any
     cfg.circuit.drawdownHalt = 0.15
     const risk = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, drawdownHalt: 0.12 } }
 
     seedSnapshots(f, 0.02)
     const res = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, risk)
     assert.equal(res?.halt, true)
-    assert.ok(res?.reason?.includes('p1_drawdown_halt_owner_conflict'), String(res?.reason))
+    assert.ok(res?.reason?.includes('p1_drawdown_halt_owner_conflict:trading_config_present'), String(res?.reason))
   } finally {
     f.close()
   }
 })
 
-test('B3.1(e): missing drawdownHalt on both keys fails closed with owner_missing (no 0.15 fallback)', async () => {
+test('B3.1(e): missing or invalid risk_config drawdownHalt fails closed (no 0.15 fallback)', async () => {
   const f = l4NativeFixture()
   try {
     const cfg = structuredClone(f.cfg)
-    delete cfg.circuit.drawdownHalt
-    const riskNoHalt = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }
+    const riskNoHalt: any = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }
     delete riskNoHalt.portfolio.drawdownHalt
 
     seedSnapshots(f, 0.02)
     const res = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, riskNoHalt)
     assert.equal(res?.halt, true)
-    assert.ok(res?.reason?.includes('owner_missing'), String(res?.reason))
+    assert.ok(res?.reason?.includes('p1_drawdown_halt_owner_missing'), String(res?.reason))
+
+    for (const bad of [0, 1, -0.1, Number.NaN, '0.15'] as unknown[]) {
+      assert.throws(
+        () => resolveDrawdownHalt(cfg.circuit, { drawdownHalt: bad as any }),
+        /p1_drawdown_halt_owner_invalid:risk_config/,
+      )
+    }
   } finally {
     f.close()
   }
@@ -243,7 +256,6 @@ test('B3.1(f): cross-key bounds_invalid when drawdownScaleStart >= risk_config h
   const f = l4NativeFixture()
   try {
     const cfg = structuredClone(f.cfg)
-    delete cfg.circuit.drawdownHalt
     cfg.circuit.drawdownScaleStart = 0.15
 
     seedSnapshots(f, 0.02)
@@ -255,34 +267,24 @@ test('B3.1(f): cross-key bounds_invalid when drawdownScaleStart >= risk_config h
   }
 })
 
-test('B3.1(g): P2 risk_config=0.15 matches transition S trading:config=0.15 across 5 drawdown points', async () => {
+test('B3.1(g): sole risk_config=0.15 behaves consistently across 5 drawdown points', async () => {
   const f = l4NativeFixture()
   try {
-    const cfgP2 = structuredClone(f.cfg)
-    delete cfgP2.circuit.drawdownHalt
-    const cfgS = structuredClone(f.cfg)
-    cfgS.circuit.drawdownHalt = 0.15
-    const riskS = { ...RISK_CONFIG_FIXTURE, portfolio: { ...RISK_CONFIG_FIXTURE.portfolio } }
-    delete riskS.portfolio.drawdownHalt
+    const cfg = structuredClone(f.cfg)
+    const resolved = resolveDrawdownHalt(cfg.circuit, RISK_CONFIG_FIXTURE.portfolio)
+    assert.deepEqual(resolved, { value: 0.15, source: RISK_CONFIG_DRAWDOWN_HALT_SOURCE })
 
-    for (const dd of [0.02, 0.09, 0.1499, 0.1501, 0.20]) {
+    for (const [dd, kind] of [[0.02, 'none'], [0.09, 'scale'], [0.1499, 'scale'], [0.1501, 'halt'], [0.20, 'halt']] as const) {
       seedSnapshots(f, dd)
-      const outP2 = await checkP1Mdd(f.env.PAPER_DB, cfgP2, makeDeps(cfgP2), null, RISK_CONFIG_FIXTURE)
-      const outS = await checkP1Mdd(f.env.PAPER_DB, cfgS, makeDeps(cfgS), null, riskS)
-      if (outS === null) {
-        assert.equal(outP2, null, `dd=${dd}`)
+      const out = await checkP1Mdd(f.env.PAPER_DB, cfg, makeDeps(cfg), null, RISK_CONFIG_FIXTURE)
+      if (kind === 'none') {
+        assert.equal(out, null, `dd=${dd}`)
+      } else if (kind === 'scale') {
+        assert.ok(out !== null && out.halt === false, `dd=${dd}`)
+        assert.ok(out.maxPositionPct < cfg.circuit.maxPositionPct, `dd=${dd}`)
       } else {
-        assert.ok(outP2 !== null, `dd=${dd}`)
-        assert.equal(outP2.halt, outS.halt, `dd=${dd} halt`)
-        assert.equal(outP2.maxPositionPct, outS.maxPositionPct, `dd=${dd} maxPositionPct`)
-        assert.equal(outP2.buyConfThreshold, outS.buyConfThreshold, `dd=${dd} buyConfThreshold`)
-        assert.equal(outP2.sellConfThreshold, outS.sellConfThreshold, `dd=${dd} sellConfThreshold`)
-        assert.equal(outP2.haltExposureScale, outS.haltExposureScale, `dd=${dd} haltExposureScale`)
-        if (!outS.halt) {
-          assert.equal(outP2.reason, outS.reason, `dd=${dd} scale reason`)
-        } else {
-          assert.ok(outP2.reason?.startsWith('30日回撤 ') && outP2.reason?.includes(RISK_CONFIG_DRAWDOWN_HALT_SOURCE))
-        }
+        assert.ok(out !== null && out.halt === true, `dd=${dd}`)
+        assert.ok(out.reason?.startsWith('30日回撤 ') && out.reason?.includes(RISK_CONFIG_DRAWDOWN_HALT_SOURCE))
       }
     }
   } finally {
@@ -290,36 +292,42 @@ test('B3.1(g): P2 risk_config=0.15 matches transition S trading:config=0.15 acro
   }
 })
 
-test('B3.1(h): setTradingConfig owner guard blocks re-adding drawdownHalt and cross-key bounds violations', async () => {
+test('B3.1(h): setTradingConfig owner guard unconditionally blocks circuit.drawdownHalt and cross-key bounds violations', async () => {
   invalidateConfigCache()
   const kv = new FakeKV()
-  const p2Base = withR33LossGuard(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))) as any
-  delete p2Base.circuit.drawdownHalt
-  await kv.put('trading:config', JSON.stringify(p2Base))
+  const p3Base = withR33LossGuard(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))) as any
+  await kv.put('trading:config', JSON.stringify(p3Base))
   await kv.put('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
 
-  // Re-adding circuit.drawdownHalt after P2 move must throw
-  const withHaltBack = structuredClone(p2Base)
-  withHaltBack.circuit.drawdownHalt = 0.15
+  // Adding circuit.drawdownHalt (number or null) must throw regardless of stored/risk state
+  for (const val of [0.15, null] as unknown[]) {
+    const withHalt = structuredClone(p3Base)
+    withHalt.circuit.drawdownHalt = val
+    await assert.rejects(
+      () => setTradingConfig(kv as unknown as KVNamespace, withHalt, { source: 'test' }),
+      /trading_config_owner_guard:circuit\.drawdownHalt_moved/,
+    )
+  }
+
+  // Even when stored KV also carries retired circuit.drawdownHalt (former transition state), writes are now rejected
+  const legacyStored = structuredClone(p3Base)
+  legacyStored.circuit.drawdownHalt = 0.15
+  await kv.put('trading:config', JSON.stringify(legacyStored))
+  const transitionUpdate = structuredClone(legacyStored)
+  transitionUpdate.rrg.leadingBonus = 1.4
   await assert.rejects(
-    () => setTradingConfig(kv as unknown as KVNamespace, withHaltBack, { source: 'test' }),
+    () => setTradingConfig(kv as unknown as KVNamespace, transitionUpdate, { source: 'opb_transition' }),
     /trading_config_owner_guard:circuit\.drawdownHalt_moved/,
   )
+  await kv.put('trading:config', JSON.stringify(p3Base))
 
   // Cross-key drawdownScaleStart >= risk_config halt must throw
-  const badBounds = structuredClone(p2Base)
+  const badBounds = structuredClone(p3Base)
   badBounds.circuit.drawdownScaleStart = 0.15
   await assert.rejects(
     () => setTradingConfig(kv as unknown as KVNamespace, badBounds, { source: 'test' }),
     /trading_config_owner_guard:drawdown_bounds_invalid/,
   )
-
-  // Transition state (both KV keys still carry equal 0.15): writes remain allowed (e.g. OPB publication)
-  await kv.put('trading:config', JSON.stringify(withHaltBack))
-  const transitionUpdate = structuredClone(withHaltBack)
-  transitionUpdate.rrg.leadingBonus = 1.4
-  const res = await setTradingConfig(kv as unknown as KVNamespace, transitionUpdate, { source: 'opb_transition' })
-  assert.equal(res.skipped, false)
 })
 
 test('B3.1(i): sandbox promote preserves lossGuard, positionScales, and absent drawdownHalt; invalid config returns 409', async (t) => {
@@ -396,9 +404,10 @@ test('B3.1(i): sandbox promote preserves lossGuard, positionScales, and absent d
   assert.ok(Array.isArray(badBody.errors) && badBody.errors.length > 0)
   assert.equal(await kv.get('trading:config'), beforeRaw)
 
-  // Direct unit check on preserveRiskOwnerFields
+  // Direct unit check on preserveRiskOwnerFields + validateTradingConfig on stale sandbox with BOTH retired fields
   const direct = preserveRiskOwnerFields(currentP2, staleSandbox)
   assert.deepEqual(direct.preserved, ['circuit.lossGuard', 'circuit.positionScales', 'circuit.drawdownHalt'])
+  assert.deepEqual(validateTradingConfig(direct.config as any), [])
 })
 
 test('B3.1(j): restoring a pre-P2 snapshot containing circuit.drawdownHalt returns 409 trading_config_owner_guard', async (t) => {
@@ -407,22 +416,24 @@ test('B3.1(j): restoring a pre-P2 snapshot containing circuit.drawdownHalt retur
   const db = createSqliteD1(t, ['parameter_candidate_events'])
   const env = makeEnv(kv, db)
 
-  const currentP2 = withR33LossGuard(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))) as any
-  delete currentP2.circuit.drawdownHalt
-  // Seed a pre-P2 snapshot by writing preP2 via setTradingConfig before P2 move completes
-  const preP2Snapshot = structuredClone(currentP2)
+  const currentP3 = withR33LossGuard(withSwingExit(structuredClone(DEFAULT_TRADING_CONFIG))) as any
+  // Seed a historical pre-P2 snapshot directly in KV (setTradingConfig now rejects circuit.drawdownHalt).
+  const preP2Snapshot = structuredClone(currentP3)
   preP2Snapshot.circuit.drawdownHalt = 0.15
-  const preP2Write = await setTradingConfig(kv as unknown as KVNamespace, preP2Snapshot, { source: 'pre-p2' })
-  assert.ok(preP2Write.snapshotId, 'expected snapshot id from pre-P2 write')
-  // Now advance KV to P2 state (risk_config owns drawdownHalt; trading:config no longer has it)
-  await kv.put('trading:config', JSON.stringify(currentP2))
+  const snapshotId = 'trading:config:snapshot:2026-12-10T00:00:00.000Z:pre1216a'
+  await kv.put(snapshotId, JSON.stringify({
+    config: preP2Snapshot,
+    meta: { source: 'pre-p2', new_hash: 'pre1216a', prev_hash: null },
+    pushed_at: '2026-12-10T00:00:00.000Z',
+  }))
+  await kv.put('trading:config', JSON.stringify(currentP3))
   await kv.put('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
 
   const beforeRaw = await kv.get('trading:config')
   const restoreRes = await adminConfigWorkflowRoutes.request('/api/admin/config/restore', {
     method: 'POST',
     headers: authHeaders({ 'X-Confirm-Restore': 'true' }),
-    body: JSON.stringify({ snapshot_id: preP2Write.snapshotId, dry_run: false, reason: 'test-pre-p2-restore' }),
+    body: JSON.stringify({ snapshot_id: snapshotId, dry_run: false, reason: 'test-pre-p2-restore' }),
   }, env)
   assert.equal(restoreRes.status, 409)
   const body = await restoreRes.json() as any
@@ -431,21 +442,89 @@ test('B3.1(j): restoring a pre-P2 snapshot containing circuit.drawdownHalt retur
   assert.equal(await kv.get('trading:config'), beforeRaw)
 })
 
-test('V.5: S-shape config (4-key positionScales + drawdownHalt=0.15 + lossGuard) keeps exact buildChampionTradingConfig output', () => {
-  const sRaw = withR33LossGuard(withSwingExit({
-    position: { maxPositions: 5 },
-    circuit: {
-      drawdownHalt: 0.15,
-      positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 }, lossStreak: 0.5 },
-    },
-  } as any))
-  const merged = buildChampionTradingConfig(sRaw)
-  assert.equal(merged.circuit.drawdownHalt, 0.15)
-  assert.equal(merged.circuit.lossGuard?.scale, 0.5)
-  assert.deepEqual(Object.keys(merged.circuit.positionScales ?? {}).sort(), ['highVol', 'lossStreak', 'momentumZone', 'severeHighVol'])
+test('Phase 3 (board#688): validateTradingConfig and getTradingConfig reject circuit.drawdownHalt (number/null) and positionScales.lossStreak', async () => {
+  const base = withR33LossGuard(withSwingExit(buildChampionTradingConfig({ position: { maxPositions: 5 } }))) as any
+  assert.deepEqual(validateTradingConfig(base), [])
+  assert.equal('drawdownHalt' in base.circuit, false)
 
-  // P2 raw without drawdownHalt must NOT receive a 0.15 default from buildChampionTradingConfig
-  const p2Raw = withR33LossGuard(withSwingExit({ position: { maxPositions: 5 } } as any))
-  const mergedP2 = buildChampionTradingConfig(p2Raw)
-  assert.equal('drawdownHalt' in mergedP2.circuit, false)
+  for (const val of [0.15, 0, null] as unknown[]) {
+    invalidateConfigCache()
+    const bad = structuredClone(base)
+    bad.circuit.drawdownHalt = val
+    const errs = validateTradingConfig(bad)
+    assert.ok(
+      errs.includes('circuit.drawdownHalt is retired: owner is trading:risk_config.portfolio.drawdownHalt (board#688)'),
+      `drawdownHalt=${String(val)} errors=${errs.join('; ')}`,
+    )
+    const kv = new FakeKV()
+    await kv.put('trading:config', JSON.stringify(bad))
+    await assert.rejects(
+      () => getTradingConfig(kv as unknown as KVNamespace, { bypassCache: true }),
+      /circuit\.drawdownHalt is retired/,
+    )
+  }
+
+  for (const ls of [0.5, null] as unknown[]) {
+    invalidateConfigCache()
+    const bad = structuredClone(base)
+    bad.circuit.positionScales = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 }, lossStreak: ls }
+    const errs = validateTradingConfig(bad)
+    assert.ok(errs.some((e) => e.includes('circuit.positionScales')), `lossStreak=${String(ls)} errors=${errs.join('; ')}`)
+    const kv = new FakeKV()
+    await kv.put('trading:config', JSON.stringify(bad))
+    await assert.rejects(
+      () => getTradingConfig(kv as unknown as KVNamespace, { bypassCache: true }),
+      /trading:config validation failed:.*circuit\.positionScales/,
+    )
+  }
+})
+
+test('Phase 3 (board#688): Worker resolveDrawdownHalt and controller resolve_drawdown_halt match across full parity matrix', () => {
+  const cases: Array<{ name: string; circuit: Record<string, unknown>; portfolio: Record<string, unknown> }> = [
+    { name: 'valid_risk_only', circuit: { drawdownScaleStart: 0.03 }, portfolio: { drawdownHalt: 0.15 } },
+    { name: 'valid_risk_012', circuit: { drawdownScaleStart: 0.03 }, portfolio: { drawdownHalt: 0.12 } },
+    { name: 'retired_trading_only', circuit: { drawdownHalt: 0.15, drawdownScaleStart: 0.03 }, portfolio: {} },
+    { name: 'retired_trading_equal', circuit: { drawdownHalt: 0.15, drawdownScaleStart: 0.03 }, portfolio: { drawdownHalt: 0.15 } },
+    { name: 'retired_trading_conflict', circuit: { drawdownHalt: 0.15 }, portfolio: { drawdownHalt: 0.12 } },
+    { name: 'retired_trading_null', circuit: { drawdownHalt: null }, portfolio: { drawdownHalt: 0.15 } },
+    { name: 'missing_both', circuit: {}, portfolio: {} },
+    { name: 'missing_risk_null', circuit: {}, portfolio: { drawdownHalt: null } },
+    { name: 'invalid_risk_zero', circuit: {}, portfolio: { drawdownHalt: 0 } },
+    { name: 'invalid_risk_one', circuit: {}, portfolio: { drawdownHalt: 1 } },
+    { name: 'invalid_risk_neg', circuit: {}, portfolio: { drawdownHalt: -0.05 } },
+    { name: 'invalid_risk_str', circuit: {}, portfolio: { drawdownHalt: '0.15' } },
+    { name: 'invalid_risk_bool', circuit: {}, portfolio: { drawdownHalt: true } },
+    { name: 'bounds_equal', circuit: { drawdownScaleStart: 0.15 }, portfolio: { drawdownHalt: 0.15 } },
+    { name: 'bounds_gt', circuit: { drawdownScaleStart: 0.2 }, portfolio: { drawdownHalt: 0.15 } },
+  ]
+  const tsResults = cases.map(({ name, circuit, portfolio }) => {
+    try {
+      const out = resolveDrawdownHalt(circuit as any, portfolio as any)
+      return { name, ok: true, value: out.value, source: out.source }
+    } catch (error: any) {
+      const msg = String(error?.message ?? error)
+      assert.ok(msg.startsWith('p1_'), `expected p1_ prefix on ${name}: ${msg}`)
+      return { name, ok: false, code: msg.slice(3) }
+    }
+  })
+
+  const repo = fileURLToPath(new URL('../../../', import.meta.url))
+  const python = process.env.NAV_TEST_PYTHON || 'python3'
+  const pyScript = [
+    'import json, sys',
+    'sys.path.insert(0, "ml-controller")',
+    'from services.position_risk_owner import resolve_drawdown_halt',
+    'cases = json.loads(sys.argv[1])',
+    'out = []',
+    'for c in cases:',
+    '  try:',
+    '    v, s = resolve_drawdown_halt(c["circuit"], c["portfolio"])',
+    '    out.append({"name": c["name"], "ok": True, "value": v, "source": s})',
+    '  except ValueError as exc:',
+    '    out.append({"name": c["name"], "ok": False, "code": str(exc)})',
+    'print(json.dumps(out))',
+  ].join('\n')
+  const pyOut = execFileSync(python, ['-c', pyScript, JSON.stringify(cases)], { cwd: repo, encoding: 'utf8' })
+  const pyResults = JSON.parse(pyOut.trim().split('\n').at(-1)!)
+  assert.deepEqual(tsResults, pyResults)
 })

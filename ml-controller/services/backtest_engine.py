@@ -3334,6 +3334,7 @@ def simulate_entries_for_date(
 
     # Layer 1 (Mode B only, circuit_cfg provided): rolling 30d drawdown >
     # drawdownHalt halts ALL entries today, as Paper's P1 does. Mode A skips it.
+    # board#688 Phase 3 (Wei 12/21 Q2=a): contract drawdownHalt only; fail closed if absent or if retired circuit.drawdownHalt appears.
     dd_halt_thresh: Optional[float] = None
     if ml_predictions is not None and circuit_cfg is not None:
         from services.position_risk_owner import resolve_drawdown_halt

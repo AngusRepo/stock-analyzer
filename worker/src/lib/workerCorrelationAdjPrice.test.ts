@@ -8,6 +8,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import type { Bindings } from '../types'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { readDomainSchema } from './domainSchemaReplay.testSupport'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
 import { storeL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
@@ -1097,7 +1098,7 @@ async function runRotationGateCorrelationScenario(mode: RotationScenarioMode) {
     quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103,
     boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
   }
-  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   await withPaperExecutionScope(f.ports, async () => {
     await latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved)
     await replacePendingBuyState(f.env, {

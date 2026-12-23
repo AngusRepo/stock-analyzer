@@ -465,7 +465,7 @@ test('read-failure isolation: breaking each layer individually -> fail_closed, s
       'trading:risk_config': JSON.stringify(riskCfg),
     }
 
-    // 1) Break P1 (drawdownHalt missing -> resolveDrawdownHalt throws)
+    // 1) Break P1 (drawdownHalt missing -> trading:risk_config fails validation)
     {
       const brokenRisk = makeRiskConfig({ drawdownHalt: undefined })
       const { kv } = makeReadOnlyKv({ ...baseEntries, 'trading:risk_config': JSON.stringify(brokenRisk) })
@@ -474,7 +474,7 @@ test('read-failure isolation: breaking each layer individually -> fail_closed, s
       assert.equal(res.p1.new_buy_halt, true)
       assert.equal(res.p1.exposure_scale, null)
       assert.equal(res.overall.new_buy_halt, true)
-      assert.deepEqual(res.overall.halt_layers, ['P1'])
+      assert.deepEqual(res.overall.halt_layers, ['P1', 'P8', 'P9']) // board#688 Phase 3: a missing halt invalidates the whole trading:risk_config
       assert.equal(res.overall.account_exposure_scale, 0.5) // P5 scale preserved, P1 did not alter scale
       assert.equal(isAccountRiskStateCacheable(res), false)
     }
@@ -590,7 +590,7 @@ test('read-failure isolation: breaking each layer individually -> fail_closed, s
   }
 })
 
-test('F1: trading:risk_config unavailable (KV throw & missing key) with prod trading:config.circuit.drawdownHalt=0.15 -> P1/P8/P9 fail_closed, thresholds null, uncached, scale unchanged, P9 latch preserved', async () => {
+test('F1: trading:risk_config unavailable (KV throw & missing key) with prod trading:config -> P1/P8/P9 fail_closed, thresholds null, uncached, scale unchanged, P9 latch preserved', async () => {
   const mf = createLocalBindings({ d1Databases: ['PAPER', 'CORE'] })
   try {
     const rawPaperDb = await mf.getD1Database('PAPER') as unknown as D1Database
@@ -609,8 +609,8 @@ test('F1: trading:risk_config unavailable (KV throw & missing key) with prod tra
       { symbol: '2317', entryDate: '2026-12-03', createdAt: '2026-12-16 02:00:00', entryPrice: 100, exitPrice: 93 },
     ])
 
-    // Match prod: trading:config carries circuit.drawdownHalt = 0.15
-    const prodTradingCfg = makeTradingConfig({ drawdownHalt: 0.15 })
+    // Match prod after board#688 Phase 3: trading:config no longer carries circuit.drawdownHalt
+    const prodTradingCfg = makeTradingConfig()
     const customRiskCfg = makeRiskConfig({
       dailyPnlLossLimit: -25000,
       dailyPnlLossLimitPct: -0.02,

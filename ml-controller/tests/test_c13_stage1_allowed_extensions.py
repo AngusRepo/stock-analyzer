@@ -62,6 +62,7 @@ EXPECTED_ALLOWED: dict[str, frozenset[str]] = {
     "LightGBM_H20": frozenset({"joblib", "txt"}),
     "MASTER_RESID3": frozenset({"pt"}),
 }
+EXPECTED_ALLOWED.update({a: EXPECTED_ALLOWED[f] for a, (f, _arm) in roster.R33_CHALLENGER_BASE.items()})
 
 TEST_EXTENSIONS = ("joblib", "txt", "npz", "pt", "zip", "json", "pkl", "ckpt", "TXT", "NPZ", "")
 

@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 
+import numpy as np
 import pytest
 
 from scripts.r33_colab.poller.auth_store import derive_run_key
@@ -261,13 +263,14 @@ def test_gb2_mutation_corrupt_manifest_checksum_and_strict_missing_sequence_fail
 # ---------------------------------------------------------------------------
 
 
-def _make_valid_gb6_logs(logs_dir: Path) -> tuple[dict, dict, list[str]]:
+def _make_valid_gb6_logs(logs_dir: Path, *, shadow_prefix: str = "shadow/r33-test") -> tuple[dict, dict, list[str]]:
     logs_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"{shadow_prefix.rstrip('/')}/" if shadow_prefix else ""
     planned = [
-        "shadow/walk_forward/oof_cohorts/c1/w0/lightgbm.npz",
-        "shadow/walk_forward/oof_cohorts/c1/w0/extratrees.npz",
-        "shadow/walk_forward/oof_cohorts/c1/execution_receipt.json",
-        "shadow/walk_forward/oof_cohorts/c1/manifest.json",
+        f"{prefix}walk_forward/oof_cohorts/c1/w0/lightgbm.npz",
+        f"{prefix}walk_forward/oof_cohorts/c1/w0/extratrees.npz",
+        f"{prefix}walk_forward/oof_cohorts/c1/execution_receipt.json",
+        f"{prefix}walk_forward/oof_cohorts/c1/manifest.json",
     ]
     rec = {
         "cohort_id": "c1",
@@ -277,9 +280,13 @@ def _make_valid_gb6_logs(logs_dir: Path) -> tuple[dict, dict, list[str]]:
         "file_sha256_map": {"w0/lightgbm.npz": "1" * 64, "w0/extratrees.npz": "2" * 64},
     }
     run1 = {
+        "status": "interrupted",
+        "dry_run": False,
+        "interrupted": True,
         "publish": {
             "run_mode": "oof",
             "dry_run": False,
+            "shadow_prefix": shadow_prefix or None,
             "planned_targets": planned,
             "uploaded_targets": planned[:2],
             "skipped_identical_targets": [],
@@ -289,9 +296,13 @@ def _make_valid_gb6_logs(logs_dir: Path) -> tuple[dict, dict, list[str]]:
         "execution_receipt": rec,
     }
     run2 = {
+        "status": "ok",
+        "dry_run": False,
+        "interrupted": False,
         "publish": {
             "run_mode": "oof",
             "dry_run": False,
+            "shadow_prefix": shadow_prefix or None,
             "planned_targets": planned,
             "uploaded_targets": planned[2:],
             "skipped_identical_targets": planned[:2],
@@ -352,7 +363,7 @@ def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path
     _, FakeBucket = load_c4_fakes(REPO_ROOT)
     shared_bucket = FakeBucket()
 
-    # Run 1: Real `gb6_upload_wrapper` interrupts cleanly after 3 uploaded objects and writes `upload_run1.json` in `finally`.
+    # Run 1: Real `gb6_upload_wrapper` with explicit `--upload` + rehearsal `--shadow-prefix` interrupts cleanly after 3 objects.
     rc1 = gb6_upload_wrapper.main(
         [
             "--mode", "oof",
@@ -363,6 +374,7 @@ def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path
             "--code-tar-commit-sha", head,
             "--run-meta-json", str(fx["root"] / "run_meta.json"),
             "--staged-inputs", str(fx["staged_dir"]),
+            "--upload",
             "--shadow-prefix", "shadow/r33-gb6-real",
             "--interrupt-after", "3",
             "--output-log", str(logs_dir / "upload_run1.json"),
@@ -484,3 +496,217 @@ def test_gb6_f6_logs_pass_and_all_no_interruption_mutations_fail(tmp_path: Path)
     # Mutation 5: missing upload_run2.json -> FAIL
     (logs_dir / "upload_run2.json").unlink()
     assert check_gb6.check_gb6(logs_dir, mode="logs")["overall_passed"] is False
+
+
+# ---------------------------------------------------------------------------
+# CR r4 F2 & F3: gb6_upload_wrapper dry-run default, rehearsal prefix guard, conflict status=rejected
+# ---------------------------------------------------------------------------
+
+
+def test_cr_r4_f2_wrapper_dry_run_default_prefix_guard_and_check_gb6_prod_path_fail(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r4 F2: Without `--upload`, 0 writes & `dry_run: true`; `--upload` without/wrong prefix rejected BEFORE bucket open;
+    production-path logs MUST FAIL `check_gb6`.
+    """
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(tmp_path / "f2_src", producer_sha=head, window_ids=(0, 1))
+    _, FakeBucket = load_c4_fakes(REPO_ROOT)
+
+    base_args = [
+        "--mode", "oof",
+        "--outbox", str(fx["outbox_dir"]),
+        "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+        "--request-json", str(fx["root"] / "oof_request.json"),
+        "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+        "--code-tar-commit-sha", head,
+        "--run-meta-json", str(fx["root"] / "run_meta.json"),
+        "--staged-inputs", str(fx["staged_dir"]),
+    ]
+
+    # 1. No `--upload` flag -> dry-run default: 0 writes to bucket, log marks `dry_run: true`!
+    dry_bucket = FakeBucket()
+    dry_log = tmp_path / "dry.json"
+    rc_dry = gb6_upload_wrapper.main(
+        [*base_args, "--output-log", str(dry_log)],
+        injected_bucket=dry_bucket,
+    )
+    capsys.readouterr()
+    assert rc_dry == 0
+    assert len(dry_bucket.store) == 0, "Default dry-run MUST write 0 objects!"
+    dry_doc = json.loads(dry_log.read_text(encoding="utf-8"))
+    assert dry_doc["dry_run"] is True
+    assert dry_doc["publish"]["dry_run"] is True
+    assert dry_doc["publish"]["uploaded_count"] == 0
+
+    # 2. `--upload` with missing, empty, or wrong prefix -> rejected BEFORE open_gcs_bucket!
+    bucket_open_calls: list[str] = []
+    monkeypatch.setattr(
+        gb6_upload_wrapper,
+        "open_gcs_bucket",
+        lambda name: bucket_open_calls.append(name) or FakeBucket(),
+    )
+    for tag, bad_prefix_args in (
+        ("missing_prefix", []),
+        ("empty_prefix", ["--shadow-prefix", ""]),
+        ("prod_prefix", ["--shadow-prefix", "universal/prod"]),
+        ("wrong_shadow", ["--shadow-prefix", "shadow/prod-leak"]),
+        ("bare_r33_dash", ["--shadow-prefix", "shadow/r33-"]),
+    ):
+        bkt = FakeBucket()
+        out_log = tmp_path / f"bad_{tag}.json"
+        rc_bad = gb6_upload_wrapper.main(
+            [*base_args, "--upload", *bad_prefix_args, "--output-log", str(out_log)],
+            injected_bucket=bkt,
+        )
+        captured = capsys.readouterr()
+        assert rc_bad == 1, f"{tag} must be rejected"
+        assert len(bkt.store) == 0, f"{tag} must write 0 objects"
+        assert not out_log.exists(), f"{tag} must fail before upload/log write"
+        assert "rehearsal_shadow_prefix" in captured.err
+    assert bucket_open_calls == [], "Prefix validation MUST reject BEFORE open_gcs_bucket!"
+
+    # 3. Production-path logs (no shadow/r33- prefix) MUST FAIL `check_gb6`!
+    prod_logs = tmp_path / "prod_path_logs"
+    _make_valid_gb6_logs(prod_logs, shadow_prefix="")
+    rep_prod = check_gb6.check_gb6(prod_logs, mode="logs")
+    assert rep_prod["overall_passed"] is False
+    assert "target_outside_rehearsal_shadow_prefix" in rep_prod["gates"][0]["reason"]
+
+    # Non-rehearsal shadow prefix (`shadow/other`) MUST ALSO FAIL `check_gb6`!
+    other_logs = tmp_path / "other_shadow_logs"
+    _make_valid_gb6_logs(other_logs, shadow_prefix="shadow/other")
+    rep_other = check_gb6.check_gb6(other_logs, mode="logs")
+    assert rep_other["overall_passed"] is False
+    assert "target_outside_rehearsal_shadow_prefix" in rep_other["gates"][0]["reason"]
+
+
+def test_cr_r4_f3_wrapper_conflict_records_rejected_and_check_gb6_requires_status(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CR r4 F3: Remote write-once content conflict writes `status: 'rejected'` + `error_code` (NEVER 'ok');
+    `check_gb6` requires Run 1 `status == 'interrupted'` and Run 2 `status == 'ok'`.
+    """
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(tmp_path / "f3_src", producer_sha=head, window_ids=(0, 1))
+    _, FakeBucket = load_c4_fakes(REPO_ROOT)
+    conflict_bucket = FakeBucket()
+
+    # Pre-seed the 3rd planned object in remote bucket with conflicting bytes!
+    first_npz = sorted((fx["outbox_dir"]).rglob("*.npz"))[2]
+    rel_npz = first_npz.relative_to(fx["outbox_dir"]).as_posix()
+    conflict_bucket.store[f"shadow/r33-f3/{rel_npz}"] = b"conflicting-remote-bytes"
+
+    conflict_log = tmp_path / "conflict_run1.json"
+    rc = gb6_upload_wrapper.main(
+        [
+            "--mode", "oof",
+            "--outbox", str(fx["outbox_dir"]),
+            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+            "--request-json", str(fx["root"] / "oof_request.json"),
+            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+            "--code-tar-commit-sha", head,
+            "--run-meta-json", str(fx["root"] / "run_meta.json"),
+            "--staged-inputs", str(fx["staged_dir"]),
+            "--upload",
+            "--shadow-prefix", "shadow/r33-f3",
+            "--output-log", str(conflict_log),
+        ],
+        injected_bucket=conflict_bucket,
+    )
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "gcs_write_once_sha256_conflict" in captured.err
+    log_doc = json.loads(conflict_log.read_text(encoding="utf-8"))
+    assert log_doc["status"] == "rejected"
+    assert log_doc["interrupted"] is False
+    assert log_doc["error_code"] == "gcs_write_once_sha256_conflict"
+
+    # check_gb6 MUST reject Run 1 with status="rejected" or status="ok", and Run 2 with status!="ok"!
+    d_r1_rej = tmp_path / "gb6_r1_rej"
+    r1, r2, _ = _make_valid_gb6_logs(d_r1_rej)
+    r1["status"] = "rejected"
+    r1["interrupted"] = False
+    (d_r1_rej / "upload_run1.json").write_text(json.dumps(r1), encoding="utf-8")
+    rep_r1_rej = check_gb6.check_gb6(d_r1_rej, mode="logs")
+    assert rep_r1_rej["overall_passed"] is False
+    assert "run1_status_not_interrupted" in rep_r1_rej["gates"][0]["reason"]
+
+    d_r1_ok = tmp_path / "gb6_r1_ok"
+    r1, r2, _ = _make_valid_gb6_logs(d_r1_ok)
+    r1["status"] = "ok"
+    r1["interrupted"] = False
+    (d_r1_ok / "upload_run1.json").write_text(json.dumps(r1), encoding="utf-8")
+    rep_r1_ok = check_gb6.check_gb6(d_r1_ok, mode="logs")
+    assert rep_r1_ok["overall_passed"] is False
+    assert "run1_status_not_interrupted" in rep_r1_ok["gates"][0]["reason"]
+
+    d_r2_bad = tmp_path / "gb6_r2_bad"
+    r1, r2, _ = _make_valid_gb6_logs(d_r2_bad)
+    r2["status"] = "rejected"
+    (d_r2_bad / "upload_run2.json").write_text(json.dumps(r2), encoding="utf-8")
+    rep_r2_bad = check_gb6.check_gb6(d_r2_bad, mode="logs")
+    assert rep_r2_bad["overall_passed"] is False
+    assert "run2_status_not_ok" in rep_r2_bad["gates"][0]["reason"]
+
+
+# ---------------------------------------------------------------------------
+# CR r4 F4: G-B1 NaN arrays (raw/rank/targets x 1-cell/whole-col) & missing expected_request_sha256
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field_name", ["raw_scores", "rank_scores", "targets"])
+@pytest.mark.parametrize("scope", ["single_cell", "whole_column"])
+def test_cr_r4_f4_gb1_nan_in_oof_npz_fails_even_after_resigning(
+    tmp_path: Path,
+    field_name: str,
+    scope: str,
+) -> None:
+    """CR r4 F4: Replacing 1 cell or whole column of raw_scores/rank_scores/targets with NaN and re-signing MUST FAIL G-B1."""
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(tmp_path / f"gb1_nan_{field_name}_{scope}", producer_sha=head)
+    target_rel = fx["manifest"]["windows"][3]["model_metrics"]["LightGBM"]["oof_artifact"]
+    target_path = fx["outbox_dir"] / target_rel
+
+    with np.load(target_path, allow_pickle=False) as loaded:
+        arrays = {k: loaded[k].copy() for k in loaded.files}
+    arr = arrays[field_name].astype(np.float64)
+    if scope == "single_cell":
+        arr[0] = np.nan
+    else:
+        arr[:] = np.nan
+    arrays[field_name] = arr
+    buf = io.BytesIO()
+    np.savez_compressed(buf, **arrays)
+    mutated_bytes = buf.getvalue()
+    target_path.write_bytes(mutated_bytes)
+
+    new_sha = sha256_bytes(mutated_bytes)
+    fx["manifest"]["windows"][3]["model_metrics"]["LightGBM"]["artifact_checksum"] = new_sha
+    fx["vm_manifest"]["files"][target_rel]["sha256"] = new_sha
+    _resign_manifest(fx, fx["manifest"])
+
+    rep = check_gb1.check_gb1(fx["root"], live_sha=head)
+    assert rep["overall_passed"] is False
+    assert "non_finite_oof_arrays" in rep["gates"][0]["reason"]
+
+
+def test_cr_r4_f4_gb1_missing_expected_request_sha256_in_run_meta_fails(tmp_path: Path) -> None:
+    """CR r4 F4: Removing `expected_request_sha256` from `run_meta.json` MUST FAIL (never fallback to `oof_request.json`)."""
+    head = live_head_sha()
+    fx = build_rehearsal_oof_dir(tmp_path / "gb1_no_req_sha", producer_sha=head)
+    rm_path = fx["root"] / "run_meta.json"
+    rm = json.loads(rm_path.read_text(encoding="utf-8"))
+    rm.pop("expected_request_sha256")
+    rm_path.write_text(json.dumps(rm, sort_keys=True), encoding="utf-8")
+
+    # Verify oof_request.json STILL has its own request_sha256, proving no self-comparison fallback occurred!
+    oof_req = json.loads((fx["root"] / "oof_request.json").read_text(encoding="utf-8"))
+    assert oof_req.get("request_sha256")
+
+    rep = check_gb1.check_gb1(fx["root"], live_sha=head)
+    assert rep["overall_passed"] is False
+    assert "missing_run_meta_field:expected_request_sha256" in rep["gates"][0]["reason"]

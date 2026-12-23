@@ -34,8 +34,48 @@ from scripts.r33_colab.verify_publish.common import (
 GATE_REPORT_SCHEMA_VERSION = "r33-colab-rehearsal-gate-v1"
 EVIDENCE_VERIFIED = "verified"  # 【已證實】
 EVIDENCE_INFERRED = "inferred"  # 【推論】
+REHEARSAL_SHADOW_PREFIX_ROOT = "shadow/r33-"
 
 _C4_MODULE_CACHE: dict[Path, Any] = {}
+
+
+def validate_rehearsal_shadow_prefix(shadow_prefix: str | None) -> str:
+    """Require a non-empty rehearsal shadow prefix strictly under `shadow/r33-` (CR r4 F2)."""
+    raw = str(shadow_prefix or "").strip().rstrip("/")
+    if not raw:
+        raise ValueError(
+            f"rehearsal_shadow_prefix_required:must_start_with:{REHEARSAL_SHADOW_PREFIX_ROOT}"
+        )
+    try:
+        clean = normalize_rel_path(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"rehearsal_shadow_prefix_invalid:{raw!r}:{exc}") from exc
+    if not clean.startswith(REHEARSAL_SHADOW_PREFIX_ROOT) or len(clean) <= len(REHEARSAL_SHADOW_PREFIX_ROOT):
+        raise ValueError(
+            f"rehearsal_shadow_prefix_disallowed:{clean!r}:must_start_with:{REHEARSAL_SHADOW_PREFIX_ROOT}"
+        )
+    first_seg = clean.split("/", 2)[1]
+    if first_seg == "r33-":
+        raise ValueError(
+            f"rehearsal_shadow_prefix_disallowed:{clean!r}:suffix_after_r33_dash_required"
+        )
+    return clean
+
+
+def is_rehearsal_shadow_target(target_path: str) -> bool:
+    """Return True iff `target_path` is a normalized relative path under `shadow/r33-<tag>/...` (CR r4 F2)."""
+    raw = str(target_path or "").strip()
+    if not raw:
+        return False
+    try:
+        clean = normalize_rel_path(raw)
+    except Exception:  # noqa: BLE001
+        return False
+    if not clean.startswith(REHEARSAL_SHADOW_PREFIX_ROOT):
+        return False
+    parts = clean.split("/")
+    # Must be `shadow/r33-<non-empty>/<nested_path>`
+    return len(parts) >= 3 and parts[0] == "shadow" and parts[1].startswith("r33-") and len(parts[1]) > 4
 
 
 @dataclass(frozen=True)

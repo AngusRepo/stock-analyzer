@@ -533,9 +533,24 @@ def check_gb4_gb5(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Required evidence JSON files inside --input-dir (assembled by M1-c from runner/poller logs):\n"
+        "  gb4_cu_cap.json (from runner session_state.json + ledger stop log):\n"
+        "    stage, stage_cu_cap (optional override <= SPEC cap), wall_s, cu_balance_start, cu_balance_end,\n"
+        "    cumulative_prior_cu, cu_cap_triggered=true, colab_stop_executed=true, remaining_sessions_after_stop=0\n"
+        "  gb4_poller_offline.json (from poller reconnect log + controller summary):\n"
+        "    offline_duration_minutes (>=30), vm_continued_running=true, stale_heartbeat_detected=true,\n"
+        "    reconnected=true, heartbeat_recovered=true, outbox_sync_completed=true\n"
+        "  gb5_auth_negative_evidence.json (from poller negative-auth run):\n"
+        "    totp_leaked_in_logs=false, cases.{missing_totp,wrong_totp,expired_totp,reused_totp,wrong_run_key,\n"
+        "    wrong_author,request_sha_tampered,d5_second_session_same_grant}.{rejected:true, sessions_created:0}\n"
+        "  Optional provenance fields on each JSON: live_sha, cohort_id, run_key (or pass via CLI flags)."
+    )
     parser = argparse.ArgumentParser(
         prog="check_gb4_gb5",
         description="G-B4 (CU cap & 30m offline reconnect) and G-B5 (auth negative cases) checker + runbook",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with gb4_*.json & gb5_*.json")
     parser.add_argument("--output", type=Path, default=None, help="Output JSON path (stdout if omitted)")

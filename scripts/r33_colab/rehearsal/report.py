@@ -65,6 +65,7 @@ LIVE_REHEARSAL_GATES: frozenset[str] = OOF_GROUP_GATES | FULL_FIT_GROUP_GATES | 
 _RUN_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,80}$")
 
 _GATE_ORDER: tuple[str, ...] = DEFAULT_EXPECTED_GATES
+REQUIRED_OOF_FOLDS: int = 7
 DEFAULT_MAX_SPAN_HOURS: float = 168.0  # 7 days across live C8-C10 rehearsal window (excluding G-C1)
 DEFAULT_MAX_AGE_HOURS: float = 336.0   # 14 days freshness ceiling
 _MAX_FUTURE_SKEW_SECONDS: float = 600.0
@@ -235,6 +236,24 @@ def merge_gate_reports(
             row["_source_file"] = fp.name
             gate_rows.append(row)
 
+            # CR r4 F4: Enforce SPEC V2 full-scope invariants on G-B1 (7 folds + live_import) and G-B3 (7 folds).
+            row_metrics = g.get("metrics") if isinstance(g.get("metrics"), dict) else {}
+            if gate_name == "G-B1":
+                exp_folds = row_metrics.get("expected_folds")
+                if isinstance(exp_folds, bool) or not isinstance(exp_folds, int) or exp_folds != REQUIRED_OOF_FOLDS:
+                    errors.append(f"gb1_expected_folds_not_{REQUIRED_OOF_FOLDS}:{fp.name}:{exp_folds!r}")
+                r_src = str(row_metrics.get("roster_source") or "").strip()
+                if r_src != "live_import":
+                    errors.append(f"gb1_roster_source_not_live_import:{fp.name}:{r_src or '<missing>'}")
+            elif gate_name == "G-B3":
+                win_cmp = row_metrics.get("windows_compared")
+                if isinstance(win_cmp, bool) or not isinstance(win_cmp, int) or win_cmp != REQUIRED_OOF_FOLDS:
+                    errors.append(f"gb3_windows_compared_not_{REQUIRED_OOF_FOLDS}:{fp.name}:{win_cmp!r}")
+                if "expected_folds" in row_metrics:
+                    gb3_exp = row_metrics.get("expected_folds")
+                    if isinstance(gb3_exp, bool) or not isinstance(gb3_exp, int) or gb3_exp != REQUIRED_OOF_FOLDS:
+                        errors.append(f"gb3_expected_folds_not_{REQUIRED_OOF_FOLDS}:{fp.name}:{gb3_exp!r}")
+
             key_tag = f"{fp.name}:{gate_name}"
             if gate_name == GC1_GATE:
                 if sha_ok:
@@ -384,11 +403,25 @@ def merge_gate_reports(
         and (not duplicate_gates)
     )
 
-    # Plain-language verdict as the VERY FIRST SENTENCE (board#888 + F3 requirement).
+    verified_rows = [r for r in gate_rows if r.get("evidence_level", EVIDENCE_VERIFIED) == EVIDENCE_VERIFIED]
+    inferred_rows = [r for r in gate_rows if r.get("evidence_level") == EVIDENCE_INFERRED]
+
+    # Plain-language verdict as the VERY FIRST SENTENCE (board#888 + F3 + CR r4 S2 requirement).
     if overall_passed:
-        if gc1_missing_notice:
+        inferred_names = "、".join(str(r["gate"]) for r in inferred_rows)
+        if gc1_missing_notice and inferred_rows:
+            first_sentence = (
+                f"結論：目前子集 {len(passed_rows)}/{total} 個 gate 通過（含推論：{inferred_names}），"
+                f"但還缺 G-C1，不能判定 Part 2。"
+            )
+        elif gc1_missing_notice:
             first_sentence = (
                 f"結論：目前子集 {len(passed_rows)}/{total} 個 gate 通過，但還缺 G-C1，不能判定 Part 2。"
+            )
+        elif inferred_rows:
+            first_sentence = (
+                f"結論：本次演練全部 {len(passed_rows)}/{total} 個 gate 通過（含推論：{inferred_names}），"
+                f"非全實測證據，推論項目須補齊實測後方可完全達標。"
             )
         else:
             first_sentence = (
@@ -420,9 +453,6 @@ def merge_gate_reports(
         )
     if not inferred_notes:
         inferred_notes.append("無額外推論項目；最終 1 月 producer 仍以 12/28 實跑結果為準。")
-
-    verified_rows = [r for r in gate_rows if r.get("evidence_level", EVIDENCE_VERIFIED) == EVIDENCE_VERIFIED]
-    inferred_rows = [r for r in gate_rows if r.get("evidence_level") == EVIDENCE_INFERRED]
 
     resolved_live_sha = unique_live_shas[0] if len(unique_live_shas) == 1 else None
     resolved_cohort = unique_live_cohorts[0] if len(unique_live_cohorts) == 1 else None

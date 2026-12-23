@@ -96,6 +96,25 @@ _ALIAS_TO_BASE_FAMILY: Mapping[str, str] = {
     "LightGBM_NOETF_CRASH": "LightGBM",
 }
 
+# Pre-merge expected `(base_family, variant, data_transform)` contract used ONLY for V3/D7 variant aliases
+# not yet present in live `services.alpha_model_roster.R33_VARIANT_CHALLENGER_BASE`. Once an alias is in
+# live `R33_VARIANT_CHALLENGER_BASE`, controller `_variant_metadata_blocker` is authoritative (CR r4 F7).
+_PREMERGE_VARIANT_IDENTITY: Mapping[str, tuple[str, str, str]] = {
+    "LightGBM_NOTECH": ("LightGBM", "notech", "market_block:mkt16+feature_pool:notech38+daily_rank_gauss"),
+    "LightGBM_NOTECHM_RG": ("LightGBM", "notech", "market_block:mkt16+feature_pool:notech38+daily_rank_gauss"),
+    "LightGBM_CHIPFUND": ("LightGBM", "chipfund", "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss"),
+    "LightGBM_CHIPFUNDM_RG": ("LightGBM", "chipfund", "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss"),
+    "LightGBM_H20": ("LightGBM", "h20", "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss"),
+    "LightGBM_H20M_RG": ("LightGBM", "h20", "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss"),
+    "MASTER_RESID3": ("MASTER", "resid3", "label_resid3"),
+    "MASTER_MKT16_RESID3": ("MASTER", "resid3", "label_resid3"),
+    "LightGBM_NOTECH_MKT16O": ("LightGBM", "notech_mkt16o", "market_block:mkt16o+feature_pool:notech38+daily_rank_gauss"),
+    "LightGBM_CHIPFUND_MKT16O": ("LightGBM", "chipfund_mkt16o", "market_block:mkt16o+feature_pool:chipfund21+daily_rank_gauss"),
+    "LightGBM_H20_MKT16O": ("LightGBM", "h20_mkt16o", "label_horizon:20+market_block:mkt16o+feature_pool:all131+daily_rank_gauss"),
+    "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o", "label_resid3"),
+    "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash", "exclude_etf+stock_block:crash_ld5"),
+}
+
 
 def _names_sha256(names: Sequence[str]) -> str:
     return hashlib.sha256(json.dumps([str(c) for c in names], separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -112,6 +131,22 @@ def _is_valid_iso_date(value: Any) -> bool:
     return True
 
 
+def _safe_is_file(path: Path) -> bool:
+    """Return True iff `path` is a readable file; treat `OSError` (e.g. `PermissionError`) as absent (CR r4 F1)."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    """Return True iff `path` is an accessible directory; treat `OSError` as absent."""
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def _ensure_container_runtime_paths() -> Path:
     """Place mounted `/root` (or isolated container root / local repo dirs) on `sys.path`.
 
@@ -120,12 +155,11 @@ def _ensure_container_runtime_paths() -> Path:
     container_root = Path(__file__).resolve().parents[3]
     candidates = [
         container_root,
-        Path("/root"),
         container_root / "ml-service",
         container_root / "ml-controller",
     ]
     for candidate in candidates:
-        if candidate.is_dir():
+        if _safe_is_dir(candidate):
             c_str = str(candidate)
             if c_str not in sys.path:
                 sys.path.insert(0, c_str)
@@ -144,11 +178,10 @@ def _verify_container_mounts(container_root: Path) -> None:
     if not hasattr(_roster, "R33_SLOT_ORDER"):
         raise RuntimeError("services_alpha_model_roster_invalid")
 
-    registry_candidates = (
-        container_root / "data" / "feature_registry" / "unified_feature_registry_v1.json",
-        Path("/root/data/feature_registry/unified_feature_registry_v1.json"),
-    )
-    if not any(p.is_file() for p in registry_candidates):
+    # CR r4 F1: Only inspect `container_root` (inside Modal `container_root` IS `/root`); never probe
+    # host `/root` directly, and treat `OSError` / `PermissionError` as unavailable.
+    registry_path = container_root / "data" / "feature_registry" / "unified_feature_registry_v1.json"
+    if not _safe_is_file(registry_path):
         raise RuntimeError(
             "formal137_registry_unavailable:missing_mounted_data_feature_registry:"
             f"{container_root / 'data' / 'feature_registry'}"
@@ -221,18 +254,29 @@ def _resolve_expected_universe(
     *,
     symbols: Sequence[str],
 ) -> tuple[list[str], int]:
-    """Resolve `expected_universe_symbols` and `min_universe_size` for live RG serving guards."""
+    """Resolve `expected_universe_symbols` and `min_universe_size` for live RG serving guards (CR r4 F6).
+
+    Fail-closed:
+    - `expected_universe_symbols` is MANDATORY (NEVER falls back to the fixture's own `symbols`).
+      M1-c must export the serving-day symbol universe independently.
+    - `min_universe_size`, if supplied, MUST be >= `len(set(expected_universe_symbols))`.
+    """
+    del symbols  # Never self-certify expected_universe_symbols from fixture symbols!
     raw_exp = scoped.get("expected_universe_symbols")
     if raw_exp is None:
         raw_exp = fixture_payload.get("expected_universe_symbols")
-    if raw_exp is not None:
-        if not isinstance(raw_exp, list) or not raw_exp:
-            raise ValueError("serving_fixture_expected_universe_symbols_invalid")
-        expected_symbols = [str(s or "").strip() for s in raw_exp]
-        if any(not s for s in expected_symbols):
-            raise ValueError("serving_fixture_expected_universe_blank_symbol")
-    else:
-        expected_symbols = [str(s) for s in symbols]
+    if raw_exp is None:
+        raise ValueError("serving_fixture_expected_universe_symbols_missing")
+    if not isinstance(raw_exp, list) or not raw_exp:
+        raise ValueError("serving_fixture_expected_universe_symbols_invalid")
+    expected_symbols = [str(s or "").strip() for s in raw_exp]
+    if any(not s for s in expected_symbols):
+        raise ValueError("serving_fixture_expected_universe_blank_symbol")
+    unique_expected_len = len(set(expected_symbols))
+    if unique_expected_len < MIN_SERVING_FIXTURE_ROWS:
+        raise ValueError(
+            f"serving_fixture_expected_universe_too_small:actual={unique_expected_len}:min={MIN_SERVING_FIXTURE_ROWS}"
+        )
 
     raw_min = scoped.get("min_universe_size")
     if raw_min is None:
@@ -240,9 +284,13 @@ def _resolve_expected_universe(
     if raw_min is not None:
         if isinstance(raw_min, bool) or not isinstance(raw_min, int) or raw_min < 1:
             raise ValueError(f"serving_fixture_min_universe_size_invalid:{raw_min!r}")
+        if raw_min < unique_expected_len:
+            raise ValueError(
+                f"serving_fixture_min_universe_size_below_expected:min={raw_min}:expected_len={unique_expected_len}"
+            )
         min_universe_size = int(raw_min)
     else:
-        min_universe_size = len(set(expected_symbols))
+        min_universe_size = unique_expected_len
 
     return expected_symbols, min_universe_size
 
@@ -351,35 +399,66 @@ def _verify_variant_challenger_receipt(
     metadata: Mapping[str, Any],
     require_rg_step: bool,
 ) -> tuple[bool, Mapping[str, Any] | None, list[Mapping[str, Any]]]:
-    """Validate real `metadata.variant_challenger` & `receipt` matching controller `_variant_metadata_blocker`."""
+    """Validate real `metadata.variant_challenger` & `receipt` strictly matching controller `_variant_metadata_blocker` (CR r4 F7).
+
+    - Whenever `alias` is registered in live `services.alpha_model_roster.R33_VARIANT_CHALLENGER_BASE`,
+      delegates directly to controller `services.active8_release_model_profiles._variant_metadata_blocker`
+      (and verifies `VARIANT_DATA_TRANSFORMS[variant]`).
+    - For pre-merge V3/D7 aliases not yet in live `R33_VARIANT_CHALLENGER_BASE`, enforces exact expected
+      `(base_model, variant, data_transform)` from `_PREMERGE_VARIANT_IDENTITY` — NEVER allows an alias
+      to self-certify a different variant's transform (e.g. `LightGBM_NOTECH` with `CHIPFUND` transform).
+    - Any unrecognized alias fails closed.
+    """
     vc = metadata.get("variant_challenger")
     if not isinstance(vc, Mapping):
         return False, None, []
+
+    _ensure_container_runtime_paths()
+    from services.active8_release_model_profiles import (  # noqa: PLC0415
+        VARIANT_DATA_TRANSFORMS,
+        _variant_metadata_blocker,
+    )
+    from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE  # noqa: PLC0415
+
+    if alias in R33_VARIANT_CHALLENGER_BASE:
+        blocker = _variant_metadata_blocker(alias, dict(metadata))
+        if blocker is not None:
+            return False, None, []
+        expected_base, expected_variant = R33_VARIANT_CHALLENGER_BASE[alias]
+        expected_transform = str(VARIANT_DATA_TRANSFORMS.get(expected_variant) or "").strip()
+        if not expected_transform:
+            return False, None, []
+    elif alias in _PREMERGE_VARIANT_IDENTITY:
+        expected_base, expected_variant, expected_transform = _PREMERGE_VARIANT_IDENTITY[alias]
+    else:
+        return False, None, []
+
     if str(vc.get("schema_version") or "") != _VARIANT_ARTIFACT_SCHEMA:
         return False, None, []
     if str(vc.get("alias") or "") != alias:
         return False, None, []
-    meta_model_name = str(metadata.get("model_name") or "").strip()
-    if meta_model_name and meta_model_name != alias:
+    if str(metadata.get("model_name") or "").strip() != alias:
         return False, None, []
-    if base_family and str(vc.get("base_model") or "") != base_family:
+    if str(vc.get("base_model") or "") != expected_base:
         return False, None, []
-    if not str(vc.get("variant") or "").strip():
+    if base_family and base_family != expected_base:
+        return False, None, []
+    if str(vc.get("variant") or "").strip() != expected_variant:
         return False, None, []
     data_transform = str(vc.get("data_transform") or "").strip()
-    if not data_transform:
+    if data_transform != expected_transform:
         return False, None, []
 
     receipt = vc.get("receipt")
     if not isinstance(receipt, Mapping):
         return False, None, []
-    if str(receipt.get("transform") or "").strip() != data_transform:
+    if str(receipt.get("transform") or "").strip() != expected_transform:
         return False, None, []
     rows_out = receipt.get("rows_out")
     if isinstance(rows_out, bool) or not isinstance(rows_out, int) or rows_out <= 0:
         return False, None, []
 
-    expected_steps = [s.strip() for s in data_transform.split("+") if s.strip()]
+    expected_steps = [s.strip() for s in expected_transform.split("+") if s.strip()]
     if not expected_steps:
         return False, None, []
 
@@ -578,6 +657,7 @@ def _extract_v3_invariants_from_loaded(
         invariants["master_metadata_verified"] = True
 
     # Real variant_challenger receipt checks (#14 MASTER_RESID3, #15-#17 LightGBM RG/H20).
+    # CR r4 F7: NO `checkpoint_payload.target == 'resid3'` bypass when `variant_challenger` is missing!
     eff_base = base_family or _ALIAS_TO_BASE_FAMILY.get(alias)
     vc_ok_any, _vc_rec_any, vc_steps_any = _verify_variant_challenger_receipt(
         alias=alias,
@@ -586,12 +666,6 @@ def _extract_v3_invariants_from_loaded(
         require_rg_step=False,
     )
     if vc_ok_any:
-        invariants["variant_metadata_verified"] = True
-    elif (
-        metadata.get("variant_challenger") is None
-        and isinstance(checkpoint_payload, Mapping)
-        and str(checkpoint_payload.get("target") or "").strip().lower() == "resid3"
-    ):
         invariants["variant_metadata_verified"] = True
 
     vc_ok_rg, vc_rec_rg, vc_steps_rg = _verify_variant_challenger_receipt(

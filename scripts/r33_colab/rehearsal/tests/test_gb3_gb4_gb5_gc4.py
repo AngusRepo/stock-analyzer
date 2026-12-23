@@ -43,7 +43,7 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
         lock_sha256=DEFAULT_TEST_LOCK_SHA256,
     )
 
-    # Build full 7-window uninterrupted & resumed OOF outboxes.
+    # Build full 7-window uninterrupted & resumed OOF outboxes + independent runner provenance (CR r4 F5).
     ref_fx = build_rehearsal_oof_dir(
         oof_dir / "uninterrupted",
         producer_sha=head,
@@ -51,11 +51,32 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
         seed_offset=0,
     )
     shutil.copytree(oof_dir / "uninterrupted" / "outbox", oof_dir / "resumed" / "outbox")
+    cohort_id = ref_fx["cohort_id"]
+
+    # Runner `run.json` + `session_state.json` for BOTH uninterrupted (grant-oof-ref-001) and resumed (grant-oof-001/002).
+    (oof_dir / "uninterrupted" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "oof"}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (oof_dir / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (oof_dir / "resumed" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "oof"}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (oof_dir / "resumed" / "session_state.json").write_text(
+        json.dumps(
+            {"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-001", "grant-oof-002"]},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
 
     # Build mandatory pre_resume_outbox containing completed windows w0 & w1 (identical bytes)
     # plus a partial w2 (missing most models -> interrupted mid-w2, 3rd window!).
     pre_resume = oof_dir / "pre_resume_outbox"
-    cohort_id = ref_fx["cohort_id"]
     for wid in (0, 1):
         src_w = oof_dir / "resumed" / "outbox" / f"walk_forward/oof_cohorts/{cohort_id}/w{wid}"
         dst_w = pre_resume / f"walk_forward/oof_cohorts/{cohort_id}/w{wid}"
@@ -191,6 +212,22 @@ def test_gb3_f5_all_audit_window_manifest_pre_resume_and_c6_mutations_fail(tmp_p
     )
     ref4 = build_rehearsal_oof_dir(root4 / "oof" / "uninterrupted", window_ids=(0, 1, 2))
     shutil.copytree(root4 / "oof" / "uninterrupted" / "outbox", root4 / "oof" / "resumed" / "outbox")
+    (root4 / "oof" / "uninterrupted" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": ref4["cohort_id"]}),
+        encoding="utf-8",
+    )
+    (root4 / "oof" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g-ref"]}),
+        encoding="utf-8",
+    )
+    (root4 / "oof" / "resumed" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": ref4["cohort_id"]}),
+        encoding="utf-8",
+    )
+    (root4 / "oof" / "resumed" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["g1", "g2"]}),
+        encoding="utf-8",
+    )
     for wid in (0, 1):
         shutil.copytree(
             root4 / "oof" / "resumed" / "outbox" / f"walk_forward/oof_cohorts/{ref4['cohort_id']}/w{wid}",
@@ -308,6 +345,59 @@ def test_gb3_mutation_recomputed_completed_window_and_same_grant_fail(tmp_path: 
     rep2 = check_gb3_gc4.check_gb3_gc4(root, mode="oof", equivalence_table_path=eq_path)
     assert rep2["overall_passed"] is False
     assert "d5_violation_same_grant_reused_for_resume" in rep2["gates"][0]["reason"]
+
+
+def test_cr_r4_f5_gb3_self_comparison_symlink_grant_overlap_and_missing_run_json_fail(tmp_path: Path) -> None:
+    """CR r4 F5: Symlink outbox, overlapping/identical grants, audit-vs-session_state mismatch, or missing run.json/session_state.json ALL FAIL."""
+    # 1. Symlink `uninterrupted/outbox` -> `resumed/outbox` -> MUST FAIL!
+    root_sym, eq_sym = _build_gb3_gc4_fixture(tmp_path / "f5_symlink")
+    unint_outbox = root_sym / "oof" / "uninterrupted" / "outbox"
+    shutil.rmtree(unint_outbox)
+    unint_outbox.symlink_to(root_sym / "oof" / "resumed" / "outbox")
+    rep_sym = check_gb3_gc4.check_gb3_gc4(root_sym, mode="oof", equivalence_table_path=eq_sym)
+    assert rep_sym["overall_passed"] is False
+    assert "gb3_self_comparison_same_resolved_path" in rep_sym["gates"][0]["reason"]
+
+    # 2. Same/overlapping `used_grant_ids` between uninterrupted & resumed -> MUST FAIL!
+    root_ov, eq_ov = _build_gb3_gc4_fixture(tmp_path / "f5_overlap")
+    (root_ov / "oof" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-001"]}),
+        encoding="utf-8",
+    )
+    rep_ov = check_gb3_gc4.check_gb3_gc4(root_ov, mode="oof", equivalence_table_path=eq_ov)
+    assert rep_ov["overall_passed"] is False
+    assert "gb3_grant_overlap_uninterrupted_vs_resumed" in rep_ov["gates"][0]["reason"]
+
+    # 3. Resumed `session_state.json` grants do NOT match `resume_audit.json` -> MUST FAIL!
+    root_mm, eq_mm = _build_gb3_gc4_fixture(tmp_path / "f5_mismatch")
+    (root_mm / "oof" / "resumed" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-999", "grant-oof-002"]}),
+        encoding="utf-8",
+    )
+    rep_mm = check_gb3_gc4.check_gb3_gc4(root_mm, mode="oof", equivalence_table_path=eq_mm)
+    assert rep_mm["overall_passed"] is False
+    assert "resumed_session_state_grants_mismatch_audit" in rep_mm["gates"][0]["reason"]
+
+    # 4. Missing `uninterrupted/run.json` -> MUST FAIL!
+    root_norun, eq_norun = _build_gb3_gc4_fixture(tmp_path / "f5_no_run_json")
+    (root_norun / "oof" / "uninterrupted" / "run.json").unlink()
+    rep_norun = check_gb3_gc4.check_gb3_gc4(root_norun, mode="oof", equivalence_table_path=eq_norun)
+    assert rep_norun["overall_passed"] is False
+    assert "missing_file:uninterrupted_run_json" in rep_norun["gates"][0]["reason"]
+
+    # 5. Missing `uninterrupted/session_state.json` -> MUST FAIL!
+    root_nostate, eq_nostate = _build_gb3_gc4_fixture(tmp_path / "f5_no_state")
+    (root_nostate / "oof" / "uninterrupted" / "session_state.json").unlink()
+    rep_nostate = check_gb3_gc4.check_gb3_gc4(root_nostate, mode="oof", equivalence_table_path=eq_nostate)
+    assert rep_nostate["overall_passed"] is False
+    assert "missing_file:uninterrupted_session_state" in rep_nostate["gates"][0]["reason"]
+
+    # 6. Missing `resumed/run.json` -> MUST FAIL!
+    root_noresrun, eq_noresrun = _build_gb3_gc4_fixture(tmp_path / "f5_no_resumed_run")
+    (root_noresrun / "oof" / "resumed" / "run.json").unlink()
+    rep_noresrun = check_gb3_gc4.check_gb3_gc4(root_noresrun, mode="oof", equivalence_table_path=eq_noresrun)
+    assert rep_noresrun["overall_passed"] is False
+    assert "missing_file:resumed_run_json" in rep_noresrun["gates"][0]["reason"]
 
 
 def test_gc4_f5_mutations_narrow_models_empty_e_list_and_perturbation_fail(tmp_path: Path) -> None:

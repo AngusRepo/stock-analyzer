@@ -4,6 +4,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -19,14 +21,18 @@ from scripts.r33_colab.poller.auth_store import derive_run_key
 from scripts.r33_colab.rehearsal import (
     check_gb1,
     check_gb2,
+    check_gb3_gc4,
+    check_gb4_gb5,
     check_gb6,
     check_gc2_d7,
     check_gc3,
     gb6_upload_wrapper,
+    modal_container_worker,
     modal_ephemeral_loader,
     report,
 )
 from scripts.r33_colab.rehearsal.common import (
+    EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
     GateRow,
     build_gate_report,
@@ -706,21 +712,76 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
     target_sem = "next-session-canonical-adjusted-open-to-fifth-session-canonical-adjusted-close-net-v4"
     version = "v-r33-gc3"
 
-    manifest = {
+    head = live_head_sha()
+    manifest: dict[str, Any] = {
         "cohort_id": cohort_id,
         "manifest_checksum": manifest_checksum,
         "end_date": "2026-11-27",
         "model_profile_schema_version": R33_PROFILE,
-        "producer_source_sha": live_head_sha(),
+        "producer_source_sha": head,
     }
     pit_cert = {"receipt": {"contract_version": pit_contract}, "receipt_sha256": pit_sha}
     selection_stamp = {"cohort_id": cohort_id, "manifest_checksum": manifest_checksum, "receipt_checksum": "9" * 64}
+
+    # Forward-compatibility with PR #815 (`services.r33_full_fit_epochs`): populate 7 fold metadata files
+    # when `r33_full_fit_epochs` is merged and `roster` includes ModernNCA/MASTER aliases.
+    gc3_deployment_epochs: dict[str, dict[str, Any]] | None = None
+    if importlib.util.find_spec("services.r33_full_fit_epochs") is not None:
+        from services.r33_full_fit_epochs import (
+            applicable_aliases,
+            canonical_metadata_sha256,
+            max_epochs_for_alias,
+            median_full_fit_epochs,
+        )
+
+        app_aliases = applicable_aliases(roster)
+        if app_aliases:
+            gc3_windows: list[dict[str, Any]] = []
+            ep_by_alias: dict[str, int] = {
+                a: min(10, max_epochs_for_alias(a, schema_version=R33_PROFILE)) for a in app_aliases
+            }
+            shas_by_alias: dict[str, list[str]] = {a: [] for a in app_aliases}
+            for wid in range(7):
+                mm: dict[str, Any] = {}
+                for a in app_aliases:
+                    fold_meta_rel = f"walk_forward/oof_cohorts/{cohort_id}/w{wid}/{a}.meta.json"
+                    fold_meta_doc = {
+                        "model_name": a,
+                        "producer_source_sha": head,
+                        "fit_report": {
+                            "mode": "fold",
+                            "window_id": wid,
+                            "median_best_epochs_trained": ep_by_alias[a],
+                        },
+                        "metrics": {"median_best_epochs_trained": ep_by_alias[a]},
+                    }
+                    fm_file = artifacts_dir / fold_meta_rel
+                    fm_file.parent.mkdir(parents=True, exist_ok=True)
+                    fm_file.write_text(json.dumps(fold_meta_doc, sort_keys=True), encoding="utf-8")
+                    shas_by_alias[a].append(canonical_metadata_sha256(fold_meta_doc))
+                    mm[a] = {"status": "ready", "metadata_path": fold_meta_rel}
+                gc3_windows.append({
+                    "window_id": wid,
+                    "source_producer_source_sha": head,
+                    "model_metrics": mm,
+                })
+            manifest["windows"] = gc3_windows
+            manifest["aggregate"] = {"n_windows_total": 7, "oof_ready_folds": 7}
+            gc3_deployment_epochs = {
+                a: {
+                    "fold_values": [ep_by_alias[a]] * 7,
+                    "window_ids": list(range(7)),
+                    "metadata_sha256": shas_by_alias[a],
+                    "epochs": median_full_fit_epochs([ep_by_alias[a]] * 7),
+                }
+                for a in app_aliases
+            }
 
     train_regs: dict[str, Any] = {}
     for model_name in roster:
         meta_rel = f"universal/artifacts/{run_id}/{model_name}.meta.json"
         art_rel = f"universal/artifacts/{run_id}/{model_name}.bin"
-        meta_doc = {
+        meta_doc: dict[str, Any] = {
             "model_name": model_name,
             "version": version,
             "target_semantic_version": target_sem,
@@ -728,6 +789,10 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
             "pit_certification_sha256": pit_sha,
             "pit_contract_version": pit_contract,
         }
+        if gc3_deployment_epochs and model_name in gc3_deployment_epochs:
+            dep_entry = gc3_deployment_epochs[model_name]
+            meta_doc["deployment_fit"] = {"epochs": dep_entry["epochs"]}
+            meta_doc["fit_report"] = {"fold_early_stop_epochs": list(dep_entry["fold_values"])}
         art_bytes = f"weights:{model_name}".encode("utf-8")
         meta_file = artifacts_dir / meta_rel
         meta_file.parent.mkdir(parents=True, exist_ok=True)
@@ -832,12 +897,19 @@ def _build_gc3_fixture(tmp_path: Path) -> Path:
             "promotion_decision": rec.get("promotion_decision") or "not_evaluated",
             "approval_state": rec.get("approval_state") or "not_required",
         }
+    reg_kwargs: dict[str, Any] = {}
+    if gc3_deployment_epochs and "deployment_epochs" in inspect.signature(register_candidates).parameters:
+        from scripts.r33_colab.rehearsal.common import hydrate_fake_bucket_from_dir
+
+        reg_kwargs["deployment_epochs"] = gc3_deployment_epochs
+        reg_kwargs["bucket"] = hydrate_fake_bucket_from_dir(artifacts_dir, repo_root=REPO_ROOT)
     expected_registry = register_candidates(
         list(preview_d1.artifact_rows.values()),
         release_models=roster,
         expected_run_id=run_id,
         upsert=lambda *a, **k: {"success": True},
         selection_stamp=selection_stamp,
+        **reg_kwargs,
     )
 
     (root / "manifest.json").write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
@@ -908,6 +980,7 @@ def _write_gate_file(
     passed: bool = True,
     reason: str = "ok",
     metrics: dict[str, Any] | None = None,
+    evidence_level: str = EVIDENCE_VERIFIED,
     inferred_notes: list[str] | None = None,
     live_sha: str | None = None,
     cohort_id: str = DEFAULT_TEST_COHORT_ID,
@@ -927,6 +1000,13 @@ def _write_gate_file(
             eff_rk = derive_run_key(cohort_id, "oof", "d" * 64)
     else:
         eff_rk = run_key
+    eff_metrics = dict(metrics or {})
+    if gate == "G-B1":
+        eff_metrics.setdefault("expected_folds", 7)
+        eff_metrics.setdefault("roster_source", "live_import")
+    elif gate == "G-B3":
+        eff_metrics.setdefault("windows_compared", 7)
+        eff_metrics.setdefault("expected_folds", 7)
     rep = build_gate_report(
         script=f"check_{gate.lower().replace('-', '')}",
         input_dir=folder,
@@ -935,8 +1015,8 @@ def _write_gate_file(
                 gate=gate,
                 passed=passed,
                 reason=reason,
-                metrics=metrics or {},
-                evidence_level=EVIDENCE_VERIFIED,
+                metrics=eff_metrics,
+                evidence_level=evidence_level,
             )
         ],
         inferred_notes=inferred_notes or (),
@@ -1277,6 +1357,7 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
             "--code-tar-commit-sha", head,
             "--run-meta-json", str(fx["root"] / "run_meta.json"),
             "--staged-inputs", str(fx["staged_dir"]),
+            "--upload",
             "--shadow-prefix", "shadow/r33-e2e",
             "--interrupt-after", "3",
             "--output-log", str(gb6_logs / "upload_run1.json"),
@@ -1975,3 +2056,242 @@ def test_cr_r3_s1_report_help_documents_manual_gc1_required_fields() -> None:
         "--gc1-cohort",
     ):
         assert token in help_text, f"Missing {token!r} in report.py --help"
+
+
+# ---------------------------------------------------------------------------
+# CR r4 F4 (report 7-fold & live_import), S2 (inferred first sentence), F6, F7, S1
+# ---------------------------------------------------------------------------
+
+
+def test_cr_r4_f4_report_enforces_7_folds_and_live_import_and_s2_inferred_verdict(tmp_path: Path) -> None:
+    """CR r4 F4 + S2: `report.py` rejects G-B1/G-B3 != 7 folds or G-B1 roster_source != live_import;
+    when G-B2 is `inferred` (manifest-only), first sentence explicitly states `含推論`.
+    """
+    # 1. G-B1 with expected_folds=3 -> MUST FAIL!
+    d_gb1_3 = tmp_path / "r4_gb1_3folds"
+    meta = _write_realistic_11_gates(d_gb1_3)
+    gb1_fp = d_gb1_3 / "00_G-B1.json"
+    doc = json.loads(gb1_fp.read_text(encoding="utf-8"))
+    doc["gates"][0]["metrics"]["expected_folds"] = 3
+    gb1_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum1, _ = report.merge_gate_reports(
+        input_dir=d_gb1_3,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum1["overall_passed"] is False
+    assert any("gb1_expected_folds_not_7" in e for e in sum1["errors"])
+
+    # 2. G-B1 with roster_source="explicit_candidates" -> MUST FAIL!
+    d_gb1_exp = tmp_path / "r4_gb1_explicit"
+    meta = _write_realistic_11_gates(d_gb1_exp)
+    gb1_fp = d_gb1_exp / "00_G-B1.json"
+    doc = json.loads(gb1_fp.read_text(encoding="utf-8"))
+    doc["gates"][0]["metrics"]["roster_source"] = "explicit_candidates"
+    gb1_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum2, _ = report.merge_gate_reports(
+        input_dir=d_gb1_exp,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum2["overall_passed"] is False
+    assert any("gb1_roster_source_not_live_import" in e for e in sum2["errors"])
+
+    # 3. G-B3 with windows_compared=3 -> MUST FAIL!
+    d_gb3_3 = tmp_path / "r4_gb3_3folds"
+    meta = _write_realistic_11_gates(d_gb3_3)
+    gb3_fp = d_gb3_3 / "02_G-B3.json"
+    doc = json.loads(gb3_fp.read_text(encoding="utf-8"))
+    doc["gates"][0]["metrics"]["windows_compared"] = 3
+    gb3_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum3, _ = report.merge_gate_reports(
+        input_dir=d_gb3_3,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum3["overall_passed"] is False
+    assert any("gb3_windows_compared_not_7" in e for e in sum3["errors"])
+
+    # 4. S2: G-B2 passed with `evidence_level == EVIDENCE_INFERRED` (manifest-only) -> first line says `含推論`!
+    d_inf = tmp_path / "r4_s2_inferred"
+    meta = _write_realistic_11_gates(d_inf)
+    gb2_fp = d_inf / "01_G-B2.json"
+    doc = json.loads(gb2_fp.read_text(encoding="utf-8"))
+    doc["gates"][0]["evidence_level"] = EVIDENCE_INFERRED
+    gb2_fp.write_text(json.dumps(doc), encoding="utf-8")
+    sum_inf, md_inf = report.merge_gate_reports(
+        input_dir=d_inf,
+        gc1_expected_sha=meta["dec_sha"],
+        gc1_expected_cohort=meta["dec_cohort"],
+    )
+    assert sum_inf["overall_passed"] is True
+    first_line = md_inf.splitlines()[0]
+    assert "含推論" in first_line
+    assert "G-B2" in first_line
+    assert "各項實測證據達標" not in first_line
+
+
+def test_cr_r4_f6_f7_expected_universe_required_and_variant_identity_strict() -> None:
+    """CR r4 F6 & F7:
+    - F6: `_resolve_expected_universe` fails closed when `expected_universe_symbols` is missing or `min_universe_size < len`.
+    - F7: `MASTER_RESID3` without `variant_challenger` fails even if checkpoint has `target: resid3`;
+          `LightGBM_NOTECH` trained with `CHIPFUND` transform fails; live `R33_VARIANT_CHALLENGER_BASE`
+          (`LightGBM_NOETF`) delegates directly to controller `_variant_metadata_blocker`.
+    """
+    from app.variant_challengers import artifact_variant_metadata
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+
+    def _wrap_receipt(alias: str, invariants: dict[str, Any], *, weights_only: bool | None = None) -> dict[str, Any]:
+        return {
+            "alias": alias,
+            "loaded_ok": True,
+            "ephemeral_only": True,
+            "deployed": False,
+            "image_id": expected_image_id,
+            "weights_only_loaded": weights_only,
+            "invariants": invariants,
+        }
+
+    # --- F6: missing expected_universe_symbols -> FAIL ---
+    with pytest.raises(ValueError, match="serving_fixture_expected_universe_symbols_missing"):
+        modal_container_worker._resolve_expected_universe(
+            {"symbols": ["2330", "2317", "2454"]},
+            {"symbols": ["2330", "2317", "2454"]},
+            symbols=["2330", "2317", "2454"],
+        )
+
+    # --- F6: min_universe_size=1 < len(expected_universe_symbols) -> FAIL ---
+    with pytest.raises(ValueError, match="serving_fixture_min_universe_size_below_expected"):
+        modal_container_worker._resolve_expected_universe(
+            {"expected_universe_symbols": ["2330", "2317", "2454"], "min_universe_size": 1},
+            {},
+            symbols=["2330", "2317", "2454"],
+        )
+
+    # Valid expected_universe_symbols + default or >= len min_universe_size -> PASS
+    exp_syms, min_sz = modal_container_worker._resolve_expected_universe(
+        {"expected_universe_symbols": ["2330", "2317", "2454"]},
+        {},
+        symbols=["2330", "2317", "2454"],
+    )
+    assert exp_syms == ["2330", "2317", "2454"] and min_sz == 3
+
+    # --- F7 #1: MASTER_RESID3 with NO variant_challenger metadata (even with checkpoint target='resid3') -> FAIL! ---
+    inv_mr3_missing_vc = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="MASTER_RESID3",
+        model_obj=None,
+        checkpoint_payload={"schema_version": "torch_master_v1", "target": "resid3"},
+        metadata={
+            "model_name": "MASTER_RESID3",
+            "artifact_schema": "torch_master_v1",
+            "input_contract_version": "master-panel28-t20-v1",
+        },
+        weights_only_loaded=True,
+        feature_count_loaded=28,
+        fixture_payload={},
+        history_sessions_loaded=20,
+        base_family="MASTER",
+    )
+    errs_mr3 = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("MASTER_RESID3"),
+        _wrap_receipt("MASTER_RESID3", inv_mr3_missing_vc, weights_only=True),
+        expected_image_id=expected_image_id,
+    )
+    assert "master_resid3_variant_metadata_unverified" in errs_mr3
+
+    # --- F7 #2: LightGBM_NOTECH with CHIPFUND's transform (internally self-consistent!) -> MUST FAIL! ---
+    chipfund_tx = "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss"
+    chipfund_steps = [
+        {"transform": "market_block:mkt16", "arm": "mkt16", "rows_in": 120, "rows_out": 120},
+        {"transform": "feature_pool:chipfund21", "pool": "chipfund21"},
+        {"transform": "daily_rank_gauss", "rows_in": 120, "rows_out": 120},
+    ]
+    for bad_variant in ("chipfund", "notech"):
+        mismatched_vc = artifact_variant_metadata({
+            "alias": "LightGBM_NOTECH",
+            "model": "LightGBM",
+            "variant": bad_variant,
+            "data_transform": chipfund_tx,
+            "receipt": {
+                "transform": chipfund_tx,
+                "steps": chipfund_tx.split("+"),
+                "rows_in": 120,
+                "rows_out": 120,
+                "step_receipts": chipfund_steps,
+            },
+        })
+        inv_swapped = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias="LightGBM_NOTECH",
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata={"model_name": "LightGBM_NOTECH", "variant_challenger": mismatched_vc},
+            weights_only_loaded=None,
+            feature_count_loaded=37,
+            fixture_payload={},
+            base_family="LightGBM",
+            rg_universe_complete_verified=True,
+        )
+        errs_swapped = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec("LightGBM_NOTECH"),
+            _wrap_receipt("LightGBM_NOTECH", inv_swapped),
+            expected_image_id=expected_image_id,
+        )
+        assert "rg_transform_receipt_unverified" in errs_swapped, (
+            f"LightGBM_NOTECH with variant={bad_variant} & chipfund transform MUST fail!"
+        )
+
+    # --- F7 #3: Live roster alias (`LightGBM_NOETF`) delegates to controller `_variant_metadata_blocker` ---
+    noetf_ok = {
+        "model_name": "LightGBM_NOETF",
+        "variant_challenger": artifact_variant_metadata({
+            "alias": "LightGBM_NOETF",
+            "model": "LightGBM",
+            "variant": "noetf",
+            "data_transform": "exclude_etf",
+            "receipt": {"transform": "exclude_etf", "rows_out": 100},
+        }),
+    }
+    ok_flag, _, _ = modal_container_worker._verify_variant_challenger_receipt(
+        alias="LightGBM_NOETF",
+        base_family="LightGBM",
+        metadata=noetf_ok,
+        require_rg_step=False,
+    )
+    assert ok_flag is True
+
+    noetf_wrong_tx = {
+        "model_name": "LightGBM_NOETF",
+        "variant_challenger": artifact_variant_metadata({
+            "alias": "LightGBM_NOETF",
+            "model": "LightGBM",
+            "variant": "noetf",
+            "data_transform": "wrong_transform",
+            "receipt": {"transform": "wrong_transform", "rows_out": 100},
+        }),
+    }
+    bad_flag, _, _ = modal_container_worker._verify_variant_challenger_receipt(
+        alias="LightGBM_NOETF",
+        base_family="LightGBM",
+        metadata=noetf_wrong_tx,
+        require_rg_step=False,
+    )
+    assert bad_flag is False
+
+
+def test_cr_r4_s1_gb_cli_helps_document_required_files_and_fields() -> None:
+    """CR r4 S1: G-B1, G-B3, G-B4/G-B5, and modal_ephemeral_loader `--help` list required files & fields."""
+    gb1_help = check_gb1.build_parser().format_help()
+    for tok in ("run_meta.json", "expected_request_sha256", "run.json", "live_import"):
+        assert tok in gb1_help
+
+    gb3_help = check_gb3_gc4.build_parser().format_help()
+    for tok in ("uninterrupted/run.json", "session_state.json", "used_grant_ids", "resume_audit.json", "pre_resume_outbox"):
+        assert tok in gb3_help
+
+    gb45_help = check_gb4_gb5.build_parser().format_help()
+    for tok in ("gb4_cu_cap.json", "gb4_poller_offline.json", "gb5_auth_negative_evidence.json"):
+        assert tok in gb45_help
+
+    loader_help = modal_ephemeral_loader.build_parser().format_help()
+    assert "expected_universe_symbols" in loader_help

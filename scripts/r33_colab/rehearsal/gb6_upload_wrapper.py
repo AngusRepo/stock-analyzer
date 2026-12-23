@@ -39,7 +39,11 @@ from scripts.r33_colab.verify_publish.publisher import (
     publish_verified_outbox,
 )
 
-from .common import sanitize_report_payload
+from .common import (
+    REHEARSAL_SHADOW_PREFIX_ROOT,
+    sanitize_report_payload,
+    validate_rehearsal_shadow_prefix,
+)
 
 
 class _RecordingInterruptibleUploadBucket:
@@ -149,6 +153,7 @@ def run_recorded_upload(
     cu_before: float | None = None,
     cu_after: float | None = None,
     run_key: str | None = None,
+    upload: bool = False,
     interrupt_after: int | None = None,
     bucket_env: str = "STOCKVISION_GCS_BUCKET",
     injected_bucket: Any | None = None,
@@ -156,14 +161,30 @@ def run_recorded_upload(
 ) -> tuple[int, dict[str, Any]]:
     """Run real verify+write-once publish, recording exact writes and emitting JSON log even on interrupt.
 
+    Safety invariants (CR r4 F2 & F3):
+    - Defaults to `upload=False` (dry-run: 0 GCS opens, 0 writes, `dry_run: true` in log).
+    - When `upload=True`, `--shadow-prefix` is MANDATORY and MUST be under `shadow/r33-`; empty or
+      production/other prefixes are rejected BEFORE opening any GCS bucket.
+    - Non-transport errors (e.g. `gcs_write_once_sha256_conflict`) write `status: "rejected"` and
+      `error_code` into the log and re-raise (rc 1) — NEVER written as `status: "ok"`.
+
     Returns `(exit_code, log_payload)`:
-    - `exit_code == 0` when upload completed without interruption.
-    - `exit_code == 2` when upload was interrupted mid-flight (still writes valid `upload_run1.json` in `finally`).
+    - `exit_code == 0` when dry-run or live upload completed without interruption.
+    - `exit_code == 2` when live upload was interrupted mid-flight (still writes valid `upload_run1.json` in `finally`).
     """
     if mode not in {"oof", "full_fit"}:
         raise ValueError(f"invalid_upload_mode:{mode}")
     if interrupt_after is not None and int(interrupt_after) < 1:
         raise ValueError(f"interrupt_after_must_be_ge_1:{interrupt_after}")
+
+    # CR r4 F2: Reject missing or non-rehearsal shadow prefix BEFORE opening any bucket or verifying!
+    clean_shadow: str | None
+    if upload:
+        clean_shadow = validate_rehearsal_shadow_prefix(shadow_prefix)
+    elif shadow_prefix is not None and str(shadow_prefix).strip():
+        clean_shadow = normalize_rel_path(str(shadow_prefix).strip().rstrip("/"))
+    else:
+        clean_shadow = None
 
     bucket_name = os.environ.get(str(bucket_env), "").strip() or None
     run_meta = _load_json_dict(run_meta_json_path, label="run_meta") if run_meta_json_path is not None else {}
@@ -217,15 +238,10 @@ def run_recorded_upload(
         )
         req_kind = "full_fit"
 
-    run_mode, plan = build_publish_plan(verified, shadow_prefix=shadow_prefix)
+    run_mode, plan = build_publish_plan(verified, shadow_prefix=clean_shadow)
     planned_targets = [item.target_path for item in plan]
     execution_receipt_target = plan[-2].target_path
     final_commit_target = plan[-1].target_path
-    clean_shadow = (
-        normalize_rel_path(str(shadow_prefix).strip().rstrip("/"))
-        if shadow_prefix is not None and str(shadow_prefix).strip()
-        else None
-    )
 
     resolved_run_key = (
         str(run_key).strip()
@@ -235,6 +251,33 @@ def run_recorded_upload(
             or derive_run_key(verified.cohort_id, req_kind, expected_request_sha256)
         )
     )
+
+    if not upload:
+        # CR r4 F2: Dry-run default performs ZERO bucket opens and ZERO writes.
+        res = publish_verified_outbox(
+            verified,
+            bucket=None,
+            upload=False,
+            shadow_prefix=clean_shadow,
+            bucket_name_for_redaction=bucket_name,
+        )
+        payload = sanitize_report_payload(
+            {
+                "status": "ok",
+                "dry_run": True,
+                "interrupted": False,
+                "live_sha": getattr(verified, "producer_source_sha", None) or code_tar_commit_sha,
+                "cohort_id": verified.cohort_id,
+                "run_key": resolved_run_key,
+                "execution_receipt": verified.execution_receipt,
+                "publish": res.to_dict(),
+            },
+            bucket_name=bucket_name,
+        )
+        out_path = Path(output_log_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        return 0, payload
 
     if injected_bucket is not None:
         raw_bucket = injected_bucket
@@ -249,23 +292,37 @@ def run_recorded_upload(
     proxy_bucket = _RecordingInterruptibleUploadBucket(raw_bucket, interrupt_after=interrupt_after)
 
     publish_dict: dict[str, Any] | None = None
+    status = "rejected"
     interrupted = False
     interrupt_error: str | None = None
-    exit_code = 0
+    error_code: str | None = None
+    error_message: str | None = None
+    exit_code = 1
 
     try:
         res = publish_verified_outbox(
             verified,
             bucket=proxy_bucket,
             upload=True,
-            shadow_prefix=shadow_prefix,
+            shadow_prefix=clean_shadow,
             bucket_name_for_redaction=bucket_name,
         )
         publish_dict = res.to_dict()
+        status = "ok"
+        exit_code = 0
     except PublishTransportError as exc:
+        status = "interrupted"
         interrupted = True
+        error_code = str(getattr(exc, "code", None) or type(exc).__name__)
         interrupt_error = redact_bucket_references(str(exc), bucket_name=bucket_name)
         exit_code = 2
+    except Exception as exc:  # noqa: BLE001 - CR r4 F3: non-transport failures MUST record status=rejected
+        status = "rejected"
+        interrupted = False
+        error_code = str(getattr(exc, "code", None) or type(exc).__name__)
+        error_message = redact_bucket_references(str(exc), bucket_name=bucket_name)
+        exit_code = 1
+        raise
     finally:
         if publish_dict is None:
             uploaded = list(proxy_bucket.uploaded_targets)
@@ -284,9 +341,12 @@ def run_recorded_upload(
             }
         payload = sanitize_report_payload(
             {
-                "status": "interrupted" if interrupted else "ok",
+                "status": status,
+                "dry_run": False,
                 "interrupted": interrupted,
+                **({"error_code": error_code} if error_code else {}),
                 **({"interrupt_error": interrupt_error} if interrupt_error else {}),
+                **({"error": error_message} if error_message else {}),
                 "live_sha": getattr(verified, "producer_source_sha", None) or code_tar_commit_sha,
                 "cohort_id": verified.cohort_id,
                 "run_key": resolved_run_key,
@@ -316,7 +376,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-log", required=True, type=Path, help="Output upload_run1.json / upload_run2.json path")
     parser.add_argument("--run-meta-json", type=Path, default=None, help="Optional run_meta.json path")
     parser.add_argument("--staged-inputs", type=Path, default=None, help="Optional read-only staged inputs dir")
-    parser.add_argument("--shadow-prefix", default=None, help="Optional outer GCS shadow prefix")
+    parser.add_argument(
+        "--upload",
+        action="store_true",
+        default=False,
+        help="Perform live GCS writes (default: dry-run, 0 writes). Requires --shadow-prefix under shadow/r33-.",
+    )
+    parser.add_argument(
+        "--shadow-prefix",
+        default=None,
+        help=f"Rehearsal GCS shadow prefix (REQUIRED with --upload; MUST start with {REHEARSAL_SHADOW_PREFIX_ROOT!r})",
+    )
     parser.add_argument("--expected-producer-sha", default=None, help="Expected 40-hex producer_source_sha")
     parser.add_argument("--expected-rows-per-family", type=int, default=None, help="Expected rows per family (OOF)")
     parser.add_argument("--expected-fold-count", type=int, default=None, help="Expected fold count (OOF)")
@@ -369,6 +439,7 @@ def main(argv: Sequence[str] | None = None, *, injected_bucket: Any | None = Non
             cu_before=args.cu_before,
             cu_after=args.cu_after,
             run_key=args.run_key,
+            upload=bool(args.upload),
             interrupt_after=args.interrupt_after,
             bucket_env=args.bucket_env,
             injected_bucket=injected_bucket,

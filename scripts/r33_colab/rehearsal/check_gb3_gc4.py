@@ -23,6 +23,7 @@ Implements SPEC §5.2 G-B3 & §5.3 G-C4 (board#888) and CR r1 fix F5:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 from typing import Any, Mapping, Sequence
@@ -250,6 +251,32 @@ def _find_pre_resume_artifact(
     return None
 
 
+def _extract_used_grant_ids(state_doc: Mapping[str, Any], *, label: str) -> list[str]:
+    """Extract non-empty, unique `used_grant_ids` list from runner `session_state.json` (CR r4 F5)."""
+    raw = state_doc.get("used_grant_ids")
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"missing_or_empty_used_grant_ids:{label}")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"invalid_used_grant_id:{label}:{item!r}")
+        clean = item.strip()
+        if clean in seen:
+            raise ValueError(f"duplicate_used_grant_id:{label}:{clean}")
+        seen.add(clean)
+        out.append(clean)
+    return out
+
+
+def _assert_distinct_paths(path_a: Path, path_b: Path, *, error_code: str) -> None:
+    """Fail closed if two paths resolve to the same directory/file (symlink, hardlink, or identical path; CR r4 F5)."""
+    real_a = path_a.resolve(strict=True)
+    real_b = path_b.resolve(strict=True)
+    if real_a == real_b or os.path.samefile(real_a, real_b):
+        raise ValueError(f"{error_code}:{path_a.name}=={path_b.name}")
+
+
 def _check_gb3_oof(
     oof_dir: Path,
     *,
@@ -270,24 +297,41 @@ def _check_gb3_oof(
         if not oof_dir.is_dir():
             raise ValueError(f"missing_directory:gb3_oof:{oof_dir}")
 
-        ref_outbox = oof_dir / "uninterrupted" / "outbox"
+        ref_run_dir = oof_dir / "uninterrupted"
+        cand_run_dir = oof_dir / "resumed"
+        ref_outbox = ref_run_dir / "outbox"
         if not ref_outbox.is_dir():
-            ref_outbox = oof_dir / "uninterrupted"
-        cand_outbox = oof_dir / "resumed" / "outbox"
+            ref_outbox = ref_run_dir
+        cand_outbox = cand_run_dir / "outbox"
         if not cand_outbox.is_dir():
-            cand_outbox = oof_dir / "resumed"
+            cand_outbox = cand_run_dir
 
         if not ref_outbox.is_dir():
             raise ValueError("missing_directory:uninterrupted")
         if not cand_outbox.is_dir():
             raise ValueError("missing_directory:resumed")
 
+        # CR r4 F5: Prevent self-comparison via symlinks or identical resolved paths.
+        _assert_distinct_paths(ref_run_dir, cand_run_dir, error_code="gb3_self_comparison_same_resolved_path")
+        _assert_distinct_paths(ref_outbox, cand_outbox, error_code="gb3_self_comparison_same_resolved_path")
+
         # F5 #4: pre_resume_outbox is MANDATORY (no-recompute MUST be proven by file sha256).
         pre_resume_dir = oof_dir / "pre_resume_outbox"
         if not pre_resume_dir.is_dir():
             raise ValueError("missing_required_directory:pre_resume_outbox")
+        _assert_distinct_paths(pre_resume_dir, ref_outbox, error_code="gb3_pre_resume_same_resolved_path")
+        _assert_distinct_paths(pre_resume_dir, cand_outbox, error_code="gb3_pre_resume_same_resolved_path")
 
-        audit_path = oof_dir / "resumed" / "resume_audit.json"
+        # CR r4 F5: Require independent runner `run.json` + `session_state.json` on BOTH uninterrupted & resumed runs.
+        ref_run_doc = load_json_strict(ref_run_dir / "run.json", label="uninterrupted_run_json")
+        ref_state_doc = load_json_strict(ref_run_dir / "session_state.json", label="uninterrupted_session_state")
+        cand_run_doc = load_json_strict(cand_run_dir / "run.json", label="resumed_run_json")
+        cand_state_doc = load_json_strict(cand_run_dir / "session_state.json", label="resumed_session_state")
+
+        ref_used_grants = _extract_used_grant_ids(ref_state_doc, label="uninterrupted_session_state")
+        cand_used_grants = _extract_used_grant_ids(cand_state_doc, label="resumed_session_state")
+
+        audit_path = cand_run_dir / "resume_audit.json"
         if not audit_path.is_file():
             audit_path = oof_dir / "resume_audit.json"
         audit = load_json_strict(audit_path, label="gb3_resume_audit")
@@ -400,7 +444,7 @@ def _check_gb3_oof(
         if uncovered_windows:
             failures.append(f"audit_windows_incomplete_coverage:{uncovered_windows}")
 
-        # D5 distinct grants + explicit actions (no silent default!).
+        # D5 distinct grants + explicit actions (no silent default!) + CR r4 F5 runner run.json/session_state.json binding.
         g1 = str(audit.get("session_1_grant_id") or "").strip()
         g2 = str(audit.get("session_2_grant_id") or "").strip()
         if not g1 or not g2:
@@ -411,6 +455,39 @@ def _check_gb3_oof(
         action2 = str(audit.get("session_2_action") or "").strip().lower()
         if action1 != "go" or action2 != "resume":
             failures.append(f"invalid_resume_actions:s1={action1 or '<missing>'}:s2={action2 or '<missing>'}")
+
+        # CR r4 F5: Uninterrupted grants MUST NOT overlap with resumed grants or audit grants;
+        # resumed `session_state.json` grants MUST match `resume_audit.json` exactly!
+        grant_overlap = sorted(set(ref_used_grants) & set(cand_used_grants))
+        if grant_overlap:
+            failures.append(f"gb3_grant_overlap_uninterrupted_vs_resumed:{','.join(grant_overlap)}")
+        audit_grants = [g for g in (g1, g2) if g]
+        ref_audit_overlap = sorted(set(ref_used_grants) & set(audit_grants))
+        if ref_audit_overlap:
+            failures.append(f"gb3_uninterrupted_grant_overlaps_audit:{','.join(ref_audit_overlap)}")
+        if g1 and g2 and cand_used_grants != [g1, g2]:
+            failures.append(
+                f"resumed_session_state_grants_mismatch_audit:state={cand_used_grants}:audit={[g1, g2]}"
+            )
+        for side_label, r_doc, s_doc, expected_cohort in (
+            ("uninterrupted", ref_run_doc, ref_state_doc, ref_cohort),
+            ("resumed", cand_run_doc, cand_state_doc, cand_cohort),
+        ):
+            r_rk = str(r_doc.get("run_key") or "").strip()
+            s_rk = str(s_doc.get("run_key") or "").strip()
+            r_cohort = str(r_doc.get("cohort_id") or "").strip()
+            if not r_rk:
+                failures.append(f"run_json_missing_run_key:{side_label}")
+            elif s_rk and r_rk != s_rk:
+                failures.append(f"run_key_mismatch_run_json_vs_session_state:{side_label}:{r_rk}!={s_rk}")
+            if not r_cohort:
+                failures.append(f"run_json_missing_cohort_id:{side_label}")
+            elif r_cohort != expected_cohort:
+                failures.append(f"run_json_cohort_mismatch_manifest:{side_label}:{r_cohort}!={expected_cohort}")
+        audit_rk = str(audit.get("run_key") or "").strip()
+        cand_run_rk = str(cand_run_doc.get("run_key") or "").strip()
+        if audit_rk and cand_run_rk and audit_rk != cand_run_rk:
+            failures.append(f"resumed_run_key_mismatch_audit:run_json={cand_run_rk}:audit={audit_rk}")
 
         # F5 #4: Cryptographic file-SHA no-recompute proof on mandatory `pre_resume_outbox/`.
         prep_prefix = str(ref_manifest.get("prep_gcs_prefix") or "universal").strip()
@@ -512,6 +589,9 @@ def _check_gb3_oof(
                 if cand_entry is None or not cand_entry[1].is_file():
                     missing_files.append(f"resumed:{pair_key}")
                     continue
+                if os.path.samefile(ref_entry[1], cand_entry[1]):
+                    failures.append(f"gb3_self_comparison_same_artifact_file:{pair_key}")
+                    continue
                 ref_payload = load_array_payload(ref_entry[1], legacy=False)
                 cand_payload = load_array_payload(cand_entry[1], legacy=False)
                 try:
@@ -546,6 +626,7 @@ def _check_gb3_oof(
             passed=passed,
             reason=reason,
             metrics={
+                "expected_folds": expected_folds,
                 "windows_compared": len(ref_windows),
                 "candidates_compared": len(target_models),
                 "pairs_compared": len(grades),
@@ -553,6 +634,8 @@ def _check_gb3_oof(
                 "interrupted_window_id": interrupted_window,
                 "recomputed_completed_windows_count": len(recomputed_completed),
                 "pre_resume_sha_verified_count": sha_verified_count,
+                "uninterrupted_grant_count": len(ref_used_grants),
+                "resumed_grant_count": len(cand_used_grants),
                 "required_e_model_count": len(required_e_set),
                 "grade_E_count": grade_counts[GRADE_EXACT],
                 "grade_N_count": grade_counts[GRADE_NUMERIC],
@@ -621,6 +704,7 @@ def _check_gc4_full_fit(
             raise ValueError("missing_directory:uninterrupted")
         if not cand_dir.is_dir():
             raise ValueError("missing_directory:resumed")
+        _assert_distinct_paths(ref_dir, cand_dir, error_code="gc4_self_comparison_same_resolved_path")
 
         audit_path = cand_dir / "resume_audit.json"
         if not audit_path.is_file():
@@ -715,6 +799,9 @@ def _check_gc4_full_fit(
                 continue
             if cand_file is None:
                 missing_files.append(f"resumed:{model}")
+                continue
+            if os.path.samefile(ref_file, cand_file):
+                failures.append(f"gc4_self_comparison_same_forward_file:{model}")
                 continue
             ref_payload = load_array_payload(ref_file, legacy=False)
             cand_payload = load_array_payload(cand_file, legacy=False)
@@ -855,9 +942,26 @@ def check_gb3_gc4(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Required files inside --input-dir (for G-B3 OOF under oof/ or --input-dir):\n"
+        "  uninterrupted/outbox/             : uninterrupted reference OOF outbox (distinct physical path)\n"
+        "  uninterrupted/run.json            : runner run.json for uninterrupted run (run_key, cohort_id)\n"
+        "  uninterrupted/session_state.json  : runner session_state.json with used_grant_ids (disjoint from resumed)\n"
+        "  resumed/outbox/                   : resumed OOF outbox (distinct physical path)\n"
+        "  resumed/run.json                  : runner run.json for resumed run (run_key, cohort_id)\n"
+        "  resumed/session_state.json        : runner session_state.json (used_grant_ids == [s1_grant, s2_grant])\n"
+        "  pre_resume_outbox/                : snapshot of outbox taken BEFORE resume (proves SHA no-recompute)\n"
+        "  resumed/resume_audit.json         : assembled by M1-c from session_state.json + runner logs;\n"
+        "    REQUIRED fields: interrupted_window_id (3rd window), completed_windows_before_stop,\n"
+        "                     recomputed_windows_after_resume, session_1_grant_id, session_2_grant_id,\n"
+        "                     session_1_action='go', session_2_action='resume', lock_sha256.\n"
+        "Note: report.py requires G-B3 windows_compared == 7."
+    )
     parser = argparse.ArgumentParser(
         prog="check_gb3_gc4",
         description="G-B3 (OOF) & G-C4 (full-fit) interrupted-resume parity checker",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory with uninterrupted/ & resumed/")
     parser.add_argument("--mode", choices=("oof", "full-fit", "both"), default="both", help="Which gate(s) to check")

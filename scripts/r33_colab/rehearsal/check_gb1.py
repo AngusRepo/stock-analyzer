@@ -23,11 +23,13 @@ from scripts.r33_colab.verify_publish.common import (
     is_hex40,
     normalize_rel_path,
 )
+from scripts.r33_colab.verify_publish.compare import load_array_payload
 from scripts.r33_colab.verify_publish.oof_verifier import verify_oof_outbox
 
 from .common import (
     EVIDENCE_VERIFIED,
     GateRow,
+    assert_finite_array_payload,
     build_gate_report,
     load_json_strict,
     load_live_roster,
@@ -151,7 +153,8 @@ def check_gb1(
             or None
         )
 
-        expected_request_sha256 = str(run_meta.get("expected_request_sha256") or oof_request.get("request_sha256") or "").strip()
+        # CR r4 F4: expected_request_sha256 MUST come from run_meta.json (NEVER fall back to oof_request.json!).
+        expected_request_sha256 = str(run_meta.get("expected_request_sha256") or "").strip()
         code_tar_commit_sha = str(run_meta.get("code_tar_commit_sha") or "").strip().lower()
         if not expected_request_sha256:
             raise ValueError("missing_run_meta_field:expected_request_sha256")
@@ -204,7 +207,7 @@ def check_gb1(
         retired_slots = set(roster["retired_challenger_slots"])
 
         observed_pairs: set[tuple[int, str]] = set()
-        artifact_paths: list[str] = []
+        artifact_entries: list[tuple[int, str, str]] = []
         for window in windows:
             wid = int(window["window_id"])
             for model_name, metric in (window.get("model_metrics") or {}).items():
@@ -213,7 +216,7 @@ def check_gb1(
                     rel = normalize_rel_path(str(art))
                     if (outbox_dir / rel).is_file():
                         observed_pairs.add((wid, str(model_name)))
-                        artifact_paths.append(rel)
+                        artifact_entries.append((wid, str(model_name), rel))
             for slot, metric in (window.get("challenger_metrics") or {}).items():
                 if slot in retired_slots:
                     continue
@@ -223,7 +226,18 @@ def check_gb1(
                     rel = normalize_rel_path(str(art))
                     if (outbox_dir / rel).is_file():
                         observed_pairs.add((wid, ch_name))
-                        artifact_paths.append(rel)
+                        artifact_entries.append((wid, ch_name, rel))
+
+        # CR r4 F4: Verify every OOF .npz artifact's raw_scores / rank_scores / targets are finite (no NaN/Inf).
+        non_finite_artifacts: list[str] = []
+        finite_verified_count = 0
+        for wid, model_name, rel in artifact_entries:
+            try:
+                payload = load_array_payload(outbox_dir / rel, legacy=False)
+                assert_finite_array_payload(payload, label=f"w{wid}:{model_name}")
+                finite_verified_count += 1
+            except ValueError as exc:
+                non_finite_artifacts.append(str(exc))
 
         expected_pairs = {
             (int(w["window_id"]), cand)
@@ -252,6 +266,8 @@ def check_gb1(
             failures.append(f"missing_candidate_fold_artifacts:{len(missing_pairs)}")
         if extra_pairs and roster_source == "live_import":
             failures.append(f"unexpected_extra_artifacts:{len(extra_pairs)}")
+        if non_finite_artifacts:
+            failures.append(f"non_finite_oof_arrays:{','.join(non_finite_artifacts[:5])}")
 
         passed = not failures
         reason = "all_gb1_checks_passed" if passed else ";".join(failures)
@@ -264,6 +280,8 @@ def check_gb1(
             "expected_folds": expected_folds,
             "expected_artifact_count": expected_artifact_count,
             "actual_artifact_count": actual_artifact_count,
+            "finite_verified_artifact_count": finite_verified_count,
+            "non_finite_artifact_count": len(non_finite_artifacts),
             "family_count": len(verified.family_models),
             "challenger_count": len(verified.challenger_models),
             "rows_per_family_min": min(verified.rows_per_family.values()) if verified.rows_per_family else 0,
@@ -285,6 +303,7 @@ def check_gb1(
             "observed_challengers": list(verified.challenger_models),
             "missing_pairs": [[w, m] for w, m in missing_pairs],
             "extra_pairs": [[w, m] for w, m in extra_pairs],
+            "non_finite_artifacts": non_finite_artifacts[:10],
             "wall_clock_by_config": run_meta.get("wall_clock_by_config") or {},
         }
         row = GateRow(
@@ -341,9 +360,28 @@ def check_gb1(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Required files inside --input-dir (assembled by M1-c from runner outputs):\n"
+        "  outbox/                  : runner downloaded outbox (walk_forward/oof_cohorts/<cohort>/...)\n"
+        "  oof_request.json         : authorized request JSON (from GCS request path)\n"
+        "  vm_sha256_manifest.json  : emitted directly by runner/shim\n"
+        "  run_meta.json            : assembled from runner run.json + session_state.json + execution_receipt.json;\n"
+        "    REQUIRED fields:\n"
+        "      expected_request_sha256 : authorized 64-hex request digest (from run.json.request_sha256; NO fallback)\n"
+        "      code_tar_commit_sha     : 40-hex git HEAD commit SHA (from run.json.producer_source_sha)\n"
+        "      lock_sha256             : from run.json.lock_sha256\n"
+        "      code_tar_sha256         : from run.json.code_tar_sha256\n"
+        "      shim_sha256             : from run.json.shim_sha256\n"
+        "      elapsed_s               : run elapsed seconds (from runner execution telemetry)\n"
+        "    OPTIONAL fields: run_key (from run.json), cu_delta / cu_before / cu_after, producer_runtime,\n"
+        "                     expected_rows_per_family, wall_clock_by_config.\n"
+        "Note: report.py requires expected_folds=7 and roster_source='live_import' (omit --candidates for formal pass)."
+    )
     parser = argparse.ArgumentParser(
         prog="check_gb1",
         description="G-B1 rehearsal checker: live-roster N x 7 OOF artifacts, coverage, attestation, formal lineage",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Rehearsal input directory")
     parser.add_argument("--live-sha", required=True, help="REQUIRED 40-hex live SHA (must match git HEAD and artifact producer SHA)")

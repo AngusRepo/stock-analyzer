@@ -662,9 +662,18 @@ def run_ephemeral_modal_load(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    epilog = (
+        "Serving fixture requirements (CR r4 F6):\n"
+        "  For any RG-checked model type (ModernNCA*, LightGBM_NOTECH*, LightGBM_CHIPFUND*, LightGBM_H20*),\n"
+        "  `serving_fixture` (or `by_alias.<alias>`) MUST include `expected_universe_symbols` exported\n"
+        "  independently by M1-c from the serving day's symbol universe; `min_universe_size` (if given)\n"
+        "  MUST be >= len(set(expected_universe_symbols)). Missing list fails closed."
+    )
     parser = argparse.ArgumentParser(
         prog="modal_ephemeral_loader",
         description="Ephemeral Modal serving loader for G-C2 (#704, $1 cap) and D7 (#726, $2 cap). NEVER deploys.",
+        epilog=epilog,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--input-dir", required=True, type=Path, help="Input directory containing load_manifest.json")
     parser.add_argument("--output-dir", required=True, type=Path, help="Output directory for modal_forward/ & receipts")

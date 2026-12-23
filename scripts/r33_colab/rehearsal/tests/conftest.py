@@ -8,6 +8,8 @@ from __future__ import annotations
 import copy
 from datetime import date, timedelta
 import hashlib
+import importlib.util
+import inspect
 import json
 from pathlib import Path
 import sys
@@ -506,12 +508,39 @@ def build_gc2_d7_fixture(
         if not contract_models:
             contract_models = ["LightGBM"]
 
+        contract_kwargs: dict[str, Any] = {}
+        deployment_epochs_map: dict[str, dict[str, Any]] = {}
+        if (
+            "deployment_epochs" in inspect.signature(build_release_training_contract).parameters
+            and importlib.util.find_spec("services.r33_full_fit_epochs") is not None
+        ):
+            from services.r33_full_fit_epochs import (
+                applicable_aliases,
+                max_epochs_for_alias,
+                median_full_fit_epochs,
+            )
+
+            app_aliases = applicable_aliases(contract_models)
+            for ep_alias in app_aliases:
+                max_ep = max_epochs_for_alias(ep_alias, schema_version=R33_PROFILE)
+                ep_val = min(10, max_ep)
+                fold_vals = [ep_val] * 7
+                deployment_epochs_map[ep_alias] = {
+                    "fold_values": fold_vals,
+                    "window_ids": list(range(7)),
+                    "metadata_sha256": ["a" * 64] * 7,
+                    "epochs": median_full_fit_epochs(fold_vals),
+                }
+            if deployment_epochs_map:
+                contract_kwargs["deployment_epochs"] = deployment_epochs_map
+
         contract = build_release_training_contract(
             run_date=run_date,
             dataset_snapshot=dataset_snapshot,
             producer_source_sha=eff_live_sha,
             model_profile_schema_version=R33_PROFILE,
             models=contract_models,
+            **contract_kwargs,
         )
 
         receipts_for_contract: dict[str, Any] = {}
@@ -534,6 +563,10 @@ def build_gc2_d7_fixture(
                 "pit_certification_sha256": pit_sha,
                 "pit_contract_version": pit_ver,
             }
+            if model_name in deployment_epochs_map:
+                dep_entry = deployment_epochs_map[model_name]
+                meta_doc["deployment_fit"] = {"epochs": dep_entry["epochs"]}
+                meta_doc["fit_report"] = {"fold_early_stop_epochs": list(dep_entry["fold_values"])}
             if model_name in contract_models:
                 profile = contract_model_profile(contract, model_name)
                 eff_cfg = copy.deepcopy(profile.get("required_effective_config") or {"seed": 42})

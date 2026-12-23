@@ -35,8 +35,10 @@ from scripts.r33_colab.verify_publish.publisher import (
 from .common import (
     EVIDENCE_INFERRED,
     EVIDENCE_VERIFIED,
+    REHEARSAL_SHADOW_PREFIX_ROOT,
     GateRow,
     build_gate_report,
+    is_rehearsal_shadow_target,
     load_c4_fakes,
     load_json_strict,
     write_gate_report,
@@ -146,11 +148,33 @@ def _check_gb6_logs(input_dir: Path) -> tuple[GateRow, dict[str, Any]]:
     elif planned1 != planned2:
         failures.append("planned_targets_changed_across_rerun")
 
-    # F6: BOTH Run 1 and Run 2 MUST be real live uploads (dry_run is False).
-    if p1.get("dry_run") is not False:
+    # CR r4 F3: Run 1 MUST have status == "interrupted" (interrupted is True) and Run 2 MUST have status == "ok".
+    r1_status = str(run1.get("status") or "").strip().lower()
+    r2_status = str(run2.get("status") or "").strip().lower()
+    if r1_status != "interrupted" or run1.get("interrupted") is not True:
+        failures.append(
+            f"run1_status_not_interrupted:status={r1_status or '<missing>'}:interrupted={run1.get('interrupted')!r}"
+        )
+    if r2_status != "ok" or run2.get("interrupted") is True:
+        failures.append(
+            f"run2_status_not_ok:status={r2_status or '<missing>'}:interrupted={run2.get('interrupted')!r}"
+        )
+
+    # F6 & CR r4 F2: BOTH Run 1 and Run 2 MUST be real live uploads (dry_run is False).
+    if p1.get("dry_run") is not False or run1.get("dry_run") is True:
         failures.append("run1_must_be_live_upload_not_dry_run")
-    if p2.get("dry_run") is not False:
+    if p2.get("dry_run") is not False or run2.get("dry_run") is True:
         failures.append("run2_must_be_live_upload_not_dry_run")
+
+    # CR r4 F2: EVERY planned target in Run 1 & Run 2 MUST stay strictly under the rehearsal shadow prefix (`shadow/r33-`).
+    bad_shadow_targets = [
+        t for t in (*planned1, *planned2)
+        if not is_rehearsal_shadow_target(str(t))
+    ]
+    if bad_shadow_targets:
+        failures.append(
+            f"target_outside_rehearsal_shadow_prefix:expected_prefix={REHEARSAL_SHADOW_PREFIX_ROOT}:sample={bad_shadow_targets[0]}"
+        )
 
     final_commit = str(p2.get("final_commit_target") or "")
     receipt_target = str(p2.get("execution_receipt_target") or "")
@@ -279,10 +303,13 @@ def _check_gb6_simulate(
         producer_runtime=str(run_meta.get("producer_runtime") or "").strip() or None,
     )
 
+    expected_req_sha = str(run_meta.get("expected_request_sha256") or "").strip()
+    if not expected_req_sha:
+        raise ValueError("missing_run_meta_field:expected_request_sha256")
     verified = verify_oof_outbox(
         outbox_dir=outbox_dir,
         oof_request=oof_request,
-        expected_request_sha256=str(run_meta.get("expected_request_sha256") or oof_request.get("request_sha256") or ""),
+        expected_request_sha256=expected_req_sha,
         vm_sha256_manifest=vm_manifest,
         code_tar_commit_sha=str(run_meta["code_tar_commit_sha"]),
         execution_meta=exec_meta,

@@ -670,6 +670,16 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
     with pytest.raises(ValueError, match="variant_rg_universe_incomplete"):
         _load_serving_in_modal_container(incomplete_req)
 
+    # CR r4 F6 Mutation: missing `expected_universe_symbols` or `min_universe_size=1` MUST FAIL CLOSED!
+    no_exp_fx = dict(req["fixture_payload"])
+    no_exp_fx.pop("expected_universe_symbols")
+    with pytest.raises(ValueError, match="serving_fixture_expected_universe_symbols_missing"):
+        _load_serving_in_modal_container({**req, "fixture_payload": no_exp_fx})
+
+    tiny_min_req = {**req, "fixture_payload": {**req["fixture_payload"], "min_universe_size": 1}}
+    with pytest.raises(ValueError, match="serving_fixture_min_universe_size_below_expected"):
+        _load_serving_in_modal_container(tiny_min_req)
+
 
 @pytest.mark.parametrize("alias,target_mode", [("MASTER", "5d"), ("MASTER_RESID3", "resid3")])
 def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) -> None:
@@ -935,6 +945,16 @@ def test_parity_lightgbm_rg_variants_and_h20_when_merged_zero_diff(
     with pytest.raises(ValueError, match="variant_rg_universe_incomplete"):
         _load_serving_in_modal_container(incomplete_req)
 
+    # CR r4 F6 Mutation: missing `expected_universe_symbols` or `min_universe_size=1` MUST FAIL CLOSED!
+    no_exp_fx = dict(req["fixture_payload"])
+    no_exp_fx.pop("expected_universe_symbols")
+    with pytest.raises(ValueError, match="serving_fixture_expected_universe_symbols_missing"):
+        _load_serving_in_modal_container({**req, "fixture_payload": no_exp_fx})
+
+    tiny_min_req = {**req, "fixture_payload": {**req["fixture_payload"], "min_universe_size": 1}}
+    with pytest.raises(ValueError, match="serving_fixture_min_universe_size_below_expected"):
+        _load_serving_in_modal_container(tiny_min_req)
+
 
 @pytest.mark.parametrize("alias,arm,expected_fc", [("ExtraTrees_MKT16O", "mkt16o", 145), ("ExtraTrees_MKT18O", "mkt18o", 147)])
 def test_v3_invariants_official_flow_artifact_conditioner_metadata_when_merged(
@@ -1126,6 +1146,23 @@ def test_cr_r3_f1_isolated_container_patchtst_requires_feature_registry_mount(tm
     proc_no_reg = _run_in_stage(mut_no_reg)
     assert proc_no_reg.returncode != 0
     assert "formal137_registry_unavailable" in proc_no_reg.stderr
+
+
+def test_cr_r4_f1_verify_container_mounts_permission_error_raises_registry_unavailable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r4 F1: When `Path.is_file()` raises `PermissionError` (e.g., non-root CI runner probing restricted path),
+    `_verify_container_mounts` MUST raise `RuntimeError` with `formal137_registry_unavailable`, NOT `PermissionError`!
+    """
+    from scripts.r33_colab.rehearsal.modal_container_worker import _verify_container_mounts
+
+    def _deny_is_file(self: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "is_file", _deny_is_file)
+    with pytest.raises(RuntimeError, match="formal137_registry_unavailable"):
+        _verify_container_mounts(tmp_path)
 
 
 def test_real_modal_app_zero_function_collision_and_gpu_tabm_weights_only_isolated(tmp_path: Path) -> None:

@@ -51,6 +51,12 @@ def classify_verify_callback_status(
     run_date: str = "",
     tw_now: datetime | None = None,
 ) -> tuple[str, str | None]:
+    if result.get("status") == "waiting":
+        dates = result.get("pending_outbox_dates") or []
+        reason = str(result.get("reason") or "learning_outbox_pending")
+        if dates:
+            return "waiting", f"{reason}:dates={','.join(str(d) for d in dates)}"
+        return "waiting", reason
     if result.get("status") != "ok":
         errors = result.get("errors") or []
         return "error", "; ".join(str(e) for e in errors[:3]) or str(result)
@@ -146,7 +152,7 @@ async def _run() -> int:
 
     await _callback_worker(payload)
     logger.info("[VerifyJob] Verify finished: status=%s elapsed=%dms", status, elapsed_ms)
-    return 0 if status in {"success", "skipped"} else 1
+    return 0 if status in {"success", "skipped", "waiting"} else 1
 
 
 def main() -> None:

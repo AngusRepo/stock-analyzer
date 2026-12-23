@@ -72,8 +72,9 @@ function fixture() {
   addPlan(plan(P1120, '2026-11-20', { A: .02 }))
   addPlan(plan(P1123, '2026-11-23', { A: .02, B: -.001, '3718': null }))
   paper.sqlite.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(P1123)
-  learning.sqlite.prepare(`INSERT INTO paired_nav_frozen_manifests_v1(snapshot_id,signal_date,source_run_id,frozen_at,payload_checksum,part_count,prospective,snapshot_kind)
-    VALUES(?,?,?,?,?,1,1,'allocation_context')`).run(SNAPSHOT, '2026-11-23', run('2026-11-23'), '2026-11-24T00:00:00Z', id('f'))
+  paper.sqlite.prepare(`INSERT INTO allocation_context_manifests_v1(snapshot_id,signal_date,source_run_id,snapshot_kind,manifest_checksum,cold_locator,payload_bytes,part_count,prospective,frozen_at)
+    VALUES(?,?,?,'allocation_context',?,?,128,1,1,'2026-11-24T00:00:00Z')`)
+    .run(SNAPSHOT, '2026-11-23', run('2026-11-23'), id('f'), `paired-nav-cold/v1/${id('f')}.json.gz`)
   const recommend = (day: string, symbol: string, owner: string, planId: string, eligible = 0) => core.sqlite.prepare(`
     INSERT INTO daily_recommendations(date,symbol,name,rank,score,reason,alpha_allocation,has_buy_signal,eligible_for_pending_buy)
     VALUES(?,?,?,1,1,'test',?,0,?)`).run(day, symbol, symbol, JSON.stringify({ expected_return_owner: owner, plan_id: planId }), eligible)

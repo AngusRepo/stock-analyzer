@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import operator
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, TypedDict
 
@@ -166,15 +167,61 @@ def get_verify_graph():
     return _verify_graph_singleton
 
 
+def _pending_predictions_outbox_dates(run_date: str, lookback_days: int, *, outbox_client=None) -> list[str]:
+    """Check if any undrained `predictions` outbox entries overlap the active verification window."""
+    if outbox_client is None and not os.environ.get("GCS_BUCKET_NAME", "").strip():
+        return []
+    as_of = verify_service._parse_run_date(run_date)
+    min_date, max_date = verify_service._resolve_verification_prediction_window(as_of, lookback_days, stale_grace_days=10)
+    from services.learning_write_outbox import pending_prediction_dates_for_window
+    return pending_prediction_dates_for_window(
+        min_date=min_date,
+        max_date=max_date,
+        client=outbox_client,
+    )
+
+
 async def run_verify_v2(
     run_date: str = "",
     lookback_days: int = 5,
     limit: int = 200,
     update_aggregates: bool = False,
+    outbox_client=None,
 ) -> dict:
     if not run_date:
         tw_now = datetime.now(timezone.utc) + timedelta(hours=8)
         run_date = tw_now.strftime("%Y-%m-%d")
+
+    # Card #200 A2-8: fail-closed waiting gate when pending predictions outbox overlaps verify window.
+    pending_outbox_dates = await asyncio.to_thread(
+        _pending_predictions_outbox_dates,
+        run_date,
+        lookback_days,
+        outbox_client=outbox_client,
+    )
+    if pending_outbox_dates:
+        logger.warning(
+            "[Verify V2] Deferring verification (waiting): pending predictions outbox dates=%s",
+            pending_outbox_dates,
+        )
+        return {
+            "status": "waiting",
+            "reason": "learning_outbox_pending",
+            "run_date": run_date,
+            "pending": 0,
+            "verified": 0,
+            "correct": 0,
+            "total_pnl_pct": 0.0,
+            "model_accuracy_groups": 0,
+            "trade_performance_groups": 0,
+            "arf_updated": 0,
+            "pending_outbox_dates": pending_outbox_dates,
+            "metrics": {
+                "learning_outbox_pending": True,
+                "pending_outbox_dates": pending_outbox_dates,
+            },
+            "errors": [],
+        }
 
     initial_state: VerifyStateV2 = {
         "run_date": run_date,

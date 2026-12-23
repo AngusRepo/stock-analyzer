@@ -714,3 +714,41 @@ CREATE INDEX IF NOT EXISTS idx_paper_decision_attribution_trade_date
 
 CREATE INDEX IF NOT EXISTS idx_pending_buy_items_created_at
   ON pending_buy_items(created_at, id);
+
+CREATE TABLE IF NOT EXISTS allocation_context_manifests_v1 (
+  snapshot_id TEXT PRIMARY KEY,
+  signal_date TEXT NOT NULL,
+  source_run_id TEXT NOT NULL,
+  snapshot_kind TEXT NOT NULL CHECK(snapshot_kind = 'allocation_context'),
+  manifest_checksum TEXT NOT NULL,
+  cold_locator TEXT NOT NULL,
+  payload_bytes INTEGER NOT NULL CHECK(payload_bytes > 0),
+  part_count INTEGER NOT NULL CHECK(part_count > 0),
+  prospective INTEGER NOT NULL CHECK(prospective IN (0, 1)),
+  frozen_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_allocation_context_manifests_signal_date
+  ON allocation_context_manifests_v1(signal_date, source_run_id);
+
+CREATE TABLE IF NOT EXISTS premarket_serving_predictions_v1 (
+  prediction_date TEXT NOT NULL,
+  stock_id INTEGER NOT NULL,
+  producer_run_id TEXT NOT NULL,
+  model_name TEXT NOT NULL DEFAULT 'ensemble',
+  entry_price REAL,
+  stop_loss REAL,
+  target1 REAL,
+  target2 REAL,
+  forecast_data TEXT NOT NULL,
+  execution_checksum TEXT,
+  generated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (prediction_date, stock_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_premarket_serving_predictions_run
+  ON premarket_serving_predictions_v1(prediction_date, producer_run_id, stock_id);
+
+CREATE INDEX IF NOT EXISTS idx_premarket_serving_predictions_exec
+  ON premarket_serving_predictions_v1(prediction_date, execution_checksum, stock_id);

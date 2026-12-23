@@ -209,7 +209,7 @@ RETENTION_STATIC_SITES: dict[tuple[str, str, str], str] = {
     ): "D1 OOF retention date eligibility",
     (
         "ml-controller/services/paired_nav_cold.py",
-        "INSERT OR IGNORE INTO",
+        "INSERT INTO",
         "paired_nav_cold_views_v1",
     ): "D1 paired_nav cold archival views before frozen-parts DELETE",
     (
@@ -490,7 +490,7 @@ DYNAMIC_WRITE_RESOLUTIONS: dict[tuple[str, str, str], dict[str, Any]] = {
     },
     (
         "ml-controller/services/paired_nav_cold.py",
-        "INSERT OR IGNORE INTO",
+        "INSERT INTO",
         "{TABLE}",
     ): {
         "writes_learning_db": True,
@@ -498,7 +498,7 @@ DYNAMIC_WRITE_RESOLUTIONS: dict[tuple[str, str, str], dict[str, Any]] = {
         "resolution_category": "learning_constant_table",
         "is_retention": True,
         "retention_reason": "Paired NAV cold object receipt written during cold archival",
-        "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')",
+        "evidence": "ml-controller/services/paired_nav_cold.py:22,446 (TABLE = 'paired_nav_cold_objects_v1')",
     },
     (
         "ml-controller/services/paired_nav_lifecycle.py",

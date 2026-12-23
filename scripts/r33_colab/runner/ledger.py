@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import errno
+import fcntl
 import json
 import math
 import os
@@ -64,6 +66,7 @@ STAGE_CU_CAPS: Mapping[str, float] = {
 }
 
 RUN_RECORD_SCHEMA_VERSION = "r33-colab-run-v1"
+RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -172,6 +175,41 @@ class SiblingRunsRootScanResult:
     same_stage_entries: tuple[dict[str, Any], ...]
 
 
+def _probe_sibling_lock_unlocked(sib_resolved: Path) -> None:
+    """Non-blocking probe ensuring no active runner holds `<sib_resolved>/.r33_colab_runner.lock`."""
+    lock_path = sib_resolved / RUNNER_LOCK_FILENAME
+    if not lock_path.exists() and not lock_path.is_symlink():
+        return
+    if not lock_path.is_file():
+        raise SiblingRunsRootError(
+            f"sibling_lock_unreadable:{lock_path}:wait_for_sibling_run_to_finish_or_reconcile_first"
+        )
+    try:
+        fd = os.open(str(lock_path), os.O_RDONLY)
+    except OSError as exc:
+        raise SiblingRunsRootError(
+            f"sibling_lock_unreadable:{lock_path}:{exc}:wait_for_sibling_run_to_finish_or_reconcile_first"
+        ) from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
+                exc, BlockingIOError
+            ):
+                raise SiblingRunsRootError(
+                    f"sibling_lock_held:lock_path={lock_path}"
+                    ":wait_for_sibling_run_to_finish_or_reconcile_first"
+                ) from exc
+            raise SiblingRunsRootError(f"sibling_lock_probe_failed:{lock_path}:{exc}") from exc
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+
 def validate_and_scan_sibling_runs_roots(
     runs_root: Path,
     sibling_runs_roots: Sequence[Path | str] = (),
@@ -179,16 +217,23 @@ def validate_and_scan_sibling_runs_roots(
     year_month: str,
     stage: str = "",
     current_run_key: str = "",
+    check_sibling_locks: bool = True,
 ) -> SiblingRunsRootScanResult:
     """Fail-closed validation and CU aggregation across `--sibling-runs-root` directories (Card #915).
 
-    Enforces SPEC Appendix §3 before `colab new`:
+    Enforces SPEC Appendix §3 & CR r1 F1/F2 before `colab new`:
     - Each sibling directory must exist, be a readable directory, and NOT resolve to `runs_root`
       (including symlinks / `os.path.samefile`) or duplicate another sibling directory.
     - Must not point directly to a single `<run_key>` directory (top-level `session_state.json`/`run.json`).
+    - When `check_sibling_locks=True`, no sibling `.r33_colab_runner.lock` may be held by another process.
     - Every non-hidden child directory under a sibling root must have a readable, valid JSON object
       `session_state.json` (and valid `run.json` if present), with at least one valid `session_state.json`
       under each sibling root.
+    - F1: Any non-empty `active_session` or `pending_session` under a sibling root fails closed
+      (`sibling_session_open`) until the sibling is reconciled/reconnected to settle its CU ledger.
+    - F2: `cumulative_cu` must be present and non-null in every sibling `session_state.json`;
+      `run_key` must be present as a non-empty string and match across directory name, `session_state.json`,
+      and `run.json` (when present).
     - `exclude_run_key` is NEVER applied to siblings: all sibling runs in `year_month` count toward the
       monthly total cap, and sibling runs matching `(stage, current_run_key)` count toward the combined
       stage cap.
@@ -255,6 +300,9 @@ def validate_and_scan_sibling_runs_roots(
         if (sib_resolved / "session_state.json").exists() or (sib_resolved / "run.json").exists():
             raise SiblingRunsRootError(f"sibling_runs_root_is_run_dir_not_root:{sib_path}")
 
+        if check_sibling_locks:
+            _probe_sibling_lock_unlocked(sib_resolved)
+
         try:
             children = sorted(sib_resolved.iterdir())
         except OSError as exc:
@@ -271,6 +319,12 @@ def validate_and_scan_sibling_runs_roots(
 
             state_file = child / "session_state.json"
             if not state_file.is_file():
+                if (child / "run.json").exists():
+                    raise SiblingRunsRootError(
+                        f"sibling_session_state_missing:{state_file}"
+                        ":run_json_present_without_session_state"
+                        ":inspect_and_archive_or_remove_aborted_preboot_dir_if_no_vm_was_created"
+                    )
                 raise SiblingRunsRootError(f"sibling_session_state_missing:{state_file}")
             try:
                 state_raw = state_file.read_text(encoding="utf-8")
@@ -283,7 +337,31 @@ def validate_and_scan_sibling_runs_roots(
                 raise SiblingRunsRootError(f"sibling_session_state_not_object:{state_file}")
             parsed_state_count += 1
 
-            run_key = str(state_doc.get("run_key") or child.name).strip()
+            # F2: Strict 3-way run_key consistency (dir name == session_state.json == run.json if present).
+            dir_run_key = child.name.strip()
+            raw_state_run_key = state_doc.get("run_key")
+            if not isinstance(raw_state_run_key, str) or not raw_state_run_key.strip():
+                raise SiblingRunsRootError(f"sibling_session_state_missing_run_key:{state_file}")
+            run_key = raw_state_run_key.strip()
+            if run_key != dir_run_key:
+                raise SiblingRunsRootError(
+                    f"sibling_run_key_mismatch:dir={dir_run_key}:session_state={run_key}:path={state_file}"
+                )
+
+            # F1: Any open active_session or pending_session means sibling CU is unsettled -> refuse.
+            active_sess = state_doc.get("active_session")
+            if bool(active_sess):
+                raise SiblingRunsRootError(
+                    f"sibling_session_open:active_session_present:run_key={run_key}:path={state_file}"
+                    ":run_reconnect_or_reconcile_on_sibling_first_to_settle_cu"
+                )
+            pending_sess = state_doc.get("pending_session")
+            if bool(pending_sess):
+                raise SiblingRunsRootError(
+                    f"sibling_session_open:pending_session_present:run_key={run_key}:path={state_file}"
+                    ":run_reconnect_or_reconcile_on_sibling_first_to_settle_cu"
+                )
+
             run_stage = ""
             run_created_at = ""
             run_file = child / "run.json"
@@ -298,6 +376,14 @@ def validate_and_scan_sibling_runs_roots(
                     ) from exc
                 if not isinstance(run_doc, Mapping):
                     raise SiblingRunsRootError(f"sibling_run_json_not_object:{run_file}")
+                raw_run_json_key = run_doc.get("run_key")
+                if not isinstance(raw_run_json_key, str) or not raw_run_json_key.strip():
+                    raise SiblingRunsRootError(f"sibling_run_json_missing_run_key:{run_file}")
+                run_json_key = raw_run_json_key.strip()
+                if run_json_key != dir_run_key:
+                    raise SiblingRunsRootError(
+                        f"sibling_run_key_mismatch:dir={dir_run_key}:run_json={run_json_key}:path={run_file}"
+                    )
                 run_stage = str(run_doc.get("stage") or "").strip()
                 run_created_at = str(run_doc.get("created_at") or "").strip()
             if not run_stage:
@@ -324,11 +410,11 @@ def validate_and_scan_sibling_runs_roots(
                         else 0.0
                     )
 
-            raw_cum = state_doc.get("cumulative_cu")
-            cum_cu = (
-                _parse_finite_non_negative_float(raw_cum, field="cumulative_cu", path=state_file)
-                if raw_cum is not None
-                else 0.0
+            # F2: `cumulative_cu` must be explicitly present and non-null (never silently default to 0.0).
+            if "cumulative_cu" not in state_doc or state_doc["cumulative_cu"] is None:
+                raise SiblingRunsRootError(f"sibling_session_state_missing_cumulative_cu:{state_file}")
+            cum_cu = _parse_finite_non_negative_float(
+                state_doc["cumulative_cu"], field="cumulative_cu", path=state_file
             )
             effective_run_total_cu = round(max(cum_cu, monthly_sum), 6)
 
@@ -403,6 +489,7 @@ def compute_monthly_cu_usage(
     year_month: str,
     exclude_run_key: str | None = None,
     sibling_runs_roots: Sequence[Path | str] = (),
+    check_sibling_locks: bool = True,
 ) -> tuple[float, list[dict[str, Any]]]:
     """Scan `<runs_root>/*/session_state.json` + `run.json` for CU burned in `year_month` across ALL stages.
 
@@ -419,6 +506,7 @@ def compute_monthly_cu_usage(
         runs_root,
         sibling_runs_roots,
         year_month=target_ym,
+        check_sibling_locks=check_sibling_locks,
     )
     root = Path(runs_root)
     total = 0.0
@@ -526,6 +614,7 @@ def check_monthly_cu_budget(
     current_run_prior_cu: float = 0.0,
     current_run_month_cu: float | None = None,
     sibling_runs_roots: Sequence[Path | str] = (),
+    check_sibling_locks: bool = True,
 ) -> dict[str, Any]:
     """Fail-closed check before `colab new` enforcing SPEC §5.4 / §9 / F2 / Card #915 CU caps.
 
@@ -548,6 +637,7 @@ def check_monthly_cu_budget(
         year_month=target_ym,
         stage=stage,
         current_run_key=current_run_key,
+        check_sibling_locks=check_sibling_locks,
     )
     self_other_used, self_breakdown = compute_monthly_cu_usage(
         runs_root,

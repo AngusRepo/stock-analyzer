@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Callable, Mapping, Sequence
@@ -21,8 +22,8 @@ from .ledger import (
     resolve_stage_cu_cap,
     to_taipei_year_month,
 )
-from .runner import AuthGrant, R33ColabRunner, RunnerConfig, StageItem
-from .transport import ColabTransport, _redact_secrets
+from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem
+from .transport import ColabTransport, TransportError, _redact_secrets
 
 
 def add_sibling_runs_root_argument(parser: argparse.ArgumentParser) -> None:
@@ -81,6 +82,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lock-receipt-path", type=Path, default=None, help="Path to modal lock receipt JSON.")
     parser.add_argument("--repo-root", type=Path, default=None, help="Local git repo root.")
     parser.add_argument("--shim-source-root", type=Path, default=None, help="Optional frozen shim source root.")
+    parser.add_argument("--venv-lock-path", type=Path, default=None, help="Optional C1 modal_lock.txt path for pre-VM lock verification.")
+    parser.add_argument("--env-sha256", default=None, help="Optional frozen 64-hex env tree SHA-256.")
+    parser.add_argument("--stage-list-path", type=Path, default=None, help="Optional S5 stage_list.json path.")
     parser.add_argument("--gcs-bucket-name", default=None, help="Optional GCS bucket name for stage bucket guard.")
     parser.add_argument("--colab-bin", default="colab", help="Path or name of `colab` CLI executable.")
     parser.add_argument("--grant-file", type=Path, default=None, help="Path to AuthGrant JSON file.")
@@ -126,6 +130,9 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         runs_root=Path(args.runs_root),
         stage_cu_cap_override=args.stage_cu_cap_override,
         shim_source_root=Path(args.shim_source_root) if args.shim_source_root else None,
+        venv_lock_path=Path(args.venv_lock_path) if args.venv_lock_path else None,
+        env_sha256=args.env_sha256,
+        stage_list_path=Path(args.stage_list_path) if args.stage_list_path else None,
         gcs_bucket_name=args.gcs_bucket_name,
         sibling_runs_roots=tuple(Path(p) for p in (args.sibling_runs_roots or ())),
     )
@@ -133,15 +140,33 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
 
 def _load_self_prior_cu(runs_root: Path, run_key: str, year_month: str) -> tuple[float, float | None]:
     state_path = Path(runs_root) / run_key / "session_state.json"
+    if not state_path.exists() and not state_path.is_symlink():
+        return 0.0, None
     if not state_path.is_file():
-        return 0.0, None
-    doc = json.loads(state_path.read_text(encoding="utf-8"))
+        raise ValueError(f"self_session_state_unreadable:{state_path}")
+    try:
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"self_session_state_unreadable:{state_path}:{type(exc).__name__}:{exc}") from exc
     if not isinstance(doc, Mapping):
-        return 0.0, None
-    prior_cu = float(doc.get("cumulative_cu") or 0.0)
+        raise ValueError(f"self_session_state_not_object:{state_path}")
+    raw_cum = doc.get("cumulative_cu", 0.0)
+    if isinstance(raw_cum, bool) or raw_cum is None:
+        raise ValueError(f"self_session_state_invalid_cumulative_cu:{state_path}")
+    prior_cu = float(raw_cum)
+    if not math.isfinite(prior_cu) or prior_cu < 0.0:
+        raise ValueError(f"self_session_state_invalid_cumulative_cu:{state_path}:{prior_cu!r}")
     raw_monthly = doc.get("monthly_cu")
+    if raw_monthly is not None and not isinstance(raw_monthly, Mapping):
+        raise ValueError(f"self_session_state_invalid_monthly_cu:{state_path}")
     if isinstance(raw_monthly, Mapping) and raw_monthly:
-        return prior_cu, float(raw_monthly.get(year_month) or 0.0)
+        raw_m = raw_monthly.get(year_month, 0.0)
+        if isinstance(raw_m, bool) or raw_m is None:
+            raise ValueError(f"self_session_state_invalid_monthly_cu:{state_path}")
+        month_cu = float(raw_m)
+        if not math.isfinite(month_cu) or month_cu < 0.0:
+            raise ValueError(f"self_session_state_invalid_monthly_cu:{state_path}:{month_cu!r}")
+        return prior_cu, month_cu
     return prior_cu, None
 
 
@@ -171,6 +196,10 @@ def main(
     siblings = tuple(Path(p) for p in (args.sibling_runs_roots or ()))
     clock_now = now_fn or (lambda: datetime.now(timezone.utc))
 
+    extra_secrets: tuple[str, ...] = (
+        (str(args.gcs_bucket_name),) if getattr(args, "gcs_bucket_name", None) else ()
+    )
+
     if args.check_budget_only:
         year_month = str(args.year_month or "").strip() or to_taipei_year_month(clock_now())
         try:
@@ -186,8 +215,19 @@ def main(
                 current_run_month_cu=month_cu,
                 sibling_runs_roots=siblings,
             )
-        except (MonthlyCuBudgetExceededError, SiblingRunsRootError, ValueError) as exc:
-            err_doc = {"ok": False, "error_type": type(exc).__name__, "error": _redact_secrets(str(exc))}
+        except (
+            MonthlyCuBudgetExceededError,
+            SiblingRunsRootError,
+            RunnerError,
+            TransportError,
+            ValueError,
+            OSError,
+        ) as exc:
+            err_doc = {
+                "ok": False,
+                "error_type": type(exc).__name__,
+                "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+            }
             print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
             return 1
         print(json.dumps({"ok": True, "budget": summary}, sort_keys=True))
@@ -207,15 +247,29 @@ def main(
             grant_kind=str(grant_doc.get("grant_kind", "initial")),  # type: ignore[arg-type]
         )
         stage_items = _load_stage_items_from_file(args.stage_items_manifest)
-        transport = ColabTransport(colab_bin=str(args.colab_bin))
+        transport = ColabTransport(
+            colab_bin=str(args.colab_bin),
+            extra_secrets_to_redact=extra_secrets,
+        )
         runner = R33ColabRunner(config=config, transport=transport, now_fn=clock_now)
         result = runner.run(
             auth_grant=auth_grant,
             stage_items=stage_items,
             session_name=str(args.session_name),
         )
-    except (MonthlyCuBudgetExceededError, SiblingRunsRootError, ValueError) as exc:
-        err_doc = {"ok": False, "error_type": type(exc).__name__, "error": _redact_secrets(str(exc))}
+    except (
+        MonthlyCuBudgetExceededError,
+        SiblingRunsRootError,
+        RunnerError,
+        TransportError,
+        ValueError,
+        OSError,
+    ) as exc:
+        err_doc = {
+            "ok": False,
+            "error_type": type(exc).__name__,
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return 1
 

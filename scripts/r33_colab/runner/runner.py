@@ -57,6 +57,7 @@ from .ledger import (
     MAX_VM_WALL_S,
     MonthlyCuBudgetExceededError,
     POLL_INTERVAL_SECONDS,
+    RUNNER_LOCK_FILENAME,
     SiblingRunsRootError,
     append_ledger_event,
     check_monthly_cu_budget,
@@ -246,8 +247,7 @@ _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_COHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-# Process-level mutual-exclusion lock placed under `runs_root` (F1).
-RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
+# Process-level mutual-exclusion lock filename is shared with `ledger.py` (`RUNNER_LOCK_FILENAME`).
 DEFAULT_TERMINAL_DOWNLOAD_RETRIES = 3
 DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
 DEFAULT_KEEPALIVE_TIMEOUT_S = 30
@@ -1869,61 +1869,218 @@ class R33ColabRunner:
     def _acquire_runner_lock(self, *, operation: str, session_name: str = "") -> Iterator[Path]:
         """Acquire non-blocking exclusive `fcntl.flock` on `<runs_root>/.r33_colab_runner.lock` (F1).
 
-        Serializes `run()` and `reconnect()` across the entire `runs_root` so:
-        - A second worker can NEVER kill a live worker's VM via startup stale-session recovery.
-        - Concurrent `reconnect()` pollers can NEVER race on `session_state.json` / `colab stop`.
-        - Concurrent runs across different `run_key`s can NEVER bypass `check_monthly_cu_budget` (TOCTOU).
-        On lock contention, emits alert (without writing to `run_dir` state/ledger) and raises
-        `RunnerBusyError("runner_lock_held")`. Never unlinks the lock file on release.
+        When `operation == "run"` and `sibling_runs_roots` are configured (Card #915 CR r1 F1),
+        also acquires and HOLDS non-blocking exclusive `flock` on EVERY sibling's
+        `.r33_colab_runner.lock` in sorted resolved-path order (deadlock-free) until `run()` exits,
+        preventing concurrent sibling runs or mid-run sibling restarts from bypassing the combined cap.
+        For `operation == "reconnect"`, ONLY acquires self's lock so a live burning VM is never
+        abandoned due to sibling lock contention.
         """
-        lock_dir = Path(self.config.runs_root)
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = lock_dir / RUNNER_LOCK_FILENAME
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
-                    exc, BlockingIOError
-                ):
-                    msg = f"runner_lock_held:operation={operation}:lock_path={lock_path}"
+        self_dir = Path(self.config.runs_root)
+        sibling_targets: list[tuple[Path, Path]] = []
+        if operation == "run" and self.config.sibling_runs_roots:
+            self_exists_pre = self_dir.exists()
+            self_resolved_pre = self_dir.resolve(strict=False)
+            seen_siblings: list[Path] = []
+            for raw_sib in self.config.sibling_runs_roots:
+                sib_str = str(raw_sib or "").strip()
+                if not sib_str:
+                    msg = "sibling_runs_root_empty"
                     self._emit_alert(
-                        code="runner_lock_held",
+                        code="sibling_runs_root_invalid",
                         message=msg,
                         session_name=session_name,
-                        details={"operation": operation, "lock_path": str(lock_path)},
+                        details={"operation": operation},
                         write_ledger=False,
                     )
-                    raise RunnerBusyError(
-                        _redact_secrets(msg, extra_secrets=self._extra_secrets)
-                    ) from exc
-                raise
-            try:
-                meta = json.dumps(
-                    {
-                        "pid": os.getpid(),
-                        "run_key": self.config.run_key,
-                        "cohort_id": self.config.cohort_id,
-                        "operation": operation,
-                        "acquired_at": self.now_fn().astimezone(timezone.utc).isoformat(),
-                    },
-                    sort_keys=True,
+                    raise SiblingRunsRootError(msg)
+                sib_path = Path(sib_str)
+                if not sib_path.exists() or not sib_path.is_dir():
+                    msg = f"sibling_runs_root_missing:{sib_path}"
+                    self._emit_alert(
+                        code="sibling_runs_root_invalid",
+                        message=msg,
+                        session_name=session_name,
+                        details={"operation": operation},
+                        write_ledger=False,
+                    )
+                    raise SiblingRunsRootError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+                try:
+                    sib_resolved = sib_path.resolve(strict=True)
+                except OSError as exc:
+                    msg = f"sibling_runs_root_unresolvable:{sib_path}:{exc}"
+                    self._emit_alert(
+                        code="sibling_runs_root_invalid",
+                        message=msg,
+                        session_name=session_name,
+                        details={"operation": operation},
+                        write_ledger=False,
+                    )
+                    raise SiblingRunsRootError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
+                is_same_as_self = sib_resolved == self_resolved_pre
+                if not is_same_as_self and self_exists_pre:
+                    try:
+                        is_same_as_self = os.path.samefile(self_dir, sib_path)
+                    except OSError:
+                        is_same_as_self = False
+                if is_same_as_self:
+                    msg = f"sibling_runs_root_same_as_self:{sib_path}"
+                    self._emit_alert(
+                        code="sibling_runs_root_invalid",
+                        message=msg,
+                        session_name=session_name,
+                        details={"operation": operation},
+                        write_ledger=False,
+                    )
+                    raise SiblingRunsRootError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+                for prev in seen_siblings:
+                    is_dup = sib_resolved == prev
+                    if not is_dup:
+                        try:
+                            is_dup = os.path.samefile(prev, sib_resolved)
+                        except OSError:
+                            is_dup = False
+                    if is_dup:
+                        msg = f"sibling_runs_root_duplicate:{sib_path}"
+                        self._emit_alert(
+                            code="sibling_runs_root_invalid",
+                            message=msg,
+                            session_name=session_name,
+                            details={"operation": operation},
+                            write_ledger=False,
+                        )
+                        raise SiblingRunsRootError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+                seen_siblings.append(sib_resolved)
+                sibling_targets.append((sib_resolved, sib_path))
+
+        self_dir.mkdir(parents=True, exist_ok=True)
+        self_resolved = self_dir.resolve(strict=True)
+        # Re-check samefile now that self_dir definitely exists.
+        for sib_resolved, sib_path in sibling_targets:
+            same_now = sib_resolved == self_resolved
+            if not same_now:
+                try:
+                    same_now = os.path.samefile(self_resolved, sib_resolved)
+                except OSError:
+                    same_now = False
+            if same_now:
+                msg = f"sibling_runs_root_same_as_self:{sib_path}"
+                self._emit_alert(
+                    code="sibling_runs_root_invalid",
+                    message=msg,
+                    session_name=session_name,
+                    details={"operation": operation},
+                    write_ledger=False,
                 )
-                os.ftruncate(fd, 0)
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, (meta + "\n").encode("utf-8"))
-            except OSError:
-                pass
-            try:
-                yield lock_path
-            finally:
+                raise SiblingRunsRootError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+
+        lock_entries: list[tuple[Path, bool, Path]] = [(self_resolved, True, self_dir)]
+        for sib_resolved, sib_path in sibling_targets:
+            lock_entries.append((sib_resolved, False, sib_path))
+        # Sort by canonical resolved path to guarantee global lock ordering (deadlock-free).
+        lock_entries.sort(key=lambda item: str(item[0]))
+
+        self_lock_path = self_dir / RUNNER_LOCK_FILENAME
+        acquired_fds: list[tuple[int, Path]] = []
+        try:
+            for resolved_dir, is_self, orig_dir in lock_entries:
+                lock_path = (self_dir if is_self else resolved_dir) / RUNNER_LOCK_FILENAME
+                if is_self:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                else:
+                    try:
+                        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    except OSError as open_exc:
+                        if lock_path.is_file():
+                            try:
+                                fd = os.open(str(lock_path), os.O_RDONLY)
+                            except OSError as ro_exc:
+                                msg = f"sibling_lock_unreadable:{orig_dir}:{ro_exc}"
+                                self._emit_alert(
+                                    code="sibling_lock_held",
+                                    message=msg,
+                                    session_name=session_name,
+                                    details={"operation": operation, "lock_path": str(lock_path)},
+                                    write_ledger=False,
+                                )
+                                raise SiblingRunsRootError(
+                                    _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                                ) from ro_exc
+                        else:
+                            msg = f"sibling_lock_unwritable:{orig_dir}:{open_exc}"
+                            self._emit_alert(
+                                code="sibling_lock_held",
+                                message=msg,
+                                session_name=session_name,
+                                details={"operation": operation, "lock_path": str(lock_path)},
+                                write_ledger=False,
+                            )
+                            raise SiblingRunsRootError(
+                                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                            ) from open_exc
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    os.close(fd)
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) or isinstance(
+                        exc, BlockingIOError
+                    ):
+                        if is_self:
+                            msg = f"runner_lock_held:operation={operation}:lock_path={lock_path}"
+                            self._emit_alert(
+                                code="runner_lock_held",
+                                message=msg,
+                                session_name=session_name,
+                                details={"operation": operation, "lock_path": str(lock_path)},
+                                write_ledger=False,
+                            )
+                            raise RunnerBusyError(
+                                _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                            ) from exc
+                        msg = (
+                            f"sibling_lock_held:operation={operation}:lock_path={lock_path}"
+                            ":wait_for_sibling_run_to_finish_or_reconcile_first"
+                        )
+                        self._emit_alert(
+                            code="sibling_lock_held",
+                            message=msg,
+                            session_name=session_name,
+                            details={"operation": operation, "lock_path": str(lock_path)},
+                            write_ledger=False,
+                        )
+                        raise SiblingRunsRootError(
+                            _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                        ) from exc
+                    raise
+                acquired_fds.append((fd, lock_path))
+                if is_self:
+                    try:
+                        meta = json.dumps(
+                            {
+                                "pid": os.getpid(),
+                                "run_key": self.config.run_key,
+                                "cohort_id": self.config.cohort_id,
+                                "operation": operation,
+                                "acquired_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                            },
+                            sort_keys=True,
+                        )
+                        os.ftruncate(fd, 0)
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        os.write(fd, (meta + "\n").encode("utf-8"))
+                    except OSError:
+                        pass
+            yield self_lock_path
+        finally:
+            for fd, _ in reversed(acquired_fds):
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 except OSError:
                     pass
-        finally:
-            os.close(fd)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
     def _validate_stage_binding(
         self,
@@ -2737,6 +2894,7 @@ class R33ColabRunner:
                     current_run_prior_cu=prior_run_cu,
                     current_run_month_cu=current_run_month_cu,
                     sibling_runs_roots=self.config.sibling_runs_roots,
+                    check_sibling_locks=False,
                 )
             except (MonthlyCuBudgetExceededError, SiblingRunsRootError) as exc:
                 state["pending_session"] = None
@@ -4171,6 +4329,7 @@ class R33ColabRunner:
         resolved_probe_cmd = self.config.resolved_env_probe_command
 
         # 0b. Card #915 fail-closed pre-VM sibling runs_root validation (before writing run.json or colab new).
+        # Sibling flocks are already held by `_acquire_runner_lock(operation="run")` so pass check_sibling_locks=False.
         if self.config.sibling_runs_roots:
             pre_ym = to_taipei_year_month(self.now_fn().astimezone(timezone.utc))
             try:
@@ -4180,6 +4339,7 @@ class R33ColabRunner:
                     year_month=pre_ym,
                     stage=self.config.stage,
                     current_run_key=self.config.run_key,
+                    check_sibling_locks=False,
                 )
             except SiblingRunsRootError as exc:
                 self._emit_alert(
@@ -4187,6 +4347,7 @@ class R33ColabRunner:
                     message=str(exc),
                     session_name=session_name,
                     details={"stage": self.config.stage, "year_month": pre_ym},
+                    write_ledger=False,
                 )
                 raise
 
@@ -4339,6 +4500,7 @@ class R33ColabRunner:
                 current_run_prior_cu=current_run_prior_cu,
                 current_run_month_cu=current_run_month_cu,
                 sibling_runs_roots=self.config.sibling_runs_roots,
+                check_sibling_locks=False,
             )
         except (MonthlyCuBudgetExceededError, SiblingRunsRootError) as exc:
             alert_code = (
@@ -4815,14 +4977,32 @@ class R33ColabRunner:
             rec_ym = str(active.get("session_month") or "") or to_taipei_year_month(
                 self.now_fn().astimezone(timezone.utc)
             )
-            sib_scan = validate_and_scan_sibling_runs_roots(
-                self.config.runs_root,
-                self.config.sibling_runs_roots,
-                year_month=rec_ym,
-                stage=self.config.stage,
-                current_run_key=self.config.run_key,
-            )
-            reconnect_sibling_prior_cu = max(recorded_sibling_prior_cu, sib_scan.same_stage_cu)
+            try:
+                sib_scan = validate_and_scan_sibling_runs_roots(
+                    self.config.runs_root,
+                    self.config.sibling_runs_roots,
+                    year_month=rec_ym,
+                    stage=self.config.stage,
+                    current_run_key=self.config.run_key,
+                    check_sibling_locks=True,
+                )
+                reconnect_sibling_prior_cu = max(recorded_sibling_prior_cu, sib_scan.same_stage_cu)
+            except (SiblingRunsRootError, OSError) as exc:
+                # CR r1 F1: Own VM is already burning CU — NEVER abort reconnect() on sibling failure!
+                # Emit alert and fall back to persisted `active_session.sibling_prior_cu` to keep guarding cap.
+                self._emit_alert(
+                    code="sibling_reconnect_fallback",
+                    message=(
+                        f"sibling_reconnect_fallback:using_recorded_sibling_prior_cu={recorded_sibling_prior_cu}"
+                        f":reason={type(exc).__name__}:{exc}"
+                    ),
+                    session_name=session_name,
+                    details={
+                        "recorded_sibling_prior_cu": recorded_sibling_prior_cu,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                reconnect_sibling_prior_cu = recorded_sibling_prior_cu
         else:
             reconnect_sibling_prior_cu = recorded_sibling_prior_cu
         cu_meter = DualCuMeter(

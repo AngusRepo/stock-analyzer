@@ -19,9 +19,11 @@ Covers every SPEC Appendix §3 & Card #915 acceptance criterion at 0 CU / 0 VM:
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 from typing import Any
@@ -37,9 +39,12 @@ from scripts.r33_colab.runner import (
     MONTHLY_TOTAL_CU_CAP,
     MonthlyCuBudgetExceededError,
     R33ColabRunner,
+    RUNNER_LOCK_FILENAME,
     RunnerConfig,
+    RunnerError,
     STAGE_CU_CAPS,
     SiblingRunsRootError,
+    TransportError,
     build_arg_parser,
     build_producer_code_tar,
     check_monthly_cu_budget,
@@ -1041,3 +1046,596 @@ class TestNoSiblingRegressionAndCli:
         )
         built_cfg = runner_config_from_args(args)
         assert built_cfg.sibling_runs_roots == (sib_root,)
+
+
+class TestCrR1F1SiblingOpenSessionLockAndReconnectFallback:
+    """CR r1 F1: active_session, pending_session, held sibling flock, mid-run lock hold, and reconnect fallback."""
+
+    def test_sibling_active_session_refuses_before_colab_new(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = "r33-202612-shadow-b-open-active"
+        sib_root = tmp_path / "runs_sib_active"
+        run_dir = _seed_sibling_run(
+            sib_root,
+            run_key=run_key,
+            stage="shadow_b",
+            cumulative_cu=0.0,
+            monthly_cu={"2026-12": 0.0},
+        )
+        state_path = run_dir / "session_state.json"
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        doc["active_session"] = {
+            "session_name": "sv-run1-live",
+            "started_at_iso": "2026-12-22T06:00:00+00:00",
+        }
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        cfg_base, stage_items = _make_config_and_inputs(
+            tmp_path / "run2_active_ctx",
+            repo=repo,
+            producer_sha=sha,
+            stage="shadow_b",
+            run_key=run_key,
+        )
+        cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+        clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
+        transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        with pytest.raises(SiblingRunsRootError, match="sibling_session_open.*active_session_present.*reconcile"):
+            R33ColabRunner(
+                cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+            ).run(
+                auth_grant=_make_grant(cfg, "grant-f1-active"),
+                stage_items=stage_items,
+                session_name="sv-never-active",
+            )
+        assert transport.new_calls == []
+
+        # Fake executable `colab` CLI + --check-budget-only both refuse with 0 `colab new` calls.
+        fake_colab, call_log = _make_fake_colab_cli(tmp_path)
+        grant_path, manifest_path = _write_cli_run_files(tmp_path, cfg, stage_items, grant_id="grant-cli-f1-active")
+        rc_run = cli_main(
+            _build_cli_run_argv(
+                cfg, colab_bin=fake_colab, grant_path=grant_path, manifest_path=manifest_path, sibling_roots=[sib_root]
+            ),
+            now_fn=clock.now_utc,
+        )
+        assert rc_run != 0
+        rc_chk = cli_main(
+            [
+                "--runs-root",
+                str(cfg.runs_root),
+                "--sibling-runs-root",
+                str(sib_root),
+                "--run-key",
+                run_key,
+                "--stage",
+                "shadow_b",
+                "--check-budget-only",
+                "--year-month",
+                "2026-12",
+            ]
+        )
+        assert rc_chk != 0
+        assert not any(c and c[0] == "new" for c in _read_fake_colab_calls(call_log))
+
+    def test_sibling_pending_session_refuses_before_colab_new(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = "r33-202612-shadow-b-open-pending"
+        sib_root = tmp_path / "runs_sib_pending"
+        run_dir = _seed_sibling_run(
+            sib_root,
+            run_key=run_key,
+            stage="shadow_b",
+            cumulative_cu=0.0,
+            monthly_cu={"2026-12": 0.0},
+        )
+        state_path = run_dir / "session_state.json"
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        doc["pending_session"] = {
+            "session_name": "sv-run1-l4-wait",
+            "attempt": 3,
+            "started_at_iso": "2026-12-23T04:00:00+00:00",
+        }
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        cfg_base, stage_items = _make_config_and_inputs(
+            tmp_path / "run2_pending_ctx",
+            repo=repo,
+            producer_sha=sha,
+            stage="shadow_b",
+            run_key=run_key,
+        )
+        cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+        clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
+        transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        with pytest.raises(SiblingRunsRootError, match="sibling_session_open.*pending_session_present.*reconcile"):
+            R33ColabRunner(
+                cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+            ).run(
+                auth_grant=_make_grant(cfg, "grant-f1-pending"),
+                stage_items=stage_items,
+                session_name="sv-never-pending",
+            )
+        assert transport.new_calls == []
+
+        fake_colab, call_log = _make_fake_colab_cli(tmp_path)
+        grant_path, manifest_path = _write_cli_run_files(tmp_path, cfg, stage_items, grant_id="grant-cli-f1-pending")
+        rc = cli_main(
+            _build_cli_run_argv(
+                cfg, colab_bin=fake_colab, grant_path=grant_path, manifest_path=manifest_path, sibling_roots=[sib_root]
+            ),
+            now_fn=clock.now_utc,
+        )
+        assert rc != 0
+        assert not any(c and c[0] == "new" for c in _read_fake_colab_calls(call_log))
+
+    def test_sibling_flock_held_refuses_before_colab_new_and_run_holds_sibling_flock(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = "r33-202612-shadow-b-lock"
+        sib_root = tmp_path / "runs_sib_locked"
+        _seed_sibling_run(
+            sib_root,
+            run_key=run_key,
+            stage="shadow_b",
+            cumulative_cu=20.0,
+            monthly_cu={"2026-12": 20.0},
+        )
+        sib_lock = sib_root / RUNNER_LOCK_FILENAME
+        held_fd = os.open(str(sib_lock), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            cfg_base, stage_items = _make_config_and_inputs(
+                tmp_path / "run2_lock_ctx",
+                repo=repo,
+                producer_sha=sha,
+                stage="shadow_b",
+                run_key=run_key,
+            )
+            cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+            clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
+            transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+            with pytest.raises(SiblingRunsRootError, match="sibling_lock_held"):
+                R33ColabRunner(
+                    cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+                ).run(
+                    auth_grant=_make_grant(cfg, "grant-f1-lock"),
+                    stage_items=stage_items,
+                    session_name="sv-never-locked",
+                )
+            assert transport.new_calls == []
+
+            # --check-budget-only & CLI run also refuse while sibling lock is held.
+            with pytest.raises(SiblingRunsRootError, match="sibling_lock_held"):
+                check_monthly_cu_budget(
+                    cfg.runs_root,
+                    stage="shadow_b",
+                    stage_cu_cap=150.0,
+                    year_month="2026-12",
+                    current_run_key=run_key,
+                    sibling_runs_roots=(sib_root,),
+                )
+
+            fake_colab, call_log = _make_fake_colab_cli(tmp_path)
+            grant_path, manifest_path = _write_cli_run_files(tmp_path, cfg, stage_items, grant_id="grant-cli-f1-lock")
+            rc = cli_main(
+                _build_cli_run_argv(
+                    cfg,
+                    colab_bin=fake_colab,
+                    grant_path=grant_path,
+                    manifest_path=manifest_path,
+                    sibling_roots=[sib_root],
+                ),
+                now_fn=clock.now_utc,
+            )
+            assert rc != 0
+            assert not any(c and c[0] == "new" for c in _read_fake_colab_calls(call_log))
+        finally:
+            fcntl.flock(held_fd, fcntl.LOCK_UN)
+            os.close(held_fd)
+
+        # Once sibling lock is released, run() acquires AND holds sibling lock throughout execution
+        # (so sibling cannot restart mid-run), then releases it on exit.
+        mid_run_lock_blocked: list[bool] = []
+
+        class _LockCheckingTransport(FakeColabTransport):
+            def query_usage(self) -> ColabUsageSnapshot:
+                probe_fd = os.open(str(sib_lock), os.O_RDONLY)
+                try:
+                    try:
+                        fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                        mid_run_lock_blocked.append(False)
+                    except BlockingIOError:
+                        mid_run_lock_blocked.append(True)
+                finally:
+                    os.close(probe_fd)
+                return super().query_usage()
+
+        transport_ok = _LockCheckingTransport(
+            status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2490.0, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2490.0, active_assignments=0),
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        res = R33ColabRunner(
+            cfg, transport_ok, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        ).run(
+            auth_grant=_make_grant(cfg, "grant-f1-lock-ok"),
+            stage_items=stage_items,
+            session_name="sv-lock-ok",
+        )
+        assert res.status == "completed"
+        assert mid_run_lock_blocked and all(mid_run_lock_blocked)
+
+        # After run() finishes, sibling lock MUST be released.
+        post_fd = os.open(str(sib_lock), os.O_RDONLY)
+        try:
+            fcntl.flock(post_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(post_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(post_fd)
+
+    @pytest.mark.parametrize("fault_mode", ["corrupt_json", "deleted_dir", "open_session", "lock_held"])
+    def test_reconnect_falls_back_to_recorded_sibling_prior_cu_and_stops_at_150(
+        self, tmp_path: Path, fault_mode: str
+    ) -> None:
+        """CR r1 F1: reconnect() MUST NOT crash on bad/open/locked sibling; emits alert & stops VM at 150 combined."""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = f"r33-202612-rec-{fault_mode}"
+        sib_root = tmp_path / f"sib_{fault_mode}"
+        sib_run_dir = _seed_sibling_run(
+            sib_root,
+            run_key=run_key,
+            stage="shadow_b",
+            cumulative_cu=80.0,
+            monthly_cu={"2026-12": 80.0},
+        )
+        cfg_base, _ = _make_config_and_inputs(
+            tmp_path / f"rec_ctx_{fault_mode}",
+            repo=repo,
+            producer_sha=sha,
+            stage="shadow_b",
+            run_key=run_key,
+        )
+        cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+        code_tar = build_producer_code_tar(repo, sha, cfg.stage_dir / "code.tar")
+        clock = FakeClock(start_epoch=datetime(2026, 12, 23, 8, 0, tzinfo=timezone.utc).timestamp())
+        write_or_verify_run_json(
+            cfg.run_dir,
+            ImmutableRunRecord(
+                run_key=cfg.run_key,
+                cohort_id=cfg.cohort_id,
+                run_mode=cfg.run_mode,
+                stage=cfg.stage,
+                producer_source_sha=sha,
+                request_sha256=cfg.request_sha256,
+                lock_sha256=cfg.lock_sha256,
+                code_tar_sha256=code_tar.tar_sha256,
+                shim_sha256=cfg.shim_sha256,
+                image_id="im-TzzLE4tqxokGP5VGtiiDC8",
+                stage_cu_cap=150.0,
+            ),
+        )
+        (cfg.run_dir / "session_state.json").write_text(
+            json.dumps(
+                {
+                    "run_key": run_key,
+                    "stage": "shadow_b",
+                    "cumulative_cu": 25.0,
+                    "monthly_cu": {"2026-12": 25.0},
+                    "active_session": {
+                        "session_name": "sv-rec-fallback",
+                        "remote_status_path": "/content/r33_colab/work/status.json",
+                        "remote_outbox_dir": "/content/r33_colab/outbox",
+                        "authorized_at": "2026-12-23T06:00:00+00:00",
+                        "started_at_iso": clock.now_utc().isoformat(),
+                        "session_month": "2026-12",
+                        "prior_cumulative_cu": 0.0,
+                        "prior_month_cu": 0.0,
+                        "sibling_prior_cu": 80.0,
+                        "usage_start": {"remaining_cu": 2500.0, "used_cu": None},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        held_fd: int | None = None
+        if fault_mode == "corrupt_json":
+            (sib_run_dir / "session_state.json").write_text("{corrupt", encoding="utf-8")
+        elif fault_mode == "deleted_dir":
+            shutil.rmtree(sib_root)
+        elif fault_mode == "open_session":
+            s_doc = json.loads((sib_run_dir / "session_state.json").read_text(encoding="utf-8"))
+            s_doc["active_session"] = {"session_name": "sv-sib-live"}
+            (sib_run_dir / "session_state.json").write_text(json.dumps(s_doc), encoding="utf-8")
+        elif fault_mode == "lock_held":
+            held_fd = os.open(str(sib_root / RUNNER_LOCK_FILENAME), os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        try:
+            transport = FakeColabTransport(
+                list_sessions_seq=[["sv-rec-fallback"], []],
+                usage_seq=[
+                    ColabUsageSnapshot(remaining_cu=2430.0, active_assignments=1),  # +70 CU -> 80+70=150 -> STOP!
+                    ColabUsageSnapshot(remaining_cu=2430.0, active_assignments=0),
+                ],
+                default_shim_sha256=cfg.shim_sha256,
+                default_producer_sha=sha,
+                clock=clock,
+            )
+            transport.active_sessions.append("sv-rec-fallback")
+            res = R33ColabRunner(
+                cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+            ).reconnect(code_tar_sha256=code_tar.tar_sha256)
+            assert res.status == "stopped_cu_cap"
+            assert res.session_stopped is True
+            assert len(transport.stop_calls) == 1
+            assert transport.new_calls == []
+            assert res.cu_summary["sibling_prior_cu"] == pytest.approx(80.0, abs=1e-4)
+            assert res.cu_summary["total_effective_cu"] == pytest.approx(70.0, abs=1e-4)
+            assert res.cu_summary["combined_effective_cu"] == pytest.approx(150.0, abs=1e-4)
+            assert any(a.code == "sibling_reconnect_fallback" for a in res.alerts)
+            assert any(a.code == "cu_cap_exceeded" for a in res.alerts)
+        finally:
+            if held_fd is not None:
+                fcntl.flock(held_fd, fcntl.LOCK_UN)
+                os.close(held_fd)
+
+
+class TestCrR1F2StrictCumulativeCuAndRunKeyConsistency:
+    """CR r1 F2: missing/null cumulative_cu and dir/session_state/run.json run_key mismatches MUST fail closed."""
+
+    @pytest.mark.parametrize(
+        ("case_name", "state_payload", "expected_err"),
+        [
+            ("empty_object", {}, "sibling_session_state_missing_run_key"),
+            (
+                "missing_cumulative_cu",
+                {"run_key": "r33-202612-f2", "stage": "shadow_b"},
+                "sibling_session_state_missing_cumulative_cu",
+            ),
+            (
+                "null_cumulative_cu",
+                {"run_key": "r33-202612-f2", "stage": "shadow_b", "cumulative_cu": None},
+                "sibling_session_state_missing_cumulative_cu",
+            ),
+            (
+                "state_run_key_mismatch",
+                {"run_key": "r33-DIFFERENT-KEY", "stage": "shadow_b", "cumulative_cu": 80.0},
+                "sibling_run_key_mismatch",
+            ),
+        ],
+    )
+    def test_f2_invalid_sibling_ledger_fields_refused_before_colab_new(
+        self,
+        tmp_path: Path,
+        case_name: str,
+        state_payload: dict[str, Any],
+        expected_err: str,
+    ) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = "r33-202612-f2"
+        sib_root = tmp_path / f"sib_{case_name}"
+        sib_run_dir = sib_root / run_key
+        sib_run_dir.mkdir(parents=True)
+        (sib_run_dir / "session_state.json").write_text(json.dumps(state_payload), encoding="utf-8")
+
+        cfg_base, stage_items = _make_config_and_inputs(
+            tmp_path / f"ctx_{case_name}",
+            repo=repo,
+            producer_sha=sha,
+            stage="shadow_b",
+            run_key=run_key,
+        )
+        cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+        clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
+        transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        with pytest.raises(SiblingRunsRootError, match=expected_err):
+            R33ColabRunner(
+                cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+            ).run(
+                auth_grant=_make_grant(cfg, f"grant-f2-{case_name}"),
+                stage_items=stage_items,
+                session_name=f"sv-f2-{case_name}",
+            )
+        assert transport.new_calls == []
+
+        fake_colab, call_log = _make_fake_colab_cli(tmp_path)
+        grant_path, manifest_path = _write_cli_run_files(
+            tmp_path, cfg, stage_items, grant_id=f"grant-cli-f2-{case_name}"
+        )
+        rc = cli_main(
+            _build_cli_run_argv(
+                cfg, colab_bin=fake_colab, grant_path=grant_path, manifest_path=manifest_path, sibling_roots=[sib_root]
+            ),
+            now_fn=clock.now_utc,
+        )
+        assert rc != 0
+        assert not any(c and c[0] == "new" for c in _read_fake_colab_calls(call_log))
+
+    def test_f2_run_json_run_key_mismatch_and_missing_run_key_refused(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        run_key = "r33-202612-f2-runjson"
+        sib_root = tmp_path / "sib_runjson_mismatch"
+        run_dir = _seed_sibling_run(
+            sib_root,
+            run_key=run_key,
+            stage="shadow_b",
+            cumulative_cu=80.0,
+            monthly_cu={"2026-12": 80.0},
+        )
+        (run_dir / "run.json").write_text(
+            json.dumps({"run_key": "r33-OTHER-KEY", "stage": "shadow_b", "created_at": "2026-12-23T02:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        cfg_base, stage_items = _make_config_and_inputs(
+            tmp_path / "ctx_runjson",
+            repo=repo,
+            producer_sha=sha,
+            stage="shadow_b",
+            run_key=run_key,
+        )
+        cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
+        transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha)
+        with pytest.raises(SiblingRunsRootError, match="sibling_run_key_mismatch:dir=.*:run_json=r33-OTHER-KEY"):
+            R33ColabRunner(cfg, transport).run(
+                auth_grant=_make_grant(cfg, "grant-f2-rj-1"),
+                stage_items=stage_items,
+                session_name="sv-f2-rj-1",
+            )
+        assert transport.new_calls == []
+
+        # Missing run_key in run.json also rejected.
+        (run_dir / "run.json").write_text(
+            json.dumps({"stage": "shadow_b", "created_at": "2026-12-23T02:00:00+00:00"}),
+            encoding="utf-8",
+        )
+        with pytest.raises(SiblingRunsRootError, match="sibling_run_json_missing_run_key"):
+            check_monthly_cu_budget(
+                cfg.runs_root,
+                stage="shadow_b",
+                stage_cu_cap=150.0,
+                year_month="2026-12",
+                current_run_key=run_key,
+                sibling_runs_roots=(sib_root,),
+            )
+
+
+class TestCrR1SuggestionsS1ToS4:
+    """CR r1 suggestions S1–S4: CLI pre-VM flags, redacted RunnerError/TransportError, strict self state, S4 hint."""
+
+    def test_s1_cli_wires_venv_lock_env_sha_and_stage_list(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg_base, _ = _make_config_and_inputs(tmp_path / "s1", repo=repo, producer_sha=sha)
+        lock_file = tmp_path / "modal_lock.txt"
+        stage_list = tmp_path / "stage_list.json"
+        env_sha = "b" * 64
+        args = build_arg_parser().parse_args(
+            [
+                "--runs-root",
+                str(cfg_base.runs_root),
+                "--run-key",
+                cfg_base.run_key,
+                "--cohort-id",
+                cfg_base.cohort_id,
+                "--stage",
+                "shadow_b",
+                "--producer-source-sha",
+                cfg_base.producer_source_sha,
+                "--request-sha256",
+                cfg_base.request_sha256,
+                "--lock-sha256",
+                cfg_base.lock_sha256,
+                "--shim-sha256",
+                cfg_base.shim_sha256,
+                "--lock-receipt-path",
+                str(cfg_base.lock_receipt_path),
+                "--repo-root",
+                str(cfg_base.repo_root),
+                "--venv-lock-path",
+                str(lock_file),
+                "--env-sha256",
+                env_sha,
+                "--stage-list-path",
+                str(stage_list),
+            ]
+        )
+        built = runner_config_from_args(args)
+        assert built.venv_lock_path == lock_file
+        assert built.env_sha256 == env_sha
+        assert built.stage_list_path == stage_list
+
+    def test_s2_cli_redacts_runner_and_transport_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        secret_bucket = "ultra-secret-models-bucket-915"
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path / "s2",
+            repo=repo,
+            producer_sha=sha,
+            gcs_bucket_name=secret_bucket,
+        )
+        fake_colab, _ = _make_fake_colab_cli(tmp_path)
+        grant_path, manifest_path = _write_cli_run_files(tmp_path, cfg, stage_items, grant_id="grant-s2")
+
+        def _boom_runner(*args: Any, **kwargs: Any) -> Any:
+            raise RunnerError(f"boom accessing gs://{secret_bucket}/path")
+
+        monkeypatch.setattr(R33ColabRunner, "run", _boom_runner)
+        rc = cli_main(
+            _build_cli_run_argv(
+                cfg, colab_bin=fake_colab, grant_path=grant_path, manifest_path=manifest_path, sibling_roots=[]
+            )
+        )
+        assert rc == 1
+        err_text = capsys.readouterr().err
+        err_doc = json.loads(err_text)
+        assert err_doc["ok"] is False
+        assert err_doc["error_type"] == "RunnerError"
+        assert secret_bucket not in err_doc["error"]
+
+        def _boom_transport(*args: Any, **kwargs: Any) -> Any:
+            raise TransportError(f"transport fail {secret_bucket}")
+
+        monkeypatch.setattr(R33ColabRunner, "run", _boom_transport)
+        rc2 = cli_main(
+            _build_cli_run_argv(
+                cfg, colab_bin=fake_colab, grant_path=grant_path, manifest_path=manifest_path, sibling_roots=[]
+            )
+        )
+        assert rc2 == 1
+        err_doc2 = json.loads(capsys.readouterr().err)
+        assert err_doc2["error_type"] == "TransportError"
+        assert secret_bucket not in err_doc2["error"]
+
+    def test_s3_check_budget_only_rejects_corrupt_or_non_object_self_state(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        self_root = tmp_path / "runs_self_bad"
+        run_dir = self_root / "r33-self-bad"
+        run_dir.mkdir(parents=True)
+        (run_dir / "session_state.json").write_text("[]", encoding="utf-8")
+        rc = cli_main(
+            [
+                "--runs-root",
+                str(self_root),
+                "--run-key",
+                "r33-self-bad",
+                "--stage",
+                "shadow_b",
+                "--check-budget-only",
+                "--year-month",
+                "2026-12",
+            ]
+        )
+        assert rc == 1
+        err_doc = json.loads(capsys.readouterr().err)
+        assert err_doc["ok"] is False
+        assert "self_session_state_not_object" in err_doc["error"]
+
+    def test_s4_run_json_without_session_state_includes_actionable_hint(self, tmp_path: Path) -> None:
+        self_root = tmp_path / "runs_self_s4"
+        self_root.mkdir()
+        sib_root = tmp_path / "runs_sib_s4"
+        aborted = sib_root / "r33-aborted-preboot"
+        aborted.mkdir(parents=True)
+        (aborted / "run.json").write_text(json.dumps({"run_key": "r33-aborted-preboot", "stage": "shadow_b"}), encoding="utf-8")
+        with pytest.raises(
+            SiblingRunsRootError,
+            match="run_json_present_without_session_state.*inspect_and_archive_or_remove_aborted_preboot_dir",
+        ):
+            check_monthly_cu_budget(
+                self_root,
+                stage="shadow_b",
+                stage_cu_cap=150.0,
+                year_month="2026-12",
+                current_run_key="r33-current",
+                sibling_runs_roots=(sib_root,),
+            )

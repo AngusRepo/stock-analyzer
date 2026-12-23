@@ -33,6 +33,7 @@ Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
 ReadManifest = Callable[[str], Mapping[str, Any]]
 ReadMergedAt = Callable[[str], str]
+VerifyMainCommit = Callable[[str], None]
 
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
@@ -105,15 +106,46 @@ def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
 
 
 def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[str, Any] | None:
-    """Read MANIFEST_REL_PATH at commit_sha, or return None if the file does not exist in its tree."""
-    exists = subprocess.run(
-        ["git", "-C", str(repo), "cat-file", "-e", f"{commit_sha}:{MANIFEST_REL_PATH}"],
+    """Read MANIFEST_REL_PATH at commit_sha, or return None only when absent from its tree.
+
+    Uses ``git ls-tree`` so any git or missing-object error (including missing blobs in an
+    offline ``--filter=blob:none`` partial clone) raises instead of treating the file as absent.
+    """
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "ls-tree", commit_sha, "--", MANIFEST_REL_PATH],
         capture_output=True,
+        text=True,
         check=False,
     )
-    if exists.returncode != 0:
+    if proc.returncode != 0:
+        raise RuntimeError(f"manifest_tree_lookup_failed:{commit_sha}:{proc.stderr.strip() or proc.returncode}")
+    if not proc.stdout.strip():
         return None
     return _default_read_manifest(commit_sha, repo=repo)
+
+
+def _default_verify_main_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> None:
+    """Verify that commit is a full commit SHA present in main's history (not a shallow repo)."""
+    _ensure_not_shallow_repo(repo)
+    if not gate._is_git_sha(commit):
+        raise ValueError(f"bad_main_sha:{commit}")
+    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    resolved = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if resolved.returncode != 0 or resolved.stdout.strip() != commit:
+        raise RuntimeError(f"main_sha_not_found:{commit}")
+    is_anc = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, main_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if is_anc.returncode != 0:
+        raise RuntimeError(f"main_sha_not_in_main:{commit}")
 
 
 def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
@@ -251,11 +283,15 @@ class Collector:
         signal: Mapping[str, Any] | None = None,
         read_manifest: ReadManifest | None = None,
         read_merged_at: ReadMergedAt | None = None,
+        verify_main_commit: VerifyMainCommit | None = None,
     ) -> None:
         self.policy, self.manual, self.signal = policy, manual, signal
         self._query, self._kv, self.now = query, kv_get, now
         self._read_manifest: ReadManifest = read_manifest if read_manifest is not None else _default_read_manifest
         self._read_merged_at: ReadMergedAt = read_merged_at if read_merged_at is not None else _default_read_merged_at
+        self._verify_main_commit: VerifyMainCommit = (
+            verify_main_commit if verify_main_commit is not None else _default_verify_main_commit
+        )
         self.gaps: list[str] = []
         self._timeline_checked = False
         self._verified_timeline: list[dict[str, Any]] | None = None
@@ -567,6 +603,34 @@ class Collector:
             raise ValueError(f"calendar_start_mismatch_slice_a:{resolved}!={first_day}")
         return resolved
 
+    def _validate_receipts(self) -> Any:
+        """Verify receipt.release.main_sha is in main history for v1 receipts (fail-closed)."""
+        receipts = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
+        if not isinstance(receipts, list):
+            return receipts
+        verified: list[Any] = []
+        for idx, entry in enumerate(receipts):
+            if not isinstance(entry, Mapping):
+                verified.append(entry)
+                continue
+            if gate._is_legacy_d12_receipt(dict(entry)):
+                self.gaps.append(f"d12_receipt_legacy_format:{idx}")
+                verified.append(entry)
+                continue
+            receipt_obj = entry.get("receipt")
+            release_obj = receipt_obj.get("release") if isinstance(receipt_obj, Mapping) else None
+            main_sha = release_obj.get("main_sha") if isinstance(release_obj, Mapping) else None
+            if not isinstance(main_sha, str) or not gate._is_git_sha(main_sha):
+                self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
+                continue
+            try:
+                self._verify_main_commit(main_sha)
+            except Exception:  # noqa: BLE001
+                self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
+                continue
+            verified.append(entry)
+        return verified
+
     def collect(self, calendar_start: str | None = None) -> dict[str, Any]:
         start_day = self._resolve_calendar_start(calendar_start)
         as_of, ad_hoc, days, _ = self.calendar(start_day)
@@ -581,12 +645,7 @@ class Collector:
                 evidence[field] = self.manual[field]
             else:
                 self.gaps.append(f"manual_missing:{field}")
-        receipts = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
-        evidence["d12_replay_receipts"] = receipts
-        if isinstance(receipts, list):
-            for idx, entry in enumerate(receipts):
-                if isinstance(entry, Mapping) and gate._is_legacy_d12_receipt(dict(entry)):
-                    self.gaps.append(f"d12_receipt_legacy_format:{idx}")
+        evidence["d12_replay_receipts"] = self._validate_receipts()
         verified_timeline, _ = self._validate_timeline()
         evidence["release_timeline"] = verified_timeline if verified_timeline is not None else []
         evidence["paper_days"] = self.paper_days(window, previous)

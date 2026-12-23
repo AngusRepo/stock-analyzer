@@ -723,10 +723,20 @@ def test_card_901_unmerged_or_naive_merged_at_fails_closed():
     assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector2.gaps
 
 
-def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+def _write_repo_manifest(repo: Path, *, grant_key: str, owner: str, auth: str, extra: dict | None = None) -> None:
+    path = repo / collect.MANIFEST_REL_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "runtime_admission": grant_key,
+        "execution_owner_version": owner,
+        "authorization": auth,
+    }
+    if extra:
+        payload.update(extra)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
+
+def _git_helper(repo: Path):
     def _git(*args: str, date_iso: str | None = None) -> str:
         env = {
             **os.environ,
@@ -740,16 +750,24 @@ def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path
             env["GIT_COMMITTER_DATE"] = date_iso
         return subprocess.check_output(["git", "-C", str(repo), *args], text=True, env=env).strip()
 
+    return _git
+
+
+def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
     _git("init", "-b", "main")
-    (repo / "f.txt").write_text("v0\n")
-    _git("add", "f.txt")
+    _write_repo_manifest(repo, grant_key="g0", owner="v0", auth="auth-0")
+    _git("add", ".")
     _git("commit", "-m", "initial on main", date_iso="2026-12-01T10:00:00+08:00")
     c0 = _git("rev-parse", "HEAD")
 
     # Side branch commit C1 committed at 14:00, merged into main via merge commit M1 at 19:30.
     _git("checkout", "-b", "release/train-1")
-    (repo / "f.txt").write_text("v1\n")
-    _git("add", "f.txt")
+    _write_repo_manifest(repo, grant_key="g1", owner="v1", auth="auth-1")
+    _git("add", ".")
     _git("commit", "-m", "manifest repin", date_iso="2026-12-10T14:00:00+08:00")
     c1 = _git("rev-parse", "HEAD")
 
@@ -759,8 +777,8 @@ def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path
 
     # Nested merge: pr-branch -> train-2 (15:00) -> main (20:15).
     _git("checkout", "-b", "pr/nested")
-    (repo / "g.txt").write_text("nested\n")
-    _git("add", "g.txt")
+    _write_repo_manifest(repo, grant_key="g2", owner="v2", auth="auth-2")
+    _git("add", ".")
     _git("commit", "-m", "nested pr", date_iso="2026-12-11T12:00:00+08:00")
     c_nested = _git("rev-parse", "HEAD")
 
@@ -770,18 +788,19 @@ def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path
     _git("merge", "--no-ff", "release/train-2", "-m", "Merge PR #102", date_iso="2026-12-11T20:15:00+08:00")
 
     # Subsequent direct commit on main (C2 at 2026-12-12T09:00:00+08:00).
-    (repo / "h.txt").write_text("v2\n")
-    _git("add", "h.txt")
+    _write_repo_manifest(repo, grant_key="g3", owner="v3", auth="auth-3")
+    _git("add", ".")
     _git("commit", "-m", "direct commit on main", date_iso="2026-12-12T09:00:00+08:00")
     c2 = _git("rev-parse", "HEAD")
 
     # Unmerged side branch commit (never merged into main).
     _git("checkout", "-b", "unmerged")
-    (repo / "u.txt").write_text("unmerged\n")
-    _git("add", "u.txt")
+    _write_repo_manifest(repo, grant_key="g4", owner="v4", auth="auth-4")
+    _git("add", ".")
     _git("commit", "-m", "unmerged work", date_iso="2026-12-12T10:00:00+08:00")
     c_unmerged = _git("rev-parse", "HEAD")
 
+    # Root commit c0 has no first parent -> treated as newly introduced.
     assert collect._default_read_merged_at(c0, repo=repo) == "2026-12-01T10:00:00+08:00"
     assert collect._default_read_merged_at(c1, repo=repo) == "2026-12-10T19:30:00+08:00"
     assert collect._default_read_merged_at(m1, repo=repo) == "2026-12-10T19:30:00+08:00"
@@ -789,6 +808,184 @@ def test_card_901_default_read_merged_at_reads_git_merge_committer_time(tmp_path
     assert collect._default_read_merged_at(c2, repo=repo) == "2026-12-12T09:00:00+08:00"
     with pytest.raises(RuntimeError, match="commit_not_merged_into_main"):
         collect._default_read_merged_at(c_unmerged, repo=repo)
+
+
+def test_card_901_merged_at_rejects_unrelated_later_merge_and_allows_first_introduction(tmp_path):
+    """SPEC §9 item 1 (CR r1 F1): merged_at must be the commit that first introduced this manifest version
+    into main; pointing manifest_commit at a later unrelated merge (whose first parent already has the same
+    runtime_admission/execution_owner_version/authorization) fails closed with release_timeline_unverified."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    # M0: initial main commit WITHOUT the manifest file (first parent missing file -> newly introduced).
+    _git("init", "-b", "main")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "initial commit without manifest", date_iso="2026-10-30T10:00:00+08:00")
+
+    # M1: introducing merge for RELEASE (V1) at 2026-10-31T18:00:00+08:00.
+    _git("checkout", "-b", "release/v1")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "add v1 manifest", date_iso="2026-10-31T15:00:00+08:00")
+    c_v1 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1", "-m", "Merge train v1", date_iso="2026-10-31T18:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    # M2: later unrelated merge that does not touch the manifest (same V1 triplet as M2^1 == M1).
+    _git("checkout", "-b", "feat/unrelated-1")
+    (repo / "other.txt").write_text("unrelated change\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "unrelated work", date_iso="2026-11-01T14:00:00+08:00")
+    c_unrelated_1 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "feat/unrelated-1", "-m", "Merge unrelated PR", date_iso="2026-11-01T15:00:00+08:00")
+    m_unrelated_1 = _git("rev-parse", "HEAD")
+
+    # Stale branch off M1 (carries V1 manifest) — will be merged AFTER V2 lands on main.
+    _git("checkout", "-b", "feat/stale-from-v1", m_v1)
+    (repo / "stale.txt").write_text("stale branch\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "stale work on v1 base", date_iso="2026-11-22T12:00:00+08:00")
+    c_stale = _git("rev-parse", "HEAD")
+
+    # M3: introducing merge for V2 (execution_owner_version native-v8) at 2026-11-22T18:00:00+08:00.
+    _git("checkout", "-b", "release/v2", "main")
+    v2_auth = "Wei 2026-11-22 AQ: go on v8"
+    _write_repo_manifest(repo, grant_key=RELEASE["grant_key"], owner="native-v8", auth=v2_auth)
+    _git("add", ".")
+    _git("commit", "-m", "repin v2 manifest", date_iso="2026-11-22T16:00:00+08:00")
+    c_v2 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v2", "-m", "Merge train v2", date_iso="2026-11-22T18:00:00+08:00")
+    m_v2 = _git("rev-parse", "HEAD")
+
+    # M4: later unrelated merge touching only a non-identity field in manifest (3 identity fields unchanged!).
+    _git("checkout", "-b", "feat/unrelated-2")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner="native-v8",
+        auth=v2_auth,
+        extra={"note": "cosmetic metadata only"},
+    )
+    _git("add", ".")
+    _git("commit", "-m", "unrelated metadata edit", date_iso="2026-11-23T08:00:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "feat/unrelated-2", "-m", "Merge unrelated PR 2", date_iso="2026-11-23T08:30:00+08:00")
+    m_unrelated_2 = _git("rev-parse", "HEAD")
+
+    # M5: merge stale branch into main (3-way merge keeps V2 manifest on main).
+    _git("merge", "--no-ff", "feat/stale-from-v1", "-m", "Merge stale branch", date_iso="2026-11-24T12:00:00+08:00")
+
+    read_manifest = lambda commit: collect._default_read_manifest(commit, repo=repo)
+    read_merged_at = lambda commit: collect._default_read_merged_at(commit, repo=repo)
+
+    # 1. Introducing merge (m_v1) and its branch commit (c_v1) both PASS (first parent had no manifest file).
+    for good_v1 in (m_v1, c_v1):
+        row_v1 = {**RELEASE, "manifest_commit": good_v1}
+        ev, collector, _ = _collect(
+            manual=_manual(release_timeline=[row_v1]),
+            read_manifest=read_manifest,
+            read_merged_at=read_merged_at,
+        )
+        assert not any(g.startswith("release_timeline_unverified:") for g in collector.gaps)
+        assert ev["release_timeline"] == [{**row_v1, "merged_at": "2026-10-31T18:00:00+08:00"}]
+
+    # 2. Unrelated later merge (m_unrelated_1), its branch commit (c_unrelated_1), and stale commit (c_stale) all FAIL.
+    for bad_v1 in (m_unrelated_1, c_unrelated_1, c_stale):
+        row_bad = {**RELEASE, "manifest_commit": bad_v1}
+        ev_bad, col_bad, _ = _collect(
+            manual=_manual(release_timeline=[row_bad]),
+            read_manifest=read_manifest,
+            read_merged_at=read_merged_at,
+        )
+        assert f"release_timeline_unverified:{RELEASE['effective_from']}" in col_bad.gaps
+        assert ev_bad["release_timeline"] == []
+        assert ev_bad["paper_days"] == []
+
+    # 3. End-to-end CR r1 F1 bypass test: V2 merged at 18:00, Wei answered AFTER merge at 18:30.
+    change_day = "2026-11-23"
+    from_dec = {k: SLICE_A_ID[k] for k in POLICY["paper"]["decision_identity_fields"]}
+    to_dec = {**from_dec, "execution_owner_version": "native-v8"}
+    suites = {
+        "worker": {"sha": m_v2, "tests": 100, "pass": 100, "fail": 0, "skipped": 0,
+                   "base_sha": m_v1, "new_failures": []},
+        "controller": {"sha": m_v2, "passed": 100, "failed": 0, "errors": 0, "skipped": 0,
+                       "base_sha": m_v1, "new_failures": []},
+    }
+    body = {
+        "schema_version": "d12-replay-receipt-v1",
+        "generated_at": "2026-11-22T17:00:00+08:00",
+        "effective_paper_day": change_day,
+        "approval_option": "核准上車 (Recommended)",
+        "release": {"grant_key": RELEASE["grant_key"], "main_sha": m_v2},
+        "from_identity": from_dec,
+        "to_identity": to_dec,
+        "from_identity_sha256": gate.sha256_of(from_dec),
+        "to_identity_sha256": gate.sha256_of(to_dec),
+        "changed_fields": ["execution_owner_version"],
+        "replays": [{
+            "kind": "native_execution_attest",
+            "from_release_sha": m_v1,
+            "to_release_sha": m_v2,
+            "native_identity_changes": ["worker/src/lib/riskChecks/p7Streak.ts"],
+            "suites": suites,
+            "metrics": gate.attest_metrics(suites),
+        }],
+    }
+    sha = gate.sha256_of(body)
+    late_receipt = {
+        "receipt": body,
+        "receipt_sha256": sha,
+        "wei_confirmation": {
+            "aq_question": f"Approve v8? receipt_sha256={sha}",
+            "aq_options": ["核准上車 (Recommended)", "暫緩"],
+            "aq_answer": "核准上車 (Recommended)",
+            "answered_at": "2026-11-22T18:30:00+08:00",  # AFTER m_v2 (18:00), BEFORE m_unrelated_2 (next day 08:30)
+            "aq_ref": "output/aq-v8.md",
+        },
+    }
+    row_v1_ok = {**RELEASE, "manifest_commit": m_v1}
+    row_v2_real = {
+        **RELEASE,
+        "effective_from": change_day,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": c_v2,
+        "authorization": v2_auth,
+    }
+    # With the true introducing commit (c_v2 -> m_v2 @ 18:00): collector verifies, gate rejects not_before_merge.
+    ev_real, col_real, _ = _collect(
+        manual=_manual(release_timeline=[row_v1_ok, row_v2_real], d12_replay_receipts=[late_receipt]),
+        read_manifest=read_manifest,
+        read_merged_at=read_merged_at,
+    )
+    assert not any(g.startswith("release_timeline_unverified:") for g in col_real.gaps)
+    assert ev_real["release_timeline"][1]["merged_at"] == "2026-11-22T18:00:00+08:00"
+    g1_real = _gate(ev_real)["gates"]["G1_identity"]
+    assert g1_real["status"] == "FAIL"
+    assert g1_real["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"
+
+    # Attempting to bypass by substituting later unrelated merge (m_unrelated_2 @ 08:30 next day): collector fails closed!
+    row_v2_bypass = {**row_v2_real, "manifest_commit": m_unrelated_2}
+    ev_bypass, col_bypass, _ = _collect(
+        manual=_manual(release_timeline=[row_v1_ok, row_v2_bypass], d12_replay_receipts=[late_receipt]),
+        read_manifest=read_manifest,
+        read_merged_at=read_merged_at,
+    )
+    assert f"release_timeline_unverified:{change_day}" in col_bypass.gaps
+    assert ev_bypass["release_timeline"] == []
+    assert _gate(ev_bypass)["gates"]["G1_identity"]["status"] == "FAIL"
 
 
 def test_card_901_collector_merged_at_enforces_pre_merge_in_gate_check():

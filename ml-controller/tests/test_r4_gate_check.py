@@ -1504,6 +1504,8 @@ def test_card_901_valid_aq_options_sizes_two_to_four_pass(options):
     "暫緩，不上車",
     "核准上車",
     "核准上車 (Recommended",
+    f"{DEFAULT_APPROVAL_OPTION}，但先等一下",
+    f"先確認：{DEFAULT_APPROVAL_OPTION}",
     "自由輸入：先上車再說",
     "",
     "   ",

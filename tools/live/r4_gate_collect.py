@@ -36,6 +36,7 @@ ReadMergedAt = Callable[[str], str]
 
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
+MANIFEST_IDENTITY_FIELDS = ("runtime_admission", "execution_owner_version", "authorization")
 # Manual fields copied verbatim; r4_gate_check validates each one.
 MANUAL_FIELDS = ("slice_a_identity", "allocator_decisions", "live_tests", "slippage_band")
 # G2 counters with no stored source or agreed definition yet (left out: G2 fails on them).
@@ -63,12 +64,40 @@ ACCOUNT_OBSERVATION_LATEST_SQL = (
 )
 
 
-def _default_read_manifest(commit: str) -> Mapping[str, Any]:
+def _default_read_manifest(commit: str, *, repo: Path = ROOT) -> Mapping[str, Any]:
     raw = subprocess.check_output(
-        ["git", "-C", str(ROOT), "show", f"{commit}:{MANIFEST_REL_PATH}"],
+        ["git", "-C", str(repo), "show", f"{commit}:{MANIFEST_REL_PATH}"],
         text=True,
     )
     return json.loads(raw)
+
+
+def _manifest_triplet(manifest: Mapping[str, Any]) -> tuple[Any, Any, Any]:
+    return tuple(manifest.get(field) for field in MANIFEST_IDENTITY_FIELDS)
+
+
+def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit_sha}^1"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    return proc.stdout.strip()
+
+
+def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[str, Any] | None:
+    """Read MANIFEST_REL_PATH at commit_sha, or return None if the file does not exist in its tree."""
+    exists = subprocess.run(
+        ["git", "-C", str(repo), "cat-file", "-e", f"{commit_sha}:{MANIFEST_REL_PATH}"],
+        capture_output=True,
+        check=False,
+    )
+    if exists.returncode != 0:
+        return None
+    return _default_read_manifest(commit_sha, repo=repo)
 
 
 def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
@@ -85,8 +114,8 @@ def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
     raise RuntimeError("main_ref_not_found")
 
 
-def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
-    """Return the ISO-8601 committer timestamp when commit entered main's first-parent line."""
+def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+    """Return the first-parent commit on main that introduced commit."""
     if not gate._is_git_sha(commit):
         raise ValueError(f"bad_manifest_commit:{commit}")
     main_sha = _resolve_main_sha(repo, main_ref=main_ref)
@@ -101,27 +130,51 @@ def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | N
     if is_anc.returncode != 0:
         raise RuntimeError(f"commit_not_merged_into_main:{commit_sha}")
     if commit_sha == main_sha:
-        introducing_sha = commit_sha
-    else:
-        fp = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
+        return commit_sha
+    fp = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
+        text=True,
+    ).splitlines()
+    anc = set(
+        subprocess.check_output(
+            ["git", "-C", str(repo), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
             text=True,
         ).splitlines()
-        anc = set(
-            subprocess.check_output(
-                ["git", "-C", str(repo), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
-                text=True,
-            ).splitlines()
-        )
-        on_spine = [h for h in fp if h in anc]
-        if not on_spine:
-            raise RuntimeError(f"merge_commit_not_found:{commit_sha}")
-        earliest = on_spine[-1]
-        p1 = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "--verify", f"{earliest}^1"],
-            text=True,
-        ).strip()
-        introducing_sha = commit_sha if p1 == commit_sha else earliest
+    )
+    on_spine = [h for h in fp if h in anc]
+    if not on_spine:
+        raise RuntimeError(f"merge_commit_not_found:{commit_sha}")
+    earliest = on_spine[-1]
+    p1 = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--verify", f"{earliest}^1"],
+        text=True,
+    ).strip()
+    return commit_sha if p1 == commit_sha else earliest
+
+
+def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+    """Return the ISO-8601 committer timestamp when this manifest version first entered main.
+
+    Rejects commits whose introducing commit on main does not carry the same
+    (runtime_admission, execution_owner_version, authorization) triplet, or whose
+    first parent already carried that exact triplet (SPEC §9 item 1).
+    """
+    introducing_sha = _find_introducing_commit(commit, repo=repo, main_ref=main_ref)
+    cur_manifest = _default_read_manifest(commit, repo=repo)
+    if not isinstance(cur_manifest, Mapping):
+        raise RuntimeError(f"manifest_invalid:{commit}")
+    cur_triplet = _manifest_triplet(cur_manifest)
+    intro_manifest = _default_read_manifest(introducing_sha, repo=repo)
+    if not isinstance(intro_manifest, Mapping) or _manifest_triplet(intro_manifest) != cur_triplet:
+        raise RuntimeError(f"manifest_not_introduced_by_commit:{introducing_sha}")
+    p1_sha = _first_parent_sha(introducing_sha, repo=repo)
+    if p1_sha is not None:
+        p1_manifest = _read_manifest_optional(p1_sha, repo=repo)
+        if p1_manifest is not None:
+            if not isinstance(p1_manifest, Mapping):
+                raise RuntimeError(f"first_parent_manifest_invalid:{p1_sha}")
+            if _manifest_triplet(p1_manifest) == cur_triplet:
+                raise RuntimeError(f"manifest_already_on_main_before_commit:{introducing_sha}")
     merged_at = subprocess.check_output(
         ["git", "-C", str(repo), "show", "-s", "--format=%cI", introducing_sha],
         text=True,

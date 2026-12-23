@@ -2033,3 +2033,377 @@ def test_r10_f1_parity_router_http_status_contract_table(
     assert body["error_class"] == error_class
     assert body["status"] == result_status
     assert body["acceptance"] is False
+
+
+# ── 10. Card #925: D1 Commit Outcome Unknown & PR #747 CR r5 Missing Tests ───
+
+@pytest.mark.parametrize(
+    ("exc", "expected_unknown"),
+    [
+        # Unknown commit outcomes -> MUST emit table_dirty (error_class=d1_commit_unknown)
+        (TimeoutError("read timed out"), True),
+        (ConnectionResetError("connection reset by peer"), True),
+        (json.JSONDecodeError("Expecting value", "", 0), True),
+        (RuntimeError("D1 request failed: network error: ReadTimeout"), True),
+        (RuntimeError("D1 raw request failed: network error: RemoteProtocolError"), True),
+        (RuntimeError("D1 request failed: HTTP 500: Internal Server Error"), True),
+        (RuntimeError("D1 request failed: HTTP 502: Bad Gateway"), True),
+        (RuntimeError("D1 request failed: HTTP 503: Service Unavailable"), True),
+        (RuntimeError("D1 raw request failed: HTTP 504: Gateway Timeout"), True),
+        (RuntimeError("D1 request failed: HTTP 408: Request Timeout"), True),
+        (RuntimeError('D1 request failed: HTTP 429: {"errors":[{"code":7429,"message":"D1 DB is overloaded"}]}'), True),
+        (RuntimeError("D1 request unsuccessful: [{'code': 7429, 'message': 'D1 DB is overloaded'}]"), True),
+        (RuntimeError("D1 request unsuccessful: [{'code': 7403, 'message': 'internal error'}]"), True),
+        (RuntimeError("D1 request failed: exhausted retries"), True),
+        (RuntimeError("unrecognized mystery failure"), True),
+        # Definitely NOT committed -> MUST NOT emit d1_commit_unknown marker
+        (RuntimeError("D1 request failed: HTTP 500: D1_ERROR: Exceeded maximum DB size (code: 7500)"), False),
+        (RuntimeError("D1 request failed: HTTP 400: Maximum account storage limit reached"), False),
+        (RuntimeError("SQLITE_FULL: database or disk is full"), False),
+        (RuntimeError('D1 request failed: HTTP 400: near "SELEC": syntax error'), False),
+        (RuntimeError('D1 raw request failed: HTTP 400: {"errors":[{"code":7500,"message":"CHECK constraint failed: timeout_ms > 0"}]}'), False),
+        (RuntimeError("D1 request unsuccessful: [{'code': 7500, 'message': 'SQLITE_CONSTRAINT: UNIQUE constraint failed'}]"), False),
+        (RuntimeError("D1 request failed: HTTP 401: Unauthorized"), False),
+        (RuntimeError("Missing env vars for D1 client: ['CF_API_TOKEN']"), False),
+        (RuntimeError("D1 request failed: httpx not installed"), False),
+    ],
+)
+def test_card925_d1_commit_outcome_unknown_classification_matrix(
+    exc: BaseException,
+    expected_unknown: bool,
+) -> None:
+    """SPEC Appendix 12/23 (Card #925): classify definite no-commit vs unknown-outcome D1 errors."""
+    assert pg_hook.is_d1_commit_outcome_unknown(exc) is expected_unknown
+
+
+def test_card925_hook_d1_commit_unknown_writes_table_dirty_rethrows_and_respects_guards(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """SPEC Appendix 12/23 (Card #925):
+    - Dual-write ON + learning write unknown-outcome error (_post & _post_raw) ->
+      writes 1 ops outbox `kind=table_dirty, error_class=d1_commit_unknown` and rethrows exact original error.
+    - D1 capacity full / SQL error -> rethrows, 0 markers.
+    - Routing `d1_only` or KV missing -> rethrows, 0 markers.
+    - Learning SELECT read timeout -> rethrows, 0 markers, 0 KV calls.
+    - Non-learning DB write timeout -> rethrows, 0 markers.
+    - Outbox marker write failure (returns False or raises) -> logs S-F-safe ERROR and STILL rethrows original error.
+    """
+    next_exc: list[BaseException | None] = [None]
+    kv_calls = [0]
+    routing_val: list[Any] = [{"mode": "dual_write_read_d1"}]
+    outbox_rows: list[dict[str, Any]] = []
+    outbox_mode: list[str] = ["ok"]  # "ok" | "false" | "raise"
+
+    def fake_base_post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
+        if next_exc[0] is not None:
+            raise next_exc[0]
+        return {"success": True, "result": [{"success": True, "meta": {"changes": 1}, "results": []}]}
+
+    def fake_base_post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None, max_attempts=None) -> dict:
+        if next_exc[0] is not None:
+            raise next_exc[0]
+        return {"success": True, "result": []}
+
+    fake_d1 = types.SimpleNamespace(
+        _post=fake_base_post,
+        _post_raw=fake_base_post_raw,
+        CF_D1_DB_ID="learning-db-925",
+    )
+
+    def _provider() -> Any:
+        kv_calls[0] += 1
+        return routing_val[0]
+
+    def _writer(**kw: Any) -> bool:
+        if outbox_mode[0] == "raise":
+            raise RuntimeError("ops_d1_unreachable_boom")
+        outbox_rows.append(kw)
+        return outbox_mode[0] == "ok"
+
+    try:
+        res = pg_hook.install(
+            source="controller:dataset-snapshot-export",
+            process_tables=["predictions", "model_accuracy"],
+            d1_module=fake_d1,
+            routing_provider=_provider,
+            outbox_writer=_writer,
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-925"},
+            pin_per_run=False,
+        )
+        assert res.installed is True
+
+        # 1. Dual-write ON + _post timeout -> 1 d1_commit_unknown marker + exact original exception rethrown
+        orig_timeout = RuntimeError("D1 request failed: network error: ReadTimeout")
+        next_exc[0] = orig_timeout
+        with pytest.raises(RuntimeError) as ei_post:
+            fake_d1._post(
+                {"sql": "INSERT INTO predictions (stock_id, model_name) VALUES (?, ?)", "params": [2330, "cb"]},
+                database_id="learning-db-925",
+            )
+        assert ei_post.value is orig_timeout
+        assert len(outbox_rows) == 1
+        assert outbox_rows[0]["kind"] == "table_dirty"
+        assert outbox_rows[0]["error_class"] == "d1_commit_unknown"
+        assert outbox_rows[0]["tables"] == ("predictions",)
+        assert outbox_rows[0]["entry_count"] == 1
+        assert outbox_rows[0]["payload"] is None
+
+        # 2. Dual-write ON + _post_raw batch 503 -> 1 d1_commit_unknown marker covering 6 writes + exact rethrow
+        outbox_rows.clear()
+        orig_503 = RuntimeError("D1 raw request failed: HTTP 503: Service Unavailable")
+        next_exc[0] = orig_503
+        batch_body = {
+            "batch": [
+                {"sql": "SELECT 1", "params": []},
+                *[
+                    {"sql": "INSERT INTO predictions (stock_id, model_name) VALUES (?, ?)", "params": [2330 + i, "cb"]}
+                    for i in range(6)
+                ],
+            ]
+        }
+        with pytest.raises(RuntimeError) as ei_raw:
+            fake_d1._post_raw(batch_body, database_id="learning-db-925")
+        assert ei_raw.value is orig_503
+        assert len(outbox_rows) == 1
+        assert outbox_rows[0]["kind"] == "table_dirty"
+        assert outbox_rows[0]["error_class"] == "d1_commit_unknown"
+        assert outbox_rows[0]["tables"] == ("predictions",)
+        assert outbox_rows[0]["entry_count"] == 6
+
+        # 3. Dual-write ON + D1 capacity full (HTTP 500) -> NO marker, exact rethrow
+        outbox_rows.clear()
+        cap_exc = RuntimeError("D1 request failed: HTTP 500: D1_ERROR: Exceeded maximum DB size (code: 7500)")
+        next_exc[0] = cap_exc
+        with pytest.raises(RuntimeError) as ei_cap:
+            fake_d1._post_raw(batch_body, database_id="learning-db-925")
+        assert ei_cap.value is cap_exc
+        assert outbox_rows == []
+
+        # 4. Dual-write ON + D1 SQL error (HTTP 400) -> NO marker, exact rethrow
+        sql_exc = RuntimeError('D1 request failed: HTTP 400: near "SELEC": syntax error')
+        next_exc[0] = sql_exc
+        with pytest.raises(RuntimeError) as ei_sql:
+            fake_d1._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]}, database_id="learning-db-925")
+        assert ei_sql.value is sql_exc
+        assert outbox_rows == []
+
+        # 5. Dual-write ON + SELECT read timeout -> NO marker, 0 extra KV calls
+        kv_before = kv_calls[0]
+        next_exc[0] = TimeoutError("read timed out")
+        with pytest.raises(TimeoutError):
+            fake_d1._post({"sql": "SELECT * FROM predictions", "params": []}, database_id="learning-db-925")
+        assert outbox_rows == []
+        assert kv_calls[0] == kv_before
+
+        # 6. Dual-write ON + non-learning DB write timeout -> NO marker
+        with pytest.raises(TimeoutError):
+            fake_d1._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]}, database_id="ops-db-999")
+        assert outbox_rows == []
+
+        # 7. Marker write returns False or raises -> logs S-F-safe ERROR & NEVER masks original D1 exception
+        sentinel = "__SENTINEL_CARD925_SECRET_VAL__"
+        orig_json_err = json.JSONDecodeError("Expecting value", "", 0)
+        next_exc[0] = orig_json_err
+        for fail_mode in ("false", "raise"):
+            outbox_mode[0] = fail_mode
+            caplog.clear()
+            with caplog.at_level(logging.ERROR, logger="pg_mirror.hook"):
+                with pytest.raises(json.JSONDecodeError) as ei_fail:
+                    fake_d1._post(
+                        {"sql": "INSERT INTO predictions (forecast_data) VALUES (?)", "params": [sentinel]},
+                        database_id="learning-db-925",
+                    )
+            assert ei_fail.value is orig_json_err
+            assert "d1_commit_unknown_marker" in caplog.text
+            assert sentinel not in caplog.text
+    finally:
+        pg_hook.uninstall(fake_d1)
+
+    # 8. Routing `d1_only` AND missing KV key (`None`) -> 0 markers even on D1 timeout!
+    for off_val in ({"mode": "d1_only"}, None):
+        off_outbox: list[dict[str, Any]] = []
+        off_d1 = types.SimpleNamespace(
+            _post=fake_base_post,
+            _post_raw=fake_base_post_raw,
+            CF_D1_DB_ID="learning-db-925-off",
+        )
+        next_exc[0] = RuntimeError("D1 request failed: network error: ReadTimeout")
+        try:
+            pg_hook.install(
+                source="controller:verify-v2",
+                process_tables=["predictions"],
+                d1_module=off_d1,
+                routing_provider=lambda v=off_val: v,
+                outbox_writer=lambda **kw: (off_outbox.append(kw) or True),
+                env={"CF_D1_LEARNING_DB_ID": "learning-db-925-off"},
+            )
+            with pytest.raises(RuntimeError):
+                off_d1._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]})
+            with pytest.raises(RuntimeError):
+                off_d1._post_raw({"batch": [{"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [2]}]})
+            assert off_outbox == []
+        finally:
+            pg_hook.uninstall(off_d1)
+
+
+def test_card925_pr747_cr_r5_three_missing_mutation_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #747 CR r5 Suggestion 1 — kill all 3 previously surviving mutations:
+    1) KV missing key (None / 404) MUST default to OFF (0 apply_flush / 0 conn_factory / 0 outbox).
+    2) Unexpected exception inside hook dispatch MUST NEVER escape to D1 business callers.
+    3) Hook on real PG failure MUST write outbox via real `apply_flush(..., write_outbox_on_failure=True)`.
+    """
+    from services import d1_client, kv_client
+
+    ok_post_resp = {
+        "success": True,
+        "result": [{"success": True, "meta": {"changes": 1, "last_row_id": 10}, "results": []}],
+    }
+    ok_raw_resp = {
+        "success": True,
+        "result": [{"success": True, "meta": {"changes": 1, "last_row_id": 11}}],
+    }
+
+    def _make_stub_d1() -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            _post=lambda body, timeout=60.0, database_id=None: ok_post_resp,
+            _post_raw=lambda body, timeout=60.0, database_id=None, max_attempts=None: ok_raw_resp,
+            CF_D1_DB_ID="learning-db-mut",
+        )
+
+    # ── Mutation 1: KV key absent (kv_client.get returns None) -> MUST stay d1_only (0 mirror calls)
+    monkeypatch.setattr(kv_client, "get", lambda key, timeout=5.0, strict=True: None)
+    d1_m1 = _make_stub_d1()
+    m1_apply_calls: list[dict[str, Any]] = []
+    m1_conn_calls = [0]
+    m1_outbox: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        pg_apply,
+        "apply_flush",
+        lambda payload, **kw: (
+            m1_apply_calls.append(payload)
+            or pg_apply.ApplyResult(status="applied", flush_id=payload["flush_id"], entry_count=1)
+        ),
+    )
+    try:
+        r_m1 = pg_hook.install(
+            source="controller:verify-v2",
+            process_tables=["predictions"],
+            d1_module=d1_m1,
+            routing_provider=None,  # exercises real _RoutingState._read_strict -> kv_client.get -> None!
+            conn_factory=lambda: (m1_conn_calls.__setitem__(0, m1_conn_calls[0] + 1) or _FakePgConn()),
+            outbox_writer=lambda **kw: (m1_outbox.append(kw) or True),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-mut"},
+        )
+        assert r_m1.installed is True
+        assert d1_m1._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]}) == ok_post_resp
+        assert d1_m1._post_raw({"batch": [{"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [2]}]}) == ok_raw_resp
+        assert m1_apply_calls == [], "Missing KV key MUST default to d1_only (0 apply_flush calls)"
+        assert m1_conn_calls[0] == 0
+        assert m1_outbox == []
+    finally:
+        pg_hook.uninstall(d1_m1)
+
+    # ── Mutation 2: Unexpected exception inside hook dispatch MUST NOT escape to business caller
+    d1_m2 = _make_stub_d1()
+    m2_outbox: list[dict[str, Any]] = []
+
+    def _exploding_apply(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("unexpected_hook_internal_boom")
+
+    monkeypatch.setattr(pg_apply, "apply_flush", _exploding_apply)
+    try:
+        pg_hook.install(
+            source="controller:pipeline-v2",
+            process_tables=["predictions"],
+            d1_module=d1_m2,
+            routing_provider=lambda: {"mode": "dual_write_read_d1"},
+            outbox_writer=lambda **kw: (m2_outbox.append(kw) or True),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-mut"},
+        )
+        assert d1_m2._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]}) == ok_post_resp
+        assert d1_m2._post_raw({"batch": [{"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [2]}]}) == ok_raw_resp
+        assert len(m2_outbox) == 2
+        assert all(row["error_class"] == "unmirrored_context:hook_dispatch_failed" for row in m2_outbox)
+        assert all("predictions" in row["tables"] for row in m2_outbox)
+    finally:
+        pg_hook.uninstall(d1_m2)
+
+    # Also verify hook still swallows if outbox_writer itself throws during dispatch failure!
+    d1_m2b = _make_stub_d1()
+    try:
+        pg_hook.install(
+            source="controller:pipeline-v2",
+            process_tables=["predictions"],
+            d1_module=d1_m2b,
+            routing_provider=lambda: {"mode": "dual_write_read_d1"},
+            outbox_writer=lambda **kw: (_ for _ in ()).throw(RuntimeError("outbox_boom")),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-mut"},
+        )
+        assert d1_m2b._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [3]}) == ok_post_resp
+    finally:
+        pg_hook.uninstall(d1_m2b)
+
+    # ── Mutation 3: Hook on REAL PG failure (real apply_flush, NO monkeypatch) MUST write outbox!
+    monkeypatch.undo()
+    d1_m3 = _make_stub_d1()
+    m3_outbox: list[dict[str, Any]] = []
+    try:
+        pg_hook.install(
+            source="controller:pipeline-v2",
+            process_tables=["predictions"],
+            d1_module=d1_m3,
+            routing_provider=lambda: {"mode": "dual_write_read_d1"},
+            conn_factory=lambda: (_ for _ in ()).throw(pg_connect.PgMirrorConnectError("connect")),
+            outbox_writer=lambda **kw: (m3_outbox.append(kw) or True),
+            breaker=pg_apply.MirrorCircuitBreaker(failure_threshold=10),
+            env={"CF_D1_LEARNING_DB_ID": "learning-db-mut"},
+        )
+        assert d1_m3._post({"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [1]}) == ok_post_resp
+        assert d1_m3._post_raw({"batch": [{"sql": "INSERT INTO predictions (id) VALUES (?)", "params": [2]}]}) == ok_raw_resp
+        assert len(m3_outbox) == 2, f"Hook MUST write outbox on PG failure; got {m3_outbox}"
+        assert all(row["error_class"] == "connect" for row in m3_outbox)
+        assert all("predictions" in row["tables"] for row in m3_outbox)
+    finally:
+        pg_hook.uninstall(d1_m3)
+    assert d1_client is not None
+
+
+def test_card925_pr747_cr_r5_modal_unmirrored_uses_write_outbox_entry_and_logger(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """PR #747 CR r5 Suggestion 2: `record_unmirrored_modal_dispatch` uses `pg_apply.write_outbox_entry`
+    (with `entry_count=0`) and module `logger` (not undefined `write_outbox_row` / `LOGGER`)."""
+    ops_calls: list[tuple[str, list[Any]]] = []
+
+    def _fake_ops_post(sql: str, params: list[Any], *, env=None) -> None:
+        ops_calls.append((sql, list(params)))
+
+    monkeypatch.setattr(pg_apply, "_ops_d1_post", _fake_ops_post)
+
+    # 1. Default writer (`outbox_writer=None`) hits REAL `pg_apply.write_outbox_entry` cleanly!
+    ok = pg_hook.record_unmirrored_modal_dispatch(
+        "controller:strategy-mining-research",
+        process_tables=["predictions"],
+        routing_provider=lambda: {"mode": "dual_write_read_d1"},
+        outbox_writer=None,
+        env={"CF_D1_OPS_DB_ID": "ops-db-modal"},
+    )
+    assert ok is True
+    assert len(ops_calls) == 1
+    assert "INSERT OR IGNORE INTO pg_mirror_outbox_v1" in ops_calls[0][0]
+    assert ops_calls[0][1][2] == "table_dirty"
+    assert ops_calls[0][1][8] == "unmirrored_context"
+
+    # 2. Exception inside writer logs cleanly via `logger.error` (no NameError for LOGGER) and returns False!
+    with caplog.at_level(logging.ERROR, logger="pg_mirror.hook"):
+        ok_fail = pg_hook.record_unmirrored_modal_dispatch(
+            "controller:strategy-mining-research",
+            process_tables=["predictions"],
+            routing_provider=lambda: {"mode": "dual_write_read_d1"},
+            outbox_writer=lambda **kw: (_ for _ in ()).throw(RuntimeError("ops_write_boom")),
+        )
+    assert ok_fail is False
+    assert "pg_mirror_modal_unmirrored_marker_failed" in caplog.text

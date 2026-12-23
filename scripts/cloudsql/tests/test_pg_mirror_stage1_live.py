@@ -933,6 +933,212 @@ class TestPgMirrorRealTranslatorLivePG16(unittest.TestCase):
             ).fetchall()
             self.assertEqual(rec_rows, [("art-f10-po-001", "persona_opinions", 1)])
 
+    def test_card925_d1_commit_unknown_timeout_marker_and_catchup_converges_row_identical(self) -> None:
+        """SPEC Appendix 12/23 (Card #925) live PG16 end-to-end verification:
+        1) D1 commits 6 `predictions` rows then raises timeout -> hook writes 1 ops outbox
+           `table_dirty` (`error_class=d1_commit_unknown`) and rethrows original timeout.
+        2) PG initially has 0 rows; D1 has 6 rows.
+        3) Real `pg_mirror.catchup.run(...)` consumes the marker and reconciles against live PG16
+           as `sv_controller` -> PG `learning.predictions` matches D1 SQLite row-by-row & column-by-column.
+        4) D1 capacity full -> 0 new markers; `d1_only` + timeout -> 0 new markers.
+        """
+        import sqlite3
+        import types
+        from datetime import datetime, timezone
+
+        from pg_mirror import catchup, d1_reader
+        from pg_mirror import hook as pg_hook
+        from pg_mirror.outbox import OpsD1OutboxStore, SqliteOpsD1Executor
+
+        # Clean learning.predictions on live PG16 before & after the Card #925 scenario
+        def _clean_card925_pg_state() -> None:
+            with self._connect_as_sv_controller() as conn:
+                conn.execute("DELETE FROM learning.predictions")
+                conn.execute("DELETE FROM sv_mirror.reconcile_queue_v1")
+                conn.commit()
+
+        _clean_card925_pg_state()
+
+        # Real local SQLite clones for learning D1 and ops D1 outbox
+        learning_conn = sqlite3.connect(":memory:")
+        learning_conn.executescript((REPO_ROOT / "worker" / "domain-schemas" / "learning.sql").read_text(encoding="utf-8-sig"))
+        learning_conn.commit()
+
+        ops_conn = sqlite3.connect(":memory:")
+        ops_conn.executescript(
+            (REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0036_pg_mirror_outbox.sql").read_text(encoding="utf-8")
+        )
+        ops_conn.commit()
+
+        try:
+            def _ops_d1_post(sql: str, params: list[Any]) -> dict[str, Any]:
+                cur = ops_conn.execute(sql, params)
+                ops_conn.commit()
+                return {"success": True, "result": [{"success": True, "meta": {"changes": cur.rowcount}}]}
+
+            def _make_timeout_d1_module(mode: str) -> types.SimpleNamespace:
+                def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None, max_attempts=None) -> dict:
+                    if mode == "commit_then_timeout":
+                        for stmt in body.get("batch") or []:
+                            learning_conn.execute(stmt["sql"], list(stmt.get("params") or []))
+                        learning_conn.commit()
+                        raise RuntimeError("D1 raw request failed: network error: ReadTimeout") from TimeoutError("timed out")
+                    if mode == "capacity_full":
+                        raise RuntimeError("D1 raw request failed: HTTP 500: D1_ERROR: Exceeded maximum DB size (code: 7500)")
+                    raise AssertionError(f"unexpected mode {mode}")
+
+                def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
+                    raise RuntimeError("D1 request failed: network error: ReadTimeout") from TimeoutError("timed out")
+
+                return types.SimpleNamespace(
+                    _post=_post,
+                    _post_raw=_post_raw,
+                    CF_D1_DB_ID="learning-db-card925-live",
+                )
+
+            now_utc = datetime.now(timezone.utc).replace(hour=14, minute=0, second=0, microsecond=0)
+            pred_date = now_utc.strftime("%Y-%m-%d")
+            gen_ts = now_utc.strftime("%Y-%m-%d %H:%M:%S")
+            insert_sql = (
+                "INSERT INTO predictions "
+                "(stock_id, model_name, generated_at, prediction_date, horizon, direction_accuracy, "
+                "forecast_data, entry_price, stop_loss, target1, target2, trade_signal, feature_version, signal_raw) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            batch_body = {
+                "batch": [
+                    {
+                        "sql": insert_sql,
+                        "params": [
+                            2330 + i,
+                            "ensemble_v2",
+                            gen_ts,
+                            pred_date,
+                            5,
+                            0.62 + i * 0.01,
+                            self.json.dumps({"day1": 100.0 + i}),
+                            100.0 + i,
+                            95.0 + i,
+                            108.0 + i,
+                            115.0 + i,
+                            "buy",
+                            "v4",
+                            0.81 + i * 0.01,
+                        ],
+                    }
+                    for i in range(6)
+                ]
+            }
+
+            # 1. D1 commits 6 rows then times out under dual-write -> 1 marker + rethrow
+            d1_timeout = _make_timeout_d1_module("commit_then_timeout")
+            try:
+                res_install = pg_hook.install(
+                    source="controller:dataset-snapshot-export",
+                    process_tables=["predictions"],
+                    d1_module=d1_timeout,
+                    routing_provider=lambda: {"mode": "dual_write_read_d1"},
+                    conn_factory=self._connect_as_sv_controller,
+                    outbox_writer=lambda **kw: pg_apply.write_outbox_entry(d1_post=_ops_d1_post, **kw),
+                    env={"CF_D1_LEARNING_DB_ID": "learning-db-card925-live"},
+                )
+                self.assertTrue(res_install.installed)
+                with self.assertRaisesRegex(RuntimeError, "network error: ReadTimeout"):
+                    d1_timeout._post_raw(batch_body, database_id="learning-db-card925-live")
+            finally:
+                pg_hook.uninstall(d1_timeout)
+
+            # Verify pre-catchup state: D1=6 rows, PG=0 rows, ops outbox=1 pending d1_commit_unknown marker
+            d1_count = learning_conn.execute("SELECT COUNT(*) FROM predictions").fetchone()[0]
+            self.assertEqual(d1_count, 6)
+            with self._connect_as_sv_controller() as conn:
+                pg_count_before = conn.execute("SELECT COUNT(*) FROM learning.predictions").fetchone()[0]
+            self.assertEqual(pg_count_before, 0)
+
+            outbox_rows = ops_conn.execute(
+                "SELECT flush_id, kind, tables_json, entry_count, error_class, state FROM pg_mirror_outbox_v1"
+            ).fetchall()
+            self.assertEqual(len(outbox_rows), 1)
+            marker_fid, marker_kind, marker_tables, marker_cnt, marker_err, marker_state = outbox_rows[0]
+            self.assertEqual(marker_kind, "table_dirty")
+            self.assertEqual(self.json.loads(marker_tables), ["predictions"])
+            self.assertEqual(marker_cnt, 6)
+            self.assertEqual(marker_err, "d1_commit_unknown")
+            self.assertEqual(marker_state, "pending")
+
+            # 2. Run real catch-up against live PG16 as sv_controller -> hot window converges row-by-row identical!
+            #    Per SPEC §15-2, unscoped table_dirty on off-window-mutable `predictions` repairs all hot-window
+            #    rows and marks `dirty_recorded` / `needs_weekend_reload` rather than silently claiming historical
+            #    off-window rows are reconciled.
+            ops_store = OpsD1OutboxStore(SqliteOpsD1Executor(ops_conn))
+            with self._connect_as_sv_controller() as pg_conn:
+                catchup_res = catchup.run(
+                    {"trigger_id": "card925-live-e2e"},
+                    outbox_store=ops_store,
+                    hmac_keys=(b"card925-live-test-hmac-key-32bytes!!",),
+                    pg_conn=pg_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    learning_schema="learning",
+                    now_utc=now_utc,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+                )
+            self.assertEqual(catchup_res["pending_remaining"], 0, f"marker stayed pending: {catchup_res}")
+            self.assertIn(catchup_res["status"], ("ok", "degraded"))
+            self.assertEqual(ops_store.get(marker_fid).state, "dirty_recorded")
+
+            compare_cols = (
+                "id, stock_id, model_name, generated_at, prediction_date, horizon, direction_accuracy, "
+                "forecast_data, entry_price, stop_loss, target1, target2, trade_signal, feature_version, signal_raw"
+            )
+            d1_rows = learning_conn.execute(f"SELECT {compare_cols} FROM predictions ORDER BY id").fetchall()
+            with self._connect_as_sv_controller() as conn:
+                pg_rows = conn.execute(f"SELECT {compare_cols} FROM learning.predictions ORDER BY id").fetchall()
+            self.assertEqual(len(pg_rows), 6)
+            self.assertEqual(pg_rows, d1_rows)
+
+            # 3. D1 capacity full under dual-write -> NO new marker
+            d1_cap = _make_timeout_d1_module("capacity_full")
+            try:
+                pg_hook.install(
+                    source="controller:dataset-snapshot-export",
+                    process_tables=["predictions"],
+                    d1_module=d1_cap,
+                    routing_provider=lambda: {"mode": "dual_write_read_d1"},
+                    conn_factory=self._connect_as_sv_controller,
+                    outbox_writer=lambda **kw: pg_apply.write_outbox_entry(d1_post=_ops_d1_post, **kw),
+                    env={"CF_D1_LEARNING_DB_ID": "learning-db-card925-live"},
+                )
+                with self.assertRaisesRegex(RuntimeError, "Exceeded maximum DB size"):
+                    d1_cap._post_raw(batch_body, database_id="learning-db-card925-live")
+            finally:
+                pg_hook.uninstall(d1_cap)
+            self.assertEqual(ops_conn.execute("SELECT COUNT(*) FROM pg_mirror_outbox_v1").fetchone()[0], 1)
+
+            # 4. Routing `d1_only` + D1 timeout -> NO new marker
+            d1_off = _make_timeout_d1_module("commit_then_timeout")
+            try:
+                pg_hook.install(
+                    source="controller:dataset-snapshot-export",
+                    process_tables=["predictions"],
+                    d1_module=d1_off,
+                    routing_provider=lambda: {"mode": "d1_only"},
+                    conn_factory=self._connect_as_sv_controller,
+                    outbox_writer=lambda **kw: pg_apply.write_outbox_entry(d1_post=_ops_d1_post, **kw),
+                    env={"CF_D1_LEARNING_DB_ID": "learning-db-card925-live"},
+                )
+                with self.assertRaisesRegex(RuntimeError, "network error: ReadTimeout"):
+                    d1_off._post(
+                        {"sql": insert_sql, "params": batch_body["batch"][0]["params"]},
+                        database_id="learning-db-card925-live",
+                    )
+            finally:
+                pg_hook.uninstall(d1_off)
+            self.assertEqual(ops_conn.execute("SELECT COUNT(*) FROM pg_mirror_outbox_v1").fetchone()[0], 1)
+        finally:
+            learning_conn.close()
+            ops_conn.close()
+            _clean_card925_pg_state()
+
 
 if __name__ == "__main__":
     unittest.main()

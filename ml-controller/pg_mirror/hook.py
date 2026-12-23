@@ -23,6 +23,7 @@ import functools
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -37,6 +38,7 @@ logger = logging.getLogger("pg_mirror.hook")
 ROUTING_KV_KEY = "db:routing:v1:learning"
 DUAL_WRITE_MODE = "dual_write_read_d1"
 D1_ONLY_MODE = "d1_only"
+D1_COMMIT_UNKNOWN_ERROR_CLASS = "d1_commit_unknown"
 SERVICE_ROUTING_TTL_SECONDS = 60.0
 ERROR_ROUTING_TTL_SECONDS = 5.0
 ROUTING_READ_MAX_RETRIES = 2
@@ -44,6 +46,62 @@ ROUTING_RETRY_DELAY_SECONDS = 0.05
 
 _IN_HOOK: ContextVar[bool] = ContextVar("pg_mirror_in_hook", default=False)
 _INSTALL_LOCK = threading.Lock()
+
+# Card #925 / SPEC Appendix 12/23 ("D1 結果不明"):
+# Keep capacity substrings aligned with `services.d1_client.D1_CAPACITY_EXHAUSTED_SUBSTRINGS`.
+_D1_CAPACITY_EXHAUSTED_SUBSTRINGS: tuple[str, ...] = (
+    "exceeded maximum db size",
+    "maximum account storage limit",
+    "sqlite_full",
+    "database or disk is full",
+)
+_D1_HTTP_STATUS_RE = re.compile(
+    r"D1 (?:raw )?request failed: HTTP (\d{3}):(.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+_D1_UNSUCCESSFUL_RE = re.compile(
+    r"D1 (?:raw )?request unsuccessful:(.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+_D1_NETWORK_OR_RETRY_RE = re.compile(
+    r"D1 (?:raw )?request failed:\s*(?:network error:|exhausted retries)",
+    re.IGNORECASE,
+)
+_D1_PREFLIGHT_PREFIXES: tuple[str, ...] = (
+    "missing env vars for d1 client:",
+    "d1 request failed: httpx not installed",
+    "d1 raw request failed: httpx not installed",
+)
+_D1_AMBIGUOUS_OR_OVERLOAD_RE = re.compile(
+    r"(?:"
+    r"d1 db is overloaded"
+    r"|requests queued for too long"
+    r"|sqlite_(?:busy|locked|ioerr|protocol)"
+    r"|\btimed\s+out\b"
+    r"|\b(?:request|gateway|read|connect)\s+timeout\b"
+    r"|['\"]?code['\"]?\s*[:=]\s*(?:7429|7403)\b"
+    r"|internal\s+(?:server\s+)?error"
+    r")",
+    re.IGNORECASE,
+)
+_D1_DEFINITE_SQL_ERROR_RE = re.compile(
+    r"(?:"
+    r"(?:['\"]?code['\"]?\s*[:=]\s*7500\b)"
+    r"|sqlite_(?:constraint|error|mismatch|range|toobig|readonly|abort|schema)"
+    r"|d1_(?:type_error|column_notfound)"
+    r"|syntax error"
+    r"|no such (?:table|column|function|index|trigger)"
+    r"|has no column named"
+    r"|constraint failed"
+    r"|(?:unique|not null|foreign key|check) constraint"
+    r"|datatype mismatch"
+    r"|too many (?:sql variables|columns)"
+    r"|like or glob pattern"
+    r"|values for \d+ columns"
+    r")",
+    re.IGNORECASE,
+)
+_DEFINITE_NO_COMMIT_HTTP_STATUSES = frozenset({400, 401, 403, 404, 405, 413, 422})
 
 
 @dataclass(frozen=True)
@@ -183,6 +241,229 @@ class _HookRuntime:
 
 
 _ACTIVE_HOOK: _HookRuntime | None = None
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        chain.append(cur)
+        seen.add(id(cur))
+        cur = cur.__cause__ or cur.__context__
+    return chain
+
+
+def is_d1_commit_outcome_unknown(exc: BaseException) -> bool:
+    """Classify whether a D1 write exception has an unknown commit outcome (Card #925 / SPEC 12/23).
+
+    Returns False ONLY when D1 definitely did NOT commit:
+      - Explicit D1/SQLite storage capacity exhaustion (even if wrapped in HTTP 500)
+      - Pre-flight local client errors (missing env vars / httpx missing before HTTP send)
+      - Explicit D1 HTTP 4xx rejection (excluding 408 timeout & 429 overload) without
+        overload/timeout indicators
+      - Explicit D1 SQL error (HTTP 200 `success: false` with SQL code 7500 / SQLite
+        constraint/syntax error, or direct SQLite SQL error without busy/locked/overload)
+
+    Returns True (fail-safe: record `table_dirty` with `error_class=d1_commit_unknown`)
+    for transport/network/timeout errors, HTTP 5xx (non-capacity), HTTP 408/429,
+    unparseable JSON responses, overload errors, and any unrecognized error (SPEC rule #3).
+    """
+    try:
+        import httpx as _httpx  # type: ignore[import-not-found]
+    except Exception:
+        _httpx = None
+
+    chain = _iter_exception_chain(exc)
+
+    # 1. Explicit transport / timeout / JSON parse exceptions are always unknown outcome.
+    for item in chain:
+        if isinstance(item, (TimeoutError, ConnectionError, OSError, json.JSONDecodeError)):
+            return True
+        if _httpx is not None and isinstance(item, _httpx.RequestError):
+            return True
+        if _D1_NETWORK_OR_RETRY_RE.search(str(item)):
+            return True
+
+    # 2. Explicit D1 storage capacity exhaustion (even on HTTP 500) -> definitely NOT committed.
+    for item in chain:
+        lowered = str(item).lower()
+        if any(sub in lowered for sub in _D1_CAPACITY_EXHAUSTED_SUBSTRINGS):
+            return False
+
+    # 3. Local pre-flight errors before any HTTP request was sent -> definitely NOT committed.
+    for item in chain:
+        if isinstance(item, RuntimeError):
+            lowered = str(item).lower()
+            if any(lowered.startswith(prefix) for prefix in _D1_PREFLIGHT_PREFIXES):
+                return False
+
+    # 4. Explicit HTTP status response from D1 REST API.
+    for item in chain:
+        msg = str(item)
+        m_http = _D1_HTTP_STATUS_RE.search(msg)
+        if m_http:
+            status_code = int(m_http.group(1))
+            detail = m_http.group(2)
+            if status_code in _DEFINITE_NO_COMMIT_HTTP_STATUSES:
+                if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(detail):
+                    return True
+                return False
+            # HTTP 408, 429, 5xx (non-capacity), etc. -> unknown outcome.
+            return True
+
+    # 5. Explicit HTTP 200 `success: false` payload from D1 REST API.
+    for item in chain:
+        msg = str(item)
+        m_unsuc = _D1_UNSUCCESSFUL_RE.search(msg)
+        if m_unsuc:
+            detail = m_unsuc.group(1)
+            if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(detail):
+                return True
+            if _D1_DEFINITE_SQL_ERROR_RE.search(detail):
+                return False
+            return True
+
+    # 6. Direct SQLite/D1 SQL error without HTTP wrapper (e.g. test stubs / direct driver).
+    for item in chain:
+        msg = str(item)
+        if _D1_AMBIGUOUS_OR_OVERLOAD_RE.search(msg):
+            return True
+        if _D1_DEFINITE_SQL_ERROR_RE.search(msg):
+            return False
+
+    # 7. SPEC Appendix 12/23 rule #3: when uncertain, treat as unknown outcome.
+    return True
+
+
+def _extract_single_write_intent(body: Any) -> tuple[tuple[str, ...], int, bool]:
+    """Inspect a single-statement D1 request body without needing a response."""
+    if not isinstance(body, dict):
+        return (), 0, False
+    sql = body.get("sql")
+    if not isinstance(sql, str) or not sql.strip():
+        return (), 0, False
+    is_write, is_ddl = pg_apply.classify_sql_verb(sql)
+    if not is_write and not is_ddl:
+        return (), 0, False
+    return pg_apply.extract_table_hints(sql), 1, True
+
+
+def _extract_batch_write_intent(body: Any) -> tuple[tuple[str, ...], int, bool]:
+    """Inspect a batch D1 `/raw` request body without needing a response."""
+    if not isinstance(body, dict):
+        return (), 0, False
+    batch = body.get("batch")
+    if not isinstance(batch, list) or not batch:
+        return _extract_single_write_intent(body)
+    tables: list[str] = []
+    write_count = 0
+    for stmt in batch:
+        if not isinstance(stmt, dict):
+            continue
+        sql = stmt.get("sql")
+        if not isinstance(sql, str) or not sql.strip():
+            continue
+        is_write, is_ddl = pg_apply.classify_sql_verb(sql)
+        if not is_write and not is_ddl:
+            continue
+        write_count += 1
+        for tbl in pg_apply.extract_table_hints(sql):
+            if tbl not in tables:
+                tables.append(tbl)
+    return tuple(tables), write_count, write_count > 0
+
+
+def _record_d1_commit_unknown_marker(
+    runtime: _HookRuntime,
+    *,
+    touched_tables: Sequence[str],
+    entry_count: int,
+    exc: BaseException,
+) -> None:
+    """SPEC Appendix 12/23 (Card #925): write `table_dirty` (`error_class=d1_commit_unknown`)
+    before rethrowing an unknown-outcome D1 learning write error under dual-write.
+
+    NEVER raises and NEVER masks the original D1 exception; logs S-F-safe ERROR on failure.
+    """
+    try:
+        mode, read_failed = runtime.routing.current_mode()
+        if read_failed:
+            writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+            _write_unmirrored_marker(
+                writer=writer,
+                source=runtime.source,
+                reason="routing_kv_read_failed",
+                process_tables=runtime.process_tables,
+                touched_tables=touched_tables,
+                entry_count=entry_count,
+                flush_prefix="routing-kv-err",
+            )
+            return
+        if mode != DUAL_WRITE_MODE:
+            return
+
+        real_tables = pg_apply.resolve_real_learning_tables(
+            preferred=touched_tables,
+            fallback_all=False,
+        )
+        if not real_tables:
+            real_tables = pg_apply.resolve_real_learning_tables(
+                preferred=runtime.process_tables,
+                fallback_all=True,
+            )
+        if not real_tables:
+            logger.critical(
+                "[pg_mirror] d1_commit_unknown_fail_closed_no_catalog source=%s error_type=%s",
+                runtime.source,
+                type(exc).__name__,
+            )
+            return
+
+        flush_id = f"d1-unknown-{uuid.uuid4().hex}"
+        writer = runtime.outbox_writer or pg_apply.write_outbox_entry
+        token = _IN_HOOK.set(True)
+        try:
+            ok = bool(
+                writer(
+                    flush_id=flush_id,
+                    source=runtime.source,
+                    kind="table_dirty",
+                    tables=real_tables,
+                    entry_count=entry_count,
+                    error_class=D1_COMMIT_UNKNOWN_ERROR_CLASS,
+                    payload=None,
+                )
+            )
+        finally:
+            _IN_HOOK.reset(token)
+
+        if ok:
+            logger.warning(
+                "[pg_mirror] d1_commit_unknown_marked flush_id=%s source=%s tables=%s entry_count=%d error_type=%s",
+                flush_id,
+                runtime.source,
+                list(real_tables),
+                entry_count,
+                type(exc).__name__,
+            )
+        else:
+            logger.error(
+                "[pg_mirror] d1_commit_unknown_marker_write_failed flush_id=%s source=%s tables=%s entry_count=%d error_type=%s",
+                flush_id,
+                runtime.source,
+                list(real_tables),
+                entry_count,
+                type(exc).__name__,
+            )
+    except Exception as marker_exc:
+        logger.error(
+            "[pg_mirror] d1_commit_unknown_marker_exception source=%s entry_count=%d error_type=%s marker_error_type=%s",
+            runtime.source,
+            entry_count,
+            type(exc).__name__,
+            type(marker_exc).__name__,
+        )
 
 
 def _extract_single_write_entry(body: Any, data: Any) -> tuple[dict[str, Any] | None, bool]:
@@ -522,28 +803,57 @@ def install(
 
         @functools.wraps(base_post)
         def wrapped_post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
-            data = base_post(body, timeout=timeout, database_id=database_id)
+            try:
+                data = base_post(body, timeout=timeout, database_id=database_id)
+            except Exception as exc:
+                if not _IN_HOOK.get():
+                    try:
+                        resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+                        if resolved_db == runtime.learning_db_id:
+                            touched_tables, write_count, is_write = _extract_single_write_intent(body)
+                            if is_write and is_d1_commit_outcome_unknown(exc):
+                                _record_d1_commit_unknown_marker(
+                                    runtime,
+                                    touched_tables=touched_tables,
+                                    entry_count=write_count,
+                                    exc=exc,
+                                )
+                    except Exception as guard_exc:
+                        logger.error(
+                            "[pg_mirror] d1_commit_unknown_guard_failed source=%s error_type=%s guard_error_type=%s",
+                            runtime.source,
+                            type(exc).__name__,
+                            type(guard_exc).__name__,
+                        )
+                raise
             if _IN_HOOK.get():
                 return data
-            resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
-            if resolved_db != runtime.learning_db_id:
-                return data
-            # Suggestion 1: classify write BEFORE touching KV routing (reads incur 0 KV calls).
-            entry, is_ddl = _extract_single_write_entry(body, data)
-            if entry is None:
-                return data
-            mode, read_failed = runtime.routing.current_mode()
-            if read_failed:
-                ddl_tbls = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",)) if is_ddl else []
-                _record_routing_failure_marker(runtime, [] if is_ddl else [entry], ddl_tbls)
-                return data
-            if mode != DUAL_WRITE_MODE:
-                return data
-            if is_ddl:
-                ddl_tables = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",))
-                _dispatch_mirror(runtime, [], ddl_tables)
-            else:
-                _dispatch_mirror(runtime, [entry], [])
+            try:
+                resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+                if resolved_db != runtime.learning_db_id:
+                    return data
+                # Suggestion 1: classify write BEFORE touching KV routing (reads incur 0 KV calls).
+                entry, is_ddl = _extract_single_write_entry(body, data)
+                if entry is None:
+                    return data
+                mode, read_failed = runtime.routing.current_mode()
+                if read_failed:
+                    ddl_tbls = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",)) if is_ddl else []
+                    _record_routing_failure_marker(runtime, [] if is_ddl else [entry], ddl_tbls)
+                    return data
+                if mode != DUAL_WRITE_MODE:
+                    return data
+                if is_ddl:
+                    ddl_tables = list(pg_apply.extract_table_hints(entry["sql"]) or ("__ddl_learning__",))
+                    _dispatch_mirror(runtime, [], ddl_tables)
+                else:
+                    _dispatch_mirror(runtime, [entry], [])
+            except Exception as hook_exc:
+                logger.error(
+                    "[pg_mirror] hook_post_mirror_failed source=%s error_type=%s",
+                    runtime.source,
+                    type(hook_exc).__name__,
+                )
             return data
 
         @functools.wraps(base_post_raw)
@@ -556,23 +866,52 @@ def install(
             kwargs: dict[str, Any] = {"timeout": timeout, "database_id": database_id}
             if max_attempts is not None:
                 kwargs["max_attempts"] = max_attempts
-            data = base_post_raw(body, **kwargs)
+            try:
+                data = base_post_raw(body, **kwargs)
+            except Exception as exc:
+                if not _IN_HOOK.get():
+                    try:
+                        resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+                        if resolved_db == runtime.learning_db_id:
+                            touched_tables, write_count, has_write = _extract_batch_write_intent(body)
+                            if has_write and is_d1_commit_outcome_unknown(exc):
+                                _record_d1_commit_unknown_marker(
+                                    runtime,
+                                    touched_tables=touched_tables,
+                                    entry_count=write_count,
+                                    exc=exc,
+                                )
+                    except Exception as guard_exc:
+                        logger.error(
+                            "[pg_mirror] d1_commit_unknown_guard_failed source=%s error_type=%s guard_error_type=%s",
+                            runtime.source,
+                            type(exc).__name__,
+                            type(guard_exc).__name__,
+                        )
+                raise
             if _IN_HOOK.get():
                 return data
-            resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
-            if resolved_db != runtime.learning_db_id:
-                return data
-            # Suggestion 1: extract write entries BEFORE touching KV routing.
-            entries, ddl_tables = _extract_batch_write_entries(body, data)
-            if not entries and not ddl_tables:
-                return data
-            mode, read_failed = runtime.routing.current_mode()
-            if read_failed:
-                _record_routing_failure_marker(runtime, entries, ddl_tables)
-                return data
-            if mode != DUAL_WRITE_MODE:
-                return data
-            _dispatch_mirror(runtime, entries, ddl_tables)
+            try:
+                resolved_db = (database_id or getattr(target_mod, "CF_D1_DB_ID", "") or "").strip()
+                if resolved_db != runtime.learning_db_id:
+                    return data
+                # Suggestion 1: extract write entries BEFORE touching KV routing.
+                entries, ddl_tables = _extract_batch_write_entries(body, data)
+                if not entries and not ddl_tables:
+                    return data
+                mode, read_failed = runtime.routing.current_mode()
+                if read_failed:
+                    _record_routing_failure_marker(runtime, entries, ddl_tables)
+                    return data
+                if mode != DUAL_WRITE_MODE:
+                    return data
+                _dispatch_mirror(runtime, entries, ddl_tables)
+            except Exception as hook_exc:
+                logger.error(
+                    "[pg_mirror] hook_post_raw_mirror_failed source=%s error_type=%s",
+                    runtime.source,
+                    type(hook_exc).__name__,
+                )
             return data
 
         setattr(wrapped_post, "_pg_mirror_wrapped", True)
@@ -640,7 +979,7 @@ def record_unmirrored_modal_dispatch(
     if not read_failed and mode != DUAL_WRITE_MODE:
         return False
 
-    writer = outbox_writer or pg_apply.write_outbox_row
+    writer = outbox_writer or pg_apply.write_outbox_entry
     token = _IN_HOOK.set(True)
     try:
         return bool(
@@ -649,13 +988,14 @@ def record_unmirrored_modal_dispatch(
                 source=process_key,
                 kind="table_dirty",
                 tables=tables,
+                entry_count=0,
                 error_class="unmirrored_context",
                 payload=None,
                 env=env,
             )
         )
     except Exception:
-        LOGGER.error(
+        logger.error(
             "pg_mirror_modal_unmirrored_marker_failed source=%s table_count=%d",
             process_key,
             len(tables),

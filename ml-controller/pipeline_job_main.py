@@ -236,6 +236,17 @@ def _sequence_adj_open_null_alert(result: dict | None) -> dict | None:
     }
 
 
+def _read_premarket_redispatch_decision(uri: str) -> dict:
+    from services import premarket_pipeline
+
+    b = premarket_pipeline.bucket()
+    root = f"gs://{b.name}/"
+    if not uri.startswith(root):
+        raise ValueError("premarket_input_bucket_mismatch")
+    body = json.loads(b.blob(uri[len(root):]).download_as_bytes())
+    return premarket_pipeline.resume_redispatch_decision(body["receipt"], body["context"])
+
+
 async def _run() -> int:
     """Execute run_pipeline_v2, callback Worker, return process exit code."""
     from graphs.daily_pipeline_v2 import (
@@ -419,13 +430,7 @@ async def _run() -> int:
             uri = os.environ.get("PIPELINE_PREMARKET_INPUT_GCS_URI", "").strip()
             if not uri:
                 raise ValueError("premarket_input_uri_missing")
-            from services import premarket_pipeline
-            b = premarket_pipeline.bucket()
-            root = f"gs://{b.name}/"
-            if not uri.startswith(root):
-                raise ValueError("premarket_input_bucket_mismatch")
-            body = json.loads(b.blob(uri[len(root):]).download_as_bytes())
-            decision = premarket_pipeline.resume_redispatch_decision(body["receipt"], body["context"])
+            decision = await asyncio.to_thread(_read_premarket_redispatch_decision, uri)
             redispatchable = bool(decision.get("redispatchable"))
             redispatch_reason = str(decision.get("reason") or "")[:120]
         except Exception as exc:  # noqa: BLE001

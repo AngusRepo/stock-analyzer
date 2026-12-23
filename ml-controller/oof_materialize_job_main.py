@@ -123,7 +123,12 @@ async def _execute_account_lifecycle(
         # evaluation (R33 B#0), so no strategy NAV closure runs or gates here.
         return single_result
     new_distribution=config.get('l4Distribution') is not None
-    nav = _execute_daily_nav(end_date=end_date, retire_legacy_owners=new_distribution, publish_strategy_display=True)
+    nav = await asyncio.to_thread(
+        _execute_daily_nav,
+        end_date=end_date,
+        retire_legacy_owners=new_distribution,
+        publish_strategy_display=True,
+    )
     nav_failed = nav.get("status") == "failed"
     candidates = nav.pop('_adoption_candidates', [])
     if promote and not nav_failed:

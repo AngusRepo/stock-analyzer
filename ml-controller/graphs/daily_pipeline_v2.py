@@ -3233,7 +3233,7 @@ async def node_write_d1(state: PipelineStateV2) -> dict:
         if expected_nav_execution != state.get('nav_inference_receipt'):
             raise ValueError('active8_nav_execution_state_mismatch')
     producer_run_id = str(state.get("producer_run_id") or f"daily:{run_date}")
-    probability_table = _load_r33_probability_table(state)
+    probability_table = await asyncio.to_thread(_load_r33_probability_table, state)
     serving_results: list[dict[str, Any]] = []
     # Wei AQ-1 Option A': write_predictions_to_d1 writes authoritative serving ensemble rows to
     # Paper D1 FIRST (fail-closed, readback + active8_nav_execution timing gate), then persists
@@ -5901,7 +5901,7 @@ async def _continue_pipeline_after_l2(state: PipelineStateV2) -> dict:
             with input_context(state, checkpoint_uri):
                 modal_payload = await _build_pipeline_modal_prediction_payload(state, state_gcs_uri="")
             assert_canonical_window_open(run_date)
-            state_gcs_uri = _write_pipeline_async_state_artifact(state)
+            state_gcs_uri = await asyncio.to_thread(_write_pipeline_async_state_artifact, state)
             modal_payload["state_gcs_uri"] = state_gcs_uri
 
         async with phase('dispatch_prediction'):
@@ -6062,7 +6062,7 @@ async def run_pipeline_v2_from_modal_prediction_callback(callback_payload: dict)
     if not isinstance(result, dict):
         raise ValueError("pipeline Modal prediction callback result must be an object")
 
-    state = _read_pipeline_async_state_artifact(state_gcs_uri)
+    state = await asyncio.to_thread(_read_pipeline_async_state_artifact, state_gcs_uri)
     expected_lineage = {
         "run_id": str(state.get("producer_run_id") or "").strip(),
         "run_date": str(state.get("run_date") or "")[:10],

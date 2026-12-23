@@ -98,6 +98,22 @@ class UniversalPrepRequest(BaseModel):
     # C28-02 P2 T1: daily inference prep also writes these PIT-lagged copies of the same batch,
     # each {"gcs_prefix", "pit_contract_version", "pit_contract_sha256"}. Empty = unchanged output.
     pit_variants: list[dict] = []
+    label_horizon_days: int | None = None
+
+
+SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS = 5
+
+
+def _resolve_supported_label_horizon(label_horizon_days: int | None) -> int:
+    if label_horizon_days is None:
+        return SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    if (
+        isinstance(label_horizon_days, bool)
+        or not isinstance(label_horizon_days, int)
+        or label_horizon_days != SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    ):
+        raise ValueError(f"universal_training_label_horizon_unsupported:{label_horizon_days}")
+    return label_horizon_days
 
 
 class UniversalTrainRequest(BaseModel):
@@ -788,6 +804,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
     from services.price_history_contract import MIN_PRICE_ROWS
 
     t0 = time.time()
+    label_horizon = _resolve_supported_label_horizon(req.label_horizon_days)
     pit_contract_sha256 = None
     pit_lags: dict[str, int] = {}
     if req.pit_contract_sha256 is not None and req.pit_contract_version is None:
@@ -855,7 +872,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
                 pl.lit(symbol).alias("_symbol"),
                 market_expr.alias("_market"),
                 (pl.col("sector").cast(pl.String).fill_null("unknown") if "sector" in df.columns else pl.lit("unknown")).alias("_sector"),
-                pl.col("_date").shift(-5).alias("_label_known_date"),
+                pl.col("_date").shift(-label_horizon).alias("_label_known_date"),
             )
             if req.retain_unlabeled_features and market in ("TW", "TWO", "TWSE", "OTC"):
                 from .feature_data_quality import require_technical_source_observations

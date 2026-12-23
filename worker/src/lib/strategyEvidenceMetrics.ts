@@ -337,7 +337,7 @@ function maxDrawdown(values: number[]): number | null {
   return round6(drawdown)
 }
 
-function ranks(values: number[]): number[] {
+export function ranks(values: number[]): number[] {
   const ordered = values.map((value, index) => ({ value, index })).sort((a, b) => a.value - b.value)
   const output = Array(values.length).fill(0)
   for (let start = 0; start < ordered.length;) {
@@ -350,7 +350,7 @@ function ranks(values: number[]): number[] {
   return output
 }
 
-function pearson(left: number[], right: number[]): number | null {
+export function pearson(left: number[], right: number[]): number | null {
   if (left.length !== right.length || left.length < 3) return null
   const leftMean = mean(left)!
   const rightMean = mean(right)!
@@ -365,6 +365,26 @@ function pearson(left: number[], right: number[]): number | null {
     rightSq += r * r
   }
   return leftSq > 0 && rightSq > 0 ? numerator / Math.sqrt(leftSq * rightSq) : null
+}
+
+export function spearmanRankCorrelation(
+  left: number[],
+  right: number[],
+  minPairs = 3,
+): number | null {
+  if (left.length !== right.length) return null
+  const cleanLeft: number[] = []
+  const cleanRight: number[] = []
+  for (let index = 0; index < left.length; index += 1) {
+    const x = left[index]
+    const y = right[index]
+    if (Number.isFinite(x) && Number.isFinite(y)) {
+      cleanLeft.push(x)
+      cleanRight.push(y)
+    }
+  }
+  if (cleanLeft.length < minPairs) return null
+  return pearson(ranks(cleanLeft), ranks(cleanRight))
 }
 
 function rankIc(rows: StrategyEvidenceObservation[]): {
@@ -409,7 +429,7 @@ function rankIc(rows: StrategyEvidenceObservation[]): {
     const rewards = pairs.map((row) => row.reward)
     if (new Set(affinities).size < 2) constantAffinityDates += 1
     if (new Set(rewards).size < 2) constantRewardDates += 1
-    const value = pearson(ranks(affinities), ranks(rewards))
+    const value = spearmanRankCorrelation(affinities, rewards)
     if (value != null) values.push(value)
   }
   return {

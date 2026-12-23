@@ -47,9 +47,9 @@ async function legacyLoad(
         ? [options.onOrBeforeDate]
         : []
     const results = db.prepare(`
-      SELECT stock_id, date, open, high, low, close, avg_price, volume
+      SELECT stock_id, date, open, high, low, close, adj_close, avg_price, volume
         FROM (
-          SELECT stock_id, date, open, high, low, close, avg_price, volume,
+          SELECT stock_id, date, open, high, low, close, adj_close, avg_price, volume,
                  ROW_NUMBER() OVER (PARTITION BY stock_id ORDER BY date DESC) AS rn
             FROM stock_prices
            WHERE stock_id IN (${marks})
@@ -100,8 +100,8 @@ const day = (n: number) => new Date(Date.UTC(2026, 0, 1 + n)).toISOString().slic
 /** Symbols the callers could pass, mapped to stock ids by the unchanged identity read. */
 function seed(db: DatabaseSync): string[] {
   const stock = db.prepare('INSERT INTO stocks(id, symbol, name, market) VALUES (?, ?, ?, ?)')
-  const price = db.prepare(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, avg_price, volume)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+  const price = db.prepare(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, adj_close, avg_price, volume)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   db.exec('BEGIN')
   const symbols: string[] = []
   // 90 symbols: more than two chunks of 36. Ids are not in symbol order, so chunk order and the
@@ -118,20 +118,22 @@ function seed(db: DatabaseSync): string[] {
     for (let i = span; i >= 0; i -= 1) {
       const n = start + i * (1 + (k % 3))
       const open = (k + i) % 5 === 0 ? null : k * 10 + i
+      const close = (k + i) % 6 === 0 ? null : k + i / 10
+      const adjClose = (k + i) % 7 === 0 ? null : close == null ? null : Math.round(close * 0.95 * 1000) / 1000
       price.run(id, day(n), open, open == null ? null : open + 1, open == null ? null : open - 1,
-        (k + i) % 6 === 0 ? null : k + i / 10, (k + i) % 4 === 0 ? null : k + i / 100, (k + i) % 3 === 0 ? null : 1000 * k + i)
+        close, adjClose, (k + i) % 4 === 0 ? null : k + i / 100, (k + i) % 3 === 0 ? null : 1000 * k + i)
     }
   }
   // Same calendar day in several TEXT shapes: the text order decides, in both readers.
   stock.run(200, '9500', 'shapes', 'TWSE')
   for (const [date, open] of [[day(40), 1], [`${day(40)} 00:00:00`, 2], [`${day(40)}T09:00:00`, 3], ['20260210', 4]] as const) {
-    price.run(200, date, open, open, open, open, open, open)
+    price.run(200, date, open, open, open, open, open, open, open)
   }
   stock.run(201, '9501', 'late only', 'OTC')
-  price.run(201, day(100), 5, 5, 5, 5, 5, 5) // after every cutoff but one
+  price.run(201, day(100), 5, 5, 5, 5, 5, 5, 5) // after every cutoff but one
   stock.run(202, '9502', 'null row', 'TWSE')
-  price.run(202, day(0), null, null, null, null, null, null) // an all-NULL row is still a row
-  price.run(999, day(5), 1, 1, 1, 1, 1, 1) // priced id with no identity: never requested
+  price.run(202, day(0), null, null, null, null, null, null, null) // an all-NULL row is still a row
+  price.run(999, day(5), 1, 1, 1, 1, 1, 1, 1) // priced id with no identity: never requested
   db.exec('COMMIT')
   return [...symbols, '9500', '9501', '9502']
 }

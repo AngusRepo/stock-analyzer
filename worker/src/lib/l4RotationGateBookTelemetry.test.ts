@@ -89,8 +89,8 @@ async function runRotationTelemetryScenario(opts: TelemetryScenario) {
         .run(s.id, s.symbol, 'fixture', 'TWSE', s.sector ?? 'TECH')
       s.closes.forEach((close, idx) => {
         const d = new Date(Date.UTC(2026, 8, 1 + idx)).toISOString().slice(0, 10)
-        f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?)')
-          .run(s.id, d, close, close, close, close, close, s.volume)
+        f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?,?)')
+          .run(s.id, d, close, close, close, close, close, close, s.volume)
       })
     }
   } else if (opts.targetSector || opts.extraHeldPositions?.some(p => p.sector)) {

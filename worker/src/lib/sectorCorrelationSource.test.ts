@@ -11,7 +11,7 @@ test('real D1: original kernel parity, future-price exclusion, cold/future cache
   try {
     const db = await mf.getD1Database('NAV')
     await db.prepare('CREATE TABLE stocks(id INTEGER PRIMARY KEY,symbol TEXT,name TEXT,market TEXT,sector TEXT,listing_market TEXT)').run()
-    await db.prepare(`CREATE TABLE stock_prices(stock_id INTEGER,date TEXT,open REAL,high REAL,low REAL,close REAL,
+    await db.prepare(`CREATE TABLE stock_prices(stock_id INTEGER,date TEXT,open REAL,high REAL,low REAL,close REAL,adj_close REAL,
       avg_price REAL,volume REAL,PRIMARY KEY(stock_id,date))`).run()
     await db.prepare('CREATE TABLE sector_leaders(sector TEXT,symbol TEXT,rank INTEGER,computed_at TEXT)').run()
     const symbols = ['2330', '2317', '2454', '2308']
@@ -32,8 +32,8 @@ test('real D1: original kernel parity, future-price exclusion, cold/future cache
           const close = closes.get(symbol)! * (1 + (future && j > 0 ? -ret : ret))
           closes.set(symbol, close)
           const volume = j === 0 ? 1000 : (5 - j) * 1000000
-          statements.push(db.prepare('INSERT INTO stock_prices VALUES(?,?,?,?,?,?,?,?)')
-            .bind(j + 1, date, close, close + 1, close - 1, close, close, volume))
+          statements.push(db.prepare('INSERT INTO stock_prices VALUES(?,?,?,?,?,?,?,?,?)')
+            .bind(j + 1, date, close, close + 1, close - 1, close, close, close, volume))
         }
       }
       for (let i = 0; i < statements.length; i += 40) await db.batch(statements.slice(i, i + 40))

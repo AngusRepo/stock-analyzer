@@ -112,7 +112,7 @@ export function mediumRiskScaleFor(level: unknown, l2: { medium_risk_scale?: num
   return typeof scale === 'number' && Number.isFinite(scale) ? Math.min(1, Math.max(0, scale)) : 1.0
 }
 import { validateOrder } from './validateOrder'
-import { assessPositionCorrelation } from './positionRiskDistribution'
+import { assessPositionCorrelation, positionPriceRowsFromAdjustedClose } from './positionRiskDistribution'
 import {
   batchLoadOhlcvTradePlanLevels,
   formatOhlcvTradePlanWatchPoint,
@@ -1387,9 +1387,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     env,
     [...pendingSymbols, ...capitalPositionSymbols],
     { rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
-  ).then((rows) => rows
-    .filter((row) => Number.isFinite(Number(row.close)))
-    .map((row) => ({ symbol: row.symbol, date: row.date, close: Number(row.close) })))
+  ).then(positionPriceRowsFromAdjustedClose)
     .catch((error) => {
       console.warn('[Intraday] position correlation history unavailable:', error)
       return []

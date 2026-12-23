@@ -25,7 +25,7 @@ import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecuti
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
-import { assessPositionCorrelation } from './positionRiskDistribution'
+import { assessPositionCorrelation, positionPriceRowsFromAdjustedClose } from './positionRiskDistribution'
 import {
   correlationHoldingSymbolsForRotationGate,
   evaluateCorrelatedFullExitTrigger,
@@ -783,7 +783,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     })
     const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...correlationHoldings],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:correlationHoldings,
-      priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
+      priceRows:positionPriceRowsFromAdjustedClose(rows),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
     const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
     // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
     const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:snapshot.ask,

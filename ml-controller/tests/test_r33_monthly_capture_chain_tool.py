@@ -39,6 +39,30 @@ def _make_wide_parquet(dates: list[str], *, n_symbols: int = 105) -> bytes:
     return buf.getvalue()
 
 
+OFFICIAL_FOREIGN_AMOUNT_COLS = (
+    "上市外資及陸資(不含外資自營商)",
+    "上櫃外資及陸資(不含自營商)",
+)
+
+
+def _make_inst_amount_parquet(
+    dates: list[str],
+    *,
+    columns: tuple[str, ...] = OFFICIAL_FOREIGN_AMOUNT_COLS,
+    nan_otc_indices: set[int] | None = None,
+) -> bytes:
+    data: dict[str, Any] = {"date": dates}
+    nan_set = set(nan_otc_indices or ())
+    for col_idx, col_name in enumerate(columns):
+        if col_idx == 1 and nan_set:
+            data[col_name] = [float("nan") if i in nan_set else 1.5e9 + i * 1e6 for i in range(len(dates))]
+        else:
+            data[col_name] = [5.0e9 + i * 1e6 for i in range(len(dates))]
+    buf = io.BytesIO()
+    pl.DataFrame(data).write_parquet(buf)
+    return buf.getvalue()
+
+
 def _build_session_dates(start: str, end: str, count: int) -> list[str]:
     """Generate `count` strictly ascending dates starting at `start` and ending at `end`."""
     assert count >= 3
@@ -110,6 +134,7 @@ class FakeWorld:
         self.pit_reasons: list[str] = []
         self.pit_capture_root_override: str | None = None
         self.pit_receipt_bytes: bytes | None = None
+        self.rehearsal_inventory_result: dict[str, Any] | None = None
 
         self.readiness_warnings: list[str] = ["l2_pool"]
         self.readiness_selected_prefix_override: str | None = None
@@ -117,6 +142,9 @@ class FakeWorld:
         self.readiness_blocking: list[str] = []
         self.readiness_sessions_override: int | None = None
         self.readiness_pit_status = "pass"
+        self.readiness_pit_reasons: list[str] | None = None
+        self.readiness_pit_binding_reasons: list[str] = []
+        self.readiness_capture_inventory_check: dict[str, Any] | None = None
         self.readiness_transient_failures_left = 0
 
         self.health_transient_failures_left = 0
@@ -148,15 +176,24 @@ class FakeWorld:
     def _seq_prefix(self, run_id: str) -> str:
         return f"{chain.SEQUENCE_RUNS_PREFIX}/{run_id}"
 
-    def seed_claim_on_gcs(self, run_id: str, fc_id: str, source_sha: str) -> None:
+    def seed_claim_on_gcs(
+        self,
+        run_id: str,
+        fc_id: str,
+        source_sha: str,
+        *,
+        lanes: list[str] | str | None = None,
+    ) -> None:
         claim_path = f"{chain.CLAIM_PREFIX}/{run_id}.json"
-        doc = {
+        doc: dict[str, Any] = {
             "schema_version": "stockvision-finlab-training-capture-claim-v1",
             "run_id": run_id,
             "capture_prefix": f"{self._capture_root(run_id)}/",
             "function_call_id": fc_id,
             "source_sha": source_sha,
         }
+        if lanes is not None:
+            doc["lanes"] = lanes
         self.gcs[claim_path] = json.dumps(doc, sort_keys=True).encode("utf-8")
 
     def seed_capture_on_gcs(
@@ -170,6 +207,14 @@ class FakeWorld:
         upload_skipped: int = 0,
         use_gcs_upload_raw: bool = True,
         missing_lanes: set[str] | None = None,
+        requested_lanes: list[str] | None = None,
+        omit_requested_lanes: bool = False,
+        include_inst_amount_files: bool = True,
+        inst_amount_dates: list[str] | None = None,
+        inst_amount_columns: tuple[str, ...] = OFFICIAL_FOREIGN_AMOUNT_COLS,
+        inst_amount_manifest_columns: list[str] | None = None,
+        inst_amount_nan_otc_indices: set[int] | None = None,
+        drop_inst_amount_files: set[str] | None = None,
         drop_adj_open: bool = False,
     ) -> None:
         n_sess = sessions if sessions is not None else self.sessions
@@ -185,7 +230,12 @@ class FakeWorld:
         close_parquet = _make_wide_parquet(dates)
         mv_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
         foreign_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
-        inst_amount_parquet = _make_wide_parquet([price_start, end_date], n_symbols=2)
+        inst_dates = inst_amount_dates if inst_amount_dates is not None else dates
+        inst_amount_parquet = _make_inst_amount_parquet(
+            inst_dates,
+            columns=inst_amount_columns,
+            nan_otc_indices=inst_amount_nan_otc_indices,
+        )
 
         upload_meta = {
             "bucket": FAKE_BUCKET,
@@ -205,6 +255,12 @@ class FakeWorld:
             "source_key_blockers": [],
             "datasets": datasets,
         }
+        if not omit_requested_lanes:
+            manifest["requested_lanes"] = (
+                list(requested_lanes)
+                if requested_lanes is not None
+                else [lane for lane in chain.CAPTURE_LANES if lane not in (missing_lanes or set())]
+            )
         if use_gcs_upload_raw:
             manifest["gcs_upload_raw"] = upload_meta
         else:
@@ -227,11 +283,23 @@ class FakeWorld:
             self.gcs[f"{price_root}/adj_open.parquet"] = b"adj-open"
         self.gcs[f"{price_root}/manifest.json"] = json.dumps({"schema_version": "finlab-adjusted-price-single-capture-v1"}).encode("utf-8")
         self.gcs[f"{chip_root}/foreign_net.parquet"] = foreign_parquet
-        self.gcs[f"{inst_amount_root}/net_amount.parquet"] = inst_amount_parquet
-        self.gcs[f"{inst_amount_root}/manifest.json"] = json.dumps({
-            "schema_version": "finlab-institutional-amount-summary-single-capture-v1",
-            "columns": ["上市外資及陸資(不含外資自營商)", "上櫃外資及陸資(不含自營商)"],
-        }).encode("utf-8")
+        dropped = set(drop_inst_amount_files or ())
+        if include_inst_amount_files:
+            if "buy_amount.parquet" not in dropped:
+                self.gcs[f"{inst_amount_root}/buy_amount.parquet"] = inst_amount_parquet
+            if "sell_amount.parquet" not in dropped:
+                self.gcs[f"{inst_amount_root}/sell_amount.parquet"] = inst_amount_parquet
+            if "net_amount.parquet" not in dropped:
+                self.gcs[f"{inst_amount_root}/net_amount.parquet"] = inst_amount_parquet
+            if "manifest.json" not in dropped:
+                self.gcs[f"{inst_amount_root}/manifest.json"] = json.dumps({
+                    "schema_version": "finlab-institutional-amount-summary-single-capture-v1",
+                    "columns": (
+                        list(inst_amount_manifest_columns)
+                        if inst_amount_manifest_columns is not None
+                        else list(OFFICIAL_FOREIGN_AMOUNT_COLS)
+                    ),
+                }).encode("utf-8")
         self.gcs[f"{aux_root}/manifest.json"] = json.dumps({"fields": aux_fields}).encode("utf-8")
         self.gcs[f"{long_root}/broker.json"] = json.dumps({"start": broker_start, "end": end_date, "rows": 1000}).encode("utf-8")
         self.gcs[f"{long_root}/holding.json"] = json.dumps({"start": "2023-12-01", "end": end_date, "rows": 500}).encode("utf-8")
@@ -358,21 +426,29 @@ class FakeWorld:
                     self.controller_sha = self.sha_change_after_s5
                 selected_prefix = self.readiness_selected_prefix_override or self._seq_prefix(self.run_id)
                 sess = self.readiness_sessions_override if self.readiness_sessions_override is not None else self.sessions
+                checks_list: list[dict[str, Any]] = [
+                    {
+                        "name": "sequence_selection",
+                        "status": "pass",
+                        "selected_sequence_gcs_prefix": selected_prefix,
+                        "selected_price_sessions": sess,
+                    },
+                    {
+                        "name": "pit_certification",
+                        "status": self.readiness_pit_status,
+                        **({"reasons": list(self.readiness_pit_reasons)} if self.readiness_pit_reasons is not None else {}),
+                        **({"binding_reasons": list(self.readiness_pit_binding_reasons)} if self.readiness_pit_reasons is not None else {}),
+                    },
+                ]
+                if self.readiness_capture_inventory_check is not None:
+                    checks_list.append(dict(self.readiness_capture_inventory_check))
                 return {
                     "http_status": 200,
                     "body": {
                         "verdict": self.readiness_verdict,
                         "blocking_checks": list(self.readiness_blocking),
                         "warnings": list(self.readiness_warnings),
-                        "checks": [
-                            {
-                                "name": "sequence_selection",
-                                "status": "pass",
-                                "selected_sequence_gcs_prefix": selected_prefix,
-                                "selected_price_sessions": sess,
-                            },
-                            {"name": "pit_certification", "status": self.readiness_pit_status},
-                        ],
+                        "checks": checks_list,
                     },
                 }
             if "/api/admin/trigger/active8-oof-monthly" in url:
@@ -429,6 +505,12 @@ class FakeWorld:
                 return (0 if self.pit_certified else 1), cli_out, ""
             raise AssertionError(f"unexpected_subprocess:{argv}")
 
+        def inspect_capture_inventory(bucket: str, sequence_gcs_prefix: str, run_date: str) -> dict[str, Any]:
+            assert bucket == FAKE_BUCKET
+            if self.rehearsal_inventory_result is not None:
+                return dict(self.rehearsal_inventory_result)
+            return {"status": "inventory_ready", "issues": []}
+
         return chain.ChainDeps(
             env=dict(self.env),
             repo=ROOT,
@@ -448,6 +530,7 @@ class FakeWorld:
             modal_spawn_capture=modal_spawn,
             modal_wait_call=modal_wait,
             run_subprocess=run_subprocess,
+            inspect_capture_inventory=inspect_capture_inventory,
             required_price_sessions=lambda: 1532,
             retry_interval_s=30.0,
             sequence_poll_interval_s=60.0,
@@ -1075,3 +1158,600 @@ def test_s1_to_s4_cleanups(tmp_path, capsys):
         deps=world_b.make_deps(),
     )
     assert rc_b == 0
+
+
+# ---------------------------------------------------------------------------
+# SPEC 附錄「12/23 補」tests (board #113): 12/04 6-lane rehearsal compatibility,
+# strict live-mode 7-lane fail-closed, 7th-lane fixtures, S4/S5 boundaries,
+# and REQUIRED_IMPORTS completeness.
+# ---------------------------------------------------------------------------
+
+LEGACY_SIX_LANES = [
+    lane for lane in chain.CAPTURE_LANES if lane != "institutional_amount_summary"
+]
+
+
+def _make_real_schema_pit_receipt(
+    run_id: str,
+    *,
+    end_date: str,
+    include_seventh_lane: bool,
+    certified: bool,
+    daily_price_sha: str = "1" * 64,
+) -> bytes:
+    """Receipt matching ml-controller/services/pit_certification.py:302-323 schema."""
+    root = f"{chain.CAPTURE_GCS_PREFIX}/{run_id}/raw"
+    lanes: dict[str, Any] = {
+        "daily_price": {"manifests": {f"{root}/daily_price_full_vintage/manifest.json": daily_price_sha}},
+        "chip_diversity": {
+            "manifests": {f"{root}/chip_diversity_full_vintage/manifest.json": "2" * 64},
+            "auxiliary_fields": {
+                "margin_balance": {"capture_manifest_sha256": "3" * 64},
+                "short_balance": {"capture_manifest_sha256": "3" * 64},
+            },
+        },
+        "revenue": {"auxiliary_fields": {"revenue": {"capture_manifest_sha256": "4" * 64}}},
+        "fundamental_factor_diversity": {"auxiliary_fields": {"pe": {"capture_manifest_sha256": "5" * 64}}},
+        "training_shareholding": {"manifests": {f"{root}/training_long_full_vintage/holding.json": "6" * 64}},
+        "broker_flow_diversity": {"manifests": {f"{root}/training_long_full_vintage/broker.json": "7" * 64}},
+    }
+    if include_seventh_lane:
+        lanes["institutional_amount_summary"] = {"manifests": {}}
+    doc = {
+        "receipt": {
+            "schema_version": "pit-vintage-certification-v1",
+            "contract_version": "pit-availability-contract-v1",
+            "contract_sha256": "c" * 64,
+            "capture": {
+                "capture_id": run_id,
+                "business_date": end_date,
+                "sequence_manifest_checksum": "d" * 64,
+                "inventory_status": "blocked" if include_seventh_lane and not certified else "inventory_ready",
+                "inventory_issues": 7 if include_seventh_lane and not certified else 0,
+            },
+            "lanes": lanes,
+            "revision_masks": {"eps": {"file": "eps_mask.json", "sha256": "9" * 64, "cells": 1442, "verified": True}},
+            "point_in_time_vintage_certified": certified,
+            "reasons": (
+                ["capture_inventory_not_ready", "lane_manifest_unbound:institutional_amount_summary"]
+                if not certified
+                else []
+            ),
+        },
+        "receipt_sha256": "0" * 64,
+    }
+    return json.dumps(doc, sort_keys=True).encode("utf-8")
+
+
+def _seed_legacy_1204_rehearsal_world(
+    tmp_path: Path,
+    *,
+    claim_lanes: list[str] | str | None = None,
+    readiness_blocking: list[str] | None = None,
+) -> FakeWorld:
+    """Build a realistic offline 2026-12-04 6-lane archive matching live GCS + post-12/17 controller."""
+    world = FakeWorld(
+        tmp_path,
+        today="2026-12-23",
+        end_date=chain.REHEARSAL_END_DATE,
+        run_id=chain.REHEARSAL_RUN_ID,
+        holidays={},
+        sessions=1606,
+        rehearsal_preseed=False,
+    )
+    world.seed_capture_on_gcs(
+        world.run_id,
+        world.end_date,
+        sessions=1606,
+        missing_lanes={"institutional_amount_summary"},
+        requested_lanes=LEGACY_SIX_LANES,
+        include_inst_amount_files=False,
+    )
+    world.seed_claim_on_gcs(world.run_id, world.next_fc_id, world.controller_sha, lanes=claim_lanes)
+    world.seed_sequence_manifest(world.run_id)
+
+    # Remote archived 12/04 receipt (certified under 6-lane contract) vs local 7-lane CLI run
+    world.seed_pit_receipt_on_gcs(
+        world.run_id,
+        raw=_make_real_schema_pit_receipt(
+            world.run_id,
+            end_date=world.end_date,
+            include_seventh_lane=False,
+            certified=True,
+        ),
+    )
+    world.pit_certified = False
+    world.pit_reasons = ["capture_inventory_not_ready", "lane_manifest_unbound:institutional_amount_summary"]
+    world.pit_receipt_bytes = _make_real_schema_pit_receipt(
+        world.run_id,
+        end_date=world.end_date,
+        include_seventh_lane=True,
+        certified=False,
+    )
+    seventh_prefix = f"{chain.CAPTURE_GCS_PREFIX}/{world.run_id}/raw/institutional_amount_summary_full_vintage"
+    seventh_issues = [
+        {"code": "manifest_missing", "path": f"{seventh_prefix}/manifest.json"},
+        {"code": "object_missing", "path": f"{seventh_prefix}/buy_amount.parquet"},
+        {"code": "object_missing", "path": f"{seventh_prefix}/sell_amount.parquet"},
+        {"code": "object_missing", "path": f"{seventh_prefix}/net_amount.parquet"},
+    ]
+    world.rehearsal_inventory_result = {"status": "blocked", "issues": seventh_issues}
+
+    # Live controller r33-readiness response on 12/04 after commit 44f540850 (#753)
+    blocking = list(readiness_blocking) if readiness_blocking is not None else ["pit_certification"]
+    world.readiness_verdict = "not_ready"
+    world.readiness_blocking = blocking
+    world.readiness_warnings = ["capture_inventory", "l2_pool"] if "capture_inventory" not in blocking else ["l2_pool"]
+    world.readiness_pit_status = "fail"
+    world.readiness_pit_reasons = ["lane_manifest_unbound:institutional_amount_summary", "receipt_flag_not_derived"]
+    world.readiness_pit_binding_reasons = []
+    world.readiness_capture_inventory_check = {
+        "name": "capture_inventory",
+        "status": "fail" if "capture_inventory" in blocking else "warn",
+        "inventory": {"status": "blocked", "issues": seventh_issues},
+    }
+    return world
+
+
+def test_required_imports_include_modal_and_gcs_and_missing_stops_at_s0(tmp_path, capsys):
+    for expected in (
+        "polars",
+        "pytest",
+        "torch",
+        "neuralforecast",
+        "httpx",
+        "modal",
+        "google.cloud.storage",
+        "google.api_core.exceptions",
+    ):
+        assert expected in chain.REQUIRED_IMPORTS
+
+    for missing_mod in ("modal", "google.cloud.storage", "google.api_core.exceptions", "httpx"):
+        world = FakeWorld(tmp_path / missing_mod.replace(".", "_"))
+        world.missing_imports = [missing_mod]
+        rc = chain.main(
+            ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-imp"],
+            deps=world.make_deps(),
+        )
+        out = capsys.readouterr().out
+        assert rc == 10
+        assert f"STOPPED at S0: missing_python_imports:{missing_mod}" in out
+        assert world.modal_spawns == []
+        assert world.gcs_reads == []
+
+
+@pytest.mark.parametrize("claim_lanes, blocking", [
+    (None, ["pit_certification"]),
+    (None, ["capture_inventory", "pit_certification"]),
+    (LEGACY_SIX_LANES, ["pit_certification"]),
+    (",".join(LEGACY_SIX_LANES), ["pit_certification"]),
+])
+def test_rehearsal_1204_six_lane_archive_completes_s0_to_s5_and_prints_unverified_lanes_last_line(
+    tmp_path, capsys, claim_lanes, blocking,
+):
+    world = _seed_legacy_1204_rehearsal_world(
+        tmp_path,
+        claim_lanes=claim_lanes,
+        readiness_blocking=blocking,
+    )
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--rehearsal"],
+        deps=world.make_deps(),
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert world.modal_spawns == []
+    assert world.gcs_uploads == []
+    assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+    assert not any("/api/admin/trigger/active8-oof-monthly" in u for _, u, _ in world.http_calls)
+
+    # Last non-empty line MUST print rehearsal_unverified_lanes=[institutional_amount_summary]
+    # and MUST NOT claim full / all-lanes pass.
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    last_line = lines[-1]
+    assert "rehearsal_unverified_lanes=[institutional_amount_summary]" in last_line
+    assert "partial" in last_line
+    assert "rehearsal passed" not in last_line
+    assert "全部通過" not in out
+
+    # State & step evidence explicitly record unverified lanes
+    state = json.loads((world.state_dir / "chain_state.json").read_text(encoding="utf-8"))
+    assert state["rehearsal_unverified_lanes"] == ["institutional_amount_summary"]
+    assert [e["step"] for e in state["events"] if e["status"] == "passed"] == ["S0", "S1", "S2", "S3", "S4", "S5"]
+
+    s2_ev = json.loads((world.state_dir / "s2_capture_check.json").read_text(encoding="utf-8"))
+    assert s2_ev["rehearsal_unverified_lanes"] == ["institutional_amount_summary"]
+    assert s2_ev["institutional_amount_summary_check"]["checked"] is False
+
+    s4_ev = json.loads((world.state_dir / "s4_pit_receipt_summary.json").read_text(encoding="utf-8"))
+    assert s4_ev["rehearsal_unverified_lanes"] == ["institutional_amount_summary"]
+    assert s4_ev["uploaded"] is False
+
+
+def test_rehearsal_resume_preserves_unverified_lanes_across_s4_s5_and_final_line(tmp_path, capsys):
+    world = _seed_legacy_1204_rehearsal_world(tmp_path)
+    world.pit_svc_rc = 1  # fail first run at S4 after S2 passed
+    rc1 = chain.main(["run", "--state-dir", str(world.state_dir), "--rehearsal"], deps=world.make_deps())
+    assert rc1 == 14
+    capsys.readouterr()
+
+    world.pit_svc_rc = 0
+    rc2 = chain.main(["run", "--state-dir", str(world.state_dir), "--rehearsal", "--resume"], deps=world.make_deps())
+    out2 = capsys.readouterr().out
+    assert rc2 == 0
+    last_line = [ln.strip() for ln in out2.splitlines() if ln.strip()][-1]
+    assert "rehearsal_unverified_lanes=[institutional_amount_summary]" in last_line
+    assert "rehearsal passed" not in last_line
+
+
+def test_rehearsal_stops_at_s2_when_lanes_unregistered_mismatched_unknown_or_missing_produced(tmp_path, capsys):
+    # (a) Neither claim nor manifest registers lanes -> MUST stop at S2 (never infer from datasets)
+    w_none = _seed_legacy_1204_rehearsal_world(tmp_path / "none")
+    w_none.seed_capture_on_gcs(
+        w_none.run_id,
+        w_none.end_date,
+        sessions=1606,
+        missing_lanes={"institutional_amount_summary"},
+        omit_requested_lanes=True,
+        include_inst_amount_files=False,
+    )
+    rc_none = chain.main(["run", "--state-dir", str(w_none.state_dir), "--rehearsal"], deps=w_none.make_deps())
+    out_none = capsys.readouterr().out
+    assert rc_none == 12
+    assert "rehearsal_registered_lanes_missing" in out_none
+
+    # (b) Claim lanes disagree with manifest requested_lanes -> MUST stop at S2
+    w_mis = _seed_legacy_1204_rehearsal_world(
+        tmp_path / "mismatch",
+        claim_lanes=["daily_price", "chip_diversity"],
+    )
+    rc_mis = chain.main(["run", "--state-dir", str(w_mis.state_dir), "--rehearsal"], deps=w_mis.make_deps())
+    out_mis = capsys.readouterr().out
+    assert rc_mis == 12
+    assert "rehearsal_registered_lanes_mismatch" in out_mis
+
+    # (c) Unknown lane registered in claim -> MUST stop at S2
+    w_unk = _seed_legacy_1204_rehearsal_world(
+        tmp_path / "unknown",
+        claim_lanes=[*LEGACY_SIX_LANES, "bogus_lane"],
+    )
+    rc_unk = chain.main(["run", "--state-dir", str(w_unk.state_dir), "--rehearsal"], deps=w_unk.make_deps())
+    out_unk = capsys.readouterr().out
+    assert rc_unk == 12
+    assert "rehearsal_registered_lanes_unknown" in out_unk
+
+    # (d) Registered lane missing from produced datasets -> MUST stop at S2
+    w_prod = _seed_legacy_1204_rehearsal_world(tmp_path / "missing_prod")
+    w_prod.seed_capture_on_gcs(
+        w_prod.run_id,
+        w_prod.end_date,
+        sessions=1606,
+        missing_lanes={"institutional_amount_summary", "revenue"},
+        requested_lanes=LEGACY_SIX_LANES,
+        include_inst_amount_files=False,
+    )
+    rc_prod = chain.main(["run", "--state-dir", str(w_prod.state_dir), "--rehearsal"], deps=w_prod.make_deps())
+    out_prod = capsys.readouterr().out
+    assert rc_prod == 12
+    assert "missing_lanes=revenue" in out_prod
+
+
+def test_live_mode_still_stops_at_s2_on_1204_six_lane_archive(tmp_path, capsys):
+    """SPEC 附錄 #3: live (non-rehearsal) mode MUST still fail-closed at S2 on a 12/04 6-lane capture."""
+    world = FakeWorld(
+        tmp_path,
+        today="2026-12-05",
+        end_date=chain.REHEARSAL_END_DATE,
+        run_id=chain.REHEARSAL_RUN_ID,
+        holidays={},
+        sessions=1606,
+    )
+    # Pre-seed the 12/04 6-lane capture output produced when modal_wait returns
+    def modal_wait_returns_6_lane(fc_id: str, timeout_s: float) -> dict[str, Any]:
+        world.modal_waits.append((fc_id, timeout_s))
+        world.seed_capture_on_gcs(
+            world.run_id,
+            world.end_date,
+            sessions=1606,
+            missing_lanes={"institutional_amount_summary"},
+            requested_lanes=LEGACY_SIX_LANES,
+            include_inst_amount_files=False,
+        )
+        return {
+            "status": "success",
+            "exit_code": 0,
+            "backfill_status": "ready",
+            "source_key_blockers": [],
+            "claim": {
+                "state": "claimed",
+                "claim": {"run_id": world.run_id, "function_call_id": fc_id, "source_sha": world.controller_sha},
+            },
+        }
+
+    deps = world.make_deps()
+    deps.modal_wait_call = modal_wait_returns_6_lane
+
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20261205-live6lane"],
+        deps=deps,
+    )
+    out = capsys.readouterr().out
+    assert rc == 12
+    assert "STOPPED at S2:" in out
+    assert "missing_lanes=institutional_amount_summary" in out
+    assert "institutional_amount_summary_missing_files=" in out
+    # Must NOT advance to S3+
+    assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+    assert world.subprocess_calls == []
+
+
+# SPEC 附錄 #4: 4 fixed-fixture tests for the 7th lane in S2
+def test_s2_seventh_lane_normal_fixture_passes(tmp_path):
+    world = FakeWorld(tmp_path)
+    world.seed_capture_on_gcs(world.run_id, world.end_date)
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-l7ok"],
+        deps=world.make_deps(),
+    )
+    assert rc == 0
+    s2_ev = json.loads((world.state_dir / "s2_capture_check.json").read_text(encoding="utf-8"))
+    l7 = s2_ev["institutional_amount_summary_check"]
+    assert l7["checked"] is True
+    assert l7["missing_files"] == []
+    assert l7["columns"] == list(OFFICIAL_FOREIGN_AMOUNT_COLS)
+    assert l7["start_date"] == "2020-05-04"
+    assert l7["end_date"] == "2026-12-31"
+    assert l7["covered_sessions"] == 1540
+
+
+@pytest.mark.parametrize("missing_file", [
+    "manifest.json",
+    "buy_amount.parquet",
+    "sell_amount.parquet",
+    "net_amount.parquet",
+])
+def test_s2_seventh_lane_missing_file_fixture_stops_at_s2(tmp_path, capsys, missing_file):
+    world = FakeWorld(tmp_path / missing_file.replace(".", "_"))
+    world.seed_capture_on_gcs(
+        world.run_id,
+        world.end_date,
+        drop_inst_amount_files={missing_file},
+    )
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-l7miss"],
+        deps=world.make_deps(),
+    )
+    out = capsys.readouterr().out
+    assert rc == 12
+    assert "institutional_amount_summary_missing_files=" in out
+    assert missing_file in out
+    assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+
+
+@pytest.mark.parametrize("short_kind, marker", [
+    ("late_start", "source_starts_after_expected:institutional_amount_summary"),
+    ("short_end", "institutional_amount_summary_end_date_short"),
+    ("few_sessions", "institutional_amount_summary_sessions_insufficient"),
+])
+def test_s2_seventh_lane_insufficient_dates_fixture_stops_at_s2(tmp_path, capsys, short_kind, marker):
+    world = FakeWorld(tmp_path / short_kind)
+    if short_kind == "late_start":
+        # Starts on 2020-06-01 (> 2020-05-04) even with >= 1532 sessions
+        short_dates = _build_session_dates("2020-06-01", world.end_date, 1540)
+        world.seed_capture_on_gcs(world.run_id, world.end_date, inst_amount_dates=short_dates)
+    elif short_kind == "short_end":
+        # Ends on 2026-12-20 (< 2026-12-31)
+        short_dates = _build_session_dates("2020-05-04", "2026-12-20", 1540)
+        world.seed_capture_on_gcs(world.run_id, world.end_date, inst_amount_dates=short_dates)
+    else:
+        # Start and end dates match, but 30 OTC rows are NaN -> only 1510 finite sessions < 1532
+        world.seed_capture_on_gcs(
+            world.run_id,
+            world.end_date,
+            inst_amount_nan_otc_indices=set(range(10, 40)),
+        )
+
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-l7date"],
+        deps=world.make_deps(),
+    )
+    out = capsys.readouterr().out
+    assert rc == 12
+    assert marker in out
+    assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+
+
+@pytest.mark.parametrize("col_case, marker", [
+    ("parquet_foreign_dealer", "institutional_amount_summary_columns_mismatch"),
+    ("parquet_stock_symbols", "institutional_amount_summary_columns_mismatch"),
+    ("manifest_wrong_columns", "institutional_amount_summary_manifest_columns_mismatch"),
+])
+def test_s2_seventh_lane_wrong_columns_fixture_stops_at_s2(tmp_path, capsys, col_case, marker):
+    world = FakeWorld(tmp_path / col_case)
+    if col_case == "parquet_foreign_dealer":
+        world.seed_capture_on_gcs(
+            world.run_id,
+            world.end_date,
+            inst_amount_columns=(
+                "上市外資及陸資(不含外資自營商)",
+                "上櫃外資及陸資合計",
+            ),
+        )
+    elif col_case == "parquet_stock_symbols":
+        world.seed_capture_on_gcs(
+            world.run_id,
+            world.end_date,
+            inst_amount_columns=("1100", "1101"),
+        )
+    else:
+        world.seed_capture_on_gcs(
+            world.run_id,
+            world.end_date,
+            inst_amount_manifest_columns=[
+                "上市外資及陸資(不含外資自營商)",
+                "上櫃外資自營商",
+            ],
+        )
+
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-l7col"],
+        deps=world.make_deps(),
+    )
+    out = capsys.readouterr().out
+    assert rc == 12
+    assert marker in out
+    assert not any(u.endswith("/finlab/backfill/sequence-refresh") for _, u, _ in world.http_calls)
+
+
+def test_rehearsal_s4_and_s5_remain_fail_closed_on_non_unverified_gaps(tmp_path, capsys):
+    # (a) S4: extra non-unverified PIT reason (test_not_passed:T4) MUST stop at S4 (exit 14)
+    w_s4_reason = _seed_legacy_1204_rehearsal_world(tmp_path / "s4_reason")
+    w_s4_reason.pit_reasons = [
+        "capture_inventory_not_ready",
+        "lane_manifest_unbound:institutional_amount_summary",
+        "test_not_passed:T4",
+    ]
+    assert chain.main(["run", "--state-dir", str(w_s4_reason.state_dir), "--rehearsal"], deps=w_s4_reason.make_deps()) == 14
+    capsys.readouterr()
+
+    # (b) S4: inventory issue outside institutional_amount_summary MUST stop at S4 (exit 14)
+    w_s4_inv = _seed_legacy_1204_rehearsal_world(tmp_path / "s4_inv")
+    w_s4_inv.rehearsal_inventory_result = {
+        "status": "blocked",
+        "issues": [
+            {"code": "manifest_missing", "path": f"{chain.CAPTURE_GCS_PREFIX}/{w_s4_inv.run_id}/raw/institutional_amount_summary_full_vintage/manifest.json"},
+            {"code": "field_content_checksum_mismatch", "path": f"{chain.CAPTURE_GCS_PREFIX}/{w_s4_inv.run_id}/raw/daily_price_full_vintage/close.parquet"},
+        ],
+    }
+    rc_s4_inv = chain.main(["run", "--state-dir", str(w_s4_inv.state_dir), "--rehearsal"], deps=w_s4_inv.make_deps())
+    out_s4_inv = capsys.readouterr().out
+    assert rc_s4_inv == 14
+    assert "rehearsal_pit_inventory_issues_outside_unverified_lanes" in out_s4_inv
+
+    # (c) S4: verified lane manifest hash drift between local and remote MUST stop at S4 (exit 14)
+    w_s4_drift = _seed_legacy_1204_rehearsal_world(tmp_path / "s4_drift")
+    w_s4_drift.pit_receipt_bytes = _make_real_schema_pit_receipt(
+        w_s4_drift.run_id,
+        end_date=w_s4_drift.end_date,
+        include_seventh_lane=True,
+        certified=False,
+        daily_price_sha="f" * 64,
+    )
+    rc_s4_drift = chain.main(["run", "--state-dir", str(w_s4_drift.state_dir), "--rehearsal"], deps=w_s4_drift.make_deps())
+    out_s4_drift = capsys.readouterr().out
+    assert rc_s4_drift == 14
+    assert "rehearsal_pit_receipt_binding_mismatch" in out_s4_drift
+
+    # (d) S5: non-unverified blocking check (profile_roster) MUST stop at S5 (exit 15)
+    w_s5_blk = _seed_legacy_1204_rehearsal_world(
+        tmp_path / "s5_blk",
+        readiness_blocking=["profile_roster", "pit_certification"],
+    )
+    rc_s5_blk = chain.main(["run", "--state-dir", str(w_s5_blk.state_dir), "--rehearsal"], deps=w_s5_blk.make_deps())
+    assert rc_s5_blk == 15
+    capsys.readouterr()
+
+    # (e) S5: pit_certification has binding_reasons or non-unverified reason MUST stop at S5 (exit 15)
+    w_s5_pit = _seed_legacy_1204_rehearsal_world(tmp_path / "s5_pit")
+    w_s5_pit.readiness_pit_binding_reasons = ["lane_manifest_changed:daily_price"]
+    assert chain.main(["run", "--state-dir", str(w_s5_pit.state_dir), "--rehearsal"], deps=w_s5_pit.make_deps()) == 15
+    capsys.readouterr()
+
+    # (f) S5: capture_inventory has issue outside institutional_amount_summary MUST stop at S5 (exit 15)
+    w_s5_inv = _seed_legacy_1204_rehearsal_world(
+        tmp_path / "s5_inv",
+        readiness_blocking=["capture_inventory", "pit_certification"],
+    )
+    w_s5_inv.readiness_capture_inventory_check = {
+        "name": "capture_inventory",
+        "status": "fail",
+        "inventory": {
+            "status": "blocked",
+            "issues": [
+                {"code": "object_missing", "path": f"{chain.CAPTURE_GCS_PREFIX}/{w_s5_inv.run_id}/raw/chip_diversity_full_vintage/foreign_net.parquet"},
+            ],
+        },
+    }
+    rc_s5_inv = chain.main(["run", "--state-dir", str(w_s5_inv.state_dir), "--rehearsal"], deps=w_s5_inv.make_deps())
+    out_s5_inv = capsys.readouterr().out
+    assert rc_s5_inv == 15
+    assert "readiness_capture_inventory_issues_outside_unverified_lanes" in out_s5_inv
+
+
+def test_rehearsal_real_pit_certification_derive_and_verify_receipt_integration(tmp_path, capsys):
+    """Offline integration with REAL services.pit_certification.certify + verify_receipt on 12/04 6-lane receipt."""
+    from services import pit_certification as pc
+    from pit_certification_fixture import approve, inventory as make_inv, passed_tests
+
+    contract = approve(pc.load_contract())
+    run_id = chain.REHEARSAL_RUN_ID
+    end_date = chain.REHEARSAL_END_DATE
+    cap_root = f"{chain.CAPTURE_GCS_PREFIX}/{run_id}"
+    raw_root = f"{cap_root}/raw"
+
+    # Build a 6-lane archived 12/04 receipt (certified BEFORE #753 added institutional_amount_summary)
+    inv_7 = make_inv(capture_id=run_id, business_date=end_date, run=cap_root)
+    inv_6 = {
+        **inv_7,
+        "manifest_sha256": {
+            k: v
+            for k, v in inv_7["manifest_sha256"].items()
+            if not k.endswith("/institutional_amount_summary_full_vintage/manifest.json")
+        },
+        "status": "inventory_ready",
+        "issues": [],
+    }
+    archived_receipt = pc.certify(contract=contract, inventory=inv_6, tests=passed_tests())
+    # Simulate 12/05 archive state: remove 7th lane and mark certified as it was sealed on 12/05
+    archived_receipt["lanes"].pop("institutional_amount_summary", None)
+    archived_receipt["reasons"] = []
+    archived_receipt["point_in_time_vintage_certified"] = True
+    archived_attached = pc.attach(archived_receipt)
+
+    # Now run REAL post-12/17 verify_receipt (as S5 r33-readiness does on live controller!)
+    real_s5_pit = pc.verify_receipt(archived_attached, contract)
+    assert real_s5_pit["certified"] is False
+    assert real_s5_pit["reasons"] == [
+        "lane_manifest_unbound:institutional_amount_summary",
+        "receipt_flag_not_derived",
+    ]
+
+    # Now run REAL post-12/17 certify on blocked 6-lane inventory (as S4 CLI does on live HEAD!)
+    inv_6_blocked = {
+        **inv_6,
+        "status": "blocked",
+        "issues": [
+            {"code": "manifest_missing", "path": f"{raw_root}/institutional_amount_summary_full_vintage/manifest.json"},
+            {"code": "object_missing", "path": f"{raw_root}/institutional_amount_summary_full_vintage/net_amount.parquet"},
+        ],
+    }
+    real_s4_receipt = pc.certify(contract=contract, inventory=inv_6_blocked, tests=passed_tests())
+    assert real_s4_receipt["point_in_time_vintage_certified"] is False
+    assert real_s4_receipt["reasons"] == [
+        "capture_inventory_not_ready",
+        "lane_manifest_unbound:institutional_amount_summary",
+    ]
+    real_s4_attached = pc.attach(real_s4_receipt)
+
+    world = _seed_legacy_1204_rehearsal_world(tmp_path)
+    world.seed_pit_receipt_on_gcs(run_id, raw=json.dumps(archived_attached, sort_keys=True).encode("utf-8"))
+    world.pit_certified = real_s4_receipt["point_in_time_vintage_certified"]
+    world.pit_reasons = list(real_s4_receipt["reasons"])
+    world.pit_receipt_bytes = json.dumps(real_s4_attached, sort_keys=True).encode("utf-8")
+    world.rehearsal_inventory_result = inv_6_blocked
+    world.readiness_pit_status = "fail"
+    world.readiness_pit_reasons = list(real_s5_pit["reasons"])
+    world.readiness_pit_binding_reasons = []
+    world.readiness_capture_inventory_check = {
+        "name": "capture_inventory",
+        "status": "warn",
+        "inventory": inv_6_blocked,
+    }
+
+    rc = chain.main(["run", "--state-dir", str(world.state_dir), "--rehearsal"], deps=world.make_deps())
+    out = capsys.readouterr().out
+    assert rc == 0
+    last_line = [ln.strip() for ln in out.splitlines() if ln.strip()][-1]
+    assert "rehearsal_unverified_lanes=[institutional_amount_summary]" in last_line
+    assert "partial" in last_line
+    assert world.modal_spawns == [] and world.gcs_uploads == []

@@ -48,9 +48,10 @@ def _check_na_from_reproduction(
     row: dict[str, Any],
     *,
     status: str,
+    from_allocator_id: str,
     max_reproduction_error: float,
 ) -> None:
-    """Enforce SPEC §7 NA-day from_reproduction checks (checks 1, 2, 3, 5)."""
+    """Enforce NA-day from_reproduction checks (Card #894 SPEC §7 + Card #901 SPEC §2.6)."""
     from_repro = row.get("from_reproduction")
     if from_repro is None:
         if status == "not_applicable:arm_absent_in_new_set":
@@ -60,6 +61,14 @@ def _check_na_from_reproduction(
     if from_repro.get("status") != "plan":
         raise gate.EvidenceError("na_reproduction_refused")
     err = from_repro.get("reproduction_error")
+    stored_pid = row.get("stored_policy_identity")
+    is_earlier_policy = (
+        isinstance(stored_pid, str)
+        and bool(stored_pid.strip())
+        and stored_pid != from_allocator_id
+    )
+    if is_earlier_policy and err is None:
+        return
     if (
         isinstance(err, bool)
         or not isinstance(err, (int, float))
@@ -104,7 +113,12 @@ def _build_allocator_replay(day_pairs: dict[str, Any], *, tool: str, tool_git_sh
         if na is not None:
             na_str = gate._text(na, "not_applicable")
             status = na_str if na_str.startswith("not_applicable:") else f"not_applicable:{na_str}"
-            _check_na_from_reproduction(row, status=status, max_reproduction_error=max_repro)
+            _check_na_from_reproduction(
+                row,
+                status=status,
+                from_allocator_id=from_allocator_id,
+                max_reproduction_error=max_repro,
+            )
             out_days.append({"signal_date": sig_date, "status": status})
             continue
         stored_pid = row.get("stored_policy_identity")
@@ -200,9 +214,14 @@ def _load_or_init_body(args: argparse.Namespace, policy: dict[str, Any]) -> dict
         body = gate._dict(body, "append_to")
         if body.get("schema_version") != policy["d12_replay"]["receipt_schema"]:
             raise gate.EvidenceError("append_to_schema_mismatch")
+        existing_opt = gate._text(body.get("approval_option"), "approval_option")
+        if args.approval_option is not None:
+            passed_opt = gate._text(args.approval_option, "approval_option")
+            if passed_opt != existing_opt:
+                raise gate.EvidenceError("append_to_approval_option_mismatch")
         return body
 
-    for req_attr in ("from_identity", "to_identity", "grant_key", "main_sha", "effective_paper_day"):
+    for req_attr in ("from_identity", "to_identity", "grant_key", "main_sha", "effective_paper_day", "approval_option"):
         if getattr(args, req_attr, None) is None:
             raise gate.EvidenceError(f"missing_arg:{req_attr}")
     from_raw = _load_json(args.from_identity)
@@ -215,12 +234,14 @@ def _load_or_init_body(args: argparse.Namespace, policy: dict[str, Any]) -> dict
     if not gate._is_git_sha(args.main_sha):
         raise gate.EvidenceError("bad_main_sha")
     eff_day = gate._day(args.effective_paper_day, "effective_paper_day")
+    approval_option = gate._text(args.approval_option, "approval_option")
     gen_at = args.generated_at or datetime.now(gate.TW).isoformat(timespec="seconds")
     gate._tz_datetime(gen_at, "generated_at")
     return {
         "schema_version": policy["d12_replay"]["receipt_schema"],
         "generated_at": gen_at,
         "effective_paper_day": eff_day,
+        "approval_option": approval_option,
         "release": {"grant_key": gate._text(args.grant_key, "grant_key"), "main_sha": args.main_sha},
         "from_identity": from_id,
         "to_identity": to_id,
@@ -246,6 +267,7 @@ def _format_aq_summary(body: dict[str, Any], receipt_sha: str, policy: dict[str,
         f"D-12 Replay Receipt ({body['schema_version']})",
         f"receipt_sha256: {receipt_sha}",
         f"effective_paper_day: {body['effective_paper_day']}",
+        f"approval_option: {body['approval_option']}",
         f"changed_fields: {', '.join(body['changed_fields'])}",
     ]
     for rep in body["replays"]:
@@ -280,6 +302,7 @@ def _add_common_build_args(sub: argparse.ArgumentParser) -> None:
     sub.add_argument("--grant-key", default=None)
     sub.add_argument("--main-sha", default=None)
     sub.add_argument("--effective-paper-day", default=None)
+    sub.add_argument("--approval-option", default=None, help="Exact AQ approval option string (required unless --append-to).")
     sub.add_argument("--generated-at", default=None)
     sub.add_argument("--policy", type=Path, default=gate.DEFAULT_POLICY)
     sub.add_argument("--out", required=True, type=Path)
@@ -346,6 +369,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         body = raw
         receipt_sha = gate.sha256_of(body)
     aq_question = args.aq_question_file.read_text(encoding="utf-8")
+    aq_options = _load_json(args.aq_options_file)
     release_row = _load_json(args.release_row)
     release_rows = release_row if isinstance(release_row, list) else [release_row]
     entry = {
@@ -353,6 +377,7 @@ def cmd_confirm(args: argparse.Namespace) -> int:
         "receipt_sha256": receipt_sha,
         "wei_confirmation": {
             "aq_question": aq_question,
+            "aq_options": aq_options,
             "aq_answer": args.aq_answer,
             "answered_at": args.answered_at,
             "aq_ref": args.aq_ref,
@@ -392,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     p_conf = sub.add_parser("confirm", help="Attach wei_confirmation, verify, and write entry with exclusive open.")
     p_conf.add_argument("--receipt", required=True, type=Path)
     p_conf.add_argument("--aq-question-file", required=True, type=Path)
+    p_conf.add_argument("--aq-options-file", required=True, type=Path)
     p_conf.add_argument("--aq-answer", required=True)
     p_conf.add_argument("--answered-at", required=True)
     p_conf.add_argument("--aq-ref", required=True)

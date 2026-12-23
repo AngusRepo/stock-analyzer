@@ -1973,3 +1973,63 @@ def test_r6_s1_catchup_route_returns_safe_summary_counts_and_weekend_tables(
     assert body["weekend_reload_required_tables"] == ["predictions"]
     assert "secret_raw_sql" not in body
     assert "DROP TABLE" not in resp.text
+
+
+@pytest.mark.parametrize(
+    ("error_class", "result_status", "expected_http"),
+    [
+        # Transient "temporarily unreadable" errors -> HTTP 503 (Worker retries cleanly from original cursor)
+        ("holiday_kv_unavailable", "error", 503),
+        ("routing_kv_read_failed", "error", 503),
+        ("rows_read_unavailable", "error", 503),
+        ("parity_ledger_read_failed", "error", 503),
+        # Terminal config errors -> HTTP 200 (must fix config before re-running)
+        ("overrides_missing", "error", 200),
+        ("missing_tables", "error", 200),
+        ("zero_tables_checked", "error", 200),
+        # Terminal parity verdicts -> HTTP 200
+        ("parity_diff_detected", "diff", 200),
+        ("budget_exhausted", "budget_exhausted", 200),
+        ("vacuous_window", "vacuous", 200),
+        # Single-table layer_error (literal & underlying SQL/PG error class) -> HTTP 200
+        ("layer_error", "error", 200),
+        ("d1_sql_error", "error", 200),
+    ],
+)
+def test_r10_f1_parity_router_http_status_contract_table(
+    monkeypatch: pytest.MonkeyPatch,
+    error_class: str,
+    result_status: str,
+    expected_http: int,
+) -> None:
+    """SPEC Appendix 12/23 (CR r9 F1): Pin HTTP 503 vs 200 contract & acceptance=False for every parity error_class."""
+    from pg_mirror import parity as parity_mod
+
+    client = _make_ops_client()
+    key = "test-hmac-key-parity-r10-f1-32bytes"
+    monkeypatch.setenv("PG_MIRROR_HMAC_KEY", key)
+    monkeypatch.setattr(
+        parity_mod,
+        "run",
+        lambda _payload: {
+            "status": result_status,
+            "error_class": error_class,
+            "acceptance": False,
+            "reload_pending": None,
+            "tables_checked": 0,
+            "diff_count": 1 if result_status == "diff" else 0,
+            "rows_read": 0,
+            "next_cursor": None,
+        },
+    )
+    raw_body = json.dumps({"trigger_id": f"t-r10-{error_class}", "mode": "daily", "run_date": "2026-12-18"}).encode("utf-8")
+    resp = client.post(
+        "/internal/pg-mirror/learning/parity",
+        content=raw_body,
+        headers=_signed_headers(key, raw_body, flush_id=f"t-r10-{error_class}"),
+    )
+    assert resp.status_code == expected_http, f"error_class={error_class}: expected HTTP {expected_http}, got {resp.status_code}"
+    body = resp.json()
+    assert body["error_class"] == error_class
+    assert body["status"] == result_status
+    assert body["acceptance"] is False

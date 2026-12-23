@@ -11,8 +11,9 @@ Security contracts (SPEC §3.4, §4.2, §4.3; SECURITY_REVIEW S-A, S-F, S-K):
   - Reads raw request body and validates manually so FastAPI NEVER emits a
     default 422 echoing `input` (SQL/parameters) back to callers.
   - Hard 4 MiB request size limit (below Cloud Run 32 MiB cap, C6).
-  - Response bodies contain strictly `{status, error_class}` — zero SQL, zero
-    bind parameters, zero DSNs, zero raw PG error strings.
+  - Response bodies contain strictly allowlisted sanitized fields (`{status, error_class}`
+    for apply/catchup; plus cursor, counts, and table names for parity per SPEC §11-2) —
+    zero SQL, zero bind parameters, zero DSNs, zero raw PG error strings.
 """
 from __future__ import annotations
 
@@ -217,6 +218,18 @@ async def trigger_learning_catchup(
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})
 
 
+# SPEC Appendix 12/23 (CR r9 F1): Transient "temporarily unreadable" parity errors MUST return
+# HTTP 503 (body still carries `acceptance: False`) so Worker retries cleanly from original cursor.
+PARITY_TRANSIENT_503_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "holiday_kv_unavailable",
+        "routing_kv_read_failed",
+        "rows_read_unavailable",
+        "parity_ledger_read_failed",
+    }
+)
+
+
 @router.post("/parity")
 async def trigger_learning_parity(
     request: Request,
@@ -258,11 +271,47 @@ async def trigger_learning_parity(
             content={"status": "failed", "error_class": err_cls},
         )
     if isinstance(result, dict):
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": str(result.get("status") or "ok"),
-                "error_class": result.get("error_class"),
-            },
-        )
+        # Forward strictly allowlisted S-F safe parity summary & cursor fields (SPEC §11-2 / CR r2 N2).
+        content: dict[str, Any] = {
+            "status": str(result.get("status") or "ok"),
+            "error_class": result.get("error_class"),
+        }
+        for key in (
+            "run_id",
+            "run_date",
+            "mode",
+            "complete",
+            "next_cursor",
+            "retry_after_sec",
+            "tables_checked",
+            "tables_vacuous",
+            "tables_skipped",
+            "tables_with_diff",
+            "diff_count",
+            "reconcile_enqueued",
+            "rows_read",
+            "explain_cache_hits",
+            "diff_tables",
+            "diff_tables_truncated",
+            "vacuous_tables",
+            "vacuous_tables_truncated",
+            "unexpected_vacuous_tables",
+            "unexpected_vacuous_tables_truncated",
+            "expected_empty_tables",
+            "expected_empty_tables_truncated",
+            "vacuous_reason_counts",
+            "skipped_tables",
+            "skipped_tables_truncated",
+            "skipped_reason_counts",
+            "missing_tables",
+            "missing_tables_truncated",
+            "weekly_diff_direction",
+            "reload_pending",
+            "acceptance",
+        ):
+            if key in result:
+                content[key] = result[key]
+        err_cls = content.get("error_class")
+        status_code = 503 if err_cls in PARITY_TRANSIENT_503_ERROR_CLASSES else 200
+        return JSONResponse(status_code=status_code, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})

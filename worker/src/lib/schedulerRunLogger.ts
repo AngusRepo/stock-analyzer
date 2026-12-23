@@ -20,6 +20,8 @@ export interface SchedulerRunLogEntry {
   run_date?: string
   run_scope?: 'live_canonical' | 'historical_replay' | 'derived'
   error?: string
+  /** Optional dedup scope suffix (e.g. 'daily' | 'weekly') separating operator alerts on the same day. */
+  alert_dedup_scope?: string
   /** ISO time before which a running entry is parked on a scheduled dispatch, not stalled. */
   wait_until?: string
 }
@@ -36,6 +38,34 @@ type SchedulerRunResultInput = Omit<SchedulerRunLogEntry, 'task' | 'timestamp'> 
   supersedePrevious?: boolean
   /** Optional structured scope (e.g. `daily` | `weekly`) appended to alert dedup key (SPEC §11-3/§12-3). */
   alert_dedup_scope?: string
+}
+
+const ALERT_DEDUP_SCOPE_RE = /^[a-z0-9_-]{1,32}$/
+
+export function buildSchedulerAlertDedupKey(
+  task: string,
+  today: string,
+  options: {
+    scopeOnlyEnv: boolean
+    isCritical: boolean
+    runKey?: string
+    summary?: string
+    error?: string
+    alertDedupScope?: string
+  },
+): string {
+  const rawScope = typeof options.alertDedupScope === 'string' ? options.alertDedupScope.trim().toLowerCase() : ''
+  let safeScope = ALERT_DEDUP_SCOPE_RE.test(rawScope) ? rawScope : ''
+  if (!safeScope && task === 'pg-mirror-parity') {
+    const modeMatch = /\bmode=(daily|weekly)\b/i.exec(`${options.summary ?? ''} ${options.error ?? ''}`)
+    if (modeMatch) {
+      safeScope = modeMatch[1].toLowerCase()
+    }
+  }
+  const scopedTask = safeScope ? `${task}:${safeScope}` : task
+  return options.scopeOnlyEnv && options.isCritical && options.runKey
+    ? `cron:alert:${scopedTask}:${today}:${options.runKey}`
+    : `cron:alert:${scopedTask}:${today}`
 }
 
 const TASK_NAMES: Record<string, string> = {
@@ -410,12 +440,14 @@ export async function logSchedulerRunResult(
     && resolveReportDeliveryChannel(env) !== 'not_sent:no_channel_configured') {
     const critical = new Set(['pipeline', 'ml-predict', 'ml', 'recommendation', 'morning-setup', 'paper-trade', 'verify-v2'])
     const runKey = incoming.attempt_id ?? incoming.run_id
-    const rawScope = typeof result.alert_dedup_scope === 'string' ? result.alert_dedup_scope.trim().toLowerCase() : ''
-    const safeScope = /^[a-z0-9_-]{1,32}$/.test(rawScope) ? rawScope : ''
-    const scopedTask = safeScope ? `${task}:${safeScope}` : task
-    const dedupKey = scopeOnlyEnv && critical.has(task) && runKey
-      ? `cron:alert:${scopedTask}:${today}:${runKey}`
-      : `cron:alert:${scopedTask}:${today}`
+    const dedupKey = buildSchedulerAlertDedupKey(task, today, {
+      scopeOnlyEnv,
+      isCritical: critical.has(task),
+      runKey,
+      summary: incoming.summary,
+      error: incoming.error,
+      alertDedupScope: result.alert_dedup_scope ?? incoming.alert_dedup_scope,
+    })
 
     try {
       const already = await kv.get(dedupKey)

@@ -38,6 +38,8 @@ NOW = datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)
 MAIN_SHA = "a" * 40
 FROM_SHA = "b" * 40
 TOOL_SHA = "c" * 40
+APPROVAL_OPTION = "核准上車 (Recommended)"
+AQ_OPTIONS = [APPROVAL_OPTION, "暫緩，不上車"]
 
 
 def _contains_key(obj, target: str) -> bool:
@@ -192,6 +194,7 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
     rc = d12.main([
         "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
         "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--approval-option", APPROVAL_OPTION,
         "--generated-at", f"{prev_day}T16:00:00+08:00",
         "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
         "--policy", str(policy_path), "--out", str(receipt_p),
@@ -200,6 +203,7 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
     built = json.loads(receipt_p.read_text())
     assert not _contains_key(built, "weights")
     assert not _contains_key(built, "stored_weights")
+    assert built["receipt"]["approval_option"] == APPROVAL_OPTION
     days_out = built["receipt"]["replays"][0]["days"]
     assert days_out[0]["reproduction_error"] == 0.0
     assert days_out[1]["reproduction_error"] is None
@@ -210,9 +214,12 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
 
     q_path = tmp_path / "aq_q.txt"
     q_path.write_text(f"Approve train? receipt_sha256={built['receipt_sha256']}\n")
+    opts_path = tmp_path / "aq_opts.json"
+    opts_path.write_text(json.dumps(AQ_OPTIONS))
     rel_row = {
         "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
-        "manifest_commit": MAIN_SHA, "authorization": "Wei 12/10 AQ: go on train",
+        "manifest_commit": MAIN_SHA, "authorization": "pending Wei AQ on train",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
     }
     rel_path = tmp_path / "rel.json"
     rel_path.write_text(json.dumps(rel_row))
@@ -220,7 +227,8 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
 
     rc2 = d12.main([
         "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_path),
-        "--aq-answer", "go on train", "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-options-file", str(opts_path),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
         "--aq-ref", "output/aq.md", "--release-row", str(rel_path),
         "--policy", str(policy_path), "--out", str(entry_p),
     ])
@@ -231,7 +239,8 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
     with pytest.raises(FileExistsError):
         d12.main([
             "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_path),
-            "--aq-answer", "go on train", "--answered-at", f"{prev_day}T16:20:00+08:00",
+            "--aq-options-file", str(opts_path),
+            "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
             "--aq-ref", "output/aq.md", "--release-row", str(rel_path),
             "--policy", str(policy_path), "--out", str(entry_p),
         ])
@@ -242,6 +251,7 @@ def test_build_then_confirm_allocator_receipt_bridges_g1_and_omits_weights(tmp_p
     rel_start = {
         "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
         "manifest_commit": FROM_SHA, "authorization": "Wei start",
+        "merged_at": "2026-11-08T17:00:00+08:00",
     }
     ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], entry)
     res = gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))
@@ -267,6 +277,7 @@ def test_confirm_exits_1_without_writing_file_when_verification_fails(tmp_path):
     assert d12.main([
         "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
         "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--approval-option", APPROVAL_OPTION,
         "--generated-at", f"{prev_day}T16:00:00+08:00",
         "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
         "--policy", str(policy_path), "--out", str(receipt_p),
@@ -274,15 +285,19 @@ def test_confirm_exits_1_without_writing_file_when_verification_fails(tmp_path):
 
     bad_q = tmp_path / "bad_q.txt"
     bad_q.write_text("Approve release? (forgot sha)\n")
+    opts_p = tmp_path / "opts.json"
+    opts_p.write_text(json.dumps(AQ_OPTIONS))
     rel_p = tmp_path / "rel.json"
     rel_p.write_text(json.dumps({
         "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
         "manifest_commit": MAIN_SHA, "authorization": "Wei 12/10 AQ: go on train",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
     }))
     out_p = tmp_path / "should_not_exist.json"
     rc = d12.main([
         "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(bad_q),
-        "--aq-answer", "go on train", "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-options-file", str(opts_p),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
         "--aq-ref", "output/aq.md", "--release-row", str(rel_p),
         "--policy", str(policy_path), "--out", str(out_p),
     ])
@@ -312,6 +327,7 @@ def test_append_to_combines_all_three_kinds_and_bridges_g1(tmp_path):
     assert d12.main([
         "build", "--day-pairs", str(dp_p), "--from-identity", str(from_p), "--to-identity", str(to_p),
         "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--approval-option", APPROVAL_OPTION,
         "--generated-at", f"{prev_day}T16:00:00+08:00",
         "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
         "--policy", str(policy_path), "--out", str(body_p),
@@ -336,16 +352,20 @@ def test_append_to_combines_all_three_kinds_and_bridges_g1(tmp_path):
     # 4. confirm & verify G1 bridge
     q_p = tmp_path / "q.txt"
     q_p.write_text(f"Go on combined release? receipt_sha256={built['receipt_sha256']}\n")
+    opts_p = tmp_path / "opts.json"
+    opts_p.write_text(json.dumps(AQ_OPTIONS))
     rel_row = {
         "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v2",
         "manifest_commit": MAIN_SHA, "authorization": "Wei 12/10 AQ: go combined",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
     }
     rel_p = tmp_path / "rel.json"
     rel_p.write_text(json.dumps(rel_row))
     entry_p = tmp_path / "entry.json"
     assert d12.main([
         "confirm", "--receipt", str(body_p), "--aq-question-file", str(q_p),
-        "--aq-answer", "go combined", "--answered-at", f"{prev_day}T16:25:00+08:00",
+        "--aq-options-file", str(opts_p),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:25:00+08:00",
         "--aq-ref", "output/aq-combined.md", "--release-row", str(rel_p),
         "--policy", str(policy_path), "--out", str(entry_p),
     ]) == 0
@@ -355,6 +375,7 @@ def test_append_to_combines_all_three_kinds_and_bridges_g1(tmp_path):
     rel_start = {
         "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
         "manifest_commit": FROM_SHA, "authorization": "Wei start",
+        "merged_at": "2026-11-08T17:00:00+08:00",
     }
     ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], json.loads(entry_p.read_text()))
     res = gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))
@@ -382,6 +403,7 @@ def test_build_rejects_duplicate_signal_date(tmp_path):
         d12.main([
             "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
             "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+            "--approval-option", APPROVAL_OPTION,
             "--generated-at", f"{prev_day}T16:00:00+08:00",
             "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
             "--policy", str(policy_path), "--out", str(out_p),
@@ -411,6 +433,7 @@ def _run_build(tmp_path: Path, day_pairs: dict, *, policy: dict | None = None, t
     argv = [
         "build", "--day-pairs", str(dp_path), "--from-identity", str(from_p), "--to-identity", str(to_p),
         "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--approval-option", APPROVAL_OPTION,
         "--generated-at", f"{prev_day}T16:00:00+08:00",
         "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA,
         "--policy", str(policy_path), "--out", str(out_p),
@@ -546,16 +569,20 @@ def test_spec_s7_check3_threshold_is_read_from_policy_not_hardcoded(tmp_path):
     # End-to-end confirm + gate PASS for NA day with 5.9e-7 under 1e-5 policy.
     q_p = tmp_path / "pol_1e5_ok" / "q.txt"
     q_p.write_text(f"Approve? receipt_sha256={built['receipt_sha256']}\n")
+    opts_p = tmp_path / "pol_1e5_ok" / "opts.json"
+    opts_p.write_text(json.dumps(AQ_OPTIONS))
     rel_row = {
         "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
         "manifest_commit": MAIN_SHA, "authorization": "Wei 12/22 AQ: go",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
     }
     rel_p = tmp_path / "pol_1e5_ok" / "rel.json"
     rel_p.write_text(json.dumps(rel_row))
     entry_p = tmp_path / "pol_1e5_ok" / "entry.json"
     assert d12.main([
         "confirm", "--receipt", str(out_ok), "--aq-question-file", str(q_p),
-        "--aq-answer", "go", "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-options-file", str(opts_p),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
         "--aq-ref", "output/aq.md", "--release-row", str(rel_p),
         "--policy", str(policy_ok_p), "--out", str(entry_p),
     ]) == 0
@@ -564,6 +591,7 @@ def test_spec_s7_check3_threshold_is_read_from_policy_not_hardcoded(tmp_path):
     rel_start = {
         "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
         "manifest_commit": FROM_SHA, "authorization": "Wei start",
+        "merged_at": "2026-11-08T17:00:00+08:00",
     }
     ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], json.loads(entry_p.read_text()))
     assert gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))["overall"] == "PASS"
@@ -652,3 +680,244 @@ def test_spec_s7_check5_other_na_reason_without_from_reproduction_unchanged_and_
     with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
         d12.main(argv_over)
     assert not out_over.exists()
+
+
+# ---- Card #901: --approval-option, --aq-options-file, SPEC §2 item 6 ---------
+
+
+@pytest.mark.parametrize("subcmd", ["build", "build-attest", "build-l3"])
+def test_card_901_all_three_build_commands_require_approval_option(tmp_path, subcmd):
+    change_day = DAYS[10]
+    prev_day = (date.fromisoformat(change_day) - timedelta(days=1)).isoformat()
+    from_dec = {"l3_identity": "l3-v1", "allocator_identity": "alloc-v1", "execution_owner_version": "owner-v1"}
+    to_dec = {"l3_identity": "l3-v2", "allocator_identity": "alloc-v2", "execution_owner_version": "owner-v2"}
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(POLICY))
+    from_p, to_p = tmp_path / "from.json", tmp_path / "to.json"
+    from_p.write_text(json.dumps(from_dec))
+    to_p.write_text(json.dumps(to_dec))
+    dp_p = tmp_path / "dp.json"
+    dp_p.write_text(json.dumps(_day_pairs()))
+    att_p = tmp_path / "att.json"
+    att_p.write_text(json.dumps(_attest_input()))
+    l3_p = tmp_path / "l3.json"
+    l3_p.write_text(json.dumps(_l3_series_input()))
+    out_p = tmp_path / f"{subcmd}.json"
+
+    base = [
+        "--from-identity", str(from_p), "--to-identity", str(to_p),
+        "--grant-key", "g2", "--main-sha", MAIN_SHA, "--effective-paper-day", change_day,
+        "--generated-at", f"{prev_day}T16:00:00+08:00",
+        "--policy", str(policy_path), "--out", str(out_p),
+    ]
+    if subcmd == "build":
+        head = ["build", "--day-pairs", str(dp_p), "--tool", "tools/d12_allocator_replay.py", "--tool-git-sha", TOOL_SHA]
+    elif subcmd == "build-attest":
+        head = ["build-attest", "--attest-input", str(att_p)]
+    else:
+        head = ["build-l3", "--series-input", str(l3_p)]
+
+    # Missing --approval-option must fail closed without writing file.
+    with pytest.raises(gate.EvidenceError, match="missing_arg:approval_option"):
+        d12.main(head + base)
+    assert not out_p.exists()
+
+    # Blank --approval-option must also fail closed.
+    with pytest.raises(gate.EvidenceError, match="empty:approval_option"):
+        d12.main(head + base + ["--approval-option", "   "])
+    assert not out_p.exists()
+
+    # Valid --approval-option writes receipt containing approval_option inside receipt_sha256.
+    assert d12.main(head + base + ["--approval-option", APPROVAL_OPTION]) == 0
+    built = json.loads(out_p.read_text())
+    assert built["receipt"]["approval_option"] == APPROVAL_OPTION
+    assert built["receipt_sha256"] == gate.sha256_of(built["receipt"])
+
+
+def test_card_901_append_to_rejects_mismatched_approval_option(tmp_path):
+    dp_p = tmp_path / "dp.json"
+    dp_p.write_text(json.dumps(_day_pairs()))
+    att_p = tmp_path / "att.json"
+    att_p.write_text(json.dumps(_attest_input()))
+    argv, receipt_p, policy_p, *_ = _run_build(tmp_path, _day_pairs(), tag="append_opt")
+    assert d12.main(argv) == 0
+
+    with pytest.raises(gate.EvidenceError, match="append_to_approval_option_mismatch"):
+        d12.main([
+            "build-attest", "--attest-input", str(att_p), "--append-to", str(receipt_p),
+            "--approval-option", "不同的選項 (Recommended)",
+            "--policy", str(policy_p), "--out", str(receipt_p),
+        ])
+
+
+def test_card_901_confirm_enforces_options_answer_and_pre_merge(tmp_path, capsys):
+    argv, receipt_p, policy_p, _, _, change_day, prev_day = _run_build(tmp_path, _day_pairs(), tag="conf_checks")
+    assert d12.main(argv) == 0
+    built = json.loads(receipt_p.read_text())
+    q_p = tmp_path / "q.txt"
+    q_p.write_text(f"Approve? receipt_sha256={built['receipt_sha256']}\n")
+    opts_ok = tmp_path / "opts_ok.json"
+    opts_ok.write_text(json.dumps(AQ_OPTIONS))
+    rel_ok = tmp_path / "rel_ok.json"
+    rel_ok.write_text(json.dumps({
+        "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
+        "manifest_commit": MAIN_SHA, "authorization": "manifest note unrelated to aq_answer",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
+    }))
+
+    # Missing --aq-options-file -> argparse SystemExit.
+    with pytest.raises(SystemExit):
+        d12.main([
+            "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_p),
+            "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
+            "--aq-ref", "output/aq.md", "--release-row", str(rel_ok),
+            "--policy", str(policy_p), "--out", str(tmp_path / "no_opts.json"),
+        ])
+
+    # Wrong answer (other option) -> exit 1, no output written.
+    out_wrong = tmp_path / "wrong.json"
+    assert d12.main([
+        "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_p),
+        "--aq-options-file", str(opts_ok),
+        "--aq-answer", "暫緩，不上車", "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_ok),
+        "--policy", str(policy_p), "--out", str(out_wrong),
+    ]) == 1
+    assert "answer_not_approval" in capsys.readouterr().err
+    assert not out_wrong.exists()
+
+    # Invalid options (only 1 option) -> exit 1, no output written.
+    opts_one = tmp_path / "opts_one.json"
+    opts_one.write_text(json.dumps([APPROVAL_OPTION]))
+    out_one = tmp_path / "one.json"
+    assert d12.main([
+        "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_p),
+        "--aq-options-file", str(opts_one),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_ok),
+        "--policy", str(policy_p), "--out", str(out_one),
+    ]) == 1
+    assert "options_invalid" in capsys.readouterr().err
+    assert not out_one.exists()
+
+    # Post-merge answer -> exit 1, no output written.
+    out_late = tmp_path / "late.json"
+    assert d12.main([
+        "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_p),
+        "--aq-options-file", str(opts_ok),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T17:00:01+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_ok),
+        "--policy", str(policy_p), "--out", str(out_late),
+    ]) == 1
+    assert "not_before_merge" in capsys.readouterr().err
+    assert not out_late.exists()
+
+    # Missing merged_at in release row -> exit 1, no output written.
+    rel_no_merge = tmp_path / "rel_no_merge.json"
+    rel_no_merge.write_text(json.dumps({
+        "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
+        "manifest_commit": MAIN_SHA, "authorization": "manifest note",
+    }))
+    out_no_merge = tmp_path / "no_merge.json"
+    assert d12.main([
+        "confirm", "--receipt", str(receipt_p), "--aq-question-file", str(q_p),
+        "--aq-options-file", str(opts_ok),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_no_merge),
+        "--policy", str(policy_p), "--out", str(out_no_merge),
+    ]) == 1
+    assert "not_before_merge" in capsys.readouterr().err
+    assert not out_no_merge.exists()
+
+
+@pytest.mark.parametrize("na_reason", ["not_applicable:arm_absent_in_new_set", "l3_mismatch"])
+def test_card_901_s2_6_earlier_policy_na_day_null_repro_with_plan_passes(tmp_path, na_reason):
+    """SPEC §2 item 6: earlier-policy NA day with reproduction_error=null and status=plan passes."""
+    dp = _day_pairs_with_na(
+        na_reason,
+        from_reproduction={"status": "plan", "error": None, "reproduction_error": None},
+        run_from_reproduction={"within_threshold": True, "max_error": 0.0, "threshold": 1e-5},
+    )
+    dp["days"][3]["stored_policy_identity"] = "alloc-v0"
+    argv, out_p, policy_p, from_dec, to_dec, change_day, prev_day = _run_build(
+        tmp_path, dp, tag=f"s2_6_ok_{na_reason.replace(':', '_')}"
+    )
+    assert d12.main(argv) == 0
+    built = json.loads(out_p.read_text())
+    expected_status = na_reason if na_reason.startswith("not_applicable:") else f"not_applicable:{na_reason}"
+    assert built["receipt"]["replays"][0]["days"][3] == {"signal_date": "2026-11-19", "status": expected_status}
+
+    # Confirm and verify end-to-end G1 bridge passes.
+    sub = out_p.parent
+    q_p = sub / "q.txt"
+    q_p.write_text(f"Approve? receipt_sha256={built['receipt_sha256']}\n")
+    opts_p = sub / "opts.json"
+    opts_p.write_text(json.dumps(AQ_OPTIONS))
+    rel_row = {
+        "effective_from": change_day, "grant_key": "g2", "execution_owner_version": "owner-v1",
+        "manifest_commit": MAIN_SHA, "authorization": "manifest note",
+        "merged_at": f"{prev_day}T17:00:00+08:00",
+    }
+    rel_p = sub / "rel.json"
+    rel_p.write_text(json.dumps(rel_row))
+    entry_p = sub / "entry.json"
+    assert d12.main([
+        "confirm", "--receipt", str(out_p), "--aq-question-file", str(q_p),
+        "--aq-options-file", str(opts_p),
+        "--aq-answer", APPROVAL_OPTION, "--answered-at", f"{prev_day}T16:20:00+08:00",
+        "--aq-ref", "output/aq.md", "--release-row", str(rel_p),
+        "--policy", str(policy_p), "--out", str(entry_p),
+    ]) == 0
+    from_full = {"grant_key": "g1", **from_dec}
+    to_full = {"grant_key": "g2", **to_dec}
+    rel_start = {
+        "effective_from": START, "grant_key": "g1", "execution_owner_version": "owner-v1",
+        "manifest_commit": FROM_SHA, "authorization": "Wei start",
+        "merged_at": "2026-11-08T17:00:00+08:00",
+    }
+    ev = _full_evidence(from_full, to_full, change_day, [rel_start, rel_row], json.loads(entry_p.read_text()))
+    assert gate.evaluate(POLICY, ev, NOW, gate.sha256_of(POLICY))["overall"] == "PASS"
+
+
+@pytest.mark.parametrize("bad_status", ["refused", "error", None, ""])
+def test_card_901_s2_6_earlier_policy_na_day_null_repro_non_plan_fails(tmp_path, bad_status):
+    """SPEC §2 item 6: earlier-policy NA day with null reproduction_error still requires status=plan."""
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": bad_status, "reproduction_error": None},
+    )
+    dp["days"][3]["stored_policy_identity"] = "alloc-v0"
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"s2_6_non_plan_{bad_status}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_refused"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+@pytest.mark.parametrize("bad_pid", ["alloc-v1", None, "", "   ", KeyError])
+def test_card_901_s2_6_from_or_missing_policy_na_day_null_repro_fails(tmp_path, bad_pid):
+    """SPEC §2 item 6: from-policy (or missing/blank stored_policy_identity) NA day with null error fails."""
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": None},
+    )
+    if bad_pid is KeyError:
+        dp["days"][3].pop("stored_policy_identity")
+    else:
+        dp["days"][3]["stored_policy_identity"] = bad_pid
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"s2_6_pid_{type(bad_pid).__name__}_{bad_pid}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv)
+    assert not out_p.exists()
+
+
+@pytest.mark.parametrize("bad_err", [0.0526, 1.1e-5, -1e-7, "0.0", True])
+def test_card_901_s2_6_earlier_policy_na_day_invalid_or_over_threshold_err_still_fails(tmp_path, bad_err):
+    dp = _day_pairs_with_na(
+        "not_applicable:arm_absent_in_new_set",
+        from_reproduction={"status": "plan", "reproduction_error": bad_err},
+    )
+    dp["days"][3]["stored_policy_identity"] = "alloc-v0"
+    argv, out_p, *_ = _run_build(tmp_path, dp, tag=f"s2_6_baderr_{type(bad_err).__name__}_{bad_err}")
+    with pytest.raises(gate.EvidenceError, match="na_reproduction_over_threshold"):
+        d12.main(argv)
+    assert not out_p.exists()

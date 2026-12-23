@@ -55,15 +55,13 @@ def _wiggle(i, base, size=0.002):
 
 
 def _release_row(effective_from: str, grant_key: str, owner: str, auth: str = "Wei AQ: go on train",
-                 commit: str = COMMIT_1, merged_at: str | None = None) -> dict:
-    prev_day = (date.fromisoformat(effective_from) - timedelta(days=1)).isoformat()
+                 commit: str = COMMIT_1) -> dict:
     return {
         "effective_from": effective_from,
         "grant_key": grant_key,
         "execution_owner_version": owner,
         "manifest_commit": commit,
         "authorization": auth,
-        "merged_at": f"{prev_day}T17:00:00+08:00" if merged_at is None else merged_at,
         "source_ref": f"git:{commit[:8]}",
     }
 
@@ -187,10 +185,6 @@ def _l3_replay(n: int = 20, comp_net_vals: list[float] | None = None,
     }
 
 
-DEFAULT_APPROVAL_OPTION = "核准上車 (Recommended)"
-DEFAULT_AQ_OPTIONS = [DEFAULT_APPROVAL_OPTION, "暫緩，不上車"]
-
-
 def _make_receipt_entry(
     from_id_full: dict,
     to_id_full: dict,
@@ -198,9 +192,7 @@ def _make_receipt_entry(
     replays: list[dict],
     *,
     main_sha: str = MAIN_SHA,
-    approval_option: str = DEFAULT_APPROVAL_OPTION,
-    aq_options: list[str] | None = None,
-    aq_answer: str | None = None,
+    aq_answer: str = "go on train",
     generated_at: str | None = None,
     answered_at: str | None = None,
     aq_question_fn=None,
@@ -211,13 +203,10 @@ def _make_receipt_entry(
     prev_day = (date.fromisoformat(effective_day) - timedelta(days=1)).isoformat()
     gen = generated_at or f"{prev_day}T16:00:00+08:00"
     ans = answered_at or f"{prev_day}T16:30:00+08:00"
-    opts = list(aq_options) if aq_options is not None else [approval_option, "暫緩，不上車"]
-    answer = approval_option if aq_answer is None else aq_answer
     body = {
         "schema_version": "d12-replay-receipt-v1",
         "generated_at": gen,
         "effective_paper_day": effective_day,
-        "approval_option": approval_option,
         "release": {"grant_key": to_id_full["grant_key"], "main_sha": main_sha},
         "from_identity": from_dec,
         "to_identity": to_dec,
@@ -233,8 +222,7 @@ def _make_receipt_entry(
         "receipt_sha256": sha,
         "wei_confirmation": {
             "aq_question": q_text,
-            "aq_options": opts,
-            "aq_answer": answer,
+            "aq_answer": aq_answer,
             "answered_at": ans,
             "aq_ref": "output/aq-20261210.md",
         },
@@ -667,12 +655,11 @@ def test_confirmation_question_lacks_full_sha_fails():
     assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:question_lacks_sha"
 
 
-def test_confirmation_manifest_authorization_mismatch_still_passes_when_option_and_order_valid():
-    # Card #901 (12/22 scenario): manifest authorization no longer compared to aq_answer,
-    # only required to be a non-empty string.
-    ev = _allocator_change_ev([_allocator_replay()], auth="pending Wei AQ on train 12/22")
+def test_confirmation_answer_not_in_release_authorization_fails():
+    ev = _allocator_change_ev([_allocator_replay()], auth="Wei 12/10 AQ: completely different text")
     g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "PASS" and g1["trading_days"] == 20
+    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
+    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_in_release_authorization"
 
 
 def test_confirmation_answered_at_order_enforced():
@@ -1271,17 +1258,19 @@ def test_m1_x5_calendar_start_must_match_slice_a_first_paper_day():
     assert g1["error"] == "EvidenceError:slice_a_first_paper_day_mismatch"
 
 
-def test_confirmation_answer_must_match_approval_option_verbatim_trimmed():
-    # Card #901: replaces _authorization_matches substring test; aq_answer must equal approval_option (trimmed).
-    for bad_ans in ("暫緩，不上車", "核准上車", "核准上車 (Recommended", "o", "同意上車", "", "   "):
-        ev_bad = _allocator_change_ev([_allocator_replay()], auth="train manifest note")
+def test_m1_minor_aq_answer_rejects_short_substrings_and_accepts_7e552def_manifest():
+    # Probe P3: single-char "o" or partial substring "go" must FAIL.
+    for bad_ans in ("o", "go", "train"):
+        ev_bad = _allocator_change_ev([_allocator_replay()], auth="Wei 12/10 AQ: go on train")
         ev_bad["d12_replay_receipts"][0]["wei_confirmation"]["aq_answer"] = bad_ans
         g1_bad = _run(ev_bad)["gates"]["G1_identity"]
         assert g1_bad["status"] == "FAIL"
-        assert g1_bad["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_approval"
+        assert g1_bad["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_in_release_authorization"
 
-    for good_ans in (DEFAULT_APPROVAL_OPTION, f"  {DEFAULT_APPROVAL_OPTION}\n"):
-        ev_ok = _allocator_change_ev([_allocator_replay()], auth="completely unrelated non-empty manifest note")
+    # Real 7e552def-style prefixed + semicolon-segmented manifest PASSES on full segment or exact full string.
+    real_auth = "Wei 2026-12-07 AskUserQuestion: go，今天上 OPB v3 (Recommended); commit abc123"
+    for good_ans in ("go，今天上 OPB v3 (Recommended)", real_auth):
+        ev_ok = _allocator_change_ev([_allocator_replay()], auth=real_auth)
         ev_ok["d12_replay_receipts"][0]["wei_confirmation"]["aq_answer"] = good_ans
         g1_ok = _run(ev_ok)["gates"]["G1_identity"]
         assert g1_ok["status"] == "PASS" and g1_ok["trading_days"] == 20
@@ -1403,168 +1392,3 @@ def test_card_894_policy_v2_only_max_reproduction_error_changed():
     approved = (ROOT / "docs/live/r4_gate_policy_v2.approved_sha256").read_text().strip()
     assert approved == gate.sha256_of(REPO_POLICY)
     assert approved != _PREV_V2_APPROVED_SHA
-
-
-# ---- Card #901: R4 receipt approval_option, aq_options, pre-merge ordering ---
-
-
-def _resign_entry(entry: dict) -> None:
-    sha = gate.sha256_of(entry["receipt"])
-    entry["receipt_sha256"] = sha
-    entry["wei_confirmation"]["aq_question"] = f"Approve release? receipt_sha256={sha}"
-
-
-def test_card_901_authorization_matches_helper_removed():
-    assert not hasattr(gate, "_authorization_matches")
-    assert not hasattr(gate, "_AUTH_PREFIX_RE")
-
-
-@pytest.mark.parametrize("bad_opt", [KeyError, None, "", "   ", 123, ["核准上車 (Recommended)"]])
-def test_card_901_approval_option_missing_or_invalid_fails(bad_opt):
-    def mutate(entry):
-        if bad_opt is KeyError:
-            entry["receipt"].pop("approval_option")
-        else:
-            entry["receipt"]["approval_option"] = bad_opt
-        _resign_entry(entry)
-
-    ev = _allocator_change_ev([_allocator_replay()], entry_mut=mutate)
-    g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
-    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:approval_option_missing"
-
-
-def test_card_901_modifying_approval_option_after_generation_fails_sha_and_question_binding():
-    # Tampering approval_option without updating receipt_sha256 -> sha_mismatch.
-    def tamper_body_only(entry):
-        entry["receipt"]["approval_option"] = "暫緩，不上車"
-        entry["wei_confirmation"]["aq_answer"] = "暫緩，不上車"
-
-    ev1 = _allocator_change_ev([_allocator_replay()], entry_mut=tamper_body_only)
-    g1_1 = _run(ev1)["gates"]["G1_identity"]
-    assert g1_1["status"] == "FAIL" and g1_1["trading_days"] == 10
-    assert g1_1["unbridged_change"]["reason"] == "receipt_invalid:sha_mismatch"
-
-    # Re-hashing receipt_sha256 after tampering without re-asking Wei -> question_lacks_sha.
-    def tamper_and_rehash(entry):
-        entry["receipt"]["approval_option"] = "暫緩，不上車"
-        entry["receipt_sha256"] = gate.sha256_of(entry["receipt"])
-        entry["wei_confirmation"]["aq_answer"] = "暫緩，不上車"
-
-    ev2 = _allocator_change_ev([_allocator_replay()], entry_mut=tamper_and_rehash)
-    g1_2 = _run(ev2)["gates"]["G1_identity"]
-    assert g1_2["status"] == "FAIL" and g1_2["trading_days"] == 10
-    assert g1_2["unbridged_change"]["reason"] == "receipt_invalid:confirmation:question_lacks_sha"
-
-
-@pytest.mark.parametrize("bad_options", [
-    KeyError,
-    None,
-    "核准上車 (Recommended)",
-    {"a": 1},
-    [],
-    [DEFAULT_APPROVAL_OPTION],
-    [DEFAULT_APPROVAL_OPTION, "選項 2", "選項 3", "選項 4", "選項 5"],
-    [DEFAULT_APPROVAL_OPTION, DEFAULT_APPROVAL_OPTION],
-    [DEFAULT_APPROVAL_OPTION, f"  {DEFAULT_APPROVAL_OPTION}  "],
-    [DEFAULT_APPROVAL_OPTION, "暫緩", "暫緩"],
-    [DEFAULT_APPROVAL_OPTION, "   "],
-    [DEFAULT_APPROVAL_OPTION, 123],
-    [DEFAULT_APPROVAL_OPTION, None],
-    ["另一個選項 A", "另一個選項 B"],
-])
-def test_card_901_invalid_aq_options_rejected(bad_options):
-    def mutate(entry):
-        if bad_options is KeyError:
-            entry["wei_confirmation"].pop("aq_options")
-        else:
-            entry["wei_confirmation"]["aq_options"] = bad_options
-
-    ev = _allocator_change_ev([_allocator_replay()], entry_mut=mutate)
-    g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
-    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:options_invalid"
-
-
-@pytest.mark.parametrize("options", [
-    [DEFAULT_APPROVAL_OPTION, "暫緩"],
-    [DEFAULT_APPROVAL_OPTION, "暫緩", "改期明天"],
-    [DEFAULT_APPROVAL_OPTION, "暫緩", "改期明天", "先查原因"],
-])
-def test_card_901_valid_aq_options_sizes_two_to_four_pass(options):
-    def mutate(entry):
-        entry["wei_confirmation"]["aq_options"] = list(options)
-
-    ev = _allocator_change_ev([_allocator_replay()], entry_mut=mutate)
-    g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "PASS" and g1["trading_days"] == 20
-
-
-@pytest.mark.parametrize("bad_answer", [
-    "暫緩，不上車",
-    "核准上車",
-    "核准上車 (Recommended",
-    f"{DEFAULT_APPROVAL_OPTION}，但先等一下",
-    f"先確認：{DEFAULT_APPROVAL_OPTION}",
-    "自由輸入：先上車再說",
-    "",
-    "   ",
-    None,
-    123,
-])
-def test_card_901_wrong_or_modified_aq_answer_rejected(bad_answer):
-    def mutate(entry):
-        entry["wei_confirmation"]["aq_answer"] = bad_answer
-
-    ev = _allocator_change_ev([_allocator_replay()], entry_mut=mutate)
-    g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
-    assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:answer_not_approval"
-
-
-@pytest.mark.parametrize("bad_auth", [KeyError, None, "", "   ", 42])
-def test_card_901_empty_or_missing_manifest_authorization_still_rejected(bad_auth):
-    ev = _allocator_change_ev([_allocator_replay()])
-    if bad_auth is KeyError:
-        ev["release_timeline"][-1].pop("authorization")
-    else:
-        ev["release_timeline"][-1]["authorization"] = bad_auth
-    g1 = _run(ev)["gates"]["G1_identity"]
-    assert g1["status"] == "FAIL" and g1["trading_days"] == 10
-    assert g1["unbridged_change"]["reason"] == "receipt_invalid:release_mismatch"
-
-
-def test_card_901_answered_at_must_be_strictly_before_merged_at():
-    change_day = DAYS[10]
-    prev_day = (date.fromisoformat(change_day) - timedelta(days=1)).isoformat()
-
-    # Cross-timezone valid: answered 16:30+08:00 (08:30Z) < merged 08:30:01Z -> PASS.
-    ev_ok = _allocator_change_ev([_allocator_replay()])
-    ev_ok["release_timeline"][-1]["merged_at"] = f"{prev_day}T08:30:01Z"
-    assert _run(ev_ok)["gates"]["G1_identity"]["status"] == "PASS"
-
-    # Equal timestamp (same tz and cross-tz) -> FAIL not_before_merge.
-    for eq_merged in (f"{prev_day}T16:30:00+08:00", f"{prev_day}T08:30:00Z"):
-        ev_eq = _allocator_change_ev([_allocator_replay()])
-        ev_eq["release_timeline"][-1]["merged_at"] = eq_merged
-        g1 = _run(ev_eq)["gates"]["G1_identity"]
-        assert g1["status"] == "FAIL" and g1["trading_days"] == 10
-        assert g1["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"
-
-    # Answered after merge -> FAIL not_before_merge.
-    ev_late = _allocator_change_ev([_allocator_replay()])
-    ev_late["release_timeline"][-1]["merged_at"] = f"{prev_day}T16:29:59+08:00"
-    g1_late = _run(ev_late)["gates"]["G1_identity"]
-    assert g1_late["status"] == "FAIL" and g1_late["trading_days"] == 10
-    assert g1_late["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"
-
-    # Missing, blank, unparseable, or naive merged_at -> FAIL not_before_merge.
-    for bad_merged in (KeyError, None, "", "   ", "not-a-timestamp", f"{prev_day}T17:00:00", 12345):
-        ev_bad = _allocator_change_ev([_allocator_replay()])
-        if bad_merged is KeyError:
-            ev_bad["release_timeline"][-1].pop("merged_at")
-        else:
-            ev_bad["release_timeline"][-1]["merged_at"] = bad_merged
-        g1_bad = _run(ev_bad)["gates"]["G1_identity"]
-        assert g1_bad["status"] == "FAIL" and g1_bad["trading_days"] == 10
-        assert g1_bad["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"

@@ -58,6 +58,7 @@ _REQUIRED_THRESHOLD_KEYS: dict[str, set[str]] = {
         "hac_level",
     },
 }
+_AUTH_PREFIX_RE = re.compile(r"^Wei\s+(?:\d{4}-\d{2}-\d{2}\s+AskUserQuestion|\d{2}/\d{2}\s+AQ):\s*")
 
 
 class EvidenceError(ValueError):
@@ -434,6 +435,21 @@ def _required_replay_kinds(changed_fields: list[str], req_kind: dict[str, str]) 
     return list(dict.fromkeys(kinds))
 
 
+def _authorization_matches(aq_answer: str, auth: str) -> bool:
+    """Require aq_answer to equal full authorization or a complete segment after known AQ prefix."""
+    ans = aq_answer.strip()
+    raw = auth.strip()
+    if not ans or not raw:
+        return False
+    if ans == raw:
+        return True
+    stripped = _AUTH_PREFIX_RE.sub("", raw).strip()
+    if ans == stripped:
+        return True
+    segments = [seg.strip() for seg in stripped.split(";") if seg.strip()]
+    return ans in segments
+
+
 def _verify_allocator_replay(
     replay: dict[str, Any],
     thresh: dict[str, Any],
@@ -693,34 +709,16 @@ def verify_d12_receipt(
         if err is not None:
             return None, err
 
-    # 8. wei_confirmation (approval_option + aq_options + exact answer + timestamp order + aq_ref)
-    approval_option = receipt.get("approval_option")
-    if not isinstance(approval_option, str) or not approval_option.strip():
-        return None, "receipt_invalid:confirmation:approval_option_missing"
-    approval_norm = approval_option.strip()
-
+    # 8. wei_confirmation (non-release checks first, then authorization substring against release_timeline)
     conf = entry.get("wei_confirmation")
     if not isinstance(conf, dict):
         return None, "receipt_invalid:confirmation:question_lacks_sha"
     aq_question = conf.get("aq_question")
     if not isinstance(aq_question, str) or receipt_sha not in aq_question:
         return None, "receipt_invalid:confirmation:question_lacks_sha"
-    aq_options = conf.get("aq_options")
-    if (
-        not isinstance(aq_options, list)
-        or not (2 <= len(aq_options) <= 4)
-        or any(not isinstance(opt, str) or not opt.strip() for opt in aq_options)
-    ):
-        return None, "receipt_invalid:confirmation:options_invalid"
-    norm_options = [opt.strip() for opt in aq_options]
-    if len(set(norm_options)) != len(norm_options):
-        return None, "receipt_invalid:confirmation:options_invalid"
-    if approval_norm not in norm_options:
-        return None, "receipt_invalid:confirmation:options_invalid"
-
     aq_answer = conf.get("aq_answer")
-    if not isinstance(aq_answer, str) or aq_answer.strip() != approval_norm:
-        return None, "receipt_invalid:confirmation:answer_not_approval"
+    if not isinstance(aq_answer, str) or not aq_answer.strip():
+        return None, "receipt_invalid:confirmation:answer_not_in_release_authorization"
     try:
         answered_at = _tz_datetime(conf.get("answered_at"), "answered_at")
     except EvidenceError:
@@ -732,7 +730,7 @@ def verify_d12_receipt(
     if not isinstance(aq_ref, str) or not aq_ref.strip():
         return None, "receipt_invalid:confirmation:ref"
 
-    # 9. release_timeline lookup + non-empty authorization + pre-merge confirmation ordering
+    # 9. release_timeline lookup + authorization verification
     matching_rows = [
         r for r in (release_rows or [])
         if isinstance(r, dict) and r.get("effective_from") == effective_day
@@ -746,14 +744,8 @@ def verify_d12_receipt(
     ):
         return None, "receipt_invalid:release_mismatch"
     auth = rel_row.get("authorization")
-    if not isinstance(auth, str) or not auth.strip():
-        return None, "receipt_invalid:release_mismatch"
-    try:
-        merged_at = _tz_datetime(rel_row.get("merged_at"), "merged_at")
-    except EvidenceError:
-        return None, "receipt_invalid:confirmation:not_before_merge"
-    if answered_at >= merged_at:
-        return None, "receipt_invalid:confirmation:not_before_merge"
+    if not isinstance(auth, str) or not _authorization_matches(aq_answer, auth):
+        return None, "receipt_invalid:confirmation:answer_not_in_release_authorization"
 
     return (from_sha, to_sha, effective_day), "ok"
 

@@ -484,10 +484,14 @@ class TestDualCuMeterAndRunJsonFreeze:
                 write_or_verify_run_json(tmp_path, drifted)
 
     def test_stage_override_cannot_exceed_spec_cap_and_monthly_pool_caps_enforced(self, tmp_path: Path) -> None:
-        # S2 / SPEC §9: override may tighten a stage cap, but NEVER exceed SPEC §5.4 cap.
+        # S2 / SPEC §9 / Card #915: override may tighten a stage cap, but NEVER exceed SPEC §5.4 cap.
         assert resolve_stage_cu_cap("monthly_oof", override_cap=80.0) == 80.0
+        assert resolve_stage_cu_cap("shadow_b", override_cap=150.0) == 150.0
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
-            resolve_stage_cu_cap("shadow_b", override_cap=101.0)
+            resolve_stage_cu_cap("shadow_b", override_cap=151.0)
+        assert resolve_stage_cu_cap("rerun_reserve", override_cap=97.0) == 97.0
+        with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
+            resolve_stage_cu_cap("rerun_reserve", override_cap=98.0)
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
             resolve_stage_cu_cap("monthly_oof", override_cap=151.0)
 

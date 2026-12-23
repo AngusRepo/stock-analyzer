@@ -89,13 +89,14 @@ const board742RetiredRoots = [
 assert(board742RetiredRoots.every(id => manifest.deleteJobIds.includes(id)), 'board#742 retired roots must be explicit deletion targets')
 assert(!manifest.jobs.some(job => board742RetiredRoots.includes(job.id)), 'board#742 retired roots must not be scheduled')
 // 68 roots (2026-12-18, board#617): + mops-openapi-archive (daily TW 00:40 write-once GCS archive of MOPS OpenAPI + trading-day mopsfin dividend CSVs).
-assert(schedulerManifestJobs().length - recoveryJobs.length === 67, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
-assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 51, 'logical inventory excludes retired strategy NAV and other retired jobs')
-assert(summary.physicalRoots === 68, 'summary physical root count mismatch')
-assert(summary.uniqueLogicalTasks === 52 && summary.accountedLogicalTasks === 52, 'logical task accounting must be 52/52')
-assert(summary.reviewedDependencies === 37, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, finlab-revenue-monthly and finlab-fundamental-quarterly and exclude retired jobs')
+// 69 roots (2026-12-22, board#843): + r33-auto-promotion (weekday TW 20:30 PAUSED R33 automated cohort promotion + H0/H1/H2 health checks + rollback).
+assert(schedulerManifestJobs().length - recoveryJobs.length === 68, 'physical roots exclude retired strategy NAV collectors and other retired jobs')
+assert(manifestTasks.filter(task => task !== 'premarket-evidence-watchdog').length === 52, 'logical inventory excludes retired strategy NAV and other retired jobs')
+assert(summary.physicalRoots === 69, 'summary physical root count mismatch')
+assert(summary.uniqueLogicalTasks === 53 && summary.accountedLogicalTasks === 53, 'logical task accounting must be 53/53')
+assert(summary.reviewedDependencies === 38, 'reviewed dependencies include the post-close dispatcher, kv-config-drift, paper-or-range-audit, finlab-taxonomy-refresh, corporate-history-weekly, mops-openapi-archive, finlab-revenue-monthly, finlab-fundamental-quarterly and r33-auto-promotion and exclude retired jobs')
 assert(summary.unmappedDependencies === 15 && summary.unmappedTasks.length === 15, 'unreviewed non-daily dependency debt must remain fail-visible (S12 calibration retired 2026-12-02; meta/linucb replay retired 2026-12-17)')
-assert(summary.pausedPhysicalRoots === 11, '17 prior paused roots minus 4 retired with Wei go on 2026-12-17 (board#742: decision-log-backlog, active8-oof-weekly, adaptive-meta-policy-replay, linucb-multiplier-replay), minus the decision-log (board#496) and predictions (board#23) drains enabled 2026-12-20/21')
+assert(summary.pausedPhysicalRoots === 12, '11 prior paused roots plus r33-auto-promotion (board#843, created PAUSED until rehearsal and Wei go)')
 assert(summary.internalLogicalSteps === 23, 'internal logical step accounting must preserve caller total')
 
 const paused = manifest.jobs.filter((job) => 'desiredState' in job && job.desiredState === 'PAUSED')
@@ -105,6 +106,7 @@ assert(
     'audit-json-retention-core',
     'audit-json-retention-paper-pending',
     'monthly-optuna',
+    'r33-auto-promotion',
     'retention-hot-window-drain-learning-hot',
     'retention-hot-window-drain-market-short',
     'retention-hot-window-drain-ops-funnel',

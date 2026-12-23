@@ -3,6 +3,7 @@ import {
   runModelIcFullCheck,
   runWeeklyAudit,
   runActive8OofLifecycle,
+  runR33AutoPromotion,
   runPaperActivePostmarketPromotion,
   runFinLabV4Backfill,
   runFinLabTaxonomyRefresh,
@@ -94,6 +95,25 @@ export function buildAdminGcpTriggerTaskMap(
     },
     'active8-oof-weekly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'weekly', schedulerContext),
     'active8-oof-monthly': () => runActive8OofLifecycle(c.env, requestedRunDate(), 'monthly', schedulerContext),
+    'r33-auto-promotion': async () => {
+      const assumeLiveCohort = c.req.query('assume_live_cohort')?.trim() || undefined
+      const rehearsalCohortId = c.req.query('rehearsal_cohort_id')?.trim() || undefined
+      const rehearsal = (assumeLiveCohort || rehearsalCohortId)
+        ? {
+            ...(assumeLiveCohort ? { assume_live_cohort: assumeLiveCohort } : {}),
+            ...(rehearsalCohortId ? { cohort_id: rehearsalCohortId } : {}),
+          }
+        : undefined
+      return runR33AutoPromotion(
+        c.env,
+        requestedRunDate(),
+        {
+          schedulerTicketId: schedulerContext.schedulerTicketId,
+          schedulerRunId: schedulerContext.schedulerRunId,
+          ...(rehearsal ? { rehearsal } : {}),
+        },
+      )
+    },
     'meta-learning-shadow': async () => {
       const runDate = requestedRunDate() || twToday()
       const runId = `meta-learning-shadow-${runDate}-${Date.now()}`

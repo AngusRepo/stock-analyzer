@@ -4279,6 +4279,12 @@ export async function processUpdateBatch(
     return
   }
 
+  if (msg.type === 'r33_auto_promotion_timeout_check') {
+    const { checkR33AutoPromotionCallbackTimeout } = await import('./controllerDailyWorkflows')
+    await checkR33AutoPromotionCallbackTimeout(env, msg)
+    return
+  }
+
   if (msg.type === 'active8_oof_continuation') {
     const cadence = msg.oofCadence === 'daily'
       ? 'daily'

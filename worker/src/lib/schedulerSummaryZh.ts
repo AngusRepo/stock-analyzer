@@ -1052,7 +1052,7 @@ const TASK_ZH: Record<string, string> = {
   'r2-retention-sweep': 'R2 保留期清理', 'orphan-reachability-gc': '孤兒資料回收', 'twse-holiday-sync': '假日 KV 同步', 'mops-openapi-archive': '官方重訊與股利每日存檔',
   'legacy-strategy-evidence-migration': '舊策略證據搬遷', 'storage-integrity-audit': '儲存完整性稽核', 'storage-health-check': '儲存健康檢查',
   'weekly-backtest': '每週回測', 'corporate-history-weekly': '每週公司行為快照匯出', 'weekly-optuna': '每週 Optuna', 'sector-leaders': '產業龍頭', 'adaptive-meta-policy-replay': '自適應元策略回放',
-  'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF',
+  'linucb-multiplier-replay': 'LinUCB 乘數回放', 'active8-oof-weekly': 'Active-8 每週 OOF', 'active8-oof-monthly': 'Active-8 每月 OOF', 'r33-auto-promotion': 'R33 自動升降',
   'active8-oof-daily': 'Active-8 每日證據', 'monthly-strategy-mining': '每月策略挖掘', 'monthly-optuna': '每月 Optuna',
   'weekly-drift-retrain': '每週漂移重訓', 'weekly-cleanup': '每週清理', 'weekly-audit': '週稽核', 'alpha-quality': 'Alpha 品質檢查',
   's12-smcvwap-calibration': 'S12 SMC/VWAP 校準', 'model-ic-full-check': '模型 IC 全面檢查',
@@ -2074,6 +2074,35 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     if (twse || tpex) {
       return `官方重訊存檔完成（上市 ${twse ?? '-'}、上櫃 ${tpex ?? '-'}）`
     }
+    return undefined
+  },
+
+  'r33-auto-promotion': (p) => {
+    const outcome = p.map.get('outcome')
+    const cohort = p.map.get('cohort')
+    const cohortLabel = cohort && cohort !== 'none' && !/[a-z][a-z0-9]*(?:_[a-z0-9]+)+/i.test(cohort)
+      ? `（梯次 ${cohort}）`
+      : ''
+    if (outcome === 'triggered') return 'R33 自動升降已派發背景執行，等待回報'
+    if (outcome === 'already_running') return 'R33 自動升降已有執行中的工作，略過重複觸發'
+    if (outcome === 'off') return 'R33 自動升降已關閉，未執行寫入'
+    if (outcome === 'verified') return `R33 自動升降健康檢查通過並完成驗證${cohortLabel}`
+    if (outcome === 'dry_run') return `R33 自動升降演練模式完成${cohortLabel}`
+    if (outcome === 'applied_unverified') return `R33 自動升降已套用，待下個交易日健康檢查${cohortLabel}`
+    if (outcome === 'applied') return `R33 自動升降已套用${cohortLabel}`
+    if (outcome === 'wait') return `R33 自動升降等待下個交易日再判${cohortLabel}`
+    if (outcome === 'noop' || outcome === 'no_op' || outcome === 'idle' || outcome === 'no_candidate' || outcome === 'up_to_date' || outcome === 'already_decided') {
+      return 'R33 自動升降無待處理的新梯次'
+    }
+    if (outcome === 'hold' || outcome === 'held') return `R33 自動升降暫緩切換（原因見明細）${cohortLabel}`
+    if (outcome === 'rollback' || outcome === 'rolled_back' || outcome === 'rolling_back') return `R33 自動升降已觸發自動回滾（原因見明細）${cohortLabel}`
+    if (outcome === 'rollback_failed' || outcome === 'critical') return `R33 自動升降緊急異常：回滾失敗（原因見明細）${cohortLabel}`
+    if (outcome === 'inconclusive') return `R33 自動升降健康檢查結果不明確，未回滾，下個交易日再判${cohortLabel}`
+    if (outcome === 'halted_by_kill_switch') return `R33 自動升降因緊急開關關閉而中止${cohortLabel}`
+    if (outcome === 'lock_lost') return `R33 自動升降失去互斥鎖，已中止（原因見明細）${cohortLabel}`
+    if (outcome === 'controller_timeout') return `R33 自動升降等待回報或控制器逾時（目前狀態見明細）${cohortLabel}`
+    if (outcome === 'controller_unreachable') return `R33 自動升降無法連線至控制器（原因見明細）${cohortLabel}`
+    if (p.map.get('status') === 'error') return `R33 自動升降執行異常（原因見明細）${cohortLabel}`
     return undefined
   },
 

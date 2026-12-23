@@ -25,10 +25,16 @@ export const GCP_DOMAIN_ORCHESTRATION_TASKS = [
   'active8-oof-daily',
   'active8-oof-weekly',
   'active8-oof-monthly',
+  'r33-auto-promotion',
 ] as const
 
 export {
   runArtifactAutoPromotion,
+  runR33AutoPromotion,
+  classifyR33AutoPromotionOutcome,
+  probeR33AutoPromotionStatus,
+  checkR33AutoPromotionCallbackTimeout,
+  R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS,
   runModelIcRollingRefresh,
   runModelIcFullCheck,
   runPaperActivePostmarketPromotion,

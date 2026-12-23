@@ -1,4 +1,5 @@
 import type { Bindings } from '../types'
+import { twToday } from './dateUtils'
 import { paperExecutionNow } from './paperExecutionScope'
 import { isTwHoliday, nextTwTradingDate } from './schedulerPolicy'
 import { reusableHmmState } from './hmmLifecycle'
@@ -573,4 +574,535 @@ export async function runPaperActivePostmarketPromotion(env: Bindings, runDate?:
     `evaluated=${Number(report.evaluated_count ?? 0)}`,
     `persisted candidates=${persisted.candidates} metrics=${persisted.dailyMetrics} audits=${persisted.auditEvents}`,
   ].join(' ')
+}
+
+export type R33AutoPromotionNotification = 'none' | 'alert' | 'critical'
+
+export const R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS = 45 * 60
+export const R33_AUTO_PROMO_DISPATCH_TIMEOUT_MS = 60_000
+export const R33_AUTO_PROMO_STATUS_TIMEOUT_MS = 15_000
+
+export interface R33AutoPromotionOutcome {
+  rawStatus: string
+  normalizedStatus: string
+  schedulerStatus: 'success' | 'skipped' | 'error'
+  notification: R33AutoPromotionNotification
+  cohortId: string | null
+  mode: string | null
+  reason: string | null
+  summary: string
+}
+
+export interface R33AutoPromotionRehearsal {
+  assume_live_cohort?: string
+  cohort_id?: string
+}
+
+export interface R33AutoPromotionOptions {
+  rehearsal?: R33AutoPromotionRehearsal
+  schedulerTicketId?: string
+  schedulerRunId?: string
+  dispatchTimeoutMs?: number
+  statusTimeoutMs?: number
+  callbackTimeoutSeconds?: number
+}
+
+export interface R33AutoPromotionStatusProbe {
+  ok: boolean
+  controllerStatus: string
+  cohortId: string | null
+  mode: string | null
+  reason: string | null
+}
+
+const R33_AUTO_PROMO_ASYNC_DISPATCH_STATUSES = new Set([
+  'triggered',
+  'dispatched',
+  'accepted',
+  'spawned',
+])
+
+const R33_AUTO_PROMO_NON_ALERT_SKIP_STATUSES = new Set([
+  'off',
+  'noop',
+  'no_op',
+  'idle',
+  'no_candidate',
+  'up_to_date',
+  'already_decided',
+  'already_running',
+])
+
+const R33_AUTO_PROMO_NON_ALERT_SUCCESS_STATUSES = new Set([
+  'verified',
+  'dry_run',
+  'applied_unverified',
+  'applied',
+])
+
+const R33_AUTO_PROMO_CRITICAL_STATUSES = new Set([
+  'rollback_failed',
+  'critical',
+])
+
+const R33_AUTO_PROMO_ALERT_STATUSES = new Set([
+  'hold',
+  'held',
+  'rollback',
+  'rolled_back',
+  'rolling_back',
+  'inconclusive',
+  'halted_by_kill_switch',
+  'lock_lost',
+  'drift',
+  'fail_attributable',
+  'error',
+  'failed',
+])
+
+const R33_AUTO_PROMO_TERMINAL_STATES = new Set(['success', 'error', 'blocked', 'skipped'])
+
+function safeR33Token(value: unknown, fallback = 'none'): string {
+  const cleaned = String(value ?? '').trim().replace(/[^A-Za-z0-9.:_-]/g, '_').slice(0, 80)
+  return cleaned || fallback
+}
+
+function safeNonAlertToken(value: unknown, fallback = 'none'): string {
+  const token = safeR33Token(value, fallback)
+  return classifySchedulerSummary(`r33-auto-promotion ${token}`) === 'success' ? token : 'redacted'
+}
+
+function extractR33Reason(data: Record<string, unknown>, rawStatus: string): string | null {
+  for (const key of ['hold_reason', 'rollback_reason', 'reason', 'error', 'detail']) {
+    const val = data[key]
+    if (typeof val === 'string' && val.trim()) return val.trim()
+  }
+  if (rawStatus.toLowerCase().startsWith('hold:') && rawStatus.length > 5) {
+    return rawStatus.slice(5).trim() || null
+  }
+  return null
+}
+
+function isControllerTimeoutError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const name = 'name' in error ? String((error as { name?: unknown }).name ?? '') : ''
+  if (name === 'TimeoutError' || name === 'AbortError') return true
+  const msg = error instanceof Error ? error.message : String(error)
+  return /\b(timed?\s*out|timeout|aborted)\b/i.test(msg)
+}
+
+/**
+ * Best-effort single read of controller `GET /r33/auto_promotion/status` used when dispatch or
+ * async callback times out (SPEC §14-7 / board#843 F1). Never throws.
+ */
+export async function probeR33AutoPromotionStatus(
+  env: Bindings,
+  timeoutMs = R33_AUTO_PROMO_STATUS_TIMEOUT_MS,
+): Promise<R33AutoPromotionStatusProbe> {
+  try {
+    const res = await controllerFetch(env, '/r33/auto_promotion/status', {
+      method: 'GET',
+      headers: opsCorrelationHeaders(),
+      timeoutMs,
+    })
+    if (!res.ok) {
+      return {
+        ok: false,
+        controllerStatus: `status_probe_http_${res.status}`,
+        cohortId: null,
+        mode: null,
+        reason: `status_http_${res.status}`,
+      }
+    }
+    const parsed = await res.json().catch(() => null)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        controllerStatus: 'status_probe_invalid_json',
+        cohortId: null,
+        mode: null,
+        reason: 'status_invalid_json',
+      }
+    }
+    const data = parsed as Record<string, unknown>
+    const record = data.record && typeof data.record === 'object' && !Array.isArray(data.record)
+      ? data.record as Record<string, unknown>
+      : null
+    const receipts = data.receipts && typeof data.receipts === 'object' && !Array.isArray(data.receipts)
+      ? data.receipts as Record<string, unknown>
+      : null
+    const rawStatus = [data.status, record?.status, receipts?.decision_status]
+      .find((value) => typeof value === 'string' && value.trim().length > 0) as string | undefined
+    const cohortId = [data.cohort_id, record?.cohort_id]
+      .find((value) => typeof value === 'string' && value.trim().length > 0) as string | undefined
+    const mode = typeof data.mode === 'string' && data.mode.trim() ? data.mode.trim() : null
+    const reason = (record && extractR33Reason(record, String(record.status ?? '')))
+      ?? extractR33Reason(data, rawStatus ?? '')
+    return {
+      ok: true,
+      controllerStatus: rawStatus ? rawStatus.trim() : 'idle',
+      cohortId: cohortId ? cohortId.trim() : null,
+      mode,
+      reason,
+    }
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    return {
+      ok: false,
+      controllerStatus: 'status_probe_unreachable',
+      cohortId: null,
+      mode: null,
+      reason: safeR33Token(msg, 'status_probe_failed'),
+    }
+  }
+}
+
+export function formatR33ControllerTimeoutSummary(input: {
+  asOf: string
+  runId: string
+  probe: R33AutoPromotionStatusProbe
+  fallbackReason: string
+}): string {
+  const safeCohort = safeR33Token(input.probe.cohortId, 'none')
+  const safeMode = safeR33Token(input.probe.mode, 'unknown')
+  const safeRunId = safeR33Token(input.runId, 'unknown')
+  const safeControllerStatus = safeR33Token(input.probe.controllerStatus, 'unknown')
+  const safeReason = safeR33Token(input.probe.reason ?? input.fallbackReason, input.fallbackReason)
+  return `r33-auto-promotion status=error outcome=controller_timeout cohort=${safeCohort} mode=${safeMode} as_of=${input.asOf} run_id=${safeRunId} controller_status=${safeControllerStatus} reason=${safeReason}`
+}
+
+/**
+ * Pure status classifier for controller R33 auto-promotion outcomes (SPEC §4, §5 P3 AP-7b, §14).
+ *
+ * - `verified` / `off` / `dry_run` / `applied_unverified` / `wait` / `noop` / `already_running`: no operator alert.
+ * - `hold` / `rollback` / `inconclusive` / `halted_by_kill_switch` / `lock_lost` / unknown: alert (`status=error`).
+ * - `rollback_failed` / `critical`: critical alert (`status=error severity=critical`, bypasses daily dedup).
+ */
+export function classifyR33AutoPromotionOutcome(
+  data: Record<string, unknown> | null | undefined,
+  asOf: string,
+): R33AutoPromotionOutcome {
+  const payload = data && typeof data === 'object' && !Array.isArray(data) ? data : {}
+  const rawStatus = typeof payload.status === 'string' ? payload.status.trim() : ''
+  const lower = rawStatus.toLowerCase()
+  const cohortId = typeof payload.cohort_id === 'string' && payload.cohort_id.trim()
+    ? payload.cohort_id.trim()
+    : null
+  const mode = typeof payload.mode === 'string' && payload.mode.trim()
+    ? payload.mode.trim()
+    : null
+  const reason = extractR33Reason(payload, rawStatus)
+  const isCriticalSeverity = String(payload.severity ?? '').trim().toLowerCase() === 'critical'
+
+  if (lower === 'wait') {
+    const safeCohort = safeNonAlertToken(cohortId, 'none')
+    const safeMode = safeNonAlertToken(mode, 'unknown')
+    const reasonPart = reason ? ` reason=${safeNonAlertToken(reason, 'unspecified')}` : ''
+    // Daily poll completed cleanly with no action yet; settle ticket as terminal `skipped`
+    // (sync HTTP tickets cannot transition `running -> queued`, which `status=waiting` maps to).
+    const summary = `status=skipped r33-auto-promotion outcome=wait cohort=${safeCohort} mode=${safeMode} as_of=${asOf}${reasonPart}`
+    return {
+      rawStatus,
+      normalizedStatus: 'wait',
+      schedulerStatus: 'skipped',
+      notification: 'none',
+      cohortId,
+      mode,
+      reason,
+      summary: classifySchedulerSummary(summary) === 'skipped'
+        ? summary
+        : `status=skipped r33-auto-promotion outcome=wait as_of=${asOf}`,
+    }
+  }
+
+  if (R33_AUTO_PROMO_NON_ALERT_SKIP_STATUSES.has(lower)) {
+    const safeOutcome = safeNonAlertToken(lower, 'off')
+    const safeMode = safeNonAlertToken(mode ?? (lower === 'off' ? 'off' : 'unknown'), 'off')
+    const reasonPart = reason ? ` reason=${safeNonAlertToken(reason, 'unspecified')}` : ''
+    const summary = `status=skipped r33-auto-promotion outcome=${safeOutcome} mode=${safeMode} as_of=${asOf}${reasonPart}`
+    return {
+      rawStatus,
+      normalizedStatus: lower,
+      schedulerStatus: 'skipped',
+      notification: 'none',
+      cohortId,
+      mode: mode ?? (lower === 'off' ? 'off' : null),
+      reason,
+      summary: classifySchedulerSummary(summary) === 'skipped'
+        ? summary
+        : `status=skipped r33-auto-promotion outcome=${safeOutcome} as_of=${asOf}`,
+    }
+  }
+
+  if (R33_AUTO_PROMO_NON_ALERT_SUCCESS_STATUSES.has(lower)) {
+    const safeOutcome = safeNonAlertToken(lower, 'verified')
+    const safeCohort = safeNonAlertToken(cohortId, 'none')
+    const safeMode = safeNonAlertToken(mode ?? (lower === 'dry_run' ? 'dry_run' : 'on'), 'on')
+    const summary = `r33-auto-promotion outcome=${safeOutcome} cohort=${safeCohort} mode=${safeMode} as_of=${asOf}`
+    return {
+      rawStatus,
+      normalizedStatus: lower,
+      schedulerStatus: 'success',
+      notification: 'none',
+      cohortId,
+      mode,
+      reason,
+      summary: classifySchedulerSummary(summary) === 'success'
+        ? summary
+        : `r33-auto-promotion outcome=${safeOutcome} as_of=${asOf}`,
+    }
+  }
+
+  const isHoldPrefix = lower.startsWith('hold:')
+  const normalizedStatus = isHoldPrefix
+    ? 'hold'
+    : R33_AUTO_PROMO_CRITICAL_STATUSES.has(lower) || R33_AUTO_PROMO_ALERT_STATUSES.has(lower)
+      ? lower
+      : 'unknown_status'
+  const notification: R33AutoPromotionNotification =
+    R33_AUTO_PROMO_CRITICAL_STATUSES.has(normalizedStatus) || isCriticalSeverity
+      ? 'critical'
+      : 'alert'
+  const safeOutcome = safeR33Token(normalizedStatus, 'unknown_status')
+  const safeCohort = safeR33Token(cohortId, 'none')
+  const safeMode = safeR33Token(mode, 'unknown')
+  const safeReason = safeR33Token(
+    reason ?? (normalizedStatus === 'unknown_status' ? (rawStatus || 'missing_status') : 'unspecified'),
+    'unspecified',
+  )
+  const severityPart = notification === 'critical' ? ' severity=critical' : ''
+  const summary = `r33-auto-promotion status=error${severityPart} outcome=${safeOutcome} cohort=${safeCohort} mode=${safeMode} as_of=${asOf} reason=${safeReason}`
+
+  return {
+    rawStatus,
+    normalizedStatus,
+    schedulerStatus: 'error',
+    notification,
+    cohortId,
+    mode,
+    reason,
+    summary,
+  }
+}
+
+/**
+ * Worker admin task `r33-auto-promotion` (Card #843 / SPEC §4, §5 P3 AP-7b, §14-1, §14-7, §14-8).
+ * Dispatches controller `POST /r33/auto_promotion/run` asynchronously (Cloud Run Job + 202 + run_id):
+ *
+ * - 202 (or async dispatch status) -> enqueues a 45-minute `r33_auto_promotion_timeout_check`
+ *   on `UPDATE_QUEUE` and returns `status=triggered ... callback expected` so the scheduler ticket
+ *   stays `triggered` until `/api/admin/scheduler-callback` closes it.
+ * - `already_running` (200/202/409) -> does not resend, settles `skipped`, 0 alerts.
+ * - HTTP timeout -> sends ONCE (never retries), probes `GET /r33/auto_promotion/status`, throws
+ *   `outcome=controller_timeout` with the probed status (distinct from `controller_unreachable`).
+ * - Synchronous 200 terminal outcomes (`off`, `verified`, `hold`, `rollback_failed`, etc.) ->
+ *   classified fail-closed via `classifyR33AutoPromotionOutcome`.
+ */
+export async function runR33AutoPromotion(
+  env: Bindings,
+  asOf?: string,
+  options: R33AutoPromotionOptions = {},
+): Promise<string> {
+  requireController(env)
+  if (asOf && !/^\d{4}-\d{2}-\d{2}$/.test(asOf)) {
+    throw new Error(`r33-auto-promotion status=error outcome=invalid_as_of as_of=${safeR33Token(asOf)}`)
+  }
+  const resolvedAsOf = asOf ?? twToday()
+  const dispatchRunId = options.schedulerRunId || `r33-auto-promotion-${resolvedAsOf}-${crypto.randomUUID().slice(0, 8)}`
+  const jsonBody: Record<string, unknown> = {
+    as_of: resolvedAsOf,
+    run_id: dispatchRunId,
+    callback_task: 'r33-auto-promotion',
+    ...(options.schedulerTicketId ? { scheduler_ticket_id: options.schedulerTicketId } : {}),
+    ...(options.schedulerRunId ? { scheduler_run_id: options.schedulerRunId } : {}),
+  }
+  const rehearsalAssumeLive = options.rehearsal?.assume_live_cohort?.trim() || undefined
+  const rehearsalCohortId = options.rehearsal?.cohort_id?.trim() || undefined
+  if (rehearsalAssumeLive || rehearsalCohortId) {
+    jsonBody.rehearsal = {
+      ...(rehearsalAssumeLive ? { assume_live_cohort: rehearsalAssumeLive } : {}),
+      ...(rehearsalCohortId ? { cohort_id: rehearsalCohortId } : {}),
+    }
+  }
+
+  let res: Response
+  try {
+    res = await controllerFetch(env, '/r33/auto_promotion/run', {
+      method: 'POST',
+      headers: opsCorrelationHeaders(),
+      jsonBody,
+      timeoutMs: options.dispatchTimeoutMs ?? R33_AUTO_PROMO_DISPATCH_TIMEOUT_MS,
+    })
+  } catch (error) {
+    if (isControllerTimeoutError(error)) {
+      const probe = await probeR33AutoPromotionStatus(env, options.statusTimeoutMs ?? R33_AUTO_PROMO_STATUS_TIMEOUT_MS)
+      throw new Error(formatR33ControllerTimeoutSummary({
+        asOf: resolvedAsOf,
+        runId: dispatchRunId,
+        probe,
+        fallbackReason: 'dispatch_timeout',
+      }))
+    }
+    const msg = error instanceof Error ? error.message : String(error)
+    throw new Error(`r33-auto-promotion status=error outcome=controller_unreachable as_of=${resolvedAsOf} run_id=${safeR33Token(dispatchRunId, 'unknown')} reason=${safeR33Token(msg)}`)
+  }
+
+  const text = await res.text().catch(() => '')
+  let parsedJson: Record<string, unknown> | null = null
+  try {
+    const parsed = text ? JSON.parse(text) : null
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      parsedJson = parsed as Record<string, unknown>
+    }
+  } catch {
+    parsedJson = null
+  }
+
+  // SPEC §14-7: an already-running job returns `already_running` (HTTP 200/202/409); do not resend or alert.
+  const rawStatus = typeof parsedJson?.status === 'string' ? parsedJson.status.trim().toLowerCase() : ''
+  if (rawStatus === 'already_running' && (res.ok || res.status === 409)) {
+    const existingRunId = typeof parsedJson?.run_id === 'string' && parsedJson.run_id.trim()
+      ? parsedJson.run_id.trim()
+      : dispatchRunId
+    const safeRunId = safeNonAlertToken(existingRunId, 'unknown')
+    const safeMode = safeNonAlertToken(parsedJson?.mode, 'unknown')
+    return `status=skipped r33-auto-promotion outcome=already_running mode=${safeMode} as_of=${resolvedAsOf} run_id=${safeRunId}`
+  }
+
+  if (!res.ok) {
+    throw new Error(
+      `r33-auto-promotion status=error outcome=controller_http_${res.status} as_of=${resolvedAsOf} run_id=${safeR33Token(dispatchRunId, 'unknown')} reason=${safeR33Token(text.slice(0, 200), 'http_error')}`,
+    )
+  }
+
+  if (!parsedJson) {
+    throw new Error(`r33-auto-promotion status=error outcome=controller_invalid_json as_of=${resolvedAsOf} run_id=${safeR33Token(dispatchRunId, 'unknown')}`)
+  }
+
+  // SPEC §14-7: async Cloud Run Job dispatch (HTTP 202 + run_id, or 200 with triggered/dispatched/accepted/spawned).
+  if (res.status === 202 || R33_AUTO_PROMO_ASYNC_DISPATCH_STATUSES.has(rawStatus)) {
+    const returnedRunId = typeof parsedJson.run_id === 'string' ? parsedJson.run_id.trim() : ''
+    if (!returnedRunId) {
+      throw new Error(`r33-auto-promotion status=error outcome=dispatch_receipt_missing as_of=${resolvedAsOf} run_id=${safeR33Token(dispatchRunId, 'unknown')} reason=missing_run_id`)
+    }
+    const executionId = typeof parsedJson.execution_id === 'string' && parsedJson.execution_id.trim()
+      ? parsedJson.execution_id.trim()
+      : undefined
+    const delaySeconds = Math.max(
+      1,
+      Math.floor(options.callbackTimeoutSeconds ?? R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS),
+    )
+    if (env.UPDATE_QUEUE?.send) {
+      await env.UPDATE_QUEUE.send({
+        type: 'r33_auto_promotion_timeout_check',
+        cursor: 0,
+        triggerTime: resolvedAsOf,
+        runId: returnedRunId,
+        schedulerTicketId: options.schedulerTicketId,
+        schedulerRunId: options.schedulerRunId,
+      }, { delaySeconds }).catch((queueErr) => {
+        console.warn(`[r33-auto-promotion] callback timeout watchdog enqueue failed run_id=${returnedRunId}:`, queueErr)
+      })
+    }
+    const safeRunId = safeNonAlertToken(returnedRunId, 'unknown')
+    const execPart = executionId ? ` execution_id=${safeNonAlertToken(executionId, 'unknown')}` : ''
+    return `status=triggered r33-auto-promotion outcome=triggered run_id=${safeRunId}${execPart} as_of=${resolvedAsOf} callback expected`
+  }
+
+  const outcome = classifyR33AutoPromotionOutcome(parsedJson, resolvedAsOf)
+  if (outcome.notification !== 'none') {
+    throw new Error(outcome.summary)
+  }
+  return outcome.summary
+}
+
+/**
+ * 45-minute delayed callback watchdog for `r33-auto-promotion` (SPEC §14-7 / board#843 F1).
+ * If `/api/admin/scheduler-callback` has not settled the ticket/run within 45 minutes, probes
+ * `GET /r33/auto_promotion/status` once, settles the open ticket as `error`, and logs
+ * `outcome=controller_timeout` so `operatorAlert` reports the current controller state.
+ */
+export async function checkR33AutoPromotionCallbackTimeout(
+  env: Bindings,
+  msg: {
+    triggerTime: string
+    runId?: string
+    schedulerTicketId?: string
+    schedulerRunId?: string
+  },
+  options: { statusTimeoutMs?: number } = {},
+): Promise<{ timedOut: boolean; reason: string; summary?: string }> {
+  const asOf = String(msg.triggerTime ?? '').slice(0, 10) || twToday()
+  const runId = String(msg.runId ?? msg.schedulerRunId ?? '').trim() || `r33-auto-promotion-${asOf}`
+  const ticketId = String(msg.schedulerTicketId ?? '').trim()
+  const schedulerRunId = String(msg.schedulerRunId ?? '').trim()
+
+  if (ticketId && schedulerRunId) {
+    try {
+      const opsDb = databaseForDataDomain(env, 'ops')
+      const ticket = await opsDb.prepare(`
+        SELECT status FROM scheduler_execution_tickets_v1
+         WHERE ticket_id=? AND run_id=? AND task='r33-auto-promotion'
+         LIMIT 1
+      `).bind(ticketId, schedulerRunId).first<{ status: string }>()
+      if (ticket && R33_AUTO_PROMO_TERMINAL_STATES.has(ticket.status)) {
+        return { timedOut: false, reason: `ticket_already_${ticket.status}` }
+      }
+    } catch (error) {
+      console.warn(`[r33-auto-promotion] timeout watchdog ticket check failed ticket=${ticketId}:`, error)
+    }
+  }
+
+  try {
+    const existingLog = await env.KV.get(`scheduler:run:r33-auto-promotion:${asOf}`, 'json') as {
+      status?: string
+      run_id?: string
+    } | null
+    if (
+      existingLog
+      && (!existingLog.run_id || existingLog.run_id === runId || existingLog.run_id === schedulerRunId)
+      && typeof existingLog.status === 'string'
+      && R33_AUTO_PROMO_TERMINAL_STATES.has(existingLog.status)
+    ) {
+      return { timedOut: false, reason: `run_log_already_${existingLog.status}` }
+    }
+  } catch (error) {
+    console.warn(`[r33-auto-promotion] timeout watchdog KV check failed date=${asOf}:`, error)
+  }
+
+  const probe = await probeR33AutoPromotionStatus(env, options.statusTimeoutMs ?? R33_AUTO_PROMO_STATUS_TIMEOUT_MS)
+  const summary = formatR33ControllerTimeoutSummary({
+    asOf,
+    runId,
+    probe,
+    fallbackReason: 'callback_timeout_45m',
+  })
+
+  if (ticketId && schedulerRunId) {
+    try {
+      const { updateSchedulerExecutionTicket } = await import('./schedulerExecutionTickets')
+      await updateSchedulerExecutionTicket(databaseForDataDomain(env, 'ops'), {
+        ticketId,
+        runId: schedulerRunId,
+        status: 'error',
+        authority: 'durable_queue',
+        summary,
+        error: summary,
+      })
+    } catch (error) {
+      console.warn(`[r33-auto-promotion] timeout watchdog ticket settle failed ticket=${ticketId}:`, error)
+    }
+  }
+
+  const { logSchedulerRunResult } = await import('./schedulerRunLogger')
+  await logSchedulerRunResult(env.KV, 'r33-auto-promotion', {
+    status: 'error',
+    summary,
+    error: summary,
+    duration_ms: R33_AUTO_PROMO_CALLBACK_TIMEOUT_SECONDS * 1000,
+    run_id: runId,
+    run_date: asOf,
+  }, env)
+
+  return { timedOut: true, reason: 'callback_timeout_45m', summary }
 }

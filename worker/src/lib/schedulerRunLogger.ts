@@ -19,6 +19,7 @@ export interface SchedulerRunLogEntry {
   attempt_id?: string
   run_date?: string
   run_scope?: 'live_canonical' | 'historical_replay' | 'derived'
+  severity?: 'normal' | 'critical'
   error?: string
   /** ISO time before which a running entry is parked on a scheduled dispatch, not stalled. */
   wait_until?: string
@@ -118,6 +119,7 @@ const TASK_NAMES: Record<string, string> = {
   'active8-oof-daily': 'Active-8 OOF Daily Materialize',
   'active8-oof-weekly': 'Active-8 OOF Weekly Cohort',
   'active8-oof-monthly': 'Active-8 OOF Monthly Cohort',
+  'r33-auto-promotion': 'R33 Auto Promotion',
   'weekly-cleanup': 'Weekly Cleanup',
   'external-evidence': 'External Evidence',
   'weekly-backtest': 'Weekly Backtest/MC',
@@ -352,6 +354,7 @@ export async function logSchedulerRunResult(
     attempt_id: result.attempt_id,
     run_date: today,
     run_scope: result.run_scope,
+    severity: result.severity,
     error: typeof result.error === 'string' ? redactSchedulerRunText(result.error, env) : result.error,
     wait_until: result.wait_until,
     timestamp: new Date().toISOString(),
@@ -405,13 +408,14 @@ export async function logSchedulerRunResult(
   if (result.status === 'error' && env && !(scopeOnlyEnv && incoming.run_scope === 'historical_replay')
     && resolveReportDeliveryChannel(env) !== 'not_sent:no_channel_configured') {
     const critical = new Set(['pipeline', 'ml-predict', 'ml', 'recommendation', 'morning-setup', 'paper-trade', 'verify-v2'])
+    const isCriticalSeverity = result.severity === 'critical'
+      || /\bseverity=critical\b/i.test(`${incoming.summary ?? ''} ${incoming.error ?? ''}`)
     const runKey = incoming.attempt_id ?? incoming.run_id
     const dedupKey = scopeOnlyEnv && critical.has(task) && runKey
       ? `cron:alert:${task}:${today}:${runKey}`
       : `cron:alert:${task}:${today}`
 
     try {
-      const already = await kv.get(dedupKey)
       const displayName = getTaskDisplayName(task)
       const message = [
         `Scheduler Fail: ${displayName} (\`${task}\`)`,
@@ -421,11 +425,15 @@ export async function logSchedulerRunResult(
         incoming.error ? `Error: \`${String(incoming.error).slice(0, 300)}\`` : null,
       ].filter(Boolean).join('\n')
       const { sendOperatorAlertBestEffort, sendOperatorAlertOnce } = await import('./operatorAlert')
-      if (critical.has(task) && !scopeOnlyEnv) {
+      if (isCriticalSeverity) {
+        // SPEC §14-8 (board#843 F2): severity=critical alerts bypass daily dedup regardless of prior same-day alerts.
+        await sendOperatorAlertBestEffort(env, `scheduler:${task}`, message)
+      } else if (critical.has(task) && !scopeOnlyEnv) {
         // Unchanged: every error of a critical task alerts when the caller passes env (each is its own event).
         await sendOperatorAlertBestEffort(env, `scheduler:${task}`, message)
         await kv.put(dedupKey, '1', { expirationTtl: 86400 }).catch(() => {})
       } else {
+        const already = await kv.get(dedupKey)
         // One alert per key. A failed or timed-out send is retried by the task's next error log of the
         // key, at most OPERATOR_ALERT_MAX_ATTEMPTS sends (the same marker as the other alert sites).
         // A new event only once the key is written (a failing write would page every error log); a

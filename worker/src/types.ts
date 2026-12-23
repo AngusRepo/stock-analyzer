@@ -379,6 +379,7 @@ export interface UpdateQueueMsg {
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
     | 'active8_callback_settlement'
+    | 'r33_auto_promotion_timeout_check'
   premarketStage?: string
   newsStocks?: Array<{
     id: number

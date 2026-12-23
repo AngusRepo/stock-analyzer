@@ -59,6 +59,7 @@ import {
   loadL0DispositionPrecursorGate,
   loadTradingRestrictionBuckets,
   refreshOfficialRestrictionsForL0,
+  type ConsecutiveAttentionHit,
 } from './tradingRestrictions'
 import { isEtfPatternSymbol } from './boardTradability'
 import { buildPartialScreenerScoreV2, readScoreV2Snapshot, type ScoreV2StorageRow } from './scoreV2Taxonomy'
@@ -649,6 +650,37 @@ function chunkArray<T>(items: T[], size: number): T[][] {
     chunks.push(items.slice(i, i + safeSize))
   }
   return chunks
+}
+
+export function evaluateL0RestrictionUniverseDrop(
+  stockId: string,
+  punishedSet: ReadonlySet<string>,
+  precursorBlocked: ReadonlyMap<string, ConsecutiveAttentionHit>,
+): {
+  reasonCode: 'hard_trading_restriction_block' | 'disposition_precursor_block'
+  evidence: Record<string, unknown>
+} | null {
+  if (punishedSet.has(stockId)) {
+    return {
+      reasonCode: 'hard_trading_restriction_block',
+      evidence: { restricted: true, policy: 'hard_block' },
+    }
+  }
+  const precursorHit = precursorBlocked.get(stockId)
+  if (precursorHit) {
+    return {
+      reasonCode: 'disposition_precursor_block',
+      evidence: {
+        announced_dates: precursorHit.announcedDates,
+        clause: precursorHit.clause,
+        market: precursorHit.market,
+        n: precursorHit.requiredDays,
+        consecutive_days: precursorHit.consecutiveDays,
+        source: precursorHit.source,
+      },
+    }
+  }
+  return null
 }
 
 export async function loadRestrictedScreenerSymbols(
@@ -3929,27 +3961,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'zero_volume', evidence: { volume: latest.Trading_Volume } })
       continue
     }
-    if (punishedSet.has(stockId)) {
-      skipPunish++
-      pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'hard_trading_restriction_block', evidence: { restricted: true, policy: 'hard_block' } })
-      continue
-    }
-    const precursorHit = precursorGate.blocked.get(stockId)
-    if (precursorHit) {
-      skipPrecursor++
+    const restrictionDrop = evaluateL0RestrictionUniverseDrop(stockId, punishedSet, precursorGate.blocked)
+    if (restrictionDrop) {
+      if (restrictionDrop.reasonCode === 'hard_trading_restriction_block') skipPunish++
+      else skipPrecursor++
       pushFunnelItem(funnelItems, {
         symbol: stockId,
         stage: 'universe',
         decision: 'drop',
-        reasonCode: 'disposition_precursor_block',
-        evidence: {
-          announced_dates: precursorHit.announcedDates,
-          clause: precursorHit.clause,
-          market: precursorHit.market,
-          n: precursorHit.requiredDays,
-          consecutive_days: precursorHit.consecutiveDays,
-          source: precursorHit.source,
-        },
+        reasonCode: restrictionDrop.reasonCode,
+        evidence: restrictionDrop.evidence,
       })
       continue
     }

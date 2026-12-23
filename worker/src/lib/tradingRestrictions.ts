@@ -18,10 +18,15 @@ import {
   fetchTwseDispositionSnapshot,
   fetchTwseHaltSnapshot,
   isoAddDays,
+  parseAttentionClauseNumbers,
+  parseAttentionClauses,
   snapshotSymbols,
+  type OfficialRestrictionAnnouncement,
   type OfficialRestrictionSnapshot,
   type OfficialRestrictionSource,
 } from './officialRestrictionSources'
+
+export { parseAttentionClauseNumbers, parseAttentionClauses }
 
 export type TradingRestrictionSource =
   | 'finlab.trading_attention'
@@ -326,6 +331,147 @@ export function assertTradingRestrictionPromotionAuthority(
   )
 }
 
+export interface OfficialAttentionAnnouncement {
+  date: string
+  clauses: number[]
+  first_seen_at: string
+}
+
+/**
+ * board#912 F1 indexed SQL for reading existing same-day attention rows prior to upsert (0 SCAN).
+ * Seeks `idx_canonical_trading_restrictions_source_active(source, active, source_date)`
+ * (and `idx_canonical_trading_restrictions_active(active, source_date, ...)` on pre-0017 schemas).
+ */
+export const EXISTING_ATTENTION_SNAPSHOT_SQL = `
+  SELECT symbol, title, lineage_json, created_at
+    FROM canonical_trading_restrictions
+   WHERE source = ?
+     AND active IN (0, 1)
+     AND source_date = ?
+`.trim()
+
+function normalizeTimestampIso(raw: string | null | undefined, fallbackIso: string): string {
+  if (typeof raw !== 'string') return fallbackIso
+  const trimmed = raw.trim()
+  if (!trimmed) return fallbackIso
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(trimmed)) {
+    return `${trimmed.replace(' ', 'T')}.000Z`
+  }
+  return trimmed
+}
+
+function pickEarlierTimestamp(a: string, b: string): string {
+  if (!a) return b
+  if (!b) return a
+  const ma = Date.parse(a)
+  const mb = Date.parse(b)
+  if (Number.isFinite(ma) && Number.isFinite(mb)) {
+    return ma <= mb ? a : b
+  }
+  return a <= b ? a : b
+}
+
+/**
+ * board#912 F1: Extract normalized `{ date, clauses, first_seen_at }` announcements from a stored row.
+ * - Uses `lineage_json.announcements` directly when present (pre-truncation clauses, no title re-parse).
+ * - Falls back to legacy `lineage_json.announced_date` + parsed `title` when `announcements` is absent.
+ * - Rows missing both `announcements` and a valid `announced_date` return `[]` (do not count).
+ */
+export function extractRowAnnouncements(
+  lineageJson: string | null | undefined,
+  title: string | null | undefined,
+  fallbackFirstSeenAt = '',
+): OfficialAttentionAnnouncement[] {
+  if (typeof lineageJson !== 'string' || !lineageJson) return []
+  let parsed: Record<string, unknown> | null = null
+  try {
+    const raw = JSON.parse(lineageJson) as unknown
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>
+    }
+  } catch {
+    return []
+  }
+  if (!parsed) return []
+  if (Array.isArray(parsed.announcements)) {
+    const byDate = new Map<string, OfficialAttentionAnnouncement>()
+    for (const item of parsed.announcements) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as { date?: unknown; clauses?: unknown; first_seen_at?: unknown }
+      const date = typeof rec.date === 'string' ? rec.date.trim() : ''
+      if (!ISO_DATE_RE.test(date)) continue
+      const clauses = Array.isArray(rec.clauses)
+        ? [...new Set(rec.clauses.map(Number).filter((n) => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+        : []
+      const firstSeen = normalizeTimestampIso(
+        typeof rec.first_seen_at === 'string' ? rec.first_seen_at : null,
+        fallbackFirstSeenAt,
+      )
+      const prev = byDate.get(date)
+      if (!prev) {
+        byDate.set(date, { date, clauses, first_seen_at: firstSeen })
+      } else {
+        byDate.set(date, {
+          date,
+          clauses: [...new Set([...prev.clauses, ...clauses])].sort((a, b) => a - b),
+          first_seen_at: pickEarlierTimestamp(prev.first_seen_at, firstSeen),
+        })
+      }
+    }
+    return [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+  }
+  const announcedDate = typeof parsed.announced_date === 'string' ? parsed.announced_date.trim() : ''
+  if (!ISO_DATE_RE.test(announcedDate)) return []
+  return [{
+    date: announcedDate,
+    clauses: parseAttentionClauseNumbers(title),
+    first_seen_at: fallbackFirstSeenAt,
+  }]
+}
+
+/**
+ * board#912 F1: Merge existing same-day `announcements` with incoming feed announcements by `date`:
+ * - Dedupes by `date`
+ * - Unions `clauses` (sorted ascending)
+ * - Preserves the earlier `first_seen_at` for already-seen dates so evening refreshes never lose prior days.
+ */
+export function mergeAttentionAnnouncements(
+  existing: readonly OfficialAttentionAnnouncement[],
+  incoming: readonly OfficialRestrictionAnnouncement[],
+  nowIso: string,
+): OfficialAttentionAnnouncement[] {
+  const byDate = new Map<string, OfficialAttentionAnnouncement>()
+  for (const item of existing) {
+    if (!ISO_DATE_RE.test(item.date)) continue
+    const clauses = [...new Set(item.clauses.filter((n) => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+    const prev = byDate.get(item.date)
+    if (!prev) {
+      byDate.set(item.date, { date: item.date, clauses, first_seen_at: item.first_seen_at || nowIso })
+    } else {
+      byDate.set(item.date, {
+        date: item.date,
+        clauses: [...new Set([...prev.clauses, ...clauses])].sort((a, b) => a - b),
+        first_seen_at: pickEarlierTimestamp(prev.first_seen_at, item.first_seen_at || nowIso),
+      })
+    }
+  }
+  for (const item of incoming) {
+    if (!ISO_DATE_RE.test(item.date)) continue
+    const clauses = [...new Set(item.clauses.filter((n) => Number.isSafeInteger(n) && n > 0))].sort((a, b) => a - b)
+    const prev = byDate.get(item.date)
+    if (!prev) {
+      byDate.set(item.date, { date: item.date, clauses, first_seen_at: nowIso })
+    } else {
+      byDate.set(item.date, {
+        date: item.date,
+        clauses: [...new Set([...prev.clauses, ...clauses])].sort((a, b) => a - b),
+        first_seen_at: pickEarlierTimestamp(prev.first_seen_at, nowIso),
+      })
+    }
+  }
+  return [...byDate.values()].sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+}
+
 /**
  * Attention lists are daily snapshots: rows are keyed by the check date and every
  * older active row of the source is closed. Disposition and halt rows carry the
@@ -340,6 +486,8 @@ function reconcileStatements(
   snapshot: OfficialRestrictionSnapshot,
   openSymbols: ReadonlySet<string> = new Set(),
   untrackedOpenSymbols: ReadonlySet<string> = new Set(),
+  existingAttentionBySymbol: ReadonlyMap<string, OfficialAttentionAnnouncement[]> = new Map(),
+  nowIso: string = paperExecutionDate().toISOString(),
 ): D1PreparedStatement[] {
   const { source, type, market, sourceUrl } = snapshot
   const snapshotModel = type === 'attention'
@@ -363,41 +511,58 @@ function reconcileStatements(
            AND end_date IS NULL
            AND (? IS NULL OR start_date IS NULL OR start_date >= ?)
       `).bind(tradeDate, source, snapshot.coverageStart, snapshot.coverageStart)
-  const upserts = snapshot.rows.map((row) => marketDb.prepare(`
-    INSERT INTO canonical_trading_restrictions (
-      symbol, restriction_type, market_segment, start_date, end_date, source,
-      source_date, title, source_url, lineage_json, active, updated_at
-    )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
-    ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
-      market_segment=excluded.market_segment,
-      start_date=excluded.start_date,
-      end_date=excluded.end_date,
-      title=excluded.title,
-      source_url=excluded.source_url,
-      lineage_json=excluded.lineage_json,
-      active=excluded.active,
-      updated_at=CURRENT_TIMESTAMP
-  `).bind(
-    row.symbol,
-    type,
-    market,
-    row.startDate ?? tradeDate,
-    snapshotModel ? null : row.endDate,
-    source,
-    snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
-    `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
-    sourceUrl,
-    JSON.stringify({
+  const upserts = snapshot.rows.map((row) => {
+    const incomingAnnouncements: OfficialRestrictionAnnouncement[] = snapshotModel
+      ? (row.announcements?.length
+          ? row.announcements
+          : row.announcedDate
+            ? [{ date: row.announcedDate, clauses: parseAttentionClauseNumbers(row.detail) }]
+            : [])
+      : []
+    const mergedAnnouncements = snapshotModel
+      ? mergeAttentionAnnouncements(existingAttentionBySymbol.get(row.symbol) ?? [], incomingAnnouncements, nowIso)
+      : null
+    const latestAnnouncedDate = snapshotModel && mergedAnnouncements && mergedAnnouncements.length > 0
+      ? mergedAnnouncements[mergedAnnouncements.length - 1].date
+      : row.announcedDate
+    const lineagePayload: Record<string, unknown> = {
       schema_version: 'canonical-trading-restrictions-v2',
       source,
       fetch_mode: 'official_fallback',
       checked_trade_date: tradeDate,
-      announced_date: row.announcedDate,
+      announced_date: latestAnnouncedDate,
+      ...(snapshotModel ? { announcements: mergedAnnouncements ?? [] } : {}),
       period: snapshotModel ? null : { start: row.startDate, end: row.endDate },
       name: row.name,
-    }),
-  ))
+    }
+    return marketDb.prepare(`
+      INSERT INTO canonical_trading_restrictions (
+        symbol, restriction_type, market_segment, start_date, end_date, source,
+        source_date, title, source_url, lineage_json, active, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+      ON CONFLICT(symbol, restriction_type, source, source_date) DO UPDATE SET
+        market_segment=excluded.market_segment,
+        start_date=excluded.start_date,
+        end_date=excluded.end_date,
+        title=excluded.title,
+        source_url=excluded.source_url,
+        lineage_json=excluded.lineage_json,
+        active=excluded.active,
+        updated_at=CURRENT_TIMESTAMP
+    `).bind(
+      row.symbol,
+      type,
+      market,
+      row.startDate ?? tradeDate,
+      snapshotModel ? null : row.endDate,
+      source,
+      snapshotModel ? tradeDate : (row.announcedDate ?? row.startDate ?? tradeDate),
+      `${type}:${row.symbol}${row.detail ? `:${row.detail}` : ''}`.slice(0, 240),
+      sourceUrl,
+      JSON.stringify(lineagePayload),
+    )
+  })
   // Resumptions close the matching open halt with the exchange's own end date, whatever
   // year it started in; only symbols we hold open get a statement. They run before the
   // coverage close so it does not stamp those rows with tradeDate - 1 instead.
@@ -435,7 +600,32 @@ async function reconcileOfficialRestrictions(
   untrackedOpenSymbols: ReadonlySet<string>,
 ): Promise<void> {
   const marketDb = databaseForDataDomain(env, 'market')
-  const statements = reconcileStatements(marketDb, tradeDate, snapshot, openSymbols, untrackedOpenSymbols)
+  const nowIso = paperExecutionDate().toISOString()
+  const existingAttentionBySymbol = new Map<string, OfficialAttentionAnnouncement[]>()
+  if (snapshot.type === 'attention') {
+    const { results } = await marketDb.prepare(EXISTING_ATTENTION_SNAPSHOT_SQL)
+      .bind(snapshot.source, tradeDate)
+      .all<{ symbol: string | null; title: string | null; lineage_json: string | null; created_at: string | null }>()
+    for (const row of results ?? []) {
+      const sym = cleanSymbol(row.symbol)
+      if (!sym) continue
+      const fallbackSeen = normalizeTimestampIso(row.created_at, nowIso)
+      const parsed = extractRowAnnouncements(row.lineage_json, row.title, fallbackSeen)
+      if (parsed.length > 0) {
+        const prior = existingAttentionBySymbol.get(sym) ?? []
+        existingAttentionBySymbol.set(sym, [...prior, ...parsed])
+      }
+    }
+  }
+  const statements = reconcileStatements(
+    marketDb,
+    tradeDate,
+    snapshot,
+    openSymbols,
+    untrackedOpenSymbols,
+    existingAttentionBySymbol,
+    nowIso,
+  )
   for (let i = 0; i < statements.length; i += 50) {
     await marketDb.batch(statements.slice(i, i + 50))
   }
@@ -766,14 +956,18 @@ export async function refreshPremarketTpexDisposition(
 }
 
 /**
- * board#912 T2: Pre-L0 refresh of the 4 official punishment/notice sources
- * (`official.{twse,tpex}_{punish,notice}`).
+ * board#912 T2 + F2: Pre-L0 refresh of the 4 official punishment/notice sources
+ * (`official.{twse,tpex}_{punish,notice}`), plus stale-halt fallback for
+ * `official.{twse,tpex}_halt` when today's halt refresh has not yet succeeded.
  *
  * - Runs ONLY when `evidenceMode === 'live_current'` AND `runDate === twToday()`.
  *   Historical replay / past dates make 0 fetch calls.
- * - Skips any source already successfully fetched within `refreshTtlMinutes` (default 30m).
+ * - Skips any of the 4 primary sources already successfully fetched within `refreshTtlMinutes` (default 30m).
+ * - Includes `official.twse_halt` / `official.tpex_halt` only when `source_dates[source]` is not `runDate`
+ *   (and not in 5-minute failure backoff), preserving main's L0 halt fallback without extra fetches when fresh.
  * - Preserves the existing 5-minute per-source failure backoff (`OFFICIAL_SOURCE_FAILURE_BACKOFF_MS`).
- * - Fail-open on failure: keeps last successful lists, writes 1 warning alert event, screener continues.
+ * - Fail-open on failure: keeps last successful lists, writes at most 1 warning alert per newly failed source
+ *   per session (`newlyWarnedSources` dedup), screener continues.
  */
 export async function refreshOfficialRestrictionsForL0(
   env: Bindings,
@@ -817,6 +1011,15 @@ export async function refreshOfficialRestrictionsForL0(
   const skippedFreshSources: OfficialRestrictionSource[] = []
   const skippedBackoffSources: OfficialRestrictionSource[] = []
 
+  const isInFailureBackoff = (source: OfficialRestrictionSource): boolean => {
+    const failedAtIso = refreshStatus?.trade_date === runDate
+      ? refreshStatus?.source_failed_at?.[source]
+      : undefined
+    if (!failedAtIso) return false
+    const failedAtMs = Date.parse(failedAtIso)
+    return Number.isFinite(failedAtMs) && nowMs - failedAtMs >= 0 && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS
+  }
+
   for (const source of L0_PRE_REFRESH_SOURCES) {
     const succeededAtIso = refreshStatus?.source_succeeded_at?.[source]
       ?? (
@@ -833,17 +1036,27 @@ export async function refreshOfficialRestrictionsForL0(
         continue
       }
     }
-    const failedAtIso = refreshStatus?.trade_date === runDate
-      ? refreshStatus?.source_failed_at?.[source]
-      : undefined
-    if (failedAtIso) {
-      const failedAtMs = Date.parse(failedAtIso)
-      if (Number.isFinite(failedAtMs) && nowMs - failedAtMs >= 0 && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
-        skippedBackoffSources.push(source)
-        continue
-      }
+    if (isInFailureBackoff(source)) {
+      skippedBackoffSources.push(source)
+      continue
     }
     sourcesToFetch.push(source)
+  }
+
+  // board#912 F2: preserve L0 fallback refresh for twse_halt / tpex_halt when today's halt
+  // source_date is missing/stale and not in its 5-minute failure backoff window.
+  for (const haltSource of ['official.twse_halt', 'official.tpex_halt'] as const) {
+    const haltDate = refreshStatus?.source_dates?.[haltSource]
+      ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
+    if (haltDate && haltDate >= runDate) {
+      skippedFreshSources.push(haltSource)
+      continue
+    }
+    if (isInFailureBackoff(haltSource)) {
+      skippedBackoffSources.push(haltSource)
+      continue
+    }
+    sourcesToFetch.push(haltSource)
   }
 
   if (sourcesToFetch.length === 0) {
@@ -871,20 +1084,26 @@ export async function refreshOfficialRestrictionsForL0(
     const failedSources = error instanceof OfficialRestrictionsIncompleteError
       ? error.failedSources
       : sourcesToFetch.map((source) => ({ source, error: message }))
-    await recordPaperExecutionEvent(env, {
-      tradeDate: runDate,
-      eventType: 'paper_order',
-      status: 'warning',
-      reason: 'l0_pre_refresh_official_restrictions_failed',
-      source: 'market_screener_l0',
-      detail: {
-        trade_date: runDate,
-        requested_sources: sourcesToFetch,
-        failed_sources: failedSources,
-        fail_open: true,
-        error: message,
-      },
-    }).catch(() => {})
+    const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
+      ? error.newlyWarnedSources
+      : sourcesToFetch
+    if (newlyWarned.length > 0) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate: runDate,
+        eventType: 'paper_order',
+        status: 'warning',
+        reason: 'l0_pre_refresh_official_restrictions_failed',
+        source: 'market_screener_l0',
+        detail: {
+          trade_date: runDate,
+          requested_sources: sourcesToFetch,
+          failed_sources: failedSources,
+          newly_warned_sources: newlyWarned,
+          fail_open: true,
+          error: message,
+        },
+      }).catch(() => {})
+    }
     return {
       attempted: true,
       fetchedSources: sourcesToFetch,
@@ -917,22 +1136,11 @@ export interface LoadConsecutiveAttentionOptions {
   candidateSymbols?: readonly string[]
 }
 
-const ATTENTION_CLAUSE_RE = /第\s*([一二三四五六七八九十]+)\s*款/g
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
-
-/** Extract Chinese clause numerals from `title` (`第X款`, max 240 chars). */
-export function parseAttentionClauses(title: string | null | undefined): string[] {
-  if (typeof title !== 'string' || !title) return []
-  const clauses: string[] = []
-  for (const match of title.matchAll(ATTENTION_CLAUSE_RE)) {
-    if (match[1]) clauses.push(match[1])
-  }
-  return clauses
-}
 
 /** True iff `title` explicitly parses Clause 1 (`第一款`); truncated/unparseable returns false. */
 export function hasAttentionClauseOne(title: string | null | undefined): boolean {
-  return parseAttentionClauses(title).includes('一')
+  return parseAttentionClauseNumbers(title).includes(1)
 }
 
 /** Extract valid YYYY-MM-DD `announced_date` from `lineage_json`; missing/malformed returns null. */
@@ -1066,17 +1274,21 @@ export async function loadConsecutiveAttentionByAnnouncedDate(
   for (const row of rows) {
     const sym = cleanSymbol(row.symbol)
     if (!sym) continue
-    const announcedDate = extractAnnouncedDate(row.lineage_json)
-    if (!announcedDate) continue
-    if (clauseCondition === 'clause_1' && !hasAttentionClauseOne(row.title)) continue
-    let set = datesBySymbol.get(sym)
-    if (!set) {
-      set = new Set<string>()
-      datesBySymbol.set(sym, set)
-    }
-    set.add(announcedDate)
-    if (row.source && !sourceBySymbol.has(sym)) {
-      sourceBySymbol.set(sym, row.source)
+    // board#912 F1: read union of lineage_json.announcements (using pre-truncation clauses);
+    // falls back to legacy announced_date + parsed title when announcements is absent.
+    const rowAnnouncements = extractRowAnnouncements(row.lineage_json, row.title)
+    if (rowAnnouncements.length === 0) continue
+    for (const ann of rowAnnouncements) {
+      if (clauseCondition === 'clause_1' && !ann.clauses.includes(1)) continue
+      let set = datesBySymbol.get(sym)
+      if (!set) {
+        set = new Set<string>()
+        datesBySymbol.set(sym, set)
+      }
+      set.add(ann.date)
+      if (row.source && !sourceBySymbol.has(sym)) {
+        sourceBySymbol.set(sym, row.source)
+      }
     }
   }
 

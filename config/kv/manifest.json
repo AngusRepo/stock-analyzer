@@ -371,7 +371,7 @@
           "optional": true,
           "default_owner": "worker/src/lib/tradingConfig.ts:DISPOSITION_PRECURSOR_CONFIG_DEFAULTS",
           "optuna": false,
-          "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice}. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
+          "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announcements / announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice} (with stale-halt fallback for twse_halt/tpex_halt). enabled=false disables disposition precursor blocking only and does NOT disable pre-L0 official restriction refresh. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
         },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",

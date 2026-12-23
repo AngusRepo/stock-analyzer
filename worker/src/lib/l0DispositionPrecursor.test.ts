@@ -4,22 +4,27 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import {
   CONSECUTIVE_ATTENTION_BY_SOURCE_SQL,
+  EXISTING_ATTENTION_SNAPSHOT_SQL,
   HELD_PAPER_POSITIONS_SQL,
   L0_PRE_REFRESH_SOURCES,
   OFFICIAL_SOURCE_FAILURE_BACKOFF_MS,
   assertTradingRestrictionPromotionAuthority,
   buildConsecutiveAttentionBySymbolsSql,
   extractAnnouncedDate,
+  extractRowAnnouncements,
   hasAttentionClauseOne,
   loadConsecutiveAttentionByAnnouncedDate,
   loadConsecutiveAttentionSymbols,
-  loadDispositionPrecursorHits,
   loadL0DispositionPrecursorGate,
   loadTradingRestrictionBuckets,
+  mergeAttentionAnnouncements,
+  parseAttentionClauseNumbers,
   parseAttentionClauses,
   refreshOfficialRestrictionsForL0,
+  refreshOfficialTradingRestrictions,
 } from './tradingRestrictions'
-import { loadRestrictedScreenerSymbols } from './marketScreener'
+import { tpexAttentionSnapshot, twseAttentionSnapshot } from './officialRestrictionSources'
+import { evaluateL0RestrictionUniverseDrop, loadRestrictedScreenerSymbols } from './marketScreener'
 import {
   DEFAULT_TRADING_CONFIG,
   DISPOSITION_PRECURSOR_CONFIG_DEFAULTS,
@@ -381,16 +386,18 @@ test('Criterion 4: held 8932 is NOT dropped at L0 AND is placed in L4 forbidden_
   }
 })
 
-test('Criterion 5: pre-L0 refresh fetches 4 sources once, skips within 30m, 0 fetches on historical date, fails open with 1 alert keeping old list', async () => {
+test('Criterion 5 + F2 + S4: pre-L0 refresh fetches 4 sources when halts fresh, rescues stale halts, skips within 30m, 0 fetches on historical date, fails open with deduplicated alert', async () => {
   const f = l4NativeFixture()
   const today = '2026-12-03'
   const at = (clock: string, day = today) => Date.parse(`${day}T${clock}:00+08:00`)
 
-  const OFFICIAL_4: Array<[RegExp, string]> = [
+  const OFFICIAL_6: Array<[RegExp, string]> = [
     [/announcement\/punish/, 'twse-punish-20261203.json'],
     [/announcement\/notice/, 'twse-notice-20261123-20261203.json'],
+    [/afterTrading\/TWTAWU/, 'twse-twtawu-20251203-20261203.json'],
     [/tpex_disposal_information/, 'tpex-disposal-20261203.json'],
     [/tpex_trading_warning_information/, 'tpex-warning-20261203.json'],
+    [/tpex_spendi_history/, 'tpex-spendi-history-20261203.json'],
   ]
 
   let fetchUrls: string[] = []
@@ -399,7 +406,7 @@ test('Criterion 5: pre-L0 refresh fetches 4 sources once, skips within 30m, 0 fe
     const url = String(input instanceof Request ? input.url : input)
     fetchUrls.push(url)
     if (failAll) return new Response('upstream unavailable', { status: 503 })
-    const hit = OFFICIAL_4.find(([pattern]) => pattern.test(url))
+    const hit = OFFICIAL_6.find(([pattern]) => pattern.test(url))
     return hit ? new Response(fixtureRaw(hit[1]), { status: 200 }) : new Response('unexpected url', { status: 404 })
   }
 
@@ -429,23 +436,102 @@ test('Criterion 5: pre-L0 refresh fetches 4 sources once, skips within 30m, 0 fe
       'assertTradingRestrictionPromotionAuthority must stay fail-closed',
     )
 
-    // 3. First live_current call on today -> fetches all 4 official sources (punish + notice for TWSE & TPEX, NOT halts).
+    // 3. F2 halt fallback: 18:10 halts failed (>5m ago, not in source_dates for today) -> L0 fetches 4 + 2 = 6 sources!
+    f.ports.nowMs = at('22:00', today)
+    f.kvs.set('market:trading_restrictions:refresh_status', JSON.stringify({
+      status: 'error',
+      trade_date: today,
+      checked_at: new Date(at('18:10', today)).toISOString(),
+      source_dates: {
+        'official.twse_punish': today,
+        'official.twse_notice': today,
+        'official.tpex_punish': today,
+        'official.tpex_notice': today,
+      },
+      source_succeeded_at: {
+        'official.twse_punish': new Date(at('18:10', today)).toISOString(),
+        'official.twse_notice': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_punish': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_notice': new Date(at('18:10', today)).toISOString(),
+      },
+      source_failed_at: {
+        'official.twse_halt': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_halt': new Date(at('18:10', today)).toISOString(),
+      },
+    }))
+    fetchUrls = []
+    const withStaleHalts = (await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))).result
+    assert.equal(fetchUrls.length, 6, `stale halts must be rescued alongside 4 primary sources, got ${JSON.stringify(fetchUrls)}`)
+    assert.ok(fetchUrls.some((u) => u.includes('TWTAWU')), 'must include stale twse_halt')
+    assert.ok(fetchUrls.some((u) => u.includes('spendi_history')), 'must include stale tpex_halt')
+    assert.ok(withStaleHalts.hardBlockedSymbols.has('3691'))
+
+    // 4. When 1 halt is in 5m backoff and 1 is stale (>5m) -> fetches 4 + 1 = 5 sources.
+    f.kvs.set('market:trading_restrictions:refresh_status', JSON.stringify({
+      status: 'error',
+      trade_date: today,
+      checked_at: new Date(at('21:58', today)).toISOString(),
+      source_dates: {
+        'official.twse_punish': today,
+        'official.twse_notice': today,
+        'official.tpex_punish': today,
+        'official.tpex_notice': today,
+      },
+      source_succeeded_at: {
+        'official.twse_punish': new Date(at('18:10', today)).toISOString(),
+        'official.twse_notice': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_punish': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_notice': new Date(at('18:10', today)).toISOString(),
+      },
+      source_failed_at: {
+        'official.twse_halt': new Date(at('21:58', today)).toISOString(), // 2m ago -> in 5m backoff
+        'official.tpex_halt': new Date(at('18:10', today)).toISOString(), // >5m ago -> eligible
+      },
+    }))
+    fetchUrls = []
+    await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))
+    assert.equal(fetchUrls.length, 5, `must skip backoff twse_halt and fetch 4 primary + tpex_halt, got ${JSON.stringify(fetchUrls)}`)
+    assert.ok(!fetchUrls.some((u) => u.includes('TWTAWU')), 'twse_halt in 5m backoff must be skipped')
+    assert.ok(fetchUrls.some((u) => u.includes('spendi_history')), 'tpex_halt past backoff must be rescued')
+
+    // 5. Normal evening after 18:10 succeeded for all 6 sources -> 22:00 fetches EXACTLY 4 sources (NOT halts)!
+    f.kvs.set('market:trading_restrictions:refresh_status', JSON.stringify({
+      status: 'success',
+      trade_date: today,
+      checked_at: new Date(at('18:10', today)).toISOString(),
+      source_dates: {
+        'official.twse_punish': today,
+        'official.twse_notice': today,
+        'official.tpex_punish': today,
+        'official.tpex_notice': today,
+        'official.twse_halt': today,
+        'official.tpex_halt': today,
+      },
+      source_succeeded_at: {
+        'official.twse_punish': new Date(at('18:10', today)).toISOString(),
+        'official.twse_notice': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_punish': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_notice': new Date(at('18:10', today)).toISOString(),
+        'official.twse_halt': new Date(at('18:10', today)).toISOString(),
+        'official.tpex_halt': new Date(at('18:10', today)).toISOString(),
+      },
+    }))
     f.ports.nowMs = at('22:00', today)
     fetchUrls = []
     const first = (await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))).result
-    assert.equal(fetchUrls.length, 4, `expected 4 fetches, got ${JSON.stringify(fetchUrls)}`)
+    assert.equal(fetchUrls.length, 4, `expected exactly 4 fetches when halts already fresh, got ${JSON.stringify(fetchUrls)}`)
     assert.equal(L0_PRE_REFRESH_SOURCES.length, 4)
-    assert.ok(fetchUrls.every((u) => !u.includes('TWTAWU') && !u.includes('spendi_history')), 'must not fetch halt feeds')
+    assert.ok(fetchUrls.every((u) => !u.includes('TWTAWU') && !u.includes('spendi_history')), 'must not refetch fresh halt feeds')
     assert.ok(first.hardBlockedSymbols.has('3691'), 'fresh TPEX disposition 3691 must be loaded')
     assert.ok(first.hardBlockedSymbols.has('3653'), 'fresh TWSE disposition 3653 must be loaded')
 
-    // 4. Second call 10 minutes later (< 30m TTL) -> 0 fetches!
+    // 6. Second call 10 minutes later (< 30m TTL) -> 0 fetches!
     f.ports.nowMs = at('22:10', today)
     fetchUrls = []
     await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))
     assert.equal(fetchUrls.length, 0, 'second call within 30m TTL must make 0 fetches')
 
-    // 5. Call 31 minutes later (> 30m TTL) when upstream FAILS -> falls back to previous list + writes exactly 1 alert!
+    // 7. Call 31 minutes later (> 30m TTL) when upstream FAILS -> falls back to previous list + writes exactly 1 alert!
     f.ports.nowMs = at('22:31', today)
     fetchUrls = []
     failAll = true
@@ -459,7 +545,7 @@ test('Criterion 5: pre-L0 refresh fetches 4 sources once, skips within 30m, 0 fe
     assert.equal(failAlerts.length, 1, 'failed refresh across 4 sources must write exactly 1 alert event')
     assert.equal(failAlerts[0].status, 'warning')
 
-    // 6. Retry 2 minutes later (< 5m failure backoff) -> 0 fetches & still only 1 alert!
+    // 8. Retry 2 minutes later (< 5m failure backoff) -> 0 fetches & still only 1 alert!
     f.ports.nowMs = at('22:33', today)
     fetchUrls = []
     await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))
@@ -469,12 +555,23 @@ test('Criterion 5: pre-L0 refresh fetches 4 sources once, skips within 30m, 0 fe
       1,
     )
 
-    // 7. After 5m failure backoff elapses and upstream recovers -> refetches 4 sources cleanly!
+    // 9. Suggestion 4 (newlyWarnedSources dedup): Retry 6m later (>5m backoff) while STILL failing -> refetches 4, STILL only 1 alert!
     f.ports.nowMs = at('22:31', today) + OFFICIAL_SOURCE_FAILURE_BACKOFF_MS + 60_000
+    fetchUrls = []
+    await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))
+    assert.equal(fetchUrls.length, 4, 'must retry after 5m failure backoff expires')
+    assert.equal(
+      f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE reason='l0_pre_refresh_official_restrictions_failed'").get()!.n,
+      1,
+      'repeated failure of already-warned sources on same session must NOT spam duplicate alerts',
+    )
+
+    // 10. Upstream recovers after next 5m backoff -> refetches 4 sources cleanly!
+    f.ports.nowMs += OFFICIAL_SOURCE_FAILURE_BACKOFF_MS + 60_000
     fetchUrls = []
     failAll = false
     await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, today, 'live_current', f.cfg))
-    assert.equal(fetchUrls.length, 4, 'must refetch after 5m failure backoff expires')
+    assert.equal(fetchUrls.length, 4, 'must refetch after 5m failure backoff expires and upstream recovers')
   } finally {
     f.close()
   }
@@ -575,6 +672,11 @@ test('Criterion 7: EXPLAIN QUERY PLAN against prod market.sql and paper.sql sche
 
     const marketChecks: Array<[string, string, unknown[]]> = [
       [
+        'EXISTING_ATTENTION_SNAPSHOT_SQL',
+        EXISTING_ATTENTION_SNAPSHOT_SQL,
+        ['official.tpex_notice', '2026-12-18'],
+      ],
+      [
         'CONSECUTIVE_ATTENTION_BY_SOURCE_SQL',
         CONSECUTIVE_ATTENTION_BY_SOURCE_SQL,
         ['official.tpex_notice', '2026-12-16', '2026-12-18'],
@@ -611,5 +713,244 @@ test('Criterion 7: EXPLAIN QUERY PLAN against prod market.sql and paper.sql sche
   } finally {
     marketDb.close()
     paperDb.close()
+  }
+})
+
+test('F1 (CR r1 mandatory): 12/18 22:24 evening refresh merges announcements instead of overwriting 12/17 -> 8932 stays blocked and first_seen_at preserved', async () => {
+  const f = l4NativeFixture()
+  const day = '2026-12-18'
+  const at = (clock: string) => Date.parse(`${day}T${clock}:00+08:00`)
+
+  try {
+    // Seed 3 legacy-format rows (no announcements array yet):
+    // 12/16 -> announced 12/16; 12/17 -> announced 12/16; 12/18 18:11 -> announced 12/17.
+    const ins = f.sqls.market.prepare(`
+      INSERT INTO canonical_trading_restrictions (
+        symbol, restriction_type, market_segment, start_date, end_date,
+        source, source_date, title, lineage_json, active, created_at
+      ) VALUES (?, 'attention', 'OTC', ?, ?, 'official.tpex_notice', ?, ?, ?, ?, ?)
+    `)
+    ins.run('8932', '2026-12-16', '2026-12-16', '2026-12-16', 'attention:8932:(第一款)(第五款)', JSON.stringify({ announced_date: '2026-12-16' }), 0, '2026-12-16 10:10:48')
+    ins.run('8932', '2026-12-17', '2026-12-17', '2026-12-17', 'attention:8932:(第一款)(第五款)', JSON.stringify({ announced_date: '2026-12-16' }), 0, '2026-12-17 10:11:10')
+    ins.run('8932', '2026-12-18', null, '2026-12-18', 'attention:8932:(第一款)(第三款)(第四款)(第五款)', JSON.stringify({ announced_date: '2026-12-17' }), 1, '2026-12-18 10:11:10')
+
+    // Mark halts already fresh at 18:10 so 22:24 fetches only the 4 primary sources.
+    f.kvs.set('market:trading_restrictions:refresh_status', JSON.stringify({
+      status: 'success',
+      trade_date: day,
+      checked_at: new Date(at('18:11')).toISOString(),
+      source_dates: {
+        'official.twse_punish': day,
+        'official.twse_notice': day,
+        'official.tpex_punish': day,
+        'official.tpex_notice': day,
+        'official.twse_halt': day,
+        'official.tpex_halt': day,
+      },
+      source_succeeded_at: {
+        'official.twse_punish': new Date(at('18:11')).toISOString(),
+        'official.twse_notice': new Date(at('18:11')).toISOString(),
+        'official.tpex_punish': new Date(at('18:11')).toISOString(),
+        'official.tpex_notice': new Date(at('18:11')).toISOString(),
+        'official.twse_halt': new Date(at('18:11')).toISOString(),
+        'official.tpex_halt': new Date(at('18:11')).toISOString(),
+      },
+    }))
+
+    // Mock 22:24 refresh where TPEX feed now returns ONLY the 12/18 announcement for 8932 (12/17 dropped from feed!).
+    f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input)
+      if (url.includes('tpex_trading_warning_information')) {
+        return Response.json([
+          {
+            Date: '1151218',
+            SecuritiesCompanyCode: '8932',
+            CompanyName: '智通*',
+            TradingInformation: '最近六個營業日(含當日)累積之最後成交價漲幅達35%(第一款)成交量放大(第三款)',
+          },
+        ])
+      }
+      if (url.includes('tpex_disposal_information')) return Response.json([])
+      if (url.includes('announcement/notice')) {
+        return Response.json({
+          stat: 'OK',
+          fields: ['證券代號', '證券名稱', '日期', '注意交易資訊'],
+          data: [['2330', '台積電', '115.12.18', '週轉率(第四款)']],
+        })
+      }
+      if (url.includes('announcement/punish')) {
+        return Response.json({ stat: '很抱歉，沒有符合條件的資料!' })
+      }
+      return new Response('unexpected', { status: 404 })
+    }
+
+    // Run full loadRestrictedScreenerSymbols at 22:24, then loadL0DispositionPrecursorGate!
+    f.ports.nowMs = at('22:24')
+    await withPaperExecutionScope(f.ports, () => loadRestrictedScreenerSymbols(f.env, day, 'live_current', f.cfg))
+
+    // Verify D1 row for source_date=2026-12-18 merged BOTH 2026-12-17 and 2026-12-18, preserving 18:11 first_seen_at!
+    const stored = f.sqls.market.prepare(
+      `SELECT lineage_json FROM canonical_trading_restrictions WHERE symbol='8932' AND source='official.tpex_notice' AND source_date='2026-12-18'`,
+    ).get() as { lineage_json: string }
+    const lineage = JSON.parse(stored.lineage_json) as {
+      announced_date: string
+      announcements: Array<{ date: string; clauses: number[]; first_seen_at: string }>
+    }
+    assert.equal(lineage.announced_date, '2026-12-18', 'top-level announced_date stays latest for backward compatibility')
+    assert.deepEqual(lineage.announcements, [
+      { date: '2026-12-17', clauses: [1, 3, 4, 5], first_seen_at: '2026-12-18T10:11:10.000Z' },
+      { date: '2026-12-18', clauses: [1, 3], first_seen_at: new Date(at('22:24')).toISOString() },
+    ])
+
+    // Without merging 12/17, 8932 would only have {12/16, 12/18} (non-consecutive) and would NOT be blocked!
+    const gate = (await withPaperExecutionScope(f.ports, () => loadL0DispositionPrecursorGate(f.env, day, f.cfg))).result
+    const hit = gate.blocked.get('8932')
+    assert.ok(hit, '8932 MUST remain blocked after 22:24 evening refresh updates source_date=12/18')
+    assert.deepEqual(hit.announcedDates, ['2026-12-16', '2026-12-17', '2026-12-18'])
+    assert.equal(hit.consecutiveDays, 3)
+
+    // Subsequent refresh at 23:00 seeing 12/18 again MUST preserve earlier 22:24 first_seen_at!
+    f.ports.nowMs = at('23:00')
+    await withPaperExecutionScope(f.ports, () => refreshOfficialTradingRestrictions(f.env, day, { sources: ['official.tpex_notice'] }))
+    const storedAfter = f.sqls.market.prepare(
+      `SELECT lineage_json FROM canonical_trading_restrictions WHERE symbol='8932' AND source='official.tpex_notice' AND source_date='2026-12-18'`,
+    ).get() as { lineage_json: string }
+    const lineageAfter = JSON.parse(storedAfter.lineage_json) as {
+      announcements: Array<{ date: string; clauses: number[]; first_seen_at: string }>
+    }
+    assert.equal(lineageAfter.announcements[0].first_seen_at, '2026-12-18T10:11:10.000Z')
+    assert.equal(lineageAfter.announcements[1].first_seen_at, new Date(at('22:24')).toISOString())
+  } finally {
+    f.close()
+  }
+})
+
+test('F1: previous night refresh failed -> next night refresh succeeds preserves consecutive days (TPEX & TWSE) and full-text clauses beyond 240 chars', async () => {
+  const f = l4NativeFixture()
+  const day = '2026-12-18'
+  const at = (clock: string) => Date.parse(`${day}T${clock}:00+08:00`)
+
+  try {
+    // 12/17 refresh FAILED (zero rows for source_date=2026-12-17 in D1!).
+    // On 12/18 evening, refresh succeeds:
+    // - TPEX feed contains 8932 on both 12/17 and 12/18 (with >240-char detail where 第一款 appears past char 240!).
+    // - TWSE 20-day window contains 2313 on 12/16, 12/17, 12/18 (with >240-char detail where 第一款 appears past char 240!).
+    const longPrefix = '說明：' + '當日本益比偏高且單一投資人成交金額占比較高'.repeat(14) // > 250 chars
+    assert.ok(longPrefix.length > 240)
+
+    f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+      const url = String(input instanceof Request ? input.url : input)
+      if (url.includes('tpex_trading_warning_information')) {
+        return Response.json([
+          { Date: '1151218', SecuritiesCompanyCode: '8932', CompanyName: '智通*', TradingInformation: `${longPrefix}(第一款)` },
+          { Date: '1151217', SecuritiesCompanyCode: '8932', CompanyName: '智通*', TradingInformation: `${longPrefix}(第一款)` },
+        ])
+      }
+      if (url.includes('announcement/notice')) {
+        return Response.json({
+          stat: 'OK',
+          fields: ['證券代號', '證券名稱', '日期', '注意交易資訊'],
+          data: [
+            ['2313', '華通', '115.12.18', `${longPrefix}﹝第一款﹞。`],
+            ['2313', '華通', '115.12.17', `${longPrefix}﹝第一款﹞。`],
+            ['2313', '華通', '115.12.16', `${longPrefix}﹝第一款﹞。`],
+          ],
+        })
+      }
+      return new Response('unexpected', { status: 404 })
+    }
+
+    f.ports.nowMs = at('22:24')
+    await withPaperExecutionScope(f.ports, () => refreshOfficialTradingRestrictions(f.env, day, {
+      sources: ['official.tpex_notice', 'official.twse_notice'],
+    }))
+
+    // Verify stored title was truncated at 240 chars (does NOT contain 第一款), yet announcements has clauses: [1]!
+    const row8932 = f.sqls.market.prepare(
+      `SELECT title, lineage_json FROM canonical_trading_restrictions WHERE symbol='8932' AND source='official.tpex_notice' AND source_date='2026-12-18'`,
+    ).get() as { title: string; lineage_json: string }
+    assert.equal(row8932.title.length, 240)
+    assert.equal(hasAttentionClauseOne(row8932.title), false, 'title itself was truncated before 第一款')
+    const ann8932 = extractRowAnnouncements(row8932.lineage_json, row8932.title)
+    assert.deepEqual(ann8932.map((a) => [a.date, a.clauses]), [
+      ['2026-12-17', [1]],
+      ['2026-12-18', [1]],
+    ])
+
+    // Both OTC 8932 (2d) and LISTED 2313 (3d) are blocked even though 12/17 refresh never wrote to D1 AND title truncated 第一款!
+    const gate = (await withPaperExecutionScope(f.ports, () => loadL0DispositionPrecursorGate(f.env, day, f.cfg))).result
+    assert.ok(gate.blocked.has('8932'), 'OTC 8932 consecutive 12/17-12/18 recovered from TPEX multi-date feed')
+    assert.deepEqual(gate.blocked.get('8932')!.announcedDates, ['2026-12-17', '2026-12-18'])
+    assert.ok(gate.blocked.has('2313'), 'LISTED 2313 consecutive 12/16-12/18 recovered from TWSE 20-day window')
+    assert.deepEqual(gate.blocked.get('2313')!.announcedDates, ['2026-12-16', '2026-12-17', '2026-12-18'])
+
+    // Verify real recorded exchange fixtures populate multi-date announcements accurately.
+    const twseSnap = twseAttentionSnapshot(JSON.parse(fixtureRaw('twse-notice-20261123-20261203.json')), '2026-12-03')
+    const row3653 = twseSnap.rows.find((r) => r.symbol === '3653')!
+    assert.deepEqual(row3653.announcements, [
+      { date: '2026-11-23', clauses: [1] },
+      { date: '2026-11-27', clauses: [11] },
+      { date: '2026-11-30', clauses: [1] },
+      { date: '2026-12-01', clauses: [1] },
+      { date: '2026-12-02', clauses: [1] },
+    ])
+    const tpexSnap = tpexAttentionSnapshot(JSON.parse(fixtureRaw('tpex-warning-20261203.json')), '2026-12-03')
+    const row3441 = tpexSnap.rows.find((r) => r.symbol === '3441')!
+    assert.deepEqual(row3441.announcements, [
+      { date: '2026-12-01', clauses: [1, 2, 4, 6] },
+      { date: '2026-12-02', clauses: [6] },
+    ])
+    // Direct unit check on parseAttentionClauseNumbers & mergeAttentionAnnouncements.
+    assert.deepEqual(parseAttentionClauseNumbers('漲幅(第一款)價差(第十一款)當沖（第十三款）'), [1, 11, 13])
+    assert.deepEqual(
+      mergeAttentionAnnouncements(
+        [{ date: '2026-12-17', clauses: [1], first_seen_at: '2026-12-18T10:11:10.000Z' }],
+        [{ date: '2026-12-17', clauses: [4] }, { date: '2026-12-18', clauses: [1, 3] }],
+        '2026-12-18T14:24:00.000Z',
+      ),
+      [
+        { date: '2026-12-17', clauses: [1, 4], first_seen_at: '2026-12-18T10:11:10.000Z' },
+        { date: '2026-12-18', clauses: [1, 3], first_seen_at: '2026-12-18T14:24:00.000Z' },
+      ],
+    )
+  } finally {
+    f.close()
+  }
+})
+
+test('Suggestion 1 (SPEC §補充 #6): main-loop L0 single-symbol drop helper drops 8932 with disposition_precursor_block and preserves 8272 & held positions', async () => {
+  const f = l4NativeFixture()
+  const csvRows = parseFixtureCsv()
+  try {
+    seedFixtureNoticeRows(f.sqls.market, csvRows)
+    const gate = (await withPaperExecutionScope(f.ports, () => loadL0DispositionPrecursorGate(f.env, '2026-12-18', f.cfg))).result
+    const hardBlocked = new Set<string>(['3691'])
+
+    // Non-held precursor 8932 -> dropped by main loop with disposition_precursor_block + full evidence.
+    const drop8932 = evaluateL0RestrictionUniverseDrop('8932', hardBlocked, gate.blocked)
+    assert.ok(drop8932, 'main-loop helper must drop 8932')
+    assert.equal(drop8932.reasonCode, 'disposition_precursor_block')
+    assert.deepEqual(drop8932.evidence, {
+      announced_dates: ['2026-12-16', '2026-12-17'],
+      clause: '第一款',
+      market: 'OTC',
+      n: 2,
+      consecutive_days: 2,
+      source: 'official.tpex_notice',
+    })
+
+    // Non-qualifying 8272 -> NOT dropped.
+    assert.equal(evaluateL0RestrictionUniverseDrop('8272', hardBlocked, gate.blocked), null)
+
+    // Hard disposition 3691 takes precedence over precursor block.
+    const drop3691 = evaluateL0RestrictionUniverseDrop('3691', hardBlocked, gate.blocked)
+    assert.equal(drop3691?.reasonCode, 'hard_trading_restriction_block')
+
+    // Held 8932 -> NOT in gate.blocked -> NOT dropped by main loop.
+    f.sqls.paper.exec("INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_date,entry_price) VALUES(1,'8932','智通*',1000,44,'2026-12-15',44)")
+    const gateHeld = (await withPaperExecutionScope(f.ports, () => loadL0DispositionPrecursorGate(f.env, '2026-12-18', f.cfg))).result
+    assert.equal(evaluateL0RestrictionUniverseDrop('8932', hardBlocked, gateHeld.blocked), null, 'held 8932 must pass main-loop restriction check')
+  } finally {
+    f.close()
   }
 })

@@ -920,10 +920,11 @@ export async function runPgMirrorParityTask(
     }
   }
 
-  // SPEC Appendix 12/23 (CR r9 F1): Terminal config errors stay no-op even on manual admin
-  // triggers until config is fixed; single-table `layer_error` (non-retrying for automatic Queue)
-  // MUST allow manual admin rerun (`resumeStopped: true` without continuation/cursor) to restart
-  // cleanly from scratch instead of returning `noop=1`.
+  // SPEC Appendix 12/23 (CR r9 F1 & CR r10 F1): Terminal config errors stay no-op even on manual
+  // admin triggers until config is fixed; single-table `layer_error` (non-retrying for automatic
+  // Queue) allows manual admin rerun (`resumeStopped: true` without continuation/cursor) to restart
+  // cleanly from scratch ONLY when no unexpected vacuous tables were recorded (`unexpected_vacuous_tables`
+  // empty). Any prior same-day `diff` is enforced authoritatively by controller from `sv_mirror.parity_runs_v1`.
   const terminalConfigErrorClasses = new Set([
     'overrides_missing',
     'missing_tables',
@@ -938,6 +939,8 @@ export async function runPgMirrorParityTask(
     && existing.segments_completed > 0
     && existing.error_class !== 'd1_http_429_consecutive_limit_exceeded'
     && !terminalConfigErrorClasses.has(existing.error_class ?? '')
+    && existing.unexpected_vacuous_tables.length === 0
+    && existing.unexpected_vacuous_tables_truncated === 0
   if (isCompletedLayerError && isManualAdminTopLevelTrigger) {
     existing = null
   }

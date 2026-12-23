@@ -904,6 +904,11 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_10d.diff_tables, ["price_horizon_labels_v2"])
             self.assertGreaterEqual(rep_10d.diff_count, 1)
 
+            # Clear parity_runs_v1 before independent sub-scenario B (SPEC 12/23: same-day diff is sticky!)
+            with pg_conn.cursor() as cur:
+                cur.execute(f'DELETE FROM "{self.mirror_schema}"."parity_runs_v1" WHERE run_date = %s', ("2026-12-20",))
+            pg_conn.commit()
+
             # B. Empty 3-day window on quiet_live_tbl alone -> vacuous (no_new_rows_since:2026-10-01),
             #    acceptance=False (0 non-vacuous checked), persists cleanly under PG16 CHECK!
             rep_vac = parity.run_parity(
@@ -1067,6 +1072,34 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_kv_fail.status, "error")
             self.assertEqual(rep_kv_fail.error_class, "holiday_kv_unavailable")
             self.assertFalse(rep_kv_fail.acceptance)
+
+            # E. SPEC 12/23 Appendix (CR r10 F1) on live PG16: After `live-r9-f1-tue-diff` wrote `status='diff'`
+            #    for `multi_type_parity` on `2026-12-15`, reconciling PG back to identical and rerunning `2026-12-15`
+            #    MUST STILL return `status='diff'`, `acceptance=False`, `diff_tables=['multi_type_parity']`!
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.learning_schema}"."multi_type_parity" '
+                    "(id, signal_date, symbol, qty, score, label_text, payload_json, raw_blob, updated_at, event_ts) "
+                    "VALUES (99, '2026-12-11', '2330', 10, 1.5, 'fri', '{}', %s, '2026-12-14 07:20:00', '2026-12-14T07:20:00+00:00')",
+                    (b"\x01",),
+                )
+            pg_conn.commit()
+            rep_tue_reconciled_rerun = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r11-f1-sticky-diff-rerun",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=lambda _k: None,
+            )
+            self.assertEqual(rep_tue_reconciled_rerun.status, "diff")
+            self.assertEqual(rep_tue_reconciled_rerun.error_class, "parity_diff_detected")
+            self.assertFalse(rep_tue_reconciled_rerun.acceptance)
+            self.assertIn("multi_type_parity", rep_tue_reconciled_rerun.diff_tables)
         finally:
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)

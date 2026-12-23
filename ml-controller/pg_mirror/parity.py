@@ -754,11 +754,11 @@ def resolve_table_daily_window_days(
     *,
     default_days: int = DEFAULT_DAILY_WINDOW_DAYS,
 ) -> int:
-    """Resolve effective daily parity window for `table_name` (CR r6 F1).
+    """Resolve effective daily parity window for `table_name` (CR r6 F1 + CR r9 S1).
 
     Precedence:
       1. Explicit positive integer `daily_window_days` in S1-0 `catchup_keyrange_overrides.json`.
-      2. `DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS` (28) for the 8 late-maturing tables.
+      2. `DEFAULT_LATE_MATURING_DAILY_WINDOW_DAYS` (28) for the 10 late-maturing tables.
       3. `default_days` (3).
     """
     if isinstance(override_cfg, Mapping):
@@ -1254,7 +1254,7 @@ def resolve_daily_window_cutoff(
     - Standard 3-day tables (not in `DEFAULT_LATE_MATURING_TABLES` and effective lookback <= 3):
       `cutoff_date = min(run_date - lookback calendar days, 2nd previous TW trading day)`.
       For `timestamp_lookback`, `cutoff_utc_dt = min(now_utc - lookback days, cutoff_date 00:00:00Z)`.
-    - The 8 late-maturing 28-day tables (and any explicit `daily_window_days > 3` override):
+    - The 10 late-maturing 28-day tables (and any explicit `daily_window_days > 3` override):
       unchanged fixed calendar lookback (`run_date - lookback`, `now_utc - lookback`).
     """
     ref_date = date.fromisoformat(run_date)
@@ -2646,7 +2646,7 @@ def _probe_data_proven_vacuous_reason(
     """Prove whether a vacuous daily table is legitimately empty using live D1 & PG data (CR r7 F1).
 
     Invariants:
-      - The 8 late-maturing 28-day tables (`DEFAULT_LATE_MATURING_TABLES`) are NEVER eligible
+      - The 10 late-maturing 28-day tables (`DEFAULT_LATE_MATURING_TABLES`) are NEVER eligible
         for data-proven exemption — if empty in their 28-day window, they ALWAYS block acceptance.
       - For `full_small_table`, L1 already scanned the entire table on both sides with 0/0 rows ->
         `"table_empty"` (0 extra queries).
@@ -3335,6 +3335,44 @@ def write_parity_run_row(
     pg_conn.commit()
 
 
+def query_prior_same_day_diffs(
+    pg_conn: Any,
+    *,
+    run_date: str,
+    mode: str,
+    mirror_schema: str = DEFAULT_MIRROR_SCHEMA,
+) -> tuple[list[str], int]:
+    """Query `<mirror_schema>.parity_runs_v1` for any `status='diff'` on `run_date` (SPEC 12/23 Appendix).
+
+    Uses the existing `(run_date, table_name)` index (`idx_sv_mirror_parity_runs_v1_date`):
+      - `mode == 'daily'` inspects levels `('L0', 'L1', 'L2')`.
+      - `mode == 'weekly'` inspects level `('weekly')`.
+    Returns `(sorted_distinct_table_names, total_diff_count)` excluding control marker rows (`__*`).
+    """
+    tbl = f"{_q(mirror_schema)}.{_q('parity_runs_v1')}"
+    levels = ("L0", "L1", "L2") if mode == "daily" else ("weekly",)
+    placeholders = ", ".join("%s" for _ in levels)
+    sql = (
+        f"SELECT table_name, SUM(diff_count) "
+        f"FROM {tbl} "
+        f"WHERE run_date = %s AND status = 'diff' AND level IN ({placeholders}) "
+        f"GROUP BY table_name "
+        f"ORDER BY table_name ASC"
+    )
+    with pg_conn.cursor() as cur:
+        cur.execute(sql, (run_date, *levels))
+        rows = cur.fetchall()
+    tables: list[str] = []
+    total_diffs = 0
+    for row in rows:
+        tname = row[0]
+        cnt = int(row[1] or 0)
+        if isinstance(tname, str) and not tname.startswith("__"):
+            tables.append(tname)
+            total_diffs += max(1, cnt)
+    return tables, total_diffs
+
+
 def enqueue_reconcile_item(
     pg_conn: Any,
     *,
@@ -3680,7 +3718,7 @@ def run_parity(
                     )
 
                 # CR r7 F1: Data-proven vacuous empty classification (no hand-written allowlist).
-                # 8 late-maturing 28d tables are NEVER exempted; all other vacuous tables probe
+                # 10 late-maturing 28d tables are NEVER exempted; all other vacuous tables probe
                 # indexed whole-table MAX(<window_col>) on both D1 and PG (~1 row read, 0 SCAN).
                 if (
                     len(layer_results) == 2
@@ -4066,6 +4104,46 @@ def run_parity(
         report.weekly_diff_direction = next(iter(weekly_directions))
     elif len(weekly_directions) > 1:
         report.weekly_diff_direction = "mixed"
+
+    # SPEC 12/23 Appendix (CR r10 F1): Once ANY table records `status='diff'` on `run_date`
+    # in `<mirror_schema>.parity_runs_v1` (daily: L0/L1/L2; weekly: weekly), the day is terminal
+    # `diff` (`acceptance=False`) even after reconciliation + rerun (including after 503/timeout/layer_error).
+    if report.complete and report.error_class is None:
+        try:
+            prior_diff_tables, prior_diff_count = query_prior_same_day_diffs(
+                pg_conn,
+                run_date=eff_run_date,
+                mode=norm_mode,
+                mirror_schema=mirror_schema,
+            )
+        except Exception as exc:
+            if hasattr(pg_conn, "rollback"):
+                try:
+                    pg_conn.rollback()
+                except Exception:
+                    pass
+            report.error_class = "parity_ledger_read_failed"
+            logger.error(
+                "[pg_mirror.parity] prior_diff_ledger_read_failed run_id=%s run_date=%s mode=%s error_class=%s",
+                eff_run_id,
+                eff_run_date,
+                norm_mode,
+                _safe_error_class(exc),
+            )
+        else:
+            if prior_diff_tables:
+                merged_diff = sorted(set(report.diff_tables).union(prior_diff_tables))
+                report.diff_tables = merged_diff
+                report.tables_with_diff = max(report.tables_with_diff, len(merged_diff))
+                report.diff_count = max(report.diff_count, prior_diff_count, len(merged_diff))
+                logger.warning(
+                    "[pg_mirror.parity] prior_same_day_diff_enforced run_id=%s run_date=%s mode=%s prior_diff_tables=%d prior_diff_count=%d",
+                    eff_run_id,
+                    eff_run_date,
+                    norm_mode,
+                    len(prior_diff_tables),
+                    prior_diff_count,
+                )
 
     if report.error_class is not None:
         report.status = "error"

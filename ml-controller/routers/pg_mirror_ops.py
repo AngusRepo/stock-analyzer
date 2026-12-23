@@ -214,9 +214,7 @@ async def trigger_learning_catchup(
             "pending_remaining": int(result.get("pending_remaining") or 0),
             "trading_hours_deferred": bool(result.get("trading_hours_deferred", False)),
         }
-        err_cls = content.get("error_class")
-        status_code = 503 if err_cls in PARITY_TRANSIENT_503_ERROR_CLASSES else 200
-        return JSONResponse(status_code=status_code, content=content)
+        return JSONResponse(status_code=200, content=content)
     return JSONResponse(status_code=200, content={"status": "ok", "error_class": None})
 
 

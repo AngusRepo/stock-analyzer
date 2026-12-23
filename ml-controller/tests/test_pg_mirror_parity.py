@@ -3383,11 +3383,30 @@ class TestCrR8FixesF1TradingDayWindowAndS3ProbeGuards(unittest.TestCase):
             self.assertFalse(rep_jan5.acceptance)
             self.assertIn("predictions", rep_jan5.diff_tables)
 
-            # 3) Once PG has matching 2026-12-31 row, BOTH 1/4 and 1/5 pass with tables_checked=1 & acceptance=True!
+            # 3) Once PG has matching 2026-12-31 row:
+            #    - Under SPEC 12/23 Appendix (CR r10 F1), re-running the SAME run_date (2027-01-05) without
+            #      clearing the earlier diff ledger MUST remain `diff` / `acceptance=False`.
+            #    - Clearing parity_runs_v1 starts an independent clean 2027-01-05 scenario -> `ok` & `acceptance=True`!
             pg_raw.execute(
                 "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) "
                 "VALUES (1, 2330, 'm1', '2027-01-04 07:20:00', '2026-12-31')"
             )
+            pg_raw.commit()
+            rep_jan5_sticky = parity.run_parity(
+                table_specs=[pred_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r11-f1-jan5-sticky-diff",
+                run_date="2027-01-05",
+                now_utc=datetime(2027, 1, 4, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=read_hol,
+            )
+            self.assertEqual(rep_jan5_sticky.status, "diff")
+            self.assertFalse(rep_jan5_sticky.acceptance)
+            self.assertIn("predictions", rep_jan5_sticky.diff_tables)
+
+            pg_raw.execute("DELETE FROM parity_runs_v1 WHERE run_date = '2027-01-05'")
             pg_raw.commit()
             rep_jan5_ok = parity.run_parity(
                 table_specs=[pred_spec],
@@ -3754,6 +3773,228 @@ class TestCrR8FixesF1TradingDayWindowAndS3ProbeGuards(unittest.TestCase):
         finally:
             d1_conn.close()
             pg_raw.close()
+
+
+class TestCrR10FixF1SameDayDiffTerminal(unittest.TestCase):
+    """SPEC 12/23 Appendix (CR r10 F1): Once any table records `status='diff'` on a `run_date`
+    in `sv_mirror.parity_runs_v1` (daily: L0/L1/L2; weekly: weekly), the day is terminal `diff`
+    (`acceptance=False`) even if reconciled and rerun after `layer_error` or `rows_read_unavailable`;
+    pure `layer_error` (no diff) rerun still succeeds."""
+
+    def _make_two_table_dbs(self) -> tuple[sqlite3.Connection, sqlite3.Connection, list[parity.TableParitySpec]]:
+        ddl = """
+        CREATE TABLE a_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val REAL);
+        CREATE INDEX idx_a_tbl_sd ON a_tbl(signal_date);
+        CREATE TABLE b_tbl (id INTEGER PRIMARY KEY, signal_date TEXT NOT NULL, val REAL);
+        CREATE INDEX idx_b_tbl_sd ON b_tbl(signal_date);
+        """
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        _create_mirror_tables(pg_raw)
+        d1_conn.executescript(ddl)
+        pg_raw.executescript(ddl)
+        d1_conn.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+        pg_raw.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+        d1_conn.execute("INSERT INTO b_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 20.0)")
+        pg_raw.execute("INSERT INTO b_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 20.0)")
+        d1_conn.commit()
+        pg_raw.commit()
+        overrides = {
+            "a_tbl": {"window_mode": "date_lookback", "window_column": "signal_date", "window_days": 3},
+            "b_tbl": {"window_mode": "date_lookback", "window_column": "signal_date", "window_days": 3},
+        }
+        specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides=overrides, tables=["a_tbl", "b_tbl"])
+        return d1_conn, pg_raw, specs
+
+    def test_r11_f1_diff_plus_layer_error_and_diff_plus_rows_read_unavailable_stay_diff_on_rerun(self) -> None:
+        # 1) `diff` on a_tbl + `layer_error` on b_tbl -> reconcile a_tbl + fix b_tbl -> rerun MUST stay `diff`!
+        d1_conn, pg_raw, specs = self._make_two_table_dbs()
+        try:
+            pg_raw.execute("DELETE FROM a_tbl WHERE id = 1")
+            pg_raw.commit()
+
+            class _BTableLayerErrorReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if '"b_tbl"' in sql:
+                        raise RuntimeError("b_tbl_transient_read_error")
+                    return super().query(sql, params)
+
+            now_utc = datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc)
+            rep1 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_BTableLayerErrorReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r11-diff-plus-layer-1",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep1.status, "error")
+            self.assertFalse(rep1.acceptance)
+            self.assertGreater(rep1.diff_count, 0)
+
+            # Reconcile a_tbl so D1 and PG are now 100% identical, and b_tbl now reads cleanly!
+            pg_raw.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+            pg_raw.commit()
+            rep2 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r11-diff-plus-layer-2",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep2.status, "diff")
+            self.assertEqual(rep2.error_class, "parity_diff_detected")
+            self.assertFalse(rep2.acceptance)
+            self.assertIn("a_tbl", rep2.diff_tables)
+            self.assertGreater(rep2.diff_count, 0)
+
+            # Weekly mode on the same date only inspects level='weekly', so daily diff does NOT poison weekly!
+            rep_weekly_clean = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="weekly",
+                run_id="r11-weekly-isolated",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+                enforce_maintenance_window=False,
+            )
+            self.assertEqual(rep_weekly_clean.status, "ok")
+            self.assertTrue(rep_weekly_clean.acceptance)
+
+            # Next day (`2026-12-19`) is unaffected by prior day's diff and passes cleanly!
+            rep_next_day = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r11-next-day-ok",
+                run_date="2026-12-19",
+                now_utc=datetime(2026, 12, 19, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_next_day.status, "ok")
+            self.assertTrue(rep_next_day.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+        # 2) `diff` on a_tbl + `rows_read_unavailable` on b_tbl -> reconcile a_tbl -> rerun MUST stay `diff`!
+        d1_conn2, pg_raw2, specs2 = self._make_two_table_dbs()
+        try:
+            pg_raw2.execute("DELETE FROM a_tbl WHERE id = 1")
+            pg_raw2.commit()
+
+            class _BTableNoMetaReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if '"b_tbl"' in sql:
+                        raise parity.RowsReadUnavailableError("rows_read_unavailable")
+                    return super().query(sql, params)
+
+            now_utc = datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc)
+            rep_503 = parity.run_parity(
+                table_specs=specs2,
+                d1_reader=_BTableNoMetaReader(d1_conn2),
+                pg_conn=_PgShimConnection(pg_raw2),
+                mode="daily",
+                run_id="r11-diff-plus-503-1",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep_503.status, "error")
+            self.assertEqual(rep_503.error_class, "rows_read_unavailable")
+            self.assertFalse(rep_503.acceptance)
+
+            # Reconcile a_tbl and retry whole segment cleanly -> MUST still return `diff` & `acceptance=False`!
+            pg_raw2.execute("INSERT INTO a_tbl (id, signal_date, val) VALUES (1, '2026-12-18', 10.0)")
+            pg_raw2.commit()
+            rep_retry = parity.run_parity(
+                table_specs=specs2,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn2),
+                pg_conn=_PgShimConnection(pg_raw2),
+                mode="daily",
+                run_id="r11-diff-plus-503-2",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep_retry.status, "diff")
+            self.assertEqual(rep_retry.error_class, "parity_diff_detected")
+            self.assertFalse(rep_retry.acceptance)
+            self.assertIn("a_tbl", rep_retry.diff_tables)
+        finally:
+            d1_conn2.close()
+            pg_raw2.close()
+
+        # 3) Pure `layer_error` (ZERO prior diffs on run_date) -> fix b_tbl -> rerun MUST pass (`ok`, `acceptance=True`)!
+        d1_conn3, pg_raw3, specs3 = self._make_two_table_dbs()
+        try:
+            class _PureLayerErrReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if '"b_tbl"' in sql:
+                        raise RuntimeError("b_tbl_only_error")
+                    return super().query(sql, params)
+
+            now_utc = datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc)
+            rep_err = parity.run_parity(
+                table_specs=specs3,
+                d1_reader=_PureLayerErrReader(d1_conn3),
+                pg_conn=_PgShimConnection(pg_raw3),
+                mode="daily",
+                run_id="r11-pure-layer-err-1",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep_err.status, "error")
+            self.assertFalse(rep_err.acceptance)
+            self.assertEqual(rep_err.diff_count, 0)
+
+            rep_ok = parity.run_parity(
+                table_specs=specs3,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn3),
+                pg_conn=_PgShimConnection(pg_raw3),
+                mode="daily",
+                run_id="r11-pure-layer-err-2",
+                run_date="2026-12-18",
+                now_utc=now_utc,
+            )
+            self.assertEqual(rep_ok.status, "ok")
+            self.assertTrue(rep_ok.acceptance)
+            self.assertEqual(rep_ok.diff_count, 0)
+
+            # 4) Weekly diff on same run_date makes weekly rerun stay `diff` (and does NOT poison daily)!
+            pg_raw3.execute("UPDATE a_tbl SET val = 999.0 WHERE id = 1")
+            pg_raw3.commit()
+            rep_w1 = parity.run_parity(
+                table_specs=specs3,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn3),
+                pg_conn=_PgShimConnection(pg_raw3),
+                mode="weekly",
+                run_id="r11-weekly-diff-1",
+                run_date="2026-12-19",
+                now_utc=datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc),
+                enforce_maintenance_window=False,
+            )
+            self.assertEqual(rep_w1.status, "diff")
+            pg_raw3.execute("UPDATE a_tbl SET val = 10.0 WHERE id = 1")
+            pg_raw3.commit()
+            rep_w2 = parity.run_parity(
+                table_specs=specs3,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn3),
+                pg_conn=_PgShimConnection(pg_raw3),
+                mode="weekly",
+                run_id="r11-weekly-diff-2",
+                run_date="2026-12-19",
+                now_utc=datetime(2026, 12, 19, 10, 0, 0, tzinfo=timezone.utc),
+                enforce_maintenance_window=False,
+            )
+            self.assertEqual(rep_w2.status, "diff")
+            self.assertFalse(rep_w2.acceptance)
+            self.assertIn("a_tbl", rep_w2.diff_tables)
+        finally:
+            d1_conn3.close()
+            pg_raw3.close()
 
 
 if __name__ == "__main__":

@@ -232,7 +232,9 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     # Held names outside the routed pool have no alpha on the legacy path, so they
     # stay locked there. Missing alpha is never fake zero.
     held_outside = set(holdings)-set(by_symbol)
-    locked = set(account.get('locked_symbols') or []) | (set() if r33_bundle else held_outside)
+    halted_holdings = account.get('halted_holdings') or []
+    halted_locked = {str(item['symbol']) for item in halted_holdings if isinstance(item, dict) and item.get('symbol') in holdings}
+    locked = set(account.get('locked_symbols') or []) | halted_locked | (set() if r33_bundle else held_outside)
     symbols = sorted(set(by_symbol)|set(holdings))
     predictions = runtime['predictions']
     r33_evidence = r33_projection = None
@@ -307,7 +309,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
         if return_history.get('checksum') != digest({k:v for k,v in return_history.items() if k!='checksum'}):
             raise ValueError('l4_risk_packet_checksum_invalid')
         dated_risk=estimate_risk(return_history,symbols) if symbols else None
-        if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings):
+        if any(dated_risk['coverage'][s]['observations']<MIN_RETURN_OBSERVATIONS for s in holdings if s not in halted_locked):
             raise ValueError('l4_risk_held_observations_insufficient')
     else:
         for symbol in symbols:
@@ -350,7 +352,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                                   policy['constraints']['cost_objective'])
     if horizon_evidence is not None:
         horizon_forbidden=set(horizon_evidence.get('forbidden_buys',[]))
-        if horizon_forbidden & set(holdings):raise ValueError('l4_five_session_held_observations_insufficient')
+        if horizon_forbidden & (set(holdings) - halted_locked):raise ValueError('l4_five_session_held_observations_insufficient')
         forbidden.update(horizon_forbidden)
         risk_evidence['measured_covariance_horizon']=horizon_evidence
     result = allocate(symbols=symbols,expected_gross=gross,covariance=covariance,
@@ -401,6 +403,8 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             'pool_mean_owner':'complete_native_pool_before_routing','promotion_allowed':False}
     if runtime.get('hmm_lineage') is not None:
         plan['hmm_lineage'] = dict(runtime['hmm_lineage'])
+    if halted_holdings:
+        plan['halted_holdings'] = deepcopy(halted_holdings)
     plan['plan_id']=digest(plan)
     if r2_shadow is not None:
         plan.update(strategy_role='B',strategy_mode='r2_shadow_private_v1')

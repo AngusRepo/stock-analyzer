@@ -18,6 +18,13 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { outstandingCorporateEntitlements, corporateReceivableBounds } from './paperCorporateActions'
 import { resolveSessionTwiiClose } from './paperTwiiMark'
+import {
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  toHaltedHoldingEvidence,
+  type HaltedHoldingBlocker,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 
 
 export type DailySnapshotOptions = {
@@ -110,7 +117,42 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
       })
     }
   }
+  const heldSymbols = (finalPos ?? []).filter((p: any) => Number(p.shares) > 0).map((p: any) => String(p.symbol))
+  const missingHeldSymbols = heldSymbols.filter((symbol) => !finalPriceMap.has(symbol))
+  const haltedMarkRecords = new Map<string, HaltedHoldingRecord>()
+  let haltedBlockers: HaltedHoldingBlocker[] = []
+  if (missingHeldSymbols.length > 0) {
+    const haltedResolution = await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: valuationSession,
+      symbols: missingHeldSymbols,
+      mode: 'eod',
+      eodCloseMarks: eodMarks,
+      reuseIntradayCache: false,
+    })
+    haltedBlockers = haltedResolution.blockers
+    for (const [symbol, record] of haltedResolution.halted) {
+      finalPriceMap.set(symbol, record.last_close)
+      haltedMarkRecords.set(symbol, record)
+    }
+  }
+  const confirmedHaltedSymbols = new Set(haltedMarkRecords.keys())
+  const haltedHoldingsEvidence = [...haltedMarkRecords.values()]
+    .sort((a, b) => a.symbol.localeCompare(b.symbol))
+    .map(toHaltedHoldingEvidence)
   const markEvidence = Object.fromEntries(finalSymbols.filter(s => finalPriceMap.has(s)).map(symbol => {
+    const halted = haltedMarkRecords.get(symbol)
+    if (halted) {
+      return [symbol, {
+        price: halted.last_close,
+        price_date: halted.price_date,
+        source: halted.source,
+        quote_time: null,
+        observed_at: null,
+        halt_start_date: halted.halt_start_date,
+        official_source: halted.official_source,
+        halted_trading_days: halted.halted_trading_days,
+      }]
+    }
     const quote = markQuotes.get(symbol)
     // price_date comes from the row that supplied the price, never from the session we asked for.
     return [symbol, { price: finalPriceMap.get(symbol), price_date: quote?.trade_date ?? eodMarks.get(symbol)?.date ?? null,
@@ -122,8 +164,8 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
   // prices arrive is safe; no snapshot/closure has been written at this point.
   // O04: every held mark must be dated the valuation session. Record the pending valuation before
   // failing so the gap is visible; a price from another day never stands in.
-  const heldSymbols = (finalPos ?? []).filter((p: any) => Number(p.shares) > 0).map((p: any) => String(p.symbol))
-  const markIssues = sessionMarkDateIssues(heldSymbols, markEvidence, valuationSession, postCloseRefresh.rejected)
+  // Card #208 §2.2: only confirmed halted holdings are exempted here with their real prior price_date.
+  const markIssues = sessionMarkDateIssues(heldSymbols, markEvidence, valuationSession, postCloseRefresh.rejected, confirmedHaltedSymbols)
   if (markIssues.length > 0) {
     const dateMismatch = markIssues.filter(issue => issue.issue !== 'missing')
     const reason = dateMismatch.length ? 'paper_snapshot_mark_date_mismatch' : 'paper_snapshot_held_marks_missing'
@@ -134,11 +176,16 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
         positions: Object.fromEntries((finalPos ?? []).map((p: any) => [p.symbol, p.shares])),
         marks: Object.fromEntries(finalPriceMap), mark_evidence: markEvidence,
         rejected_quotes: Object.fromEntries(postCloseRefresh.rejected),
-        quote_failures: Object.fromEntries(quoteFailures) },
+        quote_failures: Object.fromEntries(quoteFailures),
+        ...(haltedBlockers.length > 0 ? { halted_valuation_blockers: haltedBlockers } : {}) },
       source: 'daily-snapshot',
     })
     if (dateMismatch.length) {
       throw new Error(`${reason}:${valuationSession}:` + dateMismatch.map(issue => `${issue.symbol}@${issue.price_date ?? 'undated'}`).join(','))
+    }
+    if (haltedBlockers.length > 0) {
+      const blockerSummary = haltedBlockers.map(b => `${b.symbol}:${b.reason}`).join(',')
+      throw new Error(`paper_snapshot_held_marks_missing:${markIssues.map(i => i.symbol).join(',')}:${blockerSummary}`)
     }
   }
   const finalPosValue = requireCompletePaperPositionValue(finalPos ?? [], finalPriceMap)
@@ -160,6 +207,7 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
     marks: Object.fromEntries(finalPriceMap), mark_evidence: markEvidence, nav: bounds.complete ? totalValue : null,
     nav_lower_bound: totalValue, nav_upper_bound: totalValue + bounds.upper - bounds.lower,
     unpriced_rights: bounds.unpricedRights, valuation_complete: bounds.complete,
+    ...(haltedHoldingsEvidence.length > 0 ? { halted_holdings: haltedHoldingsEvidence } : {}),
   }
   if (!bounds.complete) {
     if (!options.allowUnpricedRights || scopedPaperAccountId() === null) {
@@ -345,6 +393,25 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   const { getTradingConfig } = await import('./tradingConfig')
   const cfg = await getTradingConfig(env.KV)
   const { symbol, shares, price, quote, reason, source } = params
+  const rescoreTradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const rescoreHalted = await resolveConfirmedHaltedHoldings(env, {
+    sessionDate: rescoreTradeDate,
+    symbols: [symbol],
+    mode: 'intraday',
+    liveQuotes: quote ? new Map([[symbol, quote]]) : undefined,
+    reuseIntradayCache: true,
+  })
+  const haltedRecord = rescoreHalted.halted.get(symbol)
+  if (haltedRecord) {
+    await recordHaltedHoldingNoOrderEventOnce(env, {
+      tradeDate: rescoreTradeDate,
+      symbol,
+      haltedRecord,
+      source,
+      skippedPaths: ['rescore_sell'],
+    })
+    return { filled: false, reason: 'halted_holding_no_order' }
+  }
   const paperDb = paperDomainDatabase(env)
 
   const fill = resolveMarketSellFill({

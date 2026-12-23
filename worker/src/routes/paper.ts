@@ -100,6 +100,7 @@ import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
 import { twDaysAgo, twToday } from '../lib/dateUtils'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
+import { resolveConfirmedHaltedHoldings, type HaltedHoldingRecord } from '../lib/haltedHoldings'
 
 const paper = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -850,14 +851,29 @@ paper.get('/positions', async (c) => {
   }
   const decaySchedule = [...ehatSwing.values()].some(Boolean) ? await nextDecayCheck(Date.now(), swingClosed).catch(() => null) : null
   const ehatCost = costHurdle(swingCfg)
+  const haltedHoldingsMap = positionSymbols.length
+    ? (await resolveConfirmedHaltedHoldings(c.env, {
+      sessionDate: swingToday,
+      symbols: positionSymbols,
+      mode: isMarketOpen ? 'intraday' : 'eod',
+      liveQuotes: isMarketOpen ? intradaySnapshotMap : undefined,
+      eodCloseMarks: !isMarketOpen
+        ? new Map([...postCloseMap].map(([symbol, snap]) => [symbol, { price: snap.price, date: snap.trade_date }]))
+        : undefined,
+      reuseIntradayCache: isMarketOpen,
+    }).catch(() => ({ halted: new Map<string, HaltedHoldingRecord>() }))).halted
+    : new Map<string, HaltedHoldingRecord>()
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
+    const haltedInfo = haltedHoldingsMap.get(pos.symbol) ?? null
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
     const intradayQuoteAgeMs = intradaySnapshot
       ? Math.max(0, Date.now() - Date.parse(intradaySnapshot.as_of))
       : null
     const intradayQuoteFresh = intradayQuoteAgeMs != null && intradayQuoteAgeMs <= INTRADAY_PRICE_DISPLAY_MAX_AGE_MS
-    const currentPrice = intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol)
+    const currentPrice = haltedInfo
+      ? haltedInfo.last_close
+      : (intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol))
     const marketValue  = currentPrice ? currentPrice * pos.shares : 0
     const costBasis    = pos.avg_cost * pos.shares
     const unrealizedPnl    = marketValue - costBasis
@@ -883,14 +899,21 @@ paper.get('/positions', async (c) => {
       market_value:     Math.round(marketValue),
       unrealized_pnl:   Math.round(unrealizedPnl),
       unrealized_pnl_pct: Math.round(unrealizedPnlPct * 100) / 100,
-      price_source:     intradaySnapshot
-        ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
-        : postClosePrice
-          ? postClosePrice.source
-          : isMarketOpen
-            ? 'realtime_unavailable_eod_reference' as const
-            : 'eod' as const,
-      quote_status:     intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
+      price_source:     haltedInfo
+        ? haltedInfo.source
+        : intradaySnapshot
+          ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
+          : postClosePrice
+            ? postClosePrice.source
+            : isMarketOpen
+              ? 'realtime_unavailable_eod_reference' as const
+              : 'eod' as const,
+      halted:           Boolean(haltedInfo),
+      halted_valuation_date: haltedInfo?.price_date ?? null,
+      halted_start_date: haltedInfo?.halt_start_date ?? null,
+      halted_official_source: haltedInfo?.official_source ?? null,
+      halted_trading_days: haltedInfo?.halted_trading_days ?? null,
+      quote_status:     haltedInfo ? 'reference' as const : intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
       quote_is_fresh:   intradayQuoteFresh,
       quote_as_of:      intradaySnapshot?.as_of ?? null,
       quote_source_time: intradaySnapshot?.quote_time ?? null,

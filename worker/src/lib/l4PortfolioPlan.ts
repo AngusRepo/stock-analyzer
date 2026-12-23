@@ -195,6 +195,16 @@ export interface L4PortfolioPlan {
     membership_groups?:Record<string,{symbols:string[];max_count:number;effective_count:number;inherited_count:number}>;excluded_pairs?:string[][];excluded_pairs_v2?:ExcludedPairsV2 }
   proof: { within_tolerance: boolean; absolute_objective_gap: number; tolerance: number; evaluated_candidate_count: number; preselection: boolean }
   opb: { enabled: boolean; status: string; arm_id: string; effective_digest?: string; arm_inert?: boolean }
+  /** Card #208 §2.5: omitted when no holding is halted (preserves bit-for-bit parity); present with halted valuation evidence otherwise. */
+  halted_holdings?: Array<{
+    symbol: string
+    price: number
+    price_date: string
+    source: 'halted_last_close'
+    halt_start_date: string
+    official_source: string
+    halted_trading_days?: number
+  }>
 }
 
 function amount(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value) }
@@ -302,6 +312,25 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
   const lockedExposure = entries.reduce((total,[,target]) => total + (target.locked ? target.current_weight : 0), 0)
   if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
     throw new Error('l4_plan_portfolio_limit_exceeded')
+  if (plan.halted_holdings !== undefined) {
+    if (!Array.isArray(plan.halted_holdings) || plan.halted_holdings.length === 0) {
+      throw new Error('l4_plan_halted_holdings_invalid')
+    }
+    const seenHalted = new Set<string>()
+    for (const item of plan.halted_holdings) {
+      const target = item && typeof item.symbol === 'string' ? plan.targets[item.symbol] : undefined
+      if (!item || typeof item.symbol !== 'string' || !item.symbol || seenHalted.has(item.symbol)
+        || !target || !target.locked
+        || !amount(item.price) || item.price <= 0
+        || item.source !== 'halted_last_close'
+        || typeof item.price_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.price_date) || item.price_date >= plan.signal_date
+        || typeof item.halt_start_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.halt_start_date) || item.halt_start_date > plan.signal_date
+        || typeof item.official_source !== 'string' || !['official.twse_halt', 'official.tpex_halt'].includes(item.official_source)) {
+        throw new Error('l4_plan_halted_holdings_invalid')
+      }
+      seenHalted.add(item.symbol)
+    }
+  }
   return plan
 }
 

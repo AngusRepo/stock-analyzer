@@ -652,7 +652,22 @@ function kvEntries(snapshot: OfficialRestrictionSnapshot): Array<string | { symb
   return Array.from(latestEnd, ([symbol, end_date]) => ({ symbol, end_date }))
 }
 
-const REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
+export const OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY = 'market:trading_restrictions:refresh_status'
+export const OFFICIAL_RESTRICTION_CHECKED_AT_KEY = 'market:trading_restrictions:checked_at'
+export const OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS = 12 * 60 * 60_000
+
+export interface OfficialRestrictionRefreshStatus {
+  status?: string
+  trade_date?: string
+  source_counts?: Record<string, number>
+  source_dates?: Record<string, string>
+  source_failed_at?: Record<string, string>
+  source_failure_warned_date?: Record<string, string>
+  source_recovery_logged_date?: Record<string, string>
+  checked_at?: string
+}
+
+const REFRESH_STATUS_KEY = OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY
 const HALT_SOURCES: ReadonlySet<string> = new Set(['official.twse_halt', 'official.tpex_halt'])
 /** Covers a Lunar New Year closure; a code with no price row in this window is not traded. */
 const TRADED_UNIVERSE_LOOKBACK_DAYS = 14
@@ -1514,7 +1529,7 @@ export async function loadTradingRestrictionSet(
     // board#802 (v1.3 R1, CR F4/F11): evaluate freshness PER official source rather than collapsing
     // across all sources with a single scalar latestSourceDate, and apply per-source 5m negative-cache
     // backoff + first-failure/recovery-only warning events within the same session.
-    const refreshTtlMs = options.refreshTtlMs ?? 12 * 60 * 60_000
+    const refreshTtlMs = options.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
     const nowMs = paperExecutionNow()
     const checkedAtMs = currentKv.checkedAt ? Date.parse(currentKv.checkedAt) : 0
     const kvTtlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs

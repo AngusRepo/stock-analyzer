@@ -29,6 +29,7 @@ import { SwingExitAxis } from '@/components/SwingExitAxis'
 import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan } from '@/lib/pendingBuyExecutionUi'
 import { formatTwDateTimeShort } from '@/lib/twTime'
 import { positionEhatView } from '@/lib/positionEhatView'
+import { positionHaltedView } from '@/lib/positionHaltedView'
 import { marketRiskShield, tradingMarketRisk } from '@/lib/marketRiskLevel'
 import { activePaperTrajectorySymbols, paperOrdersFromPayload, paperPendingBuysFromPayload, paperPositionsFromPayload } from '@/lib/paperPayload'
 import { benchmarkReturnSince, sortedSnapshots } from '@/lib/paperPerformanceSeries'
@@ -686,6 +687,7 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
             ? null
             : computePositionPriceRuler({ stop: stopPrice, entry, current, target: targetPrice })
           const ehat = positionEhatView(p, positionDisplayNow)
+          const haltedView = positionHaltedView(p)
           const riskContractBadge = lifecycleBadge
           totalUnrealized += pnlAmt
           totalCostBasis += costBasis
@@ -714,6 +716,11 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                   <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     <span className="sv-num font-medium text-foreground">{p.symbol}</span>
                     <span className="text-foreground">{p.name}</span>
+                    {haltedView && (
+                      <StatusBadge tone="warn" title={haltedView.valuationLabel}>
+                        {haltedView.badgeLabel}
+                      </StatusBadge>
+                    )}
                     {onQuickView && (
                       <button
                         type="button"
@@ -722,7 +729,9 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                           name: p.name,
                           subtitle: daysHeld != null ? `模擬持倉 · ${lots} · 持有 ${daysHeld} 天` : `模擬持倉 · ${lots}`,
                           badges: [
-                            { label: p.quote_status === 'fresh' ? '即時報價' : p.quote_status === 'stale' ? '盤中末筆' : '報價不可用', tone: p.quote_status === 'fresh' ? 'ok' : p.quote_status === 'stale' ? 'warn' : 'fail' },
+                            haltedView
+                              ? { label: haltedView.valuationLabel, tone: 'warn' }
+                              : { label: p.quote_status === 'fresh' ? '即時報價' : p.quote_status === 'stale' ? '盤中末筆' : '報價不可用', tone: p.quote_status === 'fresh' ? 'ok' : p.quote_status === 'stale' ? 'warn' : 'fail' },
                           ],
                           metrics: [
                             { label: '現價', value: `$${fmt(current, 2)}` },
@@ -753,10 +762,17 @@ function PositionsTable({ quotesQuery, onQuickView }: { quotesQuery: PaperDispla
                       今日 {formatSignedPct(dayChangePct, 2)} · {formatSignedTwd(Math.round(dayPnlAmt))}
                     </div>
                   )}
-                  <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
-                    <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
-                    {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
-                  </div>
+                  {haltedView ? (
+                    <div className="text-xs text-warn">
+                      <span className="whitespace-nowrap">{haltedView.badgeLabel}估值</span>
+                      {haltedView.valuationDate ? <span className="sv-num whitespace-nowrap"> · {haltedView.valuationDate}</span> : ''}
+                    </div>
+                  ) : (
+                    <div className={`text-xs ${p.quote_status === 'fresh' ? 'text-ok' : p.quote_status === 'stale' ? 'text-warn' : 'text-fail'}`}>
+                      <span className="whitespace-nowrap">{p.quote_status === 'fresh' ? '即時' : p.quote_status === 'stale' ? '盤中末筆' : '即時報價不可用'}</span>
+                      {p.quote_as_of ? <span className="sv-num whitespace-nowrap"> · {formatTwDateTimeShort(p.quote_as_of)}</span> : ''}
+                    </div>
+                  )}
                 </PosCell>
                 <PosCell label="未實現 %" className="md:text-right">
                   <span className={`sv-num font-medium ${pctClass(pnlPct)}`}>{pnlPct >= 0 ? '+' : ''}{(pnlPct * 100).toFixed(2)}%</span>

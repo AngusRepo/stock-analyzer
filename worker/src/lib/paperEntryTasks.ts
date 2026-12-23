@@ -89,6 +89,12 @@ import { computeProjectedVolumeRatio } from './preTradeMomentum'
 import { computePaperPositionValuation, computePaperTotalValue, getUnsettledSettlementSummary, requireCompletePaperPositionValue } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  type HaltedHoldingBlocker,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 import { readScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   buildFiveSlotCapitalPlan,
@@ -835,11 +841,33 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const zeroPriceSymbols = pendingSymbols.filter((s) => !priceMap.has(s) || priceMap.get(s) === 0)
+  // Card #208 §2.3: confirmed halted symbols on the pending buy list must not trigger quote errors or orders;
+  // emit at most one daily halted-no-order event and skip them cleanly.
+  const pendingHaltedResolution = zeroPriceSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: today,
+      symbols: zeroPriceSymbols,
+      mode: 'intraday',
+      liveQuotes: ohlcMap,
+      reuseIntradayCache: true,
+    })
+    : { sessionDate: today, halted: new Map<string, HaltedHoldingRecord>(), blockers: [], cacheHit: false }
+  const haltedPendingSymbols = new Set<string>(pendingHaltedResolution.halted.keys())
+  if (haltedPendingSymbols.size > 0) {
+    await Promise.all([...pendingHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
+      tradeDate: today,
+      symbol: record.symbol,
+      haltedRecord: record,
+      source: 'intraday_entry',
+      skippedPaths: ['intraday_buy'],
+    })))
+  }
+  const nonHaltedZeroPriceSymbols = zeroPriceSymbols.filter((symbol) => !haltedPendingSymbols.has(symbol))
   // board#249 Part C(a) / board#822: call-auction statuses (simtrade_active / simtrade_only) record defer/market_in_call_auction,
   // never error, and never submit an order.
-  const simtradeSymbols = zeroPriceSymbols.filter((symbol) => isCallAuctionDiagnostic(quoteDiagnostics.get(symbol)))
+  const simtradeSymbols = nonHaltedZeroPriceSymbols.filter((symbol) => isCallAuctionDiagnostic(quoteDiagnostics.get(symbol)))
   const simtradeSymbolSet = new Set(simtradeSymbols)
-  const errorPriceSymbols = zeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
+  const errorPriceSymbols = nonHaltedZeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
   if (simtradeSymbols.length > 0) {
     await Promise.all(simtradeSymbols.map((symbol) => {
       const diag = quoteDiagnostics.get(symbol)
@@ -902,6 +930,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     })))
   }
   if (priceMap.size === 0) {
+    if (errorPriceSymbols.length === 0 && simtradeSymbols.length === 0 && haltedPendingSymbols.size > 0) {
+      return holdingPoll
+    }
     if (errorPriceSymbols.length === 0 && simtradeSymbols.length > 0) {
       const callAuctionTransition = applyPendingBuyExecutionStatusUpdates(
         pendingBuys,
@@ -984,14 +1015,51 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
-  // AUD-20: a holding without a live quote is marked only at the previous session's exact close.
-  const posFallbackPriceMap = quoteMissingPosSymbols.length > 0
+  // Card #208 §2.1-2.3: check confirmed halted holdings among positions without a fresh live quote
+  // (reusing the same-day intraday cache). Confirmed halted holdings mark at their verified prior last close
+  // even across multi-day halts; halted holdings with valuation blockers (e.g. corporate action during halt,
+  // missing prior trading day) fail closed rather than silently falling back to previousSession close.
+  const posHaltedResolution = quoteMissingPosSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: today,
+      symbols: quoteMissingPosSymbols,
+      mode: 'intraday',
+      liveQuotes: posQuoteMap,
+      reuseIntradayCache: true,
+    })
+    : { sessionDate: today, halted: new Map<string, HaltedHoldingRecord>(), blockers: [] as HaltedHoldingBlocker[], cacheHit: false }
+  const posHaltedBlockedSymbols = new Set<string>(
+    posHaltedResolution.blockers
+      .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
+        || b.reason === 'halt_missing_prior_trading_day'
+        || b.reason === 'halt_corporate_action_check_failed'
+        || b.reason === 'official_halt_source_stale'
+        || b.reason === 'official_halt_source_unreadable')
+      .map((b) => b.symbol),
+  )
+  const prevCloseLookupSymbols = quoteMissingPosSymbols.filter(
+    (symbol: string) => !posHaltedResolution.halted.has(symbol) && !posHaltedBlockedSymbols.has(symbol),
+  )
+  // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.
+  const posFallbackPriceMap = prevCloseLookupSymbols.length > 0
     ? await withD1ReadRetry(
       'position_price_fallback',
       'stock_prices_session_close',
-      () => batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession),
+      () => batchGetClosingPricesByDomain(env, prevCloseLookupSymbols, previousSession),
     )
     : new Map<string, number>()
+  for (const [symbol, record] of posHaltedResolution.halted) {
+    posFallbackPriceMap.set(symbol, record.last_close)
+  }
+  if (posHaltedResolution.halted.size > 0) {
+    await Promise.all([...posHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
+      tradeDate: today,
+      symbol: record.symbol,
+      haltedRecord: record,
+      source: 'intraday_nav_valuation',
+      skippedPaths: ['intraday_buy'],
+    })))
+  }
   const positionValuation = computePaperPositionValuation({
     positions: (positions ?? []).map((pos: any) => ({
       symbol: String(pos.symbol ?? ''),
@@ -1002,15 +1070,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   })
   const posValueMap = positionValuation.symbolPrices
   if (positionValuation.missingSymbols.length > 0) {
-    // No live quote and no dated previous-session close: the NAV is unknown, so no new buy
-    // may be sized against it. Exits are unaffected.
+    // No live quote and no dated previous-session close (or halted valuation blocker): the NAV is unknown,
+    // so no new buy may be sized against it. Exits are unaffected.
+    const relevantBlockers = posHaltedResolution.blockers.filter((b) => positionValuation.missingSymbols.includes(b.symbol))
     const detail = JSON.stringify({ missing_symbols: positionValuation.missingSymbols,
-      fallback_price_date: previousSession, fallback_symbols: positionValuation.fallbackSymbols })
+      fallback_price_date: previousSession, fallback_symbols: positionValuation.fallbackSymbols,
+      ...(relevantBlockers.length > 0 ? { halted_valuation_blockers: relevantBlockers } : {}) })
     await persistPendingBuyActiveState(env, today, pendingBuys,
       { stage: 'intraday_nav_valuation', reason: 'intraday_nav_marks_missing', detail })
     await Promise.all(pendingBuys.map(item => recordPaperExecutionEvent(env, { tradeDate: today, symbol: item.symbol,
       side: 'buy', eventType: 'paper_order', status: 'blocked', reason: 'intraday_nav_marks_missing',
-      detail: { missing_symbols: positionValuation.missingSymbols, fallback_price_date: previousSession },
+      detail: { missing_symbols: positionValuation.missingSymbols, fallback_price_date: previousSession,
+        ...(relevantBlockers.length > 0 ? { halted_valuation_blockers: relevantBlockers } : {}) },
       pendingRunId, source: 'intraday_nav_valuation' })))
     return holdingPoll
   }
@@ -1744,6 +1815,20 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           partial ? `remaining=${partial.remaining}` : null,
         )
         stateChanged = true
+      }
+      continue
+    }
+
+    if (haltedPendingSymbols.has(pending.symbol) || posHaltedResolution.halted.has(pending.symbol)) {
+      const haltedRecord = pendingHaltedResolution.halted.get(pending.symbol) ?? posHaltedResolution.halted.get(pending.symbol)
+      if (haltedRecord) {
+        await recordHaltedHoldingNoOrderEventOnce(env, {
+          tradeDate: today,
+          symbol: pending.symbol,
+          haltedRecord,
+          source: 'intraday_entry',
+          skippedPaths: ['intraday_buy'],
+        })
       }
       continue
     }

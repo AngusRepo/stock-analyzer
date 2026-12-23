@@ -51,7 +51,8 @@
     "active8-oof-weekly",
     "adaptive-meta-policy-replay",
     "linucb-multiplier-replay",
-    "debate-memory-retention"
+    "debate-memory-retention",
+    "legacy-learning-deletion-readiness"
   ],
   "jobs": [
     { "id": "hmm-maintenance", "schedule": "0 6,12 * * *", "task": "hmm-maintenance", "query": "sync=1", "description": "TW 14:00/20:00 bounded HMM maintenance including holidays; dispatch only, no L4 wait" },
@@ -103,7 +104,6 @@
     { "id": "r2-retention-sweep", "schedule": "40 18-21 * * *", "task": "r2-retention-sweep", "query": "sync=1&limit=100", "description": "Daily TW 02:40-05:40 hourly bounded lineage-aware R2 retention sweep; four 25s passes drain the backlog one pass left budget_exhausted" },
     { "id": "orphan-reachability-gc", "schedule": "20 19 * * *", "task": "orphan-reachability-gc", "query": "sync=1&limit=100", "description": "Daily TW 03:20 bounded deletion of unreachable staging objects older than seven days; off the :00 audit-json-retention lease tick" },
     { "id": "storage-health-check", "schedule": "45 22 * * *", "task": "storage-health-check", "query": "sync=1", "description": "Daily TW 06:45 fail-close integrity, split-domain baseline, true-orphan, lineage freshness and D1 producer-admission assertion; trading paths remain exempt" },
-    { "id": "legacy-learning-deletion-readiness", "schedule": "50 22 * * *", "task": "legacy-learning-deletion-readiness", "query": "sync=1", "description": "Daily TW 06:50 read-only 30-day Time Travel, cutover, parity, projection and rollback prerequisite audit; explicit Wei approval remains mandatory and no DELETE is reachable" },
     { "id": "storage-integrity-audit", "schedule": "30 19 * * 6", "task": "storage-integrity-audit", "query": "sync=1&limit=100", "description": "Sunday TW 03:30 bounded manifest to R2 checksum and canonical lineage audit" },
     { "id": "weekly-cleanup", "schedule": "0 20 * * 6", "task": "weekly-cleanup", "attemptDeadline": "60s", "retryConfig": { "retryCount": 2, "maxRetryDuration": "900s", "minBackoffDuration": "30s", "maxBackoffDuration": "300s", "maxDoublings": 3 }, "description": "Sunday TW 04:00 durably enqueue ownership-safe cleanup v2; no canonical history age deletion and no retrain" },
     { "id": "storage-capacity-report", "schedule": "55 22 * * *", "task": "storage-capacity-report", "query": "sync=1", "description": "Daily TW 06:55 D1/R2 bytes, growth, retention and health report" },
@@ -117,7 +117,7 @@
     { "id": "monthly-optuna", "schedule": "first saturday of month 16:00", "timeZone": "Asia/Taipei", "task": "monthly-optuna", "query": "sync=1", "desiredState": "PAUSED", "description": "Monthly first Saturday TW 16:00 Optuna research sweep" },
 
     { "id": "monthly-strategy-mining", "schedule": "first saturday of month 10:00", "timeZone": "Asia/Taipei", "task": "monthly-strategy-mining", "query": "sync=1&persist=1", "description": "Monthly first Saturday TW 10:00 pymoo NSGA-III + novelty strategy mining preflight/research ledger" },
-    { "id": "active8-oof-monthly", "schedule": "first sunday of month 02:00", "timeZone": "Asia/Taipei", "task": "active8-oof-monthly", "query": "sync=1", "desiredState": "PAUSED", "legacyIds": ["monthly-retrain"], "description": "Monthly first Sunday TW 02:00 canonical immutable OOF cohort, eight-model full-fit release, validation, and atomic promotion lifecycle" },
+    { "id": "active8-oof-monthly", "schedule": "first sunday of month 02:00", "timeZone": "Asia/Taipei", "task": "active8-oof-monthly", "query": "sync=1&oof_producer=colab", "desiredState": "PAUSED", "legacyIds": ["monthly-retrain"], "description": "Monthly first Sunday TW 02:00 canonical immutable OOF cohort, eight-model full-fit release, validation, and atomic promotion lifecycle" },
     { "id": "optuna-queue", "schedule": "0 */6 * * *", "task": "optuna-queue", "query": "sync=1", "description": "Every six hours Optuna queue processor" },
     { "id": "monthly-readiness", "schedule": "first sunday of month 12:30", "timeZone": "Asia/Taipei", "task": "monthly-readiness", "query": "sync=1", "description": "Monthly first Sunday TW 12:30 required-job terminal closure and fail-close summary" },
     { "id": "us-leading", "schedule": "30 22 * * 0-4", "task": "us-leading", "description": "TW 06:30 US leading signal" },

@@ -129,7 +129,6 @@ const TASK_NAMES: Record<string, string> = {
   'paper-or-range-audit': 'Paper OR Range Audit',
   'storage-capacity-report': 'Storage Capacity Report',
   'learning-retention-readiness': 'Learning Ten-Year Retention Readiness',
-  'legacy-learning-deletion-readiness': 'Legacy Learning Deletion Readiness',
   'strategy-learning-finalize': 'Strategy Learning Finalizer',
   'data-domain-shadow-backfill': 'Data Domain Shadow Backfill',
   'data-domain-shadow-backfill-next': 'Multi-D1 Sequential Backfill',

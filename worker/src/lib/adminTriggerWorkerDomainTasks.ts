@@ -1902,16 +1902,6 @@ export function buildAdminWorkerDomainTaskMap(
       if (result.status === 'error') throw new Error(`retention cold restamp failed ${summarizeRetentionColdRestamp(result)}`)
       return summarizeRetentionColdRestamp(result)
     },
-    'legacy-learning-deletion-readiness': async () => {
-      const { inspectLegacyLearningDeletionReadiness } = await import('./learningTenYearRetentionReadiness')
-      const result = await inspectLegacyLearningDeletionReadiness(
-        await verifiedDataDomainControlPlaneDatabase(c.env),
-        databaseForDataDomain(c.env, 'learning'),
-        requestedRunDate() || twToday(),
-        databaseForDataDomain(c.env, 'ops'),
-      )
-      return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
-    },
     'us-leading': async () => {
       c.executionCtx.waitUntil((async () => {
         const { refreshUsdTwdRate } = await import('./usdTwdRate')

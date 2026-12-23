@@ -294,3 +294,25 @@ def test_rotation_powershell_sources_have_zero_ast_errors() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "ast_ok" in result.stdout
+
+
+def test_board_626_scheduler_manifest_contract() -> None:
+    from urllib.parse import parse_qs
+
+    manifest = json.loads((ROOT / "infra" / "gcp-scheduler-jobs.json").read_text(encoding="utf-8"))
+    jobs = manifest["jobs"]
+    delete_job_ids = set(manifest["deleteJobIds"])
+
+    assert "legacy-learning-deletion-readiness" in delete_job_ids
+    assert all(
+        j["id"] != "legacy-learning-deletion-readiness"
+        and j.get("task") != "legacy-learning-deletion-readiness"
+        for j in jobs
+    )
+
+    active8_monthly = [j for j in jobs if j["id"] == "active8-oof-monthly"]
+    assert len(active8_monthly) == 1
+    job = active8_monthly[0]
+    query_params = parse_qs(str(job.get("query") or ""), keep_blank_values=True)
+    assert query_params.get("oof_producer") == ["colab"], f"unexpected active8-oof-monthly query: {job.get('query')}"
+    assert job.get("desiredState") == "PAUSED", f"unexpected active8-oof-monthly desiredState: {job.get('desiredState')}"

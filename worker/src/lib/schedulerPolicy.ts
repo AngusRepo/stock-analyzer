@@ -118,7 +118,6 @@ export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'paper-or-range-audit': { kind: 'maintenance', holidayGated: true, description: 'read-only check of the previous trading day latched OR15 ranges against the canonical daily bar' },
   'storage-capacity-report': { kind: 'maintenance', holidayGated: false, description: 'daily D1 and R2 retention capacity report' },
   'learning-retention-readiness': { kind: 'maintenance', holidayGated: false, description: 'daily read-only 120-day hot, 3650-day cold and NAV cold-at-write Learning retention audit' },
-  'legacy-learning-deletion-readiness': { kind: 'maintenance', holidayGated: false, description: 'daily read-only legacy Learning rollback and deletion prerequisite audit; never deletes' },
   'strategy-learning-finalize': { kind: 'maintenance', holidayGated: false, description: 'idempotent labels, marginal-edge and reward-ledger finalizer without rematerializing decisions' },
   'data-domain-shadow-backfill': { kind: 'maintenance', holidayGated: false, description: 'bounded keyset copy and checksum parity into an inactive D1 domain shard' },
   'data-domain-shadow-backfill-next': { kind: 'maintenance', holidayGated: false, description: 'sequential one-domain-at-a-time shadow backfill coordinator; never activates routing' },

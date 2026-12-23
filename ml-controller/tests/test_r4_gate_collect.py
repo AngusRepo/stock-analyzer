@@ -212,8 +212,18 @@ def _fake_read_merged_at(merged_times=None):
     return _read
 
 
+def _fake_verify_main_commit(known_commits=None):
+    allowed = set(DEFAULT_MERGED_AT) if known_commits is None else set(known_commits)
+
+    def _verify(commit: str) -> None:
+        if commit not in allowed:
+            raise RuntimeError(f"main_sha_not_in_main:{commit}")
+
+    return _verify
+
+
 def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=None, read_merged_at=None,
-             calendar_start="default"):
+             verify_main_commit=None, calendar_start="default"):
     world = world or World()
     collector = collect.Collector(
         policy=POLICY,
@@ -224,6 +234,7 @@ def _collect(world=None, manual=None, signal="default", now=NOW, read_manifest=N
         now=now,
         read_manifest=read_manifest if read_manifest is not None else _fake_read_manifest(),
         read_merged_at=read_merged_at if read_merged_at is not None else _fake_read_merged_at(),
+        verify_main_commit=verify_main_commit if verify_main_commit is not None else _fake_verify_main_commit(),
     )
     start_arg = START if calendar_start == "default" else calendar_start
     return collector.collect(start_arg), collector, world
@@ -890,6 +901,7 @@ def test_card_901_merged_at_rejects_unrelated_later_merge_and_allows_first_intro
 
     read_manifest = lambda commit: collect._default_read_manifest(commit, repo=repo)
     read_merged_at = lambda commit: collect._default_read_merged_at(commit, repo=repo)
+    verify_main_commit = lambda commit: collect._default_verify_main_commit(commit, repo=repo)
 
     # 1. Introducing merge (m_v1) and its branch commit (c_v1) both PASS (first parent had no manifest file).
     for good_v1 in (m_v1, c_v1):
@@ -969,6 +981,7 @@ def test_card_901_merged_at_rejects_unrelated_later_merge_and_allows_first_intro
         manual=_manual(release_timeline=[row_v1_ok, row_v2_real], d12_replay_receipts=[late_receipt]),
         read_manifest=read_manifest,
         read_merged_at=read_merged_at,
+        verify_main_commit=verify_main_commit,
     )
     assert not any(g.startswith("release_timeline_unverified:") for g in col_real.gaps)
     assert ev_real["release_timeline"][1]["merged_at"] == "2026-11-22T18:00:00+08:00"
@@ -982,6 +995,7 @@ def test_card_901_merged_at_rejects_unrelated_later_merge_and_allows_first_intro
         manual=_manual(release_timeline=[row_v1_ok, row_v2_bypass], d12_replay_receipts=[late_receipt]),
         read_manifest=read_manifest,
         read_merged_at=read_merged_at,
+        verify_main_commit=verify_main_commit,
     )
     assert f"release_timeline_unverified:{change_day}" in col_bypass.gaps
     assert ev_bypass["release_timeline"] == []
@@ -1260,3 +1274,258 @@ def test_card_901_merged_at_rejects_shallow_clone(tmp_path):
     )
     assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
     assert ev["release_timeline"] == []
+
+
+# ---- Card #918: PR #832 CR follow-ups (blob:none offline + receipt main_sha) ----
+
+
+def test_card_918_offline_blob_none_partial_clone_rejects_unreadable_prior_manifest(tmp_path):
+    """Card #918 #1: a --filter=blob:none partial clone is not shallow, so when offline,
+    ``git cat-file -e`` previously hid missing prior manifest blobs and falsely passed an
+    authorization-only edit. Using ``git ls-tree`` must reject unreadable historical manifests."""
+    import shutil
+
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git_origin = _git_helper(origin)
+
+    _git_origin("init", "-b", "main")
+    _git_origin("config", "uploadpack.allowFilter", "true")
+
+    # Commit before manifest existed (verifies genuine absence still returns None).
+    (origin / "README.md").write_text("init\n", encoding="utf-8")
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "initial without manifest", date_iso="2026-12-19T10:00:00+08:00")
+    c_no_manifest = _git_origin("rev-parse", "HEAD")
+
+    # M1 introduces RELEASE (grant_key, execution_owner_version) at 2026-12-22 20:00.
+    _git_origin("checkout", "-b", "release/v1")
+    _write_repo_manifest(
+        origin,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth="Wei initial wording",
+    )
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "introduce v1", date_iso="2026-12-22T19:00:00+08:00")
+    _git_origin("checkout", "main")
+    _git_origin("merge", "--no-ff", "release/v1", "-m", "Merge v1", date_iso="2026-12-22T20:00:00+08:00")
+    m_v1 = _git_origin("rev-parse", "HEAD")
+
+    # M2 edits ONLY authorization text (same runtime_admission + execution_owner_version).
+    _git_origin("checkout", "-b", "chore/auth-wording")
+    _write_repo_manifest(
+        origin,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "edit authorization text only", date_iso="2026-12-23T09:50:00+08:00")
+    _git_origin("checkout", "main")
+    _git_origin("merge", "--no-ff", "chore/auth-wording", "-m", "Merge auth edit", date_iso="2026-12-23T10:00:00+08:00")
+    m_auth_only = _git_origin("rev-parse", "HEAD")
+
+    # Partial clone with --filter=blob:none (not shallow!), then take origin offline.
+    partial = tmp_path / "partial"
+    subprocess.check_output(
+        ["git", "clone", "--filter=blob:none", origin.as_uri(), str(partial)],
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    shutil.rmtree(origin)
+
+    _git_partial = _git_helper(partial)
+    assert _git_partial("rev-parse", "--is-shallow-repository") == "false"
+
+    # Precondition: confirm old cat-file -e WOULD have failed on missing prior blob while ls-tree sees the file.
+    cat_probe = subprocess.run(
+        ["git", "-C", str(partial), "cat-file", "-e", f"{m_v1}:{collect.MANIFEST_REL_PATH}"],
+        capture_output=True,
+        check=False,
+    )
+    assert cat_probe.returncode != 0
+    ls_probe = subprocess.check_output(
+        ["git", "-C", str(partial), "ls-tree", m_v1, "--", collect.MANIFEST_REL_PATH],
+        text=True,
+    )
+    assert collect.MANIFEST_REL_PATH in ls_probe
+
+    # Genuine absence (commit before manifest was added) still returns None cleanly.
+    assert collect._read_manifest_optional(c_no_manifest, repo=partial) is None
+    # Tree lookup error on invalid commit raises RuntimeError instead of returning None.
+    with pytest.raises(RuntimeError, match="manifest_tree_lookup_failed"):
+        collect._read_manifest_optional("0" * 40, repo=partial)
+    # Missing prior manifest blob must raise (never silently return None).
+    with pytest.raises(subprocess.CalledProcessError):
+        collect._read_manifest_optional(m_v1, repo=partial)
+    # _default_read_merged_at must reject m_auth_only instead of falsely passing!
+    with pytest.raises(subprocess.CalledProcessError):
+        collect._default_read_merged_at(m_auth_only, repo=partial)
+
+    # End-to-end through Collector + gate check: fails closed.
+    row_auth_only = {**RELEASE, "manifest_commit": m_auth_only}
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[row_auth_only]),
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=partial),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=partial),
+        verify_main_commit=lambda c: collect._default_verify_main_commit(c, repo=partial),
+    )
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert ev["release_timeline"] == []
+    assert ev["paper_days"] == []
+    assert _gate(ev)["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+def test_card_918_receipt_main_sha_must_be_in_main_history(tmp_path):
+    """Card #918 #3: receipt.release.main_sha must be in main's commit history; an unrelated
+    unmerged branch SHA or nonexistent SHA must be rejected by Collector and fail G1."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    _git("init", "-b", "main")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "v1 manifest", date_iso="2026-10-31T18:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    # Unrelated side branch commit NEVER merged into main.
+    _git("checkout", "-b", "feature/unrelated")
+    (repo / "unrelated.txt").write_text("never merged\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "unrelated unmerged commit", date_iso="2026-11-22T15:00:00+08:00")
+    c_unmerged = _git("rev-parse", "HEAD")
+
+    # V2 branch merged into main at 2026-11-22 18:00.
+    v2_auth = "Wei 2026-11-22 AQ: go on v8"
+    _git("checkout", "main")
+    _git("checkout", "-b", "release/v2")
+    _write_repo_manifest(repo, grant_key=RELEASE["grant_key"], owner="native-v8", auth=v2_auth)
+    _git("add", ".")
+    _git("commit", "-m", "v2 manifest", date_iso="2026-11-22T17:00:00+08:00")
+    c_v2 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v2", "-m", "Merge v2", date_iso="2026-11-22T18:00:00+08:00")
+    m_v2 = _git("rev-parse", "HEAD")
+
+    # Direct helper checks: commits in main history pass; unmerged or nonexistent fail.
+    collect._default_verify_main_commit(m_v1, repo=repo)
+    collect._default_verify_main_commit(c_v2, repo=repo)
+    collect._default_verify_main_commit(m_v2, repo=repo)
+    with pytest.raises(RuntimeError, match="main_sha_not_in_main"):
+        collect._default_verify_main_commit(c_unmerged, repo=repo)
+    with pytest.raises(RuntimeError, match="main_sha_not_found"):
+        collect._default_verify_main_commit("e" * 40, repo=repo)
+    with pytest.raises(ValueError, match="bad_main_sha"):
+        collect._default_verify_main_commit("not-a-sha", repo=repo)
+
+    # End-to-end Collector + r4_gate_check on an execution_owner_version transition.
+    change_day = "2026-11-23"
+    row_v1 = {**RELEASE, "manifest_commit": m_v1}
+    row_v2 = {
+        **RELEASE,
+        "effective_from": change_day,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": c_v2,
+        "authorization": v2_auth,
+    }
+    from_dec = {k: SLICE_A_ID[k] for k in POLICY["paper"]["decision_identity_fields"]}
+    to_dec = {**from_dec, "execution_owner_version": "native-v8"}
+
+    def _build_receipt(main_sha: str) -> dict:
+        suites = {
+            "worker": {"sha": main_sha, "tests": 100, "pass": 100, "fail": 0, "skipped": 0,
+                       "base_sha": m_v1, "new_failures": []},
+            "controller": {"sha": main_sha, "passed": 100, "failed": 0, "errors": 0, "skipped": 0,
+                           "base_sha": m_v1, "new_failures": []},
+        }
+        body = {
+            "schema_version": "d12-replay-receipt-v1",
+            "generated_at": "2026-11-22T16:00:00+08:00",
+            "effective_paper_day": change_day,
+            "approval_option": "核准上車 (Recommended)",
+            "release": {"grant_key": row_v2["grant_key"], "main_sha": main_sha},
+            "from_identity": from_dec,
+            "to_identity": to_dec,
+            "from_identity_sha256": gate.sha256_of(from_dec),
+            "to_identity_sha256": gate.sha256_of(to_dec),
+            "changed_fields": ["execution_owner_version"],
+            "replays": [{
+                "kind": "native_execution_attest",
+                "from_release_sha": m_v1,
+                "to_release_sha": main_sha,
+                "native_identity_changes": ["worker/src/lib/riskChecks/p7Streak.ts"],
+                "suites": suites,
+                "metrics": gate.attest_metrics(suites),
+            }],
+        }
+        sha = gate.sha256_of(body)
+        return {
+            "receipt": body,
+            "receipt_sha256": sha,
+            "wei_confirmation": {
+                "aq_question": f"Approve v8? receipt_sha256={sha}",
+                "aq_options": ["核准上車 (Recommended)", "暫緩"],
+                "aq_answer": "核准上車 (Recommended)",
+                "answered_at": "2026-11-22T17:30:00+08:00",
+                "aq_ref": "output/aq-v8.md",
+            },
+        }
+
+    hooks = dict(
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
+        verify_main_commit=lambda c: collect._default_verify_main_commit(c, repo=repo),
+    )
+
+    # Valid main_sha in main history (both merge commit m_v2 and merged branch commit c_v2) -> G1 PASS.
+    for valid_sha in (m_v2, c_v2):
+        ev_ok, col_ok, _ = _collect(
+            manual=_manual(release_timeline=[row_v1, row_v2], d12_replay_receipts=[_build_receipt(valid_sha)]),
+            **hooks,
+        )
+        assert not any(g.startswith("d12_receipt_main_sha_unverified:") for g in col_ok.gaps)
+        assert len(ev_ok["d12_replay_receipts"]) == 1
+        assert _gate(ev_ok)["gates"]["G1_identity"]["status"] == "PASS"
+
+    # Unrelated unmerged commit SHA and nonexistent 40-hex SHA -> rejected by Collector, G1 FAIL.
+    for bad_sha in (c_unmerged, "e" * 40):
+        ev_bad, col_bad, _ = _collect(
+            manual=_manual(release_timeline=[row_v1, row_v2], d12_replay_receipts=[_build_receipt(bad_sha)]),
+            **hooks,
+        )
+        assert "d12_receipt_main_sha_unverified:0" in col_bad.gaps
+        assert ev_bad["d12_replay_receipts"] == []
+        g1_bad = _gate(ev_bad)["gates"]["G1_identity"]
+        assert g1_bad["status"] == "FAIL"
+        assert g1_bad["unbridged_change"]["reason"] == "no_receipt"
+
+
+def test_card_918_verify_main_commit_rejects_shallow_clone(tmp_path):
+    """Card #918 #3: _default_verify_main_commit also rejects shallow repositories."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git_origin = _git_helper(origin)
+    _git_origin("init", "-b", "main")
+    (origin / "a.txt").write_text("1\n", encoding="utf-8")
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "c1", date_iso="2026-12-20T10:00:00+08:00")
+    (origin / "a.txt").write_text("2\n", encoding="utf-8")
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "c2", date_iso="2026-12-21T10:00:00+08:00")
+    head_sha = _git_origin("rev-parse", "HEAD")
+
+    shallow = tmp_path / "shallow"
+    subprocess.check_output(
+        ["git", "clone", "--depth", "1", origin.as_uri(), str(shallow)],
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    with pytest.raises(RuntimeError, match="shallow_repository_not_allowed"):
+        collect._default_verify_main_commit(head_sha, repo=shallow)

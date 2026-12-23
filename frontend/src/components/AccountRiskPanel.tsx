@@ -202,7 +202,7 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
       : [
         'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、每輪重算、不影響總曝險）',
         `今日損益：${fmtSignedCurrency(p8.pnl)}（${fmtSignedPctFraction(p8.pnl_pct, 2)}），基準 ${p8.previous_session ?? '—'} 收盤 $${fmtNum(p8.previous_nav)}`,
-        `估值來源：${p8.basis === 'p9_last_nav' ? 'P9 當日 last_nav' : '當日收盤快照'}（$${fmtNum(p8.current_nav)}）`,
+        `估值來源：${p8.basis === 'p9_last_nav' ? `P9 當日 last_nav${p9.updated_at ? `（${formatTwTime(p9.updated_at)} TW）` : ''}` : '當日收盤快照'}（$${fmtNum(p8.current_nav)}）`,
         `雙門檻（OR 觸發）：≤ ${fmtCompactCurrency(p8.limit_abs)}（hit_abs=${String(p8.hit_abs)}）或 ≤ ${fmtSignedPctFraction(p8.limit_pct, 2)}（hit_pct=${String(p8.hit_pct)}）`,
         p8.new_buy_halt
           ? '動作：目前停止新買，每輪重算（虧損縮回門檻內即恢復；只有 P9 為當日鎖存）'
@@ -212,7 +212,9 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
   const p9Tip = p9.trigger_kind === 'fail_closed'
     ? [
       'P9 盤中回撤停買（paper_intraday_nav_risk_v1 唯讀 SELECT）',
-      `狀態：${READ_FAIL_LABEL}（不要求減碼、不改動倍數）`,
+      p9.latched
+        ? `狀態：鎖存 LATCHED ＋ ${READ_FAIL_LABEL}（維持目標曝險 0% 並要求減碼）`
+        : `狀態：${READ_FAIL_LABEL}（不要求減碼、不改動倍數）`,
       `錯誤：${p9.read_error ?? 'unknown'}`,
       `狀態碼：${p9.reason_code}`,
     ].join('\n')
@@ -452,8 +454,8 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
               <span className="font-semibold text-fail">P9 目標曝險 {overall.p9_target_exposure_pct}%</span>
             </>
           )}
-          <span className="hidden sm:inline">·</span>
-          <span className="hidden sm:inline">{asOfTw}</span>
+          <span>·</span>
+          <span>{asOfTw}</span>
         </div>
       </header>
 
@@ -693,7 +695,7 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
 
           <div className="my-1 flex flex-col gap-1">
             {/* Pct track (NO synthetic amber zone) */}
-            <div className="grid grid-cols-[2rem_minmax(0,1fr)_5.75rem] items-center gap-1.5">
+            <div className="grid grid-cols-[2rem_minmax(2.5rem,1fr)_minmax(7rem,auto)] items-center gap-1.5">
               <span className="sv-num text-[0.6875rem] text-muted-foreground">比例</span>
               <div className="relative h-2 overflow-visible rounded-[2px] bg-foreground/[0.075]">
                 <div className="absolute inset-y-0 right-0 w-[25%] rounded-r-[2px] bg-foreground/[0.245]" />
@@ -706,12 +708,16 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
                 <div className="absolute -inset-y-0.5 left-[75%] w-[1.5px] -translate-x-1/2 bg-foreground" />
               </div>
               <span className="sv-num whitespace-nowrap text-right text-[0.6875rem] text-muted-foreground">
-                {p8.pnl_pct != null && p8.pnl_pct < 0 ? `${(p8.pnl_pct * 100).toFixed(2)}%` : '0.00%'} / {p8.limit_pct != null ? `-${fmtPctCompact(Math.abs(p8.limit_pct))}` : '—'}
+                {p8.trigger_kind === 'fail_closed' || p8.trigger_kind === 'na' || p8.pnl_pct == null || !Number.isFinite(p8.pnl_pct)
+                  ? '—'
+                  : p8.pnl_pct < 0
+                    ? `${(p8.pnl_pct * 100).toFixed(2)}%`
+                    : '0.00%'} / {p8.limit_pct != null && Number.isFinite(p8.limit_pct) ? `-${fmtPctCompact(Math.abs(p8.limit_pct))}` : '—'}
               </span>
             </div>
 
             {/* Abs TWD track (NO synthetic amber zone) */}
-            <div className="grid grid-cols-[2rem_minmax(0,1fr)_5.75rem] items-center gap-1.5">
+            <div className="grid grid-cols-[2rem_minmax(2.5rem,1fr)_minmax(7rem,auto)] items-center gap-1.5">
               <span className="sv-num text-[0.6875rem] text-muted-foreground">金額</span>
               <div className="relative h-2 overflow-visible rounded-[2px] bg-foreground/[0.075]">
                 <div className="absolute inset-y-0 right-0 w-[25%] rounded-r-[2px] bg-foreground/[0.245]" />
@@ -724,14 +730,24 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
                 <div className="absolute -inset-y-0.5 left-[75%] w-[1.5px] -translate-x-1/2 bg-foreground" />
               </div>
               <span className="sv-num whitespace-nowrap text-right text-[0.6875rem] text-muted-foreground">
-                {p8.pnl != null && p8.pnl < 0 ? fmtCompactCurrency(p8.pnl) : '$0'} / {fmtCompactCurrency(p8.limit_abs)}
+                {p8.trigger_kind === 'fail_closed' || p8.trigger_kind === 'na' || p8.pnl == null || !Number.isFinite(p8.pnl)
+                  ? '—'
+                  : p8.pnl < 0
+                    ? fmtCompactCurrency(p8.pnl)
+                    : '$0'} / {fmtCompactCurrency(p8.limit_abs)}
               </span>
             </div>
           </div>
 
           <div className="sv-num mt-0.5 flex items-center justify-between gap-1.5 text-[0.6875rem] text-muted-foreground">
             <span>{p8.trigger_kind === 'fail_closed' ? '停新買 · 倍數不變' : '每輪重算 · 不改曝險'}</span>
-            <span>{p8.previous_session ? `昨收 ${p8.previous_session.slice(5)}` : '待當日估值'}</span>
+            <span>
+              {p8.previous_session
+                ? `昨收 ${p8.previous_session.slice(5)}${p8.basis === 'p9_last_nav' && p9.updated_at ? ` · ${formatTwTime(p9.updated_at)} TW` : ''}`
+                : p8.trigger_kind === 'fail_closed'
+                  ? '—'
+                  : '待當日估值'}
+            </span>
           </div>
         </div>
 
@@ -806,10 +822,10 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
 
           <div className="sv-num mt-0.5 flex items-center justify-between gap-1.5 text-[0.6875rem] text-muted-foreground">
             <span>
-              {p9.trigger_kind === 'fail_closed'
-                ? '停新買 · 不減碼'
-                : p9.de_risk_existing_positions
-                  ? '目標曝險 0% · 要求減碼'
+              {p9.de_risk_existing_positions
+                ? '目標曝險 0% · 要求減碼'
+                : p9.trigger_kind === 'fail_closed'
+                  ? '停新買 · 不減碼'
                   : p9.peak_nav != null
                     ? `峰值 $${fmtNum(p9.peak_nav)}`
                     : '尚未建立當日峰值'}
@@ -952,7 +968,7 @@ export function AccountRiskPanel() {
       <section className="min-w-0 rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]">
         <DataState
           kind="error"
-          title="帳戶風控讀取失敗（停新買）"
+          title="帳戶風控讀取失敗，狀態不明"
           hint="無法取得 GET /api/paper/account-risk-state"
           onRetry={() => { void refetch() }}
         />

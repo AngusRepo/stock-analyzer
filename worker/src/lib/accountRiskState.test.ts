@@ -589,6 +589,206 @@ test('read-failure isolation: breaking each layer individually -> fail_closed, s
   }
 })
 
+test('F1: trading:risk_config unavailable (KV throw & missing key) with prod trading:config.circuit.drawdownHalt=0.15 -> P1/P8/P9 fail_closed, thresholds null, uncached, scale unchanged, P9 latch preserved', async () => {
+  const mf = createLocalBindings({ d1Databases: ['PAPER', 'CORE'] })
+  try {
+    const rawPaperDb = await mf.getD1Database('PAPER') as unknown as D1Database
+    const rawCoreDb = await mf.getD1Database('CORE') as unknown as D1Database
+    await seedSchemas(rawPaperDb, rawCoreDb)
+
+    // Baseline: P1 normal (1.0), P5 triggered (0.50) -> scale = 0.50
+    await insertSnapshots(rawPaperDb, [
+      { date: '2026-12-17', nav: 1000000 },
+      { date: '2026-12-18', nav: 1000000 },
+      { date: '2026-12-21', nav: 990000 },
+    ])
+    await insertStopoutSells(rawPaperDb, [
+      { symbol: '2330', entryDate: '2026-12-01', createdAt: '2026-12-14 02:00:00', entryPrice: 100, exitPrice: 92 },
+      { symbol: '2454', entryDate: '2026-12-02', createdAt: '2026-12-15 02:00:00', entryPrice: 100, exitPrice: 91 },
+      { symbol: '2317', entryDate: '2026-12-03', createdAt: '2026-12-16 02:00:00', entryPrice: 100, exitPrice: 93 },
+    ])
+
+    // Match prod: trading:config carries circuit.drawdownHalt = 0.15
+    const prodTradingCfg = makeTradingConfig({ drawdownHalt: 0.15 })
+    const customRiskCfg = makeRiskConfig({
+      dailyPnlLossLimit: -25000,
+      dailyPnlLossLimitPct: -0.02,
+      intradayDrawdownHalt: 0.04,
+    })
+    const paperDb = wrapReadOnlyDb(rawPaperDb)
+    const coreDb = wrapReadOnlyDb(rawCoreDb)
+
+    const assertRiskConfigUnavailableState = (
+      res: Awaited<ReturnType<typeof loadAccountRiskState>>,
+      expectLatched: boolean,
+    ) => {
+      assert.equal(res.p1.status, 'fail')
+      assert.equal(res.p1.trigger_kind, 'fail_closed')
+      assert.equal(res.p1.new_buy_halt, true)
+      assert.equal(res.p1.read_error, 'risk_config_unavailable')
+      assert.equal(res.p1.scale_start, null)
+      assert.equal(res.p1.halt_threshold, null)
+      assert.equal(res.p1.mdd_mult_floor, null)
+      assert.equal(res.p1.exposure_scale, null)
+
+      assert.equal(res.p8.status, 'fail')
+      assert.equal(res.p8.trigger_kind, 'fail_closed')
+      assert.equal(res.p8.new_buy_halt, true)
+      assert.equal(res.p8.read_error, 'risk_config_unavailable')
+      assert.equal(res.p8.limit_abs, null)
+      assert.equal(res.p8.limit_pct, null)
+      assert.equal(res.p8.pnl, null)
+      assert.equal(res.p8.pnl_pct, null)
+
+      assert.equal(res.p9.status, 'fail')
+      assert.equal(res.p9.trigger_kind, 'fail_closed')
+      assert.equal(res.p9.new_buy_halt, true)
+      assert.equal(res.p9.read_error, 'risk_config_unavailable')
+      assert.equal(res.p9.halt_threshold, null)
+      assert.equal(res.p9.latched, expectLatched)
+      assert.equal(res.p9.de_risk_existing_positions, expectLatched)
+      assert.equal(res.p9.target_exposure_pct, expectLatched ? 0 : null)
+
+      assert.equal(res.overall.status, 'fail')
+      assert.equal(res.overall.new_buy_halt, true)
+      assert.deepEqual(res.overall.halt_layers, ['P1', 'P8', 'P9'])
+      assert.equal(res.overall.account_exposure_scale, 0.5) // P5 scale preserved, fail_closed does not alter scale
+      assert.equal(res.overall.p9_target_exposure_pct, expectLatched ? 0 : null)
+      assert.equal(res.overall.de_risk_existing_positions, expectLatched)
+      assert.equal(isAccountRiskStateCacheable(res), false)
+    }
+
+    // (a) trading:risk_config KV get throws
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 995000, 992000, 0, '2026-12-22T02:40:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(
+        {
+          'trading:config': JSON.stringify(prodTradingCfg),
+          'trading:risk_config': JSON.stringify(customRiskCfg),
+        },
+        {
+          onGet(key) {
+            if (key === 'trading:risk_config') throw new Error('kv_risk_config_outage')
+          },
+        },
+      )
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
+      assertRiskConfigUnavailableState(res, false)
+    }
+
+    // (a-latched) Same KV throw when today's P9 row is already latched -> latched & target_exposure_pct=0 MUST be preserved
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 995000, 940000, 1, '2026-12-22T02:40:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(
+        {
+          'trading:config': JSON.stringify(prodTradingCfg),
+          'trading:risk_config': JSON.stringify(customRiskCfg),
+        },
+        {
+          onGet(key) {
+            if (key === 'trading:risk_config') throw new Error('kv_risk_config_outage')
+          },
+        },
+      )
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
+      assertRiskConfigUnavailableState(res, true)
+      assert.equal(res.p9.peak_nav, 995000)
+      assert.equal(res.p9.last_nav, 940000)
+      assert.equal(res.p9.updated_at, '2026-12-22T02:40:00.000Z')
+    }
+
+    // (b) trading:risk_config key missing (null) with latched P9 row
+    {
+      const { kv } = makeReadOnlyKv({
+        'trading:config': JSON.stringify(prodTradingCfg),
+      })
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
+      assertRiskConfigUnavailableState(res, true)
+    }
+
+    // (b-unlatched) trading:risk_config key missing (null) with unlatched P9 row
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 995000, 992000, 0, '2026-12-22T02:40:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv({
+        'trading:config': JSON.stringify(prodTradingCfg),
+      })
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
+      assertRiskConfigUnavailableState(res, false)
+    }
+  } finally {
+    await mf.dispose()
+  }
+})
+
+test('S1: intraday cutoff excludes same-day snapshot (P1 as of yesterday close) and post-09:00 TW sells (P5)', async () => {
+  const mf = createLocalBindings({ d1Databases: ['PAPER', 'CORE'] })
+  try {
+    const rawPaperDb = await mf.getD1Database('PAPER') as unknown as D1Database
+    const rawCoreDb = await mf.getD1Database('CORE') as unknown as D1Database
+    await seedSchemas(rawPaperDb, rawCoreDb)
+
+    // Pre-open snapshots (up to 2026-12-21): drawdown 1% -> P1 normal (1.0)
+    // Same-day snapshot (2026-12-22): drawdown 20% -> would halt P1 if intraday cutoff were removed!
+    await insertSnapshots(rawPaperDb, [
+      { date: '2026-12-17', nav: 1000000 },
+      { date: '2026-12-18', nav: 1000000 },
+      { date: '2026-12-21', nav: 990000 },
+      { date: '2026-12-22', nav: 800000 },
+    ])
+
+    // 2 stopouts before today's 09:00 TW open (01:00 UTC) -> below P5 min 3 (normal)
+    // 1 stopout after 09:00 TW (01:30 UTC = 09:30 TW) -> would trigger P5 (3/3, scale 0.5) if intraday cutoff were removed!
+    await insertStopoutSells(rawPaperDb, [
+      { symbol: '2330', entryDate: '2026-12-01', createdAt: '2026-12-14 02:00:00', entryPrice: 100, exitPrice: 92 },
+      { symbol: '2454', entryDate: '2026-12-02', createdAt: '2026-12-15 02:00:00', entryPrice: 100, exitPrice: 91 },
+      { symbol: '2317', entryDate: '2026-12-18', createdAt: '2026-12-22 01:30:00', entryPrice: 100, exitPrice: 90 },
+    ])
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 995000, 992000, 0, '2026-12-22T02:40:00.000Z')",
+    ).run()
+
+    const { kv } = makeReadOnlyKv({
+      'trading:config': JSON.stringify(makeTradingConfig()),
+      'trading:risk_config': JSON.stringify(makeRiskConfig()),
+    })
+    const paperDb = wrapReadOnlyDb(rawPaperDb)
+    const coreDb = wrapReadOnlyDb(rawCoreDb)
+
+    // Intraday (10:42 TW): MUST exclude 2026-12-22 snapshot and post-09:00 TW sell
+    const intradayRes = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_NOW_MS })
+    assert.equal(intradayRes.cutoff_mode, 'intraday_before_open')
+    assert.equal(intradayRes.p1.nav_date, '2026-12-21')
+    assert.equal(intradayRes.p1.trigger_kind, 'none')
+    assert.equal(intradayRes.p1.new_buy_halt, false)
+    assert.equal(intradayRes.p1.exposure_scale, 1)
+    assert.equal(intradayRes.p5.triggered, false)
+    assert.equal(intradayRes.p5.losses, 2)
+    assert.equal(intradayRes.p5.total, 2)
+    assert.equal(intradayRes.p5.exposure_scale, 1)
+    assert.equal(intradayRes.overall.new_buy_halt, false)
+    assert.equal(intradayRes.overall.account_exposure_scale, 1)
+
+    // Post-close (14:45 TW): includes both same-day snapshot and post-09:00 sell
+    const postCloseRes = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: POST_CLOSE_NOW_MS })
+    assert.equal(postCloseRes.cutoff_mode, 'post_close_or_off_session')
+    assert.equal(postCloseRes.p1.nav_date, '2026-12-22')
+    assert.equal(postCloseRes.p1.trigger_kind, 'breach')
+    assert.equal(postCloseRes.p1.new_buy_halt, true)
+    assert.equal(postCloseRes.p5.triggered, true)
+    assert.equal(postCloseRes.p5.losses, 3)
+    assert.equal(postCloseRes.p5.total, 3)
+    assert.equal(postCloseRes.p5.exposure_scale, 0.5)
+  } finally {
+    await mf.dispose()
+  }
+})
+
 test('HTTP route /api/paper/account-risk-state: memoryOnly cache (zero KV put), skips cache on read failure, enforces RBAC', async () => {
   resetWorkerReadCacheMemory()
   const mf = createLocalBindings({ d1Databases: ['PAPER', 'CORE'] })

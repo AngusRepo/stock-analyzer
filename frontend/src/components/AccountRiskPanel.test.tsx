@@ -1,8 +1,9 @@
 import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { AccountRiskPanelBody, buildAccountRiskTooltips } from './AccountRiskPanel'
+import { AccountRiskPanel, AccountRiskPanelBody, buildAccountRiskTooltips } from './AccountRiskPanel'
 import type { AccountRiskStateResponse } from '@/lib/api'
 
 function makeBaseState(overrides: Partial<AccountRiskStateResponse> = {}): AccountRiskStateResponse {
@@ -154,4 +155,175 @@ test('AccountRiskPanel: fail_closed layers display 讀取失敗（停新買）, 
 
   const tips = buildAccountRiskTooltips(broken)
   assert.ok(tips.freezeTip.includes('pendingBuyOrchestrator.ts'), 'freeze tooltip must mention premarket pending-buy clear')
+})
+
+function extractCellHtml(html: string, cellId: string, nextCellId?: string): string {
+  const start = html.indexOf(`data-testid="${cellId}"`)
+  assert.ok(start >= 0, `missing cell ${cellId}`)
+  const end = nextCellId ? html.indexOf(`data-testid="${nextCellId}"`, start) : html.length
+  return html.slice(start, end > start ? end : html.length)
+}
+
+test('F2: P8 fail_closed and na states render — (NEVER 0.00% or $0); numeric 0 renders 0.00% and $0', () => {
+  const base = makeBaseState()
+
+  // (1) P8 fail_closed with limits present
+  const failWithLimits = makeBaseState({
+    overall: { ...base.overall, status: 'fail', new_buy_halt: true, halt_layers: ['P8'] },
+    p8: {
+      ...base.p8,
+      status: 'fail',
+      trigger_kind: 'fail_closed',
+      new_buy_halt: true,
+      read_error: 'p8_db_down',
+      basis: 'error',
+      pnl: null,
+      pnl_pct: null,
+      limit_abs: -30000,
+      limit_pct: -0.03,
+      previous_session: null,
+      previous_nav: null,
+      current_nav: null,
+    },
+  })
+  const failWithLimitsP8 = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={failWithLimits} />), 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(!failWithLimitsP8.includes('0.00%'), 'fail_closed P8 must NEVER show 0.00%')
+  assert.ok(!failWithLimitsP8.includes('$0'), 'fail_closed P8 must NEVER show $0')
+  assert.ok(failWithLimitsP8.includes('— / -3%'), 'fail_closed P8 pct track must show — / limit')
+  assert.ok(failWithLimitsP8.includes('— / -$30k'), 'fail_closed P8 dollar track must show — / limit')
+
+  // (2) P8 fail_closed with risk_config_unavailable (limits null)
+  const failNoLimits = makeBaseState({
+    overall: { ...base.overall, status: 'fail', new_buy_halt: true, halt_layers: ['P1', 'P8', 'P9'] },
+    p8: {
+      ...base.p8,
+      status: 'fail',
+      trigger_kind: 'fail_closed',
+      new_buy_halt: true,
+      read_error: 'risk_config_unavailable',
+      basis: 'error',
+      pnl: null,
+      pnl_pct: null,
+      limit_abs: null,
+      limit_pct: null,
+      previous_session: null,
+      previous_nav: null,
+      current_nav: null,
+    },
+  })
+  const failNoLimitsP8 = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={failNoLimits} />), 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(!failNoLimitsP8.includes('0.00%'), 'risk_config_unavailable P8 must NEVER show 0.00%')
+  assert.ok(!failNoLimitsP8.includes('$0'), 'risk_config_unavailable P8 must NEVER show $0')
+  assert.ok(failNoLimitsP8.includes('— / —'), 'risk_config_unavailable P8 must show — / —')
+
+  // (3) P8 na (awaiting session)
+  const naState = makeBaseState({
+    p8: {
+      ...base.p8,
+      status: 'na',
+      trigger_kind: 'na',
+      new_buy_halt: false,
+      read_error: null,
+      basis: 'awaiting_session',
+      pnl: null,
+      pnl_pct: null,
+      limit_abs: -42000,
+      limit_pct: -0.045,
+      previous_session: null,
+      previous_nav: null,
+      current_nav: null,
+      reason_code: 'p8_awaiting_session',
+    },
+  })
+  const naP8 = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={naState} />), 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(!naP8.includes('0.00%'), 'na P8 must NEVER show 0.00%')
+  assert.ok(!naP8.includes('$0'), 'na P8 must NEVER show $0')
+  assert.ok(naP8.includes('待估值'), 'na P8 must show 待估值')
+  assert.ok(naP8.includes('— / -4.5%'), 'na P8 pct track must show — / limit')
+  assert.ok(naP8.includes('— / -$42k'), 'na P8 dollar track must show — / limit')
+
+  // (4) Actual numeric 0 renders 0.00% and $0
+  const zeroPnlState = makeBaseState({
+    p8: {
+      ...base.p8,
+      status: 'ok',
+      trigger_kind: 'none',
+      pnl: 0,
+      pnl_pct: 0,
+      limit_abs: -42000,
+      limit_pct: -0.045,
+    },
+  })
+  const zeroP8 = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={zeroPnlState} />), 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(zeroP8.includes('0.00% / -4.5%'), 'numeric 0 P8 pct track must show 0.00%')
+  assert.ok(zeroP8.includes('$0 / -$42k'), 'numeric 0 P8 dollar track must show $0')
+})
+
+test('F3: API query failure renders 帳戶風控讀取失敗，狀態不明 (NEVER 停新買)', async () => {
+  const qc = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, retryOnMount: false, refetchOnMount: false },
+    },
+  })
+  await qc.fetchQuery({
+    queryKey: ['paper', 'account-risk-state'],
+    queryFn: async () => {
+      throw new Error('network_unreachable')
+    },
+  }).catch(() => {})
+
+  const html = renderToStaticMarkup(
+    <QueryClientProvider client={qc}>
+      <AccountRiskPanel />
+    </QueryClientProvider>,
+  )
+  assert.ok(html.includes('帳戶風控讀取失敗，狀態不明'), 'API failure must show 帳戶風控讀取失敗，狀態不明')
+  assert.ok(!html.includes('停新買'), 'API failure must NEVER claim 停新買 when API did not respond')
+})
+
+test('F1 latched-UI + S2/S3/S4: P9 latch preserved on fail_closed, P8 shows P9 updated_at, mobile header timestamp visible, wider P8 track col', () => {
+  const base = makeBaseState()
+  const normalHtml = renderToStaticMarkup(<AccountRiskPanelBody data={base} />)
+
+  // S2: P8 cell and tooltip display P9 updated_at (02:40Z -> 10:40 TW) when basis === p9_last_nav
+  const p8Html = extractCellHtml(normalHtml, 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(p8Html.includes('10:40 TW'), 'S2: P8 cell must display P9 updated_at timestamp')
+  const normalTips = buildAccountRiskTooltips(base)
+  assert.ok(normalTips.p8Tip.includes('10:40 TW'), 'S2: P8 tooltip must display P9 updated_at timestamp')
+
+  // S3: top-right timestamp is visible on mobile (no hidden sm:inline)
+  assert.ok(normalHtml.includes('12-22 10:42 TW'), 'S3: header timestamp must be rendered')
+  assert.ok(!normalHtml.includes('hidden sm:inline'), 'S3: header timestamp must NOT be hidden on mobile')
+
+  // S4: P8 track uses wider right column (not 5.75rem)
+  assert.ok(!p8Html.includes('5.75rem'), 'S4: P8 tracks must not use narrow 5.75rem column')
+  assert.ok(p8Html.includes('minmax(7rem,auto)'), 'S4: P8 tracks must use wider minmax(7rem,auto) column')
+
+  // F1 UI: P9 latched during risk_config_unavailable still renders 鎖存 LATCHED & 目標曝險 0%
+  const latchedDuringOutage = makeBaseState({
+    overall: {
+      ...base.overall,
+      status: 'fail',
+      new_buy_halt: true,
+      halt_layers: ['P1', 'P8', 'P9'],
+      p9_target_exposure_pct: 0,
+      de_risk_existing_positions: true,
+    },
+    p9: {
+      ...base.p9,
+      status: 'fail',
+      trigger_kind: 'fail_closed',
+      new_buy_halt: true,
+      read_error: 'risk_config_unavailable',
+      latched: true,
+      de_risk_existing_positions: true,
+      target_exposure_pct: 0,
+      halt_threshold: null,
+    },
+  })
+  const latchedHtml = renderToStaticMarkup(<AccountRiskPanelBody data={latchedDuringOutage} />)
+  assert.ok(latchedHtml.includes('P9 目標曝險 0%'), 'F1 UI: header must keep P9 目標曝險 0% when latched during KV outage')
+  const latchedP9 = extractCellHtml(latchedHtml, 'risk-cell-p9', 'risk-cooldown-bar')
+  assert.ok(latchedP9.includes('鎖存 LATCHED'), 'F1 UI: P9 cell must keep 鎖存 LATCHED badge')
+  assert.ok(latchedP9.includes('目標曝險 0% · 要求減碼'), 'F1 UI: P9 cell must keep 目標曝險 0% · 要求減碼 footer')
 })

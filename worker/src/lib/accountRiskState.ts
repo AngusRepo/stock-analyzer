@@ -19,7 +19,7 @@ import {
   p5WindowSessions,
 } from './riskChecks/p5Losses'
 import { checkP8DailyPnl, type DailyPnlContext } from './riskChecks/p8DailyPnl'
-import { getRiskConfig, type RiskConfig } from './riskConfig'
+import { getRiskConfig, riskConfigUnavailable, type RiskConfig } from './riskConfig'
 import { getTradingConfig, type TradingConfig } from './tradingConfig'
 import { getPrevTradingDay } from './paperMarketData'
 import { paperAccountId, paperExecutionNow } from './paperExecutionScope'
@@ -222,10 +222,34 @@ async function readP1State(
   tradingCfg: TradingConfig | null,
   tradingCfgError: string | null,
   riskCfg: RiskConfig,
+  riskCfgUnavailable: boolean,
   deps: LegacyLayerDeps,
   accountId: number,
   snapshotsBefore: string | null,
 ): Promise<{ state: AccountRiskP1State; snapshots: SnapshotRow[] }> {
+  if (riskCfgUnavailable) {
+    return {
+      snapshots: [],
+      state: {
+        status: 'fail',
+        trigger_kind: 'fail_closed',
+        new_buy_halt: true,
+        read_error: 'risk_config_unavailable',
+        drawdown: null,
+        scale_start: null,
+        halt_threshold: null,
+        mdd_mult_floor: null,
+        exposure_scale: null,
+        peak_nav_30d: null,
+        current_nav: null,
+        nav_date: null,
+        threshold_source: null,
+        reason_code: 'p1_fail_closed',
+        reason_detail: 'P1 risk check unavailable: risk_config_unavailable',
+      },
+    }
+  }
+
   const cc = tradingCfg?.circuit
   const scaleStart = cc && Number.isFinite(cc.drawdownScaleStart) ? cc.drawdownScaleStart : null
   const mddMultFloor = cc && Number.isFinite(cc.mddMultFloor) ? cc.mddMultFloor : null
@@ -530,10 +554,11 @@ async function readP5State(
 async function readP9State(
   paperDb: D1Database,
   riskCfg: RiskConfig,
+  riskCfgUnavailable: boolean,
   accountId: number,
   tradeDate: string,
 ): Promise<{ state: AccountRiskP9State; row: P9Row | null }> {
-  const rawThreshold = riskCfg.portfolio.intradayDrawdownHalt
+  const rawThreshold = riskCfgUnavailable ? null : riskCfg.portfolio.intradayDrawdownHalt
   const validThreshold = typeof rawThreshold === 'number' && Number.isFinite(rawThreshold) && rawThreshold > 0 && rawThreshold <= 1
     ? rawThreshold
     : null
@@ -542,16 +567,82 @@ async function readP9State(
     if (!Number.isInteger(accountId) || accountId <= 0 || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
       throw new Error('p9_scope_invalid')
     }
-    if (validThreshold == null) {
-      throw new Error('p9_threshold_invalid')
-    }
 
     // Pure SELECT only. Never call checkP9IntradayDrawdown / readP9IntradayHalt and never read legacy KV.
+    // Read before checking riskCfgUnavailable so an active same-day P9 latch is never overwritten by a KV outage.
     const row = await primaryReadDb(paperDb).prepare(
       'SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at FROM paper_intraday_nav_risk_v1 WHERE account_id=? AND trade_date=?',
     ).bind(accountId, tradeDate).first<P9Row>()
 
-    if (!row) {
+    let parsedRow: P9Row | null = null
+    let latched = false
+    let drawdown: number | null = null
+    if (row) {
+      const peakNav = finiteNumber(row.peak_nav)
+      const lastNav = finiteNumber(row.last_nav)
+      const haltedNum = finiteNumber(row.halted)
+      if (peakNav == null || peakNav <= 0 || lastNav == null || lastNav <= 0 || peakNav < lastNav || (haltedNum !== 0 && haltedNum !== 1)) {
+        throw new Error('p9_state_invalid')
+      }
+      parsedRow = {
+        account_id: Number(row.account_id),
+        trade_date: String(row.trade_date),
+        peak_nav: peakNav,
+        last_nav: lastNav,
+        halted: haltedNum,
+        updated_at: String(row.updated_at),
+      }
+      latched = haltedNum === 1
+      drawdown = peakNav > 0 ? (peakNav - lastNav) / peakNav : 0
+    }
+
+    if (riskCfgUnavailable) {
+      return {
+        row: parsedRow,
+        state: {
+          status: 'fail',
+          trigger_kind: 'fail_closed',
+          new_buy_halt: true,
+          read_error: 'risk_config_unavailable',
+          latched,
+          de_risk_existing_positions: latched,
+          target_exposure_pct: latched ? 0 : null,
+          drawdown: latched ? drawdown : null,
+          halt_threshold: null,
+          peak_nav: latched ? (parsedRow?.peak_nav ?? null) : null,
+          last_nav: latched ? (parsedRow?.last_nav ?? null) : null,
+          updated_at: latched ? (parsedRow?.updated_at ?? null) : null,
+          reason_code: 'p9_fail_closed',
+          reason_detail: latched
+            ? `P9 intraday drawdown halt latched for ${parsedRow!.trade_date} (risk_config_unavailable)`
+            : 'P9 risk unavailable: risk_config_unavailable',
+        },
+      }
+    }
+
+    if (validThreshold == null) {
+      return {
+        row: parsedRow,
+        state: {
+          status: 'fail',
+          trigger_kind: 'fail_closed',
+          new_buy_halt: true,
+          read_error: 'p9_threshold_invalid',
+          latched,
+          de_risk_existing_positions: latched,
+          target_exposure_pct: latched ? 0 : null,
+          drawdown: latched ? drawdown : null,
+          halt_threshold: null,
+          peak_nav: latched ? (parsedRow?.peak_nav ?? null) : null,
+          last_nav: latched ? (parsedRow?.last_nav ?? null) : null,
+          updated_at: latched ? (parsedRow?.updated_at ?? null) : null,
+          reason_code: 'p9_fail_closed',
+          reason_detail: 'P9 risk unavailable: p9_threshold_invalid',
+        },
+      }
+    }
+
+    if (!parsedRow) {
       return {
         row: null,
         state: {
@@ -573,28 +664,12 @@ async function readP9State(
       }
     }
 
-    const peakNav = finiteNumber(row.peak_nav)
-    const lastNav = finiteNumber(row.last_nav)
-    const haltedNum = finiteNumber(row.halted)
-    if (peakNav == null || peakNav <= 0 || lastNav == null || lastNav <= 0 || peakNav < lastNav || (haltedNum !== 0 && haltedNum !== 1)) {
-      throw new Error('p9_state_invalid')
-    }
-
-    const latched = haltedNum === 1
-    const drawdown = peakNav > 0 ? (peakNav - lastNav) / peakNav : 0
     const reasonDetail = latched
-      ? `P9 intraday drawdown halt latched for ${row.trade_date}: ${(drawdown * 100).toFixed(2)}%`
+      ? `P9 intraday drawdown halt latched for ${parsedRow.trade_date}: ${((drawdown ?? 0) * 100).toFixed(2)}%`
       : null
 
     return {
-      row: {
-        account_id: Number(row.account_id),
-        trade_date: String(row.trade_date),
-        peak_nav: peakNav,
-        last_nav: lastNav,
-        halted: haltedNum,
-        updated_at: String(row.updated_at),
-      },
+      row: parsedRow,
       state: {
         status: latched ? 'fail' : 'ok',
         trigger_kind: latched ? 'breach' : 'none',
@@ -605,9 +680,9 @@ async function readP9State(
         target_exposure_pct: latched ? 0 : null,
         drawdown,
         halt_threshold: validThreshold,
-        peak_nav: peakNav,
-        last_nav: lastNav,
-        updated_at: String(row.updated_at),
+        peak_nav: parsedRow.peak_nav,
+        last_nav: parsedRow.last_nav,
+        updated_at: parsedRow.updated_at,
         reason_code: latched ? 'p9_intraday_drawdown_halt' : 'p9_ok',
         reason_detail: reasonDetail,
       },
@@ -657,6 +732,7 @@ async function readP8State(
   coreDb: D1Database,
   kv: KVNamespace | undefined,
   riskCfg: RiskConfig,
+  riskCfgUnavailable: boolean,
   deps: LegacyLayerDeps,
   accountId: number,
   tradeDate: string,
@@ -665,8 +741,8 @@ async function readP8State(
   p5Sessions: string[] | null,
   p1Snapshots: SnapshotRow[],
 ): Promise<AccountRiskP8State> {
-  const limitAbs = finiteNumber(riskCfg.portfolio.dailyPnlLossLimit)
-  const limitPct = finiteNumber(riskCfg.portfolio.dailyPnlLossLimitPct)
+  const limitAbs = riskCfgUnavailable ? null : finiteNumber(riskCfg.portfolio.dailyPnlLossLimit)
+  const limitPct = riskCfgUnavailable ? null : finiteNumber(riskCfg.portfolio.dailyPnlLossLimitPct)
 
   const makeNa = (reasonCode: string): AccountRiskP8State => ({
     status: 'na',
@@ -709,6 +785,10 @@ async function readP8State(
     reason_code: 'p8_fail_closed',
     reason_detail: detail,
   })
+
+  if (riskCfgUnavailable) {
+    return makeFailClosed('risk_config_unavailable', 'P8 risk check unavailable: risk_config_unavailable')
+  }
 
   try {
     let context: DailyPnlContext
@@ -1009,12 +1089,13 @@ export async function loadAccountRiskState(params: LoadAccountRiskStateParams): 
     })(),
   ])
 
+  const riskCfgUnavailable = riskConfigUnavailable(riskCfg)
   const deps = buildDeps(tradingCfg)
 
   const [p1Res, p5Res, p9Res, cooldownsState, stopDayFreeze] = await Promise.all([
-    readP1State(paperDb, tradingCfg, tradingCfgError, riskCfg, deps, accountId, cutoff.snapshotsBefore),
+    readP1State(paperDb, tradingCfg, tradingCfgError, riskCfg, riskCfgUnavailable, deps, accountId, cutoff.snapshotsBefore),
     readP5State(paperDb, coreDb, kv, tradingCfg, tradingCfgError, accountId, cutoff.sellsBefore, nowMs),
-    readP9State(paperDb, riskCfg, accountId, tradeDate),
+    readP9State(paperDb, riskCfg, riskCfgUnavailable, accountId, tradeDate),
     readCooldownsState(kv, coreDb, nowMs),
     readStopDayFreezeState(kv, tradeDate),
   ])
@@ -1024,6 +1105,7 @@ export async function loadAccountRiskState(params: LoadAccountRiskStateParams): 
     coreDb,
     kv,
     riskCfg,
+    riskCfgUnavailable,
     deps,
     accountId,
     tradeDate,

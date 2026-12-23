@@ -427,6 +427,11 @@ async def _run() -> int:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    # Must install BEFORE the --postclose-worker branch so the postclose
+    # subprocess mirrors its predictions writes (and records outbox on failure).
+    install_pg_mirror_hook(source="controller:dataset-snapshot-export")
     args = sys.argv[1:] if argv is None else argv
     if len(args) == 3 and args[0] == "--postclose-worker":
         exit_code = asyncio.run(_run_postclose_worker(args[1], args[2]))

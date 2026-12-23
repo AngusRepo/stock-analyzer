@@ -60,6 +60,7 @@ EXPECTED_BINDING_MAPS: dict[str, dict[str, str]] = {
         "ML_CONTROLLER_SECRET": "stockvision-ml-controller-secret:latest",
         "MODAL_TOKEN_ID": "stockvision-modal-token-id:latest",
         "MODAL_TOKEN_SECRET": "stockvision-modal-token-secret:latest",
+        "PG_MIRROR_HMAC_KEY": "stockvision-pg-mirror-hmac-key:latest",
         "STOCKVISION_AUTH_TOKEN": "stockvision-stockvision-auth-token:latest",
     },
     "SERVICE_SECRET_BINDINGS": {
@@ -73,12 +74,14 @@ EXPECTED_BINDING_MAPS: dict[str, dict[str, str]] = {
         "ML_SERVICE_SECRET": "stockvision-ml-service-token:latest",
         "MODAL_TOKEN_ID": "stockvision-modal-token-id:latest",
         "MODAL_TOKEN_SECRET": "stockvision-modal-token-secret:latest",
+        "PG_MIRROR_HMAC_KEY": "stockvision-pg-mirror-hmac-key:latest",
         "PROXY_SERVICE_TOKEN": "stockvision-shioaji-proxy-service-token:latest",
         "RETRAIN_CALLBACK_TOKEN": "stockvision-retrain-callback-token:latest",
         "STOCKVISION_AUTH_TOKEN": "stockvision-stockvision-auth-token:latest",
     },
     "S12_STRUCTURE_SECRET_BINDINGS": {
         "CF_API_TOKEN": "stockvision-cf-api-token:latest",
+        "PG_MIRROR_HMAC_KEY": "stockvision-pg-mirror-hmac-key:latest",
         "PROXY_SERVICE_TOKEN": "stockvision-shioaji-proxy-service-token:latest",
         "STOCKVISION_AUTH_TOKEN": "stockvision-stockvision-auth-token:latest",
     },
@@ -253,3 +256,24 @@ def test_deploy_ml_controller_bash_syntax_is_valid() -> None:
     )
     assert proc.returncode == 0, f"bash -n failed: {proc.stderr}"
     assert proc.stderr == ""
+
+
+def test_cloudsql_stage1_deploy_wiring_and_modal_isolation() -> None:
+    """SPEC §3.9 / §8 S1-3: Cloud SQL instances, PG_CONNECT_MODE, IAM prefix, HMAC secret only on controller/pipeline, never Modal."""
+    script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    assert '--add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME"' in script
+    assert '--set-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME"' in script
+    assert 'PG_CONNECT_MODE="${PG_CONNECT_MODE:-unix_socket}"' in script
+    assert 'PG_AUTH_MODE="${PG_AUTH_MODE:-iam}"' in script
+    assert 'PG_SERVICE_IAM_USER_PREFIX=' in script
+    assert 'PG_JOB_IAM_USER_PREFIX=' in script
+    assert 'envs["CF_D1_OPS_DB_ID"] = os.environ["CF_D1_OPS_DB_ID"]' in script
+    assert 'require_nonempty "PG_MIRROR_HMAC_KEY_SECRET"' in script
+
+    # Modal must NEVER receive PG_MIRROR_HMAC_KEY or import pg_mirror.
+    modal_dir = ROOT / "ml-service"
+    for py_file in sorted(modal_dir.glob("*.py")):
+        text = py_file.read_text(encoding="utf-8", errors="replace")
+        assert "PG_MIRROR_HMAC_KEY" not in text, f"PG_MIRROR_HMAC_KEY leaked into Modal file {py_file.name}"
+        assert "stockvision-pg-mirror-hmac-key" not in text, f"HMAC secret name leaked into Modal file {py_file.name}"
+        assert "pg_mirror" not in text, f"pg_mirror imported/referenced in Modal file {py_file.name}"

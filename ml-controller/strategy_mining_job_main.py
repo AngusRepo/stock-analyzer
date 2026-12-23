@@ -1968,6 +1968,11 @@ def _run_strategy_mining() -> int:
 
 
 def main() -> int:
+    # F4: Modal mounts this file without `pg_mirror/`; only install on Cloud Run Job runtime.
+    if os.environ.get("CLOUD_RUN_JOB", "").strip():
+        from pg_mirror.hook import install as install_pg_mirror_hook
+
+        install_pg_mirror_hook(source="controller:strategy-mining-research")
     global _LAST_CANARY_SUMMARY
     started = time.time()
     canary = _is_canary_mode()

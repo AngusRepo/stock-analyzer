@@ -23,7 +23,9 @@ try {
     @{ Name = 'cloudflare_user_token'; Pattern = 'cfut_[0-9A-Za-z]+' },
     @{ Name = 'google_api_key'; Pattern = 'AIza[0-9A-Za-z_\-]{20,}' },
     @{ Name = 'modal_token_secret'; Pattern = 'as-[0-9A-Za-z]{20,}' },
-    @{ Name = 'postgres_dsn_with_password'; Pattern = 'postgres(?:ql)?://[^/\s:@''"]+:[^@\s''"]+@' }
+    @{ Name = 'postgres_dsn_with_password'; Pattern = 'postgres(?:ql)?://[^/\s:@''"]+:[^@\s''"]+@' },
+    @{ Name = 'pg_mirror_sig_literal'; Pattern = '(?i)X-PG-Mirror-Sig\s*[:=]\s*[''"]?v1=[0-9a-fA-F]{16,}' },
+    @{ Name = 'pg_scram_sha256_verifier'; Pattern = 'SCRAM-SHA-256\x24' }
   )
 
   $allowlistFragments = @(

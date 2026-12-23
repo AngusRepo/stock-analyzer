@@ -832,6 +832,10 @@ def _log_job_resource(started_at: float) -> None:
 
 
 def main() -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    job_name = os.environ.get("CLOUD_RUN_JOB", "").strip() or "optuna-research-sweep"
+    install_pg_mirror_hook(source=f"controller:{job_name}")
     started_at = time.monotonic()
     try:
         raise SystemExit(asyncio.run(_run()))

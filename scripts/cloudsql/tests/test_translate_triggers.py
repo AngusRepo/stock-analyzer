@@ -107,6 +107,13 @@ class TestTranslateTriggers(unittest.TestCase):
         self.assertIn('BEFORE UPDATE OF "listing_observed_at", "listing_checksum" ON "core"."stocks"', core_sql)
         self.assertIn("NEW.listing_checksum IS DISTINCT FROM OLD.listing_checksum", core_sql)
 
+        # Card #787 (S1-3 / S-D): every translated learning trigger function pins SET search_path = learning, pg_temp
+        learning_sql = all_sql_by_domain["learning"]
+        self.assertIn("SET search_path = learning, pg_temp", learning_sql)
+        alter_sql = tt.render_alter_trigger_search_path_sql(all_records, domain="learning")
+        self.assertIn("ALTER FUNCTION", alter_sql)
+        self.assertIn("SET search_path = learning, pg_temp;", alter_sql)
+
     def test_f1_missing_or_duplicate_creation_order_fails_closed(self) -> None:
         base_schema = {
             "domain": "learning",

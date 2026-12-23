@@ -223,6 +223,15 @@ def model_artifact_path(model_name: str, version: str) -> str:
     return f"universal/{folder}/{version}.{ext}"
 
 
+def _legacy_fallback_artifact_path(model_name: str, version: str) -> str:
+    """Fallback path when legacy GCS metadata omits artifact_path (pre-C13 tree models used .joblib)."""
+    allowed = ALLOWED_ARTIFACT_EXTENSIONS.get(model_name)
+    if allowed and "joblib" in allowed:
+        folder = model_name.lower().replace("-", "_")
+        return f"universal/{folder}/{version}.joblib"
+    return model_artifact_path(model_name, version)
+
+
 def model_metadata_path(model_name: str, version: str) -> str:
     folder = model_name.lower().replace("-", "_")
     return f"universal/{folder}/metadata_{version}.json"
@@ -791,7 +800,11 @@ def hydrate_retrain_followup_artifact_metadata(payload: Any) -> dict[str, Any]:
             **existing,
             "status": existing.get("status") or "registered",
             "version": existing.get("version") or version,
-            "gcs_path": existing.get("gcs_path") or metadata.get("artifact_path") or model_artifact_path(model_name, version),
+            "gcs_path": (
+                existing.get("gcs_path")
+                or metadata.get("artifact_path")
+                or _legacy_fallback_artifact_path(model_name, version)
+            ),
             "metadata_path": existing.get("metadata_path") or metadata.get("metadata_path") or metadata_path,
             "checksum": existing.get("checksum") or metadata.get("checksum") or metadata.get("artifact_checksum"),
             "training_run_id": existing.get("training_run_id") or metadata.get("training_run_id"),

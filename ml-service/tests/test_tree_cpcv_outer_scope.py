@@ -1,12 +1,12 @@
 """Nested tree diagnostics must remain inside the purged outer training window."""
 import io
 import json
-import joblib
 import numpy as np
 import pytest
 from datetime import date, timedelta
 from types import SimpleNamespace
 from app import universal_training as ut, model_validation
+from app.artifact_runtime_versions import load_tree_artifact_with_health
 from app.purged_cv import purged_explicit_walk_forward_indices
 
 
@@ -69,8 +69,11 @@ def test_real_tree_cpcv_scope_and_unchanged_saved_predictions(monkeypatch, outer
             'rows':len(expected),'date_min':str(min(data.dates[expected])),'date_max':str(max(data.dates[expected]))}
         prior=before['artifact_registrations'][name]
         def predictions(row):
-            obj=joblib.load(io.BytesIO(bucket.values[row['gcs_path']]))
-            return (obj['model'] if isinstance(obj,dict) else obj).predict(data.X)
+            obj, health = load_tree_artifact_with_health(
+                io.BytesIO(bucket.values[row['gcs_path']]), artifact_name=row['gcs_path']
+            )
+            assert health['status'] == 'ok', health
+            return (obj['model'] if isinstance(obj, dict) else obj).predict(data.X)
         np.testing.assert_allclose(predictions(receipt),predictions(prior),rtol=0,atol=1e-12)
         assert receipt['oos_ic']==prior['oos_ic']
 

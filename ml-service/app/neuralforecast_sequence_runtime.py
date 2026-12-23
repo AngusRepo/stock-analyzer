@@ -1246,15 +1246,6 @@ def _predict_horizon_by_id(nf: Any, df: Any, *, horizon_idx: int, model_name: st
     return pred_by_id
 
 
-def _zip_dir(path: Path) -> bytes:
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for file_path in path.rglob("*"):
-            if file_path.is_file():
-                zf.write(file_path, file_path.relative_to(path).as_posix())
-    return buf.getvalue()
-
-
 def _unzip_bytes(raw: bytes, path: Path) -> None:
     with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
         zf.extractall(path)

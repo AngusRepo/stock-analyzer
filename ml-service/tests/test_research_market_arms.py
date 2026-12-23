@@ -269,8 +269,9 @@ class _Bucket:
 
 
 def _nf_case(monkeypatch, payload, days, n=12):
-    from app import neuralforecast_sequence_runtime as nfr
+    from app import neuralforecast_sequence_runtime as nfr, nf_artifact_safe
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "a" * 40)
+    monkeypatch.setattr(nf_artifact_safe, "serialize_nf_safetensors_zip", lambda nf: b"fake-nf-safetensors-zip")
     rng = np.random.default_rng(5)
     records = []
     for i in range(n):

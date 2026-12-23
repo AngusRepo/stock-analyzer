@@ -373,13 +373,20 @@ def _query_warmup_ticks(symbol: str, date: str):
     )
 
 
-def warmup_bars_from_ticks(payload: object, date: str) -> list[dict]:
+def _validate_warmup_blocks(blocks: int) -> int:
+    if isinstance(blocks, bool) or not isinstance(blocks, int) or blocks < 1 or blocks > 4:
+        raise HTTPException(400, "atr_warmup_blocks_must_be_1_to_4")
+    return blocks
+
+
+def warmup_bars_from_ticks(payload: object, date: str, blocks: int = 1) -> list[dict]:
     """Rebuild only the previous continuous-session tail from a complete tick query.
 
     A missing Kbar alone is never evidence of no trades. The successful range
     query supplies that evidence; seed prices come only from earlier real ticks.
     Returned timestamps retain the SDK's minute-end convention.
     """
+    blocks = _validate_warmup_blocks(blocks)
     times = _series_value(payload, "ts", "Time", "time")
     prices = _series_value(payload, "close", "Close")
     volumes = _series_value(payload, "volume", "Volume")
@@ -389,8 +396,8 @@ def warmup_bars_from_ticks(payload: object, date: str) -> list[dict]:
     if len(times) != len(prices) or len(times) != len(volumes) or (simulated is not None and len(simulated) != len(times)):
         raise HTTPException(502, "atr_warmup_ticks_length_mismatch")
     session_open = datetime.fromisoformat(date + "T09:00:00").replace(tzinfo=TW_TZ)
-    tail_start = session_open.replace(hour=13, minute=19)
     tail_end = session_open.replace(hour=13, minute=25)
+    tail_start = tail_end - timedelta(minutes=5 * blocks + 1)
     trades = []
     for index in range(len(times)):
         timestamp = _normalize_datetime(times[index])
@@ -433,11 +440,12 @@ def warmup_bars_from_ticks(payload: object, date: str) -> list[dict]:
     return rows
 
 
-def get_atr_warmup(symbol: str, date: str) -> list[dict]:
-    return _with_session_recovery(lambda: _get_atr_warmup_once(symbol, date))
+def get_atr_warmup(symbol: str, date: str, blocks: int = 1) -> list[dict]:
+    blocks = _validate_warmup_blocks(blocks)
+    return _with_session_recovery(lambda: _get_atr_warmup_once(symbol, date, blocks=blocks))
 
 
-def _get_atr_warmup_once(symbol: str, date: str) -> list[dict]:
+def _get_atr_warmup_once(symbol: str, date: str, blocks: int = 1) -> list[dict]:
     usage = _usage_status()
     if _bandwidth_exhausted(usage):
         _raise_bandwidth_exhausted(usage)
@@ -459,7 +467,9 @@ def _get_atr_warmup_once(symbol: str, date: str) -> list[dict]:
         except Exception as exc:
             _raise_if_usage_limit(exc)
             raise
-        return warmup_bars_from_ticks(payload, date)
+        if blocks == 1:
+            return warmup_bars_from_ticks(payload, date)
+        return warmup_bars_from_ticks(payload, date, blocks=blocks)
     finally:
         if release_here:
             _query_capacity.release()
@@ -622,7 +632,12 @@ def kbars_endpoint(
 
 
 @protected_router.get("/atr-warmup/{symbol}")
-def atr_warmup_endpoint(symbol: str, date: str, authorization: str | None = Header(default=None)):
+def atr_warmup_endpoint(
+    symbol: str,
+    date: str,
+    blocks: int = 1,
+    authorization: str | None = Header(default=None),
+):
     verify_token(authorization)
     normalized_symbol = symbol.upper().strip()
     if not re.fullmatch(r"[0-9A-Z]{2,10}", normalized_symbol):
@@ -633,9 +648,22 @@ def atr_warmup_endpoint(symbol: str, date: str, authorization: str | None = Head
         raise HTTPException(400, "date must be an ISO date") from exc
     if trade_date >= datetime.now(TW_TZ).date():
         raise HTTPException(400, "atr_warmup_requires_previous_session")
-    rows = get_atr_warmup(normalized_symbol, trade_date.isoformat())
-    return {"status": "ok", "symbol": normalized_symbol, "date": trade_date.isoformat(),
-            "source": "shioaji_ticks_atr_warmup_v1", "completed_only": True, "count": len(rows), "data": rows}
+    blocks = _validate_warmup_blocks(blocks)
+    rows = get_atr_warmup(normalized_symbol, trade_date.isoformat()) if blocks == 1 else get_atr_warmup(
+        normalized_symbol, trade_date.isoformat(), blocks=blocks
+    )
+    body = {
+        "status": "ok",
+        "symbol": normalized_symbol,
+        "date": trade_date.isoformat(),
+        "source": "shioaji_ticks_atr_warmup_v1",
+        "completed_only": True,
+        "count": len(rows),
+        "data": rows,
+    }
+    if blocks > 1:
+        body["blocks"] = blocks
+    return body
 
 
 @protected_router.post("/kbars/batch")

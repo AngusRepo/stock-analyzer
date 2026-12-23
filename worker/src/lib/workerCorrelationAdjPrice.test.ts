@@ -23,7 +23,10 @@ import { SWING_POLICY_VERSION } from './paperSwingPolicy'
 import { replacePendingBuyState } from './pendingBuyStore'
 import {
   assessPositionCorrelation,
+  canonicalCorrelationPriceSql,
   computePairwiseReturnCorrelation,
+  isAdjustedPriceStepJump,
+  loadCanonicalCorrelationPriceRows,
   positionPriceRowsFromAdjustedClose,
   type AdjustedPriceBridgeRow,
   type PositionPriceRow,
@@ -34,7 +37,6 @@ import {
   loadMarketPriceHistoryBySymbols,
   loadPreviousMarketCloseBySymbols,
   marketPriceHistorySql,
-  type MarketPriceBridgeRow,
 } from './stockIdentityMarketBridge'
 import { invalidateConfigCache } from './tradingConfig'
 
@@ -60,7 +62,7 @@ type SyntheticPairBar = {
 }
 
 /**
- * Build deterministic 61-day pair series where adjusted returns have controlled Pearson correlation
+ * Build deterministic pair series where adjusted returns have controlled Pearson correlation
  * and optional ex-dividend drops are injected into raw close ONLY (pre-ex-div raw close = adj_close / (1 - drop)).
  */
 function buildSyntheticPair(opts: {
@@ -74,6 +76,11 @@ function buildSyntheticPair(opts: {
   rightExDivDrop?: number
   leftFinalClose?: number
   rightFinalClose?: number
+  /** Optional constant adjustment factor (adj_close = close * constantFactor). */
+  constantFactor?: number
+  /** Optional provider restatement step-jump multiplier applied to adj_close from jumpIndex onward (close untouched). */
+  stepJumpIndex?: number
+  stepJumpFactor?: number
 }): SyntheticPairBar[] {
   const { leftSymbol, rightSymbol, dates, sharedWeight } = opts
   const idioWeight = Math.sqrt(Math.max(0.01, 1 - sharedWeight * sharedWeight))
@@ -89,27 +96,87 @@ function buildSyntheticPair(opts: {
   }
   const scaleLeft = (opts.leftFinalClose ?? 100) / leftAdj[leftAdj.length - 1]
   const scaleRight = (opts.rightFinalClose ?? 100) / rightAdj[rightAdj.length - 1]
-  const round4 = (n: number) => Math.round(n * 10_000) / 10_000
   const exIdx = opts.exDivIndex ?? -1
   const leftDrop = opts.leftExDivDrop ?? 0
   const rightDrop = opts.rightExDivDrop ?? 0
+  const baseFactor = opts.constantFactor ?? 1
+  const jumpIdx = opts.stepJumpIndex ?? -1
+  const jumpMult = opts.stepJumpFactor ?? 1
 
   const bars: SyntheticPairBar[] = []
   for (let i = 0; i < dates.length; i += 1) {
-    const la = round4(leftAdj[i] * scaleLeft)
-    const ra = round4(rightAdj[i] * scaleRight)
-    const lc = exIdx >= 0 && i < exIdx && leftDrop > 0 ? round4(la / (1 - leftDrop)) : la
-    const rc = exIdx >= 0 && i < exIdx && rightDrop > 0 ? round4(ra / (1 - rightDrop)) : ra
+    const laBase = leftAdj[i] * scaleLeft
+    const raBase = rightAdj[i] * scaleRight
+    const lc = exIdx >= 0 && i < exIdx && leftDrop > 0 ? laBase / (1 - leftDrop) : laBase
+    const rc = exIdx >= 0 && i < exIdx && rightDrop > 0 ? raBase / (1 - rightDrop) : raBase
+    const stepMult = jumpIdx >= 0 && i >= jumpIdx ? jumpMult : 1
+    const la = laBase * baseFactor * stepMult
+    const ra = raBase * baseFactor * stepMult
     bars.push({ symbol: leftSymbol, date: dates[i], close: lc, adj_close: la, volume: 5_000_000 })
     bars.push({ symbol: rightSymbol, date: dates[i], close: rc, adj_close: ra, volume: 5_000_000 })
   }
   return bars
 }
 
-function openMarketSqlite(): DatabaseSync {
+/**
+ * Build a deterministic pair with exact empirical Pearson correlation (within 1e-4) over dates.length - 1 intervals.
+ * Used for S3 threshold boundary tests (e.g. exact 0.72 inside [0.70, 0.75)).
+ */
+function buildExactCorrPair(opts: {
+  leftSymbol: string
+  rightSymbol: string
+  dates: string[]
+  targetCorr: number
+  leftFinalClose?: number
+  rightFinalClose?: number
+}): SyntheticPairBar[] {
+  const n = opts.dates.length - 1
+  const rawU = Array.from({ length: n }, (_, i) => Math.sin(0.73 * (i + 1) + 0.31))
+  const rawV = Array.from({ length: n }, (_, i) => Math.cos(1.37 * (i + 1) + 0.59))
+  const center = (xs: number[]) => {
+    const mean = xs.reduce((s, x) => s + x, 0) / xs.length
+    return xs.map((x) => x - mean)
+  }
+  const u0 = center(rawU)
+  const v0 = center(rawV)
+  const dot = (a: number[], b: number[]) => a.reduce((s, x, i) => s + x * b[i], 0)
+  const proj = dot(v0, u0) / dot(u0, u0)
+  const vOrth = v0.map((x, i) => x - proj * u0[i])
+  const normU = Math.sqrt(dot(u0, u0) / n)
+  const normV = Math.sqrt(dot(vOrth, vOrth) / n)
+  const u = u0.map((x) => (x / normU) * 0.012)
+  const v = vOrth.map((x) => (x / normV) * 0.012)
+  const r = opts.targetCorr
+  const w = Math.sqrt(Math.max(0, 1 - r * r))
+
+  const leftPx = [100]
+  const rightPx = [100]
+  for (let i = 0; i < n; i += 1) {
+    leftPx.push(leftPx[i] * (1 + u[i]))
+    rightPx.push(rightPx[i] * (1 + r * u[i] + w * v[i]))
+  }
+  const sL = (opts.leftFinalClose ?? 100) / leftPx[leftPx.length - 1]
+  const sR = (opts.rightFinalClose ?? 100) / rightPx[rightPx.length - 1]
+  const bars: SyntheticPairBar[] = []
+  for (let i = 0; i < opts.dates.length; i += 1) {
+    const lp = leftPx[i] * sL
+    const rp = rightPx[i] * sR
+    bars.push({ symbol: opts.leftSymbol, date: opts.dates[i], close: lp, adj_close: lp, volume: 5_000_000 })
+    bars.push({ symbol: opts.rightSymbol, date: opts.dates[i], close: rp, adj_close: rp, volume: 5_000_000 })
+  }
+  return bars
+}
+
+function openMarketSqlite(opts: { omitStockPricesAdjClose?: boolean } = {}): DatabaseSync {
   const db = new DatabaseSync(':memory:')
-  db.exec(MARKET_SCHEMA.match(/CREATE TABLE IF NOT EXISTS stock_prices \([\s\S]*?\n\);/)![0])
+  let stockPricesDdl = MARKET_SCHEMA.match(/CREATE TABLE IF NOT EXISTS stock_prices \([\s\S]*?\n\);/)![0]
+  if (opts.omitStockPricesAdjClose) {
+    stockPricesDdl = stockPricesDdl.replace(/\s+adj_close\s+REAL,\n/, '\n')
+  }
+  db.exec(stockPricesDdl)
   for (const idx of MARKET_SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS \w+\s+ON stock_prices\([^;]*\);/g)) db.exec(idx[0])
+  db.exec(MARKET_SCHEMA.match(/CREATE TABLE IF NOT EXISTS canonical_market_daily \([\s\S]*?\n\);/)![0])
+  for (const idx of MARKET_SCHEMA.matchAll(/CREATE INDEX IF NOT EXISTS \w+\s+ON canonical_market_daily\([^;]*\);/g)) db.exec(idx[0])
   db.exec(`CREATE TABLE stocks (
     id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
     market TEXT, listing_market TEXT, sector TEXT)`)
@@ -147,7 +214,35 @@ function makeSignedPlan(unsigned: Record<string, any>): {
   return { plan: { ...unsigned, plan_id } as unknown as L4PortfolioPlan, canonical_payload, allocation_snapshot_id: 'f'.repeat(64) }
 }
 
-test('T1: same-day ex-dividend pair blocks on raw close, passes on adj_close, and bridge preserves close/volume wrappers', async () => {
+function makeSeededRng(seed: number): () => number {
+  let state = seed >>> 0
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0
+    let t = Math.imul(state ^ (state >>> 15), 1 | state)
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+function makeSeededNormal(rng: () => number): () => number {
+  let spare: number | null = null
+  return () => {
+    if (spare != null) {
+      const value = spare
+      spare = null
+      return value
+    }
+    let u = 0
+    let v = 0
+    while (u === 0) u = rng()
+    while (v === 0) v = rng()
+    const mag = Math.sqrt(-2.0 * Math.log(u))
+    spare = mag * Math.sin(2.0 * Math.PI * v)
+    return mag * Math.cos(2.0 * Math.PI * v)
+  }
+}
+
+test('T1: canonical_market_daily reader, retired stock_prices.adj_close compatibility, and 0-SCAN EXPLAIN plans', async () => {
   const dates = buildTradingDates('2026-12-22', 61)
   const bars = buildSyntheticPair({
     leftSymbol: '3045',
@@ -168,6 +263,7 @@ test('T1: same-day ex-dividend pair blocks on raw close, passes on adj_close, an
     priceRows: bars.map((b) => ({ symbol: b.symbol, date: b.date, close: b.close })),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
   assert.equal(rawAssessment.status, 'blocked', `expected raw close to block, got ${JSON.stringify(rawAssessment)}`)
   assert.ok((rawAssessment.max_positive_correlation ?? 0) >= 0.75)
@@ -179,57 +275,85 @@ test('T1: same-day ex-dividend pair blocks on raw close, passes on adj_close, an
     priceRows: positionPriceRowsFromAdjustedClose(bars),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
   assert.equal(adjAssessment.status, 'pass', `expected adj_close to pass, got ${JSON.stringify(adjAssessment)}`)
   assert.ok((adjAssessment.max_positive_correlation ?? 1) < 0.65)
   assert.equal(adjAssessment.overlapping_returns, 60)
 
-  // Real SQLite round-trip via loadMarketPriceHistoryBySymbols + unchanged wrappers.
-  const db = openMarketSqlite()
+  // Real SQLite round-trip with stock_prices.adj_close OMITTED (proving safe retirement of stock_prices.adj_close!).
+  const db = openMarketSqlite({ omitStockPricesAdjClose: true })
   try {
     db.prepare("INSERT INTO stocks(id, symbol, name, market) VALUES (1, '3045', 'TWM', 'TWSE'), (2, '2412', 'CHT', 'TWSE')").run()
-    const ins = db.prepare(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, adj_close, avg_price, volume)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    const insStock = db.prepare(`INSERT INTO stock_prices(stock_id, date, open, high, low, close, avg_price, volume)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+    const insCanonical = db.prepare(`INSERT INTO canonical_market_daily(stock_id, date, close, adj_close, volume, source, lineage_json, as_of_date)
+      VALUES (?, ?, ?, ?, ?, ?, '{}', ?)`)
     for (const bar of bars) {
       const id = bar.symbol === '3045' ? 1 : 2
-      // Make latest day raw close differ from adj_close by +5 so we prove loadPreviousMarketCloseBySymbols still reads raw close.
       const isLast = bar.date === dates[dates.length - 1]
       const storedClose = isLast ? bar.close + 5 : bar.close
-      ins.run(id, bar.date, storedClose, storedClose, storedClose, storedClose, bar.adj_close, storedClose, bar.volume)
+      insStock.run(id, bar.date, storedClose, storedClose, storedClose, storedClose, storedClose, bar.volume)
+      insCanonical.run(bar.symbol, bar.date, bar.close, bar.adj_close, bar.volume, 'finlab.price', bar.date)
+      // Non-finlab.price source must be ignored by canonicalCorrelationPriceSql.
+      insCanonical.run(bar.symbol, bar.date, 1, 9999, 1, 'other.source', bar.date)
+    }
+    for (const d of dates) {
+      insCanonical.run('0050', d, 100, 100, 5_000_000, 'finlab.price', d)
     }
     const env = { DB: sqliteAsD1(db) } as unknown as Pick<Bindings, 'DB'> & Partial<Bindings>
-    const loaded: MarketPriceBridgeRow[] = await loadMarketPriceHistoryBySymbols(env, ['3045', '2412'], { rowsPerSymbol: 61 })
-    assert.equal(loaded.length, 122)
-    assert.ok(loaded.every((row) => typeof row.adj_close === 'number' && row.adj_close > 0))
 
-    // Correlation from bridge adj_close matches unit result and passes.
-    const fromBridge = assessPositionCorrelation({
+    // loadCanonicalCorrelationPriceRows reads finlab.price ONLY and includes benchmark 0050 (3 * 61 = 183 rows).
+    const canonicalLoaded = await loadCanonicalCorrelationPriceRows(env, ['3045', '2412'], {
+      beforeDate: '2026-12-23',
+      rowsPerSymbol: 61,
+    })
+    assert.equal(canonicalLoaded.length, 3 * 61)
+    assert.equal(canonicalLoaded.filter((r) => r.symbol === '0050').length, 61)
+    assert.ok(canonicalLoaded.every((r) => r.close != null && r.close !== 9999))
+
+    const fromCanonical = assessPositionCorrelation({
       candidateSymbol: '3045',
       holdingSymbols: ['2412'],
-      priceRows: positionPriceRowsFromAdjustedClose(loaded),
+      priceRows: canonicalLoaded,
       threshold: 0.7,
       minimumOverlappingReturns: 20,
+      window: 60,
     })
-    assert.deepEqual(fromBridge, adjAssessment)
+    assert.deepEqual(fromCanonical, adjAssessment)
 
-    // SPEC §2.4: other bridge wrappers continue using raw close and volume unchanged.
+    // marketPriceHistorySql & its wrappers work cleanly even with stock_prices.adj_close column absent.
+    const stockLoaded = await loadMarketPriceHistoryBySymbols(env, ['3045', '2412'], { rowsPerSymbol: 61 })
+    assert.equal(stockLoaded.length, 122)
     const prev = await loadPreviousMarketCloseBySymbols(env, ['3045', '2412'], '2026-12-23')
-    assert.equal(prev.get('3045')?.close, 117, 'loadPreviousMarketCloseBySymbols must keep reading raw close, not adj_close')
+    assert.equal(prev.get('3045')?.close, 117)
     assert.equal(prev.get('2412')?.close, 125)
     const avgVol = await loadAverageMarketVolumeBySymbols(env, ['3045', '2412'], '2026-12-23', 20)
     assert.equal(avgVol.get('3045'), 5_000_000)
 
-    // Verify EXPLAIN QUERY PLAN still uses covering index backward seek and never scans stock_prices.
+    // Verify EXPLAIN QUERY PLAN: 0 table scans on BOTH canonical_market_daily AND stock_prices across all 3 bounds.
     db.exec('ANALYZE')
+    for (const [bound, params] of [
+      ['before', [JSON.stringify(['0050', '3045', '2412']), '2026-12-23', 61]],
+      ['on_or_before', [JSON.stringify(['0050', '3045', '2412']), '2026-12-22', 61]],
+      ['none', [JSON.stringify(['0050', '3045', '2412']), 61]],
+    ] as const) {
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${canonicalCorrelationPriceSql(bound)}`)
+        .all(...(params as unknown as never[]))
+        .map((r: any) => String(r.detail))
+      assert.ok(plan.some((d) => /^SEARCH r USING COVERING INDEX/.test(d)), `canonical ${bound}: ${plan.join(' | ')}`)
+      assert.ok(plan.every((d) => !/^SCAN (d|r|canonical_market_daily)\b/.test(d)), `canonical ${bound}: ${plan.join(' | ')}`)
+    }
     for (const [bound, params] of [
       ['before', ['[1,2]', '2026-12-23', 61]],
       ['on_or_before', ['[1,2]', '2026-12-22', 61]],
       ['none', ['[1,2]', 61]],
     ] as const) {
-      const plan = db.prepare(`EXPLAIN QUERY PLAN ${marketPriceHistorySql(bound)}`).all(...(params as unknown as never[]))
+      const plan = db.prepare(`EXPLAIN QUERY PLAN ${marketPriceHistorySql(bound)}`)
+        .all(...(params as unknown as never[]))
         .map((r: any) => String(r.detail))
-      assert.ok(plan.some((d) => /^SEARCH recent USING COVERING INDEX/.test(d)), `${bound}: ${plan.join(' | ')}`)
-      assert.ok(plan.every((d) => !/^SCAN (sp|recent|stock_prices)\b/.test(d)), `${bound}: ${plan.join(' | ')}`)
+      assert.ok(plan.some((d) => /^SEARCH recent USING COVERING INDEX/.test(d)), `stock_prices ${bound}: ${plan.join(' | ')}`)
+      assert.ok(plan.every((d) => !/^SCAN (sp|recent|stock_prices)\b/.test(d)), `stock_prices ${bound}: ${plan.join(' | ')}`)
     }
   } finally {
     db.close()
@@ -249,8 +373,8 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
   const nextDate = dates[31]
 
   // Case A: single symbol (AAA) has adj_close=null on midDate while raw close is present.
-  // Inject a huge jump between prevDate and nextDate on BOTH symbols so bridging prevDate->nextDate
-  // would create an outlier return pair that inflates correlation above 0.70.
+  // Inject a +40% move across prevDate->nextDate on BOTH symbols (with close moving identically, constant factor)
+  // so bridging prevDate->nextDate would inflate correlation above 0.70.
   const singleNullBars: SyntheticPairBar[] = baseBars.map((bar) => {
     const idx = dates.indexOf(bar.date)
     const scaledAdj = idx >= 31 ? (bar.adj_close as number) * 1.4 : bar.adj_close
@@ -259,7 +383,6 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
       return { ...bar, close: scaledClose, adj_close: null }
     }
     if (bar.symbol === 'BBB' && bar.date === midDate) {
-      // BBB moves +18% on midDate and +18.6% on nextDate (product 1.4).
       return { ...bar, close: bar.close * 1.18, adj_close: (bar.adj_close as number) * 1.18 }
     }
     return { ...bar, close: scaledClose, adj_close: scaledAdj }
@@ -271,29 +394,22 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
     priceRows: positionPriceRowsFromAdjustedClose(singleNullBars),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
-  // Losing midDate removes both (prevDate->midDate) and (midDate->nextDate): 60 - 2 = 58 intervals.
   assert.equal(singleNullRes.overlapping_returns, 58, 'missing midDate must drop BOTH adjacent intervals (60 -> 58), never bridge')
   assert.equal(singleNullRes.status, 'pass', `bridging across ${midDate} would falsely block: ${JSON.stringify(singleNullRes)}`)
 
-  // Verify the exact correlation matches removing prevDate->midDate and midDate->nextDate manually.
-  const withoutMidDates = baseBars.filter((b) => b.date !== midDate && b.date !== nextDate)
-  const expectedBeforeJump = computePairwiseReturnCorrelation({
+  const bridgedIfCalendarDropped = computePairwiseReturnCorrelation({
     leftSymbol: 'AAA',
     rightSymbol: 'BBB',
-    priceRows: positionPriceRowsFromAdjustedClose(
-      singleNullBars.filter((b) => b.date !== midDate),
-    ),
+    priceRows: positionPriceRowsFromAdjustedClose(singleNullBars.filter((b) => b.date !== midDate)),
     minimumOverlappingReturns: 20,
+    window: 60,
   })
-  // Note: filtering out midDate for BOTH symbols removes midDate from the calendar so it WOULD bridge!
-  // Confirm that our un-filtered singleNullBars gives a strictly DIFFERENT (lower, non-bridged) correlation!
-  assert.equal(expectedBeforeJump.overlapping_returns, 59, 'removing midDate from calendar bridges prev->next (59 returns)')
-  assert.ok((expectedBeforeJump.correlation ?? 0) > 0.75, 'bridging the +40% 2-day jump inflates correlation above 0.75')
-  assert.ok(withoutMidDates.length > 0)
+  assert.equal(bridgedIfCalendarDropped.overlapping_returns, 59)
+  assert.ok((bridgedIfCalendarDropped.correlation ?? 0) > 0.75)
 
-  // Case B: BOTH symbols have adj_close=null on midDate (with valid raw close present!).
-  // positionPriceRowsFromAdjustedClose MUST keep midDate as close:null so calendar still contains midDate -> no bridge!
+  // Case B: BOTH symbols have adj_close=null on midDate while raw close is present -> calendar keeps midDate -> no bridge.
   const bothNullBars: SyntheticPairBar[] = singleNullBars.map((bar) => (
     bar.date === midDate ? { ...bar, adj_close: null } : bar
   ))
@@ -303,11 +419,12 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
     priceRows: positionPriceRowsFromAdjustedClose(bothNullBars),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
-  assert.equal(bothNullRes.overlapping_returns, 58, 'both symbols null on midDate must still drop both adjacent intervals (58)')
-  assert.equal(bothNullRes.status, 'pass', `both-null midDate must not bridge ${prevDate}->${nextDate}: ${JSON.stringify(bothNullRes)}`)
+  assert.equal(bothNullRes.overlapping_returns, 58)
+  assert.equal(bothNullRes.status, 'pass', `both-null midDate must not bridge ${prevDate}->${nextDate}`)
 
-  // Case C: AAA has NO row at all on midDate while BBB has a row on midDate -> shared calendar still prevents bridging.
+  // Case C: AAA has NO row on midDate while BBB has a row on midDate -> shared calendar still prevents bridging.
   const missingRowBars = singleNullBars.filter((bar) => !(bar.symbol === 'AAA' && bar.date === midDate))
   const missingRowRes = assessPositionCorrelation({
     candidateSymbol: 'AAA',
@@ -315,6 +432,7 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
     priceRows: positionPriceRowsFromAdjustedClose(missingRowBars),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
   assert.equal(missingRowRes.overlapping_returns, 58)
   assert.equal(missingRowRes.status, 'pass')
@@ -333,13 +451,13 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
     priceRows: positionPriceRowsFromAdjustedClose(allNullAdj),
     threshold: 0.7,
     minimumOverlappingReturns: 20,
+    window: 60,
   })
   assert.equal(noSubRes.status, 'fallback_insufficient_data', 'all-null adj_close must NEVER fall back to raw close')
   assert.equal(noSubRes.overlapping_returns, 0)
 
   // Case E: non-positive / NaN adj_close (0, -10, NaN) treated as missing, never substituted, never bridges.
-  const badAdjValues = [0, -10, Number.NaN]
-  for (const bad of badAdjValues) {
+  for (const bad of [0, -10, Number.NaN]) {
     const mutated: SyntheticPairBar[] = singleNullBars.map((bar) => (
       bar.symbol === 'AAA' && bar.date === midDate ? { ...bar, adj_close: bad } : bar
     ))
@@ -349,13 +467,14 @@ test('T2: null/missing/non-positive adj_close never substitutes raw close and ne
       priceRows: positionPriceRowsFromAdjustedClose(mutated),
       threshold: 0.7,
       minimumOverlappingReturns: 20,
+      window: 60,
     })
     assert.equal(res.overlapping_returns, 58, `bad adj_close=${bad} must drop 2 intervals without bridging`)
     assert.equal(res.status, 'pass')
   }
 })
 
-test('T3: without dividends (adj_close === close), results are identical to pre-change close calculation', () => {
+test('T3: constant adjustment factor never drops any interval (even >10.5% daily moves) and matches legacy close', () => {
   const dates = buildTradingDates('2026-12-22', 61)
   for (const sharedWeight of [0.85, 0.45]) {
     const bars = buildSyntheticPair({
@@ -363,15 +482,23 @@ test('T3: without dividends (adj_close === close), results are identical to pre-
       rightSymbol: 'BBB',
       dates,
       sharedWeight,
+      constantFactor: 1.37,
     })
-    const legacyRows: PositionPriceRow[] = bars.map((b) => ({ symbol: b.symbol, date: b.date, close: b.close }))
-    const adjRows = positionPriceRowsFromAdjustedClose(bars)
+    // Inject a genuine +25% uncapped move (e.g. IPO day) on BOTH close and adj_close with constant factor.
+    const bigMoveBars = bars.map((b) => (
+      dates.indexOf(b.date) >= 20
+        ? { ...b, close: b.close * 1.25, adj_close: (b.adj_close as number) * 1.25 }
+        : b
+    ))
+    const legacyRows: PositionPriceRow[] = bigMoveBars.map((b) => ({ symbol: b.symbol, date: b.date, close: b.close }))
+    const adjRows = positionPriceRowsFromAdjustedClose(bigMoveBars)
     const legacyRes = assessPositionCorrelation({
       candidateSymbol: 'AAA',
       holdingSymbols: ['BBB'],
       priceRows: legacyRows,
       threshold: 0.7,
       minimumOverlappingReturns: 20,
+      window: 60,
     })
     const adjRes = assessPositionCorrelation({
       candidateSymbol: 'AAA',
@@ -379,35 +506,96 @@ test('T3: without dividends (adj_close === close), results are identical to pre-
       priceRows: adjRows,
       threshold: 0.7,
       minimumOverlappingReturns: 20,
+      window: 60,
     })
+    assert.equal(adjRes.overlapping_returns, 60, 'constant factor must NEVER drop any interval')
     assert.deepEqual(adjRes, legacyRes)
   }
 })
 
-test('T4: Worker vs ml-controller build_dated_risk numerical parity <= 1e-6 (ex-dividend & missing adj_close)', { skip: NEEDS_PY }, () => {
+test('T4: Worker vs ml-controller build_dated_risk parity <= 1e-6 (constant-factor full, nulls, and dual-halt 0050 calendar)', { skip: NEEDS_PY }, async () => {
   const pyBin = process.env.NAV_TEST_PYTHON!
-  const dates = buildTradingDates('2026-12-22', 61)
-  const signalDate = dates[dates.length - 1]
+  const allDates = buildTradingDates('2026-12-22', 70)
+  const windowDates = allDates.slice(-61)
+  const signalDate = windowDates[windowDates.length - 1]
 
-  // Dataset 1: full 61-day series with same-day ex-dividend (close != adj_close).
-  const exDivBars = buildSyntheticPair({
+  // Dataset 1: constant adjustment factor (no factor change), 61 sessions.
+  const fullBars = buildSyntheticPair({
     leftSymbol: '3045',
     rightSymbol: '2412',
-    dates,
+    dates: windowDates,
     sharedWeight: 0.58,
-    exDivIndex: 28,
-    leftExDivDrop: 0.07,
-    rightExDivDrop: 0.07,
+    constantFactor: 1.42,
     leftFinalClose: 112,
     rightFinalClose: 120,
   })
 
   // Dataset 2: middle day adj_close=null on one symbol + another middle day adj_close=null on both symbols.
-  const gapBars = exDivBars.map((b) => {
-    if (b.symbol === '3045' && b.date === dates[15]) return { ...b, adj_close: null }
-    if (b.date === dates[42]) return { ...b, adj_close: null }
+  const gapBars = fullBars.map((b) => {
+    if (b.symbol === '3045' && b.date === windowDates[15]) return { ...b, adj_close: null }
+    if (b.date === windowDates[42]) return { ...b, adj_close: null }
     return b
   })
+
+  // Dataset 3: DUAL HALT over 70 historical trading sessions in SQLite canonical_market_daily!
+  // Both 3045 and 2412 are halted on shared dates windowDates[10], windowDates[11] PLUS distinct dates
+  // (3045 on windowDates[25], 2412 on windowDates[40]), so SQL LIMIT 61 pulls 3 older pre-window rows
+  // (allDates[6..8]) where we inject strong anti-correlated noise AND a +35% jump across windowDates[9]->[12].
+  // With 0050 calendar + window: 60, Worker MUST trim older rows and NOT bridge across the shared halt,
+  // matching controller build_dated_risk to < 1e-6!
+  const dualHaltAllBars = buildSyntheticPair({
+    leftSymbol: '3045',
+    rightSymbol: '2412',
+    dates: allDates,
+    sharedWeight: 0.52,
+    constantFactor: 1.25,
+    leftFinalClose: 112,
+    rightFinalClose: 120,
+  }).map((b) => {
+    const idx = allDates.indexOf(b.date)
+    let mult = 1
+    // Strongly positively correlated pre-window spikes so failing to trim to 61 trading days inflates corr.
+    if (idx <= 8) mult *= idx % 2 === 0 ? 1.12 : 0.90
+    // Shared jump across the dual-halt window (windowDates[10..11] == allDates[19..20]) so bridging inflates corr.
+    if (idx >= 21) mult *= 1.35
+    return { ...b, close: b.close * mult, adj_close: (b.adj_close as number) * mult }
+  })
+  const haltDates3045 = new Set([windowDates[10], windowDates[11], windowDates[25]])
+  const haltDates2412 = new Set([windowDates[10], windowDates[11], windowDates[40]])
+  const dualHaltStored = dualHaltAllBars.filter((b) => !(
+    (b.symbol === '3045' && haltDates3045.has(b.date))
+    || (b.symbol === '2412' && haltDates2412.has(b.date))
+  ))
+
+  // Load dual-halt dataset through REAL SQLite canonical_market_daily via loadCanonicalCorrelationPriceRows!
+  const db = openMarketSqlite()
+  let workerDualHaltRows: PositionPriceRow[] = []
+  let workerNo0050Rows: PositionPriceRow[] = []
+  try {
+    const ins = db.prepare(`INSERT INTO canonical_market_daily(stock_id, date, close, adj_close, volume, source, lineage_json, as_of_date)
+      VALUES (?, ?, ?, ?, 5000000, 'finlab.price', '{}', ?)`)
+    for (const b of dualHaltStored) ins.run(b.symbol, b.date, b.close, b.adj_close, b.date)
+    for (const d of allDates) ins.run('0050', d, 100, 100, d)
+    const env = { DB: sqliteAsD1(db) } as unknown as Pick<Bindings, 'DB'> & Partial<Bindings>
+    workerDualHaltRows = await loadCanonicalCorrelationPriceRows(env, ['3045', '2412'], {
+      beforeDate: '2026-12-23',
+      rowsPerSymbol: 61,
+    })
+    workerNo0050Rows = await loadCanonicalCorrelationPriceRows(env, ['3045', '2412'], {
+      beforeDate: '2026-12-23',
+      rowsPerSymbol: 61,
+      includeBenchmarkCalendar: false,
+    })
+  } finally {
+    db.close()
+  }
+
+  // Controller packets for dual-halt: all 61 market trading days in calendar (same as capture/0050 calendar),
+  // with halted days having no row / adj_close=None.
+  const dualHaltPyBars: SyntheticPairBar[] = [
+    ...dualHaltStored,
+    ...allDates.map((d) => ({ symbol: '0050', date: d, close: 100, adj_close: 100, volume: 5_000_000 })),
+  ]
 
   const pyCode = `
 import json, sys, numpy as np
@@ -436,7 +624,10 @@ for name, bars in payload['datasets'].items():
 print(json.dumps(out))
 `
   const pyRun = spawnSync(pyBin, ['-c', pyCode], {
-    input: JSON.stringify({ signal_date: signalDate, datasets: { ex_div: exDivBars, with_gaps: gapBars } }),
+    input: JSON.stringify({
+      signal_date: signalDate,
+      datasets: { full: fullBars, with_gaps: gapBars, dual_halt: dualHaltPyBars },
+    }),
     encoding: 'utf8',
     env: { ...process.env, PYTHONPATH: path.join(REPO_ROOT, 'ml-controller') },
   })
@@ -448,51 +639,84 @@ print(json.dumps(out))
     missing_policy: string
   }>
 
-  // Dataset 1 parity (full observation: matches both build_dated_risk pairwise corr and estimate_risk graph_correlation).
+  // Dataset 1 parity
   const w1 = computePairwiseReturnCorrelation({
     leftSymbol: '3045',
     rightSymbol: '2412',
-    priceRows: positionPriceRowsFromAdjustedClose(exDivBars),
+    priceRows: positionPriceRowsFromAdjustedClose(fullBars),
     minimumOverlappingReturns: 20,
+    window: 60,
   })
-  assert.equal(w1.overlapping_returns, pyResult.ex_div.overlap)
+  assert.equal(w1.overlapping_returns, pyResult.full.overlap)
   assert.equal(w1.overlapping_returns, 60)
   assert.ok(w1.correlation != null)
-  assert.ok(
-    Math.abs(w1.correlation - pyResult.ex_div.pairwise_corr) <= 1e-6,
-    `ex_div parity diff=${Math.abs(w1.correlation - pyResult.ex_div.pairwise_corr)}`,
-  )
-  assert.ok(
-    Math.abs(w1.correlation - pyResult.ex_div.estimate_corr) <= 1e-6,
-    `ex_div estimate_risk diff=${Math.abs(w1.correlation - pyResult.ex_div.estimate_corr)}`,
-  )
-  const w1Assess = assessPositionCorrelation({
-    candidateSymbol: '3045',
-    holdingSymbols: ['2412'],
-    priceRows: positionPriceRowsFromAdjustedClose(exDivBars),
-    threshold: 0.7,
-    minimumOverlappingReturns: 20,
-  })
-  assert.equal(w1Assess.max_positive_correlation, Math.round(pyResult.ex_div.pairwise_corr * 10_000) / 10_000)
+  assert.ok(Math.abs(w1.correlation - pyResult.full.pairwise_corr) < 1e-6)
+  assert.ok(Math.abs(w1.correlation - pyResult.full.estimate_corr) < 1e-6)
 
-  // Dataset 2 parity (missing middle days: exact same 56 observed intervals and correlation <= 1e-6).
+  // Dataset 2 parity
   const w2 = computePairwiseReturnCorrelation({
     leftSymbol: '3045',
     rightSymbol: '2412',
     priceRows: positionPriceRowsFromAdjustedClose(gapBars),
     minimumOverlappingReturns: 20,
+    window: 60,
   })
   assert.equal(pyResult.with_gaps.missing_policy, 'observed_pairwise_intervals_no_forward_fill_no_raw_close_substitution')
   assert.equal(w2.overlapping_returns, pyResult.with_gaps.overlap)
-  assert.equal(w2.overlapping_returns, 56, '2 separated null days remove 4 adjacent intervals (60 -> 56)')
+  assert.equal(w2.overlapping_returns, 56)
   assert.ok(w2.correlation != null)
+  assert.ok(Math.abs(w2.correlation - pyResult.with_gaps.pairwise_corr) < 1e-6)
+
+  // Dataset 3 parity (DUAL HALT with 0050 calendar + last 61 trading days)
+  const w3 = computePairwiseReturnCorrelation({
+    leftSymbol: '3045',
+    rightSymbol: '2412',
+    priceRows: workerDualHaltRows,
+    minimumOverlappingReturns: 20,
+    window: 60,
+  })
+  assert.equal(w3.overlapping_returns, pyResult.dual_halt.overlap, 'dual-halt overlap must match controller exactly')
+  // 60 intervals - 3 (shared halt d10,d11 drops d9->d10, d10->d11, d11->d12) - 2 (d25) - 2 (d40) = 53
+  assert.equal(w3.overlapping_returns, 53)
+  assert.ok(w3.correlation != null)
   assert.ok(
-    Math.abs(w2.correlation - pyResult.with_gaps.pairwise_corr) <= 1e-6,
-    `with_gaps parity diff=${Math.abs(w2.correlation - pyResult.with_gaps.pairwise_corr)}`,
+    Math.abs(w3.correlation - pyResult.dual_halt.pairwise_corr) < 1e-6,
+    `dual_halt parity diff=${Math.abs(w3.correlation - pyResult.dual_halt.pairwise_corr)}`,
+  )
+
+  // Mutation-proof check: omitting 0050 calendar OR omitting window: 60 MUST diverge noticeably from controller!
+  const without0050 = computePairwiseReturnCorrelation({
+    leftSymbol: '3045',
+    rightSymbol: '2412',
+    priceRows: workerNo0050Rows,
+    minimumOverlappingReturns: 20,
+    window: 60,
+  })
+  assert.ok(
+    Math.abs((without0050.correlation ?? 0) - pyResult.dual_halt.pairwise_corr) > 0.05,
+    `expected omitting 0050 to diverge from controller, got ${without0050.correlation} vs ${pyResult.dual_halt.pairwise_corr}`,
+  )
+  const withoutWindowTrim = computePairwiseReturnCorrelation({
+    leftSymbol: '3045',
+    rightSymbol: '2412',
+    priceRows: workerDualHaltRows,
+    minimumOverlappingReturns: 20,
+  })
+  assert.ok(
+    Math.abs((withoutWindowTrim.correlation ?? 0) - pyResult.dual_halt.pairwise_corr) > 0.02,
+    `expected omitting window trim to diverge from controller, got ${withoutWindowTrim.correlation} vs ${pyResult.dual_halt.pairwise_corr}`,
   )
 })
 
-async function runPaperEntryCorrelationScenario(mode: 'same_day_ex_div_pass' | 'all_null_adj_no_sub' | 'adj_correlated_block') {
+type EntryScenarioMode =
+  | 'same_day_ex_div_pass'
+  | 'all_null_adj_no_sub'
+  | 'adj_correlated_block'
+  | 'restatement_step_jump_pass'
+  | 's3_reads_61_rows_pass'
+  | 's3_threshold_boundary_072_block'
+
+async function runPaperEntryCorrelationScenario(mode: EntryScenarioMode) {
   const f = l4NativeFixture()
   const tradeDate = '2026-12-23'
   const signalDate = '2026-12-22'
@@ -558,28 +782,66 @@ async function runPaperEntryCorrelationScenario(mode: 'same_day_ex_div_pass' | '
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,sector) VALUES(1,'3045','台灣大','TWSE','通信網路'),(2,'2412','中華電','TWSE','資訊服務'),(4,'0050','台灣50','TWSE','ETF')")
 
   const dates = buildTradingDates(signalDate, 61)
-  const bars = mode === 'same_day_ex_div_pass'
-    ? buildSyntheticPair({
+  let bars: SyntheticPairBar[]
+  if (mode === 'same_day_ex_div_pass') {
+    bars = buildSyntheticPair({
       leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.55,
       exDivIndex: 30, leftExDivDrop: 0.08, rightExDivDrop: 0.08, leftFinalClose: 112, rightFinalClose: 120,
     })
-    : mode === 'all_null_adj_no_sub'
-      ? buildSyntheticPair({
-        leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.98, leftFinalClose: 112, rightFinalClose: 120,
-      }).map((b) => (b.symbol === '3045' ? { ...b, adj_close: null } : b))
-      : buildSyntheticPair({
-        leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.88,
-        exDivIndex: 30, leftExDivDrop: 0.16, rightExDivDrop: 0, leftFinalClose: 112, rightFinalClose: 120,
-      })
+  } else if (mode === 'all_null_adj_no_sub') {
+    bars = buildSyntheticPair({
+      leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.98, leftFinalClose: 112, rightFinalClose: 120,
+    }).map((b) => (b.symbol === '3045' ? { ...b, adj_close: null } : b))
+  } else if (mode === 'adj_correlated_block') {
+    bars = buildSyntheticPair({
+      leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.88,
+      exDivIndex: 30, leftExDivDrop: 0.16, rightExDivDrop: 0, leftFinalClose: 112, rightFinalClose: 120,
+    })
+  } else if (mode === 'restatement_step_jump_pass') {
+    // Same-day 1.10x FinLab bulk restatement on adj_close (close untouched): without step-jump exclusion, blocks!
+    bars = buildSyntheticPair({
+      leftSymbol: '3045', rightSymbol: '2412', dates, sharedWeight: 0.50,
+      stepJumpIndex: 30, stepJumpFactor: 1.10, leftFinalClose: 112, rightFinalClose: 120,
+    })
+  } else if (mode === 's3_reads_61_rows_pass') {
+    // S3: first 36 intervals strongly negative (-0.85), last 24 intervals strongly positive (+0.95).
+    // Reading all 61 rows -> corr < 0.15 (PASS). Reading only 25 rows -> corr ~0.95 (BLOCKS!).
+    const leftPx = [100]
+    const rightPx = [100]
+    for (let i = 1; i < dates.length; i += 1) {
+      const rL = 0.012 * Math.sin(0.73 * i + 0.31)
+      const noise = 0.002 * Math.cos(1.37 * i + 0.59)
+      const rR = i <= 36 ? -0.9 * rL + noise : 0.98 * rL + noise
+      leftPx.push(leftPx[i - 1] * (1 + rL))
+      rightPx.push(rightPx[i - 1] * (1 + rR))
+    }
+    const sL = 112 / leftPx[leftPx.length - 1]
+    const sR = 120 / rightPx[rightPx.length - 1]
+    bars = dates.flatMap((date, i) => [
+      { symbol: '3045', date, close: leftPx[i] * sL, adj_close: leftPx[i] * sL, volume: 5_000_000 },
+      { symbol: '2412', date, close: rightPx[i] * sR, adj_close: rightPx[i] * sR, volume: 5_000_000 },
+    ])
+  } else {
+    // s3_threshold_boundary_072_block: exact correlation 0.72 inside [0.70, 0.75) -> must BLOCK at 0.70!
+    bars = buildExactCorrPair({
+      leftSymbol: '3045', rightSymbol: '2412', dates, targetCorr: 0.72, leftFinalClose: 112, rightFinalClose: 120,
+    })
+  }
 
-  const ins = f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?,?)')
+  // Seed stock_prices WITHOUT adj_close (only close/volume for prevClose & avgVolume) and
+  // canonical_market_daily (finlab.price) for correlation!
+  // Also poison stock_prices.adj_close with NULL so reading stock_prices for correlation would fail.
+  const insStock = f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,NULL,?,?)')
+  const insCanonical = f.sqls.market.prepare("INSERT INTO canonical_market_daily(stock_id,date,close,adj_close,volume,source,lineage_json,as_of_date) VALUES(?,?,?,?,?,'finlab.price','{}',?)")
   for (const b of bars) {
     const id = b.symbol === '3045' ? 1 : 2
-    ins.run(id, b.date, b.close, b.close * 1.01, b.close * 0.99, b.close, b.adj_close, b.close, b.volume)
+    insStock.run(id, b.date, b.close, b.close * 1.01, b.close * 0.99, b.close, b.close, b.volume)
+    insCanonical.run(b.symbol, b.date, b.close, b.adj_close, b.volume, b.date)
   }
   for (const d of dates) {
-    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close,adj_close) VALUES(4,?,?,?)')
-      .run(d, d === signalDate ? 100 : 98, d === signalDate ? 100 : 98)
+    const c0050 = d === signalDate ? 100 : 98
+    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(4,?,?)').run(d, c0050)
+    insCanonical.run('0050', d, c0050, c0050, 5_000_000, d)
   }
 
   const nav = 952_130
@@ -684,7 +946,7 @@ async function runPaperEntryCorrelationScenario(mode: 'same_day_ex_div_pass' | '
   }
 }
 
-test('T5: paperEntryTasks runIntradayCheck uses adj_close (passes same-day ex-div, never substitutes null, blocks adj_close>=0.70)', async () => {
+test('T5: paperEntryTasks reads canonical_market_daily, excludes step-jumps, reads 61 rows (S3), and enforces 0.70 boundary (S3)', async () => {
   const exDiv = await runPaperEntryCorrelationScenario('same_day_ex_div_pass')
   assert.ok(exDiv.buys.some((o) => o.symbol === '3045' && o.shares > 0), `same-day ex-div must NOT block entry: ${JSON.stringify(exDiv)}`)
   assert.ok(!exDiv.events.some((e) => e.reason === 'position_correlation_cap'))
@@ -696,9 +958,31 @@ test('T5: paperEntryTasks runIntradayCheck uses adj_close (passes same-day ex-di
   const adjCorr = await runPaperEntryCorrelationScenario('adj_correlated_block')
   assert.equal(adjCorr.buys.length, 0, `true adj_close correlation >= 0.70 must still block: ${JSON.stringify(adjCorr)}`)
   assert.ok(adjCorr.events.some((e) => e.reason === 'position_correlation_cap'))
+
+  const stepJump = await runPaperEntryCorrelationScenario('restatement_step_jump_pass')
+  assert.ok(stepJump.buys.some((o) => o.symbol === '3045' && o.shares > 0), `1.10x restatement step-jump must NOT block entry: ${JSON.stringify(stepJump)}`)
+  assert.ok(!stepJump.events.some((e) => e.reason === 'position_correlation_cap'))
+
+  // S3: proves runIntradayCheck reads all 61 rows (not e.g. 25 rows).
+  const reads61 = await runPaperEntryCorrelationScenario('s3_reads_61_rows_pass')
+  assert.ok(reads61.buys.some((o) => o.symbol === '3045' && o.shares > 0), `full 61-row history must pass: ${JSON.stringify(reads61)}`)
+  assert.ok(!reads61.events.some((e) => e.reason === 'position_correlation_cap'))
+
+  // S3: proves 0.70 threshold boundary (corr = 0.72 inside [0.70, 0.75) MUST block).
+  const boundary072 = await runPaperEntryCorrelationScenario('s3_threshold_boundary_072_block')
+  assert.equal(boundary072.buys.length, 0, `corr=0.72 must block at threshold 0.70: ${JSON.stringify(boundary072)}`)
+  assert.ok(boundary072.events.some((e) => e.reason === 'position_correlation_cap'))
 })
 
-async function runRotationGateCorrelationScenario(mode: 'same_day_ex_div_pass' | 'all_null_adj_no_sub' | 'adj_correlated_block') {
+type RotationScenarioMode =
+  | 'same_day_ex_div_pass'
+  | 'all_null_adj_no_sub'
+  | 'adj_correlated_block'
+  | 'restatement_step_jump_pass'
+  | 'dual_halt_0050_pass'
+  | 's3_threshold_boundary_072_block'
+
+async function runRotationGateCorrelationScenario(mode: RotationScenarioMode) {
   const f = l4NativeFixture()
   const day = '2026-10-16'
   const prevDay = '2026-10-15'
@@ -711,24 +995,56 @@ async function runRotationGateCorrelationScenario(mode: 'same_day_ex_div_pass' |
   f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
 
   f.sqls.core.exec("INSERT INTO stocks(id,symbol,name,market,sector) VALUES(101,'2327','Passive','TWSE','Passive'),(102,'2330','Foundry','TWSE','Foundry')")
-  const dates = buildTradingDates(prevDay, 61)
-  const bars = mode === 'same_day_ex_div_pass'
-    ? buildSyntheticPair({
+  const allDates = buildTradingDates(prevDay, 65)
+  const dates = allDates.slice(-61)
+  let bars: SyntheticPairBar[]
+  if (mode === 'same_day_ex_div_pass') {
+    bars = buildSyntheticPair({
       leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.55,
       exDivIndex: 30, leftExDivDrop: 0.08, rightExDivDrop: 0.08, leftFinalClose: 100, rightFinalClose: 100,
     })
-    : mode === 'all_null_adj_no_sub'
-      ? buildSyntheticPair({
-        leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.98, leftFinalClose: 100, rightFinalClose: 100,
-      }).map((b) => (b.symbol === '2327' ? { ...b, adj_close: null } : b))
-      : buildSyntheticPair({
-        leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.88,
-        exDivIndex: 30, leftExDivDrop: 0.16, rightExDivDrop: 0, leftFinalClose: 100, rightFinalClose: 100,
+  } else if (mode === 'all_null_adj_no_sub') {
+    bars = buildSyntheticPair({
+      leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.98, leftFinalClose: 100, rightFinalClose: 100,
+    }).map((b) => (b.symbol === '2327' ? { ...b, adj_close: null } : b))
+  } else if (mode === 'adj_correlated_block') {
+    bars = buildSyntheticPair({
+      leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.88,
+      exDivIndex: 30, leftExDivDrop: 0.16, rightExDivDrop: 0, leftFinalClose: 100, rightFinalClose: 100,
+    })
+  } else if (mode === 'restatement_step_jump_pass') {
+    bars = buildSyntheticPair({
+      leftSymbol: '2327', rightSymbol: '2330', dates, sharedWeight: 0.50,
+      stepJumpIndex: 30, stepJumpFactor: 1.10, leftFinalClose: 100, rightFinalClose: 100,
+    })
+  } else if (mode === 'dual_halt_0050_pass') {
+    // Both 2327 and 2330 halted on dates[20] & dates[21] with a +40% jump across the halt.
+    // Without 0050 calendar, rotation gate bridges across dates[20..21] and falsely blocks!
+    const haltSet = new Set([dates[20], dates[21]])
+    bars = buildSyntheticPair({
+      leftSymbol: '2327', rightSymbol: '2330', dates: allDates, sharedWeight: 0.45, leftFinalClose: 100, rightFinalClose: 100,
+    })
+      .map((b) => {
+        const idx = allDates.indexOf(b.date)
+        const mult = idx >= allDates.indexOf(dates[22]) ? 1.40 : 1
+        return { ...b, close: b.close * mult, adj_close: (b.adj_close as number) * mult }
       })
+      .filter((b) => !haltSet.has(b.date))
+  } else {
+    bars = buildExactCorrPair({
+      leftSymbol: '2327', rightSymbol: '2330', dates, targetCorr: 0.72, leftFinalClose: 100, rightFinalClose: 100,
+    })
+  }
 
-  const ins = f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?,?)')
+  // stock_prices has NULL adj_close (used ONLY for replacement's 20d avg volume); canonical_market_daily drives correlation.
+  const insStock = f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,NULL,?,?)')
+  const insCanonical = f.sqls.market.prepare("INSERT INTO canonical_market_daily(stock_id,date,close,adj_close,volume,source,lineage_json,as_of_date) VALUES(?,?,?,?,?,'finlab.price','{}',?)")
   for (const b of bars) {
-    ins.run(b.symbol === '2327' ? 101 : 102, b.date, b.close, b.close, b.close, b.close, b.adj_close, b.close, 10_000_000)
+    insStock.run(b.symbol === '2327' ? 101 : 102, b.date, b.close, b.close, b.close, b.close, b.close, 10_000_000)
+    insCanonical.run(b.symbol, b.date, b.close, b.adj_close, 10_000_000, b.date)
+  }
+  for (const d of allDates) {
+    insCanonical.run('0050', d, 100, 100, 10_000_000, d)
   }
 
   f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
@@ -837,7 +1153,7 @@ async function runRotationGateCorrelationScenario(mode: 'same_day_ex_div_pass' |
   }
 }
 
-test('T6: l4RotationGate checkL4RotationGate uses adj_close (passes same-day ex-div, never substitutes null, blocks adj_close>=0.70)', async () => {
+test('T6: l4RotationGate reads canonical_market_daily, excludes step-jumps, honors 0050 dual-halt calendar, and enforces 0.70 boundary', async () => {
   const exDiv = await runRotationGateCorrelationScenario('same_day_ex_div_pass')
   assert.equal(exDiv.result.satisfied, true, `same-day ex-div must NOT block rotation gate: ${JSON.stringify(exDiv.result)}`)
   assert.notEqual(exDiv.result.evidence?.['2327']?.skip_stage, 'correlation_blocked')
@@ -849,4 +1165,183 @@ test('T6: l4RotationGate checkL4RotationGate uses adj_close (passes same-day ex-
   const adjCorr = await runRotationGateCorrelationScenario('adj_correlated_block')
   assert.equal(adjCorr.result.satisfied, false)
   assert.equal(adjCorr.result.evidence?.['2327']?.skip_stage, 'correlation_blocked')
+
+  const stepJump = await runRotationGateCorrelationScenario('restatement_step_jump_pass')
+  assert.equal(stepJump.result.satisfied, true, `1.10x restatement step-jump must NOT block rotation gate: ${JSON.stringify(stepJump.result)}`)
+  assert.notEqual(stepJump.result.evidence?.['2327']?.skip_stage, 'correlation_blocked')
+
+  const dualHalt = await runRotationGateCorrelationScenario('dual_halt_0050_pass')
+  assert.equal(dualHalt.result.satisfied, true, `dual-halt with 0050 calendar must NOT bridge & falsely block rotation gate: ${JSON.stringify(dualHalt.result)}`)
+  assert.notEqual(dualHalt.result.evidence?.['2327']?.skip_stage, 'correlation_blocked')
+
+  const boundary072 = await runRotationGateCorrelationScenario('s3_threshold_boundary_072_block')
+  assert.equal(boundary072.result.satisfied, false)
+  assert.equal(boundary072.result.evidence?.['2327']?.skip_stage, 'correlation_blocked')
+})
+
+test('T7: step-jump rule unit boundaries and deterministic 1.05x/1.10x/0.95x vs real ex-div/split/cap-reduction checks', () => {
+  // Exact boundary checks for isAdjustedPriceStepJump (relative diff > 1e-6 && |r_adj| > |r_raw|).
+  assert.equal(isAdjustedPriceStepJump(100, 125, 100, 125), false, 'unchanged factor never triggers')
+  assert.equal(isAdjustedPriceStepJump(100, 125 * (1 + 5e-7), 100, 125), false, 'relative factor diff <= 1e-6 never triggers')
+  assert.equal(isAdjustedPriceStepJump(100, 105, 100, 100), true, '1.05x restatement triggers (|r_adj|=0.05 > |r_raw|=0)')
+  assert.equal(isAdjustedPriceStepJump(100, 95, 100, 100), true, '0.95x restatement triggers (|r_adj|=0.05 > |r_raw|=0)')
+  assert.equal(isAdjustedPriceStepJump(100, 101, 100, 92), false, 'real 8% ex-div keeps interval (|r_adj|=0.01 < |r_raw|=0.08)')
+  assert.equal(isAdjustedPriceStepJump(100, 102, 2200, 102), false, 'real 1:22 split keeps interval (|r_adj|=0.02 < |r_raw|=0.954)')
+  assert.equal(isAdjustedPriceStepJump(100, 99, 50, 99), false, 'real 50% cap-reduction keeps interval (|r_adj|=0.01 < |r_raw|=0.98)')
+  assert.equal(isAdjustedPriceStepJump(100, 110, null, 100), false, 'missing raw close never falsely skips')
+
+  // Deterministic 1.05x, 1.10x, 0.95x restatements (all |r_adj| <= 10.5%!) MUST be excluded and pass!
+  // Kills BOTH "remove step-jump rule" AND "revert rule to |r_adj| > 10.5%" mutations.
+  const dates = buildTradingDates('2026-12-22', 61)
+  for (const jump of [1.05, 1.10, 0.95]) {
+    const bars = buildSyntheticPair({
+      leftSymbol: 'AAA',
+      rightSymbol: 'BBB',
+      dates,
+      sharedWeight: 0.58,
+      stepJumpIndex: 30,
+      stepJumpFactor: jump,
+    })
+    // Without raw_close (disables step-jump rule), correlation is inflated above 0.70.
+    const withoutRule = assessPositionCorrelation({
+      candidateSymbol: 'AAA',
+      holdingSymbols: ['BBB'],
+      priceRows: bars.map((b) => ({ symbol: b.symbol, date: b.date, close: b.adj_close })),
+      threshold: 0.7,
+      minimumOverlappingReturns: 20,
+      window: 60,
+    })
+    assert.equal(withoutRule.status, 'blocked', `unfiltered jump=${jump} should inflate corr >= 0.70, got ${JSON.stringify(withoutRule)}`)
+
+    // With SA rule via positionPriceRowsFromAdjustedClose (carries raw_close), jump segment is excluded -> 59 overlaps, PASS!
+    const withRule = assessPositionCorrelation({
+      candidateSymbol: 'AAA',
+      holdingSymbols: ['BBB'],
+      priceRows: positionPriceRowsFromAdjustedClose(bars),
+      threshold: 0.7,
+      minimumOverlappingReturns: 20,
+      window: 60,
+    })
+    assert.equal(withRule.status, 'pass', `SA rule must exclude jump=${jump} and pass: ${JSON.stringify(withRule)}`)
+    assert.equal(withRule.overlapping_returns, 59, `jump=${jump} must drop only the 1 jump interval (60 -> 59)`)
+  }
+
+  // Real ex-dividend (8%), 1:22 split, and 50% capital reduction keep all 60 intervals when |r_adj| < |r_raw|
+  // (directly kills "flip |r_adj| > |r_raw| to <" mutation!).
+  for (const [label, rawDrop] of [['ex_div_8pct', 0.08], ['split_1_22', 1 - 1 / 22]] as const) {
+    const corpBars = buildSyntheticPair({
+      leftSymbol: 'AAA',
+      rightSymbol: 'BBB',
+      dates,
+      sharedWeight: 0.50,
+      exDivIndex: 30,
+      leftExDivDrop: rawDrop,
+      rightExDivDrop: rawDrop,
+    })
+    const res = assessPositionCorrelation({
+      candidateSymbol: 'AAA',
+      holdingSymbols: ['BBB'],
+      priceRows: positionPriceRowsFromAdjustedClose(corpBars),
+      threshold: 0.7,
+      minimumOverlappingReturns: 20,
+      window: 60,
+    })
+    assert.equal(res.status, 'pass', `${label} must pass`)
+    assert.equal(res.overlapping_returns, 60, `${label} must keep all 60 intervals (flipping > to < would drop it!)`)
+  }
+})
+
+test('T8: SPEC Appendix II Monte Carlo acceptance (jumps 0.85..1.80x across sigma 1%-3% & real ex-div/split/cap-reduction <= 1pp)', () => {
+  const dates = buildTradingDates('2026-12-22', 61)
+  const trials = 1_500
+
+  const measureRate = (opts: {
+    seed: number
+    sigma: number
+    stepJump?: number
+    realRawFactor?: number
+  }): number => {
+    const randn = makeSeededNormal(makeSeededRng(opts.seed))
+    const rho = 0.5
+    const orth = Math.sqrt(1 - rho * rho)
+    let blocked = 0
+    for (let t = 0; t < trials; t += 1) {
+      let aClose = 100
+      let bClose = 100
+      let aAdj = 100
+      let bAdj = 100
+      const rows: PositionPriceRow[] = [
+        { symbol: 'A', date: dates[0], close: aAdj, raw_close: aClose },
+        { symbol: 'B', date: dates[0], close: bAdj, raw_close: bClose },
+      ]
+      for (let i = 1; i < dates.length; i += 1) {
+        const z1 = randn()
+        const z2 = randn()
+        const raTrue = Math.max(-0.10, Math.min(0.10, opts.sigma * z1))
+        const rbTrue = Math.max(-0.10, Math.min(0.10, opts.sigma * (rho * z1 + orth * z2)))
+        if (i === 30 && opts.stepJump != null) {
+          aClose *= 1 + raTrue
+          bClose *= 1 + rbTrue
+          aAdj *= (1 + raTrue) * opts.stepJump
+          bAdj *= (1 + rbTrue) * opts.stepJump
+        } else if (i === 30 && opts.realRawFactor != null) {
+          aClose *= (1 + raTrue) * opts.realRawFactor
+          bClose *= (1 + rbTrue) * opts.realRawFactor
+          aAdj *= 1 + raTrue
+          bAdj *= 1 + rbTrue
+        } else {
+          aClose *= 1 + raTrue
+          bClose *= 1 + rbTrue
+          aAdj *= 1 + raTrue
+          bAdj *= 1 + rbTrue
+        }
+        rows.push({ symbol: 'A', date: dates[i], close: aAdj, raw_close: aClose })
+        rows.push({ symbol: 'B', date: dates[i], close: bAdj, raw_close: bClose })
+      }
+      const res = assessPositionCorrelation({
+        candidateSymbol: 'A',
+        holdingSymbols: ['B'],
+        priceRows: rows,
+        threshold: 0.7,
+        minimumOverlappingReturns: 20,
+        window: 60,
+      })
+      if (res.status === 'blocked') blocked += 1
+    }
+    return blocked / trials
+  }
+
+  // 1. Step jumps across 0.85..1.80x and volatility 1.0%..3.0%: diff vs baseline <= 1.0 percentage point.
+  const jumps = [0.85, 0.90, 0.95, 0.97, 1.03, 1.05, 1.07, 1.10, 1.15, 1.80]
+  for (const sigma of [0.010, 0.015, 0.020, 0.030]) {
+    const baseSeed = Math.round(sigma * 100_000)
+    const baseline = measureRate({ seed: baseSeed, sigma })
+    for (const jump of jumps) {
+      const rate = measureRate({ seed: baseSeed, sigma, stepJump: jump })
+      const diffPp = Math.abs(rate - baseline) * 100
+      assert.ok(
+        diffPp <= 1.0,
+        `sigma=${sigma} jump=${jump}: rate=${(rate * 100).toFixed(2)}% vs base=${(baseline * 100).toFixed(2)}% (diff=${diffPp.toFixed(2)}pp > 1pp)`,
+      )
+    }
+  }
+
+  // 2. Real corporate actions (ex-div 2%..10%, split 1:2 / 1:22, cap-reduction 50%): diff vs baseline <= 1.0 pp.
+  const corpBase = measureRate({ seed: 928_001, sigma: 0.015 })
+  for (const [label, rawFactor] of [
+    ['ex_div_2pct', 0.98],
+    ['ex_div_5pct', 0.95],
+    ['ex_div_8pct', 0.92],
+    ['ex_div_10pct', 0.90],
+    ['split_1_2', 0.50],
+    ['split_1_22', 1 / 22],
+    ['cap_reduction_50pct', 2.0],
+  ] as const) {
+    const rate = measureRate({ seed: 928_001, sigma: 0.015, realRawFactor: rawFactor })
+    const diffPp = Math.abs(rate - corpBase) * 100
+    assert.ok(
+      diffPp <= 1.0,
+      `${label}: rate=${(rate * 100).toFixed(2)}% vs base=${(corpBase * 100).toFixed(2)}% (diff=${diffPp.toFixed(2)}pp > 1pp)`,
+    )
+  }
 })

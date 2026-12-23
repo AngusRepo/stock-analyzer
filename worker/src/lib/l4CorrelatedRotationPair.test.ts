@@ -588,11 +588,16 @@ async function run1223IntradayScenario(mode: IntradayScenarioMode) {
   for (const row of priceRows) {
     const scale = targetLastClose[row.symbol] / (rawLastClose[row.symbol] || 100)
     const c = Math.round(row.close * scale * 10000) / 10000
-    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,adj_close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?,?)')
-      .run(idBySym[row.symbol], row.date, c, c * 1.01, c * 0.99, c, c, c, 5_000_000)
+    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,open,high,low,close,avg_price,volume) VALUES(?,?,?,?,?,?,?,?)')
+      .run(idBySym[row.symbol], row.date, c, c * 1.01, c * 0.99, c, c, 5_000_000)
+    f.sqls.market.prepare("INSERT INTO canonical_market_daily(stock_id,date,close,adj_close,volume,source,lineage_json,as_of_date) VALUES(?,?,?,?,?,'finlab.price','{}',?)")
+      .run(row.symbol, row.date, c, c, 5_000_000, row.date)
   }
   for (const d of dates) {
-    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(4,?,?)').run(d, d === signalDate ? 100 : 98)
+    const c0050 = d === signalDate ? 100 : 98
+    f.sqls.market.prepare('INSERT INTO stock_prices(stock_id,date,close) VALUES(4,?,?)').run(d, c0050)
+    f.sqls.market.prepare("INSERT INTO canonical_market_daily(stock_id,date,close,adj_close,volume,source,lineage_json,as_of_date) VALUES('0050',?,?,?,5000000,'finlab.price','{}',?)")
+      .run(d, c0050, c0050, d)
   }
 
   const nav = 952_130

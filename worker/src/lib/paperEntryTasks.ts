@@ -112,7 +112,7 @@ export function mediumRiskScaleFor(level: unknown, l2: { medium_risk_scale?: num
   return typeof scale === 'number' && Number.isFinite(scale) ? Math.min(1, Math.max(0, scale)) : 1.0
 }
 import { validateOrder } from './validateOrder'
-import { assessPositionCorrelation, positionPriceRowsFromAdjustedClose } from './positionRiskDistribution'
+import { assessPositionCorrelation, loadCanonicalCorrelationPriceRows } from './positionRiskDistribution'
 import {
   batchLoadOhlcvTradePlanLevels,
   formatOhlcvTradePlanWatchPoint,
@@ -127,7 +127,6 @@ import { databaseForTable } from './dataDomainRegistry'
 import {
   loadAverageMarketVolumeBySymbols,
   loadCoreStockIdentitiesBySymbols,
-  loadMarketPriceHistoryBySymbols,
   loadPreviousMarketCloseBySymbols,
 } from './stockIdentityMarketBridge'
 
@@ -1383,15 +1382,17 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     'SELECT symbol, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry FROM paper_positions WHERE account_id=? AND shares>0',
   ).bind(paperAccountId()).all<any>()
   const capitalPositionSymbols = (capitalPositionRows ?? []).map((p: any) => p.symbol).filter(Boolean)
-  const positionPriceRows = await loadMarketPriceHistoryBySymbols(
-    env,
-    [...pendingSymbols, ...capitalPositionSymbols],
-    { rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
-  ).then(positionPriceRowsFromAdjustedClose)
-    .catch((error) => {
-      console.warn('[Intraday] position correlation history unavailable:', error)
-      return []
-    })
+  const correlationSymbols = [...new Set([...pendingSymbols, ...capitalPositionSymbols])]
+  const positionPriceRows = correlationSymbols.length >= 2
+    ? await loadCanonicalCorrelationPriceRows(
+        env,
+        correlationSymbols,
+        { beforeDate: today, rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
+      ).catch((error) => {
+        console.warn('[Intraday] position correlation history unavailable:', error)
+        return []
+      })
+    : []
 
   const sectorCountMap = new Map<string, number>()
   if (capitalPositionSymbols.length > 0) {
@@ -2436,6 +2437,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       priceRows: positionPriceRows,
       threshold: riskCfg.position.correlationThreshold,
       minimumOverlappingReturns: riskCfg.position.minCorrelationOverlap,
+      window: riskCfg.position.correlationWindow,
     })
     if (correlationRisk.status === 'blocked') {
       const detail = JSON.stringify(correlationRisk)

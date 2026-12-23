@@ -425,7 +425,7 @@ def test_hook_contract_3_install_wraps_transport_and_intercepts_early_bound_call
     """Contract #3: after install(), _post/_post_raw are wrappers AND early-bound callers are intercepted."""
     from services import d1_client
 
-    # Simulate routers/intraday.py:35 binding `query` BEFORE hook.install()!
+    # Simulate an early caller binding `query` / `execute` BEFORE hook.install()!
     early_bound_query = d1_client.query
     early_bound_execute = d1_client.execute
 
@@ -1858,3 +1858,62 @@ def test_f11_node_fallback_tables_match_s1_0_inventory() -> None:
     svc_tables = pg_apply.load_process_tables("controller:service", inventory_path=inv_path)
     assert len(svc_tables) > 0
     assert "__all_learning__" not in svc_tables
+
+
+def test_dataset_snapshot_postclose_worker_installs_pg_mirror_hook_before_running(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """PR #798 rebase regression guard: `dataset_snapshot_job_main.main()` MUST
+    install the PG mirror hook BEFORE branching to `--postclose-worker`, otherwise
+    the postclose subprocess writes `predictions` without mirroring to PG or
+    recording outbox markers.
+    """
+    import dataset_snapshot_job_main
+
+    events: list[tuple[str, Any]] = []
+    out_path = str(tmp_path / "postclose_result.json")
+
+    def fake_install(*, source: str, **kwargs: Any) -> pg_hook.InstallResult:
+        events.append(("install", source))
+        return pg_hook.InstallResult(installed=True, reason="ok")
+
+    async def fake_postclose_worker(input_gcs_uri: str, result_path: str) -> int:
+        events.append(("postclose_worker", input_gcs_uri, result_path))
+        return 0
+
+    async def unexpected_run() -> int:
+        events.append(("run", None))
+        return 0
+
+    monkeypatch.setattr(pg_hook, "install", fake_install)
+    monkeypatch.setattr(dataset_snapshot_job_main, "_run_postclose_worker", fake_postclose_worker)
+    monkeypatch.setattr(dataset_snapshot_job_main, "_run", unexpected_run)
+
+    # 1. Explicit argv invocation
+    with pytest.raises(SystemExit) as exc_info:
+        dataset_snapshot_job_main.main(
+            ["--postclose-worker", "gs://bucket/morning-input.json", out_path]
+        )
+
+    assert exc_info.value.code == 0
+    assert events == [
+        ("install", "controller:dataset-snapshot-export"),
+        ("postclose_worker", "gs://bucket/morning-input.json", out_path),
+    ], f"PG mirror hook must be installed BEFORE --postclose-worker runs; got {events}"
+
+    # 2. Subprocess CLI invocation path (argv=None reading sys.argv)
+    events.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dataset_snapshot_job_main.py", "--postclose-worker", "gs://bucket/morning-input-2.json", out_path],
+    )
+    with pytest.raises(SystemExit) as exc_info2:
+        dataset_snapshot_job_main.main()
+
+    assert exc_info2.value.code == 0
+    assert events == [
+        ("install", "controller:dataset-snapshot-export"),
+        ("postclose_worker", "gs://bucket/morning-input-2.json", out_path),
+    ], f"PG mirror hook must be installed BEFORE --postclose-worker runs via sys.argv; got {events}"

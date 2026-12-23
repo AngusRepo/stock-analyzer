@@ -7,7 +7,8 @@ of the indicator excess > c on the score, over the same pool rows the serving ta
 from; c is the round trip net of the broker rebate (Wei 12/2), read through its single owner
 r33_monthly_lifecycle.calibration_round_trip_cost (CALIBRATION_COST_OWNER) at fit and again at
 serving; the BUY rule, the OOF gate and L4 keep the full fees. It is written next to the cohort's
-bundle as TABLE_FILE (write-once) and only feeds the ensemble row's predictions.direction_accuracy.
+bundle as probability_above_cost_table.<serving_table_checksum>.json (write-once, produced during
+cutover prepare and uploaded in r33-row) and only feeds the ensemble row's predictions.direction_accuracy.
 Serving stores NULL, never fails a prediction, when the table is absent, invalid, bound to
 another serving table or cost, or shows no out-of-sample skill (purged leave-one-day-out
 Brier skill <= 0, Wei 12/2).
@@ -30,7 +31,7 @@ from services.r33_isotonic_calibration import PAVA_TIE_RULES, VARIANTS, canonica
 logger = logging.getLogger(__name__)
 
 SCHEMA = "r33-roster-probability-above-cost-v1"
-TABLE_FILE = "probability_above_cost_table.json"
+TABLE_FILE_PREFIX = "probability_above_cost_table"
 TARGET = "daily_pool_centered_excess_return_gt_round_trip_cost"
 
 def cost_owner() -> str:
@@ -168,15 +169,22 @@ def bind_to_ensemble(payload: dict, ensemble: dict, *, current_cost: float) -> d
     return payload
 
 
-def table_path(ensemble: dict) -> str:
-    """Next to the cohort's sealed bundle (r33/monthly_candidates/<cohort>/)."""
-    bundle_path = ((ensemble or {}).get("source_bundle") or {}).get("path")
-    if not isinstance(bundle_path, str) or not bundle_path.endswith("/bundle.json"):
+def table_path_for(bundle_path: str, serving_table_checksum: str) -> str:
+    """Next to the cohort's sealed bundle (r33/monthly_candidates/<cohort>/), bound to one serving table."""
+    if (not isinstance(bundle_path, str) or not bundle_path.endswith("/bundle.json")
+            or not isinstance(serving_table_checksum, str) or not _SHA256.match(serving_table_checksum)):
         raise ValueError("r33_probability_table_bundle_path_missing")
-    return posixpath.join(posixpath.dirname(bundle_path), TABLE_FILE)
+    return posixpath.join(posixpath.dirname(bundle_path), f"{TABLE_FILE_PREFIX}.{serving_table_checksum}.json")
 
 
-def load_for_ensemble(ensemble, *, read_bytes, current_cost=current_round_trip_cost) -> dict | None:
+def table_path(ensemble: dict) -> str:
+    """Next to the cohort's sealed bundle (r33/monthly_candidates/<cohort>/), bound to its serving table."""
+    bundle_path = ((ensemble or {}).get("source_bundle") or {}).get("path")
+    serving_checksum = ((ensemble or {}).get("serving_calibration") or {}).get("payload_checksum")
+    return table_path_for(bundle_path, serving_checksum)
+
+
+def load_for_ensemble(ensemble, *, read_bytes, current_cost=None) -> dict | None:
     """The served object's probability table, or None (logged with the reason) when it is absent,
     invalid, unbound, at another cost or without skill.
 
@@ -192,7 +200,7 @@ def load_for_ensemble(ensemble, *, read_bytes, current_cost=current_round_trip_c
         if raw is None:
             logger.info("[r33_probability] no probability table at %s; direction_accuracy stays NULL", path)
             return None
-        return bind_to_ensemble(json.loads(raw), ensemble, current_cost=current_cost())
+        return bind_to_ensemble(json.loads(raw), ensemble, current_cost=(current_cost or current_round_trip_cost)())
     except Exception as exc:  # noqa: BLE001 - a diagnostic column must never fail the prediction write
         logger.warning("[r33_probability] probability table unusable (%s); direction_accuracy stays NULL",
                        str(exc)[:200])
@@ -232,6 +240,58 @@ def table_bytes(payload: dict) -> bytes:
     return canonical_json(payload).encode("utf-8")
 
 
+def prepare_probability_table(
+    *,
+    bundle: dict,
+    bundle_path: str,
+    serving_table: dict,
+    bucket,
+    ops_query,
+    current_cost=None,
+) -> dict:
+    """Fit a cutover's probability table from the bundle's sealed OOF and pool inputs.
+
+    Never raises: returns ``{path, payload, skill, serving_usable}`` on success or
+    ``{error: <first 200 chars>}`` on failure so a diagnostic column never blocks cutover.
+    """
+    try:
+        from services.r33_calibration_job import pool_score_table
+        from services.r33_crossfit_serving import load_bundle_inputs
+
+        path = table_path_for(bundle_path, (serving_table or {}).get("payload_checksum"))
+        source, oof, pool = load_bundle_inputs(bundle, bucket=bucket, ops_query=ops_query)
+        if ((serving_table or {}).get("inputs") or {}).get("source_calibration_checksum") != source["payload_checksum"]:
+            raise ValueError("r33_probability_serving_table_not_from_bundle")
+        cost = float((current_cost or current_round_trip_cost)())
+        table = pool_score_table(oof, pool, models=source["model_order"], variant=source["variant"])
+        payload = fit_probability_table(table=table, serving_table=serving_table, round_trip_cost=cost)
+        skill = out_of_sample_skill(payload)
+        return {
+            "path": path,
+            "payload": payload,
+            "skill": skill,
+            "serving_usable": skill is not None and skill > 0,
+        }
+    except Exception as exc:  # noqa: BLE001 - diagnostic column must never block cutover
+        message = (str(exc) or type(exc).__name__)[:200]
+        logger.warning("[r33_probability] prepare fit failed (%s); cutover continues without table", message)
+        return {"error": message}
+
+
+def probability_table_summary(entry: dict | None) -> dict | None:
+    """Compact summary of packet['probability_table'] for cutover prepare output and AQ."""
+    if not isinstance(entry, dict):
+        return None
+    if "payload" in entry and isinstance(entry["payload"], dict):
+        return {
+            "skill": entry.get("skill"),
+            "serving_usable": bool(entry.get("serving_usable")),
+            "blocks": len(entry["payload"].get("blocks") or ()),
+            "path": entry.get("path"),
+        }
+    return {"error": entry.get("error", "missing"), "serving_usable": False}
+
+
 def main(argv=None) -> int:
     """Build a cohort's probability table locally from its bundle and serving table. Never writes GCS."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -258,7 +318,7 @@ def main(argv=None) -> int:
     payload = fit_probability_table(table=table, serving_table=serving_table, round_trip_cost=cost)
     with open(args.out, "wb") as handle:
         handle.write(table_bytes(payload))
-    print(json.dumps({"written": args.out, "object_path": posixpath.join(posixpath.dirname(args.bundle), TABLE_FILE),
+    print(json.dumps({"written": args.out, "object_path": table_path_for(args.bundle, serving_table["payload_checksum"]),
                       "payload_checksum": payload["payload_checksum"], "round_trip_cost": cost,
                       "blocks": len(payload["blocks"]), "diagnostics": payload["diagnostics"],
                       "serving_usable": (out_of_sample_skill(payload) or 0) > 0}))

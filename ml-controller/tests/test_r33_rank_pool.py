@@ -590,9 +590,10 @@ def test_cost_owner_mismatch_and_no_skill_store_null(monkeypatch, caplog):
 
 def test_probability_table_loader_never_fails_the_write():
     from services.r33_probability_table import load_for_ensemble, table_bytes, table_path
-    ensemble = _ensemble(calibration=_prob_serving_table())
+    serving = _prob_serving_table()
+    ensemble = _ensemble(calibration=serving)
     payload = _fit()
-    path = "r33/monthly_candidates/c1/probability_above_cost_table.json"
+    path = f"r33/monthly_candidates/c1/probability_above_cost_table.{serving['payload_checksum']}.json"
     assert table_path(ensemble) == path
     reads = []
 

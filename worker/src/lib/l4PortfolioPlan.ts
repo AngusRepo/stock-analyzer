@@ -366,12 +366,23 @@ export function l4TargetExecutionDecision(input: {
     && continuation.authorization.requestedShares*continuation.authorization.maxPrice < input.minPositionValue+continuation.authorization.maxPrice)
   const nameRoom = minimumOrderAuthorization ? Math.max(targetValue-current, continuationBudget) : targetValue-current
   const grossBudget = Math.max(0, Math.min(nameRoom, ...accountRoom))
+  const originalTarget = p.targets[input.symbol]
+  const zeroedByDailyReview = Boolean(
+    p.execution_review
+    && !continuation
+    && target
+    && originalTarget
+    && originalTarget.weight > WEIGHT_SUPPORT
+    && target.weight === 0,
+  )
   const full = !held && input.holdings.filter(h => h.shares>0).length >= input.maxPositions
   const existingDailyPosition = Boolean(p.execution_review && held && held.shares>0 && (!continuation || continuation.remainingShares<=0))
   const blocked = !target || target.locked || input.hardVeto || full || grossBudget<=0 || existingDailyPosition
   return { symbol: input.symbol, action: blocked ? 'skip' : held ? 'add' : 'buy',
     reason: !target ? 'l4_target_missing' : target.locked ? 'l4_target_locked' : input.hardVeto ? 'l4_hard_risk_veto'
-      : existingDailyPosition ? 'daily_plan_existing_position' : full ? 'l4_unsold_position_capacity' : grossBudget<=0 ? 'l4_target_met_or_cash_reserved' : 'l4_target_reconciliation',
+      : existingDailyPosition ? 'daily_plan_existing_position'
+      : zeroedByDailyReview && grossBudget<=0 ? 'l4_target_zeroed_by_daily_review'
+      : full ? 'l4_unsold_position_capacity' : grossBudget<=0 ? 'l4_target_met_or_cash_reserved' : 'l4_target_reconciliation',
     budgetCap: blocked ? 0 : grossBudget, targetPositionValue: targetValue, currentPositionValue: current,
     // The same account room without the plan's name target, capped at maxSingleNamePct (Wei 12/07 minimum-order top-up).
     ...(input.hardNameCap === undefined ? {} : { minOrderHeadroom: blocked || !(input.hardNameCap >= 0) ? 0

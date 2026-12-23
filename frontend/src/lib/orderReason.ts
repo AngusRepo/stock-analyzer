@@ -64,6 +64,7 @@ export function humanExitReason(code: unknown, fallback: string): string {
 const ENTRY_REASON_LABEL: Record<string, string> = {
   l4_target_locked: 'L4 目標鎖定，不再加碼',
   l4_target_met_or_cash_reserved: '已達 L4 目標或保留現金',
+  l4_target_zeroed_by_daily_review: '當日風控覆核將目標改為 0%',
   l4_target_missing: '缺 L4 目標權重',
   l4_target_reconciliation: 'L4 目標與持倉對帳中',
   l4_target_remaining: 'L4 目標尚有剩餘股數',
@@ -91,6 +92,12 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   position_sector_cap: '同產業持股已達上限',
   // assessPositionCorrelation：與現有持股相關性過高。
   position_correlation_cap: '與現有持股相關性過高',
+  // 相關持股目標為 0 且賣單綁定本檔：等待對方賣出後下一輪再試，不永久否決。
+  position_correlation_waiting_exit: '等待相關持股賣出後進場',
+  // 舊版當日覆核紀錄（Card #916 之前未細分原因碼與對象）。
+  execution_hard_risk_veto: '當日進場風控否決',
+  in_plan_backfill_out: '盤中逾時未觸發，額度改配給備援標的',
+  in_plan_backfill_in: '盤中由未觸發標的移轉額度補進',
   // validateOrder（canonical 下單風控）未核准。
   paper_order_risk_blocked: '下單風控驗證未通過',
   quote_unavailable: '報價暫不可用',
@@ -129,12 +136,53 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   auto_swap_replacement_not_executable: '換股標的目前無法成交',
 }
 
+export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LABEL)
+
 export function humanEntryReason(code: unknown, fallback: string): string {
   if (typeof code !== 'string' || !code.trim()) return fallback
   const core = stripReasonDecoration(code.trim())
   // `stale_quote:95s`、`broker_quote_required:finlab` 這類「代碼:細節」只用冒號前的代碼對照。
   const head = core.split(':')[0]
   return knownOr15Reason(core) ?? ENTRY_REASON_LABEL[core] ?? ENTRY_REASON_LABEL[head] ?? fallback
+}
+
+/** 將當日覆核原因碼（含對象與相關性等細節，如 `position_correlation_cap:2412:0.7033`）轉為中文句；舊紀錄照舊可讀。 */
+export function formatDailyReviewReason(code: unknown, fallback = '當日覆核調整'): string {
+  if (typeof code !== 'string' || !code.trim()) return fallback
+  const core = stripReasonDecoration(code.trim())
+  const parts = core.split(':')
+  const head = parts[0]
+  if (head === 'position_correlation_cap') {
+    const peer = parts[1]?.trim()
+    const corr = parts[2] != null && parts[2].trim() !== '' ? Number(parts[2]) : NaN
+    if (peer && Number.isFinite(corr)) return `和持股 ${peer} 相關性 ${corr.toFixed(2)}，超過上限`
+    if (peer) return `和持股 ${peer} 相關性超過上限`
+    return ENTRY_REASON_LABEL.position_correlation_cap
+  }
+  if (head === 'position_sector_cap') {
+    const sector = parts[1]?.trim()
+    const ratio = parts[2]?.trim()
+    if (sector && ratio) return `同產業（${sector}）持股已達上限（${ratio}）`
+    if (sector) return `同產業（${sector}）持股已達上限`
+    return ENTRY_REASON_LABEL.position_sector_cap
+  }
+  if (head === 'in_plan_backfill_out' && parts[1]?.trim()) {
+    return `逾時未觸發，額度改配給 ${parts[1].trim()}`
+  }
+  if (head === 'in_plan_backfill_in' && parts[1]?.trim()) {
+    return `由 ${parts[1].trim()} 移轉額度補進`
+  }
+  return humanEntryReason(core, fallback)
+}
+
+export function formatDailyReviewReasons(reasons: unknown, fallback = '當日覆核調整'): string | null {
+  if (!Array.isArray(reasons) || reasons.length === 0) return null
+  const labels = [...new Set(
+    reasons
+      .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      .map((r) => formatDailyReviewReason(r, fallback)),
+  )]
+  return labels.length ? labels.join('；') : null
 }
 
 function parseNote(note: unknown): Record<string, any> | null {

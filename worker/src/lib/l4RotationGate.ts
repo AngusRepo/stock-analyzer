@@ -26,6 +26,10 @@ import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatche
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import { assessPositionCorrelation } from './positionRiskDistribution'
+import {
+  correlationHoldingSymbolsForRotationGate,
+  evaluateCorrelatedFullExitTrigger,
+} from './l4CorrelatedExitGuard'
 import { validateOrder } from './validateOrder'
 import { getRiskConfig } from './riskConfig'
 import { getAvailableCash, getSettlementDate } from './dateUtils'
@@ -564,11 +568,21 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       pooled_enabled: true,
     }
   }
-  const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
-  if(filledCoverage>=1-1e-9) {
+  const filledNowMs=paperExecutionNow()
+  const filledCoverage=rotationCreditCoverage(rule.credits!,evidence,filledNowMs)
+  const filledCorrelatedTrigger=evaluateCorrelatedFullExitTrigger({
+    plan,
+    symbol,
+    credits: rule.credits!,
+    evidence,
+    nowMs: filledNowMs,
+    minPositionValue: cfg.position.minPositionValue ?? 30_000,
+  })
+  if(filledCoverage>=1-1e-9 || filledCorrelatedTrigger.triggered) {
+    const reason=filledCoverage>=1-1e-9 ? 'selected_fills_confirmed' : 'correlated_pair_buy_filled_full_exit'
     return pooledEnabled
-      ? {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence,pooled:[],pooled_enabled:true}
-      : {satisfied:true,coverage:filledCoverage,reason:'selected_fills_confirmed',evidence}
+      ? {satisfied:true,coverage:1,reason,evidence,pooled:[],pooled_enabled:true}
+      : {satisfied:true,coverage:1,reason,evidence}
   }
   if(risk.halt || env.PAPER_INTRADAY_ENTRY_OWNER!=='or15-5m-orl8-20-v1'){
     markUnfilledSkip('replacement_entry_not_allowed')
@@ -762,8 +776,13 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       recordSkip(lotType==='odd_lot'?'odd_lot_snapshot_not_ready':'board_snapshot_not_ready')
       continue
     }
-    const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...after.map(p=>p.symbol)],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
-    if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:after.map(p=>p.symbol),
+    const correlationHoldings = correlationHoldingSymbolsForRotationGate({
+      plan,
+      replacementSymbol: replacement,
+      afterHoldingSymbols: after.map(p=>p.symbol),
+    })
+    const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...correlationHoldings],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
+    if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:correlationHoldings,
       priceRows:rows.filter(r=>r.close!=null).map(r=>({symbol:r.symbol,date:r.date,close:Number(r.close)})),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
     const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
     // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
@@ -821,7 +840,26 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     else {after.push({symbol:replacement,shares:depth.filledShares,entry_date:date});entryCount++}
     afterValue=after.reduce((n,p)=>n+p.shares*(simulationPrices.get(p.symbol)??NaN),0)
   }
-  const coverage=rotationCreditCoverage(rule.credits!,evidence,paperExecutionNow())
+  const evalNowMs=paperExecutionNow()
+  const coverage=rotationCreditCoverage(rule.credits!,evidence,evalNowMs)
+  const correlatedTrigger=evaluateCorrelatedFullExitTrigger({
+    plan,
+    symbol,
+    credits: rule.credits!,
+    evidence,
+    nowMs: evalNowMs,
+    minPositionValue: cfg.position.minPositionValue ?? 30_000,
+  })
+  if (correlatedTrigger.triggered && coverage < 1 - 1e-9) {
+    return {
+      satisfied: true,
+      coverage: 1,
+      ...(correlatedTrigger.validUntilMs !== undefined ? { validUntilMs: correlatedTrigger.validUntilMs } : {}),
+      reason: correlatedTrigger.confirmedOnly ? 'correlated_pair_buy_filled_full_exit' : 'correlated_pair_buy_ready_full_exit',
+      evidence,
+      ...(pooledEnabled ? { pooled: [], pooled_enabled: true } : {}),
+    }
+  }
   if (!pooledEnabled) {
     return {satisfied:coverage>=1-1e-9,coverage,
       ...(Number.isFinite(deadline)?{validUntilMs:deadline}:{}),reason:'sealed_selected_entry_readiness',evidence}

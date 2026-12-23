@@ -9,6 +9,7 @@ Readers use the same day's run, or a run something else names. A run is kept whe
     extension read the source shards through that field),
   - a learning-db path column or a cohort manifest (D1 or GCS walk_forward/oof_cohorts/*/manifest.json)
     names it,
+  - it is a `-pit-<version>` sibling (services/pit_daily_sources.py) of any referenced run,
   - any of its objects carries a hold, or its name does not start with YYYY-MM-DD-.
 
 Only prep/batch_<n>.npz shards of the other runs are deleted; the receipt, feature names and cleaning
@@ -18,17 +19,21 @@ checksum check; a rebuild needs a new prefix.
 Before --execute deletes anything, it enforces parity guards with gcs_universal_retention.py plus the
 per-run blast-radius cap:
   - exact {(name, generation)} match against --expect-candidates (previous dry-run snapshot),
-  - per-run cap <= 60 runs AND <= 60 GB (aborts with 0 deleted on breach),
+  - per-run cap <= 60 runs AND <= 60 GB (hard ceiling; CLI flags may only lower it),
   - bucket soft-delete retention >= 604800 seconds (7 days, reloaded live),
-  - monthly-training freeze guard: no walk_forward/oof_cohorts/*/dispatch.json has status == "spawned",
+  - monthly-training freeze guard (shared with gcs_universal_retention.py): every
+    walk_forward/oof_cohorts/*/dispatch.json and walk_forward/oof_cohorts/*/full_fit/<YYYY-MM-DD>.json
+    must be in an allowlisted terminal status (terminal_*, failed, external_abandoned, completed),
+    except stale non-terminal records started > 30 days ago which are logged in the receipt,
 and writes bucket-name-free execute_receipt.json into --out-dir.
 
-If any reference source, manifest, or precondition cannot be verified, nothing is deleted (fail-closed).
-Exit status is 1 when any planned delete failed.
+If any reference source is unreadable or returns 0 entries, or any precondition cannot be verified,
+nothing is deleted (fail-closed). Exit status is 1 when any planned delete failed.
 """
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
@@ -49,13 +54,27 @@ MAX_KEEP_DAYS = 3650
 MIN_SOFT_DELETE_RETENTION_SECONDS = 604800
 MAX_CANDIDATE_RUNS = 60
 MAX_CANDIDATE_BYTES = 60_000_000_000
+STALE_FREEZE_DAYS = 30
 KV_CONFIG_KEY = 'ops:gcs_prep_retention'
+ALLOWED_KV_KEYS = frozenset({'keep_days', 'dry_run'})
 GCS_RECEIPT_PREFIX = 'ops/gcs_prep_retention/runs/'
 REQUIRED_PIN_FILES = ('active8_feature_sources.json',)
+TERMINAL_FREEZE_STATUSES = frozenset({'failed', 'external_abandoned', 'completed'})
+FREEZE_TIMESTAMP_KEYS = (
+    'dispatched_at',
+    'spawned_at',
+    'requested_at',
+    'started_at',
+    'created_at',
+    'updated_at',
+)
 
 RUN_RE = re.compile(r'universal/oof_forward_prep_v2/([A-Za-z0-9._-]+)')
 DATE_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:-|$)')
 BATCH_RE = re.compile(r'^prep/batch_\d+\.npz$')
+FULL_FIT_RECEIPT_RE = re.compile(
+    r'^walk_forward/oof_cohorts/[^/]+/full_fit/\d{4}-\d{2}-\d{2}\.json$'
+)
 PIN_DIR = Path(__file__).resolve().parents[1] / 'services'
 # learning-db columns that hold GCS paths or path-bearing JSON
 D1_PATH_COLUMNS = {
@@ -78,7 +97,7 @@ Query = Callable[[str, list[Any]], list[dict]]
 
 
 class PrepRetentionError(RuntimeError):
-    """Named fail-closed stop; zero objects were deleted."""
+    """Named fail-closed stop; zero objects were deleted unless explicitly noted."""
 
 
 class DeletionCapExceededError(PrepRetentionError):
@@ -124,6 +143,14 @@ def created_date(blob) -> date | None:
 def _strip_bucket_uri(bucket, path: str) -> str:
     prefix = f'gs://{bucket.name}/'
     return path.removeprefix(prefix)
+
+
+def _pit_base_run(run: str) -> str | None:
+    """Return base run name for `<base>-pit-<version>` siblings (pit_daily_sources.py:32)."""
+    base, sep, version = run.partition('-pit-')
+    if sep == '-pit-' and base and version:
+        return base
+    return None
 
 
 def pin_refs(
@@ -193,12 +220,19 @@ def collect_references(
 ) -> tuple[dict[str, set[str]], dict[str, int]]:
     """Load all reference sources (repo pins, D1, canonical manifests, D1+GCS cohort manifests).
 
-    Any unreadable or unavailable source raises immediately (fail-closed).
+    Fail-closed if any source is unreadable OR if pins, canonical manifests, or GCS cohort
+    manifests return 0 entries (prevents silent empty-listing mass deletion).
     """
     pins = pin_refs(pin_dir=pin_dir, required_files=required_pin_files)
+    if not pins:
+        raise PrepRetentionError('reference_source_empty:pin')
     d1_runs, d1_cohort_manifests = d1_refs(query)
     canonical = canonical_manifests(bucket)
+    if not canonical:
+        raise PrepRetentionError('reference_source_empty:canonical_manifest')
     gcs_cohorts = list_single_depth_paths(bucket, COHORT_PREFIX, 'manifest.json')
+    if not gcs_cohorts:
+        raise PrepRetentionError('reference_source_empty:gcs_cohort_manifest')
     cohort_manifests = sorted(
         {_strip_bucket_uri(bucket, p) for p in d1_cohort_manifests} | set(gcs_cohorts)
     )
@@ -223,7 +257,15 @@ def check_deletion_cap(
     max_runs: int = MAX_CANDIDATE_RUNS,
     max_bytes: int = MAX_CANDIDATE_BYTES,
 ) -> None:
-    """Abort (delete 0) if planned deletions exceed max_runs or max_bytes."""
+    """Abort (delete 0) if planned deletions exceed max_runs or max_bytes.
+
+    Hard ceiling is MAX_CANDIDATE_RUNS (60) and MAX_CANDIDATE_BYTES (60 GB); callers
+    may pass stricter (lower) limits, never higher than the hard ceiling.
+    """
+    if isinstance(max_runs, bool) or not isinstance(max_runs, int) or not (1 <= max_runs <= MAX_CANDIDATE_RUNS):
+        raise ValueError(f'max_runs_out_of_bounds:got={max_runs},max={MAX_CANDIDATE_RUNS}')
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or not (1 <= max_bytes <= MAX_CANDIDATE_BYTES):
+        raise ValueError(f'max_bytes_out_of_bounds:got={max_bytes},max={MAX_CANDIDATE_BYTES}')
     candidate_runs = report.get('candidate_runs') or {}
     run_count = len(candidate_runs)
     total_bytes = sum(int(entry.get('bytes') or 0) for entry in candidate_runs.values())
@@ -248,20 +290,116 @@ def check_soft_delete_precondition(bucket) -> int:
     return retention
 
 
-def check_monthly_training_freeze(bucket) -> int:
-    """Refuse deletion if any walk_forward/oof_cohorts/<id>/dispatch.json has status == 'spawned'."""
-    dispatch_paths = list_single_depth_paths(bucket, COHORT_PREFIX, 'dispatch.json')
+def is_terminal_training_status(status: Any) -> bool:
+    """Allowlist ONLY completed/terminal statuses; any other/missing status is treated as active."""
+    if not isinstance(status, str):
+        return False
+    norm = status.strip()
+    return norm in TERMINAL_FREEZE_STATUSES or norm.startswith('terminal_')
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _extract_freeze_started_at(payload: dict[str, Any], blob: Any) -> datetime | None:
+    for key in FREEZE_TIMESTAMP_KEYS:
+        parsed = _parse_iso_utc(payload.get(key))
+        if parsed is not None:
+            return parsed
+    created = getattr(blob, 'time_created', None)
+    if isinstance(created, datetime):
+        return created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created.astimezone(timezone.utc)
+    return None
+
+
+def check_monthly_training_freeze(
+    bucket,
+    *,
+    max_workers: int = 1,
+    now: datetime | None = None,
+    stale_days: int = STALE_FREEZE_DAYS,
+) -> dict[str, Any]:
+    """Shared freeze guard for prep & universal retention (fail-closed terminal allowlist).
+
+    Inspects:
+      - walk_forward/oof_cohorts/<id>/dispatch.json
+      - walk_forward/oof_cohorts/<id>/full_fit/<YYYY-MM-DD>.json
+
+    Any record whose status is NOT allowlisted (`terminal_*`, `failed`, `external_abandoned`,
+    `completed`) blocks deletion — including Colab `external_requested`, Modal `dispatching`,
+    `spawned`, or missing/unknown status — UNLESS its start timestamp is strictly older than
+    `stale_days` (default 30d), in which case it is ignored and recorded in `stale_ignored`
+    for the deletion receipt.
+    """
+    clock = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    stale_cutoff = timedelta(days=stale_days)
+    cohort_blobs = list(bucket.list_blobs(prefix=COHORT_PREFIX))
+
+    dispatch_blobs: dict[str, Any] = {}
+    full_fit_blobs: dict[str, Any] = {}
+    for blob in cohort_blobs:
+        name = str(blob.name)
+        if not name.startswith(COHORT_PREFIX):
+            continue
+        parts = name.removeprefix(COHORT_PREFIX).split('/')
+        if len(parts) == 2 and parts[0] and parts[1] == 'dispatch.json':
+            dispatch_blobs[name] = blob
+        elif FULL_FIT_RECEIPT_RE.match(name):
+            full_fit_blobs[name] = blob
+
+    targets = sorted(dispatch_blobs) + sorted(full_fit_blobs)
+    blob_by_path = {**dispatch_blobs, **full_fit_blobs}
+
+    def _read_one(path: str) -> str:
+        return bucket.blob(path).download_as_text()
+
+    if max_workers <= 1 or len(targets) <= 4:
+        texts = [_read_one(p) for p in targets]
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_read_one, p) for p in targets]
+            texts = [f.result() for f in futures]
+
     active: list[str] = []
-    for path in dispatch_paths:
-        raw = bucket.blob(path).download_as_text()
+    stale_ignored: list[dict[str, Any]] = []
+    for path, raw in zip(targets, texts):
         payload = json.loads(raw.lstrip('\ufeff'))
         if not isinstance(payload, dict):
             raise PrepRetentionError(f'cohort_dispatch_not_object:{path}')
-        if payload.get('status') == 'spawned':
-            active.append(path)
+        status = payload.get('status')
+        if is_terminal_training_status(status):
+            continue
+        started_at = _extract_freeze_started_at(payload, blob_by_path[path])
+        if started_at is not None and (clock - started_at) > stale_cutoff:
+            age_days = round((clock - started_at).total_seconds() / 86400.0, 1)
+            stale_ignored.append({
+                'path': path,
+                'status': str(status) if status is not None else None,
+                'started_at': started_at.isoformat(),
+                'age_days': age_days,
+            })
+            continue
+        active.append(f'{path}({status!r})')
+
     if active:
         raise PrepRetentionError(f'monthly_training_freeze_active:{",".join(active)}')
-    return len(dispatch_paths)
+    return {
+        'checked_dispatches': len(dispatch_blobs),
+        'checked_full_fit': len(full_fit_blobs),
+        'stale_ignored': stale_ignored,
+    }
 
 
 def build_candidates_payload(candidate_blobs: Iterable[Any]) -> list[dict[str, Any]]:
@@ -352,6 +490,7 @@ def build_execute_receipt(
     executed: dict[str, Any],
     expect_candidates_sha256: str,
     soft_delete_retention_seconds: int,
+    stale_ignored_dispatches: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """Build bucket-name-free execution receipt payload."""
@@ -366,6 +505,7 @@ def build_execute_receipt(
         'failed': executed['failed'],
         'expect_candidates_sha256': expect_candidates_sha256,
         'soft_delete_retention_seconds': soft_delete_retention_seconds,
+        'stale_ignored_dispatches': list(stale_ignored_dispatches or []),
     }
     if run_id:
         receipt['run_id'] = run_id
@@ -381,13 +521,15 @@ def write_execute_receipt(out_dir: Path, receipt: dict[str, Any]) -> str:
 
 
 def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_CONFIG_KEY) -> tuple[int | None, str]:
-    """Resolve retention keep_days from KV.
+    """Resolve retention keep_days from KV (strict fail-safe to dry-run).
 
     Returns (keep_days, status):
-      - (int, 'configured') when KV holds a valid integer keep_days in [30, 3650] and dry_run is not True
+      - (int, 'configured') when KV holds a valid integer keep_days in [30, 3650], no unknown keys,
+        and dry_run (if present) is strictly boolean False
       - (None, 'kv_keep_days_missing') when KV key or keep_days field is absent/null
-      - (None, 'kv_dry_run_enabled') when KV explicitly sets dry_run=true
-      - (None, 'kv_keep_days_invalid') when KV payload or keep_days value is invalid/out-of-range
+      - (None, 'kv_dry_run_enabled') when KV explicitly sets dry_run=True
+      - (None, 'kv_dry_run_invalid') when dry_run key is present and not strictly boolean False/True
+      - (None, 'kv_keep_days_invalid') when KV payload, unknown keys, or keep_days value is invalid
     Transport/HTTP errors from reader propagate (fail-closed).
     """
     raw = reader(key)
@@ -398,8 +540,15 @@ def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_C
     except json.JSONDecodeError:
         return None, 'kv_keep_days_invalid'
     if isinstance(parsed, dict):
-        if parsed.get('dry_run') is True:
-            return None, 'kv_dry_run_enabled'
+        unknown_keys = set(parsed) - ALLOWED_KV_KEYS
+        if unknown_keys:
+            return None, 'kv_keep_days_invalid'
+        if 'dry_run' in parsed:
+            dry_val = parsed['dry_run']
+            if dry_val is True:
+                return None, 'kv_dry_run_enabled'
+            if dry_val is not False:
+                return None, 'kv_dry_run_invalid'
         value = parsed.get('keep_days')
         if value is None:
             return None, 'kv_keep_days_missing'
@@ -427,7 +576,12 @@ def plan(blobs: Iterable[Any], referenced: dict[str, set[str]], today: date, kee
     candidates: dict[str, list] = {}
     for run, items in sorted(runs.items()):
         day = run_date(run)
+        pit_base = _pit_base_run(run)
         reasons = [name for name, refs in referenced.items() if run in refs]
+        if pit_base is not None:
+            for name, refs in referenced.items():
+                if pit_base in refs and name not in reasons:
+                    reasons.append(f'{name}_pit_sibling')
         if day is None:
             reasons.append('undated')
         elif day >= cutoff or max((created_date(b) or day for _, b in items), default=day) >= cutoff:
@@ -490,6 +644,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--max-runs', type=int, default=MAX_CANDIDATE_RUNS)
     parser.add_argument('--max-gb', type=float, default=MAX_CANDIDATE_BYTES / 1e9)
     args = parser.parse_args(argv)
+    if not (1 <= args.max_runs <= MAX_CANDIDATE_RUNS):
+        parser.error(f'--max-runs must be in [1, {MAX_CANDIDATE_RUNS}] (hard ceiling)')
+    max_gb_ceiling = MAX_CANDIDATE_BYTES / 1e9
+    if not (0 < args.max_gb <= max_gb_ceiling):
+        parser.error(f'--max-gb must be in (0, {max_gb_ceiling}] (hard ceiling)')
     if args.execute:
         if args.confirm != CONFIRM_PHRASE:
             parser.error(f'--execute requires --confirm {CONFIRM_PHRASE}')
@@ -517,13 +676,13 @@ def main(argv: list[str] | None = None) -> int:
     candidate_blobs = report.pop('_blobs')
     protected_blobs = report.pop('_protected_blobs')
     report['manifests_read'] = manifest_counts
-    max_bytes = int(round(args.max_gb * 1e9))
+    max_bytes = min(MAX_CANDIDATE_BYTES, max(1, int(round(args.max_gb * 1e9))))
     if args.execute:
         assert expected_candidates is not None and expect_sha256 is not None
         verify_expected_candidates(candidate_blobs, expected_candidates)
         check_deletion_cap(report, max_runs=args.max_runs, max_bytes=max_bytes)
         retention_seconds = check_soft_delete_precondition(bucket)
-        check_monthly_training_freeze(bucket)
+        freeze_info = check_monthly_training_freeze(bucket)
         out_dir = Path(args.out_dir)
         report['snapshots_written'] = write_snapshots(out_dir, candidate_blobs, protected_blobs)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -531,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
         finished_at = datetime.now(timezone.utc).isoformat()
         report['executed'] = executed
         report['soft_delete_retention_seconds'] = retention_seconds
+        report['stale_ignored_dispatches'] = freeze_info['stale_ignored']
         receipt = build_execute_receipt(
             started_at=started_at,
             finished_at=finished_at,
@@ -541,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
             executed=executed,
             expect_candidates_sha256=expect_sha256,
             soft_delete_retention_seconds=retention_seconds,
+            stale_ignored_dispatches=freeze_info['stale_ignored'],
         )
         report['execute_receipt'] = write_execute_receipt(out_dir, receipt)
     elif args.out_dir:

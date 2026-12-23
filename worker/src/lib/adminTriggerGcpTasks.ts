@@ -154,9 +154,9 @@ export function buildAdminGcpTriggerTaskMap(
       return runCorporateHistoryWeeklyExport(c.env, requestedRunDate())
     },
     'gcs-prep-retention-monthly': async () => {
-      const { runGcsPrepRetentionMonthly } = await import('./gcsPrepRetentionMonthly')
+      const { parseGcsPrepRetentionDryRunQuery, runGcsPrepRetentionMonthly } = await import('./gcsPrepRetentionMonthly')
       return runGcsPrepRetentionMonthly(c.env, requestedRunDate(), {
-        dryRun: c.req.query('dry_run') === '1',
+        dryRun: parseGcsPrepRetentionDryRunQuery(c.req.query('dry_run')),
         expectCandidatesGcsPath: c.req.query('expect_candidates_gcs_path') || undefined,
       })
     },

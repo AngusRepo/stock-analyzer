@@ -45,6 +45,14 @@ def test_controller_override_role_covers_every_invoked_job() -> None:
         "run.jobs.runWithOverrides",
     }
 
+    # Board #909 (M1-c): pipeline SA needs bucket-scoped storage.buckets.get (least privilege)
+    # to read soft_delete_policy before GCS retention cleanup.
+    meta_role = "stockvisionModelsBucketMetadataReader"
+    assert set(contract["custom_roles"][meta_role]["permissions"]) == {"storage.buckets.get"}
+    assert contract["bucket_metadata_readers"] == {"pipeline": meta_role}
+    cutover = (ROOT / "scripts" / "cutover_gcp_runtime_identities.ps1").read_text(encoding="utf-8")
+    assert "bucket_metadata_readers" in cutover
+
 
 def test_controller_deploy_is_fail_closed_on_identity_and_provenance() -> None:
     script = (ROOT / "deploy_ml_controller.sh").read_text(encoding="utf-8")

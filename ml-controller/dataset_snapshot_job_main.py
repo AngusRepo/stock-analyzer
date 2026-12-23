@@ -267,6 +267,7 @@ async def _run_gcs_prep_retention_monthly() -> int:
     from pathlib import Path
     from services.gcs_prep_retention_monthly import (
         DeletionCapExceededError,
+        PostDeleteRetentionError,
         PrepRetentionError,
         format_summary,
         run_monthly_prep_retention,
@@ -302,6 +303,18 @@ async def _run_gcs_prep_retention_monthly() -> int:
         logger.error("[GcsPrepRetentionMonthly] ALERT cap exceeded (0 deleted): %s", exc)
         error = f"{type(exc).__name__}: {exc}"
         summary = f"run_id={run_id} ALERT {error[:300]}"
+    except PostDeleteRetentionError as exc:
+        logger.error(
+            "[GcsPrepRetentionMonthly] Post-delete failure deleted=%d failed=%d: %s",
+            exc.deleted_objects,
+            exc.failed_count,
+            exc,
+        )
+        error = f"{type(exc).__name__}: {exc}"
+        summary = (
+            f"run_id={run_id} deleted={exc.deleted_objects} failed={exc.failed_count} "
+            f"{error[:260]}"
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("[GcsPrepRetentionMonthly] Retention run failed (fail-closed)")
         error = f"{type(exc).__name__}: {exc}"

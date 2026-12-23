@@ -2136,7 +2136,29 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
         ),
       )
     }
-    if (/^run_id=\S+ (?:ALERT )?[A-Za-z]+(?:Error|Exception)\b/.test(p.raw)) return `${head}失敗（刪除 0 筆，原因見明細）`
+    const postDeleteMatch = /\bdeleted=(\d+)(?:[\s,]+failed=(\d+))?/.exec(p.raw)
+    if (postDeleteMatch) {
+      const deletedCount = Number(postDeleteMatch[1])
+      const failedCount = postDeleteMatch[2]
+      if (deletedCount > 0) {
+        return failedCount !== undefined
+          ? `${head}失敗（已刪 ${n(String(deletedCount))} 個物件，失敗 ${n(failedCount)} 個，原因見明細）`
+          : `${head}失敗（已刪 ${n(String(deletedCount))} 個物件，原因見明細）`
+      }
+      if (failedCount !== undefined && Number(failedCount) > 0) {
+        return `${head}失敗（已刪 0 個物件，失敗 ${n(failedCount)} 個，原因見明細）`
+      }
+    }
+    if (
+      /^run_id=\S+ (?:ALERT )?PrepRetentionError:\s*(?:execute_candidates_mismatch|soft_delete_retention_insufficient|monthly_training_freeze_active|pin_dir_missing|pin_file_missing|pin_dir_empty|reference_source_empty|gcs_bucket_unavailable|gcs_prep_retention_monthly_run_identity_invalid|expect_candidates_gcs_path_invalid|cohort_dispatch_not_object)\b/.test(
+        p.raw,
+      )
+    ) {
+      return `${head}中止（刪除 0 筆，原因見明細）`
+    }
+    if (/^run_id=\S+ (?:ALERT )?[A-Za-z]+(?:Error|Exception)\b/.test(p.raw)) {
+      return `${head}失敗（刪除狀態未明，請查明細）`
+    }
     return undefined
   },
 

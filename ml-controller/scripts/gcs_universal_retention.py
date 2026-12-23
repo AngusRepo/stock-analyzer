@@ -58,6 +58,7 @@ from scripts.gcs_prep_retention import (  # noqa: E402
     D1_PATH_COLUMNS,
     DEFAULT_KEEP_DAYS,
     PREFIX as PREP_PREFIX,
+    check_monthly_training_freeze,
     created_date,
     execute,
     runs_named,
@@ -357,22 +358,6 @@ def check_soft_delete_precondition(bucket) -> int:
     return retention
 
 
-def check_monthly_training_freeze(bucket, *, max_workers: int = 1) -> int:
-    """Refuse --execute if any walk_forward/oof_cohorts/<id>/dispatch.json has status=='spawned'."""
-    dispatch_paths = list_single_depth_paths(bucket, COHORT_PREFIX, 'dispatch.json')
-    texts = download_texts(bucket, dispatch_paths, max_workers=max_workers)
-    active: list[str] = []
-    for path, raw in zip(dispatch_paths, texts):
-        payload = json.loads(raw.lstrip('\ufeff'))
-        if not isinstance(payload, dict):
-            raise ValueError(f'cohort_dispatch_not_object:{path}')
-        if payload.get('status') == 'spawned':
-            active.append(path)
-    if active:
-        raise RuntimeError(f'monthly_training_freeze_active:{",".join(active)}')
-    return len(dispatch_paths)
-
-
 def load_expected_candidates(path: Path) -> tuple[set[tuple[str, int]], str]:
     """Load and validate an approved candidates.json file; return ({(name, generation)}, sha256)."""
     raw = path.read_bytes()
@@ -414,6 +399,7 @@ def write_execute_receipt(
     executed: dict[str, Any],
     expect_candidates_sha256: str,
     soft_delete_retention_seconds: int,
+    stale_ignored_dispatches: list[dict[str, Any]] | None = None,
 ) -> str:
     """Write bucket-name-free execute_receipt.json into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -425,6 +411,7 @@ def write_execute_receipt(
         'failed': executed['failed'],
         'expect_candidates_sha256': expect_candidates_sha256,
         'soft_delete_retention_seconds': soft_delete_retention_seconds,
+        'stale_ignored_dispatches': list(stale_ignored_dispatches or []),
     }
     receipt_path = out_dir / 'execute_receipt.json'
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + '\n', encoding='utf-8')
@@ -671,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         assert expected_candidates is not None and expect_sha256 is not None
         verify_expected_candidates(candidate_blobs, expected_candidates)
         retention_seconds = check_soft_delete_precondition(bucket)
-        check_monthly_training_freeze(bucket, max_workers=workers)
+        freeze_info = check_monthly_training_freeze(bucket, max_workers=workers)
         out_dir = Path(args.out_dir)
         report['snapshots_written'] = write_snapshots(out_dir, candidate_blobs, protected_blobs)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -679,6 +666,7 @@ def main(argv: list[str] | None = None) -> int:
         finished_at = datetime.now(timezone.utc).isoformat()
         report['executed'] = executed
         report['soft_delete_retention_seconds'] = retention_seconds
+        report['stale_ignored_dispatches'] = freeze_info['stale_ignored']
         report['execute_receipt'] = write_execute_receipt(
             out_dir,
             started_at=started_at,
@@ -687,6 +675,7 @@ def main(argv: list[str] | None = None) -> int:
             executed=executed,
             expect_candidates_sha256=expect_sha256,
             soft_delete_retention_seconds=retention_seconds,
+            stale_ignored_dispatches=freeze_info['stale_ignored'],
         )
     elif args.out_dir:
         report['snapshots_written'] = write_snapshots(Path(args.out_dir), candidate_blobs, protected_blobs)

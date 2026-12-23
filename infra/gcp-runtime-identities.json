@@ -34,6 +34,13 @@
         "run.jobs.run",
         "run.jobs.runWithOverrides"
       ]
+    },
+    "stockvisionModelsBucketMetadataReader": {
+      "title": "StockVision Models Bucket Metadata Reader",
+      "stage": "GA",
+      "permissions": [
+        "storage.buckets.get"
+      ]
     }
   },
   "services": {
@@ -126,6 +133,9 @@
     "controller",
     "pipeline"
   ],
+  "bucket_metadata_readers": {
+    "pipeline": "stockvisionModelsBucketMetadataReader"
+  },
   "artifact_registry_readers": {
     "scaler": [
       "cloud-run-source-deploy"

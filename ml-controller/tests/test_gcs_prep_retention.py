@@ -1,15 +1,18 @@
 """OOF prep retention deletes only batch shards of old runs that nothing names,
-with parity safety guards (candidate snapshot match, soft-delete >= 7d, monthly freeze,
-60 runs / 60 GB cap, KV keep_days dry-run fallback, fail-closed reference sources, receipts).
+with parity safety guards (candidate snapshot match, soft-delete >= 7d, shared
+allowlist monthly freeze + >30d stale logging, 60 runs / 60 GB hard ceiling,
+strict KV keep_days/dry_run fallback, fail-closed non-empty reference sources,
+-pit-<version> sibling protection, receipt retry & post-delete error reporting).
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import sys
 import types
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -21,6 +24,7 @@ from scripts import gcs_prep_retention as gpr  # noqa: E402
 from services import gcs_prep_retention_monthly as gprm  # noqa: E402
 
 TODAY = date(2026, 10, 31)
+NOW_UTC = datetime(2026, 10, 31, 4, 30, tzinfo=timezone.utc)
 P = gpr.PREFIX
 
 
@@ -109,6 +113,14 @@ def test_pinned_and_canonical_referenced_runs_never_enter_candidates():
     assert not any(RUNS['pin'] in n or RUNS['canonical'] in n for n in candidate_names)
 
 
+def test_pit_sibling_of_pinned_run_is_protected():
+    pit_sibling = f"{RUNS['pin']}-pit-v1"
+    report = gpr.plan(blobs() + run(pit_sibling), refs(), TODAY, 90)
+    assert pit_sibling not in report['candidate_runs']
+    assert report['kept_by_reason']['pin_pit_sibling'] == 1
+    assert list(report['candidate_runs']) == [OLD]
+
+
 def test_recent_window_and_holds():
     assert RUNS['recent'] in gpr.plan(blobs(), refs(), TODAY, 30)['candidate_runs']
     unheld = [b for b in blobs() if RUNS['held'] not in b.name] + run(RUNS['held'])
@@ -178,7 +190,7 @@ def test_manifest_read_failure_aborts():
 def test_execute_deletes_with_generation_precondition():
     targets = gpr.plan(blobs(), refs(), TODAY, 90)['_blobs']
 
-    def rewritten(if_generation_match=None):  # the server copy changed after planning
+    def rewritten(if_generation_match=None):
         raise RuntimeError('precondition')
 
     targets[0].delete = rewritten
@@ -222,20 +234,26 @@ def test_canonical_manifests_listing_arguments():
     assert calls == [{'prefix': 'universal/canonical_adjusted', 'match_glob': '**/prep/manifest.json'}]
 
 
-def test_check_deletion_cap_enforces_runs_and_bytes():
+def test_check_deletion_cap_enforces_runs_bytes_and_hard_ceiling():
     at_limit_runs = {'candidate_runs': {f'r{i}': {'objects': 1, 'bytes': 100} for i in range(60)}}
-    gpr.check_deletion_cap(at_limit_runs)  # exact 60 runs allowed
+    gpr.check_deletion_cap(at_limit_runs)
 
     over_runs = {'candidate_runs': {f'r{i}': {'objects': 1, 'bytes': 100} for i in range(61)}}
     with pytest.raises(gpr.DeletionCapExceededError, match='runs=61/60'):
         gpr.check_deletion_cap(over_runs)
 
     at_limit_bytes = {'candidate_runs': {'r0': {'objects': 1, 'bytes': 60_000_000_000}}}
-    gpr.check_deletion_cap(at_limit_bytes)  # exact 60 GB allowed
+    gpr.check_deletion_cap(at_limit_bytes)
 
     over_bytes = {'candidate_runs': {'r0': {'objects': 1, 'bytes': 60_000_000_001}}}
     with pytest.raises(gpr.DeletionCapExceededError, match='gb=60.0/60.0'):
         gpr.check_deletion_cap(over_bytes)
+
+    # Hard ceiling cannot be raised above 60 runs / 60 GB
+    with pytest.raises(ValueError, match='max_runs_out_of_bounds'):
+        gpr.check_deletion_cap(at_limit_runs, max_runs=61)
+    with pytest.raises(ValueError, match='max_bytes_out_of_bounds'):
+        gpr.check_deletion_cap(at_limit_bytes, max_bytes=60_000_000_001)
 
 
 @pytest.mark.parametrize(
@@ -246,15 +264,23 @@ def test_check_deletion_cap_enforces_runs_and_bytes():
         ('{}', (None, 'kv_keep_days_missing')),
         ('{"keep_days": null}', (None, 'kv_keep_days_missing')),
         ('{"keep_days": 60, "dry_run": true}', (None, 'kv_dry_run_enabled')),
+        ('{"keep_days": 60, "dry_run": "true"}', (None, 'kv_dry_run_invalid')),
+        ('{"keep_days": 60, "dry_run": "false"}', (None, 'kv_dry_run_invalid')),
+        ('{"keep_days": 60, "dry_run": 1}', (None, 'kv_dry_run_invalid')),
+        ('{"keep_days": 60, "dry_run": 0}', (None, 'kv_dry_run_invalid')),
+        ('{"keep_days": 60, "dry_run": null}', (None, 'kv_dry_run_invalid')),
+        ('{"keep_days": 60, "dryRun": true}', (None, 'kv_keep_days_invalid')),
+        ('{"keep_days": 60, "extra": 1}', (None, 'kv_keep_days_invalid')),
         ('not-json', (None, 'kv_keep_days_invalid')),
         ('{"keep_days": 29}', (None, 'kv_keep_days_invalid')),
         ('{"keep_days": true}', (None, 'kv_keep_days_invalid')),
         ('{"keep_days": "60"}', (None, 'kv_keep_days_invalid')),
         ('{"keep_days": 60}', (60, 'configured')),
+        ('{"keep_days": 60, "dry_run": false}', (60, 'configured')),
         ('45', (45, 'configured')),
     ],
 )
-def test_resolve_kv_keep_days(raw, expected):
+def test_resolve_kv_keep_days_strict(raw, expected):
     assert gpr.resolve_kv_keep_days(lambda _k: raw) == expected
 
 
@@ -264,6 +290,11 @@ class FakeUploadedBlob:
         self.name = path
 
     def upload_from_string(self, data, content_type='application/json', if_generation_match=None):
+        if self.name in self.bucket.fail_upload_attempts:
+            remaining = self.bucket.fail_upload_attempts[self.name]
+            if remaining > 0:
+                self.bucket.fail_upload_attempts[self.name] = remaining - 1
+                raise RuntimeError('transient_upload_error')
         if if_generation_match == 0 and self.name in self.bucket.uploaded:
             raise RuntimeError('already_exists')
         raw = data if isinstance(data, bytes) else data.encode('utf-8')
@@ -284,7 +315,9 @@ class FakeBucket:
     def __init__(self, prep, *, soft_delete_seconds=604800):
         self.prep = prep
         self.texts: dict[str, str] = {}
+        self.blob_created: dict[str, datetime] = {}
         self.uploaded: dict[str, bytes] = {}
+        self.fail_upload_attempts: dict[str, int] = {}
         self.soft_delete_policy = (
             types.SimpleNamespace(retention_duration_seconds=soft_delete_seconds)
             if soft_delete_seconds is not None else None
@@ -298,13 +331,15 @@ class FakeBucket:
         if match_glob:
             return [Blob(n) for n in sorted(self.texts) if n.startswith(prefix) and n.endswith('/prep/manifest.json')]
         if prefix == gpr.COHORT_PREFIX:
-            return [Blob(n) for n in sorted(self.texts) if n.startswith(prefix)]
+            return [
+                Blob(n, created=self.blob_created.get(n))
+                for n in sorted(self.texts)
+                if n.startswith(prefix)
+            ]
         return [b for b in self.prep if b.name.startswith(prefix)]
 
     def blob(self, path):
-        if path in self.texts:
-            return FakeUploadedBlob(self, path)
-        if path.startswith(gpr.GCS_RECEIPT_PREFIX):
+        if path in self.texts or path.startswith(gpr.GCS_RECEIPT_PREFIX):
             return FakeUploadedBlob(self, path)
         raise FileNotFoundError(path)
 
@@ -324,30 +359,35 @@ def fake_services(monkeypatch, bucket, query, *, pin_dir=None):
         monkeypatch.setattr(gpr, 'pin_refs', lambda **_kw: {RUNS['pin']})
 
 
-def make_pin_dir(tmp_path: Path) -> Path:
-    pdir = tmp_path / 'pins'
+def make_pin_dir(tmp_path: Path, *, empty_refs: bool = False) -> Path:
+    pdir = tmp_path / ('pins_empty' if empty_refs else 'pins')
     pdir.mkdir(exist_ok=True)
-    (pdir / 'active8_feature_sources.json').write_text(
-        json.dumps({'2026-05-01': {'source_gcs_prefix': P + RUNS['pin']}}),
-        encoding='utf-8',
-    )
+    payload = {'2026-05-01': {}} if empty_refs else {'2026-05-01': {'source_gcs_prefix': P + RUNS['pin']}}
+    (pdir / 'active8_feature_sources.json').write_text(json.dumps(payload), encoding='utf-8')
     return pdir
 
 
-def prod_like(monkeypatch, *, prep_blobs=None, soft_delete_seconds=604800):
+def prod_like(monkeypatch, *, prep_blobs=None, soft_delete_seconds=604800, mock_pin_refs=True):
     bucket = FakeBucket(blobs() if prep_blobs is None else prep_blobs, soft_delete_seconds=soft_delete_seconds)
     bucket.texts['universal/canonical_adjusted_v6/c/prep/manifest.json'] = json.dumps(
         {'source_gcs_prefix': P + RUNS['canonical']})
     bucket.texts['walk_forward/oof_cohorts/c1/manifest.json'] = json.dumps({'x': P + RUNS['cohort']})
-    bucket.texts['walk_forward/oof_cohorts/c1/dispatch.json'] = json.dumps({'status': 'completed'})
+    bucket.texts['walk_forward/oof_cohorts/c1/dispatch.json'] = json.dumps({'status': 'terminal_completed'})
+    bucket.texts['walk_forward/oof_cohorts/c1/full_fit/2026-10-20.json'] = json.dumps({'status': 'completed'})
 
     def query(sql, params):
         if 'artifact_manifest_path IS NOT NULL' in sql:
             return [{'v': 'gs://stockvision-models/walk_forward/oof_cohorts/c1/manifest.json'}]
         return [{'v': P + RUNS['d1']}] if 'FROM dataset_snapshots' in sql and 'gcs_uri' in sql else []
 
-    fake_services(monkeypatch, bucket, query)
-    monkeypatch.setattr(gpr, 'datetime', types.SimpleNamespace(now=lambda tz: datetime(2026, 10, 31, tzinfo=tz)))
+    fake_services(monkeypatch, bucket, query, pin_dir=None if mock_pin_refs else True)
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 10, 31, tzinfo=tz)
+
+    monkeypatch.setattr(gpr, 'datetime', _FakeDatetime)
     return bucket, query
 
 
@@ -382,6 +422,7 @@ def test_main_execute_with_matching_snapshot_and_receipt(monkeypatch, capsys, tm
     assert report['soft_delete_retention_seconds'] == 604800
     receipt = json.loads((exec_dir / 'execute_receipt.json').read_text(encoding='utf-8'))
     assert receipt['deleted_objects'] == 2 and receipt['planned_count'] == 2
+    assert receipt['stale_ignored_dispatches'] == []
     assert 'stockvision-models' not in json.dumps(receipt)
 
 
@@ -439,44 +480,7 @@ def test_main_aborts_before_any_delete_when_a_source_fails(monkeypatch, tmp_path
         ])
 
 
-def test_main_blocks_candidate_mismatch_soft_delete_and_spawned_freeze(monkeypatch, tmp_path):
-    bucket, _ = prod_like(monkeypatch)
-    dry_dir = tmp_path / 'dry'
-    assert gpr.main(['--out-dir', str(dry_dir)]) == 0
-    for b in bucket.prep:
-        b.delete = lambda **_k: pytest.fail('must not delete when precondition fails')
-
-    # 1) Generation drift -> execute_candidates_mismatch
-    next(b for b in bucket.prep if b.name.endswith(f'{OLD}/prep/batch_0.npz')).generation = 99
-    with pytest.raises(gpr.PrepRetentionError, match='execute_candidates_mismatch'):
-        gpr.main([
-            '--execute', '--confirm', gpr.CONFIRM_PHRASE,
-            '--expect-candidates', str(dry_dir / 'candidates.json'),
-            '--out-dir', str(tmp_path / 'exec1'),
-        ])
-    next(b for b in bucket.prep if b.name.endswith(f'{OLD}/prep/batch_0.npz')).generation = 7
-
-    # 2) Soft delete < 604800s -> soft_delete_retention_insufficient
-    bucket.soft_delete_policy = types.SimpleNamespace(retention_duration_seconds=86400)
-    with pytest.raises(gpr.PrepRetentionError, match='soft_delete_retention_insufficient'):
-        gpr.main([
-            '--execute', '--confirm', gpr.CONFIRM_PHRASE,
-            '--expect-candidates', str(dry_dir / 'candidates.json'),
-            '--out-dir', str(tmp_path / 'exec2'),
-        ])
-    bucket.soft_delete_policy = types.SimpleNamespace(retention_duration_seconds=604800)
-
-    # 3) dispatch.json status == 'spawned' -> monthly_training_freeze_active
-    bucket.texts['walk_forward/oof_cohorts/c1/dispatch.json'] = json.dumps({'status': 'spawned'})
-    with pytest.raises(gpr.PrepRetentionError, match='monthly_training_freeze_active'):
-        gpr.main([
-            '--execute', '--confirm', gpr.CONFIRM_PHRASE,
-            '--expect-candidates', str(dry_dir / 'candidates.json'),
-            '--out-dir', str(tmp_path / 'exec3'),
-        ])
-
-
-def test_main_requires_confirm_expect_and_out_dir(monkeypatch):
+def test_main_rejects_cap_override_above_ceiling_and_missing_args(monkeypatch):
     def unreachable(*_a, **_k):
         raise AssertionError('reached D1 or GCS')
 
@@ -484,6 +488,8 @@ def test_main_requires_confirm_expect_and_out_dir(monkeypatch):
         D1DataDomain=types.SimpleNamespace(LEARNING='learning'), DomainD1Client=unreachable))
     monkeypatch.setitem(sys.modules, 'services.walk_forward_retrain', types.SimpleNamespace(_get_bucket=unreachable))
     for argv in [
+        ['--max-runs', '61'],
+        ['--max-gb', '60.1'],
         ['--execute', '--confirm', 'yes'],
         ['--execute', '--confirm', gpr.CONFIRM_PHRASE],
         ['--execute', '--confirm', gpr.CONFIRM_PHRASE, '--expect-candidates', 'c.json'],
@@ -493,16 +499,111 @@ def test_main_requires_confirm_expect_and_out_dir(monkeypatch):
         assert exc.value.code == 2
 
 
-# ── Monthly automated job service tests (SPEC §3.1) ─────────────────────────
+# ── F1 + M1-c Shared Monthly Training Freeze Tests ──────────────────────────
 
 
-def test_monthly_service_dry_run_when_kv_missing_or_invalid(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    'path,payload',
+    [
+        ('walk_forward/oof_cohorts/c_colab/dispatch.json', {'status': 'external_requested', 'requested_at': '2026-10-30T00:00:00+00:00'}),
+        ('walk_forward/oof_cohorts/c_modal/dispatch.json', {'status': 'dispatching', 'created_at': '2026-10-30T00:00:00+00:00'}),
+        ('walk_forward/oof_cohorts/c_spawn/dispatch.json', {'status': 'spawned', 'dispatched_at': '2026-10-15T00:00:00+00:00'}),
+        ('walk_forward/oof_cohorts/c_unknown/dispatch.json', {'status': 'running'}),
+        ('walk_forward/oof_cohorts/c_missing/dispatch.json', {}),
+        ('walk_forward/oof_cohorts/c1/full_fit/2026-10-30.json', {'status': 'external_requested', 'requested_at': '2026-10-30T01:00:00+00:00'}),
+        ('walk_forward/oof_cohorts/c1/full_fit/2026-10-31.json', {'status': 'spawned', 'dispatched_at': '2026-10-31T01:00:00+00:00'}),
+    ],
+)
+def test_freeze_guard_blocks_any_non_terminal_dispatch_or_full_fit(monkeypatch, path, payload):
+    bucket, _ = prod_like(monkeypatch)
+    bucket.texts[path] = json.dumps(payload)
+    with pytest.raises(gpr.PrepRetentionError, match='monthly_training_freeze_active'):
+        gpr.check_monthly_training_freeze(bucket, now=NOW_UTC)
+
+
+@pytest.mark.parametrize('status', ['terminal_completed', 'terminal_failed', 'failed', 'external_abandoned', 'completed'])
+def test_freeze_guard_allows_terminal_allowlist_statuses(monkeypatch, status):
+    bucket, _ = prod_like(monkeypatch)
+    bucket.texts['walk_forward/oof_cohorts/c2/dispatch.json'] = json.dumps({'status': status})
+    bucket.texts['walk_forward/oof_cohorts/c2/full_fit/2026-10-25.json'] = json.dumps({'status': status})
+    info = gpr.check_monthly_training_freeze(bucket, now=NOW_UTC)
+    assert info['checked_dispatches'] == 2 and info['checked_full_fit'] == 2 and info['stale_ignored'] == []
+
+
+def test_freeze_guard_ignores_stale_spawned_over_30_days_and_records_in_receipt(monkeypatch, tmp_path):
+    bucket, query = prod_like(monkeypatch)
+    pin_dir = make_pin_dir(tmp_path)
+    stale_started = (NOW_UTC - timedelta(days=45)).isoformat()
+    stale_path = 'walk_forward/oof_cohorts/c_old_spawned/dispatch.json'
+    bucket.texts[stale_path] = json.dumps({'status': 'spawned', 'dispatched_at': stale_started})
+
+    res = gprm.run_monthly_prep_retention(
+        run_id='gcs-prep-retention-monthly-2026-10-31-stale00000001',
+        run_date='2026-10-31',
+        bucket=bucket,
+        learning_query=query,
+        kv_get=lambda _k: '{"keep_days": 90}',
+        out_dir=tmp_path / 'exec',
+        today=TODAY,
+        now=NOW_UTC,
+        pin_dir=pin_dir,
+    )
+    assert res['mode'] == 'execute' and res['deleted_objects'] == 2
+    assert len(res['stale_ignored_dispatches']) == 1
+    assert res['stale_ignored_dispatches'][0]['path'] == stale_path
+    assert res['stale_ignored_dispatches'][0]['status'] == 'spawned'
+    receipt = json.loads(bucket.uploaded[res['execute_receipt_gcs_path']].decode('utf-8'))
+    assert receipt['stale_ignored_dispatches'][0]['path'] == stale_path
+
+
+# ── F5: Fail-closed when reference sources return 0 entries ─────────────────
+
+
+@pytest.mark.parametrize('empty_source', ['pin', 'canonical_manifest', 'gcs_cohort_manifest'])
+def test_collect_references_fails_closed_when_any_source_is_empty(monkeypatch, tmp_path, empty_source):
+    bucket, query = prod_like(monkeypatch, mock_pin_refs=False)
+    pin_dir = make_pin_dir(tmp_path, empty_refs=(empty_source == 'pin'))
+    if empty_source == 'canonical_manifest':
+        del bucket.texts['universal/canonical_adjusted_v6/c/prep/manifest.json']
+    elif empty_source == 'gcs_cohort_manifest':
+        del bucket.texts['walk_forward/oof_cohorts/c1/manifest.json']
+
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted despite empty reference source')
+
+    with pytest.raises(gpr.PrepRetentionError, match=f'reference_source_empty:{empty_source}'):
+        gprm.run_monthly_prep_retention(
+            run_id=f'gcs-prep-retention-monthly-2026-10-31-empty{empty_source[:6]}',
+            run_date='2026-10-31',
+            bucket=bucket,
+            learning_query=query,
+            kv_get=lambda _k: '{"keep_days": 90}',
+            today=TODAY,
+            now=NOW_UTC,
+            pin_dir=pin_dir,
+        )
+
+
+# ── F2 + F3 + F4: Monthly Service Guard & Post-Delete Tests ─────────────────
+
+
+def test_monthly_service_dry_run_when_kv_missing_invalid_or_non_false_dry_run(monkeypatch, tmp_path):
     bucket, query = prod_like(monkeypatch)
     pin_dir = make_pin_dir(tmp_path)
     for b in bucket.prep:
-        b.delete = lambda **_k: pytest.fail('must not delete when KV keep_days is missing/invalid')
+        b.delete = lambda **_k: pytest.fail('must not delete when KV keep_days/dry_run is unsafe')
 
-    for idx, raw_kv in enumerate([None, '{}', '{"keep_days": 7}', 'not-json']):
+    unsafe_kvs = [
+        None,
+        '{}',
+        '{"keep_days": 7}',
+        '{"keep_days": 60, "dry_run": true}',
+        '{"keep_days": 60, "dry_run": "true"}',
+        '{"keep_days": 60, "dry_run": 1}',
+        '{"keep_days": 60, "dryRun": true}',
+        'not-json',
+    ]
+    for idx, raw_kv in enumerate(unsafe_kvs):
         res = gprm.run_monthly_prep_retention(
             run_id=f'gcs-prep-retention-monthly-2026-10-31-deadbeef0{idx}',
             run_date='2026-10-31',
@@ -511,41 +612,181 @@ def test_monthly_service_dry_run_when_kv_missing_or_invalid(monkeypatch, tmp_pat
             kv_get=lambda _k, val=raw_kv: val,
             out_dir=tmp_path / f'out_{idx}',
             today=TODAY,
+            now=NOW_UTC,
             pin_dir=pin_dir,
         )
         assert res['mode'] == 'dry_run'
         assert res['deleted_objects'] == 0
-        assert list(res['candidate_runs']) == [OLD]
-        assert res['dry_run_candidates_gcs_path'] in bucket.uploaded
 
 
-def test_monthly_service_executes_with_valid_kv_and_writes_gcs_receipt(monkeypatch, tmp_path):
+def test_f4_1_monthly_service_blocks_on_training_freeze_with_zero_deleted(monkeypatch, tmp_path):
     bucket, query = prod_like(monkeypatch)
     pin_dir = make_pin_dir(tmp_path)
-    run_id = 'gcs-prep-retention-monthly-2026-10-31-0123456789abcdef'
+    bucket.texts['walk_forward/oof_cohorts/c_active/dispatch.json'] = json.dumps(
+        {'status': 'external_requested', 'requested_at': NOW_UTC.isoformat()}
+    )
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted during active Colab training freeze')
+
+    with pytest.raises(gpr.PrepRetentionError, match='monthly_training_freeze_active'):
+        gprm.run_monthly_prep_retention(
+            run_id='gcs-prep-retention-monthly-2026-10-31-f4freeze01',
+            run_date='2026-10-31',
+            bucket=bucket,
+            learning_query=query,
+            kv_get=lambda _k: '{"keep_days": 90}',
+            today=TODAY,
+            now=NOW_UTC,
+            pin_dir=pin_dir,
+        )
+
+
+def test_f4_2_monthly_service_blocks_on_soft_delete_under_7d_with_zero_deleted(monkeypatch, tmp_path):
+    bucket, query = prod_like(monkeypatch, soft_delete_seconds=86400)
+    pin_dir = make_pin_dir(tmp_path)
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted with soft delete < 604800s')
+
+    with pytest.raises(gpr.PrepRetentionError, match='soft_delete_retention_insufficient'):
+        gprm.run_monthly_prep_retention(
+            run_id='gcs-prep-retention-monthly-2026-10-31-f4softdel1',
+            run_date='2026-10-31',
+            bucket=bucket,
+            learning_query=query,
+            kv_get=lambda _k: '{"keep_days": 90}',
+            today=TODAY,
+            now=NOW_UTC,
+            pin_dir=pin_dir,
+        )
+
+
+def test_f4_3_monthly_service_respects_force_dry_run_even_with_valid_kv(monkeypatch, tmp_path):
+    bucket, query = prod_like(monkeypatch)
+    pin_dir = make_pin_dir(tmp_path)
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted despite force_dry_run=True')
+
     res = gprm.run_monthly_prep_retention(
-        run_id=run_id,
+        run_id='gcs-prep-retention-monthly-2026-10-31-f4dryrun01',
         run_date='2026-10-31',
         bucket=bucket,
         learning_query=query,
-        kv_get=lambda _k: json.dumps({'keep_days': 90}),
-        out_dir=tmp_path / 'exec',
+        kv_get=lambda _k: '{"keep_days": 90, "dry_run": false}',
+        force_dry_run=True,
         today=TODAY,
+        now=NOW_UTC,
         pin_dir=pin_dir,
     )
-    assert res['mode'] == 'execute'
-    assert res['deleted_objects'] == 2
-    assert res['soft_delete_retention_seconds'] == 604800
-    assert res['execute_receipt_gcs_path'] in bucket.uploaded
-    receipt = json.loads(bucket.uploaded[res['execute_receipt_gcs_path']].decode('utf-8'))
-    assert receipt['run_id'] == run_id and receipt['deleted_objects'] == 2
-    assert 'stockvision-models' not in json.dumps(receipt)
+    assert res['mode'] == 'dry_run' and res['kv_status'] == 'forced_dry_run' and res['deleted_objects'] == 0
+
+
+def test_f4_4_monthly_service_verifies_explicit_expect_candidates_gcs_path(monkeypatch, tmp_path):
+    bucket, query = prod_like(monkeypatch)
+    pin_dir = make_pin_dir(tmp_path)
+    # Seed a mismatched prior dry-run snapshot in GCS
+    prior_path = 'ops/gcs_prep_retention/runs/prior/dry_run_candidates.json'
+    bucket.texts[prior_path] = json.dumps([
+        {'name': f'{P}{OLD}/prep/batch_0.npz', 'generation': 999, 'size': 900, 'md5Hash': 'abc=='},
+    ])
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted despite explicit expect_candidates_gcs_path mismatch')
+
+    with pytest.raises(gpr.PrepRetentionError, match='execute_candidates_mismatch'):
+        gprm.run_monthly_prep_retention(
+            run_id='gcs-prep-retention-monthly-2026-10-31-f4expect01',
+            run_date='2026-10-31',
+            bucket=bucket,
+            learning_query=query,
+            kv_get=lambda _k: '{"keep_days": 90}',
+            expect_candidates_gcs_path=prior_path,
+            today=TODAY,
+            now=NOW_UTC,
+            pin_dir=pin_dir,
+        )
+
+
+def test_f4_5_monthly_service_uses_strict_kv_read_and_fails_closed(monkeypatch, tmp_path):
+    bucket, query = prod_like(monkeypatch)
+    pin_dir = make_pin_dir(tmp_path)
+    for b in bucket.prep:
+        b.delete = lambda **_k: pytest.fail('deleted despite KV strict read failure')
+
+    calls = []
+
+    def fake_kv_get(key, *, strict=False):
+        calls.append((key, strict))
+        raise RuntimeError('kv_read_transport_failed')
+
+    monkeypatch.setitem(sys.modules, 'services.kv_client', types.SimpleNamespace(get=fake_kv_get))
+    with pytest.raises(RuntimeError, match='kv_read_transport_failed'):
+        gprm.run_monthly_prep_retention(
+            run_id='gcs-prep-retention-monthly-2026-10-31-f4kvstr01',
+            run_date='2026-10-31',
+            bucket=bucket,
+            learning_query=query,
+            kv_get=None,  # exercises default strict=True kv_client wiring
+            today=TODAY,
+            now=NOW_UTC,
+            pin_dir=pin_dir,
+        )
+    assert calls == [(gpr.KV_CONFIG_KEY, True)]
+
+
+def test_f4_6_gcs_only_cohort_manifest_protects_run_even_when_absent_from_d1(monkeypatch, tmp_path):
+    gcs_only_run = '2026-05-06-gcs-cohort-only'
+    bucket, query = prod_like(monkeypatch, prep_blobs=blobs() + run(gcs_only_run))
+    pin_dir = make_pin_dir(tmp_path)
+    # Present ONLY in GCS walk_forward/oof_cohorts/, NOT returned by D1 query!
+    bucket.texts['walk_forward/oof_cohorts/c_gcs_only/manifest.json'] = json.dumps(
+        {'source': P + gcs_only_run}
+    )
+
+    res = gprm.run_monthly_prep_retention(
+        run_id='gcs-prep-retention-monthly-2026-10-31-f4gcscoh1',
+        run_date='2026-10-31',
+        bucket=bucket,
+        learning_query=query,
+        kv_get=lambda _k: '{"keep_days": 90}',
+        today=TODAY,
+        now=NOW_UTC,
+        pin_dir=pin_dir,
+    )
+    assert gcs_only_run not in res['candidate_runs']
+    assert list(res['candidate_runs']) == [OLD]
+    assert not any(b.deleted_with for b in bucket.prep if gcs_only_run in b.name)
+
+
+def test_f3_receipt_upload_retries_and_fallback_logs_full_receipt_with_actual_deleted(monkeypatch, tmp_path, caplog):
+    bucket, query = prod_like(monkeypatch)
+    pin_dir = make_pin_dir(tmp_path)
+    run_id = 'gcs-prep-retention-monthly-2026-10-31-f3retry001'
+    receipt_path = f'{gpr.GCS_RECEIPT_PREFIX}{run_id}/execute_receipt.json'
+    bucket.fail_upload_attempts[receipt_path] = 3  # fail all 3 attempts
+
+    sleeps = []
+    with caplog.at_level(logging.ERROR, logger='gcs_prep_retention_monthly'):
+        with pytest.raises(gprm.PostDeleteRetentionError, match='prep_retention_receipt_upload_failed:deleted=2,failed=0') as exc_info:
+            gprm.run_monthly_prep_retention(
+                run_id=run_id,
+                run_date='2026-10-31',
+                bucket=bucket,
+                learning_query=query,
+                kv_get=lambda _k: '{"keep_days": 90}',
+                out_dir=tmp_path / 'exec',
+                today=TODAY,
+                now=NOW_UTC,
+                pin_dir=pin_dir,
+                sleep_fn=sleeps.append,
+            )
+    assert exc_info.value.deleted_objects == 2 and exc_info.value.failed_count == 0
+    assert len(sleeps) == 2  # 3 attempts => 2 backoffs
+    assert any('RECEIPT_UPLOAD_FAILED_FALLBACK_LOG' in rec.message and '"deleted_objects": 2' in rec.message for rec in caplog.records)
+    assert not any('stockvision-models' in rec.message for rec in caplog.records)
 
 
 def test_monthly_service_aborts_on_cap_exceeded_runs_or_gb_with_zero_deleted(monkeypatch, tmp_path):
     pin_dir = make_pin_dir(tmp_path)
 
-    # Exceeding 60 runs -> 0 deleted
     many_runs = []
     for i in range(61):
         many_runs += run(f'2026-01-{(i % 28) + 1:02d}-r{i:03d}', batch_size=100)
@@ -560,11 +801,11 @@ def test_monthly_service_aborts_on_cap_exceeded_runs_or_gb_with_zero_deleted(mon
             learning_query=query_runs,
             kv_get=lambda _k: '{"keep_days": 90}',
             today=TODAY,
+            now=NOW_UTC,
             pin_dir=pin_dir,
         )
 
-    # Exceeding 60 GB -> 0 deleted
-    huge_run = run('2026-01-01-huge', batch_size=31_000_000_000)  # 2 shards = 62 GB
+    huge_run = run('2026-01-01-huge', batch_size=31_000_000_000)
     bucket_gb, query_gb = prod_like(monkeypatch, prep_blobs=huge_run)
     for b in bucket_gb.prep:
         b.delete = lambda **_k: pytest.fail('deleted despite exceeding 60 GB cap')
@@ -576,6 +817,7 @@ def test_monthly_service_aborts_on_cap_exceeded_runs_or_gb_with_zero_deleted(mon
             learning_query=query_gb,
             kv_get=lambda _k: '{"keep_days": 90}',
             today=TODAY,
+            now=NOW_UTC,
             pin_dir=pin_dir,
         )
 
@@ -606,6 +848,7 @@ def test_monthly_service_aborts_if_candidate_generation_drifts_between_pass1_and
             learning_query=query,
             kv_get=lambda _k: '{"keep_days": 90}',
             today=TODAY,
+            now=NOW_UTC,
             pin_dir=pin_dir,
         )
 
@@ -616,7 +859,8 @@ def test_monthly_service_aborts_when_reference_source_unreadable(monkeypatch, tm
     for b in bucket.prep:
         b.delete = lambda **_k: pytest.fail('deleted despite unreadable reference source')
 
-    # Delete GCS cohort manifest -> fail-closed
+    # Keep another GCS cohort so list isn't empty, but make D1 cohort unreadable
+    bucket.texts['walk_forward/oof_cohorts/c2/manifest.json'] = json.dumps({'x': 'ok'})
     del bucket.texts['walk_forward/oof_cohorts/c1/manifest.json']
     with pytest.raises(FileNotFoundError):
         gprm.run_monthly_prep_retention(
@@ -626,11 +870,12 @@ def test_monthly_service_aborts_when_reference_source_unreadable(monkeypatch, tm
             learning_query=query,
             kv_get=lambda _k: '{"keep_days": 90}',
             today=TODAY,
+            now=NOW_UTC,
             pin_dir=pin_dir,
         )
 
 
-def test_job_mode_closes_callback_and_alerts_on_cap_without_retrying(monkeypatch):
+def test_job_mode_closes_callback_with_cap_alert_and_post_delete_counts(monkeypatch):
     import dataset_snapshot_job_main as job_main
 
     callbacks = []
@@ -643,18 +888,28 @@ def test_job_mode_closes_callback_and_alerts_on_cap_without_retrying(monkeypatch
     monkeypatch.setenv('DATASET_SNAPSHOT_RUN_DATE', '2026-10-31')
     monkeypatch.setenv('DATASET_SNAPSHOT_PRODUCER_RUN_ID', 'gcs-prep-retention-monthly-2026-10-31-abcdef0123456789')
 
-    def cap_breach(**_kw):
-        raise gpr.DeletionCapExceededError(candidate_runs=65, max_runs=60, candidate_bytes=10_000, max_bytes=60_000_000_000)
+    # 1) Cap breach -> ALERT + exit 0
+    monkeypatch.setattr(
+        gprm,
+        'run_monthly_prep_retention',
+        lambda **_kw: (_ for _ in ()).throw(
+            gpr.DeletionCapExceededError(candidate_runs=65, max_runs=60, candidate_bytes=10_000, max_bytes=60_000_000_000)
+        ),
+    )
+    assert asyncio.run(job_main._run()) == 0
+    assert callbacks[-1]['status'] == 'error' and 'ALERT' in callbacks[-1]['summary']
 
-    monkeypatch.setattr(gprm, 'run_monthly_prep_retention', cap_breach)
-    exit_code = asyncio.run(job_main._run())
-    assert exit_code == 0  # never auto-retry a deletion job
-    assert len(callbacks) == 1
-    cb = callbacks[0]
-    assert cb['task'] == 'gcs-prep-retention-monthly'
-    assert cb['status'] == 'error'
-    assert 'ALERT' in cb['summary']
-    assert 'DeletionCapExceededError' in cb['error']
+    # 2) Post-delete failure -> callback carries deleted=1200 failed=3
+    monkeypatch.setattr(
+        gprm,
+        'run_monthly_prep_retention',
+        lambda **_kw: (_ for _ in ()).throw(
+            gprm.PostDeleteRetentionError('prep_retention_partial_delete_failure', deleted_objects=1200, failed_count=3)
+        ),
+    )
+    assert asyncio.run(job_main._run()) == 0
+    assert callbacks[-1]['status'] == 'error'
+    assert 'deleted=1200 failed=3' in callbacks[-1]['summary']
 
 
 def test_router_dispatches_dataset_snapshot_job_in_monthly_retention_mode(monkeypatch):

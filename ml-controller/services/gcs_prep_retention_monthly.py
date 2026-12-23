@@ -4,19 +4,24 @@ Runs inside the existing dataset-snapshot-export Cloud Run Job when
 DATASET_SNAPSHOT_MODE=gcs_prep_retention_monthly.
 
 Safety invariants (all fail-closed -> 0 objects deleted):
-  1. Retention window (keep_days) is read from KV key `ops:gcs_prep_retention`.
-     When missing, invalid, or explicitly `dry_run=true`, only dry-run runs (0 deleted).
+  1. Retention window (keep_days) is read from KV key `ops:gcs_prep_retention` (strict=True).
+     When missing, invalid, unknown-keyed, or dry_run is not strictly boolean False, only
+     dry-run runs (0 deleted).
   2. Every reference source (repo pins, learning D1 path columns, canonical manifests,
-     D1 + GCS cohort manifests) must be readable; any failure aborts with 0 deleted.
+     D1 + GCS cohort manifests) must be readable AND non-empty (pins, canonical, GCS cohorts);
+     any failure aborts with 0 deleted.
   3. Candidate set must match the dry-run snapshot's exact {(name, generation)} set
      (either an operator-provided prior dry-run GCS object or Pass-1 dry-run snapshot
      re-verified against an independent Pass-2 live scan).
-  4. Per-run blast-radius cap: max 60 runs AND max 60 GB; exceeding either aborts with
-     0 deleted and raises DeletionCapExceededError for structured alerting.
+  4. Per-run blast-radius cap: max 60 runs AND max 60 GB (hard ceiling); exceeding either
+     aborts with 0 deleted and raises DeletionCapExceededError for structured alerting.
   5. Bucket soft-delete retention >= 604800 seconds (7 days, live reload).
-  6. Monthly training freeze guard: no walk_forward/oof_cohorts/*/dispatch.json has
-     status == "spawned".
-  7. Write-once bucket-name-free receipts archived to ops/gcs_prep_retention/runs/<run_id>/.
+  6. Monthly training freeze guard (shared with gcs_universal_retention.py): every
+     walk_forward/oof_cohorts/*/dispatch.json and full_fit/<YYYY-MM-DD>.json must be in an
+     allowlisted terminal status (terminal_*, failed, external_abandoned, completed), except
+     stale records started >30 days ago which are recorded in the receipt.
+  7. Write-once bucket-name-free receipts archived to ops/gcs_prep_retention/runs/<run_id>/
+     with retry + structured stdout fallback so post-delete failures never misreport deleted=0.
 """
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from pathlib import Path
+import time
 from typing import Any, Callable
 
 from scripts.gcs_prep_retention import (
@@ -53,11 +59,68 @@ from scripts.gcs_prep_retention import (
 
 logger = logging.getLogger("gcs_prep_retention_monthly")
 
+RECEIPT_UPLOAD_ATTEMPTS = 3
+RECEIPT_UPLOAD_BACKOFF_SECONDS = 0.5
+
+
+class PostDeleteRetentionError(PrepRetentionError):
+    """Raised ONLY after deletion has started; carries actual deleted/failed counts."""
+
+    def __init__(self, code: str, *, deleted_objects: int, failed_count: int, detail: str = '') -> None:
+        self.code = code
+        self.deleted_objects = deleted_objects
+        self.failed_count = failed_count
+        self.detail = detail
+        suffix = f',{detail}' if detail else ''
+        super().__init__(f'{code}:deleted={deleted_objects},failed={failed_count}{suffix}')
+
 
 def _upload_json_write_once(bucket, path: str, payload: Any) -> bytes:
     raw = (json.dumps(payload, indent=2, sort_keys=True) + '\n').encode('utf-8')
     bucket.blob(path).upload_from_string(raw, content_type='application/json', if_generation_match=0)
     return raw
+
+
+def _upload_receipt_with_retry(
+    bucket,
+    path: str,
+    receipt: dict[str, Any],
+    *,
+    attempts: int = RECEIPT_UPLOAD_ATTEMPTS,
+    backoff_seconds: float = RECEIPT_UPLOAD_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Upload write-once receipt with bounded retries; log full bucket-name-free JSON on total failure."""
+    raw = (json.dumps(receipt, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            bucket.blob(path).upload_from_string(raw, content_type='application/json', if_generation_match=0)
+            return raw
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            # If attempt 1 landed on GCS before a dropped response, verify byte-identical readback.
+            try:
+                existing = bucket.blob(path).download_as_bytes()
+                if existing == raw:
+                    return raw
+            except Exception:  # noqa: BLE001
+                pass
+            if attempt < attempts and backoff_seconds > 0:
+                sleep_fn(backoff_seconds * attempt)
+    # Never lose the receipt silently: emit full bucket-name-free receipt to structured Cloud Logging.
+    logger.error(
+        '[GcsPrepRetentionMonthly] RECEIPT_UPLOAD_FAILED_FALLBACK_LOG path=%s error=%s receipt=%s',
+        path,
+        type(last_exc).__name__ if last_exc is not None else 'UnknownError',
+        json.dumps(receipt, sort_keys=True),
+    )
+    raise PostDeleteRetentionError(
+        'prep_retention_receipt_upload_failed',
+        deleted_objects=int(receipt.get('deleted_objects') or 0),
+        failed_count=len(receipt.get('failed') or []),
+        detail=f'error={type(last_exc).__name__ if last_exc is not None else "UnknownError"}',
+    ) from last_exc
 
 
 def _validate_gcs_relative_path(path: str) -> str:
@@ -97,7 +160,9 @@ def run_monthly_prep_retention(
     max_runs: int = MAX_CANDIDATE_RUNS,
     max_bytes: int = MAX_CANDIDATE_BYTES,
     today: date | None = None,
+    now: datetime | None = None,
     pin_dir: Path = PIN_DIR,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Execute monthly OOF prep retention with full fail-closed safety guards."""
     if bucket is None:
@@ -169,7 +234,7 @@ def run_monthly_prep_retention(
     verify_expected_candidates(candidate_blobs, expected_candidates)
     check_deletion_cap(report, max_runs=max_runs, max_bytes=max_bytes)
     retention_seconds = check_soft_delete_precondition(bucket)
-    dispatches_checked = check_monthly_training_freeze(bucket)
+    freeze_info = check_monthly_training_freeze(bucket, now=now)
 
     if out_dir is not None:
         report['snapshots_written'] = write_snapshots(out_dir, candidate_blobs, protected_blobs)
@@ -188,11 +253,12 @@ def run_monthly_prep_retention(
         executed=executed,
         expect_candidates_sha256=expect_sha256,
         soft_delete_retention_seconds=retention_seconds,
+        stale_ignored_dispatches=freeze_info['stale_ignored'],
         run_id=run_id,
     )
-    receipt_gcs_path = f'{run_prefix}execute_receipt.json'
-    _upload_json_write_once(bucket, receipt_gcs_path, receipt)
     local_receipt_path = write_execute_receipt(out_dir, receipt) if out_dir is not None else None
+    receipt_gcs_path = f'{run_prefix}execute_receipt.json'
+    _upload_receipt_with_retry(bucket, receipt_gcs_path, receipt, sleep_fn=sleep_fn)
 
     result = {
         **report,
@@ -202,7 +268,9 @@ def run_monthly_prep_retention(
         'kv_status': kv_status,
         'keep_days': effective_keep_days,
         'manifests_read': manifest_counts,
-        'dispatches_checked': dispatches_checked,
+        'dispatches_checked': freeze_info['checked_dispatches'],
+        'full_fit_checked': freeze_info['checked_full_fit'],
+        'stale_ignored_dispatches': freeze_info['stale_ignored'],
         'soft_delete_retention_seconds': retention_seconds,
         'dry_run_candidates_gcs_path': dry_run_candidates_path,
         'execute_receipt_gcs_path': receipt_gcs_path,
@@ -219,9 +287,11 @@ def run_monthly_prep_retention(
             len(executed['failed']),
             receipt_gcs_path,
         )
-        raise PrepRetentionError(
-            f"prep_retention_partial_delete_failure:deleted={executed['deleted_objects']},"
-            f"failed={len(executed['failed'])},receipt={receipt_gcs_path}"
+        raise PostDeleteRetentionError(
+            'prep_retention_partial_delete_failure',
+            deleted_objects=int(executed['deleted_objects']),
+            failed_count=len(executed['failed']),
+            detail=f'receipt={receipt_gcs_path}',
         )
 
     logger.info('[GcsPrepRetentionMonthly] Execute completed: %s', format_summary(result))
@@ -230,6 +300,7 @@ def run_monthly_prep_retention(
 
 __all__ = [
     'DeletionCapExceededError',
+    'PostDeleteRetentionError',
     'PrepRetentionError',
     'format_summary',
     'run_monthly_prep_retention',

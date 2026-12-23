@@ -195,6 +195,13 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     const fn = taskMap[task]
     if (!fn) return c.json({ error: `Unknown task: ${task}`, available: Object.keys(taskMap) }, 400)
 
+    if (task === 'gcs-prep-retention-monthly') {
+      const rawDryRun = c.req.query('dry_run')
+      if (rawDryRun !== undefined && rawDryRun !== '0' && rawDryRun !== '1') {
+        return c.json({ success: false, error: 'gcs_prep_retention_dry_run_invalid:expected_0_or_1' }, 400)
+      }
+    }
+
     if (['active8-oof-monthly', 'active8-oof-weekly', 'active8-oof-daily', 'active8-oof-lifecycle'].includes(task)) {
       const rawCadence = c.req.query('cadence')
       const active8Cadence: 'daily' | 'weekly' | 'monthly' = task === 'active8-oof-monthly'

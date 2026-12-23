@@ -7,6 +7,12 @@ export const GCS_PREP_RETENTION_MONTHLY_TASK = 'gcs-prep-retention-monthly'
 // Mirrors the controller request model (run_id 47-75 chars, 8-32 lowercase hex suffix).
 export const GCS_PREP_RETENTION_MONTHLY_RUN_ID_PATTERN = /^gcs-prep-retention-monthly-\d{4}-\d{2}-\d{2}-[a-f0-9]{8,32}$/
 
+export function parseGcsPrepRetentionDryRunQuery(raw: string | undefined): boolean {
+  if (raw === undefined || raw === '0') return false
+  if (raw === '1') return true
+  throw new Error('gcs_prep_retention_dry_run_invalid:expected_0_or_1')
+}
+
 export function buildGcsPrepRetentionMonthlyRunId(
   runDate: string,
   entropy = crypto.randomUUID().replaceAll('-', '').slice(0, 16),

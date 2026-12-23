@@ -24,9 +24,9 @@ RETIRED_ALPHA_MODELS = (
     "Chronos2LoRA",
 )
 MANAGED_MODELS = {
-    "LightGBM": ("tree_feature", "tree", "joblib"),
+    "LightGBM": ("tree_feature", "tree", "txt"),
     "XGBoost": ("tree_feature", "tree", "joblib"),
-    "ExtraTrees": ("tree_feature", "tree", "joblib"),
+    "ExtraTrees": ("tree_feature", "tree", "npz"),
     "TabM": ("tabular_neural", "tabular", "pt"),
     "GNN": ("cross_stock_graphsage", "graph", "pt"),
     "DLinear": ("time_series_learnable", "time_series", "pt"),

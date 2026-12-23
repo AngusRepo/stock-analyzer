@@ -420,6 +420,44 @@ def normalize_universal_lifecycle_request(
     return req.copy(update=update)
 
 
+def _serialize_tree_versioned_artifact(model_name: str, model) -> tuple[str, bytes, str, str]:
+    """Serialize a versioned tree artifact in zero-pickle format for R33 families.
+
+    Returns ``(ext, raw_bytes, content_type, sha_payload_key)``:
+    - LightGBM (and its challengers): native text ``.txt`` via ``model_to_string(num_iteration=-1)``.
+    - ExtraTrees (and its challengers): zero-pickle ``.npz`` via ``save_extratrees_npz``.
+    - XGBoost / non-R33 fallback: legacy ``.joblib``.
+    """
+    from .alpha_model_roster import R33_CHALLENGER_BASE
+
+    base_family = (
+        R33_CHALLENGER_BASE[model_name][0]
+        if model_name in R33_CHALLENGER_BASE
+        else model_name
+    )
+    if base_family == "LightGBM":
+        booster = getattr(model, "booster_", None) or model
+        if not hasattr(booster, "model_to_string"):
+            raise ValueError(f"lightgbm_booster_missing_model_to_string:{model_name}")
+        model_text = str(booster.model_to_string(num_iteration=-1))
+        raw_bytes = model_text.encode("utf-8")
+        first_line = model_text.splitlines()[0] if model_text else ""
+        if b"\x00" in raw_bytes or "tree" not in first_line:
+            raise ValueError(f"lightgbm_text_serialization_invalid:{model_name}")
+        return "txt", raw_bytes, "text/plain; charset=utf-8", "artifact_sha256"
+    if base_family == "ExtraTrees":
+        from .extratrees_npz import save_extratrees_npz
+
+        raw_bytes = save_extratrees_npz(model)
+        return "npz", raw_bytes, "application/octet-stream", "artifact_sha256"
+
+    import joblib
+
+    buf = io.BytesIO()
+    joblib.dump(model, buf)
+    return "joblib", buf.getvalue(), "application/octet-stream", "joblib_sha256"
+
+
 def _save_universal_versioned_model(
     *,
     bucket,
@@ -433,26 +471,25 @@ def _save_universal_versioned_model(
     artifact_root: str = "universal",
 ) -> dict:
     """Save an immutable versioned model for candidate or OOF shadow use."""
-    import joblib
-
     folder = model_name.lower().replace("-", "_")
     root = artifact_root.strip().strip("/")
     if not root:
         raise ValueError("versioned_model_artifact_root_required")
-    model_path = f"{root}/{folder}/{version}.joblib"
+    ext, raw_bytes, content_type, sha_key = _serialize_tree_versioned_artifact(model_name, model)
+    model_path = f"{root}/{folder}/{version}.{ext}"
     meta_path = f"{root}/{folder}/metadata_{version}.json"
 
-    buf = io.BytesIO()
-    joblib.dump(model, buf)
+    buf = io.BytesIO(raw_bytes)
     buf.seek(0)
-    bucket.blob(model_path).upload_from_file(buf, content_type="application/octet-stream")
+    bucket.blob(model_path).upload_from_file(buf, content_type=content_type)
 
-    artifact_sha = "sha256:" + hashlib.sha256(buf.getvalue()).hexdigest()
+    artifact_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
     extra = dict(extra_metadata or {})
     extra.update({
         "stock_id": 0,
         "model_pool_version": version,
     })
+    extra.setdefault("artifact_path", model_path)
     training_run_id = str(
         extra.get("training_run_id")
         or extra.get("run_id")
@@ -464,7 +501,7 @@ def _save_universal_versioned_model(
         feature_medians=feature_medians or {},
         sample_count=sample_count,
         training_run_id=training_run_id,
-        artifact_payload={"joblib_sha256": artifact_sha},
+        artifact_payload={sha_key: artifact_sha},
         gcs_prefix="universal",
         extra_metadata=extra,
     )

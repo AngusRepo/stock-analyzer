@@ -2065,3 +2065,120 @@ def test_solve_failed_rows_satisfy_the_migration_and_verify_on_rerun(world):
         'complete', replay.STATUS_SOLVE_FAILED}
     with pytest.raises(sqlite3.IntegrityError):
         db.execute("INSERT INTO l4_opb_arm_replay_v2(status) VALUES('failed')")
+
+
+def test_signal_date_index_migration_eliminates_scan_and_preserves_prod_search_plans():
+    """Board #782: 0086 index makes latest-context q4 lookup 100% SEARCH (0 SCAN, 0 TEMP B-TREE)
+    on 2,051+ rows without regressing any existing controller query plan."""
+    import sqlite3
+    from datetime import date, timedelta
+    from pathlib import Path
+
+    migrations_dir = Path(__file__).resolve().parents[2] / 'worker/domain-migrations/learning'
+    db = sqlite3.connect(':memory:')
+    db.row_factory = sqlite3.Row
+    db.executescript((migrations_dir / '0075_l4_opb_arm_replay_v2.sql').read_text(encoding='utf-8'))
+    db.executescript((migrations_dir / '0086_l4_opb_arm_replay_v2_signal_date_index.sql').read_text(encoding='utf-8'))
+
+    q_new = (
+        "SELECT r.signal_date, r.session_offset, r.known_date, r.arm_id, r.row_kind, r.status, "
+        "       r.arm_piece, r.base_piece, r.market_piece, r.delta "
+        "  FROM l4_opb_arm_replay_v2 r "
+        " WHERE r.context_identity = ("
+        "   SELECT context_identity FROM l4_opb_arm_replay_v2 "
+        "    WHERE signal_date = (SELECT MAX(signal_date) FROM l4_opb_arm_replay_v2) "
+        "    ORDER BY context_identity ASC LIMIT 1"
+        " ) AND r.signal_date >= ? "
+        " ORDER BY r.signal_date, r.arm_digest, r.session_offset"
+    )
+    q_legacy = (
+        "WITH latest_ctx AS ("
+        "  SELECT context_identity FROM l4_opb_arm_replay_v2 ORDER BY signal_date DESC LIMIT 1"
+        ") "
+        "SELECT r.signal_date, r.session_offset, r.known_date, r.arm_id, r.row_kind, r.status, "
+        "       r.arm_piece, r.base_piece, r.market_piece, r.delta "
+        "  FROM l4_opb_arm_replay_v2 r JOIN latest_ctx c ON c.context_identity = r.context_identity "
+        " WHERE r.signal_date >= ? ORDER BY r.signal_date, r.session_offset, r.arm_id"
+    )
+
+    # Empty table boundary
+    assert db.execute(q_new, ('2026-09-01',)).fetchall() == []
+
+    # Seed 2,051 rows across 2 contexts (1,006 old + 1,045 latest)
+    rows = []
+    ctx_old, ctx_latest = '1' * 64, '9' * 64
+    for d in range(50):
+        s_day = (date(2026, 5, 1) + timedelta(days=d)).isoformat()
+        k_day = (date(2026, 5, 1) + timedelta(days=d + 1)).isoformat()
+        for a in range(4):
+            for off in range(1, 6):
+                rows.append((
+                    ctx_old, s_day, f'{a:064x}', off, f'arm_{a}',
+                    'l4-opb-arm-replay-v2', 'exposure_normalized_market_neutral_daily_v1',
+                    'live_context', 'complete', k_day,
+                    0.01, 0.005, 0.002, 0.5, 0.5, 0.005,
+                    'e' * 64, '{}', '{}', 'serving', 'snap1', 'plan1', 'rplan1',
+                    'ok', 'c' * 64, '2026-12-19T00:00:00Z',
+                ))
+    for i in range(6):
+        s_day = (date(2026, 7, 1) + timedelta(days=i)).isoformat()
+        k_day = (date(2026, 7, 1) + timedelta(days=i + 1)).isoformat()
+        rows.append((
+            ctx_old, s_day, f'{0:064x}', 1, 'arm_0',
+            'l4-opb-arm-replay-v2', 'exposure_normalized_market_neutral_daily_v1',
+            'live_context', 'complete', k_day,
+            0.01, 0.005, 0.002, 0.5, 0.5, 0.005,
+            'e' * 64, '{}', '{}', 'serving', 'snap1', 'plan1', 'rplan1',
+            'ok', 'c' * 64, '2026-12-19T00:00:00Z',
+        ))
+    for d in range(53):
+        s_day = (date(2026, 9, 1) + timedelta(days=d)).isoformat()
+        k_day = (date(2026, 9, 1) + timedelta(days=d + 1)).isoformat()
+        for a in range(4 if d < 52 else 1):
+            for off in range(1, 6):
+                rows.append((
+                    ctx_latest, s_day, f'{a:064x}', off, f'arm_{a}',
+                    'l4-opb-arm-replay-v2', 'exposure_normalized_market_neutral_daily_v1',
+                    'live_context', 'complete', k_day,
+                    0.012, 0.005, 0.002, 0.5, 0.5, 0.007,
+                    'e' * 64, '{}', '{}', 'serving', 'snap1', 'plan1', 'rplan1',
+                    'ok', 'c' * 64, '2026-12-19T00:00:00Z',
+                ))
+    db.executemany(f"INSERT INTO l4_opb_arm_replay_v2 VALUES ({','.join('?' * 26)})", rows)
+    assert db.execute('SELECT COUNT(*) FROM l4_opb_arm_replay_v2').fetchone()[0] == 2051
+
+    def check_plans():
+        plan = [r['detail'] for r in db.execute(f'EXPLAIN QUERY PLAN {q_new}', ('2026-09-01',))]
+        assert all('SCAN' not in line.upper() for line in plan), f'unexpected SCAN: {plan}'
+        assert all('USE TEMP B-TREE' not in line.upper() for line in plan), f'unexpected TEMP B-TREE: {plan}'
+        assert sum('idx_l4_opb_arm_replay_v2_signal_date' in line and 'SEARCH' in line for line in plan) == 2, plan
+        assert any('sqlite_autoindex_l4_opb_arm_replay_v2_1' in line and 'SEARCH' in line for line in plan), plan
+
+        # Existing controller prod queries must all remain SEARCH (0 SCAN)
+        for sql, params in (
+            ("SELECT arm_digest,session_offset,payload_checksum FROM l4_opb_arm_replay_v2 "
+             "WHERE context_identity=? AND signal_date=?", (ctx_latest, '2026-10-01')),
+            ("SELECT context_identity,signal_date,arm_digest,session_offset,delta FROM l4_opb_arm_replay_v2 "
+             "WHERE context_identity=? AND known_date<=? ORDER BY signal_date,arm_digest,session_offset",
+             (ctx_latest, '2026-12-19')),
+            ("SELECT signal_date,row_kind,arm_digest,COUNT(*) AS n FROM l4_opb_arm_replay_v2 "
+             "WHERE context_identity=? AND signal_date>=? AND signal_date<=? GROUP BY signal_date,row_kind,arm_digest",
+             (ctx_latest, '2026-09-01', '2026-10-15')),
+        ):
+            p = [r['detail'] for r in db.execute(f'EXPLAIN QUERY PLAN {sql}', params)]
+            assert all('SCAN' not in line.upper() for line in p), f'prod query regressed to SCAN: {sql} -> {p}'
+            assert any('SEARCH' in line.upper() for line in p), f'prod query missing SEARCH: {sql} -> {p}'
+
+    check_plans()
+    db.execute('ANALYZE')
+    check_plans()
+
+    # Exact semantic equivalence with legacy query (multiset equality across canonical sort key)
+    def canon(result_rows):
+        return sorted((tuple(r) for r in result_rows), key=lambda t: (t[0], t[1], t[3]))
+
+    actual = db.execute(q_new, ('2026-09-01',)).fetchall()
+    legacy = db.execute(q_legacy, ('2026-09-01',)).fetchall()
+    assert len(actual) == 1045
+    assert canon(actual) == canon(legacy)
+

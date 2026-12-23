@@ -12,10 +12,16 @@ FROM python:3.11-slim@sha256:b7a9e5f6a93d6d4a31f129bbd4bdee69efccb6ded0fb230d78a
 WORKDIR /app
 
 # System dependencies for the Worker-backed screener Job runtime.
+# Guard Node major version (not Debian patch pin) and record resolved versions as build receipt.
+ARG NODE_MAJOR=20
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     nodejs \
     npm \
+    && node_v="$(node --version)" && npm_v="$(npm --version)" \
+    && case "$node_v" in "v${NODE_MAJOR}."*) ;; *) echo "node major mismatch: ${node_v} (want v${NODE_MAJOR})" >&2; exit 1;; esac \
+    && printf '{"node":"%s","npm":"%s","nodejs_deb":"%s"}\n' "$node_v" "$npm_v" "$(dpkg-query -W -f='${Version}' nodejs)" > /app/runtime-versions.json \
+    && cat /app/runtime-versions.json \
     && rm -rf /var/lib/apt/lists/*
 
 # Python deps (ml-controller only; ml-service deps live on Modal cloud).

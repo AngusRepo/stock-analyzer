@@ -26,9 +26,10 @@ assert(
   'runtime restriction loader must ignore stale FinLab trading_attention rows even before D1 cleanup',
 )
 assert(
-  source.includes('const canonicalFresh = Boolean(canonical.latestSourceDate && canonical.latestSourceDate >= tradeDate)') &&
-    source.includes('options.refreshOfficialIfStale && stale && !canonicalFresh'),
-  'official trading restriction refresh should be fallback-only when FinLab canonical restrictions are fresh',
+  source.includes('OFFICIAL_RESTRICTION_SOURCES') &&
+    source.includes('staleSources') &&
+    source.includes('options.refreshOfficialIfStale'),
+  'official trading restriction refresh must evaluate per-source freshness across all official sources (board#802 v1.3 R1)',
 )
 assert(
   source.includes("normalizedType === 'attention'") &&

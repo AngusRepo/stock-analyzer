@@ -3,6 +3,7 @@ import { after, before, test } from 'node:test'
 import { createMonitoringHandler, OPB_TTL_S } from './index'
 import { QUALITY_TAIL_IDS, expectedRevenueMonth, foldFinlab, qualityStatus, singleSource, tradingDaysBack, tradingLag } from './dataSources'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
+import { toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import type { ExecutedQuery } from './readOnlyD1'
 import { accessHeaders, accessKeys, TEST_AUD, TEST_TEAM, TEST_TOKEN } from './monitoringAuth.testSupport'
 
@@ -99,7 +100,8 @@ async function call(cache: Pick<Cache, 'match' | 'put'> | null = null, nowMs = N
 before(async () => {
   fx = await startFixture()
   for (const [domain, { binding, tables }] of Object.entries(TABLES)) {
-    for (const stmt of domainDdl(domain, tables)) await fx.raw[binding].prepare(stmt).run()
+    const ddl = toSingleLineExecSql(domainDdl(domain, tables))
+    if (ddl) await fx.raw[binding].exec(`${ddl};`)
   }
   await seed()
   keys = await accessKeys()

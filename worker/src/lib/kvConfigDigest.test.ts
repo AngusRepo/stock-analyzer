@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert'
+import { readFileSync } from 'node:fs'
 import {
   KV_CONFIG_MANIFEST_SCHEMA,
   KV_CONFIG_DIGEST_KEY,
@@ -35,6 +36,50 @@ async function main() {
   assert.notEqual(await digest(JSON.stringify(base), runtime), await digest(JSON.stringify(tuned), runtime))
   assert.deepEqual(withoutPaths(base, runtime), { alphaFramework: { allocation: { budget: 3 } }, risk: { stop: 0.05 } })
   assert.equal(base.alphaFramework.allocation.controller, 'A', 'input is not mutated')
+
+  // Repo manifest parses cleanly and lists the R33 cutover runtime-owned paths under trading:config.
+  const repoManifest = parseKvConfigManifest(
+    JSON.parse(readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8')),
+  )
+  const tradingRuntimeOwned = repoManifest.keys['trading:config'].runtime_owned
+  assert.ok(tradingRuntimeOwned.includes('l4Distribution.artifact'))
+  assert.ok(tradingRuntimeOwned.includes('l4Distribution.opb.approved_policy_identity'))
+
+  // Nested exclusion for l4Distribution.artifact and l4Distribution.opb.approved_policy_identity
+  // preserves sibling fields under l4Distribution and l4Distribution.opb.
+  const l4Base = {
+    l4Distribution: {
+      artifact: { model_checksum: 'old-model', l3_identity: 'l3-old' },
+      opb: { approved_policy_identity: 'policy-old', enabled: true, exploration: 0.05 },
+      operating_mode: 'single_b_tabpack_v1',
+    },
+    risk: { stop: 0.05 },
+  }
+  const l4Cutover = structuredClone(l4Base)
+  l4Cutover.l4Distribution.artifact = { model_checksum: 'new-model', l3_identity: 'l3-new' }
+  l4Cutover.l4Distribution.opb.approved_policy_identity = 'policy-new'
+  assert.equal(
+    await digest(JSON.stringify(l4Base), tradingRuntimeOwned),
+    await digest(JSON.stringify(l4Cutover), tradingRuntimeOwned),
+  )
+  assert.deepEqual(withoutPaths(l4Base, tradingRuntimeOwned), {
+    l4Distribution: {
+      opb: { enabled: true, exploration: 0.05 },
+      operating_mode: 'single_b_tabpack_v1',
+    },
+    risk: { stop: 0.05 },
+  })
+  assert.equal(l4Base.l4Distribution.opb.approved_policy_identity, 'policy-old', 'nested input is not mutated')
+  const l4Tuned = structuredClone(l4Base)
+  l4Tuned.l4Distribution.opb.exploration = 0.1
+  assert.notEqual(
+    await digest(JSON.stringify(l4Base), tradingRuntimeOwned),
+    await digest(JSON.stringify(l4Tuned), tradingRuntimeOwned),
+  )
+  assert.deepEqual(
+    withoutPaths({ l4Distribution: { operating_mode: 'single_b_tabpack_v1' } }, tradingRuntimeOwned),
+    { l4Distribution: { operating_mode: 'single_b_tabpack_v1' } },
+  )
 
   const pinned = await digest(JSON.stringify(base), runtime)
   const manifest = parseKvConfigManifest({

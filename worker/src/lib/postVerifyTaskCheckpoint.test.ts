@@ -17,7 +17,7 @@ import { classifySchedulerSummary } from './schedulerRunLogger'
 
 const date = '2026-10-16', run = 'canonical-A', source = 'a'.repeat(40)
 const tasks = ['price-horizon-projection','strategy-multi-horizon-outcomes','strategy-evidence-current',
-  'strategy-evidence-metric-backfill','model-ic-rolling','signal-strength-buckets','artifact-auto-promotion','s12-replay-backfill',
+  'strategy-evidence-metric-backfill','model-ic-rolling','signal-strength-buckets','s12-replay-backfill',
   'paper-intraday-cache-clear','adapt','paper-active-postmarket',
   'ga-shadow-daily','strategy-learning']
 
@@ -105,6 +105,12 @@ test('model-ic-rolling with no computed IC stays success with the attention summ
   const chainLog=await f.env.KV.get(`scheduler:run:post-verify-chain:${date}`,'json')
   assert.equal(chainLog.status,'success')
   assert.match(chainLog.summary,/model-ic-rolling:success/)
+  // Legacy nightly artifact-auto-promotion disabled (Wei 12/05 #8, board#842): design-disabled skip in live_canonical scope too.
+  const promotion=await f.env.KV.get(`scheduler:run:artifact-auto-promotion:${date}`,'json')
+  assert.equal(promotion.status,'skipped')
+  assert.match(promotion.summary,/^disabled_by_design:r33_auto_promotion; artifact-auto-promotion does not run/)
+  assert.doesNotMatch(promotion.summary,/live-canonical only/,'must not read as a should-have-run skip')
+  assert.match(chainLog.summary,/artifact-auto-promotion:disabled_by_design/)
   // Daily report retired (Wei 12/3, DAILYREPORT-PAPER-COLS): design-disabled skip in live_canonical scope too.
   const dailyReport=await f.env.KV.get(`scheduler:run:daily-report:${date}`,'json')
   assert.equal(dailyReport.status,'skipped')
@@ -138,8 +144,8 @@ for(const failedTask of tasks) test(`actual owner injects settled failure at ${f
 test('LIVE-AUTH-B: the post-close window runs only the two live-effect tasks; promotion, adapt and GA stay historical',async()=>{
   assert.deepEqual([...POST_CLOSE_LIVE_EFFECT_TASKS],['paper-intraday-cache-clear','paper-active-postmarket'])
   const scopes=[
-    {liveEffectsAllowed:true,skipped:['artifact-auto-promotion','adapt','ga-shadow-daily']},
-    {liveEffectsAllowed:false,skipped:['artifact-auto-promotion','paper-intraday-cache-clear','adapt',
+    {liveEffectsAllowed:true,skipped:['adapt','ga-shadow-daily']},
+    {liveEffectsAllowed:false,skipped:['paper-intraday-cache-clear','adapt',
       'paper-active-postmarket','ga-shadow-daily']},
   ]
   for(const scope of scopes){
@@ -157,7 +163,7 @@ test('LIVE-AUTH-B: the post-close window runs only the two live-effect tasks; pr
     assert.ok(!fetched.some(url=>url.includes('auto_promote')),fetched.join(','))
     const promotion=await f.env.KV.get(`scheduler:run:artifact-auto-promotion:${date}`,'json')
     assert.equal(promotion.status,'skipped')
-    assert.match(promotion.summary,/^disabled_by_design:r33_monthly_promotion_owner; artifact-auto-promotion does not run/)
+    assert.match(promotion.summary,/^disabled_by_design:r33_auto_promotion; artifact-auto-promotion does not run/)
     assert.doesNotMatch(promotion.summary,/live-canonical only/,'must not read as a should-have-run skip')
     const adapt=await f.env.KV.get(`scheduler:run:adapt:${date}`,'json')
     assert.match(adapt.summary,/adapt is live-canonical only/,'other historical skips keep their attention summary')

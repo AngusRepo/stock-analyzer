@@ -5,6 +5,7 @@ import {
   LINUCB_RETIRED_DESIGN_DISABLED,
   META_LEARNING_RETIRED_DESIGN_DISABLED,
   OBSIDIAN_RETIRED_DESIGN_DISABLED,
+  R33_AUTO_PROMOTION_DESIGN_DISABLED,
   R33_MONTHLY_PROMOTION_DESIGN_DISABLED,
   isDesignDisabledSummary,
 } from './designDisabledSteps'
@@ -58,6 +59,14 @@ test('Meta-learning shadow retired (Wei 12/13, board#656): the skip receipt is d
   assert.equal(isDesignDisabledSummary(`note=${META_LEARNING_RETIRED_DESIGN_DISABLED}`), false, 'a mention is not the receipt')
   assert.equal(schedulerSkipAttentionReason({ task: 'meta-learning-shadow', status: 'skipped', summary: retired } as any), null)
   assert.match(String(schedulerSummaryZh('meta-learning-shadow', retired)), /元學習影子已退役/)
+})
+
+test('Legacy nightly artifact-auto-promotion disabled (Wei 12/05 #8, board#842): skip receipt is design-disabled, not an attention skip', () => {
+  const retired = `${R33_AUTO_PROMOTION_DESIGN_DISABLED}; artifact-auto-promotion does not run in the post-close chain`
+    + '; run_date=2026-12-21 run_scope=live_canonical'
+  assert.equal(isDesignDisabledSummary(retired), true)
+  assert.equal(isDesignDisabledSummary(`note=${R33_AUTO_PROMOTION_DESIGN_DISABLED}`), false, 'a mention is not the receipt')
+  assert.equal(schedulerSkipAttentionReason({ task: 'artifact-auto-promotion', status: 'skipped', summary: retired } as any), null)
 })
 
 const cachedBeforePolicy = {

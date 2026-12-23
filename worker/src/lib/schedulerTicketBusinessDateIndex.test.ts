@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
 import { loadLatestSchedulerRootTicket, loadLatestSchedulerRootTickets, loadSchedulerExecutionTickets } from './schedulerExecutionTickets'
 import { toSingleLineExecSql } from './sqliteTestHarness.testSupport'
+import { createWorkerdBindings, type WorkerdBindings } from './workerdD1.testSupport'
 
 // ops 0028: the 7-day scheduler status reads seek the business_date index instead of scanning the
 // ticket table, and the existing job/status index reads keep their plans. Rows are Miniflare D1 meta.rows_read.
@@ -40,15 +40,15 @@ SELECT id, 'd-' || id, id, 'job-' || k, 'task-' || k, business_date, 'r-' || id,
 FROM ids ORDER BY d, k`
 
 async function ticketDb(withIndex: boolean) {
-  const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok") } }', d1Databases: ['OPS_DB'] })
+  const wb = createWorkerdBindings({ d1Databases: ['OPS_DB'] })
   try {
-    const db = await mf.getD1Database('OPS_DB')
+    const db = wb.getD1('OPS_DB')
     const ddl = toSingleLineExecSql(opsSchema(withIndex))
     if (ddl) await db.exec(`${ddl};`)
     await db.prepare(FIXTURE_ROWS).bind(DAYS, PER_DAY, day(0)).run()
-    return { mf, db }
+    return { wb, db }
   } catch (error) {
-    await mf.dispose()
+    await wb.dispose()
     throw error
   }
 }
@@ -74,7 +74,7 @@ const WEEK_IN = WEEK.map(() => '?').join(', ')
 test('ops 0028: 7-day scheduler status reads seek the business_date index', async () => {
   // Every fixture opened is disposed, even when a later one fails to build: a live Miniflare keeps the file
   // running until the node:test timeout.
-  const open: Array<{ mf: Miniflare }> = []
+  const open: Array<{ wb: WorkerdBindings }> = []
   const fixture = async (withIndex: boolean) => { const made = await ticketDb(withIndex); open.push(made); return made }
   try {
     const before = await fixture(false)
@@ -105,12 +105,12 @@ test('ops 0028: 7-day scheduler status reads seek the business_date index', asyn
     const rootsPlan = await plan(after.db, `SELECT scheduler_job_id FROM scheduler_execution_tickets_v1 tickets WHERE scheduler_job_id IS NOT NULL AND business_date IN (${WEEK_IN})`, ...WEEK)
     assert.match(rootsPlan, /SEARCH tickets USING INDEX idx_scheduler_execution_tickets_business_date \(business_date=\?\)/)
   } finally {
-    for (const { mf } of open) await mf.dispose()
+    for (const { wb } of open) await wb.dispose()
   }
 })
 
 test('ops 0028: job and status index reads keep their plans', async () => {
-  const { mf, db } = await ticketDb(true)
+  const { wb, db } = await ticketDb(true)
   try {
     assert.match(await plan(db, `SELECT * FROM scheduler_execution_tickets_v1 WHERE scheduler_job_id=? AND business_date=? AND ticket_kind='physical_root' ORDER BY updated_at DESC, ticket_id DESC LIMIT 1`, 'job-1', WEEK[0]),
       /USING INDEX idx_scheduler_execution_tickets_job_date \(scheduler_job_id=\? AND business_date=\?\)/)
@@ -119,6 +119,6 @@ test('ops 0028: job and status index reads keep their plans', async () => {
     const root = await loadLatestSchedulerRootTicket(db, { schedulerJobId: 'job-1', businessDate: WEEK[0] })
     assert.equal(root?.ticket_id, `t-${WEEK[0]}-1`)
   } finally {
-    await mf.dispose()
+    await wb.dispose()
   }
 })

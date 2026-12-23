@@ -71,14 +71,16 @@ def test_orderbook_payload_reports_waiting_callback_when_subscription_has_no_dep
     assert payload["bidask_event_count"] == 0
 
 
-def test_orderbook_payload_returns_fresh_depth_with_callback_telemetry():
+def test_orderbook_payload_returns_fresh_depth_with_callback_telemetry(monkeypatch):
     proxy = _load_proxy_main()
     proxy.api = object()
     proxy.connected = True
     proxy._quote_session_up = True
     symbol = "2330"
     proxy.bidask_subscribed.add(symbol)
-    now = datetime.now(proxy.TW_TZ).isoformat()
+    fixed_now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
+    now = fixed_now.isoformat()
     proxy.last_bidasks[symbol] = {
         "symbol": symbol,
         "bid_prices": [100.0, 99.9],
@@ -101,14 +103,16 @@ def test_orderbook_payload_returns_fresh_depth_with_callback_telemetry():
     assert payload["bidask_event_count"] == 3
 
 
-def test_orderbook_payload_rejects_one_sided_depth():
+def test_orderbook_payload_rejects_one_sided_depth(monkeypatch):
     proxy = _load_proxy_main()
     proxy.api = object()
     proxy.connected = True
     proxy._quote_session_up = True
     symbol = "2330"
     proxy.bidask_subscribed.add(symbol)
-    now = datetime.now(proxy.TW_TZ).isoformat()
+    fixed_now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
+    now = fixed_now.isoformat()
     proxy.last_bidasks[symbol] = {
         "symbol": symbol,
         "bid_prices": [100.0],
@@ -197,14 +201,16 @@ def test_subscribe_symbol_defers_sdk_call_outside_market_hours(monkeypatch):
     assert proxy.subscribe_symbol("0050") is False
 
 
-def test_odd_lot_orderbook_uses_dedicated_stream_cache():
+def test_odd_lot_orderbook_uses_dedicated_stream_cache(monkeypatch):
     proxy = _load_proxy_main()
     proxy.api = object()
     proxy.connected = True
     proxy._quote_session_up = True
     symbol = "2441"
     proxy.odd_bidask_subscribed.add(symbol)
-    now = datetime.now(proxy.TW_TZ).isoformat()
+    fixed_now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
+    now = fixed_now.isoformat()
     proxy.last_bidasks[symbol] = {
         "bid_prices": [143.0],
         "bid_volumes": [2],
@@ -332,7 +338,8 @@ def test_stale_complete_orderbook_does_not_restart_subscription(monkeypatch):
 
 def test_live_stream_keeps_unchanged_book_without_resubscribe(monkeypatch):
     proxy = _load_proxy_main()
-    now = datetime.now(proxy.TW_TZ)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
     old = (now - proxy.timedelta(seconds=20)).isoformat()
     proxy.connected = True
     proxy._quote_session_up = True
@@ -373,7 +380,9 @@ def test_live_stream_keeps_unchanged_book_without_resubscribe(monkeypatch):
 
 def test_stale_stream_does_not_confirm_unchanged_book(monkeypatch):
     proxy = _load_proxy_main()
-    old = (datetime.now(proxy.TW_TZ) - proxy.timedelta(seconds=20)).isoformat()
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
+    old = (now - proxy.timedelta(seconds=20)).isoformat()
     proxy.connected = True
     proxy._quote_session_up = True
     proxy._session_epoch = 7
@@ -401,7 +410,8 @@ def test_hour_old_static_book_is_rejected(monkeypatch):
     proxy._quote_session_up = True
     symbol = "4123"
     proxy.bidask_subscribed.add(symbol)
-    now = datetime.now(proxy.TW_TZ)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
     source_time = (now - proxy.timedelta(hours=1)).isoformat()
     confirmed_at = now.isoformat()
     proxy.last_bidasks[symbol] = {
@@ -422,6 +432,45 @@ def test_hour_old_static_book_is_rejected(monkeypatch):
     assert status_code == 503
     assert payload["source_time"] == source_time
     assert payload["confirmation_mode"] == "stream_heartbeat_stale"
+
+
+def test_previous_day_book_is_stale_symbol_event(monkeypatch):
+    proxy = _load_proxy_main()
+    proxy.api = object()
+    proxy.connected = True
+    proxy._quote_session_up = True
+    proxy._session_epoch = 7
+    symbol = "4123"
+    proxy.bidask_subscribed.add(symbol)
+    now = datetime(2026, 12, 8, 0, 30, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
+    source_time = (now - proxy.timedelta(hours=1)).isoformat()
+    confirmed_at = now.isoformat()
+    proxy.last_bidasks[symbol] = {
+        "symbol": symbol,
+        "bid_prices": [38.0],
+        "bid_volumes": [10],
+        "ask_prices": [38.1],
+        "ask_volumes": [10],
+        "price": 38.05,
+        "timestamp": source_time,
+        "updated_at": confirmed_at,
+        "confirmed_at": confirmed_at,
+        "session_epoch": 7,
+    }
+    proxy.last_ticks["0050"] = {
+        "price": 100,
+        "timestamp": confirmed_at,
+        "updated_at": confirmed_at,
+        "session_epoch": 7,
+    }
+
+    status_code, payload = proxy._orderbook_payload(symbol, refresh=False)
+
+    assert status_code == 503
+    assert payload["status"] == "stale_depth"
+    assert payload["source_time"] == source_time
+    assert payload["confirmation_mode"] == "stale_symbol_event"
 
 
 def test_live_quote_session_confirms_unchanged_book_in_same_session(monkeypatch):
@@ -588,7 +637,8 @@ def test_watchdog_does_not_recover_unchanged_book_at_execution_freshness_boundar
     proxy.connected = True
     proxy._quote_session_up = True
     symbol = "4123"
-    now = datetime.now(proxy.TW_TZ)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
     thirty_seconds_ago = (now - proxy.timedelta(seconds=30)).isoformat()
     proxy.watched_orderbook_symbols[symbol] = time.time() + 60
     proxy.last_bidasks[symbol] = {
@@ -616,7 +666,8 @@ def test_watchdog_uses_market_callbacks_when_bidask_is_unchanged(monkeypatch):
     proxy.connected = True
     proxy._quote_session_up = True
     proxy._session_epoch = 7
-    now = datetime.now(proxy.TW_TZ)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
     old = (now - proxy.timedelta(minutes=4)).isoformat()
     proxy.watched_orderbook_symbols["3004"] = time.time() + 60
     proxy.bidask_subscribed.add("3004")
@@ -691,7 +742,7 @@ def test_confirmation_resets_backoff_without_dropping_singleflight_state():
         "next_attempt_at": time.time() + 120,
         "inflight": True,
     }
-    confirmed_at = datetime.now(proxy.TW_TZ).isoformat()
+    confirmed_at = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ).isoformat()
 
     proxy._confirm_orderbook_recovery("4123", {
         "bid_prices": [38.0],
@@ -708,7 +759,9 @@ def test_confirmation_resets_backoff_without_dropping_singleflight_state():
 
 def test_execution_snapshot_reads_fresh_tick_cache_without_sdk_call(monkeypatch):
     proxy = _load_proxy_main()
-    now = datetime.now(proxy.TW_TZ).isoformat()
+    fixed_now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
+    now = fixed_now.isoformat()
     proxy.connected = True
     proxy._process_poisoned = False
     proxy.last_trade_ticks["2330"] = {
@@ -785,7 +838,9 @@ def test_streaming_bar_accumulator_returns_completed_minutes_only(monkeypatch):
 
 def test_market_risk_reads_streaming_proxy_tick_without_sdk(monkeypatch):
     proxy = _load_proxy_main()
-    now = datetime.now(proxy.TW_TZ).isoformat()
+    fixed_now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
+    monkeypatch.setattr(proxy, "get_tw_now", lambda: fixed_now)
+    now = fixed_now.isoformat()
     proxy.connected = True
     proxy._process_poisoned = False
     proxy.last_trade_ticks["0050"] = {
@@ -838,7 +893,7 @@ def test_tick_normalization_accepts_current_tickstkv1_without_bid_ask_fields():
 def test_display_quotes_uses_90_second_source_time_without_sdk_or_subscription(monkeypatch):
     from datetime import timedelta
     proxy = _load_proxy_main()
-    now = datetime.now(proxy.TW_TZ)
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=proxy.TW_TZ)
     monkeypatch.setattr(proxy, "get_tw_now", lambda: now)
     monkeypatch.setattr(proxy, "verify_token", lambda token: None)
     proxy.connected = True

@@ -2,7 +2,7 @@ import { sameHmmLineage } from './hmmLifecycle'
 import { requestL4Replan } from './l4Replan'
 import { l4HasTargetBuyGap, assertL4PlanCurrentPolicy, planIdFromAllocation, readL4PortfolioPlan } from './l4PortfolioPlan'
 import { getPrevTradingDay } from './paperMarketData'
-import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow, privateL4ResearchAllowed } from './paperExecutionScope'
 import { prewarmOddLotOrderbooks } from './paperIntradayData'
 import { brokerQuoteWindow } from './twMarketSession'
 import { sendDiscordNotification } from './notify'
@@ -31,7 +31,7 @@ import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTyp
 import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
 import { recordPendingBuyPaperAttribution } from './paperActiveAttributionWiring'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
-import { loadTradingRestrictionBuckets } from './tradingRestrictions'
+import { loadTradingRestrictionBuckets, refreshPremarketTpexDisposition } from './tradingRestrictions'
 import { readScoreV2Snapshot, serializeScoreV2Snapshot } from './scoreV2Taxonomy'
 import {
   batchLoadOhlcvTradePlanLevels,
@@ -332,6 +332,11 @@ async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string)
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
 }> {
+  // board#802 (v1.3 R1, CR F4): live premarket TPEX disposition refresh (fail-open + warning event on failure).
+  // Skip the live external TPEX HTTP fetch inside sealed private-research replay (no look-ahead / offline preopen).
+  if (!privateL4ResearchAllowed(env.KV)) {
+    await refreshPremarketTpexDisposition(env, tradeDate).catch(() => {})
+  }
   try {
     const policy = await loadTradingRestrictionBuckets(env, tradeDate, { refreshOfficialIfStale: false })
     return {
@@ -602,14 +607,16 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       { onOrBeforeDate: sourceRecoDate, rowsPerSymbol: 1 },
     )
     const marketPriceBySymbol = new Map(marketPriceRows.map((row) => [row.symbol, row]))
-    const actualL4Account=activeL4Plan ? await (await import('./l4AccountContext')).captureL4AccountContext(env,sourceRecoDate) : null
+    // board#802 (S2): morning pending-buy setup only reads account valuation/holdings; skip EOD unfillable feedback.
+    const actualL4Account=activeL4Plan ? await (await import('./l4AccountContext')).captureL4AccountContext(env,sourceRecoDate,{includeUnfillableFeedback:false}) : null
     if (actualL4Account && !actualL4Account.complete) throw new Error('l4_morning_account_incomplete')
+    const minPositionValue = cfg.position.minPositionValue ?? 30_000
     const targetBuyGap = (row: BuyRecommendationRow) => {
       if (!activeL4Plan || !actualL4Account) return true
       const held=actualL4Account.holdings.find(position=>position.symbol===row.symbol)
       const price=held?.price ?? Number(marketPriceBySymbol.get(row.symbol)?.close)
       return Number.isFinite(price) && price>0 && l4HasTargetBuyGap(activeL4Plan,row.symbol,
-        {nav:actualL4Account.nav,shares:held?.shares ?? 0,price})
+        {nav:actualL4Account.nav,shares:held?.shares ?? 0,price,minPositionValue})
     }
     if (l4PolicyV2) {
       const nonExecutable = (coreRecommendationRows ?? [])

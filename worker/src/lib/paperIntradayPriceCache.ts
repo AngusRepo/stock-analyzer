@@ -1,8 +1,9 @@
-import { quoteBelongsToSession } from './paperValuationDate'
+import { quoteBelongsToSession, quoteSessionDate } from './paperValuationDate'
 import { paperExecutionNow, paperExecutionDate, paperAccountId } from './paperExecutionScope'
 import type { Bindings } from '../types'
+import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperDomainDatabase } from './paperDomainDatabase'
-import { batchGetIntradayOHLC } from './paperIntradayData'
+import { batchGetIntradayOHLC, type YahooFetchOptions, type YahooQuoteFailure } from './paperIntradayData'
 import { brokerQuoteWindow } from './twMarketSession'
 
 export const INTRADAY_PRICE_PREFIX = 'intraday:price:'
@@ -32,6 +33,12 @@ export type IntradayPriceSnapshot = {
   as_of: string
 }
 
+export type PostClosePriceFailure = {
+  reason: string
+  yahoo_symbol?: string
+  status?: number
+}
+
 export type PostClosePriceRefreshResult = {
   tradeDate: string
   requested: number
@@ -40,6 +47,7 @@ export type PostClosePriceRefreshResult = {
   prices: Map<string, PostClosePriceSnapshot>
   /** O04: quotes that came back with a price but do not belong to tradeDate; never used as marks. */
   rejected: Map<string, { price: number; source: string; quote_time: string | null }>
+  failures: Map<string, PostClosePriceFailure>
   summary: string
 }
 
@@ -66,11 +74,15 @@ function parsePostCloseSnapshot(raw: unknown): PostClosePriceSnapshot | null {
     const price = finitePositive(parsed.price)
     const tradeDate = String(parsed.trade_date ?? '').slice(0, 10)
     if (!symbol || price == null || !/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) return null
+    const quoteTime = typeof parsed.quote_time === 'string' && parsed.quote_time.trim()
+      ? parsed.quote_time.trim()
+      : undefined
     return {
       symbol,
       price,
       source: String(parsed.source ?? 'post_close_quote'),
       trade_date: tradeDate,
+      ...(quoteTime ? { quote_time: quoteTime } : {}),
       updated_at: String(parsed.updated_at ?? ''),
     }
   } catch {
@@ -168,9 +180,39 @@ export async function getPostClosePriceMap(
   return out
 }
 
+const SYMBOL_MARKET_CHUNK_SIZE = 36
+
+async function loadSymbolMarkets(
+  env: Pick<Bindings, 'DB'> & Partial<Bindings>,
+  symbols: readonly string[],
+): Promise<Map<string, string>> {
+  const markets = new Map<string, string>()
+  if (!symbols.length) return markets
+  try {
+    const coreDb = databaseForDataDomain(env, 'core')
+    for (let offset = 0; offset < symbols.length; offset += SYMBOL_MARKET_CHUNK_SIZE) {
+      const chunk = symbols.slice(offset, offset + SYMBOL_MARKET_CHUNK_SIZE)
+      const marks = chunk.map(() => '?').join(',')
+      const { results } = await coreDb.prepare(`
+        SELECT symbol, COALESCE(listing_market, market) AS market
+          FROM stocks
+         WHERE symbol IN (${marks})
+      `).bind(...chunk).all<{ symbol: string; market: string | null }>()
+      for (const row of results ?? []) {
+        const symbol = String(row.symbol ?? '').trim()
+        const market = String(row.market ?? '').trim().toUpperCase()
+        if (symbol && market) markets.set(symbol, market)
+      }
+    }
+  } catch (error) {
+    console.warn(`[Price] failed to load stock listing_market from core-db; falling back to .TW->.TWO on 404: ${error}`)
+  }
+  return markets
+}
+
 export async function refreshOpenPositionPostClosePriceCache(
-  env: Pick<Bindings, 'DB' | 'KV' | 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN'>,
-  options: { tradeDate?: string; additionalSymbols?: string[] } = {},
+  env: Pick<Bindings, 'DB' | 'KV' | 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN'> & Partial<Bindings>,
+  options: { tradeDate?: string; additionalSymbols?: string[]; yahooOptions?: YahooFetchOptions } = {},
 ): Promise<PostClosePriceRefreshResult> {
   const tradeDate = options.tradeDate ?? twToday()
   const { results } = await paperDomainDatabase(env).prepare(
@@ -186,14 +228,20 @@ export async function refreshOpenPositionPostClosePriceCache(
       failed: 0,
       prices: new Map(),
       rejected: new Map(),
+      failures: new Map(),
       summary: `post_close_price_cache_refreshed=0/0 date=${tradeDate}`,
     }
   }
 
   const brokerWindow = await brokerQuoteWindow(env.KV, tradeDate)
+  const symbolMarkets = await loadSymbolMarkets(env, symbols)
+  const yahooFailures = new Map<string, YahooQuoteFailure>()
   const quoteMap = await batchGetIntradayOHLC(symbols, {
     SHIOAJI_PROXY_URL: brokerWindow.open ? env.SHIOAJI_PROXY_URL : undefined,
     PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
+    symbolMarkets,
+    onYahooQuoteFailure: (failure) => { yahooFailures.set(failure.symbol, failure) },
+    yahooOptions: options.yahooOptions,
   })
   const updatedAt = paperExecutionDate().toISOString()
   const rejected = new Map<string, { price: number; source: string; quote_time: string | null }>()
@@ -221,13 +269,44 @@ export async function refreshOpenPositionPostClosePriceCache(
     .filter((snapshot): snapshot is PostClosePriceSnapshot => Boolean(snapshot))
   const writes = await Promise.allSettled(snapshots.map((snapshot) => putPostClosePrice(env.KV, snapshot)))
   const prices = new Map<string, PostClosePriceSnapshot>()
+  const kvWriteFailed = new Set<string>()
   let refreshed = 0
   for (let i = 0; i < snapshots.length; i += 1) {
-    if (writes[i]?.status !== 'fulfilled') continue
+    if (writes[i]?.status !== 'fulfilled') {
+      kvWriteFailed.add(snapshots[i].symbol)
+      continue
+    }
     refreshed += 1
     prices.set(snapshots[i].symbol, snapshots[i])
   }
+  const failures = new Map<string, PostClosePriceFailure>()
+  for (const symbol of symbols) {
+    if (prices.has(symbol)) continue
+    const refused = rejected.get(symbol)
+    if (refused) {
+      failures.set(symbol, { reason: quoteSessionDate(refused.quote_time) ? 'stale_quote' : 'undated_quote' })
+      continue
+    }
+    const yahooFailure = yahooFailures.get(symbol)
+    if (yahooFailure) {
+      failures.set(symbol, {
+        reason: yahooFailure.reason,
+        yahoo_symbol: yahooFailure.yahooSymbol,
+        ...(yahooFailure.status != null ? { status: yahooFailure.status } : {}),
+      })
+      continue
+    }
+    if (kvWriteFailed.has(symbol)) {
+      failures.set(symbol, { reason: 'kv_write_failed' })
+      continue
+    }
+    failures.set(symbol, { reason: 'missing_quote' })
+  }
   const failed = symbols.length - refreshed
+  const failedSummary = [...failures.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([symbol, detail]) => `${symbol}:${detail.reason}`)
+    .join(',')
   const sourceCounts = [...prices.values()].reduce<Record<string, number>>((acc, snapshot) => {
     acc[snapshot.source] = (acc[snapshot.source] ?? 0) + 1
     return acc
@@ -243,7 +322,8 @@ export async function refreshOpenPositionPostClosePriceCache(
     failed,
     prices,
     rejected,
-    summary: `post_close_price_cache_refreshed=${refreshed}/${symbols.length} date=${tradeDate}${failed ? ` failed=${failed}` : ''}${sourceSummary ? ` sources=${sourceSummary}` : ''} broker_quote=${brokerQuoteToken}`,
+    failures,
+    summary: `post_close_price_cache_refreshed=${refreshed}/${symbols.length} date=${tradeDate}${failed ? ` failed=${failed}` : ''}${failedSummary ? ` failures=${failedSummary}` : ''}${sourceSummary ? ` sources=${sourceSummary}` : ''} broker_quote=${brokerQuoteToken}`,
   }
 }
 

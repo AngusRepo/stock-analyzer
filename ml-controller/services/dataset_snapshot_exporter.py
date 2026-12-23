@@ -826,6 +826,129 @@ def _ensemble_signal_read(chunk_days: int) -> tuple[str, tuple[str, ...]]:
     return ENSEMBLE_SIGNALS_SQL, ("start", "end")
 
 
+_ENSEMBLE_SIGNAL_COLUMNS: tuple[str, ...] = (
+    "stock_id",
+    "generated_at",
+    "prediction_date",
+    "trade_signal",
+    "direction_accuracy",
+    "entry_price",
+    "stop_loss",
+    "target1",
+    "target2",
+    "forecast_data",
+)
+_ENSEMBLE_SIGNAL_ALL_COLUMNS: tuple[str, ...] = ("id", *_ENSEMBLE_SIGNAL_COLUMNS)
+
+# Explicit Polars schema aligned with `predictions` DDL (worker/domain-schemas/learning.sql)
+# for the 11 columns selected by ENSEMBLE_SIGNALS_SQL / ENSEMBLE_SIGNALS_DAY_SQL.
+_ENSEMBLE_SIGNAL_DEFAULT_SCHEMA: dict[str, pl.DataType] = {
+    "id": pl.Int64,
+    "stock_id": pl.Int64,
+    "generated_at": pl.Utf8,
+    "prediction_date": pl.Utf8,
+    "trade_signal": pl.Utf8,
+    "direction_accuracy": pl.Float64,
+    "entry_price": pl.Float64,
+    "stop_loss": pl.Float64,
+    "target1": pl.Float64,
+    "target2": pl.Float64,
+    "forecast_data": pl.Utf8,
+}
+
+# Batch size for streaming archived ensemble prediction rows into Polars frames
+# without materializing a full Python list[dict] in memory (Card #823 S-1).
+_ENSEMBLE_SIGNAL_COLD_BATCH_ROWS = 10_000
+
+
+def _resolve_ensemble_signals_schema(hot_signals: pl.DataFrame) -> dict[str, pl.DataType]:
+    """Resolve the explicit Polars schema for batched cold ensemble signal frames.
+
+    Preserves each non-Null dtype from hot_signals (widening Int64 to Float64 on REAL
+    columns so fractional cold values are never truncated), and falls back to
+    _ENSEMBLE_SIGNAL_DEFAULT_SCHEMA when hot_signals is empty or a hot column is Null/missing.
+    """
+    if hot_signals.is_empty():
+        return dict(_ENSEMBLE_SIGNAL_DEFAULT_SCHEMA)
+    resolved: dict[str, pl.DataType] = {}
+    hot_schema = hot_signals.schema
+    for col in _ENSEMBLE_SIGNAL_ALL_COLUMNS:
+        default_dtype = _ENSEMBLE_SIGNAL_DEFAULT_SCHEMA[col]
+        hot_dtype = hot_schema.get(col)
+        if hot_dtype is None or hot_dtype == pl.Null:
+            resolved[col] = default_dtype
+        elif default_dtype == pl.Float64 and hot_dtype == pl.Int64:
+            resolved[col] = pl.Float64
+        else:
+            resolved[col] = hot_dtype
+    return resolved
+
+
+def _align_signals_frame_to_schema(
+    frame: pl.DataFrame,
+    schema: dict[str, pl.DataType],
+) -> pl.DataFrame:
+    """Align a signals DataFrame's column order and dtypes to the resolved explicit schema."""
+    if list(frame.columns) == list(schema.keys()) and all(
+        frame.schema[col] == dtype for col, dtype in schema.items()
+    ):
+        return frame
+    exprs = []
+    for col, dtype in schema.items():
+        if col in frame.columns:
+            exprs.append(pl.col(col).cast(dtype) if frame.schema[col] != dtype else pl.col(col))
+        else:
+            exprs.append(pl.lit(None, dtype=dtype).alias(col))
+    return frame.select(exprs)
+
+
+def _build_signals_cold_batch_frame(
+    batch_columns: dict[str, list[Any]],
+    schema: dict[str, pl.DataType] | None,
+) -> pl.DataFrame:
+    """Build one cold-archive ensemble signal Polars frame using an explicit schema."""
+    return pl.DataFrame(batch_columns, schema=schema)
+
+
+def _merge_archived_ensemble_signals(
+    hot_signals: pl.DataFrame,
+    cold_rows: Any,
+    *,
+    batch_rows: int | None = None,
+) -> pl.DataFrame:
+    """Stream archived ensemble rows in batches with an explicit schema; never retain list[dict]."""
+    limit = max(1, int(_ENSEMBLE_SIGNAL_COLD_BATCH_ROWS if batch_rows is None else batch_rows))
+    schema = _resolve_ensemble_signals_schema(hot_signals)
+    frames: list[pl.DataFrame] = []
+    buf: dict[str, list[Any]] = {col: [] for col in _ENSEMBLE_SIGNAL_ALL_COLUMNS}
+    buffered = 0
+    has_cold = False
+
+    for row in cold_rows:
+        has_cold = True
+        for col in _ENSEMBLE_SIGNAL_ALL_COLUMNS:
+            buf[col].append(row.get(col))
+        buffered += 1
+        if buffered >= limit:
+            frames.append(_build_signals_cold_batch_frame(buf, schema))
+            buf = {col: [] for col in _ENSEMBLE_SIGNAL_ALL_COLUMNS}
+            buffered = 0
+
+    if buffered > 0:
+        frames.append(_build_signals_cold_batch_frame(buf, schema))
+    del buf
+
+    if not has_cold:
+        return hot_signals
+    if not hot_signals.is_empty():
+        frames.append(_align_signals_frame_to_schema(hot_signals, schema))
+    if len(frames) == 1:
+        return frames[0]
+    merged = pl.concat(frames, how="vertical", rechunk=False)
+    del frames
+    return merged
+
+
 def export_backtest_dataset_snapshot(req: DatasetSnapshotExportRequest) -> dict[str, Any]:
     """Export D1 research data into a GCS compute snapshot and D1 manifest."""
     history_frame = None
@@ -1026,19 +1149,14 @@ def export_backtest_dataset_snapshot(req: DatasetSnapshotExportRequest) -> dict[
                 query_workers=_snapshot_learning_query_workers(),
             )
             from services.retention_history import archived_predictions
-            columns = ["stock_id", "generated_at", "prediction_date", "trade_signal",
-                       "direction_accuracy", "entry_price", "stop_loss", "target1", "target2", "forecast_data"]
+            columns = list(_ENSEMBLE_SIGNAL_COLUMNS)
             hot_ids = signals.get_column("id").to_list() if "id" in signals.columns else []
-            cold = [{key: row.get(key) for key in ["id", *columns]} for row in archived_predictions(
-                req.start_date, req.end_date, model_name="ensemble", hot_ids=hot_ids)]
+            cold_rows = archived_predictions(
+                req.start_date, req.end_date, model_name="ensemble", hot_ids=hot_ids
+            )
             del hot_ids
-            if cold:
-                frames = [frame for frame in (signals, _frame(cold)) if not frame.is_empty()]
-                del cold
-                signals = pl.concat(frames, how="diagonal_relaxed")
-                del frames
-            else:
-                del cold
+            signals = _merge_archived_ensemble_signals(signals, cold_rows)
+            del cold_rows
             if signals.is_empty():
                 raise RuntimeError("dataset_export_no_ensemble_signals")
             signals = signals.sort(["stock_id", "generated_at", "id"]).select(columns)

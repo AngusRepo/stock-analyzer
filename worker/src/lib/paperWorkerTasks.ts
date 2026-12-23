@@ -5,8 +5,8 @@ import { formatDailySummary, sendDiscordNotification } from './notify'
 import { recordSellSettlement, getPrevTradingDay } from './paperMarketData'
 import { batchGetClosingMarksByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
 import { batchGetIntradayPrices, type IntradayOHLC } from './paperIntradayData'
-import { refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
-import { sessionMarkDateIssues } from './paperValuationDate'
+import { getPostClosePriceMap, refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
+import { quoteBelongsToSession, sessionMarkDateIssues } from './paperValuationDate'
 import { calcCommission, calcTax, resolveFillSlippageTicks, resolveMarketSellFill } from './paperTradeMath'
 import { buildSellOrderNote } from './paperOrderAccounting'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
@@ -32,6 +32,19 @@ function snapshotDate(raw?: string): string {
 }
 
 const YAHOO_POST_CLOSE_SOURCE = 'post_close_yahoo'
+const TW_MARKET_CLOSE_SUFFIX = 'T13:30:00+08:00'
+
+function quoteIsAtOrAfterMarketClose(quoteTime: unknown, session: string): boolean {
+  if (!quoteBelongsToSession(quoteTime, session)) return false
+  if (typeof quoteTime !== 'string') return false
+  const trimmed = quoteTime.trim()
+  if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(trimmed)) return false
+  const isoLike = trimmed.replace(' ', 'T')
+  const zoned = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(isoLike) ? isoLike : `${isoLike}+08:00`
+  const quoteMs = Date.parse(zoned)
+  const closeMs = Date.parse(`${session}${TW_MARKET_CLOSE_SUFFIX}`)
+  return Number.isFinite(quoteMs) && Number.isFinite(closeMs) && quoteMs >= closeMs
+}
 
 export async function runDailySnapshot(env: Bindings, options: DailySnapshotOptions = {}) {
   console.log('[Snapshot] Starting...')
@@ -65,6 +78,38 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
     finalPriceMap.set(symbol, snapshot.price)
     markQuotes.set(symbol, snapshot)
   }
+  // 14:20 fallback: if fresh post-close fetch missed a symbol and exact close is not yet in
+  // stock_prices, reuse same-session cached postclose:price:<symbol> (e.g. written at 13:40)
+  // only when its trade_date and quote_time both belong to valuationSession AND quote_time is
+  // at or after Taiwan market close (13:30:00+08:00), so pre-close intraday prices are never
+  // promoted into verified snapshots or L4 account rewards.
+  const quoteFailures = new Map<string, Record<string, unknown>>(
+    [...postCloseRefresh.failures.entries()].map(([symbol, failure]) => [symbol, { ...failure }]),
+  )
+  const missingAfterRefresh = finalSymbols.filter((symbol: string) => !finalPriceMap.has(symbol))
+  if (missingAfterRefresh.length > 0) {
+    const cachedPostClose = await getPostClosePriceMap(env.KV, missingAfterRefresh, valuationSession)
+    for (const [symbol, snapshot] of cachedPostClose) {
+      if (finalPriceMap.has(symbol)) continue
+      if (snapshot.trade_date !== valuationSession) continue
+      if (!quoteBelongsToSession(snapshot.quote_time, valuationSession)) continue
+      if (!quoteIsAtOrAfterMarketClose(snapshot.quote_time, valuationSession)) {
+        const priorFailure = quoteFailures.get(symbol)
+        quoteFailures.set(symbol, {
+          ...(priorFailure ?? {}),
+          reason: 'cache_before_close',
+          ...(typeof priorFailure?.reason === 'string' ? { refresh_reason: priorFailure.reason } : {}),
+          cache_quote_time: snapshot.quote_time ?? null,
+        })
+        continue
+      }
+      finalPriceMap.set(symbol, snapshot.price)
+      markQuotes.set(symbol, {
+        ...snapshot,
+        source: snapshot.source.endsWith('_cache') ? snapshot.source : `${snapshot.source}_cache`,
+      })
+    }
+  }
   const markEvidence = Object.fromEntries(finalSymbols.filter(s => finalPriceMap.has(s)).map(symbol => {
     const quote = markQuotes.get(symbol)
     // price_date comes from the row that supplied the price, never from the session we asked for.
@@ -88,7 +133,8 @@ export async function runDailySnapshot(env: Bindings, options: DailySnapshotOpti
         missing_symbols: markIssues.filter(issue => issue.issue === 'missing').map(issue => issue.symbol),
         positions: Object.fromEntries((finalPos ?? []).map((p: any) => [p.symbol, p.shares])),
         marks: Object.fromEntries(finalPriceMap), mark_evidence: markEvidence,
-        rejected_quotes: Object.fromEntries(postCloseRefresh.rejected) },
+        rejected_quotes: Object.fromEntries(postCloseRefresh.rejected),
+        quote_failures: Object.fromEntries(quoteFailures) },
       source: 'daily-snapshot',
     })
     if (dateMismatch.length) {

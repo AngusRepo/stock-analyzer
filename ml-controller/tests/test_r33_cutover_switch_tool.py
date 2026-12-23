@@ -683,12 +683,12 @@ def test_a_worker_sha_outside_this_history_is_not_the_same_worker_unit():
     assert tool._worker_unit_unchanged('0' * 40, 'HEAD') is False
 
 
-def test_a_pending_config_changes_file_must_be_named_or_declined():
+def test_a_pending_config_changes_file_must_be_named_or_declined(monkeypatch, tmp_path):
     from test_r33_switch import _changes, _live_shaped_inputs
     merged = _live_shaped_inputs()['merged_config']
-    named = ROOT / 'tools/r33_cutover_config_changes_20261207.json'
-    args = lambda **kw: Namespace(**{'config_changes': None, 'no_config_changes': False, **kw})
-    with pytest.raises(SystemExit, match='config_changes_pending:r33_cutover_config_changes_20261207.json'):
+    args = _changes_dir(monkeypatch, tmp_path, pending=_changes())
+    named = tmp_path / 'r33_cutover_config_changes_pending.json'
+    with pytest.raises(SystemExit, match='config_changes_pending:r33_cutover_config_changes_pending.json'):
         tool._config_changes(args(), merged)
     assert tool._config_changes(args(no_config_changes=True), merged) is None
     assert tool._config_changes(args(config_changes=named), merged) == _changes()
@@ -698,8 +698,22 @@ def test_a_pending_config_changes_file_must_be_named_or_declined():
     applied = r33_switch.apply_config_changes(merged, _changes())
     assert tool._config_changes(args(), applied) is None
     # A config with neither the knobs nor the guard is half applied: refused unless declined.
-    with pytest.raises(SystemExit, match=r'config_changes_pending:r33_cutover_config_changes_20261207.json\(partially_applied\)'):
+    with pytest.raises(SystemExit, match=r'config_changes_pending:r33_cutover_config_changes_pending.json\(partially_applied\)'):
         tool._config_changes(args(), _inputs()['merged_config'])
+
+
+def test_prepare_passes_without_no_config_changes_when_tools_dir_has_no_changes_file(prepare_world, monkeypatch):
+    from test_r33_switch import _live_shaped_inputs
+    real_dir = tool.REPO / 'tools'
+    assert list(real_dir.glob('r33_cutover_config_changes_*.json')) == []
+    assert (real_dir / 'archive/r33_cutover_config_changes_20261207.json').is_file()
+    monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', real_dir)
+    bare_args = Namespace(config_changes=None, no_config_changes=False)
+    assert tool._config_changes(bare_args, _inputs()['merged_config']) is None
+    assert tool._config_changes(bare_args, _live_shaped_inputs()['merged_config']) is None
+    # prepare without --no-config-changes clears _config_changes and proceeds to serving_table.
+    with pytest.raises(FileNotFoundError, match='no-table.json'):
+        tool.prepare(prepare_world.args)
 
 
 def _changes_dir(monkeypatch, tmp_path, **files):

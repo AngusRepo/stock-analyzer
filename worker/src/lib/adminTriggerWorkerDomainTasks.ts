@@ -30,6 +30,7 @@ const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
 const RESCORE_CRONS = new Set(Object.keys(RESCORE_SLOT_TASK_BY_CRON))
 const D1_HEAVY_MAINTENANCE_TASKS = new Set([
   'audit-json-retention', 'retention-archive-only', 'retention-hot-window-drain', 'artifact-reconcile',
+  'retention-cold-restamp-market-risk',
   'legacy-evidence-migration', 'legacy-strategy-evidence-migration',
   'legacy-hot-data-retirement', 'd1-evidence-scrub', 'r2-retention-sweep',
   'orphan-reachability-gc', 'weekly-cleanup',
@@ -1874,6 +1875,23 @@ export function buildAdminWorkerDomainTaskMap(
       })
       if (result.status === 'error') throw new Error(`retention hot window drain failed ${JSON.stringify(result)}`)
       return summarizeRetentionHotWindowDrain(result)
+    },
+    // Manual, bounded rebuild of archived predictions chunks stamped with a later day's market risk.
+    // Dry run unless execute= carries the confirm phrase; resume with cursor=<next_cursor>.
+    'retention-cold-restamp-market-risk': async () => {
+      const {
+        RETENTION_COLD_RESTAMP_CONFIRM_PHRASE, runRetentionColdRestamp, summarizeRetentionColdRestamp,
+      } = await import('./retentionColdRestamp')
+      const execute = c.req.query('execute')
+      if (execute != null && execute !== RETENTION_COLD_RESTAMP_CONFIRM_PHRASE)
+        throw new Error('retention_cold_restamp_execute_confirm_mismatch')
+      const result = await runRetentionColdRestamp(c.env, {
+        execute: execute === RETENTION_COLD_RESTAMP_CONFIRM_PHRASE,
+        limit: parseBoundedPositiveInt(c.req.query('limit'), 10, 25),
+        cursor: c.req.query('cursor') || null,
+      })
+      if (result.status === 'error') throw new Error(`retention cold restamp failed ${summarizeRetentionColdRestamp(result)}`)
+      return summarizeRetentionColdRestamp(result)
     },
     'legacy-learning-deletion-readiness': async () => {
       const { inspectLegacyLearningDeletionReadiness } = await import('./learningTenYearRetentionReadiness')

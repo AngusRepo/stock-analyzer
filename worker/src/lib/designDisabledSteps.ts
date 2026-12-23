@@ -22,10 +22,14 @@ export const DAILY_REPORT_RETIRED_DESIGN_DISABLED = 'disabled_by_design:daily_re
  * 0 trading/selection consumers and block ml-service; code and meta_shadow_decisions history are retained. */
 export const META_LEARNING_RETIRED_DESIGN_DISABLED = 'disabled_by_design:meta_learning_retired'
 
+/** Legacy nightly artifact-auto-promotion disabled by design (Wei, 2026-12-05 #8, board#842): serving-pointer
+ * promotion belongs to R33 monthly auto-promotion; post-close always records a skip receipt without calling controller. */
+export const R33_AUTO_PROMOTION_DESIGN_DISABLED = 'disabled_by_design:r33_auto_promotion'
+
 /** A skip receipt for the step itself leads with the token; a summary that merely mentions it does not count. */
 export function isDesignDisabledSummary(summary?: string | null): boolean {
   const text = (summary ?? '').trimStart()
-  return text.startsWith(R33_MONTHLY_PROMOTION_DESIGN_DISABLED) || text.startsWith(LINUCB_RETIRED_DESIGN_DISABLED)
-    || text.startsWith(OBSIDIAN_RETIRED_DESIGN_DISABLED) || text.startsWith(DAILY_REPORT_RETIRED_DESIGN_DISABLED)
-    || text.startsWith(META_LEARNING_RETIRED_DESIGN_DISABLED)
+  return text.startsWith(R33_MONTHLY_PROMOTION_DESIGN_DISABLED) || text.startsWith(R33_AUTO_PROMOTION_DESIGN_DISABLED)
+    || text.startsWith(LINUCB_RETIRED_DESIGN_DISABLED) || text.startsWith(OBSIDIAN_RETIRED_DESIGN_DISABLED)
+    || text.startsWith(DAILY_REPORT_RETIRED_DESIGN_DISABLED) || text.startsWith(META_LEARNING_RETIRED_DESIGN_DISABLED)
 }

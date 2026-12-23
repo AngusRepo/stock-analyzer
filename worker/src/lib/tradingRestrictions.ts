@@ -1,5 +1,7 @@
 import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { listRecentTradingDays } from './l4UnfillableFeedback'
 import type { Bindings } from '../types'
 import {
   fetchTpexAttentionSnapshot,
@@ -25,11 +27,21 @@ export type TradingRestrictionSource =
   | 'stock_trading_restrictions'
   | 'kv_fallback'
 
+export const OFFICIAL_RESTRICTION_SOURCES: readonly OfficialRestrictionSource[] = Object.freeze([
+  'official.twse_punish',
+  'official.twse_notice',
+  'official.tpex_punish',
+  'official.tpex_notice',
+  'official.twse_halt',
+  'official.tpex_halt',
+])
+
 export interface TradingRestrictionSet {
   symbols: Set<string>
   sourceCounts: Record<string, number>
   freshness: {
     canonicalLatestSourceDate: string | null
+    canonicalLatestSourceDateBySource?: Record<string, string>
     officialCheckedAt: string | null
   }
   evidenceStatus: TradingRestrictionEvidenceStatus
@@ -178,7 +190,12 @@ async function loadCanonicalRestrictions(
   db: D1Database,
   tradeDate: string,
   evidenceMode: TradingRestrictionEvidenceMode,
-): Promise<RestrictionQueryResult<{ symbols: string[]; sourceCounts: Record<string, number>; latestSourceDate: string | null }>> {
+): Promise<RestrictionQueryResult<{
+  symbols: string[]
+  sourceCounts: Record<string, number>
+  latestSourceDate: string | null
+  latestSourceDateBySource: Record<string, string>
+}>> {
   try {
     const finlabCutoff = finlabTradingRestrictionCutoff(tradeDate)
     const { results } = evidenceMode === 'live_current'
@@ -197,17 +214,24 @@ async function loadCanonicalRestrictions(
     `).bind(tradeDate, tradeDate, finlabCutoff, tradeDate).all<{ symbol: string | null; source: string | null; latest_source_date: string | null }>()
     const counts: Record<string, number> = {}
     let latest: string | null = null
+    const latestBySource: Record<string, string> = {}
     const symbols: string[] = []
     for (const row of results ?? []) {
       const symbol = cleanSymbol(row.symbol)
       if (!symbol) continue
       symbols.push(symbol)
-      addSourceCount(counts, row.source || 'canonical_trading_restrictions')
-      if (row.latest_source_date && (!latest || row.latest_source_date > latest)) latest = row.latest_source_date
+      const src = row.source || 'canonical_trading_restrictions'
+      addSourceCount(counts, src)
+      if (row.latest_source_date) {
+        if (!latest || row.latest_source_date > latest) latest = row.latest_source_date
+        if (!latestBySource[src] || row.latest_source_date > latestBySource[src]) {
+          latestBySource[src] = row.latest_source_date
+        }
+      }
     }
-    return { value: { symbols, sourceCounts: counts, latestSourceDate: latest }, querySucceeded: true }
+    return { value: { symbols, sourceCounts: counts, latestSourceDate: latest, latestSourceDateBySource: latestBySource }, querySucceeded: true }
   } catch {
-    return { value: { symbols: [], sourceCounts: {}, latestSourceDate: null }, querySucceeded: false }
+    return { value: { symbols: [], sourceCounts: {}, latestSourceDate: null, latestSourceDateBySource: {} }, querySucceeded: false }
   }
 }
 
@@ -472,9 +496,16 @@ async function tradedUniverse(marketDb: D1Database, tradeDate: string, symbols: 
   return traded
 }
 
+/** board#802 (CR F11 / SA ruling): per-source negative-cache backoff window on official feed failure (5 minutes). */
+export const OFFICIAL_SOURCE_FAILURE_BACKOFF_MS = 5 * 60_000
+
 /** Thrown when any official source failed; names each failed source for the alert. */
 export class OfficialRestrictionsIncompleteError extends Error {
-  constructor(readonly tradeDate: string, readonly failedSources: Array<{ source: string; error: string }>) {
+  constructor(
+    readonly tradeDate: string,
+    readonly failedSources: Array<{ source: string; error: string }>,
+    readonly newlyWarnedSources: string[] = failedSources.map((row) => row.source),
+  ) {
     super(`official_trading_restrictions_incomplete:${failedSources.map((row) => row.source).join(',')}`)
     this.name = 'OfficialRestrictionsIncompleteError'
   }
@@ -486,45 +517,57 @@ export class OfficialRestrictionsIncompleteError extends Error {
  * refresh then records status=error and throws, so callers never read a failed
  * feed as an empty restriction list.
  */
-export async function refreshOfficialTradingRestrictions(env: Bindings, tradeDate: string): Promise<Record<string, number>> {
+export async function refreshOfficialTradingRestrictions(
+  env: Bindings,
+  tradeDate: string,
+  refreshOptions?: { sources?: readonly OfficialRestrictionSource[] },
+): Promise<Record<string, number>> {
   const options = { controllerUrl: env.ML_CONTROLLER_URL, controllerSecret: env.ML_CONTROLLER_SECRET }
   const marketDb = databaseForDataDomain(env, 'market')
-  // Halts held open in D1: resumption closures target them, and TWTAWU (which filters
-  // on the halt date) must reach back to the oldest TWSE one or its resumption is never seen.
-  const { results: openHaltRows } = await marketDb.prepare(`
-    SELECT source, symbol, start_date
-      FROM canonical_trading_restrictions
-     WHERE source IN ('official.twse_halt', 'official.tpex_halt')
-       AND active = 1
-       AND end_date IS NULL
-  `).all<{ source: string; symbol: string; start_date: string | null }>()
-  const openTraded = openHaltRows?.length ? await tradedUniverse(marketDb, tradeDate, openHaltRows.map((row) => row.symbol)) : null
+  const requestedSet = refreshOptions?.sources?.length ? new Set<OfficialRestrictionSource>(refreshOptions.sources) : null
+  const wantsHalts = !requestedSet || requestedSet.has('official.twse_halt') || requestedSet.has('official.tpex_halt')
   const openSymbolsBySource = new Map<string, Set<string>>()
   const untrackedOpenBySource = new Map<string, Set<string>>()
   let oldestOpenTwseHalt: string | null = null
-  for (const row of openHaltRows ?? []) {
-    const bucket = openTraded && !openTraded.has(row.symbol) ? untrackedOpenBySource : openSymbolsBySource
-    if (!bucket.has(row.source)) bucket.set(row.source, new Set())
-    bucket.get(row.source)!.add(row.symbol)
-    if (bucket !== openSymbolsBySource) continue
-    if (row.source === 'official.twse_halt' && row.start_date && (!oldestOpenTwseHalt || row.start_date < oldestOpenTwseHalt)) {
-      oldestOpenTwseHalt = row.start_date
+  if (wantsHalts) {
+    // Halts held open in D1: resumption closures target them, and TWTAWU (which filters
+    // on the halt date) must reach back to the oldest TWSE one or its resumption is never seen.
+    const { results: openHaltRows } = await marketDb.prepare(`
+      SELECT source, symbol, start_date
+        FROM canonical_trading_restrictions
+       WHERE source IN ('official.twse_halt', 'official.tpex_halt')
+         AND active = 1
+         AND end_date IS NULL
+    `).all<{ source: string; symbol: string; start_date: string | null }>()
+    const openTraded = openHaltRows?.length ? await tradedUniverse(marketDb, tradeDate, openHaltRows.map((row) => row.symbol)) : null
+    for (const row of openHaltRows ?? []) {
+      const bucket = openTraded && !openTraded.has(row.symbol) ? untrackedOpenBySource : openSymbolsBySource
+      if (!bucket.has(row.source)) bucket.set(row.source, new Set())
+      bucket.get(row.source)!.add(row.symbol)
+      if (bucket !== openSymbolsBySource) continue
+      if (row.source === 'official.twse_halt' && row.start_date && (!oldestOpenTwseHalt || row.start_date < oldestOpenTwseHalt)) {
+        oldestOpenTwseHalt = row.start_date
+      }
     }
   }
-  const fetches: Array<[OfficialRestrictionSource, Promise<OfficialRestrictionSnapshot>]> = [
-    ['official.twse_punish', fetchTwseDispositionSnapshot(tradeDate, options)],
-    ['official.twse_notice', fetchTwseAttentionSnapshot(tradeDate, options)],
-    ['official.tpex_punish', fetchTpexDispositionSnapshot(tradeDate, options)],
-    ['official.tpex_notice', fetchTpexAttentionSnapshot(tradeDate, options)],
-    ['official.twse_halt', fetchTwseHaltSnapshot(tradeDate, options, oldestOpenTwseHalt)],
-    ['official.tpex_halt', fetchTpexHaltSnapshot(tradeDate, options)],
+  const allFetchers: Array<[OfficialRestrictionSource, () => Promise<OfficialRestrictionSnapshot>]> = [
+    ['official.twse_punish', () => fetchTwseDispositionSnapshot(tradeDate, options)],
+    ['official.twse_notice', () => fetchTwseAttentionSnapshot(tradeDate, options)],
+    ['official.tpex_punish', () => fetchTpexDispositionSnapshot(tradeDate, options)],
+    ['official.tpex_notice', () => fetchTpexAttentionSnapshot(tradeDate, options)],
+    ['official.twse_halt', () => fetchTwseHaltSnapshot(tradeDate, options, oldestOpenTwseHalt)],
+    ['official.tpex_halt', () => fetchTpexHaltSnapshot(tradeDate, options)],
   ]
+  const fetches: Array<[OfficialRestrictionSource, Promise<OfficialRestrictionSnapshot>]> = allFetchers
+    .filter(([source]) => !requestedSet || requestedSet.has(source))
+    .map(([source, run]) => [source, run()])
   const settled = await Promise.allSettled(fetches.map(([, promise]) => promise))
   const haltSymbols = settled.flatMap((result, index) => result.status === 'fulfilled' && HALT_SOURCES.has(fetches[index][0])
     ? result.value.rows.map((row) => row.symbol) : [])
   const snapshotTraded = haltSymbols.length ? await tradedUniverse(marketDb, tradeDate, haltSymbols) : null
   const counts: Record<string, number> = {}
   const failedSources: Array<{ source: string; error: string }> = []
+  const refreshedSourceDates: Record<string, string> = {}
   for (const [index, result] of settled.entries()) {
     const source = fetches[index][0]
     if (result.status === 'rejected') {
@@ -540,9 +583,60 @@ export async function refreshOfficialTradingRestrictions(env: Bindings, tradeDat
       const kvKey = OFFICIAL_KV_KEYS[source]
       if (kvKey) await env.KV.put(kvKey, JSON.stringify(kvEntries(snapshot)), { expirationTtl: OFFICIAL_KV_LIST_TTL_SECONDS })
       counts[source] = snapshot.rows.length
+      refreshedSourceDates[source] = tradeDate
     } catch (error) {
       failedSources.push({ source, error: `write:${error instanceof Error ? error.message : String(error)}`.slice(0, 200) })
     }
+  }
+  const priorStatus = await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
+    status?: string
+    trade_date?: string
+    source_dates?: Record<string, string>
+    source_failed_at?: Record<string, string>
+    source_failure_warned_date?: Record<string, string>
+    source_recovery_logged_date?: Record<string, string>
+  } | null
+  const sameDayPrior = priorStatus?.trade_date === tradeDate
+  const mergedSourceDates: Record<string, string> = {
+    ...(priorStatus?.source_dates ?? {}),
+    ...refreshedSourceDates,
+  }
+  const mergedSourceFailedAt: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_failed_at ?? {}) }
+    : {}
+  const mergedFailureWarnedDate: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_failure_warned_date ?? {}) }
+    : {}
+  const mergedRecoveryLoggedDate: Record<string, string> = sameDayPrior
+    ? { ...(priorStatus?.source_recovery_logged_date ?? {}) }
+    : {}
+  const nowIso = paperExecutionDate().toISOString()
+  const recoveredSources: string[] = []
+  for (const source of Object.keys(refreshedSourceDates)) {
+    const hadFailure = Boolean(mergedSourceFailedAt[source]) || mergedFailureWarnedDate[source] === tradeDate
+    delete mergedSourceFailedAt[source]
+    if (hadFailure && mergedRecoveryLoggedDate[source] !== tradeDate) {
+      recoveredSources.push(source)
+      mergedRecoveryLoggedDate[source] = tradeDate
+    }
+  }
+  const newlyWarnedSources: string[] = []
+  for (const { source } of failedSources) {
+    mergedSourceFailedAt[source] = nowIso
+    if (mergedFailureWarnedDate[source] !== tradeDate) {
+      newlyWarnedSources.push(source)
+      mergedFailureWarnedDate[source] = tradeDate
+    }
+  }
+  if (recoveredSources.length > 0) {
+    await recordPaperExecutionEvent(env, {
+      tradeDate,
+      eventType: 'paper_order',
+      status: 'ok',
+      reason: 'official_restrictions_refresh_recovered',
+      source: 'trading_restrictions_v1',
+      detail: { trade_date: tradeDate, recovered_sources: recoveredSources },
+    }).catch(() => {})
   }
   if (failedSources.length > 0) {
     console.error(`[TradingRestrictions] official refresh incomplete for ${tradeDate}: ${JSON.stringify(failedSources)}`)
@@ -551,29 +645,170 @@ export async function refreshOfficialTradingRestrictions(env: Bindings, tradeDat
       trade_date: tradeDate,
       failed_sources: failedSources,
       source_counts: counts,
-      checked_at: paperExecutionDate().toISOString(),
+      source_dates: mergedSourceDates,
+      source_failed_at: mergedSourceFailedAt,
+      source_failure_warned_date: mergedFailureWarnedDate,
+      source_recovery_logged_date: mergedRecoveryLoggedDate,
+      checked_at: nowIso,
     }
-    // A complete refresh earlier on the same trade date stays the readiness record:
-    // a later partial attempt (Wave2 after the evening readiness refresh) wrote only
-    // its healthy sources and kept every failed source's last good rows, so it must
-    // not downgrade that day's success. The failed attempt is kept beside it.
-    const prior = await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as { status?: string; trade_date?: string } | null
-    const keepSuccess = prior?.status === 'success' && prior.trade_date === tradeDate
-    await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(keepSuccess ? { ...prior, last_failed_attempt: attempt } : attempt),
-      { expirationTtl: 86400 })
-    throw new OfficialRestrictionsIncompleteError(tradeDate, failedSources)
+    const keepSuccess = priorStatus?.status === 'success' && priorStatus.trade_date === tradeDate
+    await env.KV.put(
+      REFRESH_STATUS_KEY,
+      JSON.stringify(
+        keepSuccess
+          ? {
+              ...priorStatus,
+              source_dates: mergedSourceDates,
+              source_failed_at: mergedSourceFailedAt,
+              source_failure_warned_date: mergedFailureWarnedDate,
+              source_recovery_logged_date: mergedRecoveryLoggedDate,
+              last_failed_attempt: attempt,
+            }
+          : attempt,
+      ),
+      { expirationTtl: 86400 },
+    )
+    throw new OfficialRestrictionsIncompleteError(tradeDate, failedSources, newlyWarnedSources)
   }
 
-  const checkedAt = paperExecutionDate().toISOString()
-  await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify({
-    status: 'success',
-    trade_date: tradeDate,
-    source_counts: counts,
-    checked_at: checkedAt,
-  }), { expirationTtl: 86400 })
-  await env.KV.put('market:restricted_execution_checked_at', paperExecutionDate().toISOString(), { expirationTtl: 3600 })
+  const checkedAt = nowIso
+  const allOfficialSourcesRequested = requestedSet
+    ? OFFICIAL_RESTRICTION_SOURCES.every((source) => requestedSet.has(source))
+    : true
+  const nextStatus = requestedSet
+    ? (priorStatus?.status === 'success' && priorStatus.trade_date === tradeDate
+        ? {
+            ...priorStatus,
+            source_dates: mergedSourceDates,
+            source_failed_at: mergedSourceFailedAt,
+            source_failure_warned_date: mergedFailureWarnedDate,
+            source_recovery_logged_date: mergedRecoveryLoggedDate,
+            checked_at: checkedAt,
+          }
+        : {
+            status: allOfficialSourcesRequested ? 'success' : 'partial',
+            trade_date: tradeDate,
+            source_counts: counts,
+            source_dates: mergedSourceDates,
+            source_failed_at: mergedSourceFailedAt,
+            source_failure_warned_date: mergedFailureWarnedDate,
+            source_recovery_logged_date: mergedRecoveryLoggedDate,
+            checked_at: checkedAt,
+          })
+    : {
+        status: 'success',
+        trade_date: tradeDate,
+        source_counts: counts,
+        source_dates: mergedSourceDates,
+        source_failed_at: mergedSourceFailedAt,
+        source_failure_warned_date: mergedFailureWarnedDate,
+        source_recovery_logged_date: mergedRecoveryLoggedDate,
+        checked_at: checkedAt,
+      }
+  await env.KV.put(REFRESH_STATUS_KEY, JSON.stringify(nextStatus), { expirationTtl: 86400 })
+  await env.KV.put('market:restricted_execution_checked_at', checkedAt, { expirationTtl: 3600 })
   await env.KV.put('market:trading_restrictions:checked_at', checkedAt, { expirationTtl: 86400 })
   return counts
+}
+
+/**
+ * board#802 (v1.3 R1, CR F4/F11): premarket (<08:45 publication) TPEX disposition refresh.
+ * Fail-open on failure: logs + emits at most one warning execution event per session and continues.
+ */
+export async function refreshPremarketTpexDisposition(
+  env: Bindings,
+  tradeDate: string,
+): Promise<{ ok: boolean; count: number; error?: string }> {
+  try {
+    const counts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: ['official.tpex_punish'] })
+    return { ok: true, count: counts['official.tpex_punish'] ?? 0 }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[TradingRestrictions] premarket TPEX disposition refresh failed (fail-open) for ${tradeDate}: ${message}`)
+    const shouldWarn = !(error instanceof OfficialRestrictionsIncompleteError) || error.newlyWarnedSources.length > 0
+    if (shouldWarn) {
+      await recordPaperExecutionEvent(env, {
+        tradeDate,
+        eventType: 'paper_order',
+        status: 'warning',
+        reason: 'premarket_tpex_disposition_refresh_failed',
+        source: 'trading_restrictions_v1',
+        detail: { trade_date: tradeDate, source: 'official.tpex_punish', fail_open: true, error: message },
+      }).catch(() => {})
+    }
+    return { ok: false, count: 0, error: message }
+  }
+}
+
+/**
+ * board#802 (v1.2 R3, CR F5): find symbols among `candidateSymbols` with >= `minConsecutiveDays`
+ * consecutive trading days of exchange attention/notice records (`official.twse_notice` /
+ * `official.tpex_notice` / `restriction_type='attention'`).
+ *
+ * Indexed SQL: seeks `idx_canonical_trading_restrictions_symbol(symbol, source_date DESC)` (0 SCAN).
+ * Fail-open to empty Set on DB error so rotation is never halted by a transient market DB failure.
+ */
+export async function loadConsecutiveAttentionSymbols(
+  env: Bindings,
+  tradeDate: string,
+  minConsecutiveDays: number,
+  candidateSymbols: readonly string[],
+): Promise<Set<string>> {
+  const excluded = new Set<string>()
+  const uniqueSymbols = [...new Set(candidateSymbols.map(cleanSymbol).filter(Boolean))]
+  if (uniqueSymbols.length === 0 || !Number.isSafeInteger(minConsecutiveDays) || minConsecutiveDays <= 0) {
+    return excluded
+  }
+  try {
+    // Include tradeDate + minConsecutiveDays prior trading days so evening-published notice runs
+    // ending on the previous trading day (e.g. 12/16-12/18 on 12/21 morning) are detected.
+    const tradingDays = await listRecentTradingDays(tradeDate, minConsecutiveDays + 1, env.KV)
+    if (tradingDays.length < minConsecutiveDays) return excluded
+    const minDate = tradingDays[0]
+    const maxDate = tradingDays[tradingDays.length - 1]
+    const placeholders = uniqueSymbols.map(() => '?').join(', ')
+    const marketDb = databaseForDataDomain(env, 'market')
+    const { results } = await marketDb.prepare(`
+      SELECT symbol, source_date
+        FROM canonical_trading_restrictions
+       WHERE symbol IN (${placeholders})
+         AND source_date >= ?
+         AND source_date <= ?
+         AND (restriction_type = 'attention' OR source IN ('official.twse_notice', 'official.tpex_notice'))
+    `).bind(...uniqueSymbols, minDate, maxDate).all<{ symbol: string | null; source_date: string | null }>()
+
+    const datesBySymbol = new Map<string, Set<string>>()
+    for (const row of results ?? []) {
+      const sym = cleanSymbol(row.symbol)
+      if (!sym || !row.source_date) continue
+      let set = datesBySymbol.get(sym)
+      if (!set) {
+        set = new Set<string>()
+        datesBySymbol.set(sym, set)
+      }
+      set.add(row.source_date)
+    }
+
+    // Check trailing consecutive run ending at tradeDate OR at prevTradingDay (tradingDays[len-2]).
+    for (const [sym, dates] of datesBySymbol) {
+      let runEndingToday = 0
+      for (let i = tradingDays.length - 1; i >= 0; i -= 1) {
+        if (dates.has(tradingDays[i])) runEndingToday += 1
+        else break
+      }
+      let runEndingPrev = 0
+      for (let i = tradingDays.length - 2; i >= 0; i -= 1) {
+        if (dates.has(tradingDays[i])) runEndingPrev += 1
+        else break
+      }
+      if (Math.max(runEndingToday, runEndingPrev) >= minConsecutiveDays) {
+        excluded.add(sym)
+      }
+    }
+  } catch (error) {
+    console.warn(`[TradingRestrictions] consecutive attention query failed (fail-open): ${String(error)}`)
+  }
+  return excluded
 }
 
 export async function loadTradingRestrictionSet(
@@ -609,15 +844,58 @@ export async function loadTradingRestrictionSet(
     for (const symbol of kvRows) target.add(symbol)
     if (kvRows.length) addSourceCount(sourceCounts, 'kv_fallback', kvRows.length)
 
+    // board#802 (v1.3 R1, CR F4/F11): evaluate freshness PER official source rather than collapsing
+    // across all sources with a single scalar latestSourceDate, and apply per-source 5m negative-cache
+    // backoff + first-failure/recovery-only warning events within the same session.
     const refreshTtlMs = options.refreshTtlMs ?? 12 * 60 * 60_000
+    const nowMs = paperExecutionNow()
     const checkedAtMs = currentKv.checkedAt ? Date.parse(currentKv.checkedAt) : 0
-    const stale = !Number.isFinite(checkedAtMs) || paperExecutionNow() - checkedAtMs > refreshTtlMs
-    const canonicalFresh = Boolean(canonical.latestSourceDate && canonical.latestSourceDate >= tradeDate)
-    if (options.refreshOfficialIfStale && stale && !canonicalFresh) {
-      // A failed source keeps its last good rows; refresh_status records the failure.
-      const officialCounts = await refreshOfficialTradingRestrictions(env, tradeDate).catch((error) => {
-        console.error(`[TradingRestrictions] entry-time official refresh failed: ${error instanceof Error ? error.message : String(error)}`)
-        return {}
+    const kvTtlExpired = !Number.isFinite(checkedAtMs) || nowMs - checkedAtMs > refreshTtlMs
+    const refreshStatus = options.refreshOfficialIfStale
+      ? await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
+          status?: string
+          trade_date?: string
+          source_dates?: Record<string, string>
+          source_failed_at?: Record<string, string>
+        } | null
+      : null
+    const staleSources = OFFICIAL_RESTRICTION_SOURCES.filter((source) => {
+      const canonicalDate = canonical.latestSourceDateBySource[source]
+      if (canonicalDate && canonicalDate >= tradeDate) return false
+      const statusDate = refreshStatus?.source_dates?.[source]
+        ?? (refreshStatus?.status === 'success' ? refreshStatus.trade_date : undefined)
+      if (statusDate && statusDate >= tradeDate && !kvTtlExpired) return false
+      const failedAtIso = refreshStatus?.trade_date === tradeDate
+        ? refreshStatus?.source_failed_at?.[source]
+        : undefined
+      if (failedAtIso) {
+        const failedAtMs = Date.parse(failedAtIso)
+        if (Number.isFinite(failedAtMs) && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
+          return false
+        }
+      }
+      return true
+    })
+    if (options.refreshOfficialIfStale && staleSources.length > 0 && (kvTtlExpired || staleSources.length < OFFICIAL_RESTRICTION_SOURCES.length || Object.keys(canonical.latestSourceDateBySource).length > 0)) {
+      // A failed source keeps its last good rows; refresh_status records per-source backoff and emits
+      // at most one warning event per failed source per session (plus one recovery event when it heals).
+      const officialCounts = await refreshOfficialTradingRestrictions(env, tradeDate, { sources: staleSources }).catch(async (error) => {
+        const message = error instanceof Error ? error.message : String(error)
+        console.error(`[TradingRestrictions] entry-time official refresh failed: ${message}`)
+        const newlyWarned = error instanceof OfficialRestrictionsIncompleteError
+          ? error.newlyWarnedSources
+          : staleSources
+        if (newlyWarned.length > 0) {
+          await recordPaperExecutionEvent(env, {
+            tradeDate,
+            eventType: 'paper_order',
+            status: 'warning',
+            reason: 'official_restrictions_refresh_failed',
+            source: 'trading_restrictions_v1',
+            detail: { trade_date: tradeDate, stale_sources: newlyWarned, fail_open: true, error: message },
+          }).catch(() => {})
+        }
+        return {} as Record<string, number>
       })
       for (const [source, count] of Object.entries(officialCounts)) addSourceCount(sourceCounts, source, count)
       currentKv = await loadCurrentKvRestrictions(env.KV, tradeDate)
@@ -633,6 +911,7 @@ export async function loadTradingRestrictionSet(
     sourceCounts,
     freshness: {
       canonicalLatestSourceDate: canonical.latestSourceDate,
+      canonicalLatestSourceDateBySource: canonical.latestSourceDateBySource,
       officialCheckedAt: currentKv?.checkedAt ?? null,
     },
     evidenceStatus: restrictionEvidenceStatus(evidenceMode, canonicalResult.querySucceeded && governanceResult.querySucceeded),

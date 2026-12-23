@@ -29,9 +29,12 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import {
   applyMarkerBudgetClient,
+  computeMarkerOpsTimeoutMs,
   createEmptyLearningMirrorMetrics,
+  createInvocationOutboxBudget,
   createLearningMirrorD1,
   D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
+  flushCoalescedOutboxBudget,
   LearningMirrorRecorder,
   utf8ByteLength,
   writeOpsOutboxRecord,
@@ -114,16 +117,20 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   const metrics = options.metrics ?? createEmptyLearningMirrorMetrics()
   const now = options.now ?? Date.now
   const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
+  const opsMarkerTimeoutMs = computeMarkerOpsTimeoutMs(markerTimeoutMs)
+  const invocationOutboxBudget = createInvocationOutboxBudget(markerTimeoutMs)
+  const markerKv = applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs)
 
-  // SPEC 12/23 補二 #4 / CR r4 F3: dedicated 1-attempt, 0-retry, 0-429-sleep REST clients
-  // bounded by a single 15s total deadline across ops D1 + KV fallback for ALL node markers
-  // (including `inflight`, `d1_commit_unknown`, `budget`, `ddl_seen`, `unmirrored_context`).
+  // SPEC 12/23 補二 #4 & 補三 #5–#7 / CR r5 F2: dedicated 1-attempt, 0-retry, 0-429-sleep REST
+  // clients sharing ONE 15s per-invocation budget (ops D1 max 10s, 5s reserved for KV fallback)
+  // for ALL node markers (`inflight`, `d1_commit_unknown`, `budget`, `ddl_seen`, `unmirrored_context`).
   const outboxOpts: OpsOutboxWriterOptions = {
-    opsDb: applyMarkerBudgetClient(options.opsDb ?? null, markerTimeoutMs),
-    kv: applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs),
+    opsDb: applyMarkerBudgetClient(options.opsDb ?? null, opsMarkerTimeoutMs),
+    kv: markerKv,
     hmacKey: null, // Node child never holds PG_MIRROR_HMAC_KEY (SPEC §3.6, §10-3).
     fallbackContextTables: effectiveJobTables,
     totalTimeoutMs: markerTimeoutMs,
+    invocationBudget: invocationOutboxBudget,
     now,
     logger,
     metrics,
@@ -389,6 +396,16 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
         `[pg_mirror] d1_commit_unknown flush_id=${flushId} source=${source} ` +
         `error_class=d1_commit_unknown table_count=${effective.length} persisted=${persisted}`,
       )
+    },
+
+    async flushCoalescedTimeoutMarker(): Promise<void> {
+      await flushCoalescedOutboxBudget(invocationOutboxBudget, {
+        source,
+        kv: markerKv,
+        now,
+        logger,
+        metrics,
+      })
     },
   }
 }

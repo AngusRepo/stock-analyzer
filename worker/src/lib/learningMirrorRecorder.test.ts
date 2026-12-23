@@ -9,6 +9,7 @@ import {
   classifyD1ErrorMessage,
   classifyD1WriteErrorOutcome,
   classifyLearningSql,
+  computeMarkerOpsTimeoutMs,
   createAtomicReadOnlyDetectionD1,
   createEmptyLearningMirrorMetrics,
   createLearningMirrorD1,
@@ -2435,8 +2436,11 @@ test('CR r4 F3: Worker & node-runner enforce single total marker deadline across
       (e: unknown) => e === origErr1,
     )
     const elapsed1 = Date.now() - t0
-    assert.ok(elapsed1 < 800, `Worker ops hang must abort near markerTimeoutMs (120ms), took ${elapsed1}ms`)
-    assert.equal(workerKv.getCounts().putCalls, 0, 'Once ops exhausted full total budget, KV fallback must not start a new wait')
+    assert.ok(elapsed1 < 800, `Worker ops hang must abort near ops cap (80ms / 120ms), took ${elapsed1}ms`)
+    assert.equal(workerKv.getCounts().putCalls, 1, 'SPEC 12/23 補三 #5 (S1): ops D1 capped at 10s/15s MUST leave 5s/15s for KV fallback')
+    const lostAfterOpsHang = [...workerKv.store.entries()].filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+    assert.equal(lostAfterOpsHang.length, 1)
+    assert.deepEqual(parsePgMirrorLostValue(lostAfterOpsHang[0][1].value), ['predictions'])
     assert.ok(workerLogs.lines.some((l) => l.includes('marker_timeout')))
 
     // 2. Worker: ops fails fast -> KV hangs forever -> rethrows original error within SAME total deadline
@@ -2754,4 +2758,363 @@ test('CR r4 S3: .run()/.all() receiving success:false handle unknown vs definite
     WORKER_LEARNING_WRITE_TABLES.length,
     'Unwrapped statement in failing batch must mark FULL context table list (80 tables)',
   )
+})
+
+// ── 19. CR r5 F1: SPEC 12/23 supplement 3 shared retry sequences ─────────────
+
+test('SPEC 12/23 supplement 3: shared retry sequences run through the real RestD1Database', async () => {
+  const rules = JSON.parse(
+    fs.readFileSync(new URL('../../../scripts/cloudsql/d1_commit_outcome_rules.json', import.meta.url), 'utf8'),
+  ) as {
+    cases: Array<{
+      id: string
+      message: string
+      expected_outcome: string
+      attempts?: Array<number | 'timeout' | 'disconnect'>
+    }>
+  }
+  assert.ok(rules.cases.length >= 61, `Expected >= 61 shared cases (47 + 14 supplement 3), got ${rules.cases.length}`)
+  const sequences = rules.cases.filter((c) => c.attempts)
+  assert.ok(sequences.length >= 4)
+  const origFetch = globalThis.fetch
+  const origWarn = console.warn
+  const origRandom = Math.random
+  console.warn = () => undefined
+  Math.random = () => 0
+  try {
+    for (const c of sequences) {
+      let i = 0
+      globalThis.fetch = (async () => {
+        const step = c.attempts![i++]
+        if (step === 'disconnect') throw new TypeError('fetch failed')
+        if (step === 'timeout') {
+          throw Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError' })
+        }
+        return new Response(i === c.attempts!.length ? c.message : 'x', { status: step as number })
+      }) as typeof fetch
+      const db = new RestD1Database({
+        accountId: 'a',
+        databaseId: 'd',
+        apiToken: 't',
+        maxRetries: 1,
+        rateLimitPolicy: { budgetMs: 1_000, maxDelayMs: 0, baseDelayMs: 0, jitterMs: 0, maxAttempts: 5 },
+      })
+      const err = await db.prepare('INSERT INTO predictions (id) VALUES (1)').run().then(() => null, (e) => e)
+      assert.equal(i, c.attempts!.length, c.id)
+      assert.equal(
+        classifyD1WriteErrorOutcome(err),
+        c.expected_outcome === 'unknown' ? 'commit_unknown' : 'deterministic_rejected',
+        c.id,
+      )
+    }
+  } finally {
+    globalThis.fetch = origFetch
+    console.warn = origWarn
+    Math.random = origRandom
+  }
+})
+
+// ── 20. CR r5 F2 (SPEC 12/23 補三 #5–#7): S1 10s/5s split, S2 invocation cap, S3 controller outbox cap, S4 ─
+
+test('CR r5 F2 (S1 & S2): 10s ops / 5s KV split + per-invocation timeout coalescing caps 5 consecutive failures to 1x budget', async () => {
+  // S1 exact split constant: 15,000ms -> 10,000ms ops D1 + 5,000ms KV reserve
+  assert.equal(D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS, 15_000)
+  assert.equal(computeMarkerOpsTimeoutMs(15_000), 10_000)
+  assert.equal(15_000 - computeMarkerOpsTimeoutMs(15_000), 5_000)
+
+  // S2 Subcase A: ops D1 hangs AND KV hangs -> 5 consecutive learning D1 failures share ONE budget (~150ms, NOT 5x = 750ms!)
+  let opsAttemptsA = 0
+  let kvPutAttemptsA = 0
+  const hangOpsA = {
+    prepare() {
+      const s: any = {
+        bind() { return s },
+        run() {
+          opsAttemptsA += 1
+          return new Promise(() => undefined)
+        },
+      }
+      return s
+    },
+  } as unknown as D1Database
+  const hangKvA = {
+    async get(key: string) {
+      return key === LEARNING_ROUTING_KV_KEY ? JSON.stringify({ mode: 'dual_write_read_d1' }) : null
+    },
+    put() {
+      kvPutAttemptsA += 1
+      return new Promise<void>(() => undefined)
+    },
+  } as unknown as KVNamespace
+  const logsA = createCapturingLogger()
+
+  const tA = Date.now()
+  await withWorkerLearningMirror(
+    {
+      KV: hangKvA,
+      LEARNING_DB: {
+        prepare() {
+          const s: any = {
+            bind() { return s },
+            async run() { throw new Error('D1_ERROR: Network connection lost.') },
+          }
+          return s
+        },
+      } as unknown as D1Database,
+      OPS_DB: hangOpsA,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+    },
+    null,
+    async (env) => {
+      for (let i = 0; i < 5; i += 1) {
+        const tbl = i % 2 === 0 ? 'predictions' : 'strategy_decision_log'
+        await assert.rejects(
+          () => env.LEARNING_DB!.prepare(`INSERT INTO ${tbl} (id) VALUES (?)`).bind(i).run(),
+          /Network connection lost/,
+        )
+      }
+    },
+    { markerTimeoutMs: 150, logger: logsA.logger },
+  )
+  const elapsedA = Date.now() - tA
+  assert.equal(opsAttemptsA, 1, 'S2: after first ops timeout, failures #2..#5 must NOT retry hanging ops D1')
+  assert.equal(kvPutAttemptsA, 1, 'S1+S2: KV fallback MUST be attempted once after ops 10s/15s cap, then never repeated')
+  assert.ok(elapsedA < 450, `S2: 5 consecutive failures must stay near 1x budget (150ms), NOT 5x (750ms); took ${elapsedA}ms`)
+  assert.ok(
+    logsA.lines.some((l) => l.includes('coalesced_marker_after_timeout') && l.includes('coalesced_writes=4') && l.includes('table_count=2')),
+    `Expected coalesced summary log with coalesced_writes=4 and table_count=2; logs=${logsA.lines.join(' | ')}`,
+  )
+
+  // S2 Subcase B: ops D1 hangs, KV is healthy -> failure #1 times out ops (100ms) & persists KV; failures #2..#5 coalesce (0ms) and finally writes ONE coalesced KV marker
+  let opsAttemptsB = 0
+  const hangOpsB = {
+    prepare() {
+      const s: any = {
+        bind() { return s },
+        run() {
+          opsAttemptsB += 1
+          return new Promise(() => undefined)
+        },
+      }
+      return s
+    },
+  } as unknown as D1Database
+  const healthyKvB = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+  const logsB = createCapturingLogger()
+
+  const tB = Date.now()
+  await withWorkerLearningMirror(
+    {
+      KV: healthyKvB.kv,
+      LEARNING_DB: {
+        prepare() {
+          const s: any = {
+            bind() { return s },
+            async run() { throw new Error('D1 REST HTTP 503: Service Unavailable') },
+          }
+          return s
+        },
+      } as unknown as D1Database,
+      OPS_DB: hangOpsB,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+    },
+    null,
+    async (env) => {
+      await assert.rejects(() => env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (1)').run(), /503/)
+      await assert.rejects(() => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (2)').run(), /503/)
+      await assert.rejects(() => env.LEARNING_DB!.prepare('INSERT INTO persona_opinions (id) VALUES (3)').run(), /503/)
+      await assert.rejects(() => env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (4)').run(), /503/)
+      await assert.rejects(() => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (5)').run(), /503/)
+    },
+    { markerTimeoutMs: 150, logger: logsB.logger },
+  )
+  const elapsedB = Date.now() - tB
+  assert.equal(opsAttemptsB, 1, 'S2: ops D1 must be attempted strictly once in the invocation')
+  assert.ok(elapsedB < 400, `S2 healthy-KV path must stay near 1x ops cap (100ms); took ${elapsedB}ms`)
+  const lostB = [...healthyKvB.store.entries()]
+    .filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+    .map(([, v]) => parsePgMirrorLostValue(v.value))
+  assert.equal(lostB.length, 2, 'Expected 1 KV marker from failure #1 + 1 coalesced KV marker at finishInvocation')
+  assert.deepEqual(lostB[0], ['predictions'])
+  assert.deepEqual(lostB[1], ['persona_opinions', 'predictions', 'strategy_decision_log'])
+})
+
+test('CR r5 F2 (S3): controller 503 outbox fallback shares 15s budget (ops hanging on estimate or insert falls back to KV without stalling)', async () => {
+  // Learning D1 SUCCEEDS, controller returns 503, ops D1 hangs forever on BOTH pending-bytes .first() AND .run()
+  const learning = createFakeLearningD1()
+  let opsEstimateCalls = 0
+  const hangOps = {
+    prepare() {
+      const s: any = {
+        bind() { return s },
+        first() {
+          opsEstimateCalls += 1
+          return new Promise(() => undefined)
+        },
+        run() { return new Promise(() => undefined) },
+      }
+      return s
+    },
+    batch() { return new Promise(() => undefined) },
+  } as unknown as D1Database
+  const kv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+  const logs = createCapturingLogger()
+
+  const t0 = Date.now()
+  await withWorkerLearningMirror(
+    {
+      KV: kv.kv,
+      LEARNING_DB: learning.db,
+      OPS_DB: hangOps,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-s3-controller-outbox-cap-32b',
+    },
+    null,
+    async (env) => {
+      await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(42).run()
+    },
+    {
+      markerTimeoutMs: 150,
+      retryDelayMs: 1,
+      sleep: async () => undefined,
+      logger: logs.logger,
+      fetchImpl: (async () => new Response('Service Unavailable', { status: 503 })) as typeof fetch,
+    },
+  )
+  const elapsed = Date.now() - t0
+  assert.equal(opsEstimateCalls, 1)
+  assert.ok(elapsed < 500, `S3: controller 503 + hanging ops D1 must finish within 1x budget (150ms), took ${elapsed}ms`)
+  const lostKeys = [...kv.store.entries()].filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+  assert.equal(lostKeys.length, 1, 'S3: hanging ops D1 during controller fallback must fall back to KV within remaining reserve')
+  assert.deepEqual(parsePgMirrorLostValue(lostKeys[0][1].value), ['predictions'])
+  assert.ok(logs.lines.some((l) => l.includes('reason=marker_timeout')))
+})
+
+test('CR r5 F2 (S4): node-runner inflight outboxOpts.totalTimeoutMs & RestD1Database.executeRaw priorAttemptUnknown flag', async () => {
+  // S4a: raw hanging opsDb WITHOUT .withMarkerBudget -> ONLY outboxOpts.totalTimeoutMs bounds writeInflightMarker!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-s4-'))
+  try {
+    const rawHangOps = {
+      prepare() {
+        const s: any = {
+          bind() { return s },
+          run() { return new Promise(() => undefined) },
+        }
+        return s
+      },
+    } as unknown as D1Database
+    const kv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+    const learning = createFakeLearningD1()
+    const logs = createCapturingLogger()
+
+    const t0 = Date.now()
+    let ranBody = false
+    await withNodeSpoolLearningMirror(
+      {
+        KV: kv.kv,
+        LEARNING_DB: learning.db,
+        OPS_DB: rawHangOps,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      {
+        source: 'node:screener',
+        runId: 's4-inflight-timeout',
+        jobTables: ['strategy_decision_log'],
+        spoolPath: path.join(tmpDir, 's4-inflight.jsonl'),
+        markerTimeoutMs: 120,
+        logger: logs.logger,
+      },
+      async (env) => {
+        ranBody = true
+        await env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (1)').run()
+      },
+    )
+    const elapsed = Date.now() - t0
+    assert.equal(ranBody, true, 'Job must proceed after inflight marker ops timeout')
+    assert.ok(elapsed < 500, `S4a: inflight marker on raw hanging opsDb must abort within markerTimeoutMs (120ms), took ${elapsed}ms`)
+    const lostInflight = [...kv.store.entries()].filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+    assert.equal(lostInflight.length, 1, 'S4a: inflight marker ops timeout must fall back to KV')
+    assert.deepEqual(parsePgMirrorLostValue(lostInflight[0][1].value), ['strategy_decision_log'])
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+
+  // S4b: RestD1Database.executeRaw (.raw()) after prior 503 returning { success: true, result: [{ success: false, error: UNIQUE }] }
+  // MUST attach d1PriorAttemptUnknown=true and emit 1 d1_commit_unknown marker; single-shot .raw() UNIQUE emits 0!
+  const origFetch = globalThis.fetch
+  const origWarn = console.warn
+  const origRandom = Math.random
+  console.warn = () => undefined
+  Math.random = () => 0
+  try {
+    const runRawCase = async (responses: Array<() => Response>): Promise<OutboxRow[]> => {
+      const ops0036 = createReal0036OpsD1()
+      const kv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-s4b-'))
+      let idx = 0
+      globalThis.fetch = (async () => responses[Math.min(idx++, responses.length - 1)]()) as typeof fetch
+      try {
+        const restLearning = new RestD1Database({
+          accountId: 'acc-s4b',
+          databaseId: 'learn-s4b',
+          apiToken: 'tok-s4b',
+          maxRetries: 1,
+          rateLimitPolicy: { budgetMs: 1_000, maxDelayMs: 0, baseDelayMs: 0, jitterMs: 0, maxAttempts: 5 },
+        })
+        await withNodeSpoolLearningMirror(
+          {
+            KV: kv.kv,
+            LEARNING_DB: restLearning,
+            OPS_DB: ops0036.db,
+            MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+            MULTI_D1_STRICT: 'true',
+          },
+          {
+            source: 'node:screener',
+            runId: 's4b-raw',
+            jobTables: ['strategy_decision_log'],
+            spoolPath: path.join(dir, 's4b.jsonl'),
+            logger: createCapturingLogger().logger,
+          },
+          async (env) => {
+            await assert.rejects(
+              () => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).raw(),
+              /D1 raw query unsuccessful/,
+            )
+          },
+        )
+        return ops0036.queryRows().filter((r) => r.error_class === 'd1_commit_unknown')
+      } finally {
+        ops0036.sqlite.close()
+        fs.rmSync(dir, { recursive: true, force: true })
+      }
+    }
+
+    const rawUniqueResp = () =>
+      new Response(
+        JSON.stringify({
+          success: true,
+          result: [{ success: false, error: 'UNIQUE constraint failed: strategy_decision_log.id' }],
+        }),
+        { status: 200 },
+      )
+
+    const after503 = await runRawCase([
+      () => new Response('Service Unavailable', { status: 503 }),
+      rawUniqueResp,
+    ])
+    assert.equal(after503.length, 1, 'S4b: executeRaw 503 -> item.success:false UNIQUE MUST write 1 d1_commit_unknown marker')
+
+    const singleShot = await runRawCase([rawUniqueResp])
+    assert.equal(singleShot.length, 0, 'S4b control: single-shot executeRaw item.success:false UNIQUE must write 0 markers')
+  } finally {
+    globalThis.fetch = origFetch
+    console.warn = origWarn
+    Math.random = origRandom
+  }
 })

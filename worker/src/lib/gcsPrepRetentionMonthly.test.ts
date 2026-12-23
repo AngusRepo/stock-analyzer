@@ -144,6 +144,20 @@ async function run() {
     ),
     'GCS Prep 清理中止（刪除 0 筆，原因見明細）',
   )
+  assert.equal(
+    schedulerSummaryZh(
+      GCS_PREP_RETENTION_MONTHLY_TASK,
+      `run_id=${runId} PrepRetentionError: soft_delete_policy_unreadable`,
+    ),
+    'GCS Prep 清理中止（刪除 0 筆，權限不足無法讀取 bucket soft delete 設定）',
+  )
+  assert.equal(
+    schedulerSummaryZh(
+      GCS_PREP_RETENTION_MONTHLY_TASK,
+      `run_id=${runId} PreconditionFailed: 412 already exists`,
+    ),
+    'GCS Prep 清理中止（重複執行或收據已存在，請查明細）',
+  )
 
   // 4. Scheduler policy & manifest PAUSED contract
   assert.equal(TASK_POLICIES[GCS_PREP_RETENTION_MONTHLY_TASK]?.kind, 'maintenance')

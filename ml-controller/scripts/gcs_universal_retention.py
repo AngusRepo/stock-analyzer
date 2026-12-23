@@ -31,8 +31,10 @@ A run is kept when ANY of the 6 rules holds:
 Before --execute deletes anything, it additionally enforces:
   - exact {(name, generation)} match against --expect-candidates,
   - bucket soft-delete retention >= 604800 seconds (reloaded live),
-  - monthly-training freeze guard: no walk_forward/oof_cohorts/*/dispatch.json has
-    status == "spawned",
+  - monthly-training freeze guard (shared with gcs_prep_retention.py): every
+    walk_forward/oof_cohorts/*/dispatch.json and full_fit/<YYYY-MM-DD>.json must be in an
+    allowlisted terminal status (terminal_*, failed, external_abandoned, completed), except
+    stale non-terminal records started >30 days ago which are recorded in execute_receipt.json,
 and writes bucket-name-free execute_receipt.json into --out-dir.
 
 If any reference source, manifest, or precondition cannot be verified, the script fails

@@ -220,13 +220,16 @@ def collect_references(
 ) -> tuple[dict[str, set[str]], dict[str, int]]:
     """Load all reference sources (repo pins, D1, canonical manifests, D1+GCS cohort manifests).
 
-    Fail-closed if any source is unreadable OR if pins, canonical manifests, or GCS cohort
-    manifests return 0 entries (prevents silent empty-listing mass deletion).
+    Fail-closed if any source is unreadable OR if pins, D1 active8_oof_cohorts manifests,
+    canonical manifests, or GCS cohort manifests return 0 entries (prevents silent
+    empty-listing mass deletion).
     """
     pins = pin_refs(pin_dir=pin_dir, required_files=required_pin_files)
     if not pins:
         raise PrepRetentionError('reference_source_empty:pin')
     d1_runs, d1_cohort_manifests = d1_refs(query)
+    if not d1_cohort_manifests:
+        raise PrepRetentionError('reference_source_empty:d1')
     canonical = canonical_manifests(bucket)
     if not canonical:
         raise PrepRetentionError('reference_source_empty:canonical_manifest')
@@ -280,7 +283,14 @@ def check_deletion_cap(
 
 def check_soft_delete_precondition(bucket) -> int:
     """Reload bucket metadata and require >=7d soft-delete retention before any delete."""
-    bucket.reload()
+    try:
+        bucket.reload()
+    except Exception as exc:  # noqa: BLE001
+        status_code = getattr(exc, 'code', None) or getattr(exc, 'status_code', None)
+        if status_code == 403 or type(exc).__name__ == 'Forbidden' or '403' in str(exc):
+            # Never leak GCP 403 raw message (embeds runtime SA email & bucket name) into callbacks/logs.
+            raise PrepRetentionError('soft_delete_policy_unreadable') from None
+        raise
     policy = getattr(bucket, 'soft_delete_policy', None)
     retention = getattr(policy, 'retention_duration_seconds', None) if policy is not None else None
     if isinstance(retention, bool) or not isinstance(retention, int) or retention < MIN_SOFT_DELETE_RETENTION_SECONDS:
@@ -339,9 +349,10 @@ def check_monthly_training_freeze(
 
     Any record whose status is NOT allowlisted (`terminal_*`, `failed`, `external_abandoned`,
     `completed`) blocks deletion — including Colab `external_requested`, Modal `dispatching`,
-    `spawned`, or missing/unknown status — UNLESS its start timestamp is strictly older than
-    `stale_days` (default 30d), in which case it is ignored and recorded in `stale_ignored`
-    for the deletion receipt.
+    `spawned`, `full_fit` ending in `blocked` (routers/walk_forward.py:1705, intentionally
+    pausing that month's cleanup with an alert as the safe direction), or missing/unknown
+    status — UNLESS its start timestamp is strictly older than `stale_days` (default 30d),
+    in which case it is ignored and recorded in `stale_ignored` for the deletion receipt.
     """
     clock = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     stale_cutoff = timedelta(days=stale_days)

@@ -100,9 +100,28 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
     }
     (oof_dir / "resumed" / "resume_audit.json").write_text(json.dumps(audit_oof, sort_keys=True), encoding="utf-8")
 
-    # Build full live-family uninterrupted & resumed full-fit forward outputs.
+    # Build full live-family uninterrupted & resumed full-fit forward outputs + runner run.json/session_state.json (CR r5 F3).
     (ff_dir / "uninterrupted").mkdir(parents=True, exist_ok=True)
     (ff_dir / "resumed").mkdir(parents=True, exist_ok=True)
+    (ff_dir / "uninterrupted" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "full_fit"}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (ff_dir / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-ff-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (ff_dir / "resumed" / "run.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "cohort_id": cohort_id, "run_mode": "full_fit"}, sort_keys=True),
+        encoding="utf-8",
+    )
+    (ff_dir / "resumed" / "session_state.json").write_text(
+        json.dumps(
+            {"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-ff-001", "grant-ff-002"]},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
     for idx, model in enumerate([*all_families, *D7_REQUIRED_NEW_ALIASES]):
         payload = make_forward_json_payload(seed=50 + idx)
         raw = json.dumps(payload, sort_keys=True)
@@ -398,6 +417,134 @@ def test_cr_r4_f5_gb3_self_comparison_symlink_grant_overlap_and_missing_run_json
     rep_noresrun = check_gb3_gc4.check_gb3_gc4(root_noresrun, mode="oof", equivalence_table_path=eq_noresrun)
     assert rep_noresrun["overall_passed"] is False
     assert "missing_file:resumed_run_json" in rep_noresrun["gates"][0]["reason"]
+
+
+def test_cr_r5_f2_gb3_uninterrupted_two_grants_and_run_key_checks_fail(tmp_path: Path) -> None:
+    """CR r5 F2: G-B3 uninterrupted reference with 2 grants (itself interrupted!), mismatched run_key,
+    or missing run_key in session_state.json ALL MUST FAIL.
+    """
+    # 1. Uninterrupted reference has 2 distinct grants -> MUST FAIL (proves reference itself disconnected)!
+    root_2g, eq_2g = _build_gb3_gc4_fixture(tmp_path / "f2_two_grants")
+    (root_2g / "oof" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps(
+            {"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-oof-ref-001", "grant-oof-ref-002"]},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    rep_2g = check_gb3_gc4.check_gb3_gc4(root_2g, mode="oof", equivalence_table_path=eq_2g)
+    assert rep_2g["overall_passed"] is False
+    assert "gb3_uninterrupted_grant_count_not_1:actual=2" in rep_2g["gates"][0]["reason"]
+
+    # 2. Mismatched `run_key` between uninterrupted and resumed -> MUST FAIL!
+    root_rk, eq_rk = _build_gb3_gc4_fixture(tmp_path / "f2_run_key_mismatch")
+    other_rk = "r33-oof-other-request-000000000000"
+    u_run = json.loads((root_rk / "oof" / "uninterrupted" / "run.json").read_text(encoding="utf-8"))
+    u_run["run_key"] = other_rk
+    (root_rk / "oof" / "uninterrupted" / "run.json").write_text(json.dumps(u_run, sort_keys=True), encoding="utf-8")
+    (root_rk / "oof" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": other_rk, "used_grant_ids": ["grant-oof-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_rk = check_gb3_gc4.check_gb3_gc4(root_rk, mode="oof", equivalence_table_path=eq_rk)
+    assert rep_rk["overall_passed"] is False
+    assert "gb3_run_key_mismatch_uninterrupted_vs_resumed" in rep_rk["gates"][0]["reason"]
+
+    # 3. Missing `run_key` in uninterrupted `session_state.json` -> MUST FAIL!
+    root_no_u_rk, eq_no_u_rk = _build_gb3_gc4_fixture(tmp_path / "f2_missing_unint_rk")
+    (root_no_u_rk / "oof" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"used_grant_ids": ["grant-oof-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_no_u_rk = check_gb3_gc4.check_gb3_gc4(root_no_u_rk, mode="oof", equivalence_table_path=eq_no_u_rk)
+    assert rep_no_u_rk["overall_passed"] is False
+    assert "session_state_missing_run_key:uninterrupted" in rep_no_u_rk["gates"][0]["reason"]
+
+    # 4. Missing `run_key` in resumed `session_state.json` -> MUST FAIL!
+    root_no_r_rk, eq_no_r_rk = _build_gb3_gc4_fixture(tmp_path / "f2_missing_resumed_rk")
+    (root_no_r_rk / "oof" / "resumed" / "session_state.json").write_text(
+        json.dumps({"used_grant_ids": ["grant-oof-001", "grant-oof-002"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_no_r_rk = check_gb3_gc4.check_gb3_gc4(root_no_r_rk, mode="oof", equivalence_table_path=eq_no_r_rk)
+    assert rep_no_r_rk["overall_passed"] is False
+    assert "session_state_missing_run_key:resumed" in rep_no_r_rk["gates"][0]["reason"]
+
+
+def test_cr_r5_f3_gc4_self_copy_missing_run_evidence_grants_and_run_key_fail(tmp_path: Path) -> None:
+    """CR r5 F3: G-C4 enforces identical anti-self-copy / run-evidence checks as G-B3:
+    copying `resumed/` into `uninterrupted/`, missing `run.json`/`session_state.json`, overlapping grants,
+    2 grants on uninterrupted, mismatched resumed grants vs audit, and mismatched/missing `run_key` ALL FAIL.
+    """
+    # 1. Delete `full_fit/uninterrupted` and copy `full_fit/resumed` into it -> MUST FAIL!
+    root_cp, eq_cp = _build_gb3_gc4_fixture(tmp_path / "f3_copy_resumed")
+    shutil.rmtree(root_cp / "full_fit" / "uninterrupted")
+    shutil.copytree(root_cp / "full_fit" / "resumed", root_cp / "full_fit" / "uninterrupted")
+    rep_cp = check_gb3_gc4.check_gb3_gc4(root_cp, mode="full-fit", equivalence_table_path=eq_cp)
+    assert rep_cp["overall_passed"] is False
+    reason_cp = rep_cp["gates"][0]["reason"]
+    assert "gc4_uninterrupted_grant_count_not_1:actual=2" in reason_cp
+    assert "gc4_grant_overlap_uninterrupted_vs_resumed" in reason_cp
+
+    # 2. Missing each of the 4 required run evidence files -> MUST FAIL!
+    for rel_file, expected_err in (
+        ("uninterrupted/run.json", "missing_file:uninterrupted_run_json"),
+        ("uninterrupted/session_state.json", "missing_file:uninterrupted_session_state"),
+        ("resumed/run.json", "missing_file:resumed_run_json"),
+        ("resumed/session_state.json", "missing_file:resumed_session_state"),
+    ):
+        root_m, eq_m = _build_gb3_gc4_fixture(tmp_path / f"f3_miss_{rel_file.replace('/', '_')}")
+        (root_m / "full_fit" / rel_file).unlink()
+        rep_m = check_gb3_gc4.check_gb3_gc4(root_m, mode="full-fit", equivalence_table_path=eq_m)
+        assert rep_m["overall_passed"] is False
+        assert expected_err in rep_m["gates"][0]["reason"]
+
+    # 3. Overlapping grant between uninterrupted and resumed -> MUST FAIL!
+    root_ov, eq_ov = _build_gb3_gc4_fixture(tmp_path / "f3_overlap")
+    (root_ov / "full_fit" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-ff-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_ov = check_gb3_gc4.check_gb3_gc4(root_ov, mode="full-fit", equivalence_table_path=eq_ov)
+    assert rep_ov["overall_passed"] is False
+    assert "gc4_grant_overlap_uninterrupted_vs_resumed" in rep_ov["gates"][0]["reason"]
+
+    # 4. 2 distinct grants on uninterrupted reference -> MUST FAIL!
+    root_2g, eq_2g = _build_gb3_gc4_fixture(tmp_path / "f3_two_grants")
+    (root_2g / "full_fit" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps(
+            {"run_key": DEFAULT_TEST_RUN_KEY, "used_grant_ids": ["grant-ff-ref-001", "grant-ff-ref-002"]},
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    rep_2g = check_gb3_gc4.check_gb3_gc4(root_2g, mode="full-fit", equivalence_table_path=eq_2g)
+    assert rep_2g["overall_passed"] is False
+    assert "gc4_uninterrupted_grant_count_not_1:actual=2" in rep_2g["gates"][0]["reason"]
+
+    # 5. Mismatched `run_key` between uninterrupted and resumed -> MUST FAIL!
+    root_rk, eq_rk = _build_gb3_gc4_fixture(tmp_path / "f3_rk_mismatch")
+    other_rk = "r33-ff-other-request-000000000000"
+    u_run = json.loads((root_rk / "full_fit" / "uninterrupted" / "run.json").read_text(encoding="utf-8"))
+    u_run["run_key"] = other_rk
+    (root_rk / "full_fit" / "uninterrupted" / "run.json").write_text(json.dumps(u_run, sort_keys=True), encoding="utf-8")
+    (root_rk / "full_fit" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"run_key": other_rk, "used_grant_ids": ["grant-ff-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_rk = check_gb3_gc4.check_gb3_gc4(root_rk, mode="full-fit", equivalence_table_path=eq_rk)
+    assert rep_rk["overall_passed"] is False
+    assert "gc4_run_key_mismatch_uninterrupted_vs_resumed" in rep_rk["gates"][0]["reason"]
+
+    # 6. Missing `run_key` in session_state.json -> MUST FAIL!
+    root_nork, eq_nork = _build_gb3_gc4_fixture(tmp_path / "f3_missing_rk")
+    (root_nork / "full_fit" / "uninterrupted" / "session_state.json").write_text(
+        json.dumps({"used_grant_ids": ["grant-ff-ref-001"]}, sort_keys=True),
+        encoding="utf-8",
+    )
+    rep_nork = check_gb3_gc4.check_gb3_gc4(root_nork, mode="full-fit", equivalence_table_path=eq_nork)
+    assert rep_nork["overall_passed"] is False
+    assert "session_state_missing_run_key:uninterrupted" in rep_nork["gates"][0]["reason"]
 
 
 def test_gc4_f5_mutations_narrow_models_empty_e_list_and_perturbation_fail(tmp_path: Path) -> None:

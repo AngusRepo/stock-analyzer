@@ -111,7 +111,7 @@ _PREMERGE_VARIANT_IDENTITY: Mapping[str, tuple[str, str, str]] = {
     "LightGBM_NOTECH_MKT16O": ("LightGBM", "notech_mkt16o", "market_block:mkt16o+feature_pool:notech38+daily_rank_gauss"),
     "LightGBM_CHIPFUND_MKT16O": ("LightGBM", "chipfund_mkt16o", "market_block:mkt16o+feature_pool:chipfund21+daily_rank_gauss"),
     "LightGBM_H20_MKT16O": ("LightGBM", "h20_mkt16o", "label_horizon:20+market_block:mkt16o+feature_pool:all131+daily_rank_gauss"),
-    "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o", "label_resid3"),
+    "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o", "label_resid3+market_block:mkt16o"),
     "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash", "exclude_etf+stock_block:crash_ld5"),
 }
 
@@ -392,6 +392,122 @@ def _compute_rank_scores(raw_scores: np.ndarray) -> np.ndarray:
     return ((ranks - 1.0) / float(n - 1)).astype(np.float64)
 
 
+def _run_controller_metadata_blocker(
+    *,
+    alias: str,
+    base_family: str | None,
+    metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Call live controller metadata blocker directly (CR r5 F4; never re-implement rules).
+
+    Matches `ml-service/app/serving_resolver.py`:
+    - `ALSTM` -> `alstm_metadata_blocker(metadata)`
+    - `ModernNCA` -> `modernnca_metadata_blocker(metadata)`
+    - `MASTER` -> `master_metadata_blocker(metadata)`
+    - Challengers & variants -> `market_challenger_metadata_blocker(alias, metadata)`
+    - Missing blocker function or alias not yet in live `R33_CHALLENGER_BASE` -> `status="unverified"`
+      so G-C2 fails closed (cannot PASS) until the required PR lands.
+    """
+    _ensure_container_runtime_paths()
+    from services import active8_release_model_profiles as profiles  # noqa: PLC0415
+    from services import alpha_model_roster as roster  # noqa: PLC0415
+
+    clean_alias = str(alias or "").strip()
+    eff_base = str(base_family or _ALIAS_TO_BASE_FAMILY.get(clean_alias) or "").strip()
+    meta_dict = dict(metadata) if isinstance(metadata, Mapping) else {}
+
+    if clean_alias == "ALSTM":
+        fn_name = "alstm_metadata_blocker"
+        fn = getattr(profiles, fn_name, None)
+        if fn is None:
+            return {
+                "status": "unverified",
+                "blocker_fn": fn_name,
+                "blocker": None,
+                "reason": f"blocker_function_not_merged:{fn_name}",
+            }
+        err = fn(meta_dict)
+        if err is not None:
+            return {
+                "status": "blocked",
+                "blocker_fn": fn_name,
+                "blocker": str(err),
+                "reason": f"controller_metadata_blocked:{fn_name}:{err}",
+            }
+        return {"status": "passed", "blocker_fn": fn_name, "blocker": None, "reason": None}
+
+    if clean_alias in ("ModernNCA", "ModernNCA_CHIPFUNDM"):
+        fn_name = "modernnca_metadata_blocker"
+        fn = getattr(profiles, fn_name, None)
+        if fn is None:
+            return {
+                "status": "unverified",
+                "blocker_fn": fn_name,
+                "blocker": None,
+                "reason": f"blocker_function_not_merged:{fn_name}",
+            }
+        err = fn(meta_dict)
+        if err is not None:
+            return {
+                "status": "blocked",
+                "blocker_fn": fn_name,
+                "blocker": str(err),
+                "reason": f"controller_metadata_blocked:{fn_name}:{err}",
+            }
+        return {"status": "passed", "blocker_fn": fn_name, "blocker": None, "reason": None}
+
+    if clean_alias in ("MASTER", "MASTER_MKT16_5D"):
+        fn_name = "master_metadata_blocker"
+        fn = getattr(profiles, fn_name, None)
+        if fn is None:
+            return {
+                "status": "unverified",
+                "blocker_fn": fn_name,
+                "blocker": None,
+                "reason": f"blocker_function_not_merged:{fn_name}",
+            }
+        err = fn(meta_dict)
+        if err is not None:
+            return {
+                "status": "blocked",
+                "blocker_fn": fn_name,
+                "blocker": str(err),
+                "reason": f"controller_metadata_blocked:{fn_name}:{err}",
+            }
+        return {"status": "passed", "blocker_fn": fn_name, "blocker": None, "reason": None}
+
+    challenger_base = getattr(roster, "R33_CHALLENGER_BASE", {})
+    is_challenger_or_variant = (clean_alias in challenger_base) or (bool(eff_base) and clean_alias != eff_base)
+    if is_challenger_or_variant:
+        fn_name = "market_challenger_metadata_blocker"
+        fn = getattr(profiles, fn_name, None)
+        if fn is None:
+            return {
+                "status": "unverified",
+                "blocker_fn": fn_name,
+                "blocker": None,
+                "reason": f"blocker_function_not_merged:{fn_name}",
+            }
+        if clean_alias not in challenger_base:
+            return {
+                "status": "unverified",
+                "blocker_fn": fn_name,
+                "blocker": "not_a_challenger",
+                "reason": f"challenger_not_in_controller_roster:{clean_alias}",
+            }
+        err = fn(clean_alias, meta_dict)
+        if err is not None:
+            return {
+                "status": "blocked",
+                "blocker_fn": fn_name,
+                "blocker": str(err),
+                "reason": f"controller_metadata_blocked:{fn_name}:{err}",
+            }
+        return {"status": "passed", "blocker_fn": fn_name, "blocker": None, "reason": None}
+
+    return {"status": "not_applicable", "blocker_fn": None, "blocker": None, "reason": None}
+
+
 def _verify_variant_challenger_receipt(
     *,
     alias: str,
@@ -649,16 +765,21 @@ def _extract_v3_invariants_from_loaded(
     if hist_sessions is not None:
         invariants["history_sessions"] = int(hist_sessions)
 
-    # MASTER metadata check (#13/#14).
-    if (
-        invariants.get("artifact_schema") == "torch_master_v1"
-        and invariants.get("panel_contract") == "master-panel28-t20-v1"
-    ):
+    # CR r5 F4: Call live controller metadata blocker directly and record result in receipt (never re-implement rules!).
+    eff_base = base_family or _ALIAS_TO_BASE_FAMILY.get(alias)
+    controller_check = _run_controller_metadata_blocker(
+        alias=alias,
+        base_family=eff_base,
+        metadata=metadata,
+    )
+    invariants["controller_metadata_check"] = controller_check
+
+    # MASTER metadata check (#13/#14): delegated strictly to controller blocker (NO naive 2-field check!).
+    if eff_base == "MASTER" and controller_check["status"] == "passed":
         invariants["master_metadata_verified"] = True
 
     # Real variant_challenger receipt checks (#14 MASTER_RESID3, #15-#17 LightGBM RG/H20).
     # CR r4 F7: NO `checkpoint_payload.target == 'resid3'` bypass when `variant_challenger` is missing!
-    eff_base = base_family or _ALIAS_TO_BASE_FAMILY.get(alias)
     vc_ok_any, _vc_rec_any, vc_steps_any = _verify_variant_challenger_receipt(
         alias=alias,
         base_family=eff_base,

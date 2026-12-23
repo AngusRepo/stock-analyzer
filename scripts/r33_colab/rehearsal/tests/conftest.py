@@ -195,9 +195,18 @@ def build_rehearsal_oof_dir(
                 "oos_ic": 0.04,
             }
 
+        from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
+        from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
+
         challenger_metrics: dict[str, Any] = {}
         for c_idx, (slot, ch_name) in enumerate(sorted(active_challengers.items())):
-            if ch_name == "LightGBM_NOETF":
+            variant_info = R33_VARIANT_CHALLENGER_BASE.get(ch_name)
+            variant_steps = (
+                tuple(s.strip() for s in str(VARIANT_DATA_TRANSFORMS.get(variant_info[1], "")).split("+") if s.strip())
+                if variant_info
+                else ()
+            )
+            if "exclude_etf" in variant_steps:
                 ch_pairs = [(d, s) for d, s in zip(row_dates, row_syms) if not s.startswith("00")]
             else:
                 ch_pairs = list(zip(row_dates, row_syms))
@@ -367,10 +376,296 @@ def make_forward_json_payload(seed: int = 0, n: int = 200, *, perturb: float = 0
     }
 
 
-def make_valid_v3_receipt_entry(alias: str, *, card_id: str = "704", cost_usd: float = 0.02) -> dict[str, Any]:
+def all_controller_blockers_merged(aliases: Sequence[str]) -> bool:
+    """Return True iff every alias in `aliases` that requires a controller metadata blocker has its live blocker & roster entry merged."""
+    from services import active8_release_model_profiles as profiles
+    from services import alpha_model_roster as roster
+
+    challenger_base = getattr(roster, "R33_CHALLENGER_BASE", {})
+    for alias in aliases:
+        spec = resolve_model_type_spec(alias)
+        if not spec.requires_controller_metadata_blocker:
+            continue
+        if alias == "ALSTM":
+            if not hasattr(profiles, "alstm_metadata_blocker"):
+                return False
+        elif alias in ("ModernNCA", "ModernNCA_CHIPFUNDM"):
+            if not hasattr(profiles, "modernnca_metadata_blocker"):
+                return False
+        elif alias in ("MASTER", "MASTER_MKT16_5D"):
+            if not hasattr(profiles, "master_metadata_blocker"):
+                return False
+        else:
+            if not hasattr(profiles, "market_challenger_metadata_blocker") or alias not in challenger_base:
+                return False
+    return True
+
+
+def _build_step_receipts_for_transform(data_transform: str, *, rows_in: int = 200, rows_out: int = 190) -> list[dict[str, Any]]:
+    steps = [s.strip() for s in data_transform.split("+") if s.strip()]
+    out: list[dict[str, Any]] = []
+    for step in steps:
+        if step.startswith("label_horizon:"):
+            horizon = int(step.split(":", 1)[1])
+            out.append({
+                "transform": step,
+                "horizon": horizon,
+                "rows_in": rows_in,
+                "rows_out": rows_out,
+                "label_known_date_max": "2026-12-04",
+            })
+        elif step.startswith("market_block:"):
+            out.append({"transform": step, "arm": step.split(":", 1)[1], "rows_in": rows_in, "rows_out": rows_out})
+        elif step.startswith("feature_pool:"):
+            out.append({"transform": step, "pool": step.split(":", 1)[1]})
+        elif step.startswith("stock_block:"):
+            out.append({"transform": step, "block": step.split(":", 1)[1], "rows_in": rows_in, "rows_out": rows_out})
+        else:
+            out.append({"transform": step, "rows_in": rows_in, "rows_out": rows_out})
+    return out
+
+
+def build_real_model_metadata(
+    alias: str,
+    *,
+    version: str = "v-r33-rehearsal-gc2",
+    art_rel: str | None = None,
+    meta_rel: str | None = None,
+    art_sha: str | None = None,
+    pit_sha: str | None = None,
+    pit_ver: str | None = None,
+) -> dict[str, Any]:
+    """Build real model metadata using live ml-service metadata generators (`artifact_conditioner_metadata`,
+    `artifact_variant_metadata`, `arm_feature_names`, `master_channels`, `build_transform_config`) so every
+    merged controller `*_metadata_blocker` passes cleanly without hand-crafted incomplete stubs (CR r5 F4).
+    """
+    from app.market_conditioner import arm_feature_names, load_contract
+    from app.market_conditioner_release import artifact_conditioner_metadata
+    from app.variant_challengers import artifact_variant_metadata
+    from scripts.r33_colab.rehearsal.modal_container_worker import _PREMERGE_VARIANT_IDENTITY
+    from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
+    from services.alpha_model_roster import R33_CHALLENGER_BASE, R33_VARIANT_CHALLENGER_BASE
+
+    spec = resolve_model_type_spec(alias)
+    slug = model_slug(alias)
+    eff_art_rel = art_rel or f"universal/{slug}/{version}.bin"
+    eff_meta_rel = meta_rel or f"universal/{slug}/metadata_{version}.json"
+    eff_art_sha = art_sha or ("sha256:" + sha256_bytes(f"artifact:{alias}:{version}".encode("utf-8")))
+
+    meta_doc: dict[str, Any] = {
+        "model_name": alias,
+        "version": version,
+        "artifact_path": eff_art_rel,
+        "metadata_path": eff_meta_rel,
+        "checksum": eff_art_sha,
+        "artifact_checksum": eff_art_sha,
+    }
+    if pit_sha is not None and pit_ver is not None:
+        meta_doc.update({
+            "point_in_time_vintage_certified": True,
+            "pit_certification_sha256": pit_sha,
+            "pit_contract_version": pit_ver,
+        })
+
+    # 1. ALSTM metadata contract (`alstm_metadata_blocker`)
+    if alias == "ALSTM":
+        meta_doc.update({
+            "artifact_schema": "torch_alstm_alpha360_v1",
+            "input_contract": {"schema_version": "alstm-alpha360-input-v1", "seq_len": 60},
+            "input_normalization": {
+                "method": "robust_zscore_median_mad",
+                "median": [0.0] * 360,
+                "scale": [1.0] * 360,
+                "clip": 3.0,
+            },
+            "price_capture": {
+                "capture_id": "cap-rehearsal-alstm-v1",
+                "checksums": {
+                    field: "a" * 64
+                    for field in ("open", "high", "low", "close", "volume", "value", "adj_open", "adj_close")
+                },
+            },
+        })
+        return meta_doc
+
+    # 2. ModernNCA & ModernNCA_MKT16O (`modernnca_metadata_blocker`)
+    if spec.base_family == "ModernNCA":
+        market_arm = "mkt16o" if alias.endswith("_MKT16O") else None
+        if importlib.util.find_spec("app.modernnca_family") is not None:
+            from app import modernnca_family as mf
+
+            sig = inspect.signature(mf.build_transform_config)
+            if "market_arm" in sig.parameters:
+                tcfg = mf.build_transform_config(use_rg=True, market_arm=market_arm)
+            else:
+                tcfg = mf.build_transform_config(use_rg=True)
+                if market_arm:
+                    tcfg = {**tcfg, "market_arm": market_arm}
+        else:
+            tcfg = {"use_rg": True, "pool_contract_sha256": "b" * 64}
+            if market_arm:
+                tcfg["market_arm"] = market_arm
+        meta_doc.update({
+            "artifact_schema": "torch_modernnca_v1",
+            "input_contract_version": "modernnca-tabular-bank-v1",
+            "transform_config": tcfg,
+            "bank_sha256": "a" * 64,
+            "n_seeds": 3,
+        })
+        if alias == "ModernNCA_MKT16O":
+            tx = str(VARIANT_DATA_TRANSFORMS.get("mkt16o") or "market_block:mkt16o")
+            meta_doc["variant_challenger"] = artifact_variant_metadata({
+                "alias": alias,
+                "model": "ModernNCA",
+                "variant": "mkt16o",
+                "data_transform": tx,
+                "receipt": {
+                    "transform": tx,
+                    "rows_in": 200,
+                    "rows_out": 190,
+                    "step_receipts": _build_step_receipts_for_transform(tx),
+                },
+            })
+        return meta_doc
+
+    # 3. MASTER, MASTER_RESID3, MASTER_MKT16O, MASTER_RESID3_MKT16O (`master_metadata_blocker` + optional variant)
+    if spec.base_family == "MASTER":
+        if importlib.util.find_spec("app.master_family") is not None:
+            from app import master_family as mmf
+
+            channels = list(mmf.master_channels())
+        else:
+            channels = [f"ch_{i:02d}" for i in range(28)]
+        gate_mode = "mkt16o" if alias.endswith("_MKT16O") else "mkt16"
+        target_mode = "resid3" if "RESID3" in alias else "5d"
+        meta_doc.update({
+            "artifact_schema": "torch_master_v1",
+            "input_contract_version": "master-panel28-t20-v1",
+            "channels": channels,
+            "seq_len": 20,
+            "gate_mode": gate_mode,
+            "target": target_mode,
+            "n_seeds": 3,
+        })
+        if alias != "MASTER":
+            if alias in R33_VARIANT_CHALLENGER_BASE:
+                base_m, var_name = R33_VARIANT_CHALLENGER_BASE[alias]
+                tx = str(VARIANT_DATA_TRANSFORMS[var_name])
+            elif alias in _PREMERGE_VARIANT_IDENTITY:
+                base_m, var_name, tx = _PREMERGE_VARIANT_IDENTITY[alias]
+            else:
+                base_m, var_name, tx = ("MASTER", "mkt16o", "market_block:mkt16o")
+            meta_doc["variant_challenger"] = artifact_variant_metadata({
+                "alias": alias,
+                "model": base_m,
+                "variant": var_name,
+                "data_transform": tx,
+                "receipt": {
+                    "transform": tx,
+                    "rows_in": 200,
+                    "rows_out": 190,
+                    "step_receipts": _build_step_receipts_for_transform(tx),
+                },
+            })
+        return meta_doc
+
+    # 4. Data-variant challengers (`artifact_variant_metadata`)
+    is_variant_alias = (
+        alias in R33_VARIANT_CHALLENGER_BASE
+        or alias in _PREMERGE_VARIANT_IDENTITY
+        or spec.release_type.startswith("variant_")
+    )
+    if is_variant_alias:
+        if alias in R33_VARIANT_CHALLENGER_BASE:
+            base_m, var_name = R33_VARIANT_CHALLENGER_BASE[alias]
+            tx = str(VARIANT_DATA_TRANSFORMS[var_name])
+        else:
+            base_m, var_name, tx = _PREMERGE_VARIANT_IDENTITY[alias]
+        step_receipts = _build_step_receipts_for_transform(tx)
+        meta_doc["variant_challenger"] = artifact_variant_metadata({
+            "alias": alias,
+            "model": base_m,
+            "variant": var_name,
+            "data_transform": tx,
+            "receipt": {
+                "transform": tx,
+                "steps": tx.split("+"),
+                "rows_in": 200,
+                "rows_out": 190,
+                "step_receipts": step_receipts,
+            },
+        })
+        if spec.requires_official_flow_checks:
+            meta_doc["feature_names"] = [
+                "f0",
+                "foreign_net_5d_market_official",
+                "foreign_consecutive_sell_official",
+            ]
+        return meta_doc
+
+    # 5. Market-conditioner challengers (`artifact_conditioner_metadata`)
+    if alias != spec.base_family:
+        arm: str | None = None
+        if alias in R33_CHALLENGER_BASE:
+            arm = R33_CHALLENGER_BASE[alias][1]
+        elif "_" in alias:
+            arm = alias.rsplit("_", 1)[1].lower()
+        if arm:
+            arms_in_contract = load_contract().get("arms") or {}
+            if arm in arms_in_contract:
+                names = list(arm_feature_names(arm))
+                names_sha = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode("utf-8")).hexdigest()
+                meta_doc["feature_names"] = names
+                meta_doc["market_conditioner"] = artifact_conditioner_metadata({
+                    "alias": alias,
+                    "model": spec.base_family,
+                    "arm": arm,
+                    "receipt": {"arm": arm, "feature_names_sha256": names_sha},
+                })
+            else:
+                mkt16_names = list(arm_feature_names("mkt16"))
+                mkt16o_names = [
+                    "foreign_net_5d_market_official"
+                    if c == "foreign_net_5d_market"
+                    else ("foreign_consecutive_sell_official" if c == "foreign_consecutive_sell" else c)
+                    for c in mkt16_names
+                ]
+                names = [*mkt16o_names, "us_hy_proxy_chg_5d", "us_hy_proxy_chg_20d"] if arm == "mkt18o" else mkt16o_names
+                names_sha = hashlib.sha256(json.dumps(names, separators=(",", ":")).encode("utf-8")).hexdigest()
+                meta_doc["feature_names"] = names
+                meta_doc["market_conditioner"] = {
+                    "schema_version": "market-conditioner-artifact-v1",
+                    "alias": alias,
+                    "base_model": spec.base_family,
+                    "arm": arm,
+                    "release_mode": "market_conditioner_ablation_v1",
+                    "feature_names": names,
+                    "receipt": {"arm": arm, "feature_names_sha256": names_sha},
+                }
+
+    return meta_doc
+
+
+def make_valid_v3_receipt_entry(
+    alias: str,
+    *,
+    card_id: str = "704",
+    cost_usd: float = 0.02,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    from scripts.r33_colab.rehearsal.modal_container_worker import _run_controller_metadata_blocker
+
     spec = resolve_model_type_spec(alias)
     image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
-    invariants: dict[str, Any] = {}
+    eff_meta = metadata if metadata is not None else build_real_model_metadata(alias)
+    controller_check = _run_controller_metadata_blocker(
+        alias=alias,
+        base_family=spec.base_family,
+        metadata=eff_meta,
+    )
+    invariants: dict[str, Any] = {
+        "controller_metadata_check": controller_check,
+    }
     weights_only = None
 
     if spec.requires_modernnca_checks:
@@ -388,10 +683,9 @@ def make_valid_v3_receipt_entry(alias: str, *, card_id: str = "704", cost_usd: f
             "history_sessions": 20,
         })
     if spec.requires_master_resid3_checks:
-        invariants.update({
-            "variant_metadata_verified": True,
-            "master_metadata_verified": True,
-        })
+        invariants["variant_metadata_verified"] = True
+        if controller_check["status"] == "passed":
+            invariants["master_metadata_verified"] = True
     if spec.requires_rg_transform_checks:
         invariants.update({
             "transform_receipt_verified": True,
@@ -552,17 +846,15 @@ def build_gc2_d7_fixture(
             art_bytes = f"artifact:{model_name}:{version}".encode("utf-8")
             art_sha = "sha256:" + sha256_bytes(art_bytes)
 
-            meta_doc: dict[str, Any] = {
-                "model_name": model_name,
-                "version": version,
-                "artifact_path": art_rel,
-                "metadata_path": meta_rel,
-                "checksum": art_sha,
-                "artifact_checksum": art_sha,
-                "point_in_time_vintage_certified": True,
-                "pit_certification_sha256": pit_sha,
-                "pit_contract_version": pit_ver,
-            }
+            meta_doc = build_real_model_metadata(
+                model_name,
+                version=version,
+                art_rel=art_rel,
+                meta_rel=meta_rel,
+                art_sha=art_sha,
+                pit_sha=pit_sha,
+                pit_ver=pit_ver,
+            )
             if model_name in deployment_epochs_map:
                 dep_entry = deployment_epochs_map[model_name]
                 meta_doc["deployment_fit"] = {"epochs": dep_entry["epochs"]}

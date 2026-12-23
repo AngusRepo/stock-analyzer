@@ -56,6 +56,7 @@ from .modal_container_worker import (
     _resolve_fixture_keys_and_matrix,
     _resolve_fixture_scope,
     _resolve_tabular_matrix,
+    _run_controller_metadata_blocker,
     _run_nf_serving_forward,
     _run_torch_serving_forward,
     _verify_official_flow_metadata,
@@ -113,6 +114,14 @@ class ModelTypeSpec:
     requires_rg_transform_checks: bool = False
     requires_h20_checks: bool = False
     requires_official_flow_checks: bool = False
+
+    @property
+    def requires_controller_metadata_blocker(self) -> bool:
+        """True iff serving_resolver enforces a controller `*_metadata_blocker` for this model type (CR r5 F4)."""
+        return (
+            self.canonical_alias in {"ALSTM", "ModernNCA", "MASTER"}
+            or self.canonical_alias != self.base_family
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

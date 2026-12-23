@@ -69,7 +69,9 @@ from scripts.r33_colab.rehearsal.tests.conftest import (
     DEFAULT_TEST_OOF_RUN_KEY,
     DEFAULT_TEST_RUN_KEY,
     REPO_ROOT,
+    all_controller_blockers_merged,
     build_gc2_d7_fixture,
+    build_real_model_metadata,
     build_rehearsal_oof_dir,
     live_head_sha,
     make_forward_json_payload,
@@ -342,14 +344,15 @@ def test_f1_modal_ephemeral_loader_actually_loads_and_forwards_real_artifacts(tm
     assert et16_rec["invariants"]["feature_count"] == 145
     assert et16_rec["invariants"]["official_flow_block_present"] is True
     assert et16_rec["invariants"]["market_conditioner_arm"] == "mkt16o"
-    assert (
-        check_gc2_d7._check_v3_type_invariants(
-            modal_ephemeral_loader.resolve_model_type_spec("ExtraTrees_MKT16O"),
-            et16_rec,
-            expected_image_id=resolve_verified_image_id(repo_root=REPO_ROOT),
-        )
-        == []
+    et16_v3_errs = check_gc2_d7._check_v3_type_invariants(
+        modal_ephemeral_loader.resolve_model_type_spec("ExtraTrees_MKT16O"),
+        et16_rec,
+        expected_image_id=resolve_verified_image_id(repo_root=REPO_ROOT),
     )
+    if all_controller_blockers_merged(("ExtraTrees_MKT16O",)):
+        assert et16_v3_errs == []
+    else:
+        assert et16_v3_errs == ["controller_metadata_unverified:challenger_not_in_controller_roster:ExtraTrees_MKT16O"]
 
     # Verify actual cost is computed from real elapsed_s (<< $0.40 pre-call estimate)!
     assert et_rec["cost_source"] == "elapsed_rate_billing"
@@ -508,11 +511,9 @@ def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> Non
     gc2_dir = build_gc2_d7_fixture(tmp_path / "gc2_all", aliases=V3_REQUIRED_ALIASES, card_id="704", per_model_cost=0.04)
     out_gc2 = tmp_path / "gc2_out.json"
     rc = check_gc2_d7.main(["--input-dir", str(gc2_dir), "--gate", "G-C2", "--output", str(out_gc2)])
-    assert rc == 0
     rep = json.loads(out_gc2.read_text(encoding="utf-8"))
     gate = rep["gates"][0]
     assert gate["gate"] == "G-C2"
-    assert gate["passed"] is True
     assert gate["metrics"]["expected_model_type_count"] == 19
     assert gate["metrics"]["grade_E_count"] == 19
     assert gate["metrics"]["grade_D_count"] == 0
@@ -520,6 +521,32 @@ def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> Non
     assert gate["metrics"]["artifacts_missing_pit_binding_empty"] is True
     assert gate["metrics"]["total_cost_usd"] <= 1.00
     assert gate["metrics"]["summed_per_model_cost_usd"] == pytest.approx(gate["metrics"]["total_cost_usd"])
+
+    if all_controller_blockers_merged(V3_REQUIRED_ALIASES):
+        assert rc == 0
+        assert gate["passed"] is True
+        assert gate["metrics"]["unverified_type_count"] == 0
+    else:
+        # CR r5 F4: On pre-PR-#815 main, unmerged types are marked unverified and G-C2 MUST NOT PASS.
+        assert rc == 1
+        assert gate["passed"] is False
+        assert gate["metrics"]["unverified_type_count"] > 0
+        # All 11 already-merged types on main MUST have ZERO invariant failures!
+        for merged_alias in (
+            "LightGBM",
+            "ExtraTrees",
+            "TabM",
+            "GNN",
+            "TimeXer",
+            "PatchTST",
+            "iTransformer",
+            "ALSTM",
+            "ExtraTrees_MKT16",
+            "TabM_MKT9",
+            "LightGBM_NOETF",
+        ):
+            assert merged_alias not in gate["details"]["invariant_failures"]
+            assert merged_alias not in gate["details"]["unverified_aliases"]
 
     # D7 with default v3-new (8 aliases) under $2.00 cap.
     d7_dir = build_gc2_d7_fixture(tmp_path / "d7_v3new", aliases=D7_REQUIRED_NEW_ALIASES, card_id="726", per_model_cost=0.15)
@@ -532,22 +559,38 @@ def test_gc2_pass_all_19_v3_aliases_and_d7_pass_new_types(tmp_path: Path) -> Non
         "--candidates-file", str(cands_file),
         "--output", str(out_d7),
     ])
-    assert rc_d7 == 0
     rep_d7 = json.loads(out_d7.read_text(encoding="utf-8"))
     assert rep_d7["gates"][0]["gate"] == "D7"
-    assert rep_d7["gates"][0]["passed"] is True
     assert rep_d7["gates"][0]["metrics"]["budget_cap_usd"] == 2.00
     assert rep_d7["gates"][0]["metrics"]["compared_count"] == len(D7_REQUIRED_NEW_ALIASES)
+    if all_controller_blockers_merged(D7_REQUIRED_NEW_ALIASES):
+        assert rc_d7 == 0
+        assert rep_d7["gates"][0]["passed"] is True
+        assert rep_d7["gates"][0]["metrics"]["unverified_type_count"] == 0
+    else:
+        assert rc_d7 == 1
+        assert rep_d7["gates"][0]["passed"] is False
+        assert rep_d7["gates"][0]["metrics"]["unverified_type_count"] == len(D7_REQUIRED_NEW_ALIASES)
 
     # D7 with 12/29 PR-2b + #805 scope (7 aliases).
     d7_dec29_dir = build_gc2_d7_fixture(tmp_path / "d7_dec29", aliases=D7_DEC29_NEW_ALIASES, card_id="726", per_model_cost=0.15)
+    out_d7_29 = tmp_path / "d7_dec29_out.json"
     rc_d7_29 = check_gc2_d7.main([
         "--input-dir", str(d7_dec29_dir),
         "--gate", "D7",
         "--d7-scope", "dec29-new",
         "--candidates", ",".join(D7_DEC29_NEW_ALIASES),
+        "--output", str(out_d7_29),
     ])
-    assert rc_d7_29 == 0
+    rep_d7_29 = json.loads(out_d7_29.read_text(encoding="utf-8"))
+    if all_controller_blockers_merged(D7_DEC29_NEW_ALIASES):
+        assert rc_d7_29 == 0
+        assert rep_d7_29["gates"][0]["passed"] is True
+        assert rep_d7_29["gates"][0]["metrics"]["unverified_type_count"] == 0
+    else:
+        assert rc_d7_29 == 1
+        assert rep_d7_29["gates"][0]["passed"] is False
+        assert rep_d7_29["gates"][0]["metrics"]["unverified_type_count"] > 0
 
 
 def test_gc2_d7_f2_all_six_false_pass_mutations_fail(tmp_path: Path) -> None:
@@ -1401,11 +1444,11 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         cohort_id=live_cohort,
         run_key=real_ff_rk,
     )
-    assert check_gc2_d7.main([
+    rc_gc2 = check_gc2_d7.main([
         "--input-dir", str(gc2_dir),
         "--gate", "G-C2",
         "--output", str(gates_dir / "07_G-C2.json"),
-    ]) == 0
+    ])
 
     d7_dir = build_gc2_d7_fixture(
         tmp_path / "e2e_d7",
@@ -1415,11 +1458,18 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         cohort_id=live_cohort,
         run_key=real_d7_rk,
     )
-    assert check_gc2_d7.main([
+    rc_d7 = check_gc2_d7.main([
         "--input-dir", str(d7_dir),
         "--gate", "D7",
         "--output", str(gates_dir / "10_D7.json"),
-    ]) == 0
+    ])
+    v3_merged = all_controller_blockers_merged(V3_REQUIRED_ALIASES)
+    if v3_merged:
+        assert rc_gc2 == 0
+        assert rc_d7 == 0
+    else:
+        assert rc_gc2 == 1
+        assert rc_d7 == 1
 
     # 5. Populate remaining gates (G-B2..G-B5, G-C3, G-C4, and Dec G-C1) with matching real keys
     for g_name, fn, rk in (
@@ -1440,6 +1490,18 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         run_key=derive_run_key(dec_cohort, "oof", "f" * 64),
         generated_at=(datetime.now(timezone.utc) - timedelta(days=9)).isoformat(),
     )
+
+    if not v3_merged:
+        # On pre-PR-#815 main, unverified G-C2/D7 MUST block report.main too!
+        assert report.main([
+            "--input-dir", str(gates_dir),
+            "--gc1-sha", dec_sha,
+            "--gc1-cohort", dec_cohort,
+            "--output", str(tmp_path / "UNVERIFIED_REPORT.md"),
+        ]) == 1
+        # Swap in passing G-C2/D7 gate reports to also exercise report.main 11/11 PASS + mutation path on main.
+        _write_gate_file(gates_dir, "07_G-C2.json", gate="G-C2", live_sha=head, cohort_id=live_cohort, run_key=real_ff_rk)
+        _write_gate_file(gates_dir, "10_D7.json", gate="D7", live_sha=head, cohort_id=live_cohort, run_key=real_d7_rk)
 
     # 6. Merge via real `report.main` -> MUST PASS 11/11 with `part2_decidable=True`!
     out_md = tmp_path / "E2E_REPORT.md"
@@ -1744,7 +1806,10 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
             _wrap_receipt(alias, inv),
             expected_image_id=expected_image_id,
         )
-        assert errs == [], f"{alias} with real artifact_variant_metadata must pass, got {errs}"
+        if all_controller_blockers_merged((alias,)):
+            assert errs == [], f"{alias} with real artifact_variant_metadata must pass, got {errs}"
+        else:
+            assert errs == [f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}"]
 
         # Mutation A: serving RG check NOT verified -> MUST FAIL `rg_universe_incomplete`!
         inv_no_rg = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
@@ -1942,14 +2007,15 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
             feature_count_loaded=len(names),
             fixture_payload={},
         )
-        assert (
-            check_gc2_d7._check_v3_type_invariants(
-                resolve_model_type_spec(alias),
-                _wrap_receipt(alias, inv_ok),
-                expected_image_id=expected_image_id,
-            )
-            == []
+        errs_of = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv_ok),
+            expected_image_id=expected_image_id,
         )
+        if all_controller_blockers_merged((alias,)):
+            assert errs_of == []
+        else:
+            assert errs_of == [f"controller_metadata_unverified:challenger_not_in_controller_roster:{alias}"]
 
         # Mutation: tamper feature_names_sha256 -> FAIL `official_flow_block_missing`!
         tampered = json.loads(json.dumps(mc_meta))
@@ -2008,7 +2074,7 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         expected_image_id=expected_image_id,
     )
 
-    # 6. MASTER_RESID3 with real `artifact_variant_metadata` -> PASS!
+    # 6. MASTER_RESID3 with real `artifact_variant_metadata` + complete PR #815 MASTER fields -> PASS when merged (CR r5 F1)!
     master_resid3_vc = artifact_variant_metadata({
         "alias": "MASTER_RESID3",
         "model": "MASTER",
@@ -2024,6 +2090,11 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
             "model_name": "MASTER_RESID3",
             "artifact_schema": "torch_master_v1",
             "input_contract_version": "master-panel28-t20-v1",
+            "channels": [f"ch_{i:02d}" for i in range(28)],
+            "seq_len": 20,
+            "gate_mode": "mkt16",
+            "target": "resid3",
+            "n_seeds": 3,
             "variant_challenger": master_resid3_vc,
         },
         weights_only_loaded=True,
@@ -2032,14 +2103,16 @@ def test_cr_r3_f2_v3_invariants_real_metadata_pass_and_mutations_fail() -> None:
         history_sessions_loaded=20,
         base_family="MASTER",
     )
-    assert (
-        check_gc2_d7._check_v3_type_invariants(
-            resolve_model_type_spec("MASTER_RESID3"),
-            _wrap_receipt("MASTER_RESID3", inv_mr3, weights_only=True),
-            expected_image_id=expected_image_id,
-        )
-        == []
+    errs_mr3 = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("MASTER_RESID3"),
+        _wrap_receipt("MASTER_RESID3", inv_mr3, weights_only=True),
+        expected_image_id=expected_image_id,
     )
+    if all_controller_blockers_merged(("MASTER_RESID3",)):
+        assert errs_mr3 == []
+    else:
+        assert "master_resid3_variant_metadata_unverified" not in errs_mr3
+        assert any(e.startswith("controller_metadata_unverified:") for e in errs_mr3)
 
 
 def test_cr_r3_s1_report_help_documents_manual_gc1_required_fields() -> None:
@@ -2295,3 +2368,180 @@ def test_cr_r4_s1_gb_cli_helps_document_required_files_and_fields() -> None:
 
     loader_help = modal_ephemeral_loader.build_parser().format_help()
     assert "expected_universe_symbols" in loader_help
+
+
+# ---------------------------------------------------------------------------
+# CR r5 F4: G-C2 calls live controller metadata blockers directly (no rule re-impl)
+# ---------------------------------------------------------------------------
+
+
+def test_cr_r5_f4_gc2_controller_metadata_blockers_reject_all_four_cases_and_unverified_cannot_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r5 F4:
+    1. LightGBM_NOETF without `variant_challenger` -> blocked (`identity`) -> FAIL.
+    2. ExtraTrees_MKT16 without `market_conditioner` -> blocked (`identity`) -> FAIL.
+    3. TabM_MKT9 without `market_conditioner` -> blocked (`identity`) -> FAIL.
+    4. MASTER with `gate_mode: "none"`, `target: "resid3"` -> blocked (`config_contract`) when PR #815 merged,
+       or `unverified` when `master_metadata_blocker` absent on main -> FAIL either way (NEVER PASS).
+    5. ALSTM without `price_capture` -> blocked (`price_capture_binding`) -> FAIL.
+    6. Missing blocker function (unmerged PR #815) -> marked `unverified`, G-C2 CANNOT PASS.
+    """
+    from services import active8_release_model_profiles as profiles
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+
+    def _wrap_receipt(alias: str, invariants: dict[str, Any], *, weights_only: bool | None = None) -> dict[str, Any]:
+        return {
+            "alias": alias,
+            "loaded_ok": True,
+            "ephemeral_only": True,
+            "deployed": False,
+            "image_id": expected_image_id,
+            "weights_only_loaded": weights_only,
+            "invariants": invariants,
+        }
+
+    # Positive baselines for live main models (real generated metadata -> controller blocker PASSES with 0 errors!).
+    for ok_alias in ("LightGBM_NOETF", "ExtraTrees_MKT16", "TabM_MKT9", "ALSTM"):
+        ok_meta = build_real_model_metadata(ok_alias)
+        inv_ok = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=ok_alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=ok_meta,
+            weights_only_loaded=True if ok_alias in ("TabM_MKT9", "ALSTM") else None,
+            feature_count_loaded=len(ok_meta.get("feature_names") or []) or None,
+            fixture_payload={},
+        )
+        assert inv_ok["controller_metadata_check"]["status"] == "passed"
+        assert (
+            check_gc2_d7._check_v3_type_invariants(
+                resolve_model_type_spec(ok_alias),
+                _wrap_receipt(ok_alias, inv_ok),
+                expected_image_id=expected_image_id,
+            )
+            == []
+        )
+
+    # Failure cases 1-3: LightGBM_NOETF without variant_challenger; ExtraTrees_MKT16 & TabM_MKT9 without market_conditioner.
+    for alias, drop_key in (
+        ("LightGBM_NOETF", "variant_challenger"),
+        ("ExtraTrees_MKT16", "market_conditioner"),
+        ("TabM_MKT9", "market_conditioner"),
+    ):
+        bad_meta = build_real_model_metadata(alias)
+        bad_meta.pop(drop_key, None)
+        inv_bad = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias=alias,
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=bad_meta,
+            weights_only_loaded=None,
+            feature_count_loaded=131,
+            fixture_payload={},
+        )
+        assert inv_bad["controller_metadata_check"]["status"] == "blocked"
+        assert inv_bad["controller_metadata_check"]["blocker"] == "identity"
+        errs = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec(alias),
+            _wrap_receipt(alias, inv_bad),
+            expected_image_id=expected_image_id,
+        )
+        assert "controller_metadata_blocked:market_challenger_metadata_blocker:identity" in errs
+
+        # End-to-end through check_gc2_d7 (stripping that key from release_receipts_bundle.json) -> MUST FAIL!
+        gc2_dir = build_gc2_d7_fixture(tmp_path / f"f4_drop_{alias}", aliases=V3_REQUIRED_ALIASES, card_id="704")
+        bundle_p = gc2_dir / "release_receipts_bundle.json"
+        bundle = json.loads(bundle_p.read_text(encoding="utf-8"))
+        bundle["receipts"][alias]["metadata"].pop(drop_key, None)
+        bundle_p.write_text(json.dumps(bundle, sort_keys=True), encoding="utf-8")
+        rep = check_gc2_d7.check_gc2_d7(gc2_dir, gate="G-C2")
+        assert rep["overall_passed"] is False
+        assert f"release_metadata_blocked:{alias}:market_challenger_metadata_blocker:identity" in rep["gates"][0]["reason"]
+
+    # Failure case 4: MASTER with gate_mode="none", target="resid3" -> MUST FAIL!
+    bad_master_meta = {
+        "model_name": "MASTER",
+        "artifact_schema": "torch_master_v1",
+        "input_contract_version": "master-panel28-t20-v1",
+        "channels": [f"ch_{i:02d}" for i in range(28)],
+        "seq_len": 20,
+        "gate_mode": "none",
+        "target": "resid3",
+        "n_seeds": 3,
+    }
+    inv_bad_master = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="MASTER",
+        model_obj=None,
+        checkpoint_payload={"schema_version": "torch_master_v1"},
+        metadata=bad_master_meta,
+        weights_only_loaded=True,
+        feature_count_loaded=28,
+        fixture_payload={},
+        history_sessions_loaded=20,
+        base_family="MASTER",
+    )
+    assert inv_bad_master.get("master_metadata_verified") is not True
+    errs_bad_master = check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("MASTER"),
+        _wrap_receipt("MASTER", inv_bad_master, weights_only=True),
+        expected_image_id=expected_image_id,
+    )
+    if hasattr(profiles, "master_metadata_blocker"):
+        assert inv_bad_master["controller_metadata_check"]["status"] == "blocked"
+        assert inv_bad_master["controller_metadata_check"]["blocker"] == "config_contract"
+        assert "controller_metadata_blocked:master_metadata_blocker:config_contract" in errs_bad_master
+    else:
+        assert inv_bad_master["controller_metadata_check"]["status"] == "unverified"
+        assert "controller_metadata_unverified:blocker_function_not_merged:master_metadata_blocker" in errs_bad_master
+
+    # Also verify full check_gc2_d7 catches bad MASTER gate_mode/target in release metadata!
+    gc2_m_dir = build_gc2_d7_fixture(tmp_path / "f4_bad_master", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    b_m_path = gc2_m_dir / "release_receipts_bundle.json"
+    b_m = json.loads(b_m_path.read_text(encoding="utf-8"))
+    b_m["receipts"]["MASTER"]["metadata"]["gate_mode"] = "none"
+    b_m["receipts"]["MASTER"]["metadata"]["target"] = "resid3"
+    b_m_path.write_text(json.dumps(b_m, sort_keys=True), encoding="utf-8")
+    rep_m = check_gc2_d7.check_gc2_d7(gc2_m_dir, gate="G-C2")
+    assert rep_m["overall_passed"] is False
+    if hasattr(profiles, "master_metadata_blocker"):
+        assert "release_metadata_blocked:MASTER:master_metadata_blocker:config_contract" in rep_m["gates"][0]["reason"]
+    else:
+        assert "MASTER" in rep_m["gates"][0]["details"]["unverified_aliases"]
+
+    # Failure case 5: ALSTM missing price_capture -> blocked by alstm_metadata_blocker -> FAIL!
+    bad_alstm_meta = build_real_model_metadata("ALSTM")
+    bad_alstm_meta.pop("price_capture", None)
+    inv_bad_alstm = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+        alias="ALSTM",
+        model_obj=None,
+        checkpoint_payload=None,
+        metadata=bad_alstm_meta,
+        weights_only_loaded=True,
+        feature_count_loaded=360,
+        fixture_payload={},
+        base_family="ALSTM",
+    )
+    assert inv_bad_alstm["controller_metadata_check"]["status"] == "blocked"
+    assert inv_bad_alstm["controller_metadata_check"]["blocker"] == "price_capture_binding"
+    assert "controller_metadata_blocked:alstm_metadata_blocker:price_capture_binding" in check_gc2_d7._check_v3_type_invariants(
+        resolve_model_type_spec("ALSTM"),
+        _wrap_receipt("ALSTM", inv_bad_alstm, weights_only=True),
+        expected_image_id=expected_image_id,
+    )
+
+    # Failure case 6: Simulate missing blocker function (even when running on PR #815 / PR #808 tree) -> unverified -> G-C2 FAIL!
+    monkeypatch.delattr(profiles, "modernnca_metadata_blocker", raising=False)
+    unver_nca = modal_container_worker._run_controller_metadata_blocker(
+        alias="ModernNCA",
+        base_family="ModernNCA",
+        metadata=build_real_model_metadata("ModernNCA"),
+    )
+    assert unver_nca["status"] == "unverified"
+    assert unver_nca["reason"] == "blocker_function_not_merged:modernnca_metadata_blocker"
+    gc2_unver_dir = build_gc2_d7_fixture(tmp_path / "f4_unverified_sim", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    rep_unver = check_gc2_d7.check_gc2_d7(gc2_unver_dir, gate="G-C2")
+    assert rep_unver["overall_passed"] is False
+    assert "ModernNCA" in rep_unver["gates"][0]["details"]["unverified_aliases"]

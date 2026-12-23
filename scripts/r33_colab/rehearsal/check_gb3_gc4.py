@@ -277,6 +277,115 @@ def _assert_distinct_paths(path_a: Path, path_b: Path, *, error_code: str) -> No
         raise ValueError(f"{error_code}:{path_a.name}=={path_b.name}")
 
 
+def _verify_pair_run_evidence(
+    *,
+    ref_run_dir: Path,
+    cand_run_dir: Path,
+    audit: Mapping[str, Any],
+    gate_prefix: str,
+    expected_ref_cohort: str | None = None,
+    expected_cand_cohort: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Verify independent runner `run.json` & `session_state.json` for uninterrupted vs resumed runs (CR r4 F5 + CR r5 F2/F3).
+
+    Fail-closed invariants enforced identically on BOTH G-B3 and G-C4:
+    - Both `uninterrupted/` and `resumed/` MUST contain valid `run.json` and `session_state.json`.
+    - `uninterrupted/session_state.json` MUST have `len(used_grant_ids) == 1` (D5: 1 grant = 1 session;
+      >= 2 grants means the reference run itself disconnected and resumed!).
+    - `uninterrupted` and `resumed` `used_grant_ids` MUST be completely disjoint, and `uninterrupted`
+      grants MUST NOT overlap `resume_audit.json` `[session_1_grant_id, session_2_grant_id]`.
+    - `resumed/session_state.json` `used_grant_ids` MUST equal `[session_1_grant_id, session_2_grant_id]`.
+    - BOTH `run.json` and `session_state.json` on BOTH sides MUST carry a non-empty `run_key`,
+      intra-side `run.json.run_key == session_state.json.run_key`, cross-side
+      `uninterrupted.run_key == resumed.run_key`, and audit `run_key` (if present) MUST match both.
+    """
+    ref_run_doc = load_json_strict(ref_run_dir / "run.json", label="uninterrupted_run_json")
+    ref_state_doc = load_json_strict(ref_run_dir / "session_state.json", label="uninterrupted_session_state")
+    cand_run_doc = load_json_strict(cand_run_dir / "run.json", label="resumed_run_json")
+    cand_state_doc = load_json_strict(cand_run_dir / "session_state.json", label="resumed_session_state")
+
+    ref_used_grants = _extract_used_grant_ids(ref_state_doc, label="uninterrupted_session_state")
+    cand_used_grants = _extract_used_grant_ids(cand_state_doc, label="resumed_session_state")
+
+    failures: list[str] = []
+
+    # CR r5 F2/F3: Uninterrupted reference MUST prove exactly 1 grant (never disconnected & resumed).
+    if len(ref_used_grants) != 1:
+        failures.append(f"{gate_prefix}_uninterrupted_grant_count_not_1:actual={len(ref_used_grants)}")
+
+    g1 = str(audit.get("session_1_grant_id") or "").strip()
+    g2 = str(audit.get("session_2_grant_id") or "").strip()
+    audit_grants = [g for g in (g1, g2) if g]
+
+    grant_overlap = sorted(set(ref_used_grants) & set(cand_used_grants))
+    if grant_overlap:
+        failures.append(f"{gate_prefix}_grant_overlap_uninterrupted_vs_resumed:{','.join(grant_overlap)}")
+    ref_audit_overlap = sorted(set(ref_used_grants) & set(audit_grants))
+    if ref_audit_overlap:
+        failures.append(f"{gate_prefix}_uninterrupted_grant_overlaps_audit:{','.join(ref_audit_overlap)}")
+    if g1 and g2 and cand_used_grants != [g1, g2]:
+        failures.append(
+            f"resumed_session_state_grants_mismatch_audit:state={cand_used_grants}:audit={[g1, g2]}"
+        )
+
+    side_run_keys: dict[str, str] = {}
+    side_state_keys: dict[str, str] = {}
+    side_cohorts: dict[str, str] = {}
+    for side_label, r_doc, s_doc, expected_cohort in (
+        ("uninterrupted", ref_run_doc, ref_state_doc, expected_ref_cohort),
+        ("resumed", cand_run_doc, cand_state_doc, expected_cand_cohort),
+    ):
+        r_rk = str(r_doc.get("run_key") or "").strip()
+        s_rk = str(s_doc.get("run_key") or "").strip()
+        r_cohort = str(r_doc.get("cohort_id") or "").strip()
+        side_run_keys[side_label] = r_rk
+        side_state_keys[side_label] = s_rk
+        side_cohorts[side_label] = r_cohort
+        if not r_rk:
+            failures.append(f"run_json_missing_run_key:{side_label}")
+        if not s_rk:
+            failures.append(f"session_state_missing_run_key:{side_label}")
+        if r_rk and s_rk and r_rk != s_rk:
+            failures.append(f"run_key_mismatch_run_json_vs_session_state:{side_label}:{r_rk}!={s_rk}")
+        if not r_cohort:
+            failures.append(f"run_json_missing_cohort_id:{side_label}")
+        elif expected_cohort and r_cohort != expected_cohort:
+            failures.append(f"run_json_cohort_mismatch_manifest:{side_label}:{r_cohort}!={expected_cohort}")
+
+    # CR r5 F2/F3: Both sides MUST share the exact same `run_key` (same request, distinct runs_root).
+    ref_rk = side_run_keys["uninterrupted"] or side_state_keys["uninterrupted"]
+    cand_rk = side_run_keys["resumed"] or side_state_keys["resumed"]
+    if ref_rk and cand_rk and ref_rk != cand_rk:
+        failures.append(f"{gate_prefix}_run_key_mismatch_uninterrupted_vs_resumed:uninterrupted={ref_rk}:resumed={cand_rk}")
+    elif (
+        side_state_keys["uninterrupted"]
+        and side_state_keys["resumed"]
+        and side_state_keys["uninterrupted"] != side_state_keys["resumed"]
+    ):
+        failures.append(
+            f"{gate_prefix}_run_key_mismatch_uninterrupted_vs_resumed:"
+            f"uninterrupted={side_state_keys['uninterrupted']}:resumed={side_state_keys['resumed']}"
+        )
+
+    if (
+        side_cohorts["uninterrupted"]
+        and side_cohorts["resumed"]
+        and side_cohorts["uninterrupted"] != side_cohorts["resumed"]
+    ):
+        failures.append(
+            f"{gate_prefix}_run_json_cohort_mismatch_uninterrupted_vs_resumed:"
+            f"uninterrupted={side_cohorts['uninterrupted']}:resumed={side_cohorts['resumed']}"
+        )
+
+    audit_rk = str(audit.get("run_key") or "").strip()
+    if audit_rk and side_run_keys["resumed"] and audit_rk != side_run_keys["resumed"]:
+        failures.append(f"resumed_run_key_mismatch_audit:run_json={side_run_keys['resumed']}:audit={audit_rk}")
+    if audit_rk and side_run_keys["uninterrupted"] and audit_rk != side_run_keys["uninterrupted"]:
+        failures.append(f"uninterrupted_run_key_mismatch_audit:run_json={side_run_keys['uninterrupted']}:audit={audit_rk}")
+
+    return ref_used_grants, cand_used_grants, failures
+
+
 def _check_gb3_oof(
     oof_dir: Path,
     *,
@@ -321,15 +430,6 @@ def _check_gb3_oof(
             raise ValueError("missing_required_directory:pre_resume_outbox")
         _assert_distinct_paths(pre_resume_dir, ref_outbox, error_code="gb3_pre_resume_same_resolved_path")
         _assert_distinct_paths(pre_resume_dir, cand_outbox, error_code="gb3_pre_resume_same_resolved_path")
-
-        # CR r4 F5: Require independent runner `run.json` + `session_state.json` on BOTH uninterrupted & resumed runs.
-        ref_run_doc = load_json_strict(ref_run_dir / "run.json", label="uninterrupted_run_json")
-        ref_state_doc = load_json_strict(ref_run_dir / "session_state.json", label="uninterrupted_session_state")
-        cand_run_doc = load_json_strict(cand_run_dir / "run.json", label="resumed_run_json")
-        cand_state_doc = load_json_strict(cand_run_dir / "session_state.json", label="resumed_session_state")
-
-        ref_used_grants = _extract_used_grant_ids(ref_state_doc, label="uninterrupted_session_state")
-        cand_used_grants = _extract_used_grant_ids(cand_state_doc, label="resumed_session_state")
 
         audit_path = cand_run_dir / "resume_audit.json"
         if not audit_path.is_file():
@@ -456,38 +556,17 @@ def _check_gb3_oof(
         if action1 != "go" or action2 != "resume":
             failures.append(f"invalid_resume_actions:s1={action1 or '<missing>'}:s2={action2 or '<missing>'}")
 
-        # CR r4 F5: Uninterrupted grants MUST NOT overlap with resumed grants or audit grants;
-        # resumed `session_state.json` grants MUST match `resume_audit.json` exactly!
-        grant_overlap = sorted(set(ref_used_grants) & set(cand_used_grants))
-        if grant_overlap:
-            failures.append(f"gb3_grant_overlap_uninterrupted_vs_resumed:{','.join(grant_overlap)}")
-        audit_grants = [g for g in (g1, g2) if g]
-        ref_audit_overlap = sorted(set(ref_used_grants) & set(audit_grants))
-        if ref_audit_overlap:
-            failures.append(f"gb3_uninterrupted_grant_overlaps_audit:{','.join(ref_audit_overlap)}")
-        if g1 and g2 and cand_used_grants != [g1, g2]:
-            failures.append(
-                f"resumed_session_state_grants_mismatch_audit:state={cand_used_grants}:audit={[g1, g2]}"
-            )
-        for side_label, r_doc, s_doc, expected_cohort in (
-            ("uninterrupted", ref_run_doc, ref_state_doc, ref_cohort),
-            ("resumed", cand_run_doc, cand_state_doc, cand_cohort),
-        ):
-            r_rk = str(r_doc.get("run_key") or "").strip()
-            s_rk = str(s_doc.get("run_key") or "").strip()
-            r_cohort = str(r_doc.get("cohort_id") or "").strip()
-            if not r_rk:
-                failures.append(f"run_json_missing_run_key:{side_label}")
-            elif s_rk and r_rk != s_rk:
-                failures.append(f"run_key_mismatch_run_json_vs_session_state:{side_label}:{r_rk}!={s_rk}")
-            if not r_cohort:
-                failures.append(f"run_json_missing_cohort_id:{side_label}")
-            elif r_cohort != expected_cohort:
-                failures.append(f"run_json_cohort_mismatch_manifest:{side_label}:{r_cohort}!={expected_cohort}")
-        audit_rk = str(audit.get("run_key") or "").strip()
-        cand_run_rk = str(cand_run_doc.get("run_key") or "").strip()
-        if audit_rk and cand_run_rk and audit_rk != cand_run_rk:
-            failures.append(f"resumed_run_key_mismatch_audit:run_json={cand_run_rk}:audit={audit_rk}")
+        # CR r4 F5 + CR r5 F2: Independent runner `run.json` + `session_state.json` binding,
+        # exactly 1 grant on uninterrupted reference, disjoint grants, and identical `run_key` on both sides.
+        ref_used_grants, cand_used_grants, evidence_failures = _verify_pair_run_evidence(
+            ref_run_dir=ref_run_dir,
+            cand_run_dir=cand_run_dir,
+            audit=audit,
+            gate_prefix="gb3",
+            expected_ref_cohort=ref_cohort,
+            expected_cand_cohort=cand_cohort,
+        )
+        failures.extend(evidence_failures)
 
         # F5 #4: Cryptographic file-SHA no-recompute proof on mandatory `pre_resume_outbox/`.
         prep_prefix = str(ref_manifest.get("prep_gcs_prefix") or "universal").strip()
@@ -784,6 +863,18 @@ def _check_gc4_full_fit(
         if action1 != "go" or action2 != "resume":
             failures.append(f"invalid_full_fit_resume_actions:s1={action1 or '<missing>'}:s2={action2 or '<missing>'}")
 
+        # CR r5 F3: Enforce the exact same anti-self-copy / run-evidence checks as G-B3.
+        expected_ff_cohort = str(audit.get("cohort_id") or "").strip() or None
+        ref_used_grants, cand_used_grants, evidence_failures = _verify_pair_run_evidence(
+            ref_run_dir=ref_dir,
+            cand_run_dir=cand_dir,
+            audit=audit,
+            gate_prefix="gc4",
+            expected_ref_cohort=expected_ff_cohort,
+            expected_cand_cohort=expected_ff_cohort,
+        )
+        failures.extend(evidence_failures)
+
         grades: dict[str, str] = {}
         grade_counts = {GRADE_EXACT: 0, GRADE_NUMERIC: 0, GRADE_DRIFT: 0}
         missing_files: list[str] = []
@@ -841,6 +932,8 @@ def _check_gc4_full_fit(
                 "expected_model_count": len(target_models),
                 "required_e_model_count": len(required_e_set),
                 "full_rerun": bool(audit.get("full_rerun")),
+                "uninterrupted_grant_count": len(ref_used_grants),
+                "resumed_grant_count": len(cand_used_grants),
                 "grade_E_count": grade_counts[GRADE_EXACT],
                 "grade_N_count": grade_counts[GRADE_NUMERIC],
                 "grade_D_count": grade_counts[GRADE_DRIFT],
@@ -943,18 +1036,18 @@ def check_gb3_gc4(
 
 def build_parser() -> argparse.ArgumentParser:
     epilog = (
-        "Required files inside --input-dir (for G-B3 OOF under oof/ or --input-dir):\n"
-        "  uninterrupted/outbox/             : uninterrupted reference OOF outbox (distinct physical path)\n"
+        "Required files inside --input-dir (for G-B3 OOF under oof/ and G-C4 full-fit under full_fit/):\n"
+        "  uninterrupted/outbox/             : uninterrupted reference OOF outbox (G-B3, distinct physical path)\n"
         "  uninterrupted/run.json            : runner run.json for uninterrupted run (run_key, cohort_id)\n"
-        "  uninterrupted/session_state.json  : runner session_state.json with used_grant_ids (disjoint from resumed)\n"
-        "  resumed/outbox/                   : resumed OOF outbox (distinct physical path)\n"
-        "  resumed/run.json                  : runner run.json for resumed run (run_key, cohort_id)\n"
-        "  resumed/session_state.json        : runner session_state.json (used_grant_ids == [s1_grant, s2_grant])\n"
-        "  pre_resume_outbox/                : snapshot of outbox taken BEFORE resume (proves SHA no-recompute)\n"
+        "  uninterrupted/session_state.json  : runner session_state.json (run_key matching resumed, exactly 1 grant, disjoint from resumed)\n"
+        "  resumed/outbox/                   : resumed OOF outbox (G-B3, distinct physical path)\n"
+        "  resumed/run.json                  : runner run.json for resumed run (run_key == uninterrupted, cohort_id)\n"
+        "  resumed/session_state.json        : runner session_state.json (run_key == uninterrupted, used_grant_ids == [s1_grant, s2_grant])\n"
+        "  pre_resume_outbox/                : snapshot of outbox taken BEFORE resume (G-B3, proves SHA no-recompute)\n"
         "  resumed/resume_audit.json         : assembled by M1-c from session_state.json + runner logs;\n"
-        "    REQUIRED fields: interrupted_window_id (3rd window), completed_windows_before_stop,\n"
-        "                     recomputed_windows_after_resume, session_1_grant_id, session_2_grant_id,\n"
-        "                     session_1_action='go', session_2_action='resume', lock_sha256.\n"
+        "    REQUIRED fields: interrupted_window_id (3rd window, G-B3), completed_windows_before_stop (G-B3),\n"
+        "                     recomputed_windows_after_resume (G-B3), full_rerun=true (G-C4), session_1_grant_id,\n"
+        "                     session_2_grant_id, session_1_action='go', session_2_action='resume', lock_sha256.\n"
         "Note: report.py requires G-B3 windows_compared == 7."
     )
     parser = argparse.ArgumentParser(

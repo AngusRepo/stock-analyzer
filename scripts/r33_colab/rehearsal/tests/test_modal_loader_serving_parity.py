@@ -337,13 +337,22 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
         "method": "robust_zscore_median_mad",
         "median": [float(0.8 + 0.002 * i) for i in range(fam.N_FIELDS * fam.SEQ_LEN)],
         "scale": [float(0.25 + 0.001 * (i % 17)) for i in range(fam.N_FIELDS * fam.SEQ_LEN)],
+        "clip": 3.0,
     }
     meta: dict[str, Any] = {
         "model_name": "ALSTM",
         "version": "v-parity",
         "artifact_schema": fam.ARTIFACT_SCHEMA,
         "architecture": arch,
+        "input_contract": {"schema_version": "alstm-alpha360-input-v1", "seq_len": fam.SEQ_LEN},
         "input_normalization": norm_stats,
+        "price_capture": {
+            "capture_id": "cap-alstm-parity",
+            "checksums": {
+                field: "a" * 64
+                for field in ("open", "high", "low", "close", "volume", "value", "adj_open", "adj_close")
+            },
+        },
     }
     buf = io.BytesIO()
     torch.save({
@@ -384,6 +393,16 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     })
     assert res["loaded_ok"] is True
     assert res["loaded_via"] == "app.alstm_family.predict_payloads"
+    assert res["invariants"]["controller_metadata_check"]["status"] == "passed"
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+    assert (
+        _check_v3_type_invariants(
+            resolve_model_type_spec("ALSTM"),
+            {**res, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+            expected_image_id=expected_image_id,
+        )
+        == []
+    )
     actual = np.asarray(res["forward_output"]["raw_scores"], dtype=np.float64)
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0)
 
@@ -619,13 +638,17 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
     )
     expected = np.asarray([float(r["raw_score"]) for r in exp_rows], dtype=np.float64)
 
-    # Real metadata only (NO fabricated `rg_universe_complete` key!).
+    # Real metadata only (NO fabricated `rg_universe_complete` key!; complete PR #815 ModernNCA fields for controller blocker).
     meta = {
         "model_name": "ModernNCA",
         "version": "v-parity",
         "checksum": checksum,
+        "artifact_schema": mf.ARTIFACT_SCHEMA,
+        "input_contract_version": mf.INPUT_CONTRACT_VERSION,
+        "transform_config": bundle["transform_config"],
         "feature_names": feat_names,
         "bank_sha256": bank_sha,
+        "n_seeds": len(seeds),
     }
     req = {
         "alias": "ModernNCA",
@@ -738,6 +761,11 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
         "checksum": checksum,
         "artifact_schema": mmf.ARTIFACT_SCHEMA,
         "input_contract_version": mmf.INPUT_CONTRACT_VERSION,
+        "channels": channels,
+        "seq_len": seq_len,
+        "gate_mode": "mkt16",
+        "target": target_mode,
+        "n_seeds": len(bundle["seeds"]),
     }
     if alias == "MASTER_RESID3":
         meta["variant_challenger"] = artifact_variant_metadata({

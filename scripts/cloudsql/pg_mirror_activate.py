@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r6): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r7): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
-OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, §14-1..§14-6, §15-3..§15-4, S-G)
+OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8, §13-3, §14-1..§14-6, §15-3..§15-4, 12/23 Appendix #9, 12/23 補三, S-G)
 ==============================================================================
 
 1. Routing KV Contract (SPEC §3.7, D2):
@@ -46,6 +46,10 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
    a) Flip KV to `d1_only` immediately AND record `__kill_switch__` in PG
       `sv_mirror.parity_runs_v1` (0 deployments required, D1 unaffected):
         pg_mirror_activate.py kill --release-ref <sha> --reason "<reason>" --execute
+      IMPORTANT (CR r6 S1): Always stop dual-write via `pg_mirror_activate.py kill` —
+      NEVER delete `db:routing:v1:learning` or hand-edit it to an unrecognized value.
+      Even if the key is deleted or corrupted after prior activation, `enable` treats
+      any effective routing != `dual_write_read_d1` as killed and enforces `--post-kill`.
    b) Drain >= 65 s and observe post-drain window verifying 0 non-canary mirror writes:
         pg_mirror_activate.py drain --seconds 65 --observe-seconds 15 \\
           --expect-mode d1_only --check-pg
@@ -107,6 +111,70 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
    - Never pass PG DSN, passwords, CF API tokens, or `PG_MIRROR_HMAC_KEY` in argv.
    - Never log raw DSNs, tokens, HMAC keys/signatures, SQL payloads, or apply
      response bodies.
+
+7. Parity Same-Day `diff` Terminal State — Manual Unblock Procedure
+   (SPEC 12/23 Appendix #9 & 12/23 補三 #3; prerequisite for 12/30 dual-write flip):
+   - Invariant: Once any table records `status='diff'` for a `run_date` (`daily`:
+     `level IN ('L0','L1','L2')`; `weekly`: `level = 'weekly'`), that day is terminal
+     `diff` (`acceptance=false`) even after catch-up/reconciliation and rerun. There is
+     intentionally NO automated CLI unblock command; parity resets naturally on the next
+     trading day.
+   - If M1-c must manually unblock a `run_date` (ONLY after root-cause investigation and
+     verified reconciliation proving PG == D1), M1-c MUST clear BOTH PG and Worker KV
+     together and leave an audit record (board card / incident log with `run_date`,
+     `mode`, affected tables, root cause, reconciliation proof, and UTC timestamp):
+     a) Inspect first, then delete ONLY that date+mode's `status='diff'` data-table rows
+        in PG `sv_mirror.parity_runs_v1` (via Auth Proxy as admin; NEVER delete control
+        marker rows `table_name LIKE '__%'`):
+          -- Daily (`mode=daily`):
+          SELECT run_id, run_date, table_name, level, diff_count, status
+            FROM sv_mirror.parity_runs_v1
+           WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
+             AND level IN ('L0', 'L1', 'L2') AND table_name NOT LIKE '__%';
+          DELETE FROM sv_mirror.parity_runs_v1
+           WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
+             AND level IN ('L0', 'L1', 'L2') AND table_name NOT LIKE '__%';
+          -- Weekly (`mode=weekly`):
+          SELECT run_id, run_date, table_name, level, diff_count, status
+            FROM sv_mirror.parity_runs_v1
+           WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
+             AND level = 'weekly' AND table_name NOT LIKE '__%';
+          DELETE FROM sv_mirror.parity_runs_v1
+           WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
+             AND level = 'weekly' AND table_name NOT LIKE '__%';
+     b) Delete BOTH corresponding Worker KV keys for that `<mode>` (`daily` or `weekly`)
+        so Worker does not no-op on terminal `diff` and monitoring does not read stale
+        `diff`:
+          - Per-day segmented state key: `pg_mirror:parity:state:<mode>:<YYYY-MM-DD>`
+            (i.e. `pg_mirror:parity:state:daily:<YYYY-MM-DD>` or
+            `pg_mirror:parity:state:weekly:<YYYY-MM-DD>`)
+          - Latest summary key: `pg_mirror:parity:v1:<mode>`
+            (i.e. `pg_mirror:parity:v1:daily` or `pg_mirror:parity:v1:weekly`)
+     c) Read back PG (`SELECT COUNT(*) ... WHERE status = 'diff'` == 0) and both KV keys
+        (HTTP 404 / absent), then trigger a fresh parity rerun and verify
+        `acceptance=true` before recording the unblock completion in the audit log.
+
+8. Parity Acceptance Judgment Rule — Worker-to-Controller 260s Timeout + Unexpected
+   Empty Tables (SPEC 12/23 補三 #1–#2; prerequisite for 12/30 flip & 1/6 exit gate):
+   - Scope difference from Appendix #6: Appendix #6's 503/timeout preservation covers
+     D1 timeouts inside controller. When the Worker waits on controller and hits the
+     Worker fetch timeout (`260 s` = `time_budget_sec 240s + 20s`, logged as
+     `failed: /internal/pg-mirror/learning/parity mode=<daily|weekly> ... error_class=timeout`),
+     the timed-out segment's response body never reaches Worker, so any in-flight
+     `unexpected_vacuous_tables` list from that segment is lost before the retry
+     re-compares D1 vs PG (same-day `diff` rows are still preserved in PG per Appendix #7).
+   - Mandatory M1-c judgment rule (applied to daily/weekly acceptance & 1/6 Stage 1 exit):
+     If a day's logs show BOTH:
+       (1) Worker-waiting-for-controller timeout (`error_class=timeout` on
+           `/internal/pg-mirror/learning/parity`, 260 s), AND
+       (2) unexpected empty table(s) (`unexpected_vacuous_tables` in controller logs or
+           `sv_mirror.parity_runs_v1` `status='skipped'` with `metrics_json`
+           `parity_status='vacuous'` for an unexpected empty table) BEFORE the rerun,
+     then that day does NOT automatically count as passed (`acceptance=true` alone is
+     insufficient). M1-c MUST inspect the controller/Worker logs, verify why those
+     table(s) were unexpectedly empty before the rerun (confirming no silent data loss),
+     and record explicit M1-c sign-off in the board/exit record before counting the day
+     toward Stage 1 exit acceptance.
 """
 from __future__ import annotations
 
@@ -1295,30 +1363,33 @@ def cmd_enable(
         allow_initial_activation=allow_initial_activation,
     )
 
-    # F1 (SPEC §15-4): Implicit kill detection — if KV is valid `d1_only` AND mirror was previously
-    # activated (non-canary rows in `applied_flush_v1` OR prior enable recorded in PG/ledger) even
-    # when PG has 0 `__kill_switch__` rows (e.g. PG was down during `kill` or KV was manually edited
-    # to `d1_only`), treat as killed: refuse direct `enable` and allow `--post-kill` (backfilling
-    # `__kill_switch__` in PG from KV's `updated_at`)!
+    # F1 (SPEC §15-4) + CR r6 S1: Implicit kill detection — whenever KV's effective routing mode is
+    # NOT `dual_write_read_d1` (valid `d1_only`, deleted/missing key, invalid JSON, or unrecognized
+    # mode such as `mode: "off"`) AND mirror was previously activated (non-canary rows in
+    # `applied_flush_v1` OR prior enable recorded in PG/ledger) even when PG has 0 `__kill_switch__`
+    # rows (e.g. PG was down during `kill`, KV was manually edited, or KV key was deleted), treat as
+    # killed: refuse direct `enable` and `--initial-activation`, and require `--post-kill`
+    # (backfilling `__kill_switch__` in PG).
     has_prior_enable_in_ledger = bool(
         ledger is not None
         and any(ev.get("action") in ("enable", "enable_post_kill") for ev in ledger.read_events())
     )
-    kv_is_valid_d1_only = bool(parsed_kv["valid"] and parsed_kv["raw_mode"] == MODE_D1_ONLY)
+    kv_effective_off = parsed_kv["effective_mode"] != MODE_DUAL_WRITE
     was_previously_active = (
         int(prior_signals.get("non_canary_applied_count") or 0) > 0
         or bool(prior_signals.get("has_prior_enable_in_pg"))
         or has_prior_enable_in_ledger
     )
-    implicit_kill_detected = kv_is_valid_d1_only and was_previously_active and not (has_explicit_kill or pg_kill_count > 0)
+    implicit_kill_detected = kv_effective_off and was_previously_active and not (has_explicit_kill or pg_kill_count > 0)
     has_effective_kill = has_explicit_kill or pg_kill_count > 0 or implicit_kill_detected
 
-    # K1 Step 1 (`enable --post-kill`, SPEC §13-3 / §15-4): flip routing to dual_write_read_d1 + write reload_pending!
+    # K1 Step 1 (`enable --post-kill`, SPEC §13-3 / §15-4 / CR r6 S1): flip routing to dual_write_read_d1 + write reload_pending!
     if post_kill:
         if not has_effective_kill:
             raise ReceiptGateError(
-                "REFUSED: --post-kill requires a recorded prior kill event (or implicit kill: KV=d1_only with "
-                "prior non-canary flushes or enable history); use --initial-activation for first-ever enable."
+                "REFUSED: --post-kill requires a recorded prior kill event (or implicit kill: KV effective_mode != "
+                "dual_write_read_d1 with prior non-canary flushes or enable history); use --initial-activation for "
+                "first-ever enable."
             )
         now_dt = now_fn().astimezone(dt.timezone.utc)
         now_iso = utc_now_iso(lambda: now_dt)
@@ -1326,25 +1397,41 @@ def cmd_enable(
         implicit_kill_backfilled = False
         backfilled_killed_at: str | None = None
         if implicit_kill_detected:
-            # F1 (SPEC §15-4): Backfill `__kill_switch__` into PG using KV's `updated_at` (strictly < enable_at
-            # so `_pg_query_active_reload_pending` never mistakes the backfilled kill for a newer kill).
+            # F1 (SPEC §15-4) + CR r6 S1: Backfill `__kill_switch__` into PG using KV's `updated_at`
+            # when valid (strictly < enable_at so `_pg_query_active_reload_pending` never mistakes
+            # the backfilled kill for a newer kill). When KV key was deleted or contains unrecognized/
+            # invalid JSON, fall back safely to `now_dt - 1s` so `--post-kill` recovery is never blocked.
             kv_upd_raw = parsed_kv.get("updated_at")
             killed_dt: dt.datetime
             if kv_upd_raw:
-                kv_upd_dt = parse_utc_ts(kv_upd_raw, field_name="kv.d1_only.updated_at")
-                if kv_upd_dt > now_dt + dt.timedelta(seconds=MAX_FUTURE_CLOCK_SKEW_SEC):
-                    raise ReceiptGateError(
-                        f"REFUSED: KV d1_only updated_at ({kv_upd_dt.isoformat()}) is in the future beyond clock skew"
-                    )
-                killed_dt = kv_upd_dt if kv_upd_dt < now_dt else (now_dt - dt.timedelta(seconds=1))
+                try:
+                    kv_upd_dt = parse_utc_ts(kv_upd_raw, field_name="kv.d1_only.updated_at")
+                except ReceiptGateError:
+                    if parsed_kv["valid"]:
+                        raise
+                    killed_dt = now_dt - dt.timedelta(seconds=1)
+                else:
+                    if kv_upd_dt > now_dt + dt.timedelta(seconds=MAX_FUTURE_CLOCK_SKEW_SEC):
+                        if parsed_kv["valid"]:
+                            raise ReceiptGateError(
+                                f"REFUSED: KV d1_only updated_at ({kv_upd_dt.isoformat()}) is in the future beyond clock skew"
+                            )
+                        killed_dt = now_dt - dt.timedelta(seconds=1)
+                    else:
+                        killed_dt = kv_upd_dt if kv_upd_dt < now_dt else (now_dt - dt.timedelta(seconds=1))
             else:
                 killed_dt = now_dt - dt.timedelta(seconds=1)
             backfilled_killed_at = killed_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+            backfill_reason = (
+                "implicit_kill_backfill_from_kv_d1_only"
+                if (parsed_kv["valid"] and parsed_kv["raw_mode"] == MODE_D1_ONLY)
+                else "implicit_kill_backfill_from_kv_non_dual_write"
+            )
             _pg_record_kill_event(
                 pg_dsn,
                 killed_at=backfilled_killed_at,
                 release_ref=sha,
-                reason="implicit_kill_backfill_from_kv_d1_only",
+                reason=backfill_reason,
             )
             implicit_kill_backfilled = True
             if last_kill_at is None or killed_dt > last_kill_at:

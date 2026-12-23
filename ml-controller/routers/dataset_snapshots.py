@@ -135,7 +135,8 @@ class GcsPrepRetentionMonthlyRequest(BaseModel):
         max_length=75,
         pattern=r"^gcs-prep-retention-monthly-\d{4}-\d{2}-\d{2}-[a-f0-9]{8,32}$",
     )
-    dry_run: bool = False
+    # Default to dry-run (list-only) when omitted (Wei 12/23 AQ).
+    dry_run: bool = True
     expect_candidates_gcs_path: str | None = Field(default=None, max_length=512)
 
 
@@ -147,6 +148,7 @@ async def trigger_gcs_prep_retention_monthly(req: GcsPrepRetentionMonthlyRequest
     import os
     from fastapi import HTTPException
     from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
+    from services.gcs_prep_retention_monthly import PrepRetentionError, validate_approved_candidates_gcs_path
 
     if not req.run_id.startswith(f"gcs-prep-retention-monthly-{req.run_date}-"):
         raise HTTPException(
@@ -156,13 +158,20 @@ async def trigger_gcs_prep_retention_monthly(req: GcsPrepRetentionMonthlyRequest
                 "run_date": req.run_date,
             },
         )
+    clean_expect_path: str | None = None
     if req.expect_candidates_gcs_path is not None:
-        clean = req.expect_candidates_gcs_path.strip()
-        if not clean or clean.startswith("/") or ".." in clean.split("/") or "://" in clean:
+        try:
+            clean_expect_path, _ = validate_approved_candidates_gcs_path(req.expect_candidates_gcs_path)
+        except PrepRetentionError as exc:
             raise HTTPException(
                 status_code=422,
                 detail={"error": "gcs_prep_retention_monthly_expect_path_invalid"},
-            )
+            ) from exc
+    if not req.dry_run and not clean_expect_path:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "execute_requires_approved_candidates"},
+        )
     job_name = os.environ.get("DATASET_SNAPSHOT_JOB_NAME", "").strip()
     if not job_name:
         raise HTTPException(status_code=503, detail={"error": "dataset_snapshot_job_not_configured"})
@@ -172,8 +181,8 @@ async def trigger_gcs_prep_retention_monthly(req: GcsPrepRetentionMonthlyRequest
         "DATASET_SNAPSHOT_PRODUCER_RUN_ID": req.run_id,
         "GCS_PREP_RETENTION_FORCE_DRY_RUN": "1" if req.dry_run else "0",
     }
-    if req.expect_candidates_gcs_path:
-        env_overrides["GCS_PREP_RETENTION_EXPECT_CANDIDATES_GCS_PATH"] = req.expect_candidates_gcs_path.strip()
+    if clean_expect_path:
+        env_overrides["GCS_PREP_RETENTION_EXPECT_CANDIDATES_GCS_PATH"] = clean_expect_path
     try:
         execution = await asyncio.to_thread(
             CloudRunJobsClient(job_name=job_name, require_source_alignment=True).run_job,

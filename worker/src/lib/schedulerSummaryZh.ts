@@ -2156,7 +2156,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
       return `${head}中止（重複執行或收據已存在，請查明細）`
     }
     if (
-      /^run_id=\S+ (?:ALERT )?PrepRetentionError:\s*(?:execute_candidates_mismatch|soft_delete_retention_insufficient|soft_delete_policy_unreadable|monthly_training_freeze_active|pin_dir_missing|pin_file_missing|pin_dir_empty|reference_source_empty|gcs_bucket_unavailable|gcs_prep_retention_monthly_run_identity_invalid|expect_candidates_gcs_path_invalid|cohort_dispatch_not_object)\b/.test(
+      /^run_id=\S+ (?:ALERT )?PrepRetentionError:\s*(?:execute_requires_approved_candidates|execute_candidates_mismatch|expect_candidates_expired|expect_candidates_keep_days_mismatch|expect_candidates_sha256_mismatch|expect_candidates_report_unreadable|expect_candidates_report_invalid|expect_candidates_report_not_dry_run|expect_candidates_report_path_mismatch|expect_candidates_as_of_date_invalid|soft_delete_retention_insufficient|soft_delete_policy_unreadable|monthly_training_freeze_active|monthly_training_freeze_dispatches_missing|pin_dir_missing|pin_file_missing|pin_dir_empty|reference_source_empty|gcs_bucket_unavailable|gcs_prep_retention_monthly_run_identity_invalid|expect_candidates_gcs_path_invalid|cohort_dispatch_not_object)\b/.test(
         p.raw,
       )
     ) {

@@ -155,9 +155,10 @@ export function buildAdminGcpTriggerTaskMap(
     },
     'gcs-prep-retention-monthly': async () => {
       const { parseGcsPrepRetentionDryRunQuery, runGcsPrepRetentionMonthly } = await import('./gcsPrepRetentionMonthly')
+      const rawExpectPath = c.req.query('expect_candidates_gcs_path')
       return runGcsPrepRetentionMonthly(c.env, requestedRunDate(), {
         dryRun: parseGcsPrepRetentionDryRunQuery(c.req.query('dry_run')),
-        expectCandidatesGcsPath: c.req.query('expect_candidates_gcs_path') || undefined,
+        expectCandidatesGcsPath: rawExpectPath?.trim() || undefined,
       })
     },
     'mops-openapi-archive': async () => {

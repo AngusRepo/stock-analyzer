@@ -275,7 +275,8 @@ async def _run_gcs_prep_retention_monthly() -> int:
 
     run_date = os.environ.get("DATASET_SNAPSHOT_RUN_DATE", "").strip()
     run_id = os.environ.get("DATASET_SNAPSHOT_PRODUCER_RUN_ID", "").strip()
-    force_dry_run = _truthy_env("GCS_PREP_RETENTION_FORCE_DRY_RUN", "0")
+    # Default to dry-run (list-only) when env var is omitted (Wei 12/23 AQ).
+    force_dry_run = _truthy_env("GCS_PREP_RETENTION_FORCE_DRY_RUN", "1")
     expect_path = os.environ.get("GCS_PREP_RETENTION_EXPECT_CANDIDATES_GCS_PATH", "").strip() or None
     started = time.time()
     status, summary, error = "error", "", None

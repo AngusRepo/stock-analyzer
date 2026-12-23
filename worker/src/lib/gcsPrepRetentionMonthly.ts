@@ -6,10 +6,22 @@ import { twToday } from './dateUtils'
 export const GCS_PREP_RETENTION_MONTHLY_TASK = 'gcs-prep-retention-monthly'
 // Mirrors the controller request model (run_id 47-75 chars, 8-32 lowercase hex suffix).
 export const GCS_PREP_RETENTION_MONTHLY_RUN_ID_PATTERN = /^gcs-prep-retention-monthly-\d{4}-\d{2}-\d{2}-[a-f0-9]{8,32}$/
+export const GCS_PREP_RETENTION_APPROVED_CANDIDATES_PATH_PATTERN =
+  /^ops\/gcs_prep_retention\/runs\/[A-Za-z0-9][A-Za-z0-9._-]*\/dry_run_candidates\.json$/
 
+export function isValidGcsPrepRetentionCandidatesPath(path: string): boolean {
+  const clean = path.trim()
+  if (clean.split('/').includes('..')) return false
+  return GCS_PREP_RETENTION_APPROVED_CANDIDATES_PATH_PATTERN.test(clean)
+}
+
+/**
+ * Default when omitted is dry-run (true) per Wei 12/23 AQ ("list first, execute with same list").
+ * Explicit dry_run=0 requests execution (requires approved expect_candidates_gcs_path).
+ */
 export function parseGcsPrepRetentionDryRunQuery(raw: string | undefined): boolean {
-  if (raw === undefined || raw === '0') return false
-  if (raw === '1') return true
+  if (raw === undefined || raw === '1') return true
+  if (raw === '0') return false
   throw new Error('gcs_prep_retention_dry_run_invalid:expected_0_or_1')
 }
 
@@ -39,6 +51,8 @@ function detailError(text: string): string {
 /**
  * Monthly oof_forward_prep_v2 GCS batch shard retention: dispatch one Cloud Run Job execution
  * on dataset-snapshot-export (DATASET_SNAPSHOT_MODE=gcs_prep_retention_monthly).
+ * Defaults to dry-run (list-only) when dryRun is omitted. Explicit dryRun=false requires an
+ * approved ops/gcs_prep_retention/runs/<run_id>/dry_run_candidates.json path.
  * The ticket stays `triggered`; the Job's scheduler-callback closes the run log.
  */
 export async function runGcsPrepRetentionMonthly(
@@ -50,16 +64,24 @@ export async function runGcsPrepRetentionMonthly(
   if (runDate && !/^\d{4}-\d{2}-\d{2}$/.test(runDate)) {
     return 'failed: gcs-prep-retention-monthly requires YYYY-MM-DD run_date'
   }
+  const dryRun = options?.dryRun ?? true
+  const expectPath = options?.expectCandidatesGcsPath?.trim() || undefined
+  if (expectPath !== undefined && !isValidGcsPrepRetentionCandidatesPath(expectPath)) {
+    return 'failed: gcs-prep-retention-monthly gcs_prep_retention_expect_path_invalid'
+  }
+  if (!dryRun && !expectPath) {
+    return 'failed: gcs-prep-retention-monthly execute_requires_approved_candidates'
+  }
   const resolvedRunDate = runDate ?? twToday()
   const runId = buildGcsPrepRetentionMonthlyRunId(resolvedRunDate)
 
   const jsonBody: Record<string, unknown> = {
     run_date: resolvedRunDate,
     run_id: runId,
-    dry_run: Boolean(options?.dryRun),
+    dry_run: dryRun,
   }
-  if (options?.expectCandidatesGcsPath) {
-    jsonBody.expect_candidates_gcs_path = options.expectCandidatesGcsPath
+  if (expectPath) {
+    jsonBody.expect_candidates_gcs_path = expectPath
   }
 
   let resp: Response

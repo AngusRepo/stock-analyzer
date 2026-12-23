@@ -4,9 +4,11 @@ import { Hono } from 'hono'
 import {
   GCS_PREP_RETENTION_MONTHLY_TASK,
   buildGcsPrepRetentionMonthlyRunId,
+  isValidGcsPrepRetentionCandidatesPath,
   parseGcsPrepRetentionDryRunQuery,
   runGcsPrepRetentionMonthly,
 } from './gcsPrepRetentionMonthly'
+import { buildAdminGcpTriggerTaskMap } from './adminTriggerGcpTasks'
 import { schedulerHttpResultTicketStatus } from './schedulerExecutionTickets'
 import { TASK_POLICIES } from './schedulerPolicy'
 import { schedulerSummaryZh } from './schedulerSummaryZh'
@@ -14,6 +16,7 @@ import { createAdminTriggerRoutes } from '../routes/adminTriggerRoutes'
 import type { Bindings, Variables } from '../types'
 
 const RUN_DATE = '2026-12-13'
+const APPROVED_PATH = 'ops/gcs_prep_retention/runs/gcs-prep-retention-monthly-2026-12-13-0123456789abcdef/dry_run_candidates.json'
 const fakeEnv = {
   ML_CONTROLLER_URL: 'https://controller.example',
   ML_CONTROLLER_TOKEN: 'tok',
@@ -24,15 +27,27 @@ async function run() {
   const runId = buildGcsPrepRetentionMonthlyRunId(RUN_DATE, '0123456789abcdef')
   assert.equal(runId, `gcs-prep-retention-monthly-${RUN_DATE}-0123456789abcdef`)
 
-  // 1. Strict dry_run query parser (F2)
-  assert.equal(parseGcsPrepRetentionDryRunQuery(undefined), false)
-  assert.equal(parseGcsPrepRetentionDryRunQuery('0'), false)
+  // 1. Strict dry_run query parser: omitted defaults to true (dry-run list-only, Wei 12/23 AQ)
+  assert.equal(parseGcsPrepRetentionDryRunQuery(undefined), true)
   assert.equal(parseGcsPrepRetentionDryRunQuery('1'), true)
+  assert.equal(parseGcsPrepRetentionDryRunQuery('0'), false)
   for (const bad of ['true', 'false', 'yes', '2', '']) {
     assert.throws(() => parseGcsPrepRetentionDryRunQuery(bad), /gcs_prep_retention_dry_run_invalid/)
   }
 
-  // 1b. HTTP 400 on invalid dry_run query param at trigger route (F2)
+  // 1b. Approved candidates path validator (F2)
+  assert.equal(isValidGcsPrepRetentionCandidatesPath(APPROVED_PATH), true)
+  for (const badPath of [
+    'universal/foo.json',
+    'ops/gcs_prep_retention/runs/r1/dry_run_report.json',
+    'ops/gcs_prep_retention/runs/../x/dry_run_candidates.json',
+    '/ops/gcs_prep_retention/runs/r1/dry_run_candidates.json',
+    '',
+  ]) {
+    assert.equal(isValidGcsPrepRetentionCandidatesPath(badPath), false, `must reject ${badPath}`)
+  }
+
+  // 2. HTTP 400 validation at Worker trigger route (F1 & F2)
   let invoked = false
   const app = new Hono<{ Bindings: Bindings; Variables: Variables }>()
   app.route('/', createAdminTriggerRoutes({
@@ -43,6 +58,8 @@ async function run() {
       },
     }),
   }))
+
+  // Invalid dry_run values -> 400
   for (const bad of ['true', 'yes', 'false', '2']) {
     const resp = await app.fetch(
       new Request(`https://worker.example/api/admin/trigger/${GCS_PREP_RETENTION_MONTHLY_TASK}?sync=1&dry_run=${bad}`, {
@@ -55,9 +72,32 @@ async function run() {
     const body = await resp.json() as { error?: string }
     assert.match(String(body.error ?? ''), /gcs_prep_retention_dry_run_invalid/)
   }
-  assert.equal(invoked, false, 'invalid dry_run must never invoke task handler')
 
-  // 2. Dispatch contract
+  // Explicit dry_run=0 WITHOUT approved candidates list -> 400 execute_requires_approved_candidates
+  const noListResp = await app.fetch(
+    new Request(`https://worker.example/api/admin/trigger/${GCS_PREP_RETENTION_MONTHLY_TASK}?sync=1&dry_run=0`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer svc-tok' },
+    }),
+    fakeEnv,
+  )
+  assert.equal(noListResp.status, 400)
+  assert.equal(((await noListResp.json()) as { error?: string }).error, 'execute_requires_approved_candidates')
+
+  // Invalid expect_candidates_gcs_path -> 400 gcs_prep_retention_expect_path_invalid
+  const badPathResp = await app.fetch(
+    new Request(
+      `https://worker.example/api/admin/trigger/${GCS_PREP_RETENTION_MONTHLY_TASK}?sync=1&dry_run=0&expect_candidates_gcs_path=universal/other.json`,
+      { method: 'POST', headers: { Authorization: 'Bearer svc-tok' } },
+    ),
+    fakeEnv,
+  )
+  assert.equal(badPathResp.status, 400)
+  assert.equal(((await badPathResp.json()) as { error?: string }).error, 'gcs_prep_retention_expect_path_invalid')
+  assert.equal(invoked, false, 'invalid trigger params must never invoke task handler')
+
+  // 3. End-to-end parameter forwarding through REAL buildAdminGcpTriggerTaskMap -> runGcsPrepRetentionMonthly -> fetch
+  //    (kills all 6 param-dropping mutations across Worker, admin task map, and controller payload!)
   const originalFetch = globalThis.fetch
   const calls: Array<{ url: string; body: Record<string, unknown> }> = []
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -75,21 +115,53 @@ async function run() {
   }) as typeof fetch
 
   try {
-    const summary = await runGcsPrepRetentionMonthly(fakeEnv, RUN_DATE)
+    // 3a. Scheduler default (`?sync=1&date=...`, no dry_run param) -> forwards dry_run: true, no expect path
+    const defaultQueries: Record<string, string | undefined> = { date: RUN_DATE }
+    const defaultTaskMap = buildAdminGcpTriggerTaskMap(
+      { env: fakeEnv, req: { query: (k: string) => defaultQueries[k] } },
+      {} as any,
+    )
+    const defaultSummary = await defaultTaskMap[GCS_PREP_RETENTION_MONTHLY_TASK]()
     assert.equal(calls.length, 1)
     assert.equal(calls[0].url, 'https://controller.example/datasets/gcs-prep-retention/monthly')
     assert.equal(calls[0].body.run_date, RUN_DATE)
-    assert.equal(calls[0].body.dry_run, false)
+    assert.equal(calls[0].body.dry_run, true, 'scheduler default sync=1 must send dry_run=true')
+    assert.equal('expect_candidates_gcs_path' in calls[0].body, false)
     assert.equal(
-      summary,
+      defaultSummary,
       `triggered gcs-prep-retention-monthly run_id=${calls[0].body.run_id} execution_id=dataset-snapshot-export-prep1 callback expected`,
     )
     assert.equal(schedulerHttpResultTicketStatus(GCS_PREP_RETENTION_MONTHLY_TASK, 'triggered'), 'triggered')
+
+    // 3b. Approved execute (`?dry_run=0&expect_candidates_gcs_path=...`) -> forwards BOTH dry_run: false AND exact path
+    const execQueries: Record<string, string | undefined> = {
+      date: RUN_DATE,
+      dry_run: '0',
+      expect_candidates_gcs_path: APPROVED_PATH,
+    }
+    const execTaskMap = buildAdminGcpTriggerTaskMap(
+      { env: fakeEnv, req: { query: (k: string) => execQueries[k] } },
+      {} as any,
+    )
+    await execTaskMap[GCS_PREP_RETENTION_MONTHLY_TASK]()
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].body.dry_run, false, 'dry_run=0 must forward dry_run=false')
+    assert.equal(calls[1].body.expect_candidates_gcs_path, APPROVED_PATH, 'approved path must be forwarded')
+
+    // 3c. Direct runGcsPrepRetentionMonthly without options defaults to dry_run=true
+    await runGcsPrepRetentionMonthly(fakeEnv, RUN_DATE)
+    assert.equal(calls.length, 3)
+    assert.equal(calls[2].body.dry_run, true)
+
+    // 3d. Direct runGcsPrepRetentionMonthly with dryRun=false and NO approved list refuses without calling fetch
+    const refused = await runGcsPrepRetentionMonthly(fakeEnv, RUN_DATE, { dryRun: false })
+    assert.equal(refused, 'failed: gcs-prep-retention-monthly execute_requires_approved_candidates')
+    assert.equal(calls.length, 3, 'refused execute must never call controller')
   } finally {
     globalThis.fetch = originalFetch
   }
 
-  // 3. Summary formatting: dry-run, execute, cap alert, post-delete failure (F3), unknown failure (F3)
+  // 4. Summary formatting: dry-run, execute, cap alert, post-delete failure (F3), unknown failure (F3), pre-delete stops
   assert.equal(
     schedulerSummaryZh(
       GCS_PREP_RETENTION_MONTHLY_TASK,
@@ -112,15 +184,13 @@ async function run() {
     'GCS Prep 清理中止告警：超過單次上限（刪除 0 筆）',
   )
 
-  // F3: post-delete failure with deleted=1200, failed=3 must NEVER say 刪除 0 筆
   const partialZh = schedulerSummaryZh(
     GCS_PREP_RETENTION_MONTHLY_TASK,
     `run_id=${runId} deleted=1200 failed=3 PostDeleteRetentionError: prep_retention_partial_delete_failure:deleted=1200,failed=3`,
   )
   assert.equal(partialZh, 'GCS Prep 清理失敗（已刪 1,200 個物件，失敗 3 個，原因見明細）')
-  assert.ok(!partialZh?.includes('刪除 0 筆'), 'must never say 刪除 0 筆 after deletions occurred')
+  assert.ok(!partialZh?.includes('刪除 0 筆'))
 
-  // F3: receipt upload failure after 1200 deleted must report 1,200 deleted
   const receiptFailZh = schedulerSummaryZh(
     GCS_PREP_RETENTION_MONTHLY_TASK,
     `run_id=${runId} deleted=1200 failed=0 PostDeleteRetentionError: prep_retention_receipt_upload_failed:deleted=1200,failed=0`,
@@ -128,7 +198,6 @@ async function run() {
   assert.equal(receiptFailZh, 'GCS Prep 清理失敗（已刪 1,200 個物件，失敗 0 個，原因見明細）')
   assert.ok(!receiptFailZh?.includes('刪除 0 筆'))
 
-  // F3: unknown exception must NOT claim 刪除 0 筆
   const unknownZh = schedulerSummaryZh(
     GCS_PREP_RETENTION_MONTHLY_TASK,
     `run_id=${runId} RuntimeError: connection_reset`,
@@ -136,14 +205,18 @@ async function run() {
   assert.equal(unknownZh, 'GCS Prep 清理失敗（刪除狀態未明，請查明細）')
   assert.ok(!unknownZh?.includes('刪除 0 筆'))
 
-  // F3: confirmed pre-delete stop may say 刪除 0 筆
-  assert.equal(
-    schedulerSummaryZh(
-      GCS_PREP_RETENTION_MONTHLY_TASK,
-      `run_id=${runId} PrepRetentionError: monthly_training_freeze_active:walk_forward/oof_cohorts/c1/dispatch.json`,
-    ),
-    'GCS Prep 清理中止（刪除 0 筆，原因見明細）',
-  )
+  for (const errCode of [
+    'monthly_training_freeze_active:walk_forward/oof_cohorts/c1/dispatch.json',
+    'monthly_training_freeze_dispatches_missing',
+    'execute_requires_approved_candidates',
+    'expect_candidates_expired:as_of=2026-10-01,age_days=15,max_days=14',
+    'expect_candidates_keep_days_mismatch:report=30,kv=60',
+  ]) {
+    assert.equal(
+      schedulerSummaryZh(GCS_PREP_RETENTION_MONTHLY_TASK, `run_id=${runId} PrepRetentionError: ${errCode}`),
+      'GCS Prep 清理中止（刪除 0 筆，原因見明細）',
+    )
+  }
   assert.equal(
     schedulerSummaryZh(
       GCS_PREP_RETENTION_MONTHLY_TASK,
@@ -159,7 +232,7 @@ async function run() {
     'GCS Prep 清理中止（重複執行或收據已存在，請查明細）',
   )
 
-  // 4. Scheduler policy & manifest PAUSED contract
+  // 5. Scheduler policy & manifest PAUSED contract
   assert.equal(TASK_POLICIES[GCS_PREP_RETENTION_MONTHLY_TASK]?.kind, 'maintenance')
   assert.equal(TASK_POLICIES[GCS_PREP_RETENTION_MONTHLY_TASK]?.holidayGated, false)
 

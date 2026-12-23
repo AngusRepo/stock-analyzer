@@ -58,6 +58,16 @@ STALE_FREEZE_DAYS = 30
 KV_CONFIG_KEY = 'ops:gcs_prep_retention'
 ALLOWED_KV_KEYS = frozenset({'keep_days', 'dry_run'})
 GCS_RECEIPT_PREFIX = 'ops/gcs_prep_retention/runs/'
+APPROVED_CANDIDATES_MAX_AGE_DAYS = 14
+APPROVED_CANDIDATES_GCS_PATH_RE = re.compile(
+    r'^ops/gcs_prep_retention/runs/([A-Za-z0-9][A-Za-z0-9._-]*)/dry_run_candidates\.json$'
+)
+D1_NON_EMPTY_TABLES = (
+    'dataset_snapshots',
+    'active8_oof_date_eligibility',
+    'active8_oof_fold_artifacts',
+    'model_artifact_registry',
+)
 REQUIRED_PIN_FILES = ('active8_feature_sources.json',)
 TERMINAL_FREEZE_STATUSES = frozenset({'failed', 'external_abandoned', 'completed'})
 FREEZE_TIMESTAMP_KEYS = (
@@ -188,6 +198,27 @@ def d1_refs(query: Query) -> tuple[set[str], list[str]]:
     return runs_named(texts), manifests
 
 
+def d1_refs_detailed(query: Query) -> tuple[set[str], list[str], dict[str, int]]:
+    """Scan all learning-db path columns, verify the 4 non-empty D1 tables, and count per-table hits."""
+    for table in D1_NON_EMPTY_TABLES:
+        probe = query(f'SELECT 1 AS ok FROM {table} LIMIT 1', [])
+        if not probe:
+            raise PrepRetentionError(f'reference_source_empty:d1:{table}')
+    texts: list[str] = []
+    manifests: list[str] = []
+    table_hits: dict[str, int] = {}
+    for table, columns in D1_PATH_COLUMNS.items():
+        hits = 0
+        for column in columns:
+            rows = query(f"SELECT {column} v FROM {table} WHERE instr({column}, ?) > 0", ['oof_forward_prep_v2/'])
+            hits += len(rows)
+            texts += [str(r['v']) for r in rows]
+        table_hits[table] = hits
+    for row in query("SELECT artifact_manifest_path v FROM active8_oof_cohorts WHERE artifact_manifest_path IS NOT NULL", []):
+        manifests.append(str(row['v']))
+    return runs_named(texts), manifests, table_hits
+
+
 def manifest_refs(bucket, paths: Iterable[str]) -> set[str]:
     """Runs named in the given manifests; a missing or unreadable manifest raises."""
     return runs_named(bucket.blob(_strip_bucket_uri(bucket, p)).download_as_text() for p in paths)
@@ -221,13 +252,13 @@ def collect_references(
     """Load all reference sources (repo pins, D1, canonical manifests, D1+GCS cohort manifests).
 
     Fail-closed if any source is unreadable OR if pins, D1 active8_oof_cohorts manifests,
-    canonical manifests, or GCS cohort manifests return 0 entries (prevents silent
-    empty-listing mass deletion).
+    any of the 4 non-empty D1 tables, canonical manifests, or GCS cohort manifests return
+    0 entries (prevents silent empty-listing mass deletion).
     """
     pins = pin_refs(pin_dir=pin_dir, required_files=required_pin_files)
     if not pins:
         raise PrepRetentionError('reference_source_empty:pin')
-    d1_runs, d1_cohort_manifests = d1_refs(query)
+    d1_runs, d1_cohort_manifests, d1_table_hits = d1_refs_detailed(query)
     if not d1_cohort_manifests:
         raise PrepRetentionError('reference_source_empty:d1')
     canonical = canonical_manifests(bucket)
@@ -245,11 +276,12 @@ def collect_references(
         'd1': d1_runs,
         'cohort_manifest': manifest_refs(bucket, cohort_manifests),
     }
-    counts = {
+    counts: dict[str, Any] = {
         'canonical': len(canonical),
         'cohort': len(cohort_manifests),
         'cohort_d1': len(d1_cohort_manifests),
         'cohort_gcs': len(gcs_cohorts),
+        'd1_table_hits': d1_table_hits,
     }
     return referenced, counts
 
@@ -369,6 +401,9 @@ def check_monthly_training_freeze(
             dispatch_blobs[name] = blob
         elif FULL_FIT_RECEIPT_RE.match(name):
             full_fit_blobs[name] = blob
+
+    if cohort_blobs and not dispatch_blobs:
+        raise PrepRetentionError('monthly_training_freeze_dispatches_missing')
 
     targets = sorted(dispatch_blobs) + sorted(full_fit_blobs)
     blob_by_path = {**dispatch_blobs, **full_fit_blobs}
@@ -503,6 +538,8 @@ def build_execute_receipt(
     soft_delete_retention_seconds: int,
     stale_ignored_dispatches: list[dict[str, Any]] | None = None,
     run_id: str | None = None,
+    as_of_date: str | None = None,
+    approved_dry_run_report_gcs_path: str | None = None,
 ) -> dict[str, Any]:
     """Build bucket-name-free execution receipt payload."""
     receipt: dict[str, Any] = {
@@ -520,6 +557,10 @@ def build_execute_receipt(
     }
     if run_id:
         receipt['run_id'] = run_id
+    if as_of_date:
+        receipt['as_of_date'] = as_of_date
+    if approved_dry_run_report_gcs_path:
+        receipt['approved_dry_run_report_gcs_path'] = approved_dry_run_report_gcs_path
     return receipt
 
 
@@ -537,8 +578,9 @@ def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_C
     Returns (keep_days, status):
       - (int, 'configured') when KV holds a valid integer keep_days in [30, 3650], no unknown keys,
         and dry_run (if present) is strictly boolean False
+      - (int | None, 'kv_dry_run_enabled') when KV explicitly sets dry_run=True (preserves valid
+        keep_days for dry-run list preview while never allowing execution)
       - (None, 'kv_keep_days_missing') when KV key or keep_days field is absent/null
-      - (None, 'kv_dry_run_enabled') when KV explicitly sets dry_run=True
       - (None, 'kv_dry_run_invalid') when dry_run key is present and not strictly boolean False/True
       - (None, 'kv_keep_days_invalid') when KV payload, unknown keys, or keep_days value is invalid
     Transport/HTTP errors from reader propagate (fail-closed).
@@ -550,6 +592,7 @@ def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_C
         parsed = json.loads(str(raw).lstrip('\ufeff'))
     except json.JSONDecodeError:
         return None, 'kv_keep_days_invalid'
+    dry_run_flag = False
     if isinstance(parsed, dict):
         unknown_keys = set(parsed) - ALLOWED_KV_KEYS
         if unknown_keys:
@@ -557,18 +600,20 @@ def resolve_kv_keep_days(reader: Callable[[str], str | None], *, key: str = KV_C
         if 'dry_run' in parsed:
             dry_val = parsed['dry_run']
             if dry_val is True:
-                return None, 'kv_dry_run_enabled'
-            if dry_val is not False:
+                dry_run_flag = True
+            elif dry_val is not False:
                 return None, 'kv_dry_run_invalid'
         value = parsed.get('keep_days')
         if value is None:
-            return None, 'kv_keep_days_missing'
+            return None, 'kv_dry_run_enabled' if dry_run_flag else 'kv_keep_days_missing'
     elif not isinstance(parsed, bool) and isinstance(parsed, int):
         value = parsed
     else:
         return None, 'kv_keep_days_invalid'
     if isinstance(value, bool) or not isinstance(value, int) or not (MIN_KEEP_DAYS <= value <= MAX_KEEP_DAYS):
         return None, 'kv_keep_days_invalid'
+    if dry_run_flag:
+        return value, 'kv_dry_run_enabled'
     return value, 'configured'
 
 

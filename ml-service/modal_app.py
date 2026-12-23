@@ -1165,6 +1165,10 @@ def retrain_orchestrator(payload: dict) -> dict:
             return target, train_tabm_universal, _base_artifact_payload(target)
         if target == "ALSTM":
             return target, train_alstm_universal, _base_artifact_payload(target)
+        if target == "ModernNCA":
+            return target, train_modernnca_universal, _base_artifact_payload(target)
+        if target == "MASTER":
+            return target, train_master_universal, _base_artifact_payload(target)
         if target in ("PatchTST", "iTransformer"):
             if not sequence_records:
                 raise RuntimeError("missing_sequence_records_artifact")
@@ -1269,9 +1273,10 @@ def retrain_orchestrator(payload: dict) -> dict:
                 if child.get("error"):
                     market_challenger_results[alias] = {"model": alias, "error": child["error"]}
                     continue
+                fn_obj = train_master_universal if child.get("function") == "train_master_universal" else train_tree_variant_challenger_release
                 market_challenger_handles[alias] = (
-                    journal.spawn("challenger/" + alias, train_tree_variant_challenger_release.spawn, child["payload"])
-                    if journal is not None else train_tree_variant_challenger_release.spawn(child["payload"]))
+                    journal.spawn("challenger/" + alias, fn_obj.spawn, child["payload"])
+                    if journal is not None else fn_obj.spawn(child["payload"]))
             release_challengers = [*release_challengers, *release_variants]
             coverage["market_challenger"] = {"status": "running", "models": release_challengers, "mergeable": False,
                                              "note": "N13 servable market-conditioner challengers and data variants"}
@@ -1546,7 +1551,7 @@ def retrain_orchestrator(payload: dict) -> dict:
                 try:
                     if lifecycle_dispatch.dispatched(target):
                         collected = lifecycle_results[target] = lifecycle_dispatch.collect(target)
-                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer", "ALSTM"):
+                    elif target in ("GNN", "TabM", "PatchTST", "iTransformer", "ALSTM", "ModernNCA", "MASTER"):
                         lifecycle_results[target] = _lifecycle_call(*_lifecycle_spec(target))
                     elif target == "TimesFM":
                         lifecycle_results[target] = _validate_timesfm_config()
@@ -2250,7 +2255,7 @@ def _pipeline_runtime_expected_symbols(
     sequence_rows: list[dict],
 ) -> list[str]:
     """Resolve the canonical symbol owner for each runtime alpha family."""
-    if model_name in ("GNN", "ALSTM"):
+    if model_name in ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3"):
         return list(expected_symbols)
     return [
         str(row.get("symbol") or row.get("stock_id") or "").strip()
@@ -2419,9 +2424,21 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             f"(required={contract.get('seq_len') or 'unknown'} usable=0)"
         )
 
+    expected_symbols = [
+        str(row.get("symbol") or row.get("stock_id") or "").strip()
+        for row in payloads
+        if isinstance(row, dict)
+    ]
+    expected_symbols = [symbol for symbol in expected_symbols if symbol]
+    if (
+        not expected_symbols
+        or len(set(expected_symbols)) != len(expected_symbols)
+    ):
+        raise ValueError("pipeline_modal_expected_symbol_contract_invalid")
+
     from app.r33_prep_rows import stage_runner
     from app.model_store import _get_bucket
-    # R33-NEW-11: the feature and GNN stages read the sealed prep rows, loaded once.
+    # R33-NEW-11: the feature, GNN, ModernNCA and MASTER stages read the sealed prep rows, loaded once.
     _with_r33_prep = stage_runner(frozen_pool, payload, payloads, bucket_factory=_get_bucket)
 
     def _feature() -> list[dict]:
@@ -2521,6 +2538,41 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             raise ValueError("pipeline_modal_alstm_pool_identity_mismatch")
         return alstm_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
 
+    def _modernnca() -> dict:
+        if not _is_active("ModernNCA"):
+            return _skip("ModernNCA retired by model_pool")
+        from app.modernnca_training import modernnca_batch_predict
+        entry = (frozen_pool.get("models") or {}).get("ModernNCA") or {}
+        identity = _artifact_identity("ModernNCA")
+        if str(entry.get("version") or "") != str(identity.get("version") or ""):
+            raise ValueError("pipeline_modal_modernnca_pool_identity_mismatch")
+        return _with_r33_prep(
+            lambda: modernnca_batch_predict(
+                payloads,
+                signal_date=str(payload["run_date"]),
+                entry=entry,
+            )
+        )
+
+    def _master(alias: str = "MASTER") -> dict:
+        if not _is_active(alias):
+            return _skip(f"{alias} retired by model_pool")
+        from app.master_training import master_batch_predict
+        entry = (frozen_pool.get("models") or {}).get(alias) or {}
+        identity = _artifact_identity(alias)
+        if str(entry.get("version") or "") != str(identity.get("version") or ""):
+            raise ValueError(f"pipeline_modal_{alias.lower()}_pool_identity_mismatch")
+        prep_sources = payload.get("r33_feature_prep_sources")
+        prep_source = prep_sources.get("base") if isinstance(prep_sources, dict) else None
+        return _with_r33_prep(
+            lambda: master_batch_predict(
+                payloads,
+                signal_date=str(payload["run_date"]),
+                entry={**entry, "model_name": alias},
+                source=prep_source,
+            )
+        )
+
     def _active8_sequence_shadows() -> dict:
         return _run_active8_sequence_shadow_candidates(
             candidate_series_by_model=(
@@ -2544,6 +2596,9 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "patchtst_universal_predict": (_patchtst, _is_active("PatchTST")),
         "itransformer_universal_predict": (_itransformer, _is_active("iTransformer")),
         "alstm_universal_predict": (_alstm, _is_active("ALSTM")),
+        "modernnca_universal_predict": (_modernnca, _is_active("ModernNCA")),
+        "master_universal_predict": (lambda: _master("MASTER"), _is_active("MASTER")),
+        "master_resid3_universal_predict": (lambda: _master("MASTER_RESID3"), _is_active("MASTER_RESID3")),
         "active8_sequence_shadow_predict": (_active8_sequence_shadows, False),
     }
     outputs: dict[str, object] = {}
@@ -2591,18 +2646,6 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         outputs[stage_name] = result
         timings[stage_name] = timing
 
-    expected_symbols = [
-        str(row.get("symbol") or row.get("stock_id") or "").strip()
-        for row in payloads
-        if isinstance(row, dict)
-    ]
-    expected_symbols = [symbol for symbol in expected_symbols if symbol]
-    if (
-        not expected_symbols
-        or len(set(expected_symbols)) != len(expected_symbols)
-    ):
-        raise ValueError("pipeline_modal_expected_symbol_contract_invalid")
-
     feature_output = outputs.get("predict_batch_v2")
     feature_rows = (
         feature_output.get("results")
@@ -2637,6 +2680,9 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "PatchTST": "patchtst_universal_predict",
         "iTransformer": "itransformer_universal_predict",
         "ALSTM": "alstm_universal_predict",
+        "ModernNCA": "modernnca_universal_predict",
+        "MASTER": "master_universal_predict",
+        "MASTER_RESID3": "master_resid3_universal_predict",
     }
     for model_name, output_key in runtime_output_keys.items():
         if not _is_active(model_name):
@@ -2693,6 +2739,9 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "patchtst_raw": outputs.get("patchtst_universal_predict") or {"results": []},
         "itransformer_raw": outputs.get("itransformer_universal_predict") or {"results": []},
         "alstm_raw": outputs.get("alstm_universal_predict") or {"results": []},
+        "modernnca_raw": outputs.get("modernnca_universal_predict") or {"results": []},
+        "master_raw": outputs.get("master_universal_predict") or {"results": []},
+        "master_resid3_raw": outputs.get("master_resid3_universal_predict") or {"results": []},
         "active8_sequence_shadow_raw": outputs.get("active8_sequence_shadow_predict")
         or {
             "schema_version": "active8-sequence-shadow-bundle-v1",
@@ -2956,6 +3005,66 @@ def train_alstm_universal(payload: dict) -> dict:
     except Exception as e:
         import traceback
         return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_alstm_universal",
+                "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=32768,
+    gpu="L4",
+    timeout=7200,
+    scaledown_window=60,
+    max_containers=2,
+)
+def train_modernnca_universal(payload: dict) -> dict:
+    """Formal ModernNCA (pool + mkt16 + RG + metric bank) fold OOF or deployment full fit (Card #713-D2/D4)."""
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.modernnca_training import train_modernnca_universal as _train_modernnca_universal
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)
+        raise
+    try:
+        result = _train_modernnca_universal(payload or {})
+        result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+        return result
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_modernnca_universal",
+                "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
+
+
+@app.function(
+    volumes=TRAINING_INPUT_CACHE_VOLUMES,
+    cpu=4,
+    memory=32768,
+    gpu="L4",
+    timeout=10800,
+    scaledown_window=60,
+    max_containers=2,
+)
+def train_master_universal(payload: dict) -> dict:
+    """Formal MASTER (28ch x T20 + mkt16 gate, 5d / Resid3) fold OOF or deployment full fit (Card #713-D3/D4)."""
+    billing_start = _input_billing_start()
+    try:
+        _setup_env()
+        cache_receipt = _prepare_training_input_cache_for_payload(payload)
+        from app.master_training import train_master_universal as _train_master_universal
+    except BaseException as exc:
+        _tag_container_time(exc, billing_start)
+        raise
+    try:
+        result = _train_master_universal(payload or {})
+        result["training_input_cache"] = cache_receipt
+        result["container_elapsed_s"] = _container_elapsed_s(billing_start)
+        return result
+    except Exception as e:
+        import traceback
+        return {"error": str(e), "trace": traceback.format_exc()[:2000], "type": "train_master_universal",
                 "training_input_cache": cache_receipt, "container_elapsed_s": _container_elapsed_s(billing_start)}
 
 
@@ -4308,6 +4417,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
             ("PatchTST", train_patchtst_universal),
             ("iTransformer", train_itransformer_universal),
             ("ALSTM", train_alstm_universal),
+            ("ModernNCA", train_modernnca_universal),
+            ("MASTER", train_master_universal),
         )
         for model_name, fn in family_tasks:
             if model_name in requested:
@@ -4431,11 +4542,15 @@ def walk_forward_orchestrator(payload: dict) -> dict:
         sem = asyncio.Semaphore(concurrent)
         if pending_windows and any((challenger_slots.get(name) or {}).get("payload_config", {}).get("market_conditioner_arm")
                                    for name in challenger_models):
-            from app.market_conditioner import GATE_EXEMPT_GPU_FAMILIES, GPU_ARM_ORDER, GPU_CHALLENGER_FUNCTIONS, GpuGate
+            from app.market_conditioner import (
+                GATE_EXEMPT_GPU_FAMILIES, GPU_ARM_ORDER, GPU_CHALLENGER_FUNCTIONS, GpuGate, resolve_tail_cap_s,
+            )
             market_state["blocks"] = asyncio.ensure_future(_market_blocks())
             async def _timexer_backlog() -> int:  # TimeXer inputs still waiting for an L4 (any caller in the workspace)
                 return (await train_timexer_universal.get_current_stats.aio()).backlog
-            market_state.update(gate=GpuGate(len(pending_windows), backlog=_timexer_backlog), deferred=[], arms=list(GPU_ARM_ORDER),
+            tail_cap_s = resolve_tail_cap_s(payload)
+            market_state.update(gate=GpuGate(len(pending_windows), backlog=_timexer_backlog, tail_cap_s=tail_cap_s),
+                                deferred=[], arms=list(GPU_ARM_ORDER),
                                 gpu_functions=GPU_CHALLENGER_FUNCTIONS, exempt=GATE_EXEMPT_GPU_FAMILIES)
 
         async def _bounded(w):

@@ -41,8 +41,9 @@ def test_release_scope_is_exactly_active8_and_cannot_silently_omit_models():
     groups, targets = normalize_release_execution_scope(["tree"], ["GNN"])
 
     assert tuple(groups) == RELEASE_TRAIN_GROUPS
-    # ALSTM is an R33 family only: the eight-model release never targets it.
-    assert tuple(targets) == tuple(t for t in RELEASE_ARTIFACT_LIFECYCLE_TARGETS if t != "ALSTM")
+    from services.alpha_model_roster import R33_FAMILY_ADDITIONS
+    # R33 additions (ALSTM, ModernNCA, MASTER) are R33-only: the eight-model release never targets them.
+    assert tuple(targets) == tuple(t for t in RELEASE_ARTIFACT_LIFECYCLE_TARGETS if t not in R33_FAMILY_ADDITIONS)
     assert ACTIVE8_MODEL_NAMES == (
         "LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN", "DLinear", "PatchTST", "iTransformer"
     )

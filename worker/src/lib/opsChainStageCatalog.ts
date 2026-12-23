@@ -128,10 +128,10 @@ export const INTRADAY_GUARD_STAGE_CATALOG: readonly ChainStageCatalogEntry[] = [
   // 14:20 run; the 18:25 settle re-run may turn a 14:20 refusal (error) into success.
   { stageId: 'daily-snapshot', label: 'Daily snapshot', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '14:40') },
   // branch: one GCP job (rescore-10, 10/11/12 UTC+8) plus rescore-1230; each slot logs its own task once a day.
-  { stageId: 'rescore-10', label: '10:00 re-score', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '10:10') },
-  { stageId: 'rescore-11', label: '11:00 re-score', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '11:10') },
-  { stageId: 'rescore-12', label: '12:00 re-score', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '12:10') },
-  { stageId: 'rescore-1230', label: '12:30 re-score', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '12:40') },
+  { stageId: 'rescore-10', label: '10:00 出場規則檢查', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '10:10') },
+  { stageId: 'rescore-11', label: '11:00 出場規則檢查', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '11:10') },
+  { stageId: 'rescore-12', label: '12:00 出場規則檢查', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '12:10') },
+  { stageId: 'rescore-1230', label: '12:30 出場規則檢查', optional: false, sources: ['scheduler_run_log'], sourceDate: 'business_date', expectedBy: bd(0, '12:40') },
 ]
 
 /**

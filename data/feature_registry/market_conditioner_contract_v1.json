@@ -231,6 +231,34 @@
       "null_fill": null
     },
     {
+      "feature_id": "foreign_net_5d_market_official",
+      "role": "market_conditioner",
+      "group": "foreign_market_official",
+      "in_formal131": false,
+      "status": "available",
+      "block": "official_flow",
+      "source": "institutional_amount_summary_full_vintage/net_amount.parquet (TWD; sha = manifest.checksums.net_amount; schema finlab-institutional-amount-summary-single-capture-v1, optional capture sidecar)",
+      "definition": "daily net = (上市外資及陸資(不含外資自營商) + 上櫃外資及陸資(不含自營商)) / 1e8 (100M TWD); sum of the last 5 official breadth trading sessions; null if fewer than 5 sessions or any day in the 5-day window is missing or non-finite in either column",
+      "pit_rule": "official TWSE BFI82U + TPEx institutional summary sealed in capture; never derived from per-stock shares; aligned to official breadth receipt trading days",
+      "universe": "all TWSE-listed and TPEx-listed stocks excluding foreign dealers and TPEx bond ETFs (00xxxB)",
+      "worker_difference": "aligned with Worker marketRisk.ts:183-216 official all-market foreign net 5d (100M TWD); differs from legacy capture_extra proxy foreign_net_5d_market",
+      "null_fill": null
+    },
+    {
+      "feature_id": "foreign_consecutive_sell_official",
+      "role": "market_conditioner",
+      "group": "foreign_market_official",
+      "in_formal131": false,
+      "status": "available",
+      "block": "official_flow",
+      "source": "as foreign_net_5d_market_official",
+      "definition": "over the same 5 official daily nets, from the latest back: each net sell -1; a net buy stops it (latest buy -> 1); zero stops it (shared helper with foreign_columns, aligned with Worker marketRisk.ts:203-211); null if any day in the 5-day window is missing or non-finite",
+      "pit_rule": "as foreign_net_5d_market_official",
+      "universe": "as foreign_net_5d_market_official",
+      "worker_difference": "aligned with Worker marketRisk.ts:203-211 official consecutive-sell count",
+      "null_fill": null
+    },
+    {
       "feature_id": "advance_ratio",
       "role": "market_conditioner",
       "group": "breadth",
@@ -322,6 +350,52 @@
       "drop": [],
       "feature_count": 147,
       "note": "mkt16 plus the HY credit proxy (X-DEC-HY, 2026-12-02). Its us_credit block reads an optional capture sidecar the prep manifest does not bind: without the sidecar only mkt18 is unsupported, never mkt0/mkt9/mkt16."
+    },
+    "mkt16o": {
+      "base": "FEATURES131",
+      "add": [
+        "market_return_1d",
+        "market_return_5d",
+        "market_bias_20d",
+        "us_vix",
+        "us_sox_return",
+        "us_gspc_return",
+        "us_dxy_return",
+        "limit_down_count",
+        "limit_down_pct",
+        "adl_value",
+        "adl_trend_numeric",
+        "bull_alignment_pct",
+        "foreign_net_5d_market_official",
+        "foreign_consecutive_sell_official"
+      ],
+      "drop": [],
+      "feature_count": 145,
+      "note": "mkt16 with the two foreign proxy columns replaced in-place by official TWSE BFI82U + TPEx summary amounts (Card #747 / #801 PR-2a). Its official_flow block reads an optional capture sidecar: without the sidecar only official-flow arms are unsupported."
+    },
+    "mkt18o": {
+      "base": "FEATURES131",
+      "add": [
+        "market_return_1d",
+        "market_return_5d",
+        "market_bias_20d",
+        "us_vix",
+        "us_sox_return",
+        "us_gspc_return",
+        "us_dxy_return",
+        "limit_down_count",
+        "limit_down_pct",
+        "adl_value",
+        "adl_trend_numeric",
+        "bull_alignment_pct",
+        "foreign_net_5d_market_official",
+        "foreign_consecutive_sell_official",
+        "us_hy_proxy_chg_5d",
+        "us_hy_proxy_chg_20d"
+      ],
+      "drop": [],
+      "feature_count": 147,
+      "note": "mkt18 with the two foreign proxy columns replaced in-place by official TWSE BFI82U + TPEx summary amounts (Card #747 / #801 PR-2a)."
     }
   },
   "extension": "A further column joins by declaring it status=available with the block that derives it (history: read_market_history must emit its history_key; other blocks: app.market_conditioner.BLOCK_BUILDERS) and its null_fill, then listing it in an arm's add. Columns without a sealed PIT source stay unavailable.",

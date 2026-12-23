@@ -63,7 +63,7 @@ def test_contract_declares_mkt18_as_mkt16_plus_the_credit_proxy():
     assert names[:145] == mc.arm_feature_names("mkt16") and names[145:] == CREDIT and len(names) == 147
     # Wei 2026-12-06: mkt18 trains on ExtraTrees only (the lgbm/tabm mkt18 slots are retired).
     assert {slot for slot in mc.LIFECYCLE_SLOTS if slot.endswith("_mkt18")} == {"et_mkt18"}
-    assert mc.GPU_ARM_ORDER[-1] == "mkt18"
+    assert mc.GPU_ARM_ORDER.index("mkt18") > max(mc.GPU_ARM_ORDER.index(a) for a in ("mkt16", "mkt9", "mkt0"))
 
 
 def test_credit_values_read_only_us_dates_strictly_before_the_tw_date():

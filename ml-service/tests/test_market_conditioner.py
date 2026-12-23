@@ -130,7 +130,7 @@ def test_contract_declares_the_market_columns_and_the_degenerate_fingerprint():
                          for k, v in fingerprint.items())]
     assert degenerate == contract["degenerate_triage"]["features"] and len(degenerate) == 34
     declared = {row["feature_id"]: row for row in contract["features"]}
-    assert len(declared) == 22 and all(row["role"] == "market_conditioner" for row in declared.values())
+    assert len(declared) == 24 and all(row["role"] == "market_conditioner" for row in declared.values())
     assert {n for n, r in declared.items() if r["in_formal131"]} == {"advance_ratio", "us_sentiment_score"}
     for arm in contract["arms"].values():
         assert all(declared[name]["status"] == "available" for name in arm["add"])
@@ -233,7 +233,7 @@ def test_orchestrator_isolates_market_challengers_from_the_release_folds():
     assert "gate.track(wid, gpu=" in source
     assert 'trainer, slot_payload, budget_s=None, gate=gate, ticket=ticket' in source
     assert 'market_state["gate"].champion_done.set()' in source
-    assert 'arms=list(GPU_ARM_ORDER)' in source and mc.GPU_ARM_ORDER == ("mkt16", "mkt9", "mkt0", "mkt18")
+    assert 'arms=list(GPU_ARM_ORDER)' in source and mc.GPU_ARM_ORDER == ("mkt16", "mkt9", "mkt0", "mkt18", "mkt16o", "mkt18o")
     assert sorted(mc.GPU_ARM_ORDER) == sorted(mc.ARMS)
     assert 'payload.get("challenger_models_disabled")' in source
     assert mc.TAIL_CAP_S == 45 * 60

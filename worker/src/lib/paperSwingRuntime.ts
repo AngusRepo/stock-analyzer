@@ -10,7 +10,7 @@ import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import type { ExitDecision } from './paperExitPolicy'
 
 /** The activated plan for one signal date, read once per evaluator. None yet means wait. */
-async function activatedPlan(env:Bindings,signalDate:string) {
+export async function activatedPlan(env:Bindings,signalDate:string) {
   const {results}=await paperDomainDatabase(env).prepare(
     'SELECT payload_json FROM l4_portfolio_plans_v1 WHERE account_id=1 AND activated=1 AND signal_date=?')
     .bind(signalDate).all<{payload_json:string}>()

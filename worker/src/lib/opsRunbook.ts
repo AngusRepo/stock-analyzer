@@ -54,13 +54,12 @@ async function firstNumber(db: D1Database | null, sql: string, key: string): Pro
 }
 
 export async function buildOpsResourceAudit(env: OpsResourceAuditEnv): Promise<OpsResourceAuditReport> {
-  const [pageCount, freelistCount, schedulerManualKeys, oldBackupKeys, intradayWarnKeys] = await Promise.all([
+  const [pageCount, freelistCount, schedulerManualKeys, oldBackupKeys] = await Promise.all([
     // Bloat of the frozen legacy DB; reports unknown once the binding is removed.
     firstNumber(optionalLegacyDatabase(env), 'PRAGMA page_count', 'page_count'),
     firstNumber(optionalLegacyDatabase(env), 'PRAGMA freelist_count', 'freelist_count'),
     countKvPrefix(env.KV, 'scheduler:manual:').catch(() => -1),
     countKvPrefix(env.KV, 'backup:').catch(() => -1),
-    countKvPrefix(env.KV, 'intraday:warn:').catch(() => -1),
   ])
 
   const freeRatio = pageCount && freelistCount != null ? freelistCount / pageCount : null
@@ -86,12 +85,11 @@ export async function buildOpsResourceAudit(env: OpsResourceAuditEnv): Promise<O
       {
         id: 'kv_stale_prefixes',
         owner: 'Cloudflare KV',
-        status: oldBackupKeys > 200 || schedulerManualKeys > 500 || intradayWarnKeys > 500 ? 'warn' : 'ok',
-        summary: `KV prefix sample counts: backup=${oldBackupKeys}, scheduler_manual=${schedulerManualKeys}, intraday_warn=${intradayWarnKeys}.`,
+        status: oldBackupKeys > 200 || schedulerManualKeys > 500 ? 'warn' : 'ok',
+        summary: `KV prefix sample counts: backup=${oldBackupKeys}, scheduler_manual=${schedulerManualKeys}.`,
         metrics: {
           backup_keys_sampled: oldBackupKeys,
           scheduler_manual_keys_sampled: schedulerManualKeys,
-          intraday_warn_keys_sampled: intradayWarnKeys,
           sample_limit_per_prefix: 1000,
         },
         mutation_allowed: false,

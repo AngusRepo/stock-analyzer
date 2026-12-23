@@ -1400,6 +1400,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
             batch_local_y = np.zeros(len(X), dtype=float)
             print(f"[TrainUniversal] research arm {research_arm.get('alias')}: {research_receipt.get('transform')} "
                   f"rows {research_receipt.get('rows_in')} -> {research_receipt.get('rows_out')}")
+    variant_feature_names: list[str] | None = None
     if variant_challenger is not None:
         # A data variant (app.variant_challengers): after the archive count, which the immutable full-fit
         # snapshot binds (its dropped rows are excluded rows of the scope, never a rewritten receipt).
@@ -1407,17 +1408,25 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         if (research_arm is not None or market_conditioner is not None
                 or list(req.models_filter or []) != [variant_challenger.get("model")]):
             raise ValueError("variant_challenger_requires_one_model_run")
+        fn_blob_pre = bucket.blob(f"{gcs_prefix}/prep/feature_names.json")
+        if not fn_blob_pre.exists():
+            raise ValueError("prep_feature_names_missing")
+        raw_fn_pre = json.loads(fn_blob_pre.download_as_text())
+        validate_feature_names(raw_fn_pre, X.shape[1] if X is not None else n_raw_features)
+        if payload_semantic(req.model_dump()) == FEATURE131_SEMANTIC and raw_fn_pre != list(FEATURES131):
+            raise ValueError("formal131_training_inventory_mismatch")
         arrays, variant_receipt = apply_transform(
             variant_challenger,
             {"X": X, "target_returns": target_returns_arr, "dates": dates_arr, "symbols": symbols_arr,
-             "markets": markets_arr, "label_known_dates": label_known_dates_arr},
-            ctx={"bucket": bucket, "prep_prefix": gcs_prefix})
+             "markets": markets_arr, "label_known_dates": label_known_dates_arr, "feature_names": list(raw_fn_pre)},
+            ctx={"bucket": bucket, "prep_prefix": gcs_prefix, "feature_names": list(raw_fn_pre)})
         X, target_returns_arr, dates_arr = arrays["X"], arrays["target_returns"], arrays["dates"]
         symbols_arr, markets_arr, label_known_dates_arr = arrays["symbols"], arrays["markets"], arrays["label_known_dates"]
+        variant_feature_names = list(arrays.get("feature_names") or raw_fn_pre)
         batch_local_y = np.zeros(len(X), dtype=float)  # never trained on (rebuilt below from target_returns)
         variant_challenger = {**variant_challenger, "receipt": variant_receipt}
         print(f"[TrainUniversal] variant {variant_challenger.get('alias')}: {variant_receipt.get('transform')} "
-              f"rows {variant_receipt.get('rows_in')} -> {variant_receipt.get('rows_out')}")
+              f"rows {variant_receipt.get('rows_in')} -> {variant_receipt.get('rows_out')} cols={len(variant_feature_names)}")
     scope_mask = row_mask(req.model_dump(), dates_arr, label_known_dates_arr)
     scope_all_true = bool(scope_mask.all())
     if not scope_all_true:
@@ -1443,11 +1452,16 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
     fn_blob = bucket.blob(f"{gcs_prefix}/prep/feature_names.json")
     if not fn_blob.exists():
         raise ValueError("prep_feature_names_missing")
-    feature_names = json.loads(fn_blob.download_as_text())
-    validate_feature_names(feature_names, X.shape[1] if X is not None else n_raw_features)
+    raw_prep_feature_names = json.loads(fn_blob.download_as_text())
     feature_semantic = payload_semantic(req.model_dump())
-    if feature_semantic == FEATURE131_SEMANTIC and feature_names != list(FEATURES131):
-        raise ValueError("formal131_training_inventory_mismatch")
+    if variant_feature_names is not None:
+        feature_names = variant_feature_names
+        validate_feature_names(feature_names, X.shape[1] if X is not None else len(feature_names))
+    else:
+        feature_names = raw_prep_feature_names
+        validate_feature_names(feature_names, X.shape[1] if X is not None else n_raw_features)
+        if feature_semantic == FEATURE131_SEMANTIC and feature_names != list(FEATURES131):
+            raise ValueError("formal131_training_inventory_mismatch")
     validate_prep_keys(dates_arr, symbols_arr, markets_arr)
     batch_local_y = None
     if not walk_forward_mode:
@@ -1455,6 +1469,9 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
         symbols_arr = None
         markets_arr = None
     prep_missingness_rates = np.vstack(all_missingness_rates).mean(axis=0)
+    if variant_feature_names is not None:
+        base_missingness = dict(zip(raw_prep_feature_names, prep_missingness_rates.tolist()))
+        prep_missingness_rates = np.asarray([base_missingness.get(name, 0.0) for name in feature_names])
     if market_conditioner is not None:
         from .market_conditioner import apply_block
         if list(req.models_filter or []) != [market_conditioner.get("model")] or not req.skip_feature_pool:
@@ -2317,6 +2334,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 feature_names,
                 selection_evidence=model_selection_evidence,
                 feature_release_mode=req.feature_release_mode,
+                variant_alias=(variant_challenger or {}).get("alias"),
             )
             if req.feature_release_mode == "timesfm_l175_l2_feature_release":
                 feature_policy = dict(feature_policy_meta.get("feature_policy") or {})

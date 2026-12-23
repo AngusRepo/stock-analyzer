@@ -42,6 +42,8 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
     names = [str(name) for name in json.loads(names_raw)]
     wanted = {str(symbol) for symbol in symbols}
     rows: dict[str, np.ndarray] = {}
+    day_rows_by_sym: dict[str, np.ndarray] = {}
+    batch_rows_expected = receipt.get("batch_rows")
     for index in range(receipt["batch_count"]):
         path = f"{prefix}/prep/batch_{index}.npz"
         raw = bucket.blob(path).download_as_bytes()
@@ -53,12 +55,30 @@ def load_view(bucket, source: dict, *, signal_date: str, symbols) -> dict:
             matrix = shard["X"]
         if matrix.ndim != 2 or matrix.shape[1] != len(names):
             raise ValueError("r33_prep_width_invalid")
-        for position in np.flatnonzero((dates == signal_date) & np.isin(shard_symbols, list(wanted))):
+        if (
+            isinstance(batch_rows_expected, list)
+            and len(batch_rows_expected) == int(receipt["batch_count"])
+            and matrix.shape[0] != int(batch_rows_expected[index])
+        ):
+            raise ValueError(f"r33_prep_shard_rows_mismatch:{path}")
+        day_mask = dates == signal_date
+        for position in np.flatnonzero(day_mask):
             symbol = shard_symbols[position]
-            if symbol in rows:
+            if symbol in day_rows_by_sym:
                 raise ValueError("r33_prep_duplicate_row:" + symbol)
-            rows[symbol] = np.asarray(matrix[position], dtype=np.float64).reshape(1, -1)
+            row_vec = np.asarray(matrix[position], dtype=np.float64).reshape(1, -1)
+            day_rows_by_sym[symbol] = row_vec
+            if symbol in wanted:
+                rows[symbol] = row_vec
+    day_symbols = sorted(day_rows_by_sym)
+    day_matrix = (
+        np.vstack([day_rows_by_sym[s] for s in day_symbols]).astype(np.float64)
+        if day_symbols
+        else np.empty((0, len(names)), dtype=np.float64)
+    )
     return {"schema_version": SCHEMA, "names": names, "rows": rows,
+            "day_universe_symbols": day_symbols,
+            "day_matrix": day_matrix,
             "receipt_checksum": receipt["receipt_checksum"], "signal_date": signal_date,
             "pit_contract_version": receipt.get("pit_contract_version"),
             # N13: the sealed captures this prep was built from; a market-conditioner challenger's

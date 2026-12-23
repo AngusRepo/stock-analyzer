@@ -43,8 +43,10 @@ def entry_state():
         db.executescript((ROOT / 'worker/domain-migrations/market/0005_market_regime_state_history.sql').read_text(encoding='utf8'))
         # bdf904c74: regime reads union the append-only revisions table (same as l4NativeFixture).
         db.executescript((ROOT / 'worker/domain-migrations/market/0010_market_regime_state_revisions.sql').read_text(encoding='utf8'))
-        # The swing entry path reads the premarket plan, rotation audit, ATR-once and OR-range latch tables.
-        for path in ('0007_daily_plan_reviews.sql', '0008_rotation_audit.sql', '0009_atr_once.sql', '0013_or_range.sql'):
+        # The swing entry path reads the premarket plan, rotation audit, ATR-once, OR-range latch,
+        # and Paper premarket serving authority tables.
+        for path in ('0007_daily_plan_reviews.sql', '0008_rotation_audit.sql', '0009_atr_once.sql',
+                     '0013_or_range.sql', '0016_premarket_serving_authority.sql'):
             db.executescript((ROOT / 'worker/domain-migrations/paper' / path).read_text(encoding='utf8'))
         db.executescript("""
           INSERT INTO pipeline_stage_runs(business_date,stage,canonical_run_id,status)

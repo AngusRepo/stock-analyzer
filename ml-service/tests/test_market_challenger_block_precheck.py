@@ -20,6 +20,12 @@ MKT9 = {a for a in R33_CHALLENGER_MODELS if a.endswith("_MKT9")}
 MKT16 = {a for a in R33_CHALLENGER_MODELS if a.endswith("_MKT16")}
 
 
+def _official_flow_block(days):
+    cols = ["foreign_net_5d_market_official", "foreign_consecutive_sell_official"]
+    vals = {d: [float(i - 5), float(-1 if i % 2 else 1)] for i, d in enumerate(days)}
+    return mc.seal_block("official_flow", cols, vals)
+
+
 @pytest.fixture(scope="module")
 def built():
     mc.BULL_MIN_ELIGIBLE, old = 20, mc.BULL_MIN_ELIGIBLE
@@ -28,7 +34,8 @@ def built():
     finally:
         mc.BULL_MIN_ELIGIBLE = old
     days = [str(day)[:10] for day in days]
-    return {**blocks, "us_credit": credit_block(days)}, days  # ExtraTrees_MKT18 (Wei 12/06)
+    # ExtraTrees_MKT18 (Wei 12/06) + ExtraTrees_MKT16O/18O (Card #801 PR-2a)
+    return {**blocks, "us_credit": credit_block(days), "official_flow": _official_flow_block(days)}, days
 
 
 def _prep(days, **extra):
@@ -161,14 +168,14 @@ def test_receipt_reads_the_release_prep_and_reports_its_data_faults(built):
     snapshot = {"manifest_path": "p/prep/manifest.json", "manifest_checksum": checksum}
     seen = []
     receipt = _run(manifest, snapshot, days, block_builders=_builders(blocks, seen))
-    # This prep binds no global_capture breadth receipt, so the us_credit block (ExtraTrees_MKT18) is a data fault.
+    # This prep binds no global_capture breadth receipt, so the us_credit block (ExtraTrees_MKT18, ExtraTrees_MKT18O) is a data fault.
     credit = ("market_challenger_precheck_block_unavailable:market_conditioner_block_unavailable:us_credit:"
               "ValueError:market_conditioner_prep_field_missing:global_capture.breadth_manifest_sha256")
     assert receipt == {"schema_version": release.PRECHECK_SCHEMA, "gcs_bucket": FAKE_BUCKET, "through": days[-1],
                        "prep_manifest_checksum": checksum,
-                       "results": {**dict.fromkeys(R33_CHALLENGER_MODELS), "ExtraTrees_MKT18": credit}}
+                       "results": {**dict.fromkeys(R33_CHALLENGER_MODELS), "ExtraTrees_MKT18": credit, "ExtraTrees_MKT18O": credit}}
     # the snapshot-bound, checksum-verified prep, as the release reads it; each needed block once
-    assert seen == [("capture_extra", manifest), ("history", manifest)]
+    assert seen == [("capture_extra", manifest), ("history", manifest), ("official_flow", manifest)]
     for bad, code in (({}, "market_challenger_release_prep_binding_missing"),
                       ({**snapshot, "manifest_checksum": "0" * 64}, "market_challenger_release_prep_checksum_mismatch")):
         unreadable = _run(manifest, bad, days, block_builders=_builders(blocks))
@@ -427,7 +434,7 @@ def test_a_prep_without_a_field_its_builders_index_is_a_data_fault(built, path, 
     seen = []
     receipt = _run(manifest, {"manifest_path": "p", "manifest_checksum": checksum}, days,
                    block_builders=_builders(blocks, seen))
-    assert {name for name, _ in seen} == {"history", "capture_extra"} - blocks_hit
+    assert {name for name, _ in seen} == {"history", "capture_extra", "official_flow"} - blocks_hit
     for alias in MKT9 | MKT16:
         arm_blocks = set(release.arm_blocks(release.challenger_base(alias)[1]))
         if arm_blocks & blocks_hit:

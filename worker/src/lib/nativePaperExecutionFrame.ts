@@ -7,7 +7,6 @@ import { runDailySnapshot } from './paperWorkerTasks'
 import { withPaperExecutionScope, paperExecutionDate, type PaperExecutionPorts } from './paperExecutionScope'
 import { settlePaperT2 } from './paperSettlementTasks'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
-import { runIntradayRescore } from './paperRescoreTasks'
 import { twToday } from './dateUtils'
 import { refreshOpenPositionPostClosePriceCache } from './paperIntradayPriceCache'
 
@@ -40,7 +39,6 @@ export async function runNativePaperExecutionFrame(ports: NativePaperFramePorts,
       case 'preopen': break
       case 'rescore': {
         if (!context.cron) throw new Error('native_paper_rescore_cron_missing')
-        await runIntradayRescore(env, context.cron, twToday())
         break
       }
       case 'intraday': {

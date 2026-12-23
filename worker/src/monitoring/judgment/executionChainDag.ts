@@ -78,10 +78,10 @@ export const STAGES: Record<string, StageDefinition> = {
   'morning-setup': { id: 'morning-setup', label: 'Morning setup' },
   'pre-market-warmup': { id: 'pre-market-warmup', label: 'Pre-market' },
   'intraday-check': { id: 'intraday-check', label: 'Intraday check' },
-  'rescore-10': { id: 'rescore-10', label: '10:00 re-score' },
-  'rescore-11': { id: 'rescore-11', label: '11:00 re-score' },
-  'rescore-12': { id: 'rescore-12', label: '12:00 re-score' },
-  'rescore-1230': { id: 'rescore-1230', label: '12:30 re-score' },
+  'rescore-10': { id: 'rescore-10', label: '10:00 出場規則檢查' },
+  'rescore-11': { id: 'rescore-11', label: '11:00 出場規則檢查' },
+  'rescore-12': { id: 'rescore-12', label: '12:00 出場規則檢查' },
+  'rescore-1230': { id: 'rescore-1230', label: '12:30 出場規則檢查' },
   'eod-exit': { id: 'eod-exit', label: 'EOD exit' },
   'post-close-price-refresh': { id: 'post-close-price-refresh', label: 'Close price' },
   'daily-snapshot': { id: 'daily-snapshot', label: 'Daily snapshot' },
@@ -196,7 +196,7 @@ export const SCOPES: ChainScope[] = [
     branches: [
       {
         id: 'intraday-rescore-spots',
-        label: 'Intraday Re-score branch',
+        label: '出場規則檢查',
         description: '10:00 / 11:00 / 12:00 / 12:30；與 heartbeat 共用持倉與 broker quotes，但由獨立排程觸發。',
         anchorId: 'intraday-check',
         relation: 'shared_context',

@@ -286,15 +286,16 @@ test('前一交易日沒有推薦，D-2 有', async () => {
 
 const orchestratorSource = readFileSync('src/lib/pendingBuyOrchestrator.ts', 'utf8')
 const learningSchema = readFileSync('domain-schemas/learning.sql', 'utf8')
+const paperSchema = readFileSync('domain-schemas/paper.sql', 'utf8')
 
 function extractPredictionsSql(): { ensembleSql: string; perModelSql: string } {
   const ensembleMatch = orchestratorSource.match(
-    /const ensembleRows = await learningDb\.prepare\(`([\s\S]*?)`\)\.bind\(([\s\S]*?)\)/,
+    /const ensembleRows = await paperDb\.prepare\(`([\s\S]*?)`\)\.bind\(([\s\S]*?)\)/,
   )
   const perModelMatch = orchestratorSource.match(
     /const \{ results: perModelRows \} = await learningDb\.prepare\(`([\s\S]*?)`\)\.bind\(([\s\S]*?)\)/,
   )
-  assert.ok(ensembleMatch, 'ensemble predictions SQL not found in pendingBuyOrchestrator.ts')
+  assert.ok(ensembleMatch, 'ensemble predictions SQL on paperDb not found in pendingBuyOrchestrator.ts')
   assert.ok(perModelMatch, 'per-model predictions SQL not found in pendingBuyOrchestrator.ts')
   assert.equal(ensembleMatch[2].replace(/\s+/g, ' ').trim(), '...stockIds, sourceRecoDate')
   assert.equal(perModelMatch[2].replace(/\s+/g, ' ').trim(), '...stockIds, sourceRecoDate,')
@@ -304,55 +305,66 @@ function extractPredictionsSql(): { ensembleSql: string; perModelSql: string } {
   }
 }
 
-function createPredictionsDb(): DatabaseSync {
-  const db = new DatabaseSync(':memory:')
-  db.exec(learningSchema.match(/CREATE TABLE IF NOT EXISTS predictions \([\s\S]*?\n\);/)![0])
-  for (const idx of learningSchema.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+\s+ON predictions\s*\([^;]*\);/g)) {
-    db.exec(idx[0])
+function createPredictionsDbs(): { paperDb: DatabaseSync; learningDb: DatabaseSync } {
+  const paperDb = new DatabaseSync(':memory:')
+  paperDb.exec(paperSchema.match(/CREATE TABLE IF NOT EXISTS premarket_serving_predictions_v1 \([\s\S]*?\n\);/)![0])
+  for (const idx of paperSchema.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+\s+ON premarket_serving_predictions_v1\s*\([^;]*\);/g)) {
+    paperDb.exec(idx[0])
   }
-  return db
+  const learningDb = new DatabaseSync(':memory:')
+  learningDb.exec(learningSchema.match(/CREATE TABLE IF NOT EXISTS predictions \([\s\S]*?\n\);/)![0])
+  for (const idx of learningSchema.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+\s+ON predictions\s*\([^;]*\);/g)) {
+    learningDb.exec(idx[0])
+  }
+  return { paperDb, learningDb }
 }
 
 test('當天已有一份較新的預測', () => {
   const { ensembleSql, perModelSql } = extractPredictionsSql()
-  const db = createPredictionsDb()
+  const { paperDb, learningDb } = createPredictionsDbs()
   try {
-    const ins = db.prepare(`
+    const insPaper = paperDb.prepare(`
+      INSERT INTO premarket_serving_predictions_v1(prediction_date, stock_id, producer_run_id, model_name, entry_price, stop_loss, target1, target2, forecast_data, generated_at)
+      VALUES (?, ?, ?, 'ensemble', ?, ?, ?, ?, ?, ?)
+    `)
+    insPaper.run('2026-09-11', 1, 'run-0911', 100, 90, 110, 115, '{"src":"reco"}', '2026-09-11 14:00:00')
+    insPaper.run('2026-09-14', 1, 'run-0914', 100, 50, 110, 115, '{"src":"today"}', '2026-09-14 08:00:00')
+
+    const ins = learningDb.prepare(`
       INSERT INTO predictions(stock_id, model_name, prediction_date, signal_raw, entry_price, stop_loss, target1, target2, direction_accuracy, forecast_data, generated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     // sourceRecoDate (2026-09-11): stop_loss = 90
-    ins.run(1, 'ensemble', '2026-09-11', 'BUY', 100, 90, 110, 115, 0.6, '{"src":"reco"}', '2026-09-11T14:00:00Z')
     ins.run(1, 'lightgbm', '2026-09-11', 'BUY_RECO', 100, 90, 110, 115, 0.6, '{"src":"reco"}', '2026-09-11T14:00:00Z')
     // pendingDate (2026-09-14, newer generated_at): stop_loss = 50
-    ins.run(1, 'ensemble', '2026-09-14', 'BUY', 100, 50, 110, 115, 0.6, '{"src":"today"}', '2026-09-14T08:00:00Z')
     ins.run(1, 'lightgbm', '2026-09-14', 'BUY_TODAY', 100, 50, 110, 115, 0.6, '{"src":"today"}', '2026-09-14T08:00:00Z')
 
-    const ensRows = db.prepare(ensembleSql).all(1, '2026-09-11') as Array<{ stop_loss: number }>
+    const ensRows = paperDb.prepare(ensembleSql).all(1, '2026-09-11') as Array<{ stop_loss: number }>
     assert.equal(ensRows.length, 1)
     assert.equal(ensRows[0].stop_loss, 90)
 
-    const pmRows = db.prepare(perModelSql).all(1, '2026-09-11') as Array<{ signal_raw: string }>
+    const pmRows = learningDb.prepare(perModelSql).all(1, '2026-09-11') as Array<{ signal_raw: string }>
     assert.equal(pmRows.length, 1)
     assert.equal(pmRows[0].signal_raw, 'BUY_RECO')
   } finally {
-    db.close()
+    paperDb.close()
+    learningDb.close()
   }
 })
 
 test('查詢走日期索引', () => {
   const { ensembleSql, perModelSql } = extractPredictionsSql()
-  const db = createPredictionsDb()
+  const { paperDb, learningDb } = createPredictionsDbs()
   try {
-    const ensPlan = db.prepare(`EXPLAIN QUERY PLAN ${ensembleSql}`).all(1, '2026-09-11').map((r) => String(r.detail))
+    const ensPlan = paperDb.prepare(`EXPLAIN QUERY PLAN ${ensembleSql}`).all(1, '2026-09-11').map((r) => String(r.detail))
     assert.ok(
-      ensPlan.some((d) => /SEARCH predictions USING INDEX idx_pred_date_stock_model_generated \(prediction_date=\? AND stock_id=\? AND model_name=\?\)/.test(d)),
+      ensPlan.some((d) => /SEARCH premarket_serving_predictions_v1 USING INDEX sqlite_autoindex_premarket_serving_predictions_v1_1 \(prediction_date=\? AND stock_id=\?\)/.test(d)),
       ensPlan.join(' | '),
     )
     assert.ok(!ensPlan.some((d) => /\bSCAN\b/.test(d)), ensPlan.join(' | '))
     assert.ok(!ensPlan.some((d) => /TEMP B-TREE/.test(d)), ensPlan.join(' | '))
 
-    const pmPlan = db.prepare(`EXPLAIN QUERY PLAN ${perModelSql}`).all(1, '2026-09-11').map((r) => String(r.detail))
+    const pmPlan = learningDb.prepare(`EXPLAIN QUERY PLAN ${perModelSql}`).all(1, '2026-09-11').map((r) => String(r.detail))
     assert.ok(
       pmPlan.some((d) => /SEARCH predictions USING INDEX idx_pred_date_stock_model_generated \(prediction_date=\? AND stock_id=\?\)/.test(d)),
       pmPlan.join(' | '),
@@ -360,6 +372,7 @@ test('查詢走日期索引', () => {
     assert.ok(!pmPlan.some((d) => /\bSCAN\b/.test(d)), pmPlan.join(' | '))
     assert.ok(!pmPlan.some((d) => /TEMP B-TREE/.test(d)), pmPlan.join(' | '))
   } finally {
-    db.close()
+    paperDb.close()
+    learningDb.close()
   }
 })

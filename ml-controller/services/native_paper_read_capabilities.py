@@ -59,22 +59,10 @@ class NativeReadCapabilities:
         return self.frozen_fetch(request, frame=frame)
 
     def frozen_fetch(self, request: dict, *, frame: dict | None = None) -> dict:
-        from routers.intraday import RescoreRequest, evaluate_rescore, _INTRADAY_DEFAULTS
         import httpx
         if set(request) != {'url', 'method', 'body'}:
             raise ValueError('native_source_http_request_invalid')
         url, method, body = request['url'], request['method'], request['body']
-        if self.controller_url and url == self.controller_url + '/intraday/rescore':
-            if method != 'POST':
-                raise ValueError('native_source_rescore_method_invalid')
-            req = RescoreRequest.model_validate_json(body)
-            if req.today != self.session_date:
-                raise ValueError('native_source_rescore_session_mismatch')
-            intraday = self.trading_config.get('intraday') or {}
-            cfg = {key: intraday.get(key, value) for key, value in _INTRADAY_DEFAULTS.items()}
-            # Exact original compute function, with the frozen model packet.
-            result = evaluate_rescore(req, cfg=cfg, predictions_map=self.predictions, tw_today=self.session_date)
-            return {'body': encode(result), 'status': 200, 'headers': {'content-type': 'application/json'}}
         headers = {}
         if self.controller_url and url == self.controller_url + '/breeze2/fact_check':
             from routers.breeze2 import Breeze2FactCheckRequest

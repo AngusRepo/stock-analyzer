@@ -8,8 +8,8 @@
       "writes_learning_at_runtime_confidence": "inferred_static_only",
       "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
       "ml_service_direct_sql_dml_hits": [],
-      "mounted_scope_closure_files_count": 541,
-      "mounted_scope_reachable_writer_files_count": 22,
+      "mounted_scope_closure_files_count": 542,
+      "mounted_scope_reachable_writer_files_count": 23,
       "mounted_scope_reachable_writer_files": [
         "ml-controller/services/_predictions_schema.py",
         "ml-controller/services/active8_ensemble_repository.py",
@@ -19,6 +19,7 @@
         "ml-controller/services/expected_return_serving_forward_guard.py",
         "ml-controller/services/l4_oof_lifecycle.py",
         "ml-controller/services/l4_opb_arm_replay.py",
+        "ml-controller/services/learning_write_outbox.py",
         "ml-controller/services/model_artifact_registry.py",
         "ml-controller/services/oof_hot_archive.py",
         "ml-controller/services/oof_retention_policy.py",
@@ -42,14 +43,13 @@
         {
           "file": "ml-controller/services/_predictions_schema.py",
           "import_chain": [
-            "ml-service/app/oof_adjusted_prep_event.py",
-            "ml-controller/services/pipeline_input_events.py",
-            "ml-controller/graphs/daily_pipeline_v2.py",
-            "ml-controller/services/recommendation_service.py",
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/learning_write_outbox.py",
             "ml-controller/services/_predictions_schema.py"
           ],
           "reachable_symbols": [],
-          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/recommendation_service.py -> ml-controller/services/_predictions_schema.py)"
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/learning_write_outbox.py -> ml-controller/services/_predictions_schema.py)"
         },
         {
           "file": "ml-controller/services/active8_ensemble_repository.py",
@@ -131,6 +131,16 @@
           ],
           "reachable_symbols": [],
           "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/l4_opb_arm_replay.py)"
+        },
+        {
+          "file": "ml-controller/services/learning_write_outbox.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/learning_write_outbox.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/learning_write_outbox.py)"
         },
         {
           "file": "ml-controller/services/model_artifact_registry.py",
@@ -459,7 +469,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 529,
+          "line": 532,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_spec_registry",
           "on_table": null,
@@ -468,7 +478,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 551,
+          "line": 554,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_status",
           "on_table": "strategy_spec_registry",
@@ -477,7 +487,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 553,
+          "line": 556,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_bucket",
           "on_table": "strategy_spec_registry",
@@ -486,7 +496,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 555,
+          "line": 558,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_spec_registry_family",
           "on_table": "strategy_spec_registry",
@@ -495,7 +505,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 557,
+          "line": 560,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_decision_log",
           "on_table": null,
@@ -504,7 +514,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 582,
+          "line": 585,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_decision_log_date",
           "on_table": "strategy_decision_log",
@@ -513,7 +523,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 584,
+          "line": 587,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_learning_daily_stats",
           "on_table": null,
@@ -522,7 +532,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 603,
+          "line": 606,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_strategy_date",
           "on_table": "strategy_learning_daily_stats",
@@ -531,7 +541,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 605,
+          "line": 608,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_date",
           "on_table": "strategy_learning_daily_stats",
@@ -540,7 +550,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 607,
+          "line": 610,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_decision_contract",
           "on_table": "strategy_learning_daily_stats",
@@ -549,7 +559,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 609,
+          "line": 612,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_learning_daily_stats_reward_contract",
           "on_table": "strategy_learning_daily_stats",
@@ -558,7 +568,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 611,
+          "line": 614,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_learning_head",
           "on_table": null,
@@ -567,7 +577,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 629,
+          "line": 632,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_reward_ledger",
           "on_table": null,
@@ -576,7 +586,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 651,
+          "line": 654,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_strategy",
           "on_table": "strategy_reward_ledger",
@@ -585,7 +595,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 653,
+          "line": 656,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_status",
           "on_table": "strategy_reward_ledger",
@@ -594,7 +604,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 655,
+          "line": 658,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_policy_state",
           "on_table": null,
@@ -603,7 +613,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 664,
+          "line": 667,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_adaptive_policy_history_v2",
           "on_table": null,
@@ -612,7 +622,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 677,
+          "line": 680,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_adaptive_policy_history_v2_pit",
           "on_table": "strategy_adaptive_policy_history_v2",
@@ -621,7 +631,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 679,
+          "line": 682,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_evidence_rebuild_runs_v5",
           "on_table": null,
@@ -630,7 +640,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 700,
+          "line": 703,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_evidence_rebuild_v5_status",
           "on_table": "strategy_evidence_rebuild_runs_v5",
@@ -639,7 +649,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 702,
+          "line": 705,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_evidence_rebuild_v5_producer",
           "on_table": "strategy_evidence_rebuild_runs_v5",
@@ -648,7 +658,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 704,
+          "line": 707,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_replacement_cutover_guards_v5",
           "on_table": null,
@@ -657,7 +667,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 712,
+          "line": 715,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_replacement_cutover_guards_v5_run",
           "on_table": "strategy_replacement_cutover_guards_v5",
@@ -666,7 +676,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 714,
+          "line": 717,
           "ddl_kind": "CREATE TABLE",
           "object_name": "strategy_replacement_decisions_v5",
           "on_table": null,
@@ -675,7 +685,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 971,
+          "line": 974,
           "ddl_kind": "CREATE INDEX",
           "object_name": "idx_strategy_reward_ledger_refresh",
           "on_table": "strategy_reward_ledger",
@@ -684,7 +694,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 974,
+          "line": 977,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_reward_ledger.refresh_run_id",
           "on_table": "strategy_reward_ledger",
@@ -693,7 +703,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 975,
+          "line": 978,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.family_id",
           "on_table": "strategy_spec_registry",
@@ -702,7 +712,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 976,
+          "line": 979,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.variant_id",
           "on_table": "strategy_spec_registry",
@@ -711,7 +721,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 977,
+          "line": 980,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.owner_type",
           "on_table": "strategy_spec_registry",
@@ -720,7 +730,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 978,
+          "line": 981,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.promotion_status",
           "on_table": "strategy_spec_registry",
@@ -729,7 +739,7 @@
         },
         {
           "file": "worker/src/lib/strategyLearning.ts",
-          "line": 979,
+          "line": 982,
           "ddl_kind": "ALTER TABLE ADD COLUMN",
           "object_name": "strategy_spec_registry.candidate_policy_json",
           "on_table": "strategy_spec_registry",
@@ -858,15 +868,15 @@
         },
         {
           "file": "ml-controller/services/paired_nav_cold.py",
-          "line": 364,
-          "verb": "INSERT OR IGNORE INTO",
+          "line": 446,
+          "verb": "INSERT INTO",
           "expr": "{TABLE}",
           "resolved_learning_tables": [
             "paired_nav_cold_objects_v1"
           ],
           "rowid_alias_overlap": [],
           "omits_rowid_alias_pk": false,
-          "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')"
+          "evidence": "ml-controller/services/paired_nav_cold.py:22,446 (TABLE = 'paired_nav_cold_objects_v1')"
         },
         {
           "file": "ml-controller/services/paired_nav_lifecycle.py",

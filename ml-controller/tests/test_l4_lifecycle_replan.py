@@ -83,7 +83,7 @@ def test_veto_replan_failure_retry_and_completed_idempotency(monkeypatch):
     recs,policy,history=fixture();source=run(recs,policy,return_history=history)[0]['_l4_portfolio_plan'];db=Paper(source)
     inputs={'recommendations':recs,'alpha_policy':{'l4Distribution':policy},'return_history':history,'opb_reward_ledger':[]}
     from services import paired_nav_journal
-    monkeypatch.setattr(paired_nav_journal,'read_snapshot',lambda *_:{'payload':{'content':{'inputs':inputs}}})
+    monkeypatch.setattr(paired_nav_journal,'read_allocation_context_from_paper',lambda *_:{'payload':{'content':{'inputs':inputs}}})
     account=deepcopy(policy['runtime']['account']);account.update(active_plan_id=source['plan_id'],
         risk_limits={'exposure_cap':.8,'name_cap':.3,'max_positions':2,'min_trade_value':30000},fees={'buy_cost':.001,'sell_cost':.004})
     calls=[]
@@ -115,7 +115,7 @@ def test_infra_halt_rebuild_drops_old_halted_forbidden_buys_and_keeps_account_fo
     db=Paper(source)
     inputs={'recommendations':recs,'alpha_policy':{'l4Distribution':policy},'return_history':history,'opb_reward_ledger':[]}
     from services import paired_nav_journal
-    monkeypatch.setattr(paired_nav_journal,'read_snapshot',lambda *_:{'payload':{'content':{'inputs':inputs}}})
+    monkeypatch.setattr(paired_nav_journal,'read_allocation_context_from_paper',lambda *_:{'payload':{'content':{'inputs':inputs}}})
 
     # Current account has recovered risk limits and only forbids currently held/account-scoped symbol 'A'.
     account=deepcopy(policy['runtime']['account'])

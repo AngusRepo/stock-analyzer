@@ -70,11 +70,23 @@ ARTIFACT_EXTENSIONS = {
     "PatchTST": "zip",
     "iTransformer": "zip",
     "ALSTM": "pt",
+    "ModernNCA": "pt",
+    "MASTER": "pt",
     "TimesFM": "json",
 }
 # N13: a served market-conditioner challenger keeps its base family's runtime format.
 from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
 ARTIFACT_EXTENSIONS.update({alias: ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
+# C13 Stage 1 (board#715): validators accept both legacy (.joblib) and no-pickle (.txt/.npz)
+# extensions for tree families while path builders stay unchanged until Stage 2.
+ALLOWED_ARTIFACT_EXTENSIONS: dict[str, frozenset[str]] = {
+    model: frozenset({ext}) for model, ext in ARTIFACT_EXTENSIONS.items()
+}
+ALLOWED_ARTIFACT_EXTENSIONS["LightGBM"] = frozenset({"joblib", "txt"})
+ALLOWED_ARTIFACT_EXTENSIONS["ExtraTrees"] = frozenset({"joblib", "npz"})
+ALLOWED_ARTIFACT_EXTENSIONS.update({
+    alias: ALLOWED_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()
+})
 
 
 def _d1_env_configured() -> bool:
@@ -172,11 +184,6 @@ def _folder(model_name: str) -> str:
     return model_name.lower().replace("-", "_")
 
 
-def _default_artifact_path(model_name: str, version: str) -> str:
-    ext = ARTIFACT_EXTENSIONS.get(model_name, "joblib")
-    return f"universal/{_folder(model_name)}/{version}.{ext}"
-
-
 def _default_metadata_path(model_name: str, version: str) -> str:
     return f"universal/{_folder(model_name)}/metadata_{version}.json"
 
@@ -236,10 +243,11 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
     artifact_path = str(artifact.get("artifact_path") or "").strip()
     if not artifact_path:
         return "missing_artifact_path"
-    expected_ext = str(ARTIFACT_EXTENSIONS.get(model_name) or "").strip().lower()
+    allowed_exts = ALLOWED_ARTIFACT_EXTENSIONS.get(model_name)
     actual_ext = artifact_path.rsplit(".", 1)[-1].lower() if "." in artifact_path else ""
-    if expected_ext and actual_ext != expected_ext:
-        return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_ext}"
+    if allowed_exts and actual_ext not in allowed_exts:
+        expected_label = "|".join(sorted(allowed_exts))
+        return f"artifact_extension_{actual_ext or 'missing'}_expected_{expected_label}"
     if _artifact_checksum(artifact) is None:
         return "artifact_checksum_missing_or_invalid"
     if model_name in SERVABLE_MODELS:
@@ -269,6 +277,16 @@ def _artifact_structure_block_reason(artifact, *, model_name, artifact_role):
         reason = alstm_metadata_blocker(_artifact_metadata(artifact))
         if reason:
             return f"artifact_alstm_{reason}_invalid"
+    if model_name == "ModernNCA":
+        from services.active8_release_model_profiles import modernnca_metadata_blocker
+        reason = modernnca_metadata_blocker(_artifact_metadata(artifact))
+        if reason:
+            return f"artifact_modernnca_{reason}_invalid"
+    if model_name == "MASTER":
+        from services.active8_release_model_profiles import master_metadata_blocker
+        reason = master_metadata_blocker(_artifact_metadata(artifact))
+        if reason:
+            return f"artifact_master_{reason}_invalid"
     if model_name in _CHALLENGER_BASE:
         if str(artifact.get("candidate_type") or "") != "oof_full_fit_release":
             return "artifact_candidate_type_not_canonical_oof_release"

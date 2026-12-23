@@ -1,30 +1,48 @@
-"""Data-variant challengers (Wei 2026-12-06): a formal family retrained with one data transform, under its own alias.
+"""Data-variant challengers (Wei 2026-12-06; expanded 2026-12-15 / Card #713-D4):
+a formal family retrained with one data transform or a D1 transform chain, under its own alias.
 
-LightGBM_NOETF is LightGBM on its own fold and release payload with the ETF rows (codes starting "00",
-app.research_data_arms.is_etf) excluded from training and from its test rows (C28-11 T1/NEW-53, until now the
-research arm of the same name). Like a market challenger (app.market_conditioner_release) it is a roster candidate
-(alpha_model_roster.R33_VARIANT_CHALLENGER_BASE): a walk-forward slot writes its fold OOF under the alias
-(LIFECYCLE_SLOTS, cohort challenger_metrics), the walk-forward aggregate carries its outer-OOF promotion evidence
-(market_conditioner_release.challenger_promotion_evidence), the release full-fits it when the roster selection
-admits it, and serving scores it under its alias. It reads no market block, so it has no block precheck.
+Supports:
+  - LightGBM_NOETF: exclude ETF rows (exclude_etf)
+  - LightGBM_NOTECH: market_block:mkt16 -> feature_pool:notech38 -> daily_rank_gauss
+  - LightGBM_CHIPFUND: market_block:mkt16 -> feature_pool:chipfund21 -> daily_rank_gauss
+  - LightGBM_H20: label_horizon:20 -> market_block:mkt16 -> feature_pool:all131 -> daily_rank_gauss
+  - MASTER_RESID3: MASTER 28ch x T20 + mkt16 gate with label_resid3 target
 
-Training and serving agree: train_universal_from_gcs applies the transform to the loaded prep (fold and full-fit
-alike), and serving never scores a row the transform would have dropped: an ETF is that model's per-name gap for
-the day (z=0 like any other missing score, r33_ensemble), never a score from a model that saw no ETF.
+Training and serving agree: fold and full-fit apply the transform chain via D1 single-owner
+`app.variant_transforms`, and serving mirrors the exact chain (with fail-closed full-universe RG
+verification when `daily_rank_gauss` is active, and per-symbol exclusion for `exclude_etf`).
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
 ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 FOLD_FUNCTION = "train_wf_tree_variant_challenger"
 RELEASE_FUNCTION = "train_tree_variant_challenger_release"
-# variant -> app.research_data_arms.TRANSFORMS key (controller active8_release_model_profiles.VARIANT_DATA_TRANSFORMS).
-VARIANT_TRANSFORMS = {"noetf": "exclude_etf"}
-# Families a variant can be based on: the tree families train_universal_from_gcs trains.
-TREE_BASES = ("LightGBM", "ExtraTrees")
+MASTER_FUNCTION = "train_master_universal"
+
+# variant -> canonical transform spec (single key or '+'-joined D1 transform chain).
+# Must stay aligned with controller active8_release_model_profiles.VARIANT_DATA_TRANSFORMS.
+VARIANT_TRANSFORMS: dict[str, str] = {
+    "noetf": "exclude_etf",
+    "notech": "market_block:mkt16+feature_pool:notech38+daily_rank_gauss",
+    "chipfund": "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss",
+    "h20": "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
+    "resid3": "label_resid3",
+}
+
+# Families a variant can be based on (SPEC §3.4: expanded to all pooled/config families).
+TREE_BASES = ("LightGBM", "ExtraTrees", "TabM", "ModernNCA", "MASTER")
+_TABULAR_TREE_FAMILIES = ("LightGBM", "ExtraTrees")
+
+
+def transform_steps(transform: str) -> tuple[str, ...]:
+    steps = tuple(s.strip() for s in str(transform or "").split("+") if s.strip())
+    if not steps:
+        raise ValueError("variant_challenger_transform_empty")
+    return steps
 
 
 def variant_base(alias: str) -> tuple[str, str, str]:
@@ -43,15 +61,53 @@ def is_variant(alias) -> bool:
     return str(alias) in R33_VARIANT_CHALLENGER_BASE
 
 
+def is_tree_variant(alias) -> bool:
+    if not is_variant(alias):
+        return False
+    family, _variant, _transform = variant_base(str(alias))
+    return family in _TABULAR_TREE_FAMILIES
+
+
+def variant_requires_market_block(alias: str) -> str | None:
+    """Return the market block arm (e.g. 'mkt16') if this variant's transform chain uses one."""
+    _family, _variant, transform = variant_base(alias)
+    for step in transform_steps(transform):
+        if step.startswith("market_block:"):
+            return step.split(":", 1)[1]
+    return None
+
+
 def _lifecycle_slots() -> dict[str, dict]:
     from .alpha_model_roster import R33_CHALLENGER_SLOTS
     slots = {}
     for slot, alias in R33_CHALLENGER_SLOTS.items():
-        if is_variant(alias):
-            family, variant, _transform = variant_base(alias)
-            slots[slot] = {"modal_function": FOLD_FUNCTION,
-                           "payload_config": {"challenger_model": family, "oof_model_alias": alias,
-                                              "data_variant": variant}}
+        if not is_variant(alias):
+            continue
+        family, variant, _transform = variant_base(alias)
+        if family == "MASTER":
+            slots[slot] = {
+                "modal_function": MASTER_FUNCTION,
+                "payload_config": {
+                    "challenger_model": family,
+                    "oof_model_alias": alias,
+                    "data_variant": variant,
+                    "target_mode": "resid3" if variant == "resid3" else "5d",
+                    "gate_mode": "mkt16",
+                },
+            }
+        else:
+            payload_cfg: dict[str, Any] = {
+                "challenger_model": family,
+                "oof_model_alias": alias,
+                "data_variant": variant,
+            }
+            arm = variant_requires_market_block(alias)
+            if arm:
+                payload_cfg["variant_market_arm"] = arm
+            slots[slot] = {
+                "modal_function": FOLD_FUNCTION,
+                "payload_config": payload_cfg,
+            }
     return slots
 
 
@@ -65,7 +121,13 @@ def identity(payload: dict, *, release: bool) -> dict[str, Any]:
     family, variant, transform = variant_base(alias)
     if payload.get("challenger_model") not in (None, family) or payload.get("data_transform") not in (None, transform):
         raise ValueError(f"variant_challenger_payload_mismatch:{alias}")
-    ident = {"model": family, "alias": alias, "variant": variant, "data_transform": transform, "release": release}
+    ident = {
+        "model": family,
+        "alias": alias,
+        "variant": variant,
+        "data_transform": transform,
+        "release": release,
+    }
     if not release:
         base = str(payload.get("output_model_version") or "")
         if not base or not payload.get("oof_challenger"):
@@ -75,12 +137,33 @@ def identity(payload: dict, *, release: bool) -> dict[str, Any]:
 
 
 def apply_transform(ident: dict, arrays: dict, *, ctx: dict | None = None) -> tuple[dict, dict]:
-    """The variant's data transform on the loaded prep arrays (research_data_arms.ROW_KEYS), and its receipt."""
-    from .research_data_arms import TRANSFORMS
-    arrays, receipt = TRANSFORMS[ident["data_transform"]](arrays, ctx=ctx or {})
-    if not int(receipt.get("rows_out") or 0):
+    """Apply the variant's single transform or D1 transform chain on loaded prep arrays, returning (arrays, receipt)."""
+    steps = transform_steps(ident["data_transform"])
+    if len(steps) == 1 and steps[0] == "exclude_etf":
+        from .research_data_arms import TRANSFORMS
+        arrays, receipt = TRANSFORMS["exclude_etf"](arrays, ctx=ctx or {})
+        if not int(receipt.get("rows_out") or 0):
+            raise ValueError(f"variant_challenger_transform_empty:{ident['alias']}")
+        return arrays, receipt
+
+    from .variant_transforms import apply_transform_chain
+    rows_in = int(len(arrays["dates"]))
+    out_arrays, step_receipts = apply_transform_chain(arrays, steps, ctx=ctx or {})
+    rows_out = int(len(out_arrays["dates"]))
+    if rows_out <= 0:
         raise ValueError(f"variant_challenger_transform_empty:{ident['alias']}")
-    return arrays, receipt
+    feature_names = list(out_arrays.get("feature_names") or (ctx or {}).get("feature_names") or [])
+    receipt = {
+        "transform": ident["data_transform"],
+        "steps": list(steps),
+        "rows_in": rows_in,
+        "rows_out": rows_out,
+        "rows_dropped": rows_in - rows_out,
+        "feature_count": int(out_arrays["X"].shape[1]) if out_arrays.get("X") is not None else len(feature_names),
+        "feature_names": feature_names,
+        "step_receipts": step_receipts,
+    }
+    return out_arrays, receipt
 
 
 def fold_request_fields(payload: dict, ident: dict) -> dict:
@@ -91,6 +174,8 @@ def fold_request_fields(payload: dict, ident: dict) -> dict:
                                         models=[ident["model"]], outer_test_evidence=True)
     fields = wf_tree_request_fields(tree_payload)
     fields.update(models_filter=[ident["model"]], generation_mode="purged_oof")
+    if any(s.startswith("feature_pool:") or s.startswith("market_block:") for s in transform_steps(ident["data_transform"])):
+        fields["skip_feature_pool"] = True
     return fields
 
 
@@ -112,21 +197,39 @@ def release_variants(models) -> list[str]:
 
 
 def release_request(tree_payload: dict, alias: str, model_payload: dict) -> dict:
-    """UniversalTrainRequest fields of a variant full-fit: the release tree group's payload narrowed to the base
-    family, the variant profile's payload (the base family's own plus the transform) on top."""
-    family, _variant, _transform = variant_base(alias)
+    """UniversalTrainRequest / trainer fields of a variant full-fit."""
+    family, variant, transform = variant_base(alias)
+    if family == "MASTER":
+        request = {**tree_payload, **model_payload}
+        request.update(
+            oof_model_alias=alias,
+            challenger_model=family,
+            data_variant=variant,
+            data_transform=transform,
+            target_mode="resid3" if variant == "resid3" else "5d",
+            gate_mode="mkt16",
+        )
+        for key in ("train_start", "train_end", "test_start", "test_end", "window_id"):
+            request.pop(key, None)
+        return request
     request = {**tree_payload, **model_payload}
     request.update(models_filter=[family], tree_models=[family], register_challengers=False,
                    tree_model_split=False, skip_weekly_backup=True, training_run_suffix=alias.lower(),
                    oof_model_alias=alias)
+    if any(s.startswith("feature_pool:") or s.startswith("market_block:") for s in transform_steps(transform)):
+        request["skip_feature_pool"] = True
     for key in ("train_start", "train_end", "test_start", "test_end", "window_id"):
         request.pop(key, None)
     return request
 
 
 def release_children(aliases, *, tree_payload: dict, model_payload) -> dict:
-    return {alias: {"function": RELEASE_FUNCTION, "payload": release_request(tree_payload, alias, model_payload(alias))}
-            for alias in aliases}
+    out: dict[str, dict] = {}
+    for alias in aliases:
+        family, _variant, _transform = variant_base(alias)
+        fn = MASTER_FUNCTION if family == "MASTER" else RELEASE_FUNCTION
+        out[alias] = {"function": fn, "payload": release_request(tree_payload, alias, model_payload(alias))}
+    return out
 
 
 def artifact_variant_metadata(ident: dict) -> dict:
@@ -145,6 +248,13 @@ def release_result(alias: str, result: dict) -> dict:
         return {"model": alias, "error": str(result["error"])[:2000]}
     registration = result.get("registration") if result.get("model") == alias else None
     registration = registration or (result.get("artifact_registrations") or {}).get(alias)
+    if registration is None and result.get("model") == alias and result.get("artifact_path"):
+        registration = {
+            "artifact_path": result.get("artifact_path"),
+            "metadata_path": result.get("metadata_path"),
+            "checksum": result.get("checksum"),
+            "metadata": result.get("metadata"),
+        }
     metadata = (registration or {}).get("metadata") or {}
     if (not isinstance(registration, dict) or metadata.get("model_name") != alias
             or (metadata.get("variant_challenger") or {}).get("alias") != alias):
@@ -157,9 +267,19 @@ def release_result(alias: str, result: dict) -> dict:
 def serving_exclusion(alias: str, symbol) -> str | None:
     """Why the variant has no score for this symbol (a row its transform drops in training), else None."""
     _family, _variant, transform = variant_base(alias)
-    if transform == "exclude_etf":
+    steps = transform_steps(transform)
+    if "exclude_etf" in steps:
         from .research_data_arms import is_etf
         return "variant_challenger_row_excluded:etf" if bool(np.asarray(is_etf([str(symbol)])).reshape(-1)[0]) else None
+    if all(
+        s == "daily_rank_gauss"
+        or s.startswith("feature_pool:")
+        or s.startswith("market_block:")
+        or s.startswith("label_horizon:")
+        or s == "label_resid3"
+        for s in steps
+    ):
+        return None
     raise ValueError(f"variant_challenger_serving_transform_unknown:{transform}")
 
 
@@ -170,3 +290,98 @@ def require_serving_artifact(alias: str, meta: dict | None) -> None:
     if (block.get("schema_version") != ARTIFACT_SCHEMA or block.get("alias") != alias
             or block.get("variant") != variant or block.get("data_transform") != transform):
         raise ValueError("variant_challenger_serving_artifact_mismatch")
+
+
+def serving_transform_batch(
+    alias: str,
+    X_day: np.ndarray,
+    feature_names: Sequence[str],
+    *,
+    signal_date: str,
+    symbols: Sequence[str],
+    meta: dict | None = None,
+    conditioner: dict | None = None,
+    min_universe_size: int | None = None,
+    expected_universe_symbols: Sequence[str] | None = None,
+) -> tuple[np.ndarray, list[str], dict[str, Any]]:
+    """Mirror a variant's feature transform chain at serving time on a full day universe.
+
+    Enforces fail-closed full-universe guard (`variant_rg_universe_incomplete`) whenever
+    `daily_rank_gauss` is part of the chain, and verifies final columns match `meta['feature_names']`.
+    """
+    _family, _variant, transform = variant_base(alias)
+    steps = transform_steps(transform)
+    X_cur = np.asarray(X_day, dtype=np.float64)
+    names_cur = [str(c) for c in feature_names]
+    sym_list = [str(s) for s in symbols]
+    if X_cur.ndim != 2 or X_cur.shape[0] != len(sym_list) or X_cur.shape[1] != len(names_cur):
+        raise ValueError("variant_challenger_serving_shape_mismatch")
+
+    dates_day = np.full(len(sym_list), str(signal_date)[:10], dtype="<U10")
+    step_receipts: list[dict[str, Any]] = []
+
+    for step in steps:
+        if step == "exclude_etf" or step.startswith("label_horizon:") or step == "label_resid3":
+            continue
+        if step.startswith("market_block:"):
+            if conditioner is None:
+                raise ValueError(f"variant_challenger_serving_market_conditioner_missing:{alias}")
+            from .market_conditioner import apply_block
+            X_cur, names_cur, m_rec = apply_block(X_cur, dates_day, names_cur, conditioner)
+            step_receipts.append({"step": step, **m_rec})
+        elif step.startswith("feature_pool:"):
+            from .variant_transforms import select_feature_pool
+            pool_name = step.split(":", 1)[1]
+            X_cur, names_cur, p_rec = select_feature_pool(X_cur, names_cur, pool_name)
+            step_receipts.append({"step": step, **p_rec})
+        elif step == "daily_rank_gauss":
+            if expected_universe_symbols is not None:
+                exp_set = {str(s) for s in expected_universe_symbols}
+                missing_syms = sorted(exp_set - set(sym_list))
+                if missing_syms:
+                    raise ValueError(
+                        f"variant_rg_universe_incomplete:missing_symbols={len(missing_syms)}:{','.join(missing_syms[:5])}"
+                    )
+                if min_universe_size is None:
+                    min_universe_size = len(exp_set)
+            if min_universe_size is None or int(min_universe_size) < 1:
+                raise ValueError("variant_rg_universe_incomplete:min_universe_size_required")
+            from .variant_transforms import daily_rank_gauss
+            X_cur, rg_rec = daily_rank_gauss(
+                X_cur,
+                dates_day,
+                names_cur,
+                min_universe_size=int(min_universe_size),
+            )
+            step_receipts.append({"step": step, **rg_rec})
+        else:
+            raise ValueError(f"variant_challenger_serving_transform_unknown:{step}")
+
+    expected_cols = (meta or {}).get("feature_names")
+    if expected_cols is not None and list(expected_cols) != list(names_cur):
+        raise ValueError("variant_challenger_serving_feature_names_mismatch")
+    return X_cur, names_cur, {"alias": alias, "steps": list(steps), "step_receipts": step_receipts}
+
+
+def expected_feature_names(alias: str) -> list[str]:
+    """Static column list of a variant's transform chain (derived strictly from contracts, never the run receipt)."""
+    from .formal_feature_contract import FEATURES131
+    from .market_conditioner import arm_columns
+
+    family, _variant, transform = variant_base(alias)
+    if family == "MASTER":
+        raise ValueError(f"variant_challenger_non_tabular_family:{alias}")
+    names = list(FEATURES131)
+    for step in transform_steps(transform):
+        if step == "exclude_etf" or step == "daily_rank_gauss" or step.startswith("label_horizon:") or step == "label_resid3":
+            continue
+        if step.startswith("market_block:"):
+            add, drop = arm_columns(step.split(":", 1)[1])
+            drop_set = set(drop)
+            names = [n for n in names if n not in drop_set] + list(add)
+        elif step.startswith("feature_pool:"):
+            from .variant_transforms import select_feature_pool
+            _x, names, _r = select_feature_pool(np.zeros((1, len(names)), dtype=np.float32), names, step.split(":", 1)[1])
+        else:
+            raise ValueError(f"variant_challenger_expected_feature_names_step_unknown:{step}")
+    return names

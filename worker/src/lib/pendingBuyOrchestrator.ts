@@ -26,6 +26,7 @@ import {
 import { buildL4SparseAllocationWatchPoint } from './l4SparseAllocationSizing'
 import type { Bindings } from '../types'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { paperDomainDatabase } from './paperDomainDatabase'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
 import type { CircuitBreakerState as _CBState, LegacyLayerDeps } from './riskTypes'
 import type { PortfolioCheckOptions, PortfolioRiskDatabases } from './riskChain'
@@ -666,16 +667,18 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     }
 
     const stockIds = [...new Set(buyRecs.map((rec) => Number(rec.stock_id)).filter((id) => Number.isFinite(id)))]
+    const paperDb = paperDomainDatabase(env)
     const learningDb = databaseForDataDomain(env, 'learning')
     if (stockIds.length > 0) {
       const placeholders = stockIds.map(() => '?').join(',')
-      const ensembleRows = await learningDb.prepare(`
+      // Card #200 Phase A: read serving ensemble rows from Paper D1 single source (no Learning fallback).
+      const ensembleRows = await paperDb.prepare(`
         SELECT stock_id, entry_price, stop_loss, target1, target2, forecast_data
-          FROM predictions
+          FROM premarket_serving_predictions_v1
          WHERE stock_id IN (${placeholders})
            AND model_name = 'ensemble'
            AND prediction_date = ?
-         ORDER BY stock_id, generated_at DESC, id DESC
+         ORDER BY stock_id
       `).bind(...stockIds, sourceRecoDate).all<{
         stock_id: number
         entry_price: number | null

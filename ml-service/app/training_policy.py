@@ -430,6 +430,28 @@ def active8_family_feature_contract(
             "atomic_cohort_required": False,
             "timesfm_l175_sidecar_required": False,
         }
+    if model == "ModernNCA":
+        return {
+            "schema_version": ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION,
+            "model": model,
+            "family_schema": "modernnca_pool_rg_bank_v1",
+            "input_semantics": "family_feature_pool_mkt16_daily_rank_gauss_bank",
+            "release_id": "modernnca_chipfund21_mkt16_rg_v1",
+            "release_cohort": [model],
+            "atomic_cohort_required": False,
+            "timesfm_l175_sidecar_required": False,
+        }
+    if model in ("MASTER", "MASTER_RESID3"):
+        return {
+            "schema_version": ACTIVE8_FAMILY_FEATURE_CONTRACT_VERSION,
+            "model": model,
+            "family_schema": "master_28ch_t20_mkt16_v1",
+            "input_semantics": "cross_stock_temporal_28ch_t20_mkt16_gate",
+            "release_id": "master_28ch_t20_mkt16_v1",
+            "release_cohort": [model],
+            "atomic_cohort_required": False,
+            "timesfm_l175_sidecar_required": False,
+        }
     sequence_schema = {
         "DLinear": "close_univariate_decomposition_v1",
         "PatchTST": "close_channel_independent_v1",
@@ -612,6 +634,32 @@ MODEL_FEATURE_POLICIES: dict[str, ModelFeaturePolicy] = {
         allowed_selection_methods=("alpha360_window_contract", "purged_inner_epoch_selection", "production_artifact"),
         note="ALSTM (Wei 2026-12-06) reads 60-session Alpha360 windows (6 adjusted fields) from the prep's sealed price capture; no tabular feature selection.",
     ),
+    "ModernNCA": ModelFeaturePolicy(
+        model="ModernNCA",
+        family="tabular_neural",
+        feature_policy_type="family_feature_pool_contract_artifact_required",
+        feature_source="prep.formal131_pool_mkt16_rg",
+        selection_owner="family_feature_pool_contract",
+        selection_required=False,
+        uses_missingness_mask=False,
+        requires_schema_parity=True,
+        mergeable_oos=True,
+        allowed_selection_methods=("family_feature_pool_contract", "purged_inner_epoch_selection", "production_artifact"),
+        note="ModernNCA (Card #713-D2/D4) uses family_feature_pools_v1 pool + mkt16 + daily Rank-Gauss + 8192-row metric bank.",
+    ),
+    "MASTER": ModelFeaturePolicy(
+        model="MASTER",
+        family="learned_sequence",
+        feature_policy_type="master_28ch_t20_artifact_required",
+        feature_source="prep.formal131_master28_t20_mkt16",
+        selection_owner="family_feature_pool_contract",
+        selection_required=False,
+        uses_missingness_mask=False,
+        requires_schema_parity=True,
+        mergeable_oos=True,
+        allowed_selection_methods=("master_28ch_contract", "purged_inner_epoch_selection", "production_artifact"),
+        note="MASTER (Card #713-D3/D4) uses 28 daily Rank-Gauss channels x 20 sessions with mkt16 market gate across full universe.",
+    ),
     "TimesFM": ModelFeaturePolicy(
         model="TimesFM",
         family="foundation_time_series",
@@ -762,6 +810,7 @@ def build_model_feature_policy_metadata(
     selection_evidence: dict[str, Any] | None = None,
     *,
     feature_release_mode: str | None = None,
+    variant_alias: str | None = None,
 ) -> dict[str, Any]:
     policy = feature_policy_for_model(model_name)
     metadata = policy.to_dict()
@@ -773,7 +822,14 @@ def build_model_feature_policy_metadata(
             feature_source="prep.full_formal137", selection_required=False,
             note="Predeclared full137 input; no feature selection.")
     if feature_release_mode == "approved_full131_v1":
-        if list(feature_names) != list(FEATURES131):
+        expected = list(FEATURES131)
+        if variant_alias:
+            from .variant_challengers import expected_feature_names, variant_base
+            base_family, _variant, _transform = variant_base(variant_alias)
+            if base_family != model_name:
+                raise ValueError(f"variant_challenger_base_model_mismatch:{variant_alias}:{model_name}")
+            expected = expected_feature_names(variant_alias)
+        if list(feature_names) != expected:
             raise ValueError("approved_full131_feature_inventory_mismatch")
         metadata.update(feature_policy_type="formal131_full_tabular", feature_source="prep.full_formal131", selection_required=False, note="Explicit 131-column version; legacy 137 artifacts remain separate.")
     if feature_release_mode == MARKET_CONDITIONER_RELEASE_MODE:

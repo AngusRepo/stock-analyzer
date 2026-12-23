@@ -46,15 +46,20 @@ test('an R33 roster is any non-empty TimeXer-slot-ordered subset without DLinear
 })
 
 test('N13: an R33 roster may hold servable market-conditioner challengers after the families', async () => {
-  // Wei 2026-12-06: an explicit allow-list (same list as alpha_model_roster.R33_CHALLENGER_MODELS).
-  assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, ['LightGBM_MKT0','ExtraTrees_MKT0','ExtraTrees_MKT9','ExtraTrees_MKT16',
-    'TabM_MKT9','ExtraTrees_MKT18','LightGBM_NOETF'])
+  // Wei 2026-12-06 & Card #713-D4: an explicit allow-list (same list as alpha_model_roster.R33_CHALLENGER_MODELS).
+  assert.deepEqual(R33_CHALLENGER_ALPHA_MODELS, [
+    'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
+    'TabM_MKT9', 'ExtraTrees_MKT18', 'ExtraTrees_MKT16O', 'ExtraTrees_MKT18O', 'LightGBM_NOETF',
+    'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
+  ])
   // Retired (no longer trained or served) and the former OOF-only mkt18 slots: never an R33 roster name.
   for (const retired of ['LightGBM_MKT9','LightGBM_MKT16','TabM_MKT0','TabM_MKT16','LightGBM_MKT18','TabM_MKT18']) {
     assert.equal(isR33AlphaModelOrder([retired]),false)
     assert.equal(isR33AlphaModelOrder(['LightGBM',retired]),false)
   }
-  assert.equal(isR33AlphaModelOrder(['LightGBM','TabM_MKT9','ExtraTrees_MKT18','LightGBM_NOETF']),true)
+  assert.equal(isR33AlphaModelOrder(['LightGBM','TabM_MKT9','ExtraTrees_MKT18','ExtraTrees_MKT16O','ExtraTrees_MKT18O','LightGBM_NOETF']),true)
+  assert.deepEqual(validateAlphaModelOrder(['LightGBM','ExtraTrees_MKT16O','ExtraTrees_MKT18O']),['LightGBM','ExtraTrees_MKT16O','ExtraTrees_MKT18O'])
+  assert.equal(isR33AlphaModelOrder(['ExtraTrees_MKT18O','ExtraTrees_MKT16O']),false)
   assert.equal(isR33AlphaModelOrder(['LightGBM_NOETF','ExtraTrees_MKT18']),false)
   const roster=['LightGBM','TabM','GNN','ExtraTrees_MKT9','TabM_MKT9']
   assert.equal(isR33AlphaModelOrder(roster),true)
@@ -84,6 +89,20 @@ test('ALSTM (Wei 2026-12-06): an R33 family slotted after the TimeXer families a
   const forecast={ensemble_v2:{model_order:roster}}
   const result=buildMlVoteSummary(forecast,roster.map(model_name=>({model_name,direction_accuracy:.8})))
   assert.equal(result?.total,5);assert.equal(result?.reported,5)
+})
+
+test('ModernNCA, MASTER and mode (b) variant slots follow R33 slot order (Card #713-D4)', async () => {
+  const roster = ['LightGBM', 'ALSTM', 'ModernNCA', 'MASTER', 'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3']
+  assert.equal(isR33AlphaModelOrder(roster), true)
+  assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
+  for (const bad of [['MASTER', 'ModernNCA'], ['ModernNCA', 'ALSTM'], ['MASTER_RESID3', 'LightGBM_H20'], ['LightGBM_NOTECH', 'MASTER']]) {
+    assert.equal(isR33AlphaModelOrder(bad), false)
+    assert.throws(() => validateAlphaModelOrder(bad))
+  }
+  const forecast = { ensemble_v2: { model_order: roster } }
+  const result = buildMlVoteSummary(forecast, roster.map(model_name => ({ model_name, direction_accuracy: 0.8 })))
+  assert.equal(result?.total, roster.length)
+  assert.equal(result?.reported, roster.length)
 })
 
 test('the /obs projected pointer read returns only model_order, checks like the full read, and never scans', async () => {

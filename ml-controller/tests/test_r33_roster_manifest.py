@@ -25,7 +25,7 @@ from services.active8_release_training_contract import (
 from services.formal_feature_contract import R33_PROFILE
 
 CORE4 = ("LightGBM", "ExtraTrees", "TabM", "GNN")
-CANDIDATES = ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer", "ALSTM")
+CANDIDATES = ("LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer", "ALSTM", "ModernNCA", "MASTER")
 FIVE = (*CORE4, "TimeXer")
 THREE = ("LightGBM", "TabM", "GNN")
 NO_TREE = ("TabM", "GNN")

@@ -142,7 +142,7 @@ def test_the_receipt_composites_the_stepwise_final_and_marks_removed_passers(coh
         return ic, net
     monkeypatch.setattr(sel, "composite_day_series", favour_lightgbm_alone)
     got = _select(cohort)
-    assert got["schema_version"] == sel.SCHEMA == "r33-roster-selection-v2"
+    assert got["schema_version"] == sel.SCHEMA == "r33-roster-selection-v3"
     assert got["passed_per_model"] == ["LightGBM", "LightGBM_MKT0"]
     assert got["stepwise"]["final"] == got["selected"] == ["LightGBM"] and got["status"] == "selected"
     assert got["composite"]["models"] == ["LightGBM"]
@@ -177,8 +177,8 @@ def test_the_rule_and_seed(cohort):
         hashlib.sha256(("absolute-per-model-gate-v1:" + "m" * 64).encode()).hexdigest()[:16], 16)
 
 
-@pytest.mark.parametrize("schema", ["r33-roster-selection-v1", "r33-roster-selection-v2"])
-def test_admission_reads_v1_and_v2_receipts(schema):
+@pytest.mark.parametrize("schema", ["r33-roster-selection-v1", "r33-roster-selection-v2", "r33-roster-selection-v3"])
+def test_admission_reads_v1_v2_and_v3_receipts(schema):
     raw = json.dumps({"schema_version": schema, "cohort_id": "c1", "manifest_checksum": "m" * 64,
                       "status": "selected", "selected": ["LightGBM", "ALSTM"]}).encode()
     stamp = sel.selection_stamp(cohort_id="c1", manifest_checksum="m" * 64,
@@ -189,7 +189,7 @@ def test_admission_reads_v1_and_v2_receipts(schema):
 
 
 def test_admission_refuses_an_unknown_receipt_schema():
-    raw = json.dumps({"schema_version": "r33-roster-selection-v3", "cohort_id": "c1", "manifest_checksum": "m" * 64,
+    raw = json.dumps({"schema_version": "r33-roster-selection-v4", "cohort_id": "c1", "manifest_checksum": "m" * 64,
                       "status": "selected", "selected": ["LightGBM"]}).encode()
     stamp = sel.selection_stamp(cohort_id="c1", manifest_checksum="m" * 64,
                                 receipt_checksum=hashlib.sha256(raw).hexdigest())

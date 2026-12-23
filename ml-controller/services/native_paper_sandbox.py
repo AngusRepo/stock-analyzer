@@ -336,7 +336,6 @@ def native_execution_identity(runner: Path | None = None) -> str:
                            'l4_prediction_evaluation.py','l4_allocation_contract.py',
                            'l4_position_constraints.py','l4_sealed_execution.py','l4_execution_evidence.py',
                            'l4_opb_selection.py','l4_numeric_contract.py')},
-        'rescore': hashlib.sha256(Path(__file__).parent.parent.joinpath('routers/intraday.py').read_bytes()).hexdigest(),
     })
 
 

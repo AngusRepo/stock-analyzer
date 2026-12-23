@@ -1,31 +1,16 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": "wei-go-20261218-delete-llm-debate-runtime",
+  "authorization": "wei-go-20261223-delete-intraday-rescore-821",
   "deletions": [
     {
-      "path": "ml-controller/routers/debate.py",
-      "live_blob": "80ce5de584e9c5c217d110051787dc7d60712fad",
-      "card": "board#755"
+      "path": "ml-controller/routers/intraday.py",
+      "live_blob": "046c985d886fa594ee012c1a3415b8c08c0541ea",
+      "card": "board#821"
     },
     {
-      "path": "ml-controller/services/debate_ab.py",
-      "live_blob": "d94b61c180998a72ca6d50c907067ce323034769",
-      "card": "board#755"
-    },
-    {
-      "path": "ml-controller/services/debate_execution_scope.py",
-      "live_blob": "ab85035e42dd570cdd768b82de21c2d756cad55e",
-      "card": "board#755"
-    },
-    {
-      "path": "ml-controller/services/debate_service.py",
-      "live_blob": "7c460764d72ed6278028786d8fda520e99e4791d",
-      "card": "board#755"
-    },
-    {
-      "path": "ml-controller/services/native_paper_debate.py",
-      "live_blob": "ee1fe53a1b8324d10cb3ed46264a8cbf161f668a",
-      "card": "board#755"
+      "path": "ml-controller/services/intraday_prediction_batch.py",
+      "live_blob": "2262a5deae67c86b9ac433c1d79e6c58a8b7fcaf",
+      "card": "board#821"
     }
   ]
 }

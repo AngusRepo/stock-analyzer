@@ -462,13 +462,21 @@ const DIRECT_ALPHA_VOTE_MODEL_NAMES = [
   'PatchTST',
   'iTransformer',
   'ALSTM',
+  'ModernNCA',
+  'MASTER',
   'LightGBM_MKT0',
   'ExtraTrees_MKT0',
   'ExtraTrees_MKT9',
   'ExtraTrees_MKT16',
   'TabM_MKT9',
   'ExtraTrees_MKT18',
+  'ExtraTrees_MKT16O',
+  'ExtraTrees_MKT18O',
   'LightGBM_NOETF',
+  'LightGBM_NOTECH',
+  'LightGBM_CHIPFUND',
+  'LightGBM_H20',
+  'MASTER_RESID3',
 ] as const
 const ROSTER_NOT_PROVIDED = '未提供'
 

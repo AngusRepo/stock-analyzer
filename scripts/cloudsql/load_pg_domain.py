@@ -32,6 +32,16 @@ r2/r3 Hardening (PR #661 F1, F5, F6, F7, F8 + r3 SA Option 1):
         NOT attempt PG DELETE replay; it writes a structured `REQUIRES_FULL_REEXPORT` report and fails
         closed (exit non-zero). Any unparseable timestamp, incomplete run, or unresolvable `dataset_id`
         with `deleted_rows > 0` also fails closed.
+
+Formal-target mode (2026-12-19, `--formal-target --formal-instance stockvision-pg-formal --formal-db stockvision`):
+  - Instance / DB are hard-coded allowlist constants (no env override); any mismatch -> REFUSED.
+  - Never reads `PG_DSN` / `CLOUDSQL_TEST_PG_DSN`; their presence (or libpq target env such as
+    `PGHOSTADDR` / `PGSERVICE`) -> REFUSED.
+  - Host via `gcloud sql instances describe`, password via `gcloud secrets versions access` (runbook
+    `run_pg_admin_python` cloud mode); both kept in memory only (never argv / file / stdout) and redacted
+    from every error. `sslmode=require`, `connect_timeout=15`.
+  - `--recreate-schema` and `--allow-repo-schema` -> REFUSED; any existing non-empty table in the target
+    schema -> REFUSED (only empty / absent tables may be loaded); TRUNCATE is never issued.
 """
 from __future__ import annotations
 
@@ -39,14 +49,16 @@ import argparse
 from collections import Counter
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import math
 import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 import sys
-from typing import Any
+from typing import Any, Iterable
 import urllib.parse
 
 SOURCE_REFERENCE_SHA256 = "31812a568e8cd230056d0a3f1f26fd532ebbfe9034fa1d5f40317542c2f233ca"
@@ -85,6 +97,31 @@ class RetentionReexportRequiredError(RetentionReplayError):
 
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
+
+# Formal-target allowlist (values mirror cloudsql_formal_runbook.sh defaults; NO env override here).
+FORMAL_INSTANCE_ALLOWLIST = "stockvision-pg-formal"
+FORMAL_DB_ALLOWLIST = "stockvision"
+FORMAL_ADMIN_USER = "postgres"
+FORMAL_ADMIN_PASS_SECRET = "stockvision-pg-formal-admin-pass"
+FORMAL_PG_PORT = 5432
+FORMAL_SSLMODE = "require"
+FORMAL_CONNECT_TIMEOUT_SEC = 15
+FORMAL_GCLOUD_TIMEOUT_SEC = 120
+# Env vars that could redirect / mix the formal connection with a test DSN or another target.
+FORMAL_FORBIDDEN_ENV = (
+    "PG_DSN",
+    "CLOUDSQL_TEST_PG_DSN",
+    "PG_ADMIN_DSN",
+    "PGHOST",
+    "PGHOSTADDR",
+    "PGPORT",
+    "PGDATABASE",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGSERVICE",
+    "PGSERVICEFILE",
+    "PGOPTIONS",
+)
 KNOWN_STOCKVISION_DOMAINS = frozenset({"learning", "market", "ops", "core", "paper", "research", "execution"})
 # Worker aliased datasetIds from worker/src/lib/retentionArchiveOnly.ts (legacy_hot_r2_v1)
 WORKER_RETENTION_DATASET_ALIASES: dict[str, str] = {
@@ -175,8 +212,16 @@ def assert_safe_test_dsn(dsn: str) -> tuple[str, str]:
     return hosts[0], dbname
 
 
-def sanitize_error_text(text: str, dsn: str = "") -> str:
-    out = re.sub(r"postgres(?:ql)?://[^\s'\"]+", "<redacted-dsn>", text or "", flags=re.IGNORECASE)
+def sanitize_error_text(text: str, dsn: str = "", secrets: Iterable[str] = ()) -> str:
+    out = text or ""
+    # Formal mode: replace literal host / password (and URL-encoded variants) BEFORE regex passes.
+    secret_variants: set[str] = set()
+    for sec in secrets or ():
+        if sec:
+            secret_variants.update({sec, urllib.parse.quote(sec, safe=""), urllib.parse.quote_plus(sec)})
+    for sec in sorted(secret_variants, key=len, reverse=True):
+        out = out.replace(sec, "<redacted>")
+    out = re.sub(r"postgres(?:ql)?://[^\s'\"]+", "<redacted-dsn>", out, flags=re.IGNORECASE)
     out = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b", "<redacted-ip>", out)
     if dsn:
         out = out.replace(dsn, "<redacted-dsn>")
@@ -198,6 +243,7 @@ def format_safe_pg_error(
     jsonl_line: int | None = None,
     pk_repr: Any = None,
     dsn: str = "",
+    secrets: Iterable[str] = (),
 ) -> str:
     """F6: Format psycopg.Error using ONLY structural metadata (ZERO DETAIL / CONTEXT / raw row text!)."""
     sqlstate = getattr(exc, "sqlstate", None)
@@ -219,7 +265,8 @@ def format_safe_pg_error(
             parts.append(f"jsonl_line={jsonl_line}")
         if pk_repr is not None:
             parts.append(f"pk={pk_repr}")
-        return " ".join(parts)
+        structured = " ".join(parts)
+        return sanitize_error_text(structured, "", secrets) if secrets else structured
     # Non-psycopg exception (e.g. LoadValidationError): strip any accidental DETAIL/CONTEXT lines
     raw = str(exc)
     cleaned_lines = [
@@ -227,7 +274,101 @@ def format_safe_pg_error(
         for ln in raw.splitlines()
         if not re.match(r"^\s*(?:DETAIL|CONTEXT)\s*:", ln, flags=re.IGNORECASE)
     ]
-    return sanitize_error_text(" | ".join(cleaned_lines), dsn)
+    return sanitize_error_text(" | ".join(cleaned_lines), dsn, secrets)
+
+
+def assert_formal_target_args(instance: str | None, db: str | None) -> None:
+    """Formal mode: instance & DB must exactly equal the hard-coded allowlist constants."""
+    if instance != FORMAL_INSTANCE_ALLOWLIST:
+        raise RuntimeError(f"REFUSED: --formal-instance must be exactly {FORMAL_INSTANCE_ALLOWLIST!r}")
+    if db != FORMAL_DB_ALLOWLIST:
+        raise RuntimeError(f"REFUSED: --formal-db must be exactly {FORMAL_DB_ALLOWLIST!r}")
+
+
+def assert_formal_env_clean(env: dict[str, str] | None = None) -> None:
+    """Formal mode never mixes with test DSN / libpq target env vars (presence alone -> REFUSED)."""
+    e = os.environ if env is None else env
+    present = [k for k in FORMAL_FORBIDDEN_ENV if k in e]
+    if present:
+        raise RuntimeError(
+            f"REFUSED: formal target forbids env vars {present} (unset them; formal mode never reads a DSN)"
+        )
+
+
+def _run_gcloud_capture(args: list[str], label: str) -> str:
+    """Run gcloud inheriting env (incl. CLOUDSDK_PYTHON). stderr is NEVER echoed (may carry project id)."""
+    try:
+        proc = subprocess.run(
+            ["gcloud", *args, "--verbosity=error"],
+            capture_output=True,
+            text=True,
+            env=os.environ.copy(),
+            timeout=FORMAL_GCLOUD_TIMEOUT_SEC,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RuntimeError(f"gcloud {label} failed to run ({type(exc).__name__})") from None
+    if proc.returncode != 0:
+        raise RuntimeError(f"gcloud {label} failed rc={proc.returncode} (stderr suppressed)")
+    return proc.stdout or ""
+
+
+def resolve_formal_connection(instance: str, db: str) -> dict[str, Any]:
+    """Runbook `run_pg_admin_python` cloud mode: host via instances describe, password via Secret Manager."""
+    assert_formal_target_args(instance, db)
+    host = "".join(
+        _run_gcloud_capture(
+            ["sql", "instances", "describe", FORMAL_INSTANCE_ALLOWLIST, "--format=value(ipAddresses[0].ipAddress)"],
+            "sql instances describe",
+        ).split()
+    )
+    if not host:
+        raise RuntimeError(f"Failed to resolve Cloud SQL instance IP for {FORMAL_INSTANCE_ALLOWLIST!r}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        raise RuntimeError("Resolved Cloud SQL host is not an IP address (value suppressed)") from None
+    password = _run_gcloud_capture(
+        ["secrets", "versions", "access", "latest", f"--secret={FORMAL_ADMIN_PASS_SECRET}"],
+        "secrets versions access",
+    ).rstrip("\r\n")
+    if not password:
+        raise RuntimeError(f"Failed to fetch admin password from Secret Manager {FORMAL_ADMIN_PASS_SECRET!r}")
+    return {
+        "host": host,
+        "port": FORMAL_PG_PORT,
+        "user": FORMAL_ADMIN_USER,
+        "password": password,
+        "dbname": FORMAL_DB_ALLOWLIST,
+        "sslmode": FORMAL_SSLMODE,
+        "connect_timeout": FORMAL_CONNECT_TIMEOUT_SEC,
+    }
+
+
+def _assert_formal_schema_tables_empty(cur: Any, target_schema: str) -> None:
+    """Formal mode: REFUSED if ANY existing table in target schema already holds a row."""
+    cur.execute(
+        """
+        SELECT c.relname
+          FROM pg_class c
+          JOIN pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+         ORDER BY c.relname
+        """,
+        (target_schema,),
+    )
+    existing = [str(r[0]) for r in cur.fetchall()]
+    non_empty: list[str] = []
+    for tname in existing:
+        cur.execute(f"SELECT EXISTS (SELECT 1 FROM {_q(target_schema)}.{_q(tname)})")
+        row = cur.fetchone()
+        if row is None or bool(row[0]):
+            non_empty.append(tname)
+    if non_empty:
+        raise LoadValidationError(
+            f"REFUSED: formal target schema {target_schema!r} has non-empty table(s) {non_empty[:10]} "
+            "(formal mode loads only into empty or absent tables; no override)"
+        )
 
 
 def sqlite_type_to_pg(decl_type: str) -> str:
@@ -295,6 +436,39 @@ def build_sqlite_sequence_map(
                 if v is not None:
                     seq_map[str(k)] = max(seq_map.get(str(k), 0), int(v))
     return seq_map
+
+
+def sequence_floor_zero_eligible(
+    table_name: str,
+    logical_schema: dict[str, Any],
+    export_manifest: dict[str, Any] | None,
+) -> bool:
+    """An AUTOINCREMENT table never inserted into has NO sqlite_sequence row; floor may be 0 ONLY if ALL hold:
+
+    1. export manifest `live_sqlite_sequence` was captured (key present AND non-empty dict);
+    2. the table's export `rows` == 0;
+    3. neither logical `sqlite_sequence` nor live `live_sqlite_sequence` has ANY entry for the table.
+    Anything else -> False (caller keeps failing closed).
+    """
+    if not isinstance(export_manifest, dict):
+        return False
+    live_seq = export_manifest.get("live_sqlite_sequence")
+    if not isinstance(live_seq, dict) or not live_seq:
+        return False
+    tmeta = (export_manifest.get("tables") or {}).get(table_name)
+    if not isinstance(tmeta, dict):
+        return False
+    rows = tmeta.get("rows")
+    if isinstance(rows, bool) or not isinstance(rows, int) or rows != 0:
+        return False
+    if table_name in live_seq:
+        return False
+    raw = logical_schema.get("sqlite_sequence")
+    if isinstance(raw, dict) and table_name in raw:
+        return False
+    if isinstance(raw, list) and any(isinstance(it, dict) and it.get("name") == table_name for it in raw):
+        return False
+    return True
 
 
 def compute_sequence_setval_target(max_col_val: int | None, sqlite_seq: int | None) -> tuple[int, bool]:
@@ -637,8 +811,35 @@ def load_domain_to_pg(
     exclusions: dict[str, Any] | None = None,
     allow_repo_schema: bool = False,
     recreate_schema: bool = False,
+    target_mode: str = "test",
+    connect_kwargs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute full single-transaction 00->10->COPY->20->30(NOT VALID+VALIDATE)->40->50 + readback."""
+    if target_mode not in ("test", "formal"):
+        raise LoadValidationError(f"REFUSED: unknown target_mode={target_mode!r}")
+    is_formal = target_mode == "formal"
+    secret_values: tuple[str, ...] = ()
+    if is_formal:
+        if recreate_schema:
+            raise LoadValidationError("REFUSED: --recreate-schema is forbidden in formal target mode")
+        if allow_repo_schema:
+            raise LoadValidationError("REFUSED: --allow-repo-schema is forbidden in formal target mode")
+        if dsn:
+            raise LoadValidationError("REFUSED: formal target mode never accepts a DSN")
+        if not connect_kwargs or connect_kwargs.get("dbname") != FORMAL_DB_ALLOWLIST:
+            raise LoadValidationError("REFUSED: formal target mode requires allowlisted connect kwargs")
+        secret_values = tuple(str(connect_kwargs.get(k) or "") for k in ("host", "password"))
+        truncate_before_copy = False  # formal: only empty/absent tables, never TRUNCATE
+        # CR M2: a committed partial load would leave the formal DB non-empty and unrecoverable without DROP.
+        if selected_tables or max_rows_per_table is not None:
+            raise LoadValidationError("REFUSED: --tables/--max-rows-per-table are forbidden in formal target mode")
+    elif connect_kwargs is not None:
+        raise LoadValidationError("REFUSED: connect_kwargs are only accepted in formal target mode")
+    else:
+        # CR M1: test mode must only ever touch a local *test* database (guard existed but was never called).
+        assert_safe_test_dsn(dsn)
+
+    # #739 r3 MF1：safety guard 不依賴 driver；driver 在 guard 全部通過後才載入
     import psycopg  # type: ignore
 
     validate_logical_schema_v2(logical_schema)
@@ -680,13 +881,18 @@ def load_domain_to_pg(
 
     seq_map = build_sqlite_sequence_map(logical_schema, export_manifest)
 
-    # F1: Verify every AUTOINCREMENT table has a sqlite_sequence entry (unless --allow-repo-schema)
+    # F1: Verify every AUTOINCREMENT table has a sqlite_sequence entry (unless --allow-repo-schema).
+    # Exception: never-inserted empty tables proven by `sequence_floor_zero_eligible` get floor 0.
+    sequence_floor_zero_empty_tables: list[str] = []
     if not allow_repo_schema:
-        missing_seq_tables = [
-            tname
-            for tname in table_names
-            if bool(all_tables[tname]["autoincrement"]) and tname not in seq_map
-        ]
+        missing_seq_tables: list[str] = []
+        for tname in table_names:
+            if not bool(all_tables[tname]["autoincrement"]) or tname in seq_map:
+                continue
+            if sequence_floor_zero_eligible(tname, logical_schema, export_manifest):
+                sequence_floor_zero_empty_tables.append(tname)
+            else:
+                missing_seq_tables.append(tname)
         if missing_seq_tables:
             raise LoadValidationError(
                 f"AUTOINCREMENT tables missing sqlite_sequence floor (A10/G5): {missing_seq_tables}"
@@ -704,13 +910,23 @@ def load_domain_to_pg(
     cur_pk: Any = None
 
     try:
-        with psycopg.connect(dsn) as conn:
+        conn_cm = psycopg.connect(**connect_kwargs) if is_formal else psycopg.connect(dsn)  # type: ignore[arg-type]
+        with conn_cm as conn:
             # F5: Check existing schema / no-ddl safety BEFORE mutating anything!
             with conn.cursor() as cur:
+                if is_formal:
+                    cur.execute("SELECT current_database()")
+                    cur_db_row = cur.fetchone()
+                    if cur_db_row is None or str(cur_db_row[0]) != FORMAL_DB_ALLOWLIST:
+                        raise LoadValidationError(
+                            f"REFUSED: connected database is not the allowlisted {FORMAL_DB_ALLOWLIST!r}"
+                        )
                 cur.execute("SELECT 1 FROM information_schema.schemata WHERE schema_name = %s", (target_schema,))
                 schema_exists = cur.fetchone() is not None
+                if is_formal and schema_exists:
+                    _assert_formal_schema_tables_empty(cur, target_schema)
                 if apply_ddl:
-                    if schema_exists:
+                    if schema_exists and not is_formal:
                         if not recreate_schema:
                             raise LoadValidationError(
                                 f"Target schema {target_schema!r} already exists; pass --recreate-schema to drop & reload safely"
@@ -998,13 +1214,14 @@ def load_domain_to_pg(
     except Exception as exc:
         # F6: Never leak raw PG row DETAIL/CONTEXT text!
         safe_msg = format_safe_pg_error(
-            exc, table_name=cur_table, jsonl_line=cur_line_no, pk_repr=cur_pk, dsn=dsn
+            exc, table_name=cur_table, jsonl_line=cur_line_no, pk_repr=cur_pk, dsn=dsn, secrets=secret_values
         )
         raise LoadValidationError(safe_msg) from None
 
     status = "PARTIAL_LOAD_OK" if is_partial else "LOAD_READBACK_OK"
     return {
         "schema": "stockvision-cloudsql-load-report-v2",
+        "target_mode": target_mode,
         "domain": domain,
         "target_schema": target_schema,
         "partial_load": is_partial,
@@ -1012,6 +1229,7 @@ def load_domain_to_pg(
         "fk_validated_count": len(fk_validated),
         "tables": table_reports,
         "sequence_checks": sequence_checks,
+        "sequence_floor_zero_empty_tables": sequence_floor_zero_empty_tables,
         "readback_status": status,
     }
 
@@ -1346,18 +1564,41 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retention-run-items-jsonl", type=Path, default=None)
     parser.add_argument("--export-completed-at-utc", default=None)
     parser.add_argument("--out", type=Path, default=None)
+    # Formal-target mode (Cloud SQL formal instance via gcloud; never a DSN)
+    parser.add_argument("--formal-target", action="store_true", help="Load into the allowlisted Cloud SQL formal instance.")
+    parser.add_argument("--formal-instance", default=None, help=f"Must be exactly {FORMAL_INSTANCE_ALLOWLIST!r}.")
+    parser.add_argument("--formal-db", default=None, help=f"Must be exactly {FORMAL_DB_ALLOWLIST!r}.")
     args = parser.parse_args(argv)
 
     # F1: Always remove any stale --out report BEFORE starting so a failed rerun never leaves a stale OK file!
     if args.out is not None and args.out.exists():
         args.out.unlink()
 
+    target_mode = "formal" if args.formal_target else "test"
+    if args.formal_target:
+        try:
+            assert_formal_target_args(args.formal_instance, args.formal_db)
+            assert_formal_env_clean()
+            if args.recreate_schema:
+                raise RuntimeError("REFUSED: --recreate-schema is forbidden in formal target mode")
+            if args.allow_repo_schema:
+                raise RuntimeError("REFUSED: --allow-repo-schema is forbidden in formal target mode")
+            if args.tables or args.max_rows_per_table is not None:
+                raise RuntimeError("REFUSED: --tables/--max-rows-per-table are forbidden in formal target mode")
+        except RuntimeError as exc:
+            sys.stderr.write(f"{exc}\n")
+            return 2
+    elif args.formal_instance is not None or args.formal_db is not None:
+        sys.stderr.write("REFUSED: --formal-instance/--formal-db require --formal-target\n")
+        return 2
+
     logical_schema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
     domain = str(logical_schema.get("domain") or "")
     target_schema = args.schema_name or domain
 
     if args.replay_retention_deletes:
-        dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+        # Formal mode: the audit is offline (no PG access) and never reads a DSN.
+        dsn = "" if args.formal_target else (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
         try:
             if not (args.catchup_class and args.retention_runs_jsonl and args.retention_run_items_jsonl and args.export_completed_at_utc):
                 raise RetentionReplayError(
@@ -1377,6 +1618,7 @@ def main(argv: list[str] | None = None) -> int:
                 export_completed_at_utc=args.export_completed_at_utc,
             )
         except RetentionReexportRequiredError as exc:
+            exc.report["target_mode"] = target_mode
             if args.out is not None:
                 _atomic_write_report(args.out, exc.report)
             sys.stderr.write(f"{exc}\n")
@@ -1384,20 +1626,41 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             sys.stderr.write(f"RETENTION_REPLAY_STOP: {format_safe_pg_error(exc, dsn=dsn)}\n")
             return 2
+        rep["target_mode"] = target_mode
         if args.out is not None:
             _atomic_write_report(args.out, rep)
         print(f"RETENTION_REPLAY_OK: domain={domain} checked_runs={rep['post_export_runs_checked']} deleted_rows=0")
         return 0
 
-    dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
-    if not dsn:
-        sys.stderr.write("ERROR: PG_DSN or CLOUDSQL_TEST_PG_DSN env var required (never pass DSN in argv).\n")
-        return 2
-    print(f"[cred-hygiene] PG DSN loaded (dsn_len={len(dsn)})")
-
     if args.ddl_dir is None or args.data_dir is None:
         sys.stderr.write("ERROR: --ddl-dir and --data-dir are required for load mode.\n")
         return 2
+
+    dsn = ""
+    connect_kwargs: dict[str, Any] | None = None
+    secret_values: tuple[str, ...] = ()
+    if args.formal_target:
+        try:
+            connect_kwargs = resolve_formal_connection(args.formal_instance, args.formal_db)
+        except Exception as exc:
+            sys.stderr.write(f"LOAD_READBACK_STOP: {sanitize_error_text(str(exc))}\n")
+            return 2
+        secret_values = (str(connect_kwargs["host"]), str(connect_kwargs["password"]))
+        print(
+            f"[cred-hygiene] formal target resolved via gcloud "
+            f"(instance={FORMAL_INSTANCE_ALLOWLIST} db={FORMAL_DB_ALLOWLIST} password_len={len(secret_values[1])})"
+        )
+    else:
+        dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()
+        if not dsn:
+            sys.stderr.write("ERROR: PG_DSN or CLOUDSQL_TEST_PG_DSN env var required (never pass DSN in argv).\n")
+            return 2
+        try:
+            assert_safe_test_dsn(dsn)
+        except RuntimeError as exc:
+            sys.stderr.write(f"{sanitize_error_text(str(exc), dsn)}\n")
+            return 2
+        print(f"[cred-hygiene] PG DSN loaded (dsn_len={len(dsn)})")
 
     selected = [s.strip() for s in args.tables.split(",") if s.strip()] if args.tables else None
     overrides = json.loads(args.type_overrides.read_text(encoding="utf-8")) if args.type_overrides else None
@@ -1417,10 +1680,14 @@ def main(argv: list[str] | None = None) -> int:
             exclusions=excl,
             allow_repo_schema=args.allow_repo_schema,
             recreate_schema=args.recreate_schema,
+            target_mode=target_mode,
+            connect_kwargs=connect_kwargs,
         )
     except Exception as exc:
-        sys.stderr.write(f"LOAD_READBACK_STOP: {format_safe_pg_error(exc, dsn=dsn)}\n")
+        sys.stderr.write(f"LOAD_READBACK_STOP: {format_safe_pg_error(exc, dsn=dsn, secrets=secret_values)}\n")
         return 2
+    finally:
+        connect_kwargs = None
 
     if args.out is not None:
         _atomic_write_report(args.out, report)

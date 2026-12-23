@@ -1,6 +1,8 @@
-"""Card #621 PR-B (design.md §3.7): AST static guard forbidding un-offloaded
-blocking calls inside FastAPI `async def` routes in `ml-controller/routers/*.py`
-and `ml-controller/main.py`.
+"""Card #621 PR-B + Stage 3 (design.md §3.7): AST static guard forbidding
+un-offloaded blocking calls inside:
+- FastAPI `async def` routes in `ml-controller/routers/*.py` and `ml-controller/main.py`
+- All module-level `async def` functions in `ml-controller/graphs/*.py`,
+  `ml-controller/*_job_main.py`, and `ml-controller/services/premarket_pipeline.py`.
 
 Checks:
 1. Allowlist (`async_route_blocking_allowlist.json`) schema: every entry MUST
@@ -12,6 +14,10 @@ Checks:
    directly outside offload wrappers 1 level deep) MUST NOT directly invoke
    blocking APIs outside `to_thread` / `anyio.to_thread.run_sync` /
    `run_in_threadpool` / `_read_in_threadpool` unless allowlisted.
+4. Every module-level `async def` in `graphs/*.py`, `*_job_main.py`, and
+   `services/premarket_pipeline.py` (plus same-file module-level sync `def`
+   helpers called directly outside offload wrappers 1 level deep) MUST NOT
+   directly invoke blocking APIs outside offload wrappers unless allowlisted.
 """
 from __future__ import annotations
 
@@ -186,10 +192,15 @@ def scan_controller_sources(
         allowlist = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
     validate_allowlist(allowlist)
 
-    targets = [root / "main.py"] + sorted((root / "routers").glob("*.py"))
+    route_targets = [root / "main.py"] + sorted((root / "routers").glob("*.py"))
+    job_targets = (
+        sorted((root / "graphs").glob("*.py"))
+        + sorted(root.glob("*_job_main.py"))
+        + [root / "services" / "premarket_pipeline.py"]
+    )
     violations: list[str] = []
 
-    for path in targets:
+    for path in route_targets:
         if not path.exists():
             continue
         rel = path.relative_to(root).as_posix()
@@ -213,18 +224,48 @@ def scan_controller_sources(
             for lineno, matched in hits:
                 violations.append(f"{rel}:{lineno} ({node.name}) -> {matched}")
 
+    for path in job_targets:
+        if not path.exists():
+            continue
+        rel = path.relative_to(root).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        sync_helpers = {
+            node.name: node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for node in tree.body:
+            if not isinstance(node, ast.AsyncFunctionDef):
+                continue
+            if _is_allowlisted(rel, node.name, allowlist):
+                continue
+            hits = _scan_async_func(node, {}, sync_helpers, depth=0)
+            for lineno, matched in hits:
+                violations.append(f"{rel}:{lineno} ({node.name}) -> {matched}")
+
     return violations
 
 
 def test_allowlist_entries_require_non_empty_reason():
     allowlist = json.loads(ALLOWLIST_PATH.read_text(encoding="utf-8"))
     validate_allowlist(allowlist)
+    assert "services/premarket_pipeline.py:resume" in allowlist
 
     with pytest.raises(AssertionError, match="non-empty reason"):
         validate_allowlist({"routers/example.py:bad_route": ""})
 
     with pytest.raises(AssertionError, match="non-empty reason"):
         validate_allowlist({"routers/example.py:bad_route": "   "})
+
+    without_resume_reason = dict(allowlist)
+    without_resume_reason["services/premarket_pipeline.py:resume"] = ""
+    with pytest.raises(AssertionError, match="non-empty reason"):
+        validate_allowlist(without_resume_reason)
+
+    blank_resume_reason = dict(allowlist)
+    blank_resume_reason["services/premarket_pipeline.py:resume"] = "   \t\n  "
+    with pytest.raises(AssertionError, match="non-empty reason"):
+        validate_allowlist(blank_resume_reason)
 
 
 def test_obsidian_router_unmounted_from_main():
@@ -242,9 +283,40 @@ def test_obsidian_router_unmounted_from_main():
             assert "obsidian" not in call_src, f"main.py:{node.lineno} still mounts obsidian router: {call_src}"
 
 
+def test_job_path_guard_catches_direct_blocking_call(tmp_path):
+    """Acceptance #2: direct storage.Client() in graphs/, *_job_main.py, or
+    un-allowlisted services/premarket_pipeline.py must fail the guard."""
+    (tmp_path / "graphs").mkdir()
+    (tmp_path / "services").mkdir()
+    (tmp_path / "graphs" / "sample_graph.py").write_text(
+        "async def run_graph():\n    return storage.Client()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "sample_job_main.py").write_text(
+        "async def _run():\n    return bucket.blob('x').download_as_bytes()\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "services" / "premarket_pipeline.py").write_text(
+        "async def resume():\n    return storage.Client()\n",
+        encoding="utf-8",
+    )
+
+    violations = scan_controller_sources(root=tmp_path, allowlist={})
+    assert any("graphs/sample_graph.py:2 (run_graph) -> storage.Client()" in v for v in violations)
+    assert any("sample_job_main.py:2 (_run) -> bucket.blob('x').download_as_bytes()" in v for v in violations)
+    assert any("services/premarket_pipeline.py:2 (resume) -> storage.Client()" in v for v in violations)
+
+    allowlisted = scan_controller_sources(
+        root=tmp_path,
+        allowlist={"services/premarket_pipeline.py:resume": "single-job sequential claim writes"},
+    )
+    assert not any("services/premarket_pipeline.py" in v for v in allowlisted)
+    assert any("graphs/sample_graph.py:2 (run_graph) -> storage.Client()" in v for v in allowlisted)
+
+
 def test_async_routes_have_no_unoffloaded_blocking_calls():
     violations = scan_controller_sources()
     assert not violations, (
-        "Found un-offloaded blocking calls inside async routes "
+        "Found un-offloaded blocking calls inside async routes / job paths "
         f"({len(violations)} hits):\n" + "\n".join(violations)
     )

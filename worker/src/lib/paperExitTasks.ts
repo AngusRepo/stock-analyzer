@@ -668,18 +668,19 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
     requireBrokerQuote: true,
   })
   const missingDayTradeSymbols = symbols.filter((s: string) => !quoteMap.has(s))
-  const haltedDayTrade = missingDayTradeSymbols.length > 0
-    ? (await resolveConfirmedHaltedHoldings(env, {
+  const haltedDayTradeRes = missingDayTradeSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
       sessionDate: today,
       symbols: missingDayTradeSymbols,
       mode: 'intraday',
       liveQuotes: quoteMap,
       reuseIntradayCache: true,
-    })).halted
-    : new Map<string, HaltedHoldingRecord>()
+      refreshIfStale: true,
+    })
+    : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltMeta: new Map() }
   const atrMap = await batchGetAtrByDomain(env, symbols)
   for (const pos of sameDayPos) {
-    const haltedRecord = haltedDayTrade.get(pos.symbol)
+    const haltedRecord = haltedDayTradeRes.halted.get(pos.symbol) ?? haltedDayTradeRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
       await recordHaltedHoldingNoOrderEventOnce(env, {
         tradeDate: today,
@@ -865,15 +866,17 @@ export async function runEODExit(env: Bindings): Promise<void> {
     const quote = exitQuoteMap.get(symbol)
     return !quote || !Number.isFinite(quote.last) || quote.last <= 0
   })
-  const eodHaltedMap = missingEodQuoteSymbols.length > 0
-    ? (await resolveConfirmedHaltedHoldings(env, {
+  const eodHaltedRes = missingEodQuoteSymbols.length > 0
+    ? await resolveConfirmedHaltedHoldings(env, {
       sessionDate: eodToday,
       symbols: missingEodQuoteSymbols,
       mode: 'intraday',
       liveQuotes: exitQuoteMap,
       reuseIntradayCache: true,
-    })).halted
-    : new Map<string, HaltedHoldingRecord>()
+      refreshIfStale: true,
+    })
+    : { halted: new Map<string, HaltedHoldingRecord>(), confirmedHaltSymbols: new Set<string>(), confirmedHaltMeta: new Map() }
+  const eodHaltedMap = eodHaltedRes.halted
   const eodHaltedSymbols = new Set<string>(eodHaltedMap.keys())
   const eodEffectivePriceMap = new Map<string, number>()
   for (const [symbol, quote] of exitQuoteMap) {
@@ -962,7 +965,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
 
   const evaluateSwingExit=swingExitEvaluator(env,exitPositions,eodToday,cfg)
   for (const pos of exitPositions) {
-    const haltedRecord = eodHaltedMap.get(pos.symbol)
+    const haltedRecord = eodHaltedMap.get(pos.symbol) ?? eodHaltedRes.confirmedHaltMeta.get(pos.symbol)
     if (haltedRecord) {
       await recordHaltedHoldingNoOrderEventOnce(env, {
         tradeDate: eodToday,
@@ -1295,8 +1298,16 @@ export async function pollIntradayStopLoss(
       mode: 'intraday',
       liveQuotes: quoteMap,
       reuseIntradayCache: true,
+      refreshIfStale: true,
     })
-    : { sessionDate: intradayToday, halted: new Map<string, HaltedHoldingRecord>(), blockers: [], cacheHit: false }
+    : {
+      sessionDate: intradayToday,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [],
+      cacheHit: false,
+    }
   const confirmedHaltedMap = intradayHaltedResult.halted
   const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
   const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))

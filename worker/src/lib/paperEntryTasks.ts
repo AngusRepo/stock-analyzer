@@ -841,8 +841,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const zeroPriceSymbols = pendingSymbols.filter((s) => !priceMap.has(s) || priceMap.get(s) === 0)
-  // Card #208 §2.3: confirmed halted symbols on the pending buy list must not trigger quote errors or orders;
-  // emit at most one daily halted-no-order event and skip them cleanly.
+  // Card #208 §2.3 & r1 F1/F7: confirmed halted symbols on the pending buy list must not trigger quote errors
+  // or orders; emit at most one daily halted-no-order event and skip them cleanly (even if non-held symbol is
+  // not in held corporate-action coverage).
   const pendingHaltedResolution = zeroPriceSymbols.length > 0
     ? await resolveConfirmedHaltedHoldings(env, {
       sessionDate: today,
@@ -850,17 +851,29 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       mode: 'intraday',
       liveQuotes: ohlcMap,
       reuseIntradayCache: true,
+      refreshIfStale: true,
     })
-    : { sessionDate: today, halted: new Map<string, HaltedHoldingRecord>(), blockers: [], cacheHit: false }
-  const haltedPendingSymbols = new Set<string>(pendingHaltedResolution.halted.keys())
+    : {
+      sessionDate: today,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [],
+      cacheHit: false,
+    }
+  const haltedPendingSymbols = pendingHaltedResolution.confirmedHaltSymbols
   if (haltedPendingSymbols.size > 0) {
-    await Promise.all([...pendingHaltedResolution.halted.values()].map((record) => recordHaltedHoldingNoOrderEventOnce(env, {
-      tradeDate: today,
-      symbol: record.symbol,
-      haltedRecord: record,
-      source: 'intraday_entry',
-      skippedPaths: ['intraday_buy'],
-    })))
+    await Promise.all([...haltedPendingSymbols].map((symbol) => {
+      const meta = pendingHaltedResolution.halted.get(symbol) ?? pendingHaltedResolution.confirmedHaltMeta.get(symbol)
+      if (!meta) return Promise.resolve(false)
+      return recordHaltedHoldingNoOrderEventOnce(env, {
+        tradeDate: today,
+        symbol,
+        haltedRecord: meta,
+        source: 'intraday_entry',
+        skippedPaths: ['intraday_buy'],
+      })
+    }))
   }
   const nonHaltedZeroPriceSymbols = zeroPriceSymbols.filter((symbol) => !haltedPendingSymbols.has(symbol))
   // board#249 Part C(a) / board#822: call-auction statuses (simtrade_active / simtrade_only) record defer/market_in_call_auction,
@@ -1015,10 +1028,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
   const quoteMissingPosSymbols = posSymbols.filter((symbol: string) => !posQuotePriceMap.has(symbol))
   const previousSession = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, today)
-  // Card #208 §2.1-2.3: check confirmed halted holdings among positions without a fresh live quote
-  // (reusing the same-day intraday cache). Confirmed halted holdings mark at their verified prior last close
-  // even across multi-day halts; halted holdings with valuation blockers (e.g. corporate action during halt,
-  // missing prior trading day) fail closed rather than silently falling back to previousSession close.
+  // Card #208 §2.1-2.3 & r1 F1/F4/F6: check confirmed halted holdings among positions without a fresh live quote
+  // (refreshing stale official halt sources once with 5m backoff and reusing the per-symbol intraday cache).
+  // Confirmed halted holdings mark at their verified prior last close even across multi-day halts.
+  // F4 / SPEC Appendix #6: when halt source is stale/unreadable (no confirmed valuation blocker), preserve
+  // main's previousSession exact-close rule; ONLY block previousSession fallback when an official halt row
+  // is confirmed AND corporate-action / prior-trading-day continuity guards failed.
   const posHaltedResolution = quoteMissingPosSymbols.length > 0
     ? await resolveConfirmedHaltedHoldings(env, {
       sessionDate: today,
@@ -1026,28 +1041,34 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       mode: 'intraday',
       liveQuotes: posQuoteMap,
       reuseIntradayCache: true,
+      refreshIfStale: true,
     })
-    : { sessionDate: today, halted: new Map<string, HaltedHoldingRecord>(), blockers: [] as HaltedHoldingBlocker[], cacheHit: false }
+    : {
+      sessionDate: today,
+      halted: new Map<string, HaltedHoldingRecord>(),
+      confirmedHaltSymbols: new Set<string>(),
+      confirmedHaltMeta: new Map(),
+      blockers: [] as HaltedHoldingBlocker[],
+      cacheHit: false,
+    }
   const posHaltedBlockedSymbols = new Set<string>(
     posHaltedResolution.blockers
       .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
         || b.reason === 'halt_missing_prior_trading_day'
-        || b.reason === 'halt_corporate_action_check_failed'
-        || b.reason === 'official_halt_source_stale'
-        || b.reason === 'official_halt_source_unreadable')
+        || b.reason === 'halt_corporate_action_check_failed')
       .map((b) => b.symbol),
   )
-  const prevCloseLookupSymbols = quoteMissingPosSymbols.filter(
-    (symbol: string) => !posHaltedResolution.halted.has(symbol) && !posHaltedBlockedSymbols.has(symbol),
-  )
   // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.
-  const posFallbackPriceMap = prevCloseLookupSymbols.length > 0
+  const posFallbackPriceMap = quoteMissingPosSymbols.length > 0
     ? await withD1ReadRetry(
       'position_price_fallback',
       'stock_prices_session_close',
-      () => batchGetClosingPricesByDomain(env, prevCloseLookupSymbols, previousSession),
+      () => batchGetClosingPricesByDomain(env, quoteMissingPosSymbols, previousSession),
     )
     : new Map<string, number>()
+  for (const blockedSymbol of posHaltedBlockedSymbols) {
+    posFallbackPriceMap.delete(blockedSymbol)
+  }
   for (const [symbol, record] of posHaltedResolution.halted) {
     posFallbackPriceMap.set(symbol, record.last_close)
   }

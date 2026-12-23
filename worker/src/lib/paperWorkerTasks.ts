@@ -393,24 +393,31 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
   const { getTradingConfig } = await import('./tradingConfig')
   const cfg = await getTradingConfig(env.KV)
   const { symbol, shares, price, quote, reason, source } = params
-  const rescoreTradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
-  const rescoreHalted = await resolveConfirmedHaltedHoldings(env, {
-    sessionDate: rescoreTradeDate,
-    symbols: [symbol],
-    mode: 'intraday',
-    liveQuotes: quote ? new Map([[symbol, quote]]) : undefined,
-    reuseIntradayCache: true,
-  })
-  const haltedRecord = rescoreHalted.halted.get(symbol)
-  if (haltedRecord) {
-    await recordHaltedHoldingNoOrderEventOnce(env, {
-      tradeDate: rescoreTradeDate,
-      symbol,
-      haltedRecord,
-      source,
-      skippedPaths: ['rescore_sell'],
+  const hasLiveRescoreQuote = Boolean(
+    quote && ((Number.isFinite(Number(quote.last)) && Number(quote.last) > 0)
+      || (Number.isFinite(Number(quote.bid)) && Number(quote.bid) > 0)),
+  )
+  if (!hasLiveRescoreQuote) {
+    const rescoreTradeDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+    const rescoreHalted = await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: rescoreTradeDate,
+      symbols: [symbol],
+      mode: 'intraday',
+      liveQuotes: quote ? new Map([[symbol, quote]]) : undefined,
+      reuseIntradayCache: true,
+      refreshIfStale: true,
     })
-    return { filled: false, reason: 'halted_holding_no_order' }
+    const haltedRecord = rescoreHalted.halted.get(symbol) ?? rescoreHalted.confirmedHaltMeta.get(symbol)
+    if (haltedRecord) {
+      await recordHaltedHoldingNoOrderEventOnce(env, {
+        tradeDate: rescoreTradeDate,
+        symbol,
+        haltedRecord,
+        source,
+        skippedPaths: ['rescore_sell'],
+      })
+      return { filled: false, reason: 'halted_holding_no_order' }
+    }
   }
   const paperDb = paperDomainDatabase(env)
 

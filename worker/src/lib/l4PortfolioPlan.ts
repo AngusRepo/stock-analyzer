@@ -319,12 +319,20 @@ export function validateL4PortfolioPlan(raw: unknown): L4PortfolioPlan {
     const seenHalted = new Set<string>()
     for (const item of plan.halted_holdings) {
       const target = item && typeof item.symbol === 'string' ? plan.targets[item.symbol] : undefined
+      const validPriceDate = typeof item?.price_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.price_date)
+      const validHaltStart = typeof item?.halt_start_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(item.halt_start_date)
+      // Card #208 (SPEC Appendix #10): EOD/prior-day halts require price_date < signal_date;
+      // intraday L4 context refresh on halt day 1 may have halt_start_date > signal_date and price_date <= signal_date (< halt_start_date).
+      const validDates = validPriceDate && validHaltStart
+        && item.price_date <= plan.signal_date
+        && (item.halt_start_date <= plan.signal_date
+          ? item.price_date < plan.signal_date
+          : item.price_date < item.halt_start_date)
       if (!item || typeof item.symbol !== 'string' || !item.symbol || seenHalted.has(item.symbol)
         || !target || !target.locked
         || !amount(item.price) || item.price <= 0
         || item.source !== 'halted_last_close'
-        || typeof item.price_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.price_date) || item.price_date >= plan.signal_date
-        || typeof item.halt_start_date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(item.halt_start_date) || item.halt_start_date > plan.signal_date
+        || !validDates
         || typeof item.official_source !== 'string' || !['official.twse_halt', 'official.tpex_halt'].includes(item.official_source)) {
         throw new Error('l4_plan_halted_holdings_invalid')
       }

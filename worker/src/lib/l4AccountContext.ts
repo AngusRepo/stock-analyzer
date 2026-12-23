@@ -74,8 +74,9 @@ export async function captureL4AccountContext(
     }).map(row => row.symbol)
   const confirmedHalted = new Map<string, HaltedHoldingRecord>()
   if (missingMarkSymbols.length > 0) {
+    const todayTw = twToday()
     const haltedResolution = await resolveConfirmedHaltedHoldings(env, {
-      sessionDate: intraday ? twToday() : signalDate,
+      sessionDate: intraday ? todayTw : signalDate,
       symbols: missingMarkSymbols,
       mode: intraday ? 'intraday' : 'eod',
       liveQuotes: intraday ? liveQuoteMap : undefined,
@@ -85,6 +86,11 @@ export async function captureL4AccountContext(
           .map(row => [row.symbol, { price: Number(row.close), date: row.date }]),
       ),
       reuseIntradayCache: intraday,
+      // Card #208 (r1 F1 / SPEC Appendix #2 & #3): Monday/post-holiday mornings may have expired
+      // 24h refresh_status; refresh halt sources for today first. Historical signalDate (< todayTw)
+      // automatically uses [start_date, end_date] without active=1 so resume-day morning stays intact.
+      refreshIfStale: true,
+      refreshTradeDate: todayTw,
     })
     for (const [symbol, record] of haltedResolution.halted) {
       confirmedHalted.set(symbol, record)

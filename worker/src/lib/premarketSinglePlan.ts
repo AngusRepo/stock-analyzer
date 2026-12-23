@@ -11,7 +11,7 @@ import { isReadyUSSignal } from './usLeading'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import type { PremarketPayload } from './premarketEventChain'
 import { verifyStoredPublication,type ServingPublication } from './premarketPublicationReceipt'
-import { loadTradingRestrictionBuckets, refreshPremarketTpexDisposition } from './tradingRestrictions'
+import { loadTradingRestrictionBuckets, refreshPremarketOfficialRestrictions } from './tradingRestrictions'
 function stable(value:any):string {
   if(Array.isArray(value))return '['+value.map(stable).join(',')+']'
   if(value&&typeof value==='object')return '{'+Object.keys(value).sort().map(k=>JSON.stringify(k)+':'+stable(value[k])).join(',')+'}'
@@ -97,11 +97,11 @@ export async function finalizeSinglePlan(env:Bindings,date:string,input:Premarke
  // A complete halted publication is a veto of new allocations, not a fabricated liquidation of missing holdings.
  if(state.meta?.status==='halted')for(const [symbol,t]of Object.entries(plan.targets))
    if(!t.locked&&t.current_weight===0)restrictions.push({symbol,maxWeight:0,reason:'premarket_halted'})
- // board#802 (v1.3 R1, CR F4): refresh live TPEX disposition before 08:45 publication (fail-open) and
+ // board#802 + Card #208 (r1 F1): refresh live TPEX disposition + TWSE/TPEX halts before 08:45 publication (fail-open) and
  // strip effective disposition new-buy targets from today's review weights so A2 pooled legs take over.
- // Skip the live external TPEX HTTP fetch inside sealed private-research replay (offline preopen contract).
+ // Skip live external HTTP fetches inside sealed private-research replay (offline preopen contract).
  if (!privateL4ResearchAllowed(env.KV)) {
-   await refreshPremarketTpexDisposition(env,date).catch(()=>{})
+   await refreshPremarketOfficialRestrictions(env,date).catch(()=>{})
  }
  const restrictionPolicy=await loadTradingRestrictionBuckets(env,date,{refreshOfficialIfStale:false}).catch(()=>null)
  if(restrictionPolicy?.hardBlockedSymbols.size) {

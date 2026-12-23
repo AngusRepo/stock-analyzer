@@ -25,7 +25,7 @@ import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecuti
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { normalizeTwLimitPrice } from './twMarketRules'
 import { loadMarketPriceHistoryBySymbols } from './stockIdentityMarketBridge'
-import { assessPositionCorrelation, positionPriceRowsFromAdjustedClose } from './positionRiskDistribution'
+import { assessPositionCorrelation, loadCanonicalCorrelationPriceRows } from './positionRiskDistribution'
 import {
   correlationHoldingSymbolsForRotationGate,
   evaluateCorrelatedFullExitTrigger,
@@ -781,10 +781,14 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
       replacementSymbol: replacement,
       afterHoldingSymbols: after.map(p=>p.symbol),
     })
-    const rows=await loadMarketPriceHistoryBySymbols(env,[replacement,...correlationHoldings],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
+    const corrRows=correlationHoldings.length>0
+      ? await loadCanonicalCorrelationPriceRows(env,[replacement,...correlationHoldings],{beforeDate:date,rowsPerSymbol:riskCfg.position.correlationWindow+1})
+      : []
     if(assessPositionCorrelation({candidateSymbol:replacement,holdingSymbols:correlationHoldings,
-      priceRows:positionPriceRowsFromAdjustedClose(rows),threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap}).status==='blocked'){recordSkip('correlation_blocked');continue}
-    const avg=rows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
+      priceRows:corrRows,threshold:riskCfg.position.correlationThreshold,minimumOverlappingReturns:riskCfg.position.minCorrelationOverlap,
+      window:riskCfg.position.correlationWindow}).status==='blocked'){recordSkip('correlation_blocked');continue}
+    const volumeRows=await loadMarketPriceHistoryBySymbols(env,[replacement],{beforeDate:date,rowsPerSymbol:20})
+    const avg=volumeRows.filter(r=>r.symbol===replacement && r.volume!=null).sort((a,b)=>b.date.localeCompare(a.date)).slice(0,20)
     // PAPER-EXEC-FILL-GAP E5: G6 is the same price collar as the swing entry path, around the live ready ask.
     const validation=await validateOrder({symbol:replacement,side:'buy',shares:quantity,limitPrice,refClose:snapshot.ask,
       avgVolume20d:avg.length?avg.reduce((n,r)=>n+Number(r.volume),0)/avg.length:null,

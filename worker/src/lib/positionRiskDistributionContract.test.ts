@@ -16,14 +16,19 @@ for (const source of [entry, rotation]) {
   assert.match(source, /minimumOverlappingReturns:\s*riskCfg\.position\.minCorrelationOverlap\s*[,}]/)
   assert.doesNotMatch(source, /minCorrelationOverlap\s*(\|\||\?\?)/)
   assert.doesNotMatch(source, /minimumOverlappingReturns:\s*\d/)
-  // Card #923: both Worker correlation checks must feed adj_close via positionPriceRowsFromAdjustedClose, never raw close.
-  assert.match(source, /positionPriceRowsFromAdjustedClose/)
+  // Card #928: both Worker correlation checks must read canonical_market_daily via loadCanonicalCorrelationPriceRows
+  // and pass correlationWindow to cap the shared 0050 calendar.
+  assert.match(source, /loadCanonicalCorrelationPriceRows/)
+  assert.match(source, /window:\s*riskCfg\.position\.correlationWindow\b/)
 }
 const bridge = readFileSync('src/lib/stockIdentityMarketBridge.ts', 'utf8')
-assert.match(bridge, /sp\.adj_close/)
+assert.doesNotMatch(bridge, /adj_close/, 'stockIdentityMarketBridge must not read deprecated stock_prices.adj_close')
 const dist = readFileSync('src/lib/positionRiskDistribution.ts', 'utf8')
+assert.match(dist, /FROM canonical_market_daily/)
+assert.match(dist, /CORRELATION_CALENDAR_BENCHMARK_SYMBOL\s*=\s*'0050'/)
 const projMatch = dist.match(/export function positionPriceRowsFromAdjustedClose[\s\S]*?\n\}/)
 assert.ok(projMatch, 'positionPriceRowsFromAdjustedClose must exist')
-assert.doesNotMatch(projMatch[0], /row\.close\b/, 'adj_close projection must never substitute raw close')
+assert.match(projMatch[0], /close:\s*finitePositive\(row\.adj_close\)/, 'adj_close projection must use adj_close only for close')
+assert.doesNotMatch(projMatch[0], /\bclose:[^\n]*row\.close\b/, 'adj_close projection must never substitute raw close')
 
 console.log('position risk distribution contract passed')

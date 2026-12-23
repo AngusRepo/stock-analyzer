@@ -37,6 +37,7 @@ ReadMergedAt = Callable[[str], str]
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
 MANIFEST_IDENTITY_FIELDS = ("runtime_admission", "execution_owner_version", "authorization")
+MANIFEST_RELEASE_PAIR_FIELDS = ("runtime_admission", "execution_owner_version")
 # Manual fields copied verbatim; r4_gate_check validates each one.
 MANUAL_FIELDS = ("slice_a_identity", "allocator_decisions", "live_tests", "slippage_band")
 # G2 counters with no stored source or agreed definition yet (left out: G2 fails on them).
@@ -74,6 +75,21 @@ def _default_read_manifest(commit: str, *, repo: Path = ROOT) -> Mapping[str, An
 
 def _manifest_triplet(manifest: Mapping[str, Any]) -> tuple[Any, Any, Any]:
     return tuple(manifest.get(field) for field in MANIFEST_IDENTITY_FIELDS)
+
+
+def _manifest_release_pair(manifest: Mapping[str, Any]) -> tuple[Any, Any]:
+    return (manifest.get(MANIFEST_RELEASE_PAIR_FIELDS[0]), manifest.get(MANIFEST_RELEASE_PAIR_FIELDS[1]))
+
+
+def _ensure_not_shallow_repo(repo: Path) -> None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or proc.stdout.strip() != "false":
+        raise RuntimeError(f"shallow_repository_not_allowed:{proc.stdout.strip() or proc.returncode}")
 
 
 def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
@@ -155,26 +171,38 @@ def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | 
 def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
     """Return the ISO-8601 committer timestamp when this manifest version first entered main.
 
-    Rejects commits whose introducing commit on main does not carry the same
-    (runtime_admission, execution_owner_version, authorization) triplet, or whose
-    first parent already carried that exact triplet (SPEC §9 item 1).
+    Rejects shallow repositories, commits whose introducing commit on main does not carry
+    the same (runtime_admission, execution_owner_version, authorization) triplet, and any
+    introducing commit preceded on main's first-parent history by a manifest commit with
+    the same (runtime_admission, execution_owner_version) pair (SPEC §10).
     """
+    _ensure_not_shallow_repo(repo)
     introducing_sha = _find_introducing_commit(commit, repo=repo, main_ref=main_ref)
     cur_manifest = _default_read_manifest(commit, repo=repo)
     if not isinstance(cur_manifest, Mapping):
         raise RuntimeError(f"manifest_invalid:{commit}")
     cur_triplet = _manifest_triplet(cur_manifest)
+    cur_pair = _manifest_release_pair(cur_manifest)
+    if not all(_non_empty_str(v) for v in cur_pair):
+        raise RuntimeError(f"manifest_identity_missing:{commit}")
     intro_manifest = _default_read_manifest(introducing_sha, repo=repo)
     if not isinstance(intro_manifest, Mapping) or _manifest_triplet(intro_manifest) != cur_triplet:
         raise RuntimeError(f"manifest_not_introduced_by_commit:{introducing_sha}")
     p1_sha = _first_parent_sha(introducing_sha, repo=repo)
     if p1_sha is not None:
-        p1_manifest = _read_manifest_optional(p1_sha, repo=repo)
-        if p1_manifest is not None:
-            if not isinstance(p1_manifest, Mapping):
-                raise RuntimeError(f"first_parent_manifest_invalid:{p1_sha}")
-            if _manifest_triplet(p1_manifest) == cur_triplet:
-                raise RuntimeError(f"manifest_already_on_main_before_commit:{introducing_sha}")
+        prior_commits = subprocess.check_output(
+            ["git", "-C", str(repo), "log", "--first-parent", "-m", "--format=%H", p1_sha, "--", MANIFEST_REL_PATH],
+            text=True,
+        ).splitlines()
+        for prior_sha in dict.fromkeys(h.strip() for h in prior_commits if h.strip()):
+            try:
+                prior_manifest = _read_manifest_optional(prior_sha, repo=repo)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(prior_manifest, Mapping):
+                continue
+            if _manifest_release_pair(prior_manifest) == cur_pair:
+                raise RuntimeError(f"manifest_already_on_main_before_commit:{introducing_sha}:{prior_sha}")
     merged_at = subprocess.check_output(
         ["git", "-C", str(repo), "show", "-s", "--format=%cI", introducing_sha],
         text=True,

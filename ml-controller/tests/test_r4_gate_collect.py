@@ -1056,3 +1056,207 @@ def test_card_901_collector_merged_at_enforces_pre_merge_in_gate_check():
     g1_late = _gate(ev_late)["gates"]["G1_identity"]
     assert g1_late["status"] == "FAIL"
     assert g1_late["unbridged_change"]["reason"] == "receipt_invalid:confirmation:not_before_merge"
+
+
+def test_card_901_merged_at_rejects_authorization_only_edit(tmp_path):
+    """SPEC §10.1 (CR r2 F1): editing only authorization after initial introduction keeps the same
+    (runtime_admission, execution_owner_version) pair and must be rejected (matches real cabbe3147 -> fe9b532bf)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    _git("init", "-b", "main")
+    _write_repo_manifest(repo, grant_key="g0", owner="native-v6", auth="auth-0")
+    _git("add", ".")
+    _git("commit", "-m", "initial v0", date_iso="2026-12-20T10:00:00+08:00")
+
+    # M1 introduces RELEASE (grant_key, execution_owner_version) at 2026-12-22 20:00.
+    _git("checkout", "-b", "release/v1")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth="Wei initial wording",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "introduce v1", date_iso="2026-12-22T19:00:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1", "-m", "Merge v1", date_iso="2026-12-22T20:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    # M2 edits ONLY authorization text at 2026-12-23 10:00 (same runtime_admission + execution_owner_version).
+    _git("checkout", "-b", "chore/auth-wording")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "edit authorization text only", date_iso="2026-12-23T09:50:00+08:00")
+    c_auth_only = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "chore/auth-wording", "-m", "Merge auth edit", date_iso="2026-12-23T10:00:00+08:00")
+    m_auth_only = _git("rev-parse", "HEAD")
+
+    assert collect._default_read_merged_at(m_v1, repo=repo) == "2026-12-22T20:00:00+08:00"
+    for bad_sha in (m_auth_only, c_auth_only):
+        with pytest.raises(RuntimeError, match="manifest_already_on_main_before_commit"):
+            collect._default_read_merged_at(bad_sha, repo=repo)
+
+    # Through Collector: using m_auth_only fails closed with release_timeline_unverified.
+    row_auth_only = {**RELEASE, "manifest_commit": m_auth_only}
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[row_auth_only]),
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
+    )
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert ev["release_timeline"] == []
+    assert ev["paper_days"] == []
+
+
+def test_card_901_merged_at_rejects_revert_reintroduce_and_delete_readd(tmp_path):
+    """SPEC §10.1 & §10.4 (CR r2 F1): reverting or deleting a manifest and later re-introducing the same
+    (runtime_admission, execution_owner_version) must be rejected; re-introducing with a new runtime_admission passes."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    _git("init", "-b", "main")
+    _write_repo_manifest(repo, grant_key="g0", owner="native-v6", auth="auth-0")
+    _git("add", ".")
+    _git("commit", "-m", "base v0", date_iso="2026-12-20T10:00:00+08:00")
+
+    # M1 introduces V1 at 2026-12-22 20:00.
+    _git("checkout", "-b", "release/v1")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "introduce v1", date_iso="2026-12-22T19:00:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1", "-m", "Merge v1", date_iso="2026-12-22T20:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    # M2 reverts V1 back to v0 at 2026-12-23 11:00.
+    _git("checkout", "-b", "revert/v1")
+    _write_repo_manifest(repo, grant_key="g0", owner="native-v6", auth="auth-0-reverted")
+    _git("add", ".")
+    _git("commit", "-m", "revert v1 to v0", date_iso="2026-12-23T10:50:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "revert/v1", "-m", "Merge revert v1", date_iso="2026-12-23T11:00:00+08:00")
+
+    # M3 re-introduces the exact same (runtime_admission, execution_owner_version) at 2026-12-23 12:00.
+    _git("checkout", "-b", "release/v1-reintro")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth="re-introduced wording",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "re-introduce v1", date_iso="2026-12-23T11:50:00+08:00")
+    c_reintro = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1-reintro", "-m", "Merge re-introduce v1", date_iso="2026-12-23T12:00:00+08:00")
+    m_reintro = _git("rev-parse", "HEAD")
+
+    # M4 deletes the manifest file completely; M5 re-adds it with the same (runtime_admission, execution_owner_version).
+    _git("checkout", "-b", "chore/delete-manifest")
+    (repo / collect.MANIFEST_REL_PATH).unlink()
+    _git("add", "-A")
+    _git("commit", "-m", "delete manifest", date_iso="2026-12-23T12:30:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "chore/delete-manifest", "-m", "Merge delete", date_iso="2026-12-23T12:40:00+08:00")
+
+    _git("checkout", "-b", "release/v1-readd")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth="re-added after delete",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "re-add v1", date_iso="2026-12-23T12:50:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1-readd", "-m", "Merge re-add v1", date_iso="2026-12-23T13:00:00+08:00")
+    m_readd = _git("rev-parse", "HEAD")
+
+    # M6 re-introduces under a NEW runtime_admission (-ng2) per SPEC §10.4 -> MUST PASS.
+    _git("checkout", "-b", "release/v1-ng2")
+    _write_repo_manifest(
+        repo,
+        grant_key=f"{RELEASE['grant_key']}-ng2",
+        owner=RELEASE["execution_owner_version"],
+        auth="new grant after rollback",
+    )
+    _git("add", ".")
+    _git("commit", "-m", "introduce ng2", date_iso="2026-12-23T13:50:00+08:00")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v1-ng2", "-m", "Merge ng2", date_iso="2026-12-23T14:00:00+08:00")
+    m_ng2 = _git("rev-parse", "HEAD")
+
+    assert collect._default_read_merged_at(m_v1, repo=repo) == "2026-12-22T20:00:00+08:00"
+    assert collect._default_read_merged_at(m_ng2, repo=repo) == "2026-12-23T14:00:00+08:00"
+    for bad_sha in (m_reintro, c_reintro, m_readd):
+        with pytest.raises(RuntimeError, match="manifest_already_on_main_before_commit"):
+            collect._default_read_merged_at(bad_sha, repo=repo)
+
+    # End-to-end Collector fail-closed check on revert + re-introduce.
+    row_reintro = {**RELEASE, "manifest_commit": m_reintro, "authorization": "re-introduced wording"}
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[row_reintro]),
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
+    )
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert ev["release_timeline"] == []
+
+
+def test_card_901_merged_at_rejects_shallow_clone(tmp_path):
+    """SPEC §10.2 (CR r2 F1): a shallow repository hides prior first-parent history and must be rejected."""
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git_origin = _git_helper(origin)
+
+    _git_origin("init", "-b", "main")
+    _write_repo_manifest(
+        origin,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "introduce v1", date_iso="2026-12-22T20:00:00+08:00")
+
+    # Add a later unrelated commit so a depth-1 shallow clone sees only this commit as a fake root.
+    (origin / "unrelated.txt").write_text("later change\n", encoding="utf-8")
+    _git_origin("add", ".")
+    _git_origin("commit", "-m", "unrelated later commit", date_iso="2026-12-23T10:00:00+08:00")
+    head_sha = _git_origin("rev-parse", "HEAD")
+
+    shallow = tmp_path / "shallow"
+    subprocess.check_output(
+        ["git", "clone", "--depth", "1", origin.as_uri(), str(shallow)],
+        text=True,
+        stderr=subprocess.STDOUT,
+    )
+    _git_shallow = _git_helper(shallow)
+    assert _git_shallow("rev-parse", "--is-shallow-repository") == "true"
+
+    with pytest.raises(RuntimeError, match="shallow_repository_not_allowed"):
+        collect._default_read_merged_at(head_sha, repo=shallow)
+
+    # Through Collector: shallow clone fails closed with release_timeline_unverified.
+    row_shallow = {**RELEASE, "manifest_commit": head_sha}
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[row_shallow]),
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=shallow),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=shallow),
+    )
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert ev["release_timeline"] == []

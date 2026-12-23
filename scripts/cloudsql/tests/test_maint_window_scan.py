@@ -29,6 +29,10 @@ class TestMaintWindowScan(unittest.TestCase):
         # MUST be detected and classified as covered_by_deny_period
         covered_ids = {item["job_id"] for item in report["covered_by_deny_period"]}
         self.assertIn("monthly-strategy-mining", covered_ids)
+        # pg-mirror-catchup (SPEC §5 C3b) is explicitly tracked under tolerated_failsafe_overlaps
+        # while pg-mirror-parity-daily (05:00 TW) and pg-mirror-parity-weekly (Sat 08:30 TW) have 0 overlap.
+        failsafe_ids = {item["job_id"] for item in report["tolerated_failsafe_overlaps"]}
+        self.assertEqual(failsafe_ids, {"pg-mirror-catchup"})
 
         # Without the first-weekend deny period, monthly-strategy-mining MUST surface as a collision!
         report_no_deny = mws.scan_scheduler_jobs(data, deny_first_weekend=False)

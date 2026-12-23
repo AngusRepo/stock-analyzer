@@ -76,6 +76,10 @@ const domainMigrationTransientTables = new Set([
   // Card #672 (ops/0034): read/written via databaseForDataDomain(env,'ops') so dataDomainRegistry.ts
   // stays reuse; register at the next re-pin.
   'canonical_adjusted_rebase_repairs_v1',
+  // Card #788 (S1-4, ops/0036): learning dual-write outbox accessed via databaseForDataDomain(env,'ops')
+  // so dataDomainRegistry.ts (a native bundle input) stays untouched; register at the next re-pin.
+  'pg_mirror_outbox_v1',
+  'pg_mirror_outbox_parts_v1',
   // Card #755 PR-B: retired debate tables unregistered before PR-C (#756) drops them.
   'debate_ab_log',
   'debate_memory',

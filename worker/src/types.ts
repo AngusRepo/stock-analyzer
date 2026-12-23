@@ -43,6 +43,10 @@ export type Bindings = {
   /** '1' sends monthly OOF to the R33 seven-model candidate-only lifecycle. */
   R33_MONTHLY_PROFILE?: string
   ML_CONTROLLER_SECRET?: string
+  // Dedicated HMAC-SHA256 signing key for Cloud SQL Stage 1 pg-mirror endpoints & outbox MAC (SPEC §3.4/§3.6/§3.9).
+  PG_MIRROR_HMAC_KEY?: string
+  // Optional weekly parity rows_read cap override (SPEC §13-2: learning mirror total_rows * 1.5, capped at 10,000,000).
+  PG_MIRROR_PARITY_WEEKLY_MAX_ROWS_READ?: string
   // Dedicated private broker execution gateway. Secrets must be configured as
   // Cloudflare secrets, never plaintext wrangler vars.
   EXECUTION_GATEWAY_URL?: string
@@ -379,6 +383,7 @@ export interface UpdateQueueMsg {
     | 'active8_oof_continuation'
     | 'active8_oof_after_snapshot'
     | 'active8_callback_settlement'
+    | 'pg_mirror_parity_continuation'
   premarketStage?: string
   newsStocks?: Array<{
     id: number
@@ -413,6 +418,7 @@ export interface UpdateQueueMsg {
     | 'legacy-strategy-evidence-migration'
     | 'd1-evidence-scrub'
     | 'audit-json-retention'
+  parityMode?: 'daily' | 'weekly' // #788 S1-4 segmented parity continuation mode (SPEC §11-2/§12-2)
   maxAttempts?: number
   maintenanceFailureAttempt?: number // bounded audit chunk retry; same scheduler/run identity
   maintenanceTargets?: string[]

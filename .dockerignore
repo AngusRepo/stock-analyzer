@@ -68,9 +68,12 @@ memory/
 docs/
 notebooks/
 scripts/
+!scripts/
+scripts/*
 !scripts/cloudsql/
 scripts/cloudsql/*
 !scripts/cloudsql/learning_writer_inventory.json
+!scripts/cloudsql/catchup_keyrange_overrides.json
 !ml-controller/scripts/
 ml-controller/scripts/*
 !ml-controller/scripts/repair_active8_source_and_evaluation.py

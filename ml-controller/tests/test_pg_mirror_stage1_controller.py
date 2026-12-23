@@ -1602,15 +1602,15 @@ def test_f8_extract_table_hints_never_parses_upsert_do_update_set_or_non_learnin
 def test_f9_outbox_0035_sqlite_schema_accepts_dirty_recorded_and_rejects_invalid_state(
     tmp_path: Path,
 ) -> None:
-    """F9: Execute real ops D1 `0035_pg_mirror_outbox.sql` DDL in sqlite3 and verify spool
+    """F9: Execute real ops D1 `0036_pg_mirror_outbox.sql` DDL in sqlite3 and verify spool
     truncation & overflow write `state='dirty_recorded'` cleanly against the CHECK constraint."""
     import sqlite3
 
-    migration_file = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+    migration_file = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0036_pg_mirror_outbox.sql"
     if migration_file.is_file():
         ddl_sql = migration_file.read_text(encoding="utf-8")
     else:
-        # Standalone fallback aligned verbatim with #748 r2 `0035_pg_mirror_outbox.sql`
+        # Standalone fallback aligned verbatim with #748 r8 `0036_pg_mirror_outbox.sql`
         ddl_sql = """
         CREATE TABLE IF NOT EXISTS pg_mirror_outbox_v1 (
           flush_id TEXT PRIMARY KEY,
@@ -1917,3 +1917,59 @@ def test_dataset_snapshot_postclose_worker_installs_pg_mirror_hook_before_runnin
         ("install", "controller:dataset-snapshot-export"),
         ("postclose_worker", "gs://bucket/morning-input-2.json", out_path),
     ], f"PG mirror hook must be installed BEFORE --postclose-worker runs via sys.argv; got {events}"
+
+
+def test_r6_s1_catchup_route_returns_safe_summary_counts_and_weekend_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r5 S1: `/internal/pg-mirror/learning/catchup` returns full S-F-safe summary counts
+    and `weekend_reload_required_tables` (never SQL or non-identifier strings)."""
+    client = _make_ops_client()
+    key = "test-hmac-key-for-s1-summary-32bytes"
+    monkeypatch.setenv("PG_MIRROR_HMAC_KEY", key)
+
+    from pg_mirror import catchup as catchup_mod
+
+    monkeypatch.setattr(
+        catchup_mod,
+        "run",
+        lambda _payload: {
+            "status": "degraded",
+            "error_class": "needs_weekend_reload",
+            "exit_code": 0,
+            "replayed": 3,
+            "replayed_duplicates": 1,
+            "reconciled": 2,
+            "reconcile_queue_processed": 4,
+            "table_dirty_processed": 5,
+            "poisoned": 1,
+            "quarantined_unknown_tables": 0,
+            "isolated_errors": 2,
+            "weekend_reload_required_tables": ["predictions", "DROP TABLE x;"],
+            "rows_read": 12345,
+            "pending_remaining": 7,
+            "trading_hours_deferred": False,
+            "secret_raw_sql": "SELECT secret FROM hidden",
+        },
+    )
+    raw_body = json.dumps({"trigger_id": "t-s1"}).encode("utf-8")
+    resp = client.post(
+        "/internal/pg-mirror/learning/catchup",
+        content=raw_body,
+        headers=_signed_headers(key, raw_body, flush_id="t-s1"),
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "degraded"
+    assert body["error_class"] == "needs_weekend_reload"
+    assert body["replayed"] == 3
+    assert body["reconciled"] == 2
+    assert body["reconcile_queue_processed"] == 4
+    assert body["table_dirty_processed"] == 5
+    assert body["poisoned"] == 1
+    assert body["isolated_errors"] == 2
+    assert body["rows_read"] == 12345
+    assert body["pending_remaining"] == 7
+    assert body["weekend_reload_required_tables"] == ["predictions"]
+    assert "secret_raw_sql" not in body
+    assert "DROP TABLE" not in resp.text

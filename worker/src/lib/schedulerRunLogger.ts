@@ -34,6 +34,8 @@ type SchedulerRunResultInput = Omit<SchedulerRunLogEntry, 'task' | 'timestamp'> 
   run_date?: string
   strict?: boolean
   supersedePrevious?: boolean
+  /** Optional structured scope (e.g. `daily` | `weekly`) appended to alert dedup key (SPEC §11-3/§12-3). */
+  alert_dedup_scope?: string
 }
 
 const TASK_NAMES: Record<string, string> = {
@@ -78,6 +80,8 @@ const TASK_NAMES: Record<string, string> = {
   'verify-v2': 'Verify (V2 LangGraph)',
   'twse-holiday-sync': 'TWSE Holiday Sync',
   'mops-openapi-archive': 'MOPS OpenAPI Daily Archive',
+  'pg-mirror-catchup': 'PG Mirror Outbox Catch-up',
+  'pg-mirror-parity': 'PG Mirror Parity Check',
   'audit-json-retention': 'Audit JSON Retention',
   'retention-archive-only': 'Retention Archive Only',
   'retention-hot-window-drain': 'Retention Hot Window Drain Preflight',
@@ -406,9 +410,12 @@ export async function logSchedulerRunResult(
     && resolveReportDeliveryChannel(env) !== 'not_sent:no_channel_configured') {
     const critical = new Set(['pipeline', 'ml-predict', 'ml', 'recommendation', 'morning-setup', 'paper-trade', 'verify-v2'])
     const runKey = incoming.attempt_id ?? incoming.run_id
+    const rawScope = typeof result.alert_dedup_scope === 'string' ? result.alert_dedup_scope.trim().toLowerCase() : ''
+    const safeScope = /^[a-z0-9_-]{1,32}$/.test(rawScope) ? rawScope : ''
+    const scopedTask = safeScope ? `${task}:${safeScope}` : task
     const dedupKey = scopeOnlyEnv && critical.has(task) && runKey
-      ? `cron:alert:${task}:${today}:${runKey}`
-      : `cron:alert:${task}:${today}`
+      ? `cron:alert:${scopedTask}:${today}:${runKey}`
+      : `cron:alert:${scopedTask}:${today}`
 
     try {
       const already = await kv.get(dedupKey)

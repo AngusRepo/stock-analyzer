@@ -445,10 +445,12 @@ def git(repo, *args):
     return subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
 
 
+SYNTHETIC_RESCORE = 'ml-controller/routers/legacy_rescore.py'
+
 NATIVE_HOST_SOURCE = '''
 def native_execution_identity():
     pipeline = ('m1.py', 'm2.py', 'm3.py', 'm4.py', 'm5.py', 'm6.py')
-    return pipeline
+    return {'pipeline': pipeline, 'rescore': 'routers/legacy_rescore.py'}
 '''
 
 
@@ -470,7 +472,7 @@ def manifest_repo(tmp_path):
         {'execution_owner_version': 'native-paper-v1:' + 'f' * 64, 'runtime_admission': admission.GRANT_PREFIX + 'r-g-20261024'}))
     write(repo, 'ml-controller/services/strategy_nav_source_release.json', json.dumps({'approved_sources': identities}))
     write(repo, admission.NATIVE_HOST, NATIVE_HOST_SOURCE)
-    write(repo, admission.NATIVE_RESCORE, 'x = 1\n')
+    write(repo, SYNTHETIC_RESCORE, 'x = 1\n')
     for name in ('m1', 'm2', 'm3', 'm4', 'm5', 'm6', 'other'):
         write(repo, f'ml-controller/services/{name}.py', 'x = 1\n')
     write(repo, admission.NATIVE_ENTRY, "import { plan } from '../lib/plan';\n// import '../lib/commented';\n")
@@ -510,7 +512,7 @@ def test_classify_reuses_the_live_grant_only_without_identity_change(manifest_re
 @pytest.mark.parametrize('path,native', [
     ('ml-controller/services/m3.py', True),               # pipeline member
     (admission.NATIVE_HOST, True),                        # private host
-    (admission.NATIVE_RESCORE, True),                     # rescore router
+    (SYNTHETIC_RESCORE, True),                            # rescore router
     ('worker/src/node-runner/atomicPopulationJobMain.ts', True),
     ('worker/src/lib/plan.ts', True),                     # in the bundle graph
     ('worker/src/lib/rules.ts', True),                    # re-exported, `.js` specifier
@@ -2364,6 +2366,85 @@ def test_find_deleted_source_references_excludes_equivalence_cert_and_bounds_fil
     sha2 = git(repo, 'rev-parse', 'HEAD')
     assert build.find_deleted_source_references(repo, sha2, ['ml-controller/services/retired_foo_service.py']) == {
         'ml-controller/services/retired_foo_service.py': ['ml-controller/services/consumer.py'],
+    }
+
+
+def test_live_native_rescore_path_resolves_dynamically():
+    assert admission.live_native_rescore_path(NATIVE_HOST_SOURCE) == SYNTHETIC_RESCORE
+    no_rescore = "def native_execution_identity():\n    return {'pipeline': ('m1.py',)}\n"
+    assert admission.live_native_rescore_path(no_rescore) is None
+    bad_rescore = "def native_execution_identity():\n    return {'rescore': 123}\n"
+    with pytest.raises(RuntimeError, match='live_native_rescore_path_unparseable'):
+        admission.live_native_rescore_path(bad_rescore)
+
+
+def test_committed_source_deletion_release_manifest_passes_source_deletion_check():
+    """Verify the committed deletion manifest blocks unapproved deletions and passes once authorized."""
+    manifest_path = ROOT / build.DELETION_MANIFEST_PATH
+    raw = manifest_path.read_bytes()
+    data = json.loads(raw.decode('utf-8'))
+    deletions = data['deletions']
+    if not deletions:
+        return
+    deleted_paths = [entry['path'] for entry in deletions]
+    live_blobs = {entry['path']: entry['live_blob'] for entry in deletions}
+    for entry in deletions:
+        path = entry['path']
+        assert not (ROOT / path).exists(), f'declared deleted path still exists: {path}'
+        origin_blob = subprocess.run(
+            ['git', '-C', str(ROOT), 'rev-parse', '--verify', '-q', f'origin/main:{path}'],
+            capture_output=True, text=True, timeout=30,
+        )
+        if origin_blob.returncode == 0:
+            assert origin_blob.stdout.strip() == entry['live_blob']
+
+    # Scan working tree with the exact patterns/scopes/excludes used by find_deleted_source_references.
+    referenced = {}
+    for path in deleted_paths:
+        patterns = build.deletion_reference_patterns(path)
+        cmd = ['git', '-C', str(ROOT), 'grep', '-E', '-l']
+        for pat in patterns:
+            cmd.extend(['-e', pat])
+        cmd.extend([
+            '--', *build.DELETION_REFERENCE_SCOPES,
+            *(f':(exclude){exc}' for exc in build.DELETION_REFERENCE_EXCLUDES),
+        ])
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if proc.returncode == 0:
+            hits = sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
+            if hits:
+                referenced[path] = hits
+        elif proc.returncode != 1:
+            raise RuntimeError(proc.stderr)
+    assert referenced == {}, f'residual references to declared deletions: {referenced}'
+
+    if not git(ROOT, 'status', '--porcelain', '--untracked-files=no'):
+        assert build.find_deleted_source_references(ROOT, 'HEAD', deleted_paths) == {}
+
+    expected_deletions = sorted(deletions, key=lambda d: d['path'])
+    if data['authorization'] is None:
+        today_tw = datetime.now(build.TW).date().isoformat()
+        with pytest.raises(RuntimeError, match='controller_source_deletion_requires_separate_review'):
+            build.source_deletion_check(deleted_paths, live_blobs, raw, referenced, today_tw)
+        fixture_auth = f"wei-go-{today_tw.replace('-', '')}-test-fixture-approval"
+        approved_raw = json.dumps({**data, 'authorization': fixture_auth}, indent=2).encode('utf-8')
+        res = build.source_deletion_check(deleted_paths, live_blobs, approved_raw, referenced, today_tw)
+        assert res == {
+            'authorization': fixture_auth,
+            'manifest_sha256': admission.sha(approved_raw),
+            'deletions': expected_deletions,
+        }
+        return
+
+    auth_match = build.DEPENDENCY_AUTH_RE.fullmatch(data['authorization'])
+    assert auth_match is not None
+    auth_date = f'{auth_match.group(1)[:4]}-{auth_match.group(1)[4:6]}-{auth_match.group(1)[6:8]}'
+    today_tw = max(datetime.now(build.TW).date().isoformat(), auth_date)
+    res = build.source_deletion_check(deleted_paths, live_blobs, raw, referenced, today_tw)
+    assert res == {
+        'authorization': data['authorization'],
+        'manifest_sha256': admission.sha(raw),
+        'deletions': expected_deletions,
     }
 
 

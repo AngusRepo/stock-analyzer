@@ -12,15 +12,15 @@ def capabilities(transport):
         transport=transport, kv_read=lambda key: None)
 
 
-def test_frozen_rescore_never_calls_live_controller_or_changes_frozen_prediction():
+def test_retired_intraday_rescore_route_is_forbidden_and_never_calls_transport():
     def forbidden(*args, **kwargs):
-        raise AssertionError('No network for frozen rescore')
+        raise AssertionError('Forbidden retired route reached transport')
     reader = capabilities(forbidden)
     request = {'url': 'https://controller.fixture/intraday/rescore', 'method': 'POST',
                'body': json.dumps({'today': '2026-09-07', 'positions': [dict(symbol='2330', shares=100,
                     entry_date='2026-09-01', entry_price=100, current_price=95)]})}
-    result = reader.frozen_fetch(request)
-    assert json.loads(result['body'])['results'][0]['original_confidence'] == .7
+    with pytest.raises(ValueError, match='native_source_http_route_forbidden'):
+        reader.frozen_fetch(request)
 
 
 @pytest.mark.parametrize('url,method,body', [

@@ -470,18 +470,12 @@ export interface TradingConfig {
     sharpe_rolling_threshold: number     // rolling 30d sharpe < this → T1.3 trigger (預設 0.5，業界 systematic L/S 常用 0.3-0.5 區間)
     dd_spike_threshold: number           // 單日 drawdown > this → T1.4 trigger (預設 0.08 = 8%)
   }
-  // ── Sprint 5.2+: Intraday Re-score 安控 ───────────────────────────────────
-  // 盤中 call ml-controller /intraday/rescore，對持倉 confidence 衰減。
-  // 這層只產生 WARN / EXIT_SIGNAL evidence；實際賣出 owner 固定為
-  // paperExitPolicy 的 TP1 / TP2 / Stop / Trailing / EOD cascade。
-  // See memory/project_instance_scaling_brainstorm.md Part A
+  // ── 盤中出場規則檢查（board#821，observe-only）────────────────────────────
+  // 盤中讀取 swingExitView + activatedPlan/swingDecayEvidence，通報離真正出場規則的距離。
+  // 這層只發通知；實際賣出 owner 固定為 paperSwingRuntime / paperExitPolicy。
   intraday: {
     rescoreEnabled: boolean              // feature flag（預設 true）
-    rescoreExitThreshold: number         // confidence 低於此值 → EXIT_SIGNAL（預設 0.40，不直接賣出）
-    rescoreWarnThreshold: number         // confidence 低於此值 → WARN（預設 0.55）
-    rescoreDecaySensitivity: number      // 每 1% 反向價格變動的 confidence 衰減倍數（預設 5.0）
-    rescoreCooldownMin: number           // 同一檔 re-score 觸發後 N 分鐘內不再觸發（預設 60）
-    maxRescoreExitsPerDay: number        // 每日最多 re-score 觸發出場次數（預設 2）
+    rescoreCooldownMin: number           // 同一檔狀態改變通知後 N 分鐘內不再重複通知（預設 60）
   }
   // ── F4: Intraday Momentum Confirmation（買入二次確認）─────────────────────
   momentum: {
@@ -749,11 +743,7 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
   },
   intraday: {
     rescoreEnabled: true,
-    rescoreExitThreshold: 0.40,
-    rescoreWarnThreshold: 0.55,
-    rescoreDecaySensitivity: 5.0,
     rescoreCooldownMin: 60,
-    maxRescoreExitsPerDay: 2,
   },
   momentum: {
     minVolumeRatio: 0.8,

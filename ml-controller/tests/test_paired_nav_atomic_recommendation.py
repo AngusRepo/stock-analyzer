@@ -278,7 +278,7 @@ def test_actual_daily_node_runs_own_candidates_without_formal_writes(full_atomic
     assert sum(allocated['allocation']['capture']['effective_weights'].values())>0, str(allocated['allocation']['output'])
     assert allocation['definitions']['f'*64]['allocation']['output']==[]
     from services.paired_native_models import prediction_arms, validate_model_frame
-    from test_paired_native_models import capture as native_capture, FRAME, request as rescore_request, Bucket, ImmutableNativeObjects
+    from test_paired_native_models import capture as native_capture, FRAME, legacy_archived_rescore_record, Bucket, ImmutableNativeObjects
     native = deepcopy(allocated['native_model_context'])
     native.update(variables={'ML_CONTROLLER_URL':'https://controller.fixture','SHIOAJI_PROXY_URL':'https://broker.fixture'},
         session_date='2026-09-07')
@@ -288,16 +288,16 @@ def test_actual_daily_node_runs_own_candidates_without_formal_writes(full_atomic
     assert arms['baseline']['model_identity']==arms['candidate']['model_identity']
     assert set(arms['baseline']['predictions'])=={'1000','1001','1003'}
     assert set(arms['candidate']['predictions'])=={'1000','1002','1003'}
+    assert arms['baseline']['input_identity']!=arms['candidate']['input_identity']
     captured_native = native_capture(native, ImmutableNativeObjects(Bucket()))
-    for arm, symbol in [('baseline','1001'),('candidate','1002')]:
-        request = rescore_request()
-        body = json.loads(request['body'])
-        body['positions'][0]['symbol'] = symbol
-        request['body'] = json.dumps(body)
-        response = captured_native.for_arm(arm).read('frozen_fetch',request,FRAME)
-        validate_model_frame(native,arm,{**FRAME,'responses':[response]})
-        with pytest.raises(ValueError, match='arm_prediction_missing'):
-            captured_native.for_arm('candidate' if arm=='baseline' else 'baseline').read('frozen_fetch',request,FRAME)
+    for arm in ('baseline', 'candidate'):
+        validate_model_frame(native, arm, {**FRAME, 'responses': []})
+        archived = legacy_archived_rescore_record(native, arm)
+        validate_model_frame(native, arm, {**FRAME, 'responses': [archived]})
+        with pytest.raises(ValueError, match='transcript_identity_mismatch'):
+            validate_model_frame(native, 'candidate' if arm=='baseline' else 'baseline', {**FRAME, 'responses': [archived]})
+        with pytest.raises(ValueError, match='native_source_http_route_forbidden'):
+            captured_native.for_arm(arm).read('frozen_fetch', archived['request'], FRAME)
     assert allocation['definitions']['f'*64]['native_model_context']['model_prediction_arms']['candidate']['predictions']=={}
     assert allocation['can_write_order'] is False and allocation['nav_maturity_credit']==0
     assert set(parent['recommendation_context']['inputs']['predictions'])=={'1000','1001','1003'}

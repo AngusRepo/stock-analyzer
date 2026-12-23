@@ -157,6 +157,24 @@ PY
         fail "service: r33_colab torch contract pytest produced no report"
       fi
     fi
+    if [ -f "../scripts/r33_colab/rehearsal/tests/test_modal_loader_serving_parity.py" ]; then
+      echo "== service: r33_colab rehearsal modal loader serving parity tests"
+      rm -f "$RUNNER_TEMP/junit-r33-rehearsal-parity.xml"
+      (
+        cd ..
+        REQUIRE_REHEARSAL_SERVICE_TESTS=1 PYTHONPATH="$PWD:$PWD/ml-controller:$PWD/ml-service" python -m pytest \
+          scripts/r33_colab/rehearsal/tests/test_modal_loader_serving_parity.py \
+          -v -rs -p no:cacheprovider --timeout=240 --continue-on-collection-errors \
+          --junitxml="$RUNNER_TEMP/junit-r33-rehearsal-parity.xml"
+      ) || true
+      if [ -f "$RUNNER_TEMP/junit-r33-rehearsal-parity.xml" ]; then
+        r33_parity_ids="$(python "$tools/junit_failures.py" "$RUNNER_TEMP/junit-r33-rehearsal-parity.xml" service)" \
+          || { fail "service: r33_colab rehearsal parity pytest produced no report"; r33_parity_ids=""; }
+        [ -n "$r33_parity_ids" ] && printf '%s\n' "$r33_parity_ids" >> "$out" || true
+      else
+        fail "service: r33_colab rehearsal parity pytest produced no report"
+      fi
+    fi
     ;;
   shioaji)
     # shioaji-proxy (shioaji==1.7.7) and shioaji-research (shioaji==1.8.0) pin different SDK versions;

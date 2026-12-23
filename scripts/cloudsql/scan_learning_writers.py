@@ -53,6 +53,7 @@ MIGRATION_MANIFEST_SCHEMA_VERSION = "stockvision-cloudsql-s1-0-pg-migration-mani
 DEFAULT_INVENTORY_PATH = SCRIPT_DIR / "learning_writer_inventory.json"
 DEFAULT_EVIDENCE_PATH = SCRIPT_DIR / "s1_0_verification_evidence.json"
 DEFAULT_MIGRATION_MANIFEST_PATH = SCRIPT_DIR / "learning_pg_migration_manifest.json"
+DEFAULT_OVERRIDES_PATH = SCRIPT_DIR / "catchup_keyrange_overrides.json"
 DEFAULT_PG_MIGRATIONS_REL = "scripts/cloudsql/pg_migrations/learning"
 DEFAULT_D1_LEARNING_MIGRATIONS_REL = "worker/domain-migrations/learning"
 
@@ -2036,9 +2037,23 @@ def check_verification_evidence_ratchet(
         errors.append("Evidence drift at modal_runtime_learning_writes.mounted_scope_writer_modules_audit")
 
     _cmp("native_paper_host_learning_writes", "writes_learning_d1")
-    for field in ("is_read_only_on_learning", "binds_learning_db", "escalation_to_sa_required"):
+    _cmp("native_paper_host_learning_writes", "confidence")
+    _cmp("native_paper_host_learning_writes", "confidence_label_zh")
+    for field in (
+        "is_read_only_on_learning",
+        "binds_learning_db",
+        "escalation_to_sa_required",
+        "confidence",
+        "confidence_label_zh",
+    ):
         _cmp("atomic_population_read_only", field)
-    for field in ("all_present_in_pg_ddl", "missing_from_pg"):
+    for field in (
+        "all_present_in_pg_ddl",
+        "missing_from_pg",
+        "confidence",
+        "confidence_label_zh",
+        "comparison_scope_note",
+    ):
         _cmp("runtime_ddl_in_pg_ddl", field)
 
     live_ddl_set = {
@@ -2055,12 +2070,16 @@ def check_verification_evidence_ratchet(
             f"added={sorted(live_ddl_set - comm_ddl_set)} removed={sorted(comm_ddl_set - live_ddl_set)}"
         )
 
-    _cmp("node_runner_ops_d1_env", "has_ops_d1_env_in_deploy_and_node")
-    _cmp("controller_kv_write_client", "has_existing_kv_write_client")
+    for field in ("has_ops_d1_env_in_deploy_and_node", "confidence", "confidence_label_zh"):
+        _cmp("node_runner_ops_d1_env", field)
+    for field in ("has_existing_kv_write_client", "confidence", "confidence_label_zh"):
+        _cmp("controller_kv_write_client", field)
     for field in (
         "rowid_alias_tables",
         "rowid_alias_multi_row_idless_sites",
         "non_rowid_alias_multi_row_tables",
+        "confidence",
+        "confidence_label_zh",
     ):
         _cmp("multi_row_idless_inserts_s10_5", field)
 
@@ -2068,6 +2087,312 @@ def check_verification_evidence_ratchet(
         "ok": len(errors) == 0,
         "errors": errors,
         "live_evidence": live,
+    }
+
+
+# Dynamic SQL helper lines where the literal table name is parameterized (a table-binding line in
+# the same `where_evidence` string must still carry the table name within ±3 lines).
+_OVERRIDES_DYNAMIC_SQL_HELPER_SITES: frozenset[tuple[str, int]] = frozenset(
+    {
+        ("worker/src/lib/retentionExactRows.ts", 47),
+        ("worker/src/lib/auditJsonArchive.ts", 784),
+        ("worker/src/lib/dataDomainShadowBackfill.ts", 198),
+        ("worker/src/lib/dataDomainShadowBackfill.ts", 423),
+        ("ml-controller/services/oof_hot_archive.py", 286),
+        ("ml-controller/services/verify_service.py", 581),
+    }
+)
+
+_OVERRIDES_LATE_MATURING_DAILY_28_TABLES: tuple[str, ...] = (
+    "price_horizon_labels_v2",
+    "price_horizon_label_rejections_v2",
+    "canonical_selection_outcomes_v1",
+    "price_horizon_labels_v1",
+    "price_horizon_label_rejections_v1",
+    "canonical_selection_labels_v4",
+    "canonical_selection_label_rejections_v4",
+    "meta_shadow_decisions",
+)
+
+_STALE_HORIZON_20D_RE = re.compile(
+    r"\b20\s*(?:trading\s+days|-session|d\s+horizon)\b|20\s*個交易日",
+    re.IGNORECASE,
+)
+
+
+def _extract_programmatic_rewrite_caps(repo_root: Path) -> tuple[dict[str, tuple[int, str]], list[str]]:
+    """Derive programmatic rewrite-cap lower bounds directly from production source constants."""
+    caps: dict[str, tuple[int, str]] = {}
+    errors: list[str] = []
+
+    def _parse_int(rel_path: str, pattern: str, label: str) -> int | None:
+        full = repo_root / rel_path
+        if not full.is_file():
+            errors.append(f"Rewrite-cap source missing: {rel_path}")
+            return None
+        src = full.read_text(encoding="utf-8-sig", errors="replace")
+        m = re.search(pattern, src)
+        if not m:
+            errors.append(f"Cannot extract {label} from {rel_path}")
+            return None
+        return int(m.group(1))
+
+    ph_lookback = _parse_int(
+        "worker/src/lib/priceHorizonProjection.ts",
+        r"\bexport\s+const\s+DEFAULT_LOOKBACK_DAYS\s*=\s*(\d+)",
+        "priceHorizonProjection.DEFAULT_LOOKBACK_DAYS",
+    )
+    outcome_lookback = _parse_int(
+        "worker/src/lib/strategyMultiHorizonOutcomes.ts",
+        r"\bconst\s+DEFAULT_OUTCOME_LOOKBACK_DAYS\s*=\s*(\d+)",
+        "strategyMultiHorizonOutcomes.DEFAULT_OUTCOME_LOOKBACK_DAYS",
+    )
+    recovery_lookback = _parse_int(
+        "worker/src/lib/matureSelectionEvidenceRecovery.ts",
+        r"\bconst\s+DEFAULT_LOOKBACK_DAYS\s*=\s*(\d+)",
+        "matureSelectionEvidenceRecovery.DEFAULT_LOOKBACK_DAYS",
+    )
+    cold_mark_limit = _parse_int(
+        "worker/src/lib/metaLearningShadowDecisions.ts",
+        r"\bexport\s+const\s+META_SHADOW_COLD_MARK_LIMIT\s*=\s*(\d+)",
+        "metaLearningShadowDecisions.META_SHADOW_COLD_MARK_LIMIT",
+    )
+    verify_horizon = _parse_int(
+        "ml-controller/services/verify_service.py",
+        r"\bVERIFICATION_HORIZON_SESSIONS\s*=\s*(\d+)",
+        "verify_service.VERIFICATION_HORIZON_SESSIONS",
+    )
+    verify_grace = _parse_int(
+        "ml-controller/services/verify_service.py",
+        r"\bstale_grace_days\s*:\s*int\s*=\s*(\d+)",
+        "verify_service.stale_grace_days",
+    )
+    decision_log_hot = _parse_int(
+        "worker/src/lib/retentionLearningDrainGates.ts",
+        r"dataset:\s*'strategy_decision_log'[^\n]*hotRetentionDays:\s*(\d+)",
+        "retentionLearningDrainGates.strategy_decision_log.hotRetentionDays",
+    )
+
+    if ph_lookback is not None:
+        caps["price_horizon_labels_v2"] = (
+            ph_lookback,
+            f"priceHorizonProjection.ts DEFAULT_LOOKBACK_DAYS={ph_lookback}",
+        )
+        caps["price_horizon_label_rejections_v2"] = (
+            ph_lookback,
+            f"priceHorizonProjection.ts DEFAULT_LOOKBACK_DAYS={ph_lookback}",
+        )
+    if outcome_lookback is not None:
+        caps["canonical_selection_outcomes_v1"] = (
+            outcome_lookback,
+            f"strategyMultiHorizonOutcomes.ts DEFAULT_OUTCOME_LOOKBACK_DAYS={outcome_lookback}",
+        )
+    if recovery_lookback is not None:
+        effective_v1 = max(recovery_lookback, ph_lookback or 0)
+        for tbl in (
+            "price_horizon_labels_v1",
+            "price_horizon_label_rejections_v1",
+            "canonical_selection_labels_v4",
+            "canonical_selection_label_rejections_v4",
+        ):
+            caps[tbl] = (
+                effective_v1,
+                f"matureSelectionEvidenceRecovery.ts DEFAULT_LOOKBACK_DAYS={effective_v1}",
+            )
+    if cold_mark_limit is not None and cold_mark_limit > 0:
+        # Daily cold-archive hydration & markColdUnavailableDecisions mutates 190-205d+ old rows (SPEC 12/22).
+        caps["meta_shadow_decisions"] = (
+            205,
+            f"metaLearningShadowDecisions.ts cold-archive hydration/marking (META_SHADOW_COLD_MARK_LIMIT={cold_mark_limit}, >=205d)",
+        )
+    if verify_horizon is not None and verify_grace is not None:
+        # Calendar span covering 5 trading sessions (~7-11d) + stale_grace_days (10d).
+        pred_min = verify_horizon + verify_grace + 6
+        caps["predictions"] = (
+            pred_min,
+            f"verify_service.py VERIFICATION_HORIZON_SESSIONS={verify_horizon} + stale_grace_days={verify_grace} (>={pred_min}d)",
+        )
+    if decision_log_hot is not None:
+        caps["strategy_decision_log"] = (
+            decision_log_hot,
+            f"retentionLearningDrainGates.ts strategy_decision_log hotRetentionDays={decision_log_hot}",
+        )
+    return caps, errors
+
+
+def validate_catchup_keyrange_overrides(
+    repo_root: Path,
+    overrides_path: Path | None = None,
+    *,
+    citation_proximity_lines: int = 3,
+) -> dict[str, Any]:
+    """Validate `catchup_keyrange_overrides.json` against live schema, source lines, and rewrite caps."""
+    opath = overrides_path or (repo_root / "scripts/cloudsql/catchup_keyrange_overrides.json")
+    if not opath.is_file():
+        return {"ok": False, "errors": [f"Missing catchup overrides JSON: {opath}"]}
+
+    raw_text = opath.read_text(encoding="utf-8")
+    overrides = json.loads(raw_text)
+    schema_info = load_learning_schema_info(repo_root)
+    tables_spec = overrides.get("tables")
+    if not isinstance(tables_spec, dict) or not tables_spec:
+        return {"ok": False, "errors": ["catchup_keyrange_overrides.json missing non-empty `tables`"]}
+
+    errors: list[str] = []
+
+    # 1. Forbid stale erroneous "20 trading days / 20-session" wording.
+    stale_m = _STALE_HORIZON_20D_RE.search(raw_text)
+    if stale_m:
+        errors.append(
+            f"Stale erroneous 20-session horizon wording found in overrides JSON: {stale_m.group(0)!r}"
+        )
+
+    # 2. Extract programmatic rewrite caps from real source files.
+    rewrite_caps, cap_errors = _extract_programmatic_rewrite_caps(repo_root)
+    errors.extend(cap_errors)
+
+    path_re = re.compile(r"((?:worker|ml-controller|scripts|tools)/[^\s():]+):(\d+(?:[-,]\d+)*)")
+    file_lines_cache: dict[str, list[str]] = {}
+
+    def _get_lines(rel_path: str) -> list[str] | None:
+        if rel_path not in file_lines_cache:
+            full = repo_root / rel_path
+            if not full.is_file():
+                return None
+            file_lines_cache[rel_path] = full.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        return file_lines_cache[rel_path]
+
+    # 3. Validate each table's schema refs, PK columns, rewrite cap, daily_window_days, and citation proximity.
+    for tbl, spec in tables_spec.items():
+        if tbl not in schema_info["tables"]:
+            errors.append(f"Override table not in learning schema: {tbl}")
+            continue
+        if spec.get("catchup_class") != "full":
+            errors.append(f"Override table {tbl} expected catchup_class='full', got {spec.get('catchup_class')!r}")
+        col = spec.get("window_column")
+        if col not in schema_info["columns_by_table"].get(tbl, set()):
+            errors.append(f"Invalid window_column {tbl}.{col}")
+
+        supp = spec.get("supporting_indexes") or []
+        if not supp:
+            errors.append(f"Missing supporting_indexes for {tbl}")
+        for idx_name in supp:
+            if idx_name.startswith("PRIMARY KEY"):
+                pk_m = re.match(r"^PRIMARY\s+KEY\s*\(([^)]+)\)$", idx_name, re.I)
+                if not pk_m:
+                    errors.append(f"Malformed PRIMARY KEY entry for {tbl}: {idx_name}")
+                    continue
+                listed_pk = [c.strip().lower() for c in pk_m.group(1).split(",") if c.strip()]
+                pk_cols_sorted = sorted(
+                    (
+                        c
+                        for c in schema_info["tables_by_name"][tbl].get("columns", [])
+                        if (c.get("pk_pos") or 0) > 0
+                    ),
+                    key=lambda c: int(c["pk_pos"]),
+                )
+                actual_pk = [c["name"].lower() for c in pk_cols_sorted]
+                if listed_pk != actual_pk:
+                    errors.append(
+                        f"PRIMARY KEY mismatch for {tbl}: listed={listed_pk} actual={actual_pk}"
+                    )
+                continue
+            idx_meta = schema_info["indexes_by_name"].get(idx_name.lower())
+            if idx_meta is None:
+                errors.append(f"Unknown index {idx_name} for {tbl}")
+            elif idx_meta["table"].lower() != tbl:
+                errors.append(f"Index {idx_name} belongs to {idx_meta['table']}, not {tbl}")
+
+        # Programmatic rewrite-cap check.
+        if tbl in rewrite_caps:
+            min_days, cap_src = rewrite_caps[tbl]
+            win_days = spec.get("window_days")
+            if not isinstance(win_days, int) or win_days < min_days:
+                errors.append(
+                    f"window_days too small for {tbl}: window_days={win_days!r} < "
+                    f"programmatic rewrite cap {min_days} ({cap_src})"
+                )
+
+        # Late-maturing 8 tables MUST set daily_window_days >= 28 (<= window_days).
+        if tbl in _OVERRIDES_LATE_MATURING_DAILY_28_TABLES:
+            daily_days = spec.get("daily_window_days")
+            win_days = spec.get("window_days")
+            if not isinstance(daily_days, int) or daily_days < 28:
+                errors.append(
+                    f"Late-maturing table {tbl} must set integer daily_window_days >= 28 (got {daily_days!r})"
+                )
+            elif isinstance(win_days, int) and daily_days > win_days:
+                errors.append(
+                    f"daily_window_days ({daily_days}) > window_days ({win_days}) for {tbl}"
+                )
+
+        # where_evidence citation existence + table-name proximity check.
+        where_evs = spec.get("where_evidence") or []
+        if not where_evs:
+            errors.append(f"Missing where_evidence for {tbl}")
+        for ev in where_evs:
+            matches = list(path_re.finditer(ev))
+            if not matches:
+                errors.append(f"where_evidence lacks path:line citation for {tbl}: {ev}")
+                continue
+            entry_has_dynamic_helper = False
+            entry_has_table_near_any_citation = False
+            for pm in matches:
+                fpath, lines_str = pm.group(1), pm.group(2)
+                src_lines = _get_lines(fpath)
+                if src_lines is None:
+                    errors.append(f"Cited file missing for {tbl}: {fpath}")
+                    continue
+                for tok in lines_str.split(","):
+                    if "-" in tok:
+                        a_str, b_str = tok.split("-", 1)
+                        a, b = int(a_str), int(b_str)
+                        if a < 1 or b < a or b > len(src_lines):
+                            errors.append(f"Cited line range out of bounds for {tbl}: {fpath}:{tok}")
+                            continue
+                        lo = max(0, a - 1 - citation_proximity_lines)
+                        hi = min(len(src_lines), b + citation_proximity_lines)
+                        window = "\n".join(src_lines[lo:hi])
+                        if tbl in window:
+                            entry_has_table_near_any_citation = True
+                        else:
+                            errors.append(
+                                f"Table `{tbl}` not found within ±{citation_proximity_lines} lines of "
+                                f"cited range {fpath}:{tok}"
+                            )
+                    else:
+                        ln = int(tok)
+                        if ln < 1 or ln > len(src_lines):
+                            errors.append(f"Cited line out of bounds for {tbl}: {fpath}:{ln}")
+                            continue
+                        if (fpath, ln) in _OVERRIDES_DYNAMIC_SQL_HELPER_SITES:
+                            entry_has_dynamic_helper = True
+                            continue
+                        lo = max(0, ln - 1 - citation_proximity_lines)
+                        hi = min(len(src_lines), ln + citation_proximity_lines)
+                        window = "\n".join(src_lines[lo:hi])
+                        if tbl in window:
+                            entry_has_table_near_any_citation = True
+                        else:
+                            errors.append(
+                                f"Table `{tbl}` not found within ±{citation_proximity_lines} lines of "
+                                f"cited line {fpath}:{ln}"
+                            )
+            if entry_has_dynamic_helper and not entry_has_table_near_any_citation:
+                errors.append(
+                    f"Dynamic SQL citation for `{tbl}` lacks a paired table-binding line containing "
+                    f"`{tbl}` within ±{citation_proximity_lines} lines: {ev}"
+                )
+
+    for req_tbl in _OVERRIDES_LATE_MATURING_DAILY_28_TABLES:
+        if req_tbl not in tables_spec:
+            errors.append(f"Required late-maturing table missing from overrides: {req_tbl}")
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "tables_checked": len(tables_spec),
+        "rewrite_caps_checked": {k: v[0] for k, v in sorted(rewrite_caps.items())},
     }
 
 
@@ -2174,6 +2499,15 @@ def verify_runtime_ddl_in_pg_ddl(repo_root: Path) -> dict[str, Any]:
     worker_objects = [o for o in objects if o["file"].startswith("worker/src/")]
     return {
         "all_present_in_pg_ddl": len(missing_from_pg) == 0 and len(objects) > 0,
+        "confidence": "verified_name_existence_only",
+        "confidence_label_zh": (
+            "【已證實（只比名稱，沒比欄位定義）】靜態掃描與 PG DDL 比對只檢查表名／索引名／欄位名是否存在，"
+            "沒比欄位定義、型別、預設值、約束或索引定義（完整定義比對由 S0-2 pg_catalog_diff 負責）。"
+        ),
+        "comparison_scope_note": (
+            "Name-existence check only (table/index/column names); does NOT compare column definitions, "
+            "types, defaults, constraints, or index expressions (covered by S0-2 pg_catalog_diff)."
+        ),
         "total_runtime_ddl_statements": len(objects),
         "worker_runtime_ddl_statements": len(worker_objects),
         "worker_create_objects": sum(1 for o in worker_objects if o["ddl_kind"].startswith("CREATE")),
@@ -2765,6 +3099,11 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
             "modal_runtime_learning_writes": modal_ver,
             "native_paper_host_learning_writes": {
                 "writes_learning_d1": not native_is_memory_sqlite,
+                "confidence": "verified_code_contract",
+                "confidence_label_zh": (
+                    "【已證實】實碼驗證 sealed native paper host 僅操作私有 sqlite3.connect(':memory:')，"
+                    "clean_env 清除所有 CF/GCP 憑證，且對來源表寫入必拋 native_paper_source_write_forbidden。"
+                ),
                 "conclusion": (
                     "Sealed native paper host never writes to production learning D1; "
                     "all SQL executes inside PrivatePaperStore sqlite3.connect(':memory:') "
@@ -2780,6 +3119,10 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
                 "is_read_only_on_learning": bool(atomic_select_guard and not atomic_has_learning_binding),
                 "binds_learning_db": atomic_has_learning_binding,
                 "escalation_to_sa_required": not (atomic_select_guard and not atomic_has_learning_binding),
+                "confidence": "verified_code_contract",
+                "confidence_label_zh": (
+                    "【已證實】atomicPopulationJobMain.ts 實碼未綁定 LEARNING_DB，僅綁定帶 SELECT-only guard 之 OPS_DB。"
+                ),
                 "conclusion": (
                     "Verified strictly read-only on learning: atomicPopulationJobMain.ts does NOT bind "
                     "LEARNING_DB at all, binds only CF_D1_OPS_DB_ID wrapped in a SELECT-only guard "
@@ -2796,6 +3139,11 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
             "node_runner_ops_d1_env": {
                 "has_ops_d1_env_in_deploy_and_node": bool(ops_env_in_deploy and ops_env_in_node),
                 "env_var_name": "CF_D1_OPS_DB_ID",
+                "confidence": "inferred_static_only",
+                "confidence_label_zh": (
+                    "【推論】靜態檢視 deploy_ml_controller.sh 與 3 支 node-runner 程式碼皆已注入並讀取 CF_D1_OPS_DB_ID；"
+                    "尚未讀回線上 Cloud Run Jobs 實際環境變數（開啟雙寫前由 M1-c 唯讀確認 3 支 node job 的 env 名稱）。"
+                ),
                 "conclusion": (
                     "CF_D1_OPS_DB_ID is already defined and injected into RUNTIME_ENV_VARS, REQUIRED_ENV_VARS, "
                     "and VERIFY_JOB_ENV_FILE for all Cloud Run Jobs (including screener-v2, s12-structure-batch, "
@@ -2819,6 +3167,11 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
                 "existing_client_path": "ml-controller/services/kv_client.py",
                 "existing_client_mode": "read_only",
                 "kv_env_vars_deployed": ["CF_API_TOKEN", "CF_ACCOUNT_ID", "CF_KV_NAMESPACE_ID"],
+                "confidence": "verified_code_contract",
+                "confidence_label_zh": (
+                    "【已證實】ml-controller/services/kv_client.py 實碼僅實作 HTTP GET（_get_remote/get/get_json），"
+                    "無任何 KV PUT/DELETE 寫入方法。"
+                ),
                 "conclusion": (
                     "No existing KV write client in ml-controller: services/kv_client.py is strictly read-only "
                     "(HTTP GET only: _get_remote, get, get_json). Per SPEC §3.6, controller/parent outbox write "
@@ -2830,7 +3183,14 @@ def build_verification_evidence(repo_root: Path, inventory: dict[str, Any] | Non
                     "deploy_ml_controller.sh:87,121,155,238 (CF_KV_NAMESPACE_ID and CF_ACCOUNT_ID are already deployed to Cloud Run runtime env)",
                 ],
             },
-            "multi_row_idless_inserts_s10_5": inv["multi_row_idless_inserts"],
+            "multi_row_idless_inserts_s10_5": {
+                "confidence": "inferred_static_only",
+                "confidence_label_zh": (
+                    "【推論】靜態掃描全庫靜態與動態 INSERT 顯示 0 筆 rowid_alias multi-row id-less INSERT"
+                    "（動態 backfill 皆明確帶入含 primaryKeys 之全部欄位）；屬靜態掃描結論，仰賴 S1-0 CI ratchet 持續把關。"
+                ),
+                **inv["multi_row_idless_inserts"],
+            },
         },
     }
 
@@ -2900,6 +3260,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"Runtime DDL missing from PG DDL: {m['file']}:{m['line']} {m['ddl_kind']} {m['object_name']}"
                 )
 
+        ov_res = validate_catchup_keyrange_overrides(repo_root)
+        all_errors.extend(ov_res.get("errors", []))
+
         if all_errors:
             for err in all_errors:
                 print(f"FAIL: {err}", file=sys.stderr)
@@ -2909,7 +3272,8 @@ def main(argv: list[str] | None = None) -> int:
             f"dynamic={inv_res['live_dynamic_count']}, "
             f"pg_mirror_pg_sql={inv_res.get('live_pg_mirror_pg_side_sql_count', 0)}, "
             f"forbidden_exec_dump=0, pg_mirror_learning_d1_writes=0, "
-            f"evidence_verified=7/7, d1_migrations={mig_res['d1_migration_count']}, "
+            f"evidence_verified=7/7, overrides_tables={ov_res.get('tables_checked', 0)}, "
+            f"d1_migrations={mig_res['d1_migration_count']}, "
             f"runtime_ddl={ddl_res['total_runtime_ddl_statements']})"
         )
     return 0

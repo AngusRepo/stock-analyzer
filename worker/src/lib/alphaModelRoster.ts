@@ -6,7 +6,7 @@ export const TIMEXER_ALPHA_MODELS = LEGACY_ALPHA_MODELS.map(name => name === 'DL
  *  slot order (R33_SLOT_ORDER). */
 export const R33_CHALLENGER_ALPHA_MODELS = [
   'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
-  'TabM_MKT9', 'ExtraTrees_MKT18', 'LightGBM_NOETF',
+  'TabM_MKT9', 'ExtraTrees_MKT18', 'ExtraTrees_MKT16O', 'ExtraTrees_MKT18O', 'LightGBM_NOETF',
   'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
 ]
 /** Families with no slot in the eight-model orders (alpha_model_roster.R33_FAMILY_ADDITIONS, Wei 2026-12-06 & Card #713). */

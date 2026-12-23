@@ -48,7 +48,8 @@ NEURALFORECAST_MODELS = ("PatchTST", "iTransformer")
 # family, arm) in slot order (base family in TIMEXER slot order, then arm). Name = market_conditioner.oof_alias(model, arm).
 R33_CHALLENGER_BASE = {"LightGBM_MKT0": ("LightGBM", "mkt0"), "ExtraTrees_MKT0": ("ExtraTrees", "mkt0"),
                        "ExtraTrees_MKT9": ("ExtraTrees", "mkt9"), "ExtraTrees_MKT16": ("ExtraTrees", "mkt16"),
-                       "TabM_MKT9": ("TabM", "mkt9"), "ExtraTrees_MKT18": ("ExtraTrees", "mkt18")}
+                       "TabM_MKT9": ("TabM", "mkt9"), "ExtraTrees_MKT18": ("ExtraTrees", "mkt18"),
+                       "ExtraTrees_MKT16O": ("ExtraTrees", "mkt16o"), "ExtraTrees_MKT18O": ("ExtraTrees", "mkt18o")}
 R33_MARKET_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
 # Data-variant challengers (ml-service app/variant_challengers.py): the base family's own payload with a
 # transform or transform chain (pool + market block + RG + target horizon/resid3), alias -> (base family, variant).
@@ -67,6 +68,7 @@ R33_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
 R33_CHALLENGER_SLOTS = {
     "lgbm_mkt0": "LightGBM_MKT0", "et_mkt0": "ExtraTrees_MKT0", "et_mkt9": "ExtraTrees_MKT9",
     "et_mkt16": "ExtraTrees_MKT16", "tabm_mkt9": "TabM_MKT9", "et_mkt18": "ExtraTrees_MKT18",
+    "et_mkt16o": "ExtraTrees_MKT16O", "et_mkt18o": "ExtraTrees_MKT18O",
     "lgbm_noetf": "LightGBM_NOETF",
     "lgbm_notech": "LightGBM_NOTECH", "lgbm_chipfund": "LightGBM_CHIPFUND",
     "lgbm_h20": "LightGBM_H20", "master_resid3": "MASTER_RESID3",

@@ -37,7 +37,7 @@ def test_the_aliases_are_the_explicit_allow_list():
     # Wei 2026-12-06: an explicit allow-list (never family x arm); LightGBM_NOETF a data variant.
     market = roster.R33_MARKET_CHALLENGER_MODELS
     assert market == ("LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
-                      "ExtraTrees_MKT18")
+                      "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O")
     assert all(roster.R33_CHALLENGER_BASE[a] == (a.split("_")[0], a.split("_")[1].lower()) for a in market)
     assert roster.R33_VARIANT_CHALLENGER_BASE == {
         "LightGBM_NOETF": ("LightGBM", "noetf"),

@@ -27,7 +27,7 @@ ALIAS = "LightGBM_NOETF"
 
 
 def test_roster_allow_list_adds_exactly_the_two_aliases():
-    assert R33_CHALLENGER_MODELS[5:7] == ("ExtraTrees_MKT18", ALIAS)
+    assert R33_CHALLENGER_MODELS[5:9] == ("ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O", ALIAS)
     assert R33_CHALLENGER_BASE["ExtraTrees_MKT18"] == ("ExtraTrees", "mkt18")
     assert R33_VARIANT_CHALLENGER_BASE == {
         ALIAS: ("LightGBM", "noetf"),

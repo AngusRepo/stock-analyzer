@@ -31,6 +31,8 @@ MODEL_FAMILY_BY_NAME.update({f"{family}_MKT{arm}": MODEL_FAMILY_BY_NAME[family]
 # Wei 2026-12-06 & 2026-12-15 (Card #713-D4): market & data-variant challengers (alpha_model_roster allow-list).
 MODEL_FAMILY_BY_NAME.update(
     ExtraTrees_MKT18=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+    ExtraTrees_MKT16O=MODEL_FAMILY_BY_NAME["ExtraTrees"],
+    ExtraTrees_MKT18O=MODEL_FAMILY_BY_NAME["ExtraTrees"],
     LightGBM_NOETF=MODEL_FAMILY_BY_NAME["LightGBM"],
     LightGBM_NOTECH=MODEL_FAMILY_BY_NAME["LightGBM"],
     LightGBM_CHIPFUND=MODEL_FAMILY_BY_NAME["LightGBM"],

@@ -403,7 +403,9 @@ def _r33_family_addition_profiles() -> dict:
 # profile plus its arm. Feature counts are data/feature_registry/market_conditioner_contract_v1.json
 # arms[*].feature_count (a test pins the two equal).
 MARKET_CONDITIONER_RELEASE_MODE = "market_conditioner_ablation_v1"
-MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {"mkt0": 129, "mkt9": 138, "mkt16": 145, "mkt18": 147}
+MARKET_CONDITIONER_ARM_FEATURE_COUNTS = {
+    "mkt0": 129, "mkt9": 138, "mkt16": 145, "mkt18": 147, "mkt16o": 145, "mkt18o": 147,
+}
 # Data-variant challengers (ml-service app/variant_challengers.py): variant -> canonical transform key or chain.
 VARIANT_DATA_TRANSFORMS = {
     "noetf": "exclude_etf",

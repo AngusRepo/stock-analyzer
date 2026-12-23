@@ -34,9 +34,21 @@ TREE_RELEASE_FUNCTION = "train_tree_market_challenger_release"
 TABM_RELEASE_FUNCTION = "train_tabm_market_challenger_release"
 RELEASE_FUNCTIONS = {"LightGBM": TREE_RELEASE_FUNCTION, "ExtraTrees": TREE_RELEASE_FUNCTION,
                      "TabM": TABM_RELEASE_FUNCTION}
+# Wei 2026-12-20 AQ2: MASTER and MASTER_RESID3 condition on the full prep [signal_date_min, signal_date_max]
+# (master_training.py extracts mkt16 before row_mask, matching TabM). N13 precheck evaluates both directly
+# over the full prep range instead of proxying ExtraTrees_MKT16's shorter [start, through] range.
+MASTER_PRECHECK_ALIASES: tuple[str, ...] = ("MASTER", "MASTER_RESID3")
+MKT16_EARLY_REPORT_SCHEMA = "r33-mkt16-coverage-early-report-v1"
 # The captures a sealed prep binds and the block builders read (canonical_adjusted_prep manifest,
 # oof_forward_prep_v2 immutable receipt).
 CAPTURE_KEYS = ("price_capture", "institutional_capture", "global_capture")
+
+
+def _precheck_family_and_arm(alias: str) -> tuple[str, str]:
+    """(base family, arm) for N13 block precheck (includes MASTER / MASTER_RESID3 full-prep mkt16)."""
+    if alias in MASTER_PRECHECK_ALIASES:
+        return "MASTER", "mkt16"
+    return challenger_base(alias)
 
 
 def challenger_base(alias: str) -> tuple[str, str]:
@@ -409,7 +421,7 @@ def precheck_from_blocks(blocks, prep_manifest: dict, *, through: str, sessions,
     results: dict[str, str | None] = {}
     for alias in aliases:
         try:
-            family, arm = challenger_base(alias)
+            family, arm = _precheck_family_and_arm(alias)
         except ValueError:
             results[alias] = _precheck_reason("market_challenger_precheck_not_servable")
             continue
@@ -428,7 +440,7 @@ def precheck_from_blocks(blocks, prep_manifest: dict, *, through: str, sessions,
             detail = sessions if isinstance(sessions, str) else ""
             results[alias] = _precheck_reason("market_challenger_precheck_sessions_unreadable", detail)
             continue
-        last = end if family == "TabM" else through
+        last = end if family in ("TabM", "MASTER") else through
         expected = prep_dates if last == end else 0
         results[alias] = None
         for name in needed:
@@ -439,6 +451,64 @@ def precheck_from_blocks(blocks, prep_manifest: dict, *, through: str, sessions,
                 results[alias] = _precheck_reason(code, f"{name}:{detail}")
                 break
     return results
+
+
+def build_mkt16_coverage_early_report(blocks, prep_manifest: dict, *, sessions) -> dict:
+    """Wei 2026-12-20 AQ2: pre-trigger mkt16 full-prep coverage report for MASTER / MASTER_RESID3.
+
+    Evaluates every mkt16 block across [signal_date_min, signal_date_max] (the exact range MASTER
+    extracts in master_training.py) so operators see upfront before the January trigger whether
+    MASTER will fail closed at full-fit.
+    """
+    prep = prep_manifest if isinstance(prep_manifest, dict) else {}
+    start = str(prep.get("signal_date_min") or "")[:10]
+    end = str(prep.get("signal_date_max") or "")[:10]
+    try:
+        prep_dates = int(prep.get("dates"))
+    except (TypeError, ValueError):
+        prep_dates = 0
+    # Through=end checks the exact [signal_date_min, signal_date_max] window used by MASTER.
+    precheck = precheck_from_blocks(blocks, prep, through=end, sessions=sessions, aliases=list(MASTER_PRECHECK_ALIASES))
+    session_list = [str(day)[:10] for day in sessions] if isinstance(sessions, (list, tuple)) else []
+    block_details: dict[str, dict] = {}
+    for name in sorted(arm_blocks("mkt16")):
+        blk = (blocks or {}).get(name) if isinstance(blocks, dict) else None
+        reason = None
+        covered = 0
+        missing_sample: list[str] = []
+        missing_count = 0
+        if not isinstance(blk, dict) or blk.get("error"):
+            reason = str((blk or {}).get("error") or "block_missing")
+        else:
+            vals = blk.get("values") if isinstance(blk.get("values"), dict) else {}
+            days = sorted(str(d)[:10] for d, row in vals.items() if row is not None and start <= str(d)[:10] <= end)
+            covered = len(days)
+            if session_list and start and end:
+                held = set(days)
+                missing = [d for d in session_list if start <= d <= end and d not in held]
+                missing_count = len(missing)
+                missing_sample = missing[:5]
+            reason = _block_dates_reason(blk, start=start, through=end, expected_dates=prep_dates, sessions=session_list) if (start and end and prep_dates > 0 and session_list) else "range_or_sessions_missing"
+        block_details[name] = {
+            "ok": reason is None,
+            "reason": reason,
+            "covered_dates": covered,
+            "missing_sessions_count": missing_count,
+            "missing_sessions_sample": missing_sample,
+        }
+    master_reason = precheck.get("MASTER")
+    master_resid3_reason = precheck.get("MASTER_RESID3")
+    return {
+        "schema_version": MKT16_EARLY_REPORT_SCHEMA,
+        "prep_manifest_checksum": str(prep.get("manifest_checksum") or "") or None,
+        "signal_date_min": start or None,
+        "signal_date_max": end or None,
+        "expected_dates": prep_dates,
+        "master_would_fail_closed": master_reason is not None,
+        "master_reason": master_reason,
+        "master_resid3_reason": master_resid3_reason,
+        "blocks": block_details,
+    }
 
 
 class PrecheckUnavailable(RuntimeError):
@@ -512,7 +582,7 @@ def _precheck_blocks(bucket, prep: dict, aliases, builders) -> dict:
     needed = set()
     for alias in aliases:
         try:
-            needed.update(arm_blocks(challenger_base(alias)[1]))
+            needed.update(arm_blocks(_precheck_family_and_arm(alias)[1]))
         except ValueError:
             continue  # not servable: its own reason code
     blocks = {}
@@ -566,3 +636,18 @@ def market_challenger_block_precheck(bucket, dataset_snapshot: dict | None, *, t
         sessions = fault  # fails only the arms that need a block
     return {**receipt, "results": precheck_from_blocks(blocks, prep, through=through, sessions=sessions,
                                                        aliases=aliases)}
+
+
+def master_mkt16_coverage_early_report(bucket, dataset_snapshot: dict | None, *, block_builders=None,
+                                       sessions_fn=None) -> dict:
+    """Read-only GCS entrypoint for the Wei 2026-12-20 AQ2 pre-trigger MASTER mkt16 coverage report."""
+    prep = release_prep_manifest(bucket, dataset_snapshot)
+    blocks = _precheck_blocks(bucket, prep, MASTER_PRECHECK_ALIASES, block_builders or mc.BLOCK_BUILDERS)
+    try:
+        sessions = (sessions_fn or capture_sessions)(bucket, prep)
+    except Exception as exc:  # noqa: BLE001
+        fault = _data_fault(exc, _bucket_name(bucket))
+        if fault is None:
+            raise PrecheckUnavailable(f"market_challenger_precheck_sessions_read_failed:{type(exc).__name__}") from exc
+        sessions = fault
+    return build_mkt16_coverage_early_report(blocks, prep, sessions=sessions)

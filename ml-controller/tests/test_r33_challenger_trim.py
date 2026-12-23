@@ -138,7 +138,8 @@ def test_a_new_selection_on_a_seven_family_manifest_names_its_own_families_and_t
     _, seen = _patch_lifecycle(monkeypatch, manifest=_december_manifest(), checks_status="fail")
     _run(Bucket())
     assert tuple(seen["selection_kwargs"]["candidates"]) == (*SEVEN, *roster.R33_CHALLENGER_MODELS)
-    assert seen["precheck_payloads"][0]["aliases"] == list(roster.R33_MARKET_CHALLENGER_MODELS)
+    from services import r33_monthly_lifecycle as life
+    assert seen["precheck_payloads"][0]["aliases"] == [*roster.R33_MARKET_CHALLENGER_MODELS, *life.MASTER_PRECHECK_ALIASES]
 
 
 def test_an_unknown_cohort_model_set_still_fails_the_lifecycle(monkeypatch):

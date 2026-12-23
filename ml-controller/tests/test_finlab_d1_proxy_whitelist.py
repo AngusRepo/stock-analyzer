@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import importlib.util
+import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -521,3 +524,402 @@ def test_batch_endpoint_rejects_reads_pragma_and_mixed_bad_statement(monkeypatch
     )
     assert resp.status_code == 400
     assert calls == []
+
+
+_SQL_LEADING_VERB_RE = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|REPLACE|PRAGMA|WITH)\b", re.I)
+_SQL_ANY_PATTERN_RE = re.compile(
+    r"\b(SELECT\s+.+\s+FROM|INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|REPLACE\s+INTO|PRAGMA\s+table_info)\b",
+    re.I | re.S,
+)
+
+# Files listed in ml-controller/routers/finlab.py's whitelist provenance comment.
+_PROXY_TOOL_FILES: tuple[str, ...] = (
+    "tools/finlab_v4_remote_backfill.py",
+    "tools/finlab_revenue_monthly_release.py",
+    "tools/finlab_macro_context_snapshot.py",
+    "tools/finlab_canonical_apply_d1.py",
+    "tools/canonical_adj_repair.py",
+    "ml-controller/services/finlab_canonical_materializer.py",
+)
+
+# Domain routing for static SQL constants built inside helper functions (outside direct
+# ops_d1_*/market_d1_* or explicit domain="..." call sites).
+_INDIRECT_STATIC_SQL_DOMAINS: dict[tuple[str, str], str] = {
+    ("tools/finlab_v4_remote_backfill.py", "d1_counts"): "market",
+    ("tools/finlab_v4_remote_backfill.py", "insert_source_key_report"): "ops",
+    ("tools/finlab_v4_remote_backfill.py", "insert_finlab_trading_restrictions"): "market",
+    ("tools/finlab_v4_remote_backfill.py", "insert_finlab_cnyes_evidence"): "market",
+    ("tools/finlab_v4_remote_backfill.py", "plan_adjusted_rebase_repair"): "market",
+    ("tools/finlab_v4_remote_backfill.py", "load_regime_context_released_floors"): "market",
+    ("tools/finlab_v4_remote_backfill.py", "materialize_canonical_to_d1"): "ops",
+    ("tools/finlab_revenue_monthly_release.py", "<module>"): "market",
+    ("tools/finlab_macro_context_snapshot.py", "build_d1_upsert_statements"): "market",
+    ("tools/canonical_adj_repair.py", "plan_repair"): "market",
+    ("ml-controller/services/finlab_canonical_materializer.py", "_taxonomy_stale_row_cleanup_statements"): "market",
+    ("ml-controller/services/finlab_canonical_materializer.py", "_taxonomy_owner_snapshot_cleanup_statements"): "market",
+    ("ml-controller/services/finlab_canonical_materializer.py", "taxonomy_prune_guard_receipt_query"): "market",
+    ("ml-controller/services/finlab_canonical_materializer.py", "taxonomy_prune_skip_log_statements"): "ops",
+    ("ml-controller/services/finlab_canonical_materializer.py", "build_d1_upsert_statements"): "ops",
+    ("ml-controller/services/finlab_canonical_materializer.py", "build_adjusted_rebase_repair"): "market",
+}
+
+# Explicit inventory of f-string SQL templates that cannot be parsed purely statically.
+# Key: (rel_path, enclosing_function, stable_template_fingerprint) -> reason + runtime test coverage.
+_DYNAMIC_FSTRING_SQL_INVENTORY: dict[tuple[str, str, str], str] = {
+    (
+        "tools/finlab_v4_remote_backfill.py",
+        "read_ready_source_key_artifacts",
+        "FROM source_key_report ... field IN ({placeholders})",
+    ): "Dynamic IN placeholder count from requested field list; ops.read source_key_report covered by live capture in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/finlab_v4_remote_backfill.py",
+        "canonical_lineage_storage",
+        "(SELECT lineage_id FROM {table} LIMIT 0)",
+    ): "Dynamic subquery list assembled across canonical_lineage_runs + LINEAGE_REF_TABLES; market.read covered by live capture in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/finlab_v4_remote_backfill.py",
+        "plan_adjusted_rebase_repair",
+        "FROM canonical_market_daily ... date IN ({chunk})",
+    ): "Dynamic IN placeholder count for anchor_dates chunk; market.read canonical_market_daily covered by explicit template in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/finlab_v4_remote_backfill.py",
+        "plan_adjusted_rebase_repair",
+        "FROM canonical_market_daily ... stock_id IN ({chunk})",
+    ): "Dynamic IN placeholder count for kbreak selected_symbols chunk; market.read canonical_market_daily covered by explicit template in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/finlab_v4_remote_backfill.py",
+        "plan_adjusted_rebase_repair",
+        "FROM stocks WHERE symbol IN ({chunk})",
+    ): "Dynamic IN placeholder count for core stock identity chunk; core.read stocks covered by explicit template in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/finlab_canonical_apply_d1.py",
+        "_current_listing",
+        "FROM stocks WHERE symbol IN ({placeholders})",
+    ): "Dynamic IN placeholder count for scoped security_master symbols; core.read stocks covered by explicit template in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "tools/canonical_adj_repair.py",
+        "main",
+        "FROM stocks WHERE symbol IN ({chunk})",
+    ): "Dynamic IN placeholder count for core stock identity chunk; core.read stocks covered by explicit template in test_every_real_finlab_backfill_sql_query_and_dml_passes_whitelist.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_upsert_statement",
+        "SELECT {select_sql} FROM json_each(?) WHERE 1",
+    ): "Dynamic json_extract projection list for multi-row upsert values_clause; runtime statements validated via build_d1_upsert_statements/build_market_domain_insert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_upsert_statement",
+        "INSERT INTO {table} ({column_sql}) {values_clause} ON CONFLICT({conflict_sql}) {conflict_action}",
+    ): "Dynamic table/column/conflict upsert builder; all concrete tables validated via build_d1_upsert_statements/build_market_domain_insert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_taxonomy_prune_guard_baseline_statements",
+        "INSERT INTO source_quality_metrics ... FROM finlab_taxonomy_tags ... LEFT JOIN source_quality_metrics",
+    ): "Dynamic json_extract helper expressions interpolated into SQL; market.dml source_quality_metrics + market.read finlab_taxonomy_tags/source_quality_metrics validated via build_d1_upsert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_taxonomy_owner_snapshot_cleanup_statements",
+        "(SELECT COUNT(*) FROM finlab_taxonomy_tags ... {current}=?)",
+    ): "Dynamic subquery fragment interpolated into retained_rows UPDATE; market.read finlab_taxonomy_tags validated via build_d1_upsert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_taxonomy_owner_snapshot_cleanup_statements",
+        "UPDATE source_quality_metrics SET metrics_json=json_set(..., {retained}, {total}) {pending}",
+    ): "Dynamic subquery/WHERE fragments interpolated into UPDATE; market.dml source_quality_metrics + market.read finlab_taxonomy_tags validated via build_d1_upsert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_taxonomy_owner_snapshot_cleanup_statements",
+        "UPDATE source_quality_metrics SET freshness_status=CASE WHEN {applied} ... {pending}",
+    ): "Dynamic json_extract CASE expressions and WHERE fragment interpolated into UPDATE; market.dml source_quality_metrics validated via build_d1_upsert_statements.",
+    (
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "_taxonomy_owner_snapshot_cleanup_statements",
+        "DELETE FROM finlab_taxonomy_tags ... EXISTS (SELECT 1 FROM source_quality_metrics {_TAXONOMY_RECEIPT_KEY} ...)",
+    ): "Dynamic json_extract filter and receipt WHERE fragment interpolated into DELETE; market.dml finlab_taxonomy_tags + market.read source_quality_metrics validated via build_d1_upsert_statements.",
+}
+
+
+def _ast_parent_map(tree: ast.AST) -> dict[int, ast.AST]:
+    return {id(child): parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+
+def _enclosing_function(node: ast.AST, parent_map: dict[int, ast.AST]) -> str:
+    cur = node
+    while id(cur) in parent_map:
+        cur = parent_map[id(cur)]
+        if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return cur.name
+    return "<module>"
+
+
+def _direct_call_domain(node: ast.AST, parent_map: dict[int, ast.AST]) -> str | None:
+    cur = node
+    while id(cur) in parent_map:
+        cur = parent_map[id(cur)]
+        if isinstance(cur, ast.Call):
+            func_name = ast.unparse(cur.func)
+            leaf_name = func_name.rsplit(".", 1)[-1]
+            if leaf_name in {"ops_d1_query", "ops_d1_exec", "ops_d1_batch_execute"}:
+                return "ops"
+            if leaf_name in {"market_d1_query", "market_d1_exec", "market_d1_batch_execute"}:
+                return "market"
+            for kw in cur.keywords:
+                if kw.arg == "domain" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    return kw.value.value.strip().lower()
+            if leaf_name in {"d1_query", "d1_exec", "d1_batch_execute", "query"}:
+                return None
+    return None
+
+
+def _render_fstring_preview(node: ast.JoinedStr) -> str:
+    parts: list[str] = []
+    for part in node.values:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            parts.append(part.value)
+        elif isinstance(part, ast.FormattedValue):
+            parts.append("{" + ast.unparse(part.value) + "}")
+    return " ".join("".join(parts).split())
+
+
+def _classify_fstring_fingerprint(rel_path: str, func_name: str, preview: str) -> str:
+    if "FROM source_key_report" in preview and "field IN (" in preview:
+        return "FROM source_key_report ... field IN ({placeholders})"
+    if "SELECT lineage_id FROM {table} LIMIT 0" in preview:
+        return "(SELECT lineage_id FROM {table} LIMIT 0)"
+    if "FROM canonical_market_daily" in preview and "date IN (" in preview:
+        return "FROM canonical_market_daily ... date IN ({chunk})"
+    if "FROM canonical_market_daily" in preview and "stock_id IN (" in preview:
+        return "FROM canonical_market_daily ... stock_id IN ({chunk})"
+    if "FROM stocks WHERE symbol IN ({placeholders})" in preview:
+        return "FROM stocks WHERE symbol IN ({placeholders})"
+    if "FROM stocks WHERE symbol IN (" in preview:
+        return "FROM stocks WHERE symbol IN ({chunk})"
+    if "FROM json_each(?) WHERE 1" in preview:
+        return "SELECT {select_sql} FROM json_each(?) WHERE 1"
+    if "INSERT INTO {table} ({column_sql})" in preview:
+        return "INSERT INTO {table} ({column_sql}) {values_clause} ON CONFLICT({conflict_sql}) {conflict_action}"
+    if "INSERT INTO source_quality_metrics" in preview and "FROM finlab_taxonomy_tags" in preview:
+        return "INSERT INTO source_quality_metrics ... FROM finlab_taxonomy_tags ... LEFT JOIN source_quality_metrics"
+    if preview.startswith("(SELECT COUNT(*) FROM finlab_taxonomy_tags") and "{current}=?" in preview:
+        return "(SELECT COUNT(*) FROM finlab_taxonomy_tags ... {current}=?)"
+    if "UPDATE source_quality_metrics SET metrics_json=json_set" in preview and "{retained}" in preview:
+        return "UPDATE source_quality_metrics SET metrics_json=json_set(..., {retained}, {total}) {pending}"
+    if "UPDATE source_quality_metrics SET freshness_status=CASE WHEN {applied}" in preview:
+        return "UPDATE source_quality_metrics SET freshness_status=CASE WHEN {applied} ... {pending}"
+    if "DELETE FROM finlab_taxonomy_tags" in preview and "{_TAXONOMY_RECEIPT_KEY}" in preview:
+        return "DELETE FROM finlab_taxonomy_tags ... EXISTS (SELECT 1 FROM source_quality_metrics {_TAXONOMY_RECEIPT_KEY} ...)"
+    return f"UNCLASSIFIED({rel_path}:{func_name}:{preview[:100]})"
+
+
+def test_rebase_repairs_sql_constants_from_backfill_ast_pass_ops_whitelist() -> None:
+    """SPEC #911 §3.2: AST-extract every canonical_adjusted_rebase_repairs_v1 SQL constant and validate on ops."""
+    backfill_path = REPO_ROOT / "tools" / "finlab_v4_remote_backfill.py"
+    tree = ast.parse(backfill_path.read_text(encoding="utf-8-sig"), filename=str(backfill_path))
+    joined_children = {
+        id(value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.JoinedStr)
+        for value in node.values
+    }
+
+    extracted: list[tuple[int, str]] = []
+    for node in sorted(ast.walk(tree), key=lambda item: getattr(item, "lineno", 0)):
+        if (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and id(node) not in joined_children
+            and "canonical_adjusted_rebase_repairs_v1" in node.value
+            and _SQL_LEADING_VERB_RE.match(node.value)
+        ):
+            extracted.append((node.lineno, node.value))
+
+    assert len(extracted) >= 6, f"Expected >=6 rebase repair SQL constants, found {len(extracted)}"
+
+    read_count = 0
+    dml_count = 0
+    for lineno, sql in extracted:
+        match = _SQL_LEADING_VERB_RE.match(sql)
+        assert match is not None
+        leading = match.group(1).upper()
+        is_read = leading in finlab.D1_PROXY_ALLOWED_READ
+        verb = finlab._validate_d1_proxy_sql(
+            sql,
+            domain="ops",
+            allow_read=is_read,
+            allow_dml=not is_read,
+        )
+        if is_read:
+            read_count += 1
+            assert verb in finlab.D1_PROXY_ALLOWED_READ, f"L{lineno}: unexpected read verb {verb}"
+        else:
+            dml_count += 1
+            assert verb in finlab.D1_PROXY_ALLOWED_DML, f"L{lineno}: unexpected dml verb {verb}"
+
+        # Table must remain isolated to ops (never opened on core or market).
+        for other_domain in ("core", "market"):
+            with pytest.raises(ValueError, match="not allowed"):
+                finlab._validate_d1_proxy_sql(
+                    sql,
+                    domain=other_domain,
+                    allow_read=is_read,
+                    allow_dml=not is_read,
+                )
+
+    assert read_count >= 1, "Expected at least 1 SELECT constant on canonical_adjusted_rebase_repairs_v1"
+    assert dml_count >= 5, f"Expected at least 5 DML constants on canonical_adjusted_rebase_repairs_v1, got {dml_count}"
+
+
+def test_static_sql_tables_across_proxy_tools_match_domain_whitelist() -> None:
+    """SPEC #911 §3.3: scan all tools cited in finlab.py provenance comment against domain whitelist."""
+    # Keep _PROXY_TOOL_FILES synchronized with finlab.py's provenance comment.
+    finlab_src = (REPO_ROOT / "ml-controller" / "routers" / "finlab.py").read_text(encoding="utf-8-sig")
+    comment_match = re.search(
+        r"((?:^\s*#.*\n)+)(?=\s*D1_PROXY_DOMAIN_TABLE_WHITELIST\b)",
+        finlab_src,
+        re.MULTILINE,
+    )
+    assert comment_match is not None, "Could not locate provenance comment above D1_PROXY_DOMAIN_TABLE_WHITELIST"
+    comment_paths = set(re.findall(r"(?:tools|services)/[a-zA-Z0-9_]+\.py", comment_match.group(1)))
+    normalized_scanned = {
+        path.removeprefix("ml-controller/")
+        for path in _PROXY_TOOL_FILES
+    }
+    assert comment_paths == normalized_scanned, (
+        f"finlab.py whitelist provenance comment drifted from _PROXY_TOOL_FILES: "
+        f"comment={sorted(comment_paths)} scanned={sorted(normalized_scanned)}"
+    )
+
+    static_checked = 0
+    discovered_fstrings: set[tuple[str, str, str]] = set()
+    missing_tables: list[str] = []
+
+    for rel_path in _PROXY_TOOL_FILES:
+        abs_path = REPO_ROOT / rel_path
+        tree = ast.parse(abs_path.read_text(encoding="utf-8-sig"), filename=rel_path)
+        parent_map = _ast_parent_map(tree)
+        joined_children = {
+            id(value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.JoinedStr)
+            for value in node.values
+        }
+
+        for node in sorted(ast.walk(tree), key=lambda item: getattr(item, "lineno", 0)):
+            if isinstance(node, ast.JoinedStr):
+                preview = _render_fstring_preview(node)
+                if _SQL_ANY_PATTERN_RE.search(preview):
+                    func_name = _enclosing_function(node, parent_map)
+                    fingerprint = _classify_fstring_fingerprint(rel_path, func_name, preview)
+                    discovered_fstrings.add((rel_path, func_name, fingerprint))
+                continue
+
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in joined_children):
+                continue
+            raw_sql = node.value.strip()
+            candidate_sql = raw_sql[1:-1].strip() if raw_sql.startswith("(") and raw_sql.endswith(")") else raw_sql
+            if not _SQL_LEADING_VERB_RE.match(candidate_sql):
+                continue
+            try:
+                tokens = finlab._tokenize_d1_proxy_sql(candidate_sql)
+                verb, read_tables, write_tables = finlab._parse_d1_proxy_statement(
+                    tokens, frozenset(), allow_dml=True, allow_pragma=True,
+                )
+            except ValueError:
+                continue
+            if not (read_tables or write_tables):
+                continue
+
+            func_name = _enclosing_function(node, parent_map)
+            domain = _direct_call_domain(node, parent_map) or _INDIRECT_STATIC_SQL_DOMAINS.get((rel_path, func_name))
+            assert domain in finlab.D1_PROXY_ALLOWED_DOMAINS, (
+                f"Unmapped static SQL site {rel_path}:{node.lineno} in {func_name} "
+                f"(verb={verb}, read={sorted(read_tables)}, write={sorted(write_tables)})"
+            )
+
+            allow_read = verb in finlab.D1_PROXY_ALLOWED_READ
+            allow_dml = verb in finlab.D1_PROXY_ALLOWED_DML
+            try:
+                finlab._validate_d1_proxy_sql(
+                    candidate_sql,
+                    domain=domain,
+                    allow_read=allow_read,
+                    allow_dml=allow_dml,
+                )
+            except ValueError as exc:
+                missing_tables.append(f"{rel_path}:{node.lineno} ({func_name}, domain={domain}): {exc}")
+            static_checked += 1
+
+    assert static_checked >= 45, f"Expected >=45 static SQL statements across proxy tools, checked {static_checked}"
+    assert missing_tables == [], "Static SQL whitelist gaps detected:\n" + "\n".join(missing_tables)
+
+    expected_fstrings = set(_DYNAMIC_FSTRING_SQL_INVENTORY)
+    unlisted = sorted(discovered_fstrings - expected_fstrings)
+    stale = sorted(expected_fstrings - discovered_fstrings)
+    assert unlisted == [], f"Undocumented dynamic f-string SQL sites discovered: {unlisted}"
+    assert stale == [], f"Stale entries in _DYNAMIC_FSTRING_SQL_INVENTORY: {stale}"
+
+
+def test_load_open_rebase_events_through_real_d1_proxy_returns_empty_on_empty_table(monkeypatch) -> None:
+    """SPEC #911 §3.4: load_open_rebase_events runs through real FastAPI proxy validation against an empty ops table."""
+    backfill = _load_tool("tools/finlab_v4_remote_backfill.py", "finlab_v4_remote_backfill_rebase_proxy")
+
+    conn = sqlite3.connect(":memory:", check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    try:
+        migration_sql = (
+            REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0034_canonical_adjusted_rebase_repairs.sql"
+        ).read_text(encoding="utf-8-sig")
+        conn.executescript(migration_sql)
+
+        executed: list[tuple[str, str, list[Any]]] = []
+
+        class SqliteBackedProxyClient:
+            def __init__(self, domain: str) -> None:
+                self.domain = domain
+
+            def query(self, sql: str, params: list[Any], timeout: float = 120.0) -> list[dict[str, Any]]:
+                executed.append((self.domain, sql, list(params)))
+                cursor = conn.execute(sql, params)
+                return [dict(row) for row in cursor.fetchall()]
+
+            def execute(self, sql: str, params: list[Any], timeout: float = 120.0) -> dict[str, Any]:
+                raise AssertionError(f"Unexpected DML execution on read test: {sql}")
+
+            def batch_execute(self, statements: list[tuple[str, list[Any]]], timeout: float = 120.0, chunk_size: int = 250):
+                raise AssertionError("Unexpected batch_execute on read test")
+
+        monkeypatch.setattr(finlab, "_d1_proxy_client", lambda domain: SqliteBackedProxyClient(domain))
+        monkeypatch.setattr(finlab, "_D1_PROXY_LOCK", asyncio.Lock())
+        app = FastAPI()
+        app.include_router(finlab.router)
+        client = TestClient(app)
+
+        monkeypatch.setenv("FINLAB_CONTROLLER_D1_QUERY_URL", "http://testserver/finlab/backfill/d1/query")
+        monkeypatch.setenv("FINLAB_CONTROLLER_TOKEN", "test-proxy-token")
+
+        def _post_through_real_proxy(
+            url: str,
+            body: dict[str, Any],
+            headers: dict[str, str],
+            *,
+            timeout: float = 120,
+            label: str = "",
+            retry_transient: bool = False,
+            error_limit: int = 800,
+        ) -> dict[str, Any]:
+            assert url.endswith("/finlab/backfill/d1/query")
+            assert headers.get("X-Controller-Token") == "test-proxy-token"
+            resp = client.post("/finlab/backfill/d1/query", json=body)
+            if resp.status_code >= 400:
+                raise RuntimeError(resp.text[:error_limit])
+            return resp.json()
+
+        monkeypatch.setattr(backfill, "d1_post_json", _post_through_real_proxy)
+
+        events = backfill.load_open_rebase_events(backfill.d1_query)
+        assert events == []
+        assert len(executed) == 1
+        assert executed[0][0] == "ops"
+        assert "canonical_adjusted_rebase_repairs_v1" in executed[0][1]
+    finally:
+        conn.close()

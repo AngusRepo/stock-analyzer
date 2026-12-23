@@ -86,6 +86,7 @@ D1_PROXY_DOMAIN_TABLE_WHITELIST: dict[str, dict[str, frozenset[str]]] = {
     "ops": {
         "read": frozenset({
             "source_key_report",
+            "canonical_adjusted_rebase_repairs_v1",
         }),
         "dml": frozenset({
             "finlab_backfill_runs",
@@ -97,6 +98,7 @@ D1_PROXY_DOMAIN_TABLE_WHITELIST: dict[str, dict[str, frozenset[str]]] = {
             "data_source_inventory",
             "finlab_materialization_manifest",
             "finlab_materialization_receipts_v1",
+            "canonical_adjusted_rebase_repairs_v1",
         }),
     },
 }

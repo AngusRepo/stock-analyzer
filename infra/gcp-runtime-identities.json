@@ -133,7 +133,8 @@
       "stockvision-shioaji-secret-key",
       "stockvision-shioaji-account-id",
       "stockvision-shioaji-person-id",
-      "stockvision-shioaji-proxy-service-token"
+      "stockvision-shioaji-proxy-service-token",
+      "stockvision-shioaji-proxy-health-read-token"
     ],
     "shioaji_research": [
       "stockvision-shioaji-api-key",

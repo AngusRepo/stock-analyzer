@@ -30,7 +30,7 @@ function makeEnv(overrides: Partial<MonitoringEnv> = {}, kvEntries: Record<strin
   return {
     KV: fakeKv(kvEntries),
     SHIOAJI_PROXY_URL: FAKE_PROXY_URL,
-    SHIOAJI_PROXY_SERVICE_TOKEN: FAKE_PROXY_TOKEN,
+    SHIOAJI_PROXY_HEALTH_TOKEN: FAKE_PROXY_TOKEN,
     ...overrides,
   } as MonitoringEnv
 }
@@ -97,16 +97,19 @@ function assertNoSecretsLeaked(payload: unknown, extraSecrets: string[] = []): v
 
 test('contract: shioaji-proxy /health fields match reader and secrets remain optional for deploy', () => {
   const proxyPy = readFileSync(new URL('../../../shioaji-proxy/main.py', import.meta.url), 'utf8')
-  for (const field of ['"connected":', '"quote_session_up":', '"process_poisoned":', '"simtrade_active_symbols":', '"orderbook_watch":', '"execution_ready":']) {
+  for (const field of ['"connected":', '"quote_session_up":', '"process_poisoned":', '"simtrade_active_symbols":', '"orderbook_watch":', '"execution_ready":', '"stop_breach_webhook":']) {
     assert.ok(proxyPy.includes(field), `shioaji-proxy/main.py missing ${field}`)
   }
+  assert.ok(proxyPy.includes('PROXY_HEALTH_READ_TOKEN'), 'shioaji-proxy/main.py must declare PROXY_HEALTH_READ_TOKEN')
+  assert.ok(!proxyPy.includes('os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", SERVICE_TOKEN)'), 'STOP_BREACH_WEBHOOK_TOKEN must not default to SERVICE_TOKEN')
   const toml = readFileSync(new URL('../../wrangler.monitoring.toml', import.meta.url), 'utf8')
   assert.match(toml, /SHIOAJI_PROXY_URL/)
-  assert.match(toml, /SHIOAJI_PROXY_SERVICE_TOKEN/)
+  assert.match(toml, /SHIOAJI_PROXY_HEALTH_TOKEN/)
+  assert.ok(!toml.includes('SHIOAJI_PROXY_SERVICE_TOKEN'), 'monitoring Worker must not hold write-capable SHIOAJI_PROXY_SERVICE_TOKEN')
   const deployScript = readFileSync(new URL('../../../scripts/deploy_monitoring_worker_with_provenance.mjs', import.meta.url), 'utf8')
   const required = /const REQUIRED_SECRETS = \[([^\]]+)\]/.exec(deployScript)?.[1] ?? ''
   assert.ok(!required.includes('SHIOAJI_PROXY_URL'), 'SHIOAJI_PROXY_URL must stay optional in deploy script')
-  assert.ok(!required.includes('SHIOAJI_PROXY_SERVICE_TOKEN'), 'SHIOAJI_PROXY_SERVICE_TOKEN must stay optional in deploy script')
+  assert.ok(!required.includes('SHIOAJI_PROXY_HEALTH_TOKEN'), 'SHIOAJI_PROXY_HEALTH_TOKEN must stay optional in deploy script')
   assert.deepEqual(Object.keys(TRADING_CHANNEL_ROUTES), ['/v1/trading/channel-health'])
   assert.equal(TRADING_CHANNEL_ROUTES['/v1/trading/channel-health'].ttl, STATE_TTL_S)
 })
@@ -299,23 +302,34 @@ test('unconfigured URL or token returns structured unconfigured status without c
   const noFetch = (async () => { called += 1; throw new Error('must not fetch') }) as typeof fetch
 
   const missingBoth = await tradingChannelHealthReport(
-    makeEnv({ SHIOAJI_PROXY_URL: undefined, SHIOAJI_PROXY_SERVICE_TOKEN: undefined }),
+    makeEnv({ SHIOAJI_PROXY_URL: undefined, SHIOAJI_PROXY_HEALTH_TOKEN: undefined }),
     MARKET_OPEN_MS,
     { fetch: noFetch },
   )
   assert.equal(called, 0)
   assert.equal(missingBoth.status, 'unconfigured')
-  assert.deepEqual(missingBoth.missing, ['SHIOAJI_PROXY_URL', 'SHIOAJI_PROXY_SERVICE_TOKEN'])
+  assert.deepEqual(missingBoth.missing, ['SHIOAJI_PROXY_URL', 'SHIOAJI_PROXY_HEALTH_TOKEN'])
   assert.ok(missingBoth.rows.every((r) => r.tone === 'idle' && r.value === '未設定'))
 
   const missingToken = await tradingChannelHealthReport(
-    makeEnv({ SHIOAJI_PROXY_SERVICE_TOKEN: '' }),
+    makeEnv({ SHIOAJI_PROXY_HEALTH_TOKEN: '' }),
     MARKET_OPEN_MS,
     { fetch: noFetch },
   )
   assert.equal(called, 0)
   assert.equal(missingToken.status, 'unconfigured')
-  assert.deepEqual(missingToken.missing, ['SHIOAJI_PROXY_SERVICE_TOKEN'])
+  assert.deepEqual(missingToken.missing, ['SHIOAJI_PROXY_HEALTH_TOKEN'])
+
+  // Legacy write-capable SHIOAJI_PROXY_SERVICE_TOKEN alone must NOT be accepted or leaked.
+  const legacyOnlyEnv = {
+    ...makeEnv({ SHIOAJI_PROXY_HEALTH_TOKEN: undefined }),
+    SHIOAJI_PROXY_SERVICE_TOKEN: 'legacy-write-token-must-be-ignored-12345',
+  } as MonitoringEnv
+  const legacyOnly = await tradingChannelHealthReport(legacyOnlyEnv, MARKET_OPEN_MS, { fetch: noFetch })
+  assert.equal(called, 0)
+  assert.equal(legacyOnly.status, 'unconfigured')
+  assert.deepEqual(legacyOnly.missing, ['SHIOAJI_PROXY_HEALTH_TOKEN'])
+  assertNoSecretsLeaked(legacyOnly, ['legacy-write-token-must-be-ignored-12345'])
 
   const badUrl = 'http://plain-http-secret.invalid:8080/secret-path'
   const invalidUrl = await tradingChannelHealthReport(

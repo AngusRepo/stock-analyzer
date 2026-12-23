@@ -26,8 +26,8 @@ export type MonitoringEnv = AuthEnv & {
   MONITORING_CONTROLLER_READ_TOKEN?: string
   /** Optional HTTPS origin of shioaji-proxy for /v1/trading/channel-health. Never returned. */
   SHIOAJI_PROXY_URL?: string
-  /** Optional bearer token for shioaji-proxy GET /health (header Authorization: Bearer). Never returned. */
-  SHIOAJI_PROXY_SERVICE_TOKEN?: string
+  /** Optional read-only bearer token for shioaji-proxy GET /health (matches proxy PROXY_HEALTH_READ_TOKEN). Never returned. */
+  SHIOAJI_PROXY_HEALTH_TOKEN?: string
   /** [version_metadata]: tag = the source SHA the deploy script tags the version with. */
   CF_VERSION_METADATA?: { id: string; tag?: string; timestamp: string }
 }

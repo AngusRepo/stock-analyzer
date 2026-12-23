@@ -16,8 +16,8 @@
  * 3. Hard 256 MiB cap (`NODE_SPOOL_MAX_BYTES`): exceeding stops spooling immediately
  *    and writes an ops D1 `table_dirty` (`error_class='budget'`, reason `spool_overflow`) marker.
  * 4. Node child never holds `PG_MIRROR_HMAC_KEY`, so node NEVER writes `kind='payload'`
- *    to ops outbox — only unsigned markers using canonical SPEC §3.6 `error_class` values
- *    (`inflight`, `budget`, `ddl_seen`, `unmirrored_context`).
+ *    to ops outbox — only unsigned markers using canonical SPEC §3.6 / 12/23 `error_class` values
+ *    (`inflight`, `budget`, `ddl_seen`, `unmirrored_context`, `d1_commit_unknown`).
  * 5. Spool-disabled markers are deduplicated once per job run to protect REST 429 quota (CR r1 S4).
  * 6. Logs emit ONLY counts, table counts, `flush_id`, `source`, `error_class`, `reason`,
  *    and byte counters — zero SQL text, zero bind parameters, zero credentials (S-F).
@@ -357,6 +357,29 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       await writeDirtyMarker(`unmirrored:${source}:${cleanMethod}`, effective, 'unmirrored_context', 0)
       logger.warn(
         `[pg_mirror] unmirrored_context source=${source} method=${cleanMethod} table_count=${effective.length}`,
+      )
+    },
+
+    async onD1CommitUnknown(tables): Promise<void> {
+      metrics.d1CommitUnknownCount += 1
+      const effective = intersectWithJobTables(tables)
+      const flushId = makeMarkerFlushId(`d1unknown:${source}`)
+      const res = await writeOpsOutboxRecord(
+        {
+          flushId,
+          source,
+          kind: 'table_dirty',
+          tables: effective,
+          entryCount: 1,
+          errorClass: 'd1_commit_unknown',
+          payload: null,
+        },
+        outboxOpts,
+      )
+      const persisted = res.persistedToOutbox || res.persistedToKv
+      logger.error(
+        `[pg_mirror] d1_commit_unknown flush_id=${flushId} source=${source} ` +
+        `error_class=d1_commit_unknown table_count=${effective.length} persisted=${persisted}`,
       )
     },
   }

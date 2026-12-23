@@ -5,6 +5,7 @@ import * as path from 'node:path'
 import test from 'node:test'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
+  classifyD1WriteErrorOutcome,
   classifyLearningSql,
   createAtomicReadOnlyDetectionD1,
   createEmptyLearningMirrorMetrics,
@@ -48,7 +49,7 @@ import {
 } from './pgMirrorSign'
 
 const CANONICAL_SPEC_ERROR_CLASS_RE =
-  /^(?:connect|timeout|http_\d{3}|pg_[A-Za-z0-9_]+|translate_unsupported|ddl_seen|budget|breaker_open|unmirrored_context|inflight|mac_mismatch|kv_lost)$/
+  /^(?:connect|timeout|http_\d{3}|pg_[A-Za-z0-9_]+|translate_unsupported|ddl_seen|budget|breaker_open|unmirrored_context|inflight|mac_mismatch|kv_lost|d1_commit_unknown)$/
 
 // ── Test doubles ─────────────────────────────────────────────────────────────
 
@@ -1572,4 +1573,442 @@ test('R1 (§11-10) & S-b: missing PG_MIRROR_HMAC_KEY or ML_CONTROLLER_URL writes
   assert.equal(urlRow.kind, 'payload')
   assert.equal(urlRow.error_class, 'unmirrored_context')
   assert.ok(urlLogs.some((l) => l.includes('reason=controller_url_missing')))
+})
+
+// ── 14. SPEC 12/23 appendix: D1 commit unknown (d1_commit_unknown) ───────────
+
+test('SPEC 12/23: classifyD1WriteErrorOutcome separates deterministic SQL/capacity rejections from unknown outcomes (ambiguous -> commit_unknown)', () => {
+  // Deterministic non-commit errors (SQL / schema / constraint / input / capacity full)
+  const deterministicCases: unknown[] = [
+    new Error('D1_ERROR: UNIQUE constraint failed: predictions.date, predictions.symbol: SQLITE_CONSTRAINT'),
+    new Error('D1_CONSTRAINT_FAILED: NOT NULL constraint failed: predictions.symbol'),
+    new Error('D1_ERROR: near "INSRT": syntax error: SQLITE_ERROR'),
+    new Error('D1_ERROR: no such table: missing_learning_tbl'),
+    new Error('D1_ERROR: table predictions has 3 columns but 2 values were supplied'),
+    new Error('D1_TYPE_ERROR: Type undefined not supported for value'),
+    new Error('D1_ERROR: too many SQL variables'),
+    new Error('D1_ERROR: database or disk is full: SQLITE_FULL'),
+    new Error('D1_STORAGE_LIMIT: exceeded maximum DB size (10 GB)'),
+    new Error('D1 REST HTTP 400: {"errors":[{"code":7500,"message":"UNIQUE constraint failed: predictions.id"}]}'),
+    new Error('D1 REST HTTP 400: {"errors":[{"code":7500,"message":"SQLITE_FULL: database or disk is full"}]}'),
+    Object.assign(new Error('D1_ERROR'), { cause: new Error('FOREIGN KEY constraint failed') }),
+  ]
+  for (const err of deterministicCases) {
+    assert.equal(
+      classifyD1WriteErrorOutcome(err),
+      'deterministic_rejected',
+      `Expected deterministic_rejected for: ${String(err)}`,
+    )
+  }
+
+  // Unknown-outcome errors (timeout / network / HTTP 5xx / unparseable / overload / ambiguous)
+  const unknownCases: unknown[] = [
+    Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }),
+    Object.assign(new Error('Request timed out'), { name: 'TimeoutError' }),
+    Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' }),
+    new TypeError('fetch failed'),
+    Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }),
+    new Error('D1_ERROR: Network connection lost.'),
+    new Error('D1 REST HTTP 500: {"errors":[{"code":7500,"message":"Internal error"}]}'),
+    new Error('D1 REST HTTP 502: Bad Gateway'),
+    new Error('D1 REST HTTP 503: Service Unavailable'),
+    new Error('D1 REST HTTP 504: Gateway Timeout'),
+    // HTTP 5xx ALWAYS wins even if body contains SQLITE_ERROR text
+    new Error('D1 REST HTTP 500: SQLITE_ERROR bogus error body'),
+    Object.assign(new Error('upstream failed'), { status: 503 }),
+    new SyntaxError('Unexpected token < in JSON at position 0'),
+    new Error('D1_ERROR: database is overloaded (7429)'),
+    new Error('D1_INTERNAL_ERROR: transient backend reset'),
+    Object.assign(new Error('D1_ERROR'), { cause: new Error('connection reset by peer') }),
+    // SPEC 12/23 rule #3: ambiguous / unrecognized error MUST default to commit_unknown
+    new Error('Unclassified opaque failure'),
+    null,
+    undefined,
+  ]
+  for (const err of unknownCases) {
+    assert.equal(
+      classifyD1WriteErrorOutcome(err),
+      'commit_unknown',
+      `Expected commit_unknown for: ${String(err)}`,
+    )
+  }
+})
+
+test('SPEC 12/23: unknown D1 write errors (timeout/network/5xx/unparseable/batch) write table_dirty d1_commit_unknown BEFORE rethrowing original error; deterministic & reads do not', async () => {
+  let nextError: Error | null = null
+  let nextBatchResultOverride: Array<{ success: boolean; error?: string }> | null = null
+  const timeline: string[] = []
+
+  const makeControllableLearningD1 = (): D1Database => {
+    const STMT_TAG = Symbol('ctrlStmt')
+    const exec = (op: string, sql: string) => {
+      timeline.push(`d1:${op}`)
+      if (nextError) {
+        const err = nextError
+        nextError = null
+        throw err
+      }
+      return { results: [], success: true, meta: { changes: 1, last_row_id: 1 } }
+    }
+    const makeStmt = (sql: string, params: unknown[] = []): any => ({
+      [STMT_TAG]: { sql, params },
+      bind(...v: unknown[]) { return makeStmt(sql, [...v]) },
+      async run() { return exec('run', sql) },
+      async all() { return exec('all', sql) },
+      async first() { return exec('first', sql) },
+      async raw() { exec('raw', sql); return [] },
+    })
+    return {
+      prepare(sql: string) { return makeStmt(sql) },
+      async batch(stmts: any[]) {
+        timeline.push('d1:batch')
+        if (nextError) {
+          const err = nextError
+          nextError = null
+          throw err
+        }
+        if (nextBatchResultOverride) {
+          const res = nextBatchResultOverride
+          nextBatchResultOverride = null
+          return res.map((r) => ({ results: [], success: r.success, meta: {}, error: r.error }))
+        }
+        return stmts.map(() => ({ results: [], success: true, meta: { changes: 1, last_row_id: 1 } }))
+      },
+    } as unknown as D1Database
+  }
+
+  const learningDb = makeControllableLearningD1()
+  const ops = createFakeOpsD1({ onEvent: (ev) => timeline.push(ev) })
+  const kv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }),
+  })
+  const metrics = createEmptyLearningMirrorMetrics()
+  const { logger, lines: logLines } = createCapturingLogger()
+
+  await withWorkerLearningMirror(
+    {
+      KV: kv.kv,
+      LEARNING_DB: learningDb,
+      OPS_DB: ops.db,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-d1-commit-unknown-32bytes',
+    },
+    null,
+    async (env) => {
+      const db = env.LEARNING_DB!
+
+      // 1. Timeout on .run() -> writes d1_commit_unknown marker BEFORE rethrowing EXACT original error
+      const timeoutErr = Object.assign(new Error('D1 query timed out'), { name: 'TimeoutError' })
+      nextError = timeoutErr
+      let caught: unknown = null
+      try {
+        await db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run()
+      } catch (e) {
+        caught = e
+        timeline.push('caller:caught_timeout')
+      }
+      assert.strictEqual(caught, timeoutErr, 'must rethrow exact original timeout error')
+      const markerIdx = timeline.indexOf('ops_outbox_insert:d1_commit_unknown:table_dirty')
+      const caughtIdx = timeline.indexOf('caller:caught_timeout')
+      assert.ok(markerIdx >= 0 && markerIdx < caughtIdx, 'table_dirty marker MUST be written BEFORE rethrowing')
+
+      // 2. Network error on .all() (UPSERT) -> writes d1_commit_unknown with ['predictions']
+      const netErr = new TypeError('fetch failed')
+      nextError = netErr
+      await assert.rejects(
+        () => db.prepare('INSERT INTO predictions (id) VALUES (?) ON CONFLICT(id) DO UPDATE SET id = excluded.id').bind(2).all(),
+        (e: unknown) => e === netErr,
+      )
+
+      // 3. HTTP 503 on .first() & SyntaxError on .raw()
+      const http503Err = new Error('D1 REST HTTP 503: Service Unavailable')
+      nextError = http503Err
+      await assert.rejects(
+        () => db.prepare('UPDATE strategy_decision_log SET score = ? WHERE id = ? RETURNING id').bind(0.8, 1).first(),
+        (e: unknown) => e === http503Err,
+      )
+      const parseErr = new SyntaxError('Unexpected token < in JSON at position 0')
+      nextError = parseErr
+      await assert.rejects(
+        () => db.prepare('DELETE FROM persona_opinions WHERE id = ?').bind(9).raw(),
+        (e: unknown) => e === parseErr,
+      )
+
+      // 4. Batch failing with 502 containing multiple writes -> marks all write tables dirty
+      const batch502Err = new Error('D1 REST HTTP 502: Bad Gateway')
+      nextError = batch502Err
+      await assert.rejects(
+        () => db.batch([
+          db.prepare('SELECT * FROM predictions WHERE id = ?').bind(1),
+          db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(3),
+          db.prepare('UPDATE strategy_decision_log SET score = ? WHERE id = ?').bind(0.5, 2),
+        ]),
+        (e: unknown) => e === batch502Err,
+      )
+
+      // 5. RestD1Database batch item returning { success: false, error: 'missing D1 batch result' } -> writes d1_commit_unknown
+      nextBatchResultOverride = [{ success: false, error: 'missing D1 batch result' }]
+      const batchRes = await db.batch([
+        db.prepare('INSERT INTO strategy_spec_registry (id) VALUES (?)').bind(11),
+      ])
+      assert.equal(batchRes[0].success, false)
+
+      // 6. Deterministic SQL errors & D1 capacity full MUST NOT write d1_commit_unknown
+      const rowsBeforeDeterministic = ops.outboxRows.size
+      const sqlConstraintErr = new Error('D1_ERROR: UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT')
+      nextError = sqlConstraintErr
+      await assert.rejects(
+        () => db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run(),
+        (e: unknown) => e === sqlConstraintErr,
+      )
+      const diskFullErr = new Error('D1_ERROR: database or disk is full: SQLITE_FULL')
+      nextError = diskFullErr
+      await assert.rejects(
+        () => db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run(),
+        (e: unknown) => e === diskFullErr,
+      )
+      const storageLimitErr = new Error('D1_STORAGE_LIMIT: exceeded maximum DB size')
+      nextError = storageLimitErr
+      await assert.rejects(
+        () => db.batch([db.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1)]),
+        (e: unknown) => e === storageLimitErr,
+      )
+
+      // 7. Read-only SELECT (single + batch) failing with timeout/5xx MUST NOT write d1_commit_unknown
+      nextError = new Error('D1 REST HTTP 504: Gateway Timeout')
+      await assert.rejects(
+        () => db.prepare('SELECT * FROM predictions WHERE id = ?').bind(1).all(),
+        /504/,
+      )
+      nextError = new TypeError('fetch failed')
+      await assert.rejects(
+        () => db.batch([db.prepare('SELECT 1 FROM predictions')]),
+        /fetch failed/,
+      )
+      assert.equal(ops.outboxRows.size, rowsBeforeDeterministic, 'deterministic errors & reads must write 0 d1_commit_unknown rows')
+    },
+    {
+      metrics,
+      logger,
+      fetchImpl: (async () => new Response(JSON.stringify({ status: 'applied' }), { status: 200 })) as typeof fetch,
+    },
+  )
+
+  const unknownRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'd1_commit_unknown')
+  assert.equal(unknownRows.length, 6)
+  assert.equal(metrics.d1CommitUnknownCount, 6)
+  for (const row of unknownRows) {
+    assert.equal(row.kind, 'table_dirty')
+    assert.equal(row.payload_parts, 0)
+    assert.equal(row.payload_mac, null)
+    assert.equal(row.source, 'worker')
+  }
+  assert.deepEqual(JSON.parse(unknownRows[0].tables_json), ['predictions'])
+  assert.deepEqual(JSON.parse(unknownRows[1].tables_json), ['predictions'])
+  assert.deepEqual(JSON.parse(unknownRows[2].tables_json), ['strategy_decision_log'])
+  assert.deepEqual(JSON.parse(unknownRows[3].tables_json), ['persona_opinions'])
+  assert.deepEqual(JSON.parse(unknownRows[4].tables_json), ['predictions', 'strategy_decision_log'])
+  assert.deepEqual(JSON.parse(unknownRows[5].tables_json), ['strategy_spec_registry'])
+  assert.ok(logLines.some((l) => l.includes('d1_commit_unknown')))
+})
+
+test('SPEC 12/23: dual-write OFF writes 0 markers on D1 timeout; marker write failure NEVER masks original error and NEVER leaks sentinels', async () => {
+  const SENTINEL_ERR = '__SENTINEL_D1_ERR_SECRET_42__'
+  const SENTINEL_PARAM = '__SENTINEL_D1_PARAM_SECRET_99__'
+
+  const makeFailingDb = (errFactory: () => Error): D1Database => ({
+    prepare() {
+      const stmt: any = {
+        bind() { return stmt },
+        async run() { throw errFactory() },
+        async all() { throw errFactory() },
+        async first() { throw errFactory() },
+        async raw() { throw errFactory() },
+      }
+      return stmt
+    },
+    async batch() { throw errFactory() },
+  } as unknown as D1Database)
+
+  // Case A: dual-write OFF (d1_only) -> 0 markers, exact error rethrown
+  const offOps = createFakeOpsD1()
+  const offKv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }),
+  })
+  const offErr = new Error('D1 REST HTTP 503: Service Unavailable')
+  await assert.rejects(
+    () => withWorkerLearningMirror(
+      {
+        KV: offKv.kv,
+        LEARNING_DB: makeFailingDb(() => offErr),
+        OPS_DB: offOps.db,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      null,
+      async (env) => {
+        await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run()
+      },
+    ),
+    (e: unknown) => e === offErr,
+  )
+  assert.equal(offOps.outboxRows.size, 0)
+  assert.equal([...offKv.store.keys()].filter((k) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX)).length, 0)
+
+  // Case B: ops D1 AND KV BOTH fail while writing d1_commit_unknown -> original D1 error STILL rethrown, 0 sentinel leak
+  const brokenOps = createFakeOpsD1({ failAll: true })
+  const brokenKv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }),
+  })
+  brokenKv.setFailPut(true)
+  const { logger, lines } = createCapturingLogger()
+  const alerts: string[] = []
+  const origErr = new Error(`D1 REST HTTP 504: timeout while inserting ${SENTINEL_ERR}`)
+
+  await assert.rejects(
+    () => withWorkerLearningMirror(
+      {
+        KV: brokenKv.kv,
+        LEARNING_DB: makeFailingDb(() => origErr),
+        OPS_DB: brokenOps.db,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      null,
+      async (env) => {
+        await env.LEARNING_DB!
+          .prepare(`INSERT INTO predictions (note) VALUES (?) -- ${SENTINEL_ERR}`)
+          .bind(SENTINEL_PARAM)
+          .run()
+      },
+      {
+        logger,
+        onAlert: (_ev, summary) => { alerts.push(summary) },
+      },
+    ),
+    (e: unknown) => e === origErr,
+  )
+
+  const combinedLogs = [...lines, ...alerts].join('\n')
+  assert.ok(combinedLogs.includes('d1_commit_unknown'), 'must log ERROR for d1_commit_unknown')
+  assert.equal(combinedLogs.includes(SENTINEL_ERR), false, 'raw D1 error text must NEVER leak into logs/alerts')
+  assert.equal(combinedLogs.includes(SENTINEL_PARAM), false, 'SQL bind params must NEVER leak into logs/alerts')
+
+  // Case C: ops D1 fails but KV succeeds -> KV pg_mirror:lost:* fallback is written AND original error rethrown
+  const kvFallbackKv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }),
+  })
+  const origErr2 = new TypeError('fetch failed')
+  await assert.rejects(
+    () => withWorkerLearningMirror(
+      {
+        KV: kvFallbackKv.kv,
+        LEARNING_DB: makeFailingDb(() => origErr2),
+        OPS_DB: brokenOps.db,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      null,
+      async (env) => {
+        await env.LEARNING_DB!.prepare('UPDATE predictions SET score = ? WHERE id = ?').bind(0.5, 1).run()
+      },
+      { logger },
+    ),
+    (e: unknown) => e === origErr2,
+  )
+  const lostKeys = [...kvFallbackKv.store.entries()].filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+  assert.equal(lostKeys.length, 1)
+  assert.deepEqual(parsePgMirrorLostValue(lostKeys[0][1].value), ['predictions'])
+
+  // Case D: custom sink throwing inside onD1CommitUnknown STILL never masks original D1 error
+  const throwingSinkErr = new Error('D1 REST HTTP 500: Internal error')
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    logger,
+    sink: {
+      async sendFlush() { return { ok: true, status: 'applied' } },
+      async onD1CommitUnknown() { throw new Error('sink_exploded') },
+    },
+  })
+  const proxiedDb = createLearningMirrorD1(makeFailingDb(() => throwingSinkErr), recorder)
+  await assert.rejects(
+    () => proxiedDb.prepare('INSERT INTO predictions (id) VALUES (?)').bind(1).run(),
+    (e: unknown) => e === throwingSinkErr,
+  )
+})
+
+test('SPEC 12/23: node-runner spool sink writes d1_commit_unknown on D1 timeout/5xx and skips on SQLITE_FULL', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-d1unknown-'))
+  const spoolPath = path.join(tmpDir, 'events.jsonl')
+  let nextErr: Error | null = null
+  const learningDb = {
+    prepare() {
+      const stmt: any = {
+        bind() { return stmt },
+        async run() {
+          if (nextErr) {
+            const e = nextErr
+            nextErr = null
+            throw e
+          }
+          return { results: [], success: true, meta: { changes: 1, last_row_id: 1 } }
+        },
+      }
+      return stmt
+    },
+  } as unknown as D1Database
+
+  const ops = createFakeOpsD1()
+  const kv = createFakeKv({
+    [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }),
+  })
+  const metrics = createEmptyLearningMirrorMetrics()
+  const { logger } = createCapturingLogger()
+
+  try {
+    await withNodeSpoolLearningMirror(
+      {
+        KV: kv.kv,
+        LEARNING_DB: learningDb,
+        OPS_DB: ops.db,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      {
+        source: 'node:screener',
+        runId: 'd1-unknown-node-test',
+        jobTables: NODE_SCREENER_LEARNING_WRITE_TABLES,
+        spoolPath,
+        metrics,
+        logger,
+      },
+      async (env) => {
+        const timeoutErr = new Error('D1 REST HTTP 504: Gateway Timeout')
+        nextErr = timeoutErr
+        await assert.rejects(
+          () => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(1).run(),
+          (e: unknown) => e === timeoutErr,
+        )
+
+        const fullErr = new Error('D1 REST HTTP 400: {"errors":[{"code":7500,"message":"SQLITE_FULL: database or disk is full"}]}')
+        nextErr = fullErr
+        await assert.rejects(
+          () => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(2).run(),
+          (e: unknown) => e === fullErr,
+        )
+      },
+    )
+
+    const unknownRows = [...ops.outboxRows.values()].filter((r) => r.error_class === 'd1_commit_unknown')
+    assert.equal(unknownRows.length, 1)
+    assert.equal(unknownRows[0].source, 'node:screener')
+    assert.equal(unknownRows[0].kind, 'table_dirty')
+    assert.equal(unknownRows[0].payload_mac, null)
+    assert.deepEqual(JSON.parse(unknownRows[0].tables_json), ['strategy_decision_log'])
+    assert.equal(metrics.d1CommitUnknownCount, 1)
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 })

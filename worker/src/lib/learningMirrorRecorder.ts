@@ -44,7 +44,7 @@ export const DEFAULT_INVOCATION_BUDGET_MS = 15_000 // 15 s total mirror budget (
 export const DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3 // 3 consecutive failures (SPEC §3.2 #5)
 export const DEFAULT_CIRCUIT_BREAKER_COOLDOWN_MS = 5 * 60_000 // 5 min open (SPEC §3.2 #5)
 
-/** Canonical SPEC §3.6 `error_class` values (SA ruling: never invent unlisted values in code). */
+/** Canonical SPEC §3.6 & 12/23 appendix `error_class` values (SA ruling: never invent unlisted values in code). */
 export type CanonicalOutboxErrorClass =
   | 'connect'
   | 'timeout'
@@ -58,6 +58,7 @@ export type CanonicalOutboxErrorClass =
   | 'inflight'
   | 'mac_mismatch'
   | 'kv_lost'
+  | 'd1_commit_unknown'
 
 const VALID_IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 const textEncoder = new TextEncoder()
@@ -405,6 +406,124 @@ function resolveEffectiveMarkerTables(
   return allowEmpty ? [] : ['__unknown_learning__']
 }
 
+// ── D1 write error outcome classifier (SPEC 12/23 補「D1 結果不明」) ──────────
+
+export type D1WriteErrorOutcome = 'deterministic_rejected' | 'commit_unknown'
+
+const UNKNOWN_OUTCOME_ERROR_RE = new RegExp(
+  [
+    // HTTP 5xx / 408
+    '\\bhttp\\s*(?:5\\d\\d|408)\\b',
+    '\\bstatus(?:\\s*code)?\\s*[:=]?\\s*(?:5\\d\\d|408)\\b',
+    // Timeouts & aborts
+    '\\b(?:timed?\\s*out|timeout|etimedout|aborted|aborterror|deadline\\s+exceeded)\\b',
+    // Network / dropped connections
+    '\\b(?:fetch\\s+failed|network\\s*error|econnreset|econnrefused|econnclosed|epipe|ehostunreach|enotfound|enetunreach|und_err_[a-z0-9_]+|premature\\s+close|broken\\s+pipe)\\b',
+    '\\b(?:socket\\s*(?:hang\\s*up|closed|error)|connection\\s*(?:reset|closed|refused|dropped|lost|aborted|broken))\\b',
+    // Unparseable / malformed / gateway responses
+    '\\b(?:unexpected\\s+token|unexpected\\s+end\\s+of\\s+json|invalid\\s+json|json\\.?parse|malformed\\s+response|bad\\s+gateway|service\\s+unavailable|gateway\\s+timeout)\\b',
+    // D1 overload / internal / transient failures
+    '\\b(?:d1_internal_error|d1_overloaded|d1_timeout|overloaded|internal\\s+error|temporarily\\s+unavailable|starting\\s+up|reset\\s+because\\s+its\\s+code\\s+was\\s+updated|cannot\\s+be\\s+resolved|7429|7502)\\b',
+  ].join('|'),
+  'i',
+)
+
+const DETERMINISTIC_NON_COMMIT_ERROR_RE = new RegExp(
+  [
+    // SQLite / D1 deterministic SQL, schema, constraint, type, or misuse rejections
+    '\\bSQLITE_(?:CONSTRAINT|ERROR|MISMATCH|ABORT|READONLY|MISUSE|RANGE|TOOBIG|SCHEMA|AUTH|FORMAT|NOTADB|CORRUPT)\\b',
+    '\\bD1_(?:CONSTRAINT_FAILED|TYPE_ERROR|COLUMN_NOTFOUND)\\b',
+    '\\b(?:UNIQUE|NOT\\s+NULL|FOREIGN\\s+KEY|CHECK|PRIMARY\\s+KEY)\\s+constraint\\s+failed\\b',
+    '\\bconstraint\\s+failed\\b',
+    '\\bsyntax\\s+error\\b',
+    '\\bno\\s+such\\s+(?:table|column|index|function|trigger|view)\\b',
+    '\\bhas\\s+no\\s+column\\s+named\\b',
+    '\\btable\\s+\\S+\\s+has\\s+\\d+\\s+columns\\s+but\\s+\\d+\\s+values\\b',
+    '\\b(?:ambiguous|duplicate)\\s+column\\s+name\\b',
+    '\\btable\\s+\\S+\\s+already\\s+exists\\b',
+    '\\bdatatype\\s+mismatch\\b',
+    '\\bwrong\\s+number\\s+of\\s+arguments\\b',
+    '\\battempt\\s+to\\s+write\\s+a\\s+readonly\\s+database\\b',
+    '\\btoo\\s+many\\s+(?:sql\\s+variables|terms\\s+in\\s+compound\\s+select|columns)\\b',
+    '\\b(?:string\\s+or\\s+blob\\s+too\\s+big|statement\\s+too\\s+long|bind\\s+or\\s+column\\s+index\\s+out\\s+of\\s+range)\\b',
+    // D1 capacity / storage full rejections (SPEC 12/23: confirmed non-commit)
+    '\\bSQLITE_FULL\\b',
+    '\\bD1_STORAGE_LIMIT\\b',
+    '\\b(?:database|disk)\\s+(?:or\\s+disk\\s+)?is\\s+full\\b',
+    '\\b(?:exceeded\\s+maximum\\s+(?:db|database)\\s+size|maximum\\s+(?:db|database)\\s+size\\s+exceeded|database\\s+size\\s+limit|storage\\s+limit\\s+exceeded|storage\\s+quota\\s+exceeded|maximum\\s+storage\\s+limit)\\b',
+  ].join('|'),
+  'i',
+)
+
+/**
+ * Classify a D1 learning-write error per SPEC appendix `12/23 補「D1 結果不明」`:
+ * - Returns `'deterministic_rejected'` ONLY when D1 responded and explicitly reported
+ *   a SQL error or capacity/storage full error (certain the write did NOT commit).
+ * - Returns `'commit_unknown'` for connection drops, timeouts, HTTP 5xx, unparseable
+ *   responses, D1 overload/internal errors, or ANY ambiguous/unclassified error
+ *   (fail-safe rule #3: "分不清是哪一類時，當成結果不明").
+ *
+ * Diagnostic text is inspected strictly in memory and NEVER logged (S-F).
+ */
+export function classifyD1WriteErrorOutcome(error: unknown): D1WriteErrorOutcome {
+  if (error === null || error === undefined) return 'commit_unknown'
+
+  const parts: string[] = []
+  const seen = new Set<unknown>()
+  let cur: unknown = error
+
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
+    if (seen.has(cur)) break
+    seen.add(cur)
+
+    if (typeof cur === 'string') {
+      parts.push(cur)
+      break
+    }
+
+    if (cur instanceof SyntaxError) return 'commit_unknown'
+
+    if (typeof cur === 'object') {
+      const rec = cur as Record<string, unknown>
+      const name = typeof rec.name === 'string' ? rec.name : ''
+      if (name === 'SyntaxError' || name === 'AbortError' || name === 'TimeoutError') {
+        return 'commit_unknown'
+      }
+      const status =
+        typeof rec.status === 'number'
+          ? rec.status
+          : typeof rec.statusCode === 'number'
+            ? rec.statusCode
+            : null
+      if (status !== null && (status >= 500 || status === 408)) {
+        return 'commit_unknown'
+      }
+      if (name) parts.push(name)
+      if (typeof rec.code === 'string' || typeof rec.code === 'number') {
+        parts.push(String(rec.code))
+      }
+      if (typeof rec.message === 'string') parts.push(rec.message)
+      cur = rec.cause
+      continue
+    }
+
+    parts.push(String(cur))
+    break
+  }
+
+  const combined = parts.join(' ').trim()
+  if (!combined) return 'commit_unknown'
+
+  // Unknown-outcome / transport / HTTP 5xx / timeout / overload always wins over body heuristics.
+  if (UNKNOWN_OUTCOME_ERROR_RE.test(combined)) return 'commit_unknown'
+
+  // Confirmed non-commit only on explicit SQL or D1 capacity/storage full errors.
+  if (DETERMINISTIC_NON_COMMIT_ERROR_RE.test(combined)) return 'deterministic_rejected'
+
+  // SPEC 12/23 rule #3: when unsure, treat as unknown outcome.
+  return 'commit_unknown'
+}
+
 // ── Parameter normalization (SPEC §3.3, S1-3 apply.py) ───────────────────────
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
@@ -492,6 +611,7 @@ export interface LearningMirrorSink {
   ): Promise<LearningMirrorSinkResult>
   onDdlSeen?(tables: string[]): Promise<void>
   onUnmirroredContext?(methodName: string, tables: string[]): Promise<void>
+  onD1CommitUnknown?(tables: string[]): Promise<void>
 }
 
 export interface LearningMirrorLogger {
@@ -513,6 +633,7 @@ export interface LearningMirrorMetrics {
   kvLostMarkerFailures: number
   ddlSeenCount: number
   unmirroredContextCount: number
+  d1CommitUnknownCount: number
   breakerSkippedFlushes: number
   budgetMarkersWritten: number
   budgetMarkersResolved: number
@@ -534,6 +655,7 @@ export function createEmptyLearningMirrorMetrics(): LearningMirrorMetrics {
     kvLostMarkerFailures: 0,
     ddlSeenCount: 0,
     unmirroredContextCount: 0,
+    d1CommitUnknownCount: 0,
     breakerSkippedFlushes: 0,
     budgetMarkersWritten: 0,
     budgetMarkersResolved: 0,
@@ -1271,6 +1393,33 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         `flush_id=${flushId} source=${source} method=${cleanMethod} table_count=${effectiveTables.length}`,
       )
     },
+
+    async onD1CommitUnknown(tables): Promise<void> {
+      metrics.d1CommitUnknownCount += 1
+      const effectiveTables = resolveEffectiveMarkerTables(tables, contextTables)
+      const flushId = generateFlushId(`d1unknown:${source}`)
+      const res = await writeOpsOutboxRecord(
+        {
+          flushId,
+          source,
+          kind: 'table_dirty',
+          tables: effectiveTables,
+          entryCount: 1,
+          errorClass: 'd1_commit_unknown',
+          payload: null,
+        },
+        outboxWriterOpts,
+      )
+      const persisted = res.persistedToOutbox || res.persistedToKv
+      logger.error(
+        `[pg_mirror] d1_commit_unknown flush_id=${flushId} source=${source} ` +
+        `error_class=d1_commit_unknown table_count=${effectiveTables.length} persisted=${persisted}`,
+      )
+      await emitAlert(
+        'd1_commit_unknown',
+        `flush_id=${flushId} source=${source} error_class=d1_commit_unknown table_count=${effectiveTables.length} persisted=${persisted}`,
+      )
+    },
   }
 }
 
@@ -1452,6 +1601,49 @@ export class LearningMirrorRecorder {
     this.scheduleBackgroundWork(this.flushChain)
   }
 
+  /**
+   * Handle a failed D1 learning write per SPEC appendix `12/23 補「D1 結果不明」`.
+   * Awaits writing `table_dirty (error_class='d1_commit_unknown')` before the caller
+   * rethrows the original D1 error, and NEVER throws so the original error is never masked.
+   */
+  async recordD1WriteError(
+    sqls: readonly string[],
+    error: unknown,
+    forceAllContextTables = false,
+  ): Promise<void> {
+    if (classifyD1WriteErrorOutcome(error) !== 'commit_unknown') return
+    if (!this.sink.onD1CommitUnknown) return
+
+    let tables: string[]
+    if (forceAllContextTables || sqls.length === 0) {
+      tables = [...this.contextTables]
+    } else {
+      const extracted: string[] = []
+      let sawUnmatched = false
+      for (const sql of sqls) {
+        const hints = extractLearningTableHints(sql, this.contextTableSet)
+        if (hints.length === 0) {
+          sawUnmatched = true
+          break
+        }
+        for (const t of hints) {
+          if (!extracted.includes(t)) extracted.push(t)
+        }
+      }
+      tables = sawUnmatched
+        ? [...this.contextTables]
+        : resolveEffectiveMarkerTables(extracted, this.contextTables)
+    }
+
+    try {
+      await this.sink.onD1CommitUnknown(tables)
+    } catch {
+      this.logger.error(
+        `[pg_mirror] d1_commit_unknown_marker_failed source=${this.source} table_count=${tables.length}`,
+      )
+    }
+  }
+
   async flush(options: { useBudgetMarker?: boolean } = {}): Promise<void> {
     const useBudgetMarker = options.useBudgetMarker ?? false
     const run = async (): Promise<void> => {
@@ -1521,6 +1713,13 @@ function extractD1Meta(result: unknown): LearningMirrorD1Meta {
   }
 }
 
+function isD1ResultFailure(result: unknown): { failed: boolean; error: unknown } {
+  if (!result || typeof result !== 'object') return { failed: false, error: undefined }
+  const rec = result as { success?: unknown; error?: unknown }
+  if (rec.success === false) return { failed: true, error: rec.error }
+  return { failed: false, error: undefined }
+}
+
 function wrapPreparedStatement(
   statement: D1PreparedStatement,
   sql: string,
@@ -1541,12 +1740,25 @@ function wrapPreparedStatement(
       }
       if (prop === 'run') {
         return async <T = Record<string, unknown>>() => {
-          const result = await target.run<T>()
+          let result: D1Result<T>
+          try {
+            result = await target.run<T>()
+          } catch (err) {
+            if (sqlKind !== 'read') {
+              await recorder.recordD1WriteError([sql], err)
+            }
+            throw err
+          }
           if (sqlKind !== 'read') {
-            try {
-              recorder.recordSingle(sql, params, extractD1Meta(result))
-            } catch {
-              // Mirror failure must never affect D1 return value.
+            const failure = isD1ResultFailure(result)
+            if (failure.failed) {
+              await recorder.recordD1WriteError([sql], failure.error ?? 'd1_result_unsuccessful')
+            } else {
+              try {
+                recorder.recordSingle(sql, params, extractD1Meta(result))
+              } catch {
+                // Mirror failure must never affect D1 return value.
+              }
             }
           }
           return result
@@ -1554,12 +1766,25 @@ function wrapPreparedStatement(
       }
       if (prop === 'all') {
         return async <T = Record<string, unknown>>() => {
-          const result = await target.all<T>()
+          let result: D1Result<T>
+          try {
+            result = await target.all<T>()
+          } catch (err) {
+            if (sqlKind !== 'read') {
+              await recorder.recordD1WriteError([sql], err)
+            }
+            throw err
+          }
           if (sqlKind !== 'read') {
-            try {
-              recorder.recordSingle(sql, params, extractD1Meta(result))
-            } catch {
-              // Mirror failure must never affect D1 return value.
+            const failure = isD1ResultFailure(result)
+            if (failure.failed) {
+              await recorder.recordD1WriteError([sql], failure.error ?? 'd1_result_unsuccessful')
+            } else {
+              try {
+                recorder.recordSingle(sql, params, extractD1Meta(result))
+              } catch {
+                // Mirror failure must never affect D1 return value.
+              }
             }
           }
           return result
@@ -1567,10 +1792,18 @@ function wrapPreparedStatement(
       }
       if (prop === 'first') {
         return async <T = unknown>(colName?: string) => {
-          const result =
-            colName !== undefined
-              ? await (target.first as (col: string) => Promise<T | null>)(colName)
-              : await (target.first as () => Promise<T | null>)()
+          let result: T | null
+          try {
+            result =
+              colName !== undefined
+                ? await (target.first as (col: string) => Promise<T | null>)(colName)
+                : await (target.first as () => Promise<T | null>)()
+          } catch (err) {
+            if (sqlKind !== 'read') {
+              await recorder.recordD1WriteError([sql], err)
+            }
+            throw err
+          }
           if (sqlKind !== 'read') {
             try {
               recorder.recordSingle(sql, params, { changes: null, last_row_id: null })
@@ -1583,10 +1816,18 @@ function wrapPreparedStatement(
       }
       if (prop === 'raw') {
         return async <T = unknown[]>(options?: { columnNames?: boolean }) => {
-          const result =
-            options !== undefined
-              ? await (target.raw as (opts: { columnNames?: boolean }) => Promise<T[]>)(options)
-              : await (target.raw as () => Promise<T[]>)()
+          let result: T[]
+          try {
+            result =
+              options !== undefined
+                ? await (target.raw as (opts: { columnNames?: boolean }) => Promise<T[]>)(options)
+                : await (target.raw as () => Promise<T[]>)()
+          } catch (err) {
+            if (sqlKind !== 'read') {
+              await recorder.recordD1WriteError([sql], err)
+            }
+            throw err
+          }
           if (sqlKind !== 'read') {
             try {
               recorder.recordSingle(sql, params, { changes: null, last_row_id: null })
@@ -1616,7 +1857,7 @@ function wrapPreparedStatement(
   })
 }
 
-function wrapBatchCall(
+async function wrapBatchCall(
   target: Pick<D1Database, 'batch'>,
   statements: D1PreparedStatement[],
   recorder: LearningMirrorRecorder,
@@ -1637,29 +1878,56 @@ function wrapBatchCall(
     }
   }
 
-  return target.batch(unwrapped).then((results) => {
-    try {
-      if (sawUnwrapped) {
-        recorder.recordUnmirroredContext('batch_unwrapped_statement')
-      }
-      const batchItems: Array<{ sql: string; params: readonly unknown[]; d1Meta: LearningMirrorD1Meta }> = []
-      for (let i = 0; i < states.length; i += 1) {
-        const st = states[i]
-        if (!st) continue
-        batchItems.push({
-          sql: st.sql,
-          params: st.params,
-          d1Meta: extractD1Meta(results[i]),
-        })
-      }
-      if (batchItems.length > 0) {
-        recorder.recordBatch(batchItems)
-      }
-    } catch {
-      // Mirror failure must never alter D1 batch result.
+  let results: D1Result<any>[]
+  try {
+    results = await target.batch(unwrapped)
+  } catch (err) {
+    const writeSqls = states
+      .filter((st): st is WrappedStatementState => st !== null && classifyLearningSql(st.sql) !== 'read')
+      .map((st) => st.sql)
+    if (writeSqls.length > 0 || sawUnwrapped) {
+      await recorder.recordD1WriteError(writeSqls, err, sawUnwrapped)
     }
-    return results
-  })
+    throw err
+  }
+
+  const unknownFailedWriteSqls: string[] = []
+  try {
+    if (sawUnwrapped) {
+      recorder.recordUnmirroredContext('batch_unwrapped_statement')
+    }
+    const batchItems: Array<{ sql: string; params: readonly unknown[]; d1Meta: LearningMirrorD1Meta }> = []
+    for (let i = 0; i < states.length; i += 1) {
+      const st = states[i]
+      if (!st) continue
+      const failure = isD1ResultFailure(results[i])
+      if (failure.failed) {
+        if (
+          classifyLearningSql(st.sql) !== 'read' &&
+          classifyD1WriteErrorOutcome(failure.error ?? 'd1_result_unsuccessful') === 'commit_unknown'
+        ) {
+          unknownFailedWriteSqls.push(st.sql)
+        }
+        continue
+      }
+      batchItems.push({
+        sql: st.sql,
+        params: st.params,
+        d1Meta: extractD1Meta(results[i]),
+      })
+    }
+    if (batchItems.length > 0) {
+      recorder.recordBatch(batchItems)
+    }
+  } catch {
+    // Mirror failure must never alter D1 batch result.
+  }
+
+  if (unknownFailedWriteSqls.length > 0) {
+    await recorder.recordD1WriteError(unknownFailedWriteSqls, 'd1_batch_item_unknown_failure')
+  }
+
+  return results
 }
 
 const SAFE_NON_METHOD_PROPS = new Set<PropertyKey>([

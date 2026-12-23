@@ -37,6 +37,18 @@ if str(ML_CONTROLLER_DIR) not in sys.path:
 from pg_mirror import catchup as pg_catchup  # noqa: E402
 from pg_mirror import d1_reader as pg_d1_reader  # noqa: E402
 from pg_mirror import parity  # noqa: E402
+from services import tw_trading_calendar  # noqa: E402
+
+_ORIG_STRICT_KV_HOLIDAY = tw_trading_calendar.strict_kv_holiday
+
+
+def setUpModule() -> None:
+    """Default offline tests to an empty official holiday KV (no closures); F1 tests override explicitly."""
+    tw_trading_calendar.strict_kv_holiday = lambda _key: None
+
+
+def tearDownModule() -> None:
+    tw_trading_calendar.strict_kv_holiday = _ORIG_STRICT_KV_HOLIDAY
 
 LEARNING_SCHEMA_SQL_PATH = REPO_ROOT / "worker" / "domain-schemas" / "learning.sql"
 PARITY_SOURCE_PATH = ML_CONTROLLER_DIR / "pg_mirror" / "parity.py"
@@ -2116,7 +2128,7 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
             # and 4-col (`canonical_selection_labels_v4`) composite-PK tables with repeating pk0 prefixes.
             phl_cols = (
                 "stock_id, price_date, entry_date, entry_raw_open, entry_adjustment_factor, "
-                "exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version"
+                "exit_date, exit_raw_close, exit_adjustment_factor, outcome_known_date, source, projection_version, materialized_at"
             )
             seen_phl: set[tuple[int, str]] = set()
             unique_phl = []
@@ -2139,16 +2151,17 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
                             "2026-12-26",
                             "test",
                             "v1",
+                            "2026-12-21 00:00:00",
                         )
                     )
-            phl_ph = ", ".join(["?"] * 11)
+            phl_ph = ", ".join(["?"] * 12)
             d1_conn.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", unique_phl)
             pg_raw.executemany(f"INSERT INTO price_horizon_labels_v1 ({phl_cols}) VALUES ({phl_ph})", unique_phl)
 
             srs_cols = (
                 "signal_date, symbol, producer_run_id, hard_gate_passed, hard_gate_reason, "
                 "feature_available, strategy_labeled, strategy_selected, selection_stage, "
-                "strategy_registry_checksum, feature_contract_version"
+                "strategy_registry_checksum, feature_contract_version, created_at"
             )
             srs_rows = [
                 (
@@ -2163,10 +2176,11 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
                     "final",
                     "chk_1",
                     "fc_1",
+                    "2026-12-21 00:00:00",
                 )
                 for i in range(500)
             ]
-            srs_ph = ", ".join(["?"] * 11)
+            srs_ph = ", ".join(["?"] * 12)
             d1_conn.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
             pg_raw.executemany(f"INSERT INTO selection_reference_snapshots_v1 ({srs_cols}) VALUES ({srs_ph})", srs_rows)
 
@@ -2175,7 +2189,7 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
                 "entry_date, exit_date, outcome_known_date, entry_raw_open, exit_raw_close, "
                 "entry_adjustment_factor, exit_adjustment_factor, gross_return, transaction_cost_bps, "
                 "absolute_return_net, benchmark_return_net, benchmark_scope, residual_return_net, "
-                "cross_section_rank, adjustment_source, reference_contract_version"
+                "cross_section_rank, adjustment_source, reference_contract_version, created_at"
             )
             csl_rows = [
                 (
@@ -2199,10 +2213,11 @@ class TestCrR5FixesF1F2AndSpec15(unittest.TestCase):
                     0.5,
                     "test",
                     "rc_1",
+                    "2026-12-21 00:00:00",
                 )
                 for i in range(500)
             ]
-            csl_ph = ", ".join(["?"] * 20)
+            csl_ph = ", ".join(["?"] * 21)
             d1_conn.executemany(f"INSERT INTO canonical_selection_labels_v4 ({csl_cols}) VALUES ({csl_ph})", csl_rows)
             pg_raw.executemany(f"INSERT INTO canonical_selection_labels_v4 ({csl_cols}) VALUES ({csl_ph})", csl_rows)
             d1_conn.commit()
@@ -3173,6 +3188,404 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             self.assertGreater(rep.vacuous_reason_counts.get("table_empty", 0), 100)
             self.assertGreater(rep.vacuous_reason_counts.get("unwritten_table", 0), 0)
             self.assertEqual(rep.vacuous_reason_counts.get("no_new_rows_since:2026-12-10"), 1)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+
+class TestCrR8FixesF1TradingDayWindowAndS3ProbeGuards(unittest.TestCase):
+    """CR r8 mandatory fixes & suggestions:
+    - F1 (SPEC §4.3 Appendix 12/23): Daily 3-day window start = min(run_date - 3d, 2nd prev trading day)
+      via `services.tw_trading_calendar.previous_trading_day` + official holiday KV; fail-closed
+      (`acceptance=False`, `error_class='holiday_kv_unavailable'`) when holiday KV is unreadable;
+      8 late-maturing 28d tables unchanged; empty-table justification uses the exact same start date.
+    - S3: (a) Probe exception MUST NOT return `table_empty` (stays unexpected vacuous, `acceptance=False`);
+          (b) Differing timestamps on whole-table probe MUST NOT be exempted (`acceptance=False`).
+    """
+
+    def test_f1_tuesday_catches_friday_predictions_written_monday_and_fails_when_pg_missing(self) -> None:
+        """Friday (2026-12-11) rows written Monday (2026-12-14 07:20 TW) MUST be checked on Tuesday
+        (2026-12-15 05:00 TW): matching passes, missing in PG fails with diff & acceptance=False."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            # Seed Friday 2026-12-11 predictions (written Monday 2026-12-14 ~07:20 TW) on D1 & PG
+            row_fri = (1, 2330, "m1", "2026-12-14 07:20:00", "2026-12-11")
+            d1_conn.execute(
+                "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) VALUES (?,?,?,?,?)",
+                row_fri,
+            )
+            pg_raw.execute(
+                "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) VALUES (?,?,?,?,?)",
+                row_fri,
+            )
+            d1_conn.commit()
+            pg_raw.commit()
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                tables=["predictions"],
+            )
+
+            no_holidays = lambda _k: None  # noqa: E731
+            # 1) Tuesday 2026-12-15: 2nd prev trading day is Fri 2026-12-11 (< 2026-12-12) -> checks 2026-12-11!
+            rep_match = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-tue-match",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=no_holidays,
+            )
+            self.assertEqual(rep_match.status, "ok")
+            self.assertTrue(rep_match.acceptance)
+            self.assertEqual(rep_match.tables_checked, 1)
+            self.assertEqual(rep_match.tables_vacuous, 0)
+            l0_m = next(r for r in rep_match.results if r.level == "L0")
+            self.assertEqual(l0_m.metrics["d1_count"], 1)
+            self.assertEqual(l0_m.metrics["pg_count"], 1)
+
+            # 2) PG deliberately missing Friday 2026-12-11 rows -> Tuesday 2026-12-15 MUST FAIL with diff!
+            pg_raw.execute("DELETE FROM predictions WHERE prediction_date = '2026-12-11'")
+            pg_raw.commit()
+            rep_missing = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-tue-missing-pg",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=no_holidays,
+            )
+            self.assertEqual(rep_missing.status, "diff")
+            self.assertFalse(rep_missing.acceptance)
+            self.assertGreater(rep_missing.diff_count, 0)
+            self.assertIn("predictions", rep_missing.diff_tables)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f1_holiday_kv_covers_dec31_on_first_and_second_trading_day_after_holiday(self) -> None:
+        """With 2027-01-01 (Fri) in official holiday KV:
+        - 1st trading day after holiday (2027-01-04 Mon 05:00) MUST check 2026-12-31 rows already written.
+        - 2nd trading day after holiday (2027-01-05 Tue 05:00) MUST check 2026-12-31 rows written on 1/4.
+        - Empty-table justification (`no_new_rows_since:<date>`) uses the exact same extended start date!
+        - 8 late-maturing 28d tables keep their 28-day window unchanged."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            d1_conn.execute(
+                "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) "
+                "VALUES (1, 2330, 'm1', '2026-12-31 18:00:00', '2026-12-31')"
+            )
+            # PG missing 2026-12-31 row!
+            d1_conn.commit()
+            pg_raw.commit()
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                tables=["predictions", "price_horizon_labels_v2"],
+            )
+            pred_spec = next(s for s in specs if s.name == "predictions")
+            late_spec = next(s for s in specs if s.name == "price_horizon_labels_v2")
+
+            holidays = {"holiday:2027-01-01": "New Year"}
+            read_hol = lambda k: holidays.get(k)  # noqa: E731
+
+            # Verify exact window cutoffs for 1/4 and 1/5
+            s_jan4 = parity.compute_second_previous_trading_day("2027-01-04", read_holiday=read_hol)
+            s_jan5 = parity.compute_second_previous_trading_day("2027-01-05", read_holiday=read_hol)
+            self.assertEqual(s_jan4, "2026-12-30")
+            self.assertEqual(s_jan5, "2026-12-31")
+            c4, _ = parity.resolve_daily_window_cutoff(
+                pred_spec,
+                run_date="2027-01-04",
+                now_utc=datetime(2027, 1, 3, 21, 0, 0, tzinfo=timezone.utc),
+                second_prev_trading_day=s_jan4,
+            )
+            c5, _ = parity.resolve_daily_window_cutoff(
+                pred_spec,
+                run_date="2027-01-05",
+                now_utc=datetime(2027, 1, 4, 21, 0, 0, tzinfo=timezone.utc),
+                second_prev_trading_day=s_jan5,
+            )
+            self.assertEqual(c4.isoformat(), "2026-12-30")
+            self.assertEqual(c5.isoformat(), "2026-12-31")
+            # 28-day late-maturing table stays fixed 28 calendar days
+            c_late, _ = parity.resolve_daily_window_cutoff(
+                late_spec,
+                run_date="2027-01-04",
+                now_utc=datetime(2027, 1, 3, 21, 0, 0, tzinfo=timezone.utc),
+                second_prev_trading_day=s_jan4,
+            )
+            self.assertEqual(c_late.isoformat(), "2026-12-07")
+
+            # 1) 2027-01-04 (1st trading day after holiday): catches missing 2026-12-31 in PG!
+            rep_jan4 = parity.run_parity(
+                table_specs=[pred_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-jan4-diff",
+                run_date="2027-01-04",
+                now_utc=datetime(2027, 1, 3, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=read_hol,
+            )
+            self.assertEqual(rep_jan4.status, "diff")
+            self.assertFalse(rep_jan4.acceptance)
+            self.assertIn("predictions", rep_jan4.diff_tables)
+
+            # 2) 2027-01-05 (2nd trading day after holiday, 12/31 row written on 1/4 07:20 TW): catches missing 2026-12-31!
+            d1_conn.execute("UPDATE predictions SET generated_at = '2027-01-04 07:20:00' WHERE id = 1")
+            d1_conn.commit()
+            rep_jan5 = parity.run_parity(
+                table_specs=[pred_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-jan5-diff",
+                run_date="2027-01-05",
+                now_utc=datetime(2027, 1, 4, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=read_hol,
+            )
+            self.assertEqual(rep_jan5.status, "diff")
+            self.assertFalse(rep_jan5.acceptance)
+            self.assertIn("predictions", rep_jan5.diff_tables)
+
+            # 3) Once PG has matching 2026-12-31 row, BOTH 1/4 and 1/5 pass with tables_checked=1 & acceptance=True!
+            pg_raw.execute(
+                "INSERT INTO predictions (id, stock_id, model_name, generated_at, prediction_date) "
+                "VALUES (1, 2330, 'm1', '2027-01-04 07:20:00', '2026-12-31')"
+            )
+            pg_raw.commit()
+            rep_jan5_ok = parity.run_parity(
+                table_specs=[pred_spec],
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-jan5-ok",
+                run_date="2027-01-05",
+                now_utc=datetime(2027, 1, 4, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=read_hol,
+            )
+            self.assertEqual(rep_jan5_ok.status, "ok")
+            self.assertTrue(rep_jan5_ok.acceptance)
+            self.assertEqual(rep_jan5_ok.tables_checked, 1)
+
+            # 4) Empty-table justification uses the SAME extended window start:
+            #    On 2027-01-05 (cutoff=2026-12-31), a table whose last row is 2026-12-31 is NOT < cutoff,
+            #    whereas last row 2026-12-30 IS < cutoff (`no_new_rows_since:2026-12-30`).
+            d1_conn.execute("INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) VALUES ('r1', '2026-12-30')")
+            pg_raw.execute("INSERT INTO strategy_marginal_edge_dates_v4 (run_id, signal_date) VALUES ('r1', '2026-12-30')")
+            d1_conn.commit()
+            pg_raw.commit()
+            hist_specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                tables=["predictions", "strategy_marginal_edge_dates_v4"],
+            )
+            rep_hist = parity.run_parity(
+                table_specs=hist_specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-jan5-hist",
+                run_date="2027-01-05",
+                now_utc=datetime(2027, 1, 4, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=read_hol,
+            )
+            self.assertEqual(rep_hist.status, "ok")
+            self.assertTrue(rep_hist.acceptance)
+            self.assertEqual(rep_hist.vacuous_reason_counts, {"no_new_rows_since:2026-12-30": 1})
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_f1_holiday_kv_unreadable_fails_closed_without_weekday_fallback(self) -> None:
+        """Holiday KV transport/env/value error MUST fail closed (`status='error'`,
+        `error_class='holiday_kv_unavailable'`, `acceptance=False`, 0 D1 reads) — NEVER fall back to weekday-only!"""
+        d1_conn = _create_sample_db()
+        pg_raw = _create_sample_db()
+        try:
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides={}, tables=["predictions"])
+
+            class _BoomD1Reader(pg_d1_reader.SqliteLearningD1Reader):
+                def __init__(self, conn: sqlite3.Connection) -> None:
+                    super().__init__(conn)
+                    self.calls = 0
+
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    self.calls += 1
+                    return super().query(sql, params)
+
+            def _kv_broken(_key: str) -> str | None:
+                raise RuntimeError("kv_read_transport_failed")
+
+            # 1) Explicit broken holiday KV reader -> run_parity fails closed with 0 D1 reads!
+            d1_r = _BoomD1Reader(d1_conn)
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=d1_r,
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-f1-kv-down",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                read_holiday_kv=_kv_broken,
+            )
+            self.assertEqual(rep.status, "error")
+            self.assertEqual(rep.error_class, "holiday_kv_unavailable")
+            self.assertFalse(rep.acceptance)
+            self.assertEqual(d1_r.calls, 0)
+
+            # 2) Real default strict_kv_holiday path (unpatched) when kv_client raises -> ALSO fails closed!
+            prev_strict = tw_trading_calendar.strict_kv_holiday
+            try:
+                tw_trading_calendar.strict_kv_holiday = _kv_broken
+                rep_default = parity.run_parity(
+                    table_specs=specs,
+                    d1_reader=d1_r,
+                    pg_conn=_PgShimConnection(pg_raw),
+                    mode="daily",
+                    run_id="r9-f1-kv-down-default",
+                    run_date="2026-12-18",
+                    now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+                )
+                self.assertEqual(rep_default.status, "error")
+                self.assertEqual(rep_default.error_class, "holiday_kv_unavailable")
+                self.assertFalse(rep_default.acceptance)
+                self.assertEqual(d1_r.calls, 0)
+
+                # 3) Router entrypoint parity.run() fails closed BEFORE touching D1/PG!
+                res_run = parity.run(
+                    {"mode": "daily", "run_date": "2026-12-15"},
+                    d1_reader=d1_r,
+                    pg_conn=_PgShimConnection(pg_raw),
+                    table_specs=specs,
+                    read_routing_kv=lambda _k: json.dumps({"mode": pg_catchup.DUAL_WRITE_MODE}),
+                )
+                self.assertEqual(res_run["status"], "error")
+                self.assertEqual(res_run["error_class"], "holiday_kv_unavailable")
+                self.assertFalse(res_run["acceptance"])
+                self.assertEqual(d1_r.calls, 0)
+            finally:
+                tw_trading_calendar.strict_kv_holiday = prev_strict
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_s3_probe_error_never_returns_table_empty_and_timestamp_mismatch_never_exempted(self) -> None:
+        """CR r8 S3 mutation-killer tests:
+        (a) Exception while probing whole-table last date MUST NOT return `table_empty` (stays unexpected vacuous -> acceptance=False).
+        (b) D1 vs PG differing timestamps on whole-table probe MUST NOT be exempted (`acceptance=False`), while matching timestamps ARE exempted."""
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            ddl = """
+            CREATE TABLE active_tbl (
+              id INTEGER PRIMARY KEY,
+              signal_date TEXT NOT NULL
+            );
+            CREATE INDEX idx_active_signal_date ON active_tbl(signal_date);
+
+            CREATE TABLE ts_quiet_tbl (
+              id INTEGER PRIMARY KEY,
+              recorded_ts TEXT NOT NULL
+            );
+            CREATE INDEX idx_ts_quiet_recorded ON ts_quiet_tbl(recorded_ts);
+            """
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl)
+            pg_raw.executescript(ddl)
+            d1_conn.execute("INSERT INTO active_tbl (id, signal_date) VALUES (1, '2026-12-18')")
+            pg_raw.execute("INSERT INTO active_tbl (id, signal_date) VALUES (1, '2026-12-18')")
+            # Seed historical rows on same calendar date (2026-12-05) but DIFFERENT timestamps (>2.0s apart)
+            d1_conn.execute("INSERT INTO ts_quiet_tbl (id, recorded_ts) VALUES (1, '2026-12-05T10:00:00Z')")
+            pg_raw.execute("INSERT INTO ts_quiet_tbl (id, recorded_ts) VALUES (1, '2026-12-05T10:05:00Z')")
+            d1_conn.commit()
+            pg_raw.commit()
+
+            overrides = {
+                "active_tbl": {"window_mode": "date_lookback", "window_column": "signal_date", "window_days": 3},
+                "ts_quiet_tbl": {"window_mode": "timestamp_lookback", "window_column": "recorded_ts", "window_days": 3},
+            }
+            specs = parity.discover_table_specs_from_sqlite(d1_conn, overrides=overrides, tables=["active_tbl", "ts_quiet_tbl"])
+
+            # (b) Differing timestamps on same date before cutoff -> MUST NOT be exempted (acceptance=False)!
+            rep_ts_mismatch = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-s3-ts-mismatch",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_ts_mismatch.status, "vacuous")
+            self.assertFalse(rep_ts_mismatch.acceptance)
+            self.assertEqual(rep_ts_mismatch.unexpected_vacuous_tables, ["ts_quiet_tbl"])
+            self.assertEqual(rep_ts_mismatch.expected_empty_tables, [])
+
+            # Matching timestamps before cutoff -> exempted as `no_new_rows_since:2026-12-05` & acceptance=True!
+            pg_raw.execute("UPDATE ts_quiet_tbl SET recorded_ts = '2026-12-05T10:00:00Z' WHERE id = 1")
+            pg_raw.commit()
+            rep_ts_match = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-s3-ts-match",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_ts_match.status, "ok")
+            self.assertTrue(rep_ts_match.acceptance)
+            self.assertEqual(rep_ts_match.expected_empty_tables, ["ts_quiet_tbl"])
+            self.assertEqual(rep_ts_match.vacuous_reason_counts, {"no_new_rows_since:2026-12-05": 1})
+
+            # (a) Error while probing whole-table last date -> MUST NOT return `table_empty` (stays unexpected vacuous)!
+            class _ProbeBoomReader(pg_d1_reader.SqliteLearningD1Reader):
+                def query(self, sql: str, params: Sequence[Any]) -> parity.D1QueryResult:
+                    if "__max_v" in sql:
+                        raise RuntimeError("probe_boom_error")
+                    return super().query(sql, params)
+
+            rep_probe_err = parity.run_parity(
+                table_specs=specs,
+                d1_reader=_ProbeBoomReader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="r9-s3-probe-err",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep_probe_err.status, "vacuous")
+            self.assertFalse(rep_probe_err.acceptance)
+            self.assertEqual(rep_probe_err.unexpected_vacuous_tables, ["ts_quiet_tbl"])
+            self.assertNotIn("table_empty", rep_probe_err.vacuous_reason_counts)
+            self.assertEqual(rep_probe_err.expected_empty_tables, [])
         finally:
             d1_conn.close()
             pg_raw.close()

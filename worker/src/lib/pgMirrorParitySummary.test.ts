@@ -1306,3 +1306,387 @@ test('CR r7 F1 + S2: preserves no_new_rows_since:<date> reason keys and aborts t
   assert.match(dupRes, /status=error.*noop=1.*error_class=d1_http_429_consecutive_limit_exceeded/)
   assert.equal(calls, callsBeforeDup)
 })
+
+test('CR r8 F2: segment-1 503 and timeout retry cleanly to acceptance=true (incl. manual rerun), and segment-2 503 preserves prior unexpected_vacuous_tables + acceptance', async () => {
+  // 1a) Segment 1 returns HTTP 503 -> retry succeeds -> acceptance=true (NOT noop=1!)
+  const kv503 = new MemoryKv()
+  const env503 = makeWorkerEnv(kv503)
+  let s1Calls = 0
+  const fetch503: typeof fetch = async () => {
+    s1Calls += 1
+    if (s1Calls === 1) {
+      return new Response(JSON.stringify({ status: 'error', error_class: 'service_unavailable' }), { status: 503 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 91,
+      tables_vacuous: 47,
+      tables_skipped: 7,
+      diff_count: 0,
+      rows_read: 800_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+  await assert.rejects(
+    () => runPgMirrorParityTask(env503, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetch503 }),
+    /http=503.*mode=daily|mode=daily.*http=503/,
+  )
+  const mid503 = await readPgMirrorParitySummary(kv503 as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 5) * 1000 })
+  assert.equal(mid503.state, 'error')
+  assert.equal(mid503.summary?.acceptance, false)
+
+  // Retry (same trigger / manual rerun without forceRestart) MUST call controller and succeed with acceptance=true!
+  const retry503 = await runPgMirrorParityTask(env503, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    nowSeconds: TEST_TS + 30,
+    fetchImpl: fetch503,
+  })
+  assert.equal(s1Calls, 2)
+  assert.doesNotMatch(retry503, /noop=1/)
+  assert.match(retry503, /status=complete mode=daily.*acceptance=true/)
+  const final503 = await readPgMirrorParitySummary(kv503 as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 40) * 1000 })
+  assert.equal(final503.state, 'ok')
+  assert.equal(final503.summary?.acceptance, true)
+
+  // 1b) Segment 1 times out (TimeoutError) -> retry succeeds -> acceptance=true (NOT noop=1!)
+  const kvTimeout = new MemoryKv()
+  const envTimeout = makeWorkerEnv(kvTimeout)
+  let t1Calls = 0
+  const fetchTimeout: typeof fetch = async () => {
+    t1Calls += 1
+    if (t1Calls === 1) {
+      const err = new Error('The operation was aborted due to timeout')
+      err.name = 'TimeoutError'
+      throw err
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 91,
+      tables_vacuous: 47,
+      tables_skipped: 7,
+      diff_count: 0,
+      rows_read: 800_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+  await assert.rejects(
+    () => runPgMirrorParityTask(envTimeout, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetchTimeout }),
+    /mode=daily.*error_class=timeout/,
+  )
+  const midTimeout = await readPgMirrorParitySummary(kvTimeout as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 5) * 1000 })
+  assert.equal(midTimeout.state, 'error')
+  assert.equal(midTimeout.summary?.acceptance, false)
+
+  const retryTimeout = await runPgMirrorParityTask(envTimeout, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    resumeStopped: true,
+    nowSeconds: TEST_TS + 30,
+    fetchImpl: fetchTimeout,
+  })
+  assert.equal(t1Calls, 2)
+  assert.doesNotMatch(retryTimeout, /noop=1/)
+  assert.match(retryTimeout, /status=complete mode=daily.*acceptance=true/)
+  const finalTimeout = await readPgMirrorParitySummary(kvTimeout as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 40) * 1000 })
+  assert.equal(finalTimeout.state, 'ok')
+  assert.equal(finalTimeout.summary?.acceptance, true)
+
+  // 2a) Segment 1 has an unexpected vacuous table -> Segment 2 returns 503 -> Segment 2 retry succeeds ->
+  //     MUST NOT forget segment 1's unexpected vacuous table (`acceptance=false`, status='vacuous')!
+  const kvUnexp = new MemoryKv()
+  const enqueuedUnexp: Array<{ msg: any; opts: any }> = []
+  const envUnexp = makeWorkerEnv(kvUnexp, enqueuedUnexp)
+  let uCalls = 0
+  const fetchUnexp: typeof fetch = async () => {
+    uCalls += 1
+    if (uCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'mid_table',
+        tables_checked: 40,
+        tables_vacuous: 2,
+        vacuous_tables: ['price_horizon_labels_v2', 'ga_optimizer_shadow_runs_v1'],
+        unexpected_vacuous_tables: ['price_horizon_labels_v2'],
+        expected_empty_tables: ['ga_optimizer_shadow_runs_v1'],
+        vacuous_reason_counts: { table_empty: 1 },
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 100_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    if (uCalls === 2) {
+      return new Response(JSON.stringify({ status: 'error', error_class: 'service_unavailable' }), { status: 503 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 50,
+      tables_vacuous: 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 120_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+
+  await runPgMirrorParityTask(envUnexp, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetchUnexp })
+  await assert.rejects(
+    () => runPgMirrorParityTask(envUnexp, {
+      mode: 'daily',
+      runDate: '2026-12-15',
+      cursor: 'mid_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 20,
+      fetchImpl: fetchUnexp,
+    }),
+    /http=503/,
+  )
+  // Human-facing summary during transient 503 records error + acceptance=false
+  const midUnexp = await readPgMirrorParitySummary(kvUnexp as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 25) * 1000 })
+  assert.equal(midUnexp.state, 'error')
+  assert.equal(midUnexp.summary?.acceptance, false)
+
+  // Segment 2 retries and returns ok -> MUST still finalize vacuous with acceptance=false and preserved vacuous fields!
+  const finalUnexpRes = await runPgMirrorParityTask(envUnexp, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 50,
+    fetchImpl: fetchUnexp,
+  })
+  assert.equal(uCalls, 3)
+  assert.match(finalUnexpRes, /status=vacuous.*acceptance=false.*tables_vacuous=2/)
+  const finalUnexp = await readPgMirrorParitySummary(kvUnexp as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 60) * 1000 })
+  assert.equal(finalUnexp.state, 'vacuous')
+  assert.equal(finalUnexp.summary?.acceptance, false)
+  assert.deepEqual(finalUnexp.summary?.unexpected_vacuous_tables, ['price_horizon_labels_v2'])
+  assert.deepEqual(finalUnexp.summary?.expected_empty_tables, ['ga_optimizer_shadow_runs_v1'])
+  assert.equal(finalUnexp.summary?.tables_vacuous, 2)
+  assert.deepEqual(finalUnexp.summary?.vacuous_reason_counts, { table_empty: 1 })
+
+  // 2b) Segment 1 clean (`partial`) -> Segment 2 gets 503 -> Segment 2 retry succeeds -> acceptance=true (NOT poisoned!)
+  const kvClean = new MemoryKv()
+  const envClean = makeWorkerEnv(kvClean)
+  let cCalls = 0
+  const fetchClean: typeof fetch = async () => {
+    cCalls += 1
+    if (cCalls === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'mid_table',
+        tables_checked: 45,
+        tables_vacuous: 1,
+        vacuous_tables: ['ga_optimizer_shadow_runs_v1'],
+        unexpected_vacuous_tables: [],
+        expected_empty_tables: ['ga_optimizer_shadow_runs_v1'],
+        vacuous_reason_counts: { table_empty: 1 },
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 100_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    if (cCalls === 2) {
+      return new Response(JSON.stringify({ status: 'error', error_class: 'service_unavailable' }), { status: 503 })
+    }
+    return new Response(JSON.stringify({
+      status: 'ok',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 46,
+      tables_vacuous: 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 120_000,
+      acceptance: true,
+    }), { status: 200 })
+  }
+  await runPgMirrorParityTask(envClean, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetchClean })
+  await assert.rejects(
+    () => runPgMirrorParityTask(envClean, {
+      mode: 'daily',
+      runDate: '2026-12-15',
+      cursor: 'mid_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 20,
+      fetchImpl: fetchClean,
+    }),
+    /http=503/,
+  )
+  const cleanRes = await runPgMirrorParityTask(envClean, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    cursor: 'mid_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 50,
+    fetchImpl: fetchClean,
+  })
+  assert.match(cleanRes, /status=complete.*acceptance=true/)
+  const finalClean = await readPgMirrorParitySummary(kvClean as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 60) * 1000 })
+  assert.equal(finalClean.state, 'ok')
+  assert.equal(finalClean.summary?.acceptance, true)
+  assert.deepEqual(finalClean.summary?.expected_empty_tables, ['ga_optimizer_shadow_runs_v1'])
+})
+
+test('CR r8 S1 + S2: trailing expected-empty vacuous segment finalizes complete/acceptance=true from whole-day tables_checked; consecutive-429 stop allows manual admin resume', async () => {
+  // S1: Segment 1 checks 91 tables cleanly; final segment 2 has ONLY 3 expected-empty tables (segStatus='vacuous', acceptance=false)
+  //     -> whole day MUST finalize complete with acceptance=true!
+  const kvS1 = new MemoryKv()
+  const envS1 = makeWorkerEnv(kvS1)
+  let s1Call = 0
+  const fetchS1: typeof fetch = async () => {
+    s1Call += 1
+    if (s1Call === 1) {
+      return new Response(JSON.stringify({
+        status: 'partial',
+        complete: false,
+        next_cursor: 'trailing_empty_start',
+        tables_checked: 91,
+        tables_vacuous: 0,
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 700_000,
+        acceptance: false,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'vacuous',
+      complete: true,
+      next_cursor: null,
+      tables_checked: 0,
+      tables_vacuous: 3,
+      vacuous_tables: ['z_empty_1', 'z_empty_2', 'z_empty_3'],
+      unexpected_vacuous_tables: [],
+      expected_empty_tables: ['z_empty_1', 'z_empty_2', 'z_empty_3'],
+      vacuous_reason_counts: { table_empty: 3 },
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 3,
+      acceptance: false,
+    }), { status: 200 })
+  }
+  await runPgMirrorParityTask(envS1, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetchS1 })
+  const s1Final = await runPgMirrorParityTask(envS1, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    cursor: 'trailing_empty_start',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 20,
+    fetchImpl: fetchS1,
+  })
+  assert.match(s1Final, /status=complete.*acceptance=true.*tables_checked=91/)
+  const sumS1 = await readPgMirrorParitySummary(kvS1 as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 30) * 1000 })
+  assert.equal(sumS1.state, 'ok')
+  assert.equal(sumS1.summary?.acceptance, true)
+  assert.equal(sumS1.summary?.tables_checked, 91)
+  assert.equal(sumS1.summary?.tables_vacuous, 3)
+
+  // S2: After 12 consecutive zero-progress 429s, Queue continuation no-ops while manual admin trigger
+  //     (`resumeStopped: true` without continuation/cursor) resumes from preserved cursor and completes!
+  const kvS2 = new MemoryKv()
+  const enqueuedS2: Array<{ msg: any; opts: any }> = []
+  const envS2 = makeWorkerEnv(kvS2, enqueuedS2)
+  let s2Calls = 0
+  let s2ForceSuccess = false
+  const s2SeenCursors: Array<string | null> = []
+  const fetchS2: typeof fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    s2SeenCursors.push(body.cursor ?? null)
+    s2Calls += 1
+    if (s2ForceSuccess) {
+      return new Response(JSON.stringify({
+        status: 'ok',
+        complete: true,
+        next_cursor: null,
+        tables_checked: 60,
+        tables_vacuous: 0,
+        tables_skipped: 0,
+        diff_count: 0,
+        rows_read: 200_000,
+        acceptance: true,
+      }), { status: 200 })
+    }
+    return new Response(JSON.stringify({
+      status: 'rate_limited',
+      error_class: 'd1_http_429_rate_limited',
+      retry_after_sec: 300,
+      complete: false,
+      next_cursor: 'resume_here',
+      tables_checked: s2Calls === 1 ? 31 : 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: s2Calls === 1 ? 100_000 : 0,
+    }), { status: 200 })
+  }
+
+  await runPgMirrorParityTask(envS2, { mode: 'daily', runDate: '2026-12-15', nowSeconds: TEST_TS, fetchImpl: fetchS2 })
+  for (let i = 1; i <= 11; i += 1) {
+    await runPgMirrorParityTask(envS2, {
+      mode: 'daily',
+      runDate: '2026-12-15',
+      cursor: 'resume_here',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + i * 300,
+      fetchImpl: fetchS2,
+    })
+  }
+  await assert.rejects(
+    () => runPgMirrorParityTask(envS2, {
+      mode: 'daily',
+      runDate: '2026-12-15',
+      cursor: 'resume_here',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 12 * 300,
+      fetchImpl: fetchS2,
+    }),
+    /error_class=d1_http_429_consecutive_limit_exceeded/,
+  )
+
+  // Queue continuation still no-ops
+  const callsAfterCap = s2Calls
+  const contNoop = await runPgMirrorParityTask(envS2, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    cursor: 'resume_here',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 13 * 300,
+    fetchImpl: fetchS2,
+  })
+  assert.match(contNoop, /noop=1.*d1_http_429_consecutive_limit_exceeded/)
+  assert.equal(s2Calls, callsAfterCap)
+
+  // Manual admin trigger (`resumeStopped: true`) resumes cleanly from 'resume_here' and completes!
+  s2ForceSuccess = true
+  const adminRes = await runPgMirrorParityTask(envS2, {
+    mode: 'daily',
+    runDate: '2026-12-15',
+    resumeStopped: true,
+    nowSeconds: TEST_TS + 14 * 300,
+    fetchImpl: fetchS2,
+  })
+  assert.equal(s2Calls, callsAfterCap + 1)
+  assert.equal(s2SeenCursors[s2SeenCursors.length - 1], 'resume_here')
+  assert.match(adminRes, /status=complete.*acceptance=true.*tables_checked=91/)
+  const sumS2 = await readPgMirrorParitySummary(kvS2 as unknown as KVNamespace, 'daily', { nowMs: (TEST_TS + 14 * 300 + 10) * 1000 })
+  assert.equal(sumS2.state, 'ok')
+  assert.equal(sumS2.summary?.acceptance, true)
+  assert.equal(sumS2.summary?.tables_checked, 91)
+})

@@ -232,6 +232,12 @@ class OverridesMissingError(ParityError):
     error_class = "overrides_missing"
 
 
+class HolidayKvUnavailableError(ParityError):
+    """Fail-closed when official holiday KV cannot be read to resolve TW trading days (CR r8 F1)."""
+
+    error_class = "holiday_kv_unavailable"
+
+
 # ── Identifier & error sanitizers (S-F) ──────────────────────────────────────
 def _safe_ident(name: str) -> str:
     if not isinstance(name, str) or not _IDENT_RE.fullmatch(name):
@@ -1205,12 +1211,77 @@ def effective_daily_window_days(
     return max(1, int(min(win.window_days, daily_window_days)))
 
 
+def compute_second_previous_trading_day(
+    run_date: str,
+    *,
+    read_holiday: Callable[[str], str | None] | None = None,
+) -> str:
+    """Return the 2nd previous TW trading day strictly before `run_date` via official holiday KV.
+
+    Calls `services.tw_trading_calendar.previous_trading_day` twice sequentially using a
+    memoized reader (`tw_trading_calendar.memoized_reader`). NEVER falls back to weekday-only
+    estimation: any KV transport/HTTP/env/value error raises `HolidayKvUnavailableError` so
+    daily parity fails closed (`acceptance=False`; SPEC §4.3 Appendix 12/23 & CR r8 F1).
+    """
+    try:
+        from services import tw_trading_calendar  # type: ignore[import-not-found]
+    except Exception:
+        raise HolidayKvUnavailableError("holiday_kv_unavailable") from None
+
+    reader = tw_trading_calendar.memoized_reader(read_holiday)
+    try:
+        first_prev = tw_trading_calendar.previous_trading_day(run_date, read_holiday=reader)
+        second_prev = tw_trading_calendar.previous_trading_day(first_prev, read_holiday=reader)
+    except Exception:
+        raise HolidayKvUnavailableError("holiday_kv_unavailable") from None
+    return second_prev
+
+
+def resolve_daily_window_cutoff(
+    spec: TableParitySpec,
+    *,
+    run_date: str,
+    now_utc: datetime,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
+) -> tuple[date, datetime]:
+    """Return `(cutoff_date, cutoff_utc_dt)` for a daily windowed table (SPEC §4.3 + Appendix 12/23).
+
+    - Standard 3-day tables (not in `DEFAULT_LATE_MATURING_TABLES` and effective lookback <= 3):
+      `cutoff_date = min(run_date - lookback calendar days, 2nd previous TW trading day)`.
+      For `timestamp_lookback`, `cutoff_utc_dt = min(now_utc - lookback days, cutoff_date 00:00:00Z)`.
+    - The 8 late-maturing 28-day tables (and any explicit `daily_window_days > 3` override):
+      unchanged fixed calendar lookback (`run_date - lookback`, `now_utc - lookback`).
+    """
+    ref_date = date.fromisoformat(run_date)
+    lookback = effective_daily_window_days(spec, daily_window_days)
+    cal_cutoff_date = ref_date - timedelta(days=lookback)
+    cal_cutoff_dt = now_utc - timedelta(days=lookback)
+
+    is_standard_3d = (
+        spec.name not in DEFAULT_LATE_MATURING_TABLES
+        and lookback <= DEFAULT_DAILY_WINDOW_DAYS
+    )
+    if is_standard_3d and second_prev_trading_day is not None:
+        trading_cutoff_date = date.fromisoformat(second_prev_trading_day)
+        if trading_cutoff_date < cal_cutoff_date:
+            eff_date = trading_cutoff_date
+            eff_dt = min(
+                cal_cutoff_dt,
+                datetime(eff_date.year, eff_date.month, eff_date.day, tzinfo=timezone.utc),
+            )
+            return eff_date, eff_dt
+
+    return cal_cutoff_date, cal_cutoff_dt
+
+
 def _resolve_window_branches(
     spec: TableParitySpec,
     *,
     run_date: str,
     now_utc: datetime,
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     dialect: str,  # 'sqlite' | 'pg'
 ) -> list[tuple[str, tuple[Any, ...]]] | None:
     """Return list of `(where_sql, params)` branches for the table's indexed window.
@@ -1226,24 +1297,28 @@ def _resolve_window_branches(
     if win.mode == "full_small_table":
         return [("", ())]
 
-    ref_date = date.fromisoformat(run_date)
-    lookback = effective_daily_window_days(spec, daily_window_days)
+    cutoff_date, cutoff_dt = resolve_daily_window_cutoff(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+    )
 
     if win.mode == "date_lookback":
         assert win.column is not None
-        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        cutoff = cutoff_date.isoformat()
         return [(f"WHERE {_q(win.column)} >= {ph}", (cutoff,))]
 
     if win.mode == "timestamp_lookback":
         assert win.column is not None
-        cutoff_dt = now_utc - timedelta(days=lookback)
         cutoff = format_utc_ts(cutoff_dt)
         return [(f"WHERE {_q(win.column)} >= {ph}", (cutoff,))]
 
     if win.mode == "date_lookback_dual_partial_index":
         assert win.column is not None
         pcol = _q(win.partial_null_column or "counterfactual_reward")
-        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        cutoff = cutoff_date.isoformat()
         return [
             (f"WHERE {pcol} IS NULL AND {_q(win.column)} >= {ph}", (cutoff,)),
             (f"WHERE {pcol} IS NOT NULL AND {_q(win.column)} >= {ph}", (cutoff,)),
@@ -1254,7 +1329,7 @@ def _resolve_window_branches(
         horizons = tuple(win.horizon_values or DEFAULT_HORIZON_VALUES)
         if not horizons:
             return None
-        cutoff = (ref_date - timedelta(days=lookback)).isoformat()
+        cutoff = cutoff_date.isoformat()
         in_phs = ", ".join(ph for _ in horizons)
         return [(f'WHERE "horizon_days" IN ({in_phs}) AND {_q(win.column)} >= {ph}', (*horizons, cutoff))]
 
@@ -2002,16 +2077,27 @@ def run_table_l0(
     now_utc: datetime,
     learning_schema: str = "learning",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
 ) -> LayerResult:
     """L0: bounded-window exact COUNT and PK min/max comparison."""
     allow_scan = spec.is_small_table(small_table_threshold)
     d1_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="sqlite",
     )
     pg_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="pg",
     )
     if d1_branches is None or pg_branches is None:
         return LayerResult(
@@ -2320,6 +2406,7 @@ def run_table_l0_and_l1(
     now_utc: datetime,
     learning_schema: str = "learning",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
 ) -> tuple[LayerResult, LayerResult]:
@@ -2331,10 +2418,20 @@ def run_table_l0_and_l1(
     """
     allow_scan = spec.is_small_table(small_table_threshold)
     d1_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="sqlite",
     )
     pg_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="pg",
     )
     if d1_branches is None or pg_branches is None:
         l0_skip = LayerResult(
@@ -2403,6 +2500,7 @@ def run_table_l0_and_l1(
             now_utc=now_utc,
             learning_schema=learning_schema,
             daily_window_days=daily_window_days,
+            second_prev_trading_day=second_prev_trading_day,
             small_table_threshold=small_table_threshold,
             clock_tolerance_seconds=clock_tolerance_seconds,
         )
@@ -2419,16 +2517,27 @@ def run_table_l1(
     now_utc: datetime,
     learning_schema: str = "learning",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
 ) -> LayerResult:
     """L1 (A7 distribution): per-column count/sum/min/max/NULL/NaN/Inf + PK distinct count."""
     allow_scan = spec.is_small_table(small_table_threshold)
     d1_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="sqlite",
     )
     pg_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="pg",
     )
     if d1_branches is None or pg_branches is None:
         return LayerResult(
@@ -2525,6 +2634,7 @@ def _probe_data_proven_vacuous_reason(
     run_date: str,
     now_utc: datetime,
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     learning_schema: str = "learning",
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
@@ -2591,9 +2701,14 @@ def _probe_data_proven_vacuous_reason(
     if d1_max is None or pg_max is None:
         return None
 
-    lookback = effective_daily_window_days(spec, daily_window_days)
+    cutoff_date_obj, cutoff_dt = resolve_daily_window_cutoff(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+    )
     if win.mode == "timestamp_lookback":
-        cutoff_dt = now_utc - timedelta(days=lookback)
         d1_dt = parse_utc_timestamp(d1_max)
         pg_dt = parse_utc_timestamp(pg_max)
         if d1_dt is not None and pg_dt is not None:
@@ -2612,7 +2727,7 @@ def _probe_data_proven_vacuous_reason(
             return f"no_new_rows_since:{d1_s[:10]}"
         return None
 
-    cutoff_date = (date.fromisoformat(run_date) - timedelta(days=lookback)).isoformat()
+    cutoff_date = cutoff_date_obj.isoformat()
     d1_s = _format_probe_date_value(d1_max)
     pg_s = _format_probe_date_value(pg_max)
     if d1_s != pg_s:
@@ -2775,6 +2890,7 @@ def run_table_l2(
     now_utc: datetime,
     learning_schema: str = "learning",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
     small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     sample_size: int = DEFAULT_L2_SAMPLE_SIZE,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
@@ -2784,10 +2900,20 @@ def run_table_l2(
     """L2: deterministic PK hash-mod sampling strictly inside the indexed change window."""
     allow_scan = spec.is_small_table(small_table_threshold)
     d1_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="sqlite",
     )
     pg_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        dialect="pg",
     )
     if d1_branches is None or pg_branches is None:
         return LayerResult(
@@ -3273,6 +3399,8 @@ def run_parity(
     clock_fn: Callable[[], float] = time.monotonic,
     expected_tables: AbstractSet[str] | None = None,
     expected_empty_reasons: Mapping[str, str] | None = None,
+    read_holiday_kv: Callable[[str], str | None] | None = None,
+    second_prev_trading_day: str | None = None,
 ) -> ParityRunReport:
     """Run daily (L0/L1/L2) or weekly (COUNT + <200k checksum) parity serially across tables.
 
@@ -3343,6 +3471,29 @@ def run_parity(
             eff_run_date,
         )
         return report
+
+    # CR r8 F1 (SPEC §4.3 Appendix 12/23): Resolve 2nd previous TW trading day via official
+    # holiday KV BEFORE any D1 read / PG write. Fail-closed (`acceptance=False`) if KV is
+    # unreadable — NEVER fall back to weekday-only estimation!
+    eff_second_prev_trading_day: str | None = second_prev_trading_day
+    if norm_mode == "daily" and eff_second_prev_trading_day is None:
+        try:
+            eff_second_prev_trading_day = compute_second_previous_trading_day(
+                eff_run_date,
+                read_holiday=read_holiday_kv,
+            )
+        except HolidayKvUnavailableError:
+            report.status = "error"
+            report.error_class = "holiday_kv_unavailable"
+            report.complete = False
+            report.acceptance = False
+            report.elapsed_sec = max(0.0, clock_fn() - t_start)
+            logger.error(
+                "[pg_mirror.parity] holiday_kv_unavailable_abort run_id=%s run_date=%s",
+                eff_run_id,
+                eff_run_date,
+            )
+            return report
 
     # CR r4 F4 (SPEC §14-5): Fail-closed reload_pending check (shared helper matching #751).
     report.reload_pending = query_reload_pending_state(pg_conn, mirror_schema=mirror_schema)
@@ -3456,6 +3607,7 @@ def run_parity(
                         now_utc=now,
                         learning_schema=learning_schema,
                         daily_window_days=daily_window_days,
+                        second_prev_trading_day=eff_second_prev_trading_day,
                         small_table_threshold=small_table_threshold,
                         clock_tolerance_seconds=clock_tolerance_seconds,
                     )
@@ -3538,6 +3690,7 @@ def run_parity(
                         run_date=eff_run_date,
                         now_utc=now,
                         daily_window_days=daily_window_days,
+                        second_prev_trading_day=eff_second_prev_trading_day,
                         small_table_threshold=small_table_threshold,
                         learning_schema=learning_schema,
                         clock_tolerance_seconds=clock_tolerance_seconds,
@@ -3554,6 +3707,7 @@ def run_parity(
                         now_utc=now,
                         learning_schema=learning_schema,
                         daily_window_days=daily_window_days,
+                        second_prev_trading_day=eff_second_prev_trading_day,
                         small_table_threshold=small_table_threshold,
                         sample_size=sample_size,
                         clock_tolerance_seconds=clock_tolerance_seconds,
@@ -3985,6 +4139,7 @@ def run(
     small_tables_allowlist_path: str | Path | None = None,
     inventory_path: str | Path | None = None,
     read_routing_kv: Callable[[str], Any] | None = None,
+    read_holiday_kv: Callable[[str], str | None] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Router entrypoint called by `routers/pg_mirror_ops.py` `/internal/pg-mirror/learning/parity`."""
@@ -4118,6 +4273,32 @@ def run(
                 "rows_read": 0,
             }
 
+    # CR r8 F1: Pre-validate official holiday KV for daily mode BEFORE opening PG connection or D1 reads.
+    precomputed_second_prev_trading_day: str | None = None
+    if mode == "daily":
+        eff_now = now_utc or datetime.now(timezone.utc)
+        if eff_now.tzinfo is None:
+            eff_now = eff_now.replace(tzinfo=timezone.utc)
+        else:
+            eff_now = eff_now.astimezone(timezone.utc)
+        eff_rd = run_date or eff_now.date().isoformat()
+        try:
+            precomputed_second_prev_trading_day = compute_second_previous_trading_day(
+                eff_rd,
+                read_holiday=read_holiday_kv,
+            )
+        except HolidayKvUnavailableError:
+            logger.error("[pg_mirror.parity] holiday_kv_unavailable_abort mode=%s run_date=%s", mode, eff_rd)
+            return {
+                "status": "error",
+                "error_class": "holiday_kv_unavailable",
+                "acceptance": False,
+                "reload_pending": None,
+                "tables_checked": 0,
+                "diff_count": 0,
+                "rows_read": 0,
+            }
+
     owned_pg_conn = False
     conn = pg_conn
     if conn is None:
@@ -4155,6 +4336,8 @@ def run(
             time_budget_sec=time_budget_sec,
             expected_tables=preloaded_expected,
             expected_empty_reasons=preloaded_expected_empty,
+            read_holiday_kv=read_holiday_kv,
+            second_prev_trading_day=precomputed_second_prev_trading_day,
         )
         return report.to_dict()
     finally:

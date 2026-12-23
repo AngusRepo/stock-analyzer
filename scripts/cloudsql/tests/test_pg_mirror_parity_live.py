@@ -42,6 +42,17 @@ import pg_catalog_diff as pcd  # noqa: E402
 from pg_mirror import catchup as pg_catchup  # noqa: E402
 from pg_mirror import d1_reader as pg_d1_reader  # noqa: E402
 from pg_mirror import parity  # noqa: E402
+from services import tw_trading_calendar  # noqa: E402
+
+_ORIG_STRICT_KV_HOLIDAY = tw_trading_calendar.strict_kv_holiday
+
+
+def setUpModule() -> None:
+    tw_trading_calendar.strict_kv_holiday = lambda _key: None
+
+
+def tearDownModule() -> None:
+    tw_trading_calendar.strict_kv_holiday = _ORIG_STRICT_KV_HOLIDAY
 
 
 def _require_dsn() -> str:
@@ -988,6 +999,74 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_mismatch.status, "vacuous")
             self.assertFalse(rep_mismatch.acceptance)
             self.assertEqual(rep_mismatch.unexpected_vacuous_tables, ["quiet_live_tbl"])
+
+            # D. CR r8 F1 on live PG16: Tuesday 2026-12-15 checks Friday 2026-12-11 row;
+            #    deleting 2026-12-11 from PG triggers diff & acceptance=False; broken holiday KV fails closed!
+            sqlite_conn.execute(
+                "INSERT INTO multi_type_parity (id, signal_date, symbol, qty, score, label_text, payload_json, raw_blob, updated_at, event_ts) "
+                "VALUES (99, '2026-12-11', '2330', 10, 1.5, 'fri', '{}', X'01', '2026-12-14 07:20:00', '2026-12-14T07:20:00Z')"
+            )
+            sqlite_conn.commit()
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'INSERT INTO "{self.learning_schema}"."multi_type_parity" '
+                    "(id, signal_date, symbol, qty, score, label_text, payload_json, raw_blob, updated_at, event_ts) "
+                    "VALUES (99, '2026-12-11', '2330', 10, 1.5, 'fri', '{}', %s, '2026-12-14 07:20:00', '2026-12-14T07:20:00+00:00')",
+                    (b"\x01",),
+                )
+            pg_conn.commit()
+            mt_only = [s for s in all_specs if s.name == "multi_type_parity"]
+            rep_tue_ok = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r9-f1-tue-ok",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=lambda _k: None,
+            )
+            self.assertEqual(rep_tue_ok.status, "ok")
+            self.assertTrue(rep_tue_ok.acceptance)
+
+            with pg_conn.cursor() as cur:
+                cur.execute(f'DELETE FROM "{self.learning_schema}"."multi_type_parity" WHERE id = 99')
+            pg_conn.commit()
+            rep_tue_diff = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r9-f1-tue-diff",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=lambda _k: None,
+            )
+            self.assertEqual(rep_tue_diff.status, "diff")
+            self.assertFalse(rep_tue_diff.acceptance)
+
+            def _kv_err(_k: str) -> str | None:
+                raise RuntimeError("kv_unavailable")
+
+            rep_kv_fail = parity.run_parity(
+                table_specs=mt_only,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r9-f1-kv-fail",
+                run_date="2026-12-15",
+                now_utc=datetime(2026, 12, 14, 21, 0, 0, tzinfo=timezone.utc),
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+                read_holiday_kv=_kv_err,
+            )
+            self.assertEqual(rep_kv_fail.status, "error")
+            self.assertEqual(rep_kv_fail.error_class, "holiday_kv_unavailable")
+            self.assertFalse(rep_kv_fail.acceptance)
         finally:
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)

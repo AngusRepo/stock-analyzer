@@ -810,6 +810,7 @@ def build_model_feature_policy_metadata(
     selection_evidence: dict[str, Any] | None = None,
     *,
     feature_release_mode: str | None = None,
+    variant_alias: str | None = None,
 ) -> dict[str, Any]:
     policy = feature_policy_for_model(model_name)
     metadata = policy.to_dict()
@@ -821,7 +822,14 @@ def build_model_feature_policy_metadata(
             feature_source="prep.full_formal137", selection_required=False,
             note="Predeclared full137 input; no feature selection.")
     if feature_release_mode == "approved_full131_v1":
-        if list(feature_names) != list(FEATURES131):
+        expected = list(FEATURES131)
+        if variant_alias:
+            from .variant_challengers import expected_feature_names, variant_base
+            base_family, _variant, _transform = variant_base(variant_alias)
+            if base_family != model_name:
+                raise ValueError(f"variant_challenger_base_model_mismatch:{variant_alias}:{model_name}")
+            expected = expected_feature_names(variant_alias)
+        if list(feature_names) != expected:
             raise ValueError("approved_full131_feature_inventory_mismatch")
         metadata.update(feature_policy_type="formal131_full_tabular", feature_source="prep.full_formal131", selection_required=False, note="Explicit 131-column version; legacy 137 artifacts remain separate.")
     if feature_release_mode == MARKET_CONDITIONER_RELEASE_MODE:

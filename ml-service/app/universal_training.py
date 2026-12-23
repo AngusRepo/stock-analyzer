@@ -2334,6 +2334,7 @@ def train_universal_from_gcs(req: UniversalTrainRequest, *, market_conditioner: 
                 feature_names,
                 selection_evidence=model_selection_evidence,
                 feature_release_mode=req.feature_release_mode,
+                variant_alias=(variant_challenger or {}).get("alias"),
             )
             if req.feature_release_mode == "timesfm_l175_l2_feature_release":
                 feature_policy = dict(feature_policy_meta.get("feature_policy") or {})

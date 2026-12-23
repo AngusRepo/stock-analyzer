@@ -222,6 +222,57 @@ def test_controller_and_ml_service_variant_transform_tables_match(monkeypatch):
     assert profiles_owner.VARIANT_DATA_TRANSFORMS == svc_variants.VARIANT_TRANSFORMS
 
 
+def test_controller_variant_feature_counts_match_ml_service_and_release_attestation(monkeypatch):
+    """Card #890 / SPEC §4 F0: pin VARIANT_FEATURE_COUNTS == ml-service expected_feature_names length."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
+    monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
+    from app import variant_challengers as svc_variants
+    from services.active8_release_training_contract import (
+        build_model_training_config_attestation,
+        build_release_training_contract,
+        validate_model_training_config_attestation,
+    )
+    from services.alpha_model_roster import R33_VARIANT_CHALLENGER_BASE
+
+    expected_counts = {
+        variant: len(svc_variants.expected_feature_names(alias))
+        for alias, (family, variant) in R33_VARIANT_CHALLENGER_BASE.items()
+        if family in ("LightGBM", "ExtraTrees")
+    }
+    assert profiles_owner.VARIANT_FEATURE_COUNTS == expected_counts
+    assert profiles_owner.VARIANT_FEATURE_COUNTS == {
+        "noetf": 131,
+        "notech": 54,
+        "chipfund": 37,
+        "h20": 145,
+    }
+
+    profiles = challenger_profiles(schema_version=R33_PROFILE)
+    for alias, (family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
+        if family in ("LightGBM", "ExtraTrees"):
+            assert profiles[alias]["required_effective_config"]["feature_count"] == expected_counts[variant]
+        else:
+            assert "feature_count" not in profiles[alias]["required_effective_config"]
+
+    contract = build_release_training_contract(
+        run_date="2026-12-22",
+        dataset_snapshot={"business_date": "2026-12-22", "snapshot_id": "s:2026-12-22"},
+        producer_source_sha="b" * 40,
+        model_profile_schema_version=R33_PROFILE,
+        models=["LightGBM", "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20"],
+    )
+    for alias in ("LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20"):
+        req_cfg = profiles[alias]["required_effective_config"]
+        att = build_model_training_config_attestation(contract=contract, model_name=alias, effective_config=req_cfg)
+        assert validate_model_training_config_attestation(att, expected_model_name=alias) is att
+        with pytest.raises(ValueError, match="release_model_profile_value_mismatch"):
+            build_model_training_config_attestation(
+                contract=contract,
+                model_name=alias,
+                effective_config={**req_cfg, "feature_count": req_cfg["feature_count"] + 1},
+            )
+
+
 def test_paired_nav_atomic_dispatch_rejects_tampered_modernnca_master_outputs(monkeypatch):
     """CR r1 Suggestion 1 (kills mutation C7): formal result immutability covers modernnca/master/master_resid3."""
     import asyncio

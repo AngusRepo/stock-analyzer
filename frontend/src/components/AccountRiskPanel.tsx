@@ -74,10 +74,11 @@ function valueTextClass(status: AccountRiskLayerStatus): string {
   return 'text-foreground'
 }
 
-function pillClass(status: 'ok' | 'warn' | 'fail'): string {
+function pillClass(status: AccountRiskLayerStatus): string {
   if (status === 'ok') return 'border-[var(--ok-border)] bg-[var(--ok-soft)] text-ok'
   if (status === 'warn') return 'border-[var(--warn-border)] bg-[var(--warn-soft)] text-warn'
-  return 'border-[var(--fail-border)] bg-[var(--fail-soft)] text-fail'
+  if (status === 'fail') return 'border-[var(--fail-border)] bg-[var(--fail-soft)] text-fail'
+  return 'border-slate-500/30 bg-slate-500/10 text-muted-foreground'
 }
 
 function cellBgClass(status: AccountRiskLayerStatus): string {
@@ -96,6 +97,30 @@ interface TooltipState {
   text: string
   pinned: boolean
   rect: { left: number; top: number; bottom: number; width: number }
+}
+
+function resolveOverallStatus(data: AccountRiskStateResponse): AccountRiskLayerStatus {
+  const { overall, p1, p5, p8, p9 } = data
+  const hasNaLayer = [p1, p5, p8, p9].some((layer) => layer.status === 'na' || layer.trigger_kind === 'na')
+  if (overall.status === 'ok' && hasNaLayer) return 'na'
+  return overall.status
+}
+
+function buildNaLayersSummary(data: AccountRiskStateResponse): string {
+  const { p1, p5, p8, p9 } = data
+  const layers = [
+    { id: 'P1', status: p1.status, triggerKind: p1.trigger_kind, reasonCode: p1.reason_code },
+    { id: 'P5', status: p5.status, triggerKind: p5.trigger_kind, reasonCode: p5.reason_code },
+    { id: 'P8', status: p8.status, triggerKind: p8.trigger_kind, reasonCode: p8.reason_code },
+    { id: 'P9', status: p9.status, triggerKind: p9.trigger_kind, reasonCode: p9.reason_code },
+  ]
+  const naLayers = layers.filter((l) => l.status === 'na' || l.triggerKind === 'na')
+  const staleIds = naLayers.filter((l) => l.reasonCode.endsWith('_nav_stale')).map((l) => l.id)
+  const missingIds = naLayers.filter((l) => !l.reasonCode.endsWith('_nav_stale')).map((l) => l.id)
+  const parts: string[] = []
+  if (missingIds.length > 0) parts.push(`${missingIds.join('／')} 無資料`)
+  if (staleIds.length > 0) parts.push(`${staleIds.join('／')} 估值過期`)
+  return parts.join(' · ')
 }
 
 function overallBadgeLabel(data: AccountRiskStateResponse): string {
@@ -121,8 +146,23 @@ function overallBadgeLabel(data: AccountRiskStateResponse): string {
   if (cooldowns_state.status === 'error' || stop_day_freeze.status === 'error') {
     return '讀取失敗 · 冷卻／凍結異常'
   }
+  const naSummary = buildNaLayersSummary(data)
   if (overall.status === 'warn') {
-    return `縮倉中 · P1／P5 ${fmtScale(overall.account_exposure_scale)}`
+    const base = `縮倉中 · P1／P5 ${fmtScale(overall.account_exposure_scale)}`
+    return naSummary ? `${base} · ${naSummary}` : base
+  }
+  const effectiveStatus = resolveOverallStatus(data)
+  if (effectiveStatus === 'na') {
+    const okIds = [
+      p1.status === 'ok' ? 'P1' : null,
+      p5.status === 'ok' ? 'P5' : null,
+      p8.status === 'ok' ? 'P8' : null,
+      p9.status === 'ok' ? 'P9' : null,
+    ].filter(Boolean) as string[]
+    const parts: string[] = []
+    if (okIds.length > 0) parts.push(`${okIds.join('／')} 正常`)
+    if (naSummary) parts.push(naSummary)
+    return parts.join(' · ') || '部分風控無資料'
   }
   return '帳戶層正常'
 }
@@ -133,11 +173,14 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
     ? '盤中 P1／P5 依 accountRiskCutoff 截斷於今日 09:00 開盤前（P1 看截至昨收快照）。'
     : '非盤中時段（盤後／休市）：P1／P5 讀至最新快照與成交。'
 
+  const naSummary = buildNaLayersSummary(data)
   const overallTip = [
     '來源：GET /api/paper/account-risk-state（唯讀，60s 記憶體快取，UI 零重算）',
     overall.new_buy_halt
       ? `停新買（new_buy_halt=true）：${overall.halt_reasons.join(' | ') || overall.halt_layers.join(' / ')}`
-      : '帳戶層（P1／P5／P8／P9）未觸發停新買。',
+      : naSummary
+        ? `部分層缺資料或估值過期（${naSummary}）；交易端即時狀態可能與此處最後快照不同。`
+        : '帳戶層（P1／P5／P8／P9）未觸發停新買。',
     `P1／P5 倍數：MIN(P1, P5) = ${fmtScale(overall.account_exposure_scale)}（另有 P6、市場風險共同決定實際總曝險 E；讀取失敗層不改動倍數）。`,
     overall.p9_target_exposure_pct != null
       ? `P9 鎖存覆寫：目標曝險降為 ${overall.p9_target_exposure_pct}% 並要求減碼（de_risk_existing_positions=true）。`
@@ -183,6 +226,7 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
       `目前倍數：${fmtScale(p5.exposure_scale)} · 狀態碼：${p5.reason_code}`,
     ].join('\n')
 
+  const p8UpdatedAt = p8.updated_at ?? p9.updated_at
   const p8Tip = p8.trigger_kind === 'fail_closed'
     ? [
       'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、不改曝險）',
@@ -190,24 +234,32 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
       `錯誤：${p8.read_error ?? 'unknown'}`,
       `狀態碼：${p8.reason_code}`,
     ].join('\n')
-    : p8.trigger_kind === 'na'
+    : p8.reason_code === 'p8_nav_stale'
       ? [
         'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、不改曝險）',
-        data.cutoff_mode === 'intraday_before_open'
-          ? '盤中尚無當日 P9 估值列，待首次盤中估值寫入後開始計算。'
-          : '今日收盤快照尚未寫入，待收盤快照完成後計算。',
+        `狀態：盤中估值過期（最後更新 ${formatTwTime(p8UpdatedAt)} TW，已逾 5 分鐘未更新；僅影響顯示，交易端仍以即時報價為準）。`,
+        `最後紀錄損益：${fmtSignedCurrency(p8.pnl)}（${fmtSignedPctFraction(p8.pnl_pct, 2)}），基準 ${p8.previous_session ?? '—'} 收盤 $${fmtNum(p8.previous_nav)}`,
         `設定門檻（OR 觸發）：≤ ${fmtCompactCurrency(p8.limit_abs)} 或 ≤ ${fmtSignedPctFraction(p8.limit_pct, 2)}`,
         `狀態碼：${p8.reason_code}`,
       ].join('\n')
-      : [
-        'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、每輪重算、不影響總曝險）',
-        `今日損益：${fmtSignedCurrency(p8.pnl)}（${fmtSignedPctFraction(p8.pnl_pct, 2)}），基準 ${p8.previous_session ?? '—'} 收盤 $${fmtNum(p8.previous_nav)}`,
-        `估值來源：${p8.basis === 'p9_last_nav' ? `P9 當日 last_nav${p9.updated_at ? `（${formatTwTime(p9.updated_at)} TW）` : ''}` : '當日收盤快照'}（$${fmtNum(p8.current_nav)}）`,
-        `雙門檻（OR 觸發）：≤ ${fmtCompactCurrency(p8.limit_abs)}（hit_abs=${String(p8.hit_abs)}）或 ≤ ${fmtSignedPctFraction(p8.limit_pct, 2)}（hit_pct=${String(p8.hit_pct)}）`,
-        p8.new_buy_halt
-          ? '動作：目前停止新買，每輪重算（虧損縮回門檻內即恢復；只有 P9 為當日鎖存）'
-          : `狀態碼：${p8.reason_code}`,
-      ].join('\n')
+      : p8.trigger_kind === 'na'
+        ? [
+          'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、不改曝險）',
+          data.cutoff_mode === 'intraday_before_open'
+            ? '盤中尚無當日 P9 估值列，待首次盤中估值寫入後開始計算。'
+            : '今日收盤快照尚未寫入，待收盤快照完成後計算。',
+          `設定門檻（OR 觸發）：≤ ${fmtCompactCurrency(p8.limit_abs)} 或 ≤ ${fmtSignedPctFraction(p8.limit_pct, 2)}`,
+          `狀態碼：${p8.reason_code}`,
+        ].join('\n')
+        : [
+          'P8 單日虧損停新買（p8DailyPnl.ts，不鎖存、每輪重算、不影響總曝險）',
+          `今日損益：${fmtSignedCurrency(p8.pnl)}（${fmtSignedPctFraction(p8.pnl_pct, 2)}），基準 ${p8.previous_session ?? '—'} 收盤 $${fmtNum(p8.previous_nav)}`,
+          `估值來源：${p8.basis === 'p9_last_nav' ? `P9 當日 last_nav${p8UpdatedAt ? `（${formatTwTime(p8UpdatedAt)} TW）` : ''}` : '當日收盤快照'}（$${fmtNum(p8.current_nav)}）`,
+          `雙門檻（OR 觸發）：≤ ${fmtCompactCurrency(p8.limit_abs)}（hit_abs=${String(p8.hit_abs)}）或 ≤ ${fmtSignedPctFraction(p8.limit_pct, 2)}（hit_pct=${String(p8.hit_pct)}）`,
+          p8.new_buy_halt
+            ? '動作：目前停止新買，每輪重算（虧損縮回門檻內即恢復；只有 P9 為當日鎖存）'
+            : `狀態碼：${p8.reason_code}`,
+        ].join('\n')
 
   const p9Tip = p9.trigger_kind === 'fail_closed'
     ? [
@@ -218,22 +270,30 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
       `錯誤：${p9.read_error ?? 'unknown'}`,
       `狀態碼：${p9.reason_code}`,
     ].join('\n')
-    : p9.trigger_kind === 'na'
+    : p9.reason_code === 'p9_nav_stale'
       ? [
         'P9 盤中回撤停買（paper_intraday_nav_risk_v1 唯讀 SELECT）',
-        '尚無當日盤中峰值紀錄（盤前或尚未執行首次盤中估值）。',
+        `狀態：盤中估值過期（最後更新 ${formatTwTime(p9.updated_at)} TW，已逾 5 分鐘未更新；僅影響顯示）。`,
+        `最後紀錄峰值→現值回撤：${fmtPctValue(p9.drawdown, 2)}（峰值 $${fmtNum(p9.peak_nav)} → $${fmtNum(p9.last_nav)}）`,
         `鎖存停買門檻：${fmtPctValue(p9.halt_threshold, 2)}（trading:risk_config.portfolio.intradayDrawdownHalt）`,
         `狀態碼：${p9.reason_code}`,
       ].join('\n')
-      : [
-        'P9 盤中回撤停買（paper_intraday_nav_risk_v1 唯讀 SELECT）',
-        `當日峰值→現值回撤：${fmtPctValue(p9.drawdown, 2)}（峰值 $${fmtNum(p9.peak_nav)} → $${fmtNum(p9.last_nav)}）`,
-        `鎖存停買門檻：${fmtPctValue(p9.halt_threshold, 2)}（trading:risk_config.portfolio.intradayDrawdownHalt）`,
-        p9.latched
-          ? 'OR-Latch 鎖存：本日即使反彈仍維持停買，目標曝險降為 0% 並要求減碼（de_risk_existing_positions=true），下個交易日重置。'
-          : `當日鎖存（latched）：否 · 最後更新：${formatTwTime(p9.updated_at)} TW`,
-        `狀態碼：${p9.reason_code}`,
-      ].join('\n')
+      : p9.trigger_kind === 'na'
+        ? [
+          'P9 盤中回撤停買（paper_intraday_nav_risk_v1 唯讀 SELECT）',
+          '尚無當日盤中峰值紀錄（盤前或尚未執行首次盤中估值）。',
+          `鎖存停買門檻：${fmtPctValue(p9.halt_threshold, 2)}（trading:risk_config.portfolio.intradayDrawdownHalt）`,
+          `狀態碼：${p9.reason_code}`,
+        ].join('\n')
+        : [
+          'P9 盤中回撤停買（paper_intraday_nav_risk_v1 唯讀 SELECT）',
+          `當日峰值→現值回撤：${fmtPctValue(p9.drawdown, 2)}（峰值 $${fmtNum(p9.peak_nav)} → $${fmtNum(p9.last_nav)}）`,
+          `鎖存停買門檻：${fmtPctValue(p9.halt_threshold, 2)}（trading:risk_config.portfolio.intradayDrawdownHalt）`,
+          p9.latched
+            ? 'OR-Latch 鎖存：本日即使反彈仍維持停買，目標曝險降為 0% 並要求減碼（de_risk_existing_positions=true），下個交易日重置。'
+            : `當日鎖存（latched）：否 · 最後更新：${formatTwTime(p9.updated_at)} TW`,
+          `狀態碼：${p9.reason_code}`,
+        ].join('\n')
 
   const cooldownErrorTip = [
     'KV 出場冷卻清單讀取失敗（不靜默當成無冷卻，且本次結果不寫入快取）',
@@ -280,8 +340,9 @@ function p5StatusLabel(p5: AccountRiskStateResponse['p5']): string {
   return '正常'
 }
 
-function p8StatusLabel(p8: AccountRiskStateResponse['p8']): string {
+function p8StatusLabel(p8: AccountRiskStateResponse['p8'], fallbackUpdatedAt: string | null): string {
   if (p8.trigger_kind === 'fail_closed') return READ_FAIL_LABEL
+  if (p8.reason_code === 'p8_nav_stale') return `估值過期（最後 ${formatTwTime(p8.updated_at ?? fallbackUpdatedAt)}）`
   if (p8.trigger_kind === 'na') return '待估值'
   if (p8.new_buy_halt) return '停新買 HALT'
   return '未觸發'
@@ -289,9 +350,22 @@ function p8StatusLabel(p8: AccountRiskStateResponse['p8']): string {
 
 function p9StatusLabel(p9: AccountRiskStateResponse['p9']): string {
   if (p9.trigger_kind === 'fail_closed') return READ_FAIL_LABEL
+  if (p9.reason_code === 'p9_nav_stale') return `估值過期（最後 ${formatTwTime(p9.updated_at)}）`
   if (p9.trigger_kind === 'na') return '待估值'
   if (p9.latched) return '鎖存 LATCHED'
   return '未觸發'
+}
+
+function p1ExpectedDate(data: AccountRiskStateResponse): string | null {
+  return data.p1.expected_nav_date ?? (data.cutoff_mode === 'intraday_before_open' ? data.p8.previous_session : data.trade_date)
+}
+
+function p1CutoffLabel(data: AccountRiskStateResponse): string {
+  const expected = p1ExpectedDate(data)
+  if (data.p1.nav_date && expected && data.p1.nav_date !== expected) {
+    return `截至 ${data.p1.nav_date.slice(5)}`
+  }
+  return data.cutoff_mode === 'intraday_before_open' ? '截至昨收' : '截至收盤'
 }
 
 export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse }) {
@@ -395,6 +469,14 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
   const p9HaltPos = p9AxisMax != null && p9Halt != null ? (p9Halt / p9AxisMax) * 100 : null
   const p9ValPos = p9AxisMax != null && p9.drawdown != null ? Math.min(100, Math.max(0, (p9.drawdown / p9AxisMax) * 100)) : null
 
+  const isP8Stale = p8.reason_code === 'p8_nav_stale'
+  const isP9Stale = p9.reason_code === 'p9_nav_stale'
+  const p8UpdatedAt = p8.updated_at ?? p9.updated_at
+  const p8ShowNumbers = p8.trigger_kind !== 'fail_closed' && (p8.trigger_kind !== 'na' || isP8Stale)
+  const p9ShowNumbers = p9.trigger_kind !== 'fail_closed' && (p9.trigger_kind !== 'na' || isP9Stale)
+  const effectiveOverallStatus = resolveOverallStatus(data)
+  const expectedP1Date = p1ExpectedDate(data)
+  const p1NavIsLagging = Boolean(p1.nav_date && expectedP1Date && p1.nav_date !== expectedP1Date)
   const scaleWarn = overall.account_exposure_scale < 1
   const asOfTw = `${formatTwDateTimeShort(data.as_of)} TW`
 
@@ -428,9 +510,10 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
           </span>
           <span
             {...interactiveProps('overall', tips.overallTip)}
-            className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-px text-xs font-semibold leading-snug whitespace-nowrap ${pillClass(overall.status)}`}
+            data-testid="account-risk-overall-badge"
+            className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-px text-xs font-semibold leading-snug whitespace-nowrap ${pillClass(effectiveOverallStatus)}`}
           >
-            <StatusIcon tone={overall.status} size={10} />
+            <StatusIcon tone={effectiveOverallStatus} size={10} />
             {overallBadgeLabel(data)}
           </span>
         </div>
@@ -459,20 +542,20 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
         </div>
       </header>
 
-      {/* 4-Column Horizontal Gauge Strip (Plan A: 4 cols desktop, 2 cols tablet, 1 col mobile) */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
+      {/* 4-Column Horizontal Gauge Strip (Plan A: 4 cols xl+, 2 cols sm-lg incl. 1024px, 1 col mobile) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4">
         {/* P1: 30d Rolling MDD */}
         <div
           {...interactiveProps('p1', tips.p1Tip)}
           data-testid="risk-cell-p1"
-          className={`relative cursor-pointer border-b border-[var(--border-subtle)] px-3.5 py-2 transition-colors hover:bg-white/[0.02] sm:border-r lg:border-b-0 ${cellBgClass(p1.status)}`}
+          className={`relative cursor-pointer border-b border-[var(--border-subtle)] px-3.5 py-2 transition-colors hover:bg-white/[0.02] sm:border-r xl:border-b-0 ${cellBgClass(p1.status)}`}
         >
           <div className="flex items-center justify-between gap-1.5">
             <span className="inline-flex items-center gap-1 text-xs font-semibold text-foreground">
               <span className="sv-num rounded border border-border bg-[var(--bg-3)] px-1 text-[0.6875rem] font-bold text-muted-foreground">P1</span>
               30 日回撤
               <span className="rounded bg-white/[0.06] px-1 text-[0.6875rem] font-medium text-muted-foreground">
-                {data.cutoff_mode === 'intraday_before_open' ? '截至昨收' : '截至收盤'}
+                {p1CutoffLabel(data)}
               </span>
             </span>
             <span className={`inline-flex items-center gap-1 whitespace-nowrap text-xs font-semibold ${statusTextClass(p1.status)}`}>
@@ -555,7 +638,7 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
             </span>
             <span>
               {p1.nav_date && p1.current_nav != null
-                ? `${data.cutoff_mode === 'intraday_before_open' ? '昨收' : '收盤'} ${p1.nav_date.slice(5)} $${fmtNum(p1.current_nav)}`
+                ? `${p1NavIsLagging ? '快照' : data.cutoff_mode === 'intraday_before_open' ? '昨收' : '收盤'} ${p1.nav_date.slice(5)} $${fmtNum(p1.current_nav)}`
                 : '—'}
             </span>
           </div>
@@ -565,7 +648,7 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
         <div
           {...interactiveProps('p5', tips.p5Tip)}
           data-testid="risk-cell-p5"
-          className={`relative cursor-pointer border-b border-[var(--border-subtle)] px-3.5 py-2 transition-colors hover:bg-white/[0.02] lg:border-b-0 lg:border-r ${cellBgClass(p5.status)}`}
+          className={`relative cursor-pointer border-b border-[var(--border-subtle)] px-3.5 py-2 transition-colors hover:bg-white/[0.02] xl:border-b-0 xl:border-r ${cellBgClass(p5.status)}`}
         >
           <div className="flex items-center justify-between gap-1.5">
             <span className="inline-flex items-center gap-1 text-xs font-semibold text-foreground">
@@ -672,14 +755,14 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
             </span>
             <span className={`inline-flex items-center gap-1 whitespace-nowrap text-xs font-semibold ${statusTextClass(p8.status)}`}>
               <StatusIcon tone={p8.status as StatusTone} size={9} />
-              {p8StatusLabel(p8)}
+              {p8StatusLabel(p8, p9.updated_at)}
             </span>
           </div>
 
           <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5">
             {p8.trigger_kind === 'fail_closed' ? (
               <span className="text-sm font-bold leading-tight text-fail">{READ_FAIL_LABEL}</span>
-            ) : p8.trigger_kind === 'na' ? (
+            ) : p8.trigger_kind === 'na' && (!isP8Stale || p8.pnl == null) ? (
               <span className="sv-num text-sm font-semibold leading-tight text-muted-foreground">待估值</span>
             ) : (
               <>
@@ -699,16 +782,16 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
               <span className="sv-num text-[0.6875rem] text-muted-foreground">比例</span>
               <div className="relative h-2 overflow-visible rounded-[2px] bg-foreground/[0.075]">
                 <div className="absolute inset-y-0 right-0 w-[25%] rounded-r-[2px] bg-foreground/[0.245]" />
-                {p8.trigger_kind !== 'fail_closed' && p8.trigger_kind !== 'na' && p8LossPct > 0 && (
+                {p8ShowNumbers && p8LossPct > 0 && (
                   <div
                     className="absolute left-0 top-1/2 h-1 -translate-y-1/2 rounded-r-[2px]"
-                    style={{ width: `${Math.max(2, p8PctPos)}%`, backgroundColor: p8PctColor }}
+                    style={{ width: `${Math.max(2, p8PctPos)}%`, backgroundColor: isP8Stale ? 'var(--muted-foreground)' : p8PctColor }}
                   />
                 )}
                 <div className="absolute -inset-y-0.5 left-[75%] w-[1.5px] -translate-x-1/2 bg-foreground" />
               </div>
               <span className="sv-num whitespace-nowrap text-right text-[0.6875rem] text-muted-foreground">
-                {p8.trigger_kind === 'fail_closed' || p8.trigger_kind === 'na' || p8.pnl_pct == null || !Number.isFinite(p8.pnl_pct)
+                {!p8ShowNumbers || p8.pnl_pct == null || !Number.isFinite(p8.pnl_pct)
                   ? '—'
                   : p8.pnl_pct < 0
                     ? `${(p8.pnl_pct * 100).toFixed(2)}%`
@@ -721,16 +804,16 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
               <span className="sv-num text-[0.6875rem] text-muted-foreground">金額</span>
               <div className="relative h-2 overflow-visible rounded-[2px] bg-foreground/[0.075]">
                 <div className="absolute inset-y-0 right-0 w-[25%] rounded-r-[2px] bg-foreground/[0.245]" />
-                {p8.trigger_kind !== 'fail_closed' && p8.trigger_kind !== 'na' && p8LossAbs > 0 && (
+                {p8ShowNumbers && p8LossAbs > 0 && (
                   <div
                     className="absolute left-0 top-1/2 h-1 -translate-y-1/2 rounded-r-[2px]"
-                    style={{ width: `${Math.max(2, p8AbsPos)}%`, backgroundColor: p8AbsColor }}
+                    style={{ width: `${Math.max(2, p8AbsPos)}%`, backgroundColor: isP8Stale ? 'var(--muted-foreground)' : p8AbsColor }}
                   />
                 )}
                 <div className="absolute -inset-y-0.5 left-[75%] w-[1.5px] -translate-x-1/2 bg-foreground" />
               </div>
               <span className="sv-num whitespace-nowrap text-right text-[0.6875rem] text-muted-foreground">
-                {p8.trigger_kind === 'fail_closed' || p8.trigger_kind === 'na' || p8.pnl == null || !Number.isFinite(p8.pnl)
+                {!p8ShowNumbers || p8.pnl == null || !Number.isFinite(p8.pnl)
                   ? '—'
                   : p8.pnl < 0
                     ? fmtCompactCurrency(p8.pnl)
@@ -740,10 +823,10 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
           </div>
 
           <div className="sv-num mt-0.5 flex items-center justify-between gap-1.5 text-[0.6875rem] text-muted-foreground">
-            <span>{p8.trigger_kind === 'fail_closed' ? '停新買 · 倍數不變' : '每輪重算 · 不改曝險'}</span>
+            <span>{p8.trigger_kind === 'fail_closed' ? '停新買 · 倍數不變' : isP8Stale ? '盤中估值逾 5 分鐘未更新' : '每輪重算 · 不改曝險'}</span>
             <span>
               {p8.previous_session
-                ? `昨收 ${p8.previous_session.slice(5)}${p8.basis === 'p9_last_nav' && p9.updated_at ? ` · ${formatTwTime(p9.updated_at)} TW` : ''}`
+                ? `昨收 ${p8.previous_session.slice(5)}${p8.basis === 'p9_last_nav' && p8UpdatedAt ? ` · ${formatTwTime(p8UpdatedAt)} TW` : ''}`
                 : p8.trigger_kind === 'fail_closed'
                   ? '—'
                   : '待當日估值'}
@@ -777,7 +860,7 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
           <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5">
             {p9.trigger_kind === 'fail_closed' ? (
               <span className="text-sm font-bold leading-tight text-fail">{READ_FAIL_LABEL}</span>
-            ) : p9.trigger_kind === 'na' ? (
+            ) : p9.trigger_kind === 'na' && (!isP9Stale || p9.drawdown == null) ? (
               <span className="sv-num text-sm font-semibold leading-tight text-muted-foreground">待盤中估值</span>
             ) : (
               <span className={`sv-num text-base font-bold leading-tight ${valueTextClass(p9.status)}`}>
@@ -794,7 +877,7 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
               <div className="bg-foreground/[0.075]" style={{ width: `${p9HaltPos ?? 75}%` }} />
               <div className="bg-foreground/[0.245]" style={{ width: `${100 - (p9HaltPos ?? 75)}%` }} />
             </div>
-            {p9ValPos != null && p9.trigger_kind !== 'fail_closed' && p9.trigger_kind !== 'na' && (
+            {p9ValPos != null && p9ShowNumbers && (
               <div
                 className="absolute left-0 top-1/2 h-1.5 -translate-y-1/2 rounded-r-[2px]"
                 style={{ width: `${Math.max(1.2, p9ValPos)}%`, backgroundColor: statusFillColor(p9.status) }}

@@ -35,6 +35,7 @@ function makeBaseState(overrides: Partial<AccountRiskStateResponse> = {}): Accou
       peak_nav_30d: 1063100,
       current_nav: 1043380,
       nav_date: '2026-12-21',
+      expected_nav_date: '2026-12-21',
       threshold_source: 'trading:risk_config.portfolio.drawdownHalt',
       reason_code: 'p1_ok',
       reason_detail: null,
@@ -74,6 +75,7 @@ function makeBaseState(overrides: Partial<AccountRiskStateResponse> = {}): Accou
       previous_session: '2026-12-21',
       previous_nav: 1043380,
       current_nav: 1048200,
+      updated_at: '2026-12-22T02:40:00.000Z',
       reason_code: 'p8_ok',
       reason_detail: null,
     },
@@ -326,4 +328,154 @@ test('F1 latched-UI + S2/S3/S4: P9 latch preserved on fail_closed, P8 shows P9 u
   const latchedP9 = extractCellHtml(latchedHtml, 'risk-cell-p9', 'risk-cooldown-bar')
   assert.ok(latchedP9.includes('鎖存 LATCHED'), 'F1 UI: P9 cell must keep 鎖存 LATCHED badge')
   assert.ok(latchedP9.includes('目標曝險 0% · 要求減碼'), 'F1 UI: P9 cell must keep 目標曝險 0% · 要求減碼 footer')
+})
+
+test('CR r2 F1: missing P9, stale P9, stale-but-latched P9, and P1 na MUST NOT render 帳戶層正常; stale renders 估值過期（最後 09:05）and never 未觸發', () => {
+  const base = makeBaseState()
+
+  // (a) Missing P9 (P8 & P9 na awaiting_session)
+  const missingP9 = makeBaseState({
+    overall: { ...base.overall, status: 'na' },
+    p8: {
+      ...base.p8,
+      status: 'na',
+      trigger_kind: 'na',
+      basis: 'awaiting_session',
+      pnl: null,
+      pnl_pct: null,
+      previous_session: null,
+      previous_nav: null,
+      current_nav: null,
+      updated_at: null,
+      reason_code: 'p8_awaiting_session',
+    },
+    p9: {
+      ...base.p9,
+      status: 'na',
+      trigger_kind: 'na',
+      drawdown: null,
+      peak_nav: null,
+      last_nav: null,
+      updated_at: null,
+      reason_code: 'p9_awaiting_session',
+    },
+  })
+  const missingHtml = renderToStaticMarkup(<AccountRiskPanelBody data={missingP9} />)
+  assert.ok(!missingHtml.includes('帳戶層正常'), 'missing P9 must NEVER show 帳戶層正常')
+  assert.ok(missingHtml.includes('P1／P5 正常 · P8／P9 無資料'), 'missing P9 overall badge must show neutral partial copy')
+  const missingBadge = extractCellHtml(missingHtml, 'account-risk-overall-badge', 'risk-cell-p1')
+  assert.ok(!missingBadge.includes('text-ok'), 'missing P9 overall badge must NOT use green ok styling')
+
+  // (b) Stale P9 (updated_at = 2026-12-22T01:05:00.000Z -> 09:05 TW)
+  const staleP9 = makeBaseState({
+    overall: { ...base.overall, status: 'na' },
+    p8: {
+      ...base.p8,
+      status: 'na',
+      trigger_kind: 'na',
+      basis: 'p9_last_nav',
+      pnl: 4820,
+      pnl_pct: 0.0046,
+      updated_at: '2026-12-22T01:05:00.000Z',
+      reason_code: 'p8_nav_stale',
+    },
+    p9: {
+      ...base.p9,
+      status: 'na',
+      trigger_kind: 'na',
+      drawdown: 0.0042,
+      updated_at: '2026-12-22T01:05:00.000Z',
+      reason_code: 'p9_nav_stale',
+    },
+  })
+  const staleHtml = renderToStaticMarkup(<AccountRiskPanelBody data={staleP9} />)
+  assert.ok(!staleHtml.includes('帳戶層正常'), 'stale P9 must NEVER show 帳戶層正常')
+  assert.ok(staleHtml.includes('P1／P5 正常 · P8／P9 估值過期'), 'stale P9 overall badge must indicate stale layers')
+  const staleBadge = extractCellHtml(staleHtml, 'account-risk-overall-badge', 'risk-cell-p1')
+  assert.ok(!staleBadge.includes('text-ok'), 'stale P9 overall badge must NOT use green ok styling')
+
+  const staleP8Html = extractCellHtml(staleHtml, 'risk-cell-p8', 'risk-cell-p9')
+  assert.ok(staleP8Html.includes('估值過期（最後 09:05）'), 'stale P8 cell must render 估值過期（最後 09:05）')
+  assert.ok(!staleP8Html.includes('未觸發'), 'stale P8 cell must NEVER render 未觸發')
+  assert.ok(staleP8Html.includes('+$4,820'), 'stale P8 cell keeps last numeric value in muted gray')
+
+  const staleP9Html = extractCellHtml(staleHtml, 'risk-cell-p9', 'risk-cooldown-bar')
+  assert.ok(staleP9Html.includes('估值過期（最後 09:05）'), 'stale P9 cell must render 估值過期（最後 09:05）')
+  assert.ok(!staleP9Html.includes('未觸發'), 'stale P9 cell must NEVER render 未觸發')
+  assert.ok(staleP9Html.includes('-0.42%'), 'stale P9 cell keeps last numeric drawdown in muted gray')
+
+  // (c) Stale-but-latched P9
+  const staleLatchedP9 = makeBaseState({
+    overall: {
+      ...base.overall,
+      status: 'fail',
+      new_buy_halt: true,
+      halt_layers: ['P9'],
+      p9_target_exposure_pct: 0,
+      de_risk_existing_positions: true,
+    },
+    p8: {
+      ...base.p8,
+      status: 'na',
+      trigger_kind: 'na',
+      updated_at: '2026-12-22T01:05:00.000Z',
+      reason_code: 'p8_nav_stale',
+    },
+    p9: {
+      ...base.p9,
+      status: 'fail',
+      trigger_kind: 'breach',
+      new_buy_halt: true,
+      latched: true,
+      de_risk_existing_positions: true,
+      target_exposure_pct: 0,
+      drawdown: 0.055,
+      updated_at: '2026-12-22T01:05:00.000Z',
+      reason_code: 'p9_intraday_drawdown_halt',
+    },
+  })
+  const staleLatchedHtml = renderToStaticMarkup(<AccountRiskPanelBody data={staleLatchedP9} />)
+  assert.ok(!staleLatchedHtml.includes('帳戶層正常'), 'stale-but-latched P9 must NEVER show 帳戶層正常')
+  assert.ok(staleLatchedHtml.includes('P9 目標曝險 0%'), 'stale-but-latched P9 must keep P9 目標曝險 0%')
+  const staleLatchedCell = extractCellHtml(staleLatchedHtml, 'risk-cell-p9', 'risk-cooldown-bar')
+  assert.ok(staleLatchedCell.includes('鎖存 LATCHED'), 'stale-but-latched P9 must keep 鎖存 LATCHED')
+  assert.ok(staleLatchedCell.includes('目標曝險 0% · 要求減碼'), 'stale-but-latched P9 must keep de-risk footer')
+
+  // (d) P1 < 3 snapshots (p1 na)
+  const p1NaState = makeBaseState({
+    overall: { ...base.overall, status: 'na' },
+    p1: {
+      ...base.p1,
+      status: 'na',
+      trigger_kind: 'na',
+      drawdown: null,
+      reason_code: 'p1_insufficient_snapshots',
+      reason_detail: '快照不足 3 筆',
+    },
+  })
+  const p1NaHtml = renderToStaticMarkup(<AccountRiskPanelBody data={p1NaState} />)
+  assert.ok(!p1NaHtml.includes('帳戶層正常'), 'P1 na must NEVER show 帳戶層正常')
+  assert.ok(p1NaHtml.includes('P5／P8／P9 正常 · P1 無資料'), 'P1 na must accurately list P1 無資料')
+  const p1NaBadge = extractCellHtml(p1NaHtml, 'account-risk-overall-badge', 'risk-cell-p1')
+  assert.ok(!p1NaBadge.includes('text-ok'), 'P1 na overall badge must NOT use green ok styling')
+})
+
+test('CR r2 S1 & S3: 4-col grid uses xl:grid-cols-4 (2-col at 1024px) and P1 tag falls back to 截至 MM-DD when nav_date lags', () => {
+  const base = makeBaseState()
+  const normalHtml = renderToStaticMarkup(<AccountRiskPanelBody data={base} />)
+  assert.ok(normalHtml.includes('xl:grid-cols-4'), 'S1: 4-col breakpoint must be xl:grid-cols-4')
+  assert.ok(!normalHtml.includes('lg:grid-cols-4'), 'S1: must not use lg:grid-cols-4')
+  const normalP1 = extractCellHtml(normalHtml, 'risk-cell-p1', 'risk-cell-p5')
+  assert.ok(normalP1.includes('截至昨收'), 'S3: P1 tag shows 截至昨收 when nav_date matches expected prev trade date')
+
+  const laggingP1State = makeBaseState({
+    p1: {
+      ...base.p1,
+      nav_date: '2026-12-18',
+      expected_nav_date: '2026-12-21',
+    },
+  })
+  const laggingP1Html = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={laggingP1State} />), 'risk-cell-p1', 'risk-cell-p5')
+  assert.ok(laggingP1Html.includes('截至 12-18'), 'S3: P1 tag must show 截至 12-18 when nav_date lags expected prev trade date')
+  assert.ok(!laggingP1Html.includes('截至昨收'), 'S3: P1 tag must NOT say 截至昨收 when nav_date lags')
 })

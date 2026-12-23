@@ -408,7 +408,7 @@ test('parity + read-only: normal, P1 scale, P1 halt, P5 trigger, P8 abs-only, P8
     assert.equal(p8PctState.p8.hit_pct, true)
     assert.equal(p8PctState.overall.account_exposure_scale, 1)
 
-    // ── 6) Intraday with NO today P9 row -> P8 returns na (SPEC §3.4) ────────
+    // ── 6) Intraday with NO today P9 row -> P8 & P9 return na, overall MUST NOT be ok (SPEC §3.4 / CR r2 F1)
     await rawPaperDb.prepare('DELETE FROM paper_intraday_nav_risk_v1').run()
     const { kv: kvNoP9 } = makeReadOnlyKv(baseKvEntries)
     const noP9State = await loadAccountRiskState({ paperDb, coreDb, kv: kvNoP9, accountId: 1, nowMs: INTRADAY_NOW_MS })
@@ -417,6 +417,7 @@ test('parity + read-only: normal, P1 scale, P1 halt, P5 trigger, P8 abs-only, P8
     assert.equal(noP9State.p8.status, 'na')
     assert.equal(noP9State.p8.trigger_kind, 'na')
     assert.equal(noP9State.p8.basis, 'awaiting_session')
+    assert.equal(noP9State.overall.status, 'na')
 
     // ── 7) Post-close with today snapshot -> P8 evaluates daily_snapshot ─────
     await insertSnapshots(rawPaperDb, [{ date: '2026-12-22', nav: 480000 }])
@@ -939,6 +940,207 @@ test('SQL EXPLAIN QUERY PLAN: every SQL query has 0 full-table SCAN and bounded 
 
     await checkPlans(rawPaperDb, paperQueries, 'paperDb')
     await checkPlans(rawCoreDb, coreQueries, 'coreDb')
+  } finally {
+    await mf.dispose()
+  }
+})
+
+test('CR r2 F1 & S3: stale/missing P8 & P9 valuation, preserved P9 latch & P8 halt, post-close vs 13:30 TW, P1 < 3 snapshots, and P1 expected_nav_date', async () => {
+  const mf = createLocalBindings({ d1Databases: ['PAPER', 'CORE'] })
+  try {
+    const rawPaperDb = await mf.getD1Database('PAPER') as unknown as D1Database
+    const rawCoreDb = await mf.getD1Database('CORE') as unknown as D1Database
+    await seedSchemas(rawPaperDb, rawCoreDb)
+
+    const baseKvEntries = {
+      'trading:config': JSON.stringify(makeTradingConfig()),
+      'trading:risk_config': JSON.stringify(makeRiskConfig()),
+    }
+    const paperDb = wrapReadOnlyDb(rawPaperDb)
+    const coreDb = wrapReadOnlyDb(rawCoreDb)
+
+    // 2026-12-22 12:50 TW (intraday) and 14:30 TW (post-close)
+    const INTRADAY_1250_MS = Date.parse('2026-12-22T04:50:00.000Z')
+    const POST_CLOSE_1430_MS = Date.parse('2026-12-22T06:30:00.000Z')
+
+    await insertSnapshots(rawPaperDb, [
+      { date: '2026-12-17', nav: 1000000 },
+      { date: '2026-12-18', nav: 1000000 },
+      { date: '2026-12-21', nav: 1000000 },
+    ])
+
+    // (1) Intraday missing P9 row -> P8 & P9 na, overall !== 'ok'
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p1.status, 'ok')
+      assert.equal(res.p5.status, 'ok')
+      assert.equal(res.p8.status, 'na')
+      assert.equal(res.p8.reason_code, 'p8_awaiting_session')
+      assert.equal(res.p9.status, 'na')
+      assert.equal(res.p9.reason_code, 'p9_awaiting_session')
+      assert.equal(res.overall.status, 'na')
+      assert.notEqual(res.overall.status, 'ok')
+    }
+
+    // (2a) Intraday stale P9 row (updated_at = 09:05 TW ISO Z, now = 12:50 TW) -> p8_nav_stale / p9_nav_stale, numbers & updated_at preserved, overall !== 'ok'
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T01:05:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p8.status, 'na')
+      assert.equal(res.p8.trigger_kind, 'na')
+      assert.equal(res.p8.reason_code, 'p8_nav_stale')
+      assert.equal(res.p8.pnl, -2000)
+      assert.equal(res.p8.updated_at, '2026-12-22T01:05:00.000Z')
+      assert.equal(res.p9.status, 'na')
+      assert.equal(res.p9.trigger_kind, 'na')
+      assert.equal(res.p9.reason_code, 'p9_nav_stale')
+      assert.equal(res.p9.updated_at, '2026-12-22T01:05:00.000Z')
+      assert.equal(res.p9.last_nav, 998000)
+      assert.equal(res.overall.status, 'na')
+      assert.notEqual(res.overall.status, 'ok')
+    }
+
+    // (2b) SQLite UTC space-separated timestamp ('2026-12-22 01:05:00' = 09:05 TW) parsed identically as stale
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22 01:05:00')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p8.reason_code, 'p8_nav_stale')
+      assert.equal(res.p9.reason_code, 'p9_nav_stale')
+      assert.equal(res.overall.status, 'na')
+    }
+
+    // (2c) Already-triggered P8 halt while P9 row is stale -> P8 MUST remain halt/fail (NEVER revert to ok or na)
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1000000, 965000, 0, '2026-12-22T01:05:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p8.status, 'fail')
+      assert.equal(res.p8.trigger_kind, 'breach')
+      assert.equal(res.p8.new_buy_halt, true)
+      assert.equal(res.p8.reason_code, 'p8_daily_pnl_halt')
+      assert.equal(res.p9.status, 'na')
+      assert.equal(res.p9.reason_code, 'p9_nav_stale')
+      assert.equal(res.overall.status, 'fail')
+      assert.equal(res.overall.new_buy_halt, true)
+      assert.deepEqual(res.overall.halt_layers, ['P8'])
+    }
+
+    // (3) Intraday stale P9 row that is ALREADY latched -> P9 MUST stay latched with target_exposure_pct = 0
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1000000, 945000, 1, '2026-12-22T01:05:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p9.status, 'fail')
+      assert.equal(res.p9.trigger_kind, 'breach')
+      assert.equal(res.p9.latched, true)
+      assert.equal(res.p9.new_buy_halt, true)
+      assert.equal(res.p9.de_risk_existing_positions, true)
+      assert.equal(res.p9.target_exposure_pct, 0)
+      assert.equal(res.p9.reason_code, 'p9_intraday_drawdown_halt')
+      assert.equal(res.overall.status, 'fail')
+      assert.equal(res.overall.p9_target_exposure_pct, 0)
+      assert.equal(res.overall.de_risk_existing_positions, true)
+      assert.ok(res.overall.halt_layers.includes('P9'))
+    }
+
+    // (4) Post-close (14:30 TW, with today's closing snapshot): compare against 13:30 TW, NOT now
+    await insertSnapshots(rawPaperDb, [{ date: '2026-12-22', nav: 998000 }])
+
+    // (4a) P9 row stopped at 09:05 TW -> gap vs 13:30 TW is 265m > 5m -> stale p9_nav_stale, overall !== 'ok'
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T01:05:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: POST_CLOSE_1430_MS })
+      assert.equal(res.cutoff_mode, 'post_close_or_off_session')
+      assert.equal(res.p8.basis, 'daily_snapshot')
+      assert.equal(res.p8.status, 'ok')
+      assert.equal(res.p9.status, 'na')
+      assert.equal(res.p9.reason_code, 'p9_nav_stale')
+      assert.equal(res.p9.updated_at, '2026-12-22T01:05:00.000Z')
+      assert.equal(res.overall.status, 'na')
+      assert.notEqual(res.overall.status, 'ok')
+    }
+
+    // (4b) Positive control: P9 row at 13:28 TW (2m before 13:30 TW) -> fresh ok post-close!
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T05:28:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: POST_CLOSE_1430_MS })
+      assert.equal(res.p9.status, 'ok')
+      assert.equal(res.p9.reason_code, 'p9_ok')
+      assert.equal(res.p8.status, 'ok')
+      assert.equal(res.overall.status, 'ok')
+    }
+
+    // (4c) Exact boundary vs 13:30 TW: 13:24 TW (6m) is stale, 13:25 TW (5m) is fresh
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T05:24:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: POST_CLOSE_1430_MS })
+      assert.equal(res.p9.reason_code, 'p9_nav_stale')
+      assert.equal(res.overall.status, 'na')
+    }
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T05:25:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: POST_CLOSE_1430_MS })
+      assert.equal(res.p9.reason_code, 'p9_ok')
+      assert.equal(res.overall.status, 'ok')
+    }
+
+    // (5) P1 < 3 snapshots -> p1 is na, overall !== 'ok' even when P5/P8/P9 are ok
+    await rawPaperDb.prepare('DELETE FROM paper_daily_snapshots').run()
+    await insertSnapshots(rawPaperDb, [
+      { date: '2026-12-18', nav: 1000000 },
+      { date: '2026-12-21', nav: 1000000 },
+    ])
+    await rawPaperDb.prepare(
+      "INSERT OR REPLACE INTO paper_intraday_nav_risk_v1 (account_id, trade_date, peak_nav, last_nav, halted, updated_at) VALUES (1, '2026-12-22', 1005000, 998000, 0, '2026-12-22T04:48:00.000Z')",
+    ).run()
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p1.status, 'na')
+      assert.equal(res.p1.reason_code, 'p1_insufficient_snapshots')
+      assert.equal(res.p5.status, 'ok')
+      assert.equal(res.p8.status, 'ok')
+      assert.equal(res.p9.status, 'ok')
+      assert.equal(res.overall.status, 'na')
+      assert.notEqual(res.overall.status, 'ok')
+    }
+
+    // (6) S3: when yesterday's snapshot (2026-12-21) is missing, P1 nav_date is 2026-12-18 while expected_nav_date is 2026-12-21
+    await rawPaperDb.prepare('DELETE FROM paper_daily_snapshots').run()
+    await insertSnapshots(rawPaperDb, [
+      { date: '2026-12-16', nav: 1000000 },
+      { date: '2026-12-17', nav: 1000000 },
+      { date: '2026-12-18', nav: 995000 },
+    ])
+    {
+      const { kv } = makeReadOnlyKv(baseKvEntries)
+      const res = await loadAccountRiskState({ paperDb, coreDb, kv, accountId: 1, nowMs: INTRADAY_1250_MS })
+      assert.equal(res.p1.nav_date, '2026-12-18')
+      assert.equal(res.p1.expected_nav_date, '2026-12-21')
+    }
   } finally {
     await mf.dispose()
   }

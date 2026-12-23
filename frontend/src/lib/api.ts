@@ -2240,7 +2240,7 @@ export interface AccountRiskStateResponse {
   trade_date: string
   cutoff_mode: 'intraday_before_open' | 'post_close_or_off_session'
   overall: {
-    status: 'ok' | 'warn' | 'fail'
+    status: AccountRiskLayerStatus
     new_buy_halt: boolean
     halt_layers: string[]
     account_exposure_scale: number
@@ -2262,6 +2262,7 @@ export interface AccountRiskStateResponse {
     peak_nav_30d: number | null
     current_nav: number | null
     nav_date: string | null
+    expected_nav_date?: string | null
     threshold_source: string | null
     reason_code: string
     reason_detail: string | null
@@ -2301,6 +2302,7 @@ export interface AccountRiskStateResponse {
     previous_session: string | null
     previous_nav: number | null
     current_nav: number | null
+    updated_at?: string | null
     reason_code: string
     reason_detail: string | null
   }

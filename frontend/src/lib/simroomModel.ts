@@ -9,6 +9,7 @@ import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pen
 import { currentDisplayPrice } from './pendingBuyDisplay'
 import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
 import { humanEntryReason } from './orderReason'
+import { resolveDailyReviewDisplay } from './dailyReviewDisplay'
 
 // ─── 時段 ────────────────────────────────────────────────────────────────────
 export type SessionPhase = 'premarket' | 'intraday' | 'postmarket'
@@ -115,6 +116,7 @@ export const UNTRIGGERED_REASONS = new Set([
 export const BLOCKING_REASONS = new Set([
   'swing_atr_day_veto', 'swing_opening_range_at_limit', 'swing_buy_at_limit', 'swing_chase_limit',
   'swing_plan_not_authorized', 'swing_existing_position_or_daily_fill', 'daily_plan_existing_position',
+  'l4_target_zeroed_by_daily_review',
 ])
 const TERMINAL_REASONS = new Set([...UNTRIGGERED_REASONS, ...BLOCKING_REASONS])
 const TERMINAL_EXECUTION = new Set(['skipped', 'cancelled', 'expired', 'rejected'])
@@ -204,6 +206,11 @@ export interface SimRow {
   blockerText: string | null
   reasonCode: string | null
   weight: number | null
+  originalWeight: number | null
+  reviewChanged: boolean
+  reviewWeightLabel: string | null
+  reviewReasons: string[]
+  reviewReasonText: string | null
   allocValue: number | null
   estimatedShares: number | null
   finalizedAt: string | null
@@ -236,6 +243,13 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     if (typeof conditions[key] !== 'boolean' && typeof daily?.conditions?.[key] === 'boolean') conditions[key] = daily.conditions[key] as boolean
   }
   const plan = item?.planned_allocation ?? null
+  const reviewDisplay = plan
+    ? resolveDailyReviewDisplay({
+      originalWeight: plan.original_target_weight,
+      todayWeight: plan.target_weight,
+      reasons: plan.review_reasons,
+    })
+    : null
   conditions.plan = plan ? plan.target_weight > 0 && !plan.locked : null
   const fills = item?.today_fills
   const exec = String(item?.execution_status ?? '').toLowerCase()
@@ -253,7 +267,11 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     const numbers = checklistNumbers(key, key === 'atr_once' && or15?.atr_once ? or15 : source ?? null)
     const bullet = v === null ? null : checklistBullet(key, key === 'atr_once' && or15?.atr_once ? or15 : source ?? null)
     if (numbers && numbers !== '等待原始檢查數值') value = numbers
-    if (key === 'plan' && plan) value = `權重 ${(plan.target_weight * 100).toFixed(2)}% · 封存 ${evidenceTime(plan.finalized_at)}`
+    if (key === 'plan' && plan) {
+      value = reviewDisplay?.changed && reviewDisplay.tradingRoomLabel
+        ? `${reviewDisplay.tradingRoomLabel}${reviewDisplay.reasonText ? ` · ${reviewDisplay.reasonText}` : ''}`
+        : `權重 ${(plan.target_weight * 100).toFixed(2)}% · 封存 ${evidenceTime(plan.finalized_at)}`
+    }
     if (key === 'position' && fills?.shares) value = partial
       ? `已部分成交 ${Number(fills.shares).toLocaleString('en-US')} 股；剩餘股數續跑檢查`
       : `今日已成交 ${Number(fills.shares).toLocaleString('en-US')} 股`
@@ -367,10 +385,17 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     // 不認得的代碼不轉成英文片語顯示；畫面寫通用句，原碼在 reasonCode（tooltip）。
     blockerText: partialStopText
       ? (reason ? `${partialStopText}（${humanEntryReason(reason, '進場條件未通過')}）` : partialStopText)
+      : reason === 'l4_target_zeroed_by_daily_review' && reviewDisplay?.reasonText
+        ? `${humanEntryReason(reason, '當日風控覆核將目標改為 0%')}：${reviewDisplay.reasonText}`
       : reason ? humanEntryReason(reason, status === 'stop' || blockedAfterSignal ? '今日進場條件未通過' : '進場條件檢查中')
       : trade.gateReason ?? (allocatorAction === 'buy' || allocatorAction === 'add' ? 'L4 配置可買，等待進場條件' : null),
     reasonCode: reason || null,
     weight: plan ? plan.target_weight : null,
+    originalWeight: reviewDisplay?.originalWeight ?? (plan ? plan.target_weight : null),
+    reviewChanged: Boolean(reviewDisplay?.changed),
+    reviewWeightLabel: reviewDisplay?.tradingRoomLabel ?? null,
+    reviewReasons: reviewDisplay?.reasons ?? [],
+    reviewReasonText: reviewDisplay?.reasonText ?? null,
     allocValue: trade.targetValue,
     estimatedShares: refFlag ? null : trade.estimatedShares,
     finalizedAt: plan?.finalized_at ?? null,

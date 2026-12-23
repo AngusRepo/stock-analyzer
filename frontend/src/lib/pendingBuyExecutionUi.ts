@@ -158,10 +158,17 @@ const EXECUTION_REASON_LABELS: Record<string, string> = {
   rod_cancelled: 'ROD 委託已取消',
   paper_order_created: '模擬委託已建立',
   l4_target_capped: 'L4 目標受預算或上限限制，進場完成',
+  l4_target_zeroed_by_daily_review: '當日風控覆核將目標改為 0%',
+  position_correlation_cap: '與現有持股相關性過高',
+  position_correlation_waiting_exit: '等待相關持股賣出後進場',
+  position_sector_cap: '同產業持股已達上限',
+  execution_hard_risk_veto: '當日進場風控否決',
   paper_order_partial_fill: '模擬委託部分成交',
   already_filled_today: '今日已成交',
   duplicate_buy_intent: '重複買進意圖',
 }
+
+export const EXECUTION_REASON_CODES: readonly string[] = Object.keys(EXECUTION_REASON_LABELS)
 
 const OWNER_LABELS: Record<string, string> = {
   market_regime_alpha_context_v1: '市場 regime / alpha context',

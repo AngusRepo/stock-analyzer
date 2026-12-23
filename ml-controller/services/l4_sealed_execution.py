@@ -232,7 +232,14 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     hold=utility(current);cash=utility(cash_weights)
     forced_map=forced_reductions(symbols,current,targets,mu,c,locked=locked_symbols)
     buy_capacity={s:max(0.,targets[i]-current[i])*nav for i,s in enumerate(symbols)}
-    used={s:0. for s in symbols};rules={}
+    sym_idx={s:i for i,s in enumerate(symbols)}
+    corr_partners={}
+    for pair in c.get('excluded_pairs') or []:
+        if isinstance(pair,(list,tuple)) and len(pair)==2 and pair[0] in sym_idx and pair[1] in sym_idx and pair[0]!=pair[1]:
+            corr_partners.setdefault(pair[0],set()).add(pair[1])
+            corr_partners.setdefault(pair[1],set()).add(pair[0])
+    cond_legs=[]
+    rules={}
     for i,s in enumerate(symbols):
         if not is_reduction(current[i],targets[i],nav):continue
         reduction_w=max(0.,float(current[i]-targets[i]))
@@ -247,24 +254,105 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         # that a replacement reinvest the gross pre-fee sale value.
         sell_rate=result.get('_sell_costs',[result['_sell_cost']]*len(symbols))[i]
         buy_rate=max(result.get('_buy_costs',[result['_buy_cost']]*len(symbols)),default=result['_buy_cost'])
-        remaining=cond_val*(1-sell_rate)/(1+buy_rate);credits=[]
-        for candidate in sorted(symbols,key=lambda v:(-mu[symbols.index(v)],v)):
-            available=buy_capacity[candidate]-used[candidate]
-            take=min(remaining,available)
-            if take<=1e-8:continue
-            credits.append({'symbol':candidate,'credit_start':used[candidate],'credit_end':used[candidate]+take})
-            used[candidate]+=take;remaining-=take
-            if remaining<=1e-8:break
-        if remaining>1e-8:
-            for credit in credits:used[credit['symbol']]-=credit['credit_end']-credit['credit_start']
+        cond_legs.append((i,s,forced_w,f_constraints,cond_val*(1-sell_rate)/(1+buy_rate)))
+    corr_buy_to_sellers={}
+    for i,s,_,_,need in cond_legs:
+        if targets[i]>WEIGHT_SUPPORT or need<=1e-8:continue
+        for b in corr_partners.get(s,()):
+            if buy_capacity.get(b,0.0)>1e-8:
+                corr_buy_to_sellers.setdefault(b,[]).append(s)
+    buy_order=sorted(symbols,key=lambda v:(-mu[sym_idx[v]],v))
+    if not corr_buy_to_sellers:
+        used={s:0. for s in symbols}
+        for i,s,forced_w,f_constraints,remaining in cond_legs:
             credits=[]
-        rule={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
-              'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation',
-              'release':'proportional_v1'}
-        if forced_w*nav>REDUCTION_TOLERANCE:
-            rule['forced_weight']=float(forced_w)
-            rule['forced_constraints']=list(f_constraints)
-        rules[s]=rule
+            for candidate in buy_order:
+                available=buy_capacity[candidate]-used[candidate]
+                take=min(remaining,available)
+                if take<=1e-8:continue
+                credits.append({'symbol':candidate,'credit_start':used[candidate],'credit_end':used[candidate]+take})
+                used[candidate]+=take;remaining-=take
+                if remaining<=1e-8:break
+            if remaining>1e-8:
+                for credit in credits:used[credit['symbol']]-=credit['credit_end']-credit['credit_start']
+                credits=[]
+            rule={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
+                  'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation',
+                  'release':'proportional_v1'}
+            if forced_w*nav>REDUCTION_TOLERANCE:
+                rule['forced_weight']=float(forced_w)
+                rule['forced_constraints']=list(f_constraints)
+            rules[s]=rule
+    else:
+        rem_buy={sym:float(buy_capacity[sym]) for sym in symbols}
+        rem_sell={s:need for _,s,_,_,need in cond_legs}
+        phase1_alloc={s:[] for _,s,_,_,_ in cond_legs}
+        phase2_alloc={s:[] for _,s,_,_,_ in cond_legs}
+        # Phase 1: correlated target-0 sell legs pair with their excluded_pairs buy legs first.
+        # Buy legs are processed in (-mu, symbol) order (1-to-many follows expected return descending);
+        # many-to-1 splits buy capacity equally via max-min fair share so every correlated sell leg
+        # receives credit on the blocked buy leg.
+        for b in buy_order:
+            sellers=[s for s in corr_buy_to_sellers.get(b,()) if rem_sell.get(s,0.0)>1e-8]
+            if not sellers or rem_buy[b]<=1e-8:continue
+            active=list(sellers)
+            avail=rem_buy[b]
+            alloc_b={}
+            while active and avail>1e-8:
+                share=avail/len(active)
+                small=[s for s in active if rem_sell[s]<=share+1e-12]
+                if small:
+                    for s in small:
+                        take=rem_sell[s]
+                        if take>1e-8:
+                            alloc_b[s]=take
+                            avail-=take
+                    active=[s for s in active if s not in small]
+                else:
+                    for s in active:
+                        if share>1e-8:alloc_b[s]=share
+                    avail=0.0
+                    break
+            for s in sellers:
+                take=alloc_b.get(s,0.0)
+                if take<=1e-8:continue
+                phase1_alloc[s].append((b,take))
+                rem_sell[s]=max(0.0,rem_sell[s]-take)
+                rem_buy[b]=max(0.0,rem_buy[b]-take)
+        # Phase 2: allocate any remaining sell demand in normal (-mu, symbol) order.
+        for _,s,_,_,_ in cond_legs:
+            if rem_sell[s]>1e-8:
+                for candidate in buy_order:
+                    take=min(rem_sell[s],rem_buy[candidate])
+                    if take<=1e-8:continue
+                    phase2_alloc[s].append((candidate,take))
+                    rem_buy[candidate]=max(0.0,rem_buy[candidate]-take)
+                    rem_sell[s]=max(0.0,rem_sell[s]-take)
+                    if rem_sell[s]<=1e-8:break
+            if rem_sell[s]>1e-8:
+                for b,take in phase1_alloc[s]:rem_buy[b]+=take
+                for b,take in phase2_alloc[s]:rem_buy[b]+=take
+                phase1_alloc[s]=[]
+                phase2_alloc[s]=[]
+        used={sym:0.0 for sym in symbols}
+        credits_by_sell={s:[] for _,s,_,_,_ in cond_legs}
+        for alloc_map in (phase1_alloc,phase2_alloc):
+            for _,s,_,_,_ in cond_legs:
+                for b,take in alloc_map[s]:
+                    clamped=min(take,max(0.0,buy_capacity[b]-used[b]))
+                    if clamped<=1e-8:continue
+                    credits_by_sell[s].append({'symbol':b,'credit_start':used[b],'credit_end':used[b]+clamped})
+                    used[b]+=clamped
+        for _,s,forced_w,f_constraints,_ in cond_legs:
+            credits=credits_by_sell[s]
+            satisfied=rem_sell[s]<=1e-8
+            rule={'mode':'selected_ready_or_filled' if satisfied else 'retain_until_next_seal',
+                  'credits':credits if satisfied else [],'expiry':'retain_until_next_seal',
+                  'reason':'positive_incumbent_conditional_rotation','release':'proportional_v1'}
+            if forced_w*nav>REDUCTION_TOLERANCE:
+                rule['forced_weight']=float(forced_w)
+                rule['forced_constraints']=list(f_constraints)
+            rules[s]=rule
     scenarios={'hold_current':hold,'cash_after_exit':cash,'ideal_targets':utility(targets)}
     def _credit_coverage(rule_credits,fills_map):
         total=sum(r['credit_end']-r['credit_start'] for r in rule_credits)

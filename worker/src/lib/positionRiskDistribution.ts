@@ -4,11 +4,18 @@ export type PositionPriceRow = {
   close: number
 }
 
+export type PositionCorrelationPeer = {
+  symbol: string
+  correlation: number
+  overlapping_returns: number
+}
+
 export type PositionCorrelationAssessment = {
   status: 'pass' | 'blocked' | 'fallback_insufficient_data'
   candidate_symbol: string
   max_positive_correlation: number | null
   max_correlation_peer: string | null
+  blocking_peers: PositionCorrelationPeer[]
   overlapping_returns: number
   threshold: number
   minimum_overlapping_returns: number
@@ -79,7 +86,7 @@ export function assessPositionCorrelation(input: {
   if (!Number.isInteger(minimum) || minimum < 3) {
     return {
       status: 'blocked', candidate_symbol: candidate, max_positive_correlation: null,
-      max_correlation_peer: null, overlapping_returns: 0, threshold,
+      max_correlation_peer: null, blocking_peers: [], overlapping_returns: 0, threshold,
       minimum_overlapping_returns: minimum,
     }
   }
@@ -88,7 +95,7 @@ export function assessPositionCorrelation(input: {
   if (!peers.length) {
     return {
       status: 'pass', candidate_symbol: candidate, max_positive_correlation: null,
-      max_correlation_peer: null, overlapping_returns: 0, threshold,
+      max_correlation_peer: null, blocking_peers: [], overlapping_returns: 0, threshold,
       minimum_overlapping_returns: minimum,
     }
   }
@@ -99,6 +106,7 @@ export function assessPositionCorrelation(input: {
   let maxCorrelation: number | null = null
   let maxPeer: string | null = null
   let maxOverlap = 0
+  const blockingPeers: PositionCorrelationPeer[] = []
   for (const peer of peers) {
     const peerReturns = returns.get(peer)
     if (!candidateReturns || !peerReturns) continue
@@ -110,12 +118,20 @@ export function assessPositionCorrelation(input: {
       dates.map((date) => peerReturns.get(date) as number),
     )
     if (correlation == null) continue
+    if (correlation >= threshold) {
+      blockingPeers.push({
+        symbol: peer,
+        correlation: Math.round(correlation * 10_000) / 10_000,
+        overlapping_returns: dates.length,
+      })
+    }
     if (maxCorrelation == null || correlation > maxCorrelation) {
       maxCorrelation = correlation
       maxPeer = peer
       maxOverlap = dates.length
     }
   }
+  blockingPeers.sort((a, b) => (b.correlation - a.correlation) || a.symbol.localeCompare(b.symbol))
 
   const status = assessedPeers === 0
     ? 'fallback_insufficient_data'
@@ -127,6 +143,7 @@ export function assessPositionCorrelation(input: {
     candidate_symbol: candidate,
     max_positive_correlation: maxCorrelation == null ? null : Math.round(maxCorrelation * 10_000) / 10_000,
     max_correlation_peer: maxPeer,
+    blocking_peers: blockingPeers,
     overlapping_returns: maxOverlap,
     threshold,
     minimum_overlapping_returns: minimum,

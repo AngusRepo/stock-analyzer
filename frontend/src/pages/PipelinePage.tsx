@@ -34,6 +34,7 @@ import {
 } from '@/lib/pipelineConvergence'
 import type { PipelineDecisionMaturityPacket } from '@/lib/pipelineMaturityContract'
 import { pendingBatchGap } from '@/lib/pipelineBatchGap'
+import { resolvePipelineSymbolDailyReview, type DailyReviewDisplay } from '@/lib/dailyReviewDisplay'
 
 type L4Distribution = NonNullable<PipelineDecisionMaturityPacket['l4_distribution']>
 type L4Plan = NonNullable<L4Distribution['plan']>
@@ -191,6 +192,7 @@ type BuyRow = {
   inL4Pool: boolean
   item: any | null
   risk: any[]
+  dailyReview: DailyReviewDisplay
 }
 
 function rowStatus(row: BuyRow, batchGap: string | null): { label: string; tone: StatusTone } {
@@ -249,9 +251,17 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
                   {l3 == null ? '—' : <><span className="mr-1 inline-block h-1 w-10 rounded bg-white/10 align-middle"><span className="block h-1 rounded bg-sky-400/80" style={{ width: `${Math.min(100, l3 * 100)}%` }} /></span>{l3.toFixed(2)}</>}
                 </td>
                 <td className="sv-num whitespace-nowrap">
-                  {weight > 0
-                    ? <><span className="mr-1 inline-block h-1.5 w-[70px] rounded bg-white/10 align-middle"><span className="block h-1.5 rounded bg-sky-400/80" style={{ width: `${maxWeight ? (weight / maxWeight) * 100 : 0}%` }} /></span>{pctText(weight)}</>
-                    : <span className="text-[#5b6272]">0</span>}
+                  <div>
+                    {weight > 0
+                      ? <><span className="mr-1 inline-block h-1.5 w-[70px] rounded bg-white/10 align-middle"><span className="block h-1.5 rounded bg-sky-400/80" style={{ width: `${maxWeight ? (weight / maxWeight) * 100 : 0}%` }} /></span>{pctText(weight)}</>
+                      : <span className="text-[#5b6272]">0</span>}
+                    {row.dailyReview.changed && row.dailyReview.pipelineTodayLabel && (
+                      <span className="ml-1.5 text-xs text-amber-300">{row.dailyReview.pipelineTodayLabel}</span>
+                    )}
+                  </div>
+                  {row.dailyReview.changed && row.dailyReview.reasonText && (
+                    <div className="whitespace-normal text-xs text-[#9aa4b7]">{row.dailyReview.reasonText}</div>
+                  )}
                 </td>
                 <td className={`sv-num whitespace-nowrap text-right ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</td>
                 <td><StatusIcon tone={riskTone(row.risk, riskLoaded)} size={11} /></td>
@@ -282,7 +292,12 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
                     <b className="sv-num">{row.symbol}</b> <span className="text-[#9aa4b7]">{row.name ?? ''}</span>
                   </button>
                   <span className="flex items-center gap-2">
-                    <span className="sv-num">{pctText(row.target?.weight ?? 0)}</span>
+                    <span className="sv-num">
+                      {pctText(row.target?.weight ?? 0)}
+                      {row.dailyReview.changed && row.dailyReview.pipelineTodayLabel && (
+                        <span className="ml-1 text-xs text-amber-300">{row.dailyReview.pipelineTodayLabel}</span>
+                      )}
+                    </span>
                     <button
                       type="button"
                       onClick={() => onQuickView(row)}
@@ -297,6 +312,9 @@ function TomorrowBuysTable({ rows, selected, onSelect, onQuickView, maxWeight, r
                   <span>五日 EV {signedPctText(row.target?.expected_return_gross, 2)}</span>
                   <span><StatusIcon tone={status.tone} size={9} /> {status.label}</span>
                 </button>
+                {row.dailyReview.changed && row.dailyReview.reasonText && (
+                  <div className="mt-0.5 text-xs text-[#9aa4b7]">{row.dailyReview.reasonText}</div>
+                )}
               </div>
             </li>
           )
@@ -316,7 +334,7 @@ function passTrail(row: BuyRow, riskLoaded: boolean, batchGap: string | null): A
   return [
     { label: 'L0–L3', tone: row.inL4Pool ? 'ok' : 'na', note: row.inL4Pool ? '在 L4 完整候選池內（已通過 L0–L3）' : '未知（無資料）' },
     { label: '訊號', tone: !row.item ? 'na' : ['BUY', 'STRONG_BUY'].includes(signal) ? 'ok' : signal ? 'warn' : 'na', note: row.item ? (signal || '未知（無資料）') : '未知（無資料）' },
-    { label: 'L4', tone: weight == null ? 'na' : weight > 0 ? 'ok' : 'fail', note: weight == null ? '未知（無資料）' : weight > 0 ? `目標 ${pctText(weight)}` : '權重 0' },
+    { label: 'L4', tone: weight == null ? 'na' : weight > 0 ? 'ok' : 'fail', note: row.dailyReview.changed && row.dailyReview.tradingRoomLabel ? `${row.dailyReview.tradingRoomLabel}${row.dailyReview.reasonText ? `（${row.dailyReview.reasonText}）` : ''}` : weight == null ? '未知（無資料）' : weight > 0 ? `目標 ${pctText(weight)}` : '權重 0' },
     { label: '風控', tone: risk, note: !riskLoaded ? '未知（風控紀錄讀不到）' : row.risk.length ? `${row.risk.length} 筆紀錄` : '無紀錄' },
     { label: '執行', tone: EXECUTION_STATUS[status]?.tone ?? 'na', note: EXECUTION_STATUS[status]?.label ?? (batchGap ?? '未進待買批次') },
   ]
@@ -331,8 +349,14 @@ function BuyDetail({ row, riskLoaded, batchGap }: { row: BuyRow | null; riskLoad
     <div className="space-y-2.5 px-3 py-2.5 text-[0.8125rem]">
       <p className="text-[0.875rem] font-semibold text-[#f5f7fb]">
         <span className="sv-num">{row.symbol}</span> {row.name ?? ''}
-        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {pctText(row.target?.weight ?? null)} · 五日 EV <span className={`sv-num ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</span></span>
+        <span className="ml-2 text-xs font-normal text-[#9aa4b7]">L3 {l3 == null ? '—' : l3.toFixed(2)} · 權重 {row.dailyReview.changed && row.dailyReview.tradingRoomLabel ? row.dailyReview.tradingRoomLabel : pctText(row.target?.weight ?? null)} · 五日 EV <span className={`sv-num ${ev == null ? '' : priceToneClass(ev)}`}>{signedPctText(ev, 2)}</span></span>
       </p>
+      {row.dailyReview.changed && (
+        <div className="rounded border border-amber-400/25 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200">
+          <div>{row.dailyReview.pipelineTodayLabel}</div>
+          {row.dailyReview.reasonText && <div className="mt-0.5 text-[#d7deea]">{row.dailyReview.reasonText}</div>}
+        </div>
+      )}
       <div>
         <p className="mb-1 text-xs text-[#7f8da3]">風控</p>
         {!riskLoaded ? <p className="text-[#7f8da3]">晨間風控紀錄讀不到（未知）</p>
@@ -408,7 +432,7 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
       ],
       metrics: [
         { label: 'L3 分數', value: l3 == null ? '—' : l3.toFixed(2) },
-        { label: 'L4 目標權重', value: pctText(row.target?.weight ?? null) },
+        { label: 'L4 目標權重', value: row.dailyReview.changed && row.dailyReview.tradingRoomLabel ? row.dailyReview.tradingRoomLabel : pctText(row.target?.weight ?? null) },
         { label: '五日 EV', value: signedPctText(ev, 2), numericTone: ev ?? null },
         { label: '風控紀錄', value: !riskLoaded ? '未知' : row.risk.length ? `${row.risk.length} 筆` : '無' },
       ],
@@ -525,14 +549,21 @@ function FlowStrategyPage({ isAuthenticated }: { isAuthenticated: boolean }) {
   const rows: BuyRow[] = useMemo(() => {
     const out: BuyRow[] = []
     const risksFor = (symbol: string) => riskAuditList.filter((entry: any) => String(entry?.symbol ?? '') === symbol)
+    const reviewFor = (symbol: string, target: L4Target | null, item: any | null) => resolvePipelineSymbolDailyReview({
+      symbol,
+      planId: plan?.plan_id,
+      planWeight: target?.weight ?? null,
+      pendingAllocation: item?.planned_allocation ?? null,
+      dailyReview: l4?.daily_review ?? null,
+    })
     for (const [symbol, target] of l4Selected) {
       const item = batch.get(symbol) ?? null
-      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: true, item, risk: risksFor(symbol) })
+      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: true, item, risk: risksFor(symbol), dailyReview: reviewFor(symbol, target, item) })
     }
     for (const [symbol, item] of batch) {
       if (out.some((row) => row.symbol === symbol)) continue
       const target = plan?.targets[symbol] ?? null
-      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: Boolean(target), item, risk: risksFor(symbol) })
+      out.push({ symbol, name: item?.name ?? l4?.symbol_names?.[symbol] ?? null, target, inL4Pool: Boolean(target), item, risk: risksFor(symbol), dailyReview: reviewFor(symbol, target, item) })
     }
     return out
   }, [l4Selected, batch, l4, plan, riskAuditList])

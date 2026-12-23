@@ -44,7 +44,15 @@ export interface PendingBuyExecutionPreview {
 }
 
 interface PendingBuyTradeInput {
-  planned_allocation?: {target_value: number; target_weight: number; locked: boolean} | null
+  planned_allocation?: {
+    target_value: number
+    target_weight: number
+    original_target_weight?: number
+    original_target_value?: number
+    review_reasons?: string[]
+    review_revision?: number
+    locked: boolean
+  } | null
   today_fills?: {shares: number} | null
   ml_entry_price?: number | null
   execution_preview?: PendingBuyExecutionPreview | null

@@ -235,7 +235,7 @@ export interface StrategyRouteBundleMaturity {
 
 
 export interface PipelineDecisionMaturityPacket {
-  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string }
+  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; daily_review?: { trade_date: string; revision: number; checksum: string; finalized_at: string; weights: Record<string, number>; reasons: Record<string, string[]> } | null; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string }
   active_ml_ensemble?: ActiveMlEnsembleVersion
   ipo_shadow?: IpoShadowReadModel
   paired_nav_shadow?: PairedNavReadModel
@@ -2072,11 +2072,26 @@ export async function buildPipelineDecisionMaturityPacket(
     maturity_projection: routeMaturityProjection,
   }
 
-  let distributionStatus: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string } | undefined
+  let distributionStatus: { operating_mode?: string; residual_model?: string; status: string; plan?: unknown; daily_review?: { trade_date: string; revision: number; checksum: string; finalized_at: string; weights: Record<string, number>; reasons: Record<string, string[]> } | null; symbol_names?: Record<string, string>; reason?: string; efficacy_status?: string; acceptance_mode?: string } | undefined
   if (distributionConfig?.l4Distribution) {
     try {
       const { readL4PortfolioPlan } = await import('./l4PortfolioPlan')
+      const { dailyPlanOwner, readL4ExecutionPlan } = await import('./paperDailyPlanRuntime')
       const plan = await readL4PortfolioPlan(env)
+      let dailyReviewSummary: { trade_date: string; revision: number; checksum: string; finalized_at: string; weights: Record<string, number>; reasons: Record<string, string[]> } | null = null
+      if (plan && dailyPlanOwner(env)) {
+        const execPlan = await readL4ExecutionPlan(env, plan.plan_id, requestedDate).catch(() => null)
+        if (execPlan?.execution_review && execPlan.plan_id === plan.plan_id) {
+          dailyReviewSummary = {
+            trade_date: execPlan.execution_review.tradeDate,
+            revision: execPlan.execution_review.revision,
+            checksum: execPlan.execution_review.checksum,
+            finalized_at: new Date(execPlan.execution_review.finalizedAtMs).toISOString(),
+            weights: execPlan.execution_review.weights,
+            reasons: execPlan.execution_review.reasons,
+          }
+        }
+      }
       let symbolNames: Record<string, string> | undefined
       if (plan && plan.targets && typeof plan.targets === 'object') {
         const targetSymbols = Object.keys(plan.targets)
@@ -2094,6 +2109,7 @@ export async function buildPipelineDecisionMaturityPacket(
       distributionStatus = {
         status: !plan ? 'awaiting_first_plan' : plan.signal_date === requestedDate ? 'ready' : 'stale',
         plan,
+        ...(dailyReviewSummary ? { daily_review: dailyReviewSummary } : {}),
         ...(symbolNames !== undefined ? { symbol_names: symbolNames } : {}),
         ...(plan && plan.signal_date !== requestedDate ? { reason: 'plan_date_differs_from_requested_date' } : {}),
       }

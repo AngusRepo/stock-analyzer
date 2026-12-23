@@ -235,7 +235,10 @@ export type PairedNavShadowReadModel = {
 }
 
 export type PipelineDecisionMaturityPacket = {
-  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; reason?: string; efficacy_status?: string; acceptance_mode?: string; symbol_names?: Record<string, string>; plan?: {
+  l4_distribution?: { operating_mode?: string; residual_model?: string; status: string; reason?: string; efficacy_status?: string; acceptance_mode?: string; symbol_names?: Record<string, string>; daily_review?: {
+    trade_date: string; revision: number; checksum: string; finalized_at: string;
+    weights: Record<string, number>; reasons: Record<string, string[]>;
+  } | null; plan?: {
     plan_id: string; signal_date: string; model_checksum: string; nav_at_decision: number;
     weights: Record<string, number>; cash_weight: number;
     prediction_coverage?: { available: number; candidate_count: number; unavailable: Record<string, string[]> };

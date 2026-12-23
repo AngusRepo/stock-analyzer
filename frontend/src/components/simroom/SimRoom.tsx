@@ -249,6 +249,14 @@ function RowMarks({ row }: { row: SimRow }) {
 }
 
 function AllocCell({ row, maxWeight }: { row: SimRow; maxWeight: number }) {
+  if (row.reviewChanged && row.reviewWeightLabel) {
+    return (
+      <div className="leading-snug" data-daily-review-changed={row.symbol}>
+        <div>{row.reviewWeightLabel}</div>
+        {row.reviewReasonText && <div className="text-xs text-muted-foreground">{row.reviewReasonText}</div>}
+      </div>
+    )
+  }
   if (row.allocValue == null) return <span className="text-muted-foreground">—</span>
   return <span className="alloc">{formatTwd(row.allocValue)}<em style={{ width: maxWeight > 0 && row.weight ? row.weight / maxWeight * 28 : 0 }} /></span>
 }
@@ -315,7 +323,9 @@ function DetailCard({ row, onOpenChart, orhPending, cardRef, health, healthState
     { k: 'VWAP', v: formatPrice(row.vwap), dup: dup.has('vwap') },
     { k: '漲停', v: formatPrice(row.limitUp), dup: dup.has('limitUp') },
     { k: '選股參考價', v: formatPrice(row.refPrice), tone: row.refFlag ? 'warn' : '' },
-    { k: '權重', v: row.weight != null ? `${formatNumber(row.weight * 100, 1)}%` : '—', tone: row.weight ? 'ok' : '',
+    { k: '權重', v: row.reviewChanged && row.reviewWeightLabel
+      ? <><div>{row.reviewWeightLabel}</div>{row.reviewReasonText && <div className="text-xs font-normal text-muted-foreground">{row.reviewReasonText}</div>}</>
+      : row.weight != null ? `${formatNumber(row.weight * 100, 1)}%` : '—', tone: row.reviewChanged ? 'fail' : row.weight ? 'ok' : '',
       dup: dup.has('weight') },
     { k: '配置', v: formatTwd(row.allocValue) },
     { k: '預估股數', v: row.refFlag ? '待確認' : formatShares(row.estimatedShares), tone: row.refFlag ? 'warn' : '' },
@@ -555,7 +565,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                   <td className="l sym" data-label="標的"><b>{row.symbol}</b><span>{row.name}</span><RefFlag row={row} /><RowMarks row={row} /></td>
                   <td className="px" data-label="昨收">{formatPrice(row.prevClose)}</td>
                   <td className={row.refFlag ? 'text-warn' : ''} data-label="選股參考價">{formatPrice(row.refPrice)}</td>
-                  <td className="l" data-label="權重 · 配置"><AllocCell row={row} maxWeight={maxWeight} />{row.weight != null && <span className="ml-1 text-muted-foreground">{formatNumber(row.weight * 100, 1)}%</span>}</td>
+                  <td className="l" data-label="權重 · 配置"><AllocCell row={row} maxWeight={maxWeight} />{!row.reviewChanged && row.weight != null && <span className="ml-1 text-muted-foreground">{formatNumber(row.weight * 100, 1)}%</span>}</td>
                   <td data-label="預估股數">{row.refFlag ? <span className="text-warn">待確認</span> : formatShares(row.estimatedShares)}</td>
                   <td className="l wide" data-label="20 日 K 線"><CandleSpark bars={bars[row.symbol] ?? []} /></td>
                   <td className="l wide" data-label="20 日區間 · 距高點"><RangeCell values={(bars[row.symbol] ?? []).map((b) => b.close)} /></td>

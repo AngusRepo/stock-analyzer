@@ -1,0 +1,977 @@
+{
+  "schema_version": "stockvision-cloudsql-s1-0-verification-evidence-v1",
+  "spec_ref": "output/cloudsql-s1-stage1-20261219/SPEC.md",
+  "card_ref": "AngusRepo/stockvision-board#784",
+  "verifications": {
+    "modal_runtime_learning_writes": {
+      "writes_learning_at_runtime": false,
+      "writes_learning_at_runtime_confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
+      "ml_service_direct_sql_dml_hits": [],
+      "mounted_scope_closure_files_count": 541,
+      "mounted_scope_reachable_writer_files_count": 22,
+      "mounted_scope_reachable_writer_files": [
+        "ml-controller/services/_predictions_schema.py",
+        "ml-controller/services/active8_ensemble_repository.py",
+        "ml-controller/services/active8_oof_cohort_materializer.py",
+        "ml-controller/services/dataset_snapshots.py",
+        "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+        "ml-controller/services/expected_return_serving_forward_guard.py",
+        "ml-controller/services/l4_oof_lifecycle.py",
+        "ml-controller/services/l4_opb_arm_replay.py",
+        "ml-controller/services/model_artifact_registry.py",
+        "ml-controller/services/oof_hot_archive.py",
+        "ml-controller/services/oof_retention_policy.py",
+        "ml-controller/services/paired_native_prestart.py",
+        "ml-controller/services/paired_nav_cold.py",
+        "ml-controller/services/paired_nav_journal.py",
+        "ml-controller/services/paired_nav_lifecycle.py",
+        "ml-controller/services/paired_nav_review_store.py",
+        "ml-controller/services/paired_nav_unobserved.py",
+        "ml-controller/services/persona_service.py",
+        "ml-controller/services/pit_residual_shadow_service.py",
+        "ml-controller/services/r33_monthly_lifecycle.py",
+        "ml-controller/services/recommendation_service.py",
+        "ml-controller/services/rfs_comparison_store.py"
+      ],
+      "services_imports_checked_count": 93,
+      "call_graph_reachable_symbols_count": 235,
+      "services_imports_with_d1_write": [],
+      "opaque_services_module_refs": [],
+      "mounted_scope_writer_modules_audit": [
+        {
+          "file": "ml-controller/services/_predictions_schema.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/recommendation_service.py",
+            "ml-controller/services/_predictions_schema.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/recommendation_service.py -> ml-controller/services/_predictions_schema.py)"
+        },
+        {
+          "file": "ml-controller/services/active8_ensemble_repository.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/active8_ensemble_repository.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/active8_ensemble_repository.py)"
+        },
+        {
+          "file": "ml-controller/services/active8_oof_cohort_materializer.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/active8_oof_cohort_materializer.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/active8_oof_cohort_materializer.py)"
+        },
+        {
+          "file": "ml-controller/services/dataset_snapshots.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/services/dataset_snapshots.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/services/dataset_snapshots.py)"
+        },
+        {
+          "file": "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/expected_return_candidate_forward_evaluator.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/expected_return_candidate_forward_evaluator.py)"
+        },
+        {
+          "file": "ml-controller/services/expected_return_serving_forward_guard.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/expected_return_serving_forward_guard.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/expected_return_serving_forward_guard.py)"
+        },
+        {
+          "file": "ml-controller/services/l4_oof_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/services/l4_oof_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/services/l4_oof_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/l4_opb_arm_replay.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/l4_opb_arm_replay.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/l4_opb_arm_replay.py)"
+        },
+        {
+          "file": "ml-controller/services/model_artifact_registry.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/model_artifact_registry.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/model_artifact_registry.py)"
+        },
+        {
+          "file": "ml-controller/services/oof_hot_archive.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py",
+            "ml-controller/routers/walk_forward.py",
+            "ml-controller/services/oof_hot_archive.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py -> ml-controller/routers/walk_forward.py -> ml-controller/services/oof_hot_archive.py)"
+        },
+        {
+          "file": "ml-controller/services/oof_retention_policy.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/active8_oof_cohort_materializer.py",
+            "ml-controller/services/oof_retention_policy.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/active8_oof_cohort_materializer.py -> ml-controller/services/oof_retention_policy.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_native_prestart.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_native_prestart.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_native_prestart.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_cold.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_nav_cold.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_nav_cold.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_journal.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py"
+          ],
+          "reachable_symbols": [
+            {
+              "symbol": "_timestamp",
+              "lines": "99-103",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/serving_resolver.py:690",
+                "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
+              ]
+            },
+            {
+              "symbol": "digest",
+              "lines": "76-84",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/paired_nav_atomic_inference.py:14"
+              ]
+            }
+          ],
+          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _timestamp (L99-103), digest (L76-84); 0 D1/SQL write statements in call-graph closure"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/active8_nav_inference.py",
+            "ml-controller/services/paired_nav_strategy_bundle.py",
+            "ml-controller/services/paired_nav_native_holdings.py",
+            "ml-controller/services/paired_nav_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/active8_nav_inference.py -> ml-controller/services/paired_nav_strategy_bundle.py -> ml-controller/services/paired_nav_native_holdings.py -> ml-controller/services/paired_nav_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/active8_nav_inference.py",
+            "ml-controller/services/paired_nav_review_store.py"
+          ],
+          "reachable_symbols": [
+            {
+              "symbol": "_key",
+              "lines": "53-55",
+              "kind": "FunctionDef",
+              "has_d1_or_sql_write": false,
+              "call_chain": [
+                "ml-service/app/serving_resolver.py:690",
+                "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
+              ]
+            }
+          ],
+          "guarded_or_unreached_reason": "Only pure non-D1 helper symbol(s) reachable from ml-service: _key (L53-55); 0 D1/SQL write statements in call-graph closure"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_unobserved.py",
+          "import_chain": [
+            "ml-service/app/paired_nav_atomic_inference.py",
+            "ml-controller/services/paired_nav_journal.py",
+            "ml-controller/services/paired_nav_unobserved.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/paired_nav_atomic_inference.py -> ml-controller/services/paired_nav_journal.py -> ml-controller/services/paired_nav_unobserved.py)"
+        },
+        {
+          "file": "ml-controller/services/persona_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/persona_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/persona_service.py)"
+        },
+        {
+          "file": "ml-controller/services/pit_residual_shadow_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/pit_residual_shadow_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/pit_residual_shadow_service.py)"
+        },
+        {
+          "file": "ml-controller/services/r33_monthly_lifecycle.py",
+          "import_chain": [
+            "ml-service/app/active8_ensemble_runtime.py",
+            "ml-controller/services/r33_ensemble.py",
+            "ml-controller/services/r33_crossfit_serving.py",
+            "ml-controller/services/r33_monthly_lifecycle.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/active8_ensemble_runtime.py -> ml-controller/services/r33_ensemble.py -> ml-controller/services/r33_crossfit_serving.py -> ml-controller/services/r33_monthly_lifecycle.py)"
+        },
+        {
+          "file": "ml-controller/services/recommendation_service.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/recommendation_service.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/recommendation_service.py)"
+        },
+        {
+          "file": "ml-controller/services/rfs_comparison_store.py",
+          "import_chain": [
+            "ml-service/app/oof_adjusted_prep_event.py",
+            "ml-controller/services/pipeline_input_events.py",
+            "ml-controller/graphs/daily_pipeline_v2.py",
+            "ml-controller/services/rfs_comparison_store.py"
+          ],
+          "reachable_symbols": [],
+          "guarded_or_unreached_reason": "0 reachable functions from ml-service entrypoints (imported only via uncalled sibling function/module in import chain ml-service/app/oof_adjusted_prep_event.py -> ml-controller/services/pipeline_input_events.py -> ml-controller/graphs/daily_pipeline_v2.py -> ml-controller/services/rfs_comparison_store.py)"
+        }
+      ],
+      "modal_strategy_mining_job_audit": {
+        "entrypoint": "ml-service/modal_strategy_mining_app.py:53,113,137 -> ml-controller/strategy_mining_job_main.py:25,63-78",
+        "uses_learning_domain": false,
+        "uses_research_domain_only": true,
+        "sets_worker_only_gateway_env": true
+      },
+      "controller_finlab_d1_proxy_allows_learning": false,
+      "residual_risks": [
+        "ml-service/app/d1_client.py:26-32,53-98 holds CF_API_TOKEN/CF_ACCOUNT_ID/CF_D1_LEARNING_DB_ID and POSTs arbitrary SQL to `/d1/database/{db_id}/query` with NO runtime SELECT-only guard; a future bug calling query()/query_domain() with DML would not be blocked by d1_client.py itself.",
+        "ml-service/modal_app.py:148-156 and ml-service/modal_strategy_mining_app.py:50 mount the entire `ml-controller/services/` directory at `/root/services`, placing learning writer modules on `sys.path`.",
+        "Static AST import/call-graph closure cannot formally exclude future dynamic dispatch (`importlib.import_module` with runtime variables, `getattr`, or monkeypatching); this conclusion is `【推論】` (`inferred_static_only`) and relies on CI re-running S1-0 ratchets."
+      ],
+      "evidence": [
+        "ml-service/modal_app.py:148-156 (add_local_dir mounts ml-controller/services at /root/services; mounted-scope closure audited across all reachable writer modules)",
+        "ml-service/modal_strategy_mining_app.py:50,53,113,137 (mounts strategy_mining_job_main.py with STRATEGY_MINING_D1_WORKER_ONLY=1; targets D1DataDomain.RESEARCH only)",
+        "ml-controller/strategy_mining_job_main.py:25,63-78 (uses client_for_domain(D1DataDomain.RESEARCH) only; zero LEARNING domain references)",
+        "ml-service/app/paired_nav_atomic_inference.py:14 -> ml-controller/services/paired_nav_journal.py:76-84 (imports only pure sha256 helper `digest`, never D1 writers)",
+        "ml-service/app/serving_resolver.py:690 -> ml-controller/services/active8_nav_inference.py:101,142 -> paired_nav_journal.py:99-103 (_timestamp) & paired_nav_review_store.py:53-55 (_key) (pure helpers only, 0 D1 writes)",
+        "ml-service/app/d1_client.py:26-32,53-124 (read-only query callers today, but lacks runtime SELECT-only guard -> recorded in residual_risks)",
+        "ml-service/app/serving_resolver.py:1131-1144,1196,1206 (sole learning D1 caller in ml-service; SELECT-only)",
+        "ml-controller/routers/finlab.py:32-103 (D1_PROXY_DOMAIN_TABLE_WHITELIST allows only core/market/ops; learning is excluded)"
+      ]
+    },
+    "native_paper_host_learning_writes": {
+      "writes_learning_d1": false,
+      "conclusion": "Sealed native paper host never writes to production learning D1; all SQL executes inside PrivatePaperStore sqlite3.connect(':memory:') with source-table writes raising native_paper_source_write_forbidden.",
+      "evidence": [
+        "worker/src/node-runner/nativePaperJobMain.ts:9-10,21-25 (stdin/stdout JSON bridge only; no REST adapter or credentials)",
+        "worker/src/node-runner/sealedPaperBindings.ts:14,56-65,113-118,158 (synthetic D1Database bridge shims; exec forbidden; production_effect: false)",
+        "ml-controller/services/native_paper_sandbox.py:61,107-148,388-391,420 (sqlite3.connect(':memory:'), clean_env strips all CF/GCP secrets, raises native_paper_source_write_forbidden on source table writes)"
+      ]
+    },
+    "atomic_population_read_only": {
+      "is_read_only_on_learning": true,
+      "binds_learning_db": false,
+      "escalation_to_sa_required": false,
+      "conclusion": "Verified strictly read-only on learning: atomicPopulationJobMain.ts does NOT bind LEARNING_DB at all, binds only CF_D1_OPS_DB_ID wrapped in a SELECT-only guard throwing atomic_population_read_only on any non-SELECT SQL, and sets MULTI_D1_ACTIVE_DOMAINS='ops' / MULTI_D1_STRICT='true'. No edit to ml-controller/services/ needed.",
+      "evidence": [
+        "worker/src/node-runner/atomicPopulationJobMain.ts:1,14-22 (binds only read-only OPS_DB with /^\\s*SELECT\\b/i guard throwing atomic_population_read_only; LEARNING_DB absent)",
+        "worker/src/lib/atomicStrategySource.ts:156,188,214-262 (reads ops pipeline_runs/run_artifacts and R2 artifacts only; production_effect: false)",
+        "ml-controller/services/atomic_population_runtime.py:1,11-49 (read-only subprocess wrapper returning JSON stdout)"
+      ]
+    },
+    "runtime_ddl_in_pg_ddl": {
+      "all_present_in_pg_ddl": true,
+      "total_runtime_ddl_statements": 43,
+      "worker_runtime_ddl_statements": 42,
+      "worker_create_objects": 36,
+      "worker_alter_columns": 6,
+      "missing_from_pg": [],
+      "objects": [
+        {
+          "file": "tools/active12_promotion_local_closure.py",
+          "line": 136,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_spec_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 517,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "entry_model_replay_reports",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 533,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_entry_model_replay_reports_date",
+          "on_table": "entry_model_replay_reports",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/entryModelReplay.ts",
+          "line": 537,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_entry_model_replay_reports_gate",
+          "on_table": "entry_model_replay_reports",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 104,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 120,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_evidence",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/parameterCandidateRegistry.ts",
+          "line": 131,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "parameter_candidate_events",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 86,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "s12_tw_calibration_runs",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 96,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "s12_tw_calibration_artifacts",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/s12TwEquityCalibration.ts",
+          "line": 116,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_s12_tw_calibration_active",
+          "on_table": "s12_tw_calibration_artifacts",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 529,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_spec_registry",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 551,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_status",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 553,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_bucket",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 555,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_spec_registry_family",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 557,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_decision_log",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 582,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_decision_log_date",
+          "on_table": "strategy_decision_log",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 584,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_learning_daily_stats",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 603,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_strategy_date",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 605,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_date",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 607,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_decision_contract",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 609,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_learning_daily_stats_reward_contract",
+          "on_table": "strategy_learning_daily_stats",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 611,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_learning_head",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 629,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_reward_ledger",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 651,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_strategy",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 653,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_status",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 655,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_policy_state",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 664,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_adaptive_policy_history_v2",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 677,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_adaptive_policy_history_v2_pit",
+          "on_table": "strategy_adaptive_policy_history_v2",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 679,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_evidence_rebuild_runs_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 700,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_evidence_rebuild_v5_status",
+          "on_table": "strategy_evidence_rebuild_runs_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 702,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_evidence_rebuild_v5_producer",
+          "on_table": "strategy_evidence_rebuild_runs_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 704,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_replacement_cutover_guards_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 712,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_replacement_cutover_guards_v5_run",
+          "on_table": "strategy_replacement_cutover_guards_v5",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 714,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_replacement_decisions_v5",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 971,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_reward_ledger_refresh",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 974,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_reward_ledger.refresh_run_id",
+          "on_table": "strategy_reward_ledger",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 975,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.family_id",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 976,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.variant_id",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 977,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.owner_type",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 978,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.promotion_status",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyLearning.ts",
+          "line": 979,
+          "ddl_kind": "ALTER TABLE ADD COLUMN",
+          "object_name": "strategy_spec_registry.candidate_policy_json",
+          "on_table": "strategy_spec_registry",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+          "line": 11,
+          "ddl_kind": "CREATE TABLE",
+          "object_name": "strategy_production_policy_history_v1",
+          "on_table": null,
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        },
+        {
+          "file": "worker/src/lib/strategyProductionPolicyStore.ts",
+          "line": 27,
+          "ddl_kind": "CREATE INDEX",
+          "object_name": "idx_strategy_production_policy_history_v1_cutoff",
+          "on_table": "strategy_production_policy_history_v1",
+          "in_repo_learning_schema": true,
+          "in_pg_ddl": true
+        }
+      ]
+    },
+    "node_runner_ops_d1_env": {
+      "has_ops_d1_env_in_deploy_and_node": true,
+      "env_var_name": "CF_D1_OPS_DB_ID",
+      "conclusion": "CF_D1_OPS_DB_ID is already defined and injected into RUNTIME_ENV_VARS, REQUIRED_ENV_VARS, and VERIFY_JOB_ENV_FILE for all Cloud Run Jobs (including screener-v2, s12-structure-batch, and jobs invoking atomic_population_runtime), and all 3 node-runner TS entrypoints already bind OPS_DB via RestD1Database.fromEnv('CF_D1_OPS_DB_ID'). Ready for S1-2 write-ahead markers.",
+      "evidence": [
+        "deploy_ml_controller.sh:58,124,209 (CF_D1_OPS_DB_ID in RUNTIME_ENV_VARS and REQUIRED_ENV_VARS)",
+        "deploy_ml_controller.sh:531-602,1365 (build_verify_job_env_file merges pipeline-v2 and service envs into VERIFY_JOB_ENV_FILE)",
+        "deploy_ml_controller.sh:713,733,764,780,1406,1407 (sync_screener_job and sync_s12_structure_job pass --env-vars-file)",
+        "ml-controller/screener_job_main.py:155 (env = os.environ.copy())",
+        "ml-controller/s12_structure_job_main.py:48 (env=os.environ.copy())",
+        "ml-controller/services/atomic_population_runtime.py:34 (env={**os.environ, ...})",
+        "worker/src/node-runner/screenerJobMain.ts:50 (OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))",
+        "worker/src/node-runner/s12StructureBatchJobMain.ts:44 (OPS_DB: RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))",
+        "worker/src/node-runner/atomicPopulationJobMain.ts:14 (RestD1Database.fromEnv('CF_D1_OPS_DB_ID'))"
+      ]
+    },
+    "controller_kv_write_client": {
+      "has_existing_kv_write_client": false,
+      "existing_client_path": "ml-controller/services/kv_client.py",
+      "existing_client_mode": "read_only",
+      "kv_env_vars_deployed": [
+        "CF_API_TOKEN",
+        "CF_ACCOUNT_ID",
+        "CF_KV_NAMESPACE_ID"
+      ],
+      "conclusion": "No existing KV write client in ml-controller: services/kv_client.py is strictly read-only (HTTP GET only: _get_remote, get, get_json). Per SPEC §3.6, controller/parent outbox write failures fall back to counter + error-log alerting (or S1-4 may add a dedicated PUT helper under ml-controller/pg_mirror/ without modifying services/).",
+      "evidence": [
+        "ml-controller/services/kv_client.py:2,46-101 (explicitly read-only; implements only GET via _get_remote/get/get_json; zero PUT/DELETE methods)",
+        "deploy_ml_controller.sh:87,121,155,238 (CF_KV_NAMESPACE_ID and CF_ACCOUNT_ID are already deployed to Cloud Run runtime env)"
+      ]
+    },
+    "multi_row_idless_inserts_s10_5": {
+      "rowid_alias_tables": {
+        "active8_ensemble_pointer_v1": "singleton_id",
+        "config_lifecycle_events": "id",
+        "config_lifecycle_state": "id",
+        "model_accuracy": "id",
+        "model_health_daily": "id",
+        "model_lifecycle_events": "id",
+        "model_lifecycle_state": "id",
+        "parameter_candidate_events": "id",
+        "parameter_candidate_evidence": "id",
+        "predictions": "id",
+        "s12_exit_policy_head_v1": "singleton_id",
+        "s12_replay_cold_identities_v1": "id",
+        "s12_replay_trade_outcomes": "id",
+        "s12_structure_snapshots": "id",
+        "state_space_shadow_results": "id",
+        "stock_memories": "id",
+        "strategy_evidence_owner_calibration_head_v1": "singleton_id",
+        "strategy_replacement_authority_v1": "singleton_id",
+        "strategy_route_calibration_head_v1": "singleton_id",
+        "trade_performance": "id"
+      },
+      "rowid_alias_multi_row_idless_sites": [],
+      "non_rowid_alias_multi_row_sites_count": 34,
+      "non_rowid_alias_multi_row_tables": [
+        "allocator_ev_daily_lifecycle",
+        "allocator_ev_feature_snapshot_staging",
+        "allocator_ev_feature_snapshots",
+        "canonical_selection_outcomes_v1",
+        "ga_optimizer_shadow_candidates_v1",
+        "learning_retention_releases_v1",
+        "meta_reward_ledger",
+        "meta_shadow_cold_stats_v1",
+        "paired_nav_assessment_reservations_v1",
+        "paired_nav_daily_journal_v1",
+        "paired_nav_nominations_v1",
+        "price_horizon_label_rejections_v1",
+        "price_horizon_label_rejections_v2",
+        "price_horizon_labels_v1",
+        "price_horizon_labels_v2",
+        "s12_replay_cold_identities_v1",
+        "s12_replay_cold_rewards_v1",
+        "selection_evidence_staging_runs_v1",
+        "selection_reference_snapshots_v1",
+        "strategy_evidence_metric_snapshot_rows_v2",
+        "strategy_evidence_metrics_v1",
+        "strategy_label_matrix_runs_v4",
+        "strategy_label_matrix_staging_v4",
+        "strategy_label_matrix_v4",
+        "strategy_learning_daily_stats",
+        "strategy_replacement_cutover_guards_v5",
+        "strategy_route_calibration_head_v1",
+        "strategy_route_versioned_evidence_v1",
+        "strategy_spec_registry"
+      ],
+      "dynamic_multi_row_rowid_alias_review": [
+        {
+          "file": "ml-controller/services/paired_native_prestart.py",
+          "line": 257,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_native_prestart_successions_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_native_prestart.py:14,257 (TABLE = 'paired_native_prestart_successions_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_cold.py",
+          "line": 364,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_cold_objects_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_cold.py:22,364 (TABLE = 'paired_nav_cold_objects_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_lifecycle.py",
+          "line": 192,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_lifecycle_closures_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192 (TABLE = 'paired_nav_lifecycle_closures_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_orphan_archive.py",
+          "line": 63,
+          "verb": "INSERT INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_orphan_archives_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63 (TABLE = 'paired_nav_orphan_archives_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 99,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{RECORDS}",
+          "resolved_learning_tables": [
+            "paired_nav_review_records_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_review_store.py:21,99 (RECORDS = 'paired_nav_review_records_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_review_store.py",
+          "line": 101,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{PARTS}",
+          "resolved_learning_tables": [
+            "paired_nav_review_parts_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_review_store.py:22,101 (PARTS = 'paired_nav_review_parts_v1')"
+        },
+        {
+          "file": "ml-controller/services/paired_nav_unobserved.py",
+          "line": 84,
+          "verb": "INSERT OR IGNORE INTO",
+          "expr": "{TABLE}",
+          "resolved_learning_tables": [
+            "paired_nav_unobserved_pairs_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84 (TABLE = 'paired_nav_unobserved_pairs_v1')"
+        },
+        {
+          "file": "ml-controller/services/r33_monthly_lifecycle.py",
+          "line": 483,
+          "verb": "INSERT INTO",
+          "expr": "{SELECTION_TABLE}",
+          "resolved_learning_tables": [
+            "r33_roster_selection_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,483 (SELECTION_TABLE = 'r33_roster_selection_v1')"
+        },
+        {
+          "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+          "line": 198,
+          "verb": "INSERT INTO",
+          "expr": "${identifier(table)}",
+          "resolved_learning_tables": [
+            "expected_return_artifact_payloads",
+            "model_champion_history",
+            "model_champion_pointers",
+            "s12_structure_snapshots",
+            "strategy_label_matrix_v4"
+          ],
+          "rowid_alias_overlap": [
+            "s12_structure_snapshots"
+          ],
+          "omits_rowid_alias_pk": false,
+          "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:178-206,1413 (upsertDomainRows always passes full table `columns` including `primaryKeys` in INSERT INTO ... (${columnSql}) VALUES ${multiValueSql} ON CONFLICT (${primaryKeys}); rowid_alias PK is explicitly supplied on every row)"
+        },
+        {
+          "file": "worker/src/lib/retentionSourceRelease.ts",
+          "line": 86,
+          "verb": "INSERT INTO",
+          "expr": "${table}",
+          "resolved_learning_tables": [
+            "learning_retention_releases_v1"
+          ],
+          "rowid_alias_overlap": [],
+          "omits_rowid_alias_pk": false,
+          "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable('learning') === 'learning_retention_releases_v1')"
+        }
+      ],
+      "conclusion": "0 rowid_alias learning tables receive multi-row id-less INSERTs in production code (both static and dynamic INSERTs audited): all id-omitting static INSERTs into rowid_alias tables are single-row VALUES (...), INSERT...SELECT explicitly supplies the PK column, and dynamic multi-row INSERT in dataDomainShadowBackfill.ts:178-206 explicitly supplies all table columns including primaryKeys. Contiguous rowid derivation in S1-1 is not required."
+    }
+  }
+}

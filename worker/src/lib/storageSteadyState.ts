@@ -36,7 +36,26 @@ export type StorageSteadyStateExemption = {
  * backfills). M1-c appends an entry alongside each Wei go so the night is excluded from
  * nights_counted without resetting the 30-night streak.
  */
-export const STORAGE_STEADY_STATE_EXEMPTIONS: readonly StorageSteadyStateExemption[] = []
+export const STORAGE_STEADY_STATE_EXEMPTIONS: readonly StorageSteadyStateExemption[] = [
+  {
+    night_date: '2026-12-14',
+    binding_name: 'LEARNING_DB',
+    reason: 'wei_approved_one_time_backlog',
+    approved_ref: 'board#631/board#815 (L-3a strategy_decision_log one-time backlog deletion)',
+  },
+  {
+    night_date: '2026-12-15',
+    binding_name: 'LEARNING_DB',
+    reason: 'wei_approved_one_time_backlog',
+    approved_ref: 'board#631/board#815 (L-3a strategy_decision_log one-time backlog deletion)',
+  },
+  {
+    night_date: '2026-12-16',
+    binding_name: 'LEARNING_DB',
+    reason: 'wei_approved_one_time_backlog',
+    approved_ref: 'board#631/board#815 (L-3a strategy_decision_log one-time backlog deletion)',
+  },
+]
 
 export type StorageCapacityHistoryObservation = {
   binding_name: string

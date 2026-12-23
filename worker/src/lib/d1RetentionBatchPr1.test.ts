@@ -44,11 +44,14 @@ import {
   sanitizeDailyRecommendationAuditFields,
 } from './retentionArchivedDisplay'
 import {
+  EVENING_CHAIN_STAGE_GUARD_SQL,
   auditTargetsRequireEveningChainGuard,
+  checkEveningChainClosedForRetention,
   drainRequestRequiresEveningChainGuard,
   enforceEveningChainGuardForTask,
   resolveEveningChainBusinessDate,
 } from './retentionEveningChainGuard'
+import { EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES } from './pipelineL3SealAcceptance'
 import { buildBoundedRetentionSelect, buildExactRetentionDelete, buildRetentionBacklogProbe } from './retentionExactRows'
 import { seedOpsRetentionDefaults } from './domainSchemaReplay.testSupport'
 import { RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE, runRetentionHotWindowDrain } from './retentionHotWindowDrain'
@@ -67,6 +70,7 @@ import { releaseArchivedRows } from './retentionSourceRelease'
 import { parseDailyRecommendationAuditPointer } from './screenerEvidenceResolver'
 import {
   STEADY_STATE_SESSIONS_SQL,
+  STORAGE_STEADY_STATE_EXEMPTIONS,
   detectSteadyStateAlerts,
   evaluateStorageSteadyState,
 } from './storageSteadyState'
@@ -235,10 +239,137 @@ test('1.A.3 session cutoff resolves exact trading sessions across weekends and 2
     assert.ok(plan.some((l) => /SEARCH market_trading_sessions USING COVERING INDEX/i.test(l)), plan.join('\n'))
     assertNoLargeTableScan(plan)
 
-    // Fail-closed when fewer than N sessions exist.
-    await assert.rejects(() => resolveSessionCutoffDate(d1, businessDate, 500), /retention_session_cutoff_unavailable/)
+    // Card #815 Defect 1: fewer than N sessions means no data exceeds hot window -> returns null (0 rows deletable).
+    assert.equal(await resolveSessionCutoffDate(d1, businessDate, 500), null)
+    // Invalid inputs still fail closed.
+    await assert.rejects(() => resolveSessionCutoffDate(d1, 'not-a-date', 90), /retention_session_cutoff_date_invalid/)
+    await assert.rejects(() => resolveSessionCutoffDate(d1, businessDate, 0), /retention_session_cutoff_count_invalid/)
   } finally {
     db.close()
+  }
+})
+
+test('Card #815 Defect 1: insufficient trading sessions skips 250-session dataset with 0 rows while continuing 90-session datasets', async () => {
+  const ops = loadDomainDb('ops')
+  const market = loadDomainDb('market')
+  try {
+    // Seed 188 trading sessions (matching prod 2026-12-13 where 250-session tw_business_indicators lacked calendar depth).
+    const insSess = market.prepare('INSERT INTO market_trading_sessions(session_date, source, sample_size) VALUES (?, ?, 100)')
+    const sessions: string[] = []
+    for (let ts = Date.parse('2026-03-11T00:00:00Z'); sessions.length < 188; ts += 86_400_000) {
+      const dt = new Date(ts)
+      if (dt.getUTCDay() === 0 || dt.getUTCDay() === 6) continue
+      const iso = dt.toISOString().slice(0, 10)
+      sessions.push(iso)
+      insSess.run(iso, 'finlab')
+    }
+    const businessDate = sessions[sessions.length - 1]
+    market.exec(`
+      INSERT INTO sector_flow(date, sector, foreign_net, trust_net, total_net) VALUES
+        ('2026-03-12', 'semi', 100, 50, 150),
+        ('${businessDate}', 'semi', 200, 60, 260);
+      INSERT INTO canonical_regime_context_daily(date, dataset, field, category, source, value, lineage_json, as_of_date) VALUES
+        ('2026-03-12', 'tw_margin', 'balance', 'all', 'finlab', 1.0, '{}', '2026-03-12'),
+        ('2026-03-12', 'tw_business_indicators', 'score', 'all', 'ndc', 32.0, '{}', '2026-03-12');
+      INSERT INTO canonical_broker_rank_daily(stock_id, date, rank_side, rank_no, broker_code, buy_lots, sell_lots, net_lots, lineage_json, as_of_date) VALUES
+        ('2330', '2026-03-12', 'buy', 1, '9200', 100, 10, 90, '{}', '2026-03-12'),
+        ('2330', '${businessDate}', 'buy', 1, '9200', 200, 20, 180, '{}', '${businessDate}');
+    `)
+    ops.exec(`UPDATE data_retention_dataset_gates SET status='active', action='archive_delete'
+      WHERE policy_id='market_short_hot_v1'`)
+
+    const res = await runRetentionHotWindowDrain(
+      {
+        MULTI_D1_ACTIVE_DOMAINS: 'ops,market', MULTI_D1_STRICT: 'true',
+        OPS_DB: wrapSqlite(ops), MARKET_DB: wrapSqlite(market), ARTIFACTS: createMemoryR2(),
+      } as any,
+      {
+        businessDate,
+        policyIds: [MARKET_SHORT_DRAIN_POLICY_ID],
+        datasetIds: [
+          'sector_flow',
+          'canonical_regime_context_daily',
+          'canonical_regime_context_tw_business_indicators',
+          'canonical_broker_rank_daily',
+        ],
+        confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+      },
+    )
+    assert.equal(res.status, 'success')
+    assert.equal(res.deleted_rows, 3, 'sector_flow + tw_margin + broker_rank drain while 250-session tw_business_indicators skips with 0 rows')
+    const policy = res.policies[0]
+    const bizInd = policy.datasets.find((d) => d.dataset_id === 'canonical_regime_context_tw_business_indicators')
+    assert.ok(bizInd)
+    assert.equal(bizInd.status, 'skipped')
+    assert.equal(bizInd.deleted_rows, 0)
+    assert.equal(bizInd.cutoff_date, null)
+    assert.equal(bizInd.backlog_remaining, false)
+    assert.equal(policy.dataset_cutoffs.canonical_regime_context_tw_business_indicators, null)
+    // Dataset AFTER tw_business_indicators in the loop MUST still have drained!
+    const broker = policy.datasets.find((d) => d.dataset_id === 'canonical_broker_rank_daily')
+    assert.equal(broker?.status, 'success')
+    assert.equal(broker?.deleted_rows, 1)
+    assert.equal((market.prepare("SELECT COUNT(*) n FROM canonical_regime_context_daily WHERE dataset='tw_business_indicators'").get() as any).n, 1)
+    // Run ledger finalized cleanly as success (not running).
+    const runs = ops.prepare("SELECT status, completed_at FROM data_retention_runs WHERE policy_id='market_short_hot_v1'").all() as any[]
+    assert.equal(runs.length, 1)
+    assert.equal(runs[0].status, 'success')
+    assert.ok(runs[0].completed_at)
+  } finally {
+    ops.close(); market.close()
+  }
+})
+
+test('Card #815 Defect 1: unexpected throw after beginRetentionRun finalizes data_retention_runs as status=error (never stuck in running)', async () => {
+  const ops = loadDomainDb('ops')
+  const market = loadDomainDb('market')
+  try {
+    const insSess = market.prepare('INSERT INTO market_trading_sessions(session_date, source, sample_size) VALUES (?, ?, 100)')
+    for (let i = 0; i < 120; i++) {
+      insSess.run(new Date(Date.parse('2026-01-01T00:00:00Z') + i * 86_400_000).toISOString().slice(0, 10), 'test')
+    }
+    market.exec(`
+      INSERT INTO sector_flow(date, sector, foreign_net, trust_net, total_net) VALUES
+        ('2026-01-05', 'semi', 100, 50, 150);
+    `)
+    ops.exec(`UPDATE data_retention_dataset_gates SET status='active', action='archive_delete'
+      WHERE policy_id='market_short_hot_v1' AND dataset_id='sector_flow'`)
+
+    // Wrap ops D1 so beginRetentionRun succeeds (inserting status='running') and checkpointRetentionItem's batch throws.
+    const baseOps = wrapSqlite(ops)
+    const failingOps: D1Database = {
+      ...baseOps,
+      batch: async (stmts: any[]) => {
+        if (stmts.some((s) => String(s._sql?.() ?? '').includes('data_retention_run_items'))) {
+          throw new Error('simulated_ops_checkpoint_failure')
+        }
+        return baseOps.batch(stmts)
+      },
+    } as unknown as D1Database
+
+    await assert.rejects(
+      () => runRetentionHotWindowDrain(
+        {
+          MULTI_D1_ACTIVE_DOMAINS: 'ops,market', MULTI_D1_STRICT: 'true',
+          OPS_DB: failingOps, MARKET_DB: wrapSqlite(market), ARTIFACTS: createMemoryR2(),
+        } as any,
+        {
+          businessDate: '2026-04-25',
+          policyIds: [MARKET_SHORT_DRAIN_POLICY_ID],
+          datasetIds: ['sector_flow'],
+          confirmPhrase: RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE,
+        },
+      ),
+      /simulated_ops_checkpoint_failure/,
+    )
+
+    const run = ops.prepare("SELECT status, completed_at, last_error FROM data_retention_runs WHERE policy_id='market_short_hot_v1'").get() as any
+    assert.ok(run, 'run row must exist')
+    assert.equal(run.status, 'error', 'thrown run must be finalized as error, never stuck in running')
+    assert.ok(run.completed_at, 'completed_at must be populated on error finalization')
+    assert.match(String(run.last_error ?? ''), /simulated_ops_checkpoint_failure/)
+  } finally {
+    ops.close(); market.close()
   }
 })
 
@@ -875,6 +1006,75 @@ test('M-1 steady state: 30 trading nights, exempt night does not reset streak (d
   assert.deepEqual(alerts.map((a) => a.kind), ['pass_to_fail', 'nightly_spike_gt_10mb'])
 })
 
+test('Card #815 SA supplement: 2026-12-14..12-16 LEARNING_DB L-3a backlog nights are in STORAGE_STEADY_STATE_EXEMPTIONS and excluded from 30-night sum', () => {
+  const expectedDates = ['2026-12-14', '2026-12-15', '2026-12-16']
+  for (const nightDate of expectedDates) {
+    const entry = STORAGE_STEADY_STATE_EXEMPTIONS.find(
+      (ex) => ex.night_date === nightDate && ex.binding_name === 'LEARNING_DB',
+    )
+    assert.ok(entry, `missing STORAGE_STEADY_STATE_EXEMPTIONS entry for LEARNING_DB ${nightDate}`)
+    assert.equal(entry.reason, 'wei_approved_one_time_backlog')
+  }
+
+  // Build 33 trading nights spanning 2026-11-04..2026-12-18 (plus next observation 2026-12-21).
+  // Normal nights grow +1 MB/night (30 non-exempt nights = +30 MB > 24 MB fail threshold).
+  // On 12/14, 12/15, 12/16 LEARNING_DB has -200 MB/night one-time L-3a backlog deletions.
+  const sessions: string[] = []
+  const history: Array<{ binding_name: string; observed_date: string; observed_at: string; used_bytes: number; max_bytes: number }> = []
+  const maxBytes = 10_000_000_000
+  let learningBytes = 2_000_000_000
+  let marketBytes = 2_000_000_000
+  for (let ts = Date.parse('2026-11-04T00:00:00Z'); ts <= Date.parse('2026-12-21T00:00:00Z'); ts += 86_400_000) {
+    const dt = new Date(ts)
+    const iso = dt.toISOString().slice(0, 10)
+    const dow = dt.getUTCDay()
+    if (dow !== 0 && dow !== 6 && iso < '2026-12-21') sessions.push(iso)
+    history.push({ binding_name: 'LEARNING_DB', observed_date: iso, observed_at: `${iso}T06:55:00+08:00`, used_bytes: learningBytes, max_bytes: maxBytes })
+    history.push({ binding_name: 'MARKET_DB', observed_date: iso, observed_at: `${iso}T06:55:00+08:00`, used_bytes: marketBytes, max_bytes: maxBytes })
+    if (dow !== 0 && dow !== 6) {
+      if (expectedDates.includes(iso)) {
+        learningBytes -= 200_000_000
+      } else {
+        learningBytes += 1_000_000
+      }
+      marketBytes += 500_000
+    }
+  }
+  assert.equal(sessions.length, 33, '33 completed trading sessions: 30 non-exempt + 3 exempted')
+
+  // Default exemptions (STORAGE_STEADY_STATE_EXEMPTIONS) exclude 12/14..12/16 from LEARNING_DB's 30-night sum.
+  const withDefaultExemptions = evaluateStorageSteadyState({
+    history,
+    sessions,
+    observedDate: '2026-12-21',
+    bindings: ['LEARNING_DB', 'MARKET_DB'],
+  })
+  const learningRow = withDefaultExemptions.find((r) => r.binding_name === 'LEARNING_DB')!
+  const marketRow = withDefaultExemptions.find((r) => r.binding_name === 'MARKET_DB')!
+  assert.equal(learningRow.nights_counted, 30)
+  assert.deepEqual(learningRow.exempt_nights, expectedDates)
+  assert.equal(learningRow.sum_30_bytes, 30_000_000, 'exempted -200MB nights must not be included in 30-night sum')
+  assert.equal(learningRow.pass, false)
+  assert.equal(learningRow.reason, 'sum_30_bytes_above_24mb')
+
+  // Non-exempt binding (MARKET_DB) counts all 30 latest trading nights normally.
+  assert.equal(marketRow.nights_counted, 30)
+  assert.deepEqual(marketRow.exempt_nights, [])
+  assert.equal(marketRow.sum_30_bytes, 15_000_000)
+  assert.equal(marketRow.pass, true)
+
+  // Contrast: without exemptions, the 3 one-time backlog deletion nights would distort sum_30_bytes deeply negative.
+  const withoutExemptions = evaluateStorageSteadyState({
+    history,
+    sessions,
+    observedDate: '2026-12-21',
+    bindings: ['LEARNING_DB'],
+    exemptions: [],
+  })[0]
+  assert.equal(withoutExemptions.sum_30_bytes, 27_000_000 - 600_000_000)
+  assert.equal(withoutExemptions.pass, true, 'without exemptions, one-time backlog deletion would falsely pass')
+})
+
 test('F2: ENABLED retention-archive-only skips drainOnly PR-1 sources (0 scans, 0 R2 writes) and all default archive-only SQL EXPLAIN 0 SCAN', async () => {
   const ops = loadDomainDb('ops')
   const learning = loadDomainDb('learning')
@@ -1175,9 +1375,18 @@ test('F5: Wei W-14 "已封存" & C-1 pointer rendering across daily_recommendati
   }
 })
 
-test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped receipt when open and allows once closed', async () => {
+test('F6 + Card #815 Defect 2: guard reads evening required DAG stages (not physical_root), replays 12/14-12/18 nights as allowed, blocks incomplete chains', async () => {
   const ops = loadDomainDb('ops')
   try {
+    // Verify required stages come from pipelineL3SealAcceptance DAG definition and query uses PK index seek (0 SCAN).
+    assert.ok(EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.includes('finlab_sequence'))
+    assert.ok(EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.includes('screener_v2'))
+    assert.ok(EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.includes('post_screener_continuation'))
+    assert.ok(EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES.includes('pipeline_execution'))
+    const stagePlan = explain(ops, EVENING_CHAIN_STAGE_GUARD_SQL, ['2026-12-18', ...EVENING_CHAIN_OVERNIGHT_REQUIRED_STAGES])
+    assert.ok(stagePlan.some((l) => /SEARCH pipeline_stage_runs USING INDEX/i.test(l)), stagePlan.join('\n'))
+    assertNoLargeTableScan(stagePlan)
+
     assert.equal(auditTargetsRequireEveningChainGuard(['daily_recommendations']), true)
     assert.equal(auditTargetsRequireEveningChainGuard(['pending_buy_items']), true)
     assert.equal(auditTargetsRequireEveningChainGuard(['strategy_decision_log']), false)
@@ -1191,9 +1400,65 @@ test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped
     assert.equal(resolveEveningChainBusinessDate(wed0010Tw).chainDate, '2026-12-22')
     assert.equal(resolveEveningChainBusinessDate(wed0010Tw).inOvernightWindow, true)
 
-    const env = { MULTI_D1_ACTIVE_DOMAINS: 'ops', MULTI_D1_STRICT: 'true', OPS_DB: wrapSqlite(ops) } as any
+    const opsD1 = wrapSqlite(ops)
+    const env = { MULTI_D1_ACTIVE_DOMAINS: 'ops', MULTI_D1_STRICT: 'true', OPS_DB: opsD1 } as any
 
-    // 1. Missing evening-chain ticket at 23:40 TW on Tue 2026-12-22 -> DEFERRED (skipped receipt, not error).
+    // 1. Replay actual M1-c 12/14–12/18 records (.claude-scratch/m1c/chain-1218/roots.json, stages.json, retention_runs_raw.json):
+    //    At 00:10 / 00:25 TW on each of the 5 trading nights, physical_root ticket was STILL `triggered`
+    //    (roots do not close until D+1 ~14:38–14:47 TW; Friday 12/18 waits until Monday afternoon),
+    //    while all upstream evening stages were `success` and `pipeline_execution` was L3-sealed (`waiting/awaiting_premarket`).
+    const prodReplayNights = [
+      { chainDate: '2026-12-14', retentionDate: '2026-12-15', ticketId: 'scheduler-ticket-v1-3802c43a5d7c4b490c9f5ea78e5c81d8fe78c4ed', runId: 'pipeline-dispatch:2026-12-14:9099f4c1-f68b-4f8e-9514-f5c0dc6b9a48', run0010Utc: '2026-12-14T16:10:04Z', run0025Utc: '2026-12-14T16:25:05Z' },
+      { chainDate: '2026-12-15', retentionDate: '2026-12-16', ticketId: 'scheduler-ticket-v1-05003f9666b1f6a1969f1b67dba83b9e10fd2405', runId: 'pipeline-dispatch:2026-12-15:31114a8b-64a4-4b8f-aebc-437b65445b6f', run0010Utc: '2026-12-15T16:10:04Z', run0025Utc: '2026-12-15T16:25:05Z' },
+      { chainDate: '2026-12-16', retentionDate: '2026-12-17', ticketId: 'scheduler-ticket-v1-b497254991eef913599003274502499a37df4aaf', runId: 'pipeline-dispatch:2026-12-16:35fda283-ac70-4baa-9787-3d8f5907eabf', run0010Utc: '2026-12-16T16:10:03Z', run0025Utc: '2026-12-16T16:25:05Z' },
+      { chainDate: '2026-12-17', retentionDate: '2026-12-18', ticketId: 'scheduler-ticket-v1-d1cdce44efae12f763b5cb12f951c5acbddac1b3', runId: 'pipeline-dispatch:2026-12-17:7b61bc11-4783-4705-9230-2ccfad8ba176', run0010Utc: '2026-12-17T16:10:03Z', run0025Utc: '2026-12-17T16:25:06Z' },
+      { chainDate: '2026-12-18', retentionDate: '2026-12-19', ticketId: 'scheduler-ticket-v1-ee3c78564587751a65a5c162b63baae2dd1746a8', runId: 'pipeline-dispatch:2026-12-18:aca95c2e-7de9-4de5-971d-fea09f743223', run0010Utc: '2026-12-18T16:10:02Z', run0025Utc: '2026-12-18T16:25:03Z' },
+    ] as const
+    const insTicket = ops.prepare(`
+      INSERT INTO scheduler_execution_tickets_v1
+        (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
+         ticket_kind, status, status_authority, payload_checksum, last_summary, expires_at)
+      VALUES (?, ?, ?, 'evening-chain', 'evening-chain', ?, ?, 'a1',
+              'physical_root', 'triggered', 'durable_pipeline_stage', 'chk', ?, '2027-12-31 00:00:00')
+    `)
+    const insStage = ops.prepare(`
+      INSERT INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, last_error, updated_at)
+      VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+    `)
+    for (const night of prodReplayNights) {
+      insTicket.run(
+        night.ticketId, `dk-${night.chainDate}`, night.ticketId, night.chainDate, night.runId,
+        `awaiting_premarket l3_sealed=true cloud_compute_stopped=true run_id=${night.runId}`,
+      )
+      insStage.run(night.chainDate, 'finlab_market', `${night.chainDate}:finlab-completion-v1`, 'success', null)
+      insStage.run(night.chainDate, 'finlab_sequence', `${night.chainDate}:finlab-completion-v1`, 'success', null)
+      insStage.run(night.chainDate, 'screener_v2', `${night.chainDate}-screener`, 'success', null)
+      insStage.run(night.chainDate, 'post_screener_continuation', `${night.chainDate}-screener`, 'success', null)
+      insStage.run(night.chainDate, 'pipeline_execution', night.runId, 'waiting', 'awaiting_premarket')
+
+      for (const runUtc of [night.run0010Utc, night.run0025Utc]) {
+        const res = await enforceEveningChainGuardForTask(env, {
+          policyId: 'market_short_hot_v1',
+          datasetId: 'hot-drain:market_short_hot_v1',
+          businessDate: night.retentionDate,
+          nowMs: Date.parse(runUtc),
+        })
+        assert.equal(res.deferred, false, `${night.chainDate} at ${runUtc} must pass even while physical_root is triggered`)
+        assert.equal(res.guard.allowed, true)
+        assert.equal(res.guard.chainBusinessDate, night.chainDate)
+        assert.equal(res.guard.reason, 'evening_chain_stages_terminal:awaiting_premarket')
+      }
+    }
+
+    // Also verify post-premarket (`pipeline_execution='success'`) with physical_root still `triggered` (e.g. 12/18 on Mon morning) allows!
+    ops.exec(`UPDATE pipeline_stage_runs SET status='success', last_error=NULL WHERE business_date='2026-12-18' AND stage='pipeline_execution'`)
+    const postPremarket = await checkEveningChainClosedForRetention(opsD1, {
+      nowMs: Date.parse('2026-12-18T16:10:02Z'),
+    })
+    assert.equal(postPremarket.allowed, true)
+    assert.equal(postPremarket.reason, 'evening_chain_stages_terminal:success')
+
+    // 2. Missing stages at 23:40 TW on Tue 2026-12-22 -> DEFERRED (skipped receipt, not error).
     const tue2340Tw = Date.parse('2026-12-22T15:40:00Z')
     const resMissing = await enforceEveningChainGuardForTask(env, {
       policyId: 'audit_json_r2_v1',
@@ -1202,43 +1467,83 @@ test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped
       nowMs: tue2340Tw,
     })
     assert.equal(resMissing.deferred, true)
-    assert.equal(resMissing.guard.reason, 'evening_chain_ticket_missing')
+    assert.equal(resMissing.guard.reason, 'evening_chain_stages_missing')
     assert.ok(resMissing.runId)
     const receipt1 = ops.prepare('SELECT status, last_error FROM data_retention_runs WHERE run_id=?').get(resMissing.runId) as any
     assert.equal(receipt1.status, 'skipped')
-    assert.match(receipt1.last_error, /evening_chain_ticket_missing/)
+    assert.match(receipt1.last_error, /evening_chain_stages_missing/)
 
-    // 2. Running evening-chain root ticket -> DEFERRED.
+    // 2b. CR r1 F1 (kills mutant M7): weekday + physical_root `triggered` + 0 stage rows at 16:10 UTC -> DEFERRED.
+    insTicket.run(
+      'ec-2026-12-22-triggered', 'dk-2026-12-22', 'ec-2026-12-22-triggered', '2026-12-22',
+      'pipeline-dispatch:2026-12-22:r1', 'evening-chain started; awaiting stage rows',
+    )
+    const resTriggeredNoStages = await checkEveningChainClosedForRetention(opsD1, {
+      nowMs: wed0010Tw, // 2026-12-22T16:10:00Z (Wed 00:10 TW -> chainDate 2026-12-22)
+    })
+    assert.equal(resTriggeredNoStages.allowed, false)
+    assert.equal(resTriggeredNoStages.chainBusinessDate, '2026-12-22')
+    assert.equal(resTriggeredNoStages.reason, 'evening_chain_stages_missing')
+    assert.equal(resTriggeredNoStages.eveningChainTicketId, 'ec-2026-12-22-triggered')
+    assert.equal(resTriggeredNoStages.eveningChainStatus, 'triggered')
+
+    // 3. Incomplete evening chain (screener_v2 running, downstream missing) -> DEFERRED.
+    insStage.run('2026-12-22', 'finlab_market', '2026-12-22:finlab-completion-v1', 'success', null)
+    insStage.run('2026-12-22', 'finlab_sequence', '2026-12-22:finlab-completion-v1', 'success', null)
+    insStage.run('2026-12-22', 'screener_v2', '2026-12-22-screener', 'running', null)
+    const resScreenerRunning = await enforceEveningChainGuardForTask(env, {
+      policyId: 'market_short_hot_v1',
+      datasetId: 'hot-drain:market_short_hot_v1',
+      businessDate: '2026-12-23',
+      nowMs: wed0010Tw,
+    })
+    assert.equal(resScreenerRunning.deferred, true)
+    assert.match(resScreenerRunning.guard.reason, /^evening_chain_stages_incomplete:/)
+    assert.deepEqual(resScreenerRunning.guard.incompleteStages, [
+      'screener_v2:running',
+      'post_screener_continuation:missing',
+      'pipeline_execution:missing',
+    ])
+
+    // 4. Upstream done, but pipeline_execution still running -> DEFERRED.
+    ops.exec(`UPDATE pipeline_stage_runs SET status='success' WHERE business_date='2026-12-22' AND stage='screener_v2'`)
+    insStage.run('2026-12-22', 'post_screener_continuation', '2026-12-22-screener', 'success', null)
+    insStage.run('2026-12-22', 'pipeline_execution', 'pipeline-dispatch:2026-12-22:r1', 'running', null)
+    const resPipeRunning = await checkEveningChainClosedForRetention(opsD1, { nowMs: wed0010Tw })
+    assert.equal(resPipeRunning.allowed, false)
+    assert.deepEqual(resPipeRunning.incompleteStages, ['pipeline_execution:running'])
+
+    // 5. pipeline_execution waiting WITHOUT awaiting_premarket (transient retry wait) -> DEFERRED.
+    ops.exec(`UPDATE pipeline_stage_runs SET status='waiting', last_error='transient_retry' WHERE business_date='2026-12-22' AND stage='pipeline_execution'`)
+    const resPipeWaitingOther = await checkEveningChainClosedForRetention(opsD1, { nowMs: wed0010Tw })
+    assert.equal(resPipeWaitingOther.allowed, false)
+    assert.deepEqual(resPipeWaitingOther.incompleteStages, ['pipeline_execution:waiting'])
+
+    // 6. pipeline_execution L3-sealed (`waiting/awaiting_premarket`) -> ALLOWED!
+    ops.exec(`UPDATE pipeline_stage_runs SET status='waiting', last_error='awaiting_premarket' WHERE business_date='2026-12-22' AND stage='pipeline_execution'`)
+    const resSealed = await enforceEveningChainGuardForTask(env, {
+      policyId: 'market_short_hot_v1',
+      datasetId: 'hot-drain:market_short_hot_v1',
+      businessDate: '2026-12-23',
+      nowMs: wed0010Tw,
+    })
+    assert.equal(resSealed.deferred, false)
+    assert.equal(resSealed.guard.allowed, true)
+    assert.equal(resSealed.guard.reason, 'evening_chain_stages_terminal:awaiting_premarket')
+
+    // 7. Weekday TW holiday (`evening-chain` physical_root skipped, 0 stages) -> ALLOWED!
     ops.exec(`
       INSERT INTO scheduler_execution_tickets_v1
         (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
          ticket_kind, status, status_authority, payload_checksum, expires_at)
-      VALUES ('ec-1', 'dk-ec-1', 'ec-1', 'evening-chain', 'evening-chain', '2026-12-22', 'run-ec-1', 'a1',
-              'physical_root', 'running', 'scheduler_http', 'chk', '2027-12-31 00:00:00')
+      VALUES ('ec-holiday', 'dk-ec-holiday', 'ec-holiday', 'evening-chain', 'evening-chain', '2026-12-25', 'run-hol', 'a1',
+              'physical_root', 'skipped', 'scheduler_http', 'chk', '2027-12-31 00:00:00')
     `)
-    const resRunning = await enforceEveningChainGuardForTask(env, {
-      policyId: 'market_short_hot_v1',
-      datasetId: 'hot-drain:market_short_hot_v1',
-      businessDate: '2026-12-23',
-      nowMs: wed0010Tw,
-    })
-    assert.equal(resRunning.deferred, true)
-    assert.equal(resRunning.guard.reason, 'evening_chain_not_closed:running')
-    assert.equal(resRunning.guard.eveningChainTicketId, 'ec-1')
+    const resHoliday = await checkEveningChainClosedForRetention(opsD1, { nowMs: Date.parse('2026-12-25T16:10:00Z') })
+    assert.equal(resHoliday.allowed, true)
+    assert.equal(resHoliday.reason, 'evening_chain_skipped')
 
-    // 3. Closed (status='success') -> ALLOWED!
-    ops.exec(`UPDATE scheduler_execution_tickets_v1 SET status='success', completed_at=CURRENT_TIMESTAMP WHERE ticket_id='ec-1'`)
-    const resClosed = await enforceEveningChainGuardForTask(env, {
-      policyId: 'market_short_hot_v1',
-      datasetId: 'hot-drain:market_short_hot_v1',
-      businessDate: '2026-12-23',
-      nowMs: wed0010Tw,
-    })
-    assert.equal(resClosed.deferred, false)
-    assert.equal(resClosed.guard.allowed, true)
-    assert.equal(resClosed.guard.reason, 'evening_chain_closed:success')
-
-    // 4. Weekend (Saturday 2026-12-26 23:40 TW) with no evening-chain -> ALLOWED!
+    // 8. Weekend (Saturday 2026-12-26 23:40 TW) with no evening-chain -> ALLOWED!
     const sat2340Tw = Date.parse('2026-12-26T15:40:00Z')
     const resSat = await enforceEveningChainGuardForTask(env, {
       policyId: 'paper_process_hot_v1',
@@ -1253,7 +1558,7 @@ test('F6: evening-chain closed guard defers new PR-1 retention jobs with skipped
   }
 })
 
-test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain defers with 0 deletes while evening-chain is running and drains once closed', async () => {
+test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain defers while evening stages are running and drains once evening stages reach terminal (even with physical_root still triggered)', async () => {
   const ops = loadDomainDb('ops')
   const market = loadDomainDb('market')
   mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T15:40:00Z') }) // Tue 2026-12-22 23:40 TW
@@ -1274,7 +1579,13 @@ test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain 
         (ticket_id, dedupe_key, root_ticket_id, scheduler_job_id, task, business_date, run_id, attempt_id,
          ticket_kind, status, status_authority, payload_checksum, expires_at)
       VALUES ('ec-route-1', 'dk-ec-route-1', 'ec-route-1', 'evening-chain', 'evening-chain', '2026-12-22', 'run-ec-route-1', 'a1',
-              'physical_root', 'running', 'scheduler_http', 'chk', '2027-12-31 00:00:00');
+              'physical_root', 'triggered', 'durable_pipeline_stage', 'chk', '2027-12-31 00:00:00');
+      INSERT INTO pipeline_stage_runs(business_date, stage, canonical_run_id, status, last_error) VALUES
+        ('2026-12-22', 'finlab_market', '2026-12-22:finlab-completion-v1', 'success', NULL),
+        ('2026-12-22', 'finlab_sequence', '2026-12-22:finlab-completion-v1', 'success', NULL),
+        ('2026-12-22', 'screener_v2', '2026-12-22-screener', 'success', NULL),
+        ('2026-12-22', 'post_screener_continuation', '2026-12-22-screener', 'success', NULL),
+        ('2026-12-22', 'pipeline_execution', 'run-ec-route-1', 'running', NULL);
     `)
 
     const kvValues = new Map<string, string>()
@@ -1304,27 +1615,118 @@ test('F6 route wiring: adminTriggerWorkerDomainTasks retention-hot-window-drain 
     })
     const url = `https://stockvision.invalid/api/admin/trigger/retention-hot-window-drain?force=1&sync=1&policies=market_short_hot_v1&datasets=sector_flow&confirm_drain=${encodeURIComponent(RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)}`
 
-    // 1. Evening-chain running -> route MUST return deferred=true with 0 deletes on sector_flow.
+    // 1. pipeline_execution still running -> route MUST return deferred=true with 0 deletes on sector_flow.
     const deferredRes = await routes.request(url, { method: 'POST' }, env)
     assert.equal(deferredRes.status, 200, await deferredRes.clone().text())
     const deferredBody = await deferredRes.json() as any
-    assert.match(String(deferredBody.result ?? deferredBody.summary ?? JSON.stringify(deferredBody)), /retention_hot_window_drain deferred=true policy=market_short_hot_v1 reason=evening_chain_not_closed:running chain_date=2026-12-22/)
-    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 2, '0 deletes while evening-chain is running')
+    assert.match(String(deferredBody.result ?? deferredBody.summary ?? JSON.stringify(deferredBody)), /retention_hot_window_drain deferred=true policy=market_short_hot_v1 reason=evening_chain_stages_incomplete:pipeline_execution:running chain_date=2026-12-22/)
+    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 2, '0 deletes while pipeline_execution is running')
     const skippedReceipt = ops.prepare(
       "SELECT status, last_error FROM data_retention_runs WHERE policy_id='market_short_hot_v1' AND status='skipped' ORDER BY created_at DESC LIMIT 1"
     ).get() as any
     assert.equal(skippedReceipt?.status, 'skipped')
-    assert.match(String(skippedReceipt?.last_error ?? ''), /evening_chain_not_closed:running/)
+    assert.match(String(skippedReceipt?.last_error ?? ''), /evening_chain_stages_incomplete:pipeline_execution:running/)
 
-    // 2. Once evening-chain closes (status='success'), the same route executes real drain (2 -> 1 rows).
-    ops.exec(`UPDATE scheduler_execution_tickets_v1 SET status='success', completed_at=CURRENT_TIMESTAMP WHERE ticket_id='ec-route-1'`)
+    // 2. Once pipeline_execution reaches L3 seal (`waiting/awaiting_premarket`), the same route executes real drain
+    //    (2 -> 1 rows) EVEN THOUGH physical_root ticket remains `triggered` until D+1 afternoon!
+    ops.exec(`UPDATE pipeline_stage_runs SET status='waiting', last_error='awaiting_premarket' WHERE business_date='2026-12-22' AND stage='pipeline_execution'`)
     const drainedRes = await routes.request(url, { method: 'POST' }, env)
     assert.equal(drainedRes.status, 200, await drainedRes.clone().text())
     const drainedBody = await drainedRes.json() as any
     assert.doesNotMatch(String(drainedBody.result ?? drainedBody.summary ?? JSON.stringify(drainedBody)), /deferred=true/)
-    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 1, 'old sector_flow row drains after evening-chain closes')
+    assert.equal((market.prepare('SELECT COUNT(*) n FROM sector_flow').get() as any).n, 1, 'old sector_flow row drains once evening required stages complete')
   } finally {
     mock.timers.reset()
     ops.close(); market.close()
+  }
+})
+
+test('Card #631 O-1 ops-funnel scheduler: 4x26-round nightly throughput, PAUSED, C-9 pre-01:00 TW, zero d1_heavy_maintenance lease collision', () => {
+  const manifest = JSON.parse(readFileSync('../infra/gcp-scheduler-jobs.json', 'utf8'))
+  const wrangler = readFileSync('wrangler.toml', 'utf8')
+  const roundsCap = Number(/^RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX = "(\d+)"$/m.exec(wrangler)?.[1])
+  assert.ok(Number.isInteger(roundsCap) && roundsCap >= 26, `wrangler RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX (${roundsCap}) must allow 26 rounds`)
+
+  const job = manifest.jobs.find((j: any) => j.id === 'retention-hot-window-drain-ops-funnel')
+  assert.ok(job, 'retention-hot-window-drain-ops-funnel must exist in manifest')
+  assert.equal(job.desiredState, 'PAUSED', 'must remain PAUSED until M1-c pilot & Wei go')
+  assert.equal(job.task, 'retention-hot-window-drain')
+  assert.equal(job.schedule, '0,17,32,50 16 * * *')
+  assert.equal(job.timeZone ?? manifest.timeZone, 'UTC')
+  assert.equal(job.attemptDeadline, '300s')
+
+  const q = new URLSearchParams(job.query)
+  assert.equal(q.get('policies'), 'ops_funnel_hot_v1')
+  assert.equal(q.get('datasets'), 'screener_funnel_items')
+  assert.equal(q.get('confirm_drain'), RETENTION_HOT_WINDOW_DRAIN_CONFIRM_PHRASE)
+  assert.equal(q.get('pilot'), null)
+  const limit = Number(q.get('limit_per_dataset'))
+  const maxRounds = Number(q.get('max_rounds'))
+  const budgetMs = Number(q.get('budget_ms'))
+  assert.equal(limit, 250)
+  assert.equal(maxRounds, 26)
+  assert.ok(maxRounds <= roundsCap, `max_rounds=${maxRounds} must not exceed RETENTION_HOT_DRAIN_MAX_ROUNDS_MAX=${roundsCap}`)
+  assert.equal(budgetMs, 120_000)
+
+  const expand = (field: string, minVal: number, maxVal: number): number[] =>
+    [...new Set(field.split(',').flatMap((part) => {
+      const [range, stepRaw] = part.split('/')
+      const step = stepRaw ? Number(stepRaw) : 1
+      const [lo, hi] = range === '*' ? [minVal, maxVal] : range.split('-').map(Number)
+      const end = hi === undefined ? lo : hi
+      const out: number[] = []
+      for (let v = lo; v <= end; v += step) out.push(v)
+      return out
+    }))].sort((a, b) => a - b)
+
+  const parseDeadlineMin = (raw: string | undefined): number => {
+    const m = /^(\d+)s$/.exec(String(raw ?? manifest.governance.defaults.attemptDeadline))
+    return Math.ceil((m ? Number(m[1]) : 300) / 60)
+  }
+
+  const twStarts = (cron: string, tz: string): number[] => {
+    const parts = cron.trim().split(/\s+/)
+    if (parts.length !== 5 || !/^[\d*,\-/]+$/.test(parts[0])) return []
+    const shift = tz === 'Asia/Taipei' ? 0 : 8
+    const mins = expand(parts[0], 0, 59)
+    const hrs = expand(parts[1], 0, 23)
+    return hrs.flatMap((h) => mins.map((m) => (((h + shift) % 24) * 60 + m))).sort((a, b) => a - b)
+  }
+
+  const opsStarts = twStarts(job.schedule, job.timeZone ?? manifest.timeZone)
+  const opsDuration = parseDeadlineMin(job.attemptDeadline)
+  assert.deepEqual(opsStarts, [0, 17, 32, 50], 'O-1 must run 4 times/night at TW 00:00, 00:17, 00:32, 00:50')
+  assert.equal(opsStarts.length * maxRounds * limit, 26_000, 'nightly capacity must be 26,000 rows (4 x 26 x 250)')
+
+  // C-9: every pass (including full 300s attemptDeadline) stays inside 00:00-01:00 TW and outside trading/maint windows.
+  for (const s of opsStarts) {
+    assert.ok(s >= 0 && s + opsDuration <= 60, `O-1 pass [${s}, ${s + opsDuration}) must finish before 01:00 TW (C-9)`)
+  }
+
+  // Zero overlap on global d1_heavy_maintenance lease with EVERY other heavy maintenance job (ENABLED or PAUSED),
+  // parsed directly from D1_HEAVY_MAINTENANCE_TASKS in adminTriggerWorkerDomainTasks.ts, evaluated on circular 24h TW clock.
+  const adminSrc = readFileSync('src/lib/adminTriggerWorkerDomainTasks.ts', 'utf8')
+  const heavyStart = adminSrc.indexOf('const D1_HEAVY_MAINTENANCE_TASKS = new Set([')
+  const heavyEnd = adminSrc.indexOf('])', heavyStart)
+  assert.ok(heavyStart >= 0 && heavyEnd > heavyStart, 'D1_HEAVY_MAINTENANCE_TASKS must be present in adminTriggerWorkerDomainTasks.ts')
+  const heavyTasks = new Set(
+    [...adminSrc.slice(heavyStart, heavyEnd).matchAll(/'([^']+)'/g)].map((m) => m[1]),
+  )
+  assert.ok(heavyTasks.has('retention-hot-window-drain'), 'retention-hot-window-drain must be in D1_HEAVY_MAINTENANCE_TASKS')
+  const overlaps24h = (s1: number, e1: number, s2: number, e2: number) =>
+    [-1440, 0, 1440].some((d) => s1 + d < e2 && e1 + d > s2)
+
+  for (const other of manifest.jobs) {
+    if (other.id === job.id || !heavyTasks.has(other.task)) continue
+    const otherStarts = twStarts(other.schedule, other.timeZone ?? manifest.timeZone)
+    const otherDuration = parseDeadlineMin(other.attemptDeadline)
+    for (const os of opsStarts) {
+      for (const ps of otherStarts) {
+        assert.ok(
+          !overlaps24h(os, os + opsDuration, ps, ps + otherDuration),
+          `O-1 [${os}, ${os + opsDuration}) TW collides on d1_heavy_maintenance lease with ${other.id} [${ps}, ${ps + otherDuration}) TW`,
+        )
+      }
+    }
   }
 })

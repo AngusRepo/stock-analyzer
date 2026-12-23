@@ -36,14 +36,22 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 import time
 from typing import Any, Callable, Iterable, Iterator, Literal, Mapping, Sequence
 
+from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
+from scripts.r33_colab.shim.run_job import (
+    TREE_BASE_FAMILIES,
+    has_alpha_model_roster,
+    load_alpha_model_roster,
+)
 from .ledger import (
     CuCheckResult,
     DualCuMeter,
     IDLE_ALERT_SECONDS,
     ImmutableRunRecord,
+    L4_CU_PER_HOUR,
     L4_WAIT_MAX_SECONDS,
     L4_WAIT_POLL_INTERVAL_S,
     MAX_VM_WALL_S,
@@ -51,6 +59,7 @@ from .ledger import (
     POLL_INTERVAL_SECONDS,
     append_ledger_event,
     check_monthly_cu_budget,
+    compute_wall_cu,
     resolve_stage_cu_cap,
     to_taipei_year_month,
     write_or_verify_run_json,
@@ -58,6 +67,8 @@ from .ledger import (
 from .outbox_filter import (
     OutboxPathError,
     classify_outbox_path,
+    compute_allowed_outbox_prefixes_sha256,
+    derive_allowed_outbox_prefixes_from_shim,
     normalize_outbox_rel_path,
     should_include_outbox_path,
 )
@@ -83,53 +94,135 @@ EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
 EXTERNAL_HEARTBEAT_PRODUCER = "colab"
 DEFAULT_PRODUCER_RUNTIME = "colab-l4"
 
-# Canonical family -> slug mapping aligned with `ml-service/app/oof_artifact_recovery.py`
-# and `ml-service/app/alpha_model_roster.py`.
-FAMILY_MODEL_SLUGS: Mapping[str, str] = {
-    "XGBoost": "xgboost",
-    "ExtraTrees": "extratrees",
-    "LightGBM": "lightgbm",
-    "TabM": "tabm",
-    "GNN": "gnn",
-    "DLinear": "dlinear",
-    "PatchTST": "patchtst",
-    "iTransformer": "itransformer",
-    "TimeXer": "timexer",
-    "ALSTM": "alstm",
-}
-DEFAULT_REQUIRED_FAMILIES: tuple[str, ...] = (
-    "LightGBM",
-    "ExtraTrees",
-    "TabM",
-    "GNN",
-    "TimeXer",
-    "PatchTST",
-    "iTransformer",
-    "ALSTM",
+# Layer-1 Mac stager single-source bucket receipt (`#781`)
+STAGE_BUCKET_RECEIPT_FILENAME = "STAGE_RECEIPT.json"
+STAGE_BUCKET_RECEIPT_SCHEMA_VERSION = "r33-colab-stage-bucket-receipt-v1"
+
+def _derive_family_model_slugs_from_roster(roster: Any) -> dict[str, str]:
+    families = tuple(
+        dict.fromkeys(
+            (
+                *(getattr(roster, "LEGACY_MODELS", ()) or ()),
+                *(getattr(roster, "TIMEXER_MODELS", ()) or ()),
+                *(getattr(roster, "R33_MODELS", ()) or ()),
+                *(getattr(roster, "R33_FAMILY_ADDITIONS", ()) or ()),
+                *sorted(getattr(roster, "SUPPORTED_MODELS", ()) or ()),
+            )
+        )
+    )
+    return {str(name).strip(): str(name).strip().lower().replace("-", "_") for name in families if str(name or "").strip()}
+
+
+def derive_required_models_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Derive `(required_families, required_challengers)` dynamically from `alpha_model_roster.py`.
+
+    Uses `R33_MODELS`, `R33_CHALLENGER_BASE`, and `R33_VARIANT_CHALLENGER_BASE`, ordered via
+    `r33_slot_order` so runner matches controller's testable candidate family 1:1 (board#803).
+    """
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    raw_models = tuple(str(m).strip() for m in (getattr(roster_mod, "R33_MODELS", ()) or ()) if str(m or "").strip())
+    if not raw_models:
+        raise ValueError("alpha_model_roster_r33_models_empty")
+    challenger_base = getattr(roster_mod, "R33_CHALLENGER_BASE", None)
+    variant_base = getattr(roster_mod, "R33_VARIANT_CHALLENGER_BASE", {})
+    if not isinstance(challenger_base, Mapping) or not isinstance(variant_base, Mapping):
+        raise ValueError("alpha_model_roster_invalid_challenger_base")
+    slot_order_fn = getattr(roster_mod, "r33_slot_order")
+    combined_challengers = tuple(
+        dict.fromkeys(
+            str(k).strip()
+            for k in (*challenger_base.keys(), *variant_base.keys())
+            if str(k or "").strip()
+        )
+    )
+    families = tuple(slot_order_fn(raw_models))
+    challengers = tuple(slot_order_fn(combined_challengers)) if combined_challengers else ()
+    return families, challengers
+
+
+def derive_required_candidates_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> tuple[str, ...]:
+    """Return the full R33 candidate list (`R33_MODELS` + challengers) in canonical `r33_slot_order`."""
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    families, challengers = derive_required_models_from_roster(roster=roster_mod)
+    slot_order_fn = getattr(roster_mod, "r33_slot_order")
+    return tuple(slot_order_fn((*families, *challengers)))
+
+
+def derive_challenger_slot_map_from_roster(
+    roster: Any | None = None,
+    *,
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Derive challenger slot key -> canonical challenger model name mapping from `alpha_model_roster.py`."""
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    raw_slots = getattr(roster_mod, "R33_CHALLENGER_SLOTS", None)
+    if not isinstance(raw_slots, Mapping):
+        raise ValueError("alpha_model_roster_invalid_challenger_slots")
+    return {
+        str(slot).strip(): str(model).strip()
+        for slot, model in raw_slots.items()
+        if str(slot or "").strip() and str(model or "").strip()
+    }
+
+
+def resolve_challenger_slot_to_model(
+    raw_name: str,
+    *,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
+) -> str:
+    """Resolve challenger slot key (e.g. `lgbm_notech`), canonical name, or canonical slug to model name.
+
+    Fails closed with `ValueError` if `raw_name` cannot be mapped in `alpha_model_roster.py`.
+    """
+    name = str(raw_name or "").strip()
+    if not name:
+        raise ValueError("empty_challenger_slot_or_model")
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    slot_map = derive_challenger_slot_map_from_roster(roster=roster_mod)
+    _, known_challengers = derive_required_models_from_roster(roster=roster_mod)
+    known_challenger_set = set(known_challengers)
+    slug_to_challenger = {m.lower().replace("-", "_"): m for m in known_challengers}
+    if name in slot_map:
+        resolved = slot_map[name]
+        if resolved not in known_challenger_set:
+            raise ValueError(f"challenger_slot_target_not_in_roster:{name}->{resolved}")
+        return resolved
+    if name in known_challenger_set:
+        return name
+    if name in slug_to_challenger:
+        return slug_to_challenger[name]
+    raise ValueError(f"unknown_challenger_slot:{name}")
+
+
+# Dynamically derived from `alpha_model_roster.py` (single source of truth with controller, board#803).
+_DEFAULT_ALPHA_ROSTER = load_alpha_model_roster()
+FAMILY_MODEL_SLUGS: Mapping[str, str] = _derive_family_model_slugs_from_roster(_DEFAULT_ALPHA_ROSTER)
+DEFAULT_REQUIRED_FAMILIES, DEFAULT_REQUIRED_CHALLENGERS = derive_required_models_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
 )
-# 7 R33 challengers from `ml-service/app/alpha_model_roster.py:R33_CHALLENGER_MODELS` (SPEC §9 / F4).
-DEFAULT_REQUIRED_CHALLENGERS: tuple[str, ...] = (
-    "LightGBM_MKT0",
-    "ExtraTrees_MKT0",
-    "ExtraTrees_MKT9",
-    "ExtraTrees_MKT16",
-    "TabM_MKT9",
-    "ExtraTrees_MKT18",
-    "LightGBM_NOETF",
+DEFAULT_REQUIRED_CANDIDATES: tuple[str, ...] = derive_required_candidates_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
 )
-CHALLENGER_SLOT_TO_MODEL: Mapping[str, str] = {
-    "lgbm_mkt0": "LightGBM_MKT0",
-    "et_mkt0": "ExtraTrees_MKT0",
-    "et_mkt9": "ExtraTrees_MKT9",
-    "et_mkt16": "ExtraTrees_MKT16",
-    "tabm_mkt9": "TabM_MKT9",
-    "et_mkt18": "ExtraTrees_MKT18",
-    "lgbm_noetf": "LightGBM_NOETF",
-}
-TREE_MODELS: frozenset[str] = frozenset({"XGBoost", "ExtraTrees", "LightGBM"})
-SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer"})
-DENSE_SEQUENCE_MODELS: frozenset[str] = frozenset({"PatchTST", "iTransformer", "TimeXer"})
-NON_TREE_METADATA_MODELS: frozenset[str] = frozenset({"TabM", "GNN", "ALSTM", "DLinear"})
+CHALLENGER_SLOT_TO_MODEL: Mapping[str, str] = derive_challenger_slot_map_from_roster(
+    roster=_DEFAULT_ALPHA_ROSTER
+)
+TREE_MODELS: frozenset[str] = TREE_BASE_FAMILIES
+SEQUENCE_MODELS: frozenset[str] = frozenset(getattr(_DEFAULT_ALPHA_ROSTER, "NEURALFORECAST_MODELS", ()))
+DENSE_SEQUENCE_MODELS: frozenset[str] = SEQUENCE_MODELS | frozenset({"TimeXer"})
+NON_TREE_METADATA_MODELS: frozenset[str] = frozenset(
+    m
+    for m in getattr(_DEFAULT_ALPHA_ROSTER, "SUPPORTED_MODELS", ())
+    if m not in TREE_MODELS and m not in DENSE_SEQUENCE_MODELS
+)
 
 # Default C1 pinned venv interpreter relative path under `remote_root` (never system Py3.13 python).
 DEFAULT_VENV_PYTHON_REL = "venv/bin/python"
@@ -155,6 +248,18 @@ _SAFE_COHORT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
 DEFAULT_TERMINAL_DOWNLOAD_RETRIES = 3
 DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
+DEFAULT_KEEPALIVE_TIMEOUT_S = 30
+KEEPALIVE_SCRIPT_FILENAME = "keepalive.py"
+
+# Detached C1 pinned venv setup defaults (`board#818`): prevent Jupyter WebSocket
+# transient disconnect / colab-cli 1200s hang during silent `uv` installs.
+DEFAULT_VENV_SETUP_LAUNCH_TIMEOUT_S = 120
+DEFAULT_VENV_SETUP_POLL_INTERVAL_S = 15.0
+DEFAULT_VENV_SETUP_TIMEOUT_S = 900.0
+DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S = 60.0
+VENV_SETUP_STATUS_REL = "work/setup_venv_status.json"
+VENV_SETUP_LOG_REL = "work/setup_venv.log"
+VENV_SETUP_LAUNCH_SCRIPT_FILENAME = "setup_venv_launch.py"
 
 
 class RunnerError(RuntimeError):
@@ -401,6 +506,12 @@ class RunnerConfig:
     auto_resolve_models_from_request: bool = True
     terminal_download_retries: int = DEFAULT_TERMINAL_DOWNLOAD_RETRIES
     terminal_download_retry_delay_s: float = DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S
+    keepalive_enabled: bool = True
+    keepalive_timeout_s: int = DEFAULT_KEEPALIVE_TIMEOUT_S
+    venv_setup_launch_timeout_s: float = float(DEFAULT_VENV_SETUP_LAUNCH_TIMEOUT_S)
+    venv_setup_poll_interval_s: float = float(DEFAULT_VENV_SETUP_POLL_INTERVAL_S)
+    venv_setup_timeout_s: float = float(DEFAULT_VENV_SETUP_TIMEOUT_S)
+    venv_setup_keepalive_interval_s: float = float(DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S)
 
     @property
     def run_dir(self) -> Path:
@@ -455,6 +566,20 @@ class RunnerConfig:
         if self.venv_lock_path is not None:
             cmd.extend(["--lock", f"{remote_root}/work/modal_lock.txt"])
         return tuple(cmd)
+
+    @property
+    def resolved_allowed_outbox_prefixes(self) -> tuple[str, ...]:
+        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2, `board#803`)."""
+        if self.allowed_outbox_prefixes is not None:
+            return tuple(self.allowed_outbox_prefixes)
+        roster_repo = self.repo_root if has_alpha_model_roster(self.repo_root) else None
+        return derive_allowed_outbox_prefixes_from_shim(
+            run_mode=self.run_mode,
+            cohort_id=self.cohort_id,
+            prep_prefix=self.prep_prefix,
+            window_ids=self.window_ids,
+            repo_root=roster_repo,
+        )
 
 
 @dataclass
@@ -795,45 +920,95 @@ def build_frozen_shim_tar(
 
 def resolve_required_oof_models_from_request(
     request_payload: Mapping[str, Any],
+    *,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Derive `(required_families, required_challengers)` dynamically from `oof_request.json` (F4)."""
+    """Derive `(required_families, required_challengers)` dynamically from `oof_request.json` (F4, board#803).
+
+    Resolves challenger slot names via `alpha_model_roster.py` and fails closed on any unrecognized
+    family name or unmappable challenger slot.
+    """
+    roster_mod = roster if roster is not None else load_alpha_model_roster(repo_root=repo_root)
+    default_families, default_challengers = derive_required_models_from_roster(roster=roster_mod)
+    slot_map = derive_challenger_slot_map_from_roster(roster=roster_mod)
+    known_challengers = set(default_challengers)
+    slug_to_challenger = {m.lower().replace("-", "_"): m for m in default_challengers}
+    known_families = (
+        set(getattr(roster_mod, "SUPPORTED_MODELS", ()) or ())
+        | set(getattr(roster_mod, "LEGACY_MODELS", ()) or ())
+        | set(getattr(roster_mod, "TIMEXER_MODELS", ()) or ())
+        | set(getattr(roster_mod, "R33_MODELS", ()) or ())
+        | set(getattr(roster_mod, "R33_FAMILY_ADDITIONS", ()) or ())
+    )
+
     raw_expected = request_payload.get("expected_models") or request_payload.get("required_models")
     if isinstance(raw_expected, (list, tuple)) and raw_expected:
         fams: list[str] = []
         challs: list[str] = []
-        known_challs = set(DEFAULT_REQUIRED_CHALLENGERS)
         for item in raw_expected:
             name = str(item or "").strip()
             if not name:
                 continue
-            if name in CHALLENGER_SLOT_TO_MODEL:
-                challs.append(CHALLENGER_SLOT_TO_MODEL[name])
-            elif name in known_challs or "_" in name:
+            if name in slot_map:
+                resolved = slot_map[name]
+                if resolved not in known_challengers:
+                    raise ValueError(f"challenger_slot_target_not_in_roster:{name}->{resolved}")
+                challs.append(resolved)
+            elif name in known_challengers:
                 challs.append(name)
-            else:
+            elif name in slug_to_challenger:
+                challs.append(slug_to_challenger[name])
+            elif name in known_families:
                 fams.append(name)
+            else:
+                raise ValueError(f"unknown_oof_model_or_slot:{name}")
         return (
-            tuple(dict.fromkeys(fams)) or DEFAULT_REQUIRED_FAMILIES,
+            tuple(dict.fromkeys(fams)) or default_families,
             tuple(dict.fromkeys(challs)),
         )
 
     raw_models = request_payload.get("models")
-    families = (
-        tuple(str(m).strip() for m in raw_models if str(m or "").strip())
-        if isinstance(raw_models, (list, tuple)) and raw_models
-        else DEFAULT_REQUIRED_FAMILIES
-    )
-    raw_slots = request_payload.get("challenger_slots") or request_payload.get("challengers")
-    if isinstance(raw_slots, (list, tuple)):
+    if raw_models is None:
+        raw_models = request_payload.get("model_set")
+    if isinstance(raw_models, (list, tuple)) and raw_models:
+        resolved_fams: list[str] = []
+        for item in raw_models:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            if name not in known_families:
+                raise ValueError(f"unknown_oof_family:{name}")
+            resolved_fams.append(name)
+        families = tuple(dict.fromkeys(resolved_fams)) or default_families
+    else:
+        families = default_families
+
+    raw_slots = request_payload.get("challenger_slots")
+    if raw_slots is None:
+        raw_slots = request_payload.get("challengers")
+    if raw_slots is not None:
+        if not isinstance(raw_slots, (list, tuple)):
+            raise ValueError("invalid_challenger_slots_type")
         challengers = tuple(
             dict.fromkeys(
-                CHALLENGER_SLOT_TO_MODEL.get(str(s).strip(), str(s).strip())
+                resolve_challenger_slot_to_model(str(s), roster=roster_mod)
                 for s in raw_slots
                 if str(s or "").strip()
             )
         )
+    elif request_payload.get("challenger_models_disabled") is True:
+        challengers = ()
+    elif isinstance(request_payload.get("challenger_models"), (list, tuple)) and request_payload["challenger_models"]:
+        challengers = tuple(
+            dict.fromkeys(
+                resolve_challenger_slot_to_model(str(s), roster=roster_mod)
+                for s in request_payload["challenger_models"]
+                if str(s or "").strip()
+            )
+        )
     else:
-        challengers = DEFAULT_REQUIRED_CHALLENGERS
+        challengers = default_challengers
     return families, challengers
 
 
@@ -883,14 +1058,17 @@ def select_oof_resume_artifacts(
     window_ids: Sequence[int] = (0, 1, 2, 3, 4, 5, 6),
     require_recovery_evidence: bool = True,
     allowed_outbox_prefixes: Iterable[str] | None = None,
+    roster: Any | None = None,
+    repo_root: Path | None = None,
 ) -> OofResumePlan:
-    """Select ONLY complete OOF windows (8 families + 7 challengers + recovery evidence) for resume staging.
+    """Select ONLY complete OOF windows (all roster families + challengers + recovery evidence) for resume staging.
 
-    Per SPEC §4, §9 & F4:
+    Per SPEC §4, §9, F4 & board#803:
     - Complete windows MUST have:
         1. All `required_families` `.npz` files present and non-empty.
-        2. All `required_challengers` `.npz` files present and non-empty (e.g. `extratrees_mkt0.npz`,
-           `lightgbm_noetf.npz`) so `recover_completed_oof_windows` never skips a window missing challengers.
+        2. All `required_challengers` `.npz` files present and non-empty (slot keys are resolved
+           to canonical model names via `alpha_model_roster.py` and fail closed if unmappable)
+           so `recover_completed_oof_windows` never skips a window missing challengers.
         3. When `require_recovery_evidence=True`, all recovery metadata / dense sequence evidence files
            (`frozen_models/<slug>/metadata_<c>-w<id>.json`, `universal/<slug>/metadata_<c>-w<id>.json`,
            and `timexer.evidence.json` / sequence evidence) present.
@@ -901,7 +1079,15 @@ def select_oof_resume_artifacts(
     if not required_families:
         raise ValueError("required_families_must_be_non_empty")
     required_family_list = tuple(str(m).strip() for m in required_families if str(m or "").strip())
-    required_challenger_list = tuple(str(m).strip() for m in required_challengers if str(m or "").strip())
+    if not required_family_list:
+        raise ValueError("required_families_must_be_non_empty")
+    required_challenger_list = tuple(
+        dict.fromkeys(
+            resolve_challenger_slot_to_model(str(m), roster=roster, repo_root=repo_root)
+            for m in required_challengers
+            if str(m or "").strip()
+        )
+    )
     all_required_models = (*required_family_list, *required_challenger_list)
     required_slugs = tuple(dict.fromkeys(model_slug(m) for m in all_required_models))
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
@@ -1336,6 +1522,207 @@ def _render_detached_launcher_script(
     )
 
 
+def _render_detached_venv_setup_script(
+    *,
+    remote_root: str,
+    cmd: Sequence[str],
+    max_wall_s: float = DEFAULT_VENV_SETUP_TIMEOUT_S,
+    startup_wait_s: float = 5.0,
+) -> str:
+    """Render VM script that launches a SIGHUP/setsid detached supervisor for pinned venv setup (`board#818`).
+
+    Guarantees:
+    - Detached via `start_new_session=True` (`setsid`) + `SIGHUP` ignored + stdio redirected,
+      so Jupyter WebSocket transient drops never interrupt `uv`/pip builds or hang `colab exec`.
+    - Streams stdout & stderr directly to `<remote_root>/work/setup_venv.log` (no `capture_output` buffering).
+    - Atomically writes `<remote_root>/work/setup_venv_status.json` (`state="running"`) BEFORE
+      spawning `cmd`, and ALWAYS atomically writes terminal status (`completed` / `failed`) in `finally`.
+    - Enforces VM-side `max_wall_s` timeout, killing the entire child process group (`rc=124`, `timed_out=True`).
+    - Launcher waits briefly (`startup_wait_s`) for `setup_venv_status.json` to appear to confirm
+      the supervisor started, then prints JSON sentinel `{"ok": true, "pid": ..., "status_path": ..., "log_path": ...}`
+      and exits `0` in < 1s.
+    """
+    cmd_list = [str(part) for part in cmd]
+    if not cmd_list:
+        raise PinnedVenvError("venv_setup_command_empty")
+    wall_s = max(0.1, float(max_wall_s))
+    wait_s = max(0.1, float(startup_wait_s))
+    return (
+        "import json, os, subprocess, sys, time\n"
+        f"ROOT = {json.dumps(remote_root)}\n"
+        f"CMD = {json.dumps(cmd_list)}\n"
+        f"MAX_WALL_S = {wall_s!r}\n"
+        f"STARTUP_WAIT_S = {wait_s!r}\n"
+        f"STATUS_REL = {json.dumps(VENV_SETUP_STATUS_REL)}\n"
+        f"LOG_REL = {json.dumps(VENV_SETUP_LOG_REL)}\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "os.makedirs(work_dir, exist_ok=True)\n"
+        "status_path = os.path.join(ROOT, STATUS_REL)\n"
+        "log_path = os.path.join(ROOT, LOG_REL)\n"
+        "os.makedirs(os.path.dirname(status_path), exist_ok=True)\n"
+        "os.makedirs(os.path.dirname(log_path), exist_ok=True)\n"
+        "try:\n"
+        "    os.unlink(status_path)\n"
+        "except FileNotFoundError:\n"
+        "    pass\n"
+        "supervisor_path = os.path.join(work_dir, 'setup_venv_supervisor.py')\n"
+        "supervisor_code = '''\n"
+        "import json, os, signal, subprocess, sys, time\n"
+        "from datetime import datetime, timezone\n"
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+        "ROOT = sys.argv[1]\n"
+        "CMD = json.loads(sys.argv[2])\n"
+        "MAX_WALL_S = float(sys.argv[3])\n"
+        "STATUS_REL = sys.argv[4]\n"
+        "LOG_REL = sys.argv[5]\n"
+        "work_dir = os.path.join(ROOT, 'work')\n"
+        "code_dir = os.path.join(ROOT, 'code')\n"
+        "status_path = os.path.join(ROOT, STATUS_REL)\n"
+        "log_path = os.path.join(ROOT, LOG_REL)\n"
+        "pid_path = os.path.join(work_dir, 'setup_venv_launch.pid')\n"
+        "def _write_atomic_text(path, text):\n"
+        "    tmp = path + '.tmp'\n"
+        "    with open(tmp, 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(text)\n"
+        "        fh.flush()\n"
+        "        os.fsync(fh.fileno())\n"
+        "    os.replace(tmp, path)\n"
+        "def _write_status(payload):\n"
+        "    _write_atomic_text(status_path, json.dumps(payload, sort_keys=True))\n"
+        "def _read_log_tail(max_chars=2000):\n"
+        "    try:\n"
+        "        with open(log_path, 'rb') as fh:\n"
+        "            fh.seek(0, os.SEEK_END)\n"
+        "            size = fh.tell()\n"
+        "            fh.seek(max(0, size - 16384), os.SEEK_SET)\n"
+        "            data = fh.read()\n"
+        "        return data.decode('utf-8', errors='replace')[-max_chars:]\n"
+        "    except Exception:\n"
+        "        return ''\n"
+        "t0 = time.monotonic()\n"
+        "started_iso = datetime.now(timezone.utc).isoformat()\n"
+        "cmd_argv0 = str(CMD[0]) if CMD else ''\n"
+        "_write_atomic_text(pid_path, str(os.getpid()))\n"
+        "_write_status({\n"
+        "    'state': 'running',\n"
+        "    'pid': os.getpid(),\n"
+        "    'started_at_utc': started_iso,\n"
+        "    'cmd_argv0': cmd_argv0,\n"
+        "    'rc': None,\n"
+        "    'timed_out': False,\n"
+        "    'elapsed_s': 0.0,\n"
+        "})\n"
+        "rc = -1\n"
+        "timed_out = False\n"
+        "exc_detail = ''\n"
+        "log_fh = None\n"
+        "try:\n"
+        "    log_fh = open(log_path, 'wb', buffering=0)\n"
+        "    proc = subprocess.Popen(\n"
+        "        CMD,\n"
+        "        cwd=code_dir,\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=log_fh,\n"
+        "        stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "    while True:\n"
+        "        remaining = MAX_WALL_S - (time.monotonic() - t0)\n"
+        "        if remaining <= 0.0:\n"
+        "            timed_out = True\n"
+        "            try:\n"
+        "                os.killpg(proc.pid, signal.SIGKILL)\n"
+        "            except Exception:\n"
+        "                try:\n"
+        "                    proc.kill()\n"
+        "                except Exception:\n"
+        "                    pass\n"
+        "            try:\n"
+        "                proc.wait(timeout=5.0)\n"
+        "            except Exception:\n"
+        "                pass\n"
+        "            rc = 124\n"
+        "            break\n"
+        "        try:\n"
+        "            rc = proc.wait(timeout=min(1.0, remaining))\n"
+        "            break\n"
+        "        except subprocess.TimeoutExpired:\n"
+        "            continue\n"
+        "except Exception as exc:\n"
+        "    exc_detail = f'{type(exc).__name__}:{exc}'\n"
+        "    rc = -1\n"
+        "    if log_fh is not None:\n"
+        "        try:\n"
+        "            log_fh.write((exc_detail + chr(10)).encode('utf-8', errors='replace'))\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "finally:\n"
+        "    if log_fh is not None:\n"
+        "        try:\n"
+        "            log_fh.close()\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    elapsed_s = round(max(0.0, time.monotonic() - t0), 3)\n"
+        "    finished_iso = datetime.now(timezone.utc).isoformat()\n"
+        "    final_state = 'completed' if (rc == 0 and not timed_out and not exc_detail) else 'failed'\n"
+        "    error_tail = ''\n"
+        "    if final_state != 'completed':\n"
+        "        tail = _read_log_tail(2000)\n"
+        "        if exc_detail and exc_detail not in tail:\n"
+        "            tail = (tail + chr(10) + exc_detail).strip()[-2000:]\n"
+        "        error_tail = tail\n"
+        "    _write_status({\n"
+        "        'state': final_state,\n"
+        "        'pid': os.getpid(),\n"
+        "        'started_at_utc': started_iso,\n"
+        "        'finished_at_utc': finished_iso,\n"
+        "        'cmd_argv0': cmd_argv0,\n"
+        "        'rc': rc,\n"
+        "        'timed_out': timed_out,\n"
+        "        'elapsed_s': elapsed_s,\n"
+        "        'error_tail': error_tail,\n"
+        "    })\n"
+        "'''\n"
+        "with open(supervisor_path, 'w', encoding='utf-8') as fh:\n"
+        "    fh.write(supervisor_code)\n"
+        "sup_log_path = os.path.join(work_dir, 'setup_venv_supervisor.log')\n"
+        "with open(sup_log_path, 'w', encoding='utf-8') as s_out:\n"
+        "    sup = subprocess.Popen(\n"
+        "        [sys.executable, supervisor_path, ROOT, json.dumps(CMD), str(MAX_WALL_S), STATUS_REL, LOG_REL],\n"
+        "        stdin=subprocess.DEVNULL,\n"
+        "        stdout=s_out,\n"
+        "        stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "deadline = time.monotonic() + STARTUP_WAIT_S\n"
+        "ready = False\n"
+        "while time.monotonic() < deadline:\n"
+        "    if os.path.isfile(status_path):\n"
+        "        try:\n"
+        "            with open(status_path, 'r', encoding='utf-8') as sf:\n"
+        "                parsed = json.load(sf)\n"
+        "            if isinstance(parsed, dict) and parsed.get('state') in ('running', 'completed', 'failed'):\n"
+        "                ready = True\n"
+        "                break\n"
+        "        except Exception:\n"
+        "            pass\n"
+        "    if sup.poll() is not None and not os.path.isfile(status_path):\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "if not ready:\n"
+        "    err_msg = ''\n"
+        "    try:\n"
+        "        with open(sup_log_path, 'r', encoding='utf-8', errors='replace') as lf:\n"
+        "            err_msg = lf.read()[-1000:]\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "    print(f'setup_venv_supervisor_failed_to_start:rc={sup.poll()}:{err_msg}', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "print(json.dumps({'ok': True, 'pid': sup.pid, 'status_path': status_path, 'log_path': log_path}), flush=True)\n"
+        "sys.exit(0)\n"
+    )
+
+
 def _package_stage_tar(stage_items: Sequence[StageItem], tar_path: Path) -> str:
     """Verify every item's Mac-side SHA-256 and bundle into a deterministic tar archive."""
     tar_path = Path(tar_path)
@@ -1400,6 +1787,7 @@ class R33ColabRunner:
     ) -> None:
         self.config = config
         self.transport = transport
+        self._gcs_bucket = gcs_bucket
         self.sleep_fn = sleep_fn
         self.monotonic_fn = monotonic_fn
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -1429,6 +1817,9 @@ class R33ColabRunner:
         )
         self.alerts: list[AlertEvent] = []
         self.logs: list[str] = []
+        self._frozen_prep_prefix: str | None = None
+        self._frozen_allowed_outbox_prefixes: tuple[str, ...] | None = None
+        self._frozen_allowed_outbox_prefixes_sha256: str | None = None
 
     def _log(self, msg: str) -> str:
         clean = _redact_secrets(msg, extra_secrets=self._extra_secrets)
@@ -1656,6 +2047,167 @@ class R33ColabRunner:
 
         return req_rel, req_payload
 
+    def _freeze_allowed_outbox_prefixes_from_request(
+        self,
+        bound_request_payload: Mapping[str, Any],
+    ) -> tuple[str, tuple[str, ...], str]:
+        """Derive and freeze `allowed_outbox_prefixes` from validated `req_payload` BEFORE session creation.
+
+        Aligns C3's outbox allowlist source-of-truth 1:1 with `shim/run_job.py` (`board#781` Must-Fix-1 / Should-1):
+        - Extracts `prep_prefix` from `req_payload["prep_gcs_prefix"] or req_payload["gcs_prefix"] or "universal"`.
+        - Extracts `window_ids` from `req_payload.get("windows")`.
+        - Fails closed with `StagingVerificationError("stage_prep_prefix_config_mismatch:...")` when an
+          explicit non-default `config.prep_prefix` conflicts with `req_payload`.
+        - Validates explicit `config.allowed_outbox_prefixes` or derives via `derive_allowed_outbox_prefixes_from_shim`
+          so any forbidden prep prefix / invalid path raises BEFORE `create_session` (0 CU burned).
+        """
+        req_prep_prefix = (
+            str(
+                bound_request_payload.get("prep_gcs_prefix")
+                or bound_request_payload.get("gcs_prefix")
+                or "universal"
+            )
+            .strip()
+            .strip("/")
+            or "universal"
+        )
+        cfg_prep_prefix = str(self.config.prep_prefix or "universal").strip().strip("/") or "universal"
+        if cfg_prep_prefix != "universal" and cfg_prep_prefix != req_prep_prefix:
+            raise StagingVerificationError(
+                f"stage_prep_prefix_config_mismatch:config={cfg_prep_prefix}:request={req_prep_prefix}"
+            )
+
+        req_window_ids = tuple(
+            int(w["window_id"])
+            for w in (bound_request_payload.get("windows") or ())
+            if isinstance(w, Mapping) and "window_id" in w
+        )
+
+        if self.config.allowed_outbox_prefixes is not None:
+            validated: list[str] = []
+            for raw_p in self.config.allowed_outbox_prefixes:
+                cleaned_p = str(raw_p or "").strip()
+                if not cleaned_p:
+                    continue
+                if cleaned_p.endswith("/"):
+                    normalize_outbox_rel_path(cleaned_p.rstrip("/"))
+                else:
+                    normalize_outbox_rel_path(cleaned_p)
+                validated.append(cleaned_p)
+            frozen = tuple(validated)
+        else:
+            roster_repo = self.config.repo_root if has_alpha_model_roster(self.config.repo_root) else None
+            frozen = derive_allowed_outbox_prefixes_from_shim(
+                run_mode=self.config.run_mode,
+                cohort_id=self.config.cohort_id,
+                prep_prefix=req_prep_prefix,
+                window_ids=req_window_ids,
+                repo_root=roster_repo,
+            )
+
+        allowlist_sha = compute_allowed_outbox_prefixes_sha256(frozen)
+        self._frozen_prep_prefix = req_prep_prefix
+        self._frozen_allowed_outbox_prefixes = frozen
+        self._frozen_allowed_outbox_prefixes_sha256 = allowlist_sha
+        return req_prep_prefix, frozen, allowlist_sha
+
+    def _get_frozen_allowed_outbox_prefixes(self) -> tuple[str, ...]:
+        """Return pre-VM frozen allowlist (falling back to config only if called outside `run`/`reconnect`)."""
+        if self._frozen_allowed_outbox_prefixes is not None:
+            return self._frozen_allowed_outbox_prefixes
+        return self.config.resolved_allowed_outbox_prefixes
+
+    def _resolve_required_prep_manifest_rel_path(
+        self,
+        bound_request_payload: Mapping[str, Any],
+    ) -> str:
+        raw_prep_prefix = str(
+            bound_request_payload.get("prep_gcs_prefix")
+            or (bound_request_payload.get("gcs_prefix") if self.config.run_mode == "full_fit" else "")
+            or self.config.prep_prefix
+            or "universal"
+        ).strip().strip("/")
+        if not raw_prep_prefix:
+            raw_prep_prefix = "universal"
+        if raw_prep_prefix == "prep" or raw_prep_prefix.endswith("/prep"):
+            return f"{raw_prep_prefix}/manifest.json"
+        return f"{raw_prep_prefix}/prep/manifest.json"
+
+    def _verify_staged_inputs_single_source_bucket(
+        self,
+        stage_items: Sequence[StageItem],
+        bound_request_payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Layer-1 Mac stager guard verifying ALL staged manifests match one expected GCS bucket (`#781`).
+
+        Fail-closed BEFORE creating any Colab session:
+        - Raises `StagingVerificationError` if `expected_bucket` is missing (`gcs_bucket_name=None`
+          and no `gcs_bucket.name`), never silently skipping.
+        - Materializes staged `*manifest*.json` items (plus required `<prep_prefix>/prep/manifest.json`)
+          into a temporary verification tree and invokes `verify_staged_manifests_single_source_bucket`.
+        - Never echoes any bucket name in returned receipts or raised exceptions.
+        """
+        expected_bucket = str(
+            self.config.gcs_bucket_name
+            or getattr(self._gcs_bucket, "name", None)
+            or ""
+        ).strip()
+        if not expected_bucket:
+            raise StagingVerificationError("staged_bucket_expected_bucket_missing")
+
+        required_manifest_rel = self._resolve_required_prep_manifest_rel_path(bound_request_payload)
+
+        with tempfile.TemporaryDirectory(prefix="r33_stage_bucket_check_") as tmp_root_str:
+            tmp_root = Path(tmp_root_str).resolve()
+            for item in stage_items:
+                try:
+                    rel = normalize_outbox_rel_path(item.rel_path)
+                except OutboxPathError as exc:
+                    raise StagingVerificationError(f"stage_item_invalid_path:{item.rel_path}:{exc}") from exc
+                is_manifest_json = (
+                    rel == required_manifest_rel
+                    or (rel.lower().endswith(".json") and "manifest" in Path(rel).name.lower())
+                )
+                if not is_manifest_json:
+                    continue
+                src = Path(item.local_path)
+                if not src.is_file():
+                    raise StagingVerificationError(f"stage_input_missing:{rel}")
+                dst = (tmp_root / rel).resolve()
+                try:
+                    dst.relative_to(tmp_root)
+                except ValueError as exc:
+                    raise StagingVerificationError("stage_bucket_validation_failed:staged_manifest_path_escape") from exc
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+
+            try:
+                summary = verify_staged_manifests_single_source_bucket(
+                    tmp_root,
+                    expected_bucket,
+                    required_manifest_rel_path=required_manifest_rel,
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                safe_detail = _redact_secrets(str(exc), extra_secrets=self._extra_secrets)
+                raise StagingVerificationError(f"stage_bucket_validation_failed:{safe_detail}") from exc
+
+        return {
+            "schema_version": STAGE_BUCKET_RECEIPT_SCHEMA_VERSION,
+            "manifest_count": int(summary["manifest_count"]),
+            "gs_uri_count": int(summary["gs_uri_count"]),
+            "single_source_bucket": bool(summary["single_source_bucket"]),
+        }
+
+    def _write_stage_bucket_receipt(self, receipt: Mapping[str, Any]) -> Path:
+        """Atomically write zero-leak Layer-1 `STAGE_RECEIPT.json` under `run_dir`."""
+        self.config.run_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = self.config.run_dir / STAGE_BUCKET_RECEIPT_FILENAME
+        sanitized = redact_structure(dict(receipt), extra_secrets=self._extra_secrets)
+        tmp = receipt_path.parent / f".{receipt_path.name}.tmp"
+        tmp.write_text(json.dumps(sanitized, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(receipt_path)
+        return receipt_path
+
     @property
     def _state_path(self) -> Path:
         return self.config.run_dir / "session_state.json"
@@ -1693,10 +2245,11 @@ class R33ColabRunner:
     def _write_vm_sha256_manifest(self, downloaded_files: Mapping[str, str]) -> Path:
         """Write C5-compatible filtered `vm_sha256_manifest.json` alongside `outbox/`."""
         manifest_path = self.config.run_dir / "vm_sha256_manifest.json"
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
         files_obj = {
             path: {"sha256": digest, "producer_runtime": self.config.producer_runtime}
             for path, digest in sorted(downloaded_files.items())
-            if should_include_outbox_path(path, allowed_prefixes=self.config.allowed_outbox_prefixes)
+            if should_include_outbox_path(path, allowed_prefixes=allowed_prefixes)
         }
         doc = {
             "producer_runtime": self.config.producer_runtime,
@@ -1848,6 +2401,7 @@ class R33ColabRunner:
             stage_cu_cap=stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=prior_run_cu,
+            foreign_sessions_present=bool(session_doc.get("foreign_sessions_present")),
         )
         chk = meter.evaluate(wall_s=wall_s, current_usage=current_usage)
         booked_total = self._book_session_cu_in_state(
@@ -2038,9 +2592,15 @@ class R33ColabRunner:
     ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
         """Acquire an L4 Colab VM enforcing Wei D9×D5 (SPEC §9), Wei 12/16 AQ F1, and S1/S3 guards.
 
-        Rules (Wei 2026-12-16 AQ):
+        Rules (Wei 2026-12-16 AQ & Card #804):
         - Never falls back to A100 or Modal.
-        - Pre-flight: if ANY active session exists on account, emit alert, NEVER stop it, and abort.
+        - Pre-flight (Card #804 direction):
+          * If OUR OWN `session_name` is already active on account, emit alert and fail closed
+            (`SessionCleanupError`) without stopping any session.
+          * If unrelated foreign session(s) (e.g. colab-mining research VMs) are already running,
+            emit explicit alert (`foreign_session_detected_preflight`) + ledger event so Wei can
+            decide whether to stop the research VM, NEVER stop them, and DO NOT abort monthly
+            training; snapshot them in `pre_create_snapshot` and continue acquiring our L4 VM.
         - Records `pending_session` (including pre-create session snapshot & usage baseline) in
           `session_state.json` BEFORE `colab new` (S1/F1/F3).
         - Calls `colab new -s <session_name> --gpu L4` inside `try`:
@@ -2056,26 +2616,77 @@ class R33ColabRunner:
             immediately consumes the grant (0 automatic retries per D5), inspects `colab sessions`
             to stop ONLY own/new-`[?]` orphan (F1/S1), and re-raises.
         """
-        # Pre-flight: confirm clean baseline usage & no lingering sessions before attempting allocation.
+        # Pre-flight (Card #804 / Wei 12/16 AQ):
+        # - Fail closed ONLY if our own `session_name` is already alive (duplicate name collision).
+        # - If foreign session(s) (e.g. research VM) are already running, warn + log + record ledger
+        #   event so Wei can decide whether to stop the research VM, NEVER stop them, and continue
+        #   monthly training without aborting.
         pre_entries = self.transport.list_session_entries()
-        pre_sessions = [e.identifier for e in pre_entries]
-        if pre_sessions:
-            msg = f"pre_create_active_sessions_exist:{pre_sessions}"
+        pre_sessions = [
+            ident
+            for ident in (str(e.identifier or "").strip() for e in pre_entries)
+            if ident
+        ]
+        own_existing = [s for s in pre_sessions if s == session_name]
+        foreign_sessions = [s for s in pre_sessions if s != session_name]
+        if own_existing:
+            msg = f"own_session_already_active_preflight:{own_existing}"
             self._emit_alert(
-                code="foreign_session_detected_preflight",
+                code="own_session_already_active_preflight",
                 message=msg,
                 session_name=session_name,
-                details={"active_sessions": pre_sessions},
+                details={
+                    "own_sessions": own_existing,
+                    "foreign_sessions": foreign_sessions,
+                    "active_sessions": pre_sessions,
+                },
             )
             raise SessionCleanupError(
                 _redact_secrets(msg, extra_secrets=self._extra_secrets)
             )
+        if foreign_sessions:
+            msg = (
+                f"pre_create_foreign_sessions_running_continuing:{foreign_sessions}"
+                " (monthly training continues; foreign research VM may occupy L4 quota"
+                " and cause L4 allocation failure / grant consumption under D5 —"
+                " recommend stopping the foreign research VM; Wei decides)"
+            )
+            self._emit_alert(
+                code="foreign_session_detected_preflight",
+                message=msg,
+                session_name=session_name,
+                details={
+                    "foreign_sessions": foreign_sessions,
+                    "active_sessions": pre_sessions,
+                    "action": "warn_and_continue",
+                },
+            )
+            self._log(f"foreign_session_detected_preflight_continuing:{foreign_sessions}")
+            append_ledger_event(
+                self.config.run_dir,
+                "foreign_session_detected_preflight",
+                {
+                    "session_name": session_name,
+                    "foreign_sessions": foreign_sessions,
+                    "action": "warn_and_continue",
+                },
+                extra_secrets=self._extra_secrets,
+            )
         pre_create_snapshot: frozenset[str] = frozenset(pre_sessions)
+        foreign_sessions_present = bool(foreign_sessions)
         usage_baseline: ColabUsageSnapshot | None = None
         try:
             usage_baseline = self.transport.query_usage()
         except Exception as exc:
             self._log(f"initial_usage_query_skipped:{type(exc).__name__}:{exc}")
+
+        if foreign_sessions_present:
+            if usage_baseline is not None and usage_baseline.active_assignments is not None:
+                baseline_active_assignments = int(usage_baseline.active_assignments)
+            else:
+                baseline_active_assignments = len(pre_create_snapshot)
+        else:
+            baseline_active_assignments = 0
 
         wait_start = self.monotonic_fn()
         max_retries = (
@@ -2138,6 +2749,7 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "pre_sessions_snapshot": sorted(pre_create_snapshot),
+                "foreign_sessions_present": foreign_sessions_present,
                 "usage_start": usage_start_dict,
             }
             self._save_state(state)
@@ -2162,7 +2774,10 @@ class R33ColabRunner:
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
 
-                if live_sessions:
+                unexpected_live_sessions = [
+                    s for s in live_sessions if s not in pre_create_snapshot
+                ]
+                if unexpected_live_sessions:
                     self._consume_grant_persisted(auth_grant=auth_grant, state=state)
                     own_stopped, foreign_untouched = self._cleanup_orphan_after_create_error(
                         session_name,
@@ -2171,14 +2786,16 @@ class R33ColabRunner:
                     )
                     state["pending_session"] = None
                     self._save_state(state)
-                    msg = f"d9_l4_retry_blocked_session_present:active={live_sessions}"
+                    msg = f"d9_l4_retry_blocked_session_present:active={unexpected_live_sessions}"
                     self._emit_alert(
                         code="d9_l4_retry_blocked_session_present",
                         message=msg,
                         session_name=session_name,
                         details={
                             "attempt": attempt,
+                            "unexpected_sessions": unexpected_live_sessions,
                             "active_sessions": live_sessions,
+                            "pre_create_snapshot": sorted(pre_create_snapshot),
                             "own_targets_stopped": own_stopped,
                             "foreign_sessions_untouched": foreign_untouched,
                         },
@@ -2200,19 +2817,47 @@ class R33ColabRunner:
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
 
-                cu_charged = (
-                    usage_baseline is None
-                    or usage_after.balance_decreased_from(usage_baseline)
-                    or (usage_after.active_assignments is not None and usage_after.active_assignments > 0)
+                delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
+                assignments_increased = (
+                    usage_after.active_assignments is not None
+                    and usage_after.active_assignments > baseline_active_assignments
                 )
+                if foreign_sessions_present:
+                    elapsed_since_baseline_s = max(0.0, self.monotonic_fn() - wait_start)
+                    foreign_count = max(1, len(pre_create_snapshot))
+                    reported_rate = max(
+                        float(usage_after.usage_rate_hourly or 0.0),
+                        float(usage_baseline.usage_rate_hourly or 0.0) if usage_baseline is not None else 0.0,
+                    )
+                    foreign_rate_cu_per_hr = max(L4_CU_PER_HOUR * foreign_count, reported_rate)
+                    foreign_burn_allowance_cu: float | None = round(
+                        compute_wall_cu(elapsed_since_baseline_s, rate_cu_per_hour=foreign_rate_cu_per_hr)
+                        + (0.5 * foreign_count),
+                        6,
+                    )
+                    unexpected_balance_drop = (
+                        delta is not None and delta > foreign_burn_allowance_cu
+                    )
+                    cu_charged = (
+                        usage_baseline is None
+                        or assignments_increased
+                        or unexpected_balance_drop
+                    )
+                else:
+                    foreign_burn_allowance_cu = None
+                    cu_charged = (
+                        usage_baseline is None
+                        or usage_after.balance_decreased_from(usage_baseline)
+                        or assignments_increased
+                    )
                 if cu_charged:
-                    delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
                     self._consume_grant_persisted(auth_grant=auth_grant, state=state)
                     state["pending_session"] = None
                     self._save_state(state)
                     msg = (
                         f"d9_l4_retry_blocked_cu_charged:delta={delta}"
                         f":active_assignments={usage_after.active_assignments}"
+                        f":baseline_assignments={baseline_active_assignments}"
                         f":baseline_known={usage_baseline is not None}"
                     )
                     self._emit_alert(
@@ -2223,12 +2868,19 @@ class R33ColabRunner:
                             "attempt": attempt,
                             "delta_cu": delta,
                             "active_assignments": usage_after.active_assignments,
+                            "baseline_active_assignments": baseline_active_assignments,
+                            "foreign_sessions_present": foreign_sessions_present,
+                            "foreign_burn_allowance_cu": foreign_burn_allowance_cu,
                         },
                     )
                     raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
 
-                # Verified 0 active sessions and 0 CU charged -> grant NOT consumed; eligible for D9 wait retry.
-                self._log(f"l4_unavailable_readback_clean:attempt={attempt}:sessions=0:cu_delta=0")
+                # Verified 0 unexpected active sessions and no unexpected CU charged -> grant NOT consumed; eligible for D9 wait retry.
+                self._log(
+                    f"l4_unavailable_readback_clean:attempt={attempt}"
+                    f":unexpected_sessions=0:cu_delta={delta}"
+                    f":foreign_sessions_present={foreign_sessions_present}"
+                )
                 append_ledger_event(
                     self.config.run_dir,
                     "l4_unavailable_retry_wait",
@@ -2308,6 +2960,8 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "last_session_effective_cu": 0.0,
+                "foreign_sessions_present": foreign_sessions_present,
+                "pre_sessions_snapshot": sorted(pre_create_snapshot),
                 "usage_start": usage_start_dict,
             }
             self._save_state(state)
@@ -2343,6 +2997,7 @@ class R33ColabRunner:
         outbox_root = self.config.outbox_dir.resolve()
         max_terminal_attempts = 1 + max(0, int(self.config.terminal_download_retries))
         terminal_delay_s = max(0.0, float(self.config.terminal_download_retry_delay_s))
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
 
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
@@ -2351,7 +3006,7 @@ class R33ColabRunner:
             rel = normalize_outbox_rel_path(raw_rel)
             included, reason = classify_outbox_path(
                 rel,
-                allowed_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_prefixes=allowed_prefixes,
             )
             if not included:
                 assert reason is not None
@@ -2457,6 +3112,7 @@ class R33ColabRunner:
     ) -> list[str]:
         """S3: Move running-phase files absent from final VM outbox list into `outbox_quarantine/`."""
         final_included: set[str] = set()
+        allowed_prefixes = self._get_frozen_allowed_outbox_prefixes()
         for entry in remote_files:
             raw_rel = str(entry.get("path") or "").strip()
             if not raw_rel:
@@ -2464,7 +3120,7 @@ class R33ColabRunner:
             rel = normalize_outbox_rel_path(raw_rel)
             included, _ = classify_outbox_path(
                 rel,
-                allowed_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_prefixes=allowed_prefixes,
             )
             if included:
                 final_included.add(rel)
@@ -2506,6 +3162,333 @@ class R33ColabRunner:
         if not isinstance(parsed, dict):
             raise TransportError("remote_status_not_an_object")
         return parsed
+
+    def _run_poll_keepalive(
+        self,
+        *,
+        session_name: str,
+        poll_count: int,
+    ) -> bool:
+        """Execute lightweight Jupyter kernel keepalive and append `poll_keepalive` ledger event (`board#781` Issue 3).
+
+        Returns True iff `exec_script` succeeded (`rc == 0` and `timed_out == False`).
+        Never raises: transport failures are recorded to ledger and returned as False so
+        `_poll_loop` routes them through the shared `consecutive_status_errors` / `session_lost` path.
+        """
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        keepalive_script_path = self.config.stage_dir / KEEPALIVE_SCRIPT_FILENAME
+        keepalive_script_path.write_text('print("r33_keepalive_ok")\n', encoding="utf-8")
+
+        timeout_s = max(1, int(self.config.keepalive_timeout_s))
+        t0 = self.monotonic_fn()
+        ok = False
+        rc: int | None = None
+        timed_out = False
+        error: str | None = None
+        try:
+            rc, timed_out, _out, err = self.transport.exec_script(
+                session_name,
+                keepalive_script_path,
+                timeout=timeout_s,
+            )
+            if timed_out:
+                error = f"keepalive_timeout:timeout_s={timeout_s}"
+            elif rc != 0:
+                detail = _redact_secrets(err or "", extra_secrets=self._extra_secrets)[-300:]
+                error = (
+                    f"keepalive_rc_nonzero:rc={rc}:{detail}"
+                    if detail
+                    else f"keepalive_rc_nonzero:rc={rc}"
+                )
+            else:
+                ok = True
+        except Exception as exc:
+            error = _redact_secrets(
+                f"{type(exc).__name__}:{exc}",
+                extra_secrets=self._extra_secrets,
+            )[-500:]
+        elapsed_s = round(max(0.0, self.monotonic_fn() - t0), 6)
+
+        append_ledger_event(
+            self.config.run_dir,
+            "poll_keepalive",
+            {
+                "poll": poll_count,
+                "session_name": session_name,
+                "ok": ok,
+                "rc": rc,
+                "timed_out": timed_out,
+                "elapsed_s": elapsed_s,
+                "error": error,
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        if not ok:
+            self._log(
+                f"poll_keepalive_error:poll={poll_count}:rc={rc}:timed_out={timed_out}:{error}"
+            )
+        return ok
+
+    def _run_detached_venv_setup(
+        self,
+        *,
+        session_name: str,
+        remote_root: str,
+        venv_setup_command: Sequence[str],
+    ) -> dict[str, Any]:
+        """Launch C1 pinned venv setup in detached background mode and poll until terminal (`board#818`)."""
+        remote_root_clean = remote_root.rstrip("/")
+        remote_status_path = f"{remote_root_clean}/{VENV_SETUP_STATUS_REL}"
+        remote_log_path = f"{remote_root_clean}/{VENV_SETUP_LOG_REL}"
+
+        # Step A: Render and launch detached supervisor (< 1s `colab exec`, immune to WebSocket drops).
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        setup_script = self.config.stage_dir / VENV_SETUP_LAUNCH_SCRIPT_FILENAME
+        setup_script.write_text(
+            _render_detached_venv_setup_script(
+                remote_root=remote_root_clean,
+                cmd=venv_setup_command,
+                max_wall_s=self.config.venv_setup_timeout_s,
+            ),
+            encoding="utf-8",
+        )
+        launch_timeout_s = max(
+            1.0,
+            min(float(self.config.venv_setup_launch_timeout_s), float(self.transport.cli_timeout_s)),
+        )
+        try:
+            s_rc, s_to, s_out, s_err = self.transport.exec_script(
+                session_name,
+                setup_script,
+                timeout=launch_timeout_s,
+            )
+        except Exception as exc:
+            detail = _redact_secrets(
+                f"{type(exc).__name__}:{exc}",
+                extra_secrets=self._extra_secrets,
+            )[-800:]
+            raise PinnedVenvError(
+                f"vm_venv_setup_launch_failed:rc=None:timed_out=False:{detail}"
+            ) from exc
+
+        sentinel = _parse_last_json_obj(s_out)
+        if s_to or s_rc != 0 or not (sentinel and sentinel.get("ok") is True):
+            detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
+            raise PinnedVenvError(
+                f"vm_venv_setup_launch_failed:rc={s_rc}:timed_out={s_to}:{detail}"
+            )
+
+        append_ledger_event(
+            self.config.run_dir,
+            "venv_setup_launched",
+            {
+                "session_name": session_name,
+                "pid": sentinel.get("pid"),
+                "status_path": remote_status_path,
+                "log_path": remote_log_path,
+                "timeout_s": float(self.config.venv_setup_timeout_s),
+            },
+            extra_secrets=self._extra_secrets,
+        )
+
+        # Step B: Poll remote `setup_venv_status.json` with keepalive and session-lost fail-fast.
+        return self._poll_venv_setup(
+            session_name=session_name,
+            remote_status_path=remote_status_path,
+            remote_log_path=remote_log_path,
+        )
+
+    def _poll_venv_setup(
+        self,
+        *,
+        session_name: str,
+        remote_status_path: str,
+        remote_log_path: str,
+    ) -> dict[str, Any]:
+        """Poll detached `setup_venv_status.json` until completed/failed/timeout or session_lost (`board#818`)."""
+        poll_interval_s = max(0.05, float(self.config.venv_setup_poll_interval_s))
+        setup_timeout_s = max(0.1, float(self.config.venv_setup_timeout_s))
+        keepalive_interval_s = max(0.1, float(self.config.venv_setup_keepalive_interval_s))
+        err_threshold = max(1, int(self.config.status_error_session_check_threshold))
+
+        local_status_path = self.config.run_dir / "setup_venv_status.json"
+        local_log_path = self.config.run_dir / "setup_venv.log"
+        start_mono = self.monotonic_fn()
+        last_keepalive_mono = start_mono
+        consecutive_errors = 0
+        poll_count = 0
+
+        def _fetch_log_tail_best_effort() -> str:
+            try:
+                self.transport.download_file(session_name, remote_log_path, local_log_path)
+                if local_log_path.is_file():
+                    return local_log_path.read_text(encoding="utf-8", errors="replace")[-2000:]
+            except Exception as exc:
+                self._log(f"venv_setup_log_download_skipped:{type(exc).__name__}:{exc}")
+            return ""
+
+        def _check_session_lost_on_error_streak(*, error_source: str) -> None:
+            if consecutive_errors < err_threshold:
+                return
+            try:
+                live_sessions = self.transport.list_sessions()
+            except Exception as sess_exc:
+                self._log(
+                    f"venv_setup_session_liveness_check_error:{error_source}"
+                    f":{type(sess_exc).__name__}:{sess_exc}"
+                )
+                return
+            if session_name not in live_sessions:
+                msg = (
+                    f"vm_venv_setup_session_lost:{session_name}"
+                    f":source={error_source}:consecutive_errors={consecutive_errors}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_session_lost",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "active_sessions": live_sessions,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                self._emit_alert(
+                    code="session_lost",
+                    message=msg,
+                    session_name=session_name,
+                    details={
+                        "phase": "venv_setup",
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "active_sessions": live_sessions,
+                    },
+                )
+                raise PinnedVenvError(
+                    _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                )
+
+        while True:
+            poll_count += 1
+            download_ok = False
+            status_payload: dict[str, Any] | None = None
+            try:
+                self.transport.download_file(session_name, remote_status_path, local_status_path)
+                parsed = json.loads(local_status_path.read_text(encoding="utf-8"))
+                if not isinstance(parsed, dict):
+                    raise TransportError("venv_setup_status_not_an_object")
+                parsed_state = str(parsed.get("state") or "").strip()
+                if parsed_state not in ("running", "completed", "failed"):
+                    raise TransportError(f"venv_setup_status_unexpected_state:{parsed_state}")
+                status_payload = parsed
+                download_ok = True
+            except Exception as exc:
+                consecutive_errors += 1
+                self._log(
+                    f"venv_setup_status_transient_error:poll={poll_count}"
+                    f":streak={consecutive_errors}:{type(exc).__name__}:{exc}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_poll_error",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "source": "status_download",
+                        "consecutive_errors": consecutive_errors,
+                        "error": f"{type(exc).__name__}:{exc}",
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                _check_session_lost_on_error_streak(error_source="status_download")
+
+            if download_ok and status_payload is not None:
+                state = str(status_payload.get("state") or "").strip()
+                rc = status_payload.get("rc")
+                timed_out_flag = bool(status_payload.get("timed_out", False))
+                rc_is_zero = isinstance(rc, int) and not isinstance(rc, bool) and rc == 0
+
+                if state == "completed" and rc_is_zero and not timed_out_flag:
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "venv_setup_completed",
+                        {
+                            "poll": poll_count,
+                            "session_name": session_name,
+                            "rc": 0,
+                            "elapsed_s": status_payload.get("elapsed_s"),
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return status_payload
+
+                if state == "failed" or (state == "completed" and (not rc_is_zero or timed_out_flag)):
+                    raw_detail = str(status_payload.get("error_tail") or "").strip()
+                    if not raw_detail:
+                        raw_detail = _fetch_log_tail_best_effort()
+                    detail = _redact_secrets(raw_detail, extra_secrets=self._extra_secrets)[-800:]
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "venv_setup_failed",
+                        {
+                            "poll": poll_count,
+                            "session_name": session_name,
+                            "state": state,
+                            "rc": rc,
+                            "timed_out": timed_out_flag,
+                            "elapsed_s": status_payload.get("elapsed_s"),
+                            "detail": detail,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    raise PinnedVenvError(
+                        f"vm_venv_setup_failed:rc={rc}:timed_out={timed_out_flag}:{detail}"
+                    )
+
+                # state == "running": run periodic Jupyter kernel keepalive if enabled & due.
+                keepalive_ok = True
+                now_mono = self.monotonic_fn()
+                if (
+                    self.config.keepalive_enabled
+                    and (now_mono - last_keepalive_mono) >= keepalive_interval_s
+                ):
+                    keepalive_ok = self._run_poll_keepalive(
+                        session_name=session_name,
+                        poll_count=poll_count,
+                    )
+                    last_keepalive_mono = self.monotonic_fn()
+                    if not keepalive_ok:
+                        consecutive_errors += 1
+                        _check_session_lost_on_error_streak(error_source="kernel_keepalive")
+
+                if keepalive_ok:
+                    consecutive_errors = 0
+
+            now_mono = self.monotonic_fn()
+            elapsed_s = max(0.0, now_mono - start_mono)
+            remaining_s = setup_timeout_s - elapsed_s
+            if remaining_s <= 0.0:
+                raw_tail = _fetch_log_tail_best_effort()
+                detail = _redact_secrets(raw_tail, extra_secrets=self._extra_secrets)[-800:]
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_timeout",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "elapsed_s": round(elapsed_s, 3),
+                        "timeout_s": setup_timeout_s,
+                        "detail": detail,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                raise PinnedVenvError(
+                    f"vm_venv_setup_failed:rc=None:timed_out=True:{detail}"
+                )
+
+            self.sleep_fn(min(poll_interval_s, remaining_s))
 
     def _fetch_and_verify_execution_receipt(
         self,
@@ -2665,6 +3648,7 @@ class R33ColabRunner:
         last_progress_mono = self.monotonic_fn()
         last_alive_mono = self.monotonic_fn()
         idle_alerted_at_progress = False
+        keepalive_failing_alerted = False
         consecutive_status_errors = 0
         status_err_threshold = max(1, int(self.config.status_error_session_check_threshold))
         poll_count = 0
@@ -2705,6 +3689,7 @@ class R33ColabRunner:
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "last_session_effective_cu": round(float(session_eff_cu), 6),
+                "foreign_sessions_present": cu_meter.foreign_sessions_present,
                 "usage_start": (
                     {
                         "remaining_cu": cu_meter.usage_start.remaining_cu,
@@ -2919,7 +3904,42 @@ class R33ColabRunner:
                     if consecutive_status_errors >= status_err_threshold:
                         if _check_session_liveness_on_error_streak(error_source="outbox_download"):
                             break
-                else:
+
+                # 4b. Lightweight Jupyter kernel keepalive while running (`board#781` Issue 3).
+                # Keeps the Colab kernel active to prevent idle reaper eviction while preserving
+                # detached `nohup` resilience, and shares `consecutive_status_errors` / `session_lost`.
+                keepalive_ok = True
+                if not is_terminal and self.config.keepalive_enabled:
+                    keepalive_ok = self._run_poll_keepalive(
+                        session_name=session_name,
+                        poll_count=poll_count,
+                    )
+                    if keepalive_ok:
+                        last_alive_mono = self.monotonic_fn()
+                        keepalive_failing_alerted = False
+                    else:
+                        consecutive_status_errors += 1
+                        if consecutive_status_errors >= status_err_threshold:
+                            if _check_session_liveness_on_error_streak(error_source="kernel_keepalive"):
+                                break
+                            if not keepalive_failing_alerted:
+                                keepalive_failing_alerted = True
+                                self._emit_alert(
+                                    code="keepalive_failing",
+                                    message=(
+                                        f"kernel_keepalive_failing_session_alive:{session_name}"
+                                        f":consecutive_errors={consecutive_status_errors}"
+                                    ),
+                                    session_name=session_name,
+                                    details={
+                                        "error_source": "kernel_keepalive",
+                                        "consecutive_errors": consecutive_status_errors,
+                                        "threshold": status_err_threshold,
+                                        "poll": poll_count,
+                                    },
+                                )
+
+                if not poll_failed_downloads and keepalive_ok:
                     consecutive_status_errors = 0
 
                 if remote_state == "completed":
@@ -3132,6 +4152,19 @@ class R33ColabRunner:
         # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
         _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
 
+        # 1b-2. Pre-VM freeze of `allowed_outbox_prefixes` derived from validated `req_payload` (`#781` Must-Fix-1 / Should-1).
+        (
+            resolved_prep_prefix,
+            frozen_allowed_outbox_prefixes,
+            frozen_allowlist_sha,
+        ) = self._freeze_allowed_outbox_prefixes_from_request(bound_request_payload)
+
+        # 1c. Pre-VM Layer-1 Mac stager single-source GCS bucket verification (`#781`, fail-closed BEFORE VM).
+        stage_bucket_receipt = self._verify_staged_inputs_single_source_bucket(
+            stage_items,
+            bound_request_payload,
+        )
+
         self.config.run_dir.mkdir(parents=True, exist_ok=True)
         self.config.stage_dir.mkdir(parents=True, exist_ok=True)
 
@@ -3211,7 +4244,10 @@ class R33ColabRunner:
             max_vm_wall_s=self.config.max_vm_wall_s,
             idle_alert_seconds=int(self.config.idle_alert_seconds),
             created_at=now_iso,
+            stage_bucket_receipt=stage_bucket_receipt,
+            allowed_outbox_prefixes_sha256=frozen_allowlist_sha,
         )
+        self._write_stage_bucket_receipt(stage_bucket_receipt)
         persisted_record, _ = write_or_verify_run_json(self.config.run_dir, candidate_record)
 
         # 4. Validate D5 AuthGrant (persisted grant_id uniqueness + run_key/request_sha256 check).
@@ -3267,6 +4303,7 @@ class R33ColabRunner:
 
         # 5. Compute resume plan (F4: complete windows + recovery evidence for OOF; S6/F2: auto-resolve ONLY from bound request).
         if self.config.run_mode == "oof":
+            roster_repo = self.config.repo_root if has_alpha_model_roster(self.config.repo_root) else None
             eff_families = self.config.required_families
             eff_challengers = self.config.required_challengers
             if (
@@ -3274,16 +4311,20 @@ class R33ColabRunner:
                 and eff_families == DEFAULT_REQUIRED_FAMILIES
                 and eff_challengers == DEFAULT_REQUIRED_CHALLENGERS
             ):
-                eff_families, eff_challengers = resolve_required_oof_models_from_request(bound_request_payload)
+                eff_families, eff_challengers = resolve_required_oof_models_from_request(
+                    bound_request_payload,
+                    repo_root=roster_repo,
+                )
             resume_plan = select_oof_resume_artifacts(
                 self.config.outbox_dir,
                 cohort_id=self.config.cohort_id,
-                prep_prefix=self.config.prep_prefix,
+                prep_prefix=resolved_prep_prefix,
                 required_families=eff_families,
                 required_challengers=eff_challengers,
                 window_ids=self.config.window_ids,
                 require_recovery_evidence=self.config.require_recovery_evidence,
-                allowed_outbox_prefixes=self.config.allowed_outbox_prefixes,
+                allowed_outbox_prefixes=frozen_allowed_outbox_prefixes,
+                repo_root=roster_repo,
             )
         else:
             resume_plan = select_full_fit_resume_artifacts()
@@ -3346,6 +4387,8 @@ class R33ColabRunner:
                 detail="l4_unavailable_6h",
             )
 
+        state["allowed_outbox_prefixes"] = list(frozen_allowed_outbox_prefixes)
+        state["allowed_outbox_prefixes_sha256"] = frozen_allowlist_sha
         state["resumed_staged_rel_paths"] = list(resume_plan.staged_rel_paths)
         self._save_state(state)
 
@@ -3353,6 +4396,10 @@ class R33ColabRunner:
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
+            foreign_sessions_present=bool(
+                isinstance(state.get("active_session"), Mapping)
+                and state["active_session"].get("foreign_sessions_present")
+            ),
         )
         append_ledger_event(
             self.config.run_dir,
@@ -3371,6 +4418,7 @@ class R33ColabRunner:
 
         # From this point forward, a Colab VM exists: ANY failure MUST run `colab stop` + verify empty.
         launched = False
+        pre_launch_session_lost = False
         try:
             self.heartbeat_writer.write(
                 cohort_id=self.config.cohort_id,
@@ -3426,25 +4474,13 @@ class R33ColabRunner:
                 detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
                 raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
 
-            # 8b. Optional C1 pinned venv build step (when venv_setup_command is configured).
+            # 8b. Optional C1 pinned venv build step (detached background + status polling, `board#818`).
             if self.config.venv_setup_command:
-                setup_script = self.config.stage_dir / "setup_venv.py"
-                setup_script.write_text(
-                    "import json, subprocess, sys\n"
-                    f"CMD = {json.dumps(list(self.config.venv_setup_command))}\n"
-                    f"CWD = {json.dumps(remote_root + '/code')}\n"
-                    "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
-                    "if proc.stdout: print(proc.stdout)\n"
-                    "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
-                    "sys.exit(proc.returncode)\n",
-                    encoding="utf-8",
+                self._run_detached_venv_setup(
+                    session_name=session_name,
+                    remote_root=remote_root,
+                    venv_setup_command=self.config.venv_setup_command,
                 )
-                s_rc, s_to, s_out, s_err = self.transport.exec_script(
-                    session_name, setup_script, timeout=self.transport.cli_timeout_s
-                )
-                if s_to or s_rc != 0:
-                    detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
-                    raise PinnedVenvError(f"vm_venv_setup_failed:rc={s_rc}:timed_out={s_to}:{detail}")
 
             # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
             probe_script = self.config.stage_dir / "run_probe.py"
@@ -3491,11 +4527,18 @@ class R33ColabRunner:
                 raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
 
             launched = True
+        except PinnedVenvError as exc:
+            if "vm_venv_setup_session_lost:" in str(exc):
+                pre_launch_session_lost = True
+            raise
         finally:
             if not launched:
                 post_usage_pre: ColabUsageSnapshot | None = None
                 try:
-                    _, _, post_usage_pre = self._stop_and_verify_cleanup(session_name)
+                    _, _, post_usage_pre = self._stop_and_verify_cleanup(
+                        session_name,
+                        ignore_not_found=pre_launch_session_lost,
+                    )
                 except Exception as cleanup_err:
                     self._log(f"pre_launch_cleanup_error:{cleanup_err}")
                     raise
@@ -3601,6 +4644,23 @@ class R33ColabRunner:
             if staged_shim_tar.is_file():
                 resolved_shim_tar_sha = sha256_file(staged_shim_tar)
 
+        state = self._load_state()
+        raw_saved_allowlist = state.get("allowed_outbox_prefixes")
+        if isinstance(raw_saved_allowlist, list):
+            frozen_reconnect_prefixes = tuple(str(p) for p in raw_saved_allowlist)
+            resolved_allowlist_sha: str | None = compute_allowed_outbox_prefixes_sha256(
+                frozen_reconnect_prefixes
+            )
+        else:
+            frozen_reconnect_prefixes = self.config.resolved_allowed_outbox_prefixes
+            resolved_allowlist_sha = (
+                compute_allowed_outbox_prefixes_sha256(frozen_reconnect_prefixes)
+                if existing_raw.get("allowed_outbox_prefixes_sha256") is not None
+                else None
+            )
+        self._frozen_allowed_outbox_prefixes = frozen_reconnect_prefixes
+        self._frozen_allowed_outbox_prefixes_sha256 = resolved_allowlist_sha
+
         candidate_record = ImmutableRunRecord(
             run_key=self.config.run_key,
             cohort_id=self.config.cohort_id,
@@ -3617,12 +4677,12 @@ class R33ColabRunner:
             stage_cu_cap=self.config.stage_cu_cap,
             max_vm_wall_s=self.config.max_vm_wall_s,
             idle_alert_seconds=int(self.config.idle_alert_seconds),
+            allowed_outbox_prefixes_sha256=resolved_allowlist_sha,
         )
         persisted_record, created = write_or_verify_run_json(self.config.run_dir, candidate_record)
         if created:
             raise RunnerError("reconnect_requires_existing_run_json")
 
-        state = self._load_state()
         active = state.get("active_session")
         if not isinstance(active, dict) or not active.get("session_name"):
             raise RunnerError("reconnect_no_active_session_recorded")
@@ -3697,6 +4757,7 @@ class R33ColabRunner:
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
+            foreign_sessions_present=bool(active.get("foreign_sessions_present")),
         )
         append_ledger_event(
             self.config.run_dir,

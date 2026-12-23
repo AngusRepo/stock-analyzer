@@ -12,7 +12,8 @@
     },
     "ops": {
       "0017_ten_year_archive_windows.sql": "SELECT COUNT(*) = 0 AS ok FROM data_retention_policies WHERE policy_id IN ('canonical_market_hot_v1','execution_ledger_v1','learning_lineage_v1','legacy_hot_r2_v1','market_sessions_hot_v1','oof_lineage_cold_archive_v2','price_horizon_ops_v1','price_horizon_rejections_v1','research_runs_v1') AND (cold_retention_days IS NULL OR cold_retention_days < 3650)",
-      "0018_audit_json_ten_year.sql": "SELECT COUNT(*) = 0 AS ok FROM data_retention_policies WHERE policy_id = 'audit_json_r2_v1' AND (cold_retention_days IS NULL OR cold_retention_days < 3650)"
+      "0018_audit_json_ten_year.sql": "SELECT COUNT(*) = 0 AS ok FROM data_retention_policies WHERE policy_id = 'audit_json_r2_v1' AND (cold_retention_days IS NULL OR cold_retention_days < 3650)",
+      "0035_market_sessions_retain.sql": "SELECT COUNT(*) = 1 AS ok FROM data_retention_policies WHERE policy_id = 'market_sessions_hot_v1' AND action = 'retain'"
     }
   },
   "not_applicable": {

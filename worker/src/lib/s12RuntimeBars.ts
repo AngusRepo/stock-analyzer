@@ -1315,16 +1315,36 @@ function hasOr15OpeningBars(bars: IntradayRollingBar[], tradeDate: string): bool
   return Array.from({ length: 15 }, (_, index) => minutes.has(firstMs + index * 60_000)).every(Boolean)
 }
 
-function dropNonPositiveVolumeResearchBars(bars: IntradayRollingBar[], symbol: string, tradeDate: string): IntradayRollingBar[] {
+function dropUntradedLeadingResearchBars(bars: IntradayRollingBar[], symbol: string, tradeDate: string): IntradayRollingBar[] {
+  const ordered = [...bars].sort((a, b) => a.startMs - b.startMs)
   const kept: IntradayRollingBar[] = []
   let droppedCount = 0
   let firstDroppedMs = Infinity
-  for (const bar of bars) {
-    if (Number.isFinite(bar.volume) && bar.volume > 0) {
+  const recordDrop = (bar: IntradayRollingBar) => {
+    droppedCount += 1
+    if (Number.isFinite(bar.startMs) && bar.startMs < firstDroppedMs) firstDroppedMs = bar.startMs
+  }
+  for (const bar of ordered) {
+    if (!Number.isFinite(bar.volume) || bar.volume < 0) {
+      recordDrop(bar)
+      continue
+    }
+    if (bar.volume > 0) {
+      kept.push(bar)
+      continue
+    }
+    const prev = kept[kept.length - 1]
+    if (
+      prev != null &&
+      Number.isFinite(prev.close) &&
+      bar.open === prev.close &&
+      bar.high === prev.close &&
+      bar.low === prev.close &&
+      bar.close === prev.close
+    ) {
       kept.push(bar)
     } else {
-      droppedCount += 1
-      if (Number.isFinite(bar.startMs) && bar.startMs < firstDroppedMs) firstDroppedMs = bar.startMs
+      recordDrop(bar)
     }
   }
   if (droppedCount > 0) {
@@ -1354,7 +1374,7 @@ export async function loadOr15ResearchSessionBars(
       const entry = JSON.parse(cached) as { minute?: number; label?: string; bars?: IntradayRollingBar[] }
       // An untagged entry predates start labels; reading it would shift its bars a minute late.
       if (entry?.minute === minute && entry.label === 'start' && Array.isArray(entry.bars)) {
-        return dropNonPositiveVolumeResearchBars(entry.bars, symbol, tradeDate)
+        return dropUntradedLeadingResearchBars(entry.bars, symbol, tradeDate)
       }
     } catch {
       // A malformed cache entry must not prevent a fresh, authoritative read.
@@ -1367,11 +1387,16 @@ export async function loadOr15ResearchSessionBars(
   if (!response.ok) throw new Error(`or15_research_http_${response.status}`)
   const payload = await response.json() as { data?: S12KbarRow[] }
   const rawBars = (Array.isArray(payload.data) ? payload.data : [])
-    .map(s12ResearchKbarRowToBar)
+    .map((row): IntradayRollingBar | null => {
+      const bar = s12ResearchKbarRowToBar(row)
+      if (!bar) return null
+      const rawVolume = row.volume == null || row.volume === '' ? Number.NaN : Number(row.volume)
+      return { ...bar, volume: rawVolume }
+    })
     .filter((bar): bar is IntradayRollingBar => bar != null)
     .filter((bar) => twDateText(bar.startMs) === tradeDate && isTwSessionTime(bar.startMs))
     .sort((a, b) => a.startMs - b.startMs)
-  const bars = dropNonPositiveVolumeResearchBars(rawBars, symbol, tradeDate)
+  const bars = dropUntradedLeadingResearchBars(rawBars, symbol, tradeDate)
   await env.KV.put(cacheKey, JSON.stringify({ minute, label: 'start', bars }), { expirationTtl: 90 })
   return bars
 }
@@ -1440,12 +1465,14 @@ export interface SwingBarDiagnostics {
   /** Missing minutes (first SWING_BAR_DIAGNOSTICS_MISSING_LIST) taken one by one from research after fill_rejected_reason. */
   patched_minutes_research: string[]
   patched_n: number
+  /** Patched minutes filled with a zero-volume flat bar from research (#875). */
+  patched_zero_volume_n: number
   /** Missing minutes research lacked too (or research failed); they stay missing. */
   unpatched_n: number
   /** Research read error while patching (the stream is still used). */
   patch_error: string | null
 }
-export const SWING_BAR_DIAGNOSTICS_MISSING_LIST = 20
+export const SWING_BAR_DIAGNOSTICS_MISSING_LIST = 18
 export const SWING_BAR_DIAGNOSTICS_MAX_BYTES = 1100
 
 function twHhmm(ms: number | null | undefined): string | null {
@@ -1532,7 +1559,14 @@ function assessNoTradeProof(remote: Awaited<ReturnType<typeof fetchS12ShioajiKba
 function patchMissingMinutes(bars: IntradayRollingBar[], missing: number[], partial: number[],
   pick: (t: number) => 'flat' | IntradayRollingBar | null, researchAt: (t: number) => IntradayRollingBar | undefined) {
   const replaced = new Map<number, IntradayRollingBar>()
-  for (const t of partial) { const r = researchAt(t); if (r) replaced.set(t, r) }
+  let researchZeroVolume = 0
+  for (const t of partial) {
+    const r = researchAt(t)
+    if (r) {
+      replaced.set(t, r)
+      if (r.volume === 0) researchZeroVolume += 1
+    }
+  }
   const all = [...bars.filter((b) => !replaced.has(b.startMs)), ...replaced.values()].sort((a, b) => a.startMs - b.startMs)
   const out: IntradayRollingBar[] = []
   const flat: number[] = [], research: number[] = [...replaced.keys()], unpatched: number[] = []
@@ -1544,10 +1578,14 @@ function patchMissingMinutes(bars: IntradayRollingBar[], missing: number[], part
     if (choice === 'flat') {
       const close = out[out.length - 1].close
       out.push({ startMs: t, open: close, high: close, low: close, close, volume: 0 }); flat.push(t)
-    } else if (choice) { out.push(choice); research.push(t) } else unpatched.push(t)
+    } else if (choice) {
+      out.push(choice)
+      research.push(t)
+      if (choice.volume === 0) researchZeroVolume += 1
+    } else unpatched.push(t)
   }
   while (i < all.length) out.push(all[i++])
-  return { bars: out, flat, research: research.sort((a, b) => a - b), unpatched }
+  return { bars: out, flat, research: research.sort((a, b) => a - b), researchZeroVolume, unpatched }
 }
 
 /**
@@ -1613,6 +1651,7 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
     partial_minutes: partial.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!),
     patched_minutes_research: [],
     patched_n: 0,
+    patched_zero_volume_n: 0,
     unpatched_n: 0,
     patch_error: null,
   }
@@ -1646,6 +1685,7 @@ export async function loadSwingMinuteBars(env: Bindings, symbol: string, tradeDa
       t=>researchByTime.get(t))
     diagnostics.filled_no_trade_minutes=patched.flat.length
     diagnostics.patched_n=patched.research.length
+    diagnostics.patched_zero_volume_n=patched.researchZeroVolume
     diagnostics.unpatched_n=patched.unpatched.length
     diagnostics.patched_minutes_research=patched.research.slice(0, SWING_BAR_DIAGNOSTICS_MISSING_LIST).map(t=>twHhmm(t)!)
     // Fail closed as before when research is needed but unreadable or empty: a stale or holed stream (e.g. no bar

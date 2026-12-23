@@ -17,8 +17,13 @@ const TW = 8 * 3600_000
 const DAY = 86_400_000
 const ARMS = ['base', 'diversified_alpha', 'diversified_all_eligible', 'liquidity_diversified', 'conservative_diversified', 'high_score_conservative']
 const MODELS = ['LightGBM', 'ExtraTrees', 'TabM', 'GNN']
-/** TWD per day before noise; Cloud Run is most of it, weekends run less. */
-const SERVICES = [['Cloud Run', 38], ['Cloud Storage', 9], ['Artifact Registry', 5], ['Cloud Build', 3], ['Secret Manager', 1.2], ['Cloud Scheduler', 0.6], ['BigQuery', 0.4]]
+/** TWD per day before credits (gross), aligned to SPEC §1.1 prod Dec 2026 ranking (Cloud SQL ranks #7 with intermittent days and net = 0 under 100% PROMOTION credit). */
+const SERVICES = [['Cloud Run', 54], ['Cloud Storage', 8.5], ['Cloud Build', 8.0], ['Cloud Scheduler', 7.0],
+  ['Artifact Registry', 5.0], ['Secret Manager', 2.6], ['Cloud SQL', 9.2], ['BigQuery', 0.4]]
+const HEATMAP_ALIASES = [['cloud_run', 'Cloud Run'], ['cloud_storage', 'Cloud Storage'], ['cloud_build', 'Cloud Build'],
+  ['cloud_scheduler', 'Cloud Scheduler'], ['artifact_registry', 'Artifact Registry'], ['secret_manager', 'Secret Manager'],
+  ['cloud_sql', 'Cloud SQL']]
+const CLOUD_RUN_SERVICES = [['ml-controller', 420], ['shioaji-proxy', 180], ['shioaji-research', 310], ['stockvision-execution-gateway', 110]]
 
 export function mockResponses(nowIso) {
   const now = Date.parse(nowIso)
@@ -32,11 +37,37 @@ export function mockResponses(nowIso) {
   const days = (count) => Array.from({ length: count }, (_, i) => date(i - count + 1))
   const head = (ttl) => ({ generated_at: nowIso, rows_read: 0, queries: 0, cache_ttl_s: ttl })
 
-  const billingRows = days(30).flatMap((d) => SERVICES.map(([svc, base]) => ({ time: midnight(d), svc,
-    net: round(base * (weekday(d) ? 1 : 0.55) * (0.8 + rand() * 0.4)) })))
-  const daily = (rows) => [...new Set(rows.map((row) => row.time))].map((time) => ({ time, net: round(rows.filter((row) => row.time === time).reduce((sum, row) => sum + row.net, 0)) }))
+  // Realistic credit-blinding fixture (SPEC §1.1): days 1-4 partial Cloud Run discount, day 6 small promo, day 7+ 100% PROMOTION credit (net = 0 while gross keeps climbing).
+  // Cloud SQL runs on intermittent days from day 13 onward, so its gross > 0 (ranks #7) while net = 0.
+  const billingRows = days(30).flatMap((d) => {
+    const inThisMonth = d.slice(0, 7) === today.slice(0, 7)
+    const dom = Number(d.slice(8, 10))
+    return SERVICES.flatMap(([svc, base]) => {
+      if (svc === 'Cloud SQL' && (!inThisMonth || ![13, 17, 19, 20, 22, 24, 27, 29].includes(dom))) return []
+      const factor = svc === 'Cloud SQL' ? (dom <= 17 ? 0.25 : 1.7) : (weekday(d) ? 1 : 0.65)
+      const gross = round(base * factor * (0.85 + rand() * 0.3))
+      const credit = !inThisMonth ? 0
+        : dom >= 7 ? gross
+          : dom === 6 ? round(gross * 0.18)
+            : dom <= 4 && svc === 'Cloud Run' ? round(gross * 0.65)
+              : 0
+      const net = round(gross - credit)
+      return [{ time: midnight(d), svc, gross, net, credit }]
+    })
+  })
+  const daily = (rows) => [...new Set(rows.map((row) => row.time))].map((time) => {
+    const dayRows = rows.filter((row) => row.time === time)
+    return {
+      time,
+      gross: round(dayRows.reduce((sum, row) => sum + row.gross, 0)),
+      net: round(dayRows.reduce((sum, row) => sum + row.net, 0)),
+      credit: round(dayRows.reduce((sum, row) => sum + row.credit, 0)),
+    }
+  })
   const month = billingRows.filter((row) => new Date(Date.parse(row.time) + TW).toISOString().slice(0, 7) === today.slice(0, 7))
-  const mtd = month.reduce((sum, row) => sum + row.net, 0)
+  const mtdGross = month.reduce((sum, row) => sum + row.gross, 0)
+  const mtdNet = month.reduce((sum, row) => sum + row.net, 0)
+  const mtdCredit = month.reduce((sum, row) => sum + row.credit, 0)
   const elapsed = Number(today.slice(8, 10))
   const monthDays = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate()
 
@@ -115,18 +146,55 @@ export function mockResponses(nowIso) {
     return row
   })
 
-  // This month by service, and the running total by day of month with a straight-line projection to month end.
-  const monthByService = SERVICES.map(([svc]) => ({ svc, net: round(month.filter((row) => row.svc === svc).reduce((sum, row) => sum + row.net, 0)) }))
-    .sort((a, b) => b.net - a.net)
-  let running = 0
+  // This month by service (gross, net, credit), running totals by day of month with a straight-line gross projection to month end,
+  // and daily service × day gross cost grid matching the BigQuery heatmap query.
+  const monthByService = SERVICES.map(([svc]) => {
+    const svcRows = month.filter((row) => row.svc === svc)
+    return {
+      svc,
+      gross: round(svcRows.reduce((sum, row) => sum + row.gross, 0)),
+      net: round(svcRows.reduce((sum, row) => sum + row.net, 0)),
+      credit: round(svcRows.reduce((sum, row) => sum + row.credit, 0)),
+    }
+  }).filter((row) => row.gross > 0).sort((a, b) => b.gross - a.gross)
+  let runningGross = 0
+  let runningNet = 0
+  let runningCredit = 0
   const monthDaily = daily(month)
   const cumulative = Array.from({ length: monthDays }, (_, i) => {
     const day = i + 1
-    if (day <= monthDaily.length) running += monthDaily[i].net
-    const actual = day <= monthDaily.length ? round(running) : null
-    const forecast = day >= monthDaily.length ? round(mtd / Math.max(monthDaily.length, 1) * day) : null
-    return { day, actual, forecast }
+    if (day <= monthDaily.length) {
+      runningGross += monthDaily[i].gross
+      runningNet += monthDaily[i].net
+      runningCredit += monthDaily[i].credit
+    }
+    const gross = day <= monthDaily.length ? round(runningGross) : null
+    const net = day <= monthDaily.length ? round(runningNet) : null
+    const credit = day <= monthDaily.length ? round(runningCredit) : null
+    const forecast = day >= monthDaily.length ? round(mtdGross / Math.max(monthDaily.length, 1) * day) : null
+    return { day, gross, forecast, net, credit }
   })
+  const namedServices = new Set(HEATMAP_ALIASES.map(([, name]) => name))
+  const billingDailyServiceGrid = days(30).map((d) => {
+    const time = midnight(d)
+    const dayRows = billingRows.filter((row) => row.time === time)
+    const row = { time }
+    for (const [alias, name] of HEATMAP_ALIASES) {
+      const sum = round(dayRows.filter((item) => item.svc === name).reduce((acc, item) => acc + item.gross, 0))
+      row[alias] = sum > 0 ? sum : null
+    }
+    const otherSum = round(dayRows.filter((item) => !namedServices.has(item.svc)).reduce((acc, item) => acc + item.gross, 0))
+    row.other = otherSum > 0 ? otherSum : null
+    return row
+  })
+  const cloudRunLatencyP95 = Array.from({ length: 30 * 4 }, (_, i) => {
+    const at = new Date(now - (30 * 4 - 1 - i) * 6 * 3600_000).toISOString()
+    return CLOUD_RUN_SERVICES.map(([service, baseMs]) => ({
+      time: at,
+      service,
+      p95_ms: round(baseMs * (0.75 + rand() * 0.65), 0),
+    }))
+  }).flat()
 
   // Training and research jobs, one row per job and Taiwan day it ran: 'ok|…' or 'fail|…' with the runs and minutes that day.
   const JOB_DAYS = [['pipeline-v2', 'weekday', 42], ['screener-v2', 'weekday', 9], ['verify-v2', 'weekday', 6], ['active8-oof-materialize', 'weekday', 18],
@@ -149,9 +217,11 @@ export function mockResponses(nowIso) {
     'mock:billing-month-cumulative': { rows: cumulative },
     'plan:cloud-run-job-days': { rows: jobDays },
     'mock:billing-by-service': { rows: billingRows },
+    'mock:billing-daily-service-grid': { rows: billingDailyServiceGrid },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
-    'mock:billing-forecast': { rows: [{ mtd: round(mtd), forecast: round(mtd / elapsed * monthDays) }] },
+    'mock:billing-forecast': { rows: [{ forecast: round(mtdGross / elapsed * monthDays), gross: round(mtdGross), net: round(mtdNet), credit: round(mtdCredit) }] },
+    'mock:cloud-run-latency-p95': { rows: cloudRunLatencyP95 },
     // Names fit under a gauge; the period (本月, KV 今日) is in the panel description.
     'plan:cloudflare-quota': { rows: cfQuota },
     'mock:cloudflare-quota': { rows: cfQuota },

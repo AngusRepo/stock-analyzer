@@ -334,3 +334,47 @@ def test_s12_p6a_drop_migrations_pending_then_applied_without_invalidating_0058(
         assert unrecorded_ops[ops_drop]['status'] == 'applied_unrecorded'
     finally:
         ops_conn.close()
+
+
+def test_ops_0035_market_sessions_retain_probe_and_idempotency(monkeypatch, capsys):
+    # Card #874: 0035 is a data-only UPDATE on data_retention_policies, so applier relies on
+    # overrides.json probes.ops['0035_market_sessions_retain.sql'] (0 before apply, 1 after).
+    name = '0035_market_sessions_retain.sql'
+    conn = _pre_fix_d1(monkeypatch, 'ops', name)
+    try:
+        m = parse(WORKER / DATABASES['ops'][1] / name)
+        assert m.effects == []
+        # Without the probe, a data-only UPDATE would be unverifiable and block apply.
+        assert classify([m], set(), tool.live_schema('ops')[1])[0]['status'] == 'unverifiable'
+
+        before = {r['name']: r for r in tool.status('ops')}
+        assert before[name] == {'name': name, 'checked': 'probe', 'status': 'pending'}
+        v_before = conn.execute(
+            "SELECT version, action FROM data_retention_policies WHERE policy_id = 'market_sessions_hot_v1'"
+        ).fetchone()
+        assert v_before['action'] == 'archive_delete'
+
+        tool.apply('ops', execute=True)
+        assert f'apply ops {name}' in capsys.readouterr().out
+        after = {r['name']: r for r in tool.status('ops')}
+        assert after[name]['status'] == 'recorded'
+        v_after = conn.execute(
+            "SELECT version, action FROM data_retention_policies WHERE policy_id = 'market_sessions_hot_v1'"
+        ).fetchone()
+        assert v_after['action'] == 'retain'
+        assert v_after['version'] == v_before['version'] + 1
+
+        # Re-running 0035 changes 0 rows and preserves version.
+        cur = conn.execute((WORKER / DATABASES['ops'][1] / name).read_text(encoding='utf-8'))
+        assert cur.rowcount == 0
+        assert conn.execute(
+            "SELECT version FROM data_retention_policies WHERE policy_id = 'market_sessions_hot_v1'"
+        ).fetchone()['version'] == v_after['version']
+
+        # When unrecorded after apply, probe classifies applied_unrecorded.
+        conn.execute('DELETE FROM d1_migrations WHERE name = ?', (name,))
+        assert {r['name']: r for r in tool.status('ops')}[name] == {
+            'name': name, 'checked': 'probe', 'status': 'applied_unrecorded',
+        }
+    finally:
+        conn.close()

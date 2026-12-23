@@ -15,6 +15,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_pg_ddl as bpd  # noqa: E402
 import pg_catalog_diff as pcd  # noqa: E402
+import schema_logical as sl  # noqa: E402
 import sqlite_expr_to_pg as sep  # noqa: E402
 
 LOGICAL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/logical_repo")
@@ -446,6 +447,43 @@ class TestBuildPgDdl(unittest.TestCase):
             rc = pcd.main(["--domain", "learning", "--logical", str(LOGICAL_DIR / "learning.json")])
         self.assertEqual(rc, 1)
         self.assertIn("CLOUDSQL_TEST_PG_DSN", err.getvalue())
+
+    def test_learning_repo_schema_emits_l4_opb_arm_replay_v2_signal_date_index(self) -> None:
+        """Board #782: idx_l4_opb_arm_replay_v2_signal_date(signal_date, context_identity) syncs to PG DDL."""
+        import sqlite3
+
+        repo_root = Path(__file__).resolve().parents[3]
+        learning_sql = repo_root / "worker/domain-schemas/learning.sql"
+        self.assertTrue(learning_sql.is_file(), f"missing {learning_sql}")
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(learning_sql.read_text(encoding="utf-8"))
+            logical = sl._extract_logical_from_conn(
+                con, domain="learning", source="repo@working-tree", captured_at="2026-12-19T00:00:00Z"
+            )
+        finally:
+            con.close()
+        matching = [idx for idx in logical["indexes"] if idx["name"] == "idx_l4_opb_arm_replay_v2_signal_date"]
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0]["table"], "l4_opb_arm_replay_v2")
+        self.assertFalse(matching[0]["unique"])
+        self.assertEqual(matching[0]["cols"], ["signal_date", "context_identity"])
+        self.assertIsNone(matching[0]["where"])
+
+        bundle = bpd.build_domain_ddl_bundle(logical)
+        expected_stmt = (
+            'CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v2_signal_date" '
+            'ON "learning"."l4_opb_arm_replay_v2" ("signal_date", "context_identity");'
+        )
+        self.assertIn(expected_stmt, bundle["20_indexes.sql"])
+        pg_mig = repo_root / "scripts/cloudsql/pg_migrations/learning/0086_l4_opb_arm_replay_v2_signal_date_index.sql"
+        self.assertTrue(pg_mig.is_file(), f"missing paired PG migration {pg_mig}")
+        pg_mig_norm = " ".join(
+            line.strip()
+            for line in pg_mig.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("--")
+        )
+        self.assertEqual(pg_mig_norm, expected_stmt)
 
 
 if __name__ == "__main__":

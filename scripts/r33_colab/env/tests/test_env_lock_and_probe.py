@@ -386,14 +386,24 @@ def test_compare_two_session_probes_enforces_independence_and_parity() -> None:
     lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
     r1 = probe.run_probe_and_validate(
         lock_path=LOCK_FILE,
-        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s1"),
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s1",
+            gpu_uuid="GPU-test-s1",
+            boot_id="boot-test-s1",
+        ),
         lock_receipt_path=LOCK_RECEIPT_FILE,
         require_gpu=True,
         require_env_vars=True,
     ).report
     r2 = probe.run_probe_and_validate(
         lock_path=LOCK_FILE,
-        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s2"),
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="GPU-test-s2",
+            boot_id="boot-test-s2",
+        ),
         lock_receipt_path=LOCK_RECEIPT_FILE,
         require_gpu=True,
         require_env_vars=True,
@@ -409,7 +419,13 @@ def test_compare_two_session_probes_enforces_independence_and_parity() -> None:
     # Drift between sessions -> FAIL
     r2_drift = probe.run_probe_and_validate(
         lock_path=LOCK_FILE,
-        probe_data=_make_valid_probe(lock_pkgs, session_name="r33-c1-s2", freeze_overrides={"pip": "25.9.9"}),
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="GPU-test-s2",
+            boot_id="boot-test-s2",
+            freeze_overrides={"pip": "25.9.9"},
+        ),
         lock_receipt_path=LOCK_RECEIPT_FILE,
         require_gpu=True,
         require_env_vars=True,
@@ -457,7 +473,14 @@ def test_committed_two_independent_colab_l4_probes_match_lock_and_receipt() -> N
         assert reval.report["probe"]["torch"]["cuda"] == "13.0"
         assert reval.report["probe"]["cudnn"]["version_int"] == 92400
 
-    cmp = probe.compare_two_session_probes(p1, p2)
+    # Default require_vm_identity=True fails closed on archived r1 legacy receipts lacking gpu.uuid/boot_id
+    cmp_strict = probe.compare_two_session_probes(p1, p2)
+    assert cmp_strict["ok"] is False
+    assert any("missing_gpu_uuid" in e for e in cmp_strict["errors"])
+    assert any("missing_boot_id" in e for e in cmp_strict["errors"])
+
+    # Explicitly opt out ONLY for archived r1 legacy historical receipts (captured pre-r2 telemetry)
+    cmp = probe.compare_two_session_probes(p1, p2, require_vm_identity=False)
     assert cmp["ok"] is True
     assert cmp["session_1"] != cmp["session_2"]
     assert cmp["package_count"] == 188
@@ -495,14 +518,60 @@ def test_extract_modal_app_env_parses_and_fails_closed() -> None:
     live_env = build_lock.extract_modal_app_env(MODAL_APP_PATH.read_text(encoding="utf-8"))
     assert live_env == build_lock.REQUIRED_MODAL_ENV_VARS
 
-    # Accepts ** splat and ignores unrelated .env() not chained on Image.from_id
-    src_with_unrelated = (
+    # Accepts ** splat on Image.from_id and exact whitelisted tabpack_image .env()
+    src_with_whitelisted_tabpack = (
         'dep = modal.Image.from_id("im-AAA").env({"A": "1", **_EXTRA})\n'
-        'other = dep.pip_install("uv").env({"OTHER": "2"})\n'
+        'tabpack_image = dep.pip_install("uv").env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack"})\n'
     )
-    assert build_lock.extract_modal_app_env(src_with_unrelated) == {"A": "1"}
+    assert build_lock.extract_modal_app_env(src_with_whitelisted_tabpack) == {"A": "1"}
 
-    # Fail-closed cases
+    # Fail-closed on ANY non-whitelisted .env() call anywhere in modal_app.py (#779 N1)
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'image = dep.add_local_dir("a").env({"OMP_NUM_THREADS": "1"})\n'
+        )
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'other = dep.pip_install("uv").env({"OTHER": "2"})\n'
+        )
+    # Local variable named tabpack_image inside a function is NOT whitelisted
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'def f():\n'
+            '    tabpack_image = dep.env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack"})\n'
+        )
+    # Nested .env() inside an argument of tabpack_image chain is NOT whitelisted
+    with pytest.raises(build_lock.LockError, match="modal_app_unexpected_env_call"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'tabpack_image = dep.add_local_dir(other.env({"OMP_NUM_THREADS": "1"}))\n'
+        )
+    # Whitelisted tabpack_image rejects extra keys, wrong values, ** splats, and duplicate .env() calls
+    with pytest.raises(build_lock.LockError, match="modal_app_whitelisted_env_mismatch"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'tabpack_image = dep.env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack", "OMP_NUM_THREADS": "1"})\n'
+        )
+    with pytest.raises(build_lock.LockError, match="modal_app_whitelisted_env_mismatch"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'tabpack_image = dep.env({"STOCKVISION_TABPACK_ROOT": "/tmp/other"})\n'
+        )
+    with pytest.raises(build_lock.LockError, match="modal_app_env_splat_not_allowed"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'tabpack_image = dep.env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack", **_SNEAKY})\n'
+        )
+    with pytest.raises(build_lock.LockError, match="modal_app_duplicate_whitelisted_env_call"):
+        build_lock.extract_modal_app_env(
+            'dep = modal.Image.from_id("im-AAA").env({"A": "1"})\n'
+            'tabpack_image = dep.env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack"}).env({"STOCKVISION_TABPACK_ROOT": "/opt/tabpack"})\n'
+        )
+
+    # Core Image.from_id fail-closed cases
     with pytest.raises(build_lock.LockError, match="modal_app_env_not_found"):
         build_lock.extract_modal_app_env('dep = modal.Image.from_id("im-AAA")\n')
     with pytest.raises(build_lock.LockError, match="modal_app_env_empty"):
@@ -620,5 +689,99 @@ def test_vm_independence_telemetry_gpu_uuid_and_boot_id(
     bad_boot_cmp = probe.compare_two_session_probes(s1, s2_same_boot)
     assert bad_boot_cmp["ok"] is False
     assert any("same_boot_id" in e for e in bad_boot_cmp["errors"])
+
+    # Missing or whitespace-only gpu.uuid / host.boot_id -> FAIL CLOSED by default (#779 / #728 r2 N3)
+    s2_no_gpu_uuid = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s2",
+            gpu_uuid="   ",
+            boot_id="boot-2222",
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    miss_gpu_cmp = probe.compare_two_session_probes(s1, s2_no_gpu_uuid)
+    assert miss_gpu_cmp["ok"] is False
+    assert any("missing_gpu_uuid" in e for e in miss_gpu_cmp["errors"])
+    assert not any("missing_boot_id" in e for e in miss_gpu_cmp["errors"])
+    assert miss_gpu_cmp["gpu_uuid_distinct"] is None
+
+    s1_no_boot_id = probe.run_probe_and_validate(
+        lock_path=LOCK_FILE,
+        probe_data=_make_valid_probe(
+            lock_pkgs,
+            session_name="r33-c1-s1",
+            gpu_uuid="GPU-aaaa",
+            boot_id=None,
+        ),
+        lock_receipt_path=LOCK_RECEIPT_FILE,
+        require_gpu=True,
+        require_env_vars=True,
+    ).report
+    miss_boot_cmp = probe.compare_two_session_probes(s1_no_boot_id, s2_distinct)
+    assert miss_boot_cmp["ok"] is False
+    assert any("missing_boot_id" in e for e in miss_boot_cmp["errors"])
+    assert not any("missing_gpu_uuid" in e for e in miss_boot_cmp["errors"])
+    assert miss_boot_cmp["boot_id_distinct"] is None
+
+    # require_vm_identity=False allows missing fields (legacy r1 receipts) but still rejects duplicate IDs
+    assert probe.compare_two_session_probes(s1_no_boot_id, s2_no_gpu_uuid, require_vm_identity=False)["ok"] is True
+    dup_legacy_cmp = probe.compare_two_session_probes(s1, s2_same_gpu, require_vm_identity=False)
+    assert dup_legacy_cmp["ok"] is False
+    assert any("same_gpu_uuid" in e for e in dup_legacy_cmp["errors"])
+
+
+def test_probe_rejects_mismatched_lock_receipt_required_env_vars(tmp_path: Path) -> None:
+    """#728 r2 CR N2: kills surviving mutant at probe.py modal_env vs lock_receipt.required_env_vars."""
+    lock_pkgs = build_lock.parse_lock_file(LOCK_FILE)
+    good_probe = _make_valid_probe(lock_pkgs, gpu_uuid="GPU-n2", boot_id="boot-n2")
+    base_receipt = json.loads(LOCK_RECEIPT_FILE.read_text(encoding="utf-8"))
+
+    bad_env_cases = {
+        "modified_value": {**build_lock.REQUIRED_MODAL_ENV_VARS, "PYTHONHASHSEED": "0"},
+        "extra_key": {**build_lock.REQUIRED_MODAL_ENV_VARS, "OMP_NUM_THREADS": "1"},
+        "deleted_key": {k: v for k, v in build_lock.REQUIRED_MODAL_ENV_VARS.items() if k != "PYTHONHASHSEED"},
+        "missing_field": None,
+    }
+
+    for name, bad_env in bad_env_cases.items():
+        mutated = dict(base_receipt)
+        if bad_env is None:
+            mutated.pop("required_env_vars", None)
+        else:
+            mutated["required_env_vars"] = bad_env
+        receipt_path = tmp_path / f"lock_receipt_{name}.json"
+        receipt_path.write_text(json.dumps(mutated), encoding="utf-8")
+
+        # With live modal_app.py (which matches REQUIRED_MODAL_ENV_VARS), ONLY receipt comparison fails
+        res_with_modal = probe.run_probe_and_validate(
+            lock_path=LOCK_FILE,
+            probe_data=good_probe,
+            lock_receipt_path=receipt_path,
+            lock_sha256_path=LOCK_SHA_FILE,
+            modal_app_path=MODAL_APP_PATH,
+            require_gpu=True,
+            require_env_vars=True,
+        )
+        assert res_with_modal.ok is False, f"{name} with modal_app unexpectedly passed"
+        assert any("modal_env_vars_mismatch" in e and "lock_receipt=" in e for e in res_with_modal.errors), (
+            f"{name}: expected lock_receipt mismatch in {res_with_modal.errors}"
+        )
+
+        # Without modal_app_path, receipt vs REQUIRED_MODAL_ENV_VARS still fails closed
+        res_no_modal = probe.run_probe_and_validate(
+            lock_path=LOCK_FILE,
+            probe_data=good_probe,
+            lock_receipt_path=receipt_path,
+            lock_sha256_path=LOCK_SHA_FILE,
+            modal_app_path=None,
+            require_gpu=True,
+            require_env_vars=True,
+        )
+        assert res_no_modal.ok is False, f"{name} without modal_app unexpectedly passed"
+        assert any("lock_receipt_env_vars_mismatch" in e for e in res_no_modal.errors)
 
 

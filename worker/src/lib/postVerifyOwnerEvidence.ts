@@ -8,7 +8,7 @@ const sha = async (value:unknown) => Array.from(new Uint8Array(await crypto.subt
 const queueTasks=new Set(['s12-replay-backfill','meta-learning-shadow','ga-shadow-daily','strategy-learning'])
 const routes:Record<string,string>={
   'model-ic-rolling':'/model_pool/compute_weekly_ic',
-  'artifact-auto-promotion':'/model_pool/artifact_registry/auto_promote',
+  // Legacy nightly artifact-auto-promotion is design-disabled (Wei 12/05 #8, board#842); skip receipts settle via post-verify-no-effect-decision-v1.
   'paper-active-postmarket':'/paper_challenger/postmarket_report',
 }
 

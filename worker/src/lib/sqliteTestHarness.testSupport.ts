@@ -10,9 +10,11 @@
  *
  * Guidelines for new tests:
  * - Default to `createLocalBindings(...)` from this harness for D1 / KV / R2 unit & route tests.
- * - Reserve real `Miniflare` strictly for tests that exercise `workerd` runtime behavior or
- *   real D1 `meta.rows_read` billing counts, and always seed bulk fixtures with single-statement
- *   multi-row `INSERT` / `WITH RECURSIVE` + `try / catch { await mf.dispose(); throw err }`.
+ * - When real workerd D1 (`meta.rows_read` billing counts or workerd `EXPLAIN QUERY PLAN`) is
+ *   required, use `createWorkerdBindings(...)` (`workerdD1.testSupport.ts`, async `dispatchFetch`)
+ *   and NEVER call `mf.getD1Database(...)` / `mf.getKVNamespace(...)` / `mf.getR2Bucket(...)`
+ *   in Node (board#67: Miniflare's `SynchronousFetcher` proxy trips `assert(message?.id === id)`
+ *   under CI CPU contention). Always wrap setup in `try / catch { await wb.dispose(); throw err }`.
  */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 

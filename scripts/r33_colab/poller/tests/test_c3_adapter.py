@@ -262,6 +262,7 @@ def _make_strict_c3_contract_module(
         runs_root: Path
         required_families: tuple[str, ...] = ("LightGBM", "ExtraTrees")
         required_challengers: tuple[str, ...] = ()
+        gcs_bucket_name: str | None = None
         extra_secrets_to_redact: tuple[str, ...] = ()
 
     @dataclass(frozen=True)
@@ -803,6 +804,7 @@ def test_c3_worker_executes_strict_c3_runner_end_to_end_forwards_alerts_and_reda
     assert captured_calls[0]["grant"].grant_kind == "initial"
     assert len(captured_calls[0]["stage_items"]) == 2
     assert FAKE_BUCKET in captured_calls[0]["config"].extra_secrets_to_redact
+    assert captured_calls[0]["config"].gcs_bucket_name == FAKE_BUCKET
     # F1: GcsHeartbeatWriter received `extra_secrets` and ColabTransport received `colab_bin`.
     assert FAKE_BUCKET in captured_calls[0]["heartbeat_writer"].extra_secrets
     assert captured_calls[0]["transport"].colab_bin == "/Users/test/.local/bin/colab"

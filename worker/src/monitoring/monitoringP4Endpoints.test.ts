@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { after, before, test } from 'node:test'
 import { createMonitoringHandler, KV_DRIFT_TTL_S, OPB_TTL_S, P4_ROUTES, ROSTER_TTL_S, SLOW_TTL_S, TIMELINE_TTL_S } from './index'
 import { day, domainDdl, insertRows, startFixture, tableScans, tempSorts, weekdays, type Fixture } from './monitoringFixture.testSupport'
+import { toSingleLineExecSql } from '../lib/sqliteTestHarness.testSupport'
 import { MONTHLY_JOB_ID, nextFirstWeekdayRun, rosterSelection, selectionCandidateRow } from './modelRoster'
 import selectionFixture from './r33RosterSelection.fixture.json'
 import schedulerManifest from '../../../infra/gcp-scheduler-jobs.json'
@@ -206,7 +207,8 @@ async function seedTickets(db: D1Database) {
 before(async () => {
   fx = await startFixture()
   for (const [domain, { binding, tables }] of Object.entries(P4_TABLES)) {
-    for (const stmt of domainDdl(domain, tables)) await fx.raw[binding].prepare(stmt).run()
+    const ddl = toSingleLineExecSql(domainDdl(domain, tables))
+    if (ddl) await fx.raw[binding].exec(`${ddl};`)
   }
   await seedPaper(fx.raw.PAPER_DB, fx.raw.CORE_DB)
   await seedModels(fx.raw.LEARNING_DB)

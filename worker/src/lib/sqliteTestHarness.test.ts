@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { Miniflare } from 'miniflare'
 import { createLocalBindings } from './sqliteTestHarness.testSupport'
+import { createWorkerdBindings } from './workerdD1.testSupport'
 
 test('sqliteTestHarness matches D1 type errors, booleans, SQL error prefix, atomic batch, exec, raw, KV and R2', async () => {
   const mf = createLocalBindings({
@@ -213,15 +213,11 @@ test('sqliteTestHarness D1 function allowlist matches Miniflare D1 across entire
   }
   assert.ok(byName.size >= 150, `expected >=150 SQLite functions, got ${byName.size}`)
 
-  const realMf = new Miniflare({
-    modules: true,
-    script: 'export default { fetch() { return new Response("ok") } }',
-    d1Databases: ['DB'],
-  })
+  const realWb = createWorkerdBindings({ d1Databases: ['DB'] })
   const localMf = createLocalBindings({ d1Databases: ['DB'] })
   const classify = (msg: string) => (/not authorized|no such function/i.test(msg) ? 'DENY' : 'ALLOW')
   try {
-    const realDb = await realMf.getD1Database('DB')
+    const realDb = realWb.getD1('DB')
     const localDb = await localMf.getD1Database('DB')
     const miss: string[] = []
     const extra: string[] = []
@@ -244,7 +240,7 @@ test('sqliteTestHarness D1 function allowlist matches Miniflare D1 across entire
     assert.deepEqual(miss, [], `harness allowed functions that D1 rejects: ${miss.join(', ')}`)
     assert.deepEqual(extra, [], `harness rejected functions that D1 allows: ${extra.join(', ')}`)
   } finally {
-    await realMf.dispose()
+    await realWb.dispose()
     await localMf.dispose()
   }
 })

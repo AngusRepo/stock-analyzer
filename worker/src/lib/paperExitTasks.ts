@@ -37,7 +37,7 @@ import { getRiskConfig } from './riskConfig'
 import { checkP9IntradayDrawdown, mergeIntradayPortfolioRisk } from './intradayPortfolioRisk'
 import { buildPortfolioDeRiskPlan, type PortfolioDeRiskPlan } from './portfolioDeRisk'
 import { exitCategory } from './paperExitAttribution'
-import { checkL4RotationGate, summarizeRotationGateBookTelemetry } from './l4RotationGate'
+import { checkL4RotationGate, loadIntradayRotationForbiddenBuys, summarizeRotationGateBookTelemetry } from './l4RotationGate'
 import { fiveSlotHoldingWeaknessScore } from './fiveSlotCapitalAllocator'
 import { computePaperTotalValue, getUnsettledSettlementSummary } from './paperAccountValue'
 import { corporateAccountRiskBounds } from './paperCorporateActions'
@@ -1283,6 +1283,14 @@ export async function pollIntradayStopLoss(
   } catch {
     console.warn('[L4Target] target unavailable; holding risk exits remain active')
   }
+  let intradayForbiddenBuysPromise: Promise<Set<string>> | null = null
+  const getIntradayForbiddenBuys = (): Promise<Set<string>> | undefined => {
+    if (!applicableL4Plan) return undefined
+    if (!intradayForbiddenBuysPromise) {
+      intradayForbiddenBuysPromise = loadIntradayRotationForbiddenBuys(env, applicableL4Plan)
+    }
+    return intradayForbiddenBuysPromise
+  }
   let l4CurrentNav: number | null = null
   let intradayDeRiskPlan: PortfolioDeRiskPlan | null = null
   let p9Triggered = false
@@ -1361,9 +1369,12 @@ export async function pollIntradayStopLoss(
   const prevCloseMapSell = new Map([...previousMarketCloseSell].map(([symbol, row]) => [symbol, row.close]))
 
   for (const pos of positions) {
+    let holdingStage = 'quote_lookup'
+    try {
     const quote = quoteMap.get(pos.symbol)
     if (!quote) continue
     const currentPrice = quote.last
+    holdingStage = 'or15_advisory'
 
     const entryLifecycle = parseJsonObject(pos.trade_lifecycle_json)
     if (!readSwingState(pos.trade_lifecycle_json) && entryLifecycle?.entry?.source === 'or15_vwap_entry') {
@@ -1402,6 +1413,7 @@ export async function pollIntradayStopLoss(
       }
     }
 
+    holdingStage = 'evaluate_exit'
     const atr14 = atrMap.get(pos.symbol) ?? currentPrice * cfg.exit.fallbackAtrPct
     let decision = await evaluateSwingExit(pos,currentPrice) ?? checkExitConditions(
       pos,
@@ -1428,12 +1440,16 @@ export async function pollIntradayStopLoss(
         entryDate: String(pos.entry_date), tp1Hit: Boolean(pos.tp1_hit),
         positionShares: Number(pos.shares), decision })
     decision = positionTakeProfit.decision
+    holdingStage = 'l4_rotation_gate'
     const l4Decision = await evaluateL4ExitDecision(env, {
       tradeDate: intradayToday, symbol: pos.symbol,
       shares: Number(pos.shares), originalShares: Number(pos.original_shares),
       currentPrice, l4CurrentNav, applicableL4Plan, riskDecision, positionDecision: decision,
       positions, prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
       cfg, risk: effectivePortfolioRisk,
+      forbiddenBuys: applicableL4Plan?.sealed_execution?.exit_rules[pos.symbol] && !riskDecision && decision.action !== 'full_sell'
+        ? await getIntradayForbiddenBuys()
+        : undefined,
     })
     const exitResolution = resolvePositionExit({
       positionShares: Number(pos.shares), positionDecision: decision, l4Decision, riskDecision,
@@ -1495,6 +1511,7 @@ export async function pollIntradayStopLoss(
     }
 
     if (decision.action === 'full_sell') {
+      holdingStage = 'full_sell_books_and_fill'
       const requestedExitShares = pos.shares
       const exitIntentKey = buildExitIntentKey({
         accountId: paperAccountId(),
@@ -1541,6 +1558,7 @@ export async function pollIntradayStopLoss(
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
       const shadowPhase = resolveTwEquitySessionPhase()
+      holdingStage = 'full_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
         intent: sellOrderIntent,
@@ -1563,6 +1581,24 @@ export async function pollIntradayStopLoss(
         source: 'paper_intraday_full_exit_pre_fill',
       })
       if (executionShadow.guardBlocked) continue
+      holdingStage = 'full_sell_pre_commit_recheck'
+      const preCommit = await recheckL4RotationBeforeSell(env, {
+        tradeDate: intradayToday,
+        symbol: pos.symbol,
+        shares: Number(pos.shares),
+        originalShares: Number(pos.original_shares),
+        sellShares: shares,
+        currentPrice,
+        l4CurrentNav,
+        applicableL4Plan,
+        decision,
+        positions,
+        prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+        cfg,
+        risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
+      })
+      if (!preCommit.proceed) continue
       const txValue = sellFillPrice * shares
       const commission = calcCommission(txValue, cfg, shares)
       const tax = calcTax(txValue, cfg, dayTradeSell)
@@ -1586,6 +1622,7 @@ export async function pollIntradayStopLoss(
         ? resolveEffectivePositionStop(pos, entryPx) ?? entryPx : Number(pos.trailing_stop ?? 0)
       const filledLifecycleJson = satisfiedPositionTp1
         ? updateLifecycleTrailingStop(tp1Fill.lifecycleJson, cfg) : tp1Fill.lifecycleJson
+      holdingStage = 'full_sell_execute_batch'
       const orderId = await executePaperSellBatch(env,[
         remainingExitShares === 0
           ? paperDomainDatabase(env).prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), pos.symbol)
@@ -1611,7 +1648,8 @@ export async function pollIntradayStopLoss(
           null,
           sellNote,
         ),
-      ],pos.symbol,proceeds,decision.authorizationExpiresAtMs ?? (decision.reason==='swing_20_sessions'?Date.parse(intradayToday+'T13:25:00+08:00'):undefined))
+      ],pos.symbol,proceeds,preCommit.notAfterMs ?? (decision.reason==='swing_20_sessions'?Date.parse(intradayToday+'T13:25:00+08:00'):undefined))
+      holdingStage = 'full_sell_post_exit_audit'
 
       await recordPaperExecutionEvent(env, {
         tradeDate: intradayToday,
@@ -1641,6 +1679,7 @@ export async function pollIntradayStopLoss(
         await runPostExitDiscipline(env, cfg, pos.symbol, decision.reason, 'full_sell', 'Intraday')
       }
     } else if (decision.action === 'partial_sell' && decision.sellShares) {
+      holdingStage = 'partial_sell_books_and_fill'
       const requestedSellShares = Math.min(pos.shares, decision.sellShares)
       const exitIntentKey = buildExitIntentKey({
         accountId: paperAccountId(),
@@ -1690,6 +1729,7 @@ export async function pollIntradayStopLoss(
       const shadowReferencePrice = Number(executionQuote.referencePrice ?? quote.referencePrice ?? prevCloseMapSell.get(pos.symbol) ?? currentPrice)
       const shadowBand = resolveTwEquityPriceBand(shadowReferencePrice)
       const shadowPhase = resolveTwEquitySessionPhase()
+      holdingStage = 'partial_sell_execution_shadow'
       const executionShadow = await runLiveExecutionShadow({
         env: env as any,
         intent: sellOrderIntent,
@@ -1712,6 +1752,24 @@ export async function pollIntradayStopLoss(
         source: 'paper_intraday_partial_exit_pre_fill',
       })
       if (executionShadow.guardBlocked) continue
+      holdingStage = 'partial_sell_pre_commit_recheck'
+      const preCommit = await recheckL4RotationBeforeSell(env, {
+        tradeDate: intradayToday,
+        symbol: pos.symbol,
+        shares: Number(pos.shares),
+        originalShares: Number(pos.original_shares),
+        sellShares,
+        currentPrice,
+        l4CurrentNav,
+        applicableL4Plan,
+        decision,
+        positions,
+        prices: new Map([...quoteMap].map(([s, q]) => [s, q.last])),
+        cfg,
+        risk: effectivePortfolioRisk,
+        forbiddenBuys: applicableL4Plan ? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan) : undefined,
+      })
+      if (!preCommit.proceed) continue
       const txValue = fillPrice * sellShares
       const commission = calcCommission(txValue, cfg, sellShares)
       const tax = calcTax(txValue, cfg, dayTradeSell)
@@ -1738,6 +1796,7 @@ export async function pollIntradayStopLoss(
         fill_model: 'authoritative_depth_vwap',
       }, { entryPrice: entryPx, costBasisPerShare: pos.avg_cost, exitPrice: fillPrice, shares: sellShares, commission, tax })
 
+      holdingStage = 'partial_sell_execute_batch'
       const orderId = await executePaperSellBatch(env,[
         paperDomainDatabase(env).prepare(`
           UPDATE paper_positions SET shares=?, tp1_hit=?,
@@ -1764,7 +1823,8 @@ export async function pollIntradayStopLoss(
           null,
           sellNote,
         ),
-      ],pos.symbol,proceeds,decision.authorizationExpiresAtMs)
+      ],pos.symbol,proceeds,preCommit.notAfterMs)
+      holdingStage = 'partial_sell_post_exit_audit'
 
       await recordPaperExecutionEvent(env, {
         tradeDate: intradayToday,
@@ -1791,7 +1851,26 @@ export async function pollIntradayStopLoss(
         formatTradeNotification('sell', pos.symbol, pos.name, sellShares, fillPrice, `${isL4Rebalance ? 'L4 目標減倉' : '盤中 TP1'}，剩餘 ${remainingShares} 股`, tp1IntradayPnl),
       )
     } else if (decision.action === 'hold') {
+      holdingStage = 'hold_update'
       await persistExitPositionUpdate(env, intradayToday, pos, decision, 'intraday_exit_hold_update', cfg)
+    }
+    } catch (error) {
+      // board#802 (v1.3 R0b, CR F2): isolate per-holding exceptions so one position cannot abort
+      // the remaining holdings' stop-loss checks or new-buy evaluation. Never swallow global lease/scope errors.
+      const msg = error instanceof Error ? error.message : String(error)
+      if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+      console.error(`[Intraday] holding exit exception for ${pos.symbol} at ${holdingStage}: ${msg}`)
+      await recordPaperExecutionEvent(env, {
+        tradeDate: intradayToday,
+        symbol: pos.symbol,
+        side: 'sell',
+        eventType: 'paper_order',
+        status: 'error',
+        reason: 'intraday_exit_holding_exception',
+        detail: { symbol: pos.symbol, stage: holdingStage, error: msg },
+        source: 'poll_intraday_stop_loss',
+      }).catch(() => {})
+      continue
     }
   }
 
@@ -1807,6 +1886,114 @@ export async function pollIntradayStopLoss(
     quoted: quoteMap.size,
     missing_symbols: missingQuotePositions.map((pos: any) => String(pos.symbol)),
   }
+}
+
+/**
+ * board#802 (v1.3 R0, CR F1): right before committing a conditional L4 rotation sell to D1,
+ * re-run `checkL4RotationGate` rather than relying on a 1-2s book residual deadline.
+ * - Non-conditional sells pass through with `decision.authorizationExpiresAtMs`.
+ * - Conditional L4 rotation sells re-verify gate coverage; if recheck fails or no longer covers
+ *   `sellShares`, emit an audit event and skip cleanly (`proceed: false`, never throw).
+ */
+export async function recheckL4RotationBeforeSell(
+  env: Bindings,
+  args: {
+    tradeDate: string
+    symbol: string
+    shares: number
+    originalShares: number
+    sellShares: number
+    currentPrice: number
+    l4CurrentNav: number | null
+    applicableL4Plan: L4PortfolioPlan | null
+    decision: ExitDecision
+    positions: any[]
+    prices: Map<string, number>
+    cfg: TradingConfig
+    risk: CircuitBreakerState
+    forbiddenBuys?: ReadonlySet<string>
+    checkGate?: typeof checkL4RotationGate
+    recordEvent?: typeof recordPaperExecutionEvent
+  },
+): Promise<{ proceed: boolean; notAfterMs?: number; reason?: string }> {
+  const exitRule = args.applicableL4Plan?.sealed_execution?.exit_rules[args.symbol]
+  if (
+    !args.decision.reason.startsWith('[L4Target]')
+    || !args.applicableL4Plan
+    || !exitRule
+    || exitRule.mode !== 'selected_ready_or_filled'
+    || !(args.l4CurrentNav && args.l4CurrentNav > 0)
+  ) {
+    return { proceed: true, notAfterMs: args.decision.authorizationExpiresAtMs }
+  }
+  const runGate = args.checkGate ?? checkL4RotationGate
+  const emitEvent = args.recordEvent ?? recordPaperExecutionEvent
+  const forbiddenBuys = args.forbiddenBuys ?? await loadIntradayRotationForbiddenBuys(env, args.applicableL4Plan)
+  const targetInput = {
+    plan: args.applicableL4Plan,
+    symbol: args.symbol,
+    shares: args.shares,
+    originalShares: args.originalShares,
+    price: args.currentPrice,
+    nav: args.l4CurrentNav,
+    minTradeValue: args.cfg.position.minPositionValue ?? 30_000,
+  }
+  const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
+  let recheckGate: Awaited<ReturnType<typeof checkL4RotationGate>>
+  try {
+    recheckGate = await runGate(env, {
+      plan: args.applicableL4Plan,
+      symbol: args.symbol,
+      reduceShares: requested,
+      positions: args.positions,
+      prices: args.prices,
+      nav: args.l4CurrentNav,
+      cfg: args.cfg,
+      risk: args.risk,
+      forbiddenBuys,
+    })
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    console.warn(`[L4Rotation] pre-commit gate recheck failed for ${args.symbol}: ${msg}`)
+    await emitEvent(env, {
+      tradeDate: args.tradeDate,
+      symbol: args.symbol,
+      side: 'sell',
+      eventType: 'paper_order',
+      status: 'pending',
+      reason: 'l4_rotation_pre_commit_recheck_failed',
+      source: 'l4_sealed_rotation_v1',
+      detail: { plan_id: args.applicableL4Plan.plan_id, sell_shares: args.sellShares, error: msg },
+    }).catch(() => {})
+    return { proceed: false, reason: 'l4_rotation_pre_commit_recheck_failed' }
+  }
+  const allowedShares = l4TargetExitShares({
+    ...targetInput,
+    rotationSatisfied: recheckGate.satisfied,
+    rotationCoverage: recheckGate.coverage,
+  })
+  if (allowedShares < args.sellShares) {
+    await emitEvent(env, {
+      tradeDate: args.tradeDate,
+      symbol: args.symbol,
+      side: 'sell',
+      eventType: 'paper_order',
+      status: 'pending',
+      reason: 'l4_rotation_pre_commit_recheck_unsatisfied',
+      source: 'l4_sealed_rotation_v1',
+      detail: {
+        plan_id: args.applicableL4Plan.plan_id,
+        sell_shares: args.sellShares,
+        allowed_shares: allowedShares,
+        gate: recheckGate,
+        coverage: recheckGate.coverage,
+        pooled_enabled: recheckGate.pooled_enabled === true,
+        pooled: recheckGate.pooled ?? [],
+      },
+    }).catch(() => {})
+    return { proceed: false, reason: 'l4_rotation_pre_commit_recheck_unsatisfied' }
+  }
+  return { proceed: true, notAfterMs: recheckGate.validUntilMs }
 }
 
 export async function evaluateL4ExitDecision(
@@ -1825,6 +2012,7 @@ export async function evaluateL4ExitDecision(
     prices: Map<string, number>
     cfg: TradingConfig
     risk: CircuitBreakerState
+    forbiddenBuys?: ReadonlySet<string>
     checkGate?: typeof checkL4RotationGate
     recordEvent?: typeof recordPaperExecutionEvent
   },
@@ -1842,10 +2030,14 @@ export async function evaluateL4ExitDecision(
   const requested = l4TargetExitShares({ ...targetInput, rotationSatisfied: true, rotationCoverage: 1 })
   const exitRule = applicableL4Plan.sealed_execution?.exit_rules[args.symbol]
   const runGate = args.checkGate ?? checkL4RotationGate
+  const forbiddenBuys = requested > 0 && exitRule
+    ? (args.forbiddenBuys ?? await loadIntradayRotationForbiddenBuys(env, applicableL4Plan))
+    : undefined
   const gate = requested > 0 && exitRule
     ? await runGate(env, {
         plan: applicableL4Plan, symbol: args.symbol, reduceShares: requested,
         positions: args.positions, prices: args.prices, nav: l4CurrentNav, cfg: args.cfg, risk: args.risk,
+        forbiddenBuys,
       }).catch(error => {
         console.warn('[L4Rotation] readiness unavailable; defer soft rotation', error)
         return { satisfied: false, coverage: 0, reason: 'readiness_unavailable', validUntilMs: undefined }
@@ -1871,6 +2063,8 @@ export async function evaluateL4ExitDecision(
         signal_book_source: bookTelemetry.signal_book_source,
         quote_age_ms: bookTelemetry.quote_age_ms,
         skip_stage: bookTelemetry.skip_stage,
+        pooled_enabled: 'pooled_enabled' in gate ? gate.pooled_enabled === true : false,
+        pooled: 'pooled' in gate && Array.isArray(gate.pooled) ? gate.pooled : [],
       },
     }).catch(error => console.warn('[L4Rotation] telemetry unavailable', error))
   }

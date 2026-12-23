@@ -2572,7 +2572,7 @@ CREATE TABLE IF NOT EXISTS price_horizon_projection_runs (
 );
 
 INSERT OR IGNORE INTO data_retention_policies VALUES
-  ('market_sessions_hot_v1', 'market', 'market_trading_sessions', 730, 3650, 'r2', 'archive_delete', 1, 1, 'active', 'Observed exchange sessions remain hot for point-in-time joins and retain a ten-year cold copy', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+  ('market_sessions_hot_v1', 'market', 'market_trading_sessions', 730, 3650, 'r2', 'retain', 1, 1, 'active', 'Card #874 (#733 HMM v4): retain observed exchange sessions from 2020-05-04 onward in hot D1 while keeping ten-year R2 cold archive', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
   ('price_horizon_learning_v1', 'learning', 'price_horizon_labels_v1,price_horizon_projection_status', 730, NULL, 'r2', 'retain', 1, 1, 'active', 'Executable five-session labels remain protected while referenced by active or champion artifacts', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
   ('price_horizon_rejections_v1', 'learning', 'price_horizon_label_rejections_v1', 90, 730, 'r2', 'archive_delete', 1, 1, 'active', 'Missing price evidence is retained hot for repair and cold for lineage audit', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
   ('price_horizon_ops_v1', 'ops', 'price_horizon_projection_runs', 504, 1825, 'r2', 'archive_delete', 1, 1, 'active', 'Projection run summaries remain available for lifecycle and SLA audits', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);

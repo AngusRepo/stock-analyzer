@@ -358,9 +358,22 @@ def main() -> int:
     parser.add_argument("--max-symbols", type=int, default=0)
     parser.add_argument("--min-pair-obs", type=int, default=5000)
     parser.add_argument("--min-symbols-ic", type=int, default=30)
-    parser.add_argument("--factor-json", default=str(ROOT / "worker" / ".tmp-test-run-codex" / "alphabuilders_factors_fresh.json"))
+    parser.add_argument(
+        "--factor-json",
+        default=str(ROOT / "data" / "feature_registry" / "alphabuilders_factors_fresh.json"),
+    )
     parser.add_argument("--output-dir", default=str(OUT_DIR))
+    parser.add_argument(
+        "--output-suffix",
+        default="",
+        help="Output filename suffix (defaults to YYYYMMDD_YYYYMMDD when window differs from 2023-01-01..2026-06-15, else 20260617).",
+    )
     args = parser.parse_args()
+    is_legacy_window = args.start_date == "2023-01-01" and args.end_date == "2026-06-15"
+    window_tag = f"{args.start_date}_{args.end_date}".replace("-", "")
+    output_suffix = args.output_suffix.strip().lstrip("_") or ("20260617" if is_legacy_window else window_tag)
+    if not is_legacy_window and output_suffix == "20260617":
+        raise ValueError("refusing_to_overwrite_20260617_baseline_with_new_window")
 
     started = time.time()
     overlap = _load_module(OVERLAP_RUNNER, "stockvision_unified179_overlap")
@@ -444,12 +457,12 @@ def main() -> int:
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    long_path = output_dir / "unified179_pairwise_similarity_long_20260617.csv"
-    matrix_path = output_dir / "unified179_pairwise_similarity_matrix_20260617.csv"
-    components_path = output_dir / "unified179_similarity_components_20260617.csv"
-    prune_path = output_dir / "unified179_prune_candidates_20260617.csv"
-    summary_path = output_dir / "unified179_pairwise_similarity_summary_20260617.json"
-    md_path = output_dir / "unified179_pairwise_similarity_report_20260617.md"
+    long_path = output_dir / f"unified179_pairwise_similarity_long_{output_suffix}.csv"
+    matrix_path = output_dir / f"unified179_pairwise_similarity_matrix_{output_suffix}.csv"
+    components_path = output_dir / f"unified179_similarity_components_{output_suffix}.csv"
+    prune_path = output_dir / f"unified179_prune_candidates_{output_suffix}.csv"
+    summary_path = output_dir / f"unified179_pairwise_similarity_summary_{output_suffix}.json"
+    md_path = output_dir / f"unified179_pairwise_similarity_report_{output_suffix}.md"
 
     _write_csv(pair_rows, long_path)
     _write_square_matrix(ids, pair_rows, matrix_path)

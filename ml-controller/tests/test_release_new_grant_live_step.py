@@ -797,7 +797,7 @@ def test_source_release_rejects_another_frozen_key_dropped_next_to_the_declared_
 
 def test_prepare_circuit_scales_continues_a_new_chain_from_the_live_step(tmp_path, monkeypatch):
     from services.l4_policy_activation import CIRCUIT_SCALES_SCHEMA, chain_states
-    cutover = json.loads((ROOT / 'tools/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
+    cutover = json.loads((ROOT / 'tools/archive/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
     loss_guard = cutover['set']['trading:config.circuit.lossGuard']
     chain = old_chain()
     for pkt in chain:

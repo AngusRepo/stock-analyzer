@@ -1,0 +1,175 @@
+name: ci-result label
+
+# Automatically attach mutually exclusive CI result labels (`ci-green` / `ci-red`) to open PRs
+# whenever the `ci` workflow completes, and clear them when a new commit is pushed.
+#
+# Why labels instead of PR comments:
+#   All agents and Wei share the same GitHub account, so posting a PR comment only creates
+#   a self-notification for Wei instead of waking another user. Labels let authors and CR
+#   tooling query `gh pr list --label ci-green` without polling `gh pr checks`.
+#
+# Why judge by the `gate` job conclusion instead of workflow conclusion:
+#   `ci.yml`'s `gate` job (`needs: [suite, confirm]`, `if: always()`) is the actual PR merge
+#   gate (diffing head vs base failures after flaky controller reruns).
+#
+# Security:
+#   - `pull_request_target` only removes `ci-green` / `ci-red` on synchronize; it never
+#     checks out PR code or reads PR metadata beyond the PR number.
+#   - `workflow_run` never checks out code or downloads artifacts.
+#   - Uses only `GITHUB_TOKEN` (no secrets).
+#
+# Reference: output/ci-green-wake-73-20261221/SPEC.md (board#73, legacy E11-d).
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+  pull_request_target:
+    types: [synchronize]
+
+permissions:
+  pull-requests: write
+  issues: write
+  actions: read
+
+concurrency:
+  group: ci-result-label-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  clear:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Clear ci-green and ci-red on new push (with retry + readback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          remove_label() { # $1=label
+            for i in 1 2 3; do
+              gh pr edit "$PR" --repo "$REPO" --remove-label "$1" >/dev/null 2>&1 || true
+              has=$(gh api "repos/$REPO/issues/$PR/labels" --jq "[.[].name]|index(\"$1\") != null" 2>/dev/null || echo unknown)
+              if [ "$has" = false ]; then echo "PR #$PR: $1 absent"; return 0; fi
+              sleep $((i * 10))
+            done
+            echo "::error::failed to remove label $1 on PR #$PR after 3 attempts"; return 1
+          }
+          rc=0
+          for label in ci-green ci-red; do
+            remove_label "$label" || rc=1
+          done
+          exit $rc
+
+  label:
+    if: github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Set ci-green or ci-red from gate job (with retry + readback)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT_PR: ${{ github.event.workflow_run.pull_requests[0].number }}
+        run: |
+          set -euo pipefail
+
+          # 1. Resolve target PR number (prefer event payload; fallback to commit->pulls API).
+          if [ -n "$EVENT_PR" ]; then
+            PR="$EVENT_PR"
+          else
+            PR=$( (gh api "repos/$REPO/commits/$HEAD_SHA/pulls" 2>/dev/null || echo '[]') \
+              | jq -r --arg sha "$HEAD_SHA" \
+                '([.[] | select(.state == "open" and .head.sha == $sha)][0].number // [.[] | select(.state == "open")][0].number // empty)')
+          fi
+          if [ -z "$PR" ]; then
+            echo "No open PR found for commit $HEAD_SHA (run $RUN_ID); exiting 0."
+            exit 0
+          fi
+
+          # 2. Guard against closed PRs or stale runs superseded by a newer push.
+          pr_json=$(gh api "repos/$REPO/pulls/$PR")
+          pr_state=$(printf '%s' "$pr_json" | jq -r '.state // empty')
+          pr_head_sha=$(printf '%s' "$pr_json" | jq -r '.head.sha // empty')
+          if [ "$pr_state" != "open" ]; then
+            echo "PR #$PR state is '$pr_state' (not open); exiting 0."
+            exit 0
+          fi
+          if [ "$pr_head_sha" != "$HEAD_SHA" ]; then
+            echo "Stale run $RUN_ID: workflow_run.head_sha=$HEAD_SHA != PR #$PR head.sha=$pr_head_sha; exiting 0 without changing labels."
+            exit 0
+          fi
+
+          # 3. Determine target label strictly from the `gate` job conclusion.
+          jobs_output=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "gate") | .conclusion // empty')
+          gate_conclusion=$(printf '%s\n' "$jobs_output" | awk 'NF { last = $0 } END { print last }')
+          echo "PR #$PR (run $RUN_ID, head $HEAD_SHA): gate conclusion='${gate_conclusion:-<missing>}'"
+
+          case "$gate_conclusion" in
+            success)
+              target="ci-green"
+              other="ci-red"
+              target_color="0E8A16"
+              target_desc="CI gate passed on current PR head"
+              ;;
+            failure|cancelled|timed_out)
+              target="ci-red"
+              other="ci-green"
+              target_color="D93F0B"
+              target_desc="CI gate failed/cancelled/timed out on current PR head"
+              ;;
+            skipped|"")
+              reason="gate job conclusion is '${gate_conclusion:-missing/not found}' for run $RUN_ID (PR #$PR, head $HEAD_SHA); labels left unchanged."
+              echo "$reason"
+              echo "### ci-result label skipped" >> "$GITHUB_STEP_SUMMARY"
+              echo "$reason" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+            *)
+              reason="Unexpected gate job conclusion '$gate_conclusion' for run $RUN_ID (PR #$PR, head $HEAD_SHA); labels left unchanged."
+              echo "$reason"
+              echo "### ci-result label skipped" >> "$GITHUB_STEP_SUMMARY"
+              echo "$reason" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+              ;;
+          esac
+
+          # 4. Ensure target label exists (created lazily on first run; requires issues: write).
+          ensure_label() { # $1=name $2=color $3=description
+            if gh api "repos/$REPO/labels/$1" >/dev/null 2>&1; then return 0; fi
+            for i in 1 2 3; do
+              if gh label create "$1" --repo "$REPO" --color "$2" --description "$3" --force >/dev/null 2>&1; then
+                echo "Label $1 ensured"
+                return 0
+              fi
+              sleep $((i * 10))
+            done
+            echo "::error::failed to ensure label $1 in $REPO after 3 attempts"; return 1
+          }
+
+          # 5. Swap labels with 3-attempt retry + live readback (same pattern as ready-for-cr-label.yml).
+          apply() { # $1=label $2=add|rm
+            for i in 1 2 3; do
+              if [ "$2" = add ]; then gh pr edit "$PR" --repo "$REPO" --add-label "$1" >/dev/null 2>&1 || true
+              else gh pr edit "$PR" --repo "$REPO" --remove-label "$1" >/dev/null 2>&1 || true; fi
+              has=$(gh api "repos/$REPO/issues/$PR/labels" --jq "[.[].name]|index(\"$1\") != null" 2>/dev/null || echo unknown)
+              if [ "$2" = add ] && [ "$has" = true ]; then echo "PR #$PR: $1 added"; return 0; fi
+              if [ "$2" = rm ] && [ "$has" = false ]; then echo "PR #$PR: $1 absent"; return 0; fi
+              sleep $((i * 10))
+            done
+            echo "::error::failed to $2 label $1 on PR #$PR after 3 attempts"; return 1
+          }
+
+          # Remove the opposite CI label first so a PR never carries both ci-green and ci-red.
+          rc=0
+          apply "$other" rm || rc=1
+          ensure_label "$target" "$target_color" "$target_desc" || rc=1
+          if [ "$rc" -eq 0 ]; then
+            apply "$target" add || rc=1
+          fi
+          exit $rc

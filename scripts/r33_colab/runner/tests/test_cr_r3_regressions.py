@@ -63,6 +63,7 @@ from scripts.r33_colab.runner.runner import (
     RunnerConfig,
     ShimVerificationError,
     StageItem,
+    UnconfirmedVmError,
     build_frozen_shim_tar,
     build_producer_code_tar,
     compute_env_tree_sha256,
@@ -252,10 +253,11 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert preflight_alerts[0].details.get("action") == "warn_and_continue"
         assert (cfg.outbox_dir / rel_oof).read_bytes() == oof_bytes
 
-    def test_orphan_cleanup_stops_new_unnamed_orphan_but_never_foreign_named_or_preexisting_orphan(
+    def test_orphan_cleanup_never_stops_unnamed_or_foreign_and_marks_unconfirmed(
         self, tmp_path: Path
     ) -> None:
-        """Retains `[?]` orphan cleanup while protecting `g5-stage1` and any pre-existing `[?]` snapshot entry."""
+        """Card #924 (replaces legacy post-snapshot `[?]` auto-stop): NEVER stops unowned `[?]` or `g5-stage1`;
+        records new `[?]` as `unconfirmed` in state & ledger and raises `UnconfirmedVmError`."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
         clock = FakeClock()
@@ -264,8 +266,7 @@ class TestF1MutualExclusionAndOrphanOwnership:
             create_session_seq=[SessionCreationTimeoutError("colab_new_timeout")],
             list_sessions_seq=[
                 [],                                      # pre-flight (snapshot empty)
-                ["g5-stage1", "m-s-orphan998877"],       # post-timeout: foreign named + new `[?]` orphan!
-                ["g5-stage1"],                           # post-cleanup verify
+                ["g5-stage1", "m-s-orphan998877"],       # post-timeout: foreign named + unowned `[?]`!
             ],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
@@ -277,26 +278,35 @@ class TestF1MutualExclusionAndOrphanOwnership:
             cfg, transport, on_alert=received_alerts.append,
             sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc,
         )
-        with pytest.raises(SessionCreationTimeoutError):
+        with pytest.raises(UnconfirmedVmError) as exc_info:
             runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-timeout")
 
-        # ONLY the newly appeared `[?]` orphan endpoint is stopped; `g5-stage1` is untouched!
-        assert [s for s, _ in transport.stop_calls] == ["m-s-orphan998877"]
+        # Card #924: NEITHER `g5-stage1` NOR unowned `[?]` `m-s-orphan998877` is stopped!
+        assert transport.stop_calls == []
         assert "g5-stage1" in transport.active_sessions
+        assert "m-s-orphan998877" in transport.active_sessions
+        assert exc_info.value.verification_status == "unconfirmed"
+        assert exc_info.value.unconfirmed_endpoints == ("m-s-orphan998877",)
         assert any(a.code == "foreign_session_detected_not_stopped" for a in received_alerts)
+        assert any(a.code == "unconfirmed_unnamed_vm_detected" for a in received_alerts)
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"]["endpoints"] == ["m-s-orphan998877"]
 
-        # Direct snapshot check: a pre-existing `[?]` endpoint in snapshot is NOT stopped.
-        own, foreign = R33ColabRunner._select_own_orphan_targets(
+        # Direct ownership check: ONLY exact `session_name` or explicitly recorded `own_endpoints` are stoppable!
+        own, untouched = R33ColabRunner._select_own_orphan_targets(
             "sv-r33-x",
             [
                 ColabSessionEntry("m-s-preexisting", is_unnamed_orphan=True, endpoint="m-s-preexisting"),
                 ColabSessionEntry("m-s-brandnew", is_unnamed_orphan=True, endpoint="m-s-brandnew"),
+                ColabSessionEntry("m-s-ownrecorded", is_unnamed_orphan=True, endpoint="m-s-ownrecorded"),
                 ColabSessionEntry("g5-stage1", is_unnamed_orphan=False, endpoint="m-s-res"),
             ],
             pre_create_snapshot=frozenset({"m-s-preexisting"}),
+            own_endpoints=("m-s-ownrecorded",),
         )
-        assert own == ["m-s-brandnew"]
-        assert foreign == ["m-s-preexisting", "g5-stage1"]
+        assert own == ["m-s-ownrecorded"]
+        assert untouched == ["m-s-preexisting", "g5-stage1", "m-s-brandnew"]
 
 
 class TestF2CalendarMonthCuBudgetAcrossAllStages:

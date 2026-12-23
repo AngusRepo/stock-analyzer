@@ -35,6 +35,7 @@ from scripts.r33_colab.runner import (
     R33ColabRunner,
     SessionCleanupError,
     SessionCreationTimeoutError,
+    UnconfirmedVmError,
     sha256_bytes,
 )
 from scripts.r33_colab.runner.tests.test_runner import (
@@ -171,8 +172,8 @@ class TestCard804MonthlyRunnerForeignSessionPreflight:
     def test_foreign_session_preserved_in_pre_snapshot_on_create_timeout(
         self, tmp_path: Path
     ) -> None:
-        """If foreign VM + pre-existing `[?]` exist at preflight and `colab new` times out,
-        orphan cleanup stops ONLY newly appeared `[?]` orphan and leaves pre-existing VMs intact."""
+        """Card #924: if foreign VM + pre-existing `[?]` exist at preflight and `colab new` times out
+        with a new unowned `[?]`, NEVER stop ANY of them; mark the new `[?]` as `unconfirmed`."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
         clock = FakeClock()
@@ -182,8 +183,7 @@ class TestCard804MonthlyRunnerForeignSessionPreflight:
             create_session_seq=[SessionCreationTimeoutError("colab_new_timeout")],
             list_sessions_seq=[
                 ["sv-risk-b-research", "m-s-preexisting111"],                     # pre-flight snapshot
-                ["sv-risk-b-research", "m-s-preexisting111", "m-s-neworphan222"], # post-timeout cleanup scan
-                ["sv-risk-b-research", "m-s-preexisting111"],                     # post-cleanup verify
+                ["sv-risk-b-research", "m-s-preexisting111", "m-s-neworphan222"], # post-timeout scan
             ],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
@@ -203,7 +203,7 @@ class TestCard804MonthlyRunnerForeignSessionPreflight:
             monotonic_fn=clock.monotonic,
             now_fn=clock.now_utc,
         )
-        with pytest.raises(SessionCreationTimeoutError):
+        with pytest.raises(UnconfirmedVmError) as exc_info:
             runner.run(
                 auth_grant=_make_grant(cfg, "grant-804-timeout"),
                 stage_items=stage_items,
@@ -220,10 +220,14 @@ class TestCard804MonthlyRunnerForeignSessionPreflight:
             "sv-risk-b-research",
             "m-s-preexisting111",
         ]
-        # Orphan cleanup stopped ONLY the new `[?]` orphan, never the pre-existing sessions!
-        assert [s for s, _ in transport.stop_calls] == ["m-s-neworphan222"]
+        # Card #924: ZERO sessions stopped (neither pre-existing nor unowned new `[?]`); marked unconfirmed!
+        assert transport.stop_calls == []
         assert "sv-risk-b-research" in transport.active_sessions
         assert "m-s-preexisting111" in transport.active_sessions
+        assert "m-s-neworphan222" in transport.active_sessions
+        assert exc_info.value.verification_status == "unconfirmed"
+        assert exc_info.value.unconfirmed_endpoints == ("m-s-neworphan222",)
+        assert any(a.code == "unconfirmed_unnamed_vm_detected" for a in received_alerts)
 
     def test_poller_forwards_preflight_foreign_session_alert_to_card_and_discord(
         self, tmp_path: Path
@@ -365,6 +369,7 @@ class TestCard804F1ForeignVmD9RetryGuard:
     def test_f1_foreign_vm_unexpected_new_session_during_l4_retry_still_blocks_fail_closed(
         self, tmp_path: Path
     ) -> None:
+        """Card #924: new unnamed `[?]` appearing during 503 retry is kept alive, marked `unconfirmed`, and halts retries."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha)
         clock = FakeClock()
@@ -377,8 +382,7 @@ class TestCard804F1ForeignVmD9RetryGuard:
             ],
             list_sessions_seq=[
                 ["sv-research-1"],                         # preflight snapshot
-                ["sv-research-1", "m-s-neworphan999"],     # D9 readback: new unexpected orphan!
-                ["sv-research-1"],                         # post-cleanup verify
+                ["sv-research-1", "m-s-neworphan999"],     # D9 readback: new unnamed `[?]`!
             ],
             usage_seq=[
                 ColabUsageSnapshot(remaining_cu=2500.0, usage_rate_hourly=2.73, active_assignments=1),
@@ -397,7 +401,7 @@ class TestCard804F1ForeignVmD9RetryGuard:
             monotonic_fn=clock.monotonic,
             now_fn=clock.now_utc,
         )
-        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_session_present"):
+        with pytest.raises(UnconfirmedVmError) as exc_info:
             runner.run(
                 auth_grant=_make_grant(cfg, "grant-804-f1-new-sess"),
                 stage_items=stage_items,
@@ -405,8 +409,12 @@ class TestCard804F1ForeignVmD9RetryGuard:
             )
 
         assert len(transport.new_calls) == 1
-        assert [s for s, _ in transport.stop_calls] == ["m-s-neworphan999"]
+        assert transport.stop_calls == []
         assert "sv-research-1" in transport.active_sessions
+        assert "m-s-neworphan999" in transport.active_sessions
+        assert exc_info.value.verification_status == "unconfirmed"
+        assert exc_info.value.unconfirmed_endpoints == ("m-s-neworphan999",)
+        assert any(a.code == "unconfirmed_unnamed_vm_detected" for a in received_alerts)
 
     def test_f1_foreign_vm_active_assignments_jump_during_l4_retry_still_blocks_fail_closed(
         self, tmp_path: Path

@@ -22,8 +22,13 @@ from .ledger import (
     resolve_stage_cu_cap,
     to_taipei_year_month,
 )
-from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem
-from .transport import ColabTransport, TransportError, _redact_secrets
+from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem, UnconfirmedVmError
+from .transport import (
+    ColabTransport,
+    SessionCreationInterruptedError,
+    TransportError,
+    _redact_secrets,
+)
 
 
 def add_sibling_runs_root_argument(parser: argparse.ArgumentParser) -> None:
@@ -257,6 +262,29 @@ def main(
             stage_items=stage_items,
             session_name=str(args.session_name),
         )
+    except UnconfirmedVmError as exc:
+        err_doc = {
+            "ok": False,
+            "status": "unconfirmed",
+            "verification_status": "unconfirmed",
+            "unconfirmed_endpoints": list(exc.unconfirmed_endpoints),
+            "path": exc.path,
+            "reason": _redact_secrets(exc.reason, extra_secrets=extra_secrets),
+            "error_type": type(exc).__name__,
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 1
+    except SessionCreationInterruptedError as exc:
+        err_doc = {
+            "ok": False,
+            "status": "interrupted",
+            "own_targets_stopped": list(exc.own_targets_stopped),
+            "error_type": type(exc).__name__,
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 1
     except (
         MonthlyCuBudgetExceededError,
         SiblingRunsRootError,
@@ -272,6 +300,15 @@ def main(
         }
         print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
         return 1
+    except KeyboardInterrupt as exc:
+        err_doc = {
+            "ok": False,
+            "status": "interrupted",
+            "error_type": "KeyboardInterrupt",
+            "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+        }
+        print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+        return 130
 
     print(
         json.dumps(

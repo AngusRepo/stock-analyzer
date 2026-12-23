@@ -3,7 +3,7 @@ ml-controller/pg_mirror/{outbox.py,d1_reader.py,catchup.py}.
 
 Covers every CR r1 finding (F1-F10) and SA rulings #1-#4 offline in GitHub CI
 (zero psycopg dependency) using real SQLite schemas from:
-  - worker/domain-migrations/ops/0035_pg_mirror_outbox.sql
+  - worker/domain-migrations/ops/0036_pg_mirror_outbox.sql
   - worker/domain-schemas/learning.sql
   - ml-controller/pg_mirror/catchup_class.json
 
@@ -42,7 +42,7 @@ from pg_mirror.outbox import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-OPS_OUTBOX_MIGRATION = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+OPS_OUTBOX_MIGRATION = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0036_pg_mirror_outbox.sql"
 
 
 @pytest.fixture(autouse=True)
@@ -3254,15 +3254,24 @@ def test_r7_f6_overwriting_insert_window_safety_and_do_nothing() -> None:
         ["predictions"], cat, now,
     ) is False
 
-    # 2. In-window overwriting INSERTs -> True
+    # 2. In-window overwriting INSERTs with conflict target including `prediction_date` -> True;
+    #    conflict target lacking `prediction_date` -> False (CR r7 F3-4).
     p_upsert_recent = {
         "entries": [{
             "seq": 1,
-            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?), (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?), (?, ?, ?) ON CONFLICT(id, prediction_date) DO UPDATE SET val = EXCLUDED.val",
             "params": [10, recent_2d, "R1", 11, "2026-12-19", "R2"],
         }],
     }
     assert catchup._payload_is_window_safe(p_upsert_recent, ["predictions"], cat, now) is True
+    p_upsert_recent_missing_date_conflict = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET val = EXCLUDED.val",
+            "params": [10, recent_2d, "R1"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(p_upsert_recent_missing_date_conflict, ["predictions"], cat, now) is False
 
     # 3. Pure INSERT ... ON CONFLICT DO NOTHING / INSERT OR IGNORE (even 107d old!) -> True (cannot overwrite)
     p_do_nothing_old = {
@@ -3448,5 +3457,388 @@ def test_r7_s7_off_window_mutation_tables_derived_from_overrides_json(tmp_path: 
     assert custom_cat["meta_shadow_decisions"].keyrange_window_days == 365
     assert custom_cat["strategy_learning_head"].off_window_mutable is True
     assert custom_cat["model_champion_pointers"].off_window_mutable is True
+
+
+def test_r8_f2_small_table_full_compare_fallback_marks_needs_weekend_reload() -> None:
+    """CR r7 F2: When a table with `estimated_rows=0` grows past `small_table_threshold` (20,000),
+    full-table PK compare degrades to windowed-only compare -> MUST escalate to `needs_weekend_reload`
+    (NEVER silently mark `reconciled` leaving stale off-window rows in PG!).
+
+    Covers BOTH `off_window_mutable=True` (`allocator_ev_feature_snapshots`) AND
+    `off_window_mutable=False` (`canonical_selection_label_rejections_v4`), plus `updated_at` indexed tables.
+    """
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    now_str = format_utc_ts(now)
+    old_107d = "2026-09-04"
+    recent_2d = "2026-12-18"
+
+    cat = {
+        "allocator_ev_feature_snapshots": catchup.TableCatchupMeta(
+            table="allocator_ev_feature_snapshots",
+            catchup_class="full",
+            pk_columns=("snapshot_date", "stock_id"),
+            all_columns=("snapshot_date", "stock_id", "val"),
+            estimated_rows=0,  # catalog default for non-large tables!
+            keyrange_mode="date_lookback",
+            keyrange_column="snapshot_date",
+            keyrange_window_days=30,
+            keyrange_index_columns=("snapshot_date", "stock_id"),
+            keyrange_index_descs=(False, False),
+            off_window_mutable=True,
+            unique_key_sets=(("snapshot_date", "stock_id"),),
+        ),
+        "canonical_selection_label_rejections_v4": catchup.TableCatchupMeta(
+            table="canonical_selection_label_rejections_v4",
+            catchup_class="full",
+            pk_columns=("signal_date", "symbol"),
+            all_columns=("signal_date", "symbol", "reason"),
+            estimated_rows=0,  # catalog default!
+            keyrange_mode="date_lookback",
+            keyrange_column="signal_date",
+            keyrange_window_days=35,
+            keyrange_index_columns=("signal_date", "symbol"),
+            keyrange_index_descs=(False, False),
+            off_window_mutable=False,
+            unique_key_sets=(("signal_date", "symbol"),),
+        ),
+        "price_horizon_label_rejections_v1": catchup.TableCatchupMeta(
+            table="price_horizon_label_rejections_v1",
+            catchup_class="updated_at",
+            pk_columns=("stock_id", "price_date"),
+            all_columns=("stock_id", "price_date", "updated_at", "reason"),
+            updated_at_column="updated_at",
+            updated_at_indexed=True,
+            updated_at_index_columns=("updated_at",),
+            updated_at_index_descs=(False,),
+            estimated_rows=0,
+            keyrange_mode="date_lookback",
+            keyrange_column="price_date",
+            keyrange_window_days=35,
+            off_window_mutable=True,
+            unique_key_sets=(("stock_id", "price_date"),),
+        ),
+    }
+
+    # 1. Even with `estimated_rows=0`, `_payload_is_window_safe` MUST NOT skip window check!
+    old_alloc_payload = {
+        "entries": [{
+            "seq": 1,
+            "sql": "INSERT INTO allocator_ev_feature_snapshots (snapshot_date, stock_id, val) VALUES (?, ?, ?) ON CONFLICT (snapshot_date, stock_id) DO UPDATE SET val = EXCLUDED.val",
+            "params": [old_107d, "2330", "OLD_V1"],
+        }],
+    }
+    assert catchup._payload_is_window_safe(old_alloc_payload, ["allocator_ev_feature_snapshots"], cat, now) is False
+
+    # 2. Full-table fallback (> small_table_threshold) on BOTH `allocator_ev_feature_snapshots`
+    #    and `canonical_selection_label_rejections_v4` (even with allow_off_window_reconciled=True!)
+    #    and indexed `updated_at` table MUST return `needs_weekend_reload`, NEVER `reconciled`!
+    learning_conn = sqlite3.connect(":memory:")
+    pg = FakePgConnection()
+    try:
+        learning_conn.executescript(
+            """
+            CREATE TABLE allocator_ev_feature_snapshots (
+              snapshot_date TEXT NOT NULL, stock_id TEXT NOT NULL, val TEXT NOT NULL,
+              PRIMARY KEY (snapshot_date, stock_id)
+            );
+            CREATE TABLE canonical_selection_label_rejections_v4 (
+              signal_date TEXT NOT NULL, symbol TEXT NOT NULL, reason TEXT NOT NULL,
+              PRIMARY KEY (signal_date, symbol)
+            );
+            CREATE TABLE price_horizon_label_rejections_v1 (
+              stock_id TEXT NOT NULL, price_date TEXT NOT NULL, updated_at TEXT NOT NULL, reason TEXT NOT NULL,
+              PRIMARY KEY (stock_id, price_date)
+            );
+            CREATE INDEX idx_phlr1_upd ON price_horizon_label_rejections_v1(updated_at);
+            """
+        )
+        pg.conn.executescript(
+            """
+            CREATE TABLE learning__allocator_ev_feature_snapshots (
+              snapshot_date TEXT NOT NULL, stock_id TEXT NOT NULL, val TEXT NOT NULL,
+              PRIMARY KEY (snapshot_date, stock_id)
+            );
+            CREATE TABLE learning__canonical_selection_label_rejections_v4 (
+              signal_date TEXT NOT NULL, symbol TEXT NOT NULL, reason TEXT NOT NULL,
+              PRIMARY KEY (signal_date, symbol)
+            );
+            CREATE TABLE learning__price_horizon_label_rejections_v1 (
+              stock_id TEXT NOT NULL, price_date TEXT NOT NULL, updated_at TEXT NOT NULL, reason TEXT NOT NULL,
+              PRIMARY KEY (stock_id, price_date)
+            );
+            """
+        )
+        # Seed 35 rows (> threshold=30), with row 0 at 107d ago having NEW_V2 in D1 and OLD_V1 in PG
+        for i in range(35):
+            d = old_107d if i == 0 else recent_2d
+            sid = f"S{i:04d}"
+            learning_conn.execute("INSERT INTO allocator_ev_feature_snapshots VALUES (?, ?, ?)", (d, sid, "NEW_V2"))
+            pg.conn.execute("INSERT INTO learning__allocator_ev_feature_snapshots VALUES (?, ?, ?)", (d, sid, "OLD_V1" if i == 0 else "NEW_V2"))
+            learning_conn.execute("INSERT INTO canonical_selection_label_rejections_v4 VALUES (?, ?, ?)", (d, sid, "NEW_V2"))
+            pg.conn.execute("INSERT INTO learning__canonical_selection_label_rejections_v4 VALUES (?, ?, ?)", (d, sid, "OLD_V1" if i == 0 else "NEW_V2"))
+            upd = "2026-09-04 00:00:00" if i == 0 else "2026-12-20 13:55:00"
+            learning_conn.execute("INSERT INTO price_horizon_label_rejections_v1 VALUES (?, ?, ?, ?)", (sid, d, upd, "NEW_V2"))
+            pg.conn.execute("INSERT INTO learning__price_horizon_label_rejections_v1 VALUES (?, ?, ?, ?)", (sid, d, upd, "OLD_V1" if i == 0 else "NEW_V2"))
+        learning_conn.commit()
+        pg.conn.commit()
+
+        reader = d1_reader.SqliteLearningD1Reader(learning_conn)
+        for tname in (
+            "allocator_ev_feature_snapshots",
+            "canonical_selection_label_rejections_v4",
+            "price_horizon_label_rejections_v1",
+        ):
+            guarded = d1_reader.GuardedD1Reader(reader, max_rows_read_per_run=10_000)
+            outcome = catchup._reconcile_table_dirty(
+                guarded_d1=guarded,
+                pg_conn=pg,
+                learning_schema="learning",
+                meta=cat[tname],
+                marked_at_utc=now,
+                now_utc=now,
+                page_size=20,
+                small_table_page_size=15,
+                small_table_threshold=30,
+                allow_off_window_reconciled=True,  # EVEN with allow_off_window_reconciled=True!
+            )
+            assert outcome == "needs_weekend_reload", f"{tname} MUST escalate on full-table fallback, got {outcome}"
+
+        # 3. Verify that genuinely small table (< threshold=50) STILL reconciles completely -> `reconciled`!
+        guarded_ok = d1_reader.GuardedD1Reader(reader, max_rows_read_per_run=10_000)
+        ok_outcome = catchup._reconcile_table_dirty(
+            guarded_d1=guarded_ok,
+            pg_conn=pg,
+            learning_schema="learning",
+            meta=cat["allocator_ev_feature_snapshots"],
+            marked_at_utc=now,
+            now_utc=now,
+            page_size=20,
+            small_table_page_size=15,
+            small_table_threshold=50,
+            allow_off_window_reconciled=False,
+        )
+        assert ok_outcome == "reconciled"
+        assert pg.conn.execute(
+            "SELECT val FROM learning__allocator_ev_feature_snapshots WHERE snapshot_date=? AND stock_id='S0000'",
+            (old_107d,),
+        ).fetchone()[0] == "NEW_V2"
+    finally:
+        learning_conn.close()
+        pg.close()
+
+
+def test_r8_f3_all_six_unprovable_sql_edge_cases() -> None:
+    """CR r7 F3: All 6 unprovable SQL edge cases MUST fail closed (`False`) in `_payload_is_window_safe`."""
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    recent = "2026-12-19"
+    old_107d = "2026-09-04"
+
+    cat = {
+        "price_horizon_labels_v1": catchup.TableCatchupMeta(
+            table="price_horizon_labels_v1",
+            catchup_class="full",
+            pk_columns=("stock_id", "price_date"),
+            all_columns=("stock_id", "price_date", "entry_date", "created_at", "val"),
+            estimated_rows=50_000,
+            keyrange_mode="date_lookback",
+            keyrange_column="price_date",
+            keyrange_window_days=35,
+            off_window_mutable=True,
+            unique_key_sets=(("stock_id", "price_date"),),
+        ),
+        "predictions": catchup.TableCatchupMeta(
+            table="predictions",
+            catchup_class="full",
+            pk_columns=("id",),
+            all_columns=("id", "prediction_date", "created_at", "val"),
+            estimated_rows=50_000,
+            keyrange_mode="date_lookback",
+            keyrange_column="prediction_date",
+            keyrange_window_days=35,
+            off_window_mutable=True,
+            unique_key_sets=(("id",),),
+        ),
+    }
+
+    # Positive controls (all proven in-window -> True)
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = EXCLUDED.val", "params": ["2330", recent, "ok"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is True
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT OR REPLACE INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?)", "params": ["2330", recent, "ok"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is True
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "UPDATE price_horizon_labels_v1 SET val = ? WHERE price_date = ?", "params": ["ok", recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is True
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "DELETE FROM price_horizon_labels_v1 WHERE price_date = ?", "params": [recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is True
+
+    # F3-1: Subquery inside DO UPDATE SET (`WHERE` inside subquery must NOT terminate SET early; subquery -> False)
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = (SELECT x FROM aux WHERE k = 1), price_date = ?", "params": ["2330", recent, "v", old_107d]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = (SELECT x FROM aux WHERE k = 1)", "params": ["2330", recent, "v"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "UPDATE price_horizon_labels_v1 SET val = (SELECT x FROM aux WHERE k = 1) WHERE price_date = ?", "params": [recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+
+    # F3-2: Parenthesized tuple LHS in SET (`SET (entry_date, price_date) = (?, ?)`) -> False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, entry_date, val) VALUES (?, ?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET (entry_date, price_date) = (?, ?)", "params": ["2330", recent, recent, "v", recent, old_107d]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "UPDATE price_horizon_labels_v1 SET (entry_date, price_date) = (?, ?) WHERE price_date = ?", "params": [recent, old_107d, recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+
+    # F3-3: Multiple ON CONFLICT clauses -> False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO NOTHING ON CONFLICT (stock_id, price_date) DO UPDATE SET price_date = ?", "params": ["2330", recent, "v", old_107d]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = 'a' ON CONFLICT (stock_id, price_date) DO UPDATE SET price_date = ?", "params": ["2330", recent, "v", old_107d]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+
+    # F3-4: Conflict target lacks window date column (or bare ON CONFLICT / REPLACE on non-date PK) -> False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO predictions (id, prediction_date, val) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET val = EXCLUDED.val", "params": [1, recent, "v"]}]},
+        ["predictions"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET val = EXCLUDED.val", "params": ["2330", recent, "v"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT OR REPLACE INTO predictions (id, prediction_date, val) VALUES (?, ?, ?)", "params": [1, recent, "v"]}]},
+        ["predictions"], cat, now,
+    ) is False
+
+    # F3-5: UPDATE / DELETE WHERE uses a different date column (`created_at` != `price_date`) -> False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "UPDATE price_horizon_labels_v1 SET val = ? WHERE created_at = ?", "params": ["v", recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "DELETE FROM price_horizon_labels_v1 WHERE created_at = ?", "params": [recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+
+    # F3-6: UPDATE SET modifies the window date column (`SET price_date = old WHERE price_date = new`) -> False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "UPDATE price_horizon_labels_v1 SET price_date = ?, val = ? WHERE price_date = ?", "params": [old_107d, "v", recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": 'UPDATE price_horizon_labels_v1 SET "price_date" = ? WHERE price_date = ?', "params": [recent, recent]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+
+
+def test_r8_m3_kill_do_update_set_date_column_check() -> None:
+    """CR r7 M3 mutation killer: `VALUES` is in-window AND conflict target includes `price_date`,
+    but `DO UPDATE SET price_date = <old / param-old / unprovable>` MUST return `False`.
+    Disabling the `DO UPDATE SET` date column check turns this test RED immediately!
+    """
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    recent = "2026-12-19"
+    old_107d = "2026-09-04"
+    cat = {
+        "price_horizon_labels_v1": catchup.TableCatchupMeta(
+            table="price_horizon_labels_v1",
+            catchup_class="full",
+            pk_columns=("stock_id", "price_date"),
+            all_columns=("stock_id", "price_date", "val"),
+            estimated_rows=50_000,
+            keyrange_mode="date_lookback",
+            keyrange_column="price_date",
+            keyrange_window_days=35,
+            off_window_mutable=True,
+            unique_key_sets=(("stock_id", "price_date"),),
+        ),
+    }
+
+    # Literal old date in DO UPDATE SET -> MUST be False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": f"INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = EXCLUDED.val, price_date = '{old_107d}'", "params": ["2330", recent, "v"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    # Bound param old date in DO UPDATE SET -> MUST be False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET val = EXCLUDED.val, price_date = ?", "params": ["2330", recent, "v", old_107d]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    # Unprovable expression in DO UPDATE SET -> MUST be False
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET price_date = date('now')", "params": ["2330", recent, "v"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is False
+    # EXCLUDED.price_date (same verified in-window date) -> True
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO price_horizon_labels_v1 (stock_id, price_date, val) VALUES (?, ?, ?) ON CONFLICT (stock_id, price_date) DO UPDATE SET price_date = EXCLUDED.price_date, val = EXCLUDED.val", "params": ["2330", recent, "v"]}]},
+        ["price_horizon_labels_v1"], cat, now,
+    ) is True
+
+
+def test_r8_m4_kill_overrides_off_window_derivation(tmp_path: Path) -> None:
+    """CR r7 M4 mutation killer: Off-window mutability MUST be driven dynamically from
+    `catchup_keyrange_overrides.json` (both `scale_tier`/`cohort_keyrange` AND `where_evidence`/notes
+    for non-large tables, plus module-level `OFF_WINDOW_MUTATION_TABLES` and real `load_table_catalog()`).
+    Disabling overrides derivation in any of these paths turns this test RED immediately!
+    """
+    now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+    old_107d = "2026-09-04"
+
+    # 1. Module-level OFF_WINDOW_MUTATION_TABLES includes both large AND non-large evidence-derived tables
+    assert {"predictions", "strategy_decision_log", "allocator_ev_feature_snapshots", "s12_replay_trade_outcomes", "price_horizon_label_rejections_v1"}.issubset(
+        catchup.OFF_WINDOW_MUTATION_TABLES
+    )
+
+    # 2. Default real `load_table_catalog()` drives `_payload_is_window_safe` without manual `off_window_mutable=True`
+    real_cat = catchup.load_table_catalog()
+    assert real_cat["predictions"].off_window_mutable is True
+    assert real_cat["allocator_ev_feature_snapshots"].off_window_mutable is True
+    assert real_cat["s12_replay_trade_outcomes"].off_window_mutable is True
+    assert real_cat["canonical_selection_label_rejections_v4"].off_window_mutable is False
+
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO allocator_ev_feature_snapshots (snapshot_date, stock_id, snapshot_source, feature_json) VALUES (?, ?, ?, ?) ON CONFLICT (snapshot_date, stock_id, snapshot_source) DO UPDATE SET feature_json = EXCLUDED.feature_json", "params": [old_107d, "2330", "live", "{}"]}]},
+        ["allocator_ev_feature_snapshots"], real_cat, now,
+    ) is False
+
+    # 3. Custom overrides JSON with a NON-large (`medium_lt_20k`) table marked ONLY via `where_evidence`
+    #    MUST become `off_window_mutable=True` and reject old upserts in `_payload_is_window_safe`!
+    orig_ov_path = REPO_ROOT / "scripts" / "cloudsql" / "catchup_keyrange_overrides.json"
+    ov_doc = json.loads(orig_ov_path.read_text(encoding="utf-8"))
+    ov_doc["tables"]["canonical_selection_label_rejections_v4"] = {
+        "catchup_class": "full",
+        "scale_tier": "medium_lt_20k",
+        "window_mode": "date_lookback",
+        "window_column": "signal_date",
+        "window_days": 35,
+        "where_evidence": ["backfill historical rejection rows"],
+    }
+    custom_ov_path = tmp_path / "custom_overrides.json"
+    custom_ov_path.write_text(json.dumps(ov_doc), encoding="utf-8")
+
+    custom_cat = catchup.load_table_catalog(keyrange_overrides_path=custom_ov_path)
+    assert custom_cat["canonical_selection_label_rejections_v4"].off_window_mutable is True
+    assert catchup._is_off_window_mutable_table(custom_cat["canonical_selection_label_rejections_v4"]) is True
+    assert catchup._payload_is_window_safe(
+        {"entries": [{"seq": 1, "sql": "INSERT INTO canonical_selection_label_rejections_v4 (signal_date, symbol, producer_run_id, reason_code) VALUES (?, ?, ?, ?) ON CONFLICT (signal_date, symbol, producer_run_id, reason_code) DO UPDATE SET reason_code = EXCLUDED.reason_code", "params": [old_107d, "2330", "r1", "x"]}]},
+        ["canonical_selection_label_rejections_v4"], custom_cat, now,
+    ) is False
 
 

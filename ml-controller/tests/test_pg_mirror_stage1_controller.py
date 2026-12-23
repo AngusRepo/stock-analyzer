@@ -1602,15 +1602,15 @@ def test_f8_extract_table_hints_never_parses_upsert_do_update_set_or_non_learnin
 def test_f9_outbox_0035_sqlite_schema_accepts_dirty_recorded_and_rejects_invalid_state(
     tmp_path: Path,
 ) -> None:
-    """F9: Execute real ops D1 `0035_pg_mirror_outbox.sql` DDL in sqlite3 and verify spool
+    """F9: Execute real ops D1 `0036_pg_mirror_outbox.sql` DDL in sqlite3 and verify spool
     truncation & overflow write `state='dirty_recorded'` cleanly against the CHECK constraint."""
     import sqlite3
 
-    migration_file = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+    migration_file = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0036_pg_mirror_outbox.sql"
     if migration_file.is_file():
         ddl_sql = migration_file.read_text(encoding="utf-8")
     else:
-        # Standalone fallback aligned verbatim with #748 r2 `0035_pg_mirror_outbox.sql`
+        # Standalone fallback aligned verbatim with #748 r8 `0036_pg_mirror_outbox.sql`
         ddl_sql = """
         CREATE TABLE IF NOT EXISTS pg_mirror_outbox_v1 (
           flush_id TEXT PRIMARY KEY,

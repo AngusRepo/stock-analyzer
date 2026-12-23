@@ -25,7 +25,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CLOUDSQL_DIR = REPO_ROOT / "scripts" / "cloudsql"
 ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
-OPS_OUTBOX_MIGRATION = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0035_pg_mirror_outbox.sql"
+OPS_OUTBOX_MIGRATION = REPO_ROOT / "worker" / "domain-migrations" / "ops" / "0036_pg_mirror_outbox.sql"
 S1_3_MIRROR_SCHEMA_SQL = CLOUDSQL_DIR / "pg_mirror_schema.sql"
 
 for p in (str(CLOUDSQL_DIR), str(ML_CONTROLLER_DIR)):
@@ -735,6 +735,195 @@ class TestPgMirrorCatchupLivePg16(unittest.TestCase):
                         "WHERE table_name = 'predictions' AND state = 'needs_weekend_reload'"
                     )
                     self.assertIsNotNone(cur.fetchone())
+            finally:
+                with pg_conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.learning_schema}" CASCADE')
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{self.mirror_schema}" CASCADE')
+                pg_conn.commit()
+                learning_conn.close()
+
+    def test_6_live_pg16_r8_f2_20051_row_small_table_fallback_marks_needs_weekend_reload(self) -> None:
+        """CR r7 F2 real PG16 20,051-row probe:
+        Tables with catalog `estimated_rows=0` (`allocator_ev_feature_snapshots` and
+        `canonical_selection_label_rejections_v4`) grown to 20,051 rows MUST escalate to
+        `needs_weekend_reload` when full-table compare exceeds 20,000 rows and degrades
+        to windowed compare — NEVER silently mark `reconciled` leaving 107d-old stale values in PG!
+        """
+        now = datetime(2026, 12, 20, 14, 0, 0, tzinfo=timezone.utc)
+        now_str = format_utc_ts(now)
+        old_107d = "2026-09-04"
+        recent_2d = "2026-12-18"
+        total_rows = 20_051
+
+        with self.psycopg.connect(self.dsn, autocommit=False) as pg_conn:
+            learning_conn = sqlite3.connect(":memory:")
+            try:
+                learning_conn.executescript(
+                    """
+                    CREATE TABLE allocator_ev_feature_snapshots (
+                      snapshot_date TEXT NOT NULL,
+                      stock_id TEXT NOT NULL,
+                      val TEXT NOT NULL,
+                      PRIMARY KEY (snapshot_date, stock_id)
+                    );
+                    CREATE TABLE canonical_selection_label_rejections_v4 (
+                      signal_date TEXT NOT NULL,
+                      symbol TEXT NOT NULL,
+                      reason TEXT NOT NULL,
+                      PRIMARY KEY (signal_date, symbol)
+                    );
+                    """
+                )
+                self._setup_pg_schemas(pg_conn)
+                with pg_conn.cursor() as cur:
+                    cur.execute(
+                        f'CREATE TABLE "{self.learning_schema}"."allocator_ev_feature_snapshots" ('
+                        "snapshot_date TEXT NOT NULL, stock_id TEXT NOT NULL, val TEXT NOT NULL, "
+                        "PRIMARY KEY (snapshot_date, stock_id))"
+                    )
+                    cur.execute(
+                        f'CREATE TABLE "{self.learning_schema}"."canonical_selection_label_rejections_v4" ('
+                        "signal_date TEXT NOT NULL, symbol TEXT NOT NULL, reason TEXT NOT NULL, "
+                        "PRIMARY KEY (signal_date, symbol))"
+                    )
+
+                # Seed 20,051 rows in both D1 and PG (1 old row 107d ago + 20,050 recent rows).
+                d1_rows = [(old_107d if i == 0 else recent_2d, f"S{i:05d}", "NEW_V2") for i in range(total_rows)]
+                learning_conn.executemany(
+                    "INSERT INTO allocator_ev_feature_snapshots VALUES (?, ?, ?)", d1_rows
+                )
+                learning_conn.executemany(
+                    "INSERT INTO canonical_selection_label_rejections_v4 VALUES (?, ?, ?)", d1_rows
+                )
+                learning_conn.commit()
+
+                with pg_conn.cursor() as cur:
+                    with cur.copy(
+                        f'COPY "{self.learning_schema}"."allocator_ev_feature_snapshots" '
+                        "(snapshot_date, stock_id, val) FROM STDIN"
+                    ) as copy:
+                        for r in d1_rows:
+                            copy.write_row(r)
+                    with cur.copy(
+                        f'COPY "{self.learning_schema}"."canonical_selection_label_rejections_v4" '
+                        "(signal_date, symbol, reason) FROM STDIN"
+                    ) as copy:
+                        for r in d1_rows:
+                            copy.write_row(r)
+                pg_conn.commit()
+
+                store = InMemoryOutboxStore()
+                cat = {
+                    "allocator_ev_feature_snapshots": catchup.TableCatchupMeta(
+                        table="allocator_ev_feature_snapshots",
+                        catchup_class="full",
+                        pk_columns=("snapshot_date", "stock_id"),
+                        all_columns=("snapshot_date", "stock_id", "val"),
+                        estimated_rows=0,
+                        keyrange_mode="date_lookback",
+                        keyrange_column="snapshot_date",
+                        keyrange_window_days=30,
+                        keyrange_index_columns=("snapshot_date", "stock_id"),
+                        keyrange_index_descs=(False, False),
+                        off_window_mutable=True,
+                        unique_key_sets=(("snapshot_date", "stock_id"),),
+                    ),
+                    "canonical_selection_label_rejections_v4": catchup.TableCatchupMeta(
+                        table="canonical_selection_label_rejections_v4",
+                        catchup_class="full",
+                        pk_columns=("signal_date", "symbol"),
+                        all_columns=("signal_date", "symbol", "reason"),
+                        estimated_rows=0,
+                        keyrange_mode="date_lookback",
+                        keyrange_column="signal_date",
+                        keyrange_window_days=35,
+                        keyrange_index_columns=("signal_date", "symbol"),
+                        keyrange_index_descs=(False, False),
+                        off_window_mutable=False,
+                        unique_key_sets=(("signal_date", "symbol"),),
+                    ),
+                }
+
+                # Enqueue late 107d-old upsert payloads for BOTH tables
+                for fid, tbl, dcol, kcol, vcol in (
+                    ("live-r8-f2-alloc", "allocator_ev_feature_snapshots", "snapshot_date", "stock_id", "val"),
+                    ("live-r8-f2-rej", "canonical_selection_label_rejections_v4", "signal_date", "symbol", "reason"),
+                ):
+                    payload = {
+                        "flush_id": fid,
+                        "source": "worker",
+                        "entries": [{
+                            "seq": 1,
+                            "sql": (
+                                f"INSERT INTO {tbl} ({dcol}, {kcol}, {vcol}) VALUES (?, ?, ?) "
+                                f"ON CONFLICT ({dcol}, {kcol}) DO UPDATE SET {vcol} = EXCLUDED.{vcol}"
+                            ),
+                            "params": [old_107d, "S00000", "OLD_V1"],
+                        }],
+                    }
+                    enqueue_outbox_entry(
+                        store,
+                        flush_id=fid,
+                        source="worker",
+                        kind="payload",
+                        tables=[tbl],
+                        entry_count=1,
+                        error_class="timeout",
+                        created_at=now_str,
+                        payload_text=json.dumps(payload),
+                        hmac_key=TEST_HMAC_KEY,
+                    )
+
+                def _apply_live_upsert(payload_obj: dict[str, Any]) -> dict[str, Any]:
+                    sql_txt = payload_obj["entries"][0]["sql"]
+                    dval, kval, vval = payload_obj["entries"][0]["params"]
+                    with pg_conn.cursor() as cur:
+                        if "allocator_ev_feature_snapshots" in sql_txt:
+                            cur.execute(
+                                f'INSERT INTO "{self.learning_schema}"."allocator_ev_feature_snapshots" '
+                                "(snapshot_date, stock_id, val) VALUES (%s, %s, %s) "
+                                "ON CONFLICT (snapshot_date, stock_id) DO UPDATE SET val = EXCLUDED.val",
+                                (dval, kval, vval),
+                            )
+                        else:
+                            cur.execute(
+                                f'INSERT INTO "{self.learning_schema}"."canonical_selection_label_rejections_v4" '
+                                "(signal_date, symbol, reason) VALUES (%s, %s, %s) "
+                                "ON CONFLICT (signal_date, symbol) DO UPDATE SET reason = EXCLUDED.reason",
+                                (dval, kval, vval),
+                            )
+                    pg_conn.commit()
+                    return {"status": "applied", "error_class": None}
+
+                res = catchup.run(
+                    {"trigger_id": "live-r8-f2"},
+                    outbox_store=store,
+                    apply_fn=_apply_live_upsert,
+                    hmac_keys=(TEST_HMAC_KEY.encode("utf-8"),),
+                    pg_conn=pg_conn,
+                    learning_reader=d1_reader.SqliteLearningD1Reader(learning_conn),
+                    table_catalog=cat,
+                    learning_schema=self.learning_schema,
+                    now_utc=now,
+                    read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+                )
+                self.assertEqual(res["status"], "degraded")
+                for fid, tbl in (
+                    ("live-r8-f2-alloc", "allocator_ev_feature_snapshots"),
+                    ("live-r8-f2-rej", "canonical_selection_label_rejections_v4"),
+                ):
+                    self.assertIn(tbl, res["weekend_reload_required_tables"])
+                    rec = store.get(catchup._replay_reconcile_flush_id(fid))
+                    self.assertIsNotNone(rec)
+                    self.assertEqual(rec.state, "dirty_recorded")
+                    self.assertEqual(rec.error_class, "needs_weekend_reload")
+                    with pg_conn.cursor() as cur:
+                        cur.execute(
+                            "SELECT table_name, state FROM sv_mirror.reconcile_queue_v1 "
+                            "WHERE table_name = %s AND state = 'needs_weekend_reload'",
+                            (tbl,),
+                        )
+                        self.assertIsNotNone(cur.fetchone(), f"{tbl} missing needs_weekend_reload in reconcile_queue_v1")
             finally:
                 with pg_conn.cursor() as cur:
                     cur.execute(f'DROP SCHEMA IF EXISTS "{self.learning_schema}" CASCADE')

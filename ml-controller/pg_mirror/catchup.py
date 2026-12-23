@@ -344,6 +344,7 @@ class TableCatchupMeta:
     partial_null_column: str | None = None
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
     off_window_mutable: bool = False
+    unique_key_sets: tuple[tuple[str, ...], ...] = ()
 
     def resolved_d1_rowid_col(self) -> str:
         return self.d1_rowid_column or self.rowid_column or (self.pk_columns[0] if self.pk_columns else "_rowid_")
@@ -557,6 +558,15 @@ def load_table_catalog(
                     kr_idx_descs = tuple(best["descs"][len(prefix_cols):])
                     kr_idx_unique = bool(best["unique"])
 
+            unique_sets_list: list[tuple[str, ...]] = []
+            if pk_cols:
+                unique_sets_list.append(pk_cols)
+            for idx in table_indexes:
+                if idx["unique"]:
+                    ucols = tuple(idx["cols"])
+                    if ucols and ucols not in unique_sets_list:
+                        unique_sets_list.append(ucols)
+
             catalog[tname] = TableCatchupMeta(
                 table=tname,
                 catchup_class=c_class,
@@ -585,6 +595,7 @@ def load_table_catalog(
                     _derive_override_off_window_mutable(ov)
                     or (c_class == "updated_at" and upd_indexed)
                 ),
+                unique_key_sets=tuple(unique_sets_list),
             )
     except CatalogUnavailableError:
         raise
@@ -1114,16 +1125,162 @@ def _split_top_level_commas(text: str, base_offset: int) -> list[tuple[int, int]
     return spans
 
 
+def _find_depth0_char(text: str, target: str) -> int:
+    """Return index of first `target` character at paren depth 0, or -1 if absent."""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif ch == target and depth == 0:
+            return i
+    return -1
+
+
+def _find_depth0_clause_end(masked: str, start: int, stop_keywords: Sequence[str]) -> int:
+    """Scan `masked` from `start` at paren depth 0 until `;` or any word in `stop_keywords` (CR r7 F3-1).
+
+    Returns `-1` on unbalanced parentheses so callers fail closed.
+    """
+    stops = {kw.upper() for kw in stop_keywords}
+    n = len(masked)
+    depth = 0
+    i = start
+    while i < n:
+        ch = masked[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                return -1
+            i += 1
+            continue
+        if depth == 0:
+            if ch == ";":
+                return i
+            if (ch.isalpha() or ch == "_") and (i == start or not (masked[i - 1].isalnum() or masked[i - 1] == "_")):
+                j = i + 1
+                while j < n and (masked[j].isalnum() or masked[j] == "_"):
+                    j += 1
+                if masked[i:j].upper() in stops:
+                    return i
+                i = j
+                continue
+        i += 1
+    return n if depth == 0 else -1
+
+
+def _parse_conflict_target_columns(sql: str, masked: str, open_paren_idx: int) -> tuple[frozenset[str], int] | None:
+    """Parse plain column identifiers from `ON CONFLICT (<col1> [COLLATE ...] [ASC|DESC], ...)` (CR r7 F3-4)."""
+    close_idx = _find_matching_paren(masked, open_paren_idx)
+    if close_idx < 0:
+        return None
+    cols: set[str] = set()
+    for ts, te in _split_top_level_commas(masked[open_paren_idx + 1 : close_idx], open_paren_idx + 1):
+        item_masked = masked[ts:te].strip()
+        item_raw = sql[ts:te].strip()
+        if not item_raw:
+            return None
+        if "(" in item_masked or ")" in item_masked:
+            continue
+        cleaned = re.sub(
+            r"\s+(?:COLLATE\s+[A-Za-z_][A-Za-z0-9_]*|ASC|DESC)\b.*$",
+            "",
+            item_raw,
+            flags=re.IGNORECASE,
+        ).strip()
+        cleaned = cleaned.strip('"`[]').strip()
+        if cleaned and _IDENT_RE.fullmatch(cleaned):
+            cols.add(cleaned.lower())
+    return frozenset(cols), close_idx
+
+
+def _update_set_touches_or_unprovable(sql: str, date_col: str) -> bool:
+    """Return True (unsafe / fail-closed) if an `UPDATE`'s `SET` clause modifies `date_col`
+    or uses unprovable constructs (subquery, parenthesized tuple LHS, unparseable SET; CR r7 F3-1/F3-2/F3-6).
+    """
+    from pg_mirror import apply as pg_apply  # type: ignore[import-not-found]
+
+    masked, _ = pg_apply._tokenize_sql_for_where(sql)
+    main_stmt = pg_apply._advance_to_main_statement(sql)
+    if not main_stmt:
+        return True
+    offset = len(sql) - len(main_stmt)
+    main_masked = masked[offset:]
+
+    # Locate the first depth-0 `SET` keyword in the main UPDATE statement.
+    m_set: re.Match[str] | None = None
+    n_main = len(main_masked)
+    depth = 0
+    i = 0
+    while i < n_main:
+        ch = main_masked[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return True
+            i += 1
+        elif depth == 0 and (ch.isalpha() or ch == "_") and (i == 0 or not (main_masked[i - 1].isalnum() or main_masked[i - 1] == "_")):
+            j = i + 1
+            while j < n_main and (main_masked[j].isalnum() or main_masked[j] == "_"):
+                j += 1
+            if main_masked[i:j].upper() == "SET":
+                m_set = re.match(r"SET", main_masked[i:j], re.IGNORECASE)
+                set_start = offset + j
+                break
+            i = j
+        else:
+            i += 1
+    if m_set is None:
+        return True
+
+    set_end = _find_depth0_clause_end(masked, set_start, ("WHERE", "FROM", "RETURNING", "ORDER", "LIMIT"))
+    if set_end < 0 or set_end <= set_start:
+        return True
+    if re.search(r"\bSELECT\b", masked[set_start:set_end], re.IGNORECASE):
+        return True
+
+    target_lower = date_col.strip().lower()
+    asgn_spans = _split_top_level_commas(masked[set_start:set_end], set_start)
+    if not asgn_spans:
+        return True
+    for asgn_s, asgn_e in asgn_spans:
+        seg_masked = masked[asgn_s:asgn_e]
+        eq_idx = _find_depth0_char(seg_masked, "=")
+        if eq_idx < 0:
+            return True
+        lhs_masked = seg_masked[:eq_idx]
+        if "(" in lhs_masked or ")" in lhs_masked:
+            return True
+        lhs = sql[asgn_s : asgn_s + eq_idx].strip().strip('"`[]').strip().lower()
+        if not lhs or not _IDENT_RE.fullmatch(lhs):
+            return True
+        if lhs == target_lower:
+            return True
+    return False
+
+
 def _extract_insert_min_date(
     sql: str,
     norm_params: Sequence[Any],
     date_col: str,
+    *,
+    unique_key_sets: Sequence[Sequence[str]] | None = None,
 ) -> str | None:
-    """Strictly extract the minimum written ISO date/timestamp for `date_col` from an overwriting INSERT (F6).
+    """Strictly extract the minimum written ISO date/timestamp for `date_col` from an overwriting INSERT (F6, CR r7 F3).
 
     Fail-closed: returns `None` if target column list is absent, `date_col` is not listed,
     statement is `INSERT ... SELECT`, any row tuple has an unresolvable/non-ISO expression
-    (e.g. `NULL`, `datetime('now')`, function call), or `DO UPDATE SET date_col = <non-EXCLUDED>`
+    (e.g. `NULL`, `datetime('now')`, function call), more than one `ON CONFLICT` clause exists,
+    conflict target (or table PK/UNIQUE constraints for `REPLACE`) does not contain `date_col`,
+    `DO UPDATE SET` contains a subquery or parenthesized tuple LHS, or `DO UPDATE SET date_col = <non-EXCLUDED>`
     cannot be proven as an ISO date!
     """
     from pg_mirror import apply as pg_apply  # type: ignore[import-not-found]
@@ -1208,19 +1365,59 @@ def _extract_insert_min_date(
     if not extracted_dates:
         return None
 
-    # Also check `ON CONFLICT ... DO UPDATE SET` in case it overwrites `date_col` to a non-EXCLUDED expression.
+    # CR r7 F3-3 & F3-4: At most ONE `ON CONFLICT` clause; conflict target MUST include `date_col`.
     tail_masked = masked[pos:]
-    m_du = re.search(r"\bDO\s+UPDATE\s+SET\b", tail_masked, re.IGNORECASE)
-    if m_du:
-        set_start = pos + m_du.end()
-        m_stop = re.search(r"\b(?:WHERE|RETURNING)\b|;", masked[set_start:], re.IGNORECASE)
-        set_end = set_start + m_stop.start() if m_stop else n
-        for asgn_s, asgn_e in _split_top_level_commas(masked[set_start:set_end], set_start):
-            raw_asgn = sql[asgn_s:asgn_e]
-            eq_idx = masked[asgn_s:asgn_e].find("=")
+    on_conflict_matches = list(re.finditer(r"\bON\s+CONFLICT\b", tail_masked, re.IGNORECASE))
+    if len(on_conflict_matches) > 1:
+        return None
+    if len(on_conflict_matches) == 1:
+        oc_pos = pos + on_conflict_matches[0].end()
+        while oc_pos < n and masked[oc_pos].isspace():
+            oc_pos += 1
+        if oc_pos >= n or masked[oc_pos] != "(":
+            return None
+        parsed_target = _parse_conflict_target_columns(sql, masked, oc_pos)
+        if parsed_target is None:
+            return None
+        conflict_cols, _ = parsed_target
+        if target_lower not in conflict_cols:
+            return None
+    elif unique_key_sets is not None:
+        # `INSERT OR REPLACE` / `REPLACE INTO` can replace on ANY PK or UNIQUE constraint:
+        # every unique constraint on the table MUST contain `date_col`, else an existing off-window row can be overwritten!
+        if not unique_key_sets:
+            return None
+        for ukey in unique_key_sets:
+            if not ukey or target_lower not in {str(c).strip().lower() for c in ukey}:
+                return None
+
+    # Also check `ON CONFLICT ... DO UPDATE SET` in case it overwrites `date_col` to a non-EXCLUDED expression
+    # or contains unprovable constructs (subquery / parenthesized LHS; CR r7 F3-1 / F3-2).
+    du_matches = list(re.finditer(r"\bDO\s+UPDATE\s+SET\b", tail_masked, re.IGNORECASE))
+    if len(du_matches) > 1:
+        return None
+    if du_matches:
+        set_start = pos + du_matches[0].end()
+        set_end = _find_depth0_clause_end(masked, set_start, ("WHERE", "RETURNING", "ON"))
+        if set_end < 0 or set_end <= set_start:
+            return None
+        if re.search(r"\bSELECT\b", masked[set_start:set_end], re.IGNORECASE):
+            return None
+        asgn_spans = _split_top_level_commas(masked[set_start:set_end], set_start)
+        if not asgn_spans:
+            return None
+        for asgn_s, asgn_e in asgn_spans:
+            seg_masked = masked[asgn_s:asgn_e]
+            eq_idx = _find_depth0_char(seg_masked, "=")
             if eq_idx < 0:
-                continue
+                return None
+            lhs_masked = seg_masked[:eq_idx]
+            if "(" in lhs_masked or ")" in lhs_masked:
+                return None
+            raw_asgn = sql[asgn_s:asgn_e]
             lhs = raw_asgn[:eq_idx].strip().strip('"`[]').strip().lower()
+            if not lhs or not _IDENT_RE.fullmatch(lhs):
+                return None
             if lhs != target_lower:
                 continue
             rhs_raw = raw_asgn[eq_idx + 1 :]
@@ -1254,7 +1451,7 @@ def _payload_is_window_safe(
 ) -> bool:
     """Return True iff EVERY overwriting entry (`UPDATE`, `DELETE`, `INSERT ... ON CONFLICT DO UPDATE`,
     `INSERT OR REPLACE`, `REPLACE INTO`) in a replayed payload is proven within each table's reconcile
-    window (CR r5 F2, CR r6 F6, SPEC 12/22 #3).
+    window (CR r5 F2, CR r6 F6, CR r7 F2/F3, SPEC 12/22 #3).
 
     Pure non-overwriting `INSERT ... ON CONFLICT DO NOTHING` / `INSERT OR IGNORE` remains safe.
     """
@@ -1289,9 +1486,6 @@ def _payload_is_window_safe(
                 continue
             if not _is_off_window_mutable_table(meta):
                 continue
-            # Small (<20k) off-window tables run full-table PK compare in catch-up, so any date is reconciled.
-            if meta.estimated_rows < DEFAULT_SMALL_TABLE_ROW_THRESHOLD and meta.keyrange_mode != "cohort_keyrange":
-                continue
             if (
                 not meta.keyrange_column
                 or meta.keyrange_mode == "cohort_keyrange"
@@ -1300,12 +1494,25 @@ def _payload_is_window_safe(
             ):
                 return False
             if is_overwrite_insert:
-                min_d = _extract_insert_min_date(sql, params, meta.keyrange_column)
+                ukeys = meta.unique_key_sets or ((meta.pk_columns,) if meta.pk_columns else ())
+                min_d = _extract_insert_min_date(
+                    sql,
+                    params,
+                    meta.keyrange_column,
+                    unique_key_sets=ukeys,
+                )
                 if not min_d:
                     return False
             else:
                 scope, state = pg_apply.extract_dml_reconcile_scope(sql, params, tbl, table_pks=meta.pk_columns)
                 if state != "pending" or not isinstance(scope, Mapping):
+                    return False
+                # CR r7 F3-5: WHERE date column MUST match this table's keyrange_column.
+                scope_date_col = str(scope.get("date_col") or "").strip().lower()
+                if scope_date_col != meta.keyrange_column.strip().lower():
+                    return False
+                # CR r7 F3-6: UPDATE SET MUST NOT modify keyrange_column (or use unprovable SET).
+                if verb == "update" and _update_set_touches_or_unprovable(sql, meta.keyrange_column):
                     return False
                 raw_min = scope.get("min_date")
                 if not isinstance(raw_min, str) or not raw_min.strip():
@@ -2449,12 +2656,16 @@ def _reconcile_table_dirty(
         return True, "reconciled"
 
     if meta.catchup_class == "updated_at":
-        # CR r5 F2 & CR r6 S7: Small (<20k) off-window-mutable updated_at tables (e.g. `model_champion_pointers`)
-        # do full-table PK reconciliation so stale/corrupted old rows outside 10m lookback are repaired!
+        # CR r5 F2, CR r6 S7 & CR r7 F2: Small (<20k) off-window-mutable updated_at tables (e.g. `model_champion_pointers`)
+        # do full-table PK reconciliation so stale/corrupted old rows outside 10m lookback are repaired.
+        # If live row count exceeds `small_table_threshold`, degrading to windowed compare MUST escalate to
+        # `needs_weekend_reload` (NEVER silently mark `reconciled`).
+        full_table_fallback = False
         if _is_off_window_mutable_table(meta) and meta.estimated_rows < small_table_threshold:
             handled, full_outcome = _reconcile_small_full_table()
             if handled:
                 return full_outcome
+            full_table_fallback = True
         # CR r4 F1(a): Only use `WHERE updated_at >= ?` when an actual index leads on `updated_at_column`.
         # The 45 unindexed small updated_at tables use indexed PK/`_rowid_` pagination (0 SCAN, §12-7);
         # large unindexed tables (>=20k rows) escalate to `needs_weekend_reload`.
@@ -2486,6 +2697,13 @@ def _reconcile_table_dirty(
                         _safe_rollback(pg_conn)
                         return "needs_weekend_reload"
                     raise
+            if full_table_fallback:
+                logger.warning(
+                    "[pg_mirror.catchup] small_table_full_compare_fallback_needs_weekend_reload table=%s threshold=%d",
+                    safe_table,
+                    small_table_threshold,
+                )
+                return "needs_weekend_reload"
             if _is_off_window_mutable_table(meta) and not allow_off_window_reconciled:
                 logger.warning(
                     "[pg_mirror.catchup] off_window_table_unscoped_needs_weekend_reload table=%s",
@@ -2539,13 +2757,16 @@ def _reconcile_table_dirty(
                 )
                 return "needs_weekend_reload"
 
-        # CR r5 F2: Medium/small tables with pre-registered keyrange override (e.g. `s12_replay_trade_outcomes`
+        # CR r5 F2 & CR r7 F2: Medium/small tables with pre-registered keyrange override (e.g. `s12_replay_trade_outcomes`
         # at 16,587 rows, `allocator_ev_feature_snapshots` <20k) reconcile FULL table while `< 20,000` rows so
-        # out-of-window rows are repaired completely! Once >= 20,000 rows they fall into the bounded-window path.
+        # out-of-window rows are repaired completely! Once actual rows >= `small_table_threshold`, degrading from
+        # full-table compare to bounded-window compare MUST escalate to `needs_weekend_reload` (NEVER silently `reconciled`).
+        full_table_fallback = False
         if meta.estimated_rows < small_table_threshold and diff_date_range is None:
             handled, full_outcome = _reconcile_small_full_table()
             if handled:
                 return full_outcome
+            full_table_fallback = True
 
         # Anchor query cutoff from the marker's own timestamp (clamped <= now_utc, §12-1).
         anchor_dt = min(marked_u, now_u)
@@ -2607,6 +2828,13 @@ def _reconcile_table_dirty(
                                 _safe_rollback(pg_conn)
                                 return "needs_weekend_reload"
                             raise
+            if full_table_fallback:
+                logger.warning(
+                    "[pg_mirror.catchup] small_table_full_compare_fallback_needs_weekend_reload table=%s threshold=%d",
+                    safe_table,
+                    small_table_threshold,
+                )
+                return "needs_weekend_reload"
             # CR r5 F2 (§15-2) & CR r6 S7: Unscoped `table_dirty` on an off-window-mutable table (cold archive,
             # historical rebuild/relabel) repairs the hot window above, then STILL returns
             # `needs_weekend_reload` so out-of-window mutations are NEVER silently marked `reconciled`!

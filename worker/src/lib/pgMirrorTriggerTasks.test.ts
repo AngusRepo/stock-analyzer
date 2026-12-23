@@ -118,7 +118,7 @@ function createSqliteD1Wrapper(sqliteDb: DatabaseSync): D1Database {
 function createOpsOutboxSqliteDb(): DatabaseSync {
   const db = new DatabaseSync(':memory:')
   const migrationSql = fs.readFileSync(
-    path.join(WORKER_ROOT, 'domain-migrations/ops/0035_pg_mirror_outbox.sql'),
+    path.join(WORKER_ROOT, 'domain-migrations/ops/0036_pg_mirror_outbox.sql'),
     'utf8',
   )
   db.exec(migrationSql)
@@ -299,7 +299,7 @@ test('drainKvLostMarkersToOutbox: converts KV pg_mirror:lost:* markers into ops 
   // F4-2: when JSON value provides explicit lost_at, honor it
   assert.equal(rows[1].created_at, '2026-12-20 09:15:00')
 
-  // F9 & F10: verify 0035 CHECK allows dirty_recorded and quarantined_unknown_table, rejects invalid states
+  // F9 & F10: verify 0036 CHECK allows dirty_recorded and quarantined_unknown_table, rejects invalid states
   for (const state of ['dirty_recorded', 'quarantined_unknown_table']) {
     sqliteDb.prepare(`
       INSERT INTO pg_mirror_outbox_v1 (

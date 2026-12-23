@@ -734,7 +734,7 @@ def load_unwritten_learning_tables(
 def _sanitize_reason_token(raw: Any, default: str = "window_empty_both_sides") -> str:
     if not isinstance(raw, str):
         return default
-    norm = re.sub(r"[^a-z0-9_]", "_", raw.strip().lower()).strip("_")[:64]
+    norm = re.sub(r"[^a-z0-9_:-]", "_", raw.strip().lower()).strip("_:")[:64]
     return norm or default
 
 
@@ -938,15 +938,20 @@ def discover_table_specs_from_sqlite(
         if len(pk_cols) >= 1:
             leading_indexed_cols.setdefault(pk_cols[0], []).append("PRIMARY_KEY")
 
+        table_ov = ov_map.get(tname)
         est_rows = est_map.get(tname)
-        in_small_list = True if small_tables_allowlist is None else (tname in small_tables_allowlist)
+        is_override_small = str((table_ov or {}).get("scale_tier") or "").startswith("small_")
+        in_small_list = (
+            True
+            if small_tables_allowlist is None
+            else (tname in small_tables_allowlist or is_override_small)
+        )
         is_small = bool(
             in_small_list
             and est_rows is not None
             and 0 <= est_rows < small_table_threshold
         )
 
-        table_ov = ov_map.get(tname)
         table_daily_days = _explicit_daily_window_days(tname, table_ov)
         window: WindowSpec | None = None
         if table_ov is not None:
@@ -1123,13 +1128,15 @@ def discover_table_specs_from_pg(
             if not pk_cols:
                 pk_cols = ()
 
-            # F3: must be BOTH in static small-table allowlist AND PG reltuples known (< threshold).
+            table_ov = ov_map.get(tname)
+            is_override_small = str((table_ov or {}).get("scale_tier") or "").startswith("small_")
+            # F3: must be BOTH in static small-table allowlist (or S1-0 scale_tier=small_*)
+            # AND PG reltuples known (< threshold).
             is_small = bool(
-                tname in small_allowlist
+                (tname in small_allowlist or is_override_small)
                 and est_rows is not None
                 and 0 <= est_rows < small_table_threshold
             )
-            table_ov = ov_map.get(tname)
             table_daily_days = _explicit_daily_window_days(tname, table_ov)
             window: WindowSpec | None = None
             if table_ov is not None:
@@ -1915,6 +1922,76 @@ def _query_l0_side(
     return {"row_count": total_count, "pk_min": pk_min, "pk_max": pk_max}, rows_read
 
 
+def _build_l0_layer_result(
+    spec: TableParitySpec,
+    *,
+    d1_row_count: int,
+    pg_row_count: int,
+    d1_pk_min: Mapping[str, Any],
+    pg_pk_min: Mapping[str, Any],
+    d1_pk_max: Mapping[str, Any],
+    pg_pk_max: Mapping[str, Any],
+    rows_read: int,
+    run_id: str,
+    run_date: str,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+    reused_from_l1: bool = False,
+) -> LayerResult:
+    diffs: list[dict[str, Any]] = []
+    count_delta = abs(int(d1_row_count) - int(pg_row_count))
+    if count_delta != 0:
+        diffs.append({"metric": "row_count", "d1": int(d1_row_count), "pg": int(pg_row_count), "delta": count_delta})
+
+    col_map = spec.column_map
+    clock_cols = spec.effective_clock_columns
+    for pk in spec.pk_columns:
+        cspec = col_map.get(pk, ColumnSpec(name=pk, pg_type="TEXT"))
+        for bound_name, d1_map, pg_map in (
+            ("pk_min", d1_pk_min, pg_pk_min),
+            ("pk_max", d1_pk_max, pg_pk_max),
+        ):
+            ok, reason, meta = compare_cell_values(
+                d1_map.get(pk),
+                pg_map.get(pk),
+                cspec,
+                is_clock=(pk in clock_cols),
+                clock_tolerance_seconds=clock_tolerance_seconds,
+            )
+            if not ok:
+                diffs.append({"metric": f"{bound_name}:{pk}", "reason": reason, **meta})
+
+    diff_count = len(diffs)
+    eff_days = effective_daily_window_days(spec, daily_window_days)
+    is_vacuous = diff_count == 0 and int(d1_row_count) == 0 and int(pg_row_count) == 0
+    layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
+    l0_metrics: dict[str, Any] = {
+        "window_mode": spec.window.mode if spec.window else None,
+        "daily_window_days": eff_days,
+        "d1_count": int(d1_row_count),
+        "pg_count": int(pg_row_count),
+        "count_delta": count_delta,
+        "diff_summary": diffs,
+        "rows_read": rows_read,
+    }
+    if reused_from_l1:
+        l0_metrics["reused_from_l1"] = True
+    if is_vacuous:
+        l0_metrics["vacuous"] = True
+        l0_metrics["vacuous_reason"] = spec.expected_empty_reason or "window_empty_both_sides"
+    return LayerResult(
+        run_id=run_id,
+        run_date=run_date,
+        table_name=spec.name,
+        level="L0",
+        status=layer_status,
+        diff_count=diff_count,
+        metrics=l0_metrics,
+        needs_table_reconcile=(diff_count > 0),
+        rows_read=rows_read,
+    )
+
+
 def run_table_l0(
     spec: TableParitySpec,
     *,
@@ -1953,53 +2030,20 @@ def run_table_l0(
     pg_m, _ = _query_l0_side(
         spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
     )
-
-    diffs: list[dict[str, Any]] = []
-    count_delta = abs(int(d1_m["row_count"]) - int(pg_m["row_count"]))
-    if count_delta != 0:
-        diffs.append({"metric": "row_count", "d1": d1_m["row_count"], "pg": pg_m["row_count"], "delta": count_delta})
-
-    col_map = spec.column_map
-    clock_cols = spec.effective_clock_columns
-    for pk in spec.pk_columns:
-        cspec = col_map.get(pk, ColumnSpec(name=pk, pg_type="TEXT"))
-        for bound in ("pk_min", "pk_max"):
-            ok, reason, meta = compare_cell_values(
-                d1_m[bound][pk],
-                pg_m[bound][pk],
-                cspec,
-                is_clock=(pk in clock_cols),
-                clock_tolerance_seconds=clock_tolerance_seconds,
-            )
-            if not ok:
-                diffs.append({"metric": f"{bound}:{pk}", "reason": reason, **meta})
-
-    diff_count = len(diffs)
-    eff_days = effective_daily_window_days(spec, daily_window_days)
-    is_vacuous = diff_count == 0 and int(d1_m["row_count"]) == 0 and int(pg_m["row_count"]) == 0
-    layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
-    l0_metrics: dict[str, Any] = {
-        "window_mode": spec.window.mode if spec.window else None,
-        "daily_window_days": eff_days,
-        "d1_count": d1_m["row_count"],
-        "pg_count": pg_m["row_count"],
-        "count_delta": count_delta,
-        "diff_summary": diffs,
-        "rows_read": rows_read,
-    }
-    if is_vacuous:
-        l0_metrics["vacuous"] = True
-        l0_metrics["vacuous_reason"] = spec.expected_empty_reason or "window_empty_both_sides"
-    return LayerResult(
+    return _build_l0_layer_result(
+        spec,
+        d1_row_count=int(d1_m["row_count"]),
+        pg_row_count=int(pg_m["row_count"]),
+        d1_pk_min=d1_m["pk_min"],
+        pg_pk_min=pg_m["pk_min"],
+        d1_pk_max=d1_m["pk_max"],
+        pg_pk_max=pg_m["pk_max"],
+        rows_read=rows_read,
         run_id=run_id,
         run_date=run_date,
-        table_name=spec.name,
-        level="L0",
-        status=layer_status,
-        diff_count=diff_count,
-        metrics=l0_metrics,
-        needs_table_reconcile=(diff_count > 0),
-        rows_read=rows_read,
+        daily_window_days=daily_window_days,
+        clock_tolerance_seconds=clock_tolerance_seconds,
+        reused_from_l1=False,
     )
 
 
@@ -2165,45 +2209,26 @@ def _query_l1_side(
     return {"row_count": total_rows, "pk_distinct": pk_distinct, "columns": col_stats}, rows_read
 
 
-def run_table_l1(
+def _can_derive_l0_from_l1(spec: TableParitySpec) -> bool:
+    """True when L1 already computes exact COUNT(*) plus MIN/MAX for every PK column (CR r7 F2)."""
+    col_map = spec.column_map
+    return all(
+        pk in col_map and col_map[pk].pg_type not in {"BYTEA", "BOOLEAN", "JSONB", "DOUBLE PRECISION"}
+        for pk in spec.pk_columns
+    )
+
+
+def _build_l1_layer_result(
     spec: TableParitySpec,
     *,
-    d1_reader: GuardedD1Reader,
-    pg_conn: Any,
+    d1_m: Mapping[str, Any],
+    pg_m: Mapping[str, Any],
+    rows_read: int,
     run_id: str,
     run_date: str,
-    now_utc: datetime,
-    learning_schema: str = "learning",
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
-    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
 ) -> LayerResult:
-    """L1 (A7 distribution): per-column count/sum/min/max/NULL/NaN/Inf + PK distinct count."""
-    allow_scan = spec.is_small_table(small_table_threshold)
-    d1_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
-    )
-    pg_branches = _resolve_window_branches(
-        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
-    )
-    if d1_branches is None or pg_branches is None:
-        return LayerResult(
-            run_id=run_id,
-            run_date=run_date,
-            table_name=spec.name,
-            level="L1",
-            status="skipped",
-            diff_count=0,
-            metrics={"reason": "no_indexed_window"},
-        )
-
-    d1_m, rows_read = _query_l1_side(
-        spec, d1_branches, dialect="sqlite", d1_reader=d1_reader, allow_scan=allow_scan
-    )
-    pg_m, _ = _query_l1_side(
-        spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
-    )
-
     diffs: list[dict[str, Any]] = []
     if d1_m["pk_distinct"] != pg_m["pk_distinct"]:
         diffs.append(
@@ -2283,6 +2308,320 @@ def run_table_l1(
         needs_table_reconcile=(diff_count > 0),
         rows_read=rows_read,
     )
+
+
+def run_table_l0_and_l1(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    now_utc: datetime,
+    learning_schema: str = "learning",
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> tuple[LayerResult, LayerResult]:
+    """Run L1 once and reuse its exact `__row_count` + PK MIN/MAX for L0 (CR r7 F2).
+
+    Eliminates the duplicate L0 window scan (saving ~319k rows_read on 12/18 and ~267k on 12/19
+    without shrinking any 28-day window or raising the 1,000,000 daily cap). Falls back to
+    standalone `run_table_l0` only if a table has a non-orderable PK type.
+    """
+    allow_scan = spec.is_small_table(small_table_threshold)
+    d1_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+    )
+    pg_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+    )
+    if d1_branches is None or pg_branches is None:
+        l0_skip = LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L0",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+        l1_skip = LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L1",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+        return l0_skip, l1_skip
+
+    d1_m, rows_read = _query_l1_side(
+        spec, d1_branches, dialect="sqlite", d1_reader=d1_reader, allow_scan=allow_scan
+    )
+    pg_m, _ = _query_l1_side(
+        spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
+    )
+    l1_res = _build_l1_layer_result(
+        spec,
+        d1_m=d1_m,
+        pg_m=pg_m,
+        rows_read=rows_read,
+        run_id=run_id,
+        run_date=run_date,
+        daily_window_days=daily_window_days,
+        clock_tolerance_seconds=clock_tolerance_seconds,
+    )
+    if _can_derive_l0_from_l1(spec):
+        d1_pk_min = {pk: d1_m["columns"][pk]["min"] for pk in spec.pk_columns}
+        pg_pk_min = {pk: pg_m["columns"][pk]["min"] for pk in spec.pk_columns}
+        d1_pk_max = {pk: d1_m["columns"][pk]["max"] for pk in spec.pk_columns}
+        pg_pk_max = {pk: pg_m["columns"][pk]["max"] for pk in spec.pk_columns}
+        l0_res = _build_l0_layer_result(
+            spec,
+            d1_row_count=int(d1_m["row_count"]),
+            pg_row_count=int(pg_m["row_count"]),
+            d1_pk_min=d1_pk_min,
+            pg_pk_min=pg_pk_min,
+            d1_pk_max=d1_pk_max,
+            pg_pk_max=pg_pk_max,
+            rows_read=0,
+            run_id=run_id,
+            run_date=run_date,
+            daily_window_days=daily_window_days,
+            clock_tolerance_seconds=clock_tolerance_seconds,
+            reused_from_l1=True,
+        )
+    else:
+        l0_res = run_table_l0(
+            spec,
+            d1_reader=d1_reader,
+            pg_conn=pg_conn,
+            run_id=run_id,
+            run_date=run_date,
+            now_utc=now_utc,
+            learning_schema=learning_schema,
+            daily_window_days=daily_window_days,
+            small_table_threshold=small_table_threshold,
+            clock_tolerance_seconds=clock_tolerance_seconds,
+        )
+    return l0_res, l1_res
+
+
+def run_table_l1(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_id: str,
+    run_date: str,
+    now_utc: datetime,
+    learning_schema: str = "learning",
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> LayerResult:
+    """L1 (A7 distribution): per-column count/sum/min/max/NULL/NaN/Inf + PK distinct count."""
+    allow_scan = spec.is_small_table(small_table_threshold)
+    d1_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="sqlite"
+    )
+    pg_branches = _resolve_window_branches(
+        spec, run_date=run_date, now_utc=now_utc, daily_window_days=daily_window_days, dialect="pg"
+    )
+    if d1_branches is None or pg_branches is None:
+        return LayerResult(
+            run_id=run_id,
+            run_date=run_date,
+            table_name=spec.name,
+            level="L1",
+            status="skipped",
+            diff_count=0,
+            metrics={"reason": "no_indexed_window"},
+        )
+
+    d1_m, rows_read = _query_l1_side(
+        spec, d1_branches, dialect="sqlite", d1_reader=d1_reader, allow_scan=allow_scan
+    )
+    pg_m, _ = _query_l1_side(
+        spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
+    )
+    return _build_l1_layer_result(
+        spec,
+        d1_m=d1_m,
+        pg_m=pg_m,
+        rows_read=rows_read,
+        run_id=run_id,
+        run_date=run_date,
+        daily_window_days=daily_window_days,
+        clock_tolerance_seconds=clock_tolerance_seconds,
+    )
+
+
+def _format_probe_date_value(val: Any) -> str:
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
+    return str(val).strip()
+
+
+def _probe_whole_table_max_date(
+    spec: TableParitySpec,
+    *,
+    dialect: str,
+    d1_reader: GuardedD1Reader | None = None,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+    allow_scan: bool = False,
+) -> Any:
+    """Run an indexed `SELECT MAX(<window_col>)` whole-table probe (0 SCAN on large tables, ~1 row read)."""
+    win = spec.window
+    assert win is not None and win.column is not None
+    tbl = _q(spec.name) if dialect == "sqlite" else _pg_table_ref(learning_schema, spec.name)
+    col = _q(win.column)
+    ph = "?" if dialect == "sqlite" else "%s"
+
+    queries: list[tuple[str, tuple[Any, ...]]]
+    if win.mode in {"date_lookback", "timestamp_lookback"}:
+        queries = [(f"SELECT MAX({col}) AS __max_v FROM {tbl}", ())]
+    elif win.mode == "date_lookback_dual_partial_index":
+        pcol = _q(win.partial_null_column or "counterfactual_reward")
+        queries = [
+            (f"SELECT MAX({col}) AS __max_v FROM {tbl} WHERE {pcol} IS NULL", ()),
+            (f"SELECT MAX({col}) AS __max_v FROM {tbl} WHERE {pcol} IS NOT NULL", ()),
+        ]
+    elif win.mode == "horizon_date_lookback":
+        horizons = tuple(win.horizon_values or DEFAULT_HORIZON_VALUES)
+        queries = [(f'SELECT MAX({col}) AS __max_v FROM {tbl} WHERE "horizon_days" = {ph}', (h,)) for h in horizons]
+    else:
+        return None
+
+    best: Any = None
+    for sql, params in queries:
+        if dialect == "sqlite":
+            assert d1_reader is not None
+            res = _d1_query(
+                d1_reader,
+                sql,
+                params,
+                allow_scan=allow_scan,
+                table_name=spec.name,
+            )
+            row = res.rows[0] if res.rows else {}
+        else:
+            rows = _pg_query_dicts(pg_conn, sql, params)
+            row = rows[0] if rows else {}
+        best = _merge_max(best, row.get("__max_v"))
+    return best
+
+
+def _probe_data_proven_vacuous_reason(
+    spec: TableParitySpec,
+    *,
+    d1_reader: GuardedD1Reader,
+    pg_conn: Any,
+    run_date: str,
+    now_utc: datetime,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    small_table_threshold: int = DEFAULT_SMALL_TABLE_ROW_THRESHOLD,
+    learning_schema: str = "learning",
+    clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+) -> str | None:
+    """Prove whether a vacuous daily table is legitimately empty using live D1 & PG data (CR r7 F1).
+
+    Invariants:
+      - The 8 late-maturing 28-day tables (`DEFAULT_LATE_MATURING_TABLES`) are NEVER eligible
+        for data-proven exemption — if empty in their 28-day window, they ALWAYS block acceptance.
+      - For `full_small_table`, L1 already scanned the entire table on both sides with 0/0 rows ->
+        `"table_empty"` (0 extra queries).
+      - For date/timestamp windowed tables, probes indexed `MAX(<window_col>)` on BOTH D1 & PG:
+          * Both `None` -> `"table_empty"`.
+          * Both non-None, matching, and strictly earlier than window cutoff ->
+            `"no_new_rows_since:<YYYY-MM-DD>"`.
+          * Any mismatch (D1 vs PG last date differs, one empty / one non-empty, date inside/after
+            window, or non-fatal probe error) -> `None` (stays unexpected vacuous & blocks acceptance).
+    """
+    if spec.name in DEFAULT_LATE_MATURING_TABLES:
+        return None
+    win = spec.window
+    if win is None:
+        return None
+    if win.mode == "full_small_table":
+        return "table_empty"
+    if win.mode not in {
+        "date_lookback",
+        "timestamp_lookback",
+        "date_lookback_dual_partial_index",
+        "horizon_date_lookback",
+    } or win.column is None:
+        return None
+
+    allow_scan = spec.is_small_table(small_table_threshold)
+    try:
+        d1_max = _probe_whole_table_max_date(
+            spec,
+            dialect="sqlite",
+            d1_reader=d1_reader,
+            learning_schema=learning_schema,
+            allow_scan=allow_scan,
+        )
+        pg_max = _probe_whole_table_max_date(
+            spec, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
+        )
+    except (
+        ExplainGateError,
+        RowsReadCircuitBreakerError,
+        D1RateLimit429Error,
+        D1OverloadStopError,
+        RowsReadUnavailableError,
+    ):
+        raise
+    except Exception:
+        if hasattr(pg_conn, "rollback"):
+            try:
+                pg_conn.rollback()
+            except Exception:
+                pass
+        return None
+
+    if d1_max is None and pg_max is None:
+        return "table_empty"
+    if d1_max is None or pg_max is None:
+        return None
+
+    lookback = effective_daily_window_days(spec, daily_window_days)
+    if win.mode == "timestamp_lookback":
+        cutoff_dt = now_utc - timedelta(days=lookback)
+        d1_dt = parse_utc_timestamp(d1_max)
+        pg_dt = parse_utc_timestamp(pg_max)
+        if d1_dt is not None and pg_dt is not None:
+            is_clock = win.column in spec.effective_clock_columns
+            if is_clock:
+                same = abs((d1_dt - pg_dt).total_seconds()) <= float(clock_tolerance_seconds)
+            else:
+                same = d1_dt == pg_dt
+            if same and d1_dt < cutoff_dt and pg_dt < cutoff_dt:
+                return f"no_new_rows_since:{d1_dt.date().isoformat()}"
+            return None
+        d1_s = str(d1_max).strip()
+        pg_s = str(pg_max).strip()
+        cutoff_s = format_utc_ts(cutoff_dt)
+        if d1_s == pg_s and d1_s < cutoff_s and len(d1_s) >= 10 and _DATE_RE.fullmatch(d1_s[:10]):
+            return f"no_new_rows_since:{d1_s[:10]}"
+        return None
+
+    cutoff_date = (date.fromisoformat(run_date) - timedelta(days=lookback)).isoformat()
+    d1_s = _format_probe_date_value(d1_max)
+    pg_s = _format_probe_date_value(pg_max)
+    if d1_s != pg_s:
+        return None
+    if len(d1_s) < 10 or not _DATE_RE.fullmatch(d1_s[:10]):
+        return None
+    if d1_s[:10] >= cutoff_date:
+        return None
+    return f"no_new_rows_since:{d1_s[:10]}"
 
 
 # ── L2: Bounded-window deterministic PK hash-mod sampling (<=200 rows) ───────
@@ -2381,12 +2720,13 @@ def _fetch_rows_by_pks(
             params = tuple(pk[0] for pk in batch)
             if dialect == "sqlite":
                 assert d1_reader is not None
-                # Primary-key IN lookup always uses the PK index (0 SCAN) and hits EXPLAIN template cache!
+                # Primary-key IN lookup uses PK index on large tables (allow_scan=False) and respects
+                # verified small-table allow_scan when SQLite ANALYZE picks a 1-page scan on tiny tables.
                 res = _d1_query(
                     d1_reader,
                     sql,
                     params,
-                    allow_scan=False,
+                    allow_scan=allow_scan,
                     table_name=spec.name,
                 )
                 rows_read += res.rows_read
@@ -2412,7 +2752,7 @@ def _fetch_rows_by_pks(
                     d1_reader,
                     sql,
                     params,
-                    allow_scan=False,
+                    allow_scan=allow_scan,
                     table_name=spec.name,
                 )
                 rows_read += res.rows_read
@@ -3102,75 +3442,24 @@ def run_parity(
             table_skip_reason: str | None = None
             table_expected_empty_reason = expected_empty_map.get(spec.name) or spec.expected_empty_reason
 
+            layer_results: list[LayerResult] = []
             if norm_mode == "daily":
-                layer_runners: tuple[tuple[str, Callable[[], LayerResult]], ...] = (
-                    (
-                        "L0",
-                        lambda s=spec: run_table_l0(
-                            s,
-                            d1_reader=guarded_d1,
-                            pg_conn=pg_conn,
-                            run_id=eff_run_id,
-                            run_date=eff_run_date,
-                            now_utc=now,
-                            learning_schema=learning_schema,
-                            daily_window_days=daily_window_days,
-                            small_table_threshold=small_table_threshold,
-                            clock_tolerance_seconds=clock_tolerance_seconds,
-                        ),
-                    ),
-                    (
-                        "L1",
-                        lambda s=spec: run_table_l1(
-                            s,
-                            d1_reader=guarded_d1,
-                            pg_conn=pg_conn,
-                            run_id=eff_run_id,
-                            run_date=eff_run_date,
-                            now_utc=now,
-                            learning_schema=learning_schema,
-                            daily_window_days=daily_window_days,
-                            small_table_threshold=small_table_threshold,
-                            clock_tolerance_seconds=clock_tolerance_seconds,
-                        ),
-                    ),
-                    (
-                        "L2",
-                        lambda s=spec: run_table_l2(
-                            s,
-                            d1_reader=guarded_d1,
-                            pg_conn=pg_conn,
-                            run_id=eff_run_id,
-                            run_date=eff_run_date,
-                            now_utc=now,
-                            learning_schema=learning_schema,
-                            daily_window_days=daily_window_days,
-                            small_table_threshold=small_table_threshold,
-                            sample_size=sample_size,
-                            clock_tolerance_seconds=clock_tolerance_seconds,
-                        ),
-                    ),
-                )
-            else:
-                layer_runners = (
-                    (
-                        "weekly",
-                        lambda s=spec: run_table_weekly(
-                            s,
-                            d1_reader=guarded_d1,
-                            pg_conn=pg_conn,
-                            run_id=eff_run_id,
-                            run_date=eff_run_date,
-                            learning_schema=learning_schema,
-                            weekly_checksum_max_rows=weekly_checksum_max_rows,
-                            clock_tolerance_seconds=clock_tolerance_seconds,
-                        ),
-                    ),
-                )
-
-            for level_name, runner in layer_runners:
+                # CR r7 F2: Execute L1 once and reuse its `__row_count` + PK MIN/MAX for L0
+                # (eliminates duplicate L0 window scan without shrinking 28d windows or raising 1M cap).
                 try:
-                    lres = runner()
+                    l0_res, l1_res = run_table_l0_and_l1(
+                        spec,
+                        d1_reader=guarded_d1,
+                        pg_conn=pg_conn,
+                        run_id=eff_run_id,
+                        run_date=eff_run_date,
+                        now_utc=now,
+                        learning_schema=learning_schema,
+                        daily_window_days=daily_window_days,
+                        small_table_threshold=small_table_threshold,
+                        clock_tolerance_seconds=clock_tolerance_seconds,
+                    )
+                    layer_results.extend((l0_res, l1_res))
                 except (
                     ExplainGateError,
                     RowsReadCircuitBreakerError,
@@ -3188,21 +3477,23 @@ def run_parity(
                         except Exception:
                             pass
                     err_cls = exc.error_class
-                    lres = LayerResult(
-                        run_id=eff_run_id,
-                        run_date=eff_run_date,
-                        table_name=spec.name,
-                        level=level_name,
-                        status="error",
-                        diff_count=0,
-                        metrics={"error_class": err_cls},
-                        error_class=err_cls,
-                    )
+                    for err_lvl in ("L0", "L1"):
+                        layer_results.append(
+                            LayerResult(
+                                run_id=eff_run_id,
+                                run_date=eff_run_date,
+                                table_name=spec.name,
+                                level=err_lvl,
+                                status="error",
+                                diff_count=0,
+                                metrics={"error_class": err_cls},
+                                error_class=err_cls,
+                            )
+                        )
                     logger.error(
-                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=%s error_class=%s",
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=L1 error_class=%s",
                         eff_run_id,
                         spec.name,
-                        lres.level,
                         err_cls,
                     )
                 except Exception as exc:
@@ -3212,23 +3503,197 @@ def run_parity(
                         except Exception:
                             pass
                     err_cls = _safe_error_class(exc)
-                    lres = LayerResult(
-                        run_id=eff_run_id,
-                        run_date=eff_run_date,
-                        table_name=spec.name,
-                        level=level_name,
-                        status="error",
-                        diff_count=0,
-                        metrics={"error_class": err_cls},
-                        error_class=err_cls,
-                    )
+                    for err_lvl in ("L0", "L1"):
+                        layer_results.append(
+                            LayerResult(
+                                run_id=eff_run_id,
+                                run_date=eff_run_date,
+                                table_name=spec.name,
+                                level=err_lvl,
+                                status="error",
+                                diff_count=0,
+                                metrics={"error_class": err_cls},
+                                error_class=err_cls,
+                            )
+                        )
                     logger.error(
-                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=%s error_class=%s",
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=L1 error_class=%s",
                         eff_run_id,
                         spec.name,
-                        lres.level,
                         err_cls,
                     )
+
+                # CR r7 F1: Data-proven vacuous empty classification (no hand-written allowlist).
+                # 8 late-maturing 28d tables are NEVER exempted; all other vacuous tables probe
+                # indexed whole-table MAX(<window_col>) on both D1 and PG (~1 row read, 0 SCAN).
+                if (
+                    len(layer_results) == 2
+                    and layer_results[1].status == "vacuous"
+                    and table_expected_empty_reason is None
+                ):
+                    table_expected_empty_reason = _probe_data_proven_vacuous_reason(
+                        spec,
+                        d1_reader=guarded_d1,
+                        pg_conn=pg_conn,
+                        run_date=eff_run_date,
+                        now_utc=now,
+                        daily_window_days=daily_window_days,
+                        small_table_threshold=small_table_threshold,
+                        learning_schema=learning_schema,
+                        clock_tolerance_seconds=clock_tolerance_seconds,
+                    )
+
+                # Execute L2
+                try:
+                    l2_res = run_table_l2(
+                        spec,
+                        d1_reader=guarded_d1,
+                        pg_conn=pg_conn,
+                        run_id=eff_run_id,
+                        run_date=eff_run_date,
+                        now_utc=now,
+                        learning_schema=learning_schema,
+                        daily_window_days=daily_window_days,
+                        small_table_threshold=small_table_threshold,
+                        sample_size=sample_size,
+                        clock_tolerance_seconds=clock_tolerance_seconds,
+                    )
+                    layer_results.append(l2_res)
+                except (
+                    ExplainGateError,
+                    RowsReadCircuitBreakerError,
+                    D1RateLimit429Error,
+                    D1OverloadStopError,
+                    RowsReadUnavailableError,
+                ):
+                    raise
+                except CatchupError as exc:
+                    if exc.error_class == "rows_read_unavailable":
+                        raise RowsReadUnavailableError("rows_read_unavailable") from None
+                    if hasattr(pg_conn, "rollback"):
+                        try:
+                            pg_conn.rollback()
+                        except Exception:
+                            pass
+                    err_cls = exc.error_class
+                    layer_results.append(
+                        LayerResult(
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            table_name=spec.name,
+                            level="L2",
+                            status="error",
+                            diff_count=0,
+                            metrics={"error_class": err_cls},
+                            error_class=err_cls,
+                        )
+                    )
+                    logger.error(
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=L2 error_class=%s",
+                        eff_run_id,
+                        spec.name,
+                        err_cls,
+                    )
+                except Exception as exc:
+                    if hasattr(pg_conn, "rollback"):
+                        try:
+                            pg_conn.rollback()
+                        except Exception:
+                            pass
+                    err_cls = _safe_error_class(exc)
+                    layer_results.append(
+                        LayerResult(
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            table_name=spec.name,
+                            level="L2",
+                            status="error",
+                            diff_count=0,
+                            metrics={"error_class": err_cls},
+                            error_class=err_cls,
+                        )
+                    )
+                    logger.error(
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=L2 error_class=%s",
+                        eff_run_id,
+                        spec.name,
+                        err_cls,
+                    )
+            else:
+                try:
+                    w_res = run_table_weekly(
+                        spec,
+                        d1_reader=guarded_d1,
+                        pg_conn=pg_conn,
+                        run_id=eff_run_id,
+                        run_date=eff_run_date,
+                        learning_schema=learning_schema,
+                        weekly_checksum_max_rows=weekly_checksum_max_rows,
+                        clock_tolerance_seconds=clock_tolerance_seconds,
+                    )
+                    layer_results.append(w_res)
+                except (
+                    ExplainGateError,
+                    RowsReadCircuitBreakerError,
+                    D1RateLimit429Error,
+                    D1OverloadStopError,
+                    RowsReadUnavailableError,
+                ):
+                    raise
+                except CatchupError as exc:
+                    if exc.error_class == "rows_read_unavailable":
+                        raise RowsReadUnavailableError("rows_read_unavailable") from None
+                    if hasattr(pg_conn, "rollback"):
+                        try:
+                            pg_conn.rollback()
+                        except Exception:
+                            pass
+                    err_cls = exc.error_class
+                    layer_results.append(
+                        LayerResult(
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            table_name=spec.name,
+                            level="weekly",
+                            status="error",
+                            diff_count=0,
+                            metrics={"error_class": err_cls},
+                            error_class=err_cls,
+                        )
+                    )
+                    logger.error(
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=weekly error_class=%s",
+                        eff_run_id,
+                        spec.name,
+                        err_cls,
+                    )
+                except Exception as exc:
+                    if hasattr(pg_conn, "rollback"):
+                        try:
+                            pg_conn.rollback()
+                        except Exception:
+                            pass
+                    err_cls = _safe_error_class(exc)
+                    layer_results.append(
+                        LayerResult(
+                            run_id=eff_run_id,
+                            run_date=eff_run_date,
+                            table_name=spec.name,
+                            level="weekly",
+                            status="error",
+                            diff_count=0,
+                            metrics={"error_class": err_cls},
+                            error_class=err_cls,
+                        )
+                    )
+                    logger.error(
+                        "[pg_mirror.parity] table_layer_error run_id=%s table=%s level=weekly error_class=%s",
+                        eff_run_id,
+                        spec.name,
+                        err_cls,
+                    )
+
+            for lres in layer_results:
 
                 if lres.status == "vacuous":
                     lres.metrics["vacuous"] = True

@@ -30,6 +30,7 @@ export const PG_MIRROR_PARITY_WEEKLY_FRESHNESS_MS = (7 * 24 + 6) * 3600 * 1000 /
 export const PG_MIRROR_PARITY_MAX_DIFF_TABLES = 20
 
 const SAFE_ERROR_CLASS_RE = /^[a-z0-9_]{1,64}$/
+const SAFE_REASON_KEY_RE = /^[a-z0-9_:-]{1,64}$/
 const SAFE_TABLE_NAME_RE = /^[a-z0-9_]{1,64}$/
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
@@ -275,9 +276,9 @@ export function sanitizeReasonCounts(raw: unknown): Record<string, number> {
   const out: Record<string, number> = {}
   let added = 0
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (added >= 20) break
+    if (added >= 50) break
     const key = k.trim().toLowerCase()
-    if (!SAFE_ERROR_CLASS_RE.test(key)) continue
+    if (!SAFE_REASON_KEY_RE.test(key)) continue
     const count = safeNonNegativeInt(v, 0)
     if (count > 0) {
       out[key] = count

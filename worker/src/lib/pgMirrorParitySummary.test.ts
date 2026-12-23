@@ -1178,3 +1178,131 @@ test('CR r6 F1: vacuous daily outcome never reports ok/acceptance=true across se
   assert.equal(okSummary.summary?.tables_vacuous, 1)
   assert.deepEqual(okSummary.summary?.expected_empty_tables, ['unwritten_tbl'])
 })
+
+test('CR r7 F1 + S2: preserves no_new_rows_since:<date> reason keys and aborts terminally after 12 consecutive zero-progress HTTP 429s', async () => {
+  // 1) F1 reason keys with `:` and `-` (`no_new_rows_since:2026-12-10`) survive build + parse cleanly
+  const kvReasons = new MemoryKv()
+  const envReasons = makeWorkerEnv(kvReasons)
+  const fetchReasons: typeof fetch = async () => new Response(JSON.stringify({
+    status: 'ok',
+    complete: true,
+    next_cursor: null,
+    tables_checked: 91,
+    tables_vacuous: 47,
+    vacuous_tables: ['strategy_marginal_edge_dates_v4', 'ga_optimizer_shadow_runs_v1'],
+    unexpected_vacuous_tables: [],
+    expected_empty_tables: ['strategy_marginal_edge_dates_v4', 'ga_optimizer_shadow_runs_v1'],
+    vacuous_reason_counts: {
+      table_empty: 29,
+      unwritten_table: 7,
+      'no_new_rows_since:2026-12-10': 2,
+      'no_new_rows_since:2026-12-07': 1,
+    },
+    tables_skipped: 7,
+    diff_count: 0,
+    rows_read: 839_547,
+    acceptance: true,
+  }), { status: 200 })
+
+  const r1 = await runPgMirrorParityTask(envReasons, {
+    mode: 'daily',
+    runDate: '2026-12-18',
+    nowSeconds: TEST_TS,
+    fetchImpl: fetchReasons,
+  })
+  assert.match(r1, /status=complete.*acceptance=true/)
+  const sumReasons = await readPgMirrorParitySummary(kvReasons as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 10) * 1000,
+  })
+  assert.equal(sumReasons.state, 'ok')
+  assert.equal(sumReasons.summary?.acceptance, true)
+  assert.deepEqual(sumReasons.summary?.vacuous_reason_counts, {
+    table_empty: 29,
+    unwritten_table: 7,
+    'no_new_rows_since:2026-12-10': 2,
+    'no_new_rows_since:2026-12-07': 1,
+  })
+
+  // 2) S2: 11 consecutive zero-progress HTTP 429s schedule 300s backoff; 12th aborts terminally & writes error summary!
+  const kv429 = new MemoryKv()
+  const enqueued429: Array<{ msg: any; opts: any }> = []
+  const env429 = makeWorkerEnv(kv429, enqueued429)
+  let calls = 0
+  const fetchStuck429: typeof fetch = async () => {
+    calls += 1
+    return new Response(JSON.stringify({
+      status: 'rate_limited',
+      error_class: 'd1_http_429_rate_limited',
+      retry_after_sec: 300,
+      complete: false,
+      next_cursor: 'stuck_table',
+      tables_checked: 0,
+      tables_skipped: 0,
+      diff_count: 0,
+      rows_read: 0,
+    }), { status: 200 })
+  }
+
+  // Call 1 advances from null -> 'stuck_table' (madeProgress=true -> consecutive_429=0),
+  // then calls 2..12 have startCursor='stuck_table' and next_cursor='stuck_table' (11 zero-progress 429s -> backoff),
+  // and call 13 is the 12th consecutive zero-progress 429 -> MUST throw PgMirrorParityTerminalError!
+  const firstRes = await runPgMirrorParityTask(env429, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    nowSeconds: TEST_TS,
+    fetchImpl: fetchStuck429,
+  })
+  assert.match(firstRes, /status=partial.*delay_sec=300/)
+  assert.equal(enqueued429.length, 1)
+
+  for (let i = 1; i <= 11; i += 1) {
+    const res = await runPgMirrorParityTask(env429, {
+      mode: 'daily',
+      runDate: '2026-12-26',
+      cursor: 'stuck_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + i * 300,
+      fetchImpl: fetchStuck429,
+    })
+    assert.match(res, /status=partial.*delay_sec=300/)
+  }
+  assert.equal(enqueued429.length, 12)
+  assert.equal(kv429.putCounts.get(PG_MIRROR_PARITY_SUMMARY_DAILY_KEY) ?? 0, 0)
+
+  // 12th zero-progress 429 -> terminal abort, 0 new continuations, error KV summary written!
+  await assert.rejects(
+    () => runPgMirrorParityTask(env429, {
+      mode: 'daily',
+      runDate: '2026-12-26',
+      cursor: 'stuck_table',
+      segmentIndex: 2,
+      fromContinuation: true,
+      nowSeconds: TEST_TS + 12 * 300,
+      fetchImpl: fetchStuck429,
+    }),
+    /status=error.*error_class=d1_http_429_consecutive_limit_exceeded.*consecutive_429=12/,
+  )
+  assert.equal(enqueued429.length, 12)
+
+  const sum429 = await readPgMirrorParitySummary(kv429 as unknown as KVNamespace, 'daily', {
+    nowMs: (TEST_TS + 12 * 300 + 10) * 1000,
+  })
+  assert.equal(sum429.state, 'error')
+  assert.equal(sum429.summary?.error_class, 'd1_http_429_consecutive_limit_exceeded')
+  assert.equal(sum429.summary?.acceptance, false)
+
+  // Duplicate delivery after terminal 429 limit MUST no-op cleanly without extra controller call!
+  const callsBeforeDup = calls
+  const dupRes = await runPgMirrorParityTask(env429, {
+    mode: 'daily',
+    runDate: '2026-12-26',
+    cursor: 'stuck_table',
+    segmentIndex: 2,
+    fromContinuation: true,
+    nowSeconds: TEST_TS + 13 * 300,
+    fetchImpl: fetchStuck429,
+  })
+  assert.match(dupRes, /status=error.*noop=1.*error_class=d1_http_429_consecutive_limit_exceeded/)
+  assert.equal(calls, callsBeforeDup)
+})

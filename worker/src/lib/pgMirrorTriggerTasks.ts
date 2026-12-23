@@ -56,6 +56,7 @@ export const PG_MIRROR_PARITY_DEFAULT_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_MAX_TIME_BUDGET_SEC = 240
 export const PG_MIRROR_PARITY_FETCH_BUFFER_SEC = 20
 export const PG_MIRROR_PARITY_HTTP_429_DELAY_SECONDS = 300 // SPEC §15-7: wait 5m on HTTP 429 rate-limit
+export const PG_MIRROR_PARITY_MAX_CONSECUTIVE_429_NO_PROGRESS = 12 // CR r7 S2: abort & alert after 12 zero-progress 429s
 // SPEC §14-8 & §14-9: daily parity cap = 1,000,000; weekly parity cap = 10,000,000.
 export const PG_MIRROR_PARITY_MAX_ROWS_READ_TOTAL = 1_000_000
 export const PG_MIRROR_PARITY_DAILY_MAX_ROWS_READ_TOTAL = 1_000_000
@@ -155,6 +156,7 @@ export interface PgMirrorParityKvState {
   reload_pending?: PgMirrorReloadPendingSummary | null
   had_error?: boolean
   first_error_class?: string | null
+  consecutive_429_no_progress?: number
   acceptance?: boolean
   error_class: string | null
   updated_at: string
@@ -722,6 +724,7 @@ async function readParityKvState(
     first_error_class: typeof obj.first_error_class === 'string'
       ? safeToken(obj.first_error_class, SAFE_ERROR_CLASS_RE, 'error')
       : null,
+    consecutive_429_no_progress: safeNonNegativeInt(obj.consecutive_429_no_progress),
     acceptance: typeof obj.acceptance === 'boolean' ? obj.acceptance : undefined,
     error_class: typeof obj.error_class === 'string' ? safeToken(obj.error_class, SAFE_ERROR_CLASS_RE, 'error') : null,
     updated_at: typeof obj.updated_at === 'string' ? obj.updated_at : '',
@@ -948,6 +951,7 @@ export async function runPgMirrorParityTask(
   const priorCompletedCursors = existing?.completed_cursors ?? []
   const priorHadError = existing?.had_error === true
   const priorFirstErrorClass = existing?.first_error_class ?? null
+  const consecutive429SoFar = existing?.consecutive_429_no_progress ?? 0
 
   // CR r4 F4: If the previous attempt completed this segment and persisted `continuation_dispatch_failed`,
   // retry ONLY the continuation enqueue for `existing.cursor` without re-calling controller or double-counting!
@@ -1024,6 +1028,7 @@ export async function runPgMirrorParityTask(
       || existing.status === 'diff'
       || existing.status === 'budget_exhausted'
       || (existing.status === 'error' && existing.cursor === null)
+      || (existing.status === 'error' && existing.error_class === 'd1_http_429_consecutive_limit_exceeded')
     const isStoppedNoop = existing.status === 'stopped'
       && (!options.resumeStopped || options.fromContinuation === true || options.cursor !== undefined)
     const isCursorAlreadyRecorded = priorCompletedCursors.includes(cursorToken)
@@ -1345,6 +1350,91 @@ export async function runPgMirrorParityTask(
     const updatedSegments = madeProgress ? nextSegments : segmentsCompleted
     const updatedCompletedCursors = madeProgress ? nextCompletedCursors : priorCompletedCursors
     const targetSegmentIndex = updatedSegments + 1
+    const consecutive429 = madeProgress ? 0 : consecutive429SoFar + 1
+
+    // CR r7 S2: Cap consecutive HTTP 429s with zero cursor progress at 12 (abort & alert instead of looping forever).
+    if (consecutive429 >= PG_MIRROR_PARITY_MAX_CONSECUTIVE_429_NO_PROGRESS) {
+      const limitErrClass = 'd1_http_429_consecutive_limit_exceeded'
+      await writeParityKvState(env.KV, kvKey, {
+        schema_version: 'pg_mirror_parity_state_v1',
+        mode,
+        run_date: runDate,
+        run_id: runId,
+        status: 'error',
+        cursor: resumeCursor,
+        segments_completed: updatedSegments,
+        completed_cursors: updatedCompletedCursors,
+        rows_read_total: rowsReadTotal,
+        tables_checked_total: tablesCheckedTotal,
+        tables_vacuous_total: tablesVacuousTotal,
+        tables_skipped_total: tablesSkippedTotal,
+        tables_with_diff_total: tablesWithDiffTotal,
+        diff_count_total: diffCountTotal,
+        reconcile_enqueued_total: reconcileEnqueuedTotal,
+        diff_tables: mergedDiffTables.items,
+        diff_tables_truncated: mergedDiffTables.truncated,
+        vacuous_tables: mergedVacuousTables.items,
+        vacuous_tables_truncated: mergedVacuousTables.truncated,
+        unexpected_vacuous_tables: mergedUnexpectedVacuousTables.items,
+        unexpected_vacuous_tables_truncated: mergedUnexpectedVacuousTables.truncated,
+        expected_empty_tables: mergedExpectedEmptyTables.items,
+        expected_empty_tables_truncated: mergedExpectedEmptyTables.truncated,
+        vacuous_reason_counts: mergedVacuousReasons,
+        skipped_tables: mergedSkippedTables.items,
+        skipped_tables_truncated: mergedSkippedTables.truncated,
+        skipped_reason_counts: mergedSkippedReasons,
+        missing_tables: mergedMissingTables.items,
+        missing_tables_truncated: mergedMissingTables.truncated,
+        weekly_diff_direction: mergedWeeklyDir,
+        reload_pending: mergedReloadPending,
+        had_error: true,
+        first_error_class: priorFirstErrorClass ?? limitErrClass,
+        consecutive_429_no_progress: consecutive429,
+        acceptance: false,
+        error_class: limitErrClass,
+        updated_at: nowIso,
+      })
+      await writePgMirrorParitySummary(env.KV, {
+        mode,
+        run_id: runId,
+        run_date: runDate,
+        finished_at: finishedAtIso,
+        nowMs,
+        status: 'error',
+        error_class: limitErrClass,
+        tables_checked: tablesCheckedTotal,
+        tables_vacuous: tablesVacuousTotal,
+        tables_skipped: tablesSkippedTotal,
+        tables_with_diff: tablesWithDiffTotal,
+        diff_count: diffCountTotal,
+        reconcile_enqueued: reconcileEnqueuedTotal,
+        rows_read: rowsReadTotal,
+        diff_tables: mergedDiffTables.items,
+        diff_tables_truncated: mergedDiffTables.truncated,
+        vacuous_tables: mergedVacuousTables.items,
+        vacuous_tables_truncated: mergedVacuousTables.truncated,
+        unexpected_vacuous_tables: mergedUnexpectedVacuousTables.items,
+        unexpected_vacuous_tables_truncated: mergedUnexpectedVacuousTables.truncated,
+        expected_empty_tables: mergedExpectedEmptyTables.items,
+        expected_empty_tables_truncated: mergedExpectedEmptyTables.truncated,
+        vacuous_reason_counts: mergedVacuousReasons,
+        skipped_tables: mergedSkippedTables.items,
+        skipped_tables_truncated: mergedSkippedTables.truncated,
+        skipped_reason_counts: mergedSkippedReasons,
+        missing_tables: mergedMissingTables.items,
+        missing_tables_truncated: mergedMissingTables.truncated,
+        weekly_diff_direction: mergedWeeklyDir,
+        reload_pending: mergedReloadPending,
+        acceptance: false,
+      })
+      throw new PgMirrorParityTerminalError(
+        `failed: ${PG_MIRROR_PARITY_TASK} mode=${mode} run_date=${runDate} trigger_id=${triggerId} `
+        + `status=error error_class=${limitErrClass} consecutive_429=${consecutive429} `
+        + `segments=${updatedSegments} tables_checked=${tablesCheckedTotal} diff_count=${diffCountTotal} rows_read=${rowsReadTotal}`,
+        { parityStatus: 'error', errorClass: limitErrClass, mode },
+      )
+    }
+
     await writeParityKvState(env.KV, kvKey, {
       schema_version: 'pg_mirror_parity_state_v1',
       mode,
@@ -1379,6 +1469,7 @@ export async function runPgMirrorParityTask(
       reload_pending: mergedReloadPending,
       had_error: priorHadError,
       first_error_class: priorFirstErrorClass,
+      consecutive_429_no_progress: consecutive429,
       acceptance: acceptanceSoFar,
       error_class: 'd1_http_429_rate_limited',
       updated_at: nowIso,
@@ -1710,6 +1801,7 @@ export async function runPgMirrorParityTask(
       reload_pending: mergedReloadPending,
       had_error: hadErrorTotal,
       first_error_class: effectiveErrorClass,
+      consecutive_429_no_progress: 0,
       acceptance: acceptanceSoFar,
       error_class: effectiveErrorClass,
       updated_at: nowIso,

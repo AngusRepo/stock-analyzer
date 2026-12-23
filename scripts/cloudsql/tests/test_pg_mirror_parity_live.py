@@ -893,7 +893,8 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_10d.diff_tables, ["price_horizon_labels_v2"])
             self.assertGreaterEqual(rep_10d.diff_count, 1)
 
-            # B. Empty 3-day window on quiet_live_tbl -> vacuous, acceptance=False, persists cleanly under PG16 CHECK!
+            # B. Empty 3-day window on quiet_live_tbl alone -> vacuous (no_new_rows_since:2026-10-01),
+            #    acceptance=False (0 non-vacuous checked), persists cleanly under PG16 CHECK!
             rep_vac = parity.run_parity(
                 table_specs=[by_name["quiet_live_tbl"]],
                 d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
@@ -909,7 +910,9 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
             self.assertEqual(rep_vac.error_class, "vacuous_window")
             self.assertFalse(rep_vac.acceptance)
             self.assertEqual(rep_vac.tables_vacuous, 1)
-            self.assertEqual(rep_vac.unexpected_vacuous_tables, ["quiet_live_tbl"])
+            self.assertEqual(rep_vac.expected_empty_tables, ["quiet_live_tbl"])
+            self.assertEqual(rep_vac.unexpected_vacuous_tables, [])
+            self.assertEqual(rep_vac.vacuous_reason_counts, {"no_new_rows_since:2026-10-01": 1})
             with pg_conn.cursor() as cur:
                 cur.execute(
                     f'SELECT level, status, metrics_json FROM "{self.mirror_schema}"."parity_runs_v1" '
@@ -924,6 +927,67 @@ class TestPgMirrorParityLivePg16(unittest.TestCase):
                 parsed_m = json.loads(m_json) if isinstance(m_json, str) else m_json
                 self.assertEqual(parsed_m.get("parity_status"), "vacuous")
                 self.assertTrue(parsed_m.get("vacuous"))
+                self.assertEqual(parsed_m.get("vacuous_reason"), "no_new_rows_since:2026-10-01")
+
+            # C. CR r7 F1 + F2 on live PG16: active multi_type_parity + data-proven quiet_live_tbl -> acceptance=True,
+            #    L0 reuses L1 (reused_from_l1=True, rows_read=0); mutating PG quiet_live_tbl last date -> acceptance=False!
+            all_specs = parity.discover_table_specs_from_pg(
+                pg_conn,
+                learning_schema=self.learning_schema,
+                overrides={
+                    "multi_type_parity": {
+                        "window_mode": "date_lookback",
+                        "window_column": "signal_date",
+                        "window_days": 3,
+                    },
+                    "quiet_live_tbl": {
+                        "window_mode": "date_lookback",
+                        "window_column": "signal_date",
+                        "window_days": 3,
+                    },
+                },
+                tables=["multi_type_parity", "quiet_live_tbl"],
+            )
+            rep_accept = parity.run_parity(
+                table_specs=all_specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r8-f1-f2-accept",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_accept.status, "ok")
+            self.assertTrue(rep_accept.acceptance)
+            self.assertEqual(rep_accept.tables_checked, 1)
+            self.assertEqual(rep_accept.tables_vacuous, 1)
+            self.assertEqual(rep_accept.unexpected_vacuous_tables, [])
+            l0_mt = next(r for r in rep_accept.results if r.table_name == "multi_type_parity" and r.level == "L0")
+            self.assertTrue(l0_mt.metrics.get("reused_from_l1"))
+            self.assertEqual(l0_mt.rows_read, 0)
+
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    f'UPDATE "{self.learning_schema}"."quiet_live_tbl" SET signal_date = %s WHERE id = 1',
+                    ("2026-09-01",),
+                )
+            pg_conn.commit()
+            rep_mismatch = parity.run_parity(
+                table_specs=all_specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(sqlite_conn),
+                pg_conn=pg_conn,
+                mode="daily",
+                run_id="live-r8-f1-mismatch",
+                run_date="2026-12-20",
+                now_utc=now_utc,
+                learning_schema=self.learning_schema,
+                mirror_schema=self.mirror_schema,
+            )
+            self.assertEqual(rep_mismatch.status, "vacuous")
+            self.assertFalse(rep_mismatch.acceptance)
+            self.assertEqual(rep_mismatch.unexpected_vacuous_tables, ["quiet_live_tbl"])
         finally:
             sqlite_conn.close()
             self._cleanup_pg_schemas(pg_conn)

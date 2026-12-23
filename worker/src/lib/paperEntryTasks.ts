@@ -10,6 +10,8 @@ import { selectL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
 import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
+export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
@@ -3542,38 +3544,6 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
         error instanceof Error ? error.message : String(error))
     })
   }
-}
-
-/**
- * Card #916 Part B: when `position_correlation_cap` blocks a buy leg, defer with
- * `position_correlation_waiting_exit` (no permanent daily veto) iff ALL blocking counterparties
- * have effective target 0 in the active plan AND their sell exit_rules are bound to this buy leg.
- */
-export function isCorrelationWaitingForPairedExit(input: {
-  candidateSymbol: string
-  blockingPeers: ReadonlyArray<{ symbol: string }>
-  plan: L4PortfolioPlan | null | undefined
-}): boolean {
-  const { candidateSymbol, blockingPeers, plan } = input
-  if (!plan || !candidateSymbol || !blockingPeers.length) return false
-  const exitRules = plan.sealed_execution?.exit_rules
-  if (!exitRules) return false
-  const effectiveWeights = plan.execution_review?.weights
-  return blockingPeers.every((peer) => {
-    const peerSymbol = String(peer.symbol ?? '').trim()
-    if (!peerSymbol) return false
-    const effectiveTarget = effectiveWeights
-      ? effectiveWeights[peerSymbol]
-      : plan.targets?.[peerSymbol]?.weight
-    if (typeof effectiveTarget !== 'number' || !Number.isFinite(effectiveTarget) || effectiveTarget !== 0) {
-      return false
-    }
-    const rule = exitRules[peerSymbol]
-    if (!rule || rule.mode !== 'selected_ready_or_filled' || !Array.isArray(rule.credits)) {
-      return false
-    }
-    return rule.credits.some((credit) => credit.symbol === candidateSymbol)
-  })
 }
 
 /**

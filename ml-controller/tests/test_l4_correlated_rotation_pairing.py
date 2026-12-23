@@ -296,18 +296,158 @@ def test_uncorrelated_earlier_symbol_cannot_starve_later_correlated_pair():
     _assert_disjoint_within_capacity(saved, symbols, current, targets, nav)
 
 
-def test_rollback_when_total_buy_capacity_insufficient_leaves_no_overlap():
-    """If one correlated seller cannot cover its full demand and falls back to retain_until_next_seal,
-    its Phase 1 slice is released cleanly and remaining sellers get valid disjoint intervals."""
+def test_d4_unfunded_correlated_sell_blocks_its_buy_leg_from_other_sellers():
+    """SPEC Appendix D4: if a correlated target-0 sell leg cannot be fully funded and falls back
+    to retain_until_next_seal, its correlated buy leg cannot be bought today, so NO other sell leg
+    may bind to that blocked buy leg (direct AND cascading)."""
+    # 1. Direct D4 (same-pair companion): S1 (200k) and S2 (50k) both correlated with B1 (100k), no B2.
+    # S1 fails -> B1 is blocked -> S2 MUST NOT bind to dead B1 (falls back to retain_until_next_seal).
     symbols = ["S1", "S2", "B1"]
     current = [0.20, 0.05, 0.0]
     targets = {"S1": 0.0, "S2": 0.0, "B1": 0.10}
     mu = [0.005, 0.006, 0.030]
     nav = 1_000_000.0
-
     saved, _ = _seal(symbols, current, targets, mu, excluded_pairs=[["S1", "B1"], ["S2", "B1"]], nav=nav)
     assert saved["exit_rules"]["S1"]["mode"] == "retain_until_next_seal"
     assert saved["exit_rules"]["S1"]["credits"] == []
+    assert saved["exit_rules"]["S2"]["mode"] == "retain_until_next_seal"
+    assert saved["exit_rules"]["S2"]["credits"] == []
+
+    # 2. Direct D4 (uncorrelated seller redirected to live B2 instead of dead B1):
+    # S1 (200k, correlated with B1) fails -> B1 (100k, highest mu) is blocked ->
+    # uncorrelated S2 (50k) binds to B2 (60k) instead of wasting its pairing on dead B1!
+    symbols2 = ["S1", "S2", "B1", "B2"]
+    current2 = [0.20, 0.05, 0.0, 0.0]
+    targets2 = {"S1": 0.0, "S2": 0.0, "B1": 0.10, "B2": 0.06}
+    mu2 = [0.005, 0.006, 0.050, 0.020]  # B1 has higher mu than B2
+    saved2, _ = _seal(symbols2, current2, targets2, mu2, excluded_pairs=[["S1", "B1"]], nav=nav)
+    assert saved2["exit_rules"]["S1"]["mode"] == "retain_until_next_seal"
+    assert saved2["exit_rules"]["S1"]["credits"] == []
+    assert saved2["exit_rules"]["S2"]["mode"] == "selected_ready_or_filled"
+    assert [c["symbol"] for c in saved2["exit_rules"]["S2"]["credits"]] == ["B2"]
+    _assert_disjoint_within_capacity(saved2, symbols2, current2, targets2, nav)
+
+    # 3. Cascading D4: S1 (200k, corr B1=100k) fails -> blocks B1 -> S3 (80k, corr B2=60k) can no longer
+    # spill into B1 -> S3 fails -> blocks B2 -> uncorrelated S2 (40k) cannot bind to either B1 or B2!
+    symbols3 = ["S1", "S2", "S3", "B1", "B2"]
+    current3 = [0.20, 0.04, 0.08, 0.0, 0.0]
+    targets3 = {"S1": 0.0, "S2": 0.0, "S3": 0.0, "B1": 0.10, "B2": 0.06}
+    mu3 = [0.005, 0.006, 0.007, 0.050, 0.030]
+    saved3, _ = _seal(symbols3, current3, targets3, mu3, excluded_pairs=[["S1", "B1"], ["S3", "B2"]], nav=nav)
+    for sym in ("S1", "S2", "S3"):
+        assert saved3["exit_rules"][sym]["mode"] == "retain_until_next_seal"
+        assert saved3["exit_rules"][sym]["credits"] == []
+
+
+def _has_strict_overlap(exit_rules: dict) -> bool:
+    """Exact mirror of Worker l4PortfolioPlan.ts:87 strict overlap check (no tolerance)."""
+    intervals: dict[str, list[tuple[float, float]]] = {}
+    for rule in exit_rules.values():
+        for c in rule.get("credits") or []:
+            sym = c["symbol"]
+            s0, s1 = c["credit_start"], c["credit_end"]
+            assert s0 >= 0.0 and s1 > s0
+            for a0, a1 in intervals.get(sym, []):
+                if s0 < a1 and s1 > a0:
+                    return True
+            intervals.setdefault(sym, []).append((s0, s1))
+    return False
+
+
+def test_d5_fixed_deterministic_rollback_has_zero_float_overlap():
+    """SPEC Appendix D5: deterministic rollback case where legacy `used -= (end - start)` drifts
+    downward by ~1e-11 and triggers Worker `l4_rotation_credit_reused`; snapshot restore has 0 overlap."""
+    # Find/verify exact deterministic case where legacy subtraction drifts < prev credit_end.
+    symbols = ["S0", "S1", "S2", "B1", "B2"]
+    current = [0.0713, 0.1977, 0.0311, 0.0, 0.0]
+    targets = {"S0": 0.0, "S1": 0.0, "S2": 0.0, "B1": 0.1117, "B2": 0.0431}
+    mu = [0.003, 0.004, 0.005, 0.031, 0.019]
+    nav = 987_654.321
+    # S0 fills on B1 (~70k); S1 needs ~194k > remaining (~84k) -> tries B1+B2 then rolls back;
+    # S2 needs ~30.5k -> allocates right after S0 on B1.
+    saved, res = _seal(symbols, current, targets, mu, excluded_pairs=[], nav=nav)
+    assert saved["exit_rules"]["S0"]["mode"] == "selected_ready_or_filled"
+    assert saved["exit_rules"]["S1"]["mode"] == "retain_until_next_seal"
     assert saved["exit_rules"]["S2"]["mode"] == "selected_ready_or_filled"
-    assert [c["symbol"] for c in saved["exit_rules"]["S2"]["credits"]] == ["B1"]
-    _assert_disjoint_within_capacity(saved, symbols, current, targets, nav)
+    assert not _has_strict_overlap(saved["exit_rules"])
+    # Exact float equality: S2's credit_start on B1 must equal S0's credit_end (not 1 ulp below!).
+    s0_b1 = [c for c in saved["exit_rules"]["S0"]["credits"] if c["symbol"] == "B1"][0]
+    s2_b1 = [c for c in saved["exit_rules"]["S2"]["credits"] if c["symbol"] == "B1"][0]
+    assert s2_b1["credit_start"] == s0_b1["credit_end"]
+
+    # Confirm the exact float64 subtraction bug on a known ulp-drifting triple (reproduces main's bug):
+    # start + take -> end, then end - (end - start) < start!
+    rng = np.random.default_rng(20261223)
+    reproduced_legacy_drift = False
+    for _ in range(500):
+        w0 = float(rng.uniform(0.03, 0.09))
+        w1 = float(rng.uniform(0.16, 0.24))
+        w2 = float(rng.uniform(0.03, 0.06))
+        wb1 = float(rng.uniform(0.10, 0.15))
+        wb2 = float(rng.uniform(0.03, 0.05))
+        cur_f = [w0, w1, w2, 0.0, 0.0]
+        tgt_f = {"S0": 0.0, "S1": 0.0, "S2": 0.0, "B1": wb1, "B2": wb2}
+        saved_f, res_f = _seal(symbols, cur_f, tgt_f, mu, excluded_pairs=[], nav=nav)
+        assert not _has_strict_overlap(saved_f["exit_rules"])
+        legacy_f = _legacy_exit_rules(symbols, cur_f, mu, res_f, nav)
+        if _has_strict_overlap(legacy_f):
+            reproduced_legacy_drift = True
+            break
+    assert reproduced_legacy_drift, "sanity check: legacy subtraction path must reproduce float overlap"
+
+
+def test_d5_fuzz_40000_random_cases_zero_strict_credit_overlaps():
+    """SPEC Appendix D5 + D6: >= 40,000 randomized fuzz cases across both legacy and correlated
+    paths must yield 0 strict credit overlaps (matching Worker l4PortfolioPlan.ts:87)."""
+    rng = np.random.default_rng(91620261223)
+    n_cases = 40_000
+    overlaps = 0
+    rollback_hits = 0
+    corr_hits = 0
+    symbols = ["S0", "S1", "S2", "B0", "B1"]
+    cov = np.eye(5) * 0.0004
+    zeros = np.zeros(5)
+
+    for case_idx in range(n_cases):
+        s_w = rng.uniform(0.03, 0.22, size=3)
+        b_w = rng.uniform(0.03, 0.20, size=2)
+        nav = float(rng.uniform(500_000.0, 2_000_000.0))
+        mu = [0.002, 0.004, 0.006, float(rng.uniform(0.01, 0.05)), float(rng.uniform(0.01, 0.05))]
+        pairs = []
+        if case_idx % 2 == 1:
+            corr_hits += 1
+            pairs.append([symbols[int(rng.integers(0, 3))], symbols[int(rng.integers(3, 5))]])
+            if case_idx % 4 == 3:
+                pairs.append([symbols[int(rng.integers(0, 3))], symbols[int(rng.integers(3, 5))]])
+        result = {
+            "weights": {"S0": 0.0, "S1": 0.0, "S2": 0.0, "B0": float(b_w[0]), "B1": float(b_w[1])},
+            "constraints": {
+                "exposure_cap": 0.99,
+                "name_cap": 0.50,
+                "min_weight": 0.01,
+                "max_positions": 5,
+                "excluded_pairs": pairs,
+            },
+            "utility_parameters": UTILITY_PARAMS,
+            "_buy_cost": 0.001425,
+            "_sell_cost": 0.004425,
+        }
+        saved = seal_execution_evidence(
+            SEALED_CONFIG,
+            symbols,
+            [float(s_w[0]), float(s_w[1]), float(s_w[2]), 0.0, 0.0],
+            mu,
+            cov,
+            result,
+            nav,
+            zeros,
+        )
+        rules = saved["exit_rules"]
+        if any(r.get("mode") == "retain_until_next_seal" for r in rules.values()):
+            rollback_hits += 1
+        if _has_strict_overlap(rules):
+            overlaps += 1
+
+    assert rollback_hits > 1000, f"fuzz must exercise rollbacks (got {rollback_hits})"
+    assert corr_hits == 20_000
+    assert overlaps == 0, f"expected 0 strict credit overlaps across {n_cases} fuzz cases, got {overlaps}"

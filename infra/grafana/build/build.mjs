@@ -313,10 +313,11 @@ const gcpSeries = (refId, filters, groupBy, aligner, period, alias, reducer = 'R
 const gcpTimeseries = (title, targets, o = {}) => ({ type: 'timeseries', title, description: o.desc ?? '', datasource: GCP_DS, targets, timeFrom: o.timeFrom,
   options: { legend: { showLegend: true, displayMode: o.legend ?? 'table', placement: o.placement ?? (o.legend === 'list' ? 'bottom' : 'right'), calcs: o.calcs ?? ['max'] },
     tooltip: { mode: 'multi' } },
-  fieldConfig: { defaults: { unit: o.unit ?? 'none', decimals: o.dec === undefined ? 0 : o.dec, min: 0, custom: { ...(o.points
+  fieldConfig: { defaults: { unit: o.unit ?? 'none', decimals: o.dec === undefined ? 0 : o.dec, min: 0, ...(o.empty ? { noValue: o.empty } : {}), custom: { ...(o.points
     ? { drawStyle: 'points', pointSize: 7, fillOpacity: 0, lineWidth: 0 }
     : o.bars ? { drawStyle: 'bars', barAlignment: 0, fillOpacity: 85, lineWidth: 0, stacking: { mode: 'normal' } }
       : { drawStyle: 'line', lineInterpolation: 'stepAfter', fillOpacity: 20, stacking: { mode: o.stack === false ? 'none' : 'normal' } }),
+  ...(o.spanNulls !== undefined ? { spanNulls: o.spanNulls } : {}),
   ...(o.softMax != null ? { axisSoftMax: o.softMax } : {}) } }, overrides: o.overrides ?? [] } })
 const INSTANCES = ['resource.type', '=', 'cloud_run_revision', 'AND', 'metric.type', '=', 'run.googleapis.com/container/instance_count', 'AND', 'metric.label.state', '=', 'active']
 const RUNNING = ['resource.type', '=', 'cloud_run_job', 'AND', 'metric.type', '=', 'run.googleapis.com/job/running_executions']
@@ -704,68 +705,119 @@ const MOBILE_WORD = (key) => key === 'at_risk' ? '趕不上' : STATUS[key][0]
 const MOBILE_WORDS = JSON.stringify(Object.fromEntries(Object.keys(STATUS).map((key) => [key, MOBILE_WORD(key)])))
 const STATUS_TONES = JSON.stringify(Object.fromEntries(Object.entries(STATUS).map(([key, [, tone]]) => [key, tone])))
 const MOBILE_CHAIN = `(
+  ${HM};
   $label := ${MOBILE_WORDS}; $tone := ${STATUS_TONES}; $rank := ${MOBILE_RANK}; $names := ${JSON.stringify(PHONE_LABELS)};
   $now := $toMillis($$.generated_at);
   $watch := function($r) { $type($r.watcher) = 'boolean' ? $r.watcher : $r.stage_id in ${WATCHERS} };
   $ds := function($r) { $r.display_status = 'blocked' and $watch($r) ? 'watcher_blocked' : $r.display_status };
-  $rk := function($r) {( $k := $lookup($rank, $ds($r)); $k ? $k : 99 )};
+  $reqMargin := function($r) { $r.optional = false and $r.sub_stage != true and $not($r.completed_at) and $type($r.eta_margin_min) = 'number' };
+  $rk := function($r) {( $k := $lookup($rank, $ds($r)); $k ? $k : $reqMargin($r) ? 10 : 99 )};
   $pos := function($r) {( $p := $r.position; $type($p) = 'number' ? $p : 999 )};
   $rows := $$.rows[active = true and stage_id];
   $done := $rows[$ds($) in ${MOBILE_DONE}];
-  $items := $sort($rows[$rk($) < 99], function($a, $b) { $rk($a) = $rk($b) ? $pos($a) > $pos($b) : $rk($a) > $rk($b) });
+  $items := $sort($rows[$rk($) < 99], function($a, $b) {
+    $rk($a) = $rk($b)
+      ? ($rk($a) = 10 ? $a.eta_margin_min > $b.eta_margin_min : $pos($a) > $pos($b))
+      : $rk($a) > $rk($b)
+  });
   $todo := $count($rows) - $count($done) - $count($items);
   $n := $count($items);
   $word := function($r) {(
     $s := $ds($r); $l := $lookup($label, $s); $t := $lookup($tone, $s); $l := $l ? $l : '狀態異常';
     $b := $r.error_brief ? ($w := $lookup(${PHONE_BRIEF}, $r.error_brief); $w ? $w : '細節見 log') : $r.error ? '細節見 log' : '';
     $m := $r.started_at ? ($now - $toMillis($r.started_at)) / 60000 : null;
-    ($t ? $t : 'idle') & '|' & (
+    $mg := $r.eta_margin_min;
+    $hasMg := $type($mg) = 'number';
+    $mgAbs := $hasMg ? ($mg < 0 ? 0 - $mg : $mg) : null;
+    $mgTag := $hasMg ? ($mg < 0 ? '超 ' & ${SHORT_DURATION('$mgAbs')} : '餘 ' & ${SHORT_DURATION('$mgAbs')}) : '';
+    $reqTone := $hasMg ? ($mg < 0 ? 'bad' : $mg < 15 ? 'warn' : 'idle') : ($t ? $t : 'idle');
+    $toneOut := $rk($r) = 10 ? $reqTone : ($t ? $t : 'idle');
+    $toneOut & '|' & (
       $s in ${JSON.stringify(MOBILE_FAILED)} and $b ? ($b = '細節見 log' ? $l & '（細節見 log）' : $l & '：' & $b)
+      : $s in ${JSON.stringify(MOBILE_TIMED)} and $mgTag != '' ? $l & '・' & $mgTag
       : $s in ${JSON.stringify(MOBILE_TIMED)} and $r.started_at and $not($r.completed_at) ? $l & '・已 ' & ${SHORT_DURATION('$m')}
+      : $rk($r) = 10 and $mgTag != '' ? '未開始・' & $mgTag
       : $l)
   )};
-  $shown := ($n > ${MOBILE_ROWS} ? $items[[0..${MOBILE_ROWS - 2}]] : $items).{ 'stage': ($m := $lookup($names, stage_id); $m ? $m : label ? label : '其他站'), 'status': $word($) };
+  $shown := ($n > ${MOBILE_ROWS} ? $items[[0..${MOBILE_ROWS - 2}]] : $items).{
+    'stage': ($m := $lookup($names, stage_id); $m ? $m : label ? label : '其他站'),
+    'status': $word($),
+    'eta': eta ? '預估 ' & $hm(eta) & ($type(eta_margin_min) = 'number' ? '｜餘裕 ' & $string($round(eta_margin_min)) & ' 分' : '') : (started_at ? '開始 ' & $hm(started_at) : '尚無預估'),
+    'due': expected_by ? '截止 ' & $hm(expected_by) : '無固定截止'
+  };
   $out := $append($append($append($shown,
-    $n > ${MOBILE_ROWS} ? [{ 'stage': '另有 ' & $string($n - ${MOBILE_ROWS - 1}) & ' 站', 'status': 'idle|看完整版' }] : []),
-    $count($done) > 0 ? [{ 'stage': '其他 ' & $string($count($done)) & ' 站', 'status': 'ok|已完成／略過' }] : []),
-    $todo > 0 ? [{ 'stage': '其他 ' & $string($todo) & ' 站', 'status': 'idle|未開始' }] : []);
+    $n > ${MOBILE_ROWS} ? [{ 'stage': '另有 ' & $string($n - ${MOBILE_ROWS - 1}) & ' 站', 'status': 'idle|看完整版', 'eta': '', 'due': '' }] : []),
+    $count($done) > 0 ? [{ 'stage': '其他 ' & $string($count($done)) & ' 站', 'status': 'ok|已完成／略過', 'eta': '', 'due': '' }] : []),
+    $todo > 0 ? [{ 'stage': '其他 ' & $string($todo) & ' 站', 'status': 'idle|未開始', 'eta': '', 'due': '' }] : []);
   $count($out) > 0 ? $out : []
 )`
 const MOBILE_STATUSES = (() => {
   const words = Object.keys(JSON.parse(MOBILE_RANK)).map((key) => [key, MOBILE_WORD(key)])
   return [...words.flatMap(([key, word]) => [word,
     ...(MOBILE_FAILED.includes(key) ? [...Object.values(PHONE_BRIEF_WORDS).filter((b) => b !== '細節見 log').map((b) => `${word}：${b}`), `${word}（細節見 log）`] : []),
-    ...(MOBILE_TIMED.includes(key) ? DURATIONS.map((d) => `${word}・已 ${d}`) : [])]), '狀態異常', '看完整版', '已完成／略過', '未開始']
+    ...(MOBILE_TIMED.includes(key) ? DURATIONS.flatMap((d) => [`${word}・已 ${d}`, `${word}・餘 ${d}`, `${word}・超 ${d}`]) : [])]),
+  ...DURATIONS.flatMap((d) => [`未開始・餘 ${d}`, `未開始・超 ${d}`]),
+  '狀態異常', '看完整版', '已完成／略過', '未開始']
 })()
 
-/** 要處理 / 失敗中的階段 / 資料就緒 on a phone: worst first, past `rows` the last row counts the rest. */
+/** 要處理 / 資料就緒 on a phone: worst first, past `rows` the last row counts the rest. */
 const PHONE_TODO_ROWS = 5
 const PHONE_LIST_ROWS = 4
 const ALERT_TONES = JSON.stringify({ failed: 'bad', missed: 'bad', stuck: 'bad', blocked: 'warn', overdue: 'warn' })
 const capped = (items, rows, more) => `($all := ${items}; $n := $count($all); $out := ($n > ${rows} ? $all[[0..${rows - 2}]] : $all);
   $out := $n > ${rows} ? $append($out, [${more(`$string($n - ${rows - 1})`)}]) : $out; $count($out) > 0 ? $out : [])`
+const MOBILE_SEAL_TONES = () => toneMappings([['ok', C.ok], ['wait', C.idle], ['na', C.idle], ['bad', C.bad]])
+const BILLING_YESTERDAY_ORGANIZE = { id: 'organize', options: { renameByName: { gross: '實際花費', net: '實付', credit: '抵免' },
+  indexByName: { gross: 0, net: 1, credit: 2 } } }
 
-function mobile(q) {
-  const chain = fitPhone(phoneTable('流程鏈（每日）', q(STATE, { root: MOBILE_CHAIN, columns: [S('stage', '站'), S('status', '狀態')] }), 3, MOBILE_ROWS + 2,
-    { auto: '狀態', fixed: { 站: 154 }, tone: ['狀態'], empty: '今天的流程鏈還沒有資料',
-      desc: '每日鏈每一站的狀態，最嚴重的在上：失敗、中止／漏跑、逾時、卡住、被擋住、趕不上（截止）、應跑未跑、執行中、等待中；'
-        + `超過 ${MOBILE_ROWS} 站時最後一列寫還有幾站，已完成／略過與未開始的站各收成一列。失敗的站寫原因，執行中的站寫已跑多久。完整的流程圖在桌機版「今天」頁。` }),
+function mobile(q, mode) {
+  const real = mode !== 'fixture'
+  const seal = kpi('今日封存', [q(SEAL, { root: `{ 'today': ($s := summary.today_status; $s = 'sealed' ? 'ok|已封存' : $s = 'waiting' ? 'wait|等待中'
+      : $s = 'missing' ? 'bad|未封存' : 'na|休市'), 'at': summary.today_sealed_at ? $fromMillis($toMillis(summary.today_sealed_at), '[H01]:[m01]', '+0800') : '—',
+      'miss': summary.missing_days }`, columns: [S('today', '狀態'), S('at', '時間'), N('miss', '14 日缺')] })], 0, 3, 24, 3,
+  [{ name: '狀態', mappings: MOBILE_SEAL_TONES() }, { name: '時間' }, { name: '14 日缺', th: th([C.txt, null], [C.warn, 1], [C.bad, 3]) }])
+  seal.options = { ...seal.options, orientation: 'horizontal', text: { titleSize: 12, valueSize: 18 } }
+  seal.description = '今天的正式計畫有沒有在盤前 08:45 截止前封存：已封存＝綠、截止前還沒有＝灰（等待中）、過了截止還沒有＝紅；休市日顯示「休市」。14 日缺＝近 14 天交易日裡未封存的天數。'
+
+  const yesterdayTarget = real
+    ? { refId: 'A', datasource: BIGQUERY_DS, editorMode: 'code', rawQuery: true, format: 1, project: GCP_PROJECT,
+      rawSql: `SELECT SUM(cost) AS gross, SUM(cost) + SUM(${CREDITS}) AS net, 0 - SUM(${CREDITS}) AS credit FROM ${BILLING} WHERE _PARTITIONTIME >= TIMESTAMP(DATE_SUB(${TODAY_TW}, INTERVAL 2 DAY)) AND DATE(usage_start_time, 'Asia/Taipei') = DATE_SUB(${TODAY_TW}, INTERVAL 1 DAY)` }
+    : q('mock:billing-yesterday', { root: 'rows', columns: [N('gross', 'gross'), N('net', 'net'), N('credit', 'credit')] })
+  const yesterdayCost = { type: 'stat', title: '昨日 GCP 實費', gridPos: gp(0, 6, 24, 3), datasource: yesterdayTarget.datasource, targets: [yesterdayTarget],
+    description: '昨天（台灣日期）的 GCP 實際花費（抵免前）、扣抵免後實付與抵免金額。來源：BigQuery 帳單明細匯出（新台幣）；帳單資料晚幾小時到一兩天才齊，不含 Cloudflare、Modal。',
+    transformations: [BILLING_YESTERDAY_ORGANIZE],
+    options: { reduceOptions: { calcs: ['lastNotNull'], fields: '/.*/', values: false }, orientation: 'horizontal', textMode: 'value_and_name', wideLayout: false,
+      colorMode: 'value', graphMode: 'none', justifyMode: 'auto', showPercentChange: false, text: { titleSize: 12, valueSize: 18 } },
+    fieldConfig: { defaults: { unit: TWD, decimals: 0, thresholds: th([C.txt, null]), noValue: NO_SOURCE }, overrides: [
+      { matcher: { id: 'byRegexp', options: '.*' }, properties: [{ id: 'noValue', value: '—' }] },
+      { matcher: { id: 'byName', options: '實付' }, properties: [{ id: 'thresholds', value: th([C.sub, null]) }] },
+      { matcher: { id: 'byName', options: '抵免' }, properties: [{ id: 'thresholds', value: th([C.sub, null]) }] },
+    ] } }
+
+  let y = 9
+  const chain = fitPhone(phoneTable('流程鏈（每日）', q(STATE, { root: MOBILE_CHAIN, columns: [S('stage', '站'), S('status', '狀態'), S('eta', '預估'), S('due', '截止')] }), y, MOBILE_ROWS + 2,
+    { auto: '狀態', fixed: { 站: 154 }, tone: ['狀態'], hidden: ['預估', '截止'], details: { 站: ['預估', '截止'] }, empty: '今天的流程鏈還沒有資料',
+      desc: '每日鏈狀態與未完成必要階段的截止餘裕（合併自原流程鏈與未完成必要階段兩表），最嚴重的在上：失敗、中止／漏跑、逾時、卡住、被擋住、趕不上、應跑未跑、執行中、等待中，接著列尚未完成且有預估餘裕的必要階段（餘裕最緊的在上，餘＝距截止剩多久、超＝預估超過截止）；'
+        + `超過 ${MOBILE_ROWS} 站時最後一列寫還有幾站，已完成／略過與其他未開始的站各收成一列。點站名看預估完成時間與截止。` }),
   { 站: [...Object.values(PHONE_LABELS), '另有 99 站', '其他 99 站', '其他站'], 狀態: MOBILE_STATUSES })
-  let y = 3 + chain.gridPos.h
+  y += chain.gridPos.h
   const todo = fitPhone(phoneTable('要處理', q(ALERTS, { root: capped(`$sort(rows, function($a, $b) {(
         $ra := $lookup(${TODO_RANK}, $a.kind); $rb := $lookup(${TODO_RANK}, $b.kind); $ra := $ra ? $ra : 9; $rb := $rb ? $rb : 9;
         $ra = $rb ? $a.failures_14d < $b.failures_14d : $ra > $rb )}).{ 'item': ${phoneStage},
-        'state': ($k := ${ALERT_KIND()}; $t := $lookup(${ALERT_TONES}, kind); ($t ? $t : 'warn') & '|' & $lookup(${STATUS_LABELS_JSONATA}, $k) & '・' & ${SHORT_DURATION('minutes')}),
-        'reason': '原因：' & ${phoneBrief()}, 'when': '業務日 ' & business_date & (expected_by ? '｜截止 ' & $fromMillis($toMillis(expected_by), '[M01]/[D01] [H01]:[m01]', '+0800') : '') }`,
+        'state': ($k := ${ALERT_KIND()}; $t := $lookup(${ALERT_TONES}, kind);
+          ($t ? $t : 'warn') & '|' & (kind = 'failed' and $type(failures_14d) = 'number' and failures_14d > 0
+            ? '失敗 ' & $string(failures_14d) & '次・' & ${SHORT_DURATION('minutes')}
+            : $lookup(${STATUS_LABELS_JSONATA}, $k) & '・' & ${SHORT_DURATION('minutes')})),
+        'reason': '原因：' & ${phoneBrief()} & ($type(failures_14d) = 'number' and failures_14d > 0 ? '（14 天第 ' & $string(failures_14d) & ' 次）' : ''),
+        'when': '業務日 ' & business_date & (expected_by ? '｜截止 ' & $fromMillis($toMillis(expected_by), '[M01]/[D01] [H01]:[m01]', '+0800') : '') }`,
       PHONE_TODO_ROWS, (n) => `{ 'item': '另有 ' & ${n} & ' 筆', 'state': 'idle|看完整版', 'reason': '', 'when': '' }`),
     columns: [S('item', '事項'), S('state', '狀況'), S('reason', '原因'), S('when', '時間')] }), y, PHONE_TODO_ROWS,
-    { auto: '事項', fixed: { 狀況: 130 }, tone: ['狀況'], hidden: ['原因', '時間'], details: { 事項: ['原因', '時間'] }, empty: '沒有需要處理的事項',
-      desc: `四條鏈裡失敗、逾時、卡住、漏跑的站，和過了 09:10 仍被擋住的盤中監控，最嚴重的在上；超過 ${PHONE_TODO_ROWS} 筆時最後一列寫還有幾筆。`
-        + '日／盤／週／月＝每日、盤中、每週、每月鏈；狀況後＝這個狀況已經多久。點事項看原因與截止。' }),
-  { 事項: [...PHONE_STAGES, '另有 99 筆'], 狀況: [...['失敗', '漏跑', '卡住', '逾時', '被擋住'].flatMap((w) => DURATIONS.map((d) => `${w}・${d}`)), '看完整版'] })
+    { auto: '事項', fixed: { 狀況: 152 }, tone: ['狀況'], hidden: ['原因', '時間'], details: { 事項: ['原因', '時間'] }, empty: '沒有需要處理的事項',
+      desc: `四條鏈裡失敗、逾時、卡住、漏跑的站，和過了 09:10 仍被擋住的盤中監控（合併原要處理與失敗中的階段），最嚴重與近 14 天失敗最多的在上；超過 ${PHONE_TODO_ROWS} 筆時最後一列寫還有幾筆。`
+        + '日／盤／週／月＝每日、盤中、每週、每月鏈；失敗項目直接標出近 14 天次數與持續時間。點事項看原因與截止。' }),
+  { 事項: [...PHONE_STAGES, '另有 99 筆'], 狀況: [...['失敗', '漏跑', '卡住', '逾時', '被擋住'].flatMap((w) => DURATIONS.map((d) => `${w}・${d}`)),
+    ...DURATIONS.map((d) => `失敗 14次・${d}`), '看完整版'] })
   y += todo.gridPos.h
-  const margin = marginTable(q, '未完成的必要階段（離截止還剩多久）', 0, y, 24, 8, { hide: ['截止'] })
-  y += margin.gridPos.h
   const problem = `status != 'ok' and status != 'ready'`
   const readyWord = (latest) => `($v := $lookup(${JSON.stringify(Object.fromEntries(Object.entries(READINESS_VOCAB).map(([k, [w, t]]) => [k, `${t}|${w}`])))}, status);
     ($v ? $v : 'warn|異常') & (${latest} ? '・' & $replace($substring(${latest}, 5), '-', '/') : ''))`
@@ -783,15 +835,6 @@ function mobile(q) {
       .concat(Object.values(JSON.parse(CHECK_NAMES)), '另有 99 項'),
     狀態: Object.values(READINESS_VOCAB).map(([w]) => `${w}・12/31`).concat('異常・12/31', '看完整版') })
   y += readiness.gridPos.h
-  const failed = fitPhone(phoneTable('失敗中的階段', q(ALERTS, { root: capped(`$sort(rows[kind = 'failed'],
-        function($a, $b) { $a.failures_14d < $b.failures_14d }).{ 'stage': ${phoneStage},
-        'reason': ($t := failures_14d >= 2 ? 'bad|' : 'warn|'; $t & ${phoneBrief()} & '・' & $string(failures_14d) & ' 次') }`,
-      PHONE_LIST_ROWS, (n) => `{ 'stage': '另有 ' & ${n} & ' 站', 'reason': 'idle|看完整版' }`),
-    columns: [S('stage', '階段'), S('reason', '原因')] }), y, PHONE_LIST_ROWS,
-    { auto: '階段', fixed: { 原因: 150 }, tone: ['原因'], empty: '沒有失敗中的階段',
-      desc: `失敗中的階段，近 14 天失敗最多的在上；原因後＝近 14 天第幾次（2 次起紅字）；超過 ${PHONE_LIST_ROWS} 站時最後一列寫還有幾站。日／盤／週／月＝每日、盤中、每週、每月鏈。` }),
-  { 階段: [...PHONE_STAGES, '另有 99 站'], 原因: [...Object.values(PHONE_BRIEF_WORDS), '無訊息'].map((b) => `${b}・14 次`).concat('看完整版') })
-  y += failed.gridPos.h
   const phoneCicdUnits = { 'Cloud Run jobs（10）': 'CR jobs（10）', 'Modal 策略挖掘': 'Modal 挖掘' }
   const phoneCicdStates = { ...CICD_UNIT_STATES, split: ['bad', '與 ctrl 不同版'] }
   const deploy = fitPhone(phoneTable('線上版本', q(CICD, { root: `units.{ 'unit': ($u := $lookup(${JSON.stringify(phoneCicdUnits)}, unit); $u ? $u : unit), 'state': $lookup(${cicdWords(phoneCicdStates, true)}, state)
@@ -799,7 +842,7 @@ function mobile(q) {
     columns: [S('unit', '單位'), S('state', '狀態')] }), y, 8,
     { auto: '單位', fixed: { 狀態: 196 }, tone: ['狀態'], empty: '讀不到部署狀態', desc: `${CICD_DESC_UNITS}差＝落後幾個 commit。` }),
   { 單位: ['Worker', '監控 Worker', 'Pages', 'Controller', 'CR jobs（10）', 'Modal ML', 'Modal 挖掘', 'Gateway'], 狀態: Object.values(phoneCicdStates).map(([, w]) => `${w}・差 999`) })
-  return [verdict(q, 0, 0, 24, 3), chain, todo, margin, readiness, failed, deploy]
+  return [verdict(q, 0, 0, 24, 3), seal, yesterdayCost, chain, todo, readiness, deploy]
 }
 
 /* ---- v5 preview pages (dashboard_rethink_v5.md §2–3): each question gets the chart its data shape asks for. ---- */
@@ -1059,8 +1102,68 @@ const sparkOf = (panels, stat) => panels.find((panel) => !panel.title && panel.t
 /** Failed Cloud Run Jobs over 14 days, most first (② since Wei 12/2; ③ v5 had it too). */
 const failedJobs = (x, y, w, h) => gcpTotals('失敗的 Job（14 天）', gcpSeries('A', jobRuns('failed'), 'resource.label.job_name', 'ALIGN_SUM', '+86400s',
   '{{resource.label.job_name}}'), x, y, w, h, { name: 'Job', color: C.bad, empty: '14 天內沒有失敗', desc: '14 天內有失敗的 Cloud Run Job 與失敗次數，最多的在上。' })
-/** ③ v6 (Wei 12/2): cost, D1 and latency only. Cloud Run 請求, the instance and Job timelines, Job 每日成敗 and Scheduler
- * 錯誤日誌 go; 失敗的 Job moved to ②. D1 各資料庫用量 takes the row Cloud Run 請求 shared. */
+/** Cloud SQL instance monitoring row (#807 B1, SPEC §2.1 & §6; Wei AQ 6): CPU, RAM, disk, connections, up status.
+ * Uses existing Cloud Monitoring datasource (bg59sppgm7v9cb); STOPPED / no-data states render cleanly as 「未運轉」 (no red error).
+ * Outbox / routing / parity belong to #808 (B2) and are intentionally excluded here. */
+const CSQL_UP = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/up']
+const CSQL_CPU = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/cpu/utilization']
+const CSQL_MEM = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/memory/utilization']
+const CSQL_DISK = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/disk/utilization']
+const CSQL_CONN = ['resource.type', '=', 'cloudsql_database', 'AND', 'metric.type', '=', 'cloudsql.googleapis.com/database/postgresql/num_backends']
+
+function cloudSqlPanels(q, mode, y) {
+  const real = mode !== 'fixture'
+  const csqlLive = (...args) => marked(gcpSeries(...args), { standIn: true })
+  const statusTarget = real
+    ? csqlLive('A', CSQL_UP, null, 'ALIGN_MAX', '+300s', '狀態', 'REDUCE_MAX')
+    : q('mock:cloud-sql-status', { root: 'rows', columns: [T('time', 'time'), N('up', '狀態')] })
+  const status = { type: 'stat', title: 'Cloud SQL 實例', gridPos: gp(0, y, 6, 4), datasource: statusTarget.datasource, targets: [statusTarget],
+    timeFrom: '15m', hideTimeOverride: true,
+    description: 'Cloud SQL PostgreSQL 實例目前是否運轉（近 15 分鐘 Cloud Monitoring 狀態）；實例停機（STOPPED）或無資料時顯示「未運轉」，不報紅錯。',
+    options: { reduceOptions: { calcs: ['lastNotNull'], fields: '', values: false }, orientation: 'auto', textMode: 'value', wideLayout: false,
+      colorMode: 'background', graphMode: 'none', justifyMode: 'auto', showPercentChange: false, text: { titleSize: 12, valueSize: 20 } },
+    fieldConfig: { defaults: { noValue: '未運轉', color: { mode: 'thresholds' }, thresholds: th([C.idle, null], [CALM_OK, 0.5]),
+      mappings: [
+        { type: 'value', options: { 0: { text: '未運轉', color: C.idle, index: 0 } } },
+        { type: 'range', options: { from: 0.5, to: 1e9, result: { text: '運轉中', color: CALM_OK, index: 1 } } },
+        { type: 'special', options: { match: 'null+nan', result: { text: '未運轉', color: C.idle, index: 2 } } },
+        { type: 'special', options: { match: 'empty', result: { text: '未運轉', color: C.idle, index: 3 } } },
+      ] }, overrides: [] } }
+  const upTarget = real
+    ? csqlLive('A', CSQL_UP, null, 'ALIGN_MAX', '+3600s', 'Cloud SQL', 'REDUCE_MAX')
+    : q('mock:cloud-sql-up', { root: 'rows', columns: [T('time', 'time'), N('up', 'Cloud SQL')] })
+  const uptime = Object.assign(gcpStates('Cloud SQL 運轉時段', upTarget, 0, y + 4, 6, 4, {
+    on: '運轉中', off: '未運轉', empty: '未運轉',
+    desc: '所選時間內 Cloud SQL 實例每小時是否運轉：藍＝運轉中、灰＝未運轉；整段停機時顯示「未運轉」。' }), { datasource: upTarget.datasource })
+  const utilTargets = real
+    ? [
+      csqlLive('A', CSQL_CPU, null, 'ALIGN_MEAN', '+3600s', 'CPU', 'REDUCE_MAX'),
+      csqlLive('B', CSQL_MEM, null, 'ALIGN_MEAN', '+3600s', 'RAM', 'REDUCE_MAX'),
+      csqlLive('C', CSQL_DISK, null, 'ALIGN_MEAN', '+3600s', '磁碟', 'REDUCE_MAX'),
+    ]
+    : [
+      q('mock:cloud-sql-utilization', { root: 'rows', columns: [T('time', 'time'), N('cpu', 'CPU')], refId: 'A' }),
+      q('mock:cloud-sql-utilization', { root: 'rows', columns: [T('time', 'time'), N('memory', 'RAM')], refId: 'B' }),
+      q('mock:cloud-sql-utilization', { root: 'rows', columns: [T('time', 'time'), N('disk', '磁碟')], refId: 'C' }),
+    ]
+  const util = Object.assign(gcpTimeseries('Cloud SQL CPU／RAM／磁碟使用率', utilTargets, {
+    unit: 'percentunit', dec: null, softMax: 1, legend: 'list', calcs: ['lastNotNull', 'max'], stack: false, empty: '未運轉', spanNulls: false,
+    desc: 'Cloud SQL 實例每小時 CPU、記憶體（RAM）與磁碟使用率（Cloud Monitoring）；實例停機（STOPPED）沒有指標時顯示「未運轉」。',
+    overrides: [['CPU', COOL.cat[0]], ['RAM', COOL.cat[1]], ['磁碟', COOL.cat[2]]].map(([name, color]) => ({
+      matcher: { id: 'byName', options: name }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: color } }] })),
+  }), { gridPos: gp(6, y, 10, 8), datasource: utilTargets[0].datasource })
+  const connTarget = real
+    ? csqlLive('A', CSQL_CONN, null, 'ALIGN_MAX', '+3600s', '連線數', 'REDUCE_SUM')
+    : q('mock:cloud-sql-connections', { root: 'rows', columns: [T('time', 'time'), N('connections', '連線數')] })
+  const conn = Object.assign(gcpTimeseries('Cloud SQL 連線數', [connTarget], {
+    unit: 'none', dec: 0, legend: 'list', calcs: ['lastNotNull', 'max'], stack: false, empty: '未運轉', spanNulls: false,
+    desc: 'Cloud SQL 實例每小時最高 PostgreSQL 連線數（Cloud Monitoring，跨資料庫加總）；實例停機（STOPPED）沒有指標時顯示「未運轉」。',
+    overrides: [{ matcher: { id: 'byName', options: '連線數' }, properties: [{ id: 'color', value: { mode: 'fixed', fixedColor: COOL.service } }] }],
+  }), { gridPos: gp(16, y, 8, 8), datasource: connTarget.datasource })
+  return [status, uptime, util, conn]
+}
+
+/** ③ v6 (Wei 12/2 + #807 B1 12/21): cost, D1, Cloud Run latency, and Cloud SQL instance metrics. */
 const RESOURCES_DROPPED = new Set(['Cloud Run 請求', 'Cloud Run 服務執行個體', 'Cloud Run Job 執行時段', 'Cloud Run Job 每日成敗', '失敗的 Job（14 天）', 'Scheduler 錯誤日誌（14 天）'])
 function resources6(q, mode) {
   const panels = resources5(q, mode).flat()
@@ -1068,7 +1171,7 @@ function resources6(q, mode) {
   const kept = panels.filter((panel) => !gone.includes(panel) && !gone.some((stat) => sparkOf(panels, stat) === panel))
   const d1 = kept.find((panel) => panel.title === 'D1 各資料庫用量')
   d1.gridPos = { ...d1.gridPos, w: 24 }
-  return kept
+  return [...kept, ...cloudSqlPanels(q, mode, 36)]
 }
 
 /** A job-day cell: 'ok|<text>' or 'fail|<text>'; the text (runs and minutes) is what the tooltip shows. */
@@ -1535,9 +1638,27 @@ function dataSources6(q, y) {
   return [sources, landed]
 }
 
+/** Panels removed from ④ sv-model (#810 D, Wei AQ 7): the 5 Paper panels duplicated by /bot (PaperTradePerformanceChart + DrawdownCheckPanel). */
+export const MODEL_PAPER_DROPPED = new Set(['Paper 報酬', '相對加權指數', '回撤', 'Paper NAV 與加權指數'])
+
+/** Guard against silently dropping panels from model5() when model6() lays out panels explicitly. */
+export function assertNoUnplacedModelPanels(expectedPanels, placedPanels) {
+  const placed = new Set(placedPanels)
+  const unplaced = expectedPanels.filter((panel) => !placed.has(panel))
+  if (unplaced.length) {
+    throw new Error(`④ model6: unplaced panel(s) from model5 (add to layout or MODEL_PAPER_DROPPED): ${unplaced.map((p) => p.title || '(sparkline)').join(', ')}`)
+  }
+}
+
 function model6(q) {
-  const panels = model5(q).flat()
-  for (const panel of panels) panel.gridPos = { ...panel.gridPos, y: panel.gridPos.y + 4 }
+  const raw = model5(q).flat()
+  const droppedPaper = raw.filter((panel) => MODEL_PAPER_DROPPED.has(panel.title))
+  const panels = raw.filter((panel) => !droppedPaper.includes(panel) && !droppedPaper.some((stat) => sparkOf(raw, stat) === panel))
+  const byTitle = (title) => {
+    const p = panels.find((panel) => panel.title === title)
+    if (!p) throw new Error(`④ model6: expected panel not found: ${title}`)
+    return p
+  }
   const ledger = bgKpi('OPB reward 帳本落後', [q(LEDGER, { root: `{ 'lag': ${orNone('summary.lag_trading_days')}, 'ctx': summary.current_context_rows }`,
     columns: [N('lag', '落後交易日'), N('ctx', '目前情境樣本')] })], 0, 0, 6, 4,
   [{ name: '落後交易日', th: th([CALM_OK, null], [C.warn, 2]), mappings: noneMapping('帳本無資料', C.warn) },
@@ -1560,22 +1681,32 @@ function model6(q) {
       'cell': status = 'sealed' ? 'ok|' & $fromMillis($toMillis(sealed_at), '[H01]:[m01]', '+0800') & ' 封存' : status = 'waiting' ? 'wait|等待中' : 'bad|未封存' }`,
   columns: [T('time', 'time'), S('row', 'row'), S('cell', 'cell')] }), 'row', 18, 0, 6, 4,
   { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: false, rowHeight: 0.8 }, empty: '14 天內沒有交易日', desc: '每個交易日一格：青＝盤前已封存（滑鼠停在格子上看封存時間）、紅＝過了截止還沒有封存、灰＝今天還在截止前。' })
+  // Compact layout after removing the 5 Paper panels (#810 D): zero overlaps, zero gaps; monthly selection exam + #221 signal buckets stay intact.
+  byTitle('OPB').gridPos = gp(0, 4, 6, 4)
+  byTitle('模型').gridPos = gp(6, 4, 6, 4)
+  const armDays = byTitle('每天選到的 OPB arm')
+  armDays.gridPos = gp(12, 4, 12, 4)
+  armDays.description = armDays.description.replace('顏色與右下 OPB arm 長條相同。', '顏色與下方 OPB arm 長條相同。')
   const serving = states('state-timeline', '模型服務狀態（14 日）', q(SERVING, { root: `rows.{ 'time': ${DAY_TIME('date')}, 'model': model_name,
       'cell': (state = 'serving' ? 'ok|' : state = 'switched' ? 'info|換版 ' : state = 'pending' ? 'wait|待寫入 ' : 'bad|缺 ') & ${VERSION_WORDS('version')} }`,
-  columns: [T('time', 'time'), S('model', 'model'), S('cell', 'cell')] }), 'model', 0, 29, 14, 7,
+  columns: [T('time', 'time'), S('model', 'model'), S('cell', 'cell')] }), 'model', 0, 8, 14, 7,
   { mappings: TONE6, timeFrom: '14d', opts: { mergeValues: true, rowHeight: 0.8 }, empty: '沒有已發布的模型',
     desc: '上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、'
       + '紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。' })
-  // Wei 12/2: 最近一次月訓結果 repeated 模型名冊, and the small lines under 報酬, 相對加權指數 and 回撤 repeated the NAV and 回撤
-  // charts; the numbers stay, twice as tall, and 模型服務狀態 takes the whole row.
-  const stats = panels.filter((panel) => panel.type === 'stat' && ['Paper 報酬', '相對加權指數', '回撤'].includes(panel.title))
-  const lines = stats.map((stat) => sparkOf(panels, stat))
-  if (lines.some((line) => !line)) throw new Error('④: a number without its small line')
-  for (const stat of stats) stat.gridPos = { ...stat.gridPos, h: stat.gridPos.h * 2 }
-  serving.gridPos = { ...serving.gridPos, w: 24 }
-  const roster = rosterSelection6(q, serving.gridPos.y + serving.gridPos.h)
+  const opbBars = byTitle('OPB arm：樣本數 × 平均 reward')
+  opbBars.gridPos = gp(14, 8, 10, 7)
+  opbBars.description = opbBars.description.replace('顏色同左邊「每天選到的 OPB arm」', '顏色同上方「每天選到的 OPB arm」')
+  byTitle('模型名冊').gridPos = gp(0, 15, 14, 7)
+  byTitle('訓練與研究 Job（每天）').gridPos = gp(14, 15, 10, 7)
+  byTitle('KV 設定漂移（7 天）').gridPos = gp(0, 22, 12, 4)
+  byTitle('證據累積（距 20 日門檻）').gridPos = gp(12, 22, 12, 4)
+  const roster = rosterSelection6(q, 26)
   const bucketY = Math.max(...roster.map((panel) => panel.gridPos.y + panel.gridPos.h))
-  return [ledger, seal, guard, sealDays, ...panels.filter((panel) => !lines.includes(panel)), serving, ...roster, ...signalBuckets6(q, bucketY)]
+  const out = [ledger, seal, guard, sealDays, byTitle('OPB'), byTitle('模型'), armDays, serving, opbBars,
+    byTitle('模型名冊'), byTitle('訓練與研究 Job（每天）'), byTitle('KV 設定漂移（7 天）'), byTitle('證據累積（距 20 日門檻）'),
+    ...roster, ...signalBuckets6(q, bucketY)]
+  assertNoUnplacedModelPanels(panels, out)
+  return out
 }
 
 /** The monthly roster selection (r33_roster_selection_v1, learning 0076): every candidate (the families and the
@@ -1948,35 +2079,37 @@ const codeWordHits = (board, where) => board.panels.flatMap((panel) => [panel.ti
 const keptBoards = () => [join(here, '..', 'dashboards'), join(here, '..', 'dashboards', 'fixture'), join(here, '..', 'preview-live')]
   .filter((dir) => existsSync(dir)).flatMap((dir) => readdirSync(dir).filter((name) => name.endsWith('.json')).map((name) => join(dir, name)))
 
-const args = process.argv.slice(2)
-if (args.includes('--check')) {
-  const live = build('live'); const fixture = build('fixture')
-  const raw = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
-    .flatMap((board) => rawHits(board, `${mode} ${board.uid}`))),
-    ...keptBoards().flatMap((file) => rawHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
-  if (raw.length) { console.error(`raw error text shown (use error_brief; regenerate the JSON):\n${raw.join('\n')}`); process.exit(1) }
-  const words = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
-    .flatMap((board) => codeWordHits(board, `${mode} ${board.uid}`))),
-    ...keptBoards().flatMap((file) => codeWordHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
-  if (words.length) { console.error(`code names in a panel title or description (say it in words; regenerate the JSON):\n${words.join('\n')}`); process.exit(1) }
-  // The live JSON in git is what gets published: it must be this build's output. Preview builds carry mock timestamps, so only live.
-  const stale = live.filter((board) => { const file = join(here, '..', 'dashboards', `${board.uid}.json`)
-    return !existsSync(file) || readFileSync(file, 'utf8') !== `${JSON.stringify(board, null, 1)}\n` }).map((board) => board.uid)
-  if (stale.length) { console.error(`dashboards/*.json is not this build's output (run --mode live): ${stale.join(', ')}`); process.exit(1) }
-  const differing = live.filter((board, i) => comparable(board) !== comparable(fixture[i])).map((board) => board.uid)
-  if (differing.length) { console.error(`live and fixture panels differ: ${differing.join(', ')}`); process.exit(1) }
-  const planned = fixture.map((board, i) => `${board.uid} +${board.panels.length - live[i].panels.length}`).join(', ')
-  console.log(`${live.length} dashboards: live and fixture differ only in the query source (planned panels, fixture only: ${planned})`)
-} else {
-  const mode = args[args.indexOf('--mode') + 1]
-  const preview = mode in PREVIEWS || mode === 'preview5live' || mode === 'preview6live'
-  if (!(['live', 'fixture'].includes(mode) || preview) || (preview && !args.includes('--out'))) {
-    console.error('usage: build.mjs --mode live|fixture | --mode preview|preview5|preview5live|preview6live --out <dir> | --check'); process.exit(2)
-  }
-  const out = preview ? args[args.indexOf('--out') + 1] : join(here, '..', 'dashboards', mode === 'fixture' ? 'fixture' : '')
-  mkdirSync(out, { recursive: true })
-  for (const board of build(mode)) {
-    writeFileSync(join(out, `${board.uid}.json`), `${JSON.stringify(board, null, 1)}\n`)
-    console.log(`${mode}: ${board.uid} (${board.panels.length} panels)`)
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2)
+  if (args.includes('--check')) {
+    const live = build('live'); const fixture = build('fixture')
+    const raw = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
+      .flatMap((board) => rawHits(board, `${mode} ${board.uid}`))),
+      ...keptBoards().flatMap((file) => rawHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
+    if (raw.length) { console.error(`raw error text shown (use error_brief; regenerate the JSON):\n${raw.join('\n')}`); process.exit(1) }
+    const words = [...['live', 'fixture', 'preview5live', 'preview6live'].flatMap((mode) => (mode === 'live' ? live : mode === 'fixture' ? fixture : build(mode))
+      .flatMap((board) => codeWordHits(board, `${mode} ${board.uid}`))),
+      ...keptBoards().flatMap((file) => codeWordHits(JSON.parse(readFileSync(file, 'utf8')), file.slice(join(here, '..').length + 1)))]
+    if (words.length) { console.error(`code names in a panel title or description (say it in words; regenerate the JSON):\n${words.join('\n')}`); process.exit(1) }
+    // The live JSON in git is what gets published: it must be this build's output. Preview builds carry mock timestamps, so only live.
+    const stale = live.filter((board) => { const file = join(here, '..', 'dashboards', `${board.uid}.json`)
+      return !existsSync(file) || readFileSync(file, 'utf8') !== `${JSON.stringify(board, null, 1)}\n` }).map((board) => board.uid)
+    if (stale.length) { console.error(`dashboards/*.json is not this build's output (run --mode live): ${stale.join(', ')}`); process.exit(1) }
+    const differing = live.filter((board, i) => comparable(board) !== comparable(fixture[i])).map((board) => board.uid)
+    if (differing.length) { console.error(`live and fixture panels differ: ${differing.join(', ')}`); process.exit(1) }
+    const planned = fixture.map((board, i) => `${board.uid} +${board.panels.length - live[i].panels.length}`).join(', ')
+    console.log(`${live.length} dashboards: live and fixture differ only in the query source (planned panels, fixture only: ${planned})`)
+  } else {
+    const mode = args[args.indexOf('--mode') + 1]
+    const preview = mode in PREVIEWS || mode === 'preview5live' || mode === 'preview6live'
+    if (!(['live', 'fixture'].includes(mode) || preview) || (preview && !args.includes('--out'))) {
+      console.error('usage: build.mjs --mode live|fixture | --mode preview|preview5|preview5live|preview6live --out <dir> | --check'); process.exit(2)
+    }
+    const out = preview ? args[args.indexOf('--out') + 1] : join(here, '..', 'dashboards', mode === 'fixture' ? 'fixture' : '')
+    mkdirSync(out, { recursive: true })
+    for (const board of build(mode)) {
+      writeFileSync(join(out, `${board.uid}.json`), `${JSON.stringify(board, null, 1)}\n`)
+      console.log(`${mode}: ${board.uid} (${board.panels.length} panels)`)
+    }
   }
 }

@@ -1076,282 +1076,11 @@
   },
   {
    "type": "stat",
-   "title": "Paper 報酬",
-   "description": "Paper 帳戶 NAV 相對 90 天窗口第一天的報酬；折線＝每天。",
+   "title": "OPB",
    "gridPos": {
     "x": 0,
     "y": 4,
-    "w": 5,
-    "h": 4
-   },
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'v': nav_return_pct }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "v",
-       "text": "報酬",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/paper/nav?days=90",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "hideTimeOverride": true,
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ],
-     "fields": "",
-     "values": false
-    },
-    "orientation": "auto",
-    "textMode": "value",
-    "wideLayout": false,
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "showPercentChange": false,
-    "text": {
-     "titleSize": 12,
-     "valueSize": 20
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percent",
-     "decimals": 2,
-     "noValue": "尚未接資料",
-     "color": {
-      "mode": "thresholds"
-     },
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "#e8e9ec",
-        "value": null
-       }
-      ]
-     }
-    },
-    "overrides": []
-   },
-   "id": 5
-  },
-  {
-   "type": "stat",
-   "title": "相對加權指數",
-   "description": "Paper 報酬減加權指數報酬（同一窗口、各自以第一天為基準）。",
-   "gridPos": {
-    "x": 5,
-    "y": 4,
-    "w": 5,
-    "h": 4
-   },
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'v': excess_return_pct }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "v",
-       "text": "超額",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/paper/nav?days=90",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "hideTimeOverride": true,
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ],
-     "fields": "",
-     "values": false
-    },
-    "orientation": "auto",
-    "textMode": "value",
-    "wideLayout": false,
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "showPercentChange": false,
-    "text": {
-     "titleSize": 12,
-     "valueSize": 20
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percent",
-     "decimals": 2,
-     "noValue": "尚未接資料",
-     "color": {
-      "mode": "thresholds"
-     },
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "#e8e9ec",
-        "value": null
-       }
-      ]
-     }
-    },
-    "overrides": []
-   },
-   "id": 6
-  },
-  {
-   "type": "stat",
-   "title": "回撤",
-   "description": "離窗口內最高 NAV 的距離；低於 −10% 標琥珀。",
-   "gridPos": {
-    "x": 10,
-    "y": 4,
-    "w": 5,
-    "h": 4
-   },
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'v': drawdown_pct }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "v",
-       "text": "回撤",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/paper/nav?days=90",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "hideTimeOverride": true,
-   "options": {
-    "reduceOptions": {
-     "calcs": [
-      "lastNotNull"
-     ],
-     "fields": "",
-     "values": false
-    },
-    "orientation": "auto",
-    "textMode": "value",
-    "wideLayout": false,
-    "colorMode": "value",
-    "graphMode": "none",
-    "justifyMode": "auto",
-    "showPercentChange": false,
-    "text": {
-     "titleSize": 12,
-     "valueSize": 20
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percent",
-     "decimals": 2,
-     "noValue": "尚未接資料",
-     "color": {
-      "mode": "thresholds"
-     },
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "#ff9830",
-        "value": null
-       },
-       {
-        "color": "#e8e9ec",
-        "value": -10
-       }
-      ]
-     }
-    },
-    "overrides": []
-   },
-   "id": 7
-  },
-  {
-   "type": "stat",
-   "title": "OPB",
-   "gridPos": {
-    "x": 15,
-    "y": 4,
-    "w": 5,
+    "w": 6,
     "h": 4
    },
    "datasource": {
@@ -1545,15 +1274,15 @@
      }
     ]
    },
-   "id": 8
+   "id": 5
   },
   {
    "type": "stat",
    "title": "模型",
    "gridPos": {
-    "x": 20,
+    "x": 6,
     "y": 4,
-    "w": 4,
+    "w": 6,
     "h": 4
    },
    "datasource": {
@@ -1743,207 +1472,16 @@
      }
     ]
    },
-   "id": 9
-  },
-  {
-   "type": "timeseries",
-   "title": "Paper NAV 與加權指數",
-   "gridPos": {
-    "x": 0,
-    "y": 8,
-    "w": 14,
-    "h": 6
-   },
-   "description": "兩條線都以 90 天窗口第一天為 0%。加權指數收盤晚於 paper 快照，最後一天可能還沒有指數。",
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'nav': nav_return_pct, 'twii': twii_return_pct }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "nav",
-       "text": "Paper NAV",
-       "type": "number"
-      },
-      {
-       "selector": "twii",
-       "text": "加權指數",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/paper/nav?days=90",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "options": {
-    "legend": {
-     "showLegend": true,
-     "displayMode": "list",
-     "placement": "bottom",
-     "calcs": [
-      "lastNotNull"
-     ]
-    },
-    "tooltip": {
-     "mode": "multi"
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percent",
-     "decimals": 1,
-     "noValue": "尚未接資料",
-     "custom": {
-      "drawStyle": "line",
-      "lineWidth": 2,
-      "fillOpacity": 0,
-      "spanNulls": true
-     }
-    },
-    "overrides": [
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "Paper NAV"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#199cb8"
-        }
-       }
-      ]
-     },
-     {
-      "matcher": {
-       "id": "byName",
-       "options": "加權指數"
-      },
-      "properties": [
-       {
-        "id": "color",
-        "value": {
-         "mode": "fixed",
-         "fixedColor": "#a9abb3"
-        }
-       }
-      ]
-     }
-    ]
-   },
-   "id": 10,
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   }
-  },
-  {
-   "type": "timeseries",
-   "title": "回撤",
-   "gridPos": {
-    "x": 0,
-    "y": 14,
-    "w": 14,
-    "h": 4
-   },
-   "description": "Paper NAV 離窗口內最高點的距離；越深＝回撤越大。",
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'dd': drawdown_pct }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "dd",
-       "text": "回撤",
-       "type": "number"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/paper/nav?days=90",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "options": {
-    "legend": {
-     "showLegend": false,
-     "displayMode": "list",
-     "placement": "bottom",
-     "calcs": []
-    },
-    "tooltip": {
-     "mode": "single"
-    }
-   },
-   "fieldConfig": {
-    "defaults": {
-     "unit": "percent",
-     "decimals": 1,
-     "max": 0,
-     "noValue": "尚未接資料",
-     "color": {
-      "mode": "fixed",
-      "fixedColor": "#b05a68"
-     },
-     "custom": {
-      "drawStyle": "line",
-      "lineWidth": 1,
-      "fillOpacity": 18,
-      "gradientMode": "opacity",
-      "showPoints": "never",
-      "spanNulls": true
-     }
-    },
-    "overrides": []
-   },
-   "id": 11,
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   }
+   "id": 6
   },
   {
    "type": "state-timeline",
    "title": "每天選到的 OPB arm",
-   "description": "每個訊號日的計畫用了哪個 arm；灰＝風控把所有 arm 壓成同一組，那天學不到差別。顏色與右下 OPB arm 長條相同。",
+   "description": "每個訊號日的計畫用了哪個 arm；灰＝風控把所有 arm 壓成同一組，那天學不到差別。顏色與下方 OPB arm 長條相同。",
    "gridPos": {
-    "x": 14,
-    "y": 8,
-    "w": 10,
+    "x": 12,
+    "y": 4,
+    "w": 12,
     "h": 4
    },
    "datasource": {
@@ -2079,17 +1617,190 @@
     },
     "overrides": []
    },
-   "id": 12
+   "id": 7
+  },
+  {
+   "type": "state-timeline",
+   "title": "模型服務狀態（14 日）",
+   "description": "上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。",
+   "gridPos": {
+    "x": 0,
+    "y": 8,
+    "w": 14,
+    "h": 7
+   },
+   "datasource": {
+    "type": "yesoreyeram-infinity-datasource",
+    "uid": "sv-monitoring"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "type": "json",
+     "parser": "backend",
+     "format": "table",
+     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': model_name,\n      'cell': (state = 'serving' ? 'ok|' : state = 'switched' ? 'info|換版 ' : state = 'pending' ? 'wait|待寫入 ' : 'bad|缺 ') & ($v := version; $contains($v ? $v : '', /^v[0-9]{14}$/) ? $substring($v, 1, 4) & '/' & $substring($v, 5, 2) & '/' & $substring($v, 7, 2) & ' 版' : $v ? $v : '') }])",
+     "columns": [
+      {
+       "selector": "time",
+       "text": "time",
+       "type": "timestamp"
+      },
+      {
+       "selector": "model",
+       "text": "model",
+       "type": "string"
+      },
+      {
+       "selector": "cell",
+       "text": "cell",
+       "type": "string"
+      }
+     ],
+     "filters": [],
+     "datasource": {
+      "type": "yesoreyeram-infinity-datasource",
+      "uid": "sv-monitoring"
+     },
+     "source": "url",
+     "url": "/v1/models/serving",
+     "url_options": {
+      "method": "GET",
+      "data": ""
+     }
+    }
+   ],
+   "timeFrom": "14d",
+   "hideTimeOverride": true,
+   "transformations": [
+    {
+     "id": "partitionByValues",
+     "options": {
+      "fields": [
+       "model"
+      ],
+      "keepFields": false,
+      "naming": {
+       "asLabels": true
+      }
+     }
+    }
+   ],
+   "options": {
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "single"
+    },
+    "showValue": "never",
+    "rowHeight": 0.8,
+    "mergeValues": true
+   },
+   "fieldConfig": {
+    "defaults": {
+     "displayName": "${__field.labels.model}",
+     "noValue": "沒有已發布的模型",
+     "mappings": [
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^ok\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#173d42",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^info\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#035ede",
+         "index": 1
+        }
+       }
+      },
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^wait\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#5c606b",
+         "index": 2
+        }
+       }
+      },
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^na\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#5c606b",
+         "index": 3
+        }
+       }
+      },
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^warn\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#ff9830",
+         "index": 4
+        }
+       }
+      },
+      {
+       "type": "regex",
+       "options": {
+        "pattern": "^bad\\|(.*)$",
+        "result": {
+         "text": "$1",
+         "color": "#f2495c",
+         "index": 5
+        }
+       }
+      }
+     ],
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#2B2D33",
+        "value": null
+       }
+      ]
+     },
+     "custom": {
+      "fillOpacity": 100,
+      "lineWidth": 0
+     }
+    },
+    "overrides": []
+   },
+   "id": 8
   },
   {
    "type": "barchart",
    "title": "OPB arm：樣本數 × 平均 reward",
-   "description": "一條＝一個 arm：長度＝平均 reward（往右＝正、往左＝負），名稱後＝累積樣本數與近 60 天被選用的比例，顏色同左邊「每天選到的 OPB arm」。有在學的話，樣本多、選用比例高的 arm 會是 reward 較高的那幾條；每條都差不多長＝沒有在分辨 arm。樣本與 reward 取最新一筆有 arm 統計的計畫（所有 arm 被壓成同一組的那天不存統計）；換情境後各 arm 還沒有 reward 時不畫，顯示「目前情境還沒有 reward 樣本」。",
+   "description": "一條＝一個 arm：長度＝平均 reward（往右＝正、往左＝負），名稱後＝累積樣本數與近 60 天被選用的比例，顏色同上方「每天選到的 OPB arm」。有在學的話，樣本多、選用比例高的 arm 會是 reward 較高的那幾條；每條都差不多長＝沒有在分辨 arm。樣本與 reward 取最新一筆有 arm 統計的計畫（所有 arm 被壓成同一組的那天不存統計）；換情境後各 arm 還沒有 reward 時不畫，顯示「目前情境還沒有 reward 樣本」。",
    "gridPos": {
     "x": 14,
-    "y": 12,
+    "y": 8,
     "w": 10,
-    "h": 6
+    "h": 7
    },
    "datasource": {
     "type": "yesoreyeram-infinity-datasource",
@@ -2260,7 +1971,7 @@
      }
     ]
    },
-   "id": 13
+   "id": 9
   },
   {
    "type": "table",
@@ -2268,7 +1979,7 @@
    "description": "上線中的模型名冊與各模型最近一次月訓的上線判定。閘門＝上線判定：選模考試上線後的月訓是「考試入選＋結構檢查」（考試結果看下方「月訓選模」），之前的月訓是舊的 OOS IC／CPCV 閘門。IC＝OOS IC，只供參考、不再決定上線，所以灰字不上色。狀態＝模型登錄表的狀態。閘門寫「無紀錄」＝上線那次月訓的登錄表裡找不到這個模型的紀錄，IC 與狀態也就沒有值。點模型名稱看版本與訓練資料日。",
    "gridPos": {
     "x": 0,
-    "y": 18,
+    "y": 15,
     "w": 24,
     "h": 7
    },
@@ -2545,7 +2256,7 @@
      }
     ]
    },
-   "id": 14
+   "id": 10
   },
   {
    "type": "status-history",
@@ -2553,7 +2264,7 @@
    "description": "每晚設定漂移檢查的結果；漂移＝KV 現值和 repo 記錄的設定摘要不同（Optuna 月搜直推後屬預期）。",
    "gridPos": {
     "x": 0,
-    "y": 25,
+    "y": 22,
     "w": 12,
     "h": 4
    },
@@ -2676,7 +2387,7 @@
     },
     "overrides": []
    },
-   "id": 15
+   "id": 11
   },
   {
    "type": "gauge",
@@ -2684,7 +2395,7 @@
    "description": "各影子機制已累積的證據日數，滿 20 日轉青（可以下判斷）。影子 A＝Shadow A；RFS 配置＝RFS allocator；執行一致＝Execution parity，要有真實下單才會開始累積。RFS allocator 的證據日數、被擋的收據與滿 20 日的日數要等 RFS 比較表加上 D1 索引後 Worker 才提供（目前固定回 0），所以這一格先停在 0。",
    "gridPos": {
     "x": 12,
-    "y": 25,
+    "y": 22,
     "w": 12,
     "h": 4
    },
@@ -2781,187 +2492,14 @@
      }
     ]
    },
-   "id": 16
-  },
-  {
-   "type": "state-timeline",
-   "title": "模型服務狀態（14 日）",
-   "description": "上線名冊的每個模型一列、每個交易日一段：青＝當天有預測、藍＝當天換了正式版本、紅＝下一個交易日 09:00 過後仍沒有預測、灰＝還在等（週五的預測下週一早上才寫入）。滑鼠停在色帶上看是哪一天訓練的版本。",
-   "gridPos": {
-    "x": 0,
-    "y": 29,
-    "w": 24,
-    "h": 7
-   },
-   "datasource": {
-    "type": "yesoreyeram-infinity-datasource",
-    "uid": "sv-monitoring"
-   },
-   "targets": [
-    {
-     "refId": "A",
-     "type": "json",
-     "parser": "backend",
-     "format": "table",
-     "root_selector": "([rows.{ 'time': $fromMillis($toMillis(date & 'T00:00:00.000Z') - 28800000), 'model': model_name,\n      'cell': (state = 'serving' ? 'ok|' : state = 'switched' ? 'info|換版 ' : state = 'pending' ? 'wait|待寫入 ' : 'bad|缺 ') & ($v := version; $contains($v ? $v : '', /^v[0-9]{14}$/) ? $substring($v, 1, 4) & '/' & $substring($v, 5, 2) & '/' & $substring($v, 7, 2) & ' 版' : $v ? $v : '') }])",
-     "columns": [
-      {
-       "selector": "time",
-       "text": "time",
-       "type": "timestamp"
-      },
-      {
-       "selector": "model",
-       "text": "model",
-       "type": "string"
-      },
-      {
-       "selector": "cell",
-       "text": "cell",
-       "type": "string"
-      }
-     ],
-     "filters": [],
-     "datasource": {
-      "type": "yesoreyeram-infinity-datasource",
-      "uid": "sv-monitoring"
-     },
-     "source": "url",
-     "url": "/v1/models/serving",
-     "url_options": {
-      "method": "GET",
-      "data": ""
-     }
-    }
-   ],
-   "timeFrom": "14d",
-   "hideTimeOverride": true,
-   "transformations": [
-    {
-     "id": "partitionByValues",
-     "options": {
-      "fields": [
-       "model"
-      ],
-      "keepFields": false,
-      "naming": {
-       "asLabels": true
-      }
-     }
-    }
-   ],
-   "options": {
-    "legend": {
-     "showLegend": false,
-     "displayMode": "list",
-     "placement": "bottom"
-    },
-    "tooltip": {
-     "mode": "single"
-    },
-    "showValue": "never",
-    "rowHeight": 0.8,
-    "mergeValues": true
-   },
-   "fieldConfig": {
-    "defaults": {
-     "displayName": "${__field.labels.model}",
-     "noValue": "沒有已發布的模型",
-     "mappings": [
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^ok\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#173d42",
-         "index": 0
-        }
-       }
-      },
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^info\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#035ede",
-         "index": 1
-        }
-       }
-      },
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^wait\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#5c606b",
-         "index": 2
-        }
-       }
-      },
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^na\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#5c606b",
-         "index": 3
-        }
-       }
-      },
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^warn\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#ff9830",
-         "index": 4
-        }
-       }
-      },
-      {
-       "type": "regex",
-       "options": {
-        "pattern": "^bad\\|(.*)$",
-        "result": {
-         "text": "$1",
-         "color": "#f2495c",
-         "index": 5
-        }
-       }
-      }
-     ],
-     "color": {
-      "mode": "thresholds"
-     },
-     "thresholds": {
-      "mode": "absolute",
-      "steps": [
-       {
-        "color": "#2B2D33",
-        "value": null
-       }
-      ]
-     },
-     "custom": {
-      "fillOpacity": 100,
-      "lineWidth": 0
-     }
-    },
-    "overrides": []
-   },
-   "id": 17
+   "id": 12
   },
   {
    "type": "stat",
    "title": "月訓選模",
    "gridPos": {
     "x": 0,
-    "y": 36,
+    "y": 26,
     "w": 7,
     "h": 5
    },
@@ -3239,7 +2777,7 @@
     ]
    },
    "description": "每月所有候選（主力模型＋挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測 → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。各關都過的候選再做雙向逐步挑選：從全部過關的模型出發，輪流試移出、加入，只有讓等權組合的每日 IC 明確變好（差值 HAC90 下界 > 0）且扣成本後不明確變差（差值 HAC90 上界 ≥ 0）的一步才採用；最後留下的這組模型，等權組合的驗收也過，才進名冊（入選）。結果：入選 n／候選數＝青；沒有候選各關都過、或組合驗收沒過＝保守失敗（紅），線上繼續用原本那一版；紀錄的格式看不懂＝紀錄無法解讀（紅）。資料截止＝這次考試資料的最後可知日；訊號天數＝訊號關用了幾個交易日。",
-   "id": 18
+   "id": 13
   },
   {
    "type": "barchart",
@@ -3247,7 +2785,7 @@
    "description": "依關卡順序，過到這一關還剩幾個候選：每個候選只算它第一個沒過的關，之後的關不再算它。",
    "gridPos": {
     "x": 7,
-    "y": 36,
+    "y": 26,
     "w": 8,
     "h": 5
    },
@@ -3352,14 +2890,14 @@
     },
     "overrides": []
    },
-   "id": 19
+   "id": 14
   },
   {
    "type": "stat",
    "title": "組合驗收",
    "gridPos": {
     "x": 15,
-    "y": 36,
+    "y": 26,
     "w": 9,
     "h": 5
    },
@@ -3869,7 +3407,7 @@
     ]
    },
    "description": "入選模型等權組合的四項驗收：C0＝每日 IC 平均要 > 0；校準前段、C1（交叉擬合預測超額報酬高於來回成本的股票，實際超額報酬，未扣成本）、C2（C1 再扣來回成本）三項是池內超額報酬，看「平均 − 標準誤」要 > 0。青＝通過、紅＝未過、灰＝沒有入選模型所以未算。",
-   "id": 20
+   "id": 15
   },
   {
    "type": "table",
@@ -3877,7 +3415,7 @@
    "description": "每月所有候選（主力模型＋挑戰者）考同一套試，依序過關：挑戰者先過預檢（它的市場條件 block 能不能做 full-fit）→ 有沒有 OOF 預測 → 洩漏（每個 fold 的訓練標籤可知日要早於測試起日）→ 訊號（Romano–Wolf 校正後 p 值 ≤ 0.10，且 HAC90 下界 > 0）→ 尾段（最後 3 個 fold 的 HAC90 上界不低於 0）。各關都過的候選再做雙向逐步挑選：從全部過關的模型出發，輪流試移出、加入，只有讓等權組合的每日 IC 明確變好（差值 HAC90 下界 > 0）且扣成本後不明確變差（差值 HAC90 上界 ≥ 0）的一步才採用；最後留下的這組模型，等權組合的驗收也過，才進名冊（入選）。每列一個候選、每格一關：青＝過、紅＝沒過、灰＝沒考（預檢沒過或沒有 OOF 預測；訊號關只考洩漏過關的候選，洩漏沒過的 HAC90 下界只是參考值，灰色）；預檢只有挑戰者要考，主力模型顯示「—」。入選＝進了這次的名冊（各關都過、逐步挑選後留下、且組合驗收通過）；各關都過卻被逐步挑選移出的，原因寫「逐步挑選時移出」。平均 IC＝每日池內 Spearman IC 的平均；校正後 p＝Romano–Wolf 多重檢定校正後的 p 值（≤ 0.10 過）；HAC90 下界／尾段上界＝90% HAC 信賴區間的下界／上界。沒過的原因列出每一個沒過的關。",
    "gridPos": {
     "x": 0,
-    "y": 41,
+    "y": 31,
     "w": 24,
     "h": 18
    },
@@ -4724,7 +4262,7 @@
      }
     ]
    },
-   "id": 21
+   "id": 16
   },
   {
    "type": "barchart",
@@ -4732,7 +4270,7 @@
    "description": "進入多重檢定的候選（洩漏過關、有 OOF）每日 IC 的 90% HAC 信賴區間下界：> 0 過（青）、≤ 0 沒過（紅）。",
    "gridPos": {
     "x": 0,
-    "y": 59,
+    "y": 49,
     "w": 12,
     "h": 7
    },
@@ -4842,7 +4380,7 @@
     },
     "overrides": []
    },
-   "id": 22
+   "id": 17
   },
   {
    "type": "barchart",
@@ -4850,7 +4388,7 @@
    "description": "最後 3 個 fold 全市場每日 IC 的 90% HAC 信賴區間上界：≥ 0 過（青）、< 0 沒過（紅），代表最近這段明確變差。至少要 3 天才算。",
    "gridPos": {
     "x": 12,
-    "y": 59,
+    "y": 49,
     "w": 12,
     "h": 7
    },
@@ -4960,7 +4498,7 @@
     },
     "overrides": []
    },
-   "id": 23
+   "id": 18
   },
   {
    "type": "barchart",
@@ -4968,7 +4506,7 @@
    "description": "只統計 R33 上線後的 ensemble 預測（買進條件為預期超額大於來回成本），依 Ê／來回成本（0.585%）固定刻度分成 6 段加無分數（左開右閉：k=1 屬 HOLD）：≤0＝SELL（鋼藍）、0–0.5／0.5–1＝HOLD（冷藍紫）、1–1.5／1.5–2／>2＝BUY（同色相青色由暗到亮）、無分數＝灰。每日列數異常偏少時總高會直接縮短；各段檔數見 tooltip。",
    "gridPos": {
     "x": 0,
-    "y": 66,
+    "y": 56,
     "w": 12,
     "h": 8
    },
@@ -5210,7 +4748,7 @@
      }
     ]
    },
-   "id": 24
+   "id": 19
   },
   {
    "type": "barchart",
@@ -5218,7 +4756,7 @@
    "description": "依 Ê／成本分段的跨日 pooled T+5 實現報酬（只含 R33 已到期列，驗證標籤 close-net-v4）：藍＝扣來回成本後的淨報酬，青＝相對同日全部已到期列平均的超額報酬；虛線為 0 參考線。HAC90（Newey-West lag 4、依每日成熟樣本數加權）上下界與樣本數在 tooltip 顯示。只有當 BUY 段（>1×成本）的超額報酬 HAC90 上界 < 0 時才會轉紅提醒。",
    "gridPos": {
     "x": 12,
-    "y": 66,
+    "y": 56,
     "w": 12,
     "h": 8
    },
@@ -5560,7 +5098,7 @@
      }
     ]
    },
-   "id": 25
+   "id": 20
   }
  ]
 }

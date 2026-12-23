@@ -1041,3 +1041,32 @@ def test_s3_step_states_r33_row_depends_only_on_d1_row():
     pkt = r33_switch.prepare(**_inputs(), probability_table=_valid_prob_entry(base))
     assert r33_switch.step_states(pkt, _observed(pkt, done=('kv-config', 'admission', 'grant')))['r33-row'] == 'pending'
     assert r33_switch.step_states(pkt, _observed(pkt, done=('kv-config', 'admission', 'grant', 'r33-row')))['r33-row'] == 'done'
+
+
+def test_s3_rollback_skips_probability_table_validation_on_schema_bump(monkeypatch):
+    """S1: rollback must remain usable across a future probability_table SCHEMA bump."""
+    from services import r33_probability_table as prob
+
+    base = r33_switch.prepare(**_inputs())
+    pkt = r33_switch.prepare(**_inputs(), probability_table=_valid_prob_entry(base))
+
+    monkeypatch.setattr(prob, 'SCHEMA', 'r33-roster-probability-above-cost-v2')
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=False)
+    r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=True)
+
+
+def test_s3_prepare_rejects_misbound_probability_table_directly():
+    """S2 (kills M5): r33_switch.prepare must reject a misbound probability_table itself."""
+    base = r33_switch.prepare(**_inputs())
+    bad = _valid_prob_entry(base)
+    p = deepcopy(bad['payload'])
+    p['serving_table_checksum'] = '0' * 64
+    bad['payload'] = _resign_prob(p)
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.prepare(**_inputs(), probability_table=bad)
+
+    wrong_path = _valid_prob_entry(base)
+    wrong_path['path'] = 'r33/monthly_candidates/c1/probability_above_cost_table.json'
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.prepare(**_inputs(), probability_table=wrong_path)

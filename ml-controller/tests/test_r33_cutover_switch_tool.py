@@ -1099,7 +1099,7 @@ def test_s2_prepare_fit_failure_records_truncated_error_and_still_seals_packet(w
     assert summary['serving_usable'] is False and summary['error'] == packet['probability_table']['error']
 
 
-def test_s4_r33_row_uploads_probability_table_write_once_idempotent_and_checks_readback(world, monkeypatch):
+def test_s4_r33_row_uploads_probability_table_write_once_idempotent_and_reports_stdout(world, monkeypatch, capsys):
     from google.api_core.exceptions import PreconditionFailed
     from services import r33_probability_table as prob
     from test_r33_switch import _valid_prob_entry
@@ -1125,32 +1125,133 @@ def test_s4_r33_row_uploads_probability_table_write_once_idempotent_and_checks_r
         def download_as_bytes(self):
             return world.blobs[self.name]
 
-    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=StrictBlob, name='b'))
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=StrictBlob, name='stockvision-models'))
 
     for step in r33_switch.STEPS[:3]:
         world.run('activate', step, execute=True)
+    capsys.readouterr()
 
-    # Corrupt stored probability table -> must raise before D1 INSERT.
-    world.blobs[entry['path']] = b'{"corrupted":true}'
-    with pytest.raises(RuntimeError, match='stored_probability_table_differs'):
-        world.run('activate', 'r33-row', execute=True)
-    assert world.learning.rows == {}
-
-    # Clear corruption -> first run uploads write-once and inserts row.
-    del world.blobs[entry['path']]
+    # First run uploads write-once and inserts D1 row; activate stdout exposes probability_table_path.
     world.run('activate', 'r33-row', execute=True)
     assert world.blobs[entry['path']] == prob.table_bytes(entry['payload'])
-    receipt1 = json.loads((world.out / 'activate-r33-row-02-receipt.json').read_text())
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    receipt1 = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
     assert receipt1['probability_table_path'] == entry['path']
     assert (entry['path'], 0) in upload_calls
+    out1 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out1['probability_table_path'] == entry['path']
 
     # Rollback r33-row (removes D1 row, leaves write-once GCS blobs) and re-run -> PreconditionFailed is idempotent.
     world.run('rollback', 'r33-row', execute=True)
     assert world.learning.rows == {}
+    capsys.readouterr()
     world.run('activate', 'r33-row', execute=True)
     assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
-    receipt2 = json.loads((world.out / 'activate-r33-row-03-receipt.json').read_text())
+    receipt2 = json.loads((world.out / 'activate-r33-row-02-receipt.json').read_text())
     assert receipt2['probability_table_path'] == entry['path']
+    out2 = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out2['probability_table_path'] == entry['path']
+
+
+def test_s4_r33_row_continues_d1_insert_when_probability_table_differs_without_overwriting(world, monkeypatch, capsys):
+    """F1: pre-existing different probability table at same path must NOT stall r33-row or overwrite GCS."""
+    from google.api_core.exceptions import PreconditionFailed
+    from test_r33_switch import _valid_prob_entry
+
+    entry = _valid_prob_entry(world.packet, skill=0.05)
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = entry
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    existing_other_cost = b'{"existing_other_cost":1}'
+    world.blobs[entry['path']] = existing_other_cost
+
+    class StrictBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def upload_from_string(self, body, **kw):
+            assert kw.get('if_generation_match') == 0
+            if self.name in world.blobs:
+                raise PreconditionFailed('exists')
+            world.blobs[self.name] = body
+
+        def download_as_bytes(self):
+            return world.blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=StrictBlob, name='stockvision-models'))
+
+    for step in r33_switch.STEPS[:3]:
+        world.run('activate', step, execute=True)
+    capsys.readouterr()
+
+    world.run('activate', 'r33-row', execute=True)
+    # D1 row IS inserted; original GCS object is NOT overwritten.
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    assert world.blobs[entry['path']] == existing_other_cost
+
+    receipt = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    assert receipt['probability_table'].startswith('failed:')
+    assert 'stored_probability_table_differs' in receipt['probability_table']
+    assert 'probability_table_path' not in receipt
+
+    captured = capsys.readouterr()
+    assert 'stored_probability_table_differs' in captured.err
+    out = json.loads(captured.out.strip().splitlines()[-1])
+    assert out['probability_table'] == receipt['probability_table']
+    assert 'probability_table_path' not in out
+
+
+def test_s4_r33_row_continues_d1_insert_on_gcs_upload_exception_and_redacts_bucket_and_url(world, monkeypatch, capsys):
+    """F1: GCS upload error on probability table logs redacted warning to stderr and continues D1 INSERT."""
+    from test_r33_switch import _valid_prob_entry
+
+    entry = _valid_prob_entry(world.packet, skill=0.05)
+    packet = deepcopy(world.packet)
+    packet['probability_table'] = entry
+    r33_switch.seal(packet)
+    (world.out / 'packet.json').write_text(json.dumps(packet))
+
+    class FlakyProbBlob:
+        def __init__(self, name):
+            self.name = name
+
+        def upload_from_string(self, body, **kw):
+            if self.name == entry['path']:
+                raise ConnectionError(
+                    '503 from https://storage.googleapis.com/upload/storage/v1/b/stockvision-models/o?name=p '
+                    'for bucket stockvision-models ' + 'z' * 250
+                )
+            world.blobs.setdefault(self.name, body)
+
+        def download_as_bytes(self):
+            return world.blobs[self.name]
+
+    monkeypatch.setattr(tool, '_bucket', lambda: types.SimpleNamespace(blob=FlakyProbBlob, name='stockvision-models'))
+
+    for step in r33_switch.STEPS[:3]:
+        world.run('activate', step, execute=True)
+    capsys.readouterr()
+
+    world.run('activate', 'r33-row', execute=True)
+    # D1 row IS inserted; probability table blob was not written.
+    assert world.learning.rows[packet['ensemble_row']['artifact_id']]['state'] == 'candidate'
+    assert entry['path'] not in world.blobs
+
+    receipt = json.loads((world.out / 'activate-r33-row-01-receipt.json').read_text())
+    failed = receipt['probability_table']
+    assert failed.startswith('failed:ConnectionError:')
+    assert len(failed) <= len('failed:') + 200
+    assert 'https://' not in failed and 'stockvision-models' not in failed
+    assert '<redacted-url>' in failed and '<redacted-bucket>' in failed
+    assert 'probability_table_path' not in receipt
+
+    captured = capsys.readouterr()
+    assert 'failed:ConnectionError:' in captured.err
+    assert 'stockvision-models' not in captured.err and 'https://' not in captured.err
+    out = json.loads(captured.out.strip().splitlines()[-1])
+    assert out['probability_table'] == failed
 
 
 def test_s4_r33_row_skips_upload_for_error_packet_and_records_skipped_reason(world):

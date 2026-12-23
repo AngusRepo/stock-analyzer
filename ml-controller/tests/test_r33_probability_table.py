@@ -250,3 +250,68 @@ def test_s1_cli_main_outputs_checksum_bound_object_path(monkeypatch, tmp_path, c
     summary = json.loads(capsys.readouterr().out)
     assert summary["object_path"] == prob.table_path_for(bundle_path, srv["payload_checksum"])
     assert json.loads(out_file.read_text())["payload_checksum"] == summary["payload_checksum"]
+
+
+def test_s2_prepare_probability_table_returns_error_when_serving_table_not_from_bundle(monkeypatch):
+    """S2 (kills M12): mismatched source_calibration_checksum yields error entry without calling fit."""
+    _, srv = _serving_for_tie_oof(tie_rule=None)
+    foreign_source = {
+        "payload_checksum": "0" * 64,
+        "model_order": list(srv["model_order"]),
+        "variant": srv["variant"],
+    }
+    assert foreign_source["payload_checksum"] != srv["inputs"]["source_calibration_checksum"]
+    monkeypatch.setattr(serving, "load_bundle_inputs", lambda bundle, *, bucket, ops_query: (foreign_source, "oof", "pool"))
+    monkeypatch.setattr(
+        prob,
+        "fit_probability_table",
+        lambda **kw: (_ for _ in ()).throw(AssertionError("fit_probability_table must not run")),
+    )
+
+    result = prob.prepare_probability_table(
+        bundle={"cohort_id": "c-tie"},
+        bundle_path="r33/monthly_candidates/c-tie/bundle.json",
+        serving_table=srv,
+        bucket=object(),
+        ops_query=lambda *a: [],
+        current_cost=lambda: NET_COST,
+    )
+    assert result == {"error": "r33_probability_serving_table_not_from_bundle"}
+    assert "payload" not in result
+
+
+def test_s3_purged_heldout_enforces_horizon_purge_gap():
+    """S3 (kills M13): training days within horizon of held-out day must be excluded."""
+    # 6 consecutive trading days with horizon=5:
+    # - d0 (idx 0) can train ONLY on d5 (|5-0|=5 >= 5); d1..d4 are purged.
+    # - d1..d4 have NO training days >= 5 away -> remain NaN (not scored).
+    # - d5 (idx 5) can train ONLY on d0.
+    scores, indicator, weight = [], [], []
+    day_rows, cal_idx = {}, {}
+    for idx in range(6):
+        day = f"2026-10-{idx + 1:02d}"
+        start = len(scores)
+        scores.extend([0.1, 0.5, 0.9])
+        # d0 & d5 are 0.0; interior days d1..d4 are 1.0 -> any purge leakage contaminates d0/d5.
+        val = 0.0 if idx in (0, 5) else 1.0
+        indicator.extend([val, val, val])
+        weight.extend([1.0 / 3] * 3)
+        day_rows[day] = np.arange(start, start + 3)
+        cal_idx[day] = idx
+
+    table = {
+        "score": np.array(scores, dtype=float),
+        "weight": np.array(weight, dtype=float),
+        "day_rows": day_rows,
+        "calendar_index": cal_idx,
+        "horizon": 5,
+    }
+    ind = np.array(indicator, dtype=float)
+    out, stats = prob._purged_heldout(table, ind, min_block_weight=1.0, tie_rule="aggregate_v1")
+
+    assert stats["days"] == 2
+    assert np.allclose(out[day_rows["2026-10-01"]], 0.0)
+    assert np.allclose(out[day_rows["2026-10-06"]], 0.0)
+    for mid in ("2026-10-02", "2026-10-03", "2026-10-04", "2026-10-05"):
+        assert np.isnan(out[day_rows[mid]]).all()
+    assert stats["brier"] == pytest.approx(0.0)

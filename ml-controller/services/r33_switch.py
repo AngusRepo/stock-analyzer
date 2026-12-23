@@ -769,7 +769,8 @@ def validate_packet(packet, *, now, rollback=False):
     _validate_r33_row(packet['ensemble_row'], ensemble)
     if packet['serving_table'] != ensemble['serving_calibration']:
         raise _fail('serving_table_not_the_ensemble_table')
-    check_packet_probability_table(packet)
+    if not rollback:
+        check_packet_probability_table(packet)
     check_serving_sanity(packet.get('serving_sanity'), serving_table=packet['serving_table'],
                          trading_config=approval['configuration']['trading_config'])
     check_packet_oof_checks(packet.get('oof_checks'), evidence=evidence, ensemble=ensemble)

@@ -43,6 +43,7 @@ from importlib.machinery import all_suffixes    # before the code dirs shadow th
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 import sys
@@ -438,6 +439,18 @@ def prepare(args):
                       'steps': list(r33_switch.STEPS)}))
 
 
+_URL_RE = re.compile(r'(?:https?|gs)://\S+', re.IGNORECASE)
+
+
+def _format_prob_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
+    """Format a probability-table upload/readback error for receipt & stderr, redacting bucket/URL."""
+    detail = _URL_RE.sub('<redacted-url>', str(exc))
+    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
+        detail = re.sub(rf'(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])', '<redacted-bucket>', detail)
+    prefix = f'{type(exc).__name__}: ' if detail else type(exc).__name__
+    return f'failed:{(prefix + detail)[:200]}'
+
+
 def _execute(step, packet, observed):
     """One step's write and readback. Returns the receipt fields."""
     from services import r33_switch
@@ -482,16 +495,22 @@ def _execute(step, packet, observed):
         receipt = {'serving_table_path': path}
         prob_entry = packet.get('probability_table')
         if isinstance(prob_entry, dict) and 'payload' in prob_entry:
-            from services.r33_probability_table import table_bytes as prob_table_bytes
-            prob_path = prob_entry['path']
-            prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
             try:
-                prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
-            except PreconditionFailed:
-                pass
-            if prob_blob.download_as_bytes() != prob_body:
-                raise RuntimeError('stored_probability_table_differs')
-            receipt['probability_table_path'] = prob_path
+                from services.r33_probability_table import table_bytes as prob_table_bytes
+                prob_path = prob_entry['path']
+                prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
+                try:
+                    prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
+                except PreconditionFailed:
+                    pass
+                if prob_blob.download_as_bytes() != prob_body:
+                    raise RuntimeError('stored_probability_table_differs')
+                receipt['probability_table_path'] = prob_path
+            except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
+                reason = _format_prob_failure(exc, bucket_name=getattr(bucket, 'name', None))
+                receipt['probability_table'] = reason
+                print(f'warning: probability table upload failed ({reason}); continuing r33-row D1 INSERT',
+                      file=sys.stderr)
         elif isinstance(prob_entry, dict) and prob_entry.get('error'):
             receipt['probability_table'] = f"skipped:{prob_entry['error']}"
         else:
@@ -634,7 +653,11 @@ def activate(args, *, undo):
             raise RuntimeError('r33_row_not_removed')
     receipt.update(status='written_readback_verified', completed_at=_now())
     _save(receipt_path, receipt)
-    print(json.dumps({k: receipt[k] for k in ('status', 'action', 'step')}))
+    summary = {k: receipt[k] for k in ('status', 'action', 'step')}
+    for k in ('probability_table', 'probability_table_path'):
+        if k in receipt:
+            summary[k] = receipt[k]
+    print(json.dumps(summary))
 
 
 def _rollback_exit_rules(args):

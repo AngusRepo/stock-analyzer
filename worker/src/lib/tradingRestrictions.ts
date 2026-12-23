@@ -1,7 +1,14 @@
-import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
+import { paperAccountId, paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { paperDomainDatabase } from './paperDomainDatabase'
+import { twToday } from './dateUtils'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
 import { listRecentTradingDays } from './l4UnfillableFeedback'
+import {
+  resolveDispositionPrecursorConfig,
+  type ResolvedDispositionPrecursorConfig,
+  type TradingConfig,
+} from './tradingConfig'
 import type { Bindings } from '../types'
 import {
   fetchTpexAttentionSnapshot,
@@ -34,6 +41,14 @@ export const OFFICIAL_RESTRICTION_SOURCES: readonly OfficialRestrictionSource[] 
   'official.tpex_notice',
   'official.twse_halt',
   'official.tpex_halt',
+])
+
+/** board#912 T2: the 4 official sources refreshed before L0 screener reads restriction lists. */
+export const L0_PRE_REFRESH_SOURCES: readonly OfficialRestrictionSource[] = Object.freeze([
+  'official.twse_punish',
+  'official.twse_notice',
+  'official.tpex_punish',
+  'official.tpex_notice',
 ])
 
 export interface TradingRestrictionSet {
@@ -592,6 +607,7 @@ export async function refreshOfficialTradingRestrictions(
     status?: string
     trade_date?: string
     source_dates?: Record<string, string>
+    source_succeeded_at?: Record<string, string>
     source_failed_at?: Record<string, string>
     source_failure_warned_date?: Record<string, string>
     source_recovery_logged_date?: Record<string, string>
@@ -600,6 +616,9 @@ export async function refreshOfficialTradingRestrictions(
   const mergedSourceDates: Record<string, string> = {
     ...(priorStatus?.source_dates ?? {}),
     ...refreshedSourceDates,
+  }
+  const mergedSourceSucceededAt: Record<string, string> = {
+    ...(priorStatus?.source_succeeded_at ?? {}),
   }
   const mergedSourceFailedAt: Record<string, string> = sameDayPrior
     ? { ...(priorStatus?.source_failed_at ?? {}) }
@@ -613,6 +632,7 @@ export async function refreshOfficialTradingRestrictions(
   const nowIso = paperExecutionDate().toISOString()
   const recoveredSources: string[] = []
   for (const source of Object.keys(refreshedSourceDates)) {
+    mergedSourceSucceededAt[source] = nowIso
     const hadFailure = Boolean(mergedSourceFailedAt[source]) || mergedFailureWarnedDate[source] === tradeDate
     delete mergedSourceFailedAt[source]
     if (hadFailure && mergedRecoveryLoggedDate[source] !== tradeDate) {
@@ -646,6 +666,7 @@ export async function refreshOfficialTradingRestrictions(
       failed_sources: failedSources,
       source_counts: counts,
       source_dates: mergedSourceDates,
+      source_succeeded_at: mergedSourceSucceededAt,
       source_failed_at: mergedSourceFailedAt,
       source_failure_warned_date: mergedFailureWarnedDate,
       source_recovery_logged_date: mergedRecoveryLoggedDate,
@@ -659,6 +680,7 @@ export async function refreshOfficialTradingRestrictions(
           ? {
               ...priorStatus,
               source_dates: mergedSourceDates,
+              source_succeeded_at: mergedSourceSucceededAt,
               source_failed_at: mergedSourceFailedAt,
               source_failure_warned_date: mergedFailureWarnedDate,
               source_recovery_logged_date: mergedRecoveryLoggedDate,
@@ -680,6 +702,7 @@ export async function refreshOfficialTradingRestrictions(
         ? {
             ...priorStatus,
             source_dates: mergedSourceDates,
+            source_succeeded_at: mergedSourceSucceededAt,
             source_failed_at: mergedSourceFailedAt,
             source_failure_warned_date: mergedFailureWarnedDate,
             source_recovery_logged_date: mergedRecoveryLoggedDate,
@@ -690,6 +713,7 @@ export async function refreshOfficialTradingRestrictions(
             trade_date: tradeDate,
             source_counts: counts,
             source_dates: mergedSourceDates,
+            source_succeeded_at: mergedSourceSucceededAt,
             source_failed_at: mergedSourceFailedAt,
             source_failure_warned_date: mergedFailureWarnedDate,
             source_recovery_logged_date: mergedRecoveryLoggedDate,
@@ -700,6 +724,7 @@ export async function refreshOfficialTradingRestrictions(
         trade_date: tradeDate,
         source_counts: counts,
         source_dates: mergedSourceDates,
+        source_succeeded_at: mergedSourceSucceededAt,
         source_failed_at: mergedSourceFailedAt,
         source_failure_warned_date: mergedFailureWarnedDate,
         source_recovery_logged_date: mergedRecoveryLoggedDate,
@@ -741,9 +766,361 @@ export async function refreshPremarketTpexDisposition(
 }
 
 /**
- * board#802 (v1.2 R3, CR F5): find symbols among `candidateSymbols` with >= `minConsecutiveDays`
- * consecutive trading days of exchange attention/notice records (`official.twse_notice` /
- * `official.tpex_notice` / `restriction_type='attention'`).
+ * board#912 T2: Pre-L0 refresh of the 4 official punishment/notice sources
+ * (`official.{twse,tpex}_{punish,notice}`).
+ *
+ * - Runs ONLY when `evidenceMode === 'live_current'` AND `runDate === twToday()`.
+ *   Historical replay / past dates make 0 fetch calls.
+ * - Skips any source already successfully fetched within `refreshTtlMinutes` (default 30m).
+ * - Preserves the existing 5-minute per-source failure backoff (`OFFICIAL_SOURCE_FAILURE_BACKOFF_MS`).
+ * - Fail-open on failure: keeps last successful lists, writes 1 warning alert event, screener continues.
+ */
+export async function refreshOfficialRestrictionsForL0(
+  env: Bindings,
+  runDate: string,
+  options: {
+    evidenceMode: TradingRestrictionEvidenceMode
+    refreshTtlMinutes?: number
+  },
+): Promise<{
+  attempted: boolean
+  fetchedSources: OfficialRestrictionSource[]
+  skippedFreshSources: OfficialRestrictionSource[]
+  skippedBackoffSources: OfficialRestrictionSource[]
+  failed: boolean
+  error?: string
+}> {
+  if (options.evidenceMode !== 'live_current' || runDate !== twToday()) {
+    return {
+      attempted: false,
+      fetchedSources: [],
+      skippedFreshSources: [],
+      skippedBackoffSources: [],
+      failed: false,
+    }
+  }
+  const ttlMinutes = Number.isSafeInteger(options.refreshTtlMinutes) && (options.refreshTtlMinutes as number) > 0
+    ? (options.refreshTtlMinutes as number)
+    : 30
+  const ttlMs = ttlMinutes * 60_000
+  const nowMs = paperExecutionNow()
+  const refreshStatus = await env.KV.get(REFRESH_STATUS_KEY, 'json').catch(() => null) as {
+    status?: string
+    trade_date?: string
+    checked_at?: string
+    source_dates?: Record<string, string>
+    source_succeeded_at?: Record<string, string>
+    source_failed_at?: Record<string, string>
+  } | null
+
+  const sourcesToFetch: OfficialRestrictionSource[] = []
+  const skippedFreshSources: OfficialRestrictionSource[] = []
+  const skippedBackoffSources: OfficialRestrictionSource[] = []
+
+  for (const source of L0_PRE_REFRESH_SOURCES) {
+    const succeededAtIso = refreshStatus?.source_succeeded_at?.[source]
+      ?? (
+        refreshStatus?.trade_date === runDate
+        && refreshStatus?.status === 'success'
+        && (!refreshStatus.source_dates || refreshStatus.source_dates[source] === runDate)
+          ? refreshStatus.checked_at
+          : undefined
+      )
+    if (succeededAtIso) {
+      const succeededAtMs = Date.parse(succeededAtIso)
+      if (Number.isFinite(succeededAtMs) && nowMs - succeededAtMs >= 0 && nowMs - succeededAtMs < ttlMs) {
+        skippedFreshSources.push(source)
+        continue
+      }
+    }
+    const failedAtIso = refreshStatus?.trade_date === runDate
+      ? refreshStatus?.source_failed_at?.[source]
+      : undefined
+    if (failedAtIso) {
+      const failedAtMs = Date.parse(failedAtIso)
+      if (Number.isFinite(failedAtMs) && nowMs - failedAtMs >= 0 && nowMs - failedAtMs < OFFICIAL_SOURCE_FAILURE_BACKOFF_MS) {
+        skippedBackoffSources.push(source)
+        continue
+      }
+    }
+    sourcesToFetch.push(source)
+  }
+
+  if (sourcesToFetch.length === 0) {
+    return {
+      attempted: false,
+      fetchedSources: [],
+      skippedFreshSources,
+      skippedBackoffSources,
+      failed: false,
+    }
+  }
+
+  try {
+    await refreshOfficialTradingRestrictions(env, runDate, { sources: sourcesToFetch })
+    return {
+      attempted: true,
+      fetchedSources: sourcesToFetch,
+      skippedFreshSources,
+      skippedBackoffSources,
+      failed: false,
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[TradingRestrictions] pre-L0 official refresh failed (fail-open) for ${runDate}: ${message}`)
+    const failedSources = error instanceof OfficialRestrictionsIncompleteError
+      ? error.failedSources
+      : sourcesToFetch.map((source) => ({ source, error: message }))
+    await recordPaperExecutionEvent(env, {
+      tradeDate: runDate,
+      eventType: 'paper_order',
+      status: 'warning',
+      reason: 'l0_pre_refresh_official_restrictions_failed',
+      source: 'market_screener_l0',
+      detail: {
+        trade_date: runDate,
+        requested_sources: sourcesToFetch,
+        failed_sources: failedSources,
+        fail_open: true,
+        error: message,
+      },
+    }).catch(() => {})
+    return {
+      attempted: true,
+      fetchedSources: sourcesToFetch,
+      skippedFreshSources,
+      skippedBackoffSources,
+      failed: true,
+      error: message,
+    }
+  }
+}
+
+export type AttentionMarketFilter = 'OTC' | 'LISTED' | 'ALL'
+export type AttentionClauseCondition = 'any' | 'clause_1'
+
+export interface ConsecutiveAttentionHit {
+  symbol: string
+  market: 'OTC' | 'LISTED'
+  source: string
+  announcedDates: string[]
+  consecutiveDays: number
+  requiredDays: number
+  clause: '第一款' | 'any'
+}
+
+export interface LoadConsecutiveAttentionOptions {
+  tradeDate: string
+  market: AttentionMarketFilter
+  clauseCondition: AttentionClauseCondition
+  minConsecutiveDays: number
+  candidateSymbols?: readonly string[]
+}
+
+const ATTENTION_CLAUSE_RE = /第\s*([一二三四五六七八九十]+)\s*款/g
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+
+/** Extract Chinese clause numerals from `title` (`第X款`, max 240 chars). */
+export function parseAttentionClauses(title: string | null | undefined): string[] {
+  if (typeof title !== 'string' || !title) return []
+  const clauses: string[] = []
+  for (const match of title.matchAll(ATTENTION_CLAUSE_RE)) {
+    if (match[1]) clauses.push(match[1])
+  }
+  return clauses
+}
+
+/** True iff `title` explicitly parses Clause 1 (`第一款`); truncated/unparseable returns false. */
+export function hasAttentionClauseOne(title: string | null | undefined): boolean {
+  return parseAttentionClauses(title).includes('一')
+}
+
+/** Extract valid YYYY-MM-DD `announced_date` from `lineage_json`; missing/malformed returns null. */
+export function extractAnnouncedDate(lineageJson: string | null | undefined): string | null {
+  if (typeof lineageJson !== 'string' || !lineageJson) return null
+  try {
+    const parsed = JSON.parse(lineageJson) as { announced_date?: unknown } | null
+    const raw = typeof parsed?.announced_date === 'string' ? parsed.announced_date.trim() : ''
+    return ISO_DATE_RE.test(raw) ? raw : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * board#912 T1 indexed SQL for market-wide notice reads (0 SCAN).
+ * Seeks `idx_canonical_trading_restrictions_source_active(source, active, source_date)` across
+ * both active=0 (closed past snapshots) and active=1 (current snapshot).
+ */
+export const CONSECUTIVE_ATTENTION_BY_SOURCE_SQL = `
+  SELECT symbol, source, source_date, title, lineage_json
+    FROM canonical_trading_restrictions
+   WHERE source = ?
+     AND active IN (0, 1)
+     AND source_date >= ?
+     AND source_date <= ?
+`.trim()
+
+/**
+ * board#912 T1 indexed SQL for candidate-scoped notice reads (0 SCAN).
+ * Seeks `idx_canonical_trading_restrictions_symbol(symbol, source_date DESC)`.
+ */
+export function buildConsecutiveAttentionBySymbolsSql(
+  symbolCount: number,
+  market: AttentionMarketFilter,
+): string {
+  const placeholders = Array.from({ length: symbolCount }, () => '?').join(', ')
+  const sourceClause = market === 'OTC'
+    ? `AND source = 'official.tpex_notice'`
+    : market === 'LISTED'
+      ? `AND source = 'official.twse_notice'`
+      : `AND (restriction_type = 'attention' OR source IN ('official.twse_notice', 'official.tpex_notice'))`
+  return `
+    SELECT symbol, source, source_date, title, lineage_json
+      FROM canonical_trading_restrictions
+     WHERE symbol IN (${placeholders})
+       AND source_date >= ?
+       AND source_date <= ?
+       ${sourceClause}
+  `.trim()
+}
+
+/**
+ * board#912 T3 indexed SQL for reading currently held paper positions (0 SCAN).
+ * Uses covering index `idx_paper_positions_account_symbol_shares(account_id, symbol, shares)`.
+ */
+export const HELD_PAPER_POSITIONS_SQL = `
+  SELECT symbol
+    FROM paper_positions
+   WHERE account_id = ?
+     AND shares > 0
+`.trim()
+
+/**
+ * board#912 T1: Shared announcement-date consecutive-attention reader used by BOTH
+ * L0 disposition precursor blocking (Clause 1, OTC N=2 / LISTED N=3) and L4 rotation gate
+ * (`loadConsecutiveAttentionSymbols`, any clause, `consecutiveAttentionDays`).
+ *
+ * Counts distinct `lineage_json.announced_date` values across `listRecentTradingDays(tradeDate, N+1)`.
+ * Rows missing `announced_date` do NOT count. Matches trailing consecutive runs of length >= N
+ * ending on `tradeDate` OR the previous trading day (`tradeDate - 1 trading day`).
+ *
+ * Throws on DB/KV errors so callers can explicitly handle fail-open + alerting.
+ */
+export async function loadConsecutiveAttentionByAnnouncedDate(
+  env: Bindings,
+  options: LoadConsecutiveAttentionOptions,
+): Promise<Map<string, ConsecutiveAttentionHit>> {
+  const hits = new Map<string, ConsecutiveAttentionHit>()
+  const { tradeDate, market, clauseCondition, minConsecutiveDays, candidateSymbols } = options
+  if (!Number.isSafeInteger(minConsecutiveDays) || minConsecutiveDays <= 0) {
+    return hits
+  }
+  const uniqueSymbols = candidateSymbols !== undefined
+    ? [...new Set(candidateSymbols.map(cleanSymbol).filter(Boolean))]
+    : null
+  if (uniqueSymbols !== null && uniqueSymbols.length === 0) {
+    return hits
+  }
+
+  const tradingDays = await listRecentTradingDays(tradeDate, minConsecutiveDays + 1, env.KV)
+  if (tradingDays.length < minConsecutiveDays) return hits
+  const minDate = tradingDays[0]
+  const maxDate = tradeDate
+  const marketDb = databaseForDataDomain(env, 'market')
+
+  type NoticeRow = {
+    symbol: string | null
+    source: string | null
+    source_date: string | null
+    title: string | null
+    lineage_json: string | null
+  }
+  const rows: NoticeRow[] = []
+
+  if (uniqueSymbols !== null) {
+    for (let i = 0; i < uniqueSymbols.length; i += 90) {
+      const chunk = uniqueSymbols.slice(i, i + 90)
+      const sql = buildConsecutiveAttentionBySymbolsSql(chunk.length, market)
+      const { results } = await marketDb.prepare(sql)
+        .bind(...chunk, minDate, maxDate)
+        .all<NoticeRow>()
+      if (results?.length) rows.push(...results)
+    }
+  } else {
+    const sources: OfficialRestrictionSource[] = market === 'OTC'
+      ? ['official.tpex_notice']
+      : market === 'LISTED'
+        ? ['official.twse_notice']
+        : ['official.twse_notice', 'official.tpex_notice']
+    for (const source of sources) {
+      const { results } = await marketDb.prepare(CONSECUTIVE_ATTENTION_BY_SOURCE_SQL)
+        .bind(source, minDate, maxDate)
+        .all<NoticeRow>()
+      if (results?.length) rows.push(...results)
+    }
+  }
+
+  const datesBySymbol = new Map<string, Set<string>>()
+  const sourceBySymbol = new Map<string, string>()
+  for (const row of rows) {
+    const sym = cleanSymbol(row.symbol)
+    if (!sym) continue
+    const announcedDate = extractAnnouncedDate(row.lineage_json)
+    if (!announcedDate) continue
+    if (clauseCondition === 'clause_1' && !hasAttentionClauseOne(row.title)) continue
+    let set = datesBySymbol.get(sym)
+    if (!set) {
+      set = new Set<string>()
+      datesBySymbol.set(sym, set)
+    }
+    set.add(announcedDate)
+    if (row.source && !sourceBySymbol.has(sym)) {
+      sourceBySymbol.set(sym, row.source)
+    }
+  }
+
+  const L = tradingDays.length
+  for (const [sym, dates] of datesBySymbol) {
+    let runEndingToday = 0
+    for (let i = L - 1; i >= 0; i -= 1) {
+      if (dates.has(tradingDays[i])) runEndingToday += 1
+      else break
+    }
+    let runEndingPrev = 0
+    for (let i = L - 2; i >= 0; i -= 1) {
+      if (dates.has(tradingDays[i])) runEndingPrev += 1
+      else break
+    }
+    const bestRun = Math.max(runEndingToday, runEndingPrev)
+    if (bestRun >= minConsecutiveDays) {
+      const matchedDates = runEndingToday >= minConsecutiveDays
+        ? tradingDays.slice(L - runEndingToday, L)
+        : tradingDays.slice(L - 1 - runEndingPrev, L - 1)
+      const source = sourceBySymbol.get(sym) ?? (market === 'OTC' ? 'official.tpex_notice' : 'official.twse_notice')
+      const resolvedMarket: 'OTC' | 'LISTED' = market === 'OTC'
+        ? 'OTC'
+        : market === 'LISTED'
+          ? 'LISTED'
+          : (source === 'official.tpex_notice' ? 'OTC' : 'LISTED')
+      hits.set(sym, {
+        symbol: sym,
+        market: resolvedMarket,
+        source,
+        announcedDates: matchedDates,
+        consecutiveDays: bestRun,
+        requiredDays: minConsecutiveDays,
+        clause: clauseCondition === 'clause_1' ? '第一款' : 'any',
+      })
+    }
+  }
+  return hits
+}
+
+/**
+ * board#802 (v1.2 R3, CR F5) + board#912 (T1 announced_date fix):
+ * find symbols among `candidateSymbols` with >= `minConsecutiveDays` consecutive trading days
+ * of exchange attention/notice announcements (any clause, counted by `lineage_json.announced_date`).
  *
  * Indexed SQL: seeks `idx_canonical_trading_restrictions_symbol(symbol, source_date DESC)` (0 SCAN).
  * Fail-open to empty Set on DB error so rotation is never halted by a transient market DB failure.
@@ -754,61 +1131,139 @@ export async function loadConsecutiveAttentionSymbols(
   minConsecutiveDays: number,
   candidateSymbols: readonly string[],
 ): Promise<Set<string>> {
-  const excluded = new Set<string>()
-  const uniqueSymbols = [...new Set(candidateSymbols.map(cleanSymbol).filter(Boolean))]
-  if (uniqueSymbols.length === 0 || !Number.isSafeInteger(minConsecutiveDays) || minConsecutiveDays <= 0) {
-    return excluded
-  }
   try {
-    // Include tradeDate + minConsecutiveDays prior trading days so evening-published notice runs
-    // ending on the previous trading day (e.g. 12/16-12/18 on 12/21 morning) are detected.
-    const tradingDays = await listRecentTradingDays(tradeDate, minConsecutiveDays + 1, env.KV)
-    if (tradingDays.length < minConsecutiveDays) return excluded
-    const minDate = tradingDays[0]
-    const maxDate = tradingDays[tradingDays.length - 1]
-    const placeholders = uniqueSymbols.map(() => '?').join(', ')
-    const marketDb = databaseForDataDomain(env, 'market')
-    const { results } = await marketDb.prepare(`
-      SELECT symbol, source_date
-        FROM canonical_trading_restrictions
-       WHERE symbol IN (${placeholders})
-         AND source_date >= ?
-         AND source_date <= ?
-         AND (restriction_type = 'attention' OR source IN ('official.twse_notice', 'official.tpex_notice'))
-    `).bind(...uniqueSymbols, minDate, maxDate).all<{ symbol: string | null; source_date: string | null }>()
-
-    const datesBySymbol = new Map<string, Set<string>>()
-    for (const row of results ?? []) {
-      const sym = cleanSymbol(row.symbol)
-      if (!sym || !row.source_date) continue
-      let set = datesBySymbol.get(sym)
-      if (!set) {
-        set = new Set<string>()
-        datesBySymbol.set(sym, set)
-      }
-      set.add(row.source_date)
-    }
-
-    // Check trailing consecutive run ending at tradeDate OR at prevTradingDay (tradingDays[len-2]).
-    for (const [sym, dates] of datesBySymbol) {
-      let runEndingToday = 0
-      for (let i = tradingDays.length - 1; i >= 0; i -= 1) {
-        if (dates.has(tradingDays[i])) runEndingToday += 1
-        else break
-      }
-      let runEndingPrev = 0
-      for (let i = tradingDays.length - 2; i >= 0; i -= 1) {
-        if (dates.has(tradingDays[i])) runEndingPrev += 1
-        else break
-      }
-      if (Math.max(runEndingToday, runEndingPrev) >= minConsecutiveDays) {
-        excluded.add(sym)
-      }
-    }
+    const hits = await loadConsecutiveAttentionByAnnouncedDate(env, {
+      tradeDate,
+      market: 'ALL',
+      clauseCondition: 'any',
+      minConsecutiveDays,
+      candidateSymbols,
+    })
+    return new Set(hits.keys())
   } catch (error) {
     console.warn(`[TradingRestrictions] consecutive attention query failed (fail-open): ${String(error)}`)
+    return new Set<string>()
   }
-  return excluded
+}
+
+/**
+ * board#912 T3: Load Clause-1 consecutive-attention disposition precursor hits across
+ * OTC (`otcConsecutiveDays`, default 2) and LISTED (`listedConsecutiveDays`, default 3).
+ * Throws on DB/KV errors so callers can skip precursor blocking and log 1 alert event.
+ */
+export async function loadDispositionPrecursorHits(
+  env: Bindings,
+  tradeDate: string,
+  cfg: Pick<ResolvedDispositionPrecursorConfig, 'enabled' | 'otcConsecutiveDays' | 'listedConsecutiveDays'>,
+  options?: { candidateSymbols?: readonly string[] },
+): Promise<Map<string, ConsecutiveAttentionHit>> {
+  const combined = new Map<string, ConsecutiveAttentionHit>()
+  if (!cfg.enabled) return combined
+  const [otcHits, listedHits] = await Promise.all([
+    loadConsecutiveAttentionByAnnouncedDate(env, {
+      tradeDate,
+      market: 'OTC',
+      clauseCondition: 'clause_1',
+      minConsecutiveDays: cfg.otcConsecutiveDays,
+      candidateSymbols: options?.candidateSymbols,
+    }),
+    loadConsecutiveAttentionByAnnouncedDate(env, {
+      tradeDate,
+      market: 'LISTED',
+      clauseCondition: 'clause_1',
+      minConsecutiveDays: cfg.listedConsecutiveDays,
+      candidateSymbols: options?.candidateSymbols,
+    }),
+  ])
+  for (const [sym, hit] of otcHits) combined.set(sym, hit)
+  for (const [sym, hit] of listedHits) {
+    if (!combined.has(sym)) combined.set(sym, hit)
+  }
+  return combined
+}
+
+export interface L0DispositionPrecursorGateResult {
+  blocked: Map<string, ConsecutiveAttentionHit>
+  heldPreserved: Map<string, ConsecutiveAttentionHit>
+  skippedReason: 'disabled' | 'held_positions_read_failed' | 'attention_read_failed' | null
+  error?: string
+}
+
+/**
+ * board#912 T3: Evaluate L0 disposition precursor blocks while preserving held positions.
+ * - Held positions (`paper_positions` with `shares > 0`) are NEVER placed in `blocked`
+ *   (they stay in L0 for exit scoring and are blocked from add-on buys in L4 `forbidden_buys`).
+ * - If reading held positions fails OR reading attention records fails: skip precursor block
+ *   completely and emit 1 warning alert event. Hard disposition/halt blocks remain untouched.
+ */
+export async function loadL0DispositionPrecursorGate(
+  env: Bindings,
+  runDate: string,
+  cfg?: Pick<TradingConfig, 'screener'> | null,
+): Promise<L0DispositionPrecursorGateResult> {
+  const resolved = resolveDispositionPrecursorConfig(cfg)
+  if (resolved.warnings.length > 0) {
+    console.warn('[TradingRestrictions] invalid screener.dispositionPrecursor fields degraded:', resolved.warnings)
+  }
+  if (!resolved.values.enabled) {
+    return { blocked: new Map(), heldPreserved: new Map(), skippedReason: 'disabled' }
+  }
+
+  let heldSymbols: Set<string>
+  try {
+    const paperDb = paperDomainDatabase(env)
+    const { results } = await paperDb.prepare(HELD_PAPER_POSITIONS_SQL)
+      .bind(paperAccountId())
+      .all<{ symbol: string | null }>()
+    heldSymbols = new Set((results ?? []).map((row) => cleanSymbol(row.symbol)).filter(Boolean))
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[TradingRestrictions] L0 precursor held-positions read failed (skipping precursor block) for ${runDate}: ${message}`)
+    await recordPaperExecutionEvent(env, {
+      tradeDate: runDate,
+      eventType: 'paper_order',
+      status: 'warning',
+      reason: 'disposition_precursor_held_positions_read_failed',
+      source: 'market_screener_l0',
+      detail: { trade_date: runDate, fail_open: true, error: message },
+    }).catch(() => {})
+    return {
+      blocked: new Map(),
+      heldPreserved: new Map(),
+      skippedReason: 'held_positions_read_failed',
+      error: message,
+    }
+  }
+
+  let allHits: Map<string, ConsecutiveAttentionHit>
+  try {
+    allHits = await loadDispositionPrecursorHits(env, runDate, resolved.values)
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error)
+    console.warn(`[TradingRestrictions] L0 precursor attention read failed (skipping precursor block) for ${runDate}: ${message}`)
+    await recordPaperExecutionEvent(env, {
+      tradeDate: runDate,
+      eventType: 'paper_order',
+      status: 'warning',
+      reason: 'disposition_precursor_attention_read_failed',
+      source: 'market_screener_l0',
+      detail: { trade_date: runDate, fail_open: true, error: message },
+    }).catch(() => {})
+    return {
+      blocked: new Map(),
+      heldPreserved: new Map(),
+      skippedReason: 'attention_read_failed',
+      error: message,
+    }
+  }
+
+  const blocked = new Map<string, ConsecutiveAttentionHit>()
+  const heldPreserved = new Map<string, ConsecutiveAttentionHit>()
+  for (const [sym, hit] of allHits) {
+    if (heldSymbols.has(sym)) heldPreserved.set(sym, hit)
+    else blocked.set(sym, hit)
+  }
+  return { blocked, heldPreserved, skippedReason: null }
 }
 
 export async function loadTradingRestrictionSet(

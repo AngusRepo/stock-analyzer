@@ -2,7 +2,12 @@ import { getPrevTradingDay } from './paperMarketData'
 import { getAvailableCash, getSettlementDate, twToday } from './dateUtils'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { paperExecutionDate } from './paperExecutionScope'
-import { decisionFees, getTradingConfig, resolveL4UnfillableFeedbackConfig } from './tradingConfig'
+import {
+  decisionFees,
+  getTradingConfig,
+  resolveDispositionPrecursorConfig,
+  resolveL4UnfillableFeedbackConfig,
+} from './tradingConfig'
 import { getRiskConfig, riskConfigUnavailable } from './riskConfig'
 import { checkCircuitBreakersForDomains } from './pendingBuyOrchestrator'
 import { riskNameCap } from './riskPositionSizing'
@@ -16,6 +21,8 @@ import { corporateAccountRiskBounds } from './paperCorporateActions'
 import { dailyPlanOwner } from './paperDailyPlanRuntime'
 import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
+import { loadDispositionPrecursorHits } from './tradingRestrictions'
+import { recordPaperExecutionEvent } from './paperExecutionEvents'
 
 /** Use the same legal share, settlement and corporate-action owners as Paper. */
 export async function captureL4AccountContext(
@@ -144,11 +151,36 @@ export async function captureL4AccountContext(
   const unfillableBlocked = options?.includeUnfillableFeedback !== false && unfillableCfg.values.enabled
     ? (await listUnfillableBuys(env, signalDate, unfillableCfg.values, heldSymbolSet)).blocked
     : []
+  const precursorCfg = resolveDispositionPrecursorConfig(cfg)
+  if (precursorCfg.warnings.length > 0) {
+    console.warn('[L4AccountContext] invalid screener.dispositionPrecursor fields degraded:', precursorCfg.warnings)
+  }
+  let heldPrecursorForbidden: string[] = []
+  if (precursorCfg.values.enabled && heldSymbolSet.size > 0) {
+    try {
+      const precursorHits = await loadDispositionPrecursorHits(env, signalDate, precursorCfg.values, {
+        candidateSymbols: [...heldSymbolSet],
+      })
+      heldPrecursorForbidden = [...precursorHits.keys()].sort()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      console.warn(`[L4AccountContext] disposition precursor attention read failed (fail-open): ${message}`)
+      await recordPaperExecutionEvent(env, {
+        tradeDate: signalDate,
+        side: 'buy',
+        eventType: 'paper_order',
+        status: 'warning',
+        reason: 'disposition_precursor_attention_read_failed',
+        source: 'l4_account_context_v1',
+        detail: { signal_date: signalDate, held_symbols: [...heldSymbolSet], fail_open: true, error: message },
+      }).catch(() => {})
+    }
+  }
   return { execution_policy:env.PAPER_INTRADAY_ENTRY_OWNER ?? 'legacy',schema_version: 'l4-account-context-v1', account_id: 1, signal_date: signalDate,
     active_plan_id: finalHead?.plan_id ?? null, observed_at: paperExecutionDate().toISOString(), nav, available_cash: cash,
     complete: unchanged && currentPrices && corporate.complete && Number(pending?.n ?? 0) === 0 && Number(exitPending?.n ?? 0) === 0,
     holdings,
-    locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
+    locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',

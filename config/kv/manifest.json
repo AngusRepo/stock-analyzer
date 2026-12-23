@@ -358,6 +358,21 @@
           "optuna": false,
           "note": "board#802 (Wei 12/21 AQ, B): enables EOD unfillable-buy feedback in captureL4AccountContext -> forbidden_buys after consecutiveSessions market-structure-unfillable trading days for blockSessions trading days (currently held symbols excluded; D1 read errors fail-open). Default OFF in code and deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to conservative defaults (enabled=false, consecutiveSessions=2, blockSessions=3) with warning without failing validateTradingConfig. Not in any Optuna search space."
         },
+        "screener.dispositionPrecursor": {
+          "owner": "trading:config",
+          "type": "object{enabled?:boolean, otcConsecutiveDays?:int, listedConsecutiveDays?:int, refreshTtlMinutes?:int}",
+          "range": "enabled boolean; otcConsecutiveDays int [1, 10]; listedConsecutiveDays int [1, 10]; refreshTtlMinutes int [1, 720]",
+          "default": {
+            "enabled": true,
+            "otcConsecutiveDays": 2,
+            "listedConsecutiveDays": 3,
+            "refreshTtlMinutes": 30
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DISPOSITION_PRECURSOR_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice}. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
+        },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",
           "type": "number",

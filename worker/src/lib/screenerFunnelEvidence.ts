@@ -38,6 +38,7 @@ export const L0_DROP_PRIMARY_REASON_TAXONOMY = [
   'price_out_of_range',
   'zero_volume',
   'hard_trading_restriction_block',
+  'disposition_precursor_block',
   'l05_liquidity_observations_insufficient',
   'median_daily_traded_value_below_min',
 ] as const

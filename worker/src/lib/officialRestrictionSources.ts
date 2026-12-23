@@ -293,14 +293,33 @@ export function tpexDispositionSnapshot(body: unknown, tradeDate: string): Offic
 
 export function tpexAttentionSnapshot(body: unknown, tradeDate: string): OfficialRestrictionSnapshot {
   const source = 'official.tpex_notice'
-  const rows: OfficialRestrictionRow[] = []
+  // board#912 T1: TPEX warning feed can return multiple rows for the same symbol across
+  // different announcement dates; reconcile upserts one row per (symbol, source, source_date),
+  // so deterministically keep the row with the latest announcedDate regardless of array order.
+  const latestBySymbol = new Map<string, OfficialRestrictionRow>()
   for (const record of tpexRecords(body, source, ['Date'])) {
     const symbol = cleanSymbol(record.SecuritiesCompanyCode)
     if (!symbol) continue
     const announcedDate = rocToIso(record.Date)
     if (!announcedDate) throw new OfficialSourceError(source, `date_unparseable:${symbol}:${String(record.Date)}`)
-    rows.push({ symbol, name: text(record.CompanyName), announcedDate, startDate: tradeDate, endDate: null, detail: text(record.TradingInformation) })
+    const candidate: OfficialRestrictionRow = {
+      symbol,
+      name: text(record.CompanyName),
+      announcedDate,
+      startDate: tradeDate,
+      endDate: null,
+      detail: text(record.TradingInformation),
+    }
+    const existing = latestBySymbol.get(symbol)
+    if (
+      !existing
+      || announcedDate > (existing.announcedDate ?? '')
+      || (announcedDate === existing.announcedDate && (candidate.detail ?? '') > (existing.detail ?? ''))
+    ) {
+      latestBySymbol.set(symbol, candidate)
+    }
   }
+  const rows = [...latestBySymbol.values()].sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0))
   return {
     source, type: 'attention', market: 'OTC', coverageStart: null, rows, closures: [],
     sourceUrl: 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information',

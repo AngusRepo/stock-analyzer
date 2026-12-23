@@ -29,7 +29,7 @@ import {
   loadCoreStockIdentitiesBySymbols,
   loadMarketPriceHistoryBySymbols,
 } from './stockIdentityMarketBridge'
-import { getTradingConfig, type TradingConfig } from './tradingConfig'
+import { getTradingConfig, resolveDispositionPrecursorConfig, type TradingConfig } from './tradingConfig'
 import { buildScreenerSeedRow, buildScreenerSeedUpsertSql } from './screenerSeedQuality'
 import { assertScreenerSeedWriteResults, writeScreenerSeedBatches, readScreenerCoreBeforeWrite } from './screenerSeedPersistence'
 import { materializeScreenerCoreSeeds, screenerCoreSeedUpsertBindings, type ScreenerCoreSeedContext } from './screenerCoreSeedMaterializer'
@@ -54,7 +54,12 @@ import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyC
 import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
-import { assertTradingRestrictionPromotionAuthority, loadTradingRestrictionBuckets } from './tradingRestrictions'
+import {
+  assertTradingRestrictionPromotionAuthority,
+  loadL0DispositionPrecursorGate,
+  loadTradingRestrictionBuckets,
+  refreshOfficialRestrictionsForL0,
+} from './tradingRestrictions'
 import { isEtfPatternSymbol } from './boardTradability'
 import { buildPartialScreenerScoreV2, readScoreV2Snapshot, type ScoreV2StorageRow } from './scoreV2Taxonomy'
 import { readExternalEvidenceRiskSnapshot } from './newsThemeRiskOverlay'
@@ -646,18 +651,26 @@ function chunkArray<T>(items: T[], size: number): T[][] {
   return chunks
 }
 
-async function loadRestrictedScreenerSymbols(
+export async function loadRestrictedScreenerSymbols(
   env: Bindings,
   runDate: string,
   evidenceMode: StrategyEvidenceMode,
+  cfg?: Pick<TradingConfig, 'screener'> | null,
 ): Promise<{
   hardBlockedSymbols: Set<string>
   riskEvidenceSymbols: Set<string>
   sourceCounts: Record<string, number>
 }> {
+  const precursorCfg = resolveDispositionPrecursorConfig(cfg)
+  if (precursorCfg.warnings.length > 0) {
+    console.warn('[Screener] invalid screener.dispositionPrecursor fields degraded:', precursorCfg.warnings)
+  }
+  await refreshOfficialRestrictionsForL0(env, runDate, {
+    evidenceMode,
+    refreshTtlMinutes: precursorCfg.values.refreshTtlMinutes,
+  })
   const restricted = await loadTradingRestrictionBuckets(env, runDate, {
-    refreshOfficialIfStale: true,
-    refreshTtlMs: 12 * 60 * 60_000,
+    refreshOfficialIfStale: false,
     evidenceMode,
   })
   await env.KV.put(
@@ -3781,10 +3794,16 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   }
 
   // ── 處置股排除 ──
-  const restrictionPolicy = await loadRestrictedScreenerSymbols(env, endDate, monthlyRevenue.evidenceMode)
+  const restrictionPolicy = await loadRestrictedScreenerSymbols(env, endDate, monthlyRevenue.evidenceMode, cfg)
   const punishedSet = restrictionPolicy.hardBlockedSymbols
   const restrictionRiskSet = restrictionPolicy.riskEvidenceSymbols
-  debugLog.push(`[Guard] trading restriction policy hard_block=${punishedSet.size} risk_evidence=${restrictionRiskSet.size} (attention/notice soft; disposition/punish hard)`)
+  const precursorGate = await loadL0DispositionPrecursorGate(env, endDate, cfg)
+  debugLog.push(
+    `[Guard] trading restriction policy hard_block=${punishedSet.size} risk_evidence=${restrictionRiskSet.size} ` +
+    `disposition_precursor_block=${precursorGate.blocked.size} held_preserved=${precursorGate.heldPreserved.size}` +
+    (precursorGate.skippedReason ? ` precursor_skipped=${precursorGate.skippedReason}` : '') +
+    ` (attention/notice soft; disposition/punish hard)`,
+  )
 
   // ── 讀取官方產業 mapping + 概念標籤 ──
   const projection = await syncFinLabIndustryProjection(env)
@@ -3867,7 +3886,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // ?? Step 1: Universe hard filter ??
   const universe: { stockId: string; prices: CanonicalScreenerPrice[]; liquidityCapacity: L05LiquidityCapacityReceipt }[] = []
-  let skipPriceHistory = 0, skipPrice = 0, skipLiquidity = 0, skipPunish = 0, skipVolZero = 0, skipEtf = 0
+  let skipPriceHistory = 0, skipPrice = 0, skipLiquidity = 0, skipPunish = 0, skipPrecursor = 0, skipVolZero = 0, skipEtf = 0
 
   // ROSTER-PREP-60: the R33 prep gives a symbol below the contract minimum no row, so it is never
   // selected. Counted in the prep's own source up to the run date (not stock_prices); a stale source or
@@ -3915,6 +3934,25 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       pushFunnelItem(funnelItems, { symbol: stockId, stage: 'universe', decision: 'drop', reasonCode: 'hard_trading_restriction_block', evidence: { restricted: true, policy: 'hard_block' } })
       continue
     }
+    const precursorHit = precursorGate.blocked.get(stockId)
+    if (precursorHit) {
+      skipPrecursor++
+      pushFunnelItem(funnelItems, {
+        symbol: stockId,
+        stage: 'universe',
+        decision: 'drop',
+        reasonCode: 'disposition_precursor_block',
+        evidence: {
+          announced_dates: precursorHit.announcedDates,
+          clause: precursorHit.clause,
+          market: precursorHit.market,
+          n: precursorHit.requiredDays,
+          consecutive_days: precursorHit.consecutiveDays,
+          source: precursorHit.source,
+        },
+      })
+      continue
+    }
     if (chipReconcileExcludedSet.has(stockId)) {
       pushFunnelItem(funnelItems, {
         symbol: stockId,
@@ -3952,7 +3990,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       },
     })
   }
-  const universeMsg = `[Step 1] L0+L0.5: ${universe.length} passed | drops: priceHistory=${skipPriceHistory} price=${skipPrice} liquidityCapacity=${skipLiquidity} restricted=${skipPunish} zeroVol=${skipVolZero} etf=${skipEtf}`
+  const universeMsg = `[Step 1] L0+L0.5: ${universe.length} passed | drops: priceHistory=${skipPriceHistory} price=${skipPrice} liquidityCapacity=${skipLiquidity} restricted=${skipPunish} precursor=${skipPrecursor} zeroVol=${skipVolZero} etf=${skipEtf}`
   debugLog.push(universeMsg)
   if (skipEtf > 0) debugLog.push(`[Step 1] hard gate excluded ETFs=${skipEtf}`)
 

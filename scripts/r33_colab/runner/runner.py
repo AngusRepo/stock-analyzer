@@ -1945,9 +1945,14 @@ class R33ColabRunner:
         cohort_id = str(self.config.cohort_id or "").strip()
         expected_oof_req = f"walk_forward/oof_cohorts/{cohort_id}/oof_request.json"
         expected_ff_prefix = f"walk_forward/oof_cohorts/{cohort_id}/full_fit/"
+        expected_ff_legacy_paths = frozenset({
+            f"walk_forward/oof_cohorts/{cohort_id}/full_fit_request.json",
+            f"walk_forward/oof_cohorts/{cohort_id}/full_fit/full_fit_request.json",
+        })
 
         normalized_items: list[tuple[str, StageItem]] = []
         matched_requests: list[tuple[str, StageItem]] = []
+        matched_legacy_ff_requests: list[tuple[str, StageItem]] = []
 
         for item in stage_items:
             try:
@@ -1971,8 +1976,16 @@ class R33ColabRunner:
                     leaf = rel[len(expected_ff_prefix) :]
                     if "/" not in leaf and leaf.endswith(".request.json") and len(leaf) > len(".request.json"):
                         matched_requests.append((rel, item))
+                    elif rel in expected_ff_legacy_paths:
+                        matched_legacy_ff_requests.append((rel, item))
+                elif rel in expected_ff_legacy_paths:
+                    matched_legacy_ff_requests.append((rel, item))
             else:
                 raise StagingVerificationError(f"stage_request_unsupported_run_mode:{self.config.run_mode}")
+
+        if self.config.run_mode == "full_fit" and not matched_requests and matched_legacy_ff_requests:
+            matched_requests = matched_legacy_ff_requests
+            matched_legacy_ff_requests = []
 
         if not matched_requests:
             raise StagingVerificationError(
@@ -1994,6 +2007,19 @@ class R33ColabRunner:
             raise StagingVerificationError(
                 f"stage_input_sha256_mismatch:{req_rel}:actual={actual_file_sha}:expected={declared_item_sha}"
             )
+
+        for alias_rel, alias_item in matched_legacy_ff_requests:
+            alias_path = Path(alias_item.local_path)
+            alias_declared = str(alias_item.sha256 or "").strip().lower().removeprefix("sha256:")
+            if (
+                not alias_path.is_file()
+                or not alias_declared
+                or alias_declared != declared_item_sha
+                or sha256_file(alias_path) != actual_file_sha
+            ):
+                raise StagingVerificationError(
+                    f"stage_request_ambiguous:conflicting_alias:{alias_rel}:primary={req_rel}"
+                )
 
         try:
             req_payload = json.loads(req_path.read_text(encoding="utf-8"))
@@ -4150,7 +4176,23 @@ class R33ColabRunner:
         )
 
         # 1b. Pre-VM F2 stage-binding second line of defense (BEFORE writing run.json, recovering stale sessions, or colab new).
-        _bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
+        bound_request_rel, bound_request_payload = self._validate_stage_binding(stage_items)
+
+        # Pass exact bound request path to `scripts.r33_colab.shim.run_job` unless caller already set `--request-path`.
+        has_explicit_request_path = any(
+            arg == "--request-path" or arg.startswith("--request-path=")
+            for arg in resolved_entrypoint
+        )
+        uses_shim_run_job = (
+            self.config.vm_entrypoint is None
+            or "scripts.r33_colab.shim.run_job" in resolved_entrypoint
+        )
+        if uses_shim_run_job and not has_explicit_request_path:
+            resolved_entrypoint = (
+                *resolved_entrypoint,
+                "--request-path",
+                f"{self.config.remote_root.rstrip('/')}/staged/{bound_request_rel}",
+            )
 
         # 1b-2. Pre-VM freeze of `allowed_outbox_prefixes` derived from validated `req_payload` (`#781` Must-Fix-1 / Should-1).
         (

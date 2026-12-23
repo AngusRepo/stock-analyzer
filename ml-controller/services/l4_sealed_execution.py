@@ -3,6 +3,7 @@ import re
 from datetime import date
 import numpy as np
 from services.l4_distribution import digest
+from services.l4_excluded_pairs import decode_excluded_pairs
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 
 SCHEMA='l4-sealed-execution-v1'
@@ -203,16 +204,18 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     current=np.asarray(current,float);mu=np.asarray(gross,float)
     targets=np.array([result['weights'][s] for s in symbols]);c=result['constraints']
     parameters=result['utility_parameters']
+    sym_idx={s:idx for idx,s in enumerate(symbols)}
+    decoded_excluded_pairs=decode_excluded_pairs(c,symbols)
+    excluded_pair_indices=[(sym_idx[a],sym_idx[b]) for a,b in decoded_excluded_pairs]
     def feasible(w):
         if w.sum()>max(c['exposure_cap'],sum(current[i] for i,s in enumerate(symbols) if s in locked_symbols))+1e-8 or (w>WEIGHT_SUPPORT).sum()>(c['max_positions'] or len(symbols)):return False
         if any(w[i]>min(c['name_cap'],c.get('name_caps',{}).get(s,1.))+1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         if any(WEIGHT_SUPPORT<w[i]<c['min_weight']-1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         for group in c.get('membership_groups',{}).values():
-            if sum(w[symbols.index(s)]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
+            if sum(w[sym_idx[s]]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
         for group in c.get('exposure_groups',{}).values():
-            if sum(w[symbols.index(s)] for s in group['symbols'])>group['effective_cap']+1e-8:return False
-        for pair in c.get('excluded_pairs',[]):
-            i,j=[symbols.index(s) for s in pair]
+            if sum(w[sym_idx[s]] for s in group['symbols'])>group['effective_cap']+1e-8:return False
+        for i,j in excluded_pair_indices:
             if w[i]>WEIGHT_SUPPORT and w[j]>WEIGHT_SUPPORT and not (current[i]>WEIGHT_SUPPORT and current[j]>WEIGHT_SUPPORT and w[i]<=current[i]+1e-8 and w[j]<=current[j]+1e-8):return False
         return True
     # Costed target and hold/cash candidates use the SAME sealed inputs.
@@ -232,12 +235,10 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     hold=utility(current);cash=utility(cash_weights)
     forced_map=forced_reductions(symbols,current,targets,mu,c,locked=locked_symbols)
     buy_capacity={s:max(0.,targets[i]-current[i])*nav for i,s in enumerate(symbols)}
-    sym_idx={s:i for i,s in enumerate(symbols)}
     corr_partners={}
-    for pair in c.get('excluded_pairs') or []:
-        if isinstance(pair,(list,tuple)) and len(pair)==2 and pair[0] in sym_idx and pair[1] in sym_idx and pair[0]!=pair[1]:
-            corr_partners.setdefault(pair[0],set()).add(pair[1])
-            corr_partners.setdefault(pair[1],set()).add(pair[0])
+    for a,b in decoded_excluded_pairs:
+        corr_partners.setdefault(a,set()).add(b)
+        corr_partners.setdefault(b,set()).add(a)
     cond_legs=[]
     rules={}
     for i,s in enumerate(symbols):

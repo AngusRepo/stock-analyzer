@@ -1,4 +1,5 @@
 import type { L4PortfolioPlan } from './l4PortfolioPlan'
+import { decodeExcludedPairs } from './l4ExcludedPairs'
 
 /**
  * Resolve a symbol's effective target weight in the currently active plan
@@ -75,17 +76,16 @@ export function correlationHoldingSymbolsForRotationGate(input: {
 }
 
 /**
- * Return the set of symbols paired with `symbol` in `plan.constraints.excluded_pairs`.
+ * Return the set of symbols paired with `symbol` in plan excluded-pair constraints (v1 or v2).
  */
 export function excludedPairPartnersForSymbol(
   plan: L4PortfolioPlan | null | undefined,
   symbol: string,
 ): Set<string> {
   const out = new Set<string>()
-  if (!plan || !symbol) return out
-  for (const pair of plan.constraints?.excluded_pairs ?? []) {
-    if (!Array.isArray(pair) || pair.length !== 2) continue
-    const [a, b] = pair
+  if (!plan || !symbol || !plan.constraints) return out
+  const targetSymbols = plan.targets ? Object.keys(plan.targets) : []
+  for (const [a, b] of decodeExcludedPairs(plan.constraints, targetSymbols)) {
     if (a === symbol && b && b !== symbol) out.add(b)
     else if (b === symbol && a && a !== symbol) out.add(a)
   }

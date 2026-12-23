@@ -43,6 +43,10 @@ import {
 } from './canonicalSelectionLabels'
 import {
   createLearningReadPacer,
+  createLearningReadPacingSharedState,
+  createPacedLearningD1,
+  isLearningReadRetryableError,
+  type LearningReadPacer,
   type LearningReadPacingOptions,
 } from './learningReadPacing'
 import { STRATEGY_MARGINAL_EDGE_SCHEMA_VERSION, STRATEGY_REPLACEMENT_POLICY_V7 } from './strategyMarginalEdgeV4'
@@ -2406,8 +2410,11 @@ async function persistStrategyRewardDailyStatsRows(
   return rows.length
 }
 
-export async function refreshStrategyLearningHeads(db: D1Database): Promise<number> {
-  await ensureStrategyLearningTables(db)
+export async function refreshStrategyLearningHeads(
+  db: D1Database,
+  options: { skipEnsure?: boolean } = {},
+): Promise<number> {
+  if (!options.skipEnsure) await ensureStrategyLearningTables(db)
   const { results } = await db.prepare(`
     SELECT strategy_id,
            strategy_version,
@@ -2638,8 +2645,9 @@ export async function persistStrategyRewardLedgerRows(
   db: D1Database,
   rows: StrategyRewardLedgerRow[],
   refreshRunId: string | null = null,
+  options: { skipEnsure?: boolean } = {},
 ): Promise<number> {
-  await ensureStrategyLearningTables(db)
+  if (!options.skipEnsure) await ensureStrategyLearningTables(db)
   if (rows.length === 0) return 0
   const statements = rows.map((row) => db.prepare(`
     INSERT INTO strategy_reward_ledger (
@@ -3410,7 +3418,11 @@ export async function refreshStrategyRewardLedger(
 }> {
   await ensureStrategyLearningTables(db)
   const dryRun = options.dryRun !== false
-  const sourceRows = await listStrategyRewardSourceRows(db, options)
+  const sharedState = options.pacing?.sharedState ?? createLearningReadPacingSharedState()
+  const sourceRows = await listStrategyRewardSourceRows(db, {
+    ...options,
+    pacing: { ...options.pacing, sharedState },
+  })
   const ledgerRows = buildStrategyRewardLedgerRows(sourceRows)
   const refreshRunId = dryRun
     ? null
@@ -3419,70 +3431,99 @@ export async function refreshStrategyRewardLedger(
     ?? (options.endDate ? isoDateMinusCalendarDays(options.endDate, STRATEGY_DAILY_RECONCILIATION_CALENDAR_DAYS) : null)
   const dailyStatsRows = buildStrategyRewardDailyStatsRows(sourceRows, { refreshRunId })
     .filter((row) => dailyProjectionStart == null || row.date >= dailyProjectionStart)
-  if (!dryRun) await options.assertLease?.()
-  const dailyDecisionRows = !dryRun && options.endDate
-    ? await materializeStrategyDecisionDailyStats(db, options.endDate, {
-        canonicalProducerRunId: options.canonicalRunIds?.[options.endDate],
-      })
-    : 0
-  const persisted = dryRun ? 0 : await persistStrategyRewardLedgerRows(db, ledgerRows, refreshRunId)
-  const dailyRewardRows = dryRun ? 0 : await persistStrategyRewardDailyStatsRows(db, dailyStatsRows)
-  let staleRowsRetired = 0
-  let staleDailyRewardsCleared = 0
-  const fullLedgerRefreshComplete = shouldRetireStaleStrategyRewardRows({
-    dryRun,
-    hasStartDate: Boolean(options.startDate),
-    refreshRunId,
-    ledgerRows: ledgerRows.length,
-    persistedRows: persisted,
+  if (dryRun) {
+    return {
+      success: true,
+      mode: 'dry_run',
+      source_rows: sourceRows.length,
+      ledger_rows: ledgerRows,
+      persisted_rows: 0,
+      daily_decision_rows: 0,
+      daily_reward_rows: 0,
+      head_rows: 0,
+      stale_rows_retired: 0,
+      stale_daily_rewards_cleared: 0,
+      refresh_run_id: refreshRunId,
+    }
+  }
+  await options.assertLease?.()
+  const writePacer = createLearningReadPacer({
+    ...options.pacing,
+    stage: 'reward_ledger_writes',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+    sharedState,
   })
-  if (fullLedgerRefreshComplete) {
-    const retired = await db.prepare(`
-      DELETE FROM strategy_reward_ledger
-       WHERE (refresh_run_id IS NULL OR refresh_run_id <> ?)
-         AND (? IS NULL OR date_end IS NULL OR date(date_end) <= date(?))
-    `).bind(refreshRunId, options.endDate ?? null, options.endDate ?? null).run()
-    staleRowsRetired = Number(retired.meta?.changes ?? 0)
-  }
-  const dailyRefreshComplete = !dryRun
-    && dailyStatsRows.length > 0
-    && dailyRewardRows === dailyStatsRows.length
-  if (dailyRefreshComplete) {
-    const cleared = await db.prepare(`
-      UPDATE strategy_learning_daily_stats
-         SET reward_samples=0,
-             reward_hits=0,
-             reward_sum=0,
-             date_portfolio_return=NULL,
-             reward_refresh_run_id=?,
-             updated_at=CURRENT_TIMESTAMP
-       WHERE (reward_refresh_run_id IS NULL OR reward_refresh_run_id <> ?)
-         AND reward_samples > 0
-         AND (? IS NULL OR date(date) >= date(?))
-         AND (? IS NULL OR date(date) <= date(?))
-    `).bind(
+  const writeDb = createPacedLearningD1(db, writePacer)
+  let writesCompleted = false
+  try {
+    const dailyDecisionRows = options.endDate
+      ? await materializeStrategyDecisionDailyStats(writeDb, options.endDate, {
+          canonicalProducerRunId: options.canonicalRunIds?.[options.endDate],
+          skipEnsure: true,
+        })
+      : 0
+    const persisted = await persistStrategyRewardLedgerRows(writeDb, ledgerRows, refreshRunId, { skipEnsure: true })
+    const dailyRewardRows = await persistStrategyRewardDailyStatsRows(writeDb, dailyStatsRows)
+    let staleRowsRetired = 0
+    let staleDailyRewardsCleared = 0
+    const fullLedgerRefreshComplete = shouldRetireStaleStrategyRewardRows({
+      dryRun,
+      hasStartDate: Boolean(options.startDate),
       refreshRunId,
-      refreshRunId,
-      dailyProjectionStart,
-      dailyProjectionStart,
-      options.endDate ?? null,
-      options.endDate ?? null,
-    ).run()
-    staleDailyRewardsCleared = Number(cleared.meta?.changes ?? 0)
-  }
-  const headRows = dryRun ? 0 : await refreshStrategyLearningHeads(db)
-  return {
-    success: true,
-    mode: dryRun ? 'dry_run' : 'persisted',
-    source_rows: sourceRows.length,
-    ledger_rows: ledgerRows,
-    persisted_rows: persisted,
-    daily_decision_rows: dailyDecisionRows,
-    daily_reward_rows: dailyRewardRows,
-    head_rows: headRows,
-    stale_rows_retired: staleRowsRetired,
-    stale_daily_rewards_cleared: staleDailyRewardsCleared,
-    refresh_run_id: refreshRunId,
+      ledgerRows: ledgerRows.length,
+      persistedRows: persisted,
+    })
+    if (fullLedgerRefreshComplete) {
+      const retired = await writeDb.prepare(`
+        DELETE FROM strategy_reward_ledger
+         WHERE (refresh_run_id IS NULL OR refresh_run_id <> ?)
+           AND (? IS NULL OR date_end IS NULL OR date(date_end) <= date(?))
+      `).bind(refreshRunId, options.endDate ?? null, options.endDate ?? null).run()
+      staleRowsRetired = Number(retired.meta?.changes ?? 0)
+    }
+    const dailyRefreshComplete = dailyStatsRows.length > 0
+      && dailyRewardRows === dailyStatsRows.length
+    if (dailyRefreshComplete) {
+      const cleared = await writeDb.prepare(`
+        UPDATE strategy_learning_daily_stats
+           SET reward_samples=0,
+               reward_hits=0,
+               reward_sum=0,
+               date_portfolio_return=NULL,
+               reward_refresh_run_id=?,
+               updated_at=CURRENT_TIMESTAMP
+         WHERE (reward_refresh_run_id IS NULL OR reward_refresh_run_id <> ?)
+           AND reward_samples > 0
+           AND (? IS NULL OR date(date) >= date(?))
+           AND (? IS NULL OR date(date) <= date(?))
+      `).bind(
+        refreshRunId,
+        refreshRunId,
+        dailyProjectionStart,
+        dailyProjectionStart,
+        options.endDate ?? null,
+        options.endDate ?? null,
+      ).run()
+      staleDailyRewardsCleared = Number(cleared.meta?.changes ?? 0)
+    }
+    const headRows = await refreshStrategyLearningHeads(writeDb, { skipEnsure: true })
+    writesCompleted = true
+    return {
+      success: true,
+      mode: 'persisted',
+      source_rows: sourceRows.length,
+      ledger_rows: ledgerRows,
+      persisted_rows: persisted,
+      daily_decision_rows: dailyDecisionRows,
+      daily_reward_rows: dailyRewardRows,
+      head_rows: headRows,
+      stale_rows_retired: staleRowsRetired,
+      stale_daily_rewards_cleared: staleDailyRewardsCleared,
+      refresh_run_id: refreshRunId,
+    }
+  } finally {
+    writePacer.finish(writesCompleted ? 'ok' : 'error')
   }
 }
 export function shouldRetireStaleStrategyRewardRows(input: {
@@ -3692,8 +3733,12 @@ export function buildStrategyAdaptivePolicyState(
   }
 }
 
-export async function persistStrategyPolicyState(db: D1Database, state: StrategyAdaptivePolicyState): Promise<number> {
-  await ensureStrategyLearningTables(db)
+export async function persistStrategyPolicyState(
+  db: D1Database,
+  state: StrategyAdaptivePolicyState,
+  options: { skipEnsure?: boolean } = {},
+): Promise<number> {
+  if (!options.skipEnsure) await ensureStrategyLearningTables(db)
   const stateHash = await sha256Text(safeJson({
     policy_id: state.policy_id,
     version: state.version,
@@ -3753,7 +3798,14 @@ export async function persistStrategyPolicyState(db: D1Database, state: Strategy
 
 export async function refreshStrategyAdaptivePolicyState(
   db: D1Database,
-  options: { date: string; dryRun?: boolean } = { date: new Date().toISOString().slice(0, 10) },
+  options: {
+    date: string
+    dryRun?: boolean
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+    pacer?: LearningReadPacer
+  } = { date: new Date().toISOString().slice(0, 10) },
 ): Promise<{
   success: boolean
   mode: 'dry_run' | 'persisted'
@@ -3763,17 +3815,32 @@ export async function refreshStrategyAdaptivePolicyState(
   persisted_rows: number
 }> {
   await ensureStrategyLearningTables(db)
-  const summary = await buildStrategyLearningSummary(db, options.date)
-  const policyState = buildStrategyAdaptivePolicyState(summary)
-  const dryRun = options.dryRun !== false
-  const persisted = dryRun ? 0 : await persistStrategyPolicyState(db, policyState)
-  return {
-    success: true,
-    mode: dryRun ? 'dry_run' : 'persisted',
-    date: options.date,
-    policy_state: policyState,
-    promotion_gate: summary.promotion_gate,
-    persisted_rows: persisted,
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'adaptive_policy',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  const pacedDb = createPacedLearningD1(db, pacer)
+  let completed = false
+  try {
+    const summary = await buildStrategyLearningSummary(pacedDb, options.date)
+    const policyState = buildStrategyAdaptivePolicyState(summary)
+    const dryRun = options.dryRun !== false
+    if (!dryRun) await options.assertLease?.()
+    const persisted = dryRun ? 0 : await persistStrategyPolicyState(pacedDb, policyState, { skipEnsure: true })
+    completed = true
+    return {
+      success: true,
+      mode: dryRun ? 'dry_run' : 'persisted',
+      date: options.date,
+      policy_state: policyState,
+      promotion_gate: summary.promotion_gate,
+      persisted_rows: persisted,
+    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 
@@ -4281,14 +4348,13 @@ export async function buildStrategyLearningSummary(
   const headBySpec = new Map(
     headRows.map((row) => [row.strategy_id + '|' + row.strategy_version, row]),
   )
-  const [matureLabelRow, firstEvidenceRowsResult] = await Promise.all([
-    db.prepare(`
+  const matureLabelRow = await db.prepare(`
       SELECT MAX(signal_date) AS mature_label_max_date
         FROM canonical_selection_labels_v4
        WHERE label_schema_version = ?
          AND outcome_known_date <= ?
-    `).bind(CANONICAL_SELECTION_LABEL_SCHEMA_VERSION, date).first<{ mature_label_max_date: string | null }>(),
-    db.prepare(`
+    `).bind(CANONICAL_SELECTION_LABEL_SCHEMA_VERSION, date).first<{ mature_label_max_date: string | null }>()
+  const firstEvidenceRowsResult = await db.prepare(`
       SELECT strategy_id,
              strategy_version,
              MIN(CASE WHEN evaluable_decisions > 0 THEN date END) AS first_decision_date,
@@ -4302,8 +4368,7 @@ export async function buildStrategyLearningSummary(
       strategy_version: string
       first_decision_date: string | null
       first_matched_date: string | null
-    }>(),
-  ])
+    }>()
   const matureLabelMaxDate = matureLabelRow?.mature_label_max_date ?? null
   const firstEvidenceBySpec = new Map((firstEvidenceRowsResult.results ?? []).map((row) => [row.strategy_id + '|' + row.strategy_version, row]))
 
@@ -4761,6 +4826,8 @@ export async function rebuildHistoricalStrategyEvidenceV5(
     priorityOnly?: boolean
     // Dates the caller just listed with these same options.
     candidateDates?: string[]
+    skipEnsure?: boolean
+    assertLease?: () => Promise<void>
     resolveCanonicalScreenerRunIds?: (asOfDate: string) => Promise<Record<string, string>>
     resolveHistoricalRegime?: (signalDate: string) => Promise<string | null>
     resolveHistoricalArtifactEvidence?: (
@@ -4773,7 +4840,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
     ) => Promise<unknown>
   },
 ): Promise<{ attemptedDates: number; successfulDates: number; blockedDates: number; rebuiltDecisions: number; rebuiltMatrixRows: number }> {
-  await ensureStrategyLearningTables(db)
+  if (!options.skipEnsure) await ensureStrategyLearningTables(db)
   const releasedFloor = await loadReleasedDateFloor(db, DECISION_LOG_FLOOR_DATASET)
   // A caller-supplied list may predate a drain pass; released dates are dropped, not rebuilt.
   const candidateDates = (options.candidateDates
@@ -5499,6 +5566,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
       }
       await materializeStrategyDecisionDailyStats(db, date, {
         canonicalProducerRunId: producerRunId,
+        skipEnsure: options.skipEnsure,
       })
       await db.prepare(`
         UPDATE strategy_evidence_rebuild_runs_v5
@@ -5522,7 +5590,12 @@ export async function rebuildHistoricalStrategyEvidenceV5(
       rebuiltDecisions += decisions.length
       rebuiltMatrixRows += matrixRows
     } catch (error) {
-      const reason = error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500)
+      const rawReason = error instanceof Error ? error.message : String(error)
+      if (rawReason.startsWith('strategy_learning_lease_lost:') || isLearningReadRetryableError(error)) {
+        throw error
+      }
+      await options.assertLease?.()
+      const reason = rawReason.slice(0, 500)
       const status = reason.startsWith('reference_lineage_incomplete')
         || reason.startsWith('canonical_screener_run_missing')
         || reason.startsWith('decision_grid_incomplete')
@@ -5544,7 +5617,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
       blockedDates += 1
     }
   }
-  if (candidateDates.length) await refreshStrategyLearningHeads(db)
+  if (candidateDates.length) await refreshStrategyLearningHeads(db, { skipEnsure: options.skipEnsure })
   return {
     attemptedDates: candidateDates.length,
     successfulDates,
@@ -5560,6 +5633,10 @@ export async function drainHistoricalStrategyEvidenceV5(
     asOfDate: string
     identityDb?: D1Database
     priorityDate?: string | null
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+    pacer?: LearningReadPacer
     resolveCanonicalScreenerRunIds?: (asOfDate: string) => Promise<Record<string, string>>
     resolveHistoricalRegime?: (signalDate: string) => Promise<string | null>
     resolveHistoricalArtifactEvidence?: (
@@ -5580,6 +5657,15 @@ export async function drainHistoricalStrategyEvidenceV5(
   batches: number
   remainingDates: string[]
 }> {
+  await ensureStrategyLearningTables(db)
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'historical_evidence',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  const pacedDb = createPacedLearningD1(db, pacer)
   const totals = {
     attemptedDates: 0,
     successfulDates: 0,
@@ -5589,40 +5675,47 @@ export async function drainHistoricalStrategyEvidenceV5(
     batches: 0,
     remainingDates: [] as string[],
   }
-  let drained = false
-  for (let batch = 0; batch < 4; batch += 1) {
-    const pending = await listHistoricalStrategyEvidenceV5Dates(db, {
-      ...options,
-      maxDates: 5,
-      priorityOnly: false,
-    })
-    if (!pending.length) {
-      drained = true
-      break
+  let completed = false
+  try {
+    let drained = false
+    for (let batch = 0; batch < 4; batch += 1) {
+      const pending = await listHistoricalStrategyEvidenceV5Dates(pacedDb, {
+        ...options,
+        maxDates: 5,
+        priorityOnly: false,
+      })
+      if (!pending.length) {
+        drained = true
+        break
+      }
+      const report = await rebuildHistoricalStrategyEvidenceV5(pacedDb, {
+        ...options,
+        maxDates: 5,
+        priorityOnly: false,
+        candidateDates: pending,
+        skipEnsure: true,
+      })
+      totals.attemptedDates += report.attemptedDates
+      totals.successfulDates += report.successfulDates
+      totals.blockedDates += report.blockedDates
+      totals.rebuiltDecisions += report.rebuiltDecisions
+      totals.rebuiltMatrixRows += report.rebuiltMatrixRows
+      totals.batches += 1
+      if (report.successfulDates === 0) break
     }
-    const report = await rebuildHistoricalStrategyEvidenceV5(db, {
+    totals.remainingDates = drained ? [] : await listHistoricalStrategyEvidenceV5Dates(pacedDb, {
       ...options,
       maxDates: 5,
       priorityOnly: false,
-      candidateDates: pending,
     })
-    totals.attemptedDates += report.attemptedDates
-    totals.successfulDates += report.successfulDates
-    totals.blockedDates += report.blockedDates
-    totals.rebuiltDecisions += report.rebuiltDecisions
-    totals.rebuiltMatrixRows += report.rebuiltMatrixRows
-    totals.batches += 1
-    if (report.successfulDates === 0) break
+    if (totals.remainingDates.length) {
+      throw new Error(`formal_strategy_evidence_backlog_not_drained:${totals.remainingDates.join(',')}`)
+    }
+    completed = true
+    return totals
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
-  totals.remainingDates = drained ? [] : await listHistoricalStrategyEvidenceV5Dates(db, {
-    ...options,
-    maxDates: 5,
-    priorityOnly: false,
-  })
-  if (totals.remainingDates.length) {
-    throw new Error(`formal_strategy_evidence_backlog_not_drained:${totals.remainingDates.join(',')}`)
-  }
-  return totals
 }
 
 type StrategyLearningFinalizerStageRuntime = {
@@ -5691,6 +5784,8 @@ export async function finalizeStrategyLearningEvidenceV5(
     beforePromotion?: () => Promise<unknown>
     identityDb?: D1Database
     historicalPriorityDate?: string | null
+    pagePauseMs?: number
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
     resolveCanonicalScreenerRunIds?: (asOfDate: string) => Promise<Record<string, string>>
     resolveHistoricalRegime?: (signalDate: string) => Promise<string | null>
     resolveHistoricalArtifactEvidence?: (
@@ -5711,11 +5806,32 @@ export async function finalizeStrategyLearningEvidenceV5(
   const { reconcileSelectionDecisionEvidenceV4 } = await import('./selectionReferenceEvidence')
   const { refreshStrategyMarginalEdgeV4 } = await import('./strategyMarginalEdgeV4')
   const canonicalRunIds = await options.resolveCanonicalScreenerRunIds?.(date)
+  // Carry the previous stage's final learning-db query cost across stage boundaries
+  // so back-to-back stages never burst past D1's 10-second resource window.
+  const sharedPacingState = options.pacing?.sharedState ?? createLearningReadPacingSharedState()
+  const stagePacing = {
+    ...options.pacing,
+    sharedState: sharedPacingState,
+  }
+  const stageLease = (stage: string) =>
+    options.assertLease ? () => options.assertLease!(stage) : undefined
+  const pauseForStageBoundary = async (stage: string) => {
+    const boundaryPacer = createLearningReadPacer({
+      ...stagePacing,
+      stage,
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease(stage),
+    })
+    await boundaryPacer.pauseIfNeeded()
+  }
   const decisionEvidence = await runStrategyLearningFinalizerStage(
     'decision_evidence',
     () => reconcileSelectionDecisionEvidenceV4(db, date, {
       identityDb: options.identityDb,
       canonicalProducerRunId: canonicalRunIds?.[date],
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease('decision_evidence'),
+      pacing: stagePacing,
     }),
     options,
   )
@@ -5725,6 +5841,9 @@ export async function finalizeStrategyLearningEvidenceV5(
       asOfDate: date,
       priorityDate: options.historicalPriorityDate,
       identityDb: options.identityDb,
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease('historical_evidence'),
+      pacing: stagePacing,
       resolveCanonicalScreenerRunIds: options.resolveCanonicalScreenerRunIds,
       resolveHistoricalRegime: options.resolveHistoricalRegime,
       resolveHistoricalArtifactEvidence: options.resolveHistoricalArtifactEvidence,
@@ -5734,7 +5853,13 @@ export async function finalizeStrategyLearningEvidenceV5(
   )
   const labels = await runStrategyLearningFinalizerStage(
     'selection_labels',
-    () => materializeCanonicalSelectionLabelsV4(db, { asOfDate: date, canonicalRunIds }),
+    () => materializeCanonicalSelectionLabelsV4(db, {
+      asOfDate: date,
+      canonicalRunIds,
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease('selection_labels'),
+      pacing: stagePacing,
+    }),
     options,
   )
   const rewards = await runStrategyLearningFinalizerStage(
@@ -5745,17 +5870,31 @@ export async function finalizeStrategyLearningEvidenceV5(
       canonicalRunIds,
       limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,
       assertLease: options.assertLease ? () => options.assertLease!('reward_ledger') : undefined,
+      pagePauseMs: options.pagePauseMs,
+      pacing: stagePacing,
     }),
     options,
   )
   const { auditStrategyRouteBackfillEligibility } = await import('./strategyRouteBackfillEligibility')
   const routeBackfillEligibility = await runStrategyLearningFinalizerStage(
     'route_backfill_eligibility',
-    () => auditStrategyRouteBackfillEligibility(db, date, { canonicalRunIds }),
+    () => auditStrategyRouteBackfillEligibility(db, date, {
+      canonicalRunIds,
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease('route_backfill_eligibility'),
+      pacing: stagePacing,
+    }),
     options,
   )
   if (options.beforePromotion) {
-    await runStrategyLearningFinalizerStage('before_promotion', options.beforePromotion, options)
+    await runStrategyLearningFinalizerStage(
+      'before_promotion',
+      async () => {
+        await pauseForStageBoundary('before_promotion')
+        return options.beforePromotion!()
+      },
+      options,
+    )
   }
   const marginalEdge = await runStrategyLearningFinalizerStage(
     'marginal_edge',
@@ -5763,6 +5902,8 @@ export async function finalizeStrategyLearningEvidenceV5(
       allowPromotion: options.allowPromotion === true,
       canonicalRunIds,
       assertLease: options.assertLease ? () => options.assertLease!('marginal_edge') : undefined,
+      pagePauseMs: options.pagePauseMs,
+      pacing: stagePacing,
     }),
     options,
   )
@@ -5772,6 +5913,9 @@ export async function finalizeStrategyLearningEvidenceV5(
     () => refreshStrategyRouteCalibration(db, date, {
       allowPromotion: false,
       canonicalRunIds,
+      pagePauseMs: options.pagePauseMs,
+      assertLease: stageLease('route_calibration'),
+      pacing: stagePacing,
     }),
     options,
   )
@@ -5779,7 +5923,13 @@ export async function finalizeStrategyLearningEvidenceV5(
     ? null
     : await runStrategyLearningFinalizerStage(
         'adaptive_policy',
-        () => refreshStrategyAdaptivePolicyState(db, { date, dryRun: false }),
+        () => refreshStrategyAdaptivePolicyState(db, {
+          date,
+          dryRun: false,
+          pagePauseMs: options.pagePauseMs,
+          assertLease: stageLease('adaptive_policy'),
+          pacing: stagePacing,
+        }),
         options,
       )
   const productionPolicy = policy == null
@@ -5787,17 +5937,31 @@ export async function finalizeStrategyLearningEvidenceV5(
     : await runStrategyLearningFinalizerStage(
         'production_policy',
         async () => {
-          const [{ specs }, { refreshStrategyProductionContributionPolicy }] = await Promise.all([
-            listStrategySpecsForLearning(db),
-            import('./strategyProductionPolicyService'),
-          ])
-          const { strategyPolicyPublicationCutoff } = await import('./strategyMetricSnapshots')
-          return refreshStrategyProductionContributionPolicy(db, {
-            knowledgeCutoffDate: date,
-            strategies: specs,
-            gates: policy.promotion_gate,
-            adaptiveState: policy.policy_state,
-          }, { publicationCutoffAt: strategyPolicyPublicationCutoff(date) })
+          const policyPacer = createLearningReadPacer({
+            ...stagePacing,
+            stage: 'production_policy',
+            pagePauseMs: options.pagePauseMs,
+            assertLease: stageLease('production_policy'),
+          })
+          const pacedPolicyDb = createPacedLearningD1(db, policyPacer)
+          let completed = false
+          try {
+            const [{ specs }, { refreshStrategyProductionContributionPolicy }] = await Promise.all([
+              listStrategySpecsForLearning(pacedPolicyDb),
+              import('./strategyProductionPolicyService'),
+            ])
+            const { strategyPolicyPublicationCutoff } = await import('./strategyMetricSnapshots')
+            const result = await refreshStrategyProductionContributionPolicy(pacedPolicyDb, {
+              knowledgeCutoffDate: date,
+              strategies: specs,
+              gates: policy.promotion_gate,
+              adaptiveState: policy.policy_state,
+            }, { publicationCutoffAt: strategyPolicyPublicationCutoff(date) })
+            completed = true
+            return result
+          } finally {
+            policyPacer.finish(completed ? 'ok' : 'error')
+          }
         },
         options,
       )

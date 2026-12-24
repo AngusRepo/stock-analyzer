@@ -1,17 +1,25 @@
 {
   "schema": "stockvision-cloudsql-catchup-class-v2",
   "generated_at_utc": "2026-12-15T00:54:12+00:00",
-  "total_classified_tables": 360,
+  "total_classified_tables": 358,
   "excluded_tables": [
     {
       "domain": "core",
       "table": "stock_analysis_reports"
+    },
+    {
+      "domain": "paper",
+      "table": "debate_memory"
+    },
+    {
+      "domain": "research",
+      "table": "debate_ab_log"
     }
   ],
   "class_totals": {
     "append_only": 29,
     "updated_at": 111,
-    "full": 220
+    "full": 218
   },
   "f8_retention_delete_replay_tables": 111,
   "domains": {
@@ -4346,11 +4354,11 @@
       }
     },
     "paper": {
-      "table_count": 39,
+      "table_count": 38,
       "class_counts": {
         "append_only": 2,
         "updated_at": 9,
-        "full": 28
+        "full": 27
       },
       "tables": {
         "data_domain_cutover_probe_canary": {
@@ -4368,20 +4376,6 @@
             ]
           },
           "reason": "Has timestamp column(s) ['updated_at']; requires F8 post-export ops.data_retention_runs DELETE replay after gap catch-up"
-        },
-        "debate_memory": {
-          "table": "debate_memory",
-          "catchup_class": "full",
-          "catchup_method": "full_table_reexport_and_replace",
-          "requires_retention_delete_replay": false,
-          "without_rowid": false,
-          "rowid_alias": "id",
-          "evidence": {
-            "immutable_update_triggers": [],
-            "immutable_delete_triggers": [],
-            "updated_at_columns": []
-          },
-          "reason": "No immutable BEFORE UPDATE+DELETE triggers and no updated_at column"
         },
         "decision_logs": {
           "table": "decision_logs",
@@ -4928,11 +4922,11 @@
       }
     },
     "research": {
-      "table_count": 38,
+      "table_count": 37,
       "class_counts": {
         "append_only": 4,
         "updated_at": 5,
-        "full": 29
+        "full": 28
       },
       "tables": {
         "active_strategy_backtest_results": {
@@ -5092,20 +5086,6 @@
             ]
           },
           "reason": "Has timestamp column(s) ['updated_at']; requires F8 post-export ops.data_retention_runs DELETE replay after gap catch-up"
-        },
-        "debate_ab_log": {
-          "table": "debate_ab_log",
-          "catchup_class": "full",
-          "catchup_method": "full_table_reexport_and_replace",
-          "requires_retention_delete_replay": false,
-          "without_rowid": false,
-          "rowid_alias": "id",
-          "evidence": {
-            "immutable_update_triggers": [],
-            "immutable_delete_triggers": [],
-            "updated_at_columns": []
-          },
-          "reason": "No immutable BEFORE UPDATE+DELETE triggers and no updated_at column"
         },
         "feature_clusters": {
           "table": "feature_clusters",

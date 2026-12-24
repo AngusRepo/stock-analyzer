@@ -358,9 +358,14 @@ def classify_catchup_domains(
     logical_dir: Path,
     exclusions_path: Path | None = None,
 ) -> dict[str, Any]:
+    resolved_excl = (
+        exclusions_path
+        if exclusions_path is not None
+        else Path(__file__).resolve().parent / "s1_exclusions.json"
+    )
     excl_data = (
-        json.loads(exclusions_path.read_text(encoding="utf-8"))
-        if (exclusions_path is not None and exclusions_path.is_file())
+        json.loads(resolved_excl.read_text(encoding="utf-8"))
+        if resolved_excl.is_file()
         else {
             "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
             "allowed_system_tables": ["_cf_KV", "d1_migrations", "sqlite_sequence"],

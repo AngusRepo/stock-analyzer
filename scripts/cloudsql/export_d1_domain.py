@@ -242,13 +242,14 @@ def logical_schema_digest(logical_schema: dict[str, Any]) -> str:
 
 
 def load_exclusions(path: Path | None) -> dict[str, Any]:
-    if path is None or not path.is_file():
+    resolved = path if path is not None else Path(__file__).resolve().parent / "s1_exclusions.json"
+    if not resolved.is_file():
         return {
             "excluded_tables": [{"domain": "core", "table": "stock_analysis_reports"}],
             "allowed_system_tables": ["_cf_KV", "d1_migrations", "sqlite_sequence"],
             "allowed_system_table_prefixes": ["sqlite_autoindex_"],
         }
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(resolved.read_text(encoding="utf-8"))
 
 
 def is_table_excluded(domain: str, table_name: str, exclusions: dict[str, Any]) -> bool:

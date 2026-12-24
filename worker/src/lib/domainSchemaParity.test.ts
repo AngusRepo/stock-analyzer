@@ -428,6 +428,20 @@ test('behavioral parity (c): migration comments, UNIQUE indexes, and CASE trigge
 test('behavioral parity (d): immutable paired NAV tables/triggers and ops debate budget survive generator idempotently', (t) => {
   const opsSchema = fs.readFileSync(path.join(WORKER_ROOT, 'domain-schemas/ops.sql'), 'utf8')
   assert.ok(opsSchema.includes('CREATE TABLE IF NOT EXISTS workers_ai_debate_budget_v1'))
+  assert.ok(opsSchema.includes('CREATE TABLE IF NOT EXISTS workers_ai_debate_days_v2'))
+  assert.ok(opsSchema.includes('CREATE TABLE IF NOT EXISTS workers_ai_debate_calls_v2'))
+  assert.ok(opsSchema.includes('CREATE VIEW IF NOT EXISTS workers_ai_debate_balances_v2'))
+
+  // Card #756 (PR-C): retired debate tables and their indexes must be absent from paper/research snapshots.
+  const paperSchema = fs.readFileSync(path.join(WORKER_ROOT, 'domain-schemas/paper.sql'), 'utf8')
+  assert.ok(!/\bdebate_memory\b/i.test(paperSchema), 'paper.sql must not define debate_memory')
+  assert.ok(!/\bidx_debate_memory_sym_date\b/i.test(paperSchema), 'paper.sql must not define idx_debate_memory_sym_date')
+  assert.ok(!/\bidx_debate_memory_date\b/i.test(paperSchema), 'paper.sql must not define idx_debate_memory_date')
+  const researchSchema = fs.readFileSync(path.join(WORKER_ROOT, 'domain-schemas/research.sql'), 'utf8')
+  assert.ok(!/\bdebate_ab_log\b/i.test(researchSchema), 'research.sql must not define debate_ab_log')
+  assert.ok(!/\bidx_debate_ab_date\b/i.test(researchSchema), 'research.sql must not define idx_debate_ab_date')
+  assert.ok(!/\bidx_debate_ab_model\b/i.test(researchSchema), 'research.sql must not define idx_debate_ab_model')
+  assert.ok(!/\bidx_debate_ab_symbol\b/i.test(researchSchema), 'research.sql must not define idx_debate_ab_symbol')
 
   const replayDb: DatabaseSync = replayDomainMigrations(WORKER_ROOT, 'learning')
   const schemaDb = new DatabaseSync(':memory:')

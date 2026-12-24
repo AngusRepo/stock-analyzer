@@ -1,0 +1,1998 @@
+{
+  "schema_version": "stockvision-cloudsql-x2-domain-writer-inventory-v1",
+  "domain": "research",
+  "spec_ref": "output/cloudsql-stage2-3-plan-799-20261221/SPEC.md",
+  "scan_roots": [
+    "worker/src",
+    "ml-controller",
+    "ml-service",
+    "scripts",
+    "tools",
+    "shioaji-research"
+  ],
+  "table_count": 38,
+  "summary": {
+    "static_writes_total": 22,
+    "static_writes_domain_db": 22,
+    "static_files_domain_db": 7,
+    "dynamic_writes_total": 58,
+    "dynamic_writes_domain_db": 6,
+    "dynamic_unresolved_count": 0,
+    "written_domain_tables_count": 37,
+    "unwritten_domain_tables_count": 1,
+    "retention_write_sites_count": 2,
+    "multi_row_idless_rowid_alias_count": 0
+  },
+  "sql_feature_summary": {
+    "glob_or_like": 1,
+    "insert_or_ignore": 4,
+    "insert_or_replace": 6,
+    "insert_select": 1,
+    "json_funcs": 1,
+    "multi_row_values": 1,
+    "on_conflict": 1,
+    "returning": 1,
+    "rowid_predicate": 1,
+    "server_clock": 8,
+    "with_cte": 1
+  },
+  "written_domain_tables": [
+    "active_strategy_backtest_results",
+    "analysis_runs",
+    "artifacts",
+    "audit_issues",
+    "backtest_results",
+    "candidate_lineage",
+    "candidate_verdicts",
+    "candidates",
+    "codex_imports",
+    "cross_examinations",
+    "data_domain_cutover_probe_canary",
+    "feature_clusters",
+    "feature_versions",
+    "features",
+    "gap_maps",
+    "hypotheses",
+    "input_snapshots",
+    "issue_verdicts",
+    "model_calls",
+    "monte_carlo_results",
+    "pbo_attempt_receipts",
+    "pbo_results",
+    "research_retention_releases_v1",
+    "research_trial_observations_v1",
+    "research_trial_runs_v1",
+    "research_trial_sources_v1",
+    "static_validation_results",
+    "strategies",
+    "strategy_backtest_results",
+    "strategy_mining_candidates",
+    "strategy_mining_runs",
+    "strategy_promotion_ledger",
+    "strategy_similarity_matrix",
+    "strategy_verdicts",
+    "strategy_versions",
+    "workflow_checkpoints",
+    "workflow_steps"
+  ],
+  "unwritten_domain_tables": [
+    "debate_ab_log"
+  ],
+  "static_writers": [
+    {
+      "file": "ml-controller/services/backtest_result_store.py",
+      "line": 95,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "backtest_results",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/backtest_service.py",
+      "line": 882,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "backtest_results",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/monte_carlo_service.py",
+      "line": 777,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "monte_carlo_results",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/pbo_audit_store.py",
+      "line": 25,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "pbo_results",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/pbo_service.py",
+      "line": 187,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "pbo_attempt_receipts",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/pbo_service.py",
+      "line": 882,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "pbo_results",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 945,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "strategy_mining_runs",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 976,
+      "verb": "UPDATE",
+      "table": "strategy_mining_runs",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1055,
+      "verb": "UPDATE",
+      "table": "strategy_mining_runs",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1128,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "strategy_mining_candidates",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace",
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1158,
+      "verb": "UPDATE",
+      "table": "strategy_backtest_results",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1202,
+      "verb": "INSERT INTO",
+      "table": "strategy_backtest_results",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1283,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "strategy_similarity_matrix",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1337,
+      "verb": "INSERT OR REPLACE INTO",
+      "table": "strategy_promotion_ledger",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_replace"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1488,
+      "verb": "UPDATE",
+      "table": "strategy_mining_candidates",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1494,
+      "verb": "UPDATE",
+      "table": "strategy_backtest_results",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/strategy_mining_job_main.py",
+      "line": 1500,
+      "verb": "UPDATE",
+      "table": "strategy_promotion_ledger",
+      "context": "C2",
+      "runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 226,
+      "verb": "INSERT INTO",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 237,
+      "verb": "UPDATE",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 242,
+      "verb": "UPDATE",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "server_clock"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 254,
+      "verb": "DELETE FROM",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/src/lib/dataDomainWriterEpoch.ts",
+      "line": 287,
+      "verb": "DELETE FROM",
+      "table": "data_domain_cutover_probe_canary",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    }
+  ],
+  "dynamic_writers": [
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1348,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict",
+        "returning"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1435,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1462,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1498,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1515,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 671,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 677,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 704,
+      "verb": "DELETE FROM",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 789,
+      "verb": "INSERT INTO",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/catchup.py",
+      "line": 891,
+      "verb": "UPDATE",
+      "expr": "{safe_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/outbox.py",
+      "line": 920,
+      "verb": "DELETE FROM",
+      "expr": "{schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3356,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/parity.py",
+      "line": 3437,
+      "verb": "INSERT INTO",
+      "expr": "{tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1629,
+      "verb": "DELETE FROM",
+      "expr": "{qual_tbl}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1780,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1934,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 1958,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2027,
+      "verb": "INSERT INTO",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/translate.py",
+      "line": 2185,
+      "verb": "DELETE FROM",
+      "expr": "{self.target_schema}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
+      "line": 115,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "research_trial_observations_v1",
+        "research_trial_runs_v1",
+        "research_trial_sources_v1"
+      ],
+      "resolution_category": "research_trial_ledger_backfill_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "glob_or_like",
+        "insert_select"
+      ],
+      "evidence": "ml-controller/scripts/backfill_research_trial_ledger.py:18,112,115 -> ml-controller/services/research_trial_ledger.py:10-11 (TABLES)"
+    },
+    {
+      "file": "ml-controller/services/finlab_canonical_materializer.py",
+      "line": 2810,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "ml_service"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:finlab_canonical_materializer",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810,3168-3735 (emits D1 upsert statements for 16 market canonical tables, core.stocks, and ops.data_source_inventory / ops.finlab_materialization_manifest; executed via Modal finlab backfill)"
+    },
+    {
+      "file": "ml-controller/services/native_paper_bootstrap.py",
+      "line": 131,
+      "verb": "INSERT INTO",
+      "expr": "<concat>",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/services/native_paper_bootstrap.py:118-132 (private sqlite3.connect(':memory:') only)"
+    },
+    {
+      "file": "ml-controller/services/oof_hot_archive.py",
+      "line": 286,
+      "verb": "DELETE FROM",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Superseded OOF cohort hot-row deletion after GCS archive verification",
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/oof_hot_archive.py:20-24,275-294 (ARCHIVE_TABLES)"
+    },
+    {
+      "file": "ml-controller/services/paired_native_prestart.py",
+      "line": 257,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_native_prestart.py:14,257"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_cold.py",
+      "line": 446,
+      "verb": "INSERT INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Paired NAV cold object receipt written during cold archival",
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/services/paired_nav_cold.py:22,446"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_lifecycle.py",
+      "line": 192,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_lifecycle.py:13,192"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_orphan_archive.py",
+      "line": 63,
+      "verb": "INSERT INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Paired NAV orphan archive receipt written before frozen-parts DELETE",
+      "sql_features": [],
+      "evidence": "ml-controller/services/paired_nav_orphan_archive.py:15,63"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 99,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{RECORDS}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_review_store.py:21,99"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_review_store.py",
+      "line": 101,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{PARTS}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_review_store.py:22,101"
+    },
+    {
+      "file": "ml-controller/services/paired_nav_unobserved.py",
+      "line": 84,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "ml-controller/services/paired_nav_unobserved.py:15,84"
+    },
+    {
+      "file": "ml-controller/services/r33_monthly_lifecycle.py",
+      "line": 566,
+      "verb": "INSERT INTO",
+      "expr": "{SELECTION_TABLE}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:learning_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/services/r33_monthly_lifecycle.py:474,566"
+    },
+    {
+      "file": "ml-controller/services/research_trial_ledger.py",
+      "line": 51,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "research_trial_observations_v1",
+        "research_trial_runs_v1",
+        "research_trial_sources_v1"
+      ],
+      "resolution_category": "research_trial_ledger",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "ml-controller/services/research_trial_ledger.py:10-11,51 (TABLES)"
+    },
+    {
+      "file": "ml-controller/services/retention_archive.py",
+      "line": 88,
+      "verb": "INSERT INTO",
+      "expr": "{_ident(table)}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
+    },
+    {
+      "file": "ml-controller/services/retention_archive.py",
+      "line": 256,
+      "verb": "INSERT INTO",
+      "expr": "{_ident(table)}",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "rowid_predicate"
+      ],
+      "evidence": "ml-controller/services/retention_archive.py:88,256 (local sqlite3 archive reader/verifier)"
+    },
+    {
+      "file": "tools/d1/legacy_control_plane_copy.py",
+      "line": 116,
+      "verb": "DELETE FROM",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_control_plane_copy_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/d1/legacy_control_plane_copy.py:40-50,116 (operator cutover copy tool between frozen legacy DB and OPS_DB for 9 control-plane tables)"
+    },
+    {
+      "file": "tools/d1/legacy_control_plane_copy.py",
+      "line": 120,
+      "verb": "INSERT INTO",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_control_plane_copy_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/d1/legacy_control_plane_copy.py:40-50,120 (operator cutover copy tool between frozen legacy DB and OPS_DB for 9 control-plane tables)"
+    },
+    {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 929,
+      "verb": "DELETE FROM",
+      "expr": "{TABLE}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:market_retention_sql_generator_tool",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "MK-4 offline SQL generator for market.canonical_regime_context_daily out-of-scope prune",
+      "sql_features": [],
+      "evidence": "tools/d1/mk4_large_trader_prune.py:929 (TABLE = 'canonical_regime_context_daily')"
+    },
+    {
+      "file": "tools/d1/mk4_large_trader_prune.py",
+      "line": 1054,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "{TABLE}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:market_retention_sql_generator_tool",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "MK-4 rollback SQL generator restoring market.canonical_regime_context_daily",
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "tools/d1/mk4_large_trader_prune.py:1054 (TABLE = 'canonical_regime_context_daily')"
+    },
+    {
+      "file": "tools/finlab_rights_adjustment.py",
+      "line": 449,
+      "verb": "UPDATE",
+      "expr": "{table}",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:market_sql_generator_tool",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "tools/finlab_rights_adjustment.py:420-450 (offline SQL file generator for market.canonical_market_daily and market.stock_prices)"
+    },
+    {
+      "file": "worker/src/lib/artifactLifecycle.ts",
+      "line": 599,
+      "verb": "UPDATE",
+      "expr": "${row.target_table}",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_artifact_scrub",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Ops D1 scrub queue drain (executes strictly on opsDb)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/artifactLifecycle.ts:531-538,544,597-614 (executes strictly on opsDb; ops tables in SCRUB_TARGETS: screener_funnel_runs, screener_funnel_items)"
+    },
+    {
+      "file": "worker/src/lib/auditJsonArchive.ts",
+      "line": 784,
+      "verb": "UPDATE",
+      "expr": "${target.table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:retention_audit_json_scrub",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "D1 JSON blob scrub to R2 pointer across AUDIT_JSON_TARGETS",
+      "sql_features": [
+        "json_funcs",
+        "with_cte"
+      ],
+      "evidence": "worker/src/lib/auditJsonArchive.ts:148-340,784 (AUDIT_JSON_TARGETS: learning.strategy_decision_log, ops.screener_funnel_items, paper.paper_execution_events/pending_buy_items/pending_buy_filter_audit, core.daily_recommendations)"
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 198,
+      "verb": "INSERT INTO",
+      "expr": "${identifier(table)}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "active_strategy_backtest_results",
+        "analysis_runs",
+        "artifacts",
+        "audit_issues",
+        "backtest_results",
+        "candidate_lineage",
+        "candidate_verdicts",
+        "candidates",
+        "codex_imports",
+        "cross_examinations",
+        "feature_clusters",
+        "feature_versions",
+        "features",
+        "gap_maps",
+        "hypotheses",
+        "input_snapshots",
+        "issue_verdicts",
+        "model_calls",
+        "monte_carlo_results",
+        "pbo_results",
+        "static_validation_results",
+        "strategies",
+        "strategy_backtest_results",
+        "strategy_mining_candidates",
+        "strategy_mining_runs",
+        "strategy_promotion_ledger",
+        "strategy_similarity_matrix",
+        "strategy_verdicts",
+        "strategy_versions",
+        "workflow_checkpoints",
+        "workflow_steps"
+      ],
+      "resolution_category": "retired_shadow_backfill",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values",
+        "on_conflict"
+      ],
+      "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,185-206; worker/src/lib/dataDomainRegistry.ts:498-504 (retired migration-era legacy->domain shadow backfill helper)"
+    },
+    {
+      "file": "worker/src/lib/dataDomainShadowBackfill.ts",
+      "line": 423,
+      "verb": "DELETE FROM",
+      "expr": "${identifier(table)}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "active_strategy_backtest_results",
+        "analysis_runs",
+        "artifacts",
+        "audit_issues",
+        "backtest_results",
+        "candidate_lineage",
+        "candidate_verdicts",
+        "candidates",
+        "codex_imports",
+        "cross_examinations",
+        "feature_clusters",
+        "feature_versions",
+        "features",
+        "gap_maps",
+        "hypotheses",
+        "input_snapshots",
+        "issue_verdicts",
+        "model_calls",
+        "monte_carlo_results",
+        "pbo_results",
+        "static_validation_results",
+        "strategies",
+        "strategy_backtest_results",
+        "strategy_mining_candidates",
+        "strategy_mining_runs",
+        "strategy_promotion_ledger",
+        "strategy_similarity_matrix",
+        "strategy_verdicts",
+        "strategy_versions",
+        "workflow_checkpoints",
+        "workflow_steps"
+      ],
+      "resolution_category": "retired_shadow_backfill",
+      "is_retention": false,
+      "is_retired_migration_helper": true,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/dataDomainShadowBackfill.ts:50-51,411-430; worker/src/lib/dataDomainRegistry.ts:498-504 (retired migration-era shadow backfill stale-row prune)"
+    },
+    {
+      "file": "worker/src/lib/datasetSnapshots.ts",
+      "line": 568,
+      "verb": "DELETE FROM",
+      "expr": "${spec.table}",
+      "context": "W1+APST",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:dry_run_string_only",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/datasetSnapshots.ts:567-568 (pure dry_run report field `delete_sql`, never executed against any D1 database)"
+    },
+    {
+      "file": "worker/src/lib/legacyHotDataRetirement.ts",
+      "line": 88,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:legacy_db_only",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Frozen legacy stockvision-db hot-row retirement (never touches any domain DB)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
+    },
+    {
+      "file": "worker/src/lib/legacyHotDataRetirement.ts",
+      "line": 135,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:legacy_db_only",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Frozen legacy stockvision-db hot-row retirement (never touches any domain DB)",
+      "sql_features": [],
+      "evidence": "worker/src/lib/legacyHotDataRetirement.ts:30-40,78-142 (executes strictly on frozen legacy DB)"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 58,
+      "verb": "INSERT INTO",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select",
+        "on_conflict",
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,58 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 80,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "${TRANSITIONS}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:42,80 (TRANSITIONS = 'ops_chain_stage_transitions_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 83,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 87,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 92,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 94,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 101,
+      "verb": "UPDATE",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,83,87,92,94,101 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 103,
+      "verb": "INSERT OR IGNORE INTO",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_constant_table",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,103 (STATE = 'ops_chain_stage_state_v1')"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 108,
+      "verb": "DELETE FROM",
+      "expr": "${STATE}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Per-chain rolling retention prune on ops_chain_stage_state_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:41,105-108 (retainState DELETE)"
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "line": 110,
+      "verb": "DELETE FROM",
+      "expr": "${TRANSITIONS}",
+      "context": "W1+S",
+      "runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "other_domain_or_non_prod:ops_retention_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Per-chain rolling retention prune on ops_chain_stage_transitions_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/opsChainStageState.ts:42,105-110 (retainTransitions DELETE)"
+    },
+    {
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "line": 47,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "analysis_runs",
+        "backtest_results",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results"
+      ],
+      "resolution_category": "retention_exact_delete",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "Primary D1 hot-window exact retention DELETE engine across gated domain datasets",
+      "sql_features": [
+        "json_funcs",
+        "returning",
+        "rowid_predicate",
+        "with_cte"
+      ],
+      "evidence": "worker/src/lib/retentionExactRows.ts:9-54; worker/src/lib/retentionSourceRelease.ts:63,85; worker/src/lib/retentionArchiveOnly.ts:146-327; worker/src/lib/retentionLearningDrainGates.ts:77-283"
+    },
+    {
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "line": 86,
+      "verb": "INSERT INTO",
+      "expr": "${table}",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "writes_domain_db": true,
+      "resolved_domain_tables": [
+        "research_retention_releases_v1"
+      ],
+      "resolution_category": "retention_release_receipt",
+      "is_retention": true,
+      "is_retired_migration_helper": false,
+      "retention_reason": "D1 retention release receipt row in <domain>_retention_releases_v1",
+      "sql_features": [],
+      "evidence": "worker/src/lib/retentionSourceRelease.ts:13-17,54,86 (sourceReleaseTable(domain) === `${domain}_retention_releases_v1` for all 7 domains)"
+    }
+  ],
+  "retention_writers": [
+    {
+      "kind": "dynamic",
+      "file": "worker/src/lib/retentionExactRows.ts",
+      "line": 47,
+      "verb": "DELETE FROM",
+      "expr": "${table}",
+      "tables": [
+        "analysis_runs",
+        "backtest_results",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results"
+      ],
+      "reason": "Primary D1 hot-window exact retention DELETE engine across gated domain datasets"
+    },
+    {
+      "kind": "dynamic",
+      "file": "worker/src/lib/retentionSourceRelease.ts",
+      "line": 86,
+      "verb": "INSERT INTO",
+      "expr": "${table}",
+      "tables": [
+        "research_retention_releases_v1"
+      ],
+      "reason": "D1 retention release receipt row in <domain>_retention_releases_v1"
+    }
+  ],
+  "process_table_lists": {
+    "worker": {
+      "entrypoint": "worker/src/index.ts",
+      "runtime": "worker",
+      "context": "W1",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "active_strategy_backtest_results",
+        "analysis_runs",
+        "artifacts",
+        "audit_issues",
+        "backtest_results",
+        "candidate_lineage",
+        "candidate_verdicts",
+        "candidates",
+        "codex_imports",
+        "cross_examinations",
+        "data_domain_cutover_probe_canary",
+        "feature_clusters",
+        "feature_versions",
+        "features",
+        "gap_maps",
+        "hypotheses",
+        "input_snapshots",
+        "issue_verdicts",
+        "model_calls",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "research_retention_releases_v1",
+        "static_validation_results",
+        "strategies",
+        "strategy_backtest_results",
+        "strategy_mining_candidates",
+        "strategy_mining_runs",
+        "strategy_promotion_ledger",
+        "strategy_similarity_matrix",
+        "strategy_verdicts",
+        "strategy_versions",
+        "workflow_checkpoints",
+        "workflow_steps"
+      ]
+    },
+    "monitoring_worker": {
+      "entrypoint": "worker/src/monitoring/index.ts",
+      "runtime": "monitoring_worker",
+      "context": "W2",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "worker/src/monitoring/env.ts:50-59 wraps all 7 domain bindings in readOnlyD1.ts (SELECT/WITH/EXPLAIN only)",
+      "tables": []
+    },
+    "node:screener": {
+      "entrypoint": "worker/src/node-runner/screenerJobMain.ts",
+      "runtime": "node_runner",
+      "context": "W3",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "node:s12": {
+      "entrypoint": "worker/src/node-runner/s12StructureBatchJobMain.ts",
+      "runtime": "node_runner",
+      "context": "W3",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "node:atomic": {
+      "entrypoint": "worker/src/node-runner/atomicPopulationJobMain.ts",
+      "runtime": "node_runner",
+      "context": "W3",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "atomicPopulationJobMain.ts:19-45 binds only read-only OPS_DB with SELECT-only guard (throws atomic_population_read_only on any non-SELECT SQL)",
+      "tables": [],
+      "static_import_closure_tables": []
+    },
+    "node:native_paper": {
+      "entrypoint": "worker/src/node-runner/nativePaperJobMain.ts",
+      "runtime": "node_runner",
+      "context": "SEALED_NATIVE_HOST",
+      "runtime_domain_writes_possible": false,
+      "runtime_reason": "native_paper_sandbox.py executes strictly inside private sqlite3.connect(':memory:') with clean_env stripping all CF/GCP credentials",
+      "tables": [],
+      "static_import_closure_tables": []
+    },
+    "controller:service": {
+      "entrypoint": "ml-controller/main.py",
+      "runtime": "controller",
+      "context": "C1",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "backtest_results",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "research_trial_observations_v1",
+        "research_trial_runs_v1",
+        "research_trial_sources_v1"
+      ]
+    },
+    "controller:pipeline-v2": {
+      "entrypoint": "ml-controller/pipeline_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:verify-v2": {
+      "entrypoint": "ml-controller/verify_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:active8-oof-materialize": {
+      "entrypoint": "ml-controller/oof_materialize_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:l4-distribution-refresh": {
+      "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:dataset-snapshot-export": {
+      "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "controller:optuna-research-sweep": {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "backtest_results",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "research_trial_observations_v1",
+        "research_trial_runs_v1",
+        "research_trial_sources_v1"
+      ]
+    },
+    "controller:weekly-backtest-research": {
+      "entrypoint": "ml-controller/optuna_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "backtest_results",
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "research_trial_observations_v1",
+        "research_trial_runs_v1",
+        "research_trial_sources_v1"
+      ]
+    },
+    "controller:screener-v2": {
+      "entrypoint": "ml-controller/screener_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": [],
+      "node_child_process": "node:screener",
+      "node_child_tables": []
+    },
+    "controller:s12-structure-batch": {
+      "entrypoint": "ml-controller/s12_structure_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": false,
+      "tables": [],
+      "node_child_process": "node:s12",
+      "node_child_tables": []
+    },
+    "controller:strategy-mining-research": {
+      "entrypoint": "ml-controller/strategy_mining_job_main.py",
+      "runtime": "controller",
+      "context": "C2",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "strategy_backtest_results",
+        "strategy_mining_candidates",
+        "strategy_mining_runs",
+        "strategy_promotion_ledger",
+        "strategy_similarity_matrix"
+      ]
+    },
+    "modal:finlab_backfill": {
+      "entrypoint": "ml-service/modal_app.py",
+      "runtime": "ml_service",
+      "context": "MODAL",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
+    "modal:strategy_mining": {
+      "entrypoint": "ml-service/modal_strategy_mining_app.py",
+      "runtime": "ml_service",
+      "context": "MODAL",
+      "runtime_domain_writes_possible": true,
+      "tables": [
+        "monte_carlo_results",
+        "pbo_attempt_receipts",
+        "pbo_results",
+        "strategy_backtest_results",
+        "strategy_mining_candidates",
+        "strategy_mining_runs",
+        "strategy_promotion_ledger",
+        "strategy_similarity_matrix"
+      ]
+    }
+  },
+  "multi_row_idless_inserts": {
+    "rowid_alias_tables": {
+      "active_strategy_backtest_results": "id",
+      "backtest_results": "id",
+      "debate_ab_log": "id",
+      "monte_carlo_results": "id",
+      "pbo_results": "id",
+      "strategy_backtest_results": "id",
+      "strategy_similarity_matrix": "id"
+    },
+    "rowid_alias_multi_row_idless_sites": [],
+    "non_rowid_alias_multi_row_sites_count": 0,
+    "non_rowid_alias_multi_row_tables": []
+  }
+}

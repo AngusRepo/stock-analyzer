@@ -60,6 +60,8 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
   4. `scripts/cloudsql/learning_pg_migration_manifest.json` (S1-0 Q4 learning D1→PG migration baseline manifest)
   5. `scripts/cloudsql/s1_0_verification_evidence.json` (S1-0 path:line verification evidence)
   6. `scripts/cloudsql/catchup_keyrange_overrides.json` (S1-0 draft bounded catch-up windows for `full` tables)
+  7. `scripts/cloudsql/{market,ops,core,paper,research,execution}_writer_inventory.json` (X-2 per-domain writer ratchet inventories; `learning_writer_inventory.json` remains untouched)
+  8. `scripts/cloudsql/owner_matrix_{learning,market,ops,core,paper,research,execution}.csv` & `scripts/cloudsql/split_owner_audit_summary.json` (X-2 / SPEC §3.2 #8 unique writer & single-source Stage 2 reader matrices)
 - **Public Repo Hygiene (E1)**: NEVER commit real GCS bucket names, GCP project IDs/numbers, IP addresses, Cloudflare account IDs, D1 UUIDs, or live connection strings.
 
 ---

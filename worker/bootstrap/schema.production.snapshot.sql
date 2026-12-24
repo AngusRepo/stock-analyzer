@@ -697,18 +697,6 @@ CREATE TABLE webhook_log (
   status          TEXT NOT NULL,        -- 'logged' | 'triggered' | 'skipped_dup' | 'error'
   downstream_notes TEXT                 -- what action was actually taken
 );
-CREATE TABLE debate_memory (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  symbol TEXT NOT NULL,
-  debate_date TEXT NOT NULL,       -- YYYY-MM-DD (TW local)
-  thesis_summary TEXT NOT NULL,    -- ≤200 字 debate 結論
-  direction TEXT NOT NULL,         -- 'bullish' | 'bearish' | 'neutral'
-  key_factors TEXT,                -- JSON array string, e.g. '["外資連買","MA20突破"]'
-  verdict TEXT,                    -- 'APPROVE' | 'DOWNGRADE' | 'REJECT'
-  conviction_score INTEGER,        -- 0-100 judge 信念度
-  llm_source TEXT,                 -- 'tunnel' | 'gemini_api' | 'anthropic_api'
-  created_at TEXT NOT NULL         -- ISO8601 UTC
-);
 CREATE TABLE config_lifecycle_state (
   id                        INTEGER PRIMARY KEY DEFAULT 1,
   state_json                TEXT NOT NULL,           -- JSON: {champion_hash, challenger_hash, champion_perf, challenger_perf, consecutive_wins, consecutive_losses, shadow_since, ...}
@@ -789,21 +777,6 @@ CREATE TABLE cost_events (
   compute_sec     REAL,                       -- Modal function runtime (null for LLM)
   est_usd         REAL NOT NULL,              -- estimated cost in USD
   meta            TEXT                        -- freeform JSON blob (call_id / cycle / stock / ...)
-);
-CREATE TABLE debate_ab_log (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts                TEXT NOT NULL,
-  date              TEXT NOT NULL,              -- TW YYYY-MM-DD
-  symbol            TEXT NOT NULL,
-  model_assigned    TEXT NOT NULL,              -- 'gemini' | 'anthropic'
-  model_actual      TEXT,                       -- what actually served (fallback awareness)
-  verdict           TEXT,                       -- 'BUY' | 'HOLD' | 'DOWNGRADE' | etc.
-  conviction_score  REAL,
-  summary_len       INTEGER,
-  debate_rounds     INTEGER,
-  tokens_in         INTEGER,
-  tokens_out        INTEGER,
-  meta              TEXT                        -- JSON blob for context
 );
 CREATE TABLE pending_buy_runs (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -3229,8 +3202,6 @@ CREATE INDEX idx_persona_opinions_date
   ON persona_opinions(date DESC);
 CREATE INDEX idx_webhook_log_received ON webhook_log(received_at);
 CREATE INDEX idx_webhook_log_action   ON webhook_log(action);
-CREATE INDEX idx_debate_memory_sym_date ON debate_memory(symbol, debate_date DESC);
-CREATE INDEX idx_debate_memory_date     ON debate_memory(debate_date);
 CREATE INDEX idx_config_lifecycle_events_date ON config_lifecycle_events(event_date DESC);
 CREATE INDEX idx_config_lifecycle_events_type ON config_lifecycle_events(event_type, event_date DESC);
 CREATE INDEX idx_exit_shadow_date   ON exit_shadow_log(date DESC);
@@ -3247,9 +3218,6 @@ CREATE INDEX idx_risk_audit_symbol   ON risk_audit_log(symbol, timestamp DESC);
 CREATE INDEX idx_cost_events_date     ON cost_events(date DESC);
 CREATE INDEX idx_cost_events_source   ON cost_events(source, date DESC);
 CREATE INDEX idx_cost_events_provider ON cost_events(provider, date DESC);
-CREATE INDEX idx_debate_ab_date   ON debate_ab_log(date DESC);
-CREATE INDEX idx_debate_ab_model  ON debate_ab_log(model_assigned, date DESC);
-CREATE INDEX idx_debate_ab_symbol ON debate_ab_log(symbol, date DESC);
 CREATE INDEX idx_pending_buy_runs_trade_date
   ON pending_buy_runs(trade_date, id DESC);
 CREATE INDEX idx_pending_buy_runs_status

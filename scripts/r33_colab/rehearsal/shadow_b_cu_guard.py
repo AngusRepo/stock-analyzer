@@ -10,8 +10,9 @@ Fail-closed invariants:
     has an empty `{}` ledger or missing/null/invalid `cumulative_cu`.
   * Any `shadow_b` (or unspecified-stage) run still has an open `active_session`,
     `pending_session`, active running status, or a `cu_ledger.jsonl` whose latest
-    `session_closed` entry did not record both `session_stopped: true` and
-    `sessions_verified_empty: true`.
+    `session_closed` entry did not verify own VM stop (`session_stopped: true`) or had
+    `sessions_verified_empty: false` without a matching same-teardown
+    `alert:foreign_session_alive_at_teardown` (or with `alert:teardown_active_assignments_nonzero`).
   * No same-month `shadow_b` run ledger was found across all provided roots.
   * The sum of same-month `shadow_b` runs' CU strictly exceeds `150.0` (e.g., `150.1` -> refuse;
     `149.9` and `150.0` -> allow).
@@ -35,6 +36,13 @@ SHADOW_B_STAGE = "shadow_b"
 SHADOW_B_MONTHLY_CU_CAP = 150.0
 RUNNER_LOCK_FILENAME = ".r33_colab_runner.lock"
 CU_LEDGER_FILENAME = "cu_ledger.jsonl"
+ALERT_FOREIGN_SESSION_ALIVE_AT_TEARDOWN = "alert:foreign_session_alive_at_teardown"
+ALERT_TEARDOWN_ACTIVE_ASSIGNMENTS_NONZERO = "alert:teardown_active_assignments_nonzero"
+_TEARDOWN_WINDOW_BOUNDARY_EVENTS = frozenset({
+    "session_closed",
+    "session_created",
+    "session_reconnected",
+})
 _OPEN_SESSION_STATUSES = frozenset({
     "running",
     "active",
@@ -124,7 +132,20 @@ def _probe_runner_lock_unlocked(directory: Path) -> None:
 
 
 def _check_cu_ledger_teardown(run_dir: Path, *, run_key: str, run_label: str) -> None:
-    """S1: If `cu_ledger.jsonl` exists, verify its latest `session_closed` confirmed clean stop."""
+    """S1 + CR r2 F1: Verify latest `session_closed` in `cu_ledger.jsonl` confirmed own VM stop.
+
+    Policy (Wei 12/24: up to 1 L4 + 1 CPU VM simultaneously):
+    - `session_stopped is not True` -> ALWAYS REJECT.
+    - `sessions_verified_empty is True` -> ALLOW.
+    - `sessions_verified_empty is False`: inspect the same teardown's ledger window
+      (events after the previous `session_closed` / `session_created` / `session_reconnected`
+      up to the latest `session_closed`):
+      * REJECT if `alert:teardown_active_assignments_nonzero` is present.
+      * REJECT if `alert:foreign_session_alive_at_teardown` is NOT present (fail-closed).
+      * ALLOW only when `session_stopped is True`, `alert:foreign_session_alive_at_teardown`
+        is present, and `alert:teardown_active_assignments_nonzero` is absent.
+    - Any other `sessions_verified_empty` value (e.g. `None` / missing) -> REJECT.
+    """
     ledger_path = run_dir / CU_LEDGER_FILENAME
     if not ledger_path.exists() and not ledger_path.is_symlink():
         return
@@ -143,7 +164,8 @@ def _check_cu_ledger_teardown(run_dir: Path, *, run_key: str, run_label: str) ->
             details={"run_key": run_key, "run_dir": run_label},
         ) from exc
 
-    last_closed: Mapping[str, Any] | None = None
+    records: list[Mapping[str, Any]] = []
+    last_closed_idx: int | None = None
     for idx, raw_line in enumerate(lines, start=1):
         stripped = raw_line.strip()
         if not stripped:
@@ -163,23 +185,83 @@ def _check_cu_ledger_teardown(run_dir: Path, *, run_key: str, run_label: str) ->
                 details={"run_key": run_key, "run_dir": run_label, "line": idx},
             )
         if str(rec.get("event") or "").strip() == "session_closed":
-            last_closed = rec
+            last_closed_idx = len(records)
+        records.append(rec)
 
-    if last_closed is not None:
-        stopped = last_closed.get("session_stopped")
-        empty_ok = last_closed.get("sessions_verified_empty")
-        if stopped is not True or empty_ok is not True:
-            raise ShadowBCuGuardError(
-                "shadow_b_cu_session_unverified_stop",
-                f"Latest session_closed in {run_label} did not verify clean teardown "
-                f"(session_stopped={stopped!r}, sessions_verified_empty={empty_ok!r}) for run_key={run_key}",
-                details={
-                    "run_key": run_key,
-                    "run_dir": run_label,
-                    "session_stopped": stopped,
-                    "sessions_verified_empty": empty_ok,
-                },
-            )
+    if last_closed_idx is None:
+        return
+
+    last_closed = records[last_closed_idx]
+    stopped = last_closed.get("session_stopped")
+    empty_ok = last_closed.get("sessions_verified_empty")
+    if stopped is not True:
+        raise ShadowBCuGuardError(
+            "shadow_b_cu_session_unverified_stop",
+            f"Latest session_closed in {run_label} did not confirm own VM stop "
+            f"(session_stopped={stopped!r}, sessions_verified_empty={empty_ok!r}) for run_key={run_key}",
+            details={
+                "run_key": run_key,
+                "run_dir": run_label,
+                "session_stopped": stopped,
+                "sessions_verified_empty": empty_ok,
+            },
+        )
+    if empty_ok is True:
+        return
+    if empty_ok is not False:
+        raise ShadowBCuGuardError(
+            "shadow_b_cu_session_unverified_stop",
+            f"Latest session_closed in {run_label} has invalid sessions_verified_empty={empty_ok!r} "
+            f"for run_key={run_key}",
+            details={
+                "run_key": run_key,
+                "run_dir": run_label,
+                "session_stopped": stopped,
+                "sessions_verified_empty": empty_ok,
+            },
+        )
+
+    window_start = 0
+    for back_idx in range(last_closed_idx - 1, -1, -1):
+        ev_name = str(records[back_idx].get("event") or "").strip()
+        if ev_name in _TEARDOWN_WINDOW_BOUNDARY_EVENTS:
+            window_start = back_idx + 1
+            break
+    teardown_window = records[window_start:last_closed_idx]
+
+    closed_session = str(last_closed.get("session_name") or "").strip()
+    has_foreign_alive = False
+    has_active_nonzero = False
+    for ev in teardown_window:
+        ev_name = str(ev.get("event") or "").strip()
+        ev_session = str(ev.get("session_name") or "").strip()
+        if closed_session and ev_session and ev_session != closed_session:
+            continue
+        if ev_name == ALERT_TEARDOWN_ACTIVE_ASSIGNMENTS_NONZERO:
+            has_active_nonzero = True
+        elif ev_name == ALERT_FOREIGN_SESSION_ALIVE_AT_TEARDOWN:
+            has_foreign_alive = True
+
+    if has_active_nonzero or not has_foreign_alive:
+        reason_detail = (
+            "alert:teardown_active_assignments_nonzero recorded"
+            if has_active_nonzero
+            else "no alert:foreign_session_alive_at_teardown recorded for sessions_verified_empty=False"
+        )
+        raise ShadowBCuGuardError(
+            "shadow_b_cu_session_unverified_stop",
+            f"Latest session_closed in {run_label} did not verify clean teardown "
+            f"({reason_detail}; session_stopped={stopped!r}, sessions_verified_empty={empty_ok!r}) "
+            f"for run_key={run_key}",
+            details={
+                "run_key": run_key,
+                "run_dir": run_label,
+                "session_stopped": stopped,
+                "sessions_verified_empty": empty_ok,
+                "has_foreign_session_alive_alert": has_foreign_alive,
+                "has_teardown_active_assignments_nonzero_alert": has_active_nonzero,
+            },
+        )
 
 
 def _load_json_mapping(path: Path, *, code: str, run_label: str) -> dict[str, Any]:

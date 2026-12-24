@@ -961,14 +961,66 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
         assert rep_cu["overall_passed"] is False, f"{tag} must fail check_gb6"
         assert expected_reason in rep_cu["gates"][0]["reason"]
 
-    # 3f. S1: `cu_ledger.jsonl` last `session_closed` with `session_stopped=False` or `sessions_verified_empty=False` -> REFUSE!
-    for tag, last_ev in (
-        ("stop_failed", {"event": "session_closed", "session_stopped": False, "sessions_verified_empty": True}),
-        ("not_empty", {"event": "session_closed", "session_stopped": True, "sessions_verified_empty": False}),
+    # 3f. S1 + CR r2 F1: `cu_ledger.jsonl` teardown verification (1 L4 + 1 CPU VM coexistence):
+    # - session_stopped=False (with or without foreign_session_alive_at_teardown) -> REJECT
+    # - session_stopped=True, sessions_verified_empty=False, alert:teardown_active_assignments_nonzero -> REJECT
+    # - session_stopped=True, sessions_verified_empty=False, NO alert -> REJECT (fail-closed)
+    # - session_stopped=True, sessions_verified_empty=False, BOTH alerts -> REJECT
+    # - session_stopped=True, sessions_verified_empty=False, stale foreign alert from PREVIOUS session only -> REJECT
+    # - session_stopped=True, sessions_verified_empty=False, alert:foreign_session_alive_at_teardown in same teardown -> ALLOW!
+    for tag, ledger_events in (
+        (
+            "stop_failed",
+            [{"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": False, "sessions_verified_empty": True}],
+        ),
+        (
+            "stop_failed_even_with_foreign_alert",
+            [
+                {"event": "alert:foreign_session_alive_at_teardown", "session_name": "r33-l4-1", "details": {"other_sessions": ["cpu-vm-1"]}},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": False, "sessions_verified_empty": False},
+            ],
+        ),
+        (
+            "not_empty_no_alert_fail_closed",
+            [{"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False}],
+        ),
+        (
+            "not_empty_active_assignments_nonzero",
+            [
+                {"event": "alert:teardown_active_assignments_nonzero", "session_name": "r33-l4-1", "details": {"active_assignments": 1}},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False},
+            ],
+        ),
+        (
+            "not_empty_both_alerts_still_reject",
+            [
+                {"event": "alert:foreign_session_alive_at_teardown", "session_name": "r33-l4-1", "details": {"other_sessions": ["cpu-vm-1"]}},
+                {"event": "alert:teardown_active_assignments_nonzero", "session_name": "r33-l4-1", "details": {"active_assignments": 1}},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False},
+            ],
+        ),
+        (
+            "not_empty_stale_foreign_alert_prior_session",
+            [
+                {"event": "alert:foreign_session_alive_at_teardown", "session_name": "r33-l4-1", "details": {"other_sessions": ["cpu-vm-1"]}},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False},
+                {"event": "session_created", "session_name": "r33-l4-2"},
+                {"event": "session_closed", "session_name": "r33-l4-2", "session_stopped": True, "sessions_verified_empty": False},
+            ],
+        ),
+        (
+            "not_empty_stale_foreign_alert_same_session_reconnected",
+            [
+                {"event": "alert:foreign_session_alive_at_teardown", "session_name": "r33-l4-1", "details": {"other_sessions": ["cpu-vm-1"]}},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False},
+                {"event": "session_reconnected", "session_name": "r33-l4-1"},
+                {"event": "session_closed", "session_name": "r33-l4-1", "session_stopped": True, "sessions_verified_empty": False},
+            ],
+        ),
     ):
         r_bad_close = build_shadow_b_runs_root(
             tmp_path / f"s1_{tag}",
-            runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "cu_ledger_events": [last_ev]}],
+            runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "cu_ledger_events": ledger_events}],
         )
         bkt_s1 = FakeBucket()
         rc_s1 = gb6_upload_wrapper.main(
@@ -976,9 +1028,41 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
             injected_bucket=bkt_s1,
         )
         cap_s1 = capsys.readouterr()
-        assert rc_s1 == 1
+        assert rc_s1 == 1, f"{tag} MUST refuse publish"
         assert "shadow_b_cu_session_unverified_stop" in cap_s1.err
         assert len(bkt_s1.store) == 0
+
+    # CR r2 F1: Own VM stopped + foreign CPU research VM alive at teardown -> ALLOW publish!
+    r_foreign_alive_ok = build_shadow_b_runs_root(
+        tmp_path / "s1_foreign_vm_alive_allow",
+        runs=[{
+            "run_key": pub_rk,
+            "cumulative_cu": 40.0,
+            "cu_ledger_events": [
+                {"event": "session_created", "session_name": "r33-l4-1"},
+                {
+                    "event": "alert:foreign_session_alive_at_teardown",
+                    "session_name": "r33-l4-1",
+                    "message": "other_sessions_still_active_at_teardown:own=r33-l4-1:others=['colab-mining-cpu-1']",
+                    "details": {"own_session": "r33-l4-1", "other_sessions": ["colab-mining-cpu-1"]},
+                },
+                {
+                    "event": "session_closed",
+                    "session_name": "r33-l4-1",
+                    "status": "completed",
+                    "session_stopped": True,
+                    "sessions_verified_empty": False,
+                },
+            ],
+        }],
+    )
+    bkt_foreign_ok = FakeBucket()
+    rc_foreign_ok = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_foreign_alive_ok), "--output-log", str(tmp_path / "s1_foreign_ok.json")],
+        injected_bucket=bkt_foreign_ok,
+    )
+    capsys.readouterr()
+    assert rc_foreign_ok == 0 and len(bkt_foreign_ok.store) > 0
 
     # Clean teardown following an earlier failed stop -> ALLOW!
     r_clean_close = build_shadow_b_runs_root(

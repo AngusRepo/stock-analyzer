@@ -263,14 +263,19 @@ def test_preapproved_d1_queries_explain_as_search_only_against_real_schemas():
         "stockvision-ops-db": REPO_ROOT / "worker" / "domain-schemas" / "ops.sql",
     }
     queries = checks.load_d1_queries()
-    assert len(queries) == 3
+    assert len(queries) == 5
+    assert len([q for q in queries if q.check == "d1"]) == 3
+    assert len([q for q in queries if q.check == "ensemble_coverage"]) == 2
     for q in queries:
+        sql = checks._render_d1_query_sql(q.sql, date(2026, 12, 23), q.name) if "{{target_date}}" in q.sql else q.sql
         conn = sqlite3.connect(":memory:")
         conn.executescript(schema_map[q.db].read_text(encoding="utf-8"))
-        plan = conn.execute("EXPLAIN QUERY PLAN " + q.sql).fetchall()
+        plan = conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
         details = [str(row[3]) for row in plan]
         assert details and all("SCAN" not in d.upper() for d in details), (q.name, details)
         assert any("SEARCH" in d.upper() for d in details), (q.name, details)
+        if q.name == checks.ENSEMBLE_PREDICTIONS_QUERY_NAME:
+            assert any("idx_pred_date_model_stock" in d for d in details), details
 
 
 # ── FireCuda --out guard & end-to-end offline happy path ──────────────────────
@@ -1136,3 +1141,361 @@ def test_card_659_kebab_scheduler_and_revision_names_preserved_while_secrets_red
     assert "project [<project>]" in infra_out
     assert "<email>" in infra_out
     assert "gs://<bucket>/model.bin" in infra_out
+
+
+# ── Card #206: Check #9 ensemble_coverage ────────────────────────────────────
+def _make_ensemble_runner(
+    *,
+    ops_rows: list[dict] | None = None,
+    pred_rows: list[dict] | None = None,
+    holidays: set[str] | None = None,
+    ops_explain: str = "SEARCH pipeline_stage_runs USING INDEX sqlite_autoindex_pipeline_stage_runs_1 (business_date=? AND stage=?)",
+    pred_explain: str = "SEARCH predictions USING COVERING INDEX idx_pred_date_model_stock (prediction_date=?)",
+    ops_error: Exception | tuple[int, str] | None = None,
+    pred_error: Exception | tuple[int, str] | None = None,
+    executed_sqls: list[tuple[str, str]] | None = None,
+):
+    hol_set = set(holidays or ())
+
+    def _runner(argv, **kwargs):
+        if "kv" in argv and "get" in argv:
+            key = argv[-1]
+            if key.startswith("holiday:") and key.split(":", 1)[1] in hol_set:
+                return _cp(argv, stdout="national-holiday")
+            return _cp(argv, rc=1, stderr="404: key not found")
+        if "d1" in argv and "--command" in argv:
+            db = argv[argv.index("execute") + 1]
+            sql = argv[argv.index("--command") + 1]
+            if executed_sqls is not None:
+                executed_sqls.append((db, sql))
+            is_ops = db == "stockvision-ops-db"
+            err = ops_error if is_ops else pred_error
+            if isinstance(err, Exception):
+                raise err
+            if isinstance(err, tuple):
+                return _cp(argv, rc=err[0], stderr=err[1])
+            if sql.startswith("EXPLAIN QUERY PLAN"):
+                detail = ops_explain if is_ops else pred_explain
+                results = [{"detail": detail}] if detail else []
+                return _cp(argv, stdout=json.dumps([{"results": results}]))
+            rows = ops_rows if is_ops else pred_rows
+            return _cp(argv, stdout=json.dumps([{"results": list(rows or [])}]))
+        return _cp(argv, stdout="[]")
+
+    return _runner
+
+
+def test_card_206_ensemble_coverage_pass_and_dynamic_models_and_target_date(capsys):
+    assert "ensemble_coverage" in checks.ALL_CHECKS
+    assert len(checks.ALL_CHECKS) == 9
+
+    # 9 base models + ensemble @ 391 rows on Thu 12/24 12:00 -> target date Wed 12/23
+    seen: list[tuple[str, str]] = []
+    pred_9 = [{"model_name": f"m{i}", "row_count": 391} for i in range(9)] + [
+        {"model_name": "ensemble", "row_count": 391}
+    ]
+    runner = _make_ensemble_runner(
+        ops_rows=[{"status": "success", "last_error": None}],
+        pred_rows=pred_9,
+        executed_sqls=seen,
+    )
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=runner,
+    )
+    assert res.index == 9
+    assert res.key == "ensemble_coverage"
+    assert res.status == "PASS"
+    assert res.evidence == "已證實"
+    assert "date=2026-12-23" in res.observed
+    assert "ensemble=391" in res.observed
+    assert "base_models=9(391)" in res.observed
+    # Must run EXPLAIN before SELECT for both ops & learning
+    assert len(seen) == 4
+    assert seen[0][1].startswith("EXPLAIN QUERY PLAN") and "2026-12-23" in seen[0][1]
+    assert not seen[1][1].startswith("EXPLAIN") and "2026-12-23" in seen[1][1]
+    assert seen[2][1].startswith("EXPLAIN QUERY PLAN") and "2026-12-23" in seen[2][1]
+    assert not seen[3][1].startswith("EXPLAIN") and "2026-12-23" in seen[3][1]
+
+    # Dynamic model roster (6 differently named models @ 215 rows) + skips holiday 12/23 -> target 12/22
+    pred_6 = [{"model_name": name, "row_count": 215} for name in ("lgbm_v2", "xgb_v2", "cat_v2", "mlp", "ridge", "gru", "ensemble")]
+    res_hol = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 7, 35, tzinfo=checks.TW_TZ),  # exact 07:35 boundary runs!
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": ""}],
+            pred_rows=pred_6,
+            holidays={"2026-12-23"},
+        ),
+    )
+    assert res_hol.status == "PASS"
+    assert "date=2026-12-22" in res_hol.observed
+    assert "ensemble=215" in res_hol.observed
+    assert "base_models=6(215)" in res_hol.observed
+
+    # Monday 10:00 TW and Saturday 22:00 TW both resolve to Friday 2026-12-25
+    for dt in (
+        datetime(2026, 12, 26, 22, 0, tzinfo=checks.TW_TZ),
+        datetime(2026, 12, 28, 10, 0, tzinfo=checks.TW_TZ),
+    ):
+        res_fri = checks.check_ensemble_coverage(
+            repo_root=REPO_ROOT,
+            now_tw=dt,
+            runner=_make_ensemble_runner(
+                ops_rows=[{"status": "success", "last_error": None}],
+                pred_rows=pred_9,
+            ),
+        )
+        assert res_fri.status == "PASS"
+        assert "date=2026-12-25" in res_fri.observed
+
+    # End-to-end CLI --checks ensemble_coverage returns 0 and renders row #9
+    rc = readback.main(
+        ["--expect-sha", SHA_A, "--checks", "ensemble_coverage"],
+        repo_root=REPO_ROOT,
+        runner=runner,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "| 9 | ensemble coverage | PASS |" in out
+    assert "結論：PASS" in out
+
+
+def test_card_206_ensemble_coverage_short_one_stock_and_missing_ensemble():
+    # (a) Short 1 stock: ensemble=390 vs 9 base models=391
+    pred_short = [{"model_name": f"m{i}", "row_count": 391} for i in range(9)] + [
+        {"model_name": "ensemble", "row_count": 390}
+    ]
+    res_short = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_short,
+        ),
+    )
+    assert res_short.status == "FAIL"
+    assert res_short.evidence == "已證實"
+    assert "ensemble=390" in res_short.observed
+    assert "base_models=9(391)" in res_short.observed
+    assert "ensemble_count_mismatch" in res_short.observed
+
+    # (b) One base model differs (390 vs 391) while ensemble=391 -> FAIL
+    pred_base_diff = [{"model_name": f"m{i}", "row_count": 391} for i in range(8)] + [
+        {"model_name": "m8", "row_count": 390},
+        {"model_name": "ensemble", "row_count": 391},
+    ]
+    res_base_diff = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_base_diff,
+        ),
+    )
+    assert res_base_diff.status == "FAIL"
+    assert "base_models=9(390..391)" in res_base_diff.observed
+
+    # (c) No ensemble row at all -> FAIL
+    pred_no_ens = [{"model_name": f"m{i}", "row_count": 391} for i in range(9)]
+    res_missing = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_rows=pred_no_ens,
+        ),
+    )
+    assert res_missing.status == "FAIL"
+    assert res_missing.evidence == "已證實"
+    assert "ensemble=0" in res_missing.observed
+    assert "base_models=9(391)" in res_missing.observed
+    assert "ensemble_missing" in res_missing.observed
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected_code"),
+    [
+        ("formal_layer3_active8_ensemble_unavailable", "formal_layer3_active8_ensemble_unavailable"),
+        ("RuntimeError: formal_layer3_active8_ensemble_failed:2330:KeyError('rank')", "formal_layer3_active8_ensemble_failed"),
+        ("formal_layer3_active8_ensemble_incomplete:390/391", "formal_layer3_active8_ensemble_incomplete"),
+    ],
+)
+def test_card_206_ensemble_coverage_three_error_strings_fail_without_stock_symbol(raw_error, expected_code):
+    pred_partial = [{"model_name": f"m{i}", "row_count": 391} for i in range(9)]
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "error", "last_error": raw_error}],
+            pred_rows=pred_partial,
+        ),
+    )
+    assert res.status == "FAIL"
+    assert res.evidence == "已證實"
+    assert expected_code in res.observed
+    assert "2330" not in res.observed
+    assert "KeyError" not in res.observed
+    assert "其他原因" not in res.observed
+    # Also verify full markdown report + redact() preserves the snake_case error code unredacted
+    md = checks.format_markdown_report(
+        [res],
+        expected_sha=SHA_A,
+        at_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+    )
+    assert expected_code in md
+    assert "2330" not in md
+
+
+def test_card_206_ensemble_coverage_other_pipeline_error_reports_other_reason():
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "error", "last_error": "premarket_resume_window_expired:2330"}],
+            pred_rows=[],
+        ),
+    )
+    assert res.status == "FAIL"
+    assert res.evidence == "已證實"
+    assert "其他原因" in res.observed
+    assert "ensemble_missing" not in res.observed
+    assert "ensemble_count_mismatch" not in res.observed
+    assert "2330" not in res.observed
+
+    # Even when learning D1 is unavailable, confirmed ops other-reason error stays FAIL (其他原因)
+    res_lrn_down = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "error", "last_error": "model_pool_load_failed"}],
+            pred_error=(1, "503 Service Unavailable"),
+        ),
+    )
+    assert res_lrn_down.status == "FAIL"
+    assert "其他原因" in res_lrn_down.observed
+    assert "predictions=unavailable" in res_lrn_down.observed
+
+
+def test_card_206_ensemble_coverage_d1_unavailable_never_passes():
+    # (a) wrangler missing -> unavailable
+    res_missing_bin = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_error=FileNotFoundError(2, "No such file", "wrangler"),
+            pred_error=FileNotFoundError(2, "No such file", "wrangler"),
+        ),
+    )
+    assert res_missing_bin.status == "unavailable"
+    assert res_missing_bin.evidence == "—"
+
+    # (b) ops ok (success), learning D1 503 -> unavailable (never PASS)
+    res_lrn_err = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_rows=[{"status": "success", "last_error": None}],
+            pred_error=(1, "503 Service Unavailable"),
+        ),
+    )
+    assert res_lrn_err.status == "unavailable"
+    assert res_lrn_err.evidence == "—"
+
+    # (c) ops D1 503, learning D1 has matching rows -> unavailable (never PASS)
+    pred_ok = [{"model_name": "m0", "row_count": 391}, {"model_name": "ensemble", "row_count": 391}]
+    res_ops_err = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=_make_ensemble_runner(
+            ops_error=(1, "503 Service Unavailable"),
+            pred_rows=pred_ok,
+        ),
+    )
+    assert res_ops_err.status == "unavailable"
+    assert res_ops_err.evidence == "—"
+
+
+@pytest.mark.parametrize(
+    "dt",
+    [
+        datetime(2026, 12, 23, 21, 45, tzinfo=checks.TW_TZ),  # trading day evening start
+        datetime(2026, 12, 24, 0, 30, tzinfo=checks.TW_TZ),   # overnight after Wed trading day
+        datetime(2026, 12, 24, 7, 34, tzinfo=checks.TW_TZ),   # premarket before 07:35 after Wed trading day
+        datetime(2026, 12, 26, 7, 20, tzinfo=checks.TW_TZ),   # Sat premarket after Fri trading day
+        datetime(2026, 12, 27, 3, 0, tzinfo=checks.TW_TZ),    # Sun 03:00 learning D1 quiet window (01:00-07:00)
+        datetime(2026, 12, 28, 6, 59, tzinfo=checks.TW_TZ),   # Mon 06:59 learning D1 quiet window (01:00-07:00)
+    ],
+)
+def test_card_206_ensemble_coverage_skips_quiet_and_evening_windows_without_d1_queries(dt):
+    def no_d1_runner(argv, **kwargs):
+        if "d1" in argv:
+            raise AssertionError(f"must NOT query D1 in quiet/evening window: {argv}")
+        if "kv" in argv and "get" in argv:
+            return _cp(argv, rc=1, stderr="404: key not found")
+        return _cp(argv, stdout="[]")
+
+    res = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=dt,
+        runner=no_d1_runner,
+    )
+    assert res.status == "skipped"
+    assert "skipped(window)" in res.observed
+
+
+def test_card_206_ensemble_coverage_scan_blocks_execution_and_reports_fail_scan():
+    # (a) learning predictions SCAN -> FAIL(scan) and SELECT is never executed
+    seen_lrn: list[tuple[str, str]] = []
+
+    def lrn_scan_runner(argv, **kwargs):
+        if "kv" in argv:
+            return _cp(argv, rc=1, stderr="404: key not found")
+        db = argv[argv.index("execute") + 1]
+        sql = argv[argv.index("--command") + 1]
+        seen_lrn.append((db, sql))
+        if db == "stockvision-learning-db":
+            if sql.startswith("EXPLAIN QUERY PLAN"):
+                return _cp(argv, stdout=json.dumps([{"results": [{"detail": "SCAN predictions"}]}]))
+            raise AssertionError(f"learning SELECT must NOT execute after SCAN: {sql}")
+        if sql.startswith("EXPLAIN QUERY PLAN"):
+            return _cp(argv, stdout=json.dumps([{"results": [{"detail": "SEARCH pipeline_stage_runs USING INDEX pk"}]}]))
+        return _cp(argv, stdout=json.dumps([{"results": [{"status": "success", "last_error": None}]}]))
+
+    res_lrn_scan = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=lrn_scan_runner,
+    )
+    assert res_lrn_scan.status == "FAIL(scan)"
+    assert checks.ENSEMBLE_PREDICTIONS_QUERY_NAME in res_lrn_scan.observed
+    assert any(db == "stockvision-learning-db" and sql.startswith("EXPLAIN QUERY PLAN") for db, sql in seen_lrn)
+    assert not any(db == "stockvision-learning-db" and not sql.startswith("EXPLAIN") for db, sql in seen_lrn)
+
+    # (b) ops pipeline_stage_runs SCAN -> FAIL(scan) and ops SELECT is never executed
+    seen_ops: list[tuple[str, str]] = []
+
+    def ops_scan_runner(argv, **kwargs):
+        if "kv" in argv:
+            return _cp(argv, rc=1, stderr="404: key not found")
+        db = argv[argv.index("execute") + 1]
+        sql = argv[argv.index("--command") + 1]
+        seen_ops.append((db, sql))
+        if db == "stockvision-ops-db":
+            if sql.startswith("EXPLAIN QUERY PLAN"):
+                return _cp(argv, stdout=json.dumps([{"results": [{"detail": "SCAN pipeline_stage_runs"}]}]))
+            raise AssertionError(f"ops SELECT must NOT execute after SCAN: {sql}")
+        if sql.startswith("EXPLAIN QUERY PLAN"):
+            return _cp(argv, stdout=json.dumps([{"results": [{"detail": "SEARCH predictions USING COVERING INDEX idx_pred_date_model_stock"}]}]))
+        return _cp(argv, stdout=json.dumps([{"results": []}]))
+
+    res_ops_scan = checks.check_ensemble_coverage(
+        repo_root=REPO_ROOT,
+        now_tw=datetime(2026, 12, 24, 12, 0, tzinfo=checks.TW_TZ),
+        runner=ops_scan_runner,
+    )
+    assert res_ops_scan.status == "FAIL(scan)"
+    assert checks.ENSEMBLE_PIPELINE_QUERY_NAME in res_ops_scan.observed
+    assert not any(db == "stockvision-ops-db" and not sql.startswith("EXPLAIN") for db, sql in seen_ops)

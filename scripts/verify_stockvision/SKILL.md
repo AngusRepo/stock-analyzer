@@ -1,6 +1,6 @@
 ---
 name: verify-stockvision
-description: StockVision Mac 版唯讀 prod 驗證工具（#630）：檢查 8 項線上狀態（source SHA、controller、application jobs、Modal、D1、KV、scheduler、CD），不讀出任何 secret。
+description: StockVision Mac 版唯讀 prod 驗證工具（#630、#206）：檢查 9 項線上狀態（source SHA、controller、application jobs、Modal、D1、KV、scheduler、CD、ensemble coverage），不讀出任何 secret。
 ---
 
 # verify-stockvision（Mac 版 prod 唯讀讀回）
@@ -35,7 +35,7 @@ description: StockVision Mac 版唯讀 prod 驗證工具（#630）：檢查 8 �
 # 同時輸出遮罩後的 JSON（--out 僅允許 /Volumes/FireCuda/ 底下路徑）
 /Volumes/FireCuda/CloudCode/venv-deps1130-ctl-aio/bin/python scripts/verify_stockvision/readback.py --expect-main --out /Volumes/FireCuda/CloudCode/tmp/readback.json
 ```
-- 註（S-d）：`--date YYYY-MM-DD` 僅控制 KV 假日查詢日期（`holiday:<date>` 與下個交易日）；D1 盤後鏈靜默時段（`>= 21:45 TW`）永遠以當下 Asia/Taipei 實時時間判定，避免誤於盤後鏈期間查詢 prod D1。
+- 註（S-d）：`--date YYYY-MM-DD` 僅控制 KV 假日查詢日期（`holiday:<date>` 與下個交易日）；D1 盤後鏈靜默時段（`>= 21:45 TW`）與 `ensemble_coverage` 靜默時段（交易日 `21:45–隔日 07:35 TW`、每日 learning D1 `01:00–07:00 TW`）永遠以當下 Asia/Taipei 實時時間判定，避免誤於盤後鏈或維護期間查詢 prod D1。
 
 ## 輸出格式與判讀（D4）
 - 固定 6 欄表：`# | 檢查 | 結果 | 觀察值 | 預期 | 證據`。

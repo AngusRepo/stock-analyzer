@@ -12,6 +12,7 @@ import { readAtomicSourcePayload } from './atomicStrategySource'
 import type { AtomicStrategySource } from './atomicStrategyShadow'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
+import { markRowImageStatement } from './learningMirrorRecorder'
 import {
   DECISION_LOG_FLOOR_DATASET,
   decisionLogDateReleased,
@@ -1667,7 +1668,7 @@ export async function runStrategyNeutralRelabelForDate(
   const auditFromLabeler = fromLabeler === STRATEGY_FORMAL_LABELER_VERSION
     ? STRATEGY_FORMAL_LABELER_PRIOR_VERSION
     : fromLabeler
-  const decisionStatements = s0193Cells.map((cell) => learningDb.prepare(`
+  const decisionStatements = s0193Cells.map((cell) => markRowImageStatement(learningDb.prepare(`
     UPDATE strategy_decision_log
        SET evaluable = ?,
            evaluability_status = ?,
@@ -1714,7 +1715,15 @@ export async function runStrategyNeutralRelabelForDate(
     cell.symbol,
     cell.strategy_id,
     cell.strategy_version,
-  ))
+  ), {
+    op: 'update',
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: [
+      'evaluable', 'evaluability_status', 'unavailable_reason',
+      'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+    ],
+  }))
   let decisionLogUpdated = 0
   for (let offset = 0; offset < decisionStatements.length; offset += D1_DECISION_UPDATE_BATCH_SIZE) {
     const results = await learningDb.batch(decisionStatements.slice(offset, offset + D1_DECISION_UPDATE_BATCH_SIZE))

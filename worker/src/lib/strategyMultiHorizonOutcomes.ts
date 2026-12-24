@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
+import { markRowImageStatement } from './learningMirrorRecorder'
 import {
   PRICE_HORIZON_V2_FLOOR_DATASET,
   loadReleasedDateFloorState,
@@ -339,14 +340,22 @@ export async function retireRejectedOutcomes(
            AND r.exit_date IS NOT NULL AND r.exit_date<=?)
        AND NOT EXISTS (SELECT 1 FROM price_horizon_labels_v2 p
          WHERE p.stock_id=? AND p.price_date=? AND p.horizon_days=? AND p.projection_version=?))`
-    return db.prepare(`DELETE FROM canonical_selection_outcomes_v1 WHERE ${group.map(() => predicate).join(' OR ')}`)
-      .bind(...group.flatMap(row => [
-        row.signal_date, row.symbol, row.producer_run_id, horizonDays,
-        STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION,
-        row.stock_id, row.signal_date, horizonDays,
-        STRATEGY_MULTI_HORIZON_PROJECTION_VERSION, asOfDate, row.stock_id, row.signal_date, horizonDays,
-        STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
-      ]))
+    return markRowImageStatement(
+      db.prepare(`DELETE FROM canonical_selection_outcomes_v1 WHERE ${group.map(() => predicate).join(' OR ')}`)
+        .bind(...group.flatMap(row => [
+          row.signal_date, row.symbol, row.producer_run_id, horizonDays,
+          STRATEGY_MULTI_HORIZON_OUTCOME_SCHEMA_VERSION,
+          row.stock_id, row.signal_date, horizonDays,
+          STRATEGY_MULTI_HORIZON_PROJECTION_VERSION, asOfDate, row.stock_id, row.signal_date, horizonDays,
+          STRATEGY_MULTI_HORIZON_PROJECTION_VERSION,
+        ])),
+      {
+        op: 'delete',
+        table: 'canonical_selection_outcomes_v1',
+        pk: ['signal_date', 'symbol', 'producer_run_id', 'horizon_days', 'label_schema_version'],
+        columns: [],
+      },
+    )
   })
   let retired = 0
   for (const group of chunks(statements, OUTCOME_RETIRE_BATCH_STATEMENTS)) {

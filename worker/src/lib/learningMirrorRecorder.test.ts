@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { databaseForDataDomain, shadowDatabaseForDataDomain } from './dataDomainRegistry'
 import {
+  buildRowImageReturningSql,
   classifyD1ErrorMessage,
   classifyD1WriteErrorOutcome,
   classifyLearningSql,
@@ -18,6 +19,7 @@ import {
   D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
   extractLearningTableHints,
   LearningMirrorRecorder,
+  markRowImageStatement,
   MirrorCircuitBreaker,
   normalizeLearningMirrorParam,
   splitUtf8Parts,
@@ -25,7 +27,10 @@ import {
   writeOpsOutboxRecord,
   type LearningMirrorFlushPayload,
   type LearningMirrorLogger,
+  type LearningMirrorRowImageEntry,
 } from './learningMirrorRecorder'
+import { createSqliteD1 } from './sqliteTestHarness.testSupport'
+import { MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC, matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
 import {
   CLOUDFLARE_API_RATE_LIMIT_POLICY,
   RestD1Database,
@@ -492,8 +497,10 @@ test('D1 behavior is bit-for-bit identical between recorder OFF and recorder ON 
   assert.deepEqual(d1On.calls, d1Off.calls, 'underlying D1 call sequence must be bit-for-bit identical')
 
   assert.equal(flushedPayloads.length, 1)
-  const entries = flushedPayloads[0].entries
-  assert.equal(entries.length, 7)
+  const rawEntries = flushedPayloads[0].entries
+  assert.equal(rawEntries.length, 7)
+  assert.equal(rawEntries.some((e) => e.type === 'row_image'), false)
+  const entries = rawEntries.filter((e): e is Extract<typeof e, { sql: string }> => e.type !== 'row_image')
   assert.equal(entries.some((e) => e.sql.includes('TRIGGER_D1_ERROR')), false, 'failed D1 write must NOT be recorded')
   assert.equal(entries.some((e) => e.sql.startsWith('SELECT')), false, 'reads must NOT be recorded')
   // Batch items share the same group id
@@ -3785,4 +3792,378 @@ test('Card #935 (SPEC 12/24 補六): foreground keeps r7 budget accounting; d1_o
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
+})
+
+// ── 41–45. Card #952 (SPEC 12/25): Same-time RETURNING row_image dual-write ──
+
+test('Card #952: dual-write OFF sends byte-for-byte identical SQL to D1 with zero RETURNING', async () => {
+  const seenSqls: string[] = []
+  const rawDb = {
+    prepare(sql: string) {
+      const makeStmt = (params: unknown[]): D1PreparedStatement => ({
+        bind(...values: unknown[]) {
+          return makeStmt(values)
+        },
+        async run<T>() {
+          seenSqls.push(sql)
+          return { success: true, results: [] as T[], meta: { changes: 1, last_row_id: 0 } } as D1Result<T>
+        },
+        async all<T>() {
+          seenSqls.push(sql)
+          return { success: true, results: [] as T[], meta: { changes: 1, last_row_id: 0 } } as D1Result<T>
+        },
+        async first<T>() {
+          seenSqls.push(sql)
+          return null as T | null
+        },
+        async raw<T>() {
+          seenSqls.push(sql)
+          return [] as T[]
+        },
+      } as unknown as D1PreparedStatement)
+      return makeStmt([])
+    },
+    async batch<T>(stmts: D1PreparedStatement[]): Promise<D1Result<T>[]> {
+      const out: D1Result<T>[] = []
+      for (const s of stmts) out.push(await s.run<T>())
+      return out
+    },
+  } as unknown as D1Database
+
+  const kvOff = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }) })
+  const originalSql = `UPDATE strategy_decision_log SET evaluable=?, evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?) WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?`
+
+  await withWorkerLearningMirror(
+    { KV: kvOff.kv, LEARNING_DB: rawDb, MULTI_D1_ACTIVE_DOMAINS: 'learning', MULTI_D1_STRICT: 'true' },
+    null,
+    async (env) => {
+      const s1 = markRowImageStatement(
+        env.LEARNING_DB!.prepare(originalSql).bind(1, '{"k":"測試"}', '2026-12-20', '2330', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: ['evaluable', 'evidence_json'],
+        },
+      )
+      await s1.run()
+      await env.LEARNING_DB!.batch([
+        markRowImageStatement(
+          env.LEARNING_DB!.prepare(originalSql).bind(1, '{"k":"批次"}', '2026-12-20', '2330', 's1', 'v1'),
+          {
+            op: 'update',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            columns: ['evaluable', 'evidence_json'],
+          },
+        ),
+      ])
+    },
+  )
+
+  assert.equal(seenSqls.length, 2)
+  assert.equal(seenSqls[0], originalSql, 'dual-write OFF .run() SQL must be byte-for-byte unchanged')
+  assert.equal(seenSqls[1], originalSql, 'dual-write OFF .batch() SQL must be byte-for-byte unchanged')
+  assert.equal(/\bRETURNING\b/i.test(seenSqls[0]), false)
+  assert.equal(/\bRETURNING\b/i.test(seenSqls[1]), false)
+})
+
+test('Card #952: dual-write ON real SQLite RETURNING captures row_image and preserves caller meta.changes & empty results', async () => {
+  const schemaPath = path.resolve(process.cwd(), 'domain-schemas/learning.sql')
+  const schemaSql = fs.readFileSync(schemaPath, 'utf8').replace(/^\uFEFF/, '')
+
+  const makePair = () => {
+    const sqliteOff = new DatabaseSync(':memory:')
+    sqliteOff.exec(schemaSql)
+    const sqliteOn = new DatabaseSync(':memory:')
+    sqliteOn.exec(schemaSql)
+    return { sqliteOff, d1Off: createSqliteD1(sqliteOff), sqliteOn, d1On: createSqliteD1(sqliteOn) }
+  }
+
+  const { sqliteOff, d1Off, sqliteOn, d1On } = makePair()
+  try {
+    const flushed: LearningMirrorFlushPayload[] = []
+    const recorder = new LearningMirrorRecorder({
+      source: 'worker',
+      contextTables: WORKER_LEARNING_WRITE_TABLES,
+      sink: {
+        async sendFlush(payload) {
+          flushed.push(payload)
+          return { ok: true, status: 'applied' }
+        },
+      },
+    })
+    const mirroredDb = createLearningMirrorD1(d1On as unknown as D1Database, recorder)
+
+    // 1) strategy_policy_state INSERT (new, update, stale 0-row no-op, Chinese JSON)
+    const policySql = `
+      INSERT INTO strategy_policy_state (
+        policy_id, version, status, strategy_weights_json, threshold_deltas_json, evidence_json, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(policy_id) DO UPDATE SET
+        version=excluded.version, status=excluded.status,
+        strategy_weights_json=excluded.strategy_weights_json,
+        threshold_deltas_json=excluded.threshold_deltas_json,
+        evidence_json=excluded.evidence_json, updated_at=excluded.updated_at
+      WHERE COALESCE(json_extract(strategy_policy_state.evidence_json, '$.date'), '')
+        <= json_extract(excluded.evidence_json, '$.date')
+    `
+    const policySpec = {
+      op: 'insert' as const,
+      table: 'strategy_policy_state',
+      pk: ['policy_id'],
+      columns: ['policy_id', 'version', 'status', 'strategy_weights_json', 'threshold_deltas_json', 'evidence_json', 'updated_at'],
+    }
+    const runPolicy = async (db: D1Database, date: string, ver: string, note: string) => {
+      const binds = ['pol-1', ver, 'active', '{"s1":1}', '{}', JSON.stringify({ date, note }), `${date}T00:00:00Z`]
+      return await markRowImageStatement(db.prepare(policySql).bind(...binds), policySpec).run()
+    }
+
+    const r1Off = await runPolicy(d1Off as unknown as D1Database, '2026-12-20', 'v1', '中文初始')
+    const r1On = await runPolicy(mirroredDb, '2026-12-20', 'v1', '中文初始')
+    assert.equal(r1On.meta.changes, r1Off.meta.changes, 'INSERT meta.changes must match dual-write OFF')
+    assert.equal(r1On.meta.changes, 1)
+    assert.deepEqual(r1On.results, [], 'caller results must stay empty when original SQL had no RETURNING')
+
+    // Stale date -> 0 rows modified!
+    const r2Off = await runPolicy(d1Off as unknown as D1Database, '2026-12-19', 'v0', '舊資料')
+    const r2On = await runPolicy(mirroredDb, '2026-12-19', 'v0', '舊資料')
+    assert.equal(r2On.meta.changes, r2Off.meta.changes, '0-row stale ON CONFLICT meta.changes must match OFF')
+    assert.equal(r2On.meta.changes, 0)
+    assert.deepEqual(r2On.results, [])
+
+    // 2) strategy_decision_log UPDATE inside db.batch() (json_patch + NULL + Chinese JSON)
+    const seedDecision = `
+      INSERT INTO strategy_decision_log (
+        decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, alpha_bucket,
+        matched, match_score, reason_code, context_json, evidence_json, created_at, evaluable,
+        unavailable_reason, evaluation_contract_version, evaluability_status
+      ) VALUES ('dec-1', '2026-12-20', '2330', '台積電', 's0193', 'v1', 'active', 'momentum',
+        0, NULL, 'legacy', '{}', '{"existing":"保留中文"}', '2026-12-20 00:00:00', 0, NULL, 'legacy', 'UNKNOWN_LEGACY')
+    `
+    sqliteOff.exec(seedDecision)
+    sqliteOn.exec(seedDecision)
+
+    const updateDecSql = `
+      UPDATE strategy_decision_log
+         SET evaluable=?, evaluability_status=?, unavailable_reason=?,
+             evaluation_contract_version='strategy-evaluation-v2',
+             matched=?, match_score=?, reason_code=?,
+             evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?)
+       WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?
+    `
+    const updateDecSpec = {
+      op: 'update' as const,
+      table: 'strategy_decision_log',
+      pk: ['decision_id'],
+      columns: ['evaluable', 'evaluability_status', 'unavailable_reason', 'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json'],
+    }
+    const batchOff = await d1Off.batch([
+      markRowImageStatement(
+        d1Off.prepare(updateDecSql).bind(1, 'EVALUABLE', null, 1, 88.5, 'strategy_spec_matched', '{"patch":"繁中測試"}', '2026-12-20', '2330', 's0193', 'v1') as unknown as D1PreparedStatement,
+        updateDecSpec,
+      ),
+    ])
+    const batchOn = await mirroredDb.batch([
+      markRowImageStatement(
+        mirroredDb.prepare(updateDecSql).bind(1, 'EVALUABLE', null, 1, 88.5, 'strategy_spec_matched', '{"patch":"繁中測試"}', '2026-12-20', '2330', 's0193', 'v1'),
+        updateDecSpec,
+      ),
+    ])
+    assert.equal(batchOn[0].meta.changes, batchOff[0].meta.changes, 'batch UPDATE meta.changes must match OFF')
+    assert.equal(batchOn[0].meta.changes, 1)
+    assert.deepEqual(batchOn[0].results, [], 'batch caller results must stay empty')
+
+    // 3) strategy_label_matrix_runs_v4 tuple-SET summary refresh (dynamic +6)
+    const seedRun = `
+      INSERT INTO strategy_label_matrix_runs_v4 (
+        producer_run_id, signal_date, status, reference_candidate_count, strategy_count,
+        expected_cell_count, persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version
+      ) VALUES ('run-1', '2026-12-20', 'ready', 1, 1, 1, 1, 'chk', 'v4', 'rc-v4')
+    `
+    sqliteOff.exec(seedRun)
+    sqliteOn.exec(seedRun)
+    const sumOff = await d1Off.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-1', '2026-12-20')).run()
+    const sumOn = await markRowImageStatement(
+      mirroredDb.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-1', '2026-12-20')),
+      MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+    ).run()
+    assert.equal(sumOn.meta.changes, sumOff.meta.changes)
+    assert.equal(sumOn.meta.changes, 1)
+
+    await recorder.finishInvocation()
+    const allEntries = flushed.flatMap((p) => p.entries)
+    const rowImages = allEntries.filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    assert.equal(rowImages.length, 4)
+
+    // Verify captured policy insert row
+    assert.equal(rowImages[0].op, 'insert')
+    assert.equal(rowImages[0].table, 'strategy_policy_state')
+    assert.equal(rowImages[0].rows.length, 1)
+    assert.equal(rowImages[0].rows[0].policy_id, 'pol-1')
+    assert.ok(String(rowImages[0].rows[0].evidence_json).includes('中文初始'))
+
+    // Verify 0-row stale update captured empty rows[] and changes=0
+    assert.equal(rowImages[1].rows.length, 0)
+    assert.equal(rowImages[1].d1_meta.changes, 0)
+
+    // Verify decision_log UPDATE captured ONLY pk + modified columns (no context_json!) and exact patched JSON
+    assert.equal(rowImages[2].op, 'update')
+    assert.equal(rowImages[2].table, 'strategy_decision_log')
+    assert.equal(rowImages[2].rows.length, 1)
+    assert.equal(rowImages[2].rows[0].decision_id, 'dec-1')
+    assert.equal(rowImages[2].rows[0].unavailable_reason, null)
+    assert.equal('context_json' in rowImages[2].rows[0], false, 'UPDATE row_image must NOT fetch untouched context_json')
+    assert.deepEqual(
+      JSON.parse(String(rowImages[2].rows[0].evidence_json)),
+      { existing: '保留中文', patch: '繁中測試' },
+    )
+
+    // Verify matrix run summary UPDATE captured producer_run_id + summary_* columns
+    assert.equal(rowImages[3].op, 'update')
+    assert.equal(rowImages[3].table, 'strategy_label_matrix_runs_v4')
+    assert.equal(rowImages[3].rows[0].producer_run_id, 'run-1')
+    assert.equal(rowImages[3].rows[0].summary_matrix_rows, 0)
+  } finally {
+    sqliteOff.close()
+    sqliteOn.close()
+  }
+})
+
+test('Card #952 (SPEC #7): row_image splits batches >maxBufferBytes in order and degrades single oversized row to fallback + alert', async () => {
+  const flushed: LearningMirrorFlushPayload[] = []
+  const alerts: Array<{ event: string; summary: string }> = []
+  const opsOutboxRows: Array<{ kind: string; errorClass: string; tables: string[] }> = []
+  const capturedLogs = createCapturingLogger()
+
+  const fakeOpsDb = {
+    prepare(sql: string) {
+      let bound: unknown[] = []
+      const stmt: any = {
+        bind(...v: unknown[]) {
+          bound = v
+          return stmt
+        },
+        async first() {
+          return { pending_bytes: 0 }
+        },
+        async run() {
+          if (sql.includes('INSERT OR IGNORE INTO pg_mirror_outbox_v1')) {
+            opsOutboxRows.push({
+              kind: String(bound[2]),
+              tables: JSON.parse(String(bound[3])),
+              errorClass: String(bound[8]),
+            })
+          }
+          return { success: true, results: [], meta: { changes: 1 } }
+        },
+      }
+      return stmt
+    },
+    async batch(stmts: D1PreparedStatement[]) {
+      const out = []
+      for (const s of stmts) out.push(await s.run())
+      return out
+    },
+  } as unknown as D1Database
+
+  const sink = createWorkerHttpMirrorSink({
+    env: {
+      ML_CONTROLLER_URL: 'https://ctl.example.test',
+      PG_MIRROR_HMAC_KEY: 'test-key-card-952',
+    },
+    opsDb: fakeOpsDb,
+    source: 'worker',
+    contextTables: ['strategy_decision_log', 'strategy_label_matrix_v4'],
+    fetchImpl: (async (_url, init) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as LearningMirrorFlushPayload
+      flushed.push(parsed)
+      return new Response(JSON.stringify({ status: 'applied', error_class: null }), { status: 200 })
+    }) as typeof fetch,
+    logger: capturedLogs.logger,
+    onAlert: (event, summary) => {
+      alerts.push({ event, summary })
+    },
+  })
+
+  // Use a tight 4 KiB buffer cap to test production 2 MiB splitting & oversize fallback deterministically
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink,
+    contextTables: ['strategy_decision_log', 'strategy_label_matrix_v4'],
+    maxBufferBytes: 4096,
+    logger: capturedLogs.logger,
+  })
+
+  // Case A: 20 rows × ~500B = ~10 KiB -> must split into multiple <= 4 KiB flushes with 0 oversize alerts
+  const spec = {
+    op: 'update' as const,
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: ['evaluable', 'evidence_json'],
+  }
+  const normalRows = Array.from({ length: 20 }, (_, i) => ({
+    decision_id: `dec-${String(i).padStart(2, '0')}`,
+    evaluable: 1,
+    evidence_json: JSON.stringify({ idx: i, pad: 'x'.repeat(420) }),
+  }))
+  recorder.recordSingleRowImage(spec, normalRows)
+  await recorder.flush()
+
+  assert.ok(flushed.length >= 3, `expected >= 3 split flushes for 10KiB under 4KiB cap, got ${flushed.length}`)
+  for (const p of flushed) {
+    assert.ok(Buffer.byteLength(JSON.stringify(p), 'utf8') <= 4300, 'each split flush must stay within cap')
+  }
+  const receivedIds = flushed.flatMap((p) =>
+    p.entries.flatMap((e) => (e.type === 'row_image' ? e.rows.map((r) => r.decision_id) : [])),
+  )
+  assert.deepEqual(receivedIds, normalRows.map((r) => r.decision_id), 'split flushes must preserve exact row order')
+  assert.equal(alerts.length, 0, 'normal split flushes must emit 0 oversize alerts')
+
+  // Case B: single row alone > 4 KiB -> must NOT send oversized HTTP payload; degrades to table_dirty + alert + safe log
+  const secretMarker = 'SENSITIVE_JSON_PAYLOAD_NEVER_LOG'
+  const oversizedRow = {
+    decision_id: 'dec-giant',
+    evaluable: 1,
+    evidence_json: secretMarker + 'y'.repeat(5000),
+  }
+  const flushesBefore = flushed.length
+  recorder.recordSingleRowImage(spec, [oversizedRow])
+  await recorder.finishInvocation()
+
+  assert.equal(flushed.length, flushesBefore, 'oversized single row must NOT be sent via HTTP')
+  assert.equal(opsOutboxRows.length, 1, 'oversized single row must write table_dirty outbox fallback')
+  assert.equal(opsOutboxRows[0].kind, 'table_dirty')
+  assert.equal(opsOutboxRows[0].errorClass, 'budget')
+  assert.deepEqual(opsOutboxRows[0].tables, ['strategy_decision_log'])
+  assert.equal(alerts.some((a) => a.event === 'row_image_oversized'), true, 'must emit row_image_oversized alert')
+  // S-F: verify zero row JSON leaked into logs or alert summaries!
+  for (const line of [...capturedLogs.lines, ...alerts.map((a) => a.summary)]) {
+    assert.equal(line.includes(secretMarker), false, 'logs/alerts must NEVER leak row_image values (S-F)')
+  }
+})
+
+test('Card #952: buildRowImageReturningSql rejects unsafe table/column identifiers fail-closed', () => {
+  assert.throws(
+    () => buildRowImageReturningSql('DELETE FROM pg_class', { op: 'delete', table: 'pg_class', pk: ['id'], columns: [] }),
+    /Unsafe row_image table/,
+  )
+  assert.throws(
+    () => buildRowImageReturningSql('UPDATE t SET a=1', { op: 'update', table: 't', pk: ['id'], columns: ['a; DROP TABLE t'] }),
+    /Unsafe row_image column/,
+  )
+  assert.throws(
+    () => buildRowImageReturningSql('DELETE FROM t', { op: 'delete', table: 't', pk: ['id'], columns: ['extra'] }),
+    /empty columns/,
+  )
+  assert.equal(
+    buildRowImageReturningSql('DELETE FROM parameter_candidate_evidence WHERE id = ?;', {
+      op: 'delete',
+      table: 'parameter_candidate_evidence',
+      pk: ['id'],
+      columns: [],
+    }),
+    'DELETE FROM parameter_candidate_evidence WHERE id = ? RETURNING "id"',
+  )
 })

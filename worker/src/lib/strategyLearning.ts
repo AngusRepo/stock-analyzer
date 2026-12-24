@@ -62,6 +62,7 @@ import {
 import { SELECTION_REFERENCE_MATURE_COMPATIBLE_CONTRACT_VERSIONS } from './selectionReferenceEvidence'
 import {
   MATRIX_RUN_SUMMARY_CLEAR_SQL,
+  MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
   MATRIX_RUN_SUMMARY_SELECT,
   MATRIX_RUN_SUMMARY_VERSION,
   matrixRunSummaryCounts,
@@ -71,6 +72,7 @@ import {
   matrixRunSummaryUsable,
   matrixRunSummaryUsableInline,
 } from './strategyLabelMatrixRunSummary'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export const STRATEGY_LEARNING_VERSION = 'strategy-learning-v5'
 export const STRATEGY_EVIDENCE_RECONSTRUCTION_LABELER_VERSION =
@@ -3165,12 +3167,38 @@ export async function repairHistoricalStrategyDecisionGrid(
   for (let offset = 0; offset < symbols.length; offset += STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT) {
     const segment = symbols.slice(offset, offset + STRATEGY_DECISION_GRID_REPAIR_SYMBOLS_PER_STATEMENT)
     const projection = repairScope === 'mismatched_symbols'
-      ? await db.prepare(
-        strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
-      ).bind(options.date, options.canonicalProducerRunId, ...segment).run()
-      : await db.prepare(
-        strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
-      ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]).run()
+      ? await markRowImageStatement(
+        db.prepare(
+          strategyDecisionGridRepairUpsertSql({ kind: 'in', count: segment.length }),
+        ).bind(options.date, options.canonicalProducerRunId, ...segment),
+        {
+          op: 'insert',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: [
+            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+          ],
+        },
+      ).run()
+      : await markRowImageStatement(
+        db.prepare(
+          strategyDecisionGridRepairUpsertSql({ kind: 'between' }),
+        ).bind(options.date, options.canonicalProducerRunId, segment[0], segment[segment.length - 1]),
+        {
+          op: 'insert',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: [
+            'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+            'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+            'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+            'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+          ],
+        },
+      ).run()
     persistedRows += Number(projection?.meta?.changes ?? 0)
   }
   const decisionRowsAfter = await countCanonicalHardGateDecisionRows(db, options)
@@ -3768,7 +3796,7 @@ export async function persistStrategyPolicyState(
     lifecycle_recommendations: state.lifecycle_recommendations,
     evidence: state.evidence,
   }))
-  const currentStatement = db.prepare(`
+  const currentStatement = markRowImageStatement(db.prepare(`
     INSERT INTO strategy_policy_state (
       policy_id, version, status, strategy_weights_json, threshold_deltas_json, evidence_json, updated_at
     )
@@ -3790,7 +3818,12 @@ export async function persistStrategyPolicyState(
     safeJson(state.threshold_deltas),
     safeJson({ ...state.evidence, lifecycle_recommendations: state.lifecycle_recommendations }),
     state.updated_at,
-  )
+  ), {
+    op: 'insert',
+    table: 'strategy_policy_state',
+    pk: ['policy_id'],
+    columns: ['policy_id', 'version', 'status', 'strategy_weights_json', 'threshold_deltas_json', 'evidence_json', 'updated_at'],
+  })
   const historyStatement = db.prepare(`
     INSERT INTO strategy_adaptive_policy_history_v2 (
       policy_id, version, status, knowledge_cutoff_date,
@@ -5227,7 +5260,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
             if (!spec) throw new Error('matrix_strategy_spec_version_missing:' + key)
             const policy = resolveStrategyThresholdMarginAffinityPolicy(spec, { regime, strategyWeights })
             const affinityScale = 100 * policy.configuredWeight * policy.regimeWeight * policy.statusMultiplier
-            projectionUpdates.push(db.prepare(`
+            projectionUpdates.push(markRowImageStatement(db.prepare(`
               UPDATE strategy_label_matrix_v4
                  SET production_owner=?,
                      challenger_affinity=CASE
@@ -5243,7 +5276,12 @@ export async function rebuildHistoricalStrategyEvidenceV5(
               affinityScale,
               STRATEGY_AFFINITY_CHALLENGER_VERSION,
               date, producerRunId, spec.id, spec.version,
-            ))
+            ), {
+              op: 'update',
+              table: 'strategy_label_matrix_v4',
+              pk: ['signal_date', 'symbol', 'producer_run_id', 'strategy_id', 'strategy_version'],
+              columns: ['production_owner', 'challenger_affinity', 'challenger_affinity_version'],
+            }))
           }
           for (let offset = 0; offset < projectionUpdates.length; offset += STRATEGY_LEARNING_D1_BATCH_SIZE) {
             await db.batch(projectionUpdates.slice(offset, offset + STRATEGY_LEARNING_D1_BATCH_SIZE))
@@ -5253,8 +5291,11 @@ export async function rebuildHistoricalStrategyEvidenceV5(
                SET strategy_challenger_affinity_version=?
              WHERE signal_date=? AND producer_run_id=?
           `).bind(STRATEGY_AFFINITY_CHALLENGER_VERSION, date, producerRunId).run()
-          await db.prepare(matrixRunSummaryRefreshSql())
-            .bind(...matrixRunSummaryRefreshBinds(producerRunId, date)).run()
+          await markRowImageStatement(
+            db.prepare(matrixRunSummaryRefreshSql())
+              .bind(...matrixRunSummaryRefreshBinds(producerRunId, date)),
+            MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+          ).run()
           }
           projectedExistingMatrix = true
         }
@@ -5371,7 +5412,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
           || cleanToken(row.evaluation_contract_version) !== 'strategy-evaluation-v2'
           || cleanToken(row.evaluability_status) === 'UNKNOWN_LEGACY'
         if (decisionRowNeedsUpdate) {
-          decisionUpdates.push(db.prepare(`
+          decisionUpdates.push(markRowImageStatement(db.prepare(`
             UPDATE strategy_decision_log
                SET evaluable=?, evaluability_status=?, unavailable_reason=?,
                    evaluation_contract_version='strategy-evaluation-v2',
@@ -5388,7 +5429,15 @@ export async function rebuildHistoricalStrategyEvidenceV5(
               : classification.evaluable === 1 ? (matched ? 'strategy_spec_matched' : 'strategy_spec_no_match') : 'strategy_spec_unavailable:' + unavailableReason,
             JSON.stringify(evidence),
             date, row.symbol, row.strategy_id, row.strategy_version,
-          ))
+          ), {
+            op: 'update',
+            table: 'strategy_decision_log',
+            pk: ['decision_id'],
+            columns: [
+              'evaluable', 'evaluability_status', 'unavailable_reason',
+              'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+            ],
+          }))
         }
         return { row, spec, candidate, evaluability, matched, match }
       })

@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Card #952 CI Ratchet: Enforce 0 unhandled untranslatable formal-flow learning SQL
+statements and 0 unclassified dynamic/unextracted learning SQL statements.
+
+SPEC: `output/cloudsql-same-time-write-20261225/SPEC.md` (#9, #10, 驗收 #3).
+
+Checks:
+  1. Every extracted static learning DML statement where `pg_mirror.translate.translate_dml`
+     returns `status != 'ok'` MUST either:
+       - be an explicitly listed `one_off_tool` (under `tools/`), OR
+       - have a live, valid `markRowImageStatement` (TS) / `mark_row_image_sql` (Py)
+         annotation in source code targeting that exact table and authoritative `learning.sql` PK!
+     Removing ANY `row_image` annotation from ANY of the 7 static (or 6 dynamic) formal-flow
+     statements causes this script to fail immediately (exit 1).
+  2. Every active learning writer (`scan_learning_writers`: 295 static + 14 dynamic) AND every
+     `unextracted_dynamic_fragments` item in `build_pg_mirror_corpus.measure_static_coverage`
+     (119 + 3 = 122, superset of PR #880's 121) MUST have an explicit verified conclusion:
+       - `direct_translate` (verified live via `translate_dml(...) == 'ok'`)
+       - `row_image` (verified live via source `markRowImageStatement` / `mark_row_image_sql` + schema PK/column check)
+       - `one_off_tool` (restricted to `tools/` or retired migration tool with explicit `reload_tables`)
+     Zero unclassified statements allowed!
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT_DIR = Path(__file__).resolve().parent
+ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
+for _p in (str(ML_CONTROLLER_DIR), str(SCRIPT_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import build_pg_mirror_corpus as bcorp  # noqa: E402
+import scan_learning_writers as slw  # noqa: E402
+from pg_mirror.translate import default_learning_schema, translate_dml  # noqa: E402
+
+DEFAULT_DISPOSITIONS_PATH = SCRIPT_DIR / "learning_dynamic_sql_dispositions.json"
+DEFAULT_CAPTURED_TS_PATH = SCRIPT_DIR / "pg_mirror_retention_ts_captured.json"
+ALLOWED_NON_TOOLS_ONE_OFF = frozenset({"worker/src/lib/dataDomainShadowBackfill.ts"})
+VALID_CONCLUSIONS = frozenset({"direct_translate", "row_image", "one_off_tool"})
+
+
+def _has_row_image_marker_for_table(
+    repo_root: Path,
+    rel_file: str,
+    table: str,
+    *,
+    near_line: int | None = None,
+    window: int = 80,
+) -> bool:
+    """Verify `markRowImageStatement` (TS) or `mark_row_image_sql` (Py) actually wraps
+    a write to `table` in `rel_file` (and optionally near `near_line`)."""
+    p = repo_root / rel_file
+    if not p.is_file():
+        return False
+    text = p.read_text(encoding="utf-8", errors="ignore")
+    lines = text.splitlines()
+    if near_line is not None:
+        lo = max(0, near_line - window)
+        hi = min(len(lines), near_line + window)
+        scope = "\n".join(lines[lo:hi])
+    else:
+        scope = text
+
+    if rel_file.endswith(".py"):
+        if "mark_row_image_sql(" not in scope:
+            return False
+        # Either literal `table="<table_name>"` or dynamic `table=table` with table in PK dict
+        if re.search(rf"table\s*=\s*['\"]{re.escape(table)}['\"]", scope):
+            return True
+        if re.search(r"mark_row_image_sql\([\s\S]{0,400}?table\s*=\s*table", scope) and re.search(
+            rf"['\"]{re.escape(table)}['\"]\s*:", text
+        ):
+            return True
+        return False
+
+    # TypeScript
+    if "markRowImageStatement(" not in scope:
+        # Special case: `strategyLabelMatrixRunSummary.ts` exports `MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC`
+        if "MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC" in scope and re.search(
+            rf"table\s*:\s*['\"]{re.escape(table)}['\"]", scope
+        ):
+            return True
+        return False
+
+    # Direct inline spec `{ ... table: '<table_name>' ... }`
+    if re.search(
+        rf"markRowImageStatement\([\s\S]{{0,3500}}?table\s*:\s*['\"]{re.escape(table)}['\"]",
+        scope,
+    ):
+        return True
+    # Shared constant spec (`MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC`)
+    if re.search(r"markRowImageStatement\([\s\S]{0,600}?MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC", scope):
+        if table == "strategy_label_matrix_runs_v4":
+            return True
+    # Target-table guard (`target.table === 'strategy_decision_log'` -> `table: target.table`)
+    if (
+        table == "strategy_decision_log"
+        and re.search(
+            r"target\.table\s*===\s*['\"]strategy_decision_log['\"][\s\S]{0,200}?markRowImageStatement\(",
+            scope,
+        )
+    ):
+        return True
+    return False
+
+
+def _verify_schema_spec(
+    schema: Any,
+    table: str,
+    op: str,
+    pk: list[str],
+    columns: list[str],
+    errors: list[str],
+    ctx: str,
+) -> None:
+    ts = schema.tables.get(table)
+    if ts is None:
+        errors.append(f"{ctx}: table {table!r} not in learning.sql schema")
+        return
+    if tuple(pk) != tuple(ts.pk_columns):
+        errors.append(f"{ctx}: pk {pk!r} != learning.sql pk {list(ts.pk_columns)!r} for {table}")
+    allowed = {c.name for c in ts.columns}
+    bad_cols = [c for c in columns if c not in allowed]
+    if bad_cols:
+        errors.append(f"{ctx}: columns {bad_cols!r} not in learning.sql schema for {table}")
+    if op == "delete" and columns:
+        errors.append(f"{ctx}: delete row_image must have empty columns")
+    if op in ("insert", "update") and not columns:
+        errors.append(f"{ctx}: {op} row_image must specify columns")
+    if op == "insert":
+        missing = sorted(allowed - set(columns) - set(pk))
+        if missing:
+            errors.append(f"{ctx}: insert row_image for {table} missing table columns {missing}")
+
+
+def run_check(
+    repo_root: Path = REPO_ROOT,
+    dispositions_path: Path = DEFAULT_DISPOSITIONS_PATH,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    schema = default_learning_schema()
+    doc = json.loads(dispositions_path.read_text(encoding="utf-8"))
+    captured_ts = json.loads(DEFAULT_CAPTURED_TS_PATH.read_text(encoding="utf-8"))
+
+    static_row_image = doc.get("static_untranslatable_formal_row_image") or []
+    dyn_entries = doc.get("dynamic_sql_dispositions") or []
+
+    # 1. Verify every static untranslatable formal-flow statement in live repo!
+    cov = bcorp.measure_static_coverage(repo_root, schema)
+    static_ri_index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for entry in static_row_image:
+        key = (entry["file"], entry["verb"].upper(), entry["table"].lower())
+        static_ri_index[key] = entry
+        _verify_schema_spec(
+            schema,
+            entry["table"],
+            entry["op"],
+            list(entry["pk"]),
+            list(entry["columns"]),
+            errors,
+            f"static_row_image:{entry['id']}",
+        )
+        for mf in entry["marker_files"]:
+            if not _has_row_image_marker_for_table(repo_root, mf, entry["table"]):
+                errors.append(
+                    f"Missing row_image marker in {mf} for formal-flow table {entry['table']} ({entry['id']})"
+                )
+
+    formal_overrides = [
+        o for o in cov["overrides"] if o.get("disposition") != "dynamic_fragment_excluded"
+    ]
+    for ov in formal_overrides:
+        key = (ov["file"], ov["verb"].upper(), ov["table"].lower())
+        if key not in static_ri_index:
+            errors.append(
+                f"Untranslatable formal-flow statement lacks row_image disposition: "
+                f"{ov['file']}:{ov['line']} ({ov['verb']} {ov['table']}, reason={ov['reason']})"
+            )
+            continue
+        if not _has_row_image_marker_for_table(
+            repo_root, ov["file"], ov["table"], near_line=int(ov["line"])
+        ):
+            errors.append(
+                f"Formal-flow untranslatable statement at {ov['file']}:{ov['line']} ({ov['table']}) "
+                f"is NOT wrapped with markRowImageStatement / mark_row_image_sql!"
+            )
+
+    # 2. Validate every entry in dynamic_sql_dispositions
+    dyn_by_ftv: dict[tuple[str, str, str], dict[str, Any]] = {}
+    conclusions_count: dict[str, int] = {"direct_translate": 0, "row_image": 0, "one_off_tool": 0}
+
+    for entry in dyn_entries:
+        rel = entry["file"]
+        verb = entry["verb"].upper()
+        tables = [t.lower() for t in entry.get("tables") or []]
+        conclusion = entry.get("conclusion")
+        if conclusion not in VALID_CONCLUSIONS:
+            errors.append(f"Invalid conclusion {conclusion!r} for {rel}:{entry.get('line')}")
+            continue
+        conclusions_count[conclusion] += 1
+        if not (repo_root / rel).is_file():
+            errors.append(f"Stale disposition file missing: {rel}")
+            continue
+        for tbl in tables:
+            dyn_by_ftv[(rel, verb, tbl)] = entry
+
+        if conclusion == "direct_translate":
+            cap_key = entry.get("verify_from_captured_ts")
+            if cap_key == "exact_delete_sql_by_table":
+                by_tbl = captured_ts["exact_delete_sql_by_table"]
+                for tbl in tables:
+                    item = by_tbl.get(tbl)
+                    if not item:
+                        errors.append(f"{rel}: missing captured exact_delete SQL for {tbl}")
+                        continue
+                    sql = item["sql"] if isinstance(item, dict) else item
+                    res = translate_dml(sql, ["[]", "2025-01-01"], schema=schema)
+                    if res.status != "ok":
+                        errors.append(f"{rel} ({tbl}): captured exact_delete translate failed: {res.reason}")
+            elif cap_key == "receipt_insert_sql":
+                rec = captured_ts["receipt_insert_sql"]
+                sql = rec["sql"] if isinstance(rec, dict) else rec
+                res = translate_dml(
+                    sql,
+                    ["a1", "chk", "predictions", 2, 2],
+                    schema=schema,
+                    d1_meta={"prev_changes": 2},
+                )
+                if res.status != "ok":
+                    errors.append(f"{rel}: captured receipt_insert translate failed: {res.reason}")
+            else:
+                sample_sql = entry.get("sample_sql")
+                sample_params = entry.get("sample_params")
+                if not isinstance(sample_sql, str) or not sample_sql.strip():
+                    errors.append(f"{rel}:{entry.get('line')}: direct_translate missing sample_sql")
+                else:
+                    res = translate_dml(
+                        sample_sql,
+                        list(sample_params or []),
+                        schema=schema,
+                        d1_meta=entry.get("sample_d1_meta") or {},
+                    )
+                    if res.status != "ok":
+                        errors.append(
+                            f"{rel}:{entry.get('line')} ({tables}): direct_translate sample_sql "
+                            f"FAILED translate_dml: {res.reason}"
+                        )
+        elif conclusion == "row_image":
+            op = entry.get("op", "")
+            cols = list(entry.get("columns") or [])
+            marker_files = list(entry.get("marker_files") or [])
+            if not marker_files:
+                errors.append(f"{rel}:{entry.get('line')}: row_image missing marker_files")
+            pk_by_table = entry.get("pk_by_table")
+            for tbl in tables:
+                pk_list = list(pk_by_table[tbl]) if isinstance(pk_by_table, dict) else list(entry.get("pk") or [])
+                _verify_schema_spec(
+                    schema,
+                    tbl,
+                    op,
+                    pk_list,
+                    cols,
+                    errors,
+                    f"dynamic_row_image:{rel}:{entry.get('line')}:{tbl}",
+                )
+                for mf in marker_files:
+                    if not _has_row_image_marker_for_table(repo_root, mf, tbl):
+                        errors.append(
+                            f"Missing row_image marker in {mf} for dynamic formal-flow table {tbl} ({rel}:{entry.get('line')})"
+                        )
+        elif conclusion == "one_off_tool":
+            if not rel.startswith("tools/") and rel not in ALLOWED_NON_TOOLS_ONE_OFF:
+                errors.append(
+                    f"Formal-flow file {rel}:{entry.get('line')} cannot be classified as one_off_tool"
+                )
+            if "reload_tables" not in entry or not isinstance(entry["reload_tables"], list):
+                errors.append(f"one_off_tool {rel}:{entry.get('line')} missing reload_tables list")
+
+    # 3. Verify 0 unclassified writers across live scan_learning_writers AND measure_static_coverage!
+    fresh = slw.scan_learning_writers(repo_root)
+    _, extracted_all, _, _ = bcorp.collect_static_dml_statements(repo_root, schema)
+    ext_by_fl: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    ext_ok_by_file_table: set[tuple[str, str]] = set()
+    override_file_lines = {(o["file"], int(o["line"])) for o in cov["overrides"]}
+    for e in extracted_all:
+        ext_by_fl.setdefault((e["file"], e["line"]), []).append(e)
+        if (e["file"], int(e["line"])) not in override_file_lines:
+            ext_ok_by_file_table.add((e["file"], e["table"].lower()))
+
+    unclassified_static_dynamic: list[str] = []
+    truly_dynamic_count = 0
+    for w in fresh["static_writers"]:
+        if not w.get("writes_learning_db"):
+            continue
+        f, ln, verb, tbl = w["file"], w["line"], w["verb"].upper(), w["table"].lower()
+        matched_ext = any(
+            e["table"].lower() == tbl for d in range(-8, 9) for e in ext_by_fl.get((f, ln + d), ())
+        )
+        if matched_ext:
+            continue
+        truly_dynamic_count += 1
+        if (f, verb, tbl) not in dyn_by_ftv:
+            unclassified_static_dynamic.append(f"{f}:{ln} ({verb} {tbl})")
+
+    unclassified_dynamic_writers: list[str] = []
+    dynamic_writers_count = 0
+    for d in fresh["dynamic_writers"]:
+        if not d.get("writes_learning_db"):
+            continue
+        dynamic_writers_count += 1
+        f, ln, verb = d["file"], d["line"], d["verb"].upper()
+        tables = [t.lower() for t in d.get("resolved_learning_tables") or []]
+        if not tables or any((f, verb, tbl) not in dyn_by_ftv for tbl in tables):
+            unclassified_dynamic_writers.append(f"{f}:{ln} ({verb} {tables})")
+
+    # Verify EVERY item in `cov["unextracted_dynamic_fragments"]` (119) + `dynamic_fragment_excluded` (3)
+    # = 122 (superset of PR #880's 121) is accounted for!
+    unaccounted_inventory_fragments: list[str] = []
+    inventory_unextracted = list(cov["unextracted_dynamic_fragments"]) + [
+        o for o in cov["overrides"] if o.get("disposition") == "dynamic_fragment_excluded"
+    ]
+    drifted_static_ok_count = 0
+    dynamic_manifest_matched_count = 0
+    for frag in inventory_unextracted:
+        f = frag["file"]
+        verb = frag["verb"].upper()
+        tbl = frag["table"].lower()
+        if (f, verb, tbl) in dyn_by_ftv or (f, verb, tbl) in static_ri_index:
+            dynamic_manifest_matched_count += 1
+        elif (f, tbl) in ext_ok_by_file_table:
+            drifted_static_ok_count += 1
+        else:
+            unaccounted_inventory_fragments.append(f"{f}:{frag['line']} ({verb} {tbl})")
+
+    if unclassified_static_dynamic:
+        errors.append(
+            f"Unclassified truly-dynamic static_writers ({len(unclassified_static_dynamic)}): "
+            + ", ".join(unclassified_static_dynamic[:10])
+        )
+    if unclassified_dynamic_writers:
+        errors.append(
+            f"Unclassified dynamic_writers ({len(unclassified_dynamic_writers)}): "
+            + ", ".join(unclassified_dynamic_writers[:10])
+        )
+    if unaccounted_inventory_fragments:
+        errors.append(
+            f"Unaccounted inventory unextracted fragments ({len(unaccounted_inventory_fragments)}): "
+            + ", ".join(unaccounted_inventory_fragments[:10])
+        )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "summary": {
+            "static_untranslatable_formal_row_image": len(formal_overrides),
+            "dynamic_formal_row_image": conclusions_count["row_image"],
+            "total_formal_row_image": len(formal_overrides) + conclusions_count["row_image"],
+            "dynamic_direct_translate": conclusions_count["direct_translate"],
+            "dynamic_one_off_tool": conclusions_count["one_off_tool"],
+            "live_truly_dynamic_static_writers": truly_dynamic_count,
+            "live_learning_dynamic_writers": dynamic_writers_count,
+            "inventory_unextracted_total": len(inventory_unextracted),
+            "inventory_unextracted_matched_manifest": dynamic_manifest_matched_count,
+            "inventory_unextracted_drifted_static_ok": drifted_static_ok_count,
+            "unclassified_total": (
+                len(unclassified_static_dynamic)
+                + len(unclassified_dynamic_writers)
+                + len(unaccounted_inventory_fragments)
+            ),
+        },
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Card #952 learning same-time write CI ratchet.")
+    parser.add_argument("--json", action="store_true", help="Print JSON summary.")
+    args = parser.parse_args(argv)
+    report = run_check()
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        s = report["summary"]
+        if report["ok"]:
+            print(
+                "OK: learning same-time write ratchet passed "
+                f"(static_row_image={s['static_untranslatable_formal_row_image']}, "
+                f"dynamic_row_image={s['dynamic_formal_row_image']}, "
+                f"total_row_image={s['total_formal_row_image']}, "
+                f"dynamic_direct_translate={s['dynamic_direct_translate']}, "
+                f"one_off_tool={s['dynamic_one_off_tool']}, "
+                f"inventory_unextracted={s['inventory_unextracted_total']} "
+                f"[manifest={s['inventory_unextracted_matched_manifest']}, "
+                f"drifted_static_ok={s['inventory_unextracted_drifted_static_ok']}], "
+                f"unclassified={s['unclassified_total']})"
+            )
+        else:
+            for err in report["errors"]:
+                print(f"FAIL: {err}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

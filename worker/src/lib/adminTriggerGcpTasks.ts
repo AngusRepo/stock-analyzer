@@ -157,6 +157,17 @@ export function buildAdminGcpTriggerTaskMap(
       const { runMopsOpenapiArchive } = await import('./mopsOpenapiArchive')
       return runMopsOpenapiArchive(c.env, requestedRunDate())
     },
+    'pg-mirror-catchup': async () => {
+      const { runPgMirrorCatchupTask } = await import('./pgMirrorTriggerTasks')
+      const rawMaxBatch = c.req.query('max_batch')
+      const maxBatch = rawMaxBatch ? parseBoundedInt(rawMaxBatch, 50, 1, 500) : undefined
+      return runPgMirrorCatchupTask(c.env, { maxBatch })
+    },
+    'pg-mirror-parity': async () => {
+      const { resolvePgMirrorParityMode, runPgMirrorParityTask } = await import('./pgMirrorTriggerTasks')
+      const mode = resolvePgMirrorParityMode(c.req.query('mode'))
+      return runPgMirrorParityTask(c.env, { mode, runDate: requestedRunDate(), resumeStopped: true })
+    },
     'weekly-drift-retrain': async () => {
       const runDate = requestedRunDate() || twToday()
       const detection = await runWeeklyDriftDetection(c.env, runDate)

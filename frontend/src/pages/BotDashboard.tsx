@@ -18,6 +18,7 @@ import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPane
 import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
 import { DrawdownCheckPanel } from '@/components/DrawdownCheckPanel'
+import { AccountRiskPanel } from '@/components/AccountRiskPanel'
 import { PortfolioRiskPanel } from '@/components/PortfolioRiskPanel'
 import { RealizedPnlHistogramCard } from '@/components/RealizedPnlHistogramCard'
 import { StockQuickDrawer, type StockQuickDrawerContext } from '@/components/StockQuickDrawer'
@@ -1704,6 +1705,9 @@ export default function BotDashboard() {
             <BotSection title="帳戶" kicker="總資產、資金水位與風險指標">
               <PortfolioSummary />
             </BotSection>
+
+            {/* Row 2.5：全寬帳戶風控防線（Card #812 方案 A：P1 / P5 / P8 / P9 / 出場冷卻 / 停損當日凍結）。 */}
+            <AccountRiskPanel />
 
             {/* Row 3：均衡雙欄：左欄 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
             <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">

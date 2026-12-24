@@ -471,6 +471,7 @@ export function buildAdminWorkerDomainTaskMap(
     'strategy-learning-finalize': async () => {
       const runDate = assertRunDate(requestedRunDate())
       const {
+        assertStrategyLearningLease,
         claimStrategyLearningPage,
         completeStrategyLearningRun,
         deferStrategyLearningFinalizer,
@@ -482,6 +483,7 @@ export function buildAdminWorkerDomainTaskMap(
         startStrategyLearningLeaseHeartbeat,
         STRATEGY_LEARNING_LEASE_SECONDS,
       } = await import('./strategyLearningRunState')
+      const { createLearningReadPacingSharedState } = await import('./learningReadPacing')
       const {
         reconcileAndReleaseStrategyLearningFinalizedTelemetry,
         reconcileStrategyLearningFinalizedRetryFastPath,
@@ -576,9 +578,15 @@ export function buildAdminWorkerDomainTaskMap(
       let durableFinalized = false
       let finalizerHeartbeat: ReturnType<typeof startStrategyLearningLeaseHeartbeat> | null = null
       try {
+        const finalizerSharedPacingState = createLearningReadPacingSharedState()
         await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
           date: runDate,
           canonicalProducerRunId: runState.producer_run_id,
+          assertLease: () => assertStrategyLearningLease(runStateDb, {
+            ...leaseIdentity,
+            leaseSeconds: STRATEGY_LEARNING_LEASE_SECONDS,
+          }),
+          pacing: { sharedState: finalizerSharedPacingState },
         })
         const coverage = await completeStrategyLearningRun(runStateDb, {
           ...leaseIdentity,
@@ -649,6 +657,7 @@ export function buildAdminWorkerDomainTaskMap(
             identityDb: databaseForDataDomain(c.env, 'core'),
             cachedStageResults: finalizerCache.stages,
             assertLease: assertFinalizerLease,
+            pacing: { sharedState: finalizerSharedPacingState },
             onStageComplete: finalizerCache.persist,
             resolveCanonicalScreenerRunIds: async (asOfDate) => {
               const { loadCanonicalScreenerRunIds } = await import('./historicalScreenerArtifactEvidence')
@@ -666,19 +675,19 @@ export function buildAdminWorkerDomainTaskMap(
               const { loadHistoricalScreenerArtifactEvidence } = await import('./historicalScreenerArtifactEvidence')
               return loadHistoricalScreenerArtifactEvidence(c.env, signalDate, producerRunId)
             },
-            repairHistoricalDecisionGrid: (signalDate, producerRunId) => repairHistoricalStrategyDecisionGrid(
-              learningDb,
+            repairHistoricalDecisionGrid: (signalDate, producerRunId, pacedDb) => repairHistoricalStrategyDecisionGrid(
+              pacedDb ?? learningDb,
               {
                 date: signalDate,
                 canonicalProducerRunId: producerRunId,
               },
             ),
-            beforePromotion: async () => {
+            beforePromotion: async ({ learningDb: pacedLearningDb }) => {
               const closureAudit = await auditEveningChainEvidenceClosure(
                 c.env,
                 runDate,
                 String(runState.producer_run_id ?? ''),
-                { requireSectorBreadth: currentBusinessDateRun },
+                { requireSectorBreadth: currentBusinessDateRun, learningDb: pacedLearningDb },
               )
               closureSummary = summarizeEveningChainEvidenceClosure(closureAudit)
               return closureSummary

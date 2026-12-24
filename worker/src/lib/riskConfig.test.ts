@@ -87,7 +87,7 @@ async function run(): Promise<void> {
     assert(refused.startsWith('risk_config_write_refused_missing_kv_owned:'), `empty seed must be refused: ${refused}`)
     assert(!kv.store.has(RISK_CONFIG_KV_KEY), 'a refused seed writes nothing')
     assert(riskConfigUnavailable(await getRiskConfig(kv)), 'market risk stays unavailable until KV-owned fields are restored')
-    assert(missingKvOwnedFields(RISK_CONFIG_FIXTURE).length === 0 && missingKvOwnedFields(null).length === 9, 'complete / null')
+    assert(missingKvOwnedFields(RISK_CONFIG_FIXTURE).length === 0 && missingKvOwnedFields(null).length === 10, 'complete / null')
     const nulled: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE)); nulled.portfolio.storedRiskV2 = null; nulled.position = 'x'
     assert(missingKvOwnedFields(nulled).join() === 'position.maxSingleNamePct,position.minCorrelationOverlap,portfolio.storedRiskV2', 'null / non-object section')
   }
@@ -156,7 +156,7 @@ async function run(): Promise<void> {
   {
     // board#736 ③c contract: DEFAULT_RISK_CONFIG holds no copy of any KV-owned field, at any depth.
     assert(JSON.stringify(KV_OWNED_PORTFOLIO_FIELDS) === JSON.stringify(['slotFloorCapByLevel', 'blackHaltsNewBuys', 'factorPacketPolicy',
-      'riskLevelThresholds', 'storedRiskV2', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation']), 'the #256 KV-owned portfolio fields')
+      'riskLevelThresholds', 'storedRiskV2', 'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation', 'drawdownHalt']), 'the KV-owned portfolio fields')
     assert(JSON.stringify(KV_OWNED_POSITION_FIELDS) === JSON.stringify(['maxSingleNamePct', 'minCorrelationOverlap']), 'the K16a/C28-01 KV-owned position fields')
     const owned = new Set<string>([...KV_OWNED_POSITION_FIELDS, ...KV_OWNED_PORTFOLIO_FIELDS])
     const copies: string[] = []
@@ -200,12 +200,20 @@ async function run(): Promise<void> {
     }
     const invalid: Record<string, unknown> = { slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45 },
       blackHaltsNewBuys: 'true', factorPacketPolicy: { weights: {} }, riskLevelThresholds: { storedV1: [25, 45, 65, 85] },
-      storedRiskV2: { groupCaps: [35] }, regimeConfirmSessions: 11, storedBlackRequiresFastConfirmation: 1 }
+      storedRiskV2: { groupCaps: [35] }, regimeConfirmSessions: 11, storedBlackRequiresFastConfirmation: 1, drawdownHalt: 1 }
     for (const key of KV_OWNED_PORTFOLIO_FIELDS) {
       const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
       raw.portfolio[key] = invalid[key]
       const plan = await buildRiskConfigRepairPlan({ get: async () => raw } as any)
       assert(plan.needsRepair === true && plan.repairReasons.includes(`invalid_portfolio.${key}`), `invalid portfolio.${key} must be reported: ${plan.repairReasons}`)
+    }
+    // board#688 S3: exhaustive invalid drawdownHalt values (0, 1, negative, NaN, string).
+    for (const badHalt of [0, 1, -0.05, Number.NaN, '0.15']) {
+      const raw: any = JSON.parse(JSON.stringify(RISK_CONFIG_FIXTURE))
+      raw.portfolio.drawdownHalt = badHalt
+      const plan = await buildRiskConfigRepairPlan({ get: async () => raw } as any)
+      assert(plan.needsRepair === true && plan.repairReasons.includes('invalid_portfolio.drawdownHalt'),
+        `invalid drawdownHalt=${String(badHalt)} must be reported: ${plan.repairReasons}`)
     }
   }
 

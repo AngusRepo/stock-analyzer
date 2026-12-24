@@ -68,6 +68,13 @@ export function mockResponses(nowIso) {
   const mtdGross = month.reduce((sum, row) => sum + row.gross, 0)
   const mtdNet = month.reduce((sum, row) => sum + row.net, 0)
   const mtdCredit = month.reduce((sum, row) => sum + row.credit, 0)
+  const yesterdayTime = midnight(date(-1))
+  const yesterdayRows = billingRows.filter((row) => row.time === yesterdayTime)
+  const yesterdayBilling = {
+    gross: round(yesterdayRows.reduce((sum, row) => sum + row.gross, 0)),
+    net: round(yesterdayRows.reduce((sum, row) => sum + row.net, 0)),
+    credit: round(yesterdayRows.reduce((sum, row) => sum + row.credit, 0)),
+  }
   const elapsed = Number(today.slice(8, 10))
   const monthDays = new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate()
 
@@ -196,6 +203,25 @@ export function mockResponses(nowIso) {
     }))
   }).flat()
 
+  // Cloud SQL instance fixture (#807 B1): intermittent running days matching billingRows (up=1, realistic CPU/RAM/disk/connections)
+  // and STOPPED periods including today (up=0, null utilization/connections) so both 運轉中 and 未運轉 states are exercised.
+  const csqlActiveDays = new Set(billingRows.filter((row) => row.svc === 'Cloud SQL').map((row) => new Date(Date.parse(row.time) + TW).toISOString().slice(0, 10)))
+  csqlActiveDays.delete(today)
+  const cloudSqlSeries = Array.from({ length: 30 * 4 }, (_, i) => {
+    const at = now - (30 * 4 - 1 - i) * 6 * 3600_000
+    const localDay = new Date(at + TW).toISOString().slice(0, 10)
+    const active = csqlActiveDays.has(localDay)
+    return {
+      time: new Date(at).toISOString(),
+      up: active ? 1 : 0,
+      cpu: active ? round(0.14 + rand() * 0.24, 3) : null,
+      memory: active ? round(0.46 + rand() * 0.2, 3) : null,
+      disk: active ? round(0.19 + i * 0.0002, 3) : null,
+      connections: active ? Math.round(4 + rand() * 12) : null,
+    }
+  })
+  const cloudSqlStatus = [{ time: nowIso, up: 0 }]
+
   // Training and research jobs, one row per job and Taiwan day it ran: 'ok|…' or 'fail|…' with the runs and minutes that day.
   const JOB_DAYS = [['pipeline-v2', 'weekday', 42], ['screener-v2', 'weekday', 9], ['verify-v2', 'weekday', 6], ['active8-oof-materialize', 'weekday', 18],
     ['dataset-snapshot-export', 'weekday', 4], ['realtime-runtime', 'weekday', 270], ['optuna-research-sweep', 'mon-thu', 95], ['weekly-backtest-research', 'sunday', 140]]
@@ -220,8 +246,13 @@ export function mockResponses(nowIso) {
     'mock:billing-daily-service-grid': { rows: billingDailyServiceGrid },
     'mock:billing-month-daily': { rows: daily(month) },
     'mock:billing-recent-daily': { rows: daily(billingRows) },
+    'mock:billing-yesterday': { rows: [yesterdayBilling] },
     'mock:billing-forecast': { rows: [{ forecast: round(mtdGross / elapsed * monthDays), gross: round(mtdGross), net: round(mtdNet), credit: round(mtdCredit) }] },
     'mock:cloud-run-latency-p95': { rows: cloudRunLatencyP95 },
+    'mock:cloud-sql-status': { rows: cloudSqlStatus },
+    'mock:cloud-sql-up': { rows: cloudSqlSeries.map(({ time, up }) => ({ time, up })) },
+    'mock:cloud-sql-utilization': { rows: cloudSqlSeries.map(({ time, cpu, memory, disk }) => ({ time, cpu, memory, disk })) },
+    'mock:cloud-sql-connections': { rows: cloudSqlSeries.map(({ time, connections }) => ({ time, connections })) },
     // Names fit under a gauge; the period (本月, KV 今日) is in the panel description.
     'plan:cloudflare-quota': { rows: cfQuota },
     'mock:cloudflare-quota': { rows: cfQuota },
@@ -366,6 +397,36 @@ function v6Responses({ now, today, date, weekday, head }) {
       summary: { count: overloads.length, tasks: 2, last_at: overloads[0].updated_at },
       by_task: [{ task: 'daily-snapshot', count: 2, last_at: overloads[0].updated_at }, { task: 'strategy-learning-watchdog', count: 1, last_at: overloads[2].updated_at }],
       rows: overloads },
+    '/v1/trading/channel-health': {
+      ...head(30),
+      status: 'healthy',
+      reason_code: null,
+      reason_brief: '交易通道正常',
+      configured: true,
+      probed: true,
+      missing: [],
+      market_window: { open: true, reason: 'continuous', tw_date: today },
+      proxy_status: 'ok',
+      connected: true,
+      quote_session: { up: true, event_code: 16, event_at: new Date(now - 15 * 60_000).toISOString(), subscribed_count: 14, bidask_subscribed_count: 8 },
+      poisoned: { active: false, reason_brief: null, poisoned_at: null },
+      simtrade: { active: false, active_symbols: 0, bidask_symbols: 0, excluded_board_lot: 0, excluded_odd_lot: 0 },
+      orderbook: { market_hours: true, watch_count: 8, watch_capacity: 80, fresh_bidasks: 8, stale_bidasks: 0, waiting_bidasks: 0, deferred_bidasks: 0 },
+      watchdog_alive: true,
+      subscription_healthy: true,
+      execution_ready: true,
+      session_epoch: 3,
+      reconnect_count: 0,
+      last_reconnect_at: null,
+      checked_at: new Date(now).toISOString(),
+      rows: [
+        { id: 'connection', label: '券商連線', tone: 'ok', value: '已連線', tip_status: '正常・已連線', tip_note: 'Session #3｜重連 0 次', tip_meta: '檢查 09:15｜執行就緒' },
+        { id: 'quote_session', label: '報價連線', tone: 'ok', value: '正常', tip_status: '正常・報價運作中', tip_note: '訂閱 14 檔｜五檔 8 檔', tip_meta: '事件碼 16｜09:00｜監看 正常' },
+        { id: 'poisoned', label: '毒化狀態', tone: 'ok', value: '正常', tip_status: '正常・無毒化', tip_note: '行程與券商查詢正常，無毒化標記', tip_meta: '檢查 09:15｜Proxy 狀態 正常' },
+        { id: 'simtrade', label: '試撮狀態', tone: 'ok', value: '無試撮', tip_status: '正常・無活躍試撮', tip_note: '活躍試撮 0 檔｜累計排除涉及 0 檔', tip_meta: '已排除五檔：整股 0 筆｜零股 0 筆' },
+        { id: 'orderbook', label: '五檔新鮮度', tone: 'ok', value: '新鮮 8／8', tip_status: '正常・新鮮 8／8', tip_note: '監看 8／80 檔｜新鮮 8・過期 0・等待 0', tip_meta: '訂閱健康 是｜執行就緒 是' },
+      ],
+    },
     // /v1/cicd/status (cicd.ts): shaped after the 12/04 evening read of the real repo (OBS-CICD-1204).
     '/v1/cicd/status': (() => {
       const at = (min) => new Date(now - min * 60_000).toISOString()

@@ -351,6 +351,8 @@
     },
     "native_paper_host_learning_writes": {
       "writes_learning_d1": false,
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】實碼驗證 sealed native paper host 僅操作私有 sqlite3.connect(':memory:')，clean_env 清除所有 CF/GCP 憑證，且對來源表寫入必拋 native_paper_source_write_forbidden。",
       "conclusion": "Sealed native paper host never writes to production learning D1; all SQL executes inside PrivatePaperStore sqlite3.connect(':memory:') with source-table writes raising native_paper_source_write_forbidden.",
       "evidence": [
         "worker/src/node-runner/nativePaperJobMain.ts:9-10,21-25 (stdin/stdout JSON bridge only; no REST adapter or credentials)",
@@ -362,6 +364,8 @@
       "is_read_only_on_learning": true,
       "binds_learning_db": false,
       "escalation_to_sa_required": false,
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】atomicPopulationJobMain.ts 實碼未綁定 LEARNING_DB，僅綁定帶 SELECT-only guard 之 OPS_DB。",
       "conclusion": "Verified strictly read-only on learning: atomicPopulationJobMain.ts does NOT bind LEARNING_DB at all, binds only CF_D1_OPS_DB_ID wrapped in a SELECT-only guard throwing atomic_population_read_only on any non-SELECT SQL, and sets MULTI_D1_ACTIVE_DOMAINS='ops' / MULTI_D1_STRICT='true'. No edit to ml-controller/services/ needed.",
       "evidence": [
         "worker/src/node-runner/atomicPopulationJobMain.ts:1,14-22 (binds only read-only OPS_DB with /^\\s*SELECT\\b/i guard throwing atomic_population_read_only; LEARNING_DB absent)",
@@ -371,6 +375,9 @@
     },
     "runtime_ddl_in_pg_ddl": {
       "all_present_in_pg_ddl": true,
+      "confidence": "verified_name_existence_only",
+      "confidence_label_zh": "【已證實（只比名稱，沒比欄位定義）】靜態掃描與 PG DDL 比對只檢查表名／索引名／欄位名是否存在，沒比欄位定義、型別、預設值、約束或索引定義（完整定義比對由 S0-2 pg_catalog_diff 負責）。",
+      "comparison_scope_note": "Name-existence check only (table/index/column names); does NOT compare column definitions, types, defaults, constraints, or index expressions (covered by S0-2 pg_catalog_diff).",
       "total_runtime_ddl_statements": 43,
       "worker_runtime_ddl_statements": 42,
       "worker_create_objects": 36,
@@ -769,6 +776,8 @@
     "node_runner_ops_d1_env": {
       "has_ops_d1_env_in_deploy_and_node": true,
       "env_var_name": "CF_D1_OPS_DB_ID",
+      "confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態檢視 deploy_ml_controller.sh 與 3 支 node-runner 程式碼皆已注入並讀取 CF_D1_OPS_DB_ID；尚未讀回線上 Cloud Run Jobs 實際環境變數（開啟雙寫前由 M1-c 唯讀確認 3 支 node job 的 env 名稱）。",
       "conclusion": "CF_D1_OPS_DB_ID is already defined and injected into RUNTIME_ENV_VARS, REQUIRED_ENV_VARS, and VERIFY_JOB_ENV_FILE for all Cloud Run Jobs (including screener-v2, s12-structure-batch, and jobs invoking atomic_population_runtime), and all 3 node-runner TS entrypoints already bind OPS_DB via RestD1Database.fromEnv('CF_D1_OPS_DB_ID'). Ready for S1-2 write-ahead markers.",
       "evidence": [
         "deploy_ml_controller.sh:58,124,209 (CF_D1_OPS_DB_ID in RUNTIME_ENV_VARS and REQUIRED_ENV_VARS)",
@@ -791,6 +800,8 @@
         "CF_ACCOUNT_ID",
         "CF_KV_NAMESPACE_ID"
       ],
+      "confidence": "verified_code_contract",
+      "confidence_label_zh": "【已證實】ml-controller/services/kv_client.py 實碼僅實作 HTTP GET（_get_remote/get/get_json），無任何 KV PUT/DELETE 寫入方法。",
       "conclusion": "No existing KV write client in ml-controller: services/kv_client.py is strictly read-only (HTTP GET only: _get_remote, get, get_json). Per SPEC §3.6, controller/parent outbox write failures fall back to counter + error-log alerting (or S1-4 may add a dedicated PUT helper under ml-controller/pg_mirror/ without modifying services/).",
       "evidence": [
         "ml-controller/services/kv_client.py:2,46-101 (explicitly read-only; implements only GET via _get_remote/get/get_json; zero PUT/DELETE methods)",
@@ -798,6 +809,8 @@
       ]
     },
     "multi_row_idless_inserts_s10_5": {
+      "confidence": "inferred_static_only",
+      "confidence_label_zh": "【推論】靜態掃描全庫靜態與動態 INSERT 顯示 0 筆 rowid_alias multi-row id-less INSERT（動態 backfill 皆明確帶入含 primaryKeys 之全部欄位）；屬靜態掃描結論，仰賴 S1-0 CI ratchet 持續把關。",
       "rowid_alias_tables": {
         "active8_ensemble_pointer_v1": "singleton_id",
         "config_lifecycle_events": "id",

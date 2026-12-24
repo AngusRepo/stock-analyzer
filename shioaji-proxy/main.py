@@ -38,7 +38,8 @@ API_KEY    = os.environ.get("SHIOAJI_API_KEY", "")
 SECRET_KEY = os.environ.get("SHIOAJI_SECRET_KEY", "")
 PERSON_ID  = os.environ.get("SHIOAJI_PERSON_ID", "")
 ACCOUNT_ID = os.environ.get("SHIOAJI_ACCOUNT_ID", "")
-SERVICE_TOKEN = os.environ.get("PROXY_SERVICE_TOKEN", "")  # Worker 驗證用
+SERVICE_TOKEN = os.environ.get("PROXY_SERVICE_TOKEN", "").strip()  # Worker 驗證用
+HEALTH_READ_TOKEN = os.environ.get("PROXY_HEALTH_READ_TOKEN", "").strip()  # 僅限 /health 唯讀監控用
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "development").strip().lower()
 IS_CLOUD_RUNTIME = bool(
     os.environ.get("K_SERVICE")
@@ -46,7 +47,23 @@ IS_CLOUD_RUNTIME = bool(
     or os.environ.get("CLOUD_RUN_JOB")
 )
 STOP_BREACH_WEBHOOK_URL = os.environ.get("STOP_BREACH_WEBHOOK_URL", "").strip()
-STOP_BREACH_WEBHOOK_TOKEN = os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", SERVICE_TOKEN).strip()
+STOP_BREACH_WEBHOOK_TOKEN = os.environ.get("STOP_BREACH_WEBHOOK_TOKEN", "").strip()
+
+
+def _validate_token_separation() -> None:
+    if SERVICE_TOKEN and HEALTH_READ_TOKEN and hmac.compare_digest(
+        SERVICE_TOKEN.encode("utf-8"),
+        HEALTH_READ_TOKEN.encode("utf-8"),
+    ):
+        if ENVIRONMENT == "production" or IS_CLOUD_RUNTIME:
+            raise RuntimeError("PROXY_HEALTH_READ_TOKEN must not equal PROXY_SERVICE_TOKEN")
+        print(
+            "[Auth] WARNING: PROXY_HEALTH_READ_TOKEN equals PROXY_SERVICE_TOKEN (dev mode only)",
+            flush=True,
+        )
+
+
+_validate_token_separation()
 
 # KBAR-NOTRADE-1208: Cloud Run stdout is a pipe, so print() was block-buffered and log times were
 # flush times (the 12/07 restart looked like 53 s; stderr shows the Tick subscribe ~0.7 s after start).
@@ -1856,13 +1873,29 @@ def _active_stop_watch(symbol: str, now: float | None = None) -> dict | None:
     return watch
 
 
+def _stop_breach_webhook_status() -> str:
+    if not STOP_BREACH_WEBHOOK_URL:
+        return "disabled"
+    if not STOP_BREACH_WEBHOOK_TOKEN:
+        return "token_missing"
+    return "configured"
+
+
 def _dispatch_stop_breach(payload: dict) -> None:
     if not STOP_BREACH_WEBHOOK_URL:
         return
+    if not STOP_BREACH_WEBHOOK_TOKEN:
+        with _state_lock:
+            current = stop_breaches.get(str(payload.get("intent_key") or ""))
+            if current:
+                current["webhook_error"] = "stop_breach_webhook_token_missing"
+        print("[StopBreach] stop_breach_webhook_token_missing", flush=True)
+        return
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if STOP_BREACH_WEBHOOK_TOKEN:
-        headers["Authorization"] = f"Bearer {STOP_BREACH_WEBHOOK_TOKEN}"
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {STOP_BREACH_WEBHOOK_TOKEN}",
+    }
     request = urllib.request.Request(
         STOP_BREACH_WEBHOOK_URL,
         data=body,
@@ -2474,6 +2507,18 @@ app = FastAPI(
 
 
 # ── Auth Middleware ──────────────────────────────────────────────────────────
+def _token_matches(authorization: str | None, expected: str) -> bool:
+    if not expected or not isinstance(authorization, str) or not authorization.startswith("Bearer "):
+        return False
+    presented = authorization[7:].strip()
+    if not presented:
+        return False
+    return hmac.compare_digest(
+        presented.encode("utf-8"),
+        expected.encode("utf-8"),
+    )
+
+
 def verify_token(authorization: str | None):
     if not SERVICE_TOKEN:
         if ENVIRONMENT == "production" or IS_CLOUD_RUNTIME:
@@ -2481,10 +2526,7 @@ def verify_token(authorization: str | None):
         return  # 未設定 token → 不驗證（開發模式）
     if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Unauthorized")
-    if not hmac.compare_digest(
-        authorization[7:].strip().encode("utf-8"),
-        SERVICE_TOKEN.encode("utf-8"),
-    ):
+    if not _token_matches(authorization, SERVICE_TOKEN):
         raise HTTPException(401, "Invalid token")
 
 
@@ -2493,14 +2535,11 @@ def require_service_token(authorization: str | None = Header(default=None)) -> N
 
 
 def _is_authorized_health_request(authorization: str | None) -> bool:
-    if not SERVICE_TOKEN:
+    if not SERVICE_TOKEN and not HEALTH_READ_TOKEN:
         return ENVIRONMENT != "production" and not IS_CLOUD_RUNTIME
-    if not isinstance(authorization, str) or not authorization.startswith("Bearer "):
-        return False
-    return hmac.compare_digest(
-        authorization[7:].strip().encode("utf-8"),
-        SERVICE_TOKEN.encode("utf-8"),
-    )
+    service_ok = _token_matches(authorization, SERVICE_TOKEN)
+    read_ok = _token_matches(authorization, HEALTH_READ_TOKEN)
+    return service_ok or read_ok
 
 
 protected_router = APIRouter(dependencies=[Depends(require_service_token)])
@@ -2594,6 +2633,8 @@ def health(authorization: str | None = Header(default=None)):
         "bidask_event_symbols": len(bidask_stats),
         **simtrade_bidask_health_fields(),
         "auth_configured": bool(SERVICE_TOKEN),
+        "health_read_token_configured": bool(HEALTH_READ_TOKEN),
+        "stop_breach_webhook": _stop_breach_webhook_status(),
         "market_hours": market_hours,
         "watchdog_enabled": watchdog_enabled(),
         "watchdog_alive": watchdog_alive,

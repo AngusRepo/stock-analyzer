@@ -1,3 +1,4 @@
 {
-  "routers/obsidian.py:*": "未掛載（Wei 12/11 AQ D1：已從 main.py 移除掛載，保留檔案避免觸發 release_build.py:244-246 刪檔 guard）"
+  "routers/obsidian.py:*": "未掛載（Wei 12/11 AQ D1：已從 main.py 移除掛載，保留檔案避免觸發 release_build.py:244-246 刪檔 guard）",
+  "services/premarket_pipeline.py:resume": "只在 Cloud Run Job 內單獨跑，沒有別的請求被卡；裡面的 claim 寫入有先後順序，外面還包了快取裝飾器，逐行丟到執行緒只增加風險（卡 #621 第三段 SPEC）"
 }

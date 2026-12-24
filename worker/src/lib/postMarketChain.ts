@@ -58,8 +58,16 @@ import { enablePostVerifyAdaptiveEvidence, capturePostVerifyAdaptiveEvidence, ve
 import { capturePostVerifyOwnerEvidence, verifyPostVerifyOwnerEvidence } from './postVerifyOwnerEvidence'
 import { capturePostVerifyControllerEvidence, verifyPostVerifyControllerEvidence } from './postVerifyControllerEvidence'
 import { getTradingConfig } from './tradingConfig'
-import { precomputeP7Cache } from './riskChecks/p7Streak'
-import { runSignalStrengthBucketsRefresh } from './signalStrengthBuckets'
+import type { P7PrecomputeResult } from './riskChecks/p7Streak'
+import {
+  P7_PRECOMPUTE_TIMEOUT_MS,
+  POST_VERIFY_QUEUE_WALL_BUDGET_MS,
+  runPacedP7CachePrecompute,
+} from './p7PrecomputePacing'
+import {
+  SIGNAL_STRENGTH_BUCKETS_TIMEOUT_MS,
+  runSignalStrengthBucketsRefresh,
+} from './signalStrengthBuckets'
 
 export type ChainContext = {
   runDate?: string
@@ -845,9 +853,17 @@ export async function runPostVerifyCallbackChain(
     taskTimeoutMs?: number
     yieldAfterHeavyTask?: boolean
     hop?: number
+    p7Precompute?: (
+      env: Bindings,
+      options: { deadlineAt: number; assertLease: () => Promise<void> },
+    ) => Promise<P7PrecomputeResult>
+    p7TimeoutMs?: number
+    queueWallBudgetMs?: number
+    now?: () => number
   } = {},
 ): Promise<'continue' | 'waiting' | 'success' | 'error'> {
-  const startedAt = Date.now()
+  const now = dependencies.now ?? (() => Date.now())
+  const startedAt = now()
   const results: ChainedTask[] = []
   const hop = Math.max(0, Math.floor(Number(dependencies.hop ?? 0)))
   const yieldAfterHeavyTask = (dependencies.yieldAfterHeavyTask ?? !dependencies.taskRunner) && hop < POST_VERIFY_MAX_HOPS
@@ -1028,10 +1044,13 @@ export async function runPostVerifyCallbackChain(
   if (yieldToContinuation()) return 'continue'
 
   results.push(await runTask('model-ic-rolling', (env, budget) => runModelIcRollingRefresh(env, ctx.runDate, budget)))
-  results.push(await runTask('signal-strength-buckets', async env => {
-    const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!)
+  results.push(await runTask('signal-strength-buckets', async (env, budget) => {
+    const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!, {
+      assertLease: () => assertChainStageAuthority(ctx, 'signal-strength-buckets:read-pacing'),
+      pacing: { deadlineAt: budget.deadlineAt },
+    })
     return bucketRes.summary
-  }, { critical: false, timeoutMs: 60_000 }))
+  }, { critical: false, timeoutMs: SIGNAL_STRENGTH_BUCKETS_TIMEOUT_MS }))
   // Legacy nightly artifact-auto-promotion disabled by design (Wei 12/05 #8, board#842): R33 monthly
   // auto-promotion owns serving-pointer promotion; always record a skip receipt without calling controller.
   results.push(await logSkippedHistoricalTask(env, ctx, 'artifact-auto-promotion', 'design_disabled_r33_auto_promotion'))
@@ -1067,6 +1086,40 @@ export async function runPostVerifyCallbackChain(
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))
 
+  // board#580 Part A + board#930: precompute P7 cohort evaluation BEFORE enqueueing strategy-learning
+  // so P7 and strategy-learning never contend on learning-db at the same time. Uses paced D1 reads
+  // with 12s per-query overload retry (premarket checkP7Streak keeps its 2/5/10s backoff untouched).
+  // Best-effort: failure or timeout never blocks strategy-learning enqueue.
+  if ((!dependencies.taskRunner || dependencies.p7Precompute) && liveEffectsEligible) {
+    const p7TimeoutMs = dependencies.p7TimeoutMs ?? P7_PRECOMPUTE_TIMEOUT_MS
+    const queueWallBudgetMs = dependencies.queueWallBudgetMs ?? POST_VERIFY_QUEUE_WALL_BUDGET_MS
+    const elapsedMs = Math.max(0, now() - startedAt)
+    if (yieldAfterHeavyTask && elapsedMs + p7TimeoutMs + TASK_EXECUTION_TIMEOUT_MS > queueWallBudgetMs) {
+      console.log(
+        `[post-verify] ${ctx.runDate} hop=${hop} yielding before p7 cache precompute `
+        + `elapsed_ms=${elapsedMs} needed_ms=${p7TimeoutMs + TASK_EXECUTION_TIMEOUT_MS} budget_ms=${queueWallBudgetMs}`,
+      )
+      return 'continue'
+    }
+    try {
+      const p7AssertLease = () => assertChainStageAuthority(ctx, 'p7-cache-precompute:read-pacing')
+      const deadlineAt = now() + p7TimeoutMs
+      const p7Promise = dependencies.p7Precompute
+        ? dependencies.p7Precompute(env, { deadlineAt, assertLease: p7AssertLease })
+        : (async () => {
+            const cfg = await getTradingConfig(env.KV)
+            return runPacedP7CachePrecompute(databaseForDataDomain(env, 'learning'), cfg, env.KV, {
+              assertLease: p7AssertLease,
+              deadlineAt,
+            })
+          })()
+      const p7 = await withTaskExecutionTimeout('p7-cache-precompute', p7Promise, p7TimeoutMs)
+      console.log(`[post-verify] p7 cache precompute status=${p7.status} newest=${p7.newest ?? 'none'}`)
+    } catch (error) {
+      console.warn('[post-verify] p7 cache precompute failed (premarket will fall back to live compute):', error)
+    }
+  }
+
   // Strategy learning is evidence materialization, not a live trading mutation.
   // Historical reruns need it so strategy_decision_log can explain family/variant
   // ownership for the replayed business date.
@@ -1074,19 +1127,6 @@ export async function runPostVerifyCallbackChain(
     critical: true,
     timeoutMs: TASK_EXECUTION_TIMEOUT_MS,
   }))
-
-  // board#580 Part A: precompute P7 cohort evaluation right after evening verify finishes so the next
-  // premarket hits KV instead of running the heavy cohort SQL on the trading path. Best-effort: failure
-  // never fails the evening chain (premarket falls back to live compute with transient retries).
-  if (!dependencies.taskRunner && liveEffectsEligible) {
-    try {
-      const cfg = await getTradingConfig(env.KV)
-      const p7 = await precomputeP7Cache(databaseForDataDomain(env, 'learning'), cfg, env.KV)
-      console.log(`[post-verify] p7 cache precompute status=${p7.status} newest=${p7.newest ?? 'none'}`)
-    } catch (error) {
-      console.warn('[post-verify] p7 cache precompute failed (premarket will fall back to live compute):', error)
-    }
-  }
 
   await logChainSummary(env, ctx, 'post-verify-chain', startedAt, results)
   const criticalFailure = results.find((row) => row.critical !== false && row.status === 'error')

@@ -43,6 +43,7 @@ from importlib.machinery import all_suffixes    # before the code dirs shadow th
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import time
 import sys
@@ -303,6 +304,7 @@ def prepare(args):
     from services.active8_paper_admission import KEY, verify_active_approval
     from services.d1_domain_client import client_for_domain
     from services.r33_crossfit_serving import estimator_of, rebuild_and_check, table_bytes, table_name
+    from services.r33_probability_table import prepare_probability_table, probability_table_summary
     from services.alpha_framework import raw_alpha_framework
     from services.l4_extreme_vol_admission import cutover_preflight
     from services.r33_ensemble import round_trip_cost
@@ -398,6 +400,13 @@ def prepare(args):
         _require_same_cohort_rows()
     recalibration_approval = (json.loads(args.recalibration_approval.read_text())
                               if getattr(args, 'recalibration_approval', None) else None)
+    probability_table = prepare_probability_table(
+        bundle=bundle,
+        bundle_path=args.bundle_path,
+        serving_table=serving_table,
+        bucket=bucket,
+        ops_query=client_proxy_for_domain(D1DataDomain.OPS).query,
+    )
     packet = r33_switch.prepare(
         raw_config=raw, merged_config=merged, prior=prior, old_admission=old_admission, pointer=pointers[0],
         current_plan_id=heads[0]['plan_id'], bundle=bundle, bundle_path=args.bundle_path,
@@ -410,7 +419,7 @@ def prepare(args):
         archive_uri=f'gs://{bucket.name}/{args.bundle_path}', serving_sanity=sanity, oof_checks_report=oof_checks_report,
         now=datetime.now(timezone.utc), live_ensemble=live_ensemble, recalibration_approval=recalibration_approval,
         config_changes=config_changes, nonregression_receipt=nonregression_raw,
-        nonregression_sha256=nonregression_sha256)
+        nonregression_sha256=nonregression_sha256, probability_table=probability_table)
     if _kv_read('trading:config') != raw or _kv_read(KEY) != old_admission:
         raise RuntimeError('configuration_changed_during_prepare')
     packet['controller_source_sha'] = release['source_sha']
@@ -423,10 +432,23 @@ def prepare(args):
                       'roster': packet['roster'], 'serving_sanity': {k: sanity[k] for k in ('passed', 'reasons', 'top_block_mean_excess')},
                       'recalibration': packet['recalibration'] and {k: packet['recalibration'][k] for k in ('from', 'to')},
                       'config_changes': packet['config_changes'],
+                      'probability_table': probability_table_summary(packet.get('probability_table')),
                       # Plan A: whether serving will admit extreme-vol names under today's config.
                       'extreme_vol_admission': cutover_preflight(serving_table, policy=raw_alpha_framework(merged),
                                                                  round_trip_cost=round_trip_cost(merged['fees'])),
                       'steps': list(r33_switch.STEPS)}))
+
+
+_URL_RE = re.compile(r'(?:https?|gs)://\S+', re.IGNORECASE)
+
+
+def _format_prob_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
+    """Format a probability-table upload/readback error for receipt & stderr, redacting bucket/URL."""
+    detail = _URL_RE.sub('<redacted-url>', str(exc))
+    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
+        detail = re.sub(rf'(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])', '<redacted-bucket>', detail)
+    prefix = f'{type(exc).__name__}: ' if detail else type(exc).__name__
+    return f'failed:{(prefix + detail)[:200]}'
 
 
 def _execute(step, packet, observed):
@@ -460,8 +482,9 @@ def _execute(step, packet, observed):
         return receipt
     if step == 'r33-row':
         from services.r33_crossfit_serving import table_bytes
+        bucket = _bucket()
         path = packet['approval']['approved_r33_cutover']['calibration']['serving_table_path']
-        blob, body = _bucket().blob(path), table_bytes(packet['serving_table'])
+        blob, body = bucket.blob(path), table_bytes(packet['serving_table'])
         from google.api_core.exceptions import PreconditionFailed
         try:
             blob.upload_from_string(body, content_type='application/json', if_generation_match=0)
@@ -469,6 +492,29 @@ def _execute(step, packet, observed):
             pass
         if blob.download_as_bytes() != body:
             raise RuntimeError('stored_serving_table_differs')
+        receipt = {'serving_table_path': path}
+        prob_entry = packet.get('probability_table')
+        if isinstance(prob_entry, dict) and 'payload' in prob_entry:
+            try:
+                from services.r33_probability_table import table_bytes as prob_table_bytes
+                prob_path = prob_entry['path']
+                prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
+                try:
+                    prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
+                except PreconditionFailed:
+                    pass
+                if prob_blob.download_as_bytes() != prob_body:
+                    raise RuntimeError('stored_probability_table_differs')
+                receipt['probability_table_path'] = prob_path
+            except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
+                reason = _format_prob_failure(exc, bucket_name=getattr(bucket, 'name', None))
+                receipt['probability_table'] = reason
+                print(f'warning: probability table upload failed ({reason}); continuing r33-row D1 INSERT',
+                      file=sys.stderr)
+        elif isinstance(prob_entry, dict) and prob_entry.get('error'):
+            receipt['probability_table'] = f"skipped:{prob_entry['error']}"
+        else:
+            receipt['probability_table'] = 'skipped:absent'
         row = packet['ensemble_row']
         columns = list(row)
         _learning().execute(
@@ -477,7 +523,7 @@ def _execute(step, packet, observed):
             [row[c] for c in columns])
         if r33_switch.step_states(packet, _observe(packet))['r33-row'] != 'done':
             raise RuntimeError('r33_row_readback_mismatch')
-        return {'serving_table_path': path}
+        return receipt
     if step == 'promotion':
         return _promote(packet, confirm=True)
     raise RuntimeError('unknown_step:' + step)
@@ -607,7 +653,11 @@ def activate(args, *, undo):
             raise RuntimeError('r33_row_not_removed')
     receipt.update(status='written_readback_verified', completed_at=_now())
     _save(receipt_path, receipt)
-    print(json.dumps({k: receipt[k] for k in ('status', 'action', 'step')}))
+    summary = {k: receipt[k] for k in ('status', 'action', 'step')}
+    for k in ('probability_table', 'probability_table_path'):
+        if k in receipt:
+            summary[k] = receipt[k]
+    print(json.dumps(summary))
 
 
 def _rollback_exit_rules(args):

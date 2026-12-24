@@ -31,7 +31,8 @@ RUN python -c "import numpy; import pyarrow; from finlab import data; import pan
 
 # Worker screener job runtime. The Cloud Run Job compiles and runs the same
 # TypeScript screener code with D1/KV REST adapters instead of Worker bindings.
-RUN mkdir -p /app/worker /app/schemas /app/infra
+RUN mkdir -p /app/worker /app/schemas /app/infra /app/scripts/cloudsql
+COPY scripts/cloudsql/d1_commit_outcome_rules.json /app/scripts/cloudsql/d1_commit_outcome_rules.json
 COPY schemas/expected-return-contracts-v1.json /app/schemas/expected-return-contracts-v1.json
 # ROSTER-PREP-60 owner: the screener (worker-dist) and controller services read the same file.
 COPY schemas/price-history-eligibility-v1.json /app/schemas/price-history-eligibility-v1.json
@@ -74,11 +75,14 @@ RUN python -c "from scripts.l4_distribution_refresh_job import execute, training
 RUN python -c "import scripts.compile_corporate_history, scripts.fetch_corporate_history_sources, scripts.estimate_corporate_exclusion_share, scripts.export_corporate_history_snapshot; from services.corporate_history_weekly import PIN_PATH; assert PIN_PATH.is_file(), PIN_PATH"
 RUN mkdir -p /app/data/finlab_research
 COPY data/finlab_research/dagster_asset_graph.json /app/data/finlab_research/dagster_asset_graph.json
-RUN mkdir -p /app/data/feature_registry /app/output/feature_universe_triage /app/worker
+RUN mkdir -p /app/data/feature_registry /app/output/feature_universe_triage /app/worker/domain-schemas /app/scripts/cloudsql
 COPY data/feature_registry/*.json /app/data/feature_registry/
 COPY output/feature_universe_triage/feature_registry_local_closure_20260617.json /app/output/feature_universe_triage/feature_registry_local_closure_20260617.json
 COPY output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv /app/output/feature_universe_triage/formal137_pairwise_similarity_long_20260617.csv
 COPY worker/migration_strategy_mining_ledger_2026_06_18.sql /app/worker/migration_strategy_mining_ledger_2026_06_18.sql
+COPY worker/domain-schemas/learning.sql /app/worker/domain-schemas/learning.sql
+COPY scripts/cloudsql/learning_writer_inventory.json /app/scripts/cloudsql/learning_writer_inventory.json
+COPY scripts/cloudsql/catchup_keyrange_overrides.json /app/scripts/cloudsql/catchup_keyrange_overrides.json
 RUN mkdir -p /app/tools
 COPY tools/finlab_v4_remote_backfill.py /app/tools/finlab_v4_remote_backfill.py
 COPY tools/finlab_macro_context_snapshot.py /app/tools/finlab_macro_context_snapshot.py

@@ -34,10 +34,15 @@ def check_profile_roster() -> dict[str, Any]:
                   min_folds=_oof_training_min_folds(R33_PROFILE))
 
 
-def check_sequence_selection(plan: dict | None, pending: Exception | None) -> dict[str, Any]:
+def check_sequence_selection(
+    plan: dict | None,
+    pending: Exception | None,
+    *,
+    trading_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     from services.active8_prep_lifecycle import _r33_required_price_sessions
 
-    required = _r33_required_price_sessions()
+    required = _r33_required_price_sessions(trading_config=trading_config)
     if plan is None:
         reason = getattr(pending, "reason", str(pending))
         evidence = getattr(pending, "evidence", {})
@@ -56,18 +61,34 @@ def check_sequence_selection(plan: dict | None, pending: Exception | None) -> di
                   selected_capture_id=receipt.get("selected_capture_id"), receipt=receipt)
 
 
-def check_prep_reuse(bucket, plan: dict | None) -> dict[str, Any]:
+def check_prep_reuse(
+    bucket,
+    plan: dict | None,
+    *,
+    trading_config: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if plan is None:
         return _check("prep_plan", "blocked", reason="prep_plan_unavailable")
     from routers.retrain_trigger import _verified_prep_only_receipt
     from routers.walk_forward import _latest_canonical_prep_prefix
     from services.formal_feature_contract import R33_PROFILE, semantic_for_profile
-    from services.training_policy import R33_PREP_SUFFIX
+    from services.training_policy import (
+        R33_PREP_SUFFIX,
+        load_trading_config_for_lookback,
+        resolve_training_lookback,
+    )
 
     semantic = semantic_for_profile(R33_PROFILE)
+    cfg = load_trading_config_for_lookback() if trading_config is None else trading_config
+    expected_lookback = resolve_training_lookback(cfg, R33_PROFILE).sessions
     try:
-        sealed = _verified_prep_only_receipt(bucket, plan["source_gcs_prefix"], plan["business_date"],
-                                             expected_feature_semantic=semantic)
+        sealed = _verified_prep_only_receipt(
+            bucket,
+            plan["source_gcs_prefix"],
+            plan["business_date"],
+            expected_feature_semantic=semantic,
+            expected_price_lookback_sessions=expected_lookback,
+        )
     except Exception as exc:  # noqa: BLE001 - an invalid seal is rejected by the real prep too.
         return _check("prep_plan", "fail", reason=f"source_prep_receipt_invalid:{exc}",
                       source_gcs_prefix=plan["source_gcs_prefix"])
@@ -198,28 +219,33 @@ def check_pit_certification(bucket, plan: dict | None) -> dict[str, Any]:
 
 
 async def run_r33_readiness(*, end_date: str | None, bucket, market_query: Callable | None = None,
-                            ops_query: Callable | None = None) -> dict[str, Any]:
+                            ops_query: Callable | None = None,
+                            trading_config: dict[str, Any] | None = None) -> dict[str, Any]:
     from datetime import datetime, timedelta, timezone
 
     from services.active8_prep_lifecycle import Active8PrepDependencyPending, ensure_active8_daily_prep
     from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
     from services.formal_feature_contract import R33_PROFILE
+    from services.training_policy import load_trading_config_for_lookback
 
     cutoff = end_date or (datetime.now(timezone.utc) + timedelta(hours=8)).date().isoformat()
     market_query = market_query or client_proxy_for_domain(D1DataDomain.MARKET).query
     ops_query = ops_query or client_proxy_for_domain(D1DataDomain.OPS).query
+    # Read trading:config once per readiness run so sequence selection, prep dry-run, and receipt check agree.
+    cfg = load_trading_config_for_lookback() if trading_config is None else trading_config
     roster = check_profile_roster()
     plan, pending = None, None
     try:
         # dry_run=True: returns the plan before any prep dispatch or receipt write.
         plan = await ensure_active8_daily_prep(end_date=cutoff, dry_run=True, query_fn=market_query,
-                                               model_profile_schema_version=R33_PROFILE)
+                                               model_profile_schema_version=R33_PROFILE,
+                                               trading_config=cfg)
     except Active8PrepDependencyPending as exc:
         pending = exc
-    prep = check_prep_reuse(bucket, plan)
+    prep = check_prep_reuse(bucket, plan, trading_config=cfg)
     checks = [
         roster,
-        check_sequence_selection(plan, pending),
+        check_sequence_selection(plan, pending, trading_config=cfg),
         prep,
         check_capture_inventory(bucket, plan, prep),
         check_l2_pool(cutoff, market_query, ops_query, roster),

@@ -12,6 +12,16 @@ from zoneinfo import ZoneInfo
 
 SCHEMA_VERSION = "stockvision-live-execution-packet-v1"
 SHADOW_SCHEMA_VERSION = "stockvision-execution-shadow-packet-v1"
+# Hard safety bounds mirroring trading:config.position.executionQuoteMaxAgeMs
+# (worker/src/lib/tradingConfig.ts:EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS & config/kv/manifest.json).
+# These are safety guardrails only, never fallback defaults: missing limits fail closed.
+EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS: dict[str, tuple[int, int]] = {
+    "book": (500, 10_000),
+    "l5_board": (500, 30_000),
+    "l5_odd_lot": (500, 60_000),
+    "signal": (5_000, 180_000),
+}
+STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
 TERMINAL_LEG_STATES = {"FILLED", "CANCELLED", "REJECTED"}
 NON_RETRYABLE_LEG_STATES = TERMINAL_LEG_STATES | {
     "SUBMITTING",
@@ -67,11 +77,123 @@ def _positive(value: Any) -> float | None:
 
 
 def _integer(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = int(value)
     except (TypeError, ValueError):
         return None
     return number if number >= 0 else None
+
+
+def _strict_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _strict_env_int(value: Any) -> int | None:
+    text = str(value or "").strip()
+    if not text or not text.isdigit():
+        return None
+    return int(text)
+
+
+def _in_bound(field: str, value: int | None) -> bool:
+    if value is None:
+        return False
+    low, high = EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS[field]
+    return low <= value <= high
+
+
+def _extract_aliased_int(raw: Mapping[str, Any], primary: str, alias: str) -> tuple[int | None, bool]:
+    has_primary = primary in raw
+    has_alias = alias in raw
+    if not has_primary and not has_alias:
+        return None, False
+    primary_val = _strict_int(raw[primary]) if has_primary else None
+    alias_val = _strict_int(raw[alias]) if has_alias else None
+    if has_primary and primary_val is None:
+        return None, True
+    if has_alias and alias_val is None:
+        return None, True
+    if has_primary and has_alias and primary_val != alias_val:
+        return None, True
+    return primary_val if has_primary else alias_val, True
+
+
+def resolve_execution_quote_max_age_ms(
+    packet: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[dict[str, int | None] | None, list[str]]:
+    """Resolve quote freshness limits from the signed packet with hard-cap fail-closed checks.
+
+    Owner: Worker reads `trading:config.position.executionQuoteMaxAgeMs` and signs it into
+    `packet["execution_quote_max_age_ms"]`. During the PR-A -> PR-B rollout window, packets
+    without the top-level field fall back to signed `execution_snapshots.<lot>.max_age_ms`
+    (already included by Worker) or an explicit bounded `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS`
+    env override for legacy callers. When no valid source is present, fail closed with no
+    hardcoded default number.
+    """
+    if "execution_quote_max_age_ms" in packet:
+        raw = packet.get("execution_quote_max_age_ms")
+        if not isinstance(raw, Mapping):
+            return None, ["execution_quote_max_age_invalid"]
+        allowed_keys = {"book", "l5_board", "l5Board", "l5_odd_lot", "l5OddLot", "signal"}
+        if any(str(key) not in allowed_keys for key in raw.keys()):
+            return None, ["execution_quote_max_age_invalid"]
+        book = _strict_int(raw.get("book"))
+        l5_board, has_board = _extract_aliased_int(raw, "l5_board", "l5Board")
+        l5_odd_lot, has_odd = _extract_aliased_int(raw, "l5_odd_lot", "l5OddLot")
+        if "signal" in raw:
+            signal = _strict_int(raw.get("signal"))
+            if not _in_bound("signal", signal):
+                return None, ["execution_quote_max_age_invalid"]
+        if (
+            not has_board
+            or not has_odd
+            or not _in_bound("book", book)
+            or not _in_bound("l5_board", l5_board)
+            or not _in_bound("l5_odd_lot", l5_odd_lot)
+            or book > l5_board  # type: ignore[operator]
+            or book > l5_odd_lot  # type: ignore[operator]
+        ):
+            return None, ["execution_quote_max_age_invalid"]
+        return {"book": book, "l5_board": l5_board, "l5_odd_lot": l5_odd_lot}, []
+
+    snapshots = packet.get("execution_snapshots")
+    if isinstance(snapshots, Mapping):
+        intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+        leg_lots = [lot_type(leg) for leg in order_legs(intent) if lot_type(leg)]
+        candidate_snapshots = (
+            [snapshots.get(current_lot) for current_lot in dict.fromkeys(leg_lots)]
+            if leg_lots
+            else list(snapshots.values())
+        )
+        mapping_snapshots = [item for item in candidate_snapshots if isinstance(item, Mapping)]
+        if mapping_snapshots and any("max_age_ms" in item for item in mapping_snapshots):
+            parsed_ages: list[int] = []
+            for item in mapping_snapshots:
+                if "max_age_ms" not in item:
+                    return None, ["execution_quote_max_age_invalid"]
+                snap_max = _strict_int(item.get("max_age_ms"))
+                if not _in_bound("book", snap_max):
+                    return None, ["execution_quote_max_age_invalid"]
+                parsed_ages.append(snap_max)  # type: ignore[arg-type]
+            if len(set(parsed_ages)) != 1:
+                return None, ["execution_quote_max_age_invalid"]
+            return {"book": parsed_ages[0], "l5_board": None, "l5_odd_lot": None}, []
+
+    if env is not None:
+        raw_env = str(env.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or "").strip()
+        if raw_env:
+            env_max = _strict_env_int(raw_env)
+            if not _in_bound("book", env_max):
+                return None, ["execution_quote_max_age_invalid"]
+            return {"book": env_max, "l5_board": None, "l5_odd_lot": None}, []
+
+    return None, ["execution_quote_max_age_unavailable"]
 
 
 def order_legs(intent: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -128,7 +250,8 @@ def _snapshot_errors(
     packet: Mapping[str, Any],
     intent: Mapping[str, Any],
     *,
-    max_snapshot_age_ms: int,
+    max_snapshot_age_ms: int | None,
+    enforce_snapshot_max_age_match: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     snapshots = packet.get("execution_snapshots")
@@ -149,8 +272,16 @@ def _snapshot_errors(
         if str(snapshot.get("status") or "").lower() != "ready":
             errors.append(f"execution_snapshot_not_ready:{current_lot}")
         age_ms = _integer(snapshot.get("age_ms"))
-        if age_ms is None or age_ms > max_snapshot_age_ms:
+        if age_ms is None or (max_snapshot_age_ms is not None and age_ms > max_snapshot_age_ms):
             errors.append(f"execution_snapshot_stale:{current_lot}")
+        if (
+            enforce_snapshot_max_age_match
+            and max_snapshot_age_ms is not None
+            and "max_age_ms" in snapshot
+            and snapshot.get("max_age_ms") is not None
+        ):
+            if _strict_int(snapshot.get("max_age_ms")) != max_snapshot_age_ms:
+                errors.append(f"execution_snapshot_max_age_mismatch:{current_lot}")
         if not str(snapshot.get("selected_source") or "").strip():
             errors.append(f"execution_snapshot_source_missing:{current_lot}")
         bid = _positive(snapshot.get("bid"))
@@ -275,11 +406,14 @@ def validate_execution_packet(
     else:
         errors.append("execution_side_invalid")
 
+    quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
+    errors.extend(limit_errors)
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=max(100, int(env.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or 500)),
+            max_snapshot_age_ms=quote_limits["book"] if quote_limits is not None else None,
+            enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )
     )
     return sorted(set(errors))
@@ -371,11 +505,14 @@ def validate_execution_shadow_packet(
         if reference is not None and (max_deviation is None or abs(price - reference) / reference > max_deviation):
             errors.append("max_price_deviation_exceeded")
 
+    quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
+    errors.extend(limit_errors)
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=max(100, int(env.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or 500)),
+            max_snapshot_age_ms=quote_limits["book"] if quote_limits is not None else None,
+            enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )
     )
     return sorted(set(errors))

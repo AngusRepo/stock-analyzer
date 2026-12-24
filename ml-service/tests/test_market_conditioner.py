@@ -347,7 +347,7 @@ def test_tree_challenger_smoke_writes_only_its_alias(monkeypatch, slot):
     assert metric["oof_artifact"] == f"universal/oof/c/w1/{alias.lower()}.npz"
     oof_files = [k for k in bucket.values if k.startswith("universal/oof/")]
     assert oof_files == [metric["oof_artifact"]]
-    assert not any(k.endswith("/c-w1.joblib") or k.endswith("/c-w1.json") for k in bucket.values)
+    assert not any(k.endswith(("/c-w1.joblib", "/c-w1.txt", "/c-w1.npz", "/c-w1.json")) for k in bucket.values)
     meta = json.loads(str(np.load(io.BytesIO(bucket.values[metric["oof_artifact"]]), allow_pickle=True)["metadata"]))
     expected = len(mc.arm_feature_names(mc.LIFECYCLE_SLOTS[slot]["payload_config"]["market_conditioner_arm"]))
     assert meta["model_name"] == alias and meta["split_metadata"]["market_conditioner"]["feature_count"] == expected

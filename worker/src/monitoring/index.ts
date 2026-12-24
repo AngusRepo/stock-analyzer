@@ -19,6 +19,7 @@ import { modelServingReport, opbLedgerReport, policySealReport, servingGuardRepo
 import { opbReport } from './opb'
 import { paperNavReport } from './paperNav'
 import { d1OverloadReport, failureClassesReport, kvDriftReport } from './schedulerTickets'
+import { tradingChannelHealthReport } from './tradingChannel'
 import { isTradingDay } from './tradingDay'
 
 /** D11: state-type 30 s, timeline-type 300 s. */
@@ -78,6 +79,14 @@ function daysUpTo(query: Query, max: number, fallback: number): number {
   return value
 }
 
+function probeParam(query: Query): boolean {
+  const raw = query.get('probe')
+  if (raw == null || raw === '') return false
+  if (raw === '1' || raw === 'true') return true
+  if (raw === '0' || raw === 'false') return false
+  throw new BadRequest('probe must be 1 or 0')
+}
+
 /** Every `*_at` value through isoStamp: the p4 sources store `YYYY-MM-DD HH:MM:SS`, microseconds and `+08:00`. */
 function withIsoStampsDeep(value: unknown, key = ''): unknown {
   if (Array.isArray(value)) return value.map((item) => withIsoStampsDeep(item))
@@ -126,6 +135,16 @@ export const CICD_ROUTES: Record<string, Route> = {
     run: (env, nowMs, _query, io) => cicdReport(env, nowMs, io) },
 }
 
+/** #800-C (Card #809): shioaji-proxy /health read-only status strip, no D1 (tradingChannel.ts, monitoringTradingChannel.test.ts). */
+export const TRADING_CHANNEL_ROUTES: Record<string, Route> = {
+  '/v1/trading/channel-health': {
+    ttl: STATE_TTL_S,
+    params: ['probe'],
+    page: '① 交易通道健康條（shioaji-proxy /health）',
+    run: (env, nowMs, query, io) => tradingChannelHealthReport(env, nowMs, io, { forceProbe: probeParam(query) }),
+  },
+}
+
 export const ROUTES: Record<string, Route> = {
   '/v1/trading-day': {
     ttl: STATE_TTL_S, params: ['date'], page: '① ② ④ (holiday gating)',
@@ -157,6 +176,7 @@ export const ROUTES: Record<string, Route> = {
   ...P4_ROUTES,
   ...V6_ROUTES,
   ...CICD_ROUTES,
+  ...TRADING_CHANNEL_ROUTES,
 }
 
 export type MonitoringDeps = {

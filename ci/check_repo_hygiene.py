@@ -122,29 +122,52 @@ PROHIBITION_BEFORE_WRANGLER_RE = re.compile(
 # Audits path extractor for contract/test whitelist derivation.
 AUDIT_PATH_REF_RE = re.compile(r"""["'`](audits/[A-Za-z0-9._/\-]+)["'`]""")
 
-# Miniflare synchronous proxy guard (board#67): forbid Node-side proxy binding access
+# Miniflare synchronous proxy guard (board#67, Card #835): forbid Node-side proxy binding access
 # (SynchronousFetcher -> Atomics.wait -> assert(message?.id === id) under CI contention).
-# Note: `createLocalBindings` (node:sqlite) intentionally keeps drop-in `.getD1Database(`
-# method names without importing Miniflare; we flag Miniflare/workerd proxy usages and
-# `getPlatformProxy(` without breaking the 32 node:sqlite unit test files.
+# Policy is default-deny:
+#   1. `getPlatformProxy(` is always forbidden in target test/testSupport files.
+#   2. `new Miniflare(` and value imports of `'miniflare'` are allowed only in
+#      `ALLOWED_NEW_MINIFLARE_FILES` (workerd dispatchFetch infrastructure & parity tests).
+#   3. `.getD1Database(` / `.getKVNamespace(` / `.getR2Bucket(` (including optional chaining,
+#      bracket access, destructuring, and method tear-off) are allowed ONLY on standalone
+#      variables exclusively initialized from `createLocalBindings(...)` imported from
+#      `sqliteTestHarness.testSupport`.
 ALLOWED_MINIFLARE_PROXY_FILES: set[str] = set()
-MINIFLARE_PROXY_METHOD_RE = re.compile(r"\.(getD1Database|getKVNamespace|getR2Bucket)\s*\(")
+ALLOWED_NEW_MINIFLARE_FILES: set[str] = {
+    "worker/src/lib/workerdD1.testSupport.ts",
+    "worker/src/lib/workerdD1.testSupport.test.ts",
+    "worker/src/lib/nativePaperWorkerd.test.ts",
+}
 MINIFLARE_PLATFORM_PROXY_RE = re.compile(r"\bgetPlatformProxy\s*\(")
-MINIFLARE_MF_FIELD_PROXY_RE = re.compile(r"\.mf\.(getD1Database|getKVNamespace|getR2Bucket)\s*\(")
-MINIFLARE_IMPORT_OR_CTOR_RE = re.compile(
-    r"""(?:from\s+['"]miniflare['"]|\b(?:import|require)\s*\(\s*['"]miniflare['"]\s*\)|\bnew\s+Miniflare\s*\()"""
+MINIFLARE_NEW_CTOR_RE = re.compile(r"\bnew\s+Miniflare\s*\(")
+MINIFLARE_VALUE_IMPORT_RE = re.compile(
+    r"""(?:\b(?:import|export)\s+(?!type\b)(?:[^{;\n]*\{[^}]*\}\s*|[^{;\n]*\b)from\s+['"]miniflare['"]|\b(?:import|require)\s*\(\s*['"]miniflare['"]\s*\))"""
 )
-WORKERD_HELPER_CALL_RE = re.compile(r"\b(?:createWorkerdBindings|startFixture)\s*\(")
-LOCAL_BINDINGS_REF_RE = re.compile(r"\bcreateLocalBindings\b")
-WORKERD_DESTRUCTURED_MF_RE = re.compile(
-    r"\b(?:const|let|var)\s*\{[^}]*\bmf(?:\s*:\s*([A-Za-z_$][\w$]*))?[^}]*\}\s*=\s*(?:await\s+)?(?:createWorkerdBindings|startFixture)\s*\("
+MINIFLARE_PROXY_ACCESS_RE = re.compile(r"(?:\?\.|\.)\s*(getD1Database|getKVNamespace|getR2Bucket)\b")
+MINIFLARE_PROXY_BRACKET_RE = re.compile(r"""\[\s*['"`](getD1Database|getKVNamespace|getR2Bucket)['"`]\s*\]""")
+MINIFLARE_PROXY_DESTRUCTURE_RE = re.compile(
+    r"(?<!:)\s*\{[^}]*\b(getD1Database|getKVNamespace|getR2Bucket)\b[^}]*\}\s*=(?![=>])"
 )
-WORKERD_ASSIGNED_VAR_RE = re.compile(
-    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:await\s+)?(?:createWorkerdBindings|startFixture)\s*\("
+LOCAL_BINDINGS_IMPORT_RE = re.compile(
+    r"""\bimport\s+(?!type\b)\{([^}]*)\}\s*from\s*['"][^'"]*sqliteTestHarness\.testSupport(?:\.[jt]s)?['"]"""
 )
-TS_TOKEN_RE = re.compile(
-    r"""//[^\n]*|/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`"""
-)
+TS_REGEX_PREV_KEYWORDS = {
+    "return",
+    "throw",
+    "case",
+    "in",
+    "of",
+    "typeof",
+    "void",
+    "delete",
+    "new",
+    "yield",
+    "await",
+    "else",
+    "do",
+    "export",
+    "default",
+}
 
 WALK_SKIP_DIRS = {
     ".git",
@@ -508,26 +531,226 @@ def check_modal_adhoc_scripts(
 
 
 def _strip_ts_comments(text: str) -> str:
-    """Replace // and /* */ comments with spaces while keeping string/template literals intact."""
-    def _repl(match: re.Match[str]) -> str:
-        tok = match.group(0)
-        if tok.startswith(("//", "/*")):
-            return " "
-        return tok
+    """Replace // and /* */ comments with spaces while respecting TS strings, templates, and regex literals."""
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    can_regex = True
+    # Track nested `{`: True means `${...}` inside a template literal, False means ordinary block/object.
+    brace_stack: list[bool] = []
 
-    return TS_TOKEN_RE.sub(_repl, text)
+    def _consume_template_body(start_idx: int) -> int:
+        nonlocal can_regex
+        j = start_idx + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == "`":
+                j += 1
+                out.append(text[start_idx:j])
+                can_regex = False
+                return j
+            if text[j] == "$" and j + 1 < n and text[j + 1] == "{":
+                j += 2
+                out.append(text[start_idx:j])
+                brace_stack.append(True)
+                can_regex = True
+                return j
+            j += 1
+        out.append(text[start_idx:j])
+        return j
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            out.append(" ")
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "*":
+            out.append(" ")
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            if i + 1 < n:
+                i += 2
+            continue
+        if ch == "/" and can_regex:
+            start = i
+            i += 1
+            in_class = False
+            while i < n and text[i] != "\n":
+                c = text[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]":
+                    in_class = False
+                elif c == "/" and not in_class:
+                    i += 1
+                    while i < n and text[i].isalpha():
+                        i += 1
+                    break
+                i += 1
+            out.append(text[start:i])
+            can_regex = False
+            continue
+        if ch in ('"', "'"):
+            start = i
+            quote = ch
+            i += 1
+            while i < n and text[i] != "\n":
+                if text[i] == "\\":
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(text[start:i])
+            can_regex = False
+            continue
+        if ch == "`":
+            i = _consume_template_body(i)
+            continue
+        if ch == "{":
+            brace_stack.append(False)
+            out.append(ch)
+            can_regex = True
+            i += 1
+            continue
+        if ch == "}":
+            if brace_stack and brace_stack.pop():
+                i = _consume_template_body(i)
+                continue
+            out.append(ch)
+            can_regex = True
+            i += 1
+            continue
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in ("_", "$")):
+                i += 1
+            word = text[start:i]
+            out.append(word)
+            can_regex = word in TS_REGEX_PREV_KEYWORDS
+            continue
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] in ("_", ".")):
+                i += 1
+            out.append(text[start:i])
+            can_regex = False
+            continue
+        out.append(ch)
+        can_regex = ch not in (")", "]")
+        i += 1
+
+    return "".join(out)
 
 
 def _is_miniflare_proxy_target(rel: str) -> bool:
     if rel.startswith("worker/src/") and (rel.endswith(".test.ts") or rel.endswith(".testSupport.ts")):
         return True
-    if rel.startswith("tools/") and rel.endswith(".test.ts"):
+    if rel.startswith("tools/") and (rel.endswith(".test.ts") or rel.endswith(".testSupport.ts")):
         return True
     return False
 
 
+def _find_safe_local_bindings_vars(code: str) -> set[str]:
+    """Return identifiers exclusively bound to createLocalBindings(...) imported from sqliteTestHarness.testSupport."""
+    fn_names: set[str] = set()
+    for m in LOCAL_BINDINGS_IMPORT_RE.finditer(code):
+        for part in m.group(1).split(","):
+            part = part.strip()
+            if not part or part.startswith("type "):
+                continue
+            as_m = re.match(r"^createLocalBindings(?:\s+as\s+([A-Za-z_$][\w$]*))?$", part)
+            if as_m:
+                fn_names.add(as_m.group(1) or "createLocalBindings")
+    if not fn_names:
+        return set()
+
+    local_call_re = re.compile(rf"^(?:{'|'.join(re.escape(n) for n in sorted(fn_names))})\s*\(")
+    local_vars: set[str] = set()
+    tainted_vars: set[str] = set()
+
+    # 1. Declarations (including complex type annotations): const/let/var x[: T] = rhs
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=\n;]+)?=(?![=>])", code):
+        var = m.group(1)
+        rhs = code[m.end():].lstrip()
+        if local_call_re.match(rhs):
+            local_vars.add(var)
+        else:
+            tainted_vars.add(var)
+
+    # 2. Bare, comma-separated, or compound assignments: x = rhs / x ??= rhs (excluding obj.x = and ==/!=/<=/=>)
+    for m in re.finditer(
+        r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*(?:(?:\|\||&&|\?\?|[+\-*/%&|^])?=(?![=>]))",
+        code,
+    ):
+        var = m.group(1)
+        eq_idx = m.end() - 1
+        if eq_idx > 0 and code[eq_idx - 1] in ("!", "<", ">", "="):
+            continue
+        rhs = code[m.end():].lstrip()
+        if local_call_re.match(rhs):
+            local_vars.add(var)
+        else:
+            tainted_vars.add(var)
+
+    # 3. Object / array destructuring bindings (both declarations and destructuring assignments)
+    for m in re.finditer(r"(?<!:)\s*\{([^}]*)\}\s*(?::[^=\n;]+)?=(?![=>])", code):
+        for item in m.group(1).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            item = item.split("=", 1)[0].strip()
+            if item.startswith("..."):
+                item = item[3:].strip()
+            elif ":" in item:
+                item = item.rsplit(":", 1)[1].strip()
+            if re.match(r"^[A-Za-z_$][\w$]*$", item):
+                tainted_vars.add(item)
+    for m in re.finditer(r"(?<!:)\s*\[([^\]]*)\]\s*(?::[^=\n;]+)?=(?![=>])", code):
+        for item in m.group(1).split(","):
+            item = item.split("=", 1)[0].strip().lstrip(".")
+            if re.match(r"^[A-Za-z_$][\w$]*$", item):
+                tainted_vars.add(item)
+
+    # 4. for (... of/in ...) loop bindings
+    for m in re.finditer(r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s+(?:of|in)\b", code):
+        tainted_vars.add(m.group(1))
+
+    # 5. Function and arrow parameter bindings
+    for m in re.finditer(
+        r"(?:\bfunction(?:\s+[A-Za-z_$][\w$]*)?\s*|\basync\s+)?\(([^()\n]*)\)\s*(?::[^={\n]+)?(?:\{|=>)",
+        code,
+    ):
+        for item in m.group(1).split(","):
+            item = item.split("=", 1)[0].split(":", 1)[0].strip().lstrip(".")
+            if re.match(r"^[A-Za-z_$][\w$]*$", item):
+                tainted_vars.add(item)
+    for m in re.finditer(r"(?<![.\w$])([A-Za-z_$][\w$]*)\s*=>", code):
+        tainted_vars.add(m.group(1))
+
+    return local_vars - tainted_vars
+
+
 def check_miniflare_sync_proxy(root: Path, scoped_files: list[str]) -> list[str]:
-    """Forbid Node-side Miniflare synchronous proxy calls in worker/tools tests (board#67)."""
+    """Forbid Node-side Miniflare synchronous proxy calls in worker/tools tests (board#67, Card #835)."""
     findings: list[str] = []
     guidance = (
         "use createLocalBindings (node:sqlite, no real D1 meta) "
@@ -538,37 +761,38 @@ def check_miniflare_sync_proxy(root: Path, scoped_files: list[str]) -> list[str]
         if not _is_miniflare_proxy_target(rel) or rel in ALLOWED_MINIFLARE_PROXY_FILES:
             continue
         code = _strip_ts_comments(_read_text(root / rel))
-        hit_tokens: list[str] = []
+        hit_actions: list[str] = []
 
         if MINIFLARE_PLATFORM_PROXY_RE.search(code):
-            hit_tokens.append("getPlatformProxy(")
+            hit_actions.append("calls getPlatformProxy(")
 
-        for m in MINIFLARE_MF_FIELD_PROXY_RE.finditer(code):
-            hit_tokens.append(f".{m.group(1)}(")
+        if rel not in ALLOWED_NEW_MINIFLARE_FILES:
+            if MINIFLARE_NEW_CTOR_RE.search(code):
+                hit_actions.append("calls new Miniflare(")
+            elif MINIFLARE_VALUE_IMPORT_RE.search(code):
+                hit_actions.append("imports miniflare")
 
-        if MINIFLARE_IMPORT_OR_CTOR_RE.search(code):
-            for m in MINIFLARE_PROXY_METHOD_RE.finditer(code):
-                hit_tokens.append(f".{m.group(1)}(")
+        safe_local_vars = _find_safe_local_bindings_vars(code)
 
-        if WORKERD_HELPER_CALL_RE.search(code):
-            if not LOCAL_BINDINGS_REF_RE.search(code):
-                for m in MINIFLARE_PROXY_METHOD_RE.finditer(code):
-                    hit_tokens.append(f".{m.group(1)}(")
-            else:
-                workerd_vars: set[str] = set()
-                for m in WORKERD_DESTRUCTURED_MF_RE.finditer(code):
-                    workerd_vars.add(m.group(1) or "mf")
-                for m in WORKERD_ASSIGNED_VAR_RE.finditer(code):
-                    workerd_vars.add(m.group(1))
-                for var in sorted(workerd_vars):
-                    pat = re.compile(
-                        rf"\b{re.escape(var)}(?:\.mf)?\.(getD1Database|getKVNamespace|getR2Bucket)\s*\("
-                    )
-                    for m in pat.finditer(code):
-                        hit_tokens.append(f".{m.group(1)}(")
+        for m in MINIFLARE_PROXY_ACCESS_RE.finditer(code):
+            prefix = code[:m.start()].rstrip()
+            id_m = re.search(r"([A-Za-z_$][\w$]*)$", prefix)
+            is_safe = False
+            if id_m:
+                before_id = prefix[:id_m.start()].rstrip()
+                if not before_id.endswith(".") and id_m.group(1) in safe_local_vars:
+                    is_safe = True
+            if not is_safe:
+                hit_actions.append(f"calls .{m.group(1)}(")
 
-        for tok in sorted(set(hit_tokens)):
-            findings.append(f"miniflare-sync-proxy: {rel} calls {tok}; {guidance}")
+        for m in MINIFLARE_PROXY_BRACKET_RE.finditer(code):
+            hit_actions.append(f"calls .{m.group(1)}(")
+
+        for m in MINIFLARE_PROXY_DESTRUCTURE_RE.finditer(code):
+            hit_actions.append(f"calls .{m.group(1)}(")
+
+        for action in sorted(set(hit_actions)):
+            findings.append(f"miniflare-sync-proxy: {rel} {action}; {guidance}")
 
     return findings
 

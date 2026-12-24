@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "4a5f99bcf5b4383399d05844204b000fac42b7db",
+  "production_baseline_source": "978591947b48f8020fcab8385189860295186f4c",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "68b8e131b4f753faf1fed71896fe6420b709fbe80acaa1f1af3728aa51433fba",
-  "prior_configuration_checksum": "f2d324f8cb3abe760dc1fbeae10d0daf2610631a4d694de55dc0b3de6b6165e2",
+  "prior_approval_checksum": "40f8b5a98d0c1850cd29007a5c301d9669cc020d16b23658d99bbc9f139b5b70",
+  "prior_configuration_checksum": "57b5333420219c33f4a1f43a59ecbc3754aa21f1c78d8404a59326e45fcf943d",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "bb58f2e280db7bc7ec7063e837b2b3e8fc419994f1a02d79451a4600e9604b1e",
@@ -20,7 +20,7 @@
       "strategy_nav_distribution.py": "20d2f874f1355460b2198638227aae4da1f4ecc22e1805d7eefb43618865f8c0",
       "expected_return_numeric.py": "8a7b117581404a58c2fe3382c65ea3ba5ccffb3d503a1233e3f59b58b646e11c",
       "active_model_policy.py": "23f1a3f2973a8601948463b05754c7485b247c2bf866bae83fc902718962de93",
-      "paired_nav_collection.py": "f5e4dfc10d3250c48f020ea587ad4b3766622523592ab3e46900eadfffdfe305",
+      "paired_nav_collection.py": "b1e7ccbe627083470dffb09e7b2f7f722c1614613e15b4fdb29f89f70ea519c8",
       "paired_nav_opb_prior.py": "1a562eff2121c4bab8d5cfb7b13db4ea0aa769ea239bc27d5a7004a3bc0ca590",
       "opb_nav_control.py": "27d1875e1754a7f7eba142016422588596b7ba7100fecd82bf835bb954084136",
       "opb_nav_serving_source.json": "7f1fd9a3be8e2b383b77e12452ebcb2e449e7e46c43ab94138153092a9c4930d",
@@ -34,15 +34,16 @@
       "l4_tabpack_budget_protocol.py": "232e57c94b413b8639f910813daeba193e997e3bed666a71418c5e5c4694005b",
       "l4_tabpack_median.py": "91917cb6185407027acdece3ed6173a59479a809828b6ec10072d3b59c27b925",
       "paper_strategy_mode.py": "15c283bbc24a667a23d37b247900a32c008771283a8dadf89543c53d9a164972",
-      "l4_portfolio.py": "af7a7a8d1b140608a3518e697a28edd3d7dfafe278213267f45f404e3a42be00",
-      "l4_distribution_runtime.py": "49b8a6acd0a3bafe65f67709aa7bc322cdd5b1eed171b3dc87f6caa7eacd8d1c",
+      "l4_portfolio.py": "4789548571e4062c4c05427b84b756e22eef4e5fe5bcd58562cb4ae80d824409",
+      "l4_distribution_runtime.py": "13b1ee50c0b8d4a381fc99cfd04c605d3c3bf1ba505967dddbccdda2bdba3453",
       "l4_distribution_context.py": "7c85546bca8baabdacde365eeb636dceba17485987f01a2157919e882b6dee17",
       "l4_risk_history.py": "036ab0a81d05931c0d48b59d1bff6177b71b8d4270d8cd85281466f38b0fede3",
       "l4_dated_risk.py": "f10c43919802a8e86b0fd15e8db744a411cf3a9c6e94a117add5b5fd1ce84ada",
       "l4_allocation_contract.py": "8c0ebcb0fee7ecda8f46eccfe70d18b39043b29ec701edf873f9283bbbd929c1",
       "similarity_evidence.py": "900f6cf5983bfc2e6ff1f445bc67c83ab2271dca7fc45746c19490130003c9cd",
       "l4_position_constraints.py": "21350e3f1c757107e0ffd8ec9fdb15894abe4f7b75638278a9ee66fa0d894f47",
-      "l4_sealed_execution.py": "f28235742bdd131594c26b6fd649cf193fe91779802ba3f3ab0c2c1501e4d70a",
+      "l4_excluded_pairs.py": "3382b8796b1dae227005c6595b8c4cd648a143fb09f6d91aa299ccf3c19a5954",
+      "l4_sealed_execution.py": "b8fe8ea2c7c2ea8db380c12543885b80c92c57e51b26f9efd9a5c2785f3440c8",
       "l4_execution_evidence.py": "46346b4c003e822b5dff719ccebfd8bcfe1577fafa00f6bf758d021559f5578d",
       "l4_opb_selection.py": "a8a242999bbf8ef684104e6f4513897490820ef8ce4a14a65344d03a3ccb6208",
       "l4_numeric_contract.py": "8328964aa3c15cdb0241945f3838097b7fce5c393049e5f2a454581999fb3203",
@@ -101,6 +102,45 @@
       "alpha_model_roster.py": "225ee3a6d4ebd0a511d5ceabcb16046f117939c7f62bac4b83aacb5e3bfe63f4"
     }
   },
-  "execution_owner_version": "native-paper-v1:ae627fe1fdec2dedb4c503eb2d2ead34be5cc05a790f9d542cfc980650c43f41",
-  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
+  "execution_owner_version": "native-paper-v1:13d8584d00a8122fc7e8279916d80c49b811463ab9267647f21e1ad9b2790afa",
+  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
+  "policy_activations": [
+    {
+      "schema_version": "l4-policy-allocation-owner-removal-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "removed_allocation_keys": [
+        "alphaStrength",
+        "l2Penalty",
+        "riskAversion",
+        "turnoverPenalty"
+      ],
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "engineering_receipt_checksum": "289ad34f56a8ebf232f0bc42776537357495d2dcd36896b9a97394b261a5b64f",
+      "source_reference": "Wei 12/21 AQ「12/24（四）盤後 (Recommended)」"
+    },
+    {
+      "schema_version": "l4-policy-position-change-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "position_added_fields": {
+        "l4UnfillableFeedback": {
+          "enabled": true,
+          "consecutiveSessions": 2,
+          "blockSessions": 3
+        }
+      },
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "previous_position_checksum": "ea231002e2b7e02cc9c08a02f0bfb4d409bbc39ee5fad2176ad8f6aa95965cec",
+      "next_position_checksum": "4fc980caefe87d11da67200f25eb644f05c36b337d56b49efedba1225c3960c4",
+      "engineering_receipt_checksum": "ec4d5247f344a84968be9628b7d9b7da2e07ee2dba69275d16d6038a2d6bb9a0",
+      "source_reference": "Wei 12/21 AQ「部署讀回後立刻打開 (Recommended)」"
+    }
+  ]
 }

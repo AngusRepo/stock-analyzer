@@ -2160,6 +2160,508 @@
     ]
    },
    "id": 13
+  },
+  {
+   "type": "stat",
+   "title": "Cloud SQL 實例",
+   "gridPos": {
+    "x": 0,
+    "y": 36,
+    "w": 6,
+    "h": 4
+   },
+   "datasource": {
+    "type": "stackdriver",
+    "uid": "bg59sppgm7v9cb"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/up"
+      ],
+      "crossSeriesReducer": "REDUCE_MAX",
+      "perSeriesAligner": "ALIGN_MAX",
+      "alignmentPeriod": "+300s",
+      "groupBys": []
+     },
+     "aliasBy": "狀態"
+    }
+   ],
+   "timeFrom": "15m",
+   "hideTimeOverride": true,
+   "description": "Cloud SQL PostgreSQL 實例目前是否運轉（近 15 分鐘 Cloud Monitoring 狀態）；實例停機（STOPPED）或無資料時顯示「未運轉」，不報紅錯。",
+   "options": {
+    "reduceOptions": {
+     "calcs": [
+      "lastNotNull"
+     ],
+     "fields": "",
+     "values": false
+    },
+    "orientation": "auto",
+    "textMode": "value",
+    "wideLayout": false,
+    "colorMode": "background",
+    "graphMode": "none",
+    "justifyMode": "auto",
+    "showPercentChange": false,
+    "text": {
+     "titleSize": 12,
+     "valueSize": 20
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "未運轉",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#5c606b",
+        "value": null
+       },
+       {
+        "color": "#1d6b73",
+        "value": 0.5
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "未運轉",
+         "color": "#5c606b",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "range",
+       "options": {
+        "from": 0.5,
+        "to": 1000000000,
+        "result": {
+         "text": "運轉中",
+         "color": "#1d6b73",
+         "index": 1
+        }
+       }
+      },
+      {
+       "type": "special",
+       "options": {
+        "match": "null+nan",
+        "result": {
+         "text": "未運轉",
+         "color": "#5c606b",
+         "index": 2
+        }
+       }
+      },
+      {
+       "type": "special",
+       "options": {
+        "match": "empty",
+        "result": {
+         "text": "未運轉",
+         "color": "#5c606b",
+         "index": 3
+        }
+       }
+      }
+     ]
+    },
+    "overrides": []
+   },
+   "id": 14
+  },
+  {
+   "type": "state-timeline",
+   "title": "Cloud SQL 運轉時段",
+   "description": "所選時間內 Cloud SQL 實例每小時是否運轉：藍＝運轉中、灰＝未運轉；整段停機時顯示「未運轉」。",
+   "gridPos": {
+    "x": 0,
+    "y": 40,
+    "w": 6,
+    "h": 4
+   },
+   "datasource": {
+    "type": "stackdriver",
+    "uid": "bg59sppgm7v9cb"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/up"
+      ],
+      "crossSeriesReducer": "REDUCE_MAX",
+      "perSeriesAligner": "ALIGN_MAX",
+      "alignmentPeriod": "+3600s",
+      "groupBys": []
+     },
+     "aliasBy": "Cloud SQL"
+    }
+   ],
+   "hideTimeOverride": true,
+   "options": {
+    "showValue": "never",
+    "rowHeight": 0.7,
+    "mergeValues": true,
+    "alignValue": "left",
+    "legend": {
+     "showLegend": false,
+     "displayMode": "list",
+     "placement": "bottom"
+    },
+    "tooltip": {
+     "mode": "single"
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "noValue": "未運轉",
+     "color": {
+      "mode": "thresholds"
+     },
+     "thresholds": {
+      "mode": "absolute",
+      "steps": [
+       {
+        "color": "#2B2D33",
+        "value": null
+       },
+       {
+        "color": "#8ab8ff",
+        "value": 0.5
+       }
+      ]
+     },
+     "mappings": [
+      {
+       "type": "value",
+       "options": {
+        "0": {
+         "text": "未運轉",
+         "index": 0
+        }
+       }
+      },
+      {
+       "type": "range",
+       "options": {
+        "from": 0.5,
+        "to": 1000000000,
+        "result": {
+         "text": "運轉中",
+         "index": 1
+        }
+       }
+      }
+     ],
+     "custom": {
+      "fillOpacity": 100,
+      "lineWidth": 0
+     }
+    },
+    "overrides": []
+   },
+   "id": 15
+  },
+  {
+   "type": "timeseries",
+   "title": "Cloud SQL CPU／RAM／磁碟使用率",
+   "description": "Cloud SQL 實例每小時 CPU、記憶體（RAM）與磁碟使用率（Cloud Monitoring）；實例停機（STOPPED）沒有指標時顯示「未運轉」。",
+   "datasource": {
+    "type": "stackdriver",
+    "uid": "bg59sppgm7v9cb"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/cpu/utilization"
+      ],
+      "crossSeriesReducer": "REDUCE_MAX",
+      "perSeriesAligner": "ALIGN_MEAN",
+      "alignmentPeriod": "+3600s",
+      "groupBys": []
+     },
+     "aliasBy": "CPU"
+    },
+    {
+     "refId": "B",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/memory/utilization"
+      ],
+      "crossSeriesReducer": "REDUCE_MAX",
+      "perSeriesAligner": "ALIGN_MEAN",
+      "alignmentPeriod": "+3600s",
+      "groupBys": []
+     },
+     "aliasBy": "RAM"
+    },
+    {
+     "refId": "C",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/disk/utilization"
+      ],
+      "crossSeriesReducer": "REDUCE_MAX",
+      "perSeriesAligner": "ALIGN_MEAN",
+      "alignmentPeriod": "+3600s",
+      "groupBys": []
+     },
+     "aliasBy": "磁碟"
+    }
+   ],
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "percentunit",
+     "decimals": null,
+     "min": 0,
+     "noValue": "未運轉",
+     "custom": {
+      "drawStyle": "line",
+      "lineInterpolation": "stepAfter",
+      "fillOpacity": 20,
+      "stacking": {
+       "mode": "none"
+      },
+      "spanNulls": false,
+      "axisSoftMax": 1
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "CPU"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#199cb8"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "RAM"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#035ede"
+        }
+       }
+      ]
+     },
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "磁碟"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#a573fe"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "gridPos": {
+    "x": 6,
+    "y": 36,
+    "w": 10,
+    "h": 8
+   },
+   "id": 16
+  },
+  {
+   "type": "timeseries",
+   "title": "Cloud SQL 連線數",
+   "description": "Cloud SQL 實例每小時最高 PostgreSQL 連線數（Cloud Monitoring，跨資料庫加總）；實例停機（STOPPED）沒有指標時顯示「未運轉」。",
+   "datasource": {
+    "type": "stackdriver",
+    "uid": "bg59sppgm7v9cb"
+   },
+   "targets": [
+    {
+     "refId": "A",
+     "datasource": {
+      "type": "stackdriver",
+      "uid": "bg59sppgm7v9cb"
+     },
+     "queryType": "timeSeriesList",
+     "timeSeriesList": {
+      "projectName": "gen-lang-client-0602998820",
+      "filters": [
+       "resource.type",
+       "=",
+       "cloudsql_database",
+       "AND",
+       "metric.type",
+       "=",
+       "cloudsql.googleapis.com/database/postgresql/num_backends"
+      ],
+      "crossSeriesReducer": "REDUCE_SUM",
+      "perSeriesAligner": "ALIGN_MAX",
+      "alignmentPeriod": "+3600s",
+      "groupBys": []
+     },
+     "aliasBy": "連線數"
+    }
+   ],
+   "options": {
+    "legend": {
+     "showLegend": true,
+     "displayMode": "list",
+     "placement": "bottom",
+     "calcs": [
+      "lastNotNull",
+      "max"
+     ]
+    },
+    "tooltip": {
+     "mode": "multi"
+    }
+   },
+   "fieldConfig": {
+    "defaults": {
+     "unit": "none",
+     "decimals": 0,
+     "min": 0,
+     "noValue": "未運轉",
+     "custom": {
+      "drawStyle": "line",
+      "lineInterpolation": "stepAfter",
+      "fillOpacity": 20,
+      "stacking": {
+       "mode": "none"
+      },
+      "spanNulls": false
+     }
+    },
+    "overrides": [
+     {
+      "matcher": {
+       "id": "byName",
+       "options": "連線數"
+      },
+      "properties": [
+       {
+        "id": "color",
+        "value": {
+         "mode": "fixed",
+         "fixedColor": "#4fb286"
+        }
+       }
+      ]
+     }
+    ]
+   },
+   "gridPos": {
+    "x": 16,
+    "y": 36,
+    "w": 8,
+    "h": 8
+   },
+   "id": 17
   }
  ]
 }

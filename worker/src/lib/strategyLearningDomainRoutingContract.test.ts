@@ -84,7 +84,7 @@ assert.match(learning, /refreshStrategyMarginalEdgeV4\(db, date, \{[\s\S]*canoni
 assert.match(learning, /refreshStrategyRouteCalibration\(db, date, \{[\s\S]*canonicalRunIds/)
 assert.match(canonicalLabels, /!canonicalRunIds \|\| canonicalRunIds\[row\.signal_date\] === row\.producer_run_id/)
 assert.match(canonicalLabels, /if \(!canonicalRunIds\) \{\s*clauses\.push\("EXISTS \(SELECT 1 FROM canonical_run_heads h/)
-assert.match(canonicalLabels, /listCanonicalReferences\(db, options\.asOfDate, options\.startDate, options\.endDate, options\.canonicalRunIds, costBps\)/)
+assert.match(canonicalLabels, /listCanonicalReferences\(\s*db,\s*options\.asOfDate,\s*options\.startDate,\s*options\.endDate,\s*options\.canonicalRunIds,\s*costBps(?:,\s*\{[\s\S]*?\})?,?\s*\)/)
 assert.match(manualBlock, /loadCanonicalScreenerRunIds/)
 assert.match(orchestrator, /materializeCanonicalSelectionLabelsV4\(learningDb, \{ asOfDate, canonicalRunIds \}\)/)
 assert.match(orchestrator, /refreshStrategyRewardLedger\(learningDb, \{\s*endDate: asOfDate, dryRun: false, canonicalRunIds, limit: STRATEGY_REWARD_SOURCE_FINALIZER_PAGE_SIZE,\s*\}\)/)

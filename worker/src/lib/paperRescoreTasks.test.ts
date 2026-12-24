@@ -131,7 +131,7 @@ function createFixture(options: {
   }
   const baseCfg = withR33LossGuard(withSwingExit(buildChampionTradingConfig({
     position: { maxPositions: 5 } as any,
-    circuit: { positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 }, lossStreak: 0.5 } } as any,
+    circuit: { positionScales: { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } } } as any,
     l4Distribution: r33L4 as any,
     intraday: { rescoreEnabled: true, rescoreCooldownMin: 60 },
     ...options.cfgOverrides,

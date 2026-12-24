@@ -5,8 +5,9 @@
   "card_ref": "AngusRepo/stockvision-board#784",
   "full_table_small_threshold_rows": 20000,
   "notes": [
-    "Per SPEC §4.2: full-class tables with <20,000 rows may be reconciled via full-table comparison; full-class tables >=20,000 rows MUST use a bounded indexed window from this file (EXPLAIN must be SEARCH, never table SCAN) or escalate to weekend reload.",
-    "All 11 full-class learning tables >=20,000 rows (plus high-growth/cohort-scoped full tables) are included below with verified column names, supporting indexes from worker/domain-schemas/learning.sql, and exact path:line mutation evidence.",
+    "Per SPEC §4.2 & 12/22 SA addendum: full-class tables with <20,000 rows may be reconciled via full-table comparison; full-class tables >=20,000 rows MUST use a bounded indexed window from this file (EXPLAIN must be SEARCH, never table SCAN) or escalate to weekend reload.",
+    "window_days MUST be >= each table's programmatic rewrite/recovery lookback cap: 127d for nightly 120d lookback tables (price_horizon_labels_v2, price_horizon_label_rejections_v2, canonical_selection_outcomes_v1), 190d for 180d recovery tables (price_horizon_labels_v1, price_horizon_label_rejections_v1, canonical_selection_labels_v4, canonical_selection_label_rejections_v4), and 365d for meta_shadow_decisions (daily cold-archive hydration/marking of 190-205d+ rows).",
+    "Per SPEC 12/22 SA addendum: the 8 late-maturing tables set daily_window_days=28 (10 trading sessions + verification + Lunar New Year closure buffer) for daily parity (PR #750 / Card #789); other tables use the 3-day default.",
     "Any unbounded historical repair or retention DELETE touching dates older than window_days must use targeted key_dirty, mark-dirty --window, or weekend gap reload."
   ],
   "tables": {
@@ -21,11 +22,12 @@
         "idx_strategy_label_matrix_challenger_v2"
       ],
       "where_evidence": [
-        "worker/src/lib/selectionReferenceEvidence.ts:1246 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1285 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1748 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1755 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/strategyLearning.ts:5118 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1277 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1316 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1779 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1786 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/strategyLearning.ts:5231 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/dataDomainShadowBackfill.ts:109,121,198,423 (retired migration-era shadow backfill dynamic INSERT/DELETE on strategy_label_matrix_v4)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:109-114 (retention DELETE by signal_date; currently code-blocked)"
       ],
       "unbounded_mutation_notes": "Backfill/re-materialization of historical signal_date >14d ago requires mark-dirty --window or weekend reload."
@@ -40,8 +42,8 @@
         "idx_strategy_decision_log_date"
       ],
       "where_evidence": [
-        "worker/src/lib/strategyLearning.ts:1932,2966 (INSERT daily decisions)",
-        "worker/src/lib/strategyLearning.ts:5262 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:1939,2990 (INSERT daily decisions)",
+        "worker/src/lib/strategyLearning.ts:5375 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/strategyNeutralRelabel.ts:1671,2010 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
@@ -60,23 +62,25 @@
         "idx_pred_date_stock_model_generated"
       ],
       "where_evidence": [
-        "ml-controller/services/recommendation_service.py:173 (DELETE WHERE prediction_date=?)",
-        "ml-controller/services/recommendation_service.py:193 (DELETE WHERE prediction_date=? AND stock_id IN ...)",
-        "ml-controller/services/recommendation_service.py:4759,4764,5373 (DELETE/INSERT daily predictions)",
-        "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:591 (UPDATE verification outcome by id across 5d-20d horizons)",
+        "ml-controller/services/recommendation_service.py:174 (DELETE WHERE prediction_date=?)",
+        "ml-controller/services/recommendation_service.py:194 (DELETE WHERE prediction_date=? AND stock_id IN ...)",
+        "ml-controller/services/recommendation_service.py:5055,5060,5804 (DELETE/INSERT daily predictions)",
+        "ml-controller/services/learning_write_outbox.py:71,773,780 (outbox idempotent replay DELETE/INSERT predictions by prediction_date)",
+        "ml-controller/services/_predictions_schema.py:52,61 -> ml-controller/services/verify_service.py:581,591 (batch UPDATE via UPDATE_VERIFY_SQL and clear_verification_labels UPDATE predictions by id; VERIFICATION_HORIZON_SESSIONS=5, stale_grace_days=10)",
         "worker/src/routes/other.ts:2662 (manual prediction INSERT)",
         "ml-controller/scripts/backfill_predictions_run_contract.py:30 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "ml-controller/scripts/decompact_predictions_run_contract.py:33 (T1 manual CAS UPDATE WHERE id=? AND forecast_data=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:175 (retention DELETE by prediction_date)"
       ],
-      "unbounded_mutation_notes": "35 calendar days (~25 trading sessions) covers daily generation and 20-session verify_service updates. T1 compaction scripts and retention DELETEs older than 35d must use mark-dirty --window or key_dirty."
+      "unbounded_mutation_notes": "35 calendar days covers daily generation, VERIFICATION_HORIZON_SESSIONS=5 trading sessions, and stale_grace_days=10 (ml-controller/services/verify_service.py:41,136) including Lunar New Year closures. T1 compaction scripts and retention DELETEs older than 35d must use mark-dirty --window or key_dirty."
     },
     "price_horizon_labels_v2": {
       "catchup_class": "full",
       "scale_tier": "large_ge_20k",
       "window_mode": "date_lookback",
       "window_column": "price_date",
-      "window_days": 35,
+      "window_days": 127,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_price_horizon_labels_v2_price_date"
       ],
@@ -85,14 +89,15 @@
         "worker/src/lib/priceHorizonProjection.ts:1006 (DELETE WHERE stock_id=? AND price_date=? AND horizon_days=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:116-122 (127d retention DELETE by price_date)"
       ],
-      "unbounded_mutation_notes": "35d covers normal multi-horizon materialization (up to 20 trading days); historical rebuilds or 127d retention drains use mark-dirty --window."
+      "unbounded_mutation_notes": "Actual horizons are STRATEGY_EVIDENCE_HORIZON_DAYS=[3, 5, 10] trading sessions (priceHorizonProjection.ts:16); nightly projection lookback cap is DEFAULT_LOOKBACK_DAYS=120 calendar days (priceHorizonProjection.ts:19,1027), so window_days=127 covers nightly rewrites + 7d buffer and daily_window_days=28 covers 10-session maturity + verification + Lunar New Year. Rebuilds/drains older than 127d require mark-dirty --window."
     },
     "canonical_selection_outcomes_v1": {
       "catchup_class": "full",
       "scale_tier": "large_ge_20k",
       "window_mode": "date_lookback",
       "window_column": "signal_date",
-      "window_days": 35,
+      "window_days": 127,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_canonical_selection_outcomes_v1_strategy_join"
       ],
@@ -101,14 +106,15 @@
         "worker/src/lib/strategyMultiHorizonOutcomes.ts:342 (DELETE by signal_date/symbol/producer_run_id/horizon_days predicate)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:185 (archive source by signal_date)"
       ],
-      "unbounded_mutation_notes": "35d covers multi-horizon settlement up to 20 trading days."
+      "unbounded_mutation_notes": "Actual horizons are STRATEGY_EVIDENCE_HORIZON_DAYS=[3, 5, 10] trading sessions (priceHorizonProjection.ts:16); nightly refresh lookback cap is DEFAULT_OUTCOME_LOOKBACK_DAYS=120 calendar days (strategyMultiHorizonOutcomes.ts:19,369), so window_days=127 covers nightly rewrites + 7d buffer and daily_window_days=28 covers 10-session maturity + verification + Lunar New Year."
     },
     "price_horizon_labels_v1": {
       "catchup_class": "full",
       "scale_tier": "large_ge_20k",
       "window_mode": "date_lookback",
       "window_column": "price_date",
-      "window_days": 35,
+      "window_days": 190,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_price_horizon_labels_date"
       ],
@@ -117,7 +123,7 @@
         "worker/src/lib/priceHorizonProjection.ts:683 (DELETE WHERE price_date=? AND stock_id IN ...)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:186 (archive source by price_date)"
       ],
-      "unbounded_mutation_notes": "35d covers daily horizon label updates; historical rebuilds require mark-dirty --window."
+      "unbounded_mutation_notes": "5-session canonical horizon; nightly lookback is DEFAULT_LOOKBACK_DAYS=120 (priceHorizonProjection.ts:19,732) and matureSelectionEvidenceRecovery.ts:25,718 recovery flow rewrites up to DEFAULT_LOOKBACK_DAYS=180 calendar days, so window_days=190 covers recovery + 10d buffer and daily_window_days=28 covers normal maturity + verification + Lunar New Year."
     },
     "selection_reference_snapshots_v1": {
       "catchup_class": "full",
@@ -129,8 +135,8 @@
         "idx_selection_reference_v1_date"
       ],
       "where_evidence": [
-        "worker/src/lib/selectionReferenceEvidence.ts:641,1250,1254,1791 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
-        "worker/src/lib/strategyLearning.ts:5139 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/selectionReferenceEvidence.ts:664,1281,1285,1822 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearning.ts:5252 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
         "worker/src/lib/strategyLearningCutoverContinuity.ts:282 (UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/selectionReferenceRepair.ts:220,393 (repair INSERT OR IGNORE / UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:180 (archive source by signal_date)"
@@ -142,34 +148,36 @@
       "scale_tier": "large_ge_20k",
       "window_mode": "date_lookback_dual_partial_index",
       "window_column": "business_date",
-      "window_days": 35,
+      "window_days": 365,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_meta_shadow_decisions_pending",
         "idx_meta_shadow_decisions_settled_date"
       ],
       "where_evidence": [
         "worker/src/lib/metaLearningShadowDecisions.ts:133 (INSERT OR REPLACE daily shadow decision)",
-        "worker/src/lib/metaLearningShadowDecisions.ts:286,390 (UPDATE counterfactual_reward WHERE decision_id=? AND counterfactual_reward IS NULL)",
+        "worker/src/lib/metaLearningShadowDecisions.ts:286,390 (UPDATE evidence_json / counterfactual_reward WHERE decision_id=? AND counterfactual_reward IS NULL)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:143-149 (120d retention DELETE of settled rows via idx_meta_shadow_decisions_settled_date)"
       ],
-      "unbounded_mutation_notes": "Reconcile must query UNION of (counterfactual_reward IS NULL AND business_date >= ?) and (counterfactual_reward IS NOT NULL AND business_date >= ?) so D1 uses both partial indexes without table SCAN."
+      "unbounded_mutation_notes": "hydrateMatureMetaShadowDecisionRewards and markColdUnavailableDecisions (META_SHADOW_COLD_MARK_LIMIT=200, metaLearningShadowDecisions.ts:258,286,390) mutate 190-205d+ old pending rows every trading day, so window_days=365 covers daily cold-archive hydration/marking and daily_window_days=28 covers recent daily parity. Reconcile must query UNION of (counterfactual_reward IS NULL AND business_date >= ?) and (counterfactual_reward IS NOT NULL AND business_date >= ?) so D1 uses both partial indexes without table SCAN."
     },
     "canonical_selection_labels_v4": {
       "catchup_class": "full",
       "scale_tier": "large_ge_20k",
       "window_mode": "date_lookback",
       "window_column": "signal_date",
-      "window_days": 35,
+      "window_days": 190,
+      "daily_window_days": 28,
       "supporting_indexes": [
-        "PRIMARY KEY (signal_date, symbol, producer_run_id)",
+        "PRIMARY KEY (signal_date, symbol, producer_run_id, label_schema_version)",
         "idx_canonical_selection_labels_v4_known"
       ],
       "where_evidence": [
-        "worker/src/lib/canonicalSelectionLabels.ts:373 (INSERT INTO canonical_selection_labels_v4)",
-        "worker/src/lib/canonicalSelectionLabels.ts:419 (DELETE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
+        "worker/src/lib/canonicalSelectionLabels.ts:431 (INSERT INTO canonical_selection_labels_v4)",
+        "worker/src/lib/canonicalSelectionLabels.ts:479 (DELETE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:184 (archive source by signal_date)"
       ],
-      "unbounded_mutation_notes": "Composite PK leads with signal_date so signal_date >= ? is an index SEARCH."
+      "unbounded_mutation_notes": "CANONICAL_SELECTION_HORIZON_DAYS=5 trading sessions (canonicalSelectionLabels.ts:20); matureSelectionEvidenceRecovery.ts:25,730 recovery flow rewrites up to DEFAULT_LOOKBACK_DAYS=180 calendar days, so window_days=190 covers recovery + 10d buffer and daily_window_days=28 covers normal maturity + verification + Lunar New Year. Composite PK (signal_date, symbol, producer_run_id, label_schema_version) leads with signal_date so signal_date >= ? is an index SEARCH."
     },
     "strategy_candidate_contexts": {
       "catchup_class": "full",
@@ -181,7 +189,7 @@
         "idx_strategy_candidate_contexts_date_symbol"
       ],
       "where_evidence": [
-        "worker/src/lib/strategyLearning.ts:1883 (INSERT OR IGNORE daily candidate contexts)",
+        "worker/src/lib/strategyLearning.ts:1890 (INSERT OR IGNORE daily candidate contexts)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:247 (INSERT OR IGNORE migration backfill)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:137-142 (120d retention DELETE by date)"
       ],
@@ -282,7 +290,8 @@
       "scale_tier": "medium_watch",
       "window_mode": "date_lookback",
       "window_column": "price_date",
-      "window_days": 35,
+      "window_days": 190,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_price_horizon_rejections_date"
       ],
@@ -290,35 +299,37 @@
         "worker/src/lib/priceHorizonProjection.ts:653,672 (INSERT / DELETE by price_date)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:273 (retention DELETE by price_date)"
       ],
-      "unbounded_mutation_notes": "Bounded by price_date via idx_price_horizon_rejections_date."
+      "unbounded_mutation_notes": "5-session canonical horizon; nightly lookback is DEFAULT_LOOKBACK_DAYS=120 (priceHorizonProjection.ts:19,732) and matureSelectionEvidenceRecovery.ts:25,718 recovery flow rewrites up to DEFAULT_LOOKBACK_DAYS=180 calendar days, so window_days=190 covers recovery + 10d buffer and daily_window_days=28 covers normal maturity + verification + Lunar New Year. Bounded by price_date via idx_price_horizon_rejections_date."
     },
     "price_horizon_label_rejections_v2": {
       "catchup_class": "full",
       "scale_tier": "medium_watch",
       "window_mode": "horizon_date_lookback",
       "window_column": "price_date",
-      "window_days": 35,
+      "window_days": 127,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_price_horizon_rejections_v2_date"
       ],
       "where_evidence": [
         "worker/src/lib/priceHorizonProjection.ts:975,996 (INSERT / DELETE by stock_id, price_date, horizon_days)"
       ],
-      "unbounded_mutation_notes": "idx_price_horizon_rejections_v2_date leads with (horizon_days, price_date); query must bind horizon_days IN (...) AND price_date >= ? to stay an index SEARCH."
+      "unbounded_mutation_notes": "Actual horizons are STRATEGY_EVIDENCE_HORIZON_DAYS=[3, 5, 10] trading sessions (priceHorizonProjection.ts:16); nightly projection lookback cap is DEFAULT_LOOKBACK_DAYS=120 calendar days (priceHorizonProjection.ts:19,1027), so window_days=127 covers nightly rewrites + 7d buffer and daily_window_days=28 covers 10-session maturity + verification + Lunar New Year. idx_price_horizon_rejections_v2_date leads with (horizon_days, price_date); query must bind horizon_days IN (3, 5, 10) AND price_date >= ? to stay an index SEARCH."
     },
     "canonical_selection_label_rejections_v4": {
       "catchup_class": "full",
       "scale_tier": "medium_watch",
       "window_mode": "date_lookback",
       "window_column": "signal_date",
-      "window_days": 35,
+      "window_days": 190,
+      "daily_window_days": 28,
       "supporting_indexes": [
         "idx_canonical_selection_label_rejections_v4_date"
       ],
       "where_evidence": [
-        "worker/src/lib/canonicalSelectionLabels.ts:412,426,433 (DELETE / INSERT WHERE signal_date=? AND symbol=? AND producer_run_id=?)"
+        "worker/src/lib/canonicalSelectionLabels.ts:471,487,495 (DELETE / INSERT WHERE signal_date=? AND symbol=? AND producer_run_id=?)"
       ],
-      "unbounded_mutation_notes": "Bounded by signal_date via idx_canonical_selection_label_rejections_v4_date."
+      "unbounded_mutation_notes": "CANONICAL_SELECTION_HORIZON_DAYS=5 trading sessions (canonicalSelectionLabels.ts:20); matureSelectionEvidenceRecovery.ts:25,730 recovery flow rewrites up to DEFAULT_LOOKBACK_DAYS=180 calendar days, so window_days=190 covers recovery + 10d buffer and daily_window_days=28 covers normal maturity + verification + Lunar New Year. Bounded by signal_date via idx_canonical_selection_label_rejections_v4_date."
     },
     "l4_opb_arm_replay_retry_v1": {
       "catchup_class": "full",

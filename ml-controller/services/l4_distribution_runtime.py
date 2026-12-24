@@ -16,6 +16,11 @@ from services.l4_opb_selection import (POLICY_SCHEMA, arm_policies, context_iden
     is_v3, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
 
 PLAN_SCHEMA = 'l4-portfolio-plan-v1'
+# Card #927: plans carrying compact `excluded_pairs_v2` use v2 schema_version so pre-927 Workers
+# (which read `c.excluded_pairs ?? []`) fail closed with `l4_plan_contract_invalid` instead of
+# silently treating v2 plans as having zero pair constraints on rollback or misordered deploy.
+# `distribution_policy_identity` keeps PLAN_SCHEMA so policy_identity stays unchanged.
+PLAN_SCHEMA_V2 = 'l4-portfolio-plan-v2'
 
 
 def native_features(row, prediction, identity=None):
@@ -362,7 +367,7 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
     attribution=full_l3_attribution(by_symbol,predictions,outputs,feature_rows,
         model_feature_names=bundle['model']['feature_names'] if r33_bundle else bundle['model']['recipe']['names'],unavailable=unavailable,
         utility_semantic=R33_UTILITY if r33_bundle else 'five_session_gross_decimal')
-    plan = {'schema_version':PLAN_SCHEMA,'owner':OWNER,'signal_date':signal_date,
+    plan = {'schema_version':PLAN_SCHEMA_V2,'owner':OWNER,'signal_date':signal_date,
             'execution_scope':'counterfactual' if forced_arm is not None else 'private_research' if research else 'paper',
             'account_id':1,'account_anchor':account.get('account_anchor'),'parent_plan_id':account.get('active_plan_id'),'account_checksum':digest(account),'policy_identity':policy_identity,
             'model_checksum':allocation_model_checksum,'l3_identity':identity,'nav_at_decision':nav,

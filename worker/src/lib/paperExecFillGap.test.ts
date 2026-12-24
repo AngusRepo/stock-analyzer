@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { assessSecondBreakout, authorizeSecondBreakout, recoverSecondBreakout, recoveryDeadline, recoveryDeadlineInBounds } from './paperSecondBreakout'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { secondBreakoutLateAuthorizationOpen } from './paperSecondBreakoutState'
 import { swingExecutionAuthorization } from './paperSwingExecution'
 import type { SwingEntryInput } from './paperSwingPolicy'
@@ -48,7 +49,7 @@ test('E1: recoveryDeadline runs to the L4 entry deadline, never shorter than 30 
 
 test('E1: a 09:20 signal stays authorized until 13:20; every price check still runs on each attempt',()=>{
   const x=input([100,100,100,101],deadline)
-  const s=assessSecondBreakout(x,0)
+  const s=assessSecondBreakout(x,atrPriorWarmupFromTrs([0,0,0,0]))
   assert.equal(s.status,'passed');assert.equal(s.triggerMs,at('09:20'))
   const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},s)
   assert.equal(saved.authorization?.submitUntilMs,deadline)
@@ -70,7 +71,7 @@ test('E1: a 09:20 signal stays authorized until 13:20; every price check still r
 
 test('E1: execution rejects a second-breakout deadline outside the recovery bounds',()=>{
   const x=input([100,100,100,101],deadline)
-  const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},assessSecondBreakout(x,0))
+  const saved=authorizeSecondBreakout({...x,nowMs:at('09:20')+1},assessSecondBreakout(x,atrPriorWarmupFromTrs([0,0,0,0])))
   const pass=recoverSecondBreakout(saved,{nowMs:at('09:30'),price:101,observedAtMs:at('09:30'),planReady:true,candidateAllowed:true,quoteMaxAgeMs:90_000})!
   for(const submitUntilMs of [at('09:49'),at('13:22')]) {
     const forged={...pass,submitUntilMs,atrOnce:{...saved,authorization:{...saved.authorization!,submitUntilMs}}}

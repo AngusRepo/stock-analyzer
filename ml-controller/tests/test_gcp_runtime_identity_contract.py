@@ -269,3 +269,212 @@ def test_every_application_job_and_deploy_secret_is_declared_in_runtime_identiti
     }
     assert controller_secrets.isdisjoint(forbidden_broker_secrets)
     assert pipeline_secrets.isdisjoint(forbidden_broker_secrets)
+
+
+def test_cloudsql_stage1_iam_condition_and_forbidden_roles_contract() -> None:
+    """SPEC §3.9 / SECURITY_REVIEW S-B, S-E, S-H: runtime SAs have conditional Cloud SQL roles and forbidden broad roles."""
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+
+    # 1. Dedicated HMAC secret only on controller & pipeline SAs, never on proxy/research/gateway.
+    hmac_secret = "stockvision-pg-mirror-hmac-key"
+    assert hmac_secret in contract["secret_access"]["controller"]
+    assert hmac_secret in contract["secret_access"]["pipeline"]
+    for isolated_alias in ("shioaji_proxy", "shioaji_research", "execution_gateway"):
+        assert hmac_secret not in contract["secret_access"][isolated_alias]
+
+    # 2. Cloud SQL IAM bindings scoped strictly to stockvision-pg-formal via IAM condition.
+    cs = contract["cloudsql_iam_bindings"]
+    assert cs["instance"] == "stockvision-pg-formal"
+    assert set(cs["roles"]) == {"roles/cloudsql.client", "roles/cloudsql.instanceUser"}
+    assert set(cs["service_accounts"]) == {"controller", "pipeline"}
+    cond_expr = cs["condition"]["expression"]
+    assert "stockvision-pg-formal" in cond_expr
+    assert "resource.name ==" in cond_expr
+
+    # 3. Forbidden project roles explicitly guard controller & pipeline SAs against broad/admin Cloud SQL roles.
+    required_forbidden = {
+        "roles/cloudsql.admin",
+        "roles/cloudsql.editor",
+        "roles/editor",
+        "roles/owner",
+    }
+    forbidden_map = contract["forbidden_project_roles"]
+    for alias in ("controller", "pipeline"):
+        declared_forbidden = set(forbidden_map[alias])
+        assert required_forbidden <= declared_forbidden, f"{alias} missing forbidden roles: {required_forbidden - declared_forbidden}"
+        granted_project_roles = set(contract.get("project_roles", {}).get(alias, []))
+        assert granted_project_roles.isdisjoint(declared_forbidden)
+        assert set(cs["roles"]).isdisjoint(declared_forbidden)
+
+
+def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_roles(tmp_path: Path) -> None:
+    """F6: cutover_gcp_runtime_identities.ps1 applies cloudsql_iam_bindings and enforces top-level forbidden_project_roles."""
+    import os
+    import shutil
+    import stat
+    import subprocess
+
+    script_path = ROOT / "scripts" / "cutover_gcp_runtime_identities.ps1"
+    script = script_path.read_text(encoding="utf-8")
+    assert "$contract.cloudsql_iam_bindings" in script
+    assert "$contract.forbidden_project_roles" in script
+    assert "function Format-GcloudConditionArg" in script
+    assert "function Assert-CloudSqlBindingsAndForbiddenRoles" in script
+    assert "--condition=$conditionArg" in script
+    assert "gcloud projects get-iam-policy $project --format=json" in script
+
+    pwsh = shutil.which("pwsh")
+    assert pwsh is not None, "pwsh is required to verify cutover_gcp_runtime_identities.ps1"
+
+    contract = json.loads((ROOT / "infra" / "gcp-runtime-identities.json").read_text(encoding="utf-8"))
+    cs = contract["cloudsql_iam_bindings"]
+    dry = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(script_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out = dry.stdout
+    for alias in ("controller", "pipeline"):
+        email = contract["service_accounts"][alias]
+        member = f"serviceAccount:{email}"
+        for role in ("roles/cloudsql.client", "roles/cloudsql.instanceUser"):
+            expected_fragment = (
+                f"[dry-run] gcloud projects add-iam-policy-binding {contract['project_id']} "
+                f"--member={member} --role={role} --condition=^|^"
+            )
+            assert expected_fragment in out, f"missing dry-run binding for {alias}/{role}"
+        assert f"title={cs['condition']['title']}" in out
+        assert cs["condition"]["expression"] in out
+        assert f"[dry-run] verify cloudsql_iam_bindings readback: {alias} ({member})" in out
+        assert f"[dry-run] verify forbidden_project_roles absent: {alias} ({member})" in out
+        for forbidden_role in ("roles/cloudsql.admin", "roles/cloudsql.editor", "roles/editor", "roles/owner"):
+            assert forbidden_role in out
+
+    # Also verify -Apply readback enforcement (pass, missing conditional binding, and forbidden role violation)
+    # using a local fake gcloud shim and minimal temp contract (zero GCP network calls).
+    minimal_contract = {
+        "schema_version": 1,
+        "project_id": "test-proj-000",
+        "region": "asia-east1",
+        "bucket": "test-bucket",
+        "service_accounts": {
+            "controller": "ctl@test-proj-000.iam.gserviceaccount.com",
+            "pipeline": "pipe@test-proj-000.iam.gserviceaccount.com",
+            "scaler": "scaler@test-proj-000.iam.gserviceaccount.com",
+        },
+        "custom_roles": {},
+        "project_roles": {},
+        "cloudsql_iam_bindings": {
+            "instance": "stockvision-pg-formal",
+            "roles": ["roles/cloudsql.client", "roles/cloudsql.instanceUser"],
+            "condition": {
+                "title": "stockvision-pg-formal-only",
+                "description": "Limit access (SPEC §3.9, S-B/S-H)",
+                "expression": 'resource.name == "projects/test-proj-000/instances/stockvision-pg-formal"',
+            },
+            "service_accounts": ["controller", "pipeline"],
+        },
+        "forbidden_project_roles": {
+            "controller": ["roles/cloudsql.admin", "roles/editor"],
+            "pipeline": ["roles/cloudsql.admin", "roles/editor"],
+        },
+        "secret_access": {},
+        "bucket_object_admin": [],
+        "artifact_registry_readers": {},
+        "job_invokers": {},
+        "job_override_invokers": {},
+        "scheduler_oauth_callers": {},
+        "service_invokers": {},
+        "scaler_targets": [],
+        "services": {},
+        "jobs": {},
+    }
+    contract_file = tmp_path / "contract.json"
+    contract_file.write_text(json.dumps(minimal_contract), encoding="utf-8")
+
+    policy_file = tmp_path / "policy.json"
+    log_file = tmp_path / "gcloud.log"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_gcloud = fake_bin / "gcloud"
+    fake_gcloud.write_text(
+        "#!/usr/bin/env bash\n"
+        'printf "%s\\n" "$*" >> "$FAKE_GCLOUD_LOG"\n'
+        'if [ "$1" = "projects" ] && [ "$2" = "get-iam-policy" ]; then\n'
+        '  cat "$FAKE_POLICY_JSON"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_gcloud.chmod(fake_gcloud.stat().st_mode | stat.S_IXUSR)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["FAKE_POLICY_JSON"] = str(policy_file)
+    env["FAKE_GCLOUD_LOG"] = str(log_file)
+    env["NO_COLOR"] = "1"
+
+    import re
+
+    def _clean_pwsh_output(proc: subprocess.CompletedProcess[str]) -> str:
+        combined = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", proc.stdout + " " + proc.stderr)
+        return " ".join(combined.replace("|", " ").split())
+
+    cond = minimal_contract["cloudsql_iam_bindings"]["condition"]
+    members = [
+        "serviceAccount:ctl@test-proj-000.iam.gserviceaccount.com",
+        "serviceAccount:pipe@test-proj-000.iam.gserviceaccount.com",
+    ]
+    good_policy = {
+        "bindings": [
+            {"role": "roles/cloudsql.client", "members": members, "condition": cond},
+            {"role": "roles/cloudsql.instanceUser", "members": members, "condition": cond},
+        ]
+    }
+    policy_file.write_text(json.dumps(good_policy), encoding="utf-8")
+    ok_res = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(script_path), "-ContractPath", str(contract_file), "-Apply"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert ok_res.returncode == 0, f"expected -Apply pass: stdout={ok_res.stdout}\nstderr={ok_res.stderr}"
+    assert "[iam-readback] verified Cloud SQL conditional bindings and zero forbidden_project_roles" in _clean_pwsh_output(ok_res)
+    logged = log_file.read_text(encoding="utf-8")
+    assert "projects add-iam-policy-binding test-proj-000 --member=serviceAccount:ctl@test-proj-000.iam.gserviceaccount.com --role=roles/cloudsql.client" in logged
+    assert "projects add-iam-policy-binding test-proj-000 --member=serviceAccount:pipe@test-proj-000.iam.gserviceaccount.com --role=roles/cloudsql.instanceUser" in logged
+
+    # Fail closed if a conditional Cloud SQL binding is missing on readback.
+    missing_policy = {
+        "bindings": [
+            {"role": "roles/cloudsql.client", "members": members, "condition": cond},
+            {"role": "roles/cloudsql.instanceUser", "members": [members[0]], "condition": cond},
+        ]
+    }
+    policy_file.write_text(json.dumps(missing_policy), encoding="utf-8")
+    miss_res = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(script_path), "-ContractPath", str(contract_file), "-Apply"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert miss_res.returncode != 0
+    assert "missing conditional Cloud SQL binding" in _clean_pwsh_output(miss_res)
+
+    # Fail closed if any SA holds a forbidden project role.
+    forbidden_policy = {
+        "bindings": good_policy["bindings"] + [
+            {"role": "roles/cloudsql.admin", "members": [members[0]]},
+        ]
+    }
+    policy_file.write_text(json.dumps(forbidden_policy), encoding="utf-8")
+    forb_res = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(script_path), "-ContractPath", str(contract_file), "-Apply"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert forb_res.returncode != 0
+    assert "forbidden_project_roles violation" in _clean_pwsh_output(forb_res)

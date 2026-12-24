@@ -934,3 +934,139 @@ def test_format_compatibility_with_card619_d1_series_payload():
     assert rec['recipe_members'] == ['LightGBM']
     assert rec['members_without_recipe'] == ['ExtraTrees', 'TabM', 'GNN']
     assert len(rec['metrics']) == 4
+
+
+# --- Card #413 S3: validate_packet checks probability_table binding ---
+
+
+def _valid_prob_entry(packet, *, round_trip_cost=0.0037125, skill=0.05):
+    from services import r33_probability_table as prob
+    from services.r33_isotonic_calibration import checksum
+
+    ens = packet['ensemble']
+    srv = packet['serving_table']
+    body = {
+        'schema_version': prob.SCHEMA,
+        'target': prob.TARGET,
+        'weighting': 'each_day_equal',
+        'model_order': list(ens['model_order']),
+        'variant': ens['variant'],
+        'horizon_sessions': int(srv['horizon_sessions']),
+        'round_trip_cost': round_trip_cost,
+        'cost_owner': prob.cost_owner(),
+        'min_block_weight': 1.0,
+        'pava_tie_rule': 'aggregate_v1',
+        'serving_table_checksum': srv['payload_checksum'],
+        'source_calibration_checksum': srv['inputs']['source_calibration_checksum'],
+        'blocks': [
+            {'score_lo': 0.0, 'score_hi': 0.5, 'probability': 0.35, 'weight': 10.0, 'n': 100},
+            {'score_lo': 0.51, 'score_hi': 1.0, 'probability': 0.65, 'weight': 10.0, 'n': 100},
+        ],
+        'diagnostics': {
+            'rows': 200,
+            'days': 20,
+            'base_rate': 0.5,
+            'purged_leave_one_day_out': {'days': 20, 'brier': 0.2, 'brier_base_rate': 0.25, 'brier_skill': skill},
+        },
+    }
+    payload = dict(body, payload_checksum=checksum(body))
+    path = prob.table_path_for(ens['source_bundle']['path'], srv['payload_checksum'])
+    return {'path': path, 'payload': payload, 'skill': skill, 'serving_usable': skill > 0}
+
+
+def _resign_prob(payload):
+    from services.r33_isotonic_calibration import checksum
+    body = {k: v for k, v in payload.items() if k != 'payload_checksum'}
+    return dict(body, payload_checksum=checksum(body))
+
+
+def test_s3_validate_packet_accepts_bound_probability_table_and_error_and_ignores_live_cost(monkeypatch):
+    from services import r33_probability_table as prob
+
+    # Live cost owner fails / differs: validate_packet must NOT call it (rollback/resume safety).
+    monkeypatch.setattr(prob, 'current_round_trip_cost',
+                        lambda: (_ for _ in ()).throw(AssertionError('live cost must not be read in validate_packet')))
+
+    base = r33_switch.prepare(**_inputs())
+    for skill in (0.05, -0.00132):
+        entry = _valid_prob_entry(base, round_trip_cost=0.0037125, skill=skill)
+        pkt = r33_switch.prepare(**_inputs(), probability_table=entry)
+        assert pkt['probability_table']['serving_usable'] is (skill > 0)
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW)
+
+    err_pkt = r33_switch.prepare(**_inputs(), probability_table={'error': 'ops_d1_unavailable'})
+    r33_switch.validate_packet(deepcopy(err_pkt), now=NOW)
+
+
+@pytest.mark.parametrize('tamper', [
+    'serving_checksum', 'path', 'model_order', 'variant', 'horizon', 'bad_checksum', 'empty_dict', 'non_dict',
+])
+def test_s3_validate_packet_rejects_tampered_probability_table(tamper):
+    base = r33_switch.prepare(**_inputs())
+    entry = _valid_prob_entry(base)
+    pkt = r33_switch.prepare(**_inputs(), probability_table=entry)
+
+    if tamper == 'serving_checksum':
+        p = deepcopy(pkt['probability_table']['payload'])
+        p['serving_table_checksum'] = '0' * 64
+        pkt['probability_table']['payload'] = _resign_prob(p)
+    elif tamper == 'path':
+        pkt['probability_table']['path'] = 'r33/monthly_candidates/c1/probability_above_cost_table.json'
+    elif tamper == 'model_order':
+        p = deepcopy(pkt['probability_table']['payload'])
+        p['model_order'] = list(reversed(p['model_order']))
+        pkt['probability_table']['payload'] = _resign_prob(p)
+    elif tamper == 'variant':
+        p = deepcopy(pkt['probability_table']['payload'])
+        p['variant'] = 'zscore' if p['variant'] != 'zscore' else 'rank'
+        pkt['probability_table']['payload'] = _resign_prob(p)
+    elif tamper == 'horizon':
+        p = deepcopy(pkt['probability_table']['payload'])
+        p['horizon_sessions'] = int(p['horizon_sessions']) + 1
+        pkt['probability_table']['payload'] = _resign_prob(p)
+    elif tamper == 'bad_checksum':
+        pkt['probability_table']['payload']['blocks'][0]['probability'] = 0.99
+    elif tamper == 'empty_dict':
+        pkt['probability_table'] = {}
+    elif tamper == 'non_dict':
+        pkt['probability_table'] = 'invalid'
+
+    r33_switch.seal(pkt)
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW)
+
+
+def test_s3_step_states_r33_row_depends_only_on_d1_row():
+    base = r33_switch.prepare(**_inputs())
+    pkt = r33_switch.prepare(**_inputs(), probability_table=_valid_prob_entry(base))
+    assert r33_switch.step_states(pkt, _observed(pkt, done=('kv-config', 'admission', 'grant')))['r33-row'] == 'pending'
+    assert r33_switch.step_states(pkt, _observed(pkt, done=('kv-config', 'admission', 'grant', 'r33-row')))['r33-row'] == 'done'
+
+
+def test_s3_rollback_skips_probability_table_validation_on_schema_bump(monkeypatch):
+    """S1: rollback must remain usable across a future probability_table SCHEMA bump."""
+    from services import r33_probability_table as prob
+
+    base = r33_switch.prepare(**_inputs())
+    pkt = r33_switch.prepare(**_inputs(), probability_table=_valid_prob_entry(base))
+
+    monkeypatch.setattr(prob, 'SCHEMA', 'r33-roster-probability-above-cost-v2')
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=False)
+    r33_switch.validate_packet(deepcopy(pkt), now=NOW, rollback=True)
+
+
+def test_s3_prepare_rejects_misbound_probability_table_directly():
+    """S2 (kills M5): r33_switch.prepare must reject a misbound probability_table itself."""
+    base = r33_switch.prepare(**_inputs())
+    bad = _valid_prob_entry(base)
+    p = deepcopy(bad['payload'])
+    p['serving_table_checksum'] = '0' * 64
+    bad['payload'] = _resign_prob(p)
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.prepare(**_inputs(), probability_table=bad)
+
+    wrong_path = _valid_prob_entry(base)
+    wrong_path['path'] = 'r33/monthly_candidates/c1/probability_above_cost_table.json'
+    with pytest.raises(RuntimeError, match='r33_switch:probability_table_not_bound'):
+        r33_switch.prepare(**_inputs(), probability_table=wrong_path)

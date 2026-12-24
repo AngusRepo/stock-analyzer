@@ -3,6 +3,7 @@ import re
 from datetime import date
 import numpy as np
 from services.l4_distribution import digest
+from services.l4_excluded_pairs import decode_excluded_pairs
 from services.l4_numeric_contract import WEIGHT_SUPPORT
 
 SCHEMA='l4-sealed-execution-v1'
@@ -203,16 +204,18 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     current=np.asarray(current,float);mu=np.asarray(gross,float)
     targets=np.array([result['weights'][s] for s in symbols]);c=result['constraints']
     parameters=result['utility_parameters']
+    sym_idx={s:idx for idx,s in enumerate(symbols)}
+    decoded_excluded_pairs=decode_excluded_pairs(c,symbols)
+    excluded_pair_indices=[(sym_idx[a],sym_idx[b]) for a,b in decoded_excluded_pairs]
     def feasible(w):
         if w.sum()>max(c['exposure_cap'],sum(current[i] for i,s in enumerate(symbols) if s in locked_symbols))+1e-8 or (w>WEIGHT_SUPPORT).sum()>(c['max_positions'] or len(symbols)):return False
         if any(w[i]>min(c['name_cap'],c.get('name_caps',{}).get(s,1.))+1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         if any(WEIGHT_SUPPORT<w[i]<c['min_weight']-1e-8 for i,s in enumerate(symbols) if s not in locked_symbols):return False
         for group in c.get('membership_groups',{}).values():
-            if sum(w[symbols.index(s)]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
+            if sum(w[sym_idx[s]]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
         for group in c.get('exposure_groups',{}).values():
-            if sum(w[symbols.index(s)] for s in group['symbols'])>group['effective_cap']+1e-8:return False
-        for pair in c.get('excluded_pairs',[]):
-            i,j=[symbols.index(s) for s in pair]
+            if sum(w[sym_idx[s]] for s in group['symbols'])>group['effective_cap']+1e-8:return False
+        for i,j in excluded_pair_indices:
             if w[i]>WEIGHT_SUPPORT and w[j]>WEIGHT_SUPPORT and not (current[i]>WEIGHT_SUPPORT and current[j]>WEIGHT_SUPPORT and w[i]<=current[i]+1e-8 and w[j]<=current[j]+1e-8):return False
         return True
     # Costed target and hold/cash candidates use the SAME sealed inputs.
@@ -232,7 +235,12 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
     hold=utility(current);cash=utility(cash_weights)
     forced_map=forced_reductions(symbols,current,targets,mu,c,locked=locked_symbols)
     buy_capacity={s:max(0.,targets[i]-current[i])*nav for i,s in enumerate(symbols)}
-    used={s:0. for s in symbols};rules={}
+    corr_partners={}
+    for a,b in decoded_excluded_pairs:
+        corr_partners.setdefault(a,set()).add(b)
+        corr_partners.setdefault(b,set()).add(a)
+    cond_legs=[]
+    rules={}
     for i,s in enumerate(symbols):
         if not is_reduction(current[i],targets[i],nav):continue
         reduction_w=max(0.,float(current[i]-targets[i]))
@@ -247,24 +255,136 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         # that a replacement reinvest the gross pre-fee sale value.
         sell_rate=result.get('_sell_costs',[result['_sell_cost']]*len(symbols))[i]
         buy_rate=max(result.get('_buy_costs',[result['_buy_cost']]*len(symbols)),default=result['_buy_cost'])
-        remaining=cond_val*(1-sell_rate)/(1+buy_rate);credits=[]
-        for candidate in sorted(symbols,key=lambda v:(-mu[symbols.index(v)],v)):
-            available=buy_capacity[candidate]-used[candidate]
-            take=min(remaining,available)
-            if take<=1e-8:continue
-            credits.append({'symbol':candidate,'credit_start':used[candidate],'credit_end':used[candidate]+take})
-            used[candidate]+=take;remaining-=take
-            if remaining<=1e-8:break
-        if remaining>1e-8:
-            for credit in credits:used[credit['symbol']]-=credit['credit_end']-credit['credit_start']
+        cond_legs.append((i,s,forced_w,f_constraints,cond_val*(1-sell_rate)/(1+buy_rate)))
+    corr_buy_to_sellers={}
+    for i,s,_,_,need in cond_legs:
+        if targets[i]>WEIGHT_SUPPORT or need<=1e-8:continue
+        for b in corr_partners.get(s,()):
+            if buy_capacity.get(b,0.0)>1e-8:
+                corr_buy_to_sellers.setdefault(b,[]).append(s)
+    buy_order=sorted(symbols,key=lambda v:(-mu[sym_idx[v]],v))
+    if not corr_buy_to_sellers:
+        used={s:0. for s in symbols}
+        for i,s,forced_w,f_constraints,remaining in cond_legs:
+            saved_used=dict(used)
             credits=[]
-        rule={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
-              'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation',
-              'release':'proportional_v1'}
-        if forced_w*nav>REDUCTION_TOLERANCE:
-            rule['forced_weight']=float(forced_w)
-            rule['forced_constraints']=list(f_constraints)
-        rules[s]=rule
+            for candidate in buy_order:
+                available=buy_capacity[candidate]-used[candidate]
+                take=min(remaining,available)
+                if take<=1e-8:continue
+                start=used[candidate]
+                end=start+take
+                if end<=start:continue
+                credits.append({'symbol':candidate,'credit_start':start,'credit_end':end})
+                used[candidate]=end;remaining-=take
+                if remaining<=1e-8:break
+            if remaining>1e-8:
+                used=saved_used
+                credits=[]
+            rule={'mode':'selected_ready_or_filled' if remaining<=1e-8 else 'retain_until_next_seal',
+                  'credits':credits,'expiry':'retain_until_next_seal','reason':'positive_incumbent_conditional_rotation',
+                  'release':'proportional_v1'}
+            if forced_w*nav>REDUCTION_TOLERANCE:
+                rule['forced_weight']=float(forced_w)
+                rule['forced_constraints']=list(f_constraints)
+            rules[s]=rule
+    else:
+        # Card #916 D4 + D5: fixed-point over blocked_buys (when a correlated target-0 sell leg
+        # falls back to retain_until_next_seal, its correlated buy legs cannot be bought that day
+        # and must not be bound to other sell legs); rollback restores exact saved snapshots
+        # without subtraction drift and intervals advance monotonically.
+        blocked_buys=set()
+        while True:
+            rem_buy={sym:0.0 if sym in blocked_buys else float(buy_capacity[sym]) for sym in symbols}
+            rem_sell={s:need for _,s,_,_,need in cond_legs}
+            phase1_alloc={s:[] for _,s,_,_,_ in cond_legs}
+            phase2_alloc={s:[] for _,s,_,_,_ in cond_legs}
+            # Phase 1: correlated target-0 sell legs pair with their excluded_pairs buy legs first.
+            # Buy legs are processed in (-mu, symbol) order (1-to-many follows expected return descending);
+            # many-to-1 splits buy capacity equally via max-min fair share so every correlated sell leg
+            # receives credit on the blocked buy leg.
+            for b in buy_order:
+                if b in blocked_buys or rem_buy[b]<=1e-8:continue
+                sellers=[s for s in corr_buy_to_sellers.get(b,()) if rem_sell.get(s,0.0)>1e-8]
+                if not sellers:continue
+                active=list(sellers)
+                avail=rem_buy[b]
+                alloc_b={}
+                while active and avail>1e-8:
+                    share=avail/len(active)
+                    small=[s for s in active if rem_sell[s]<=share+1e-12]
+                    if small:
+                        for s in small:
+                            take=rem_sell[s]
+                            if take>1e-8:
+                                alloc_b[s]=take
+                                avail-=take
+                        active=[s for s in active if s not in small]
+                    else:
+                        for s in active:
+                            if share>1e-8:alloc_b[s]=share
+                        avail=0.0
+                        break
+                for s in sellers:
+                    take=alloc_b.get(s,0.0)
+                    if take<=1e-8:continue
+                    phase1_alloc[s].append((b,take))
+                    rem_sell[s]=max(0.0,rem_sell[s]-take)
+                    rem_buy[b]=max(0.0,rem_buy[b]-take)
+            # Phase 2: allocate any remaining sell demand in normal (-mu, symbol) order.
+            for _,s,_,_,_ in cond_legs:
+                if rem_sell[s]>1e-8:
+                    saved_rem_buy=dict(rem_buy)
+                    for candidate in buy_order:
+                        if candidate in blocked_buys:continue
+                        take=min(rem_sell[s],rem_buy[candidate])
+                        if take<=1e-8:continue
+                        phase2_alloc[s].append((candidate,take))
+                        rem_buy[candidate]=max(0.0,rem_buy[candidate]-take)
+                        rem_sell[s]=max(0.0,rem_sell[s]-take)
+                        if rem_sell[s]<=1e-8:break
+                    if rem_sell[s]>1e-8:
+                        rem_buy=saved_rem_buy
+                        phase2_alloc[s]=[]
+                        if phase1_alloc[s]:
+                            phase1_alloc[s]=[]
+                            rem_buy={sym:0.0 if sym in blocked_buys else float(buy_capacity[sym]) for sym in symbols}
+                            for alloc_map in (phase1_alloc,phase2_alloc):
+                                for entries in alloc_map.values():
+                                    for b,t in entries:
+                                        rem_buy[b]=max(0.0,rem_buy[b]-t)
+            newly_blocked=set()
+            for i,s,_,_,_ in cond_legs:
+                if rem_sell[s]>1e-8 and targets[i]<=WEIGHT_SUPPORT:
+                    for b in corr_partners.get(s,()):
+                        if buy_capacity.get(b,0.0)>1e-8 and b not in blocked_buys:
+                            newly_blocked.add(b)
+            if not newly_blocked:
+                break
+            blocked_buys|=newly_blocked
+        used={sym:0.0 for sym in symbols}
+        credits_by_sell={s:[] for _,s,_,_,_ in cond_legs}
+        for alloc_map in (phase1_alloc,phase2_alloc):
+            for _,s,_,_,_ in cond_legs:
+                if rem_sell[s]>1e-8:continue
+                for b,take in alloc_map[s]:
+                    start=used[b]
+                    clamped=min(take,max(0.0,buy_capacity[b]-start))
+                    if clamped<=1e-8:continue
+                    end=min(buy_capacity[b],start+clamped)
+                    if end<=start:continue
+                    credits_by_sell[s].append({'symbol':b,'credit_start':start,'credit_end':end})
+                    used[b]=end
+        for _,s,forced_w,f_constraints,_ in cond_legs:
+            credits=credits_by_sell[s]
+            satisfied=rem_sell[s]<=1e-8 and len(credits)>0
+            rule={'mode':'selected_ready_or_filled' if satisfied else 'retain_until_next_seal',
+                  'credits':credits if satisfied else [],'expiry':'retain_until_next_seal',
+                  'reason':'positive_incumbent_conditional_rotation','release':'proportional_v1'}
+            if forced_w*nav>REDUCTION_TOLERANCE:
+                rule['forced_weight']=float(forced_w)
+                rule['forced_constraints']=list(f_constraints)
+            rules[s]=rule
     scenarios={'hold_current':hold,'cash_after_exit':cash,'ideal_targets':utility(targets)}
     def _credit_coverage(rule_credits,fills_map):
         total=sum(r['credit_end']-r['credit_start'] for r in rule_credits)

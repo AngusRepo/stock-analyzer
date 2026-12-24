@@ -547,7 +547,7 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
             bundle_sha256, serving_table, training_label_known_max, source_evidence, exit_rules, business_date,
             effective_signal_date, wei_approval, source_reference, approved_at, runtime_key, runtime_before,
             archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None,
-            config_changes=None, nonregression_receipt=None, nonregression_sha256=None):
+            config_changes=None, nonregression_receipt=None, nonregression_sha256=None, probability_table=None):
     """Every value the five steps write, validated with the same owners serving uses.
 
     serving_sanity is r33_crossfit_serving.serving_curve_sanity of this serving table at the
@@ -694,7 +694,46 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
               # NEW-L01#SliceA (Wei 10/28 Q40): accepted consequence, listed so nobody repairs it.
               'expected_after_cutover': ['l4_opb_arm_replay returns not_applicable:l3_identity_changed for every '
                                          'pre-cutover plan; the OPB replay ledger restarts from the first R33 plan.']}
+    if probability_table is not None:
+        result['probability_table'] = deepcopy(probability_table)
+        check_packet_probability_table(result)
     return seal(result)
+
+
+def check_packet_probability_table(packet):
+    """When packet carries probability_table.payload, verify it binds to the packet's ensemble and serving table.
+
+    round_trip_cost is intentionally not compared against the live cost owner here (rollback/resume may run
+    after the owner changes); serving's bind_to_ensemble re-checks the live cost owner every day.
+    """
+    entry = packet.get('probability_table')
+    if entry is None:
+        return
+    if not isinstance(entry, dict):
+        raise _fail('probability_table_not_bound')
+    if 'payload' not in entry:
+        if isinstance(entry.get('error'), str) and entry['error']:
+            return
+        raise _fail('probability_table_not_bound')
+    from services.r33_probability_table import table_path_for, validate_probability_table
+    payload = entry['payload']
+    ensemble = packet['ensemble']
+    serving_table = packet['serving_table']
+    try:
+        validate_probability_table(payload)
+        expected_path = table_path_for(
+            (ensemble.get('source_bundle') or {}).get('path'),
+            serving_table.get('payload_checksum'),
+        )
+    except Exception as exc:
+        raise _fail('probability_table_not_bound') from exc
+    calibration = ensemble.get('serving_calibration') or {}
+    if (payload['serving_table_checksum'] != serving_table.get('payload_checksum')
+            or payload['model_order'] != list(ensemble.get('model_order') or ())
+            or payload['variant'] != ensemble.get('variant')
+            or payload['horizon_sessions'] != calibration.get('horizon_sessions')
+            or entry.get('path') != expected_path):
+        raise _fail('probability_table_not_bound')
 
 
 def seal(packet):
@@ -730,6 +769,8 @@ def validate_packet(packet, *, now, rollback=False):
     _validate_r33_row(packet['ensemble_row'], ensemble)
     if packet['serving_table'] != ensemble['serving_calibration']:
         raise _fail('serving_table_not_the_ensemble_table')
+    if not rollback:
+        check_packet_probability_table(packet)
     check_serving_sanity(packet.get('serving_sanity'), serving_table=packet['serving_table'],
                          trading_config=approval['configuration']['trading_config'])
     check_packet_oof_checks(packet.get('oof_checks'), evidence=evidence, ensemble=ensemble)

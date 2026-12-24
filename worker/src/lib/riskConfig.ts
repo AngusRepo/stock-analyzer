@@ -41,8 +41,8 @@ export interface RiskConfig {
     dailyPnlLossLimitPct: number            // fraction of account equity, P8
     intradayDrawdownHalt: number            // fraction, P9 (peak-to-trough intraday)
     // 30-day rolling drawdown P1 halt threshold (distinct from P9 intradayDrawdownHalt);
-    // KV-owned with no program default, written by l4-policy-drawdown-halt-owner-move-v1 (Wei 10/28 NEW-H1e).
-    drawdownHalt?: number
+    // KV-owned required field with no program default (Wei 10/28 NEW-H1e, Card #589, board#688).
+    drawdownHalt: number
     marketShockOrangePct: number            // fraction, one-day TWII shock overlay
     marketShockRedPct: number               // fraction, one-day TWII severe shock overlay
     marketShockBlackPct: number             // fraction, one-day TWII emergency halt
@@ -105,7 +105,7 @@ type KvOwnedPositionField = typeof KV_OWNED_POSITION_FIELDS[number]
 // de-risking on the outage policy below. An invalid one is reported for repair and blocked by its runtime check.
 export const KV_OWNED_PORTFOLIO_FIELDS = [
   'slotFloorCapByLevel', 'blackHaltsNewBuys', 'factorPacketPolicy', 'riskLevelThresholds', 'storedRiskV2',
-  'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation',
+  'regimeConfirmSessions', 'storedBlackRequiresFastConfirmation', 'drawdownHalt',
 ] as const
 type KvOwnedPortfolioField = typeof KV_OWNED_PORTFOLIO_FIELDS[number]
 
@@ -163,6 +163,7 @@ export const DEFAULT_RISK_CONFIG: RiskConfigDefaults = {
  */
 const OUTAGE_SCORING_PORTFOLIO: RiskConfig['portfolio'] = {
   ...DEFAULT_RISK_CONFIG.portfolio,
+    drawdownHalt: 0, // fail-closed sentinel during KV outage (invalid in (0,1), so P1 stays halted)
     slotFloorCapByLevel: { green: 0.75, yellow: 0.65, orange: 0.55, red: 0.45, black: 0 },
     blackHaltsNewBuys: true,
     factorPacketPolicy: {
@@ -328,6 +329,7 @@ const VALID_OWNED_PORTFOLIO_FIELD: Record<KvOwnedPortfolioField, (value: unknown
   regimeConfirmSessions: value => typeof value === 'number' && Number.isSafeInteger(value) && value >= 1
     && value <= REGIME_CONFIRMATION_LOOKBACK_SESSIONS,
   storedBlackRequiresFastConfirmation: value => typeof value === 'boolean',
+  drawdownHalt: value => typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1,
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

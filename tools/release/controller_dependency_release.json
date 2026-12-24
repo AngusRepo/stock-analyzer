@@ -1,98 +1,23 @@
 {
   "schema_version": "controller-dependency-release-v1",
-  "authorization": "wei-go-20261213-controller-deps-222",
+  "authorization": "wei-go-20261219-controller-psycopg3",
   "base": {
-    "requirements_sha256": "e54ee1ee98e68fad999b64e5706f7e5f3d93957623dc17e3450f9fa757b84e5c",
-    "constraints_sha256": "7ded75b16352dde31ea78b0a91cd2b1bbfce138962b9394a6493f21d6cfd0f6b"
-  },
-  "target": {
     "requirements_sha256": "6abe6a87ae8df5a80be3e5fde41f7f4a33f612cee612c6bc447b32f32c4dfc42",
     "constraints_sha256": "5f0b68e46154bf5d94d2f9313ddc8f0920d3990f179718169cb06c6410b7dcfd"
   },
+  "target": {
+    "requirements_sha256": "6f1e89cf0740952175a47afd63f950a0a15959cfe37a5b881ff2b6a3df99fc2a",
+    "constraints_sha256": "dadcf54d462d6c0e4de951fb5f90fe710260a73bf43c5bc3c458fad1b72f2680"
+  },
   "changes": {
-    "aiohttp": [
-      "3.13.5",
-      "3.14.4"
-    ],
-    "certifi": [
-      "2026.7.22",
-      "2026.10.18"
-    ],
-    "fastapi": [
-      "0.121.0",
-      "0.137.2"
-    ],
-    "langchain-core": [
-      "1.2.28",
-      "1.3.3"
-    ],
-    "langchain-protocol": [
+    "psycopg": [
       null,
-      "0.0.22"
+      "3.3.10"
     ],
-    "langgraph-checkpoint": [
-      "4.0.0",
-      "4.1.1"
-    ],
-    "langsmith": [
-      "0.7.31",
-      "0.8.18"
-    ],
-    "mako": [
-      "1.3.11",
-      "1.4.2"
-    ],
-    "starlette": [
-      "0.49.1",
-      "1.3.1"
-    ],
-    "typing-inspection": [
+    "psycopg-binary": [
       null,
-      "0.4.5"
+      "3.3.10"
     ]
   },
-  "advisories": [
-    "GHSA-24c4-3p7v-29cm",
-    "GHSA-28qf-cpwq-vmc2",
-    "GHSA-2fqr-mr3j-6wp8",
-    "GHSA-2g87-pp6c-29x5",
-    "GHSA-2h4p-vjrc-8xpq",
-    "GHSA-3644-q5cj-c5c7",
-    "GHSA-3rp8-rxj8-mvjw",
-    "GHSA-494j-54xm-rwp3",
-    "GHSA-4fvr-rgm6-gqmc",
-    "GHSA-4m7w-qmgq-4wj5",
-    "GHSA-5639-2j2p-m4mx",
-    "GHSA-5pv8-vvhc-h7jv",
-    "GHSA-5rmc-48h2-hvcm",
-    "GHSA-5wr8-gcqf-gqf3",
-    "GHSA-63hw-fmq6-xxg2",
-    "GHSA-6cjc-53gc-5rqm",
-    "GHSA-82w8-qh3p-5jfq",
-    "GHSA-86qp-5c8j-p5mr",
-    "GHSA-9x8q-7h8h-wcw9",
-    "GHSA-9xw5-w5jj-pvcg",
-    "GHSA-cq5v-8q36-5273",
-    "GHSA-f4xh-w4cj-qxq8",
-    "GHSA-f9xw-jh8m-3mwq",
-    "GHSA-fjqc-hq36-qh5p",
-    "GHSA-g3cq-j2xw-wf74",
-    "GHSA-gx76-c99x-2c96",
-    "GHSA-h4cc-hm5h-fmm9",
-    "GHSA-hg6j-4rv6-33pg",
-    "GHSA-hpj7-wq8m-9hgp",
-    "GHSA-jg22-mg44-37j8",
-    "GHSA-jm3w-gw2p-xjfj",
-    "GHSA-jp82-jpqv-5vv3",
-    "GHSA-m6qw-4cw2-hm4m",
-    "GHSA-mfx4-hv73-q22v",
-    "GHSA-mq44-7p77-q5h7",
-    "GHSA-pjwx-r37v-7724",
-    "GHSA-pqxq-w44r-73xw",
-    "GHSA-pw86-h8fm-j323",
-    "GHSA-wqp7-x3pw-xc5r",
-    "GHSA-x746-7m8f-x49c",
-    "GHSA-xcgm-r5h9-7989",
-    "GHSA-xgw8-8ccx-rmqh"
-  ]
+  "advisories": []
 }

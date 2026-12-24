@@ -112,6 +112,8 @@ type InspectOptions = {
   onPagePause?: (ms: number) => void
   // Tests only: deterministic clock for permanent-blocked re-probe TTL checks.
   nowMs?: number
+  // Set when env's learning DB is already wrapped in LearningReadPacer (avoids double pause/retry).
+  learningDbPaced?: boolean
 }
 
 function dateOnly(value: unknown, field: string): string {
@@ -221,12 +223,13 @@ async function loadCoverageRows(
   onPage?: (page: CanonicalHeadRow[], rows: CoverageRow[]) => Promise<void>,
   pagePause: CoveragePagePause = PAGE_PAUSE_MS,
   onPause?: (ms: number) => void,
+  learningDbPaced = false,
 ): Promise<CoverageRow[]> {
   const output: CoverageRow[] = []
   const pages = chunks(heads, HEAD_PAGE_SIZE)
   let previous: { durationMs: number; rowsRead: number | null } = { durationMs: 0, rowsRead: null }
   for (const [pageIndex, page] of pages.entries()) {
-    if (pageIndex > 0) {
+    if (pageIndex > 0 && !learningDbPaced) {
       const pauseMs = pagePause === 'adaptive' ? adaptiveCoveragePagePauseMs(previous) : pagePause
       onPause?.(pauseMs)
       await sleep(pauseMs)
@@ -234,7 +237,7 @@ async function loadCoverageRows(
     const pageStartedAt = Date.now()
     const targetRows = page.map(() => '(?, ?)').join(', ')
     const binds = page.flatMap((row) => [row.signal_date, row.run_id])
-    const result = await withOverloadRetry(() => db.prepare(`
+    const runPageQuery = () => db.prepare(`
       WITH target_heads(signal_date, producer_run_id) AS (
         VALUES ${targetRows}
       ),
@@ -346,7 +349,8 @@ async function loadCoverageRows(
       PRICE_HORIZON_PROJECTION_VERSION,
       CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
       CANONICAL_SELECTION_ADJUSTMENT_SOURCE,
-    ).all<CoverageRow>())
+    ).all<CoverageRow>()
+    const result = learningDbPaced ? await runPageQuery() : await withOverloadRetry(runPageQuery)
     const rowsRead = Number((result.meta as { rows_read?: unknown } | undefined)?.rows_read)
     previous = { durationMs: Date.now() - pageStartedAt, rowsRead: Number.isFinite(rowsRead) ? rowsRead : null }
     output.push(...(result.results ?? []))
@@ -636,7 +640,14 @@ export async function inspectMatureSelectionEvidenceGaps(
     }
   }
   const pagePause: CoveragePagePause = options.pagePauseMs ?? (fullRescan ? PAGE_PAUSE_MS : 'adaptive')
-  const loadedRows = await loadCoverageRows(learningDb, scanHeads, onPage, pagePause, options.onPagePause)
+  const loadedRows = await loadCoverageRows(
+    learningDb,
+    scanHeads,
+    onPage,
+    pagePause,
+    options.onPagePause,
+    options.learningDbPaced === true,
+  )
   const rowsByHead = new Map(
     loadedRows.map((row) => [headKey(row.signal_date, row.producer_run_id), row]),
   )

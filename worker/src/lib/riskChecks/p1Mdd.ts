@@ -3,8 +3,8 @@ import { paperAccountId } from '../paperExecutionScope'
  * p1Mdd.ts — Layer 1: 30d rolling drawdown gate (P1-9 MDD-based sizing)
  *
  * Extracted from paper.ts `checkCircuitBreakers()` L1 (2026-04-21, R1).
- * Phase 2 (Wei 10/28 NEW-H1e, Card #589): P1 drawdownHalt owner moved to
- * `trading:risk_config.portfolio.drawdownHalt` with fail-closed transition resolver.
+ * Phase 3 (Wei 10/28 NEW-H1e, Card #589, board#688): P1 drawdownHalt is solely owned by
+ * `trading:risk_config.portfolio.drawdownHalt`; legacy trading:config read is retired.
  */
 import type { RiskConfig } from '../riskConfig'
 import type { TradingConfig } from '../tradingConfig'
@@ -12,53 +12,33 @@ import type { CircuitBreakerState, LegacyLayerDeps, LegacyLayerResult } from '..
 import { failClosedRiskCheck } from './failClosed'
 
 export const RISK_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:risk_config.portfolio.drawdownHalt'
-export const TRADING_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:config.circuit.drawdownHalt'
 
 function isValidDrawdownFraction(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 && value < 1
 }
 
 export function resolveDrawdownHalt(
-  circuit: Partial<Pick<TradingConfig['circuit'], 'drawdownHalt' | 'drawdownScaleStart'>> | null | undefined,
+  circuit: (Partial<Pick<TradingConfig['circuit'], 'drawdownScaleStart'>> & { drawdownHalt?: unknown }) | null | undefined,
   portfolio: Partial<Pick<RiskConfig['portfolio'], 'drawdownHalt'>> | null | undefined,
-): { value: number; source: string } {
-  const r = portfolio?.drawdownHalt
-  const t = circuit?.drawdownHalt
-  const hasR = r !== undefined && r !== null
-  const hasT = t !== undefined && t !== null
+): { value: number; source: typeof RISK_CONFIG_DRAWDOWN_HALT_SOURCE } {
+  if (circuit && circuit.drawdownHalt !== undefined) {
+    throw new Error('p1_drawdown_halt_owner_conflict:trading_config_present')
+  }
 
-  let value: number
-  let source: string
-  if (hasR) {
-    if (!isValidDrawdownFraction(r)) {
-      throw new Error('p1_drawdown_halt_owner_invalid:risk_config')
-    }
-    if (hasT) {
-      if (!isValidDrawdownFraction(t)) {
-        throw new Error('p1_drawdown_halt_owner_invalid:trading_config')
-      }
-      if (t !== r) {
-        throw new Error(`p1_drawdown_halt_owner_conflict:risk=${r},trading=${t}`)
-      }
-    }
-    value = r
-    source = RISK_CONFIG_DRAWDOWN_HALT_SOURCE
-  } else if (hasT) {
-    if (!isValidDrawdownFraction(t)) {
-      throw new Error('p1_drawdown_halt_owner_invalid:trading_config')
-    }
-    value = t
-    source = TRADING_CONFIG_DRAWDOWN_HALT_SOURCE
-  } else {
+  const r = portfolio?.drawdownHalt
+  if (r === undefined || r === null) {
     throw new Error('p1_drawdown_halt_owner_missing')
+  }
+  if (!isValidDrawdownFraction(r)) {
+    throw new Error('p1_drawdown_halt_owner_invalid:risk_config')
   }
 
   const scaleStart = circuit?.drawdownScaleStart
-  if (scaleStart !== undefined && scaleStart !== null && (!Number.isFinite(scaleStart) || scaleStart >= value)) {
-    throw new Error(`p1_drawdown_bounds_invalid:drawdownScaleStart=${scaleStart},halt=${value}`)
+  if (scaleStart !== undefined && scaleStart !== null && (typeof scaleStart !== 'number' || !Number.isFinite(scaleStart) || scaleStart >= r)) {
+    throw new Error(`p1_drawdown_bounds_invalid:drawdownScaleStart=${scaleStart},halt=${r}`)
   }
 
-  return { value, source }
+  return { value: r, source: RISK_CONFIG_DRAWDOWN_HALT_SOURCE }
 }
 
 export async function checkP1Mdd(

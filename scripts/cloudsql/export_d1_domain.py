@@ -38,6 +38,9 @@ import re
 import subprocess
 import sys
 import time
+import http.client
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
@@ -55,6 +58,14 @@ DEFAULT_WRANGLER_CWD = REPO_ROOT / "worker"
 
 MAX_GENERAL_PAGE_SIZE = 5000
 MAX_WIDE_PAGE_SIZE = 1000
+# 12/19 Wei AQ「REST＋每頁 5,000 列」: REST transport has no wrangler stdout limit, so wide tables may use 5,000.
+REST_MAX_PAGE_SIZE = 5000
+# Fail closed if one REST page response exceeds this (protects memory on unexpectedly wide rows).
+REST_MAX_RESPONSE_BYTES = 64 * 1024 * 1024
+# wrangler refreshes OAuth only when now >= expiry (isRefreshNeeded), so within this margin we wait until the
+# token has actually expired (+2 s), then run `wrangler whoami` and require a fresh expiry (CR F1).
+REST_TOKEN_REFRESH_MARGIN_SEC = 30
+REST_TOKEN_POST_EXPIRY_WAIT_SEC = 2.0
 MIN_SLEEP_SECONDS = 0.5
 DEFAULT_WRANGLER_TIMEOUT_SEC = 90
 SUNDAY_PROOF_MAX_AGE_SEC = 1800  # 30 minutes (SPEC §Q1: 09:25 readback before 09:30 run)
@@ -91,7 +102,7 @@ BLOCKED_WEEKEND_WINDOWS: tuple[tuple[int, int, str], ...] = (
 
 # Explicit dates blocked (remember to append future monthly-retrain first weekends before each month!)
 BLOCKED_DATES: dict[str, str] = {
-    "2026-12-20": "Reserved Sunday window for backlog drain (#496)",
+    # 2026-12-20 原本保留給 #496 drain；Wei 12/19 AQ「0b 匯完再 resume」改成當天先跑 Stage 0b、匯完才 resume drain
     "2027-01-02": "SPEC §8: monthly strategy mining / monthly retrain freeze",
     "2027-01-03": "SPEC §8: monthly retrain freeze",
 }
@@ -130,6 +141,11 @@ OVERLOAD_TOKENS = (
     "sqlite_busy",
     "database is locked",
     "d1_error: internal",
+    "too many resources",
+    "code: 7429",
+    "code 7429",
+    "\"code\": 7429",
+    "\"code\":7429",
 )
 
 REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -265,8 +281,10 @@ def default_page_size_for_table(table_meta: dict[str, Any]) -> int:
     return MAX_WIDE_PAGE_SIZE if is_wide_json_table(table_meta) else MAX_GENERAL_PAGE_SIZE
 
 
-def validate_page_size(table_meta: dict[str, Any], page_size: int) -> int:
+def validate_page_size(table_meta: dict[str, Any], page_size: int, *, max_page_size: int | None = None) -> int:
     cap = MAX_WIDE_PAGE_SIZE if is_wide_json_table(table_meta) else MAX_GENERAL_PAGE_SIZE
+    if max_page_size is not None:
+        cap = max_page_size
     if page_size <= 0 or page_size > cap:
         raise ValueError(
             f"Invalid page_size={page_size} for table {table_meta.get('name')!r}: must be 1..{cap}"
@@ -339,9 +357,10 @@ def build_keyset_sql(
     last_pk: list[Any] | None = None,
     limit: int,
     for_explain: bool = False,
+    max_page_size: int | None = None,
 ) -> str:
     """Build indexed keyset SQL for either rowid tables (incl. rowid <= 0!) or WITHOUT ROWID tables."""
-    validate_page_size(table_meta, limit)
+    validate_page_size(table_meta, limit, max_page_size=max_page_size)
     tname = str(table_meta["name"])
     qtbl = _safe_ident(tname)
     cols_proj = build_explicit_select_columns(table_meta)
@@ -378,15 +397,15 @@ def build_keyset_sql(
     )
 
 
-def build_explain_sql(table_meta: dict[str, Any], limit: int) -> str:
+def build_explain_sql(table_meta: dict[str, Any], limit: int, *, max_page_size: int | None = None) -> str:
     return "EXPLAIN QUERY PLAN " + build_keyset_sql(
-        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=True
+        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=True, max_page_size=max_page_size
     )
 
 
-def build_first_page_explain_sql(table_meta: dict[str, Any], limit: int) -> str:
+def build_first_page_explain_sql(table_meta: dict[str, Any], limit: int, *, max_page_size: int | None = None) -> str:
     return "EXPLAIN QUERY PLAN " + build_keyset_sql(
-        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=False
+        table_meta, last_rowid=None, last_pk=None, limit=limit, for_explain=False, max_page_size=max_page_size
     )
 
 
@@ -660,6 +679,12 @@ def execute_wrangler_d1_sql(
     except json.JSONDecodeError as exc:
         raise ExportError(f"Failed to parse wrangler JSON output: {exc}") from exc
 
+    rows, rows_read = _parse_d1_result_payload(payload, source="wrangler")
+    return raw_out, rows, rows_read
+
+
+def _parse_d1_result_payload(payload: Any, *, source: str) -> tuple[list[dict[str, Any]], int]:
+    """Shared fail-closed parse of a D1 result envelope (wrangler list or REST `result` list)."""
     err_text = _extract_json_error_text(payload)
     if err_text:
         err_clean = sanitize_log_text(err_text)
@@ -669,7 +694,7 @@ def execute_wrangler_d1_sql(
 
     entries = payload if isinstance(payload, list) else [payload]
     if not entries or not isinstance(entries[0], dict):
-        raise ExportError("Unexpected empty wrangler JSON envelope")
+        raise ExportError(f"Unexpected empty {source} JSON envelope")
     entry = entries[0]
     if entry.get("success") is False:
         # F6: log ONLY non-row metadata keys, never str(entry) which could include results!
@@ -677,10 +702,168 @@ def execute_wrangler_d1_sql(
         raise ExportError(f"D1 query success=false (meta_keys={safe_keys})")
     rows = entry.get("results")
     if not isinstance(rows, list):
-        raise ExportError("Wrangler JSON missing 'results' list")
+        raise ExportError(f"{source} JSON missing 'results' list")
     meta = entry.get("meta") or {}
     rows_read = int(meta.get("rows_read") or len(rows))
-    return raw_out, rows, rows_read
+    return rows, rows_read
+
+
+def _wrangler_oauth_config_path() -> Path:
+    """Locate wrangler's OAuth config (macOS / XDG / legacy), same file `wrangler login` writes."""
+    candidates = []
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        candidates.append(Path(xdg) / ".wrangler" / "config" / "default.toml")
+    home = Path.home()
+    candidates += [
+        home / "Library" / "Preferences" / ".wrangler" / "config" / "default.toml",
+        home / ".config" / ".wrangler" / "config" / "default.toml",
+        home / ".wrangler" / "config" / "default.toml",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise ExportError("wrangler OAuth config not found; run `wrangler login` or set CLOUDFLARE_API_TOKEN")
+
+
+class RestD1Client:
+    """D1 HTTP API transport (12/19 #581): one HTTPS request per page, no node/wrangler process startup.
+
+    Auth: CLOUDFLARE_API_TOKEN if set; otherwise wrangler's OAuth token, refreshed via `wrangler whoami`
+    when it is within REST_TOKEN_REFRESH_MARGIN_SEC of expiry. The token is never logged or written.
+    Error policy matches wrangler transport: 0 retries; overload/5xx/timeout -> TimeoutOrOverloadError (exit 2).
+    """
+
+    def __init__(
+        self,
+        *,
+        db_name: str,
+        account_id: str,
+        wrangler_cwd: Path,
+        config_path: Path | None = None,
+        wrangler_bin: str = "npx",
+        timeout_sec: int = DEFAULT_WRANGLER_TIMEOUT_SEC,
+        opener: Callable[..., Any] | None = None,
+        clock: Callable[[], float] = time.time,
+        sleeper: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not re.fullmatch(r"[0-9a-f]{32}", account_id or ""):
+            raise ExportError("REST transport requires --account-id (32 hex chars) or CLOUDFLARE_ACCOUNT_ID")
+        self.account_id = account_id
+        self.wrangler_cwd = wrangler_cwd
+        self.wrangler_bin = wrangler_bin
+        self.timeout_sec = timeout_sec
+        self._opener = opener or urllib.request.urlopen
+        self._clock = clock
+        self._sleep = sleeper
+        self._env_token = os.environ.get("CLOUDFLARE_API_TOKEN") or None
+        self._token: str | None = None
+        self._token_exp: float | None = None
+        self.database_id = self._resolve_database_id(db_name, config_path or (wrangler_cwd / "wrangler.toml"))
+
+    @staticmethod
+    def _resolve_database_id(db_name: str, toml_path: Path) -> str:
+        import tomllib  # lazy: py>=3.11 only; keeps wrangler transport importable on py3.9 (CR F2)
+
+        cfg = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+        envs = [cfg] + [v for v in (cfg.get("env") or {}).values() if isinstance(v, dict)]
+        for scope in envs:
+            for b in scope.get("d1_databases") or []:
+                if b.get("database_name") == db_name and b.get("database_id"):
+                    return str(b["database_id"])
+        raise ExportError(f"database_id for {db_name!r} not found in {toml_path.name}")
+
+    def _load_oauth(self) -> None:
+        import tomllib  # lazy (CR F2)
+
+        cfg = tomllib.loads(_wrangler_oauth_config_path().read_text(encoding="utf-8"))
+        tok = cfg.get("oauth_token")
+        if not tok:
+            raise ExportError("wrangler OAuth token missing; run `wrangler login`")
+        self._token = str(tok)
+        exp = cfg.get("expiration_time")
+        if isinstance(exp, dt.datetime):
+            self._token_exp = exp.timestamp()
+        elif exp:
+            self._token_exp = dt.datetime.fromisoformat(str(exp).replace("Z", "+00:00")).timestamp()
+        else:
+            self._token_exp = None
+
+    def _refresh_via_wrangler(self) -> None:
+        cmd = ["npx", "wrangler", "whoami"] if self.wrangler_bin == "npx" else [self.wrangler_bin, "whoami"]
+        env = dict(os.environ)
+        env.setdefault("WRANGLER_SEND_METRICS", "false")
+        subprocess.run(cmd, cwd=str(self.wrangler_cwd), capture_output=True, text=True, timeout=120, env=env)
+
+    def token(self) -> str:
+        if self._env_token:
+            return self._env_token
+        if self._token is None:
+            self._load_oauth()
+        if self._token_exp is not None and self._token_exp - self._clock() < REST_TOKEN_REFRESH_MARGIN_SEC:
+            wait = self._token_exp - self._clock() + REST_TOKEN_POST_EXPIRY_WAIT_SEC
+            if wait > 0:
+                self._sleep(wait)
+            self._refresh_via_wrangler()
+            self._load_oauth()
+            if self._token_exp is not None and self._token_exp - self._clock() < REST_TOKEN_REFRESH_MARGIN_SEC:
+                raise ExportError("wrangler OAuth token still near expiry after refresh; run `wrangler login`")
+        assert self._token is not None
+        return self._token
+
+    def query(self, sql: str) -> tuple[str, list[dict[str, Any]], int]:
+        url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}"
+            f"/d1/database/{self.database_id}/query"
+        )
+        body = json.dumps({"sql": sql}).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"Authorization": "Bearer " + self.token(), "Content-Type": "application/json"},
+        )
+        secrets = tuple(x for x in (self._token, self._env_token, self.account_id, self.database_id) if x)
+        try:
+            with self._opener(req, timeout=self.timeout_sec) as resp:
+                raw = resp.read(REST_MAX_RESPONSE_BYTES + 1)
+                clen = None
+                try:
+                    hdr = resp.headers.get("Content-Length") if getattr(resp, "headers", None) is not None else None
+                    clen = int(hdr) if hdr is not None else None
+                except (TypeError, ValueError):
+                    clen = None
+        except urllib.error.HTTPError as exc:
+            try:
+                detail = sanitize_log_text(exc.read(4096).decode("utf-8", "replace"), secrets)
+            except Exception:  # body read itself failed (timeout/reset): classify by status only (CR F3a)
+                detail = ""
+            if exc.code >= 500 or exc.code == 429 or is_overload_error(detail):
+                raise TimeoutOrOverloadError(f"D1 REST HTTP {exc.code} overload/5xx (0 retries): {detail[:240]}") from exc
+            raise ExportError(f"D1 REST HTTP {exc.code}: {detail[:240]}") from exc
+        except (TimeoutError, OSError, http.client.HTTPException) as exc:  # CR F3b: IncompleteRead etc.
+            raise TimeoutOrOverloadError(
+                f"D1 REST transport timeout/network error (0 retries): {sanitize_log_text(str(exc), secrets)[:240]}"
+            ) from exc
+        if len(raw) > REST_MAX_RESPONSE_BYTES:
+            raise ExportError(f"D1 REST page response exceeds {REST_MAX_RESPONSE_BYTES} bytes; lower --page-size")
+        if clen is not None and len(raw) != clen:
+            raise TimeoutOrOverloadError(f"D1 REST response truncated ({len(raw)} of {clen} bytes, 0 retries)")
+        try:
+            text = raw.decode("utf-8")
+            envelope = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            # Truncated / garbled transport body -> treat as transport failure (exit 2 + cooldown), CR F3c.
+            raise TimeoutOrOverloadError(f"D1 REST body not valid JSON (transport, 0 retries): {type(exc).__name__}") from exc
+        if not isinstance(envelope, dict):
+            raise ExportError("Unexpected D1 REST envelope type")
+        if envelope.get("success") is False or envelope.get("errors"):
+            err_clean = sanitize_log_text(_extract_json_error_text(envelope), secrets)
+            if is_overload_error(err_clean):
+                raise TimeoutOrOverloadError(f"D1 overload in REST error field (0 retries): {err_clean[:240]}")
+            raise ExportError(f"D1 REST query returned error: {err_clean[:240]}")
+        rows, rows_read = _parse_d1_result_payload(envelope.get("result") or [], source="rest")
+        return text, rows, rows_read
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -796,8 +979,16 @@ def export_domain(
     query_fn: Callable[[str], tuple[str, list[dict[str, Any]], int]] | None = None,
     on_page_committed: Callable[[str, int], None] | None = None,
     force_resume_cooldown: bool = False,
+    transport: str = "wrangler",
+    account_id: str | None = None,
 ) -> dict[str, Any]:
     """Export all non-excluded tables for one domain with full E2/F1-F4/F6/F7 guardrails."""
+    if transport not in ("wrangler", "rest"):
+        raise ValueError(f"transport must be wrangler|rest, got {transport!r}")
+    if transport == "rest" and local_mode:
+        raise ValueError("REST transport is remote-only; use --transport wrangler with --local")
+    page_cap = REST_MAX_PAGE_SIZE if transport == "rest" else None
+    rest_client: RestD1Client | None = None
     validate_logical_schema_v2(logical_schema)
     domain = str(logical_schema["domain"])
     schema_sha = logical_schema_digest(logical_schema)
@@ -842,8 +1033,19 @@ def export_domain(
         effective_budget = max_rows_read_budget
 
     def _run_q(sql: str) -> tuple[str, list[dict[str, Any]], int]:
+        nonlocal rest_client
         if query_fn is not None:
             return query_fn(sql)
+        if transport == "rest":
+            if rest_client is None:
+                rest_client = RestD1Client(
+                    db_name=db_name,
+                    account_id=account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID", ""),
+                    wrangler_cwd=wrangler_cwd,
+                    config_path=config_path,
+                    wrangler_bin=wrangler_bin,
+                )
+            return rest_client.query(sql)
         return execute_wrangler_d1_sql(
             db_name,
             sql,
@@ -867,10 +1069,10 @@ def export_domain(
             for tmeta in tables:
                 tname = str(tmeta["name"])
                 psize = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
-                validate_page_size(tmeta, psize)
+                validate_page_size(tmeta, psize, max_page_size=page_cap)
 
                 # 1. EXPLAIN & verify keyset resume SQL
-                ex_sql = build_explain_sql(tmeta, psize)
+                ex_sql = build_explain_sql(tmeta, psize, max_page_size=page_cap)
                 _, ex_rows, ex_rr = _run_q(ex_sql)
                 dry_rows_read += ex_rr
                 ex_details = verify_explain_plan(tmeta, ex_rows)
@@ -880,7 +1082,7 @@ def export_domain(
                 )
 
                 # 2. EXPLAIN & verify actual first-page SQL (F3: bounded LIMIT scan, no TEMP B-TREE)
-                fp_ex_sql = build_first_page_explain_sql(tmeta, psize)
+                fp_ex_sql = build_first_page_explain_sql(tmeta, psize, max_page_size=page_cap)
                 _, fp_rows, fp_rr = _run_q(fp_ex_sql)
                 dry_rows_read += fp_rr
                 fp_details = verify_explain_plan(tmeta, fp_rows, allow_bounded_first_page_scan=True)
@@ -981,7 +1183,7 @@ def export_domain(
         for tmeta in tables:
             tname = str(tmeta["name"])
             psize = page_size_override if page_size_override is not None else default_page_size_for_table(tmeta)
-            validate_page_size(tmeta, psize)
+            validate_page_size(tmeta, psize, max_page_size=page_cap)
             tstate = state["tables"].setdefault(
                 tname,
                 {
@@ -1011,7 +1213,7 @@ def export_domain(
             )
 
             # Mandatory EXPLAIN verification (keyset + first page) before paging
-            ex_sql = build_explain_sql(tmeta, psize)
+            ex_sql = build_explain_sql(tmeta, psize, max_page_size=page_cap)
             try:
                 _, ex_rows, ex_rr = _run_q(ex_sql)
             except TimeoutOrOverloadError:
@@ -1022,8 +1224,13 @@ def export_domain(
             ex_details = verify_explain_plan(tmeta, ex_rows)
             _atomic_write_json(explain_dir / f"{tname}.explain.json", {"table": tname, "sql": ex_sql, "details": ex_details})
 
-            fp_ex_sql = build_first_page_explain_sql(tmeta, psize)
-            _, fp_rows, fp_rr = _run_q(fp_ex_sql)
+            fp_ex_sql = build_first_page_explain_sql(tmeta, psize, max_page_size=page_cap)
+            try:
+                _, fp_rows, fp_rr = _run_q(fp_ex_sql)
+            except TimeoutOrOverloadError:  # CR F4: stamp cooldown like every other remote call
+                state["last_overload_abort_utc"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+                _atomic_write_json(state_path, state)
+                raise
             total_rows_read += fp_rr
             fp_details = verify_explain_plan(tmeta, fp_rows, allow_bounded_first_page_scan=True)
             _atomic_write_json(
@@ -1051,9 +1258,9 @@ def export_domain(
                         raise WindowClosedError(f"Mid-export window closed: {reason}")
 
                 if tmeta["without_rowid"]:
-                    page_sql = build_keyset_sql(tmeta, last_pk=tstate["last_pk"], limit=psize)
+                    page_sql = build_keyset_sql(tmeta, last_pk=tstate["last_pk"], limit=psize, max_page_size=page_cap)
                 else:
-                    page_sql = build_keyset_sql(tmeta, last_rowid=tstate["last_rowid"], limit=psize)
+                    page_sql = build_keyset_sql(tmeta, last_rowid=tstate["last_rowid"], limit=psize, max_page_size=page_cap)
 
                 try:
                     _, rows, rows_read = _run_q(page_sql)
@@ -1151,6 +1358,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-rows-read-budget", type=int, default=None, help="Required for remote mode (exit 6 at >2x).")
     parser.add_argument("--tables", default=None, help="Optional comma-separated table subset.")
     parser.add_argument("--force-resume-cooldown", action="store_true")
+    parser.add_argument(
+        "--transport",
+        choices=("wrangler", "rest"),
+        default="wrangler",
+        help="D1 call path: wrangler subprocess (default) or D1 HTTP API (remote only; pages up to 5,000 rows).",
+    )
+    parser.add_argument("--account-id", default=None, help="Cloudflare account id for --transport rest.")
     args = parser.parse_args(argv)
 
     logical_schema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
@@ -1180,6 +1394,8 @@ def main(argv: list[str] | None = None) -> int:
             max_rows_read_budget=args.max_rows_read_budget,
             selected_tables=selected,
             force_resume_cooldown=args.force_resume_cooldown,
+            transport=args.transport,
+            account_id=args.account_id,
         )
     except ExportError as exc:
         sys.stderr.write(f"EXPORT_STOP[rc={exc.exit_code}]: {sanitize_log_text(str(exc))}\n")

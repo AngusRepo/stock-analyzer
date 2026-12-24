@@ -19,7 +19,6 @@ RISK_CONFIG_KEY = 'trading:risk_config'
 CONTRACT_VERSION = 'position-risk-distribution-v1'
 CONTRACT_FIELD = 'positionRiskDistribution'
 RISK_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:risk_config.portfolio.drawdownHalt'
-TRADING_CONFIG_DRAWDOWN_HALT_SOURCE = 'trading:config.circuit.drawdownHalt'
 
 
 class PositionRiskConfigUnavailable(RuntimeError):
@@ -41,29 +40,19 @@ def _is_valid_drawdown_fraction(value: Any) -> bool:
 
 
 def resolve_drawdown_halt(circuit: Any, portfolio: Any) -> tuple[float, str]:
-    """Single controller resolver for P1 30d drawdown halt (matches Worker resolveDrawdownHalt)."""
+    """Single controller resolver for P1 30d drawdown halt (matches Worker resolveDrawdownHalt; board#688 Phase 3)."""
     c = circuit if isinstance(circuit, dict) else {}
     p = portfolio if isinstance(portfolio, dict) else {}
-    r = p.get('drawdownHalt')
-    t = c.get('drawdownHalt')
 
-    if r is not None:
-        if not _is_valid_drawdown_fraction(r):
-            raise ValueError('drawdown_halt_owner_invalid:risk_config')
-        r_val = float(r)
-        if t is not None:
-            if not _is_valid_drawdown_fraction(t):
-                raise ValueError('drawdown_halt_owner_invalid:trading_config')
-            t_val = float(t)
-            if t_val != r_val:
-                raise ValueError(f'drawdown_halt_owner_conflict:risk={r_val},trading={t_val}')
-        value, source = r_val, RISK_CONFIG_DRAWDOWN_HALT_SOURCE
-    elif t is not None:
-        if not _is_valid_drawdown_fraction(t):
-            raise ValueError('drawdown_halt_owner_invalid:trading_config')
-        value, source = float(t), TRADING_CONFIG_DRAWDOWN_HALT_SOURCE
-    else:
+    if 'drawdownHalt' in c:
+        raise ValueError('drawdown_halt_owner_conflict:trading_config_present')
+
+    r = p.get('drawdownHalt')
+    if r is None:
         raise ValueError('drawdown_halt_owner_missing')
+    if not _is_valid_drawdown_fraction(r):
+        raise ValueError('drawdown_halt_owner_invalid:risk_config')
+    value = float(r)
 
     scale_start = c.get('drawdownScaleStart')
     if scale_start is not None:
@@ -74,7 +63,7 @@ def resolve_drawdown_halt(circuit: Any, portfolio: Any) -> tuple[float, str]:
             or float(scale_start) >= value
         ):
             raise ValueError(f'drawdown_bounds_invalid:drawdownScaleStart={scale_start},halt={value}')
-    return value, source
+    return value, RISK_CONFIG_DRAWDOWN_HALT_SOURCE
 
 
 def formal_position_risk(risk_config: Any) -> dict[str, Any]:

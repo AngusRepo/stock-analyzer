@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -27,6 +28,10 @@ from scripts.r33_colab.runner.transport import (
     ColabUsageSnapshot,
     L4UnavailableError,
     SessionCleanupError,
+    TransportError,
+    UPLOAD_KEEPALIVE_INTERVAL_S,
+    UPLOAD_KEEPALIVE_SCRIPT_FILENAME,
+    UPLOAD_KEEPALIVE_TIMEOUT_S,
     ZeroCredentialViolationError,
     _redact_secrets,
     assert_zero_vm_credentials,
@@ -194,6 +199,139 @@ class TestTransportParsingAndGuards:
         assert [sz for _, _, sz in uploaded] == [100, 100, 50]
         assert not chunks_dir.exists()
 
+    def test_upload_chunked_sends_periodic_keepalive_at_configured_interval(self, tmp_path: Path) -> None:
+        big_file = tmp_path / "inputs.tar"
+        big_file.write_bytes(b"z" * 450)  # 5 chunks of 100/100/100/100/50 bytes
+        now = [1000.0]
+        events: list[tuple[str, Any]] = []
+
+        transport = ColabTransport(
+            upload_chunk_bytes=100,
+            monotonic_fn=lambda: now[0],
+        )
+        assert transport.upload_keepalive_interval_s == UPLOAD_KEEPALIVE_INTERVAL_S == 180.0
+        assert transport.upload_keepalive_timeout_s == UPLOAD_KEEPALIVE_TIMEOUT_S == 30.0
+
+        def fake_upload(session_name: str, local_path: Path, remote_path: str) -> None:
+            events.append(("upload", remote_path, now[0]))
+            # Simulate each chunk taking 100s on a slow region (>180s after 2 chunks).
+            now[0] += 100.0
+
+        def fake_exec(session_name: str, script_path: Path, *, timeout: float):
+            assert script_path.name == UPLOAD_KEEPALIVE_SCRIPT_FILENAME
+            assert "r33_upload_keepalive_ok" in script_path.read_text(encoding="utf-8")
+            assert timeout == UPLOAD_KEEPALIVE_TIMEOUT_S
+            events.append(("keepalive", session_name, now[0]))
+            now[0] += 1.0
+            return 0, False, "r33_upload_keepalive_ok\n", ""
+
+        transport.upload_file = fake_upload  # type: ignore[method-assign]
+        transport.exec_script = fake_exec  # type: ignore[method-assign]
+
+        chunks_dir = tmp_path / "chunks_ka"
+        parts = transport.upload_chunked("sv-ka", big_file, "/content", chunks_dir)
+        assert len(parts) == 5
+        assert not chunks_dir.exists()
+
+        # Chunk 0 (1000->1100), Chunk 1 (1100->1200) => elapsed 200 >= 180 -> ping #1 before Chunk 2
+        # Chunk 2 (1201->1301), Chunk 3 (1301->1401) => elapsed 200 >= 180 -> ping #2 before Chunk 4
+        # Chunk 4 (1402->1502) -> done (no trailing ping)
+        ka_events = [ev for ev in events if ev[0] == "keepalive"]
+        assert len(ka_events) == 2
+        assert events[0][0] == "upload" and events[0][1].endswith(".part000")
+        assert events[1][0] == "upload" and events[1][1].endswith(".part001")
+        assert events[2][0] == "keepalive"
+        assert events[3][0] == "upload" and events[3][1].endswith(".part002")
+        assert events[4][0] == "upload" and events[4][1].endswith(".part003")
+        assert events[5][0] == "keepalive"
+        assert events[6][0] == "upload" and events[6][1].endswith(".part004")
+
+        # Per-call custom interval override (10s) fires before every subsequent chunk when chunks take 10s
+        events.clear()
+        now[0] = 0.0
+
+        def fake_upload_10s(session_name: str, local_path: Path, remote_path: str) -> None:
+            events.append(("upload", remote_path, now[0]))
+            now[0] += 10.0
+
+        transport.upload_file = fake_upload_10s  # type: ignore[method-assign]
+        parts_fast = transport.upload_chunked(
+            "sv-ka", big_file, "/content", tmp_path / "chunks_ka_10s", keepalive_interval_s=10.0
+        )
+        assert len(parts_fast) == 5
+        assert len([ev for ev in events if ev[0] == "keepalive"]) == 4
+
+    def test_upload_chunked_keepalive_single_chunk_disabled_and_error_handling(self, tmp_path: Path) -> None:
+        # 1. Single-chunk upload never triggers keepalive
+        small_file = tmp_path / "small.tar"
+        small_file.write_bytes(b"a" * 50)
+        now = [0.0]
+        exec_calls: list[str] = []
+        uploaded: list[str] = []
+        transport = ColabTransport(
+            upload_chunk_bytes=100,
+            upload_keepalive_interval_s=10.0,
+            monotonic_fn=lambda: now[0],
+        )
+
+        def fake_upload_ok(session_name: str, local_path: Path, remote_path: str) -> None:
+            uploaded.append(remote_path)
+            now[0] += 250.0
+
+        def fake_exec_fail(session_name: str, script_path: Path, *, timeout: float):
+            exec_calls.append(script_path.name)
+            raise TransportError("transient keepalive hiccup")
+
+        transport.upload_file = fake_upload_ok  # type: ignore[method-assign]
+        transport.exec_script = fake_exec_fail  # type: ignore[method-assign]
+
+        assert transport.upload_chunked("sv-1", small_file, "/content", tmp_path / "c1") == []
+        assert uploaded == ["/content/small.tar"]
+        assert exec_calls == []
+
+        # 2. Multi-chunk upload with keepalive disabled (keepalive_interval_s=0) never calls exec_script
+        big_file = tmp_path / "big.tar"
+        big_file.write_bytes(b"b" * 250)
+        uploaded.clear()
+        parts_disabled = transport.upload_chunked(
+            "sv-1", big_file, "/content", tmp_path / "c2", keepalive_interval_s=0.0
+        )
+        assert len(parts_disabled) == 3
+        assert exec_calls == []
+
+        # 3. Transient keepalive failure does NOT abort a healthy multi-chunk upload
+        uploaded.clear()
+        chunks_dir_3 = tmp_path / "c3"
+        parts_ok = transport.upload_chunked("sv-1", big_file, "/content", chunks_dir_3)
+        assert len(parts_ok) == 3
+        assert len(exec_calls) == 2
+        assert not chunks_dir_3.exists()
+
+        # 4. Chunk upload_file error STILL propagates and cleans up chunks_dir
+        chunks_dir_4 = tmp_path / "c4"
+        call_num = [0]
+
+        def fake_upload_fail_on_second(session_name: str, local_path: Path, remote_path: str) -> None:
+            call_num[0] += 1
+            now[0] += 250.0
+            if call_num[0] == 2:
+                raise TransportError("chunk upload failed")
+
+        transport.upload_file = fake_upload_fail_on_second  # type: ignore[method-assign]
+        with pytest.raises(TransportError, match="chunk upload failed"):
+            transport.upload_chunked("sv-1", big_file, "/content", chunks_dir_4)
+        assert not chunks_dir_4.exists()
+
+        # 5. Invalid keepalive interval / timeout fail closed
+        with pytest.raises(ValueError, match="invalid_upload_keepalive_interval_s"):
+            ColabTransport(upload_keepalive_interval_s=-1.0)
+        with pytest.raises(ValueError, match="invalid_upload_keepalive_interval_s"):
+            ColabTransport(upload_keepalive_interval_s=float("inf"))
+        with pytest.raises(ValueError, match="invalid_upload_keepalive_timeout_s"):
+            ColabTransport(upload_keepalive_timeout_s=0.0)
+        with pytest.raises(ValueError, match="invalid_upload_keepalive_interval_s"):
+            transport.upload_chunked("sv-1", small_file, "/content", tmp_path / "c5", keepalive_interval_s=-5.0)
+
 
 class TestHeartbeatWatchdog:
     """Verify ported r23 30s stdout heartbeat watchdog (180s start / 180s idle semantics)."""
@@ -346,10 +484,14 @@ class TestDualCuMeterAndRunJsonFreeze:
                 write_or_verify_run_json(tmp_path, drifted)
 
     def test_stage_override_cannot_exceed_spec_cap_and_monthly_pool_caps_enforced(self, tmp_path: Path) -> None:
-        # S2 / SPEC §9: override may tighten a stage cap, but NEVER exceed SPEC §5.4 cap.
+        # S2 / SPEC §9 / Card #915: override may tighten a stage cap, but NEVER exceed SPEC §5.4 cap.
         assert resolve_stage_cu_cap("monthly_oof", override_cap=80.0) == 80.0
+        assert resolve_stage_cu_cap("shadow_b", override_cap=150.0) == 150.0
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
-            resolve_stage_cu_cap("shadow_b", override_cap=101.0)
+            resolve_stage_cu_cap("shadow_b", override_cap=151.0)
+        assert resolve_stage_cu_cap("rerun_reserve", override_cap=97.0) == 97.0
+        with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
+            resolve_stage_cu_cap("rerun_reserve", override_cap=98.0)
         with pytest.raises(ValueError, match="stage_cu_cap_override_exceeds_spec_cap"):
             resolve_stage_cu_cap("monthly_oof", override_cap=151.0)
 

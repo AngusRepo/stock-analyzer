@@ -26,6 +26,36 @@
       "roles/run.builder"
     ]
   },
+  "cloudsql_iam_bindings": {
+    "instance": "stockvision-pg-formal",
+    "roles": [
+      "roles/cloudsql.client",
+      "roles/cloudsql.instanceUser"
+    ],
+    "condition": {
+      "title": "stockvision-pg-formal-only",
+      "description": "Limit Cloud SQL Stage 1 runtime SA access strictly to stockvision-pg-formal (SPEC §3.9, S-B/S-H)",
+      "expression": "resource.name == \"projects/gen-lang-client-0602998820/instances/stockvision-pg-formal\""
+    },
+    "service_accounts": [
+      "controller",
+      "pipeline"
+    ]
+  },
+  "forbidden_project_roles": {
+    "controller": [
+      "roles/cloudsql.admin",
+      "roles/cloudsql.editor",
+      "roles/editor",
+      "roles/owner"
+    ],
+    "pipeline": [
+      "roles/cloudsql.admin",
+      "roles/cloudsql.editor",
+      "roles/editor",
+      "roles/owner"
+    ]
+  },
   "custom_roles": {
     "stockvisionJobOverrideRunner": {
       "title": "StockVision Job Override Runner",
@@ -79,7 +109,8 @@
       "stockvision-modal-token-id",
       "stockvision-modal-token-secret",
       "stockvision-shioaji-proxy-service-token",
-      "stockvision-execution-gateway-service-token"
+      "stockvision-execution-gateway-service-token",
+      "stockvision-pg-mirror-hmac-key"
     ],
     "pipeline": [
       "finlab-api-key",
@@ -94,14 +125,16 @@
       "stockvision-modal-token-id",
       "stockvision-modal-token-secret",
       "stockvision-shioaji-proxy-service-token",
-      "stockvision-execution-gateway-service-token"
+      "stockvision-execution-gateway-service-token",
+      "stockvision-pg-mirror-hmac-key"
     ],
     "shioaji_proxy": [
       "stockvision-shioaji-api-key",
       "stockvision-shioaji-secret-key",
       "stockvision-shioaji-account-id",
       "stockvision-shioaji-person-id",
-      "stockvision-shioaji-proxy-service-token"
+      "stockvision-shioaji-proxy-service-token",
+      "stockvision-shioaji-proxy-health-read-token"
     ],
     "shioaji_research": [
       "stockvision-shioaji-api-key",

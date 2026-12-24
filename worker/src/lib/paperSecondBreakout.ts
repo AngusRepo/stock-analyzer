@@ -1,6 +1,7 @@
-import { assessAtrOnce, type AtrOnceEvidence } from './paperAtrOnce'
+import { assessAtrOnce, computeAtrMetrics, type AtrOnceEvidence } from './paperAtrOnce'
 import { assessSwingEntry, sessionFiveMinuteBlocks, SWING_POLICY_VERSION, type SwingEntryInput, type SwingEntryDecision } from './paperSwingPolicy'
 import { SWING_ENTRY_CONFIG_DEFAULTS } from './tradingConfig'
+import type { AtrPriorWarmup } from './atrPriorWarmup'
 
 export const SECOND_BREAKOUT_POLICY = 'atr5-sma-second-breakout-s-v2' as const
 export const SECOND_WAITING_DEADLINE_POLICY = 'second-waiting-deadline-fill-v1' as const
@@ -40,9 +41,9 @@ export function recoveryDeadlineInBounds(date: string, signalMs: number, submitU
 }
 
 /** Replay only completed bars. All structural qualification stays in the original OR15 evaluator. */
-export function assessSecondBreakout(input: SwingEntryInput, priorLastTR?: number): SecondBreakoutEvidence {
+export function assessSecondBreakout(input: SwingEntryInput, prior?: AtrPriorWarmup): SecondBreakoutEvidence {
   const atrMultiplier = input.entryConfig?.atrMultiplier ?? SWING_ENTRY_CONFIG_DEFAULTS.atrMultiplier
-  const first = assessAtrOnce(input, priorLastTR)
+  const first = assessAtrOnce(input, prior)
   const open = Date.parse(input.tradeDate+'T09:00:00+08:00')
   const end = Math.min(open+260*MIN, open+Math.floor((input.nowMs-open)/(5*MIN))*5*MIN)
   const result: SecondBreakoutEvidence = {...first, policy:SECOND_BREAKOUT_POLICY,
@@ -69,15 +70,9 @@ export function assessSecondBreakout(input: SwingEntryInput, priorLastTR?: numbe
     const priorBars=blocks.flatMap(b=>b.bars).filter(b=>b.startMs>=priorStart && b.startMs<priorEnd)
     if (!priorBars.length) return {...result,status:'unknown',reason:'swing_atr_first_signal_evidence_missing'}
     const priorHigh=Math.max(...priorBars.map(b=>b.high))
-    const closes:number[]=[],trs:number[]=[]
-    let previous=input.previousClose
-    if (priorLastTR!=null && Number.isFinite(priorLastTR) && priorLastTR>=0) trs.push(priorLastTR)
-    for(const block of blocks) {
-      trs.push(Math.max(block.high-block.low,Math.abs(block.high-previous),Math.abs(block.low-previous)))
-      closes.push(block.close);previous=block.close
-    }
-    if (closes.length<4 || trs.length<5) return {...result,status:'unknown',reason:'swing_atr_warmup_missing'}
-    const close=closes.at(-1)!,delta=close-closes.at(-4)!,atr5=trs.slice(-5).reduce((a,b)=>a+b,0)/5,threshold=atrMultiplier*atr5
+    const metrics=computeAtrMetrics(blocks, input.previousClose, atrMultiplier, prior)
+    if (!metrics.ok) return {...result,warmup:metrics.warmup,status:'unknown',reason:'swing_atr_warmup_missing'}
+    const {close, delta, atr5, threshold}=metrics
     const rWouldTrigger=secondMomentumPasses(delta,atr5,atrMultiplier),newHigh=close>priorHigh,sWouldTrigger=rWouldTrigger&&newHigh
     const signal={signalMs:ms,close,delta,atr5,threshold,priorHigh,newHigh,rWouldTrigger,sWouldTrigger,legacyWouldBuy:false}
     result.signals.push(signal)

@@ -98,6 +98,22 @@ class UniversalPrepRequest(BaseModel):
     # C28-02 P2 T1: daily inference prep also writes these PIT-lagged copies of the same batch,
     # each {"gcs_prefix", "pit_contract_version", "pit_contract_sha256"}. Empty = unchanged output.
     pit_variants: list[dict] = []
+    label_horizon_days: int | None = None
+
+
+SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS = 5
+
+
+def _resolve_supported_label_horizon(label_horizon_days: int | None) -> int:
+    if label_horizon_days is None:
+        return SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    if (
+        isinstance(label_horizon_days, bool)
+        or not isinstance(label_horizon_days, int)
+        or label_horizon_days != SUPPORTED_UNIVERSAL_LABEL_HORIZON_DAYS
+    ):
+        raise ValueError(f"universal_training_label_horizon_unsupported:{label_horizon_days}")
+    return label_horizon_days
 
 
 class UniversalTrainRequest(BaseModel):
@@ -420,6 +436,44 @@ def normalize_universal_lifecycle_request(
     return req.copy(update=update)
 
 
+def _serialize_tree_versioned_artifact(model_name: str, model) -> tuple[str, bytes, str, str]:
+    """Serialize a versioned tree artifact in zero-pickle format for R33 families.
+
+    Returns ``(ext, raw_bytes, content_type, sha_payload_key)``:
+    - LightGBM (and its challengers): native text ``.txt`` via ``model_to_string(num_iteration=-1)``.
+    - ExtraTrees (and its challengers): zero-pickle ``.npz`` via ``save_extratrees_npz``.
+    - XGBoost / non-R33 fallback: legacy ``.joblib``.
+    """
+    from .alpha_model_roster import R33_CHALLENGER_BASE
+
+    base_family = (
+        R33_CHALLENGER_BASE[model_name][0]
+        if model_name in R33_CHALLENGER_BASE
+        else model_name
+    )
+    if base_family == "LightGBM":
+        booster = getattr(model, "booster_", None) or model
+        if not hasattr(booster, "model_to_string"):
+            raise ValueError(f"lightgbm_booster_missing_model_to_string:{model_name}")
+        model_text = str(booster.model_to_string(num_iteration=-1))
+        raw_bytes = model_text.encode("utf-8")
+        first_line = model_text.splitlines()[0] if model_text else ""
+        if b"\x00" in raw_bytes or "tree" not in first_line:
+            raise ValueError(f"lightgbm_text_serialization_invalid:{model_name}")
+        return "txt", raw_bytes, "text/plain; charset=utf-8", "artifact_sha256"
+    if base_family == "ExtraTrees":
+        from .extratrees_npz import save_extratrees_npz
+
+        raw_bytes = save_extratrees_npz(model)
+        return "npz", raw_bytes, "application/octet-stream", "artifact_sha256"
+
+    import joblib
+
+    buf = io.BytesIO()
+    joblib.dump(model, buf)
+    return "joblib", buf.getvalue(), "application/octet-stream", "joblib_sha256"
+
+
 def _save_universal_versioned_model(
     *,
     bucket,
@@ -433,26 +487,25 @@ def _save_universal_versioned_model(
     artifact_root: str = "universal",
 ) -> dict:
     """Save an immutable versioned model for candidate or OOF shadow use."""
-    import joblib
-
     folder = model_name.lower().replace("-", "_")
     root = artifact_root.strip().strip("/")
     if not root:
         raise ValueError("versioned_model_artifact_root_required")
-    model_path = f"{root}/{folder}/{version}.joblib"
+    ext, raw_bytes, content_type, sha_key = _serialize_tree_versioned_artifact(model_name, model)
+    model_path = f"{root}/{folder}/{version}.{ext}"
     meta_path = f"{root}/{folder}/metadata_{version}.json"
 
-    buf = io.BytesIO()
-    joblib.dump(model, buf)
+    buf = io.BytesIO(raw_bytes)
     buf.seek(0)
-    bucket.blob(model_path).upload_from_file(buf, content_type="application/octet-stream")
+    bucket.blob(model_path).upload_from_file(buf, content_type=content_type)
 
-    artifact_sha = "sha256:" + hashlib.sha256(buf.getvalue()).hexdigest()
+    artifact_sha = "sha256:" + hashlib.sha256(raw_bytes).hexdigest()
     extra = dict(extra_metadata or {})
     extra.update({
         "stock_id": 0,
         "model_pool_version": version,
     })
+    extra.setdefault("artifact_path", model_path)
     training_run_id = str(
         extra.get("training_run_id")
         or extra.get("run_id")
@@ -464,7 +517,7 @@ def _save_universal_versioned_model(
         feature_medians=feature_medians or {},
         sample_count=sample_count,
         training_run_id=training_run_id,
-        artifact_payload={"joblib_sha256": artifact_sha},
+        artifact_payload={sha_key: artifact_sha},
         gcs_prefix="universal",
         extra_metadata=extra,
     )
@@ -751,6 +804,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
     from services.price_history_contract import MIN_PRICE_ROWS
 
     t0 = time.time()
+    label_horizon = _resolve_supported_label_horizon(req.label_horizon_days)
     pit_contract_sha256 = None
     pit_lags: dict[str, int] = {}
     if req.pit_contract_sha256 is not None and req.pit_contract_version is None:
@@ -818,7 +872,7 @@ def prep_universal_batch(req: UniversalPrepRequest) -> dict:
                 pl.lit(symbol).alias("_symbol"),
                 market_expr.alias("_market"),
                 (pl.col("sector").cast(pl.String).fill_null("unknown") if "sector" in df.columns else pl.lit("unknown")).alias("_sector"),
-                pl.col("_date").shift(-5).alias("_label_known_date"),
+                pl.col("_date").shift(-label_horizon).alias("_label_known_date"),
             )
             if req.retain_unlabeled_features and market in ("TW", "TWO", "TWSE", "OTC"):
                 from .feature_data_quality import require_technical_source_observations

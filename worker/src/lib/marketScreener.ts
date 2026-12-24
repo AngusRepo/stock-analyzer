@@ -58,6 +58,8 @@ import { assertTradingRestrictionPromotionAuthority, loadTradingRestrictionBucke
 import { isEtfPatternSymbol } from './boardTradability'
 import { buildPartialScreenerScoreV2, readScoreV2Snapshot, type ScoreV2StorageRow } from './scoreV2Taxonomy'
 import { readExternalEvidenceRiskSnapshot } from './newsThemeRiskOverlay'
+import { compareFiniteDesc } from './finiteDescCompare'
+import { spearmanRankCorrelation } from './strategyEvidenceMetrics'
 import { buildPriceActionStructure } from './priceActionStructure'
 import { FINLAB_PORTFOLIO_INTELLIGENCE_VERSION, buildStrategySimilarityEvidencePayload, type StrategySimilarityEvidencePayload } from './multiStrategyPleRouter'
 import { coerceModalStrategySimilarityGraphEvidence, modalStrategySimilarityBlockedReason, type StrategySimilarityGraphEvidence } from './strategyPortfolioMetrics'
@@ -176,6 +178,13 @@ function today(): string {
   // 用台北時間（UTC+8），確保收盤後取到當天資料
   const tw = new Date(Date.now() + 8 * 3600_000)
   return tw.toISOString().slice(0, 10)
+}
+
+export function compareScreenerCandidateScoreDesc(
+  a: { score: number; symbol: string },
+  b: { score: number; symbol: string },
+): number {
+  return compareFiniteDesc(a.score, b.score, a.symbol, b.symbol)
 }
 
 function resolveScreenerRunDate(runDate?: string | null): string {
@@ -4115,7 +4124,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
 
   // Step 2 debug: top 30 scored
   debugLog.push(`[Step 2] 多因子評分完成: ${scored.length} 檔 | 大盤 5d return=${(marketReturn5d * 100).toFixed(2)}%`)
-  const scoredSorted = [...scored].sort((a, b) => b.score - a.score)
+  const scoredSorted = [...scored].sort(compareScreenerCandidateScoreDesc)
   const featureEnrichedUniverse = dedupeScreenerCandidatesBySymbol(scored)
   debugLog.push(`[Step 2] Top 15 (base_score):`)
   for (const c of scoredSorted.slice(0, 15)) {
@@ -4868,13 +4877,13 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
   // Step 4 debug
   debugLog.push(`[Step 4] 情緒面加分完成 | PTT hot concepts: ${[...hotConcepts].join(', ')}`)
   debugLog.push(`[Step 4] Theme evidence now includes PTT/news/Anue plus runtime theme_signals when available`)
-  const afterSentiment = [...scored].sort((a, b) => b.score - a.score)
+  const afterSentiment = [...scored].sort(compareScreenerCandidateScoreDesc)
   debugLog.push(`[Step 4] Top 10 (with sentiment):`)
   for (const c of afterSentiment.slice(0, 10)) {
     debugLog.push(`  ${c.symbol} ${c.name} ${c.industry} | total=${c.score.toFixed(1)} | ${c.reason}`)
   }
 
-  scored.sort((a, b) => b.score - a.score)
+  scored.sort(compareScreenerCandidateScoreDesc)
 
   // ── P2-10: 外資淨買超天數佔比（大盤層級 risk overlay）──
   // P3-11: ATR V 轉指標
@@ -5144,7 +5153,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
       applyScreenerScoreCalibration(emergingScored, screenerPolicy.scoreCalibration)
       emergingResearchCandidates.push(...dedupeScreenerCandidatesBySymbol(
         annotateCandidatesWithStrategySpecs(
-          emergingScored.sort((a, b) => b.score - a.score).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
+          emergingScored.sort(compareScreenerCandidateScoreDesc).slice(0, emergingMaxCandidates) as ScreenerCandidate[],
           runtimeStrategySpecs,
           {
             evidenceMode: monthlyRevenue.evidenceMode,
@@ -5716,6 +5725,10 @@ function zScore(values: number[]): number[] {
   return values.map(v => Math.max(-3, Math.min(3, (v - mean) / std)))
 }
 
+export function spearmanCorr(x: number[], y: number[], minPairs = 3): number | null {
+  return spearmanRankCorrelation(x, y, minPairs)
+}
+
 /**
  * P2-7: 因子 IC 計算 — 各因子與未來 N 日報酬的 Spearman rank correlation
  * 用於驗證 Score V2 五構面與 finalScore 的預測力
@@ -5745,22 +5758,6 @@ export async function calcFactorIC(env: Bindings): Promise<{
   for (const r of (priceRows ?? [])) {
     if (!priceMap.has(r.symbol)) priceMap.set(r.symbol, new Map())
     priceMap.get(r.symbol)!.set(r.date, r.close)
-  }
-
-  // Spearman rank correlation
-  function spearmanCorr(x: number[], y: number[]): number {
-    const n = x.length
-    if (n < 5) return 0
-    const rankX = rankArray(x), rankY = rankArray(y)
-    let sumD2 = 0
-    for (let i = 0; i < n; i++) sumD2 += (rankX[i] - rankY[i]) ** 2
-    return 1 - (6 * sumD2) / (n * (n * n - 1))
-  }
-  function rankArray(arr: number[]): number[] {
-    const sorted = arr.map((v, i) => ({ v, i })).sort((a, b) => a.v - b.v)
-    const ranks = new Array(arr.length)
-    sorted.forEach((s, rank) => { ranks[s.i] = rank + 1 })
-    return ranks
   }
 
   // 計算 Score V2 taxonomy 因子的 IC
@@ -5821,7 +5818,8 @@ export async function calcFactorIC(env: Bindings): Promise<{
         }
 
         if (factorValues.length >= 5) {
-          ic[horizon].push(spearmanCorr(factorValues, futureReturns))
+          const corr = spearmanCorr(factorValues, futureReturns, 5)
+          if (corr != null) ic[horizon].push(corr)
         }
       }
     }

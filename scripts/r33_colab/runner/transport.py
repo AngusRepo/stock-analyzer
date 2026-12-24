@@ -33,6 +33,9 @@ import time
 from typing import Any, Callable, Iterable, Mapping
 
 UPLOAD_CHUNK_BYTES = 32 * 1024 * 1024  # 32 MiB raw (~44.7 MB base64, < 100 MB proxy cap)
+UPLOAD_KEEPALIVE_INTERVAL_S = 180.0  # Periodic kernel ping during multi-chunk upload to prevent >20m idle recycle
+UPLOAD_KEEPALIVE_TIMEOUT_S = 30.0
+UPLOAD_KEEPALIVE_SCRIPT_FILENAME = "_upload_keepalive.py"
 FOLD_HEARTBEAT_INTERVAL_S = 30.0
 FOLD_START_DEADLINE_S = 180.0
 FOLD_EXEC_IDLE_TIMEOUT_S = 180
@@ -579,6 +582,8 @@ class ColabTransport:
     colab_bin: str = "colab"
     cli_timeout_s: float = 600.0
     upload_chunk_bytes: int = UPLOAD_CHUNK_BYTES
+    upload_keepalive_interval_s: float | None = UPLOAD_KEEPALIVE_INTERVAL_S
+    upload_keepalive_timeout_s: float = UPLOAD_KEEPALIVE_TIMEOUT_S
     fold_start_deadline_s: float = FOLD_START_DEADLINE_S
     fold_idle_timeout_s: float = float(FOLD_EXEC_IDLE_TIMEOUT_S)
     extra_secrets_to_redact: tuple[str, ...] = ()
@@ -587,6 +592,16 @@ class ColabTransport:
     def __post_init__(self) -> None:
         if self.upload_chunk_bytes <= 0:
             raise ValueError(f"invalid_upload_chunk_bytes:{self.upload_chunk_bytes}")
+        if self.upload_keepalive_interval_s is not None:
+            ka_interval = float(self.upload_keepalive_interval_s)
+            if ka_interval < 0.0 or not math.isfinite(ka_interval):
+                raise ValueError(
+                    f"invalid_upload_keepalive_interval_s:{self.upload_keepalive_interval_s!r}"
+                )
+        if self.upload_keepalive_timeout_s <= 0.0 or not math.isfinite(float(self.upload_keepalive_timeout_s)):
+            raise ValueError(
+                f"invalid_upload_keepalive_timeout_s:{self.upload_keepalive_timeout_s!r}"
+            )
         if self.cli_timeout_s <= 0.0 or not math.isfinite(float(self.cli_timeout_s)):
             raise ValueError(f"invalid_cli_timeout_s:{self.cli_timeout_s!r}")
         if self.fold_start_deadline_s <= 0.0 or not math.isfinite(float(self.fold_start_deadline_s)):
@@ -744,6 +759,19 @@ class ColabTransport:
     def upload_file(self, session_name: str, local_path: Path, remote_path: str) -> None:
         self._cli_ok("upload", ["upload", "-s", session_name, str(local_path), remote_path])
 
+    def _send_upload_keepalive(self, session_name: str, ping_script: Path) -> bool:
+        """Best-effort Jupyter kernel ping during long chunked uploads to prevent idle disconnects."""
+        ping_script.write_text('print("r33_upload_keepalive_ok", flush=True)\n', encoding="utf-8")
+        try:
+            rc, timed_out, _out, _err = self.exec_script(
+                session_name,
+                ping_script,
+                timeout=min(float(self.upload_keepalive_timeout_s), float(self.cli_timeout_s)),
+            )
+            return (not timed_out) and rc == 0
+        except Exception:
+            return False
+
     def upload_chunked(
         self,
         session_name: str,
@@ -752,20 +780,46 @@ class ColabTransport:
         chunks_dir: Path,
         *,
         chunk_bytes: int | None = None,
+        keepalive_interval_s: float | None = None,
     ) -> list[str]:
         """Upload tar_path directly if <= chunk_bytes, else split into chunks and return remote part paths.
+
+        During multi-chunk uploads, sends a periodic lightweight kernel keepalive ping
+        (default every `UPLOAD_KEEPALIVE_INTERVAL_S = 180s`, configurable via
+        `keepalive_interval_s` or `self.upload_keepalive_interval_s`; `0` or `None` disables)
+        to prevent Colab idle disconnects on slow-region transfers (>20m).
 
         Ported from `colab-mining/repo/orchestrator/session.py:ColabRunner._upload_tar`.
         """
         limit = self.upload_chunk_bytes if chunk_bytes is None else int(chunk_bytes)
+        eff_keepalive_s: float | None = (
+            self.upload_keepalive_interval_s
+            if keepalive_interval_s is None
+            else float(keepalive_interval_s)
+        )
+        if eff_keepalive_s is not None:
+            eff_keepalive_s = float(eff_keepalive_s)
+            if eff_keepalive_s < 0.0 or not math.isfinite(eff_keepalive_s):
+                raise ValueError(f"invalid_upload_keepalive_interval_s:{eff_keepalive_s!r}")
+
         parts = _split_file_chunks(tar_path, chunks_dir, limit)
         remote_base = remote_dir.rstrip("/")
         if not parts:
             self.upload_file(session_name, tar_path, f"{remote_base}/{tar_path.name}")
             return []
+        last_keepalive_mono = self.monotonic_fn()
+        ping_script = chunks_dir / UPLOAD_KEEPALIVE_SCRIPT_FILENAME
         remote_parts: list[str] = []
         try:
-            for part in parts:
+            for idx, part in enumerate(parts):
+                if (
+                    idx > 0
+                    and eff_keepalive_s is not None
+                    and eff_keepalive_s > 0.0
+                    and (self.monotonic_fn() - last_keepalive_mono) >= eff_keepalive_s
+                ):
+                    self._send_upload_keepalive(session_name, ping_script)
+                    last_keepalive_mono = self.monotonic_fn()
                 rpath = f"{remote_base}/{part.name}"
                 self.upload_file(session_name, part, rpath)
                 remote_parts.append(rpath)

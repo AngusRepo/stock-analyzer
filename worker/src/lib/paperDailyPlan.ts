@@ -2,6 +2,7 @@ import { paperExecutionNow } from './paperExecutionScope'
 import { premarketPublicationCutoff } from './premarketPublicationWindow'
 /** A sealed daily execution view; never forges the original optimizer proof. */
 import { validateL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { decodeExcludedPairs } from './l4ExcludedPairs'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 
 export interface PlanBackfillTransfer {
@@ -100,8 +101,8 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
       const active = group.symbols.filter((s) => (review.weights[s] ?? 0) > WEIGHT_SUPPORT).length
       if (active > group.effective_count) throw new Error('daily_plan_backfill_constraint_violation')
     }
-    for (const pair of c.excluded_pairs ?? []) {
-      if (pair.length === 2 && (review.weights[pair[0]] ?? 0) > WEIGHT_SUPPORT && (review.weights[pair[1]] ?? 0) > WEIGHT_SUPPORT)
+    for (const pair of decodeExcludedPairs(c, Object.keys(plan.targets))) {
+      if ((review.weights[pair[0]] ?? 0) > WEIGHT_SUPPORT && (review.weights[pair[1]] ?? 0) > WEIGHT_SUPPORT)
         throw new Error('daily_plan_backfill_constraint_violation')
     }
   }
@@ -205,6 +206,15 @@ export function selectL4InPlanBackfills(input: {
   if (backups.length === 0) return []
 
   const c = plan.constraints
+  const excludedPairNeighbors = new Map<string, Set<string>>()
+  for (const [a, b] of decodeExcludedPairs(c, Object.keys(plan.targets))) {
+    let sa = excludedPairNeighbors.get(a)
+    if (!sa) { sa = new Set<string>(); excludedPairNeighbors.set(a, sa) }
+    sa.add(b)
+    let sb = excludedPairNeighbors.get(b)
+    if (!sb) { sb = new Set<string>(); excludedPairNeighbors.set(b, sb) }
+    sb.add(a)
+  }
   const lockedExposure = Object.values(plan.targets).reduce((acc, t) => acc + (t.locked ? t.current_weight : 0), 0)
   const maxAllowedPositions = Math.min(c.max_positions ?? Infinity, input.maxPositions ?? Infinity)
   const usedBackups = new Set<string>()
@@ -240,11 +250,16 @@ export function selectL4InPlanBackfills(input: {
       )
       if (membershipGroupFail) continue
 
-      const excludedPairFail = (c.excluded_pairs ?? []).some((pair) => {
-        if (pair.length !== 2 || !pair.includes(cand)) return false
-        const other = pair[0] === cand ? pair[1] : pair[0]
-        return (candidateWeights[other] ?? 0) > WEIGHT_SUPPORT || held.has(other)
-      })
+      const neighbors = excludedPairNeighbors.get(cand)
+      let excludedPairFail = false
+      if (neighbors) {
+        for (const other of neighbors) {
+          if ((candidateWeights[other] ?? 0) > WEIGHT_SUPPORT || held.has(other)) {
+            excludedPairFail = true
+            break
+          }
+        }
+      }
       if (excludedPairFail) continue
 
       workingWeights[donor] = 0

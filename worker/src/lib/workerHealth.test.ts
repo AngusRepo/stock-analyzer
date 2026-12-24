@@ -33,13 +33,14 @@ test('board#736 /api/health flag is the needsRepair of the /api/admin/risk-confi
   const invalid = complete(); invalid.portfolio.regimeConfirmSessions = 99; cases.push(['invalid regimeConfirmSessions', invalid])
   const badPacket = complete(); badPacket.portfolio.factorPacketPolicy = {}; cases.push(['invalid factorPacketPolicy', badPacket])
   const badCap = complete(); badCap.position.maxSingleNamePct = 'x'; cases.push(['invalid maxSingleNamePct', badCap])
-  // drawdownHalt is not a repair reason today; the flag follows the plan either way.
-  const nonOwned = complete(); delete nonOwned.portfolio.drawdownHalt; cases.push(['drawdownHalt absent', nonOwned])
+  // board#688 S3: portfolio.drawdownHalt is now a KV-owned required field; absent or invalid triggers needsRepair=true.
+  const missingHalt = complete(); delete missingHalt.portfolio.drawdownHalt; cases.push(['missing drawdownHalt', missingHalt])
+  const badHalt = complete(); badHalt.portfolio.drawdownHalt = 0; cases.push(['invalid drawdownHalt', badHalt])
   for (const [name, value] of cases) {
     const plan = await buildRiskConfigRepairPlan(kvOf(value))
     const health = await buildWorkerHealthResponse({ KV: kvOf(value) })
     assert.equal(health.riskConfigNeedsRepair, plan.needsRepair, name)
-    if (name.startsWith('invalid') || ['null', 'string', 'array'].includes(name)) assert.equal(plan.needsRepair, true, name)
+    if (name.startsWith('invalid') || name.startsWith('missing') || ['null', 'string', 'array'].includes(name)) assert.equal(plan.needsRepair, true, name)
   }
   const source = readFileSync(new URL('./workerHealth.ts', import.meta.url), 'utf8')
   assert.match(source, /await riskConfigNeedsRepair\(env\.KV\)/)

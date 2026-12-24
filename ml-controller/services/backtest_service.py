@@ -40,6 +40,7 @@ from services.research_data_access import (
 )
 from services.snapshot_parquet import read_snapshot_component
 from services.d1_domain_client import D1DataDomain, database_id_for_domain
+from services.trading_fee_rates import resolve_trading_fee_rates, validate_fee_rate
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,6 @@ TRAIL_MULT_8PCT = 2.0
 MAX_OPEN_TRADES = 5
 STAKE_AMOUNT = 200_000
 BACKTEST_D1_READ_CHUNK_SIZE = max(10, min(int(os.environ.get("BACKTEST_D1_READ_CHUNK_SIZE", "80")), 200))
-TW_BUY_FEE = 0.001425       # 買入手續費 0.1425%
-TW_SELL_FEE = 0.004425       # 賣出手續費 0.1425% + 證交稅 0.3%
 
 
 # ── Data Classes ──────────────────────────────────────────────────────────────
@@ -110,12 +109,22 @@ class Position:
         """First lot price (for stop/TP threshold calculation)."""
         return self.lots[0].price if self.lots else 0.0
 
-    def sell_fifo(self, shares_to_sell: int, sell_date: str, sell_price: float,
-                  exit_reason: str) -> list[dict]:
+    def sell_fifo(
+        self,
+        shares_to_sell: int,
+        sell_date: str,
+        sell_price: float,
+        exit_reason: str,
+        *,
+        buy_fee: float,
+        sell_fee: float,
+    ) -> list[dict]:
         """
         Sell shares using FIFO matching. Returns list of completed trade dicts.
         Each lot consumed produces a separate trade record with true per-lot P&L.
         """
+        buy_fee = validate_fee_rate(buy_fee, "buy_fee")
+        sell_fee = validate_fee_rate(sell_fee, "sell_fee")
         trades = []
         remaining_to_sell = shares_to_sell
 
@@ -129,9 +138,9 @@ class Position:
             lot.remaining -= sold
             remaining_to_sell -= sold
 
-            # Per-lot P&L with real TW fees
-            buy_cost = lot.price * (1 + TW_BUY_FEE)
-            sell_net = sell_price * (1 - TW_SELL_FEE)
+            # Per-lot P&L using fees resolved from merged trading:config.fees
+            buy_cost = lot.price * (1 + buy_fee)
+            sell_net = sell_price * (1 - sell_fee)
             profit_ratio = (sell_net - buy_cost) / buy_cost
 
             trades.append({
@@ -489,11 +498,16 @@ def _date_diff(date1: str, date2: str) -> int:
 def _run_backtest_for_stock(
     prices: list[dict],
     signals: list[dict],
+    *,
+    buy_fee: float,
+    sell_fee: float,
 ) -> list[dict]:
     """
     Run backtest for a single stock with FIFO order matching.
     Returns list of completed trade dicts (one per lot consumed).
     """
+    buy_fee = validate_fee_rate(buy_fee, "buy_fee")
+    sell_fee = validate_fee_rate(sell_fee, "sell_fee")
     if len(prices) < 30:
         return []
 
@@ -565,7 +579,14 @@ def _run_backtest_for_stock(
                 shares_to_sell = max(1, int(position.total_shares * TP1_SELL_RATIO))
                 reason = f"TP1 @ {close:.1f} (+{profit_ratio * 100:.1f}%)"
                 sell_px = _apply_slippage(close, "sell")  # C4: slippage on TP1
-                trades = position.sell_fifo(shares_to_sell, date_str, sell_px, reason)
+                trades = position.sell_fifo(
+                    shares_to_sell,
+                    date_str,
+                    sell_px,
+                    reason,
+                    buy_fee=buy_fee,
+                    sell_fee=sell_fee,
+                )
                 completed_trades.extend(trades)
                 # Don't set sell_all — remaining shares stay open
 
@@ -578,7 +599,12 @@ def _run_backtest_for_stock(
             if sell_all and exit_reason and position.total_shares > 0:
                 sell_px = _apply_slippage(exit_fill_price, "sell")
                 trades = position.sell_fifo(
-                    position.total_shares, date_str, sell_px, exit_reason
+                    position.total_shares,
+                    date_str,
+                    sell_px,
+                    exit_reason,
+                    buy_fee=buy_fee,
+                    sell_fee=sell_fee,
                 )
                 completed_trades.extend(trades)
 
@@ -676,7 +702,11 @@ def _compute_metrics(all_trades: list[dict], first_date: str, last_date: str) ->
 
 # ── Pipeline ──────────────────────────────────────────────────────────────────
 
-async def run_full_backtest(run_date: str | None = None) -> dict:
+async def run_full_backtest(
+    run_date: str | None = None,
+    *,
+    trading_config: dict | None = None,
+) -> dict:
     """
     Full backtest pipeline:
     1. Fetch stock list + OHLCV + ML signals from D1
@@ -686,6 +716,13 @@ async def run_full_backtest(run_date: str | None = None) -> dict:
     """
     if not CF_API_TOKEN:
         return {"error": "CF_API_TOKEN not set", "status": "failed"}
+
+    buy_fee, sell_fee = resolve_trading_fee_rates(trading_config)
+    logger.info(
+        "[Backtest] fees loaded from trading:config.fees: buy_fee=%.6f sell_fee=%.6f",
+        buy_fee,
+        sell_fee,
+    )
 
     async with httpx.AsyncClient() as client:
         backtest_start_date = "2023-01-01"
@@ -771,7 +808,7 @@ async def run_full_backtest(run_date: str | None = None) -> dict:
                 bar["symbol"] = symbol
 
             # Run backtest with FIFO matching
-            trades = _run_backtest_for_stock(prices, signals)
+            trades = _run_backtest_for_stock(prices, signals, buy_fee=buy_fee, sell_fee=sell_fee)
             all_trades.extend(trades)
             stocks_processed += 1
 

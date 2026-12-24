@@ -68,6 +68,13 @@ memory/
 docs/
 notebooks/
 scripts/
+!scripts/
+scripts/*
+!scripts/cloudsql/
+scripts/cloudsql/*
+!scripts/cloudsql/learning_writer_inventory.json
+!scripts/cloudsql/catchup_keyrange_overrides.json
+!scripts/cloudsql/d1_commit_outcome_rules.json
 !ml-controller/scripts/
 ml-controller/scripts/*
 !ml-controller/scripts/repair_active8_source_and_evaluation.py
@@ -104,6 +111,9 @@ worker/*
 !worker/src/
 !worker/src/**
 !worker/migration_strategy_mining_ledger_2026_06_18.sql
+!worker/domain-schemas/
+worker/domain-schemas/*
+!worker/domain-schemas/learning.sql
 
 # Scripts/tools root (not needed in ml-controller except the FinLab backfill helper copied by Dockerfile)
 deploy_ml_controller.sh

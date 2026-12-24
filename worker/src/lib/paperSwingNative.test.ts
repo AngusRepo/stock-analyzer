@@ -74,8 +74,12 @@ for(const scenario of ['l4_partial_continuation','l4_lot_remainder','l4_lot_rema
     if(url.includes('/atr-warmup/')) {
       warmupRequests++
       if(scenario==='atr_sparse_missing')return new Response('ticks unavailable',{status:504})
+      const blocks=Number(new URL(url).searchParams.get('blocks') ?? '1')
+      const count=5*blocks+1
+      const firstEndMinute=25-5*blocks
       return Response.json({status:'ok',source:'shioaji_ticks_atr_warmup_v1',completed_only:true,
-        data:Array.from({length:6},(_,i)=>({ts:`2026-09-11T13:${20+i}:00+08:00`,open:20,high:20,low:20,close:20,volume:i===0?1:0}))})
+        count,...(blocks>1?{blocks}:{}),
+        data:Array.from({length:count},(_,i)=>({ts:`2026-09-11T13:${String(firstEndMinute+i).padStart(2,'0')}:00+08:00`,open:20,high:20,low:20,close:20,volume:i===0?1:0}))})
     }
     if(url.includes('/orderbook/watchlist'))return Response.json({status:'ok',symbols:['2330'],lot_type:'odd_lot'})
     const quote={symbol:'2330',status:'ok',source_time:time,received_at:time,confirmed_at:time,

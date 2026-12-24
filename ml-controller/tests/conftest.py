@@ -1,6 +1,13 @@
 import pytest
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "live_pg: requires local PostgreSQL 16 via CLOUDSQL_TEST_PG_DSN (fail-closed when unset)",
+    )
+
+
 @pytest.fixture(autouse=True)
 def isolated_slate_artifacts(tmp_path):
     """New slate I/O is local in tests, including graph integration fixtures."""

@@ -96,9 +96,9 @@ def entry_state():
         policy, envelope = l4_envelope()
         plan = envelope['plan']
         config['trading']['l4Distribution'] = policy
-        # Policy v2 takes the circuit scales and leaves the single-name cap to risk_config.
+        # Policy v2 takes the 3-key circuit scales (lossStreak retired in board#688 Phase 3) and leaves the single-name cap to risk_config.
         config['trading']['circuit']['positionScales'] = {'highVol': .5, 'severeHighVol': .5,
-            'momentumZone': {'RED': .3, 'YELLOW': .7}, 'lossStreak': .5}
+            'momentumZone': {'RED': .3, 'YELLOW': .7}}
         cutover = json.loads((ROOT / 'tools/archive/r33_cutover_config_changes_20261207.json').read_text(encoding='utf-8'))
         config['trading']['circuit']['lossGuard'] = cutover['set']['trading:config.circuit.lossGuard']
         config['trading']['position'].pop('maxPctOfPortfolio', None)

@@ -97,9 +97,9 @@ ArtifactState = Literal[
 ]
 
 PRODUCTION_ARTIFACT_EXTENSIONS: dict[str, str] = {
-    "LightGBM": "joblib",
+    "LightGBM": "txt",
     "XGBoost": "joblib",
-    "ExtraTrees": "joblib",
+    "ExtraTrees": "npz",
     "TabM": "pt",
     "GNN": "pt",
     "DLinear": "pt",
@@ -117,8 +117,8 @@ from services.alpha_model_roster import R33_CHALLENGER_BASE as _CHALLENGER_BASE
 MARKET_CHALLENGER_ARTIFACT_NAMES = frozenset(_CHALLENGER_BASE)
 PRODUCTION_ARTIFACT_EXTENSIONS.update({
     alias: PRODUCTION_ARTIFACT_EXTENSIONS[family] for alias, (family, _arm) in _CHALLENGER_BASE.items()})
-# C13 Stage 1 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
-# extensions for tree families while PRODUCTION_ARTIFACT_EXTENSIONS / model_artifact_path stay unchanged.
+# C13 (board#715): validator accepts both legacy (.joblib) and no-pickle (.txt/.npz)
+# extensions for tree families while path builders emit the zero-pickle formats.
 ALLOWED_ARTIFACT_EXTENSIONS: dict[str, frozenset[str]] = {
     model: frozenset({ext}) for model, ext in PRODUCTION_ARTIFACT_EXTENSIONS.items()
 }
@@ -221,6 +221,15 @@ def model_artifact_path(model_name: str, version: str) -> str:
     if ext is None:
         raise ValueError(f"{model_name} is not a managed production artifact model")
     return f"universal/{folder}/{version}.{ext}"
+
+
+def _legacy_fallback_artifact_path(model_name: str, version: str) -> str:
+    """Fallback path when legacy GCS metadata omits artifact_path (pre-C13 tree models used .joblib)."""
+    allowed = ALLOWED_ARTIFACT_EXTENSIONS.get(model_name)
+    if allowed and "joblib" in allowed:
+        folder = model_name.lower().replace("-", "_")
+        return f"universal/{folder}/{version}.joblib"
+    return model_artifact_path(model_name, version)
 
 
 def model_metadata_path(model_name: str, version: str) -> str:
@@ -791,7 +800,11 @@ def hydrate_retrain_followup_artifact_metadata(payload: Any) -> dict[str, Any]:
             **existing,
             "status": existing.get("status") or "registered",
             "version": existing.get("version") or version,
-            "gcs_path": existing.get("gcs_path") or metadata.get("artifact_path") or model_artifact_path(model_name, version),
+            "gcs_path": (
+                existing.get("gcs_path")
+                or metadata.get("artifact_path")
+                or _legacy_fallback_artifact_path(model_name, version)
+            ),
             "metadata_path": existing.get("metadata_path") or metadata.get("metadata_path") or metadata_path,
             "checksum": existing.get("checksum") or metadata.get("checksum") or metadata.get("artifact_checksum"),
             "training_run_id": existing.get("training_run_id") or metadata.get("training_run_id"),

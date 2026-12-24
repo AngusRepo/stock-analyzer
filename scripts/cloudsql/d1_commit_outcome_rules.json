@@ -1,0 +1,563 @@
+{
+  "schema_version": 1,
+  "spec_ref": "output/cloudsql-s1-stage1-20261219/SPEC.md#12-23-appendix-2",
+  "owner_card": 925,
+  "classification_order": [
+    "prior_attempt_unknown",
+    "transport_or_parse_error",
+    "unknown_substrings",
+    "capacity_substrings",
+    "preflight_prefixes",
+    "http_status_rules",
+    "definite_sql_substrings",
+    "default_unknown"
+  ],
+  "marker_policy": {
+    "max_attempts": 1,
+    "max_total_timeout_seconds": 15,
+    "error_class": "d1_commit_unknown",
+    "kind": "table_dirty"
+  },
+  "unknown_substrings": [
+    "d1 db is overloaded",
+    "requests queued for too long",
+    "sqlite_busy",
+    "sqlite_locked",
+    "sqlite_ioerr",
+    "sqlite_protocol",
+    "database is locked",
+    "database table is locked",
+    "exceeded timeout",
+    "connection lost",
+    "was reset",
+    "to be reset",
+    "d1 db reset",
+    "db reset",
+    "transient issue",
+    "exceeded its cpu time limit",
+    "exceeded its memory limit",
+    "timed out",
+    "request timeout",
+    "gateway timeout",
+    "read timeout",
+    "connect timeout",
+    "internal server error",
+    "internal error",
+    "network error",
+    "exhausted retries",
+    "socket hang up",
+    "econnreset",
+    "etimedout",
+    "fetch failed"
+  ],
+  "unknown_d1_error_codes": [
+    7429,
+    7403
+  ],
+  "capacity_substrings": [
+    "exceeded maximum db size",
+    "maximum account storage limit",
+    "sqlite_full",
+    "database or disk is full"
+  ],
+  "preflight_prefixes": [
+    "missing env vars for d1 client:",
+    "d1 request failed: httpx not installed",
+    "d1 raw request failed: httpx not installed"
+  ],
+  "definite_http_statuses": [
+    401,
+    403,
+    404,
+    413
+  ],
+  "http_400_requires_concrete_sql_or_capacity": true,
+  "unknown_http_statuses": [
+    408,
+    429,
+    500,
+    502,
+    503,
+    504
+  ],
+  "definite_sql_substrings": [
+    "sqlite_constraint",
+    "sqlite_mismatch",
+    "sqlite_range",
+    "sqlite_toobig",
+    "sqlite_readonly",
+    "sqlite_abort",
+    "sqlite_schema",
+    "d1_type_error",
+    "syntax error",
+    "no such table",
+    "no such column",
+    "no such function",
+    "no such index",
+    "no such trigger",
+    "has no column named",
+    "values were supplied",
+    "constraint failed",
+    "unique constraint",
+    "not null constraint",
+    "foreign key constraint",
+    "check constraint",
+    "datatype mismatch",
+    "too many sql variables",
+    "too many columns",
+    "like or glob pattern",
+    "wrong number of arguments",
+    "duplicate column name"
+  ],
+  "forbidden_definite_substrings": [
+    "sqlite_error",
+    "d1_column_notfound",
+    "code: 7500",
+    "7500"
+  ],
+  "cases": [
+    {
+      "id": "spec_r2_timeout_reset_code7500_http400",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"D1 DB storage operation exceeded timeout which caused object to be reset\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_timeout_reset_code7500_http200",
+      "http_status": 200,
+      "message": "[{'code': 7500, 'message': 'D1 DB storage operation exceeded timeout which caused object to be reset'}]",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_connection_lost_code7500_http400",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"Network connection lost.\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_connection_lost_plain",
+      "http_status": null,
+      "message": "D1_ERROR: Network connection lost.",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_db_reset_code_updated_http400",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"D1 DB reset because its code was updated.\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_db_reset_code_updated_http200",
+      "http_status": 200,
+      "message": "[{'code': 7500, 'message': 'D1 DB reset because its code was updated.'}]",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_cpu_limit_reset_with_sqlite_error",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"D1 DB exceeded its CPU time limit and was reset. : SQLITE_ERROR\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_cpu_limit_reset_plain",
+      "http_status": null,
+      "message": "D1 DB exceeded its CPU time limit and was reset. : SQLITE_ERROR",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_memory_limit_reset_with_sqlite_error",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"D1 DB's isolate exceeded its memory limit and was reset. : SQLITE_ERROR\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_memory_limit_reset_plain",
+      "http_status": null,
+      "message": "D1 DB's isolate exceeded its memory limit and was reset. : SQLITE_ERROR",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_transient_remote_node_with_sqlite_error",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"Cannot resolve D1 DB due to transient issue on remote node. : SQLITE_ERROR\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_transient_remote_node_plain",
+      "http_status": null,
+      "message": "Cannot resolve D1 DB due to transient issue on remote node. : SQLITE_ERROR",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_bare_sqlite_error_unrecognized_http400",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"unrecognized failure: SQLITE_ERROR\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_bare_sqlite_error_unrecognized_plain",
+      "http_status": null,
+      "message": "D1_ERROR: unexpected runtime problem: SQLITE_ERROR",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_http400_unrecognized_code7500",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"mystery gateway rejection\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "spec_r2_d1_column_notfound_post_exec",
+      "http_status": null,
+      "message": "D1_COLUMN_NOTFOUND: Column not found: foo",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_408_request_timeout",
+      "http_status": 408,
+      "message": "Request Timeout",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_429_d1_overloaded",
+      "http_status": 429,
+      "message": "{\"errors\":[{\"code\":7429,\"message\":\"D1 DB is overloaded\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_200_d1_overloaded_7429",
+      "http_status": 200,
+      "message": "[{'code': 7429, 'message': 'D1 DB is overloaded'}]",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_200_internal_7403",
+      "http_status": 200,
+      "message": "[{'code': 7403, 'message': 'internal error'}]",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_500_internal_server_error",
+      "http_status": 500,
+      "message": "Internal Server Error",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_502_bad_gateway",
+      "http_status": 502,
+      "message": "Bad Gateway",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_503_service_unavailable",
+      "http_status": 503,
+      "message": "Service Unavailable",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "http_504_gateway_timeout",
+      "http_status": 504,
+      "message": "Gateway Timeout",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "unknown_unrecognized_plain",
+      "http_status": null,
+      "message": "completely unrecognized error",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "prior_attempt_unknown_overrides_http400_unique",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "prior_attempt_unknown_overrides_http200_unique",
+      "http_status": 200,
+      "message": "[{'code': 7500, 'message': 'UNIQUE constraint failed: predictions.id'}]",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "prior_attempt_unknown_overrides_http403",
+      "http_status": 403,
+      "message": "Forbidden",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "prior_attempt_unknown_overrides_http500_capacity_full",
+      "http_status": 500,
+      "message": "D1_ERROR: Exceeded maximum DB size (code: 7500)",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "definite_http400_syntax_error",
+      "http_status": 400,
+      "message": "near \"SELEC\": syntax error",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http400_unique_constraint",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http400_check_constraint_timeout_ms_column",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"CHECK constraint failed: timeout_ms > 0\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http400_no_such_table",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"no such table: bogus_table\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http400_no_such_column",
+      "http_status": 400,
+      "message": "{\"errors\":[{\"code\":7500,\"message\":\"no such column: missing_col\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http200_sqlite_constraint",
+      "http_status": 200,
+      "message": "[{'code': 7500, 'message': 'SQLITE_CONSTRAINT: UNIQUE constraint failed'}]",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_plain_not_null_constraint",
+      "http_status": null,
+      "message": "D1_ERROR: NOT NULL constraint failed: predictions.stock_id",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_plain_foreign_key_constraint",
+      "http_status": null,
+      "message": "D1_ERROR: FOREIGN KEY constraint failed",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_plain_d1_type_error",
+      "http_status": null,
+      "message": "D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http401_unauthorized",
+      "http_status": 401,
+      "message": "Unauthorized",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http403_forbidden",
+      "http_status": 403,
+      "message": "Forbidden",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http404_not_found",
+      "http_status": 404,
+      "message": "Not Found",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_http413_payload_too_large",
+      "http_status": 413,
+      "message": "Payload Too Large",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_capacity_http500_exceeded_max_db_size",
+      "http_status": 500,
+      "message": "D1_ERROR: Exceeded maximum DB size (code: 7500)",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_capacity_http400_max_account_storage",
+      "http_status": 400,
+      "message": "Maximum account storage limit reached",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_capacity_plain_sqlite_full",
+      "http_status": null,
+      "message": "SQLITE_FULL: database or disk is full",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_preflight_missing_env",
+      "http_status": null,
+      "message": "Missing env vars for D1 client: ['CF_API_TOKEN']",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "definite_preflight_httpx_missing",
+      "http_status": null,
+      "message": "D1 request failed: httpx not installed",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "order_timeout_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB storage operation exceeded timeout which caused object to be reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_connection_lost_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: Network connection lost. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_code_updated_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB reset because its code was updated. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_cpu_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB exceeded its CPU time limit and was reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_memory_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB's isolate exceeded its memory limit and was reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_transient_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: Cannot resolve D1 DB due to transient issue on remote node. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_timeout_reset_plus_unique_http400",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"D1 DB storage operation exceeded timeout which caused object to be reset. UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_reset_plus_capacity_full",
+      "http_status": 500,
+      "message": "D1 DB storage operation exceeded timeout which caused object to be reset. database or disk is full: SQLITE_FULL",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "transport_abort_timeout_no_status",
+      "http_status": null,
+      "message": "The operation was aborted due to timeout",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "transport_fetch_failed_no_status",
+      "http_status": null,
+      "message": "fetch failed",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "retry_503_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        503,
+        400
+      ]
+    },
+    {
+      "id": "retry_timeout_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        "timeout",
+        400
+      ]
+    },
+    {
+      "id": "retry_disconnect_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        "disconnect",
+        400
+      ]
+    },
+    {
+      "id": "retry_429_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit",
+      "attempts": [
+        429,
+        400
+      ]
+    }
+  ]
+}

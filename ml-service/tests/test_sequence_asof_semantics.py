@@ -50,7 +50,8 @@ def test_dense_fold_persists_latest_predictions_and_replay_weights(monkeypatch, 
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "1" * 40)
     import json
     from pathlib import Path
-    from app import neuralforecast_sequence_runtime as rt
+    from app import neuralforecast_sequence_runtime as rt, nf_artifact_safe
+    monkeypatch.setattr(nf_artifact_safe, "serialize_nf_safetensors_zip", lambda nf: b"fitted-only-on-prior-history")
     class Bucket:
         def __init__(self):self.values={}
         def blob(self,name):
@@ -86,7 +87,8 @@ def test_r33_nf_fold_attests_train_label_known_max(monkeypatch, complete_horizon
     import io
     import json
     from pathlib import Path
-    from app import neuralforecast_sequence_runtime as rt
+    from app import neuralforecast_sequence_runtime as rt, nf_artifact_safe
+    monkeypatch.setattr(nf_artifact_safe, "serialize_nf_safetensors_zip", lambda nf: b"fitted-only-on-prior-history")
     class Bucket:
         def __init__(self): self.values = {}
         def blob(self, name):

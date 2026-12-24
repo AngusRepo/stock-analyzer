@@ -262,7 +262,8 @@ def test_registry_names_alias_artifacts_and_keeps_them_out_of_the_family_shadow_
         assert registry.PRODUCTION_ARTIFACT_EXTENSIONS[alias] == registry.PRODUCTION_ARTIFACT_EXTENSIONS[family]
         assert alias in registry.ACTIVE8_ARTIFACT_MODEL_NAMES and alias not in registry.ACTIVE8_SHADOW_MODEL_NAMES
     assert registry.model_artifact_path("TabM_MKT9", "v9") == "universal/tabm_mkt9/v9.pt"
-    assert registry.model_artifact_path("LightGBM_MKT0", "v9") == "universal/lightgbm_mkt0/v9.joblib"
+    assert registry.model_artifact_path("LightGBM_MKT0", "v9") == "universal/lightgbm_mkt0/v9.txt"
+    assert registry.model_artifact_path("ExtraTrees_MKT9", "v9") == "universal/extratrees_mkt9/v9.npz"
     assert registry.ACTIVE8_SHADOW_MODEL_NAMES == registry.ACTIVE8_ARTIFACT_MODEL_NAMES - set(ALIASES)
 
 

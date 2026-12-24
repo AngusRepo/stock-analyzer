@@ -9,7 +9,9 @@ import { applyBackfillsToDailyExecutionPlan, dailyPlanOwner, readL4ExecutionPlan
 import { selectL4InPlanBackfills } from './paperDailyPlan'
 import { requestL4Replan, flushL4Replans } from './l4Replan'
 import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
-import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget } from './l4PortfolioPlan'
+import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
+export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
@@ -110,7 +112,7 @@ export function mediumRiskScaleFor(level: unknown, l2: { medium_risk_scale?: num
   return typeof scale === 'number' && Number.isFinite(scale) ? Math.min(1, Math.max(0, scale)) : 1.0
 }
 import { validateOrder } from './validateOrder'
-import { assessPositionCorrelation } from './positionRiskDistribution'
+import { assessPositionCorrelation, loadCanonicalCorrelationPriceRows } from './positionRiskDistribution'
 import {
   batchLoadOhlcvTradePlanLevels,
   formatOhlcvTradePlanWatchPoint,
@@ -125,7 +127,6 @@ import { databaseForTable } from './dataDomainRegistry'
 import {
   loadAverageMarketVolumeBySymbols,
   loadCoreStockIdentitiesBySymbols,
-  loadMarketPriceHistoryBySymbols,
   loadPreviousMarketCloseBySymbols,
 } from './stockIdentityMarketBridge'
 
@@ -1381,17 +1382,17 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     'SELECT symbol, shares, avg_cost, entry_date, tp1_hit, initial_stop, trailing_stop, highest_since_entry FROM paper_positions WHERE account_id=? AND shares>0',
   ).bind(paperAccountId()).all<any>()
   const capitalPositionSymbols = (capitalPositionRows ?? []).map((p: any) => p.symbol).filter(Boolean)
-  const positionPriceRows = await loadMarketPriceHistoryBySymbols(
-    env,
-    [...pendingSymbols, ...capitalPositionSymbols],
-    { rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
-  ).then((rows) => rows
-    .filter((row) => Number.isFinite(Number(row.close)))
-    .map((row) => ({ symbol: row.symbol, date: row.date, close: Number(row.close) })))
-    .catch((error) => {
-      console.warn('[Intraday] position correlation history unavailable:', error)
-      return []
-    })
+  const correlationSymbols = [...new Set([...pendingSymbols, ...capitalPositionSymbols])]
+  const positionPriceRows = correlationSymbols.length >= 2
+    ? await loadCanonicalCorrelationPriceRows(
+        env,
+        correlationSymbols,
+        { beforeDate: today, rowsPerSymbol: riskCfg.position.correlationWindow + 1 },
+      ).catch((error) => {
+        console.warn('[Intraday] position correlation history unavailable:', error)
+        return []
+      })
+    : []
 
   const sectorCountMap = new Map<string, number>()
   if (capitalPositionSymbols.length > 0) {
@@ -1439,6 +1440,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
+    plan: L4PortfolioPlan | null
     context: Record<string, unknown>
   }> => {
     const candidate: FiveSlotCandidate = {
@@ -1492,6 +1494,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
     return {
       decision,
+      plan,
       context: {
         daily_review_checksum: plan?.execution_review?.checksum ?? null,
         l4_entry_continuation: continuation,
@@ -1543,6 +1546,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     l5GateForLotSizingOnly = false,
   ): Promise<{
     decision: FiveSlotDecision | null
+    plan: L4PortfolioPlan | null
     context: Record<string, unknown>
   }> => {
     return buildExecutionAllocatorEvaluation(pending, l5Quality, l5GateForLotSizingOnly)
@@ -1574,6 +1578,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   let stateChanged = backfilledTransfers.length > 0
   const l4HardVetoes = new Set<string>()
+  const l4HardVetoReasons = new Map<string, string>()
   const executionEvents: PendingBuyExecutionEvent[] = []
   const cappedL4Completions: { symbol: string; detail: string }[] = []
   const executionAuditEvents: { symbol: string; status: string; reason: string; detail?: string | null }[] = []
@@ -1610,7 +1615,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     // PAPER-EXEC-FILL-GAP E5: an order-level block (validateOrder G5/G6/G7/G14) defers only this order and retries on
     // the next tick; it never vetoes the symbol from the L4 plan for the rest of the day.
-    if (['position_sector_cap', 'position_correlation_cap'].includes(reason)) l4HardVetoes.add(symbol)
+    if (['position_sector_cap', 'position_correlation_cap'].includes(reason)) { l4HardVetoes.add(symbol); l4HardVetoReasons.set(symbol, formatL4HardVetoReason(reason, detail)) }
     if (!shouldPersistActiveExecutionStatus(status)) return
     const transition = applyPendingBuyExecutionStatusUpdates(pendingBuys, [{ symbol, status, reason, detail }])
     pendingBuys = transition.allItems as PendingBuy[]
@@ -2432,9 +2437,20 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       priceRows: positionPriceRows,
       threshold: riskCfg.position.correlationThreshold,
       minimumOverlappingReturns: riskCfg.position.minCorrelationOverlap,
+      window: riskCfg.position.correlationWindow,
     })
     if (correlationRisk.status === 'blocked') {
       const detail = JSON.stringify(correlationRisk)
+      const waitingExit = isCorrelationWaitingForPairedExit({
+        candidateSymbol: pending.symbol,
+        blockingPeers: correlationRisk.blocking_peers,
+        plan: allocatorPlan.plan,
+      })
+      if (waitingExit) {
+        console.log(`[Intraday] ${pending.symbol}: correlated peer exiting via paired rule, defer (${detail})`)
+        recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'position_correlation_waiting_exit', detail)
+        continue
+      }
       console.log(`[Intraday] ${pending.symbol}: correlation cap reached, skip (${detail})`)
       recordActiveExecutionStatus(pending.symbol, 'checked_waiting', 'position_correlation_cap', detail)
       continue
@@ -3318,12 +3334,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     await recordPendingBuyAuditOnly(env, today, pendingRunId, 'intraday_check', executionAuditEvents)
   }
   if (l4HardVetoes.size) {
-    const groups = new Map<string, string[]>()
+    const groups = new Map<string, { planId: string; reason: string; symbols: string[] }>()
     for (const item of pendingBuys) {
       const planId = planIdFromWatchPoints(item.watch_points)
-      if (planId && l4HardVetoes.has(item.symbol)) groups.set(planId, [...(groups.get(planId) ?? []), item.symbol])
+      if (planId && l4HardVetoes.has(item.symbol)) {
+        const vetoReason = l4HardVetoReasons.get(item.symbol) ?? 'execution_hard_risk_veto'
+        const key = `${planId}\0${vetoReason}`
+        const group = groups.get(key) ?? { planId, reason: vetoReason, symbols: [] }
+        group.symbols.push(item.symbol)
+        groups.set(key, group)
+      }
     }
-    for (const [planId, symbols] of groups) await requestL4Replan(env, planId, symbols, 'execution_hard_risk_veto')
+    for (const { planId, reason, symbols } of groups.values()) await requestL4Replan(env, planId, symbols, reason)
   }
   return holdingPoll
 }
@@ -3522,4 +3544,52 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
         error instanceof Error ? error.message : String(error))
     })
   }
+}
+
+/**
+ * Card #916 Part C.1: encode the true risk reason and counterparty into daily review restrictions
+ * (e.g. `position_correlation_cap:2412:0.7033`, `position_sector_cap:半導體:2/2`) instead of the
+ * generic `execution_hard_risk_veto`.
+ */
+export function formatL4HardVetoReason(reason: string, detail?: string | null): string {
+  const cleanReason = String(reason ?? '').trim()
+  if (cleanReason === 'position_correlation_cap') {
+    if (detail) {
+      try {
+        const parsed = JSON.parse(detail) as {
+          max_correlation_peer?: unknown
+          max_positive_correlation?: unknown
+          blocking_peers?: Array<{ symbol?: unknown; correlation?: unknown }>
+        }
+        const rawPeer = parsed?.max_correlation_peer ?? parsed?.blocking_peers?.[0]?.symbol
+        const peer = typeof rawPeer === 'string' ? rawPeer.trim() : ''
+        const rawCorr = parsed?.max_positive_correlation ?? parsed?.blocking_peers?.[0]?.correlation
+        const corr = typeof rawCorr === 'number' && Number.isFinite(rawCorr) ? rawCorr : null
+        if (peer) {
+          return corr != null ? `position_correlation_cap:${peer}:${corr.toFixed(4)}` : `position_correlation_cap:${peer}`
+        }
+      } catch {
+        // fallback to bare reason
+      }
+    }
+    return 'position_correlation_cap'
+  }
+  if (cleanReason === 'position_sector_cap') {
+    if (detail) {
+      const fields = Object.fromEntries(
+        detail.split(';').map((part) => {
+          const idx = part.indexOf('=')
+          return idx > 0 ? [part.slice(0, idx).trim(), part.slice(idx + 1).trim()] : ['', '']
+        }).filter(([k]) => Boolean(k)),
+      )
+      const sector = fields.sector?.trim()
+      if (sector) {
+        const holdings = fields.holdings?.trim()
+        const cap = fields.cap?.trim()
+        return holdings && cap ? `position_sector_cap:${sector}:${holdings}/${cap}` : `position_sector_cap:${sector}`
+      }
+    }
+    return 'position_sector_cap'
+  }
+  return cleanReason || 'execution_hard_risk_veto'
 }

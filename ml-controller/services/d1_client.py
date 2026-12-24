@@ -264,8 +264,35 @@ def is_transient_d1_error(error: BaseException | None) -> bool:
     return False
 
 
-def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> dict:
-    """Internal: POST to D1 /query endpoint, return parsed JSON."""
+def _attempt_commit_outcome_unknown(resp) -> bool:
+    """True if a retried non-success HTTP response could already have committed SQL on D1.
+
+    HTTP 401 (rejected at API auth before D1) and HTTP 429 (rate-limited before execution)
+    do not mark prior attempts unknown; HTTP 408 / 5xx / ambiguous 200 failures do.
+    """
+    code = getattr(resp, "status_code", 0)
+    if code in {401, 429}:
+        return False
+    return code == 408 or code >= 500 or code == 200
+
+
+def _attach_prior_unknown(err: BaseException, prior_attempt_unknown: bool) -> BaseException:
+    if prior_attempt_unknown:
+        setattr(err, "d1_prior_attempt_unknown", True)
+    return err
+
+
+def _post(
+    body: dict,
+    timeout: float = 60.0,
+    database_id: str | None = None,
+    max_attempts: int | None = None,
+) -> dict:
+    """Internal: POST to D1 /query endpoint, return parsed JSON.
+
+    `max_attempts` (default: the retry budget) caps attempts for latency-bounded callers;
+    with 1 a failure raises immediately without retry sleeps.
+    """
     resolved_database_id = (database_id or CF_D1_DB_ID).strip()
     _check_env(resolved_database_id)
     if httpx is None:
@@ -279,9 +306,16 @@ def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> 
         "Content-Type": "application/json",
     }
     last_error: RuntimeError | None = None
-    max_attempts = max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1)
+    prior_attempt_unknown = False
+    capped = max_attempts is not None
+    effective_max_attempts = (
+        max(1, int(max_attempts))
+        if capped
+        else max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1)
+    )
 
-    for attempt in range(max_attempts):
+    for attempt in range(effective_max_attempts):
+        final = capped and attempt + 1 >= effective_max_attempts
         started = time.monotonic()
         try:
             transport = _READ_HTTP.get() or (_read_only_body(body) and pooled_http_client()) or httpx
@@ -291,10 +325,11 @@ def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> 
                 logger.warning("[d1_client] scoped_read_transport_retry attempt=%d elapsed_s=%.3f error_type=%s",
                                attempt + 1, time.monotonic() - started, type(e).__name__)
             last_error = RuntimeError(f"D1 request failed: network error: {e}")
-            if attempt < MAX_D1_RETRIES:
+            if attempt < MAX_D1_RETRIES and not final:
+                prior_attempt_unknown = True
                 _sleep_before_retry(attempt)
                 continue
-            raise last_error from e
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown) from e
 
         elapsed = time.monotonic() - started
         if _READ_HTTP.get() is not None and elapsed >= 5.0:
@@ -303,20 +338,27 @@ def _post(body: dict, timeout: float = 60.0, database_id: str | None = None) -> 
                            attempt + 1, elapsed, resp.status_code, len(resp.content))
         if resp.status_code != 200:
             last_error = RuntimeError(f"D1 request failed: HTTP {resp.status_code}: {resp.text[:300]}")
-            if _retry_d1_response(resp, attempt, resp.text):
+            if not final and _retry_d1_response(resp, attempt, resp.text):
+                if _attempt_commit_outcome_unknown(resp):
+                    prior_attempt_unknown = True
                 continue
-            raise last_error
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown)
 
         data = resp.json()
         if not data.get("success"):
             error_text = str(data.get("errors", data))
             last_error = RuntimeError(f"D1 request unsuccessful: {data.get('errors', data)}")
-            if _retry_d1_response(resp, attempt, error_text):
+            if not final and _retry_d1_response(resp, attempt, error_text):
+                if _attempt_commit_outcome_unknown(resp):
+                    prior_attempt_unknown = True
                 continue
-            raise last_error
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown)
         return data
 
-    raise last_error or RuntimeError("D1 request failed: exhausted retries")
+    raise _attach_prior_unknown(
+        last_error or RuntimeError("D1 request failed: exhausted retries"),
+        prior_attempt_unknown,
+    )
 
 
 def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
@@ -342,6 +384,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
         "Content-Type": "application/json",
     }
     last_error: RuntimeError | None = None
+    prior_attempt_unknown = False
     capped = max_attempts is not None
     max_attempts = (max(1, int(max_attempts)) if capped
                     else max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1))
@@ -357,9 +400,10 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
                                attempt + 1, time.monotonic() - started, type(e).__name__)
             last_error = RuntimeError(f"D1 raw request failed: network error: {e}")
             if attempt < MAX_D1_RETRIES and not final:
+                prior_attempt_unknown = True
                 _sleep_before_retry(attempt)
                 continue
-            raise last_error from e
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown) from e
 
         elapsed = time.monotonic() - started
         if _READ_HTTP.get() is not None and elapsed >= 1.0:
@@ -369,19 +413,26 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
         if resp.status_code != 200:
             last_error = RuntimeError(f"D1 raw request failed: HTTP {resp.status_code}: {resp.text[:300]}")
             if not final and _retry_d1_response(resp, attempt, resp.text):
+                if _attempt_commit_outcome_unknown(resp):
+                    prior_attempt_unknown = True
                 continue
-            raise last_error
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown)
 
         data = resp.json()
         if not data.get("success"):
             error_text = str(data.get("errors", data))
             last_error = RuntimeError(f"D1 raw request unsuccessful: {data.get('errors', data)}")
             if not final and _retry_d1_response(resp, attempt, error_text):
+                if _attempt_commit_outcome_unknown(resp):
+                    prior_attempt_unknown = True
                 continue
-            raise last_error
+            raise _attach_prior_unknown(last_error, prior_attempt_unknown)
         return data
 
-    raise last_error or RuntimeError("D1 raw request failed: exhausted retries")
+    raise _attach_prior_unknown(
+        last_error or RuntimeError("D1 raw request failed: exhausted retries"),
+        prior_attempt_unknown,
+    )
 
 
 def read_raw_batch(requests: list[dict], *, database_id: str, timeout: float = 60.0,

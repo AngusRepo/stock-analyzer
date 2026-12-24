@@ -1150,7 +1150,7 @@ class TestCrR1F1SiblingOpenSessionLockAndReconnectFallback:
         transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
         with pytest.raises(
             SiblingRunsRootError,
-            match="sibling_session_open.*pending_session_present.*confirm_no_vm_running_then_archive_sibling_dir",
+            match="sibling_session_open.*pending_session_present.*confirm_no_vm_running_then_clear_pending_session_to_null_and_keep_dir",
         ) as exc_info:
             R33ColabRunner(
                 cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
@@ -1159,8 +1159,11 @@ class TestCrR1F1SiblingOpenSessionLockAndReconnectFallback:
                 stage_items=stage_items,
                 session_name="sv-never-pending",
             )
-        assert "reconnect" not in str(exc_info.value).lower()
-        assert "確認沒有 VM 後封存該目錄" in str(exc_info.value)
+        msg = str(exc_info.value)
+        assert "reconnect" not in msg.lower()
+        assert "archive" not in msg.lower()
+        assert "pending_session 清成 null" in msg
+        assert "目錄留在原地" in msg
         assert transport.new_calls == []
 
         fake_colab, call_log = _make_fake_colab_cli(tmp_path)

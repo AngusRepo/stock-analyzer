@@ -146,7 +146,7 @@ void (async () => {
     text: async () => JSON.stringify(body),
   }) as Response
 
-  const rows = await fetchTpexStockDayAll({
+  const result = await fetchTpexStockDayAll({
     minRows: 700,
     maxReadinessAttempts: 2,
     readinessDelayMs: 0,
@@ -157,7 +157,8 @@ void (async () => {
   })
 
   assert(attempts === 2, 'TPEX quote fetch should retry an incomplete partial feed before returning')
-  assert(rows.length === 701, 'TPEX quote fetch should return the complete feed after readiness retry')
+  assert(result.reportDate === '2026-05-07', 'TPEX quote fetch should return ISO reportDate from OpenAPI Date')
+  assert(result.rows.length === 701, 'TPEX quote fetch should return the complete feed after readiness retry')
 })()
 
 void (async () => {
@@ -189,7 +190,7 @@ void (async () => {
     text: async () => JSON.stringify(body),
   }) as Response
 
-  const rows = await fetchTpexStockDayAll({
+  const result = await fetchTpexStockDayAll({
     date: '2026-05-12',
     minRows: 700,
     maxReadinessAttempts: 1,
@@ -206,8 +207,9 @@ void (async () => {
 
   assert(latestCalls === 1, 'TPEX latest should be attempted first')
   assert(fallbackCalls === 1, 'TPEX date-specific fallback should run when latest date is stale')
-  assert(rows.length === 701, 'TPEX date-specific fallback should return complete requested-date rows')
-  assert(rows[0]?.close === 12.2, 'TPEX fallback rows should replace stale latest rows')
+  assert(result.reportDate === '2026-05-12', 'TPEX date-specific fallback should return requested ISO reportDate')
+  assert(result.rows.length === 701, 'TPEX date-specific fallback should return complete requested-date rows')
+  assert(result.rows[0]?.close === 12.2, 'TPEX fallback rows should replace stale latest rows')
 })()
 
 void (async () => {
@@ -230,7 +232,7 @@ void (async () => {
     text: async () => JSON.stringify(body),
   }) as Response
 
-  const rows = await fetchTpexStockDayAll({
+  const result = await fetchTpexStockDayAll({
     date: '2026-05-13',
     minRows: 700,
     maxReadinessAttempts: 1,
@@ -247,6 +249,7 @@ void (async () => {
 
   assert(latestCalls === 1, 'TPEX latest should be attempted before fallback even when it throws')
   assert(fallbackCalls === 1, 'TPEX date-specific fallback should run when latest OpenAPI redirects/errors in Worker')
-  assert(rows.length === 701, 'TPEX fallback should recover complete requested-date rows after latest feed exception')
-  assert(rows[0]?.close === 22.2, 'TPEX fallback rows should be parsed after latest feed exception')
+  assert(result.reportDate === '2026-05-13', 'TPEX fallback should return ISO reportDate after latest feed exception')
+  assert(result.rows.length === 701, 'TPEX fallback should recover complete requested-date rows after latest feed exception')
+  assert(result.rows[0]?.close === 22.2, 'TPEX fallback rows should be parsed after latest feed exception')
 })()

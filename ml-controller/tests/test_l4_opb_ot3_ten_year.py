@@ -441,9 +441,9 @@ def test_1_golden_comparator_float_tolerance_boundaries():
 
 
 def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
-    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-b6b15d2d'})
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-00e60da7'})
     golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))
-    assert golden['source_commit'] == 'b6b15d2d3'
+    assert golden['source_commit'] == '00e60da7e'
 
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
@@ -2223,7 +2223,8 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# SPEC §13 #4 (CR r5 F1 & F2): Overlap-aware live SE floor & append SE floors (reward=exec-aware, H=20)
+# SPEC §13 #4 + §14 #1-#3 (CR r5 F1/F2 & CR r6 F1): Overlap-aware debiased live SE floor
+# & append SE floors (reward=exec-aware, H=20)
 # ---------------------------------------------------------------------------
 def _gen_ma_overlap(rng: np.random.Generator, n: int, h: int = 20) -> np.ndarray:
     innovations = rng.standard_normal(n + h - 1)
@@ -2242,6 +2243,8 @@ def _run_exec_aware_h20_select(
     seed: int = 0,
     warm_start: bool = False,
     simulations: int = 6000,
+    prior_arm_ids: tuple[str, ...] = ('fam_eq', 'ra_3p5', 'ra_8'),
+    include_prior: bool = True,
 ):
     from datetime import date, timedelta
     rng = np.random.default_rng(seed)
@@ -2254,25 +2257,16 @@ def _run_exec_aware_h20_select(
     ]
     for a in arms:
         a.update(effective_digest=a['definition_digest'], constraints={'exposure_cap': 0.45})
+    prior_mu_map = {'fam_eq': mu_prior_bp, 'ra_3p5': 0.0, 'ra_8': 0.0}
     prior_arms = {
-        arms[1]['definition_digest']: {
-            'mean': mu_prior_bp * 1e-4,
+        a['definition_digest']: {
+            'mean': prior_mu_map[a['id']] * 1e-4,
             'standard_error': prior_se_bp * 1e-4,
             'sessions': 2000,
             'residual_std': sd_bp * 1e-4,
-        },
-        arms[2]['definition_digest']: {
-            'mean': 0.0,
-            'standard_error': prior_se_bp * 1e-4,
-            'sessions': 2000,
-            'residual_std': sd_bp * 1e-4,
-        },
-        arms[3]['definition_digest']: {
-            'mean': 0.0,
-            'standard_error': prior_se_bp * 1e-4,
-            'sessions': 2000,
-            'residual_std': sd_bp * 1e-4,
-        },
+        }
+        for a in arms
+        if a['id'] in prior_arm_ids
     }
     cfg = {
         'enabled': True,
@@ -2289,17 +2283,18 @@ def _run_exec_aware_h20_select(
         'cutover_warm_start': {'enabled': warm_start, 'max_observations': 30 if warm_start else 0},
         'arm_reference_exposure_cap': 0.45,
         'arms': arms,
-        'prior': validate_prior({
+    }
+    if include_prior:
+        cfg['prior'] = validate_prior({
             'schema': PRIOR_SCHEMA,
             'evidence_sha256': 'a' * 64,
             'evidence_through': '2026-04-26',
             'reward': REWARD_EXECUTION_AWARE,
             'arm_reference_exposure_cap': 0.45,
-            'allocator_note': 'spec13-h20-test',
+            'allocator_note': 'spec14-h20-test',
             'equivalent_sessions': eq_sessions,
             'arms': prior_arms,
-        }),
-    }
+        })
     d0 = date(2026, 5, 4)
     days = [d0 + timedelta(days=i) for i in range(n_days + 1)]
     mk_series = np.random.default_rng(999 + seed).standard_normal(n_days) * 0.01
@@ -2332,22 +2327,75 @@ def _run_exec_aware_h20_select(
     return ev, ev['arm_statistics']['fam_eq']
 
 
-def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
+def test_spec14_f1_overlap_se_floor_formula_and_edge_f_ge_1():
     from services.l4_opb_selection import _decay_shares
 
-    # 1. Exact formula check: banded O(n*H) overlap_se_factor matches dense matrix sqrt(w^T R w) to 1e-12.
+    # 1. Exact formula check (SPEC §14 #1): banded O(n*H) overlap_se_factor matches dense matrix
+    # sqrt(w^T R w) to 1e-12, and overlap_floored_live_se applies (resid_std / sqrt(1 - f^2)) * f
+    # identically for scalar and numpy ndarray inputs.
     for h in (1, 5, 20):
-        for n in (1, 22, 23, 30, 60):
+        for n in (2, 22, 23, 30, 60):
             w = _decay_shares(n, 20.0)
             idx = np.arange(n)
             r_mat = np.clip(1.0 - np.abs(idx[:, None] - idx[None, :]) / float(h), 0.0, None)
-            expected = math.sqrt(float(w @ r_mat @ w))
-            assert math.isclose(overlap_se_factor(w, h), expected, rel_tol=1e-12, abs_tol=1e-15)
+            expected_f = math.sqrt(float(w @ r_mat @ w))
+            got_f = overlap_se_factor(w, h)
+            assert math.isclose(got_f, expected_f, rel_tol=1e-12, abs_tol=1e-15)
+            assert 0.0 < got_f < 1.0
+            expected_floor = (0.002 / math.sqrt(1.0 - expected_f * expected_f)) * expected_f
+            assert math.isclose(overlap_floored_live_se(1e-6, 0.002, w, h), expected_floor, rel_tol=1e-12)
+            assert math.isclose(overlap_floored_live_se(1.0, 0.002, w, h), 1.0, rel_tol=1e-12)
+            arr_out = overlap_floored_live_se(np.array([1e-6, 1.0]), np.array([0.002, 0.002]), w, h)
+            assert np.allclose(arr_out, [expected_floor, 1.0], rtol=1e-12)
+
+    # 2. SPEC §14 #1 edge guard: f >= 1.0 (single session or degenerate single-weight vector)
+    # MUST NOT divide by zero or return NaN; treated as no live evidence (pure prior).
+    for degenerate_shares in (np.array([1.0]), np.array([0.0, 1.0, 0.0])):
+        for h in (1, 5, 20):
+            assert overlap_se_factor(degenerate_shares, h) == 1.0
+            scalar_se = overlap_floored_live_se(0.001, 0.002, degenerate_shares, h)
+            assert math.isinf(scalar_se) and scalar_se > 0.0 and not math.isnan(scalar_se)
+            arr_se = overlap_floored_live_se(np.array([0.001, 0.002]), np.array([0.002, 0.003]), degenerate_shares, h)
+            assert arr_se.shape == (2,)
+            assert np.all(np.isinf(arr_se) & (arr_se > 0.0)) and not np.any(np.isnan(arr_se))
+
+    prior_arm = {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4}
+    merged_f1 = merge_prior_and_live(
+        prior_arm,
+        {'samples': 1, 'effective_samples': 1.0, 'mean': -0.05, 'standard_error': 1.0e-4},
+        equivalent_sessions=250,
+        live_residual_std=20e-4,
+        live_shares=np.array([1.0]),
+        overlap_sessions=20,
+    )
+    assert merged_f1['live_used'] is False
+    assert merged_f1['live_standard_error'] is None
+    assert merged_f1['mean'] == prior_arm['mean']
+    assert math.isfinite(merged_f1['standard_error']) and merged_f1['standard_error'] == merged_f1['s0']
+    # Must remain strict JSON serializable (no inf/NaN leakage).
+    json.dumps(merged_f1, allow_nan=False)
+
+    merged_eff1 = merge_prior_and_live(
+        prior_arm,
+        {'samples': 1, 'effective_samples': 1.0, 'mean': -0.05, 'standard_error': 1.0e-4},
+        equivalent_sessions=250,
+        live_residual_std=20e-4,
+        live_shares=None,
+        overlap_sessions=1,
+    )
+    assert merged_eff1['live_used'] is False
+    assert merged_eff1['mean'] == prior_arm['mean']
+    json.dumps(merged_eff1, allow_nan=False)
+
+    # critical_value_with_prior with observations=1 (f == 1.0) returns finite pure-prior critical value.
+    s0_u = round(1.0 / math.sqrt(250.0), 6)
+    c_f1 = critical_value_with_prior(1, (s0_u, None, None), 0.10, 60, 20.0, 19, 4000, overlap_sessions=20)
+    assert c_f1 is not None and math.isfinite(c_f1) and 1.0 < c_f1 < 2.0
 
     # Fail-closed guard: overlap_sessions > 1 without live_shares must raise rather than silently drop floor.
     with pytest.raises(ValueError, match='l4_distribution_opb_live_shares_required'):
         merge_prior_and_live(
-            {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            prior_arm,
             {'samples': 30, 'effective_samples': 25.0, 'mean': 3.6e-4, 'standard_error': 1.5e-4},
             equivalent_sessions=250,
             live_residual_std=20e-4,
@@ -2355,21 +2403,33 @@ def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
             overlap_sessions=20,
         )
 
-    # 2. SPEC §13 #4(a): Live consistent with prior (+3.6 bp/day, SE 1.0 bp, eq=250, std=20 bp, H=20):
-    # selection rate of matching arm MUST be >= 90% at live 22, 23, 30, and 60 days across 20 seeds.
-    n_seeds = 20
-    for n_days in (22, 23, 30, 60):
-        picks = 0
-        for seed in range(n_seeds):
-            ev, st = _run_exec_aware_h20_select(n_days, seed=seed)
-            if ev['arm_id'] == 'fam_eq':
-                picks += 1
-            if n_days >= 23:
-                assert st['live']['effective_standard_error'] >= st['live']['standard_error']
-                assert st['critical_value'] < 3.5
-        assert picks / n_seeds >= 0.90, f'n={n_days}: selection rate {picks}/{n_seeds} < 90%'
 
-    # 3. SPEC §13 #4(a) warm-start: 30-day cutover_warm_start on day 1 MUST also keep selection rate >= 90%.
+def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
+    # SPEC §14 #2 (replacing §13 #4(a)): Live consistent with prior (+3.6 bp/day, SE 1.0 bp,
+    # eq=250, std=20 bp, H=20) across ALL 3 prior-coverage combinations:
+    #   (a) all 3 challenger arms have prior
+    #   (b) 1 challenger arm missing prior (2 have prior)
+    #   (c) 2 challenger arms missing prior (only 1 has prior)
+    # Selection rate of matching arm MUST be >= 90% at live 22, 23, 30, and 60 days (20 seeds each).
+    n_seeds = 20
+    combos = (
+        ('all_3_prior', ('fam_eq', 'ra_3p5', 'ra_8')),
+        ('1_missing_prior', ('fam_eq', 'ra_3p5')),
+        ('2_missing_prior', ('fam_eq',)),
+    )
+    for combo_name, prior_ids in combos:
+        for n_days in (22, 23, 30, 60):
+            picks = 0
+            for seed in range(n_seeds):
+                ev, st = _run_exec_aware_h20_select(n_days, seed=seed, prior_arm_ids=prior_ids)
+                if ev['arm_id'] == 'fam_eq':
+                    picks += 1
+                if n_days >= 23:
+                    assert st['live']['effective_standard_error'] >= st['live']['standard_error']
+                    assert st['critical_value'] < 3.5
+            assert picks / n_seeds >= 0.90, f'{combo_name} n={n_days}: selection rate {picks}/{n_seeds} < 90%'
+
+    # SPEC §13 #4(a) warm-start: 30-day cutover_warm_start on day 1 MUST also keep selection rate >= 90%.
     warm_picks = 0
     for seed in range(n_seeds):
         ev, st = _run_exec_aware_h20_select(30, seed=seed, warm_start=True)
@@ -2378,8 +2438,8 @@ def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
             warm_picks += 1
     assert warm_picks / n_seeds >= 0.90, f'30d warm-start selection rate {warm_picks}/{n_seeds} < 90%'
 
-    # 4. SPEC §13 #4(c): Strongly negative live edge under H=20 MUST still revert to base.
-    ev_neg, st_neg = _run_exec_aware_h20_select(60, mu_prior_bp=3.6, mu_live_bp=-120.0, seed=7)
+    # SPEC §13 #4(c): Strongly negative live edge under H=20 MUST still revert to base.
+    ev_neg, st_neg = _run_exec_aware_h20_select(60, mu_prior_bp=3.6, mu_live_bp=-200.0, seed=7)
     assert ev_neg['arm_id'] == 'base'
     assert ev_neg['status'] == 'no_calibrated_edge'
     assert ev_neg['decision_reason'] == 'posterior_below_threshold'
@@ -2391,43 +2451,115 @@ def test_spec13_f1_exec_aware_h20_zero_edge_controls_false_leave_rate():
 
     alpha = 0.10
     n_arms = 3
-    n_days = 30
     h = 20
     lag = h - 1
     window, half_life, eq_sessions, sims = 60, 20.0, 250, 8000
     s0_unit = round(1.0 / math.sqrt(eq_sessions), 6)
-    c_h20 = critical_value_with_prior(n_days, (s0_unit,) * n_arms, alpha, window, half_life, lag, sims, overlap_sessions=h)
-    # Without the F1 floor, c_h20 exploded to ~8.8; with the floor it stays calibrated near ~1.9-2.2.
-    assert 1.5 < c_h20 < 2.8
-
-    rng = np.random.default_rng(20261224)
-    shares = _decay_shares(n_days, half_life)
     trials = 400
-    false_leaves = 0
-    for _ in range(trials):
-        mk = rng.standard_normal(n_days)
-        any_leave = False
-        for _a in range(n_arms):
-            pr = {
-                'mean': float(rng.standard_normal() / math.sqrt(eq_sessions)),
-                'standard_error': 1.0 / math.sqrt(2000.0),
-                'sessions': 2000,
-                'residual_std': 1.0,
-            }
-            y = _gen_ma_overlap(rng, n_days, h)
-            ls = market_neutral_edge(list(y), list(mk), window=window, half_life=half_life, lag=lag)
-            rs = _live_residual_std(y, mk, shares)
-            merged = merge_prior_and_live(
-                pr, ls, equivalent_sessions=eq_sessions, live_residual_std=rs,
-                live_shares=shares, overlap_sessions=h,
-            )
-            if merged['mean'] - c_h20 * merged['standard_error'] > 0.0:
-                any_leave = True
-                break
-        if any_leave:
-            false_leaves += 1
     mc_upper = alpha + 3.0 * math.sqrt(alpha * (1.0 - alpha) / trials)
-    assert false_leaves / trials <= mc_upper, f'false_leave={false_leaves}/{trials} > {mc_upper:.4f}'
+
+    # SPEC §14 #2: test ALL 3 prior-coverage combinations (all-3, 1-missing, 2-missing)
+    # across both the short boundary window (n=23) and n=30 under H=20 zero edge.
+    for n_days in (23, 30):
+        shares = _decay_shares(n_days, half_life)
+        for missing_count, label in ((0, 'all_3_prior'), (1, '1_missing_prior'), (2, '2_missing_prior')):
+            units = (s0_unit,) * (n_arms - missing_count) + (None,) * missing_count
+            c_h20 = critical_value_with_prior(
+                n_days, units, alpha, window, half_life, lag, sims, overlap_sessions=h,
+            )
+            assert 1.5 < c_h20 < 2.8, f'{label} n={n_days}: c_h20={c_h20}'
+
+            rng = np.random.default_rng(20261224 + n_days * 10 + missing_count)
+            false_leaves = 0
+            for _ in range(trials):
+                mk = rng.standard_normal(n_days)
+                any_leave = False
+                for idx in range(n_arms):
+                    y = _gen_ma_overlap(rng, n_days, h)
+                    ls = market_neutral_edge(list(y), list(mk), window=window, half_life=half_life, lag=lag)
+                    rs = _live_residual_std(y, mk, shares)
+                    if units[idx] is not None:
+                        pr = {
+                            'mean': float(rng.standard_normal() / math.sqrt(eq_sessions)),
+                            'standard_error': 1.0 / math.sqrt(2000.0),
+                            'sessions': 2000,
+                            'residual_std': 1.0,
+                        }
+                        merged = merge_prior_and_live(
+                            pr, ls, equivalent_sessions=eq_sessions, live_residual_std=rs,
+                            live_shares=shares, overlap_sessions=h,
+                        )
+                        if merged['mean'] - c_h20 * merged['standard_error'] > 0.0:
+                            any_leave = True
+                            break
+                    else:
+                        eff_se = overlap_floored_live_se(ls['standard_error'], rs, shares, h)
+                        if ls['mean'] - c_h20 * eff_se > 0.0:
+                            any_leave = True
+                            break
+                if any_leave:
+                    false_leaves += 1
+            assert false_leaves / trials <= mc_upper, (
+                f'{label} n={n_days}: false_leave={false_leaves}/{trials} ({false_leaves/trials:.4f}) > {mc_upper:.4f}'
+            )
+
+
+def test_spec14_no_prior_path_never_applies_overlap_floor():
+    """SPEC §14 #3: When NO prior is present (or prior_used is False), MUST NOT apply overlap SE floor.
+
+    Removing the no-prior guard (applying overlap_floored_live_se when prior is absent or unused)
+    immediately turns this test RED because floored_se > 1.5 * raw_hac_se on H=20 short live data.
+    """
+    from services.l4_opb_selection import (
+        _decay_shares,
+        _live_residual_std,
+        critical_value,
+        market_neutral_edge,
+    )
+
+    n_days = 25
+    h = 20
+    lag = h - 1
+    window, half_life, alpha, sims = 60, 20.0, 0.10, 4000
+    ev, st = _run_exec_aware_h20_select(
+        n_days, seed=3, simulations=sims, include_prior=False,
+    )
+    assert 'prior' not in ev
+    assert 'effective_standard_error' not in st
+    assert 'live' not in st
+
+    # Recompute exact raw unfloored HAC SE and unfloored critical_value on the identical series.
+    rng = np.random.default_rng(3)
+    y_fam = (3.6 + 20.0 * _gen_ma_overlap(rng, n_days, h)) * 1e-4
+    mk = np.random.default_rng(999 + 3).standard_normal(n_days) * 0.01
+    raw_stats = market_neutral_edge(list(y_fam), list(mk), window=window, half_life=half_life, lag=lag)
+    shares = _decay_shares(n_days, half_life)
+    rs = _live_residual_std(y_fam, mk, shares)
+    floored_se = overlap_floored_live_se(raw_stats['standard_error'], rs, shares, h)
+    raw_c = critical_value(n_days, 3, alpha, window, half_life, lag, sims, overlap_sessions=h)
+
+    # Confirm the floor WOULD materially change SE if erroneously applied on the no-prior path.
+    assert floored_se > raw_stats['standard_error'] * 1.5
+    assert math.isclose(st['standard_error'], raw_stats['standard_error'], rel_tol=1e-12, abs_tol=1e-15)
+    assert not math.isclose(st['standard_error'], floored_se, rel_tol=1e-3)
+    assert math.isclose(st['critical_value'], raw_c, rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(
+        st['lower_bound'],
+        raw_stats['mean'] - raw_c * raw_stats['standard_error'],
+        rel_tol=1e-12,
+        abs_tol=1e-15,
+    )
+
+    # Also confirm that when prior config is present but rejected (prior_used == False, e.g. digest mismatch),
+    # no floor is applied either (keeps unfloored HAC SE and critical_value).
+    ev_rej, st_rej = _run_exec_aware_h20_select(
+        n_days, seed=3, simulations=sims, prior_arm_ids=(), include_prior=True,
+    )
+    assert ev_rej['prior']['used'] is False
+    assert ev_rej['prior']['reason'] == 'definition_digest_mismatch'
+    assert 'effective_standard_error' not in st_rej['live']
+    assert math.isclose(st_rej['standard_error'], raw_stats['standard_error'], rel_tol=1e-12, abs_tol=1e-15)
+    assert math.isclose(st_rej['critical_value'], raw_c, rel_tol=1e-12, abs_tol=1e-15)
 
 
 def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():

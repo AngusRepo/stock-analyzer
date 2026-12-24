@@ -190,6 +190,8 @@ def estimate_arm_prior(
     if not math.isfinite(se_val) or se_val <= 0:
         return None
     se_val = overlap_floored_live_se(se_val, resid_std, shares, overlap_sessions)
+    if not math.isfinite(se_val) or se_val <= 0:
+        return None
     entry: dict[str, Any] = {
         'mean': float(alpha),
         'standard_error': se_val,

@@ -741,22 +741,34 @@ def overlap_se_factor(shares, overlap_sessions):
 def overlap_floored_live_se(hac_se, residual_std, shares, overlap_sessions):
     """Overlap-aware SE floor shared by merge_prior_and_live, critical_value_with_prior, and opb_prior.
 
-    SPEC §13 #1/#2:
-        live_se = max(hac_se, residual_std * sqrt(sum_i sum_j w_i w_j max(0, 1 - |i - j| / H)))
+    SPEC §14 #1 (correcting §13 #1):
+        f = overlap_se_factor(shares, overlap_sessions)
+        live_se = max(hac_se, (residual_std / sqrt(1 - f^2)) * f)
+    When f >= 1.0 (or 1 - f^2 <= 0, e.g. too few live sessions relative to H), MUST NOT
+    divide by zero or return NaN: returns +inf (zero live precision => treated as no live
+    evidence by merge_prior_and_live, critical_value_with_prior, _select_v3, and opb_prior).
     Supports both scalar floats (live merge / prior build & append) and numpy ndarrays
     (vectorized Monte Carlo calibration in critical_value_with_prior).
     """
     factor = overlap_se_factor(shares, overlap_sessions)
-    if isinstance(hac_se, np.ndarray) or isinstance(residual_std, np.ndarray):
+    is_array = isinstance(hac_se, np.ndarray) or isinstance(residual_std, np.ndarray)
+    denom_sq = 1.0 - factor * factor
+    if not math.isfinite(factor) or factor >= 1.0 or denom_sq <= 0.0:
+        if is_array:
+            shape = np.broadcast_shapes(np.shape(hac_se), np.shape(residual_std))
+            return np.full(shape, np.inf, dtype=float)
+        return math.inf
+    scale = factor / math.sqrt(denom_sq)
+    if is_array:
         hac_arr = np.asarray(hac_se, dtype=float)
         rs_arr = np.asarray(residual_std, dtype=float)
-        floor = np.where(np.isfinite(rs_arr) & (rs_arr > 0.0), rs_arr * factor, 0.0)
+        floor = np.where(np.isfinite(rs_arr) & (rs_arr > 0.0), rs_arr * scale, 0.0)
         return np.maximum(hac_arr, floor)
     hac_val = float(hac_se)
     if residual_std is not None:
         rs_val = float(residual_std)
         if math.isfinite(rs_val) and rs_val > 0.0:
-            return max(hac_val, rs_val * factor)
+            return max(hac_val, rs_val * scale)
     return hac_val
 
 
@@ -795,9 +807,18 @@ def merge_prior_and_live(prior_arm, live_stats, *, equivalent_sessions, live_res
         eff_n = live_stats.get('effective_samples')
         if (live_residual_std is not None and math.isfinite(float(live_residual_std)) and float(live_residual_std) > 0.0
                 and eff_n is not None and math.isfinite(float(eff_n)) and float(eff_n) > 0.0):
-            eff_live_se = max(raw_live_se, float(live_residual_std) / math.sqrt(float(eff_n)))
+            eff_n_val = float(eff_n)
+            if eff_n_val <= 1.0:
+                eff_live_se = math.inf
+            else:
+                eff_live_se = max(raw_live_se, float(live_residual_std) / math.sqrt(eff_n_val - 1.0))
         else:
             eff_live_se = raw_live_se
+    if not math.isfinite(eff_live_se) or eff_live_se <= 0:
+        return {'mean': prior_mean, 'standard_error': s0, 's0': s0,
+                'prior_residual_std': prior_resid_std, 'residual_std': resid_std,
+                'residual_std_rule': 'max_prior_live_conservative', 'live_used': False,
+                'live_standard_error': None, 'live_hac_standard_error': None}
     p0 = 1.0 / (s0 * s0)
     p1 = 1.0 / (eff_live_se * eff_live_se)
     post_mean = (prior_mean * p0 + float(live_mean) * p1) / (p0 + p1)
@@ -835,6 +856,10 @@ def critical_value_with_prior(observations, prior_s0_units, family_error_rate, w
     if m >= 1:
         shares = _decay_shares(m, half_life)
         has_live = (1. / float((shares * shares).sum()) > lag + REGRESSION_PARAMETERS)
+        if has_live:
+            f = overlap_se_factor(shares, overlap)
+            if not math.isfinite(f) or f >= 1.0 or (1.0 - f * f) <= 0.0:
+                has_live = False
     rng = np.random.Generator(np.random.PCG64(CRITICAL_VALUE_SEED))
     statistic, left = [], int(simulations)
     if not has_live:
@@ -864,9 +889,10 @@ def critical_value_with_prior(observations, prior_s0_units, family_error_rate, w
         resid_std = np.sqrt(np.maximum(0.0, (shares * resid * resid).sum(axis=-1) / shares.sum()))
         error = overlap_floored_live_se(error, resid_std, shares, overlap)
         prior_draw = rng.standard_normal((size, arms)) * s0_arr
-        p1 = 1.0 / (error * error)
+        finite_pos = np.isfinite(error) & (error > 0.0)
+        p1 = np.where(finite_pos, 1.0 / np.where(finite_pos, error * error, 1.0), 0.0)
         prec = p0_arr + p1
-        t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
+        t_stat = np.where(prec > 0.0, (prior_draw * p0_arr + alpha * p1) / np.sqrt(np.where(prec > 0.0, prec, 1.0)), -np.inf)
         statistic.append(t_stat.max(axis=1))
         left -= size
     return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
@@ -1327,7 +1353,9 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         if live_rs is not None and live_rs > 0:
             if arm_shares is not None:
                 f = overlap_se_factor(arm_shares, overlap_sessions)
-                dof = max(1e-6, 1.0 - f * f)
+                dof = 1.0 - f * f
+                if not math.isfinite(f) or f >= 1.0 or dof <= 0.0:
+                    return round(merged['s0'] / merged['residual_std'], 6) if merged['residual_std'] > 0 else round(1.0 / math.sqrt(eq_sessions), 6)
                 sigma_hat = live_rs / math.sqrt(dof)
             else:
                 sigma_hat = live_rs
@@ -1365,7 +1393,10 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                     and live_shares_by_arm[arm_id] is not None):
                 eff_se = overlap_floored_live_se(
                     eff_se, live_resid_by_arm[arm_id], live_shares_by_arm[arm_id], overlap_sessions)
-            if candidate and live_stats['mean'] is not None:
+                if not math.isfinite(eff_se) or eff_se <= 0:
+                    eff_mean = None
+                    eff_se = None
+            if candidate and eff_mean is not None and eff_se is not None:
                 critical = critical_value_with_prior(
                     live_stats['samples'], prior_s0_units, alpha, window, half_life, lag,
                     config['critical_value_simulations'], overlap_sessions=overlap_sessions)

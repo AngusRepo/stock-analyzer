@@ -444,6 +444,120 @@
       "message": "D1 request failed: httpx not installed",
       "prior_attempt_unknown": false,
       "expected_outcome": "definite_no_commit"
+    },
+    {
+      "id": "order_timeout_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB storage operation exceeded timeout which caused object to be reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_connection_lost_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: Network connection lost. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_code_updated_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB reset because its code was updated. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_cpu_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB exceeded its CPU time limit and was reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_memory_reset_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: D1 DB's isolate exceeded its memory limit and was reset. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_transient_plus_unique",
+      "http_status": null,
+      "message": "D1_ERROR: Cannot resolve D1 DB due to transient issue on remote node. UNIQUE constraint failed: predictions.id: SQLITE_CONSTRAINT",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_timeout_reset_plus_unique_http400",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"D1 DB storage operation exceeded timeout which caused object to be reset. UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "order_reset_plus_capacity_full",
+      "http_status": 500,
+      "message": "D1 DB storage operation exceeded timeout which caused object to be reset. database or disk is full: SQLITE_FULL",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "transport_abort_timeout_no_status",
+      "http_status": null,
+      "message": "The operation was aborted due to timeout",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "transport_fetch_failed_no_status",
+      "http_status": null,
+      "message": "fetch failed",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "unknown"
+    },
+    {
+      "id": "retry_503_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        503,
+        400
+      ]
+    },
+    {
+      "id": "retry_timeout_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        "timeout",
+        400
+      ]
+    },
+    {
+      "id": "retry_disconnect_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": true,
+      "expected_outcome": "unknown",
+      "attempts": [
+        "disconnect",
+        400
+      ]
+    },
+    {
+      "id": "retry_429_then_unique",
+      "http_status": 400,
+      "message": "{\"errors\": [{\"code\": 7500, \"message\": \"UNIQUE constraint failed: predictions.id\"}]}",
+      "prior_attempt_unknown": false,
+      "expected_outcome": "definite_no_commit",
+      "attempts": [
+        429,
+        400
+      ]
     }
   ]
 }

@@ -23,8 +23,11 @@ type D1RestConfig = {
   databaseId: string
   apiToken: string
   maxRetries: number
-  rateLimitPolicy?: RateLimitRetryPolicy
+  /** `undefined` uses `CLOUDFLARE_API_RATE_LIMIT_POLICY`; `null` disables 429 waiting (marker budget). */
+  rateLimitPolicy?: RateLimitRetryPolicy | null
   rateLimitProcessDeadline?: RateLimitProcessDeadline
+  /** Optional per-request AbortController timeout in ms (used by marker budget clients). */
+  requestTimeoutMs?: number
 }
 
 type KVRestConfig = {
@@ -32,8 +35,35 @@ type KVRestConfig = {
   namespaceId: string
   apiToken: string
   maxRetries: number
-  rateLimitPolicy?: RateLimitRetryPolicy
+  /** `undefined` uses `CLOUDFLARE_API_RATE_LIMIT_POLICY`; `null` disables 429 waiting (marker budget). */
+  rateLimitPolicy?: RateLimitRetryPolicy | null
   rateLimitProcessDeadline?: RateLimitProcessDeadline
+  /** Optional per-request AbortController timeout in ms (used by marker budget clients). */
+  requestTimeoutMs?: number
+}
+
+export type FetchRetryOutcome = {
+  /** True when at least one earlier retried attempt failed with unknown commit outcome (disconnect/timeout/5xx/408; NEVER 429). */
+  priorAttemptUnknown: boolean
+}
+
+function attachPriorAttemptUnknown<T>(error: T, priorAttemptUnknown: boolean): T {
+  if (priorAttemptUnknown && error && typeof error === 'object') {
+    ;(error as { d1PriorAttemptUnknown?: boolean }).d1PriorAttemptUnknown = true
+  }
+  return error
+}
+
+function attachNonEnumerablePriorAttemptUnknown<T extends object>(target: T, priorAttemptUnknown: boolean): T {
+  if (priorAttemptUnknown) {
+    Object.defineProperty(target, 'd1PriorAttemptUnknown', {
+      value: true,
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    })
+  }
+  return target
 }
 
 /** 429 handling for the Cloudflare REST API (D1 / KV); 5xx keep the maxRetries backoff. */
@@ -210,6 +240,8 @@ export async function fetchWithRetry(
     sleep?: (ms: number) => Promise<void>
     now?: () => number
     random?: () => number
+    timeoutMs?: number
+    retryOutcome?: FetchRetryOutcome
   } = {},
 ): Promise<Response> {
   const wait = options.sleep ?? sleep
@@ -221,9 +253,36 @@ export async function fetchWithRetry(
   let rateLimitAttempts = 0
   let rateLimitSleptMs = 0
   let shortRetryLogged = false
+  let priorAttemptUnknown = false
   while (true) {
+    let abortTimer: ReturnType<typeof setTimeout> | null = null
+    let timedOut = false
+    let effectiveInit = init
+    if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+      const controller = new AbortController()
+      const callerSignal = init.signal
+      if (callerSignal) {
+        if (callerSignal.aborted) {
+          controller.abort(callerSignal.reason)
+        } else {
+          callerSignal.addEventListener('abort', () => controller.abort(callerSignal.reason), { once: true })
+        }
+      }
+      abortTimer = setTimeout(() => {
+        timedOut = true
+        controller.abort()
+      }, Math.max(1, Math.floor(options.timeoutMs)))
+      if (typeof (abortTimer as { unref?: () => void }).unref === 'function') {
+        ;(abortTimer as { unref: () => void }).unref()
+      }
+      effectiveInit = { ...init, signal: controller.signal }
+    }
     try {
-      const res = await fetch(url, init)
+      const res = await fetch(url, effectiveInit)
+      if (abortTimer !== null) {
+        clearTimeout(abortTimer)
+        abortTimer = null
+      }
       if (res.status === 429 && options.rateLimit) {
         const policy = options.rateLimit
         const nowMs = now()
@@ -239,12 +298,14 @@ export async function fetchWithRetry(
           }
         } else {
           // Own budget, independent of maxRetries, so 429s do not eat the 5xx retries.
+          // A 429 is rejected before SQL executes, so it does NOT set priorAttemptUnknown.
           const remainingMs = Math.min(policy.budgetMs - rateLimitSleptMs, windowLeftMs)
           if (rateLimitAttempts >= policy.maxAttempts || remainingMs <= 0) {
             console.warn(
               `[CloudflareRest] HTTP 429 retry budget exhausted path=${redactedRequestPath(url)} ` +
               `retries=${rateLimitAttempts} slept_ms=${rateLimitSleptMs}`,
             )
+            if (options.retryOutcome) options.retryOutcome.priorAttemptUnknown = priorAttemptUnknown
             return res
           }
           const retryAfter = res.headers.get('retry-after')
@@ -260,16 +321,37 @@ export async function fetchWithRetry(
           continue
         }
       }
-      if (!RETRYABLE_STATUS.has(res.status) || attempt >= maxRetries) return res
+      if (!RETRYABLE_STATUS.has(res.status) || attempt >= maxRetries) {
+        if (options.retryOutcome) options.retryOutcome.priorAttemptUnknown = priorAttemptUnknown
+        return res
+      }
+      // 5xx (and 408 if ever retried) has unknown commit outcome; 429 is rejected before SQL runs.
+      if (res.status >= 500 || res.status === 408) {
+        priorAttemptUnknown = true
+      }
+      await res.body?.cancel().catch(() => undefined)
       await wait(retryDelayMs(attempt))
     } catch (error) {
-      lastError = error
+      if (abortTimer !== null) {
+        clearTimeout(abortTimer)
+        abortTimer = null
+      }
+      if (timedOut) {
+        const timeoutErr = new Error('Cloudflare REST request timed out')
+        timeoutErr.name = 'TimeoutError'
+        lastError = timeoutErr
+      } else {
+        lastError = error
+      }
+      priorAttemptUnknown = true
       if (attempt >= maxRetries) break
       await wait(retryDelayMs(attempt))
     }
     attempt++
   }
-  throw lastError instanceof Error ? lastError : new Error(String(lastError ?? 'fetch failed'))
+  if (options.retryOutcome) options.retryOutcome.priorAttemptUnknown = priorAttemptUnknown
+  const finalError = lastError instanceof Error ? lastError : new Error(String(lastError ?? 'fetch failed'))
+  throw attachPriorAttemptUnknown(finalError, priorAttemptUnknown)
 }
 
 export class RestEvidenceArtifactWriter implements EvidenceArtifactWriter {
@@ -612,6 +694,21 @@ export class RestD1Database implements D1Database {
     return String(process.env[databaseIdEnv] ?? '').trim() ? RestD1Database.fromEnv(databaseIdEnv) : undefined
   }
 
+  /**
+   * Dedicated 1-attempt, zero-retry, zero-429-sleep REST client bounded by `timeoutMs`
+   * for pg_mirror ops outbox markers (SPEC 12/23 補二 #4 / CR r4 F3).
+   */
+  withMarkerBudget(timeoutMs = 15_000): RestD1Database {
+    return new RestD1Database({
+      accountId: this.config.accountId,
+      databaseId: this.config.databaseId,
+      apiToken: this.config.apiToken,
+      maxRetries: 0,
+      rateLimitPolicy: null,
+      requestTimeoutMs: Math.max(1, Math.floor(timeoutMs)),
+    })
+  }
+
   prepare(query: string): D1PreparedStatement {
     return new RestD1PreparedStatement(this, query)
   }
@@ -624,6 +721,7 @@ export class RestD1Database implements D1Database {
     }
     const chunkSize = Math.max(1, Math.min(optionalIntEnv('SCREENER_D1_RAW_BATCH_SIZE', 250), 500))
     const out: D1Result<T>[] = []
+    let priorChunkCommitted = false
     for (let i = 0; i < statements.length; i += chunkSize) {
       const chunk = statements.slice(i, i + chunkSize)
       const payload = {
@@ -635,16 +733,35 @@ export class RestD1Database implements D1Database {
           return { sql: restStatement.sql, params: restStatement.params ?? [] }
         }),
       }
-      const data = await this.postQuery(payload)
+      let data: D1RestResponse
+      let priorAttemptUnknown = false
+      try {
+        const res = await this.postQueryWithOutcome(payload)
+        data = res.data
+        priorAttemptUnknown = res.priorAttemptUnknown
+      } catch (error) {
+        if (priorChunkCommitted) {
+          attachPriorAttemptUnknown(error, true)
+        }
+        throw error
+      }
       const results = data.result ?? []
+      const effectivePriorUnknown = priorAttemptUnknown || priorChunkCommitted
       for (let idx = 0; idx < chunk.length; idx++) {
         const item = results[idx] ?? { success: false, error: 'missing D1 batch result' }
-        out.push({
+        const entry: D1Result<T> = {
           results: queryRows<T>(item.results),
           success: item.success !== false,
           meta: item.meta ?? {},
           error: item.error,
-        })
+        }
+        if (entry.success === false && effectivePriorUnknown) {
+          attachNonEnumerablePriorAttemptUnknown(entry, true)
+        }
+        out.push(entry)
+      }
+      if (results.some((item) => item && item.success !== false)) {
+        priorChunkCommitted = true
       }
     }
     return out
@@ -663,32 +780,45 @@ export class RestD1Database implements D1Database {
       console.warn(`[AllocatorContractGuard] D1 execute() no-op op=${firstSqlToken(sql)}`)
       return noopD1Result<T>(1)
     }
-    const data = await this.postQuery({ sql, params })
+    const { data, priorAttemptUnknown } = await this.postQueryWithOutcome({ sql, params })
     const item = data.result?.[0] ?? {}
-    return {
+    const entry: D1Result<T> = {
       results: queryRows<T>(item.results),
       success: item.success !== false,
       meta: item.meta ?? {},
       error: item.error,
     }
+    if (entry.success === false && priorAttemptUnknown) {
+      attachNonEnumerablePriorAttemptUnknown(entry, true)
+    }
+    return entry
   }
 
   async executeRaw<T = unknown[]>(sql: string, params: unknown[]): Promise<T[]> {
-    const data = await this.postRaw({ sql, params })
+    const { data, priorAttemptUnknown } = await this.postRawWithOutcome({ sql, params })
     const item = data.result?.[0] ?? {}
-    if (item.success === false) throw new Error(`D1 raw query unsuccessful: ${item.error ?? 'unknown error'}`)
+    if (item.success === false) {
+      throw attachPriorAttemptUnknown(
+        new Error(`D1 raw query unsuccessful: ${item.error ?? 'unknown error'}`),
+        priorAttemptUnknown,
+      )
+    }
     return rawRows<T>(item.results)
   }
 
-  private async postQuery(body: Record<string, unknown>): Promise<D1RestResponse> {
-    return this.postJson(`${this.baseUrl}/query`, body)
+  private async postQueryWithOutcome(body: Record<string, unknown>): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    return this.postJsonWithOutcome(`${this.baseUrl}/query`, body)
   }
 
-  private async postRaw(body: Record<string, unknown>): Promise<D1RestResponse> {
-    return this.postJson(`${this.baseUrl}/raw`, body)
+  private async postRawWithOutcome(body: Record<string, unknown>): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    return this.postJsonWithOutcome(`${this.baseUrl}/raw`, body)
   }
 
-  private async postJson(url: string, body: Record<string, unknown>): Promise<D1RestResponse> {
+  private async postJsonWithOutcome(
+    url: string,
+    body: Record<string, unknown>,
+  ): Promise<{ data: D1RestResponse; priorAttemptUnknown: boolean }> {
+    const retryOutcome: FetchRetryOutcome = { priorAttemptUnknown: false }
     const res = await fetchWithRetry(url, {
       method: 'POST',
       headers: {
@@ -697,14 +827,42 @@ export class RestD1Database implements D1Database {
       },
       body: JSON.stringify(body),
     }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy ?? CLOUDFLARE_API_RATE_LIMIT_POLICY,
+      rateLimit: this.config.rateLimitPolicy === undefined
+        ? CLOUDFLARE_API_RATE_LIMIT_POLICY
+        : (this.config.rateLimitPolicy ?? undefined),
       processDeadline: this.config.rateLimitProcessDeadline,
+      timeoutMs: this.config.requestTimeoutMs,
+      retryOutcome,
     })
-    const text = await res.text()
-    if (!res.ok) throw new Error(`D1 REST HTTP ${res.status}: ${text.slice(0, 300)}`)
-    const data = JSON.parse(text) as D1RestResponse
-    if (!data.success) throw new Error(`D1 REST unsuccessful: ${JSON.stringify(data.errors ?? data).slice(0, 300)}`)
-    return data
+    let text: string
+    try {
+      text = await res.text()
+    } catch (error) {
+      throw attachPriorAttemptUnknown(error, true)
+    }
+    if (!res.ok) {
+      const err = new Error(`D1 REST HTTP ${res.status}: ${text.slice(0, 300)}`) as Error & {
+        status?: number
+        d1PriorAttemptUnknown?: boolean
+      }
+      err.status = res.status
+      throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
+    }
+    let data: D1RestResponse
+    try {
+      data = JSON.parse(text) as D1RestResponse
+    } catch (error) {
+      throw attachPriorAttemptUnknown(error, true)
+    }
+    if (!data.success) {
+      const err = new Error(`D1 REST unsuccessful: ${JSON.stringify(data.errors ?? data).slice(0, 300)}`) as Error & {
+        status?: number
+        d1PriorAttemptUnknown?: boolean
+      }
+      err.status = res.status
+      throw attachPriorAttemptUnknown(err, retryOutcome.priorAttemptUnknown)
+    }
+    return { data, priorAttemptUnknown: retryOutcome.priorAttemptUnknown }
   }
 }
 
@@ -724,15 +882,37 @@ export class RestKVNamespace implements KVNamespace {
     })
   }
 
+  /**
+   * Dedicated 1-attempt, zero-retry, zero-429-sleep REST KV client bounded by `timeoutMs`
+   * for pg_mirror KV lost-marker fallbacks (SPEC 12/23 補二 #4 / CR r4 F3).
+   */
+  withMarkerBudget(timeoutMs = 15_000): RestKVNamespace {
+    return new RestKVNamespace({
+      accountId: this.config.accountId,
+      namespaceId: this.config.namespaceId,
+      apiToken: this.config.apiToken,
+      maxRetries: 0,
+      rateLimitPolicy: null,
+      requestTimeoutMs: Math.max(1, Math.floor(timeoutMs)),
+    })
+  }
+
+  private retryOptions() {
+    return {
+      rateLimit: this.config.rateLimitPolicy === undefined
+        ? CLOUDFLARE_API_RATE_LIMIT_POLICY
+        : (this.config.rateLimitPolicy ?? undefined),
+      processDeadline: this.config.rateLimitProcessDeadline,
+      timeoutMs: this.config.requestTimeoutMs,
+    }
+  }
+
   async get(key: string, optionsOrType?: { type?: 'text' | 'json' | 'arrayBuffer' | 'stream' } | 'text' | 'json'): Promise<any> {
     const type = typeof optionsOrType === 'string' ? optionsOrType : optionsOrType?.type ?? 'text'
     const res = await fetchWithRetry(`${this.baseUrl}/values/${encodeURIComponent(key)}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${this.config.apiToken}` },
-    }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy ?? CLOUDFLARE_API_RATE_LIMIT_POLICY,
-      processDeadline: this.config.rateLimitProcessDeadline,
-    })
+    }, this.config.maxRetries, this.retryOptions())
     if (res.status === 404) return null
     const value = type === 'arrayBuffer'
       ? await res.arrayBuffer()
@@ -765,10 +945,7 @@ export class RestKVNamespace implements KVNamespace {
       method: 'PUT',
       headers: { Authorization: `Bearer ${this.config.apiToken}` },
       body,
-    }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy ?? CLOUDFLARE_API_RATE_LIMIT_POLICY,
-      processDeadline: this.config.rateLimitProcessDeadline,
-    })
+    }, this.config.maxRetries, this.retryOptions())
     const text = await res.text()
     if (!res.ok) throw new Error(`KV put HTTP ${res.status}: ${text.slice(0, 300)}`)
   }
@@ -781,10 +958,7 @@ export class RestKVNamespace implements KVNamespace {
     const res = await fetchWithRetry(`${this.baseUrl}/values/${encodeURIComponent(key)}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${this.config.apiToken}` },
-    }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy ?? CLOUDFLARE_API_RATE_LIMIT_POLICY,
-      processDeadline: this.config.rateLimitProcessDeadline,
-    })
+    }, this.config.maxRetries, this.retryOptions())
     if (res.status === 404) return
     const text = await res.text()
     if (!res.ok) throw new Error(`KV delete HTTP ${res.status}: ${text.slice(0, 300)}`)
@@ -799,10 +973,7 @@ export class RestKVNamespace implements KVNamespace {
     const res = await fetchWithRetry(`${this.baseUrl}/keys${suffix}`, {
       method: 'GET',
       headers: { Authorization: `Bearer ${this.config.apiToken}` },
-    }, this.config.maxRetries, {
-      rateLimit: this.config.rateLimitPolicy ?? CLOUDFLARE_API_RATE_LIMIT_POLICY,
-      processDeadline: this.config.rateLimitProcessDeadline,
-    })
+    }, this.config.maxRetries, this.retryOptions())
     const text = await res.text()
     if (!res.ok) throw new Error(`KV list HTTP ${res.status}: ${text.slice(0, 300)}`)
     const data = JSON.parse(text) as {

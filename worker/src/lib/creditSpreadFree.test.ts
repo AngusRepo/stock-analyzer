@@ -698,7 +698,9 @@ async function runUsLeadingHandlerScenario(opts: {
           ? opts.usLeadingFredCsvRespond(url)
           : new Response(FRED_CSV_FIXTURE, { status: 200, headers: { 'content-type': 'text/csv' } })
       }
-      if (url.includes('api.stlouisfed.org')) {
+      let parsedHostname = ''
+      try { parsedHostname = new URL(url).hostname } catch { /* relative or non-URL */ }
+      if (parsedHostname === 'api.stlouisfed.org') {
         return opts.usLeadingFredApiRespond
           ? opts.usLeadingFredApiRespond(url)
           : Response.json(FRED_API_FIXTURE)
@@ -823,7 +825,7 @@ test('12/24 SA: us-leading handler records credit_free & hy_source across single
     reasons: ['fred_kv_put_error', 'proxy_kv_put_error'],
   })
   const s4Log = schedulerRunLogSummary(s4.result, s4.env)
-  assert.ok(!s4Log.includes('api.cloudflare.com') && !s4Log.includes('secret999'))
+  assert.ok(!s4Log.includes('https://') && !s4Log.includes('secret999'))
 
   // 5. Timeout + non-blocking ensurePremarketEventChain ordering proof
   const events: string[] = []

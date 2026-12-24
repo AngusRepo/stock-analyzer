@@ -62,6 +62,7 @@ from .ledger import (
     append_ledger_event,
     check_monthly_cu_budget,
     compute_wall_cu,
+    read_sibling_same_stage_cu_best_effort,
     resolve_stage_cu_cap,
     to_taipei_year_month,
     validate_and_scan_sibling_runs_roots,
@@ -3591,7 +3592,7 @@ class R33ColabRunner:
             session_month=session_month,
             check_result=chk,
             started_at_iso=started_at_iso or None,
-            monotonic_floor=True,
+            monotonic_floor=(not meter.foreign_sessions_present),
         )
         booked_combined = round(booked_total + sibling_prior_cu, 6)
         effective_check = CuCheckResult(
@@ -3672,9 +3673,14 @@ class R33ColabRunner:
                             "own_targets_stopped": list(stop_res.own_targets_stopped),
                         },
                     )
+                reconcile_active = (
+                    {**active, "foreign_sessions_present": True}
+                    if (stop_res.foreign_sessions or stop_res.unconfirmed_unnamed)
+                    else active
+                )
                 chk = self._reconcile_unclosed_session_cu(
                     state=state,
-                    session_doc=active,
+                    session_doc=reconcile_active,
                     stage_cu_cap=stage_cu_cap,
                     reason="run_start_unclosed_active_session",
                 )
@@ -3955,6 +3961,14 @@ class R33ColabRunner:
         except Exception as exc:
             self._log(f"initial_usage_query_skipped:{type(exc).__name__}:{exc}")
 
+        # Card #921 Item 5: Latch whether ANY foreign VM was seen before boot (even if it closes
+        # during L4 503 wait before our VM is created, `usage_baseline` already reflects foreign burn).
+        foreign_vm_seen_for_cu = bool(foreign_sessions_present) or (
+            usage_baseline is not None
+            and usage_baseline.active_assignments is not None
+            and int(usage_baseline.active_assignments) > 0
+        )
+
         if foreign_sessions_present:
             if usage_baseline is not None and usage_baseline.active_assignments is not None:
                 baseline_active_assignments = int(usage_baseline.active_assignments)
@@ -4101,6 +4115,7 @@ class R33ColabRunner:
                     if new_non_l4_foreign:
                         pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_non_l4_foreign))
                         foreign_sessions_present = True
+                        foreign_vm_seen_for_cu = True
                         baseline_active_assignments = max(
                             baseline_active_assignments + len(new_non_l4_foreign),
                             len(pre_create_snapshot),
@@ -4229,7 +4244,7 @@ class R33ColabRunner:
                     "prior_month_cu": prior_month_cu,
                     "sibling_prior_cu": attempt_sibling_prior_cu,
                     "pre_sessions_snapshot": sorted(pre_create_snapshot),
-                    "foreign_sessions_present": foreign_sessions_present,
+                    "foreign_sessions_present": bool(foreign_sessions_present or foreign_vm_seen_for_cu),
                     "usage_start": usage_start_dict,
                 }
                 self._save_state(state)
@@ -4517,6 +4532,7 @@ class R33ColabRunner:
                     if new_non_l4_foreign:
                         pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_non_l4_foreign))
                         foreign_sessions_present = True
+                        foreign_vm_seen_for_cu = True
                         baseline_active_assignments = max(
                             baseline_active_assignments + len(new_non_l4_foreign),
                             len(pre_create_snapshot),
@@ -4935,7 +4951,7 @@ class R33ColabRunner:
                         "prior_month_cu": prior_month_cu,
                         "sibling_prior_cu": attempt_sibling_prior_cu,
                         "last_session_effective_cu": 0.0,
-                        "foreign_sessions_present": foreign_sessions_present,
+                        "foreign_sessions_present": bool(foreign_sessions_present or foreign_vm_seen_for_cu),
                         "pre_sessions_snapshot": sorted(pre_create_snapshot),
                         "usage_start": usage_start_dict,
                     }
@@ -5546,6 +5562,7 @@ class R33ColabRunner:
         own_endpoints: Collection[str] = (),
         pre_create_snapshot: Collection[str] = (),
         unconfirmed_out: list[str] | None = None,
+        foreign_out: list[str] | None = None,
         require_usage_verification: bool = False,
     ) -> tuple[bool, bool, ColabUsageSnapshot | None]:
         """Mandatory signal-shielded `finally:` teardown honoring Card #924 F3/F4/F1/S5 strict VM ownership (Path 3).
@@ -5590,6 +5607,10 @@ class R33ColabRunner:
             )
 
         post_usage = vstop.usage
+        if foreign_out is not None and vstop.foreign_sessions:
+            for item in vstop.foreign_sessions:
+                if item not in foreign_out:
+                    foreign_out.append(item)
         sessions_verified_empty = True
         if vstop.unconfirmed_unnamed:
             sessions_verified_empty = False
@@ -5712,6 +5733,7 @@ class R33ColabRunner:
         sessions_verified_empty = False
         cleanup_exc: Exception | None = None
         teardown_unconfirmed: list[str] = []
+        teardown_foreign: list[str] = []
         last_cu_check = cu_meter.evaluate(wall_s=max(0.0, self.monotonic_fn() - session_started_mono))
 
         def _active_session_payload(session_eff_cu: float) -> dict[str, Any]:
@@ -5845,15 +5867,66 @@ class R33ColabRunner:
                 now_mono = self.monotonic_fn()
                 wall_s = max(0.0, now_mono - session_started_mono)
 
-                # 1. Dual CU check: wall_s/3600*2.73 AND colab usage delta (taking max).
+                # 0. Card #921 Item 5: Re-query `colab sessions` on EVERY poll so any mid-run foreign VM
+                #    (e.g. a TPU v6e1 or browser Colab VM started after our L4 booted) immediately switches
+                #    CU cap & monthly budget accounting to own `wall_s / 3600 * L4_CU_PER_HOUR`, while
+                #    still recording raw `usage_delta_cu` for reconciliation.
+                poll_other_vms: list[str] = []
+                try:
+                    poll_entries = self.transport.list_session_entries()
+                except Exception as sess_exc:
+                    self._log(f"poll_sessions_check_transient_error:{type(sess_exc).__name__}:{sess_exc}")
+                    poll_entries = None
+                if poll_entries is not None:
+                    poll_part = self._partition_session_ownership(
+                        session_name,
+                        poll_entries,
+                        own_endpoints=session_own_endpoints,
+                        pre_create_snapshot=session_pre_snapshot,
+                        own_vm_identified=bool(session_own_endpoints),
+                    )
+                    poll_other_vms = list(
+                        dict.fromkeys([*poll_part.foreign_sessions, *poll_part.unconfirmed_unnamed])
+                    )
+
+                # 1. Dual CU check: wall_s/3600*2.73 AND colab usage delta (taking max unless foreign VM seen).
                 current_usage: ColabUsageSnapshot | None = None
                 try:
                     current_usage = self.transport.query_usage()
                 except Exception as exc:
                     self._log(f"usage_query_transient_error:{type(exc).__name__}:{exc}")
 
+                foreign_detected_this_poll = bool(poll_other_vms) or (
+                    current_usage is not None
+                    and current_usage.active_assignments is not None
+                    and int(current_usage.active_assignments) > 1
+                )
+                if foreign_detected_this_poll and not cu_meter.foreign_sessions_present:
+                    cu_meter.foreign_sessions_present = True
+                    self._log(
+                        f"poll_foreign_vm_detected_switching_to_own_wall_cu:poll={poll_count}"
+                        f":other_vms={poll_other_vms}"
+                        f":active_assignments={current_usage.active_assignments if current_usage is not None else None}"
+                    )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "foreign_vm_detected_mid_run",
+                        {
+                            "poll": poll_count,
+                            "session_name": session_name,
+                            "other_vms": poll_other_vms,
+                            "active_assignments": (
+                                current_usage.active_assignments if current_usage is not None else None
+                            ),
+                            "accounting_mode": "wall_clock_foreign_vm_active",
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+
                 last_cu_check = cu_meter.evaluate(wall_s=wall_s, current_usage=current_usage)
-                # F3: Persist cumulative_cu + monthly_cu on EVERY poll so Mac crash never drops booked CU.
+                # F3 + Card #921 Item 5: Persist cumulative_cu + monthly_cu on EVERY poll so Mac crash never
+                # drops booked CU; when foreign_sessions_present=True, own wall_cu is authoritative (not
+                # inflated by an earlier balance-delta poll before foreign VM appeared in list_sessions).
                 self._book_session_cu_in_state(
                     state,
                     prior_run_cu=prior_run_cu,
@@ -5861,14 +5934,19 @@ class R33ColabRunner:
                     session_month=session_month,
                     check_result=last_cu_check,
                     started_at_iso=session_started_iso,
-                    monotonic_floor=True,
+                    monotonic_floor=(not cu_meter.foreign_sessions_present),
                 )
                 state["active_session"] = _active_session_payload(last_cu_check.session_effective_cu)
                 self._save_state(state)
                 append_ledger_event(
                     self.config.run_dir,
                     "poll_cu_check",
-                    {"poll": poll_count, "session_name": session_name, **last_cu_check.to_dict()},
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "foreign_sessions_present": cu_meter.foreign_sessions_present,
+                        **last_cu_check.to_dict(),
+                    },
                     extra_secrets=self._extra_secrets,
                 )
 
@@ -6038,7 +6116,7 @@ class R33ColabRunner:
                     session_month=session_month,
                     check_result=last_cu_check,
                     started_at_iso=session_started_iso,
-                    monotonic_floor=True,
+                    monotonic_floor=(not cu_meter.foreign_sessions_present),
                 )
                 self._save_state(state)
 
@@ -6105,6 +6183,7 @@ class R33ColabRunner:
                         own_endpoints=session_own_endpoints,
                         pre_create_snapshot=session_pre_snapshot,
                         unconfirmed_out=teardown_unconfirmed,
+                        foreign_out=teardown_foreign,
                         require_usage_verification=(final_status == "session_lost"),
                     )
                 except Exception as exc:
@@ -6121,6 +6200,17 @@ class R33ColabRunner:
                         post_usage = self.transport.query_usage()
                     except Exception:
                         pass
+                # Card #921 Item 5: If a foreign VM appeared between the last poll and teardown
+                # (seen directly in `colab sessions` teardown verification or >1 active assignments),
+                # switch to own wall_cu before booking final CU so monthly budget is not polluted.
+                if not cu_meter.foreign_sessions_present:
+                    foreign_at_teardown = bool(teardown_foreign or teardown_unconfirmed) or (
+                        post_usage is not None
+                        and post_usage.active_assignments is not None
+                        and int(post_usage.active_assignments) > 1
+                    )
+                    if foreign_at_teardown:
+                        cu_meter.foreign_sessions_present = True
                 last_cu_check = cu_meter.evaluate(wall_s=final_wall_s, current_usage=post_usage)
                 self._book_session_cu_in_state(
                     state,
@@ -6129,7 +6219,7 @@ class R33ColabRunner:
                     session_month=session_month,
                     check_result=last_cu_check,
                     started_at_iso=session_started_iso,
-                    monotonic_floor=(final_status != "session_lost"),
+                    monotonic_floor=(final_status != "session_lost") and (not cu_meter.foreign_sessions_present),
                 )
                 state["downloaded_files"] = downloaded_files
                 state["excluded_outbox_paths"] = excluded_outbox_paths
@@ -6180,6 +6270,7 @@ class R33ColabRunner:
                             else {}
                         ),
                         "session_month": session_month,
+                        "foreign_sessions_present": cu_meter.foreign_sessions_present,
                         **last_cu_check.to_dict(),
                     },
                     extra_secrets=self._extra_secrets,
@@ -6898,6 +6989,11 @@ class R33ColabRunner:
 
         active = state.get("active_session")
         if not isinstance(active, dict) or not active.get("session_name"):
+            if isinstance(state.get("pending_session"), dict) and state["pending_session"].get("session_name"):
+                raise RunnerError(
+                    "reconnect_no_active_session_recorded:pending_session_only"
+                    ":confirm_no_vm_running_then_archive_dir (確認沒有 VM 後封存該目錄)"
+                )
             raise RunnerError("reconnect_no_active_session_recorded")
 
         session_name = str(active["session_name"])
@@ -6941,9 +7037,14 @@ class R33ColabRunner:
                 final_unconfirmed = list(vstop.unconfirmed_unnamed)
 
             with shield_termination_signals():
+                reconcile_doc = (
+                    {**active, "foreign_sessions_present": True}
+                    if (final_foreign or final_unconfirmed)
+                    else active
+                )
                 reconciled_check = self._reconcile_unclosed_session_cu(
                     state=state,
-                    session_doc=active,
+                    session_doc=reconcile_doc,
                     stage_cu_cap=persisted_record.stage_cu_cap,
                     reason="reconnect_session_lost",
                 )
@@ -7045,29 +7146,51 @@ class R33ColabRunner:
                 )
                 reconnect_sibling_prior_cu = max(recorded_sibling_prior_cu, sib_scan.same_stage_cu)
             except (SiblingRunsRootError, OSError) as exc:
-                # CR r1 F1: Own VM is already burning CU — NEVER abort reconnect() on sibling failure!
-                # Emit alert and fall back to persisted `active_session.sibling_prior_cu` to keep guarding cap.
+                # CR r1 F1 + Card #921 Item 1: Own VM is already burning CU — NEVER abort reconnect()
+                # on sibling failure! Still attempt best-effort read of live sibling ledger so an open
+                # sibling that burned more CU (e.g. 80 -> 110) enforces max(recorded, live_sibling_cu).
+                live_sibling_cu = read_sibling_same_stage_cu_best_effort(
+                    self.config.runs_root,
+                    self.config.sibling_runs_roots,
+                    stage=self.config.stage,
+                    current_run_key=self.config.run_key,
+                )
+                reconnect_sibling_prior_cu = max(recorded_sibling_prior_cu, live_sibling_cu)
                 self._emit_alert(
                     code="sibling_reconnect_fallback",
                     message=(
-                        f"sibling_reconnect_fallback:using_recorded_sibling_prior_cu={recorded_sibling_prior_cu}"
+                        f"sibling_reconnect_fallback:recorded={recorded_sibling_prior_cu}"
+                        f":live_sibling_cu={live_sibling_cu}"
+                        f":using_sibling_prior_cu={reconnect_sibling_prior_cu}"
                         f":reason={type(exc).__name__}:{exc}"
                     ),
                     session_name=session_name,
                     details={
                         "recorded_sibling_prior_cu": recorded_sibling_prior_cu,
+                        "live_sibling_cu": live_sibling_cu,
+                        "effective_sibling_prior_cu": reconnect_sibling_prior_cu,
                         "error_type": type(exc).__name__,
                     },
                 )
-                reconnect_sibling_prior_cu = recorded_sibling_prior_cu
         else:
             reconnect_sibling_prior_cu = recorded_sibling_prior_cu
+        reconnect_foreign_present = bool(active.get("foreign_sessions_present"))
+        if not reconnect_foreign_present and liveness.partition is not None:
+            if liveness.partition.foreign_sessions or liveness.partition.unconfirmed_unnamed:
+                reconnect_foreign_present = True
+        if (
+            not reconnect_foreign_present
+            and liveness.usage is not None
+            and liveness.usage.active_assignments is not None
+            and int(liveness.usage.active_assignments) > 1
+        ):
+            reconnect_foreign_present = True
         cu_meter = DualCuMeter(
             stage_cu_cap=persisted_record.stage_cu_cap,
             usage_start=usage_start,
             cumulative_prior_cu=base_prior_cu,
             sibling_prior_cu=reconnect_sibling_prior_cu,
-            foreign_sessions_present=bool(active.get("foreign_sessions_present")),
+            foreign_sessions_present=reconnect_foreign_present,
         )
         append_ledger_event(
             self.config.run_dir,

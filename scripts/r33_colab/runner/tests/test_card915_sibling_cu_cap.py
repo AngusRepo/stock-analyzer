@@ -1148,7 +1148,10 @@ class TestCrR1F1SiblingOpenSessionLockAndReconnectFallback:
         cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
         clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
         transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
-        with pytest.raises(SiblingRunsRootError, match="sibling_session_open.*pending_session_present.*reconcile"):
+        with pytest.raises(
+            SiblingRunsRootError,
+            match="sibling_session_open.*pending_session_present.*confirm_no_vm_running_then_archive_sibling_dir",
+        ) as exc_info:
             R33ColabRunner(
                 cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
             ).run(
@@ -1156,6 +1159,8 @@ class TestCrR1F1SiblingOpenSessionLockAndReconnectFallback:
                 stage_items=stage_items,
                 session_name="sv-never-pending",
             )
+        assert "reconnect" not in str(exc_info.value).lower()
+        assert "確認沒有 VM 後封存該目錄" in str(exc_info.value)
         assert transport.new_calls == []
 
         fake_colab, call_log = _make_fake_colab_cli(tmp_path)
@@ -1482,20 +1487,51 @@ class TestCrR1F2StrictCumulativeCuAndRunKeyConsistency:
             run_key=run_key,
         )
         cfg = RunnerConfig(**{**cfg_base.__dict__, "sibling_runs_roots": (sib_root,)})
-        transport = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha)
+        clock = FakeClock(start_epoch=datetime(2026, 12, 23, 6, 0, tzinfo=timezone.utc).timestamp())
+        transport = FakeColabTransport(
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
         with pytest.raises(SiblingRunsRootError, match="sibling_run_key_mismatch:dir=.*:run_json=r33-OTHER-KEY"):
-            R33ColabRunner(cfg, transport).run(
+            R33ColabRunner(
+                cfg,
+                transport,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                now_fn=clock.now_utc,
+            ).run(
                 auth_grant=_make_grant(cfg, "grant-f2-rj-1"),
                 stage_items=stage_items,
                 session_name="sv-f2-rj-1",
             )
         assert transport.new_calls == []
 
-        # Missing run_key in run.json also rejected.
+        # Missing run_key in run.json also rejected (via both runner with fake clock and check_monthly_cu_budget).
         (run_dir / "run.json").write_text(
             json.dumps({"stage": "shadow_b", "created_at": "2026-12-23T02:00:00+00:00"}),
             encoding="utf-8",
         )
+        transport2 = FakeColabTransport(
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        with pytest.raises(SiblingRunsRootError, match="sibling_run_json_missing_run_key"):
+            R33ColabRunner(
+                cfg,
+                transport2,
+                sleep_fn=clock.sleep,
+                monotonic_fn=clock.monotonic,
+                now_fn=clock.now_utc,
+            ).run(
+                auth_grant=_make_grant(cfg, "grant-f2-rj-2"),
+                stage_items=stage_items,
+                session_name="sv-f2-rj-2",
+            )
+        assert transport2.new_calls == []
         with pytest.raises(SiblingRunsRootError, match="sibling_run_json_missing_run_key"):
             check_monthly_cu_budget(
                 cfg.runs_root,

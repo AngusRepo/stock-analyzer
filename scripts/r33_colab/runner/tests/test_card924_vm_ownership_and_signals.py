@@ -1089,6 +1089,7 @@ class TestCard924AllThreePathsOwnership:
         transport = _EndpointRecordingTransport(
             list_sessions_seq=[
                 [],                                      # preflight
+                ["m-s-own-boot-ep"],                     # poll 1 per-poll sessions check (Card #921)
                 ["m-s-own-boot-ep", "m-s-wei-teardown"], # after stop by name: own ep + Wei's browser `[?]`
                 ["m-s-wei-teardown"],                    # after stopping own ep: only Wei's `[?]` remains
             ],
@@ -2742,8 +2743,11 @@ class TestCard924CrR2F1ReconnectAndPollLiveness:
             ],
             list_sessions_seq=[
                 [],                              # preflight
+                ["sv-r2-f1-midpoll-recover"],    # poll 1 per-poll sessions check (Card #921)
+                ["sv-r2-f1-midpoll-recover"],    # poll 2 per-poll sessions check (Card #921)
                 [],                              # liveness initial empty glitch!
                 ["sv-r2-f1-midpoll-recover"],    # liveness recheck 2: session back!
+                ["sv-r2-f1-midpoll-recover"],    # poll 3 per-poll sessions check (Card #921)
                 [],                              # teardown verify after completed
             ],
             usage_seq=[

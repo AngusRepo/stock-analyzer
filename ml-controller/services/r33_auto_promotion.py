@@ -1722,26 +1722,38 @@ _NON_TRANSIENT_FAILURE_TOKENS = (
 
 _TRANSIENT_PLATFORM_FAILURE_TOKENS = (
     "worker_health_unreachable",
+    "worker_health_unreadable",
     "kv_write_failed",
     "kv_write_transport_failed",
     "kv_readback_failed",
+    "kv_unreadable",
+    "d1_unreadable",
+    "storage_unreadable",
     "worker_merged_config_not_the_granted_config",
     "active_grant_not_the_cutover_grant",
-    "500",
-    "502",
-    "503",
-    "504",
-    "429",
     "timeout",
     "timed out",
     "overloaded",
     "temporarily unavailable",
     "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "internal server error",
+    "too many requests",
     "connection reset",
     "connection refused",
     "connection aborted",
-    "network",
-    "unreadable",
+    "network error",
+    "network is unreachable",
+    "network unreachable",
+    "network timeout",
+    "temporary failure in name resolution",
+)
+
+_TRANSIENT_HTTP_STATUS_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:http|status|code|err|error|d1|kv|gcs|worker|api|response|ops|release)"
+    r"[_:\s=-]{0,6}(?:429|500|502|503|504)(?:[^0-9]|$)"
+    r"|(?:^|[^0-9])(?:429|500|502|503|504)[\s_:-]+(?:too[\s_]+many|internal|bad[\s_]+gateway|service[\s_]+unavailable|gateway[\s_]+timeout)"
 )
 
 
@@ -1761,6 +1773,8 @@ def _is_transient_platform_failure(exc: Exception) -> bool:
     if isinstance(exc, URLError):
         return True
     if any(tok in msg for tok in _TRANSIENT_PLATFORM_FAILURE_TOKENS):
+        return True
+    if _TRANSIENT_HTTP_STATUS_RE.search(msg):
         return True
     return False
 
@@ -1838,6 +1852,146 @@ def _record_transient_retry_attempt(
     }
     _write_mutable_json(bucket, _transient_retry_state_path(prefix), updated)
     return attempt_num, len(trading_days), updated
+
+
+def _h2_platform_error_streak_path(prefix: str) -> str:
+    return f"{prefix}/health/h2_platform_error_streak.json"
+
+
+def _extract_single_model_platform_errors(
+    h2_result: dict[str, Any],
+    packet: dict[str, Any],
+) -> dict[str, list[str]]:
+    """Extract per-model platform error codes when >=1 model is missing while sibling models are normal."""
+    cov = (h2_result.get("evidence") or {}).get("coverage")
+    if not isinstance(cov, dict) or cov.get("pure_upstream_outage") is True:
+        return {}
+    platform_outage = cov.get("platform_outage") if isinstance(cov.get("platform_outage"), dict) else {}
+    reasons = [str(r) for r in (h2_result.get("reasons") or []) if isinstance(r, str)]
+    has_platform_reason = bool(platform_outage.get("is_platform_outage")) or any(
+        r.startswith("platform_model_outage:") for r in reasons
+    )
+    if not has_platform_reason:
+        return {}
+
+    missing = sorted(
+        {str(m).strip() for m in (cov.get("models_fully_missing") or []) if isinstance(m, str) and m.strip()}
+    )
+    roster_raw = cov.get("by_model_keys") or (packet.get("ensemble") or {}).get("model_order") or []
+    roster = {str(m).strip() for m in roster_raw if isinstance(m, str) and m.strip()}
+    # Require at least one sibling model to be healthy ("其他模型正常").
+    if not missing or not (roster - set(missing)):
+        return {}
+
+    fallback_codes: list[str] = []
+    if isinstance(platform_outage.get("platform_reasons"), list):
+        fallback_codes = sorted(
+            {str(c).strip().lower() for c in platform_outage["platform_reasons"] if isinstance(c, str) and c.strip()}
+        )
+    if not fallback_codes:
+        for r in reasons:
+            if r.startswith("platform_model_outage:"):
+                parts = [p.strip().lower() for p in r.split(":", 1)[1].split(",") if p.strip()]
+                fallback_codes.extend(parts)
+        fallback_codes = sorted(set(fallback_codes))
+
+    by_model_err = cov.get("model_errors_by_model") if isinstance(cov.get("model_errors_by_model"), dict) else {}
+    out: dict[str, list[str]] = {}
+    for model in missing:
+        raw_err = by_model_err.get(model)
+        codes: list[str] = []
+        if isinstance(raw_err, dict):
+            codes = sorted(
+                {
+                    str(k).strip().lower()
+                    for k, v in raw_err.items()
+                    if isinstance(k, str) and k.strip() and (not isinstance(v, (int, float)) or v > 0)
+                }
+            )
+        elif isinstance(raw_err, (list, tuple)):
+            codes = sorted({str(c).strip().lower() for c in raw_err if isinstance(c, str) and c.strip()})
+        elif isinstance(raw_err, str) and raw_err.strip():
+            codes = [raw_err.strip().lower()]
+        if not codes:
+            codes = list(fallback_codes)
+        if codes:
+            out[model] = codes
+    return out
+
+
+def _update_h2_platform_error_streak(
+    bucket: Any,
+    *,
+    prefix: str,
+    cohort_id: str,
+    as_of: str,
+    model_errors: dict[str, list[str]],
+    now_iso: str,
+) -> list[dict[str, Any]]:
+    """Track consecutive trading days of identical (model, platform_error) and return pairs with >=2 days."""
+    state_path = _h2_platform_error_streak_path(prefix)
+    prev_doc, _ = _read_gcs_json(bucket, state_path)
+    prev_streaks: dict[str, list[str]] = {}
+    prev_last_as_of: str | None = None
+    if isinstance(prev_doc, dict):
+        prev_last_as_of = str(prev_doc.get("last_as_of") or "").strip() or None
+        raw_streaks = prev_doc.get("streaks")
+        if isinstance(raw_streaks, dict):
+            for k, v in raw_streaks.items():
+                if isinstance(k, str) and isinstance(v, list):
+                    days = [d for d in v if isinstance(d, str) and d]
+                    if days:
+                        prev_streaks[k] = days
+
+    active_keys: dict[str, tuple[str, str]] = {
+        f"{model}::{code}": (model, code)
+        for model, codes in sorted(model_errors.items())
+        for code in codes
+    }
+
+    if not active_keys and not prev_streaks:
+        return []
+
+    new_streaks: dict[str, list[str]] = {}
+    if prev_last_as_of == as_of:
+        # Same trading day re-run: preserve existing streaks without double-counting.
+        new_streaks = {k: list(v) for k, v in prev_streaks.items()}
+        for key in active_keys:
+            days = list(new_streaks.get(key) or [])
+            if as_of not in days:
+                days.append(as_of)
+            new_streaks[key] = days
+    else:
+        for key in active_keys:
+            prior = list(prev_streaks.get(key) or [])
+            if as_of not in prior:
+                prior.append(as_of)
+            new_streaks[key] = prior
+
+    _write_mutable_json(
+        bucket,
+        state_path,
+        {
+            "cohort_id": cohort_id,
+            "last_as_of": as_of,
+            "streaks": new_streaks,
+            "updated_at": now_iso,
+        },
+    )
+
+    repeated: list[dict[str, Any]] = []
+    for key, (model, code) in sorted(active_keys.items()):
+        days = new_streaks.get(key) or []
+        if len(days) >= 2:
+            repeated.append(
+                {
+                    "model": model,
+                    "error_code": code,
+                    "consecutive_trading_days": len(days),
+                    "trading_days": list(days),
+                }
+            )
+    return repeated
 
 
 def _validate_controller_source_sha(deps: AutoPromotionDeps) -> tuple[str | None, str | None]:
@@ -2290,8 +2444,6 @@ def _execute_rollback_for_cohort(
             lock=lock,
             run_started_mono=run_started_mono,
         )
-        if step == "grant":
-            _assert_worker_serves_or_raise(current_sha, deps)
 
     exec_sig = inspect.signature(exec_fn)
     exec_kwargs: dict[str, Any] = {
@@ -3252,7 +3404,18 @@ def _evaluate_h2_for_cohort(
 
     if h2_status == "inconclusive":
         # Wei 12/05 #6: do NOT rollback on inconclusive; notify operator & re-evaluate next trading day.
-        return {
+        # PR #776 CR S1 / PR #785 CR r3 S1: Escalate when the same model hits the same platform error
+        # on 2+ consecutive trading days while sibling models are healthy (possible new-cohort defect).
+        single_model_errors = _extract_single_model_platform_errors(h2_result, packet)
+        repeated = _update_h2_platform_error_streak(
+            deps.bucket,
+            prefix=prefix,
+            cohort_id=cohort_id,
+            as_of=as_of,
+            model_errors=single_model_errors,
+            now_iso=_iso_utc(deps.now_fn()),
+        )
+        out_inc: dict[str, Any] = {
             "status": "inconclusive",
             "mode": "on",
             "cohort_id": cohort_id,
@@ -3261,6 +3424,21 @@ def _evaluate_h2_for_cohort(
             "h2": h2_result,
             "policy_checksum": policy_checksum,
         }
+        if repeated:
+            max_days = max(item["consecutive_trading_days"] for item in repeated)
+            pair_labels = ",".join(f"{item['model']}:{item['error_code']}" for item in repeated)
+            out_inc["severity"] = "high"
+            out_inc["escalated_alert"] = True
+            out_inc["repeated_model_platform_errors"] = repeated
+            out_inc["operator_warning"] = (
+                f"repeated_single_model_platform_error({max_days}d:{pair_labels}): "
+                "同模型同一種平台錯誤連續發生且其他模型正常，可能是新名單造成的，請人工判斷要不要回滾"
+            )
+            out_inc["reason"] = (
+                f"repeated_single_model_platform_error:{pair_labels}:{max_days}d|"
+                + (",".join(reasons) or "inconclusive")
+            )
+        return out_inc
 
     # fail_attributable -> automatic reverse cutover to prior R33 cohort.
     trigger = "h2_fail_attributable:" + (",".join(reasons) or "unknown")

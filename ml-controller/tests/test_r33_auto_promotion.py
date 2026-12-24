@@ -3280,3 +3280,272 @@ def test_r3_card413_probability_table_produced_uploaded_and_upload_failure_alert
     assert cb["status"] == "success"
     assert cb["metadata"]["probability_table_alert"] == alert
     assert "warning=" in cb["summary"]
+
+
+def test_r4_f1_rollback_does_not_recheck_worker_before_grant_after_admission_written(monkeypatch):
+    """CR r3 F1: Rollback checks Worker ONCE before first KV write; once admission is written,
+    a transient Worker health outage MUST NOT abort rollback before grant (all 5 steps complete)."""
+    import services.r33_switch as r33_switch
+
+    # Case 1: Worker is reachable before first KV write, then becomes unreachable after admission.
+    w = _make_world(mode="on")
+    r_fwd = engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)
+    assert r_fwd["status"] == "applied_unverified", r_fwd
+
+    state = {"worker_down": False, "worker_check_calls": 0, "steps_run": []}
+
+    def _flaky_worker(sha: str):
+        state["worker_check_calls"] += 1
+        if state["worker_down"]:
+            return {
+                "status": "unreachable",
+                "live_worker_sha": "unreadable",
+                "controller_source_sha": sha,
+                "serves_source": False,
+                "reason": "worker_health_unreachable:timeout",
+                "unreachable": True,
+                "attempts": 3,
+            }
+        return {"status": "ok", "live_worker_sha": sha, "controller_source_sha": sha, "serves_source": True}
+
+    w.deps.check_worker_serves = _flaky_worker
+
+    def _realistic_reverse(pkt, *, check_worker_serves=None, before_step=None, **kw):
+        # Matches PR #784: check_worker_serves runs ONCE before step 1 (kv-config), NOT before grant.
+        assert check_worker_serves is not None
+        check_worker_serves()
+        for step in ("kv-config", "admission", "grant", "promotion", "r33-row"):
+            before_step(step)
+            state["steps_run"].append(step)
+            if step == "admission":
+                # Simulate Worker health endpoint becoming unreachable mid-rollback!
+                state["worker_down"] = True
+        return {"status": "rolled_back", "steps_completed": list(state["steps_run"])}
+
+    monkeypatch.setattr(
+        engine,
+        "_build_reverse_cutover_packet",
+        lambda *, as_of, **kw: {
+            "packet_checksum": "9" * 64,
+            "rollback": True,
+            "controller_source_sha": "a" * 40,
+            "effective_as_of": as_of,
+            "writes": {},
+            "ensemble_row": {"artifact_id": "old"},
+        },
+    )
+    monkeypatch.setattr(r33_switch, "execute_reverse_cutover", _realistic_reverse, raising=False)
+    w.deps.health_module = types.SimpleNamespace(
+        h2=lambda **kw: {"status": "fail_attributable", "reasons": ["models_fully_missing"], "evidence": {}}
+    )
+
+    r_rb = engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    assert r_rb["status"] == "rolled_back", r_rb
+    assert state["steps_run"] == ["kv-config", "admission", "grant", "promotion", "r33-row"]
+    assert state["worker_check_calls"] == 1
+
+    # Case 2 (control): Worker unreachable BEFORE first KV write still stops cleanly with 0 steps written.
+    w2 = _make_world(mode="on")
+    assert engine.run_auto_promotion(as_of=w2.as_of, deps=w2.deps)["status"] == "applied_unverified"
+    steps_w2: list[str] = []
+    w2.deps.check_worker_serves = lambda sha: {
+        "status": "unreachable",
+        "live_worker_sha": "unreadable",
+        "controller_source_sha": sha,
+        "serves_source": False,
+        "reason": "worker_health_unreachable:timeout",
+        "unreachable": True,
+        "attempts": 3,
+    }
+
+    def _reverse_pre_kv_check(pkt, *, check_worker_serves=None, **kw):
+        assert check_worker_serves is not None
+        check_worker_serves()
+        steps_w2.append("kv-config")
+        return {"status": "rolled_back"}
+
+    monkeypatch.setattr(r33_switch, "execute_reverse_cutover", _reverse_pre_kv_check, raising=False)
+    w2.deps.health_module = types.SimpleNamespace(
+        h2=lambda **kw: {"status": "fail_attributable", "reasons": ["models_fully_missing"], "evidence": {}}
+    )
+    with pytest.raises(engine.WorkerHealthUnreachableError):
+        engine.run_auto_promotion(as_of="2027-02-09", deps=w2.deps)
+    assert steps_w2 == []
+
+
+def test_r4_f2_job_main_installs_pg_mirror_hook(monkeypatch):
+    """CR r3 F2: r33_auto_promotion_job_main.main() installs pg_mirror.hook with source='controller:r33-auto-promotion'."""
+    import pg_mirror.hook as pg_hook
+    import r33_auto_promotion_job_main as job_main
+
+    events: list[str] = []
+    monkeypatch.setattr(pg_hook, "install", lambda *, source, **kw: events.append(f"install:{source}"))
+
+    async def _fake_run() -> int:
+        events.append("run")
+        return 0
+
+    monkeypatch.setattr(job_main, "_run", _fake_run)
+    with pytest.raises(SystemExit) as exc:
+        job_main.main()
+    assert exc.value.code == 0
+    assert events == ["install:controller:r33-auto-promotion", "run"]
+
+
+def test_r4_s1_h2_consecutive_two_trading_days_single_model_platform_error_escalates():
+    """CR r3 S1 (PR #776 S1): Same model + same platform error for 2 consecutive trading days while
+    sibling models are normal escalates alert with operator guidance; same-day rerun or all-missing does not."""
+    import r33_auto_promotion_job_main as job_main
+
+    w = _make_world(mode="on")
+    assert engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)["status"] == "applied_unverified"
+    roster_models = list(_load_active_pkt(w)["ensemble"]["model_order"])
+
+    def _single_model_oom_h2(model: str = "tabm", err_code: str = "outofmemoryerror", missing: list[str] | None = None):
+        miss = [model] if missing is None else list(missing)
+        res = {
+            "status": "inconclusive",
+            "reasons": [f"platform_model_outage:{err_code}"],
+            "evidence": {
+                "coverage": {
+                    "models_fully_missing": miss,
+                    "by_model_keys": list(roster_models),
+                    "model_errors_by_model": {m: {err_code: 42} for m in miss},
+                    "pure_upstream_outage": False,
+                    "platform_outage": {
+                        "is_platform_outage": True,
+                        "platform_reasons": [err_code],
+                    },
+                }
+            },
+        }
+        return types.SimpleNamespace(h2=lambda **kw: deepcopy(res))
+
+    # Day 1 (2027-02-09): first occurrence -> normal inconclusive, NOT escalated.
+    w.deps.health_module = _single_model_oom_h2("tabm", "outofmemoryerror")
+    r_d1 = engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    assert r_d1["status"] == "inconclusive"
+    assert not r_d1.get("escalated_alert")
+    assert "operator_warning" not in r_d1
+
+    # Same trading day re-run (2027-02-09): MUST NOT double-count as 2 consecutive days!
+    r_d1_again = engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    assert r_d1_again["status"] == "inconclusive"
+    assert not r_d1_again.get("escalated_alert")
+
+    # Day 2 (2027-02-10): same model + same error while sibling models normal -> ESCALATED!
+    r_d2 = engine.run_auto_promotion(as_of="2027-02-10", deps=w.deps)
+    assert r_d2["status"] == "inconclusive"
+    assert r_d2.get("escalated_alert") is True
+    assert r_d2.get("severity") == "high"
+    assert "可能是新名單造成的，請人工判斷要不要回滾" in str(r_d2.get("operator_warning") or "")
+    assert r_d2["repeated_model_platform_errors"] == [
+        {
+            "model": "tabm",
+            "error_code": "outofmemoryerror",
+            "consecutive_trading_days": 2,
+            "trading_days": ["2027-02-09", "2027-02-10"],
+        }
+    ]
+    cb = job_main.classify_auto_promotion_callback(r_d2, as_of="2027-02-10", run_id="r-s1", duration_ms=50)
+    assert cb["status"] == "error"
+    assert cb["severity"] == "high"
+    assert cb["metadata"]["escalated_alert"] is True
+    assert "可能是新名單造成的，請人工判斷要不要回滾" in cb["summary"]
+
+    # Day 3 (2027-02-11): all models missing (sibling models NOT normal) -> resets streak, NO escalation.
+    w.deps.health_module = _single_model_oom_h2(
+        "tabm", "outofmemoryerror", missing=list(roster_models)
+    )
+    r_d3 = engine.run_auto_promotion(as_of="2027-02-11", deps=w.deps)
+    assert r_d3["status"] == "inconclusive"
+    assert not r_d3.get("escalated_alert")
+
+    # Day 4 (2027-02-12): tabm OOM again after break -> streak restarted at 1, NO escalation yet!
+    w.deps.health_module = _single_model_oom_h2("tabm", "outofmemoryerror")
+    r_d4 = engine.run_auto_promotion(as_of="2027-02-12", deps=w.deps)
+    assert r_d4["status"] == "inconclusive"
+    assert not r_d4.get("escalated_alert")
+
+
+def test_r4_s3_transient_platform_failure_classifier_rejects_unrelated_substrings():
+    """CR r3 S3: Tightened classifier accepts real transient platform errors and rejects unrelated substrings."""
+    for exc in (
+        engine.WorkerHealthUnreachableError("worker_health_unreachable:timeout"),
+        RuntimeError("kv_write_failed:503_service_unavailable:trading:config"),
+        RuntimeError("GCS 503 Service Unavailable"),
+        RuntimeError("d1_ops_503"),
+        RuntimeError("HTTP 500 Internal Server Error"),
+        RuntimeError("network is unreachable"),
+        TimeoutError("timed out"),
+    ):
+        assert engine._is_transient_platform_failure(exc) is True, repr(exc)
+
+    for exc in (
+        RuntimeError("row 500 invalid in serving table"),
+        RuntimeError("cohort_202500_checksum_mismatch"),
+        RuntimeError("neural_network_weight_corrupt"),
+        RuntimeError("parquet_file_unreadable_schema"),
+        RuntimeError("publisher_dry_run_not_promotable:bad_bundle"),
+    ):
+        assert engine._is_transient_platform_failure(exc) is False, repr(exc)
+
+
+def test_r4_s4_unwind_without_four_places_reverted_blocks_transient_retry(monkeypatch):
+    """CR r3 S4 (mutation gap 1): Even if unwind reports unwound=True on a transient 503,
+    if ANY of the 4 live stores was not actually reverted to prior, MUST NOT enter retryable 'decided'."""
+    # Subcase A: trading:config KV remains dirty (candidate config instead of prior) after unwind.
+    w = _make_world(mode="on")
+    orig_write = w.deps.kv_write
+
+    def _fail_grant_503(key, val):
+        if key == RUNTIME_KEY and val != w.prior:
+            raise RuntimeError("kv_write_failed:503_service_unavailable:" + key)
+        orig_write(key, val)
+
+    w.deps.kv_write = _fail_grant_503
+    # Simulate an unwind bug that claims rolled_back/unwound=True while leaving trading:config dirty!
+    monkeypatch.setattr(
+        engine,
+        "_unwind_partial_forward",
+        lambda pkt, deps, *, failed_step: {"status": "rolled_back", "unwound": True, "failed_step": failed_step},
+    )
+    r = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert r["status"] == "rolled_back", r
+    assert not r.get("retryable")
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "rolled_back"
+    unwind_keys = [k for k in w.bucket.objects if "/rollback/unwind-grant-" in k]
+    assert len(unwind_keys) == 1
+    unwind_doc = json.loads(w.bucket.objects[unwind_keys[0]].decode("utf-8"))
+    assert unwind_doc["transient_platform_failure"] is True
+    assert unwind_doc["four_places_verified_reverted"] is False
+    assert unwind_doc["eligible_for_transient_retry"] is False
+
+    # Subcase B: KV/admission/grant reverted, but D1 r33_row still lingers -> ALSO blocks retry!
+    w2 = _make_world(mode="on")
+    orig_write2 = w2.deps.kv_write
+
+    def _fail_promo_503(pkt, confirm):
+        raise RuntimeError("d1_503_service_unavailable")
+
+    w2.deps.promote_forward = _fail_promo_503
+    # Unwind reverts KV/admission/grant cleanly, but deliberately leaves D1 r33_row behind!
+    def _partial_unwind_leaves_r33_row(pkt, deps, *, failed_step):
+        for s in ("grant", "admission", "kv-config"):
+            w_spec = pkt["writes"][s]
+            orig_write2(w_spec["key"], w_spec["before"])
+        return {"status": "rolled_back", "unwound": True, "failed_step": failed_step}
+
+    monkeypatch.setattr(engine, "_unwind_partial_forward", _partial_unwind_leaves_r33_row)
+    r2 = engine.run_auto_promotion(as_of="2027-02-08", deps=w2.deps)
+    assert r2["status"] == "rolled_back", r2
+    assert not r2.get("retryable")
+    assert w2.learning.auto_rows[w2.cohort_id]["status"] == "rolled_back"
+    assert any(
+        row.get("cohort_id") == w2.cohort_id for row in w2.learning.ensemble_rows.values()
+    )  # r33_row was indeed still present
+    unwind_keys2 = [k for k in w2.bucket.objects if "/rollback/unwind-promotion-" in k]
+    assert len(unwind_keys2) == 1
+    unwind_doc2 = json.loads(w2.bucket.objects[unwind_keys2[0]].decode("utf-8"))
+    assert unwind_doc2["four_places_verified_reverted"] is False
+    assert unwind_doc2["eligible_for_transient_retry"] is False

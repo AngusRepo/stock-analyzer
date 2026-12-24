@@ -83,9 +83,24 @@ def classify_auto_promotion_callback(
         max_days = result.get("max_retry_trading_days")
         retry_part = f" retry={retry_day}/{max_days}" if (retry_day and max_days) else ""
         reason_tok = _safe_token(reason, outcome)
+        escalated = bool(result.get("escalated_alert", False))
+        repeated_pairs = result.get("repeated_model_platform_errors")
+        escalate_part = ""
+        if escalated and isinstance(repeated_pairs, list) and repeated_pairs:
+            safe_pairs = ",".join(
+                f"{_safe_token(item.get('model'))}:{_safe_token(item.get('error_code'))}"
+                f"({int(item.get('consecutive_trading_days') or 0)}d)"
+                for item in repeated_pairs
+                if isinstance(item, dict)
+            )
+            if safe_pairs:
+                escalate_part = (
+                    f" ESCALATED[{safe_pairs}]="
+                    "可能是新名單造成的，請人工判斷要不要回滾"
+                )
         summary = (
             f"r33-auto-promotion status=error{severity_part} outcome={_safe_token(outcome)} "
-            f"cohort={cohort} mode={mode} as_of={as_of}{retry_part} reason={reason_tok}"
+            f"cohort={cohort} mode={mode} as_of={as_of}{retry_part} reason={reason_tok}{escalate_part}"
         )
         error = str(reason or outcome)[:500]
 
@@ -96,6 +111,9 @@ def classify_auto_promotion_callback(
         "reason": reason,
         "hold_reason": result.get("hold_reason"),
         "severity": severity,
+        "escalated_alert": bool(result.get("escalated_alert", False)),
+        "repeated_model_platform_errors": result.get("repeated_model_platform_errors"),
+        "operator_warning": result.get("operator_warning"),
         "retryable": bool(result.get("retryable", False)),
         "retry_attempt": result.get("retry_attempt"),
         "retry_trading_day": result.get("retry_trading_day"),
@@ -122,6 +140,9 @@ def classify_auto_promotion_callback(
             "cohort_id": result.get("cohort_id"),
             "reason": reason,
             "severity": severity,
+            "escalated_alert": bool(result.get("escalated_alert", False)),
+            "repeated_model_platform_errors": result.get("repeated_model_platform_errors"),
+            "operator_warning": result.get("operator_warning"),
             "retryable": bool(result.get("retryable", False)),
             "retry_attempt": result.get("retry_attempt"),
             "retry_trading_day": result.get("retry_trading_day"),
@@ -206,6 +227,9 @@ async def _run() -> int:
 
 
 def main() -> None:
+    from pg_mirror.hook import install as install_pg_mirror_hook
+
+    install_pg_mirror_hook(source="controller:r33-auto-promotion")
     raise SystemExit(asyncio.run(_run()))
 
 

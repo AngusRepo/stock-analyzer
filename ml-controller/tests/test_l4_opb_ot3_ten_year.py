@@ -441,9 +441,9 @@ def test_1_golden_comparator_float_tolerance_boundaries():
 
 
 def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
-    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-00e60da7'})
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-72dd1433'})
     golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))
-    assert golden['source_commit'] == '00e60da7e'
+    assert golden['source_commit'] == '72dd1433d'
 
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)
@@ -500,6 +500,7 @@ def test_2_prior_only_zero_and_identical_live_days_selects_arm():
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {
             d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2019},
             d_8: {'mean': 0.0001, 'standard_error': 0.0002, 'sessions': 2019},
@@ -567,6 +568,7 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 120,
+        'live_bleed_guard_k': 2.5,
         'arms': {
             d_3p5: {'mean': 0.0012, 'standard_error': 0.00018, 'sessions': 2000},
         },
@@ -609,6 +611,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'ten-year-test',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy_a = _make_runtime_policy(released, l3_a, predictions, snapshot, arms=arms, prior=prior)
@@ -717,7 +720,7 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
             arm_series={d_3p5: (list(rng.normal(0.002, 0.001, 30)), list(rng.normal(0.0, 0.01, 30)),
                                 [f'2026-08-{i+1:02d}' for i in range(30)])},
             reward=REWARD_EXECUTION_AWARE, arm_reference_exposure_cap=0.45,
-            allocator_note='h20', equivalent_sessions=250,
+            allocator_note='h20', equivalent_sessions=250, live_bleed_guard_k=2.5,
             cutoff_date='2026-09-01', exit_window=20, lag=4,
         )
 
@@ -735,7 +738,7 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
     bad_reward_prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '4' * 64, 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXECUTION_AWARE, 'arm_reference_exposure_cap': 0.45,
-        'allocator_note': 'mismatch-reward', 'equivalent_sessions': 250,
+        'allocator_note': 'mismatch-reward', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
         'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_reward = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_reward_prior)
@@ -754,7 +757,7 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
         stale_prior = {
             'schema': PRIOR_SCHEMA, 'evidence_sha256': '6' * 64, 'evidence_through': bad_date,
             'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
-            'allocator_note': 'future-prior', 'equivalent_sessions': 250,
+            'allocator_note': 'future-prior', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
             'arms': {d_3p5: {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
         }
         p_future = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=stale_prior)
@@ -773,7 +776,7 @@ def test_5_reward_evidence_through_or_digest_mismatch_fails_closed_with_reason()
     bad_digest_prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '5' * 64, 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
-        'allocator_note': 'mismatch-digest', 'equivalent_sessions': 250,
+        'allocator_note': 'mismatch-digest', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
         'arms': {digest({'risk_aversion': 9.9}): {'mean': 0.05, 'standard_error': 0.0001, 'sessions': 2000}},
     }
     p_bad_digest = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=bad_digest_prior)
@@ -898,7 +901,7 @@ def test_7_family_equal_recomputes_and_arm_scoped_fail_closed_kills_m5(monkeypat
     prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '7' * 64, 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
-        'allocator_note': 'f3-test', 'equivalent_sessions': 250,
+        'allocator_note': 'f3-test', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
         'arms': {digest({'score_weighting': 'family_equal'}): {'mean': 0.005, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy = _make_runtime_policy(
@@ -1118,12 +1121,13 @@ def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapsh
         'reward': REWARD_EXPOSURE_NORMALIZED,
         'arm_reference_exposure_cap': 0.45,
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': s3_arms,
     }, sort_keys=True, separators=(',', ':')).encode('utf-8')
     prior_s3 = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': hashlib.sha256(s3_ev_bytes).hexdigest(), 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
-        'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250,
+        'allocator_note': 'sector-cap-test', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
         'arms': s3_arms,
     }
 
@@ -1218,7 +1222,7 @@ def test_9_downstream_ehat_consistent_extreme_vol_and_pipeline_node_recommend_ki
     prior = {
         'schema': PRIOR_SCHEMA, 'evidence_sha256': '9' * 64, 'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
-        'allocator_note': 'fam-eq-ehat-parity', 'equivalent_sessions': 250,
+        'allocator_note': 'fam-eq-ehat-parity', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
         'arms': {d_fam: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     policy = _make_runtime_policy(
@@ -1607,6 +1611,7 @@ def test_spec10_no_double_count_excludes_known_date_le_evidence_through():
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'spec10-no-double-count',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {d_3p5: {'mean': 0.0035, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     pol_full_overlap = _make_runtime_policy(released, l3_identity, predictions, snapshot, arms=arms, prior=prior_base)
@@ -1693,6 +1698,7 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'f1-eref-test',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {d_3p5: {'mean': 0.004, 'standard_error': 0.0002, 'sessions': 2000}},
     }
     assert validate_prior(base_prior)['arm_reference_exposure_cap'] == 0.45
@@ -1803,11 +1809,12 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     built_ev_path = tmp_path / 'built_evidence.json'
     assert opb_prior.main([
         'build', '--input', str(ten_yr_input_path), '--policy', str(policy_json_path),
-        '--allocator-note', 'f1-e2e', '--equivalent-sessions', '250',
+        '--allocator-note', 'f1-e2e', '--equivalent-sessions', '250', '--live-bleed-guard-k', '2.5',
         '--cutoff-date', '2026-09-01', '--out', str(built_prior_path), '--evidence-out', str(built_ev_path),
     ]) == 0
     built_prior = json.loads(built_prior_path.read_text(encoding='utf-8'))
     assert built_prior['arm_reference_exposure_cap'] == 0.45
+    assert built_prior['live_bleed_guard_k'] == 2.5
     assert hashlib.sha256(built_ev_path.read_bytes()).hexdigest() == built_prior['evidence_sha256']
 
     opb_base = {k: v for k, v in live_l4['opb'].items() if k not in ('approved_policy_identity', 'migration')}
@@ -1893,6 +1900,19 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     opb_tampered_eq_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_eq}), encoding='utf-8')
     with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions'):
         _run_prepare(tmp_path / 'out_tampered_eq', opb_tampered_eq_file, ['--prior-evidence', str(built_ev_path)])
+    # SPEC §15 #2: evidence file records live_bleed_guard_k, and mutating 2.5 -> 5.0 MUST reject!
+    assert json.loads(built_ev_path.read_text(encoding='utf-8'))['live_bleed_guard_k'] == 2.5
+    tampered_prior_k = {**deepcopy(built_prior), 'live_bleed_guard_k': 5.0}
+    opb_tampered_k_file = tmp_path / 'opb_tampered_k.json'
+    opb_tampered_k_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_k}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:live_bleed_guard_k'):
+        _run_prepare(tmp_path / 'out_tampered_k', opb_tampered_k_file, ['--prior-evidence', str(built_ev_path)])
+    # Missing or invalid live_bleed_guard_k in prepare-opb MUST fail closed (zero runtime/prepare default!)
+    missing_k_prior = {k: v for k, v in built_prior.items() if k != 'live_bleed_guard_k'}
+    opb_missing_k_file = tmp_path / 'opb_missing_k.json'
+    opb_missing_k_file.write_text(json.dumps({**opb_base, 'prior': missing_k_prior}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_prior_invalid'):
+        _run_prepare(tmp_path / 'out_missing_k', opb_missing_k_file, ['--prior-evidence', str(built_ev_path)])
     # CR r5 Suggestion 2: mutating arm `sessions` alone (keeping mean/SE/sha/evidence untouched) MUST reject!
     tampered_prior_sessions = deepcopy(built_prior)
     tampered_prior_sessions['arms'][d_3p5]['sessions'] = 9999
@@ -1960,13 +1980,19 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     opb_app_bad_file.write_text(json.dumps({**opb_base, 'prior': tampered_app}), encoding='utf-8')
     with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
         _run_prepare(tmp_path / 'out_bad_app', opb_app_bad_file, ['--prior-evidence', str(app_ev_path)])
-    # Append evidence has NO nested `evidence` dict: testing reward + equivalent_sessions + sessions here
+    # Append evidence has NO nested `evidence` dict: testing reward + equivalent_sessions + live_bleed_guard_k + sessions here
     # specifically exercises the top-level checks in `_verify_prior_evidence_bytes`!
+    assert json.loads(app_ev_bytes.decode('utf-8'))['live_bleed_guard_k'] == 2.5
     tampered_app_eq = {**deepcopy(app_prior), 'equivalent_sessions': 10000}
     opb_app_bad_eq_file = tmp_path / 'opb_app_bad_eq.json'
     opb_app_bad_eq_file.write_text(json.dumps({**opb_base, 'prior': tampered_app_eq}), encoding='utf-8')
     with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions'):
         _run_prepare(tmp_path / 'out_bad_app_eq', opb_app_bad_eq_file, ['--prior-evidence', str(app_ev_path)])
+    tampered_app_k = {**deepcopy(app_prior), 'live_bleed_guard_k': 5.0}
+    opb_app_bad_k_file = tmp_path / 'opb_app_bad_k.json'
+    opb_app_bad_k_file.write_text(json.dumps({**opb_base, 'prior': tampered_app_k}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:live_bleed_guard_k'):
+        _run_prepare(tmp_path / 'out_bad_app_k', opb_app_bad_k_file, ['--prior-evidence', str(app_ev_path)])
     opb_ea_with_app_en_ev = {
         **opb_base,
         'reward': REWARD_EXECUTION_AWARE,
@@ -2007,6 +2033,7 @@ def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_rew
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'spec11-3-test',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {
             d_3p5: {'mean': 0.002, 'standard_error': 0.0003, 'sessions': 2000},
             d_8: {'mean': 0.001, 'standard_error': 0.0003, 'sessions': 2000},
@@ -2128,6 +2155,7 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'exec-22d-test',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {
             d_3p5: {'mean': 0.002, 'standard_error': 0.0003, 'sessions': 2000},
             d_8: {'mean': 0.001, 'standard_error': 0.0003, 'sessions': 2000},
@@ -2217,6 +2245,7 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
             arm_reference_exposure_cap=0.45,
             allocator_note='zero-diff-build',
             equivalent_sessions=250,
+            live_bleed_guard_k=2.5,
             cutoff_date='2026-12-31',
             exit_window=20,
         )
@@ -2245,6 +2274,7 @@ def _run_exec_aware_h20_select(
     simulations: int = 6000,
     prior_arm_ids: tuple[str, ...] = ('fam_eq', 'ra_3p5', 'ra_8'),
     include_prior: bool = True,
+    live_bleed_guard_k: float = 2.5,
 ):
     from datetime import date, timedelta
     rng = np.random.default_rng(seed)
@@ -2293,6 +2323,7 @@ def _run_exec_aware_h20_select(
             'arm_reference_exposure_cap': 0.45,
             'allocator_note': 'spec14-h20-test',
             'equivalent_sessions': eq_sessions,
+            'live_bleed_guard_k': live_bleed_guard_k,
             'arms': prior_arms,
         })
     d0 = date(2026, 5, 4)
@@ -2438,12 +2469,26 @@ def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
             warm_picks += 1
     assert warm_picks / n_seeds >= 0.90, f'30d warm-start selection rate {warm_picks}/{n_seeds} < 90%'
 
-    # SPEC §13 #4(c): Strongly negative live edge under H=20 MUST still revert to base.
-    ev_neg, st_neg = _run_exec_aware_h20_select(60, mu_prior_bp=3.6, mu_live_bp=-200.0, seed=7)
+    # SPEC §13 #4(c) + §15 #3 (restored from -200 bp back to original -120 bp):
+    # Strongly negative live edge (-120 bp/day) under H=20 MUST revert to base via the live-bleed guard.
+    ev_neg, st_neg = _run_exec_aware_h20_select(60, mu_prior_bp=3.6, mu_live_bp=-120.0, seed=7)
     assert ev_neg['arm_id'] == 'base'
     assert ev_neg['status'] == 'no_calibrated_edge'
-    assert ev_neg['decision_reason'] == 'posterior_below_threshold'
-    assert st_neg['posterior']['lower_bound'] < 0.0
+    assert ev_neg['decision_reason'] == 'live_bleed_guard_fallback_base'
+    assert st_neg['disqualified'] is True
+    assert st_neg['disqualified_reason'] == 'live_bleed_guard'
+    guard_ev = st_neg['live_bleed_guard']
+    assert guard_ev['evaluated'] is True
+    assert guard_ev['blocked'] is True
+    assert guard_ev['reason'] == 'live_bleed_guard'
+    assert guard_ev['k'] == 2.5
+    assert math.isclose(guard_ev['live_mean'], st_neg['live']['mean'], rel_tol=1e-12)
+    assert math.isclose(guard_ev['live_se'], st_neg['live']['effective_standard_error'], rel_tol=1e-12)
+    assert guard_ev['live_mean'] + guard_ev['k'] * guard_ev['live_se'] < 0.0
+    assert 'fam_eq' in ev_neg['prior']['live_bleed_blocked_arms']
+    assert ev_neg['prior']['live_bleed_blocked_arms']['fam_eq']['reason'] == 'live_bleed_guard'
+    assert ev_neg['prior']['live_bleed_blocked_arms']['fam_eq']['k'] == 2.5
+    json.dumps(ev_neg, allow_nan=False)
 
 
 def test_spec13_f1_exec_aware_h20_zero_edge_controls_false_leave_rate():
@@ -2587,6 +2632,7 @@ def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():
             'arm_reference_exposure_cap': 0.45,
             'allocator_note': 'f2-test',
             'equivalent_sessions': 250,
+            'live_bleed_guard_k': 2.5,
             'arms': {
                 d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
             },
@@ -2617,6 +2663,7 @@ def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():
             'arm_reference_exposure_cap': 0.45,
             'allocator_note': 'f2-12m',
             'equivalent_sessions': 250,
+            'live_bleed_guard_k': 2.5,
             'arms': {
                 d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
             },
@@ -2650,6 +2697,7 @@ def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():
         'arm_reference_exposure_cap': 0.45,
         'allocator_note': 'f2-floor2a',
         'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
         'arms': {
             d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
         },
@@ -2670,3 +2718,272 @@ def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():
     w0_c = 1.0 / (prior_base['arms'][d_arm]['standard_error'] ** 2)
     wt_c = 1.0 / (app_calm['arms'][d_arm]['standard_error'] ** 2)
     assert (wt_c - w0_c) / wt_c <= session_share + 1e-12
+
+
+# ---------------------------------------------------------------------------
+# SPEC §15 F1 (CR r7): Live-bleed guard (`live_mean + k * live_se < 0`), k validation, & S1 debiasing lock
+# ---------------------------------------------------------------------------
+def test_spec15_f1_live_bleed_guard_simulation_all3_and_1prior():
+    """SPEC §15 #3: Both all-3-prior and 1-prior (>= 100 seeds/cell, H=20, exec-aware, k=2.5):
+    - -80 bp/day live bleed: staying rate at days 23, 30, 60 ALL <= 10%
+    - -120 bp/day live bleed: staying rate at days 23, 30, 60 ALL <= 2%
+    """
+    n_seeds = 100
+    combos = (
+        ('all_3_prior', ('fam_eq', 'ra_3p5', 'ra_8')),
+        ('1_prior', ('fam_eq',)),
+    )
+    bleed_caps = (
+        (-80.0, 0.10),
+        (-120.0, 0.02),
+    )
+    for combo_name, prior_ids in combos:
+        for bleed_bp, max_stay_rate in bleed_caps:
+            for n_days in (23, 30, 60):
+                stayed = 0
+                blocked_checked = 0
+                for seed in range(n_seeds):
+                    ev, st = _run_exec_aware_h20_select(
+                        n_days,
+                        mu_prior_bp=3.6,
+                        mu_live_bp=bleed_bp,
+                        seed=1000 + seed,
+                        simulations=2000,
+                        prior_arm_ids=prior_ids,
+                        live_bleed_guard_k=2.5,
+                    )
+                    if ev['arm_id'] == 'fam_eq':
+                        stayed += 1
+                    if st['live_bleed_guard']['blocked']:
+                        blocked_checked += 1
+                        assert st['disqualified'] is True
+                        assert st['disqualified_reason'] == 'live_bleed_guard'
+                        assert st['live_bleed_guard']['reason'] == 'live_bleed_guard'
+                        assert st['live_bleed_guard']['k'] == 2.5
+                        assert math.isclose(
+                            st['live_bleed_guard']['live_se'],
+                            st['live']['effective_standard_error'],
+                            rel_tol=1e-12,
+                        )
+                        assert (
+                            st['live_bleed_guard']['live_mean']
+                            + 2.5 * st['live_bleed_guard']['live_se']
+                            < 0.0
+                        )
+                        assert 'fam_eq' in ev['prior']['live_bleed_blocked_arms']
+                        if blocked_checked == 1:
+                            json.dumps(ev, allow_nan=False)
+                rate = stayed / n_seeds
+                assert rate <= max_stay_rate, (
+                    f'{combo_name} bleed={bleed_bp}bp n={n_days}: '
+                    f'stay_rate={stayed}/{n_seeds} ({rate:.3f}) > {max_stay_rate:.2f}'
+                )
+                assert blocked_checked > 0
+
+
+def test_spec15_f1_live_bleed_guard_edge_cases_and_k_validation(tmp_path):
+    """SPEC §15 #1 & #2: no-live-evidence skips guard, all-blocked falls back to base,
+    partial-block selects non-bleeding positive arm, and live_bleed_guard_k has zero runtime default."""
+    from datetime import date, timedelta
+    from services.l4_opb_selection import evaluate_live_bleed_guard
+
+    # 1. No live evidence (n_days = 0, 10, 22 -> lag=19 has insufficient effective samples; plus f >= 1)
+    # MUST NOT apply live-bleed guard; prior arm stays selected.
+    for n_days in (0, 10, 22):
+        ev, st = _run_exec_aware_h20_select(
+            n_days, mu_prior_bp=3.6, mu_live_bp=-150.0, seed=5, simulations=2000, live_bleed_guard_k=2.5,
+        )
+        assert ev['arm_id'] == 'fam_eq', f'n_days={n_days} should keep prior arm without live evidence'
+        assert st['live_bleed_guard']['evaluated'] is False
+        assert st['live_bleed_guard']['blocked'] is False
+        assert st['live_bleed_guard']['reason'] is None
+        assert st['live_bleed_guard']['k'] == 2.5
+        assert ev['prior']['live_bleed_blocked_arms'] == {}
+        assert 'disqualified' not in st
+
+    guard_no_live = evaluate_live_bleed_guard(-0.05, None, live_used=False, guard_k=2.5)
+    assert guard_no_live['evaluated'] is False and guard_no_live['blocked'] is False
+
+    # 2. All 3 prior challengers bleeding (-100 bp/day, while posterior lower_bound > 0 without guard)
+    # -> ALL blocked by live_bleed_guard, falls back to base with live_bleed_guard_fallback_base.
+    h = 20
+    n_days = 30
+    arms = [
+        {'id': 'base', 'definition_digest': digest({})},
+        {'id': 'fam_eq', 'definition_digest': digest({'score_weighting': 'family_equal'})},
+        {'id': 'ra_3p5', 'definition_digest': digest({'risk_aversion': 3.5})},
+        {'id': 'ra_8', 'definition_digest': digest({'risk_aversion': 8.0})},
+    ]
+    for a in arms:
+        a.update(effective_digest=a['definition_digest'], constraints={'exposure_cap': 0.45})
+    prior_all_pos = validate_prior({
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'e' * 64,
+        'evidence_through': '2026-04-26',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'spec15-all-bleed',
+        'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
+        'arms': {
+            a['definition_digest']: {
+                'mean': 5.0e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4,
+            }
+            for a in arms if a['id'] != 'base'
+        },
+    })
+    cfg_all = {
+        'enabled': True, 'schema_version': OPB_SCHEMA_V3, 'approved_policy_identity': 'I',
+        'reward': REWARD_EXECUTION_AWARE, 'reward_window_observations': 60,
+        'reward_half_life_observations': 20, 'family_error_rate': 0.10,
+        'critical_value_simulations': 2000, 'hac_lag_sessions': h - 1,
+        'min_exposure_ratio': 0.30,
+        'inert_counterfactual': {'enabled': False, 'reference_exposure_cap': None, 'reference_name_cap': None},
+        'cutover_warm_start': {'enabled': False, 'max_observations': 0},
+        'arm_reference_exposure_cap': 0.45,
+        'prior': prior_all_pos,
+        'arms': arms,
+    }
+    pol_all = {'policy_schema': POLICY_SCHEMA, 'opb': cfg_all, 'constraints': {'cost_objective': ROUND_TRIP_COST}}
+
+    def _rows_for(mu_map, seed=11):
+        rng = np.random.default_rng(seed)
+        d0 = date(2026, 5, 4)
+        days = [d0 + timedelta(days=i) for i in range(n_days + 1)]
+        mk = np.random.default_rng(500 + seed).standard_normal(n_days) * 0.01
+        rows = []
+        for a in arms:
+            mu = mu_map[a['id']]
+            noise = np.zeros(n_days) if a['id'] == 'base' else _gen_ma_overlap(rng, n_days, h)
+            for i in range(n_days):
+                rows.append({
+                    'context_identity': 'C', 'status': 'complete',
+                    'signal_date': days[i].isoformat(), 'known_date': days[i + 1].isoformat(),
+                    'arm_digest': a['definition_digest'], 'session_offset': 1,
+                    'schema_version': LEDGER_SCHEMA_V3, 'reward_semantic': REWARD_EXECUTION_AWARE,
+                    'row_kind': ROW_LIVE, 'market_piece': float(mk[i]),
+                    'arm_exposure': 0.45, 'base_exposure': 0.45,
+                    'delta': 0.0 if a['id'] == 'base' else (mu + 20.0 * float(noise[i])) * 1e-4,
+                    'exit_window': h, 'exec_identical': 0,
+                })
+        return rows
+
+    _, ev_all_bleed = select_arm(
+        pol_all, arms, _rows_for({'base': 0.0, 'fam_eq': -100.0, 'ra_3p5': -100.0, 'ra_8': -100.0}),
+        identity='I', context='C', signal_date='2026-12-20', envelope={'exposure_cap': 0.45},
+    )
+    assert ev_all_bleed['arm_id'] == 'base'
+    assert ev_all_bleed['status'] == 'no_calibrated_edge'
+    assert ev_all_bleed['decision_reason'] == 'live_bleed_guard_fallback_base'
+    assert set(ev_all_bleed['prior']['live_bleed_blocked_arms']) == {'fam_eq', 'ra_3p5', 'ra_8'}
+    assert any(
+        ev_all_bleed['arm_statistics'][aid]['posterior']['lower_bound'] > 0.0
+        for aid in ('fam_eq', 'ra_3p5', 'ra_8')
+    )
+    for aid in ('fam_eq', 'ra_3p5', 'ra_8'):
+        blk = ev_all_bleed['prior']['live_bleed_blocked_arms'][aid]
+        assert blk['reason'] == 'live_bleed_guard' and blk['k'] == 2.5
+        assert blk['live_mean'] + blk['k'] * blk['live_se'] < 0.0
+    json.dumps(ev_all_bleed, allow_nan=False)
+
+    # 3. Partial block: fam_eq bleeds (-150 bp) while ra_3p5 is healthy (+3.6 bp) -> fam_eq blocked, ra_3p5 wins!
+    _, ev_partial = select_arm(
+        pol_all, arms, _rows_for({'base': 0.0, 'fam_eq': -150.0, 'ra_3p5': 3.6, 'ra_8': -150.0}),
+        identity='I', context='C', signal_date='2026-12-20', envelope={'exposure_cap': 0.45},
+    )
+    assert ev_partial['arm_id'] == 'ra_3p5'
+    assert ev_partial['status'] == 'learned_policy'
+    assert ev_partial['decision_reason'] == 'posterior_edge'
+    assert set(ev_partial['prior']['live_bleed_blocked_arms']) == {'fam_eq', 'ra_8'}
+    assert ev_partial['arm_statistics']['ra_3p5']['live_bleed_guard']['blocked'] is False
+
+    # 4. Strict validation of live_bleed_guard_k in validate_prior, opb_prior.build_prior, and CLI (NO default!)
+    missing_k = {k: v for k, v in prior_all_pos.items() if k != 'live_bleed_guard_k'}
+    with pytest.raises(ValueError, match='l4_distribution_opb_v3_prior_invalid'):
+        validate_prior(missing_k)
+    for bad_k in (None, True, False, 0, 0.0, -2.5, 10.01, float('nan'), float('inf'), '2.5'):
+        with pytest.raises(ValueError, match='l4_distribution_opb_v3_prior_invalid'):
+            validate_prior({**prior_all_pos, 'live_bleed_guard_k': bad_k})
+    assert validate_prior({**prior_all_pos, 'live_bleed_guard_k': 10.0})['live_bleed_guard_k'] == 10.0
+
+    rng_v = np.random.default_rng(77)
+    d_3p5 = digest({'risk_aversion': 3.5})
+    series_v = {d_3p5: (list(0.002 + rng_v.normal(0.0, 0.001, 25)), list(rng_v.normal(0.0, 0.01, 25)),
+                        [f'2026-08-{i+1:02d}' for i in range(25)])}
+    with pytest.raises(TypeError):
+        opb_prior.build_prior(
+            arm_series=series_v, reward=REWARD_EXPOSURE_NORMALIZED, arm_reference_exposure_cap=0.45,
+            allocator_note='no-k', equivalent_sessions=250, cutoff_date='2026-09-01',
+        )
+    for bad_k in (None, True, 0, -1.0, 10.5, float('nan'), float('inf'), '2.5'):
+        with pytest.raises(ValueError, match='opb_prior_live_bleed_guard_k_invalid'):
+            opb_prior.build_prior(
+                arm_series=series_v, reward=REWARD_EXPOSURE_NORMALIZED, arm_reference_exposure_cap=0.45,
+                allocator_note='bad-k', equivalent_sessions=250, live_bleed_guard_k=bad_k,
+                cutoff_date='2026-09-01',
+            )
+    in_path = tmp_path / 'in_no_k.json'
+    in_path.write_text(json.dumps({
+        'reward': REWARD_EXPOSURE_NORMALIZED, 'arm_reference_exposure_cap': 0.45,
+        'arms': {d_3p5: {'deltas': series_v[d_3p5][0], 'market': series_v[d_3p5][1], 'dates': series_v[d_3p5][2]}},
+    }), encoding='utf-8')
+    with pytest.raises(SystemExit):
+        opb_prior.main([
+            'build', '--input', str(in_path), '--reward', REWARD_EXPOSURE_NORMALIZED,
+            '--arm-reference-exposure-cap', '0.45', '--allocator-note', 'cli-no-k',
+            '--equivalent-sessions', '250', '--cutoff-date', '2026-09-01',
+            '--out', str(tmp_path / 'out_no_k.json'),
+        ])
+
+
+def test_cr_r7_s1_s0_unit_for_short_window_debiasing_numeric():
+    """CR r7 Suggestion 1: Direct numeric lock on `_s0_unit_for` / `prior_s0_unit` short-window
+    MA(H-1) debiasing (`sigma_hat = live_rs / sqrt(1 - f^2)`) so removing it turns RED immediately."""
+    from services.l4_opb_selection import _decay_shares, prior_s0_unit
+
+    n_days = 23
+    h = 20
+    half_life = 20.0
+    eq_sessions = 250
+    shares = _decay_shares(n_days, half_life)
+    f = overlap_se_factor(shares, h)
+    dof = 1.0 - f * f
+    assert 0.5 < f < 0.9 and dof < 0.65
+
+    s0 = 1.2649110640673518e-4
+    live_rs = 14.0e-4
+    merged = {'s0': s0, 'residual_std': 20.0e-4}
+
+    expected_debiased = round(s0 / (live_rs / math.sqrt(dof)), 6)
+    undebiased = round(s0 / live_rs, 6)
+    # Debiasing shifts s0_unit by > 25% at n=23, H=20.
+    assert expected_debiased < undebiased * 0.75
+    got = prior_s0_unit(
+        merged, live_residual_std=live_rs, live_shares=shares,
+        overlap_sessions=h, equivalent_sessions=eq_sessions,
+    )
+    assert got == expected_debiased
+    assert got != undebiased
+
+    # End-to-end lock via select_arm at n=23, H=20: critical_value MUST equal the debiased
+    # critical_value_with_prior (not the undebiased one!).
+    ev, st = _run_exec_aware_h20_select(
+        n_days, seed=3, simulations=4000, prior_arm_ids=('fam_eq', 'ra_3p5', 'ra_8'),
+    )
+    debiased_units = []
+    undebiased_units = []
+    for aid in ('fam_eq', 'ra_3p5', 'ra_8'):
+        arm_st = ev['arm_statistics'][aid]
+        s0_i = arm_st['prior']['s0']
+        rs_i = arm_st['live']['residual_std']
+        debiased_units.append(round(s0_i / (rs_i / math.sqrt(dof)), 6))
+        undebiased_units.append(round(s0_i / rs_i, 6))
+    c_debiased = critical_value_with_prior(
+        n_days, tuple(debiased_units), 0.10, 60, half_life, h - 1, 4000, overlap_sessions=h,
+    )
+    c_undebiased = critical_value_with_prior(
+        n_days, tuple(undebiased_units), 0.10, 60, half_life, h - 1, 4000, overlap_sessions=h,
+    )
+    assert not math.isclose(c_debiased, c_undebiased, rel_tol=1e-4)
+    assert math.isclose(st['critical_value'], c_debiased, rel_tol=1e-12, abs_tol=1e-15)
+    assert not math.isclose(st['critical_value'], c_undebiased, rel_tol=1e-4)

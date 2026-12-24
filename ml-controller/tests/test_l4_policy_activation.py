@@ -2133,3 +2133,49 @@ def test_activate_end_to_end_readback_verification_for_nested_add(tmp_path, monk
         _run_world('s1_resume_wrong_member_rules', at=1, to='1', worker_replies=[
             {'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}},
         ] + [{'http_status': 200, 'body': {'source': 'kv', 'needsRepair': False, 'effective': deepcopy(wrong_worker_risk)}}] * 30)
+
+
+def test_cr_r7_s2_prepare_risk_rejects_null_max_per_sector_range():
+    """CR r7 Suggestion 2: prepare-risk and prepare-risk-nested-add MUST reject position.maxPerSectorRange=null
+    matching Worker validateRiskConfig (which rejects null as invalid_position.maxPerSectorRange)."""
+    from copy import deepcopy
+    from services.l4_policy_activation import risk_change_document, risk_nested_add_document
+    from test_strategy_nav_runtime_approval import V1_POLICY
+
+    trading_cfg = {'l4Distribution': deepcopy(V1_POLICY)}
+    risk_cfg = {
+        'system': {'killSwitch': False},
+        'portfolio': {'dailyPnlLossLimitPct': -0.03},
+        'position': {
+            'maxSingleNamePct': 0.25,
+            'maxPerSector': 2,
+            'correlationThreshold': 0.65,
+            'correlationWindow': 60,
+            'minCorrelationOverlap': 20,
+        },
+        'order': {},
+    }
+    # Valid [1, 3] passes both prepare-risk and prepare-risk-nested-add
+    _, ok_risk = risk_change_document(
+        trading_cfg, risk_cfg,
+        risk_fields={'position.maxPerSectorRange': [1, 3]},
+        engineering_receipt_checksum='a' * 64,
+        source_reference='cr-r7-s2-ok',
+    )
+    assert ok_risk['position']['maxPerSectorRange'] == [1, 3]
+
+    # Explicit null (None) MUST be rejected by BOTH risk_change_document and risk_nested_add_document!
+    with pytest.raises(ValueError, match=r'risk_position_range:l4_distribution_opb_max_per_sector_range_invalid'):
+        risk_change_document(
+            trading_cfg, risk_cfg,
+            risk_fields={'position.maxPerSectorRange': None},
+            engineering_receipt_checksum='a' * 64,
+            source_reference='cr-r7-s2-null',
+        )
+    with pytest.raises(ValueError, match=r'risk_position_range:l4_distribution_opb_max_per_sector_range_invalid'):
+        risk_nested_add_document(
+            trading_cfg, risk_cfg,
+            risk_fields={'position.maxPerSectorRange': None},
+            engineering_receipt_checksum='a' * 64,
+            source_reference='cr-r7-s2-nested-null',
+        )

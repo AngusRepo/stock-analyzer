@@ -106,6 +106,7 @@ const OPB_REASON_LABELS: Record<string, string> = {
   prior_only_identical_live: '依十年先驗（live 與基準相同）',
   posterior_edge: '先驗＋live 後驗達門檻',
   posterior_below_threshold: '後驗未達門檻',
+  live_bleed_guard_fallback_base: '先驗臂 live 明顯落後觸發停損保護，退回基準',
   live_only_edge: '依 live 樣本達門檻',
   tied_paired_edge: '優勢持平',
   'prior_rejected_reward_semantic_mismatch:cold_start_base': '先驗 reward 語意不符，退回冷啟動基準',

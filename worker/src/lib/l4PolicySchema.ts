@@ -54,7 +54,7 @@ const int = (v: unknown, lo: number, hi: number) => Number.isSafeInteger(v) && (
 function priorError(prior: any): boolean {
   if (!prior || typeof prior !== 'object' || Array.isArray(prior)) return true
   const keys = Object.keys(prior).sort().join(',')
-  if (keys !== 'allocator_note,arm_reference_exposure_cap,arms,equivalent_sessions,evidence_sha256,evidence_through,reward,schema') return true
+  if (keys !== 'allocator_note,arm_reference_exposure_cap,arms,equivalent_sessions,evidence_sha256,evidence_through,live_bleed_guard_k,reward,schema') return true
   if (prior.schema !== L4_OPB_PRIOR_SCHEMA) return true
   if (typeof prior.evidence_sha256 !== 'string' || !HEX64.test(prior.evidence_sha256)) return true
   if (!validIsoDate(prior.evidence_through)) return true
@@ -62,6 +62,7 @@ function priorError(prior: any): boolean {
   if (!num(prior.arm_reference_exposure_cap) || prior.arm_reference_exposure_cap <= 0 || prior.arm_reference_exposure_cap > 1) return true
   if (typeof prior.allocator_note !== 'string' || !prior.allocator_note.trim()) return true
   if (!int(prior.equivalent_sessions, 1, 10_000)) return true
+  if (!num(prior.live_bleed_guard_k) || prior.live_bleed_guard_k <= 0 || prior.live_bleed_guard_k > 10) return true
   if (!prior.arms || typeof prior.arms !== 'object' || Array.isArray(prior.arms)) return true
   for (const [digestKey, entry] of Object.entries<any>(prior.arms)) {
     if (!HEX64.test(digestKey) || !entry || typeof entry !== 'object' || Array.isArray(entry)) return true

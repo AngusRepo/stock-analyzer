@@ -124,6 +124,7 @@ test('l4OpbV3Error validates prior (with required evidence_through and arm_refer
       arm_reference_exposure_cap: 0.45,
       allocator_note: 'ten-year-2018-2026',
       equivalent_sessions: 250,
+      live_bleed_guard_k: 2.5,
       arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019 } },
     },
     score_weighting_calibrations: { family_equal: sampleHingeCal('family_equal') },
@@ -145,6 +146,15 @@ test('l4OpbV3Error validates prior (with required evidence_through and arm_refer
     arm_reference_exposure_cap: 0.30,
     prior: { ...(valid as any).prior, arm_reference_exposure_cap: 0.45 },
   })), null)
+
+  // Missing or invalid live_bleed_guard_k (SPEC §15 #2) rejected (zero default).
+  const withoutK = { ...(valid as any).prior }
+  delete withoutK.live_bleed_guard_k
+  assert.equal(l4OpbV3Error(baseOpb({ prior: withoutK })), 'prior')
+  for (const badK of [null, undefined, true, false, 0, -2.5, 10.01, Number.NaN, Number.POSITIVE_INFINITY, '2.5']) {
+    assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, live_bleed_guard_k: badK } })), 'prior')
+  }
+  assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, live_bleed_guard_k: 10 } })), null)
 
   // Missing or invalid arm_reference_exposure_cap (CR r3 F1 / SPEC §11 #2) rejected.
   const withoutEref = { ...(valid as any).prior }

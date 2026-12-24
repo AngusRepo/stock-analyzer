@@ -21,8 +21,10 @@ SPEC §4.1 + §8 #1-#3 + §11 #2-#4 / CR r1 F5 / CR r3 F1:
     trading days have accumulated before running `--append` (un-appended days remain counted live without loss).
   - `exposure_normalized_market_neutral_daily_v1` (H = 5 -> lag = 4): **>= 7 trading days** per arm.
 - Emits exact canonical evidence bytes to `--evidence-out` whose sha256 equals `evidence_sha256`
-  and whose top-level `arms`, `evidence_through`, `reward`, `arm_reference_exposure_cap`, and
-  `equivalent_sessions` match the prior for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
+  and whose top-level `arms`, `evidence_through`, `reward`, `arm_reference_exposure_cap`,
+  `equivalent_sessions`, and `live_bleed_guard_k` match the prior for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
+- Requires `--live-bleed-guard-k` in `(0, 10]` on initial `build` (SPEC §15 suggested value: 2.5;
+  zero hardcoded runtime default; preserved on `--append`).
 - Applies the shared overlap-aware SE floor (`overlap_floored_live_se`, SPEC §13 #1/#2) with equal
   weights and `H = holding_window`, plus the session-share floor
   `new_se >= old_se * sqrt(old_sessions / new_sessions)` on `--append` so short appended windows
@@ -78,6 +80,7 @@ if str(CONTROLLER_DIR) not in sys.path:
 from services.l4_distribution import digest
 from services.l4_opb_selection import (
     HORIZON_SESSIONS,
+    LIVE_BLEED_GUARD_K_MAX,
     MAX_EXIT_WINDOW,
     PRIOR_SCHEMA,
     REGRESSION_PARAMETERS,
@@ -105,6 +108,13 @@ def _sha256_canonical(value: Any) -> str:
 def _validate_arm_reference_exposure_cap(value: Any) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 < value <= 1:
         raise ValueError('opb_prior_arm_reference_exposure_cap_invalid')
+    return float(value)
+
+
+def _validate_live_bleed_guard_k(value: Any) -> float:
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or not 0 < value <= LIVE_BLEED_GUARD_K_MAX):
+        raise ValueError('opb_prior_live_bleed_guard_k_invalid')
     return float(value)
 
 
@@ -371,6 +381,7 @@ def build_prior(
     arm_reference_exposure_cap: float,
     allocator_note: str,
     equivalent_sessions: int,
+    live_bleed_guard_k: float,
     cutoff_date: str,
     lag: int | None = None,
     exit_window: int | None = None,
@@ -382,6 +393,7 @@ def build_prior(
     eref = _validate_arm_reference_exposure_cap(arm_reference_exposure_cap)
     if type(equivalent_sessions) is not int or not 1 <= equivalent_sessions <= 10_000:
         raise ValueError('opb_prior_equivalent_sessions_invalid')
+    guard_k = _validate_live_bleed_guard_k(live_bleed_guard_k)
     derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=exit_window)
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
@@ -396,6 +408,7 @@ def build_prior(
         'reward': reward,
         'arm_reference_exposure_cap': eref,
         'equivalent_sessions': equivalent_sessions,
+        'live_bleed_guard_k': guard_k,
         'lag': use_lag,
         'cutoff_date': cutoff_date,
         'arms': {},
@@ -439,6 +452,7 @@ def build_prior(
         'reward': reward,
         'arm_reference_exposure_cap': eref,
         'equivalent_sessions': equivalent_sessions,
+        'live_bleed_guard_k': guard_k,
         'arms': arms_out,
     }
     evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
@@ -450,6 +464,7 @@ def build_prior(
         'arm_reference_exposure_cap': eref,
         'allocator_note': allocator_note,
         'equivalent_sessions': equivalent_sessions,
+        'live_bleed_guard_k': guard_k,
         'arms': arms_out,
     })
     return (prior, evidence_bytes) if return_evidence else prior
@@ -465,6 +480,7 @@ def append_to_prior(
     exit_window: int | None = None,
     allocator_note: str | None = None,
     equivalent_sessions: int | None = None,
+    live_bleed_guard_k: float | None = None,
     base_digest: str | None = None,
     return_evidence: bool = False,
 ) -> dict[str, Any] | tuple[dict[str, Any], bytes]:
@@ -499,6 +515,8 @@ def append_to_prior(
     eff_eq_sessions = prev['equivalent_sessions'] if equivalent_sessions is None else equivalent_sessions
     if type(eff_eq_sessions) is not int or not 1 <= eff_eq_sessions <= 10_000:
         raise ValueError('opb_prior_equivalent_sessions_invalid')
+    eff_guard_k = (_validate_live_bleed_guard_k(prev['live_bleed_guard_k'])
+                   if live_bleed_guard_k is None else _validate_live_bleed_guard_k(live_bleed_guard_k))
 
     merged_arms: dict[str, dict[str, Any]] = deepcopy(prev['arms'])
     appended_meta: dict[str, Any] = {}
@@ -576,6 +594,7 @@ def append_to_prior(
         'reward': prev['reward'],
         'arm_reference_exposure_cap': prev_eref,
         'equivalent_sessions': eff_eq_sessions,
+        'live_bleed_guard_k': eff_guard_k,
         'lag': use_lag,
         'appended': appended_meta,
         'arms': merged_arms,
@@ -589,6 +608,7 @@ def append_to_prior(
         'arm_reference_exposure_cap': prev_eref,
         'allocator_note': allocator_note if allocator_note is not None else prev['allocator_note'],
         'equivalent_sessions': eff_eq_sessions,
+        'live_bleed_guard_k': eff_guard_k,
         'arms': merged_arms,
     })
     return (next_prior, evidence_bytes) if return_evidence else next_prior
@@ -605,6 +625,7 @@ def main(argv: list[str] | None = None) -> int:
     p_build.add_argument('--arm-reference-exposure-cap', type=float, default=None, help='Reference exposure cap E_ref in (0, 1] (required unless --append or --policy provides it)')
     p_build.add_argument('--allocator-note', default=None, help='Allocator/run provenance note (required unless --append)')
     p_build.add_argument('--equivalent-sessions', type=int, default=None, help='Effective session cap for prior s0')
+    p_build.add_argument('--live-bleed-guard-k', type=float, default=None, help='Required live-bleed guard multiplier k in (0, 10] (SPEC §15 suggested value: 2.5; inherited on --append)')
     p_build.add_argument('--cutoff-date', required=True, help='Required YYYY-MM-DD max known_date filter')
     p_build.add_argument('--exit-window', type=int, default=None, help='Holding window H (inferred from exec-aware ledger rows if present; 5 for exposure-normalized)')
     p_build.add_argument('--lag', type=int, default=None, help='Optional explicit Bartlett HAC lag (must match derived holding_window - 1)')
@@ -669,15 +690,17 @@ def main(argv: list[str] | None = None) -> int:
             exit_window=eff_exit_window,
             allocator_note=args.allocator_note,
             equivalent_sessions=args.equivalent_sessions,
+            live_bleed_guard_k=args.live_bleed_guard_k,
             base_digest=args.base_digest,
             return_evidence=True,
         )
         mode = 'append'
     else:
-        if not eff_reward or eff_eref is None or not args.allocator_note or args.equivalent_sessions is None:
+        if (not eff_reward or eff_eref is None or not args.allocator_note
+                or args.equivalent_sessions is None or args.live_bleed_guard_k is None):
             parser.error(
                 'build without --append requires --reward (or --policy), --arm-reference-exposure-cap (or --policy), '
-                '--allocator-note, and --equivalent-sessions'
+                '--allocator-note, --equivalent-sessions, and --live-bleed-guard-k'
             )
         reward = eff_reward
         series, meta = parse_series_input(
@@ -697,6 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             arm_reference_exposure_cap=eff_eref,
             allocator_note=args.allocator_note,
             equivalent_sessions=args.equivalent_sessions,
+            live_bleed_guard_k=args.live_bleed_guard_k,
             cutoff_date=args.cutoff_date,
             lag=args.lag,
             exit_window=eff_exit_window,
@@ -713,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
         'reward': reward,
         'arm_reference_exposure_cap': result['arm_reference_exposure_cap'],
         'equivalent_sessions': result['equivalent_sessions'],
+        'live_bleed_guard_k': result['live_bleed_guard_k'],
         'min_exposure_ratio': eff_min_exposure,
         'holding_window': holding_window,
         'derived_hac_lag': derived_lag,

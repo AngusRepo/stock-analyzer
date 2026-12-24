@@ -509,7 +509,9 @@ def validate_added_risk_ranges(risk, fields):
     except (TypeError, ValueError) as exc:
         raise _fail('risk_position_range:' + str(exc)) from exc
     position = risk.get('position') or {}
-    if 'maxPerSectorRange' in position and position['maxPerSectorRange'] is not None:
+    if 'maxPerSectorRange' in position:
+        if position['maxPerSectorRange'] is None:
+            raise _fail('risk_position_range:l4_distribution_opb_max_per_sector_range_invalid')
         from services.l4_opb_selection import max_per_sector_bounds
         try:
             max_per_sector_bounds({'max_per_sector': position.get('maxPerSector'),

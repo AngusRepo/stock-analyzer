@@ -395,6 +395,16 @@ def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
         if type(n_eq) is not int or n_eq != prior['equivalent_sessions']:
             raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions')
 
+    ev_k = ev_doc.get('live_bleed_guard_k')
+    if (isinstance(ev_k, bool) or not isinstance(ev_k, (int, float))
+            or not math.isfinite(ev_k) or float(ev_k) != float(prior['live_bleed_guard_k'])):
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:live_bleed_guard_k')
+    if 'live_bleed_guard_k' in nested_ev:
+        n_k = nested_ev['live_bleed_guard_k']
+        if (isinstance(n_k, bool) or not isinstance(n_k, (int, float))
+                or not math.isfinite(n_k) or float(n_k) != float(prior['live_bleed_guard_k'])):
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:live_bleed_guard_k')
+
     ev_arms = ev_doc.get('arms')
     pr_arms = prior['arms']
     if not isinstance(ev_arms, dict) or set(ev_arms) != set(pr_arms):

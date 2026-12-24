@@ -6,10 +6,6 @@ import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { runAdaptiveUpdate } from './adaptiveEngine'
 import { expectedVerifyProducerRunId, runModelIcRollingRefresh, runPaperActivePostmarketPromotion, runVerifyV2 } from './controllerWorkflows'
-import { ensureMetaLearningResearchRegistry } from './metaLearningResearchTrack'
-import { runNeuralMetaShadow } from './metaLearningShadowRunner'
-import { hydrateMatureMetaShadowDecisionRewards } from './metaLearningShadowDecisions'
-import { listLinUcbRewardSourceRowsAcrossDomains } from './metaLearningRewardLedger'
 import { clearOpenPositionIntradayPriceCache } from './paperIntradayPriceCache'
 import { classifySchedulerSummary, logSchedulerResult, type SchedulerRunStatus } from './schedulerRunLogger'
 import {
@@ -100,7 +96,6 @@ type ChainedTask = {
 
 const TASK_OBSERVABILITY_TIMEOUT_MS = 5_000
 const TASK_EXECUTION_TIMEOUT_MS = 25_000
-const META_SHADOW_POLICY_TIMEOUT_MS = 180_000
 
 function twDateToday(): string {
   return new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
@@ -246,100 +241,6 @@ async function logSkippedHistoricalTask(env: Bindings, ctx: ChainContext, task: 
     run_scope: ctx.runScope,
   }, env)
   return designDisabled ? { task, summary, status: 'skipped', designDisabled: true } : { task, summary, status: 'skipped' }
-}
-
-export async function runMetaLearningShadowClosure(env: Bindings, ctx: ChainContext): Promise<string> {
-  const runDate = ctx.runDate ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const registry = await ensureMetaLearningResearchRegistry(env.KV)
-  const hydration = await hydrateMatureMetaShadowDecisionRewards(databaseForDataDomain(env, 'learning'), {
-    endDate: runDate,
-    limit: 50000,
-    coldEnv: env,
-  })
-  const predictionDb = databaseForDataDomain(env, 'learning')
-  const recommendationDb = databaseForDataDomain(env, 'core')
-  const sourceRows = await listLinUcbRewardSourceRowsAcrossDomains(predictionDb, recommendationDb, {
-    endDate: runDate,
-    limit: 5000,
-    coldEnv: env,
-  })
-  const decisionRows = await listLinUcbRewardSourceRowsAcrossDomains(predictionDb, recommendationDb, {
-    startDate: runDate,
-    endDate: runDate,
-    limit: 5000,
-    requireOutcome: false,
-    coldEnv: env,
-  })
-  if (decisionRows.length === 0) {
-    return [
-      `reward_hydrated=${hydration.hydrated_decisions}`,
-      `reward_unseekable_pending=${hydration.unseekable_pending_decisions}`,
-      `reward_cold_unavailable=${hydration.cold_unavailable_decisions}`,
-      'decision_contexts=0',
-      `registry_created=${registry.created.length}`,
-      `registry_total=${registry.total}`,
-      'neural_ucb=not_run_no_current_decision_context',
-      'neural_ts=not_run_no_current_decision_context',
-      'neucb=not_run_no_current_decision_context',
-    ].join(' ')
-  }
-
-  const [neuralUcb, neuralTs, neuCb] = await Promise.all([
-    runNeuralMetaShadow(env, {
-      policyId: 'NeuralUCB',
-      endDate: ctx.runDate,
-      dryRun: false,
-      timeoutMs: META_SHADOW_POLICY_TIMEOUT_MS,
-      sourceRows,
-      decisionRows,
-    }),
-    runNeuralMetaShadow(env, {
-      policyId: 'NeuralTS',
-      endDate: ctx.runDate,
-      dryRun: false,
-      timeoutMs: META_SHADOW_POLICY_TIMEOUT_MS,
-      sourceRows,
-      decisionRows,
-    }),
-    runNeuralMetaShadow(env, {
-      policyId: 'NeuCB',
-      endDate: ctx.runDate,
-      dryRun: false,
-      timeoutMs: META_SHADOW_POLICY_TIMEOUT_MS,
-      sourceRows,
-      decisionRows,
-    }),
-  ])
-  return [
-    `reward_hydrated=${hydration.hydrated_decisions}`,
-    `reward_unseekable_pending=${hydration.unseekable_pending_decisions}`,
-    `reward_cold_unavailable=${hydration.cold_unavailable_decisions}`,
-    `decision_contexts=${decisionRows.length}`,
-    `registry_created=${registry.created.length}`,
-    `registry_total=${registry.total}`,
-    `neural_ucb=${normalizeSummary(neuralUcb)}`,
-    `neural_ts=${normalizeSummary(neuralTs)}`,
-    `neucb=${normalizeSummary(neuCb)}`,
-  ].join(' ')
-}
-
-async function enqueueMetaLearningShadowClosureTask(
-  env: Bindings,
-  ctx: ChainContext,
-  productionEligible: boolean,
-): Promise<string> {
-  const runDate = ctx.runDate ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10)
-  const runId = ctx.upstreamRunId || `meta-learning-shadow-${runDate}-${Date.now()}`
-  await assertChainStageAuthority(ctx, 'meta-learning-shadow:before_queue')
-  await env.UPDATE_QUEUE.send({
-    type: 'meta_learning_shadow_closure',
-    cursor: 0,
-    triggerTime: runDate,
-    runId,
-    force: productionEligible,
-    productionAuthorityIntent: productionEligible,
-  })
-  return `triggered meta-learning-shadow queue run_date=${runDate} run_id=${runId}`
 }
 
 async function enqueueGaOptimizerShadowClosureTask(
@@ -1079,7 +980,7 @@ export async function runPostVerifyCallbackChain(
   results.push(await liveTask('paper-active-postmarket', env => runPaperActivePostmarketPromotion(env, ctx.runDate), { critical: false }))
   // Obsidian sync retired (Wei 12/2, FG-11g): no controller call; the skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'obsidian-sync', 'obsidian_retired'))
-  // Meta-learning shadow retired (Wei 12/13, board#656): stop daily enqueue, retain code & history; skip receipt settles the optional stage in every scope.
+  // Meta-learning shadow retired (Wei 12/13 board#656, code deleted 12/21 board#830): history tables remain for retention drain; skip receipt settles the optional stage in every scope.
   results.push(await logSkippedHistoricalTask(env, ctx, 'meta-learning-shadow', 'meta_learning_retired'))
   results.push(await liveTask('ga-shadow-daily', env => enqueueGaOptimizerShadowClosureTask(env, ctx, productionEligible), {
     critical: false,

@@ -5,8 +5,6 @@ export type ActiveMlEnsembleVersion = {
   knowledge_cutoff_date: string | null; promoted_at: string | null
 }
 
-import type { IpoShadowReadModel } from './ipoShadowContract'
-
 export type PipelineSourceErrorKind = 'd1_overloaded' | 'query_failed'
 
 export type CandidateVersionSummary = {
@@ -252,7 +250,6 @@ export type PipelineDecisionMaturityPacket = {
 
   paired_nav_shadow?: PairedNavShadowReadModel
   active_ml_ensemble?: ActiveMlEnsembleVersion
-  ipo_shadow?: IpoShadowReadModel
   schema_version: 'pipeline-decision-maturity-v2'
   requested_date: string
   generated_at: string

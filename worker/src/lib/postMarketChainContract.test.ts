@@ -41,10 +41,6 @@ const postVerifyQueueBlock = updateOrchestrator.slice(
 const postVerifyBody = postMarketChain.slice(
   postMarketChain.indexOf('export async function runPostVerifyCallbackChain'),
 )
-const metaShadowClosureBlock = postMarketChain.slice(
-  postMarketChain.indexOf('async function runMetaLearningShadowClosure'),
-  postMarketChain.indexOf('async function enqueueStrategyLearningClosureTask'),
-)
 const evidenceOnlySnapshotBlock = postMarketChain.slice(
   postMarketChain.indexOf('let snapshotTask: ChainedTask'),
   postMarketChain.indexOf('results.push(snapshotTask)'),
@@ -302,9 +298,10 @@ assert(
   'Obsidian sync is retired (12/2, FG-11g): the chain records a skip receipt after paper-active postmarket and never calls the controller',
 )
 assert(
-  postMarketChain.includes("type: 'meta_learning_shadow_closure'") &&
-    updateOrchestrator.includes("if (msg.type === 'meta_learning_shadow_closure')"),
-  'Neural meta-learning shadow code and queue handler remain retained for manual/reversible triggers (Wei 12/13 AQ)',
+  !postMarketChain.includes("type: 'meta_learning_shadow_closure'") &&
+    !postMarketChain.includes('runMetaLearningShadowClosure') &&
+    !updateOrchestrator.includes("if (msg.type === 'meta_learning_shadow_closure')"),
+  'Retired neural meta-learning shadow closure and queue handler are deleted (Wei 12/21 AQ, board#830); skip receipt stays',
 )
 assert(
   postMarketChain.includes("'ga-shadow-daily', env => enqueueGaOptimizerShadowClosureTask") &&
@@ -326,17 +323,6 @@ assert(
     callbackRoutes.includes('refreshActiveGaShadowProjection') &&
     callbackRoutes.includes('ga_shadow_projection_readback_failed'),
   'GA shadow must have async Cloud Run dispatch and retryable terminal projection closure',
-)
-assert(
-  metaShadowClosureBlock.includes('const sourceRows = await listLinUcbRewardSourceRows') &&
-    metaShadowClosureBlock.includes('Promise.all([') &&
-    metaShadowClosureBlock.match(/sourceRows,/g)?.length === 3,
-  'Neural meta-learning shadows must share one bounded reward cohort and execute in parallel',
-)
-assert(
-  metaShadowClosureBlock.includes('if (decisionRows.length === 0)') &&
-    metaShadowClosureBlock.includes('not_run_no_current_decision_context'),
-  'Meta shadow must close reward hydration without a neural 500 when the current decision cohort is not ready',
 )
 assert(
   postMarketChain.includes('recordWorkerTaskComputeProfile'),
@@ -412,10 +398,9 @@ assert(logger.includes("'linucb-reward-ledger'"), 'LinUCB reward ledger must be 
 assert(logger.includes("'meta-learning-shadow'"), 'Neural shadow closure must be visible in scheduler/OBS logs')
 assert(logger.includes("'ga-shadow-daily'"), 'GA frozen shadow closure must be visible in scheduler/OBS logs')
 assert(
-  adminTasks.includes("'meta-learning-shadow': async () =>") &&
-    adminTasks.includes("type: 'meta_learning_shadow_closure'") &&
-    adminTasks.includes('force: false'),
-  'Meta shadow must have an evidence-only standalone admin retry path',
+  !adminTasks.includes("'meta-learning-shadow': async () =>") &&
+    !adminTasks.includes("type: 'meta_learning_shadow_closure'"),
+  'Retired meta-learning-shadow manual trigger is removed (board#830)',
 )
 assert(
   schedulerPolicy.includes("'meta-learning-shadow': { kind: 'research', holidayGated: false"),

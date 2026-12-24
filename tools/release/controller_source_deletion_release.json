@@ -1,16 +1,31 @@
 {
   "schema_version": "controller-source-deletion-release-v1",
-  "authorization": "wei-go-20261223-delete-intraday-rescore-821",
+  "authorization": null,
   "deletions": [
     {
-      "path": "ml-controller/routers/intraday.py",
-      "live_blob": "046c985d886fa594ee012c1a3415b8c08c0541ea",
-      "card": "board#821"
+      "path": "ml-controller/routers/meta_learning.py",
+      "live_blob": "dcda8ad166aa5b268adb91426f5e247007f8ebaf",
+      "card": "board#830"
     },
     {
-      "path": "ml-controller/services/intraday_prediction_batch.py",
-      "live_blob": "2262a5deae67c86b9ac433c1d79e6c58a8b7fcaf",
-      "card": "board#821"
+      "path": "ml-controller/services/ipo_existing_stacker.json",
+      "live_blob": "528e9d7fb573d10b468ec2e219a8045e321c910d",
+      "card": "board#830"
+    },
+    {
+      "path": "ml-controller/services/ipo_prospective_inputs.py",
+      "live_blob": "d14427bc28cbca8a0916cda548d9b419882e0f72",
+      "card": "board#830"
+    },
+    {
+      "path": "ml-controller/services/ipo_shadow.py",
+      "live_blob": "14c250edf8c7f3e5cb16f6a560005525af5c2166",
+      "card": "board#830"
+    },
+    {
+      "path": "ml-controller/services/ipo_shadow_collection.py",
+      "live_blob": "0c5ec934a33ad3ad2c10e7d7d550c1c1e14818d6",
+      "card": "board#830"
     }
   ]
 }

@@ -33,7 +33,7 @@ Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
 ReadManifest = Callable[[str], Mapping[str, Any]]
 ReadMergedAt = Callable[[str], str]
-VerifyMainCommit = Callable[[str], None]
+VerifyMainCommit = Callable[[str, str, str], None]
 
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
@@ -66,12 +66,16 @@ ACCOUNT_OBSERVATION_LATEST_SQL = (
 )
 
 
-def _default_read_manifest(commit: str, *, repo: Path = ROOT) -> Mapping[str, Any]:
+def _default_read_manifest(commit: str, *, repo: Path | None = None) -> Mapping[str, Any]:
+    repo_path = ROOT if repo is None else repo
     raw = subprocess.check_output(
-        ["git", "-C", str(repo), "show", f"{commit}:{MANIFEST_REL_PATH}"],
+        ["git", "-C", str(repo_path), "show", f"{commit}:{MANIFEST_REL_PATH}"],
         text=True,
     )
-    return json.loads(raw)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, Mapping):
+        raise RuntimeError(f"manifest_invalid:{commit}")
+    return parsed
 
 
 def _manifest_triplet(manifest: Mapping[str, Any]) -> tuple[Any, Any, Any]:
@@ -93,9 +97,10 @@ def _ensure_not_shallow_repo(repo: Path) -> None:
         raise RuntimeError(f"shallow_repository_not_allowed:{proc.stdout.strip() or proc.returncode}")
 
 
-def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
+def _first_parent_sha(commit_sha: str, *, repo: Path | None = None) -> str | None:
+    repo_path = ROOT if repo is None else repo
     proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit_sha}^1"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit_sha}^1"],
         capture_output=True,
         text=True,
         check=False,
@@ -105,14 +110,15 @@ def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
     return proc.stdout.strip()
 
 
-def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[str, Any] | None:
+def _read_manifest_optional(commit_sha: str, *, repo: Path | None = None) -> Mapping[str, Any] | None:
     """Read MANIFEST_REL_PATH at commit_sha, or return None only when absent from its tree.
 
     Uses ``git ls-tree`` so any git or missing-object error (including missing blobs in an
     offline ``--filter=blob:none`` partial clone) raises instead of treating the file as absent.
     """
+    repo_path = ROOT if repo is None else repo
     proc = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", commit_sha, "--", MANIFEST_REL_PATH],
+        ["git", "-C", str(repo_path), "ls-tree", commit_sha, "--", MANIFEST_REL_PATH],
         capture_output=True,
         text=True,
         check=False,
@@ -121,17 +127,27 @@ def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[st
         raise RuntimeError(f"manifest_tree_lookup_failed:{commit_sha}:{proc.stderr.strip() or proc.returncode}")
     if not proc.stdout.strip():
         return None
-    return _default_read_manifest(commit_sha, repo=repo)
+    return _default_read_manifest(commit_sha, repo=repo_path)
 
 
-def _default_verify_main_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> None:
-    """Verify that commit is a full commit SHA present in main's history (not a shallow repo)."""
-    _ensure_not_shallow_repo(repo)
+def _default_verify_main_commit(
+    commit: str,
+    expected_grant_key: str,
+    expected_execution_owner_version: str,
+    *,
+    repo: Path | None = None,
+    main_ref: str | None = None,
+) -> None:
+    """Verify commit is in main's history (non-shallow) and its manifest matches receipt identity."""
+    repo_path = ROOT if repo is None else repo
+    _ensure_not_shallow_repo(repo_path)
     if not gate._is_git_sha(commit):
         raise ValueError(f"bad_main_sha:{commit}")
-    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    if not _non_empty_str(expected_grant_key) or not _non_empty_str(expected_execution_owner_version):
+        raise ValueError(f"bad_main_sha_expected_identity:{commit}")
+    main_sha = _resolve_main_sha(repo_path, main_ref=main_ref)
     resolved = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
@@ -139,13 +155,19 @@ def _default_verify_main_commit(commit: str, *, repo: Path = ROOT, main_ref: str
     if resolved.returncode != 0 or resolved.stdout.strip() != commit:
         raise RuntimeError(f"main_sha_not_found:{commit}")
     is_anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, main_sha],
+        ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", commit, main_sha],
         capture_output=True,
         text=True,
         check=False,
     )
     if is_anc.returncode != 0:
         raise RuntimeError(f"main_sha_not_in_main:{commit}")
+    manifest = _default_read_manifest(commit, repo=repo_path)
+    if (
+        manifest.get("runtime_admission") != expected_grant_key
+        or manifest.get("execution_owner_version") != expected_execution_owner_version
+    ):
+        raise RuntimeError(f"main_sha_manifest_mismatch:{commit}")
 
 
 def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
@@ -162,17 +184,18 @@ def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
     raise RuntimeError("main_ref_not_found")
 
 
-def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+def _find_introducing_commit(commit: str, *, repo: Path | None = None, main_ref: str | None = None) -> str:
     """Return the first-parent commit on main that introduced commit."""
+    repo_path = ROOT if repo is None else repo
     if not gate._is_git_sha(commit):
         raise ValueError(f"bad_manifest_commit:{commit}")
-    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    main_sha = _resolve_main_sha(repo_path, main_ref=main_ref)
     commit_sha = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit}^{{commit}}"],
         text=True,
     ).strip()
     is_anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit_sha, main_sha],
+        ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", commit_sha, main_sha],
         check=False,
     )
     if is_anc.returncode != 0:
@@ -180,12 +203,12 @@ def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | 
     if commit_sha == main_sha:
         return commit_sha
     fp = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
+        ["git", "-C", str(repo_path), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
         text=True,
     ).splitlines()
     anc = set(
         subprocess.check_output(
-            ["git", "-C", str(repo), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
+            ["git", "-C", str(repo_path), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
             text=True,
         ).splitlines()
     )
@@ -194,13 +217,13 @@ def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | 
         raise RuntimeError(f"merge_commit_not_found:{commit_sha}")
     earliest = on_spine[-1]
     p1 = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{earliest}^1"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{earliest}^1"],
         text=True,
     ).strip()
     return commit_sha if p1 == commit_sha else earliest
 
 
-def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+def _default_read_merged_at(commit: str, *, repo: Path | None = None, main_ref: str | None = None) -> str:
     """Return the ISO-8601 committer timestamp when this manifest version first entered main.
 
     Rejects shallow repositories, commits whose introducing commit on main does not carry
@@ -208,35 +231,35 @@ def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | N
     introducing commit preceded on main's first-parent history by a manifest commit with
     the same (runtime_admission, execution_owner_version) pair (SPEC §10).
     """
-    _ensure_not_shallow_repo(repo)
-    introducing_sha = _find_introducing_commit(commit, repo=repo, main_ref=main_ref)
-    cur_manifest = _default_read_manifest(commit, repo=repo)
+    repo_path = ROOT if repo is None else repo
+    _ensure_not_shallow_repo(repo_path)
+    introducing_sha = _find_introducing_commit(commit, repo=repo_path, main_ref=main_ref)
+    cur_manifest = _default_read_manifest(commit, repo=repo_path)
     if not isinstance(cur_manifest, Mapping):
         raise RuntimeError(f"manifest_invalid:{commit}")
     cur_triplet = _manifest_triplet(cur_manifest)
     cur_pair = _manifest_release_pair(cur_manifest)
     if not all(_non_empty_str(v) for v in cur_pair):
         raise RuntimeError(f"manifest_identity_missing:{commit}")
-    intro_manifest = _default_read_manifest(introducing_sha, repo=repo)
+    intro_manifest = _default_read_manifest(introducing_sha, repo=repo_path)
     if not isinstance(intro_manifest, Mapping) or _manifest_triplet(intro_manifest) != cur_triplet:
         raise RuntimeError(f"manifest_not_introduced_by_commit:{introducing_sha}")
-    p1_sha = _first_parent_sha(introducing_sha, repo=repo)
+    p1_sha = _first_parent_sha(introducing_sha, repo=repo_path)
     if p1_sha is not None:
         prior_commits = subprocess.check_output(
-            ["git", "-C", str(repo), "log", "--first-parent", "-m", "--format=%H", p1_sha, "--", MANIFEST_REL_PATH],
+            ["git", "-C", str(repo_path), "log", "--first-parent", "-m", "--format=%H", p1_sha, "--", MANIFEST_REL_PATH],
             text=True,
         ).splitlines()
         for prior_sha in dict.fromkeys(h.strip() for h in prior_commits if h.strip()):
-            try:
-                prior_manifest = _read_manifest_optional(prior_sha, repo=repo)
-            except json.JSONDecodeError:
+            prior_manifest = _read_manifest_optional(prior_sha, repo=repo_path)
+            if prior_manifest is None:
                 continue
             if not isinstance(prior_manifest, Mapping):
-                continue
+                raise RuntimeError(f"manifest_invalid:{prior_sha}")
             if _manifest_release_pair(prior_manifest) == cur_pair:
                 raise RuntimeError(f"manifest_already_on_main_before_commit:{introducing_sha}:{prior_sha}")
     merged_at = subprocess.check_output(
-        ["git", "-C", str(repo), "show", "-s", "--format=%cI", introducing_sha],
+        ["git", "-C", str(repo_path), "show", "-s", "--format=%cI", introducing_sha],
         text=True,
     ).strip()
     gate._tz_datetime(merged_at, "merged_at")
@@ -604,7 +627,7 @@ class Collector:
         return resolved
 
     def _validate_receipts(self) -> Any:
-        """Verify receipt.release.main_sha is in main history for v1 receipts (fail-closed)."""
+        """Verify receipt.release.main_sha is in main history and its manifest matches receipt identity (fail-closed)."""
         receipts = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
         if not isinstance(receipts, list):
             return receipts
@@ -619,12 +642,20 @@ class Collector:
                 continue
             receipt_obj = entry.get("receipt")
             release_obj = receipt_obj.get("release") if isinstance(receipt_obj, Mapping) else None
+            to_identity = receipt_obj.get("to_identity") if isinstance(receipt_obj, Mapping) else None
             main_sha = release_obj.get("main_sha") if isinstance(release_obj, Mapping) else None
-            if not isinstance(main_sha, str) or not gate._is_git_sha(main_sha):
+            grant_key = release_obj.get("grant_key") if isinstance(release_obj, Mapping) else None
+            owner_version = to_identity.get("execution_owner_version") if isinstance(to_identity, Mapping) else None
+            if (
+                not isinstance(main_sha, str)
+                or not gate._is_git_sha(main_sha)
+                or not _non_empty_str(grant_key)
+                or not _non_empty_str(owner_version)
+            ):
                 self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
                 continue
             try:
-                self._verify_main_commit(main_sha)
+                self._verify_main_commit(main_sha, grant_key, owner_version)
             except Exception:  # noqa: BLE001
                 self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
                 continue

@@ -4600,8 +4600,8 @@ export async function processUpdateBatch(
         const { loadHistoricalScreenerArtifactEvidence } = await import('./historicalScreenerArtifactEvidence')
         return loadHistoricalScreenerArtifactEvidence(env, date, producerRunId)
       },
-      repairHistoricalDecisionGrid: (date, producerRunId) => repairHistoricalStrategyDecisionGrid(
-        learningDb,
+      repairHistoricalDecisionGrid: (date, producerRunId, pacedDb) => repairHistoricalStrategyDecisionGrid(
+        pacedDb ?? learningDb,
         { date, canonicalProducerRunId: producerRunId },
       ),
     })
@@ -5302,6 +5302,7 @@ export async function processUpdateBatch(
     const runStateDb = opsDb
 
     const {
+      assertStrategyLearningLease,
       checkpointStrategyLearningPage,
       claimStrategyLearningPage,
       completeStrategyLearningRun,
@@ -5315,6 +5316,7 @@ export async function processUpdateBatch(
       startStrategyLearningLeaseHeartbeat,
       STRATEGY_LEARNING_LEASE_SECONDS,
     } = await import('./strategyLearningRunState')
+    const { createLearningReadPacingSharedState } = await import('./learningReadPacing')
     const {
       reconcileAndReleaseStrategyLearningFinalizedTelemetry,
       reconcileStrategyLearningFinalizedRetryFastPath,
@@ -5500,9 +5502,15 @@ export async function processUpdateBatch(
       return
       }
 
+      const finalizerSharedPacingState = createLearningReadPacingSharedState()
       await verifyOrRepairCanonicalStrategyDecisionGrid(learningDb, {
         date: triggerTime,
         canonicalProducerRunId: state.producer_run_id,
+        assertLease: () => assertStrategyLearningLease(runStateDb, {
+          ...leaseIdentity,
+          leaseSeconds: STRATEGY_LEARNING_LEASE_SECONDS,
+        }),
+        pacing: { sharedState: finalizerSharedPacingState },
       })
       const coverage = await completeStrategyLearningRun(runStateDb, {
         ...leaseIdentity,
@@ -5588,6 +5596,7 @@ export async function processUpdateBatch(
           identityDb: databaseForDataDomain(env, 'core'),
           cachedStageResults: finalizerStageResults,
           assertLease: assertFinalizerLease,
+          pacing: { sharedState: finalizerSharedPacingState },
           onStageTransition: logFinalizerStage,
           onStageComplete: persistFinalizerStage,
           resolveCanonicalScreenerRunIds: async (asOfDate) => {
@@ -5606,19 +5615,19 @@ export async function processUpdateBatch(
             const { loadHistoricalScreenerArtifactEvidence } = await import('./historicalScreenerArtifactEvidence')
             return loadHistoricalScreenerArtifactEvidence(env, signalDate, producerRunId)
           },
-          repairHistoricalDecisionGrid: (signalDate, producerRunId) => repairHistoricalStrategyDecisionGrid(
-            learningDb,
+          repairHistoricalDecisionGrid: (signalDate, producerRunId, pacedDb) => repairHistoricalStrategyDecisionGrid(
+            pacedDb ?? learningDb,
             {
               date: signalDate,
               canonicalProducerRunId: producerRunId,
             },
           ),
-          beforePromotion: async () => {
+          beforePromotion: async ({ learningDb: pacedLearningDb }) => {
             const closureAudit = await auditEveningChainEvidenceClosure(
               env,
               triggerTime,
               String(state.producer_run_id ?? ''),
-              { requireSectorBreadth: policyMutationAllowed },
+              { requireSectorBreadth: policyMutationAllowed, learningDb: pacedLearningDb },
             )
             closureSummary = summarizeEveningChainEvidenceClosure(closureAudit)
             return closureSummary

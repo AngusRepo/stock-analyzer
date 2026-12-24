@@ -13,6 +13,17 @@ export const LEARNING_READ_OVERLOAD_MAX_RETRIES = 3
 // Periodic lease check interval during long scans without retries (matches the 60s heartbeat).
 export const LEARNING_READ_LEASE_CHECK_INTERVAL_MS = 60_000
 
+export type LearningReadPacingSharedState = {
+  hasCompletedPage: boolean
+  lastPageCostMs: number
+  leaseLost?: boolean
+  leaseLostError?: unknown
+}
+
+export function createLearningReadPacingSharedState(): LearningReadPacingSharedState {
+  return { hasCompletedPage: false, lastPageCostMs: 0 }
+}
+
 export type LearningReadPacingOptions = {
   /** Stage label emitted in the completion summary log (e.g. 'marginal_edge', 'reward_ledger'). */
   stage: string
@@ -26,6 +37,10 @@ export type LearningReadPacingOptions = {
   maxRetries?: number
   /** Periodic lease check interval during long non-retrying scans (default 60,000 ms). */
   leaseCheckIntervalMs?: number
+  /** Optional shared cross-stage pacing state so a stage inherits the previous stage's last query cost. */
+  sharedState?: LearningReadPacingSharedState
+  /** Optional wall-clock deadline (epoch ms); skips overload retry sleep if it would cross this deadline. */
+  deadlineAt?: number
   /** Injectable clock for deterministic tests (default Date.now). */
   now?: () => number
   /** Injectable sleep for deterministic tests (default setTimeout). */
@@ -49,6 +64,7 @@ export type LearningReadPacingStats = {
 export type LearningReadPacer = {
   runPage: <T>(execute: () => Promise<T>) => Promise<T>
   runAuxQuery: <T>(execute: () => Promise<T>) => Promise<T>
+  pauseIfNeeded: () => Promise<void>
   stats: () => LearningReadPacingStats
   finish: (status?: 'ok' | 'error') => LearningReadPacingStats
 }
@@ -58,6 +74,13 @@ function defaultSleep(ms: number): Promise<void> {
 }
 
 export function extractD1MetaDurationMs(result: unknown): number {
+  if (Array.isArray(result)) {
+    let total = 0
+    for (const item of result) {
+      total += extractD1MetaDurationMs(item)
+    }
+    return total
+  }
   const raw = (result as { meta?: { duration?: unknown } } | null | undefined)?.meta?.duration
   const parsed = Number(raw)
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
@@ -95,28 +118,64 @@ export function createLearningReadPacer(options: LearningReadPacingOptions): Lea
   const leaseCheckIntervalMs = Math.max(1, options.leaseCheckIntervalMs ?? LEARNING_READ_LEASE_CHECK_INTERVAL_MS)
   const fixedPauseMs = options.pagePauseMs !== undefined ? Math.max(0, options.pagePauseMs) : undefined
   const assertLease = options.assertLease
+  const deadlineAt = options.deadlineAt
+  const state = options.sharedState ?? createLearningReadPacingSharedState()
 
   const startedAt = now()
   let queries = 0
   let retries = 0
   let totalPauseMs = 0
-  let lastPageCostMs = 0
-  let hasCompletedPage = false
   let lastLeaseCheckedAt: number | null = null
   let finished = false
+  let serialTail: Promise<void> = Promise.resolve()
+
+  const serialize = <T>(fn: () => Promise<T>): Promise<T> => {
+    const run = serialTail.then(fn, fn)
+    serialTail = run.then(() => undefined, () => undefined)
+    return run
+  }
 
   const checkLease = async (): Promise<void> => {
+    if (state.leaseLost) throw state.leaseLostError
     if (!assertLease) return
-    await assertLease()
-    lastLeaseCheckedAt = now()
+    try {
+      await assertLease()
+      lastLeaseCheckedAt = now()
+    } catch (error) {
+      state.leaseLost = true
+      state.leaseLostError = error
+      throw error
+    }
   }
 
   const checkLeaseIfDue = async (): Promise<void> => {
+    if (state.leaseLost) throw state.leaseLostError
     if (!assertLease) return
     if (lastLeaseCheckedAt === null || now() - lastLeaseCheckedAt >= leaseCheckIntervalMs) {
       await checkLease()
     }
   }
+
+  const pauseBeforeNext = async (): Promise<void> => {
+    if (!state.hasCompletedPage) return
+    const pauseMs = fixedPauseMs !== undefined
+      ? fixedPauseMs
+      : computeLearningReadPauseMs(state.lastPageCostMs)
+    options.onPause?.(pauseMs, state.lastPageCostMs)
+    if (pauseMs > 0) {
+      totalPauseMs += pauseMs
+      await sleep(pauseMs)
+      await checkLeaseIfDue()
+    }
+  }
+
+  const pauseIfNeeded = async (): Promise<void> => serialize(async () => {
+    await checkLeaseIfDue()
+    if (!state.hasCompletedPage) return
+    await pauseBeforeNext()
+    state.hasCompletedPage = false
+    state.lastPageCostMs = 0
+  })
 
   const executeWithOverloadRetry = async <T>(
     execute: () => Promise<T>,
@@ -133,6 +192,9 @@ export function createLearningReadPacer(options: LearningReadPacingOptions): Lea
           throw error
         }
         await checkLease()
+        if (deadlineAt != null && now() + retryDelayMs >= deadlineAt) {
+          throw error
+        }
         retries += 1
         options.onRetry?.(pageRetry + 1, retryDelayMs, error)
         if (retryDelayMs > 0) await sleep(retryDelayMs)
@@ -141,31 +203,28 @@ export function createLearningReadPacer(options: LearningReadPacingOptions): Lea
     }
   }
 
-  const runAuxQuery = async <T>(execute: () => Promise<T>): Promise<T> => {
+  const runAuxQuery = async <T>(execute: () => Promise<T>): Promise<T> => serialize(async () => {
     await checkLeaseIfDue()
-    const { result } = await executeWithOverloadRetry(execute)
-    return result
-  }
-
-  const runPage = async <T>(execute: () => Promise<T>): Promise<T> => {
-    await checkLeaseIfDue()
-    if (hasCompletedPage) {
-      const pauseMs = fixedPauseMs !== undefined
-        ? fixedPauseMs
-        : computeLearningReadPauseMs(lastPageCostMs)
-      options.onPause?.(pauseMs, lastPageCostMs)
-      if (pauseMs > 0) {
-        totalPauseMs += pauseMs
-        await sleep(pauseMs)
-        await checkLeaseIfDue()
-      }
+    if (options.sharedState && state.hasCompletedPage) {
+      await pauseBeforeNext()
     }
+    const { result, costMs } = await executeWithOverloadRetry(execute)
+    if (options.sharedState) {
+      state.lastPageCostMs = costMs
+      state.hasCompletedPage = true
+    }
+    return result
+  })
+
+  const runPage = async <T>(execute: () => Promise<T>): Promise<T> => serialize(async () => {
+    await checkLeaseIfDue()
+    await pauseBeforeNext()
     queries += 1
     const { result, costMs } = await executeWithOverloadRetry(execute)
-    lastPageCostMs = costMs
-    hasCompletedPage = true
+    state.lastPageCostMs = costMs
+    state.hasCompletedPage = true
     return result
-  }
+  })
 
   const stats = (): LearningReadPacingStats => ({
     stage: options.stage,
@@ -188,5 +247,62 @@ export function createLearningReadPacer(options: LearningReadPacingOptions): Lea
     return snapshot
   }
 
-  return { runPage, runAuxQuery, stats, finish }
+  return { runPage, runAuxQuery, pauseIfNeeded, stats, finish }
+}
+
+/**
+ * Wrap a D1Database so every prepared statement execution and `batch()` runs through
+ * `pacer.runPage(...)`, while unwrapping statements back to the native D1PreparedStatement
+ * instances before calling `db.batch(...)`.
+ */
+export function createPacedLearningD1(
+  db: D1Database,
+  pacer: LearningReadPacer,
+  options: { onTerminalError?: (error: unknown) => void } = {},
+): D1Database {
+  const rawStatements = new WeakMap<object, D1PreparedStatement>()
+  const runGuarded = async <T>(execute: () => Promise<T>): Promise<T> => {
+    try {
+      return await pacer.runPage(execute)
+    } catch (error) {
+      options.onTerminalError?.(error)
+      throw error
+    }
+  }
+  const wrapStatement = (raw: D1PreparedStatement): D1PreparedStatement => {
+    const wrapped = {
+      bind(...values: unknown[]) {
+        return wrapStatement(raw.bind(...values))
+      },
+      first<T = unknown>(colName?: string) {
+        return runGuarded(() => (colName !== undefined ? raw.first<T>(colName) : raw.first<T>()))
+      },
+      all<T = Record<string, unknown>>() {
+        return runGuarded(() => raw.all<T>())
+      },
+      run<T = Record<string, unknown>>() {
+        return runGuarded(() => raw.run<T>())
+      },
+      raw<T = unknown[]>(...args: unknown[]) {
+        return runGuarded(() => (raw.raw as (...params: unknown[]) => Promise<T[]>)(...args))
+      },
+    } as unknown as D1PreparedStatement
+    rawStatements.set(wrapped as unknown as object, raw)
+    return wrapped
+  }
+  return {
+    prepare(query: string) {
+      return wrapStatement(db.prepare(query))
+    },
+    batch<T = unknown>(statements: D1PreparedStatement[]) {
+      const unwrapped = statements.map((stmt) => rawStatements.get(stmt as unknown as object) ?? stmt)
+      return runGuarded(() => db.batch<T>(unwrapped))
+    },
+    exec(query: string) {
+      return runGuarded(() => db.exec(query))
+    },
+    ...(typeof (db as { dump?: unknown }).dump === 'function'
+      ? { dump: () => (db as unknown as { dump: () => Promise<ArrayBuffer> }).dump() }
+      : {}),
+  } as unknown as D1Database
 }

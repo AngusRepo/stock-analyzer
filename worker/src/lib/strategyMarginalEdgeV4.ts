@@ -5,6 +5,8 @@ import {
 import { navOwnsStrategyReplacement, legacyAtomicPromotionGuard } from './strategyAtomicNavReceipt'
 import {
   createLearningReadPacer,
+  createLearningReadPacingSharedState,
+  createPacedLearningD1,
   type LearningReadPacingOptions,
   type LearningReadPacingStats,
 } from './learningReadPacing'
@@ -1268,12 +1270,34 @@ export async function refreshStrategyMarginalEdgeV4(
   const asOfMs = Date.parse(`${asOfDate}T00:00:00Z`)
   if (!Number.isFinite(asOfMs)) throw new Error(`invalid_strategy_edge_as_of_date:${asOfDate}`)
   const startDate = new Date(asOfMs - EDGE_LOOKBACK_CALENDAR_DAYS * 86_400_000).toISOString().slice(0, 10)
+  const sharedState = options.pacing?.sharedState ?? createLearningReadPacingSharedState()
   const { source } = await loadStrategyMarginalEdgeSource(db, asOfDate, startDate, options.canonicalRunIds, {
     pagePauseMs: options.pagePauseMs,
     assertLease: options.assertLease,
-    pacing: options.pacing,
+    pacing: { ...options.pacing, sharedState },
   })
   await options.assertLease?.()
+  const writePacer = createLearningReadPacer({
+    ...options.pacing,
+    stage: 'marginal_edge_writes',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+    sharedState,
+  })
+  const pacedDb = createPacedLearningD1(db, writePacer)
+  let writesCompleted = false
+  try {
+    return await persistStrategyMarginalEdgeV4(pacedDb, asOfDate, source, options)
+  } finally {
+    writePacer.finish(writesCompleted ? 'ok' : 'error')
+  }
+
+  async function persistStrategyMarginalEdgeV4(
+    db: D1Database,
+    asOfDate: string,
+    source: StrategyOutcomeStream,
+    options: { allowPromotion?: boolean; assertLease?: () => Promise<void> },
+  ): Promise<{ runId: string; status: 'shadow' | 'promoted'; sampleDates: number; eligibleStrategies: number }> {
   const cells = source.cells
   const fingerprint = source.finish()
   const edges = evaluateStrategyMarginalEdgesV4(cells)
@@ -1747,7 +1771,9 @@ export async function refreshStrategyMarginalEdgeV4(
     `).bind(error instanceof Error ? error.message.slice(0, 500) : String(error).slice(0, 500), runId).run().catch(() => {})
     throw error
   }
+  writesCompleted = true
   return { runId, status, sampleDates, eligibleStrategies: eligible.length }
+  }
 }
 
 export async function loadPromotedStrategyMarginalEdgeWeightsV4(

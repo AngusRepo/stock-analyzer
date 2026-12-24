@@ -441,9 +441,9 @@ def test_1_golden_comparator_float_tolerance_boundaries():
 
 
 def test_1_no_prior_no_new_keys_byte_identical_to_717_golden(monkeypatch):
-    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-c2a2db0b'})
+    monkeypatch.setattr(paired_nav_collection, 'allocator_source_identity', lambda: {'pinned': 'golden-717-b6b15d2d'})
     golden = json.loads(GOLDEN_717_PATH.read_text(encoding='utf-8'))
-    assert golden['source_commit'] == 'c2a2db0bf'
+    assert golden['source_commit'] == 'b6b15d2d3'
 
     ensemble, l3_identity, released, _ = _build_r33_fixture()
     predictions, snapshot = _make_predictions_and_pool(ensemble, l3_identity)

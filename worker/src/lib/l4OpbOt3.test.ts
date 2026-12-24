@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
+import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { readDomainSchema } from './domainSchemaReplay.testSupport'
 import { hmmLineage } from './hmmLifecycle'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
@@ -271,7 +272,7 @@ test('SPEC §4.3 Test 8 / F9 W1: real checkL4RotationGate enforces plan effectiv
     quote: { price: 101, observedAtMs: at('09:20') }, limitUp: 110, maxBuyPrice: 103,
     boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
   }
-  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, 0))
+  const saved = authorizeSecondBreakout(signal, assessSecondBreakout(signal, atrPriorWarmupFromTrs([0, 0, 0, 0])))
   await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2327', saved))
   await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
     tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
@@ -471,7 +472,7 @@ test('SPEC §4.3 Test 8 / F9 W2: real paperEntryTasks (runIntradayCheck) enforce
       quote: { price: 20.1, observedAtMs: at('09:20') }, limitUp: 22, maxBuyPrice: 20.3,
       boughtToday: false, alreadyHeld: false, planReady: true, candidateAllowed: true,
     }
-    const auth = authorizeSecondBreakout(sig, assessSecondBreakout(sig, 0))
+    const auth = authorizeSecondBreakout(sig, assessSecondBreakout(sig, atrPriorWarmupFromTrs([0, 0, 0, 0])))
     await withPaperExecutionScope(f.ports, () => latchSecondBreakout(f.env.PAPER_DB, 1, day, '2330', auth))
     await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
       tradeDate: day, sourceRecoDate: sigDay, status: 'ready',

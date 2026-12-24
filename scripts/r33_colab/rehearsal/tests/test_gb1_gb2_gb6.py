@@ -280,10 +280,19 @@ def _make_valid_gb6_logs(logs_dir: Path, *, shadow_prefix: str = "shadow/r33-tes
         "manifest_checksum": "a" * 64,
         "file_sha256_map": {"w0/lightgbm.npz": "1" * 64, "w0/extratrees.npz": "2" * 64},
     }
+    cu_check = {
+        "stage": "shadow_b",
+        "year_month": "2026-12",
+        "cap_cu": 150.0,
+        "total_cu": 115.0,
+        "within_cap": True,
+        "shadow_b_run_count": 2,
+    }
     run1 = {
         "status": "interrupted",
         "dry_run": False,
         "interrupted": True,
+        "shadow_b_cu_check": cu_check,
         "publish": {
             "run_mode": "oof",
             "dry_run": False,
@@ -300,6 +309,7 @@ def _make_valid_gb6_logs(logs_dir: Path, *, shadow_prefix: str = "shadow/r33-tes
         "status": "ok",
         "dry_run": False,
         "interrupted": False,
+        "shadow_b_cu_check": cu_check,
         "publish": {
             "run_mode": "oof",
             "dry_run": False,
@@ -350,8 +360,13 @@ def test_gb6_f6_s4_auto_without_logs_fails_and_simulate_never_passes_gb6(tmp_pat
     assert gate["metrics"]["manifest_uploaded_last"] is True
 
 
-def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """CR r2 F3: Real interrupted wrapper (Run 1) + real `verify_publish.cli.run_cli` (Run 2) -> G-B6 PASS with auto-derived run_key."""
+def test_gb6_f3_real_wrapper_run1_and_run2_pass_with_cu_guard_and_auto_run_key(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CR r2 F3 + Card #917 CR r1 F1/F2: BOTH Run 1 (interrupted) and Run 2 (complete) execute via
+    `gb6_upload_wrapper` so both passes enforce Shadow-B <= 150 CU and `resolved_run_key` presence;
+    G-B6 PASSES and auto-derives `run_key` when top-level `run_key` is stripped.
+    """
     head = live_head_sha()
     fx = build_rehearsal_oof_dir(
         tmp_path / "gb6_e2e_src",
@@ -359,69 +374,63 @@ def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path
         window_ids=(0, 1),
         shadow_prefix="shadow/r33-gb6-real",
     )
+    expected_rk = derive_run_key(fx["cohort_id"], "oof", fx["run_meta"]["expected_request_sha256"])
+    fx["run_meta"]["run_key"] = expected_rk
+    (fx["root"] / "run_meta.json").write_text(json.dumps(fx["run_meta"], sort_keys=True), encoding="utf-8")
+
     logs_dir = tmp_path / "gb6_real_logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     _, FakeBucket = load_c4_fakes(REPO_ROOT)
     shared_bucket = FakeBucket()
 
-    # Run 1: Real `gb6_upload_wrapper` with explicit `--upload` + rehearsal `--shadow-prefix` + settled Shadow-B runs_root.
+    # Run 1: Real `gb6_upload_wrapper` with `--upload` + rehearsal `--shadow-prefix` + settled Shadow-B runs_root.
     cu_runs_root = build_shadow_b_runs_root(
         tmp_path / "gb6_cu_runs",
-        runs=[{"run_key": "r33-oof-gb6-run1", "cumulative_cu": 60.0}],
+        runs=[{"run_key": expected_rk, "cumulative_cu": 60.0}],
         year_month="2026-12",
     )
+    common_wrapper_args = [
+        "--mode", "oof",
+        "--outbox", str(fx["outbox_dir"]),
+        "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+        "--request-json", str(fx["root"] / "oof_request.json"),
+        "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+        "--code-tar-commit-sha", head,
+        "--run-meta-json", str(fx["root"] / "run_meta.json"),
+        "--staged-inputs", str(fx["staged_dir"]),
+        "--runs-root", str(cu_runs_root),
+        "--cu-month", "2026-12",
+        "--upload",
+        "--shadow-prefix", "shadow/r33-gb6-real",
+    ]
     rc1 = gb6_upload_wrapper.main(
-        [
-            "--mode", "oof",
-            "--outbox", str(fx["outbox_dir"]),
-            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
-            "--request-json", str(fx["root"] / "oof_request.json"),
-            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
-            "--code-tar-commit-sha", head,
-            "--run-meta-json", str(fx["root"] / "run_meta.json"),
-            "--staged-inputs", str(fx["staged_dir"]),
-            "--runs-root", str(cu_runs_root),
-            "--cu-month", "2026-12",
-            "--upload",
-            "--shadow-prefix", "shadow/r33-gb6-real",
-            "--interrupt-after", "3",
-            "--output-log", str(logs_dir / "upload_run1.json"),
-        ],
+        [*common_wrapper_args, "--interrupt-after", "3", "--output-log", str(logs_dir / "upload_run1.json")],
         injected_bucket=shared_bucket,
     )
     capsys.readouterr()
     assert rc1 == 2
     run1_doc = json.loads((logs_dir / "upload_run1.json").read_text(encoding="utf-8"))
     assert run1_doc["status"] == "interrupted"
+    assert run1_doc["shadow_b_cu_check"]["within_cap"] is True
+    assert run1_doc["shadow_b_cu_check"]["total_cu"] == 60.0
     assert run1_doc["publish"]["uploaded_count"] == 3
     assert run1_doc["publish"]["final_commit_target"] not in run1_doc["publish"]["uploaded_targets"]
     assert len(shared_bucket.store) == 3
 
-    # Run 2: Real `verify_publish.cli.run_cli` resumes upload against the EXACT same bucket and prints JSON to stdout!
-    rc2 = verify_publish_cli.run_cli(
-        [
-            "verify-oof",
-            "--outbox", str(fx["outbox_dir"]),
-            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
-            "--request-json", str(fx["root"] / "oof_request.json"),
-            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
-            "--code-tar-commit-sha", head,
-            "--run-meta-json", str(fx["root"] / "run_meta.json"),
-            "--expected-rows-per-family", str(fx["expected_rows_per_family"]),
-            "--staged-inputs", str(fx["staged_dir"]),
-            "--shadow-prefix", "shadow/r33-gb6-real",
-            "--upload",
-        ],
+    # Run 2 (CR r1 F1): Real `gb6_upload_wrapper` WITHOUT `--interrupt-after` resumes against the EXACT same bucket!
+    rc2 = gb6_upload_wrapper.main(
+        [*common_wrapper_args, "--output-log", str(logs_dir / "upload_run2.json")],
         injected_bucket=shared_bucket,
     )
-    captured = capsys.readouterr()
-    assert rc2 == 0, f"verify_publish_cli failed: {captured.err}"
-    (logs_dir / "upload_run2.json").write_text(captured.out, encoding="utf-8")
-    run2_doc = json.loads(captured.out)
+    capsys.readouterr()
+    assert rc2 == 0
+    run2_doc = json.loads((logs_dir / "upload_run2.json").read_text(encoding="utf-8"))
     assert run2_doc["status"] == "ok"
+    assert run2_doc["shadow_b_cu_check"]["within_cap"] is True
+    assert run2_doc["shadow_b_cu_check"]["total_cu"] == 60.0
     assert run2_doc["publish"]["skipped_identical_count"] == 3
     assert run2_doc["publish"]["uploaded_count"] == run2_doc["publish"]["planned_count"] - 3
-    # Verify real C5 receipt omits `run_key`, so check_gb6 MUST derive it automatically!
+    # Verify real C5 receipt omits `run_key`, so check_gb6 MUST derive it automatically when top-level `run_key` is absent!
     assert "run_key" not in run2_doc["execution_receipt"]
 
     # Feed REAL Run 1 + REAL Run 2 logs to `check_gb6.main` WITHOUT `--run-key`:
@@ -432,14 +441,15 @@ def test_gb6_f3_real_wrapper_run1_and_real_verify_publish_cli_run2_pass(tmp_path
     assert rep["overall_passed"] is True
     assert rep["live_sha"] == head
     assert rep["cohort_id"] == fx["cohort_id"]
-    expected_rk = derive_run_key(fx["cohort_id"], "oof", fx["run_meta"]["expected_request_sha256"])
-    # Check both wrapper run1 run_key and auto-derived run_key when run1 has no top-level run_key!
-    assert rep["run_key"] == fx["run_meta"]["run_key"]
+    assert rep["run_key"] == expected_rk
+    assert rep["gates"][0]["metrics"]["run1_shadow_b_total_cu"] == 60.0
+    assert rep["gates"][0]["metrics"]["run2_shadow_b_total_cu"] == 60.0
 
-    # Strip top-level `run_key` from `upload_run1.json` too -> check_gb6 STILL derives real `r33-oof-...` from receipt!
-    run1_no_rk = dict(run1_doc)
-    run1_no_rk.pop("run_key", None)
-    (logs_dir / "upload_run1.json").write_text(json.dumps(run1_no_rk), encoding="utf-8")
+    # Strip top-level `run_key` from BOTH logs -> check_gb6 STILL derives real `r33-oof-...` from receipt!
+    for fname, doc in (("upload_run1.json", run1_doc), ("upload_run2.json", run2_doc)):
+        stripped = dict(doc)
+        stripped.pop("run_key", None)
+        (logs_dir / fname).write_text(json.dumps(stripped), encoding="utf-8")
     rep_derived = check_gb6.check_gb6(logs_dir, mode="auto")
     assert rep_derived["overall_passed"] is True
     assert rep_derived["run_key"] == expected_rk
@@ -611,7 +621,7 @@ def test_cr_r4_f3_wrapper_conflict_records_rejected_and_check_gb6_requires_statu
     conflict_log = tmp_path / "conflict_run1.json"
     cu_runs_root = build_shadow_b_runs_root(
         tmp_path / "f3_cu_runs",
-        runs=[{"run_key": "r33-oof-f3-run1", "cumulative_cu": 50.0}],
+        runs=[{"run_key": fx["run_meta"]["run_key"], "cumulative_cu": 50.0}],
         year_month="2026-12",
     )
     rc = gb6_upload_wrapper.main(
@@ -773,9 +783,11 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
         lambda name: bucket_open_calls.append(name) or FakeBucket(),
     )
 
+    pub_rk = fx["run_meta"]["run_key"]
+
     # 1. Two same-month shadow_b runs across primary + sibling runs_root summing 150.1 -> REFUSE (0 writes)!
-    r_over_a = build_shadow_b_runs_root(tmp_path / "over_a", runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 75.1}])
-    r_over_b = build_shadow_b_runs_root(tmp_path / "over_b", runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 75.0}])
+    r_over_a = build_shadow_b_runs_root(tmp_path / "over_a", runs=[{"run_key": pub_rk, "cumulative_cu": 75.1}])
+    r_over_b = build_shadow_b_runs_root(tmp_path / "over_b", runs=[{"run_key": pub_rk, "cumulative_cu": 75.0}])
     bkt_over = FakeBucket()
     log_over = tmp_path / "log_over.json"
     rc_over = gb6_upload_wrapper.main(
@@ -788,9 +800,9 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
     assert len(bkt_over.store) == 0, "150.1 CU MUST perform 0 GCS writes!"
     assert not log_over.exists()
 
-    # 2. Two same-month shadow_b runs summing 149.9 -> ALLOW publish!
-    r_ok_a = build_shadow_b_runs_root(tmp_path / "ok_a", runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 75.0}])
-    r_ok_b = build_shadow_b_runs_root(tmp_path / "ok_b", runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 74.9}])
+    # 2. Two same-month shadow_b runs summing 149.9 -> ALLOW publish! (Also assert S4: no absolute path leaked!)
+    r_ok_a = build_shadow_b_runs_root(tmp_path / "ok_a", runs=[{"run_key": pub_rk, "cumulative_cu": 75.0}])
+    r_ok_b = build_shadow_b_runs_root(tmp_path / "ok_b", runs=[{"run_key": pub_rk, "cumulative_cu": 74.9}])
     bkt_ok = FakeBucket()
     log_ok = tmp_path / "log_ok.json"
     rc_ok = gb6_upload_wrapper.main(
@@ -800,7 +812,9 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
     capsys.readouterr()
     assert rc_ok == 0
     assert len(bkt_ok.store) > 0
-    ok_doc = json.loads(log_ok.read_text(encoding="utf-8"))
+    raw_ok_text = log_ok.read_text(encoding="utf-8")
+    assert str(tmp_path) not in raw_ok_text, "S4: absolute local path must not leak into upload log"
+    ok_doc = json.loads(raw_ok_text)
     assert ok_doc["shadow_b_cu_check"]["total_cu"] == 149.9
     assert ok_doc["shadow_b_cu_check"]["within_cap"] is True
     assert ok_doc["shadow_b_cu_check"]["shadow_b_run_count"] == 2
@@ -809,7 +823,7 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
     r_exact_a = build_shadow_b_runs_root(
         tmp_path / "exact_a",
         runs=[
-            {"run_key": "r33-oof-sb-1", "cumulative_cu": 75.1, "stage": "shadow_b"},
+            {"run_key": pub_rk, "cumulative_cu": 75.1, "stage": "shadow_b"},
             {"run_key": "r33-oof-sa-1", "cumulative_cu": 80.0, "stage": "shadow_a"},
         ],
     )
@@ -840,47 +854,209 @@ def test_card917_prepublish_shadow_b_cu_150_guard_boundaries_and_fail_closed(
     assert exact_doc["shadow_b_cu_check"]["skipped_other_stage_count"] == 1
     assert exact_doc["shadow_b_cu_check"]["skipped_other_month_count"] == 1
 
+    # 3b. CR r1 F4 #4: Multi-month `monthly_cu` summation path (150.1 -> REFUSE; 149.9 -> ALLOW)!
+    #     Mutating `monthly_cu` summation to 0 immediately turns this test RED!
+    r_mm_over_a = build_shadow_b_runs_root(
+        tmp_path / "mm_over_a",
+        runs=[{"run_key": pub_rk, "cumulative_cu": 155.1, "monthly_cu": {"2026-11": 80.0, "2026-12": 75.1}}],
+    )
+    r_mm_over_b = build_shadow_b_runs_root(
+        tmp_path / "mm_over_b",
+        runs=[{"run_key": "r33-oof-sb-mm2", "cumulative_cu": 75.0, "monthly_cu": {"2026-12": 75.0}}],
+    )
+    bkt_mm_over = FakeBucket()
+    rc_mm_over = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_mm_over_a), "--sibling-runs-root", str(r_mm_over_b), "--output-log", str(tmp_path / "mm_over.json")],
+        injected_bucket=bkt_mm_over,
+    )
+    cap_mm_over = capsys.readouterr()
+    assert rc_mm_over == 1
+    assert "shadow_b_cu_cap_exceeded" in cap_mm_over.err
+    assert len(bkt_mm_over.store) == 0
+
+    r_mm_ok_a = build_shadow_b_runs_root(
+        tmp_path / "mm_ok_a",
+        runs=[{"run_key": pub_rk, "cumulative_cu": 154.9, "monthly_cu": {"2026-11": 80.0, "2026-12": 74.9}}],
+    )
+    bkt_mm_ok = FakeBucket()
+    log_mm_ok = tmp_path / "mm_ok.json"
+    rc_mm_ok = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_mm_ok_a), "--sibling-runs-root", str(r_mm_over_b), "--output-log", str(log_mm_ok)],
+        injected_bucket=bkt_mm_ok,
+    )
+    capsys.readouterr()
+    assert rc_mm_ok == 0
+    assert json.loads(log_mm_ok.read_text(encoding="utf-8"))["shadow_b_cu_check"]["total_cu"] == 149.9
+
+    # 3c. CR r1 F2: Ledger containing ONLY an unrelated run_key (1.0 CU) -> REFUSE OOF publish (0 writes)!
+    r_unrelated = build_shadow_b_runs_root(
+        tmp_path / "unrelated_only",
+        runs=[{"run_key": "r33-oof-totally-other-run", "cumulative_cu": 1.0}],
+    )
+    bkt_unrel = FakeBucket()
+    log_unrel = tmp_path / "log_unrelated.json"
+    rc_unrel = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_unrelated), "--output-log", str(log_unrel)],
+        injected_bucket=bkt_unrel,
+    )
+    cap_unrel = capsys.readouterr()
+    assert rc_unrel == 1
+    assert "shadow_b_cu_published_run_missing" in cap_unrel.err
+    assert len(bkt_unrel.store) == 0
+    assert not log_unrel.exists()
+
+    # 3d. CR r1 F1: Two-pass G-B6 where CU flips to 150.1 between Run 1 and Run 2 -> Run 2 REFUSES, commit NOT written!
+    r_mid_a = build_shadow_b_runs_root(tmp_path / "mid_a", runs=[{"run_key": pub_rk, "cumulative_cu": 70.0}])
+    r_mid_b = build_shadow_b_runs_root(tmp_path / "mid_b", runs=[{"run_key": "r33-oof-mid-b", "cumulative_cu": 60.0}])
+    bkt_mid = FakeBucket()
+    log_mid1 = tmp_path / "mid_run1.json"
+    log_mid2 = tmp_path / "mid_run2.json"
+    rc_mid1 = gb6_upload_wrapper.main(
+        [
+            *base_args,
+            "--runs-root", str(r_mid_a),
+            "--sibling-runs-root", str(r_mid_b),
+            "--interrupt-after", "3",
+            "--output-log", str(log_mid1),
+        ],
+        injected_bucket=bkt_mid,
+    )
+    capsys.readouterr()
+    assert rc_mid1 == 2
+    mid1_doc = json.loads(log_mid1.read_text(encoding="utf-8"))
+    final_commit = mid1_doc["publish"]["final_commit_target"]
+    assert len(bkt_mid.store) == 3 and final_commit not in bkt_mid.store
+
+    # Mutate sibling ledger to 80.1 -> combined 70.0 + 80.1 == 150.1 before Run 2!
+    sb_state_p = r_mid_b / "r33-oof-mid-b" / "session_state.json"
+    sb_doc = json.loads(sb_state_p.read_text(encoding="utf-8"))
+    sb_doc["cumulative_cu"] = 80.1
+    sb_doc["monthly_cu"] = {"2026-12": 80.1}
+    sb_state_p.write_text(json.dumps(sb_doc, sort_keys=True), encoding="utf-8")
+
+    rc_mid2 = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_mid_a), "--sibling-runs-root", str(r_mid_b), "--output-log", str(log_mid2)],
+        injected_bucket=bkt_mid,
+    )
+    cap_mid2 = capsys.readouterr()
+    assert rc_mid2 == 1
+    assert "shadow_b_cu_cap_exceeded" in cap_mid2.err
+    assert len(bkt_mid.store) == 3, "Run 2 over-cap MUST NOT write any additional objects!"
+    assert final_commit not in bkt_mid.store, "Commit manifest.json MUST NOT be written!"
+    assert not log_mid2.exists()
+
+    # 3e. CR r1 F1 on check_gb6: missing `shadow_b_cu_check` on Run 2 (or Run 1) or `total_cu > 150` -> G-B6 FAIL!
+    for tag, mutator, expected_reason in (
+        ("run2_no_cu", lambda r1, r2: r2.pop("shadow_b_cu_check", None), "run2_missing_shadow_b_cu_check"),
+        ("run1_no_cu", lambda r1, r2: r1.pop("shadow_b_cu_check", None), "run1_missing_shadow_b_cu_check"),
+        ("run2_over_cap", lambda r1, r2: r2["shadow_b_cu_check"].__setitem__("total_cu", 150.1), "run2_shadow_b_cu_exceeds_cap"),
+        ("run2_not_within", lambda r1, r2: r2["shadow_b_cu_check"].__setitem__("within_cap", False), "run2_shadow_b_cu_not_within_cap"),
+    ):
+        d_cu = tmp_path / f"gb6_cu_{tag}"
+        r1_l, r2_l, _ = _make_valid_gb6_logs(d_cu)
+        mutator(r1_l, r2_l)
+        (d_cu / "upload_run1.json").write_text(json.dumps(r1_l), encoding="utf-8")
+        (d_cu / "upload_run2.json").write_text(json.dumps(r2_l), encoding="utf-8")
+        rep_cu = check_gb6.check_gb6(d_cu, mode="logs")
+        assert rep_cu["overall_passed"] is False, f"{tag} must fail check_gb6"
+        assert expected_reason in rep_cu["gates"][0]["reason"]
+
+    # 3f. S1: `cu_ledger.jsonl` last `session_closed` with `session_stopped=False` or `sessions_verified_empty=False` -> REFUSE!
+    for tag, last_ev in (
+        ("stop_failed", {"event": "session_closed", "session_stopped": False, "sessions_verified_empty": True}),
+        ("not_empty", {"event": "session_closed", "session_stopped": True, "sessions_verified_empty": False}),
+    ):
+        r_bad_close = build_shadow_b_runs_root(
+            tmp_path / f"s1_{tag}",
+            runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "cu_ledger_events": [last_ev]}],
+        )
+        bkt_s1 = FakeBucket()
+        rc_s1 = gb6_upload_wrapper.main(
+            [*base_args, "--runs-root", str(r_bad_close), "--output-log", str(tmp_path / f"s1_{tag}.json")],
+            injected_bucket=bkt_s1,
+        )
+        cap_s1 = capsys.readouterr()
+        assert rc_s1 == 1
+        assert "shadow_b_cu_session_unverified_stop" in cap_s1.err
+        assert len(bkt_s1.store) == 0
+
+    # Clean teardown following an earlier failed stop -> ALLOW!
+    r_clean_close = build_shadow_b_runs_root(
+        tmp_path / "s1_recovered",
+        runs=[{
+            "run_key": pub_rk,
+            "cumulative_cu": 40.0,
+            "cu_ledger_events": [
+                {"event": "session_closed", "session_stopped": False, "sessions_verified_empty": False},
+                {"event": "session_closed", "session_stopped": True, "sessions_verified_empty": True},
+            ],
+        }],
+    )
+    bkt_s1_ok = FakeBucket()
+    rc_s1_ok = gb6_upload_wrapper.main(
+        [*base_args, "--runs-root", str(r_clean_close), "--output-log", str(tmp_path / "s1_ok.json")],
+        injected_bucket=bkt_s1_ok,
+    )
+    capsys.readouterr()
+    assert rc_s1_ok == 0 and len(bkt_s1_ok.store) > 0
+
+    # 3g. S6: Read-only (0o444) unlocked `.r33_colab_runner.lock` -> ALLOW (opened with O_RDONLY)!
+    r_ro_lock = build_shadow_b_runs_root(tmp_path / "s6_ro_lock", runs=[{"run_key": pub_rk, "cumulative_cu": 30.0}])
+    ro_lock_file = r_ro_lock / ".r33_colab_runner.lock"
+    ro_lock_file.write_text("", encoding="utf-8")
+    os.chmod(ro_lock_file, 0o444)
+    try:
+        bkt_ro = FakeBucket()
+        rc_ro = gb6_upload_wrapper.main(
+            [*base_args, "--runs-root", str(r_ro_lock), "--output-log", str(tmp_path / "s6_ro.json")],
+            injected_bucket=bkt_ro,
+        )
+        capsys.readouterr()
+        assert rc_ro == 0 and len(bkt_ro.store) > 0
+    finally:
+        os.chmod(ro_lock_file, 0o644)
+
     # 4. Fail-closed refusal matrix (EVERY case MUST fail with rc=1, 0 GCS writes, 0 open_gcs_bucket calls):
     r_missing_dir = tmp_path / "does_not_exist"
     r_empty_root = tmp_path / "empty_root"
     r_empty_root.mkdir()
     r_missing_ledger = build_shadow_b_runs_root(
         tmp_path / "missing_ledger",
-        runs=[{"run_key": "r33-oof-sb", "write_session_state": False}],
+        runs=[{"run_key": pub_rk, "write_session_state": False}],
     )
     r_empty_json = build_shadow_b_runs_root(
         tmp_path / "empty_json",
-        runs=[{"run_key": "r33-oof-sb", "raw_state": {}}],
+        runs=[{"run_key": pub_rk, "raw_state": {}}],
     )
-    r_corrupt_json = build_shadow_b_runs_root(tmp_path / "corrupt_json", runs=[{"run_key": "r33-oof-sb"}])
-    (r_corrupt_json / "r33-oof-sb" / "session_state.json").write_text("{corrupt", encoding="utf-8")
+    r_corrupt_json = build_shadow_b_runs_root(tmp_path / "corrupt_json", runs=[{"run_key": pub_rk}])
+    (r_corrupt_json / pub_rk / "session_state.json").write_text("{corrupt", encoding="utf-8")
     r_missing_cu = build_shadow_b_runs_root(
         tmp_path / "missing_cu",
-        runs=[{"run_key": "r33-oof-sb", "raw_state": {"run_key": "r33-oof-sb", "stage": "shadow_b"}}],
+        runs=[{"run_key": pub_rk, "raw_state": {"run_key": pub_rk, "stage": "shadow_b"}}],
     )
     r_null_cu = build_shadow_b_runs_root(
         tmp_path / "null_cu",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": None}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": None}],
     )
     r_bool_cu = build_shadow_b_runs_root(
         tmp_path / "bool_cu",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": True}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": True}],
     )
     r_neg_cu = build_shadow_b_runs_root(
         tmp_path / "neg_cu",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": -1.0}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": -1.0}],
     )
     r_open_active = build_shadow_b_runs_root(
         tmp_path / "open_active",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 40.0, "active_session": {"vm": "colab-l4-1"}}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "active_session": {"vm": "colab-l4-1"}}],
     )
     r_open_pending = build_shadow_b_runs_root(
         tmp_path / "open_pending",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 40.0, "pending_session": {"grant_id": "g-99"}}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "pending_session": {"grant_id": "g-99"}}],
     )
     r_open_status = build_shadow_b_runs_root(
         tmp_path / "open_status",
-        runs=[{"run_key": "r33-oof-sb", "cumulative_cu": 40.0, "status": "running"}],
+        runs=[{"run_key": pub_rk, "cumulative_cu": 40.0, "status": "running"}],
     )
     r_only_shadow_a = build_shadow_b_runs_root(
         tmp_path / "only_shadow_a",

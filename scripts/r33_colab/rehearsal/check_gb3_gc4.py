@@ -68,6 +68,7 @@ from .modal_ephemeral_loader import (
 from .shadow_b_cu_guard import (
     SHADOW_B_MONTHLY_CU_CAP,
     ShadowBCuGuardError,
+    infer_shadow_b_year_month,
     verify_shadow_b_cu_cap,
 )
 
@@ -575,41 +576,43 @@ def _check_gb3_oof(
         )
         failures.extend(evidence_failures)
 
-        # Card #917 / SPEC Appendix: Verify same-month `shadow_b` CU sum across uninterrupted + resumed
+        # Card #917 / SPEC Appendix + CR r1 F3: Verify same-month `shadow_b` CU sum across uninterrupted + resumed
         # (and any extra sibling shadow_b roots) is <= 150.0 CU, settled, with valid `cumulative_cu`.
+        # When `--cu-month` is omitted, infer month from the two compared runs (fails closed if mixed months!).
         cu_roots_to_check: list[Path | str] = [ref_run_dir, cand_run_dir, *(extra_shadow_b_runs_roots or ())]
         shadow_b_cu_summary: dict[str, Any] | None = None
         uninterrupted_cu: float | None = None
         resumed_cu: float | None = None
         shadow_b_total_cu: float | None = None
+        shadow_b_run_count: int | None = None
         shadow_b_cu_within_cap = False
         try:
+            eff_cu_month = cu_month if cu_month is not None else infer_shadow_b_year_month([ref_run_dir, cand_run_dir])
             shadow_b_cu_summary = verify_shadow_b_cu_cap(
                 cu_roots_to_check,
-                year_month=cu_month,
+                year_month=eff_cu_month,
                 cap_cu=SHADOW_B_MONTHLY_CU_CAP,
                 check_locks=False,
             )
             shadow_b_total_cu = float(shadow_b_cu_summary["total_cu"])
+            shadow_b_run_count = int(shadow_b_cu_summary["shadow_b_run_count"])
             shadow_b_cu_within_cap = bool(shadow_b_cu_summary["within_cap"])
-            ref_resolved = str(ref_run_dir.resolve(strict=True))
-            cand_resolved = str(cand_run_dir.resolve(strict=True))
             for entry in shadow_b_cu_summary.get("runs") or ():
-                if entry.get("run_dir") == ref_resolved:
+                if entry.get("run_dir") == ref_run_dir.name:
                     uninterrupted_cu = float(entry["effective_cu"])
-                elif entry.get("run_dir") == cand_resolved:
+                elif entry.get("run_dir") == cand_run_dir.name:
                     resumed_cu = float(entry["effective_cu"])
         except ShadowBCuGuardError as exc:
             failures.append(f"gb3_{exc.code}:{exc.message}")
             shadow_b_cu_summary = {"error_code": exc.code, "error": exc.message, **exc.details}
             if "total_cu" in exc.details:
                 shadow_b_total_cu = float(exc.details["total_cu"])
-            ref_resolved = str(ref_run_dir.resolve(strict=False))
-            cand_resolved = str(cand_run_dir.resolve(strict=False))
+            if "shadow_b_run_count" in exc.details:
+                shadow_b_run_count = int(exc.details["shadow_b_run_count"])
             for entry in exc.details.get("runs") or ():
-                if entry.get("run_dir") == ref_resolved:
+                if entry.get("run_dir") == ref_run_dir.name:
                     uninterrupted_cu = float(entry["effective_cu"])
-                elif entry.get("run_dir") == cand_resolved:
+                elif entry.get("run_dir") == cand_run_dir.name:
                     resumed_cu = float(entry["effective_cu"])
 
         # F5 #4: Cryptographic file-SHA no-recompute proof on mandatory `pre_resume_outbox/`.
@@ -762,6 +765,7 @@ def _check_gb3_oof(
                 "uninterrupted_cu": uninterrupted_cu,
                 "resumed_cu": resumed_cu,
                 "shadow_b_total_cu": shadow_b_total_cu,
+                "shadow_b_run_count": shadow_b_run_count,
                 "shadow_b_cu_cap": SHADOW_B_MONTHLY_CU_CAP,
                 "shadow_b_cu_within_cap": shadow_b_cu_within_cap,
                 "required_e_model_count": len(required_e_set),

@@ -1,17 +1,16 @@
-"""Thin real-upload wrapper for Gate G-B6 interrupted-upload evidence (CR r2 F3).
+"""Thin real-upload wrapper for Gate G-B6 interrupted & resumed upload evidence (CR r2 F3 + Card #917).
 
 Why this exists:
 - `scripts/r33_colab/verify_publish/cli.py` raises `PublishTransportError` on mid-upload
   interruption and writes only `{"status": "rejected", ...}` to stderr (stdout empty),
-  without emitting `planned_targets`, `uploaded_targets`, or `execution_receipt`.
-- This wrapper leaves `verify_publish` completely untouched. It runs the exact real
-  `verify_oof_outbox` / `verify_full_fit_outbox`, `build_publish_plan`, and
-  `publish_verified_outbox(..., upload=True)` against the real GCS bucket (or an injected
-  bucket in offline tests), records every blob write, optionally interrupts after N writes,
-  and in `finally:` writes the canonical redacted `upload_run1.json` (or `upload_run2.json`)
-  containing `publish` (`planned_targets`, `uploaded_targets`, `skipped_identical_targets`,
-  `execution_receipt_target`, `final_commit_target`), `execution_receipt`, and provenance
-  (`live_sha`, `cohort_id`, `run_key` derived deterministically via `derive_run_key`).
+  without emitting `planned_targets`, `uploaded_targets`, or `execution_receipt`, and does NOT
+  enforce rehearsal-specific Shadow-B 150 CU guards (monthly production uses `verify_publish` directly).
+- This wrapper leaves `verify_publish` completely untouched. For G-B6, BOTH Run 1 (with
+  `--interrupt-after N`) AND Run 2 (without `--interrupt-after`) run through this wrapper so
+  BOTH passes enforce the Shadow-B <= 150 CU guard (including verifying the published OOF
+  `run_key` is present in the verified ledger) BEFORE opening any GCS bucket, and record
+  `shadow_b_cu_check`, `publish`, `execution_receipt`, and provenance into `upload_run1.json`
+  and `upload_run2.json`.
 - Bucket names, tokens, and TOTP codes are NEVER written to stdout, stderr, or log files.
 """
 from __future__ import annotations
@@ -47,6 +46,7 @@ from .common import (
 from .shadow_b_cu_guard import (
     SHADOW_B_MONTHLY_CU_CAP,
     ShadowBCuGuardError,
+    assert_run_key_in_shadow_b_cu_check,
     verify_shadow_b_cu_cap,
 )
 
@@ -274,6 +274,15 @@ def run_recorded_upload(
             or derive_run_key(verified.cohort_id, req_kind, expected_request_sha256)
         )
     )
+
+    # CR r1 F2: For OOF (`shadow_b`) publishes, verify the run currently being published is actually
+    # included in the verified `shadow_b` ledger runs BEFORE opening any GCS bucket or writing!
+    # (`mode == "full_fit"` is exempt because full-fit belongs to `gc2_gc4`, not `shadow_b`.)
+    if mode == "oof" and shadow_b_cu_check is not None:
+        assert_run_key_in_shadow_b_cu_check(
+            shadow_b_cu_check,
+            required_run_key=resolved_run_key,
+        )
 
     if not upload:
         # CR r4 F2: Dry-run default performs ZERO bucket opens and ZERO writes.

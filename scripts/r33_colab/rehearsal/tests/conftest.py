@@ -977,7 +977,9 @@ def build_shadow_b_runs_root(
     runs: Sequence[dict[str, Any]],
     year_month: str = "2026-12",
 ) -> Path:
-    """Create a runner-layout `runs_root/<run_key>/{run.json,session_state.json}` for Shadow-B CU guard tests."""
+    """Create a realistic runner-layout `runs_root/<run_key>/{run.json,session_state.json}` (with `monthly_cu`,
+    `active_session: null`, `pending_session: null`, optional `cu_ledger.jsonl`) for Shadow-B CU guard tests.
+    """
     root = Path(runs_root)
     root.mkdir(parents=True, exist_ok=True)
     default_ts = f"{year_month}-23T08:00:00+08:00"
@@ -986,6 +988,7 @@ def build_shadow_b_runs_root(
         run_dir = root / rk
         run_dir.mkdir(parents=True, exist_ok=True)
         stage = spec.get("stage", "shadow_b")
+        run_ym = str(spec.get("year_month") or (str(spec.get("created_at") or default_ts)[:7]))
         if spec.get("write_run_json", True):
             run_doc: dict[str, Any] = {
                 "run_key": rk,
@@ -1000,24 +1003,31 @@ def build_shadow_b_runs_root(
             if "raw_state" in spec:
                 state_doc = dict(spec["raw_state"])
             else:
+                cum_val = spec["cumulative_cu"] if "cumulative_cu" in spec else 45.0
                 state_doc = {
                     "run_key": rk,
                     "used_grant_ids": list(spec.get("used_grant_ids") or [f"grant-{rk}-1"]),
+                    "active_session": spec.get("active_session", None),
+                    "pending_session": spec.get("pending_session", None),
                     "updated_at": str(spec.get("updated_at") or default_ts),
+                    "cumulative_cu": cum_val,
                 }
                 if stage is not None:
                     state_doc["stage"] = stage
-                if "cumulative_cu" in spec:
-                    state_doc["cumulative_cu"] = spec["cumulative_cu"]
-                else:
-                    state_doc["cumulative_cu"] = 45.0
                 if "monthly_cu" in spec:
-                    state_doc["monthly_cu"] = spec["monthly_cu"]
-                if "active_session" in spec:
-                    state_doc["active_session"] = spec["active_session"]
-                if "pending_session" in spec:
-                    state_doc["pending_session"] = spec["pending_session"]
+                    if spec["monthly_cu"] is not None:
+                        state_doc["monthly_cu"] = spec["monthly_cu"]
+                elif (
+                    isinstance(cum_val, (int, float))
+                    and not isinstance(cum_val, bool)
+                    and cum_val >= 0.0
+                    and not spec.get("omit_monthly_cu", False)
+                ):
+                    state_doc["monthly_cu"] = {run_ym: float(cum_val)}
                 if "status" in spec:
                     state_doc["status"] = spec["status"]
             (run_dir / "session_state.json").write_text(json.dumps(state_doc, sort_keys=True), encoding="utf-8")
+        if "cu_ledger_events" in spec and spec["cu_ledger_events"] is not None:
+            lines = [json.dumps(ev, sort_keys=True) for ev in spec["cu_ledger_events"]]
+            (run_dir / "cu_ledger.jsonl").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return root

@@ -1394,7 +1394,7 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         "--output", str(gates_dir / "00_G-B1.json"),
     ]) == 0
 
-    # 3. Real G-B6 upload Run 1 (wrapper, interrupt=3) + Run 2 (real verify_publish CLI) -> check_gb6 CLI (NO --run-key!)
+    # 3. Real G-B6 upload Run 1 (wrapper, interrupt=3) + Run 2 (wrapper, no interrupt) -> check_gb6 CLI (NO --run-key!)
     _, FakeBucket = load_c4_fakes(REPO_ROOT)
     bucket = FakeBucket()
     gb6_logs = tmp_path / "e2e_gb6_logs"
@@ -1403,46 +1403,32 @@ def test_s2_end_to_end_real_cli_to_gates_to_report_pass_and_mutation_fail(
         runs=[{"run_key": real_oof_rk, "cumulative_cu": 65.0}],
         year_month="2026-12",
     )
+    e2e_wrapper_args = [
+        "--mode", "oof",
+        "--outbox", str(fx["outbox_dir"]),
+        "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
+        "--request-json", str(fx["root"] / "oof_request.json"),
+        "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
+        "--code-tar-commit-sha", head,
+        "--run-meta-json", str(fx["root"] / "run_meta.json"),
+        "--staged-inputs", str(fx["staged_dir"]),
+        "--runs-root", str(e2e_cu_root),
+        "--cu-month", "2026-12",
+        "--upload",
+        "--shadow-prefix", "shadow/r33-e2e",
+    ]
     rc1 = gb6_upload_wrapper.main(
-        [
-            "--mode", "oof",
-            "--outbox", str(fx["outbox_dir"]),
-            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
-            "--request-json", str(fx["root"] / "oof_request.json"),
-            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
-            "--code-tar-commit-sha", head,
-            "--run-meta-json", str(fx["root"] / "run_meta.json"),
-            "--staged-inputs", str(fx["staged_dir"]),
-            "--runs-root", str(e2e_cu_root),
-            "--cu-month", "2026-12",
-            "--upload",
-            "--shadow-prefix", "shadow/r33-e2e",
-            "--interrupt-after", "3",
-            "--output-log", str(gb6_logs / "upload_run1.json"),
-        ],
+        [*e2e_wrapper_args, "--interrupt-after", "3", "--output-log", str(gb6_logs / "upload_run1.json")],
         injected_bucket=bucket,
     )
     capsys.readouterr()
     assert rc1 == 2
-    rc2 = verify_publish_cli.run_cli(
-        [
-            "verify-oof",
-            "--outbox", str(fx["outbox_dir"]),
-            "--vm-sha-manifest", str(fx["root"] / "vm_sha256_manifest.json"),
-            "--request-json", str(fx["root"] / "oof_request.json"),
-            "--expected-request-sha256", fx["run_meta"]["expected_request_sha256"],
-            "--code-tar-commit-sha", head,
-            "--run-meta-json", str(fx["root"] / "run_meta.json"),
-            "--expected-rows-per-family", str(fx["expected_rows_per_family"]),
-            "--staged-inputs", str(fx["staged_dir"]),
-            "--shadow-prefix", "shadow/r33-e2e",
-            "--upload",
-        ],
+    rc2 = gb6_upload_wrapper.main(
+        [*e2e_wrapper_args, "--output-log", str(gb6_logs / "upload_run2.json")],
         injected_bucket=bucket,
     )
     captured = capsys.readouterr()
-    assert rc2 == 0, f"verify_publish_cli failed: {captured.err}"
-    (gb6_logs / "upload_run2.json").write_text(captured.out, encoding="utf-8")
+    assert rc2 == 0, f"gb6_upload_wrapper Run 2 failed: {captured.err}"
     assert check_gb6.main([
         "--input-dir", str(gb6_logs),
         "--output", str(gates_dir / "05_G-B6.json"),
@@ -2762,3 +2748,144 @@ def test_card917_gc2_serving_resolver_artifact_block_reason_checks_and_mutations
     rep_unver_sac = check_gc2_d7.check_gc2_d7(gc2_unver_sac, gate="G-C2")
     assert rep_unver_sac["overall_passed"] is False
     assert "LightGBM" in rep_unver_sac["gates"][0]["details"]["unverified_aliases"]
+
+
+def test_card917_cr_r1_f4_servable_models_import_error_and_s5_wrong_extension(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 F4 (#1, #2, #3) + S5:
+    Protections that remain active even after ALL 19 V3 models are merged to `main`:
+    1. F4 #1: Removing `LightGBM` from `serving_resolver.SERVABLE_MODELS` -> `_run_serving_artifact_block_reason`
+       returns `status="unverified"`, NEVER `"passed"`.
+    2. F4 #2: Receipt-side `serving_artifact_check.status == "unverified"` MUST FAIL `_check_v3_type_invariants`
+       AND end-to-end `check_gc2_d7` (both receipt-side and release-side!).
+    3. F4 #3: Raising `ImportError` inside `serving_resolver._artifact_block_reason` -> `status="unverified"`
+       (NOT `"passed"`) and end-to-end `check_gc2_d7` FAILS with alias in `unverified_aliases`.
+    4. S5: Wrong artifact extension (`.pkl`) when `ALLOWED_ARTIFACT_EXTENSIONS` is present -> `status="blocked"`
+       (`artifact_extension_pkl_expected_...`) and `_check_v3_type_invariants` FAILS!
+    """
+    from app import serving_resolver
+
+    expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
+
+    def _wrap_receipt(alias: str, invariants: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "alias": alias,
+            "loaded_ok": True,
+            "ephemeral_only": True,
+            "deployed": False,
+            "image_id": expected_image_id,
+            "invariants": invariants,
+        }
+
+    # --- F4 #1 & #2: Remove `LightGBM` from SERVABLE_MODELS (even on `main` where all 19 are merged!) ---
+    lgbm_meta = build_real_model_metadata("LightGBM")
+    shrunk_servable = frozenset(m for m in serving_resolver.SERVABLE_MODELS if m != "LightGBM")
+    with monkeypatch.context() as mp:
+        mp.setattr(serving_resolver, "SERVABLE_MODELS", shrunk_servable)
+        sac_unver = modal_container_worker._run_serving_artifact_block_reason(
+            alias="LightGBM",
+            metadata=lgbm_meta,
+            artifact_filename=lgbm_meta["artifact_path"],
+            artifact_sha256=lgbm_meta["checksum"],
+        )
+        assert sac_unver["status"] == "unverified"
+        assert sac_unver["blocker"] == "model_not_in_servable_models"
+        assert "model_not_in_serving_resolver_servable_models:LightGBM" in str(sac_unver["reason"])
+
+        # Receipt-side `_check_v3_type_invariants` MUST fail on `serving_artifact_unverified:`!
+        inv_unver = modal_ephemeral_loader._extract_v3_invariants_from_loaded(
+            alias="LightGBM",
+            model_obj=None,
+            checkpoint_payload=None,
+            metadata=lgbm_meta,
+            weights_only_loaded=None,
+            feature_count_loaded=131,
+            fixture_payload={},
+        )
+        errs_rec = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec("LightGBM"),
+            _wrap_receipt("LightGBM", inv_unver),
+            expected_image_id=expected_image_id,
+        )
+        assert any(e.startswith("serving_artifact_unverified:") for e in errs_rec), (
+            f"Expected serving_artifact_unverified on receipt side, got {errs_rec}"
+        )
+
+        # End-to-end check_gc2_d7: BOTH receipt-side AND release-side MUST fail on `unverified`!
+        gc2_dir = build_gc2_d7_fixture(tmp_path / "f4_not_servable", aliases=V3_REQUIRED_ALIASES, card_id="704")
+        rep = check_gc2_d7.check_gc2_d7(gc2_dir, gate="G-C2")
+        assert rep["overall_passed"] is False
+        gate = rep["gates"][0]
+        assert "LightGBM" in gate["details"]["unverified_aliases"]
+        assert any(
+            e.startswith("serving_artifact_unverified:")
+            for e in gate["details"]["invariant_failures"].get("LightGBM", ())
+        )
+        assert "release_serving_artifact_unverified:LightGBM:" in gate["reason"]
+
+    # Also test receipt-side `unverified` in isolation (release bundle is completely valid, ONLY receipt is unverified)!
+    gc2_rec_only = build_gc2_d7_fixture(tmp_path / "f4_rec_only_unver", aliases=V3_REQUIRED_ALIASES, card_id="704")
+    rec_p = gc2_rec_only / "modal_load_receipts.json"
+    rec_doc = json.loads(rec_p.read_text(encoding="utf-8"))
+    rec_doc["receipts"]["LightGBM"]["invariants"]["serving_artifact_check"] = {
+        "status": "unverified",
+        "blocker_fn": "_artifact_block_reason",
+        "blocker": "model_not_in_servable_models",
+        "reason": "model_not_in_serving_resolver_servable_models:LightGBM",
+    }
+    rec_p.write_text(json.dumps(rec_doc, sort_keys=True), encoding="utf-8")
+    rep_rec_only = check_gc2_d7.check_gc2_d7(gc2_rec_only, gate="G-C2")
+    assert rep_rec_only["overall_passed"] is False
+    assert "LightGBM" in rep_rec_only["gates"][0]["details"]["unverified_aliases"]
+    assert any(
+        e.startswith("serving_artifact_unverified:")
+        for e in rep_rec_only["gates"][0]["details"]["invariant_failures"].get("LightGBM", ())
+    )
+
+    # --- F4 #3: Raising ImportError inside `_artifact_block_reason` -> status="unverified" & G-C2 FAIL! ---
+    def _raise_import_err(*_a: Any, **_kw: Any) -> str | None:
+        raise ImportError("cannot import name 'simulated_missing_blocker'")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(serving_resolver, "_artifact_block_reason", _raise_import_err)
+        sac_imp = modal_container_worker._run_serving_artifact_block_reason(
+            alias="LightGBM",
+            metadata=lgbm_meta,
+            artifact_filename=lgbm_meta["artifact_path"],
+            artifact_sha256=lgbm_meta["checksum"],
+        )
+        assert sac_imp["status"] == "unverified"
+        assert "blocker_dependency_not_merged:" in str(sac_imp["reason"])
+
+        gc2_imp = build_gc2_d7_fixture(tmp_path / "f4_import_err", aliases=V3_REQUIRED_ALIASES, card_id="704")
+        rep_imp = check_gc2_d7.check_gc2_d7(gc2_imp, gate="G-C2")
+        assert rep_imp["overall_passed"] is False
+        assert "LightGBM" in rep_imp["gates"][0]["details"]["unverified_aliases"]
+        assert "release_serving_artifact_unverified:LightGBM:blocker_dependency_not_merged:" in rep_imp["gates"][0]["reason"]
+
+    # --- S5: Wrong extension (`.pkl`) rejected when `ALLOWED_ARTIFACT_EXTENSIONS` is present ---
+    with monkeypatch.context() as mp:
+        if not hasattr(serving_resolver, "ALLOWED_ARTIFACT_EXTENSIONS"):
+            # On pre-C13 base (`5293834af`), also exercise the ALLOWED_ARTIFACT_EXTENSIONS branch directly.
+            mp.setattr(
+                serving_resolver,
+                "ALLOWED_ARTIFACT_EXTENSIONS",
+                {"LightGBM": frozenset({"joblib", "txt"})},
+                raising=False,
+            )
+        sac_bad_ext = modal_container_worker._run_serving_artifact_block_reason(
+            alias="LightGBM",
+            metadata=lgbm_meta,
+            artifact_filename="LightGBM.pkl",
+            artifact_sha256=lgbm_meta["checksum"],
+        )
+        assert sac_bad_ext["status"] == "blocked", f"Wrong extension .pkl must be blocked, got {sac_bad_ext}"
+        assert "artifact_extension_pkl_expected_" in str(sac_bad_ext["blocker"])
+        errs_ext = check_gc2_d7._check_v3_type_invariants(
+            resolve_model_type_spec("LightGBM"),
+            _wrap_receipt("LightGBM", {"serving_artifact_check": sac_bad_ext}),
+            expected_image_id=expected_image_id,
+        )
+        assert any(e.startswith("serving_artifact_blocked:artifact_extension_pkl_expected_") for e in errs_ext)

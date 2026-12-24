@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 import shutil
 
-from scripts.r33_colab.rehearsal import check_gb3_gc4, check_gb4_gb5
+import pytest
+
+from scripts.r33_colab.rehearsal import check_gb3_gc4, check_gb4_gb5, shadow_b_cu_guard
 from scripts.r33_colab.rehearsal.check_gb4_gb5 import REQUIRED_GB5_NEGATIVE_CASES
 from scripts.r33_colab.rehearsal.common import load_live_roster
 from scripts.r33_colab.rehearsal.modal_ephemeral_loader import D7_REQUIRED_NEW_ALIASES
@@ -74,7 +76,10 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
                 "run_key": DEFAULT_TEST_RUN_KEY,
                 "stage": "shadow_b",
                 "used_grant_ids": ["grant-oof-ref-001"],
+                "active_session": None,
+                "pending_session": None,
                 "cumulative_cu": 55.0,
+                "monthly_cu": {"2026-12": 55.0},
                 "updated_at": "2026-12-23T10:00:00+08:00",
             },
             sort_keys=True,
@@ -100,7 +105,10 @@ def _build_gb3_gc4_fixture(tmp_path: Path) -> tuple[Path, Path]:
                 "run_key": DEFAULT_TEST_RUN_KEY,
                 "stage": "shadow_b",
                 "used_grant_ids": ["grant-oof-001", "grant-oof-002"],
+                "active_session": None,
+                "pending_session": None,
                 "cumulative_cu": 60.0,
+                "monthly_cu": {"2026-12": 60.0},
                 "updated_at": "2026-12-23T13:00:00+08:00",
             },
             sort_keys=True,
@@ -186,6 +194,7 @@ def test_gb3_and_gc4_pass_both_modes_and_d7_candidate_param(tmp_path: Path) -> N
         "--input-dir", str(root),
         "--mode", "both",
         "--equivalence-table", str(eq_path),
+        "--cu-month", "2026-12",
         "--output", str(out_json),
     ])
     assert rc == 0
@@ -802,6 +811,7 @@ def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: 
         sp = root_ok / "oof" / side / "session_state.json"
         sd = json.loads(sp.read_text(encoding="utf-8"))
         sd["cumulative_cu"] = cu
+        sd["monthly_cu"] = {"2026-12": cu}
         sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
     rep_ok = check_gb3_gc4.check_gb3_gc4(root_ok, mode="oof", equivalence_table_path=eq_ok, cu_month="2026-12")
     assert rep_ok["overall_passed"] is True
@@ -809,6 +819,7 @@ def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: 
     assert m_ok["uninterrupted_cu"] == 75.0
     assert m_ok["resumed_cu"] == 74.9
     assert m_ok["shadow_b_total_cu"] == 149.9
+    assert m_ok["shadow_b_run_count"] == 2
     assert m_ok["shadow_b_cu_within_cap"] is True
 
     # 2. 75.1 + 75.0 == 150.1 -> FAIL!
@@ -817,6 +828,7 @@ def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: 
         sp = root_over / "oof" / side / "session_state.json"
         sd = json.loads(sp.read_text(encoding="utf-8"))
         sd["cumulative_cu"] = cu
+        sd["monthly_cu"] = {"2026-12": cu}
         sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
     rep_over = check_gb3_gc4.check_gb3_gc4(root_over, mode="oof", equivalence_table_path=eq_over, cu_month="2026-12")
     assert rep_over["overall_passed"] is False
@@ -830,6 +842,7 @@ def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: 
         sp = root_sib / "oof" / side / "session_state.json"
         sd = json.loads(sp.read_text(encoding="utf-8"))
         sd["cumulative_cu"] = 70.0
+        sd["monthly_cu"] = {"2026-12": 70.0}
         sp.write_text(json.dumps(sd, sort_keys=True), encoding="utf-8")
     extra_root = build_shadow_b_runs_root(
         tmp_path / "extra_sib_root",
@@ -861,3 +874,46 @@ def test_card917_gb3_shadow_b_cu_150_guard_boundaries_and_fail_closed(tmp_path: 
         rep_mut = check_gb3_gc4.check_gb3_gc4(r_mut, mode="oof", equivalence_table_path=eq_mut, cu_month="2026-12")
         assert rep_mut["overall_passed"] is False, f"G-B3 mutation {tag} must FAIL"
         assert expected_err in rep_mut["gates"][0]["reason"]
+
+
+def test_card917_cr_r1_f3_gb3_infers_month_across_year_boundary_and_rejects_mixed_months(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 F3 + S4:
+    - With wall clock mocked to 2027-01-05, running G-B3 WITHOUT `--cu-month` on 2026-12 rehearsal
+      data infers `2026-12` from the two runs' own records and PASSES cleanly.
+    - No absolute local path leaks into G-B3 `details.shadow_b_cu_check` (S4).
+    - If `uninterrupted` is in `2026-12` and `resumed` is in `2027-01` without `--cu-month`,
+      G-B3 FAILS with `gb3_shadow_b_cu_month_ambiguous`.
+    """
+    from datetime import datetime as real_datetime, timedelta, timezone
+
+    class _FrozenJan2027Datetime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = real_datetime(2027, 1, 5, 12, 0, 0, tzinfo=timezone(timedelta(hours=8)))
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(shadow_b_cu_guard, "datetime", _FrozenJan2027Datetime)
+
+    root, eq_path = _build_gb3_gc4_fixture(tmp_path / "gb3_jan2027")
+    rep = check_gb3_gc4.check_gb3_gc4(root, mode="oof", equivalence_table_path=eq_path)
+    assert rep["overall_passed"] is True, f"2026-12 data must verify in Jan 2027: {rep['gates'][0]['reason']}"
+    gate = rep["gates"][0]
+    assert gate["details"]["shadow_b_cu_check"]["year_month"] == "2026-12"
+    assert gate["metrics"]["shadow_b_total_cu"] == 115.0
+    assert str(tmp_path) not in json.dumps(gate["details"]["shadow_b_cu_check"]), (
+        "S4: absolute local path must not leak into G-B3 receipt details"
+    )
+
+    # Mixed months across uninterrupted (2026-12) vs resumed (2027-01) without explicit --cu-month -> FAIL!
+    res_state_p = root / "oof" / "resumed" / "session_state.json"
+    res_state = json.loads(res_state_p.read_text(encoding="utf-8"))
+    res_state["monthly_cu"] = {"2027-01": 60.0}
+    res_state["updated_at"] = "2027-01-02T10:00:00+08:00"
+    res_state_p.write_text(json.dumps(res_state, sort_keys=True), encoding="utf-8")
+
+    rep_mixed = check_gb3_gc4.check_gb3_gc4(root, mode="oof", equivalence_table_path=eq_path)
+    assert rep_mixed["overall_passed"] is False
+    assert "gb3_shadow_b_cu_month_ambiguous" in rep_mixed["gates"][0]["reason"]

@@ -3235,3 +3235,554 @@ r6Test('CR r6 F3: a hanging budget-marker UPDATE does not block later flushes', 
   await Promise.race([h.drain(), r6Sleep(1_500)])
   assert.ok(posts >= 2, `later flushes must still be sent, got ${posts}`)
 })
+
+// ── 22. Card #935 (SPEC 12/24 補六): backup budgets count failures/timeouts only ─
+
+function createCard935FakeClockHarness(options: {
+  controllerStatus: number
+  opsMode: 'ok' | 'error_0ms' | 'error_50ms'
+  kvMode?: 'ok' | 'error_100ms'
+  opsLatencyMs?: number
+  kvLatencyMs?: number
+  controllerLatencyMs?: number
+}) {
+  let nowMs = 1_767_200_000_000
+  const opsMs = options.opsLatencyMs ?? 50
+  const kvMs = options.kvLatencyMs ?? 100
+  const ctrlMs = options.controllerLatencyMs ?? 150
+  const kvMode = options.kvMode ?? 'ok'
+
+  const kvStore = new Map<string, string>([
+    [LEARNING_ROUTING_KV_KEY, JSON.stringify({ mode: 'dual_write_read_d1' })],
+  ])
+  let kvPutCalls = 0
+  let kvPutSuccesses = 0
+  let kvPutFailures = 0
+  const kv = {
+    async get(key: string) {
+      return kvStore.get(key) ?? null
+    },
+    async put(key: string, value: string) {
+      kvPutCalls += 1
+      nowMs += kvMs
+      if (kvMode === 'error_100ms') {
+        kvPutFailures += 1
+        throw new Error('kv_simulated_error')
+      }
+      kvPutSuccesses += 1
+      kvStore.set(key, value)
+    },
+    async delete(key: string) {
+      kvStore.delete(key)
+    },
+  } as unknown as KVNamespace
+
+  const outboxRows = new Map<string, { flush_id: string; kind: string; error_class: string; state: string; tables: string[] }>()
+  let opsAttempts = 0
+  const execOps = (sql: string, params: unknown[]) => {
+    opsAttempts += 1
+    if (options.opsMode === 'error_0ms') {
+      throw new Error('ops_d1_immediate_error')
+    }
+    nowMs += opsMs
+    if (options.opsMode === 'error_50ms') {
+      throw new Error('ops_d1_50ms_error')
+    }
+    const norm = sql.replace(/\s+/g, ' ').trim()
+    if (norm.startsWith('SELECT COALESCE(SUM(LENGTH(')) {
+      return { results: [{ total_bytes: 0 }], success: true, meta: {} }
+    }
+    if (norm.startsWith('INSERT OR IGNORE INTO pg_mirror_outbox_v1')) {
+      const [flush_id, , kind, tables_json, , , , , error_class] = params as [
+        string, string, string, string, unknown, number, number, unknown, string,
+      ]
+      if (!outboxRows.has(flush_id)) {
+        outboxRows.set(flush_id, {
+          flush_id,
+          kind,
+          error_class,
+          state: 'pending',
+          tables: JSON.parse(tables_json) as string[],
+        })
+      }
+      return { results: [], success: true, meta: { changes: 1 } }
+    }
+    if (norm.startsWith('INSERT OR IGNORE INTO pg_mirror_outbox_parts_v1')) {
+      return { results: [], success: true, meta: { changes: 1 } }
+    }
+    if (norm.startsWith('UPDATE pg_mirror_outbox_v1 SET state = ?')) {
+      const [state, , flush_id] = params as [string, string, string]
+      const row = outboxRows.get(flush_id)
+      if (row && row.state === 'pending') row.state = state
+      return { results: [], success: true, meta: { changes: row ? 1 : 0 } }
+    }
+    return { results: [], success: true, meta: {} }
+  }
+  const mkOpsStmt = (sql: string, params: unknown[] = []): any => ({
+    bind: (...v: unknown[]) => mkOpsStmt(sql, [...v]),
+    async run() { return execOps(sql, params) },
+    async all() { return execOps(sql, params) },
+    async first() { return execOps(sql, params).results[0] ?? null },
+  })
+  const opsDb = {
+    prepare: (sql: string) => mkOpsStmt(sql, []),
+    async batch(stmts: any[]) {
+      const out = []
+      for (const s of stmts) out.push(await s.run())
+      return out
+    },
+  } as unknown as D1Database
+
+  const learningDb = {
+    prepare(_sql: string) {
+      const s: any = {
+        bind: () => s,
+        async run() { return { results: [], success: true, meta: { changes: 1, last_row_id: 1 } } },
+      }
+      return s
+    },
+  } as unknown as D1Database
+
+  let controllerCalls = 0
+  let controllerApplied = 0
+  const fetchImpl = (async () => {
+    controllerCalls += 1
+    nowMs += ctrlMs
+    if (options.controllerStatus >= 200 && options.controllerStatus < 300) {
+      controllerApplied += 1
+      return new Response(JSON.stringify({ status: 'applied' }), { status: options.controllerStatus })
+    }
+    return new Response('{}', { status: options.controllerStatus })
+  }) as typeof fetch
+
+  const logs = createCapturingLogger()
+  const alerts: Array<{ event: string; summary: string }> = []
+  const metrics = createEmptyLearningMirrorMetrics()
+  const background: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => { background.push(p) } }
+
+  const env = {
+    KV: kv,
+    LEARNING_DB: learningDb,
+    OPS_DB: opsDb,
+    MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+    MULTI_D1_STRICT: 'true',
+    ML_CONTROLLER_URL: 'https://controller.internal',
+    PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-card935-fake-clock-32bytes',
+  }
+
+  return {
+    env,
+    ctx,
+    metrics,
+    logs,
+    alerts,
+    outboxRows,
+    kvStore,
+    now: () => nowMs,
+    sleep: async (ms: number) => { nowMs += ms },
+    fetchImpl,
+    getCounts: () => ({
+      nowMs,
+      opsAttempts,
+      controllerCalls,
+      controllerApplied,
+      kvPutCalls,
+      kvPutSuccesses,
+      kvPutFailures,
+      kvLostKeys: [...kvStore.keys()].filter((k) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX)),
+      pendingNonBudgetOutbox: [...outboxRows.values()].filter((r) => r.state === 'pending' && r.error_class !== 'budget'),
+      pendingBudgetOutbox: [...outboxRows.values()].filter((r) => r.state === 'pending' && r.error_class === 'budget'),
+      logOnlyDrops: logs.lines.filter(
+        (l) =>
+          (l.includes('flush_fallback_outbox') && l.includes('persisted=false')) ||
+          (l.includes('coalesced_marker_after_timeout') && l.includes('persisted=false')),
+      ),
+    }),
+    async drain() {
+      for (let i = 0; i < background.length; i += 1) await background[i]
+    },
+  }
+}
+
+test('Card #935 (SPEC 12/24 補六): 400 healthy background flushes (ops 50ms, KV 100ms, ctrl 150ms) all reach PG with 0 outbox, 0 KV markers, 0 log-only', async () => {
+  const h = createCard935FakeClockHarness({ controllerStatus: 200, opsMode: 'ok' })
+  let bgDb: D1Database | null = null
+  await withWorkerLearningMirror(
+    h.env,
+    h.ctx,
+    async (env) => { bgDb = env.LEARNING_DB! },
+    {
+      now: h.now,
+      sleep: h.sleep,
+      fetchImpl: h.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h.now),
+      logger: h.logs.logger,
+      metrics: h.metrics,
+      onAlert: (event, summary) => { h.alerts.push({ event, summary }) },
+    },
+  )
+
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h.drain()
+  }
+
+  const c = h.getCounts()
+  assert.equal(h.metrics.appliedFlushes, 400, 'All 400 healthy background flushes must reach PG')
+  assert.equal(c.controllerApplied, 400)
+  assert.equal(c.pendingNonBudgetOutbox.length, 0, 'Must write 0 fallback outbox rows when healthy')
+  assert.equal(c.pendingBudgetOutbox.length, 0, 'Every write-ahead budget marker must resolve to applied')
+  assert.equal(h.metrics.budgetMarkersWritten, 400)
+  assert.equal(h.metrics.budgetMarkersResolved, 400)
+  assert.equal(c.kvLostKeys.length, 0, 'Stage 1 exit invariant: 0 pg_mirror:lost:* markers when healthy')
+  assert.equal(c.logOnlyDrops.length, 0, '0 log-only drops')
+})
+
+test('Card #935 (SPEC 12/24 補六): background 400 flushes with controller 503 + healthy ops D1 persist all 400 to outbox with 0 KV markers and 0 log-only', async () => {
+  const h = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'ok' })
+  let bgDb: D1Database | null = null
+  await withWorkerLearningMirror(
+    h.env,
+    h.ctx,
+    async (env) => { bgDb = env.LEARNING_DB! },
+    {
+      now: h.now,
+      sleep: h.sleep,
+      fetchImpl: h.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h.now),
+      logger: h.logs.logger,
+      metrics: h.metrics,
+    },
+  )
+
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h.drain()
+  }
+
+  const c = h.getCounts()
+  assert.equal(c.pendingNonBudgetOutbox.length, 400, 'Every one of 400 flushes must land in ops outbox')
+  assert.equal(c.pendingBudgetOutbox.length, 0, 'Budget markers must resolve after outbox persistence')
+  assert.equal(c.kvLostKeys.length, 0, 'Healthy ops D1 must not spill to KV lost markers')
+  assert.equal(c.logOnlyDrops.length, 0, '0 log-only drops')
+})
+
+test('Card #935 (SPEC 12/24 補六): controller 503 + ops D1 errors persist KV markers for all 400 background & 60 foreground flushes; failing KV still caps at 5s', async () => {
+  // Case A: Background 400 flushes, controller 503 + ops D1 throws immediately (0ms) -> 400+ KV markers, 0 log-only
+  const h0 = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_0ms' })
+  let bgDb0: D1Database | null = null
+  await withWorkerLearningMirror(
+    h0.env,
+    h0.ctx,
+    async (env) => { bgDb0 = env.LEARNING_DB! },
+    {
+      now: h0.now,
+      sleep: h0.sleep,
+      fetchImpl: h0.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h0.now),
+      logger: h0.logs.logger,
+      metrics: h0.metrics,
+    },
+  )
+  for (let i = 0; i < 400; i += 1) {
+    await bgDb0!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await h0.drain()
+  }
+  const c0 = h0.getCounts()
+  assert.ok(c0.kvPutSuccesses >= 400, `Expected >= 400 healthy KV markers (40s fake clock > 5s), got ${c0.kvPutSuccesses}`)
+  assert.equal(c0.logOnlyDrops.length, 0, '0 log-only drops when KV is healthy')
+
+  // Case B: Background 400 flushes, controller 503 + ops D1 throws after 50ms -> hits 10s ops failure cap then coalesces to healthy KV for every flush
+  const h50 = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_50ms' })
+  let bgDb50: D1Database | null = null
+  await withWorkerLearningMirror(
+    h50.env,
+    h50.ctx,
+    async (env) => { bgDb50 = env.LEARNING_DB! },
+    {
+      now: h50.now,
+      sleep: h50.sleep,
+      fetchImpl: h50.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, h50.now),
+      logger: h50.logs.logger,
+      metrics: h50.metrics,
+    },
+  )
+  for (let i = 0; i < 400; i += 1) {
+    const tbl = R6_TABLES[i % R6_TABLES.length]
+    await bgDb50!.prepare(`INSERT INTO ${tbl} (id) VALUES (?)`).bind(i).run()
+    await h50.drain()
+  }
+  const c50 = h50.getCounts()
+  // Ops failure budget (10,000ms / 50ms = 200 failed ops attempts) stops hammering broken ops D1
+  assert.ok(c50.opsAttempts <= 205, `Failed ops attempts must be bounded by 10s ops cap, got ${c50.opsAttempts}`)
+  // Every flush (including flushes #101..#400 via coalesced KV marker) leaves a durable KV marker
+  assert.ok(c50.kvPutSuccesses >= 400, `Expected KV marker for every flush across 400 flushes, got ${c50.kvPutSuccesses}`)
+  const lostTables50 = new Set(
+    c50.kvLostKeys.flatMap((k) => parsePgMirrorLostValue(h50.kvStore.get(k) ?? '') ?? []),
+  )
+  assert.deepEqual([...lostTables50].sort(), [...R6_TABLES].sort())
+  assert.equal(
+    h50.logs.lines.filter((l) => l.includes('coalesced_marker_after_timeout') && l.includes('persisted=false')).length,
+    0,
+    'Every coalesced marker must persist to healthy KV (0 log-only)',
+  )
+
+  // Case C: Foreground 60 flushes (past 5s KV time: 60 * 100ms = 6s), controller 503 + ops D1 immediate error -> healthy KV still writes all 60!
+  const hFg = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_0ms' })
+  await withWorkerLearningMirror(
+    hFg.env,
+    hFg.ctx,
+    async (env) => {
+      for (let i = 0; i < 60; i += 1) {
+        const tbl = R6_TABLES[i % R6_TABLES.length]
+        for (let j = 0; j < 200; j += 1) {
+          await env.LEARNING_DB!.prepare(`INSERT INTO ${tbl} (id) VALUES (?)`).bind(j).run()
+        }
+        await hFg.drain()
+      }
+    },
+    {
+      now: hFg.now,
+      sleep: hFg.sleep,
+      fetchImpl: hFg.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hFg.now),
+      logger: hFg.logs.logger,
+      metrics: hFg.metrics,
+    },
+  )
+  const cFg = hFg.getCounts()
+  assert.ok(cFg.kvPutSuccesses >= 60, `Foreground healthy KV must never degrade at 5s; got ${cFg.kvPutSuccesses}`)
+  assert.equal(cFg.logOnlyDrops.length, 0)
+
+  // Case D: Failing KV (throws after 100ms) DOES deduct from 5s reserve and caps at 50 failed attempts (5,000ms)
+  const hKvFail = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'error_50ms', kvMode: 'error_100ms' })
+  let bgDbFail: D1Database | null = null
+  await withWorkerLearningMirror(
+    hKvFail.env,
+    hKvFail.ctx,
+    async (env) => { bgDbFail = env.LEARNING_DB! },
+    {
+      now: hKvFail.now,
+      sleep: hKvFail.sleep,
+      fetchImpl: hKvFail.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hKvFail.now),
+      logger: hKvFail.logs.logger,
+      metrics: hKvFail.metrics,
+    },
+  )
+  for (let i = 0; i < 120; i += 1) {
+    await bgDbFail!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await hKvFail.drain()
+  }
+  const cKvFail = hKvFail.getCounts()
+  assert.equal(cKvFail.kvPutFailures, 50, `Failing KV (100ms each) must cap at 5s = 50 attempts, got ${cKvFail.kvPutFailures}`)
+
+  // Case E: opsDb missing (!opsDb branch) across 60 flushes (6s healthy KV > 5s) -> all 60 persist to KV, 0 log-only
+  const hNoOps = createCard935FakeClockHarness({ controllerStatus: 503, opsMode: 'ok' })
+  let bgNoOps: D1Database | null = null
+  await withWorkerLearningMirror(
+    { ...hNoOps.env, OPS_DB: undefined as any },
+    hNoOps.ctx,
+    async (env) => { bgNoOps = env.LEARNING_DB! },
+    {
+      now: hNoOps.now,
+      sleep: hNoOps.sleep,
+      fetchImpl: hNoOps.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hNoOps.now),
+      logger: hNoOps.logs.logger,
+      metrics: hNoOps.metrics,
+    },
+  )
+  for (let i = 0; i < 60; i += 1) {
+    await bgNoOps!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    await hNoOps.drain()
+  }
+  const cNoOps = hNoOps.getCounts()
+  assert.ok(cNoOps.kvPutSuccesses >= 60, `Missing opsDb healthy KV must persist all 60 flushes (>5s), got ${cNoOps.kvPutSuccesses}`)
+  assert.equal(cNoOps.logOnlyDrops.length, 0)
+})
+
+r6Test('Card #935 (SPEC 12/24 補六): all three unresponsive (controller + ops D1 + KV) stays <= 30s total, business unaffected, alerts emitted', async () => {
+  // Verify exact default budget sum: HTTP 15s + ops 10s + KV 5s = 30s
+  assert.equal(15_000 + D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS, 30_000)
+
+  // Proportional 1/50th scale (HTTP 300ms [100ms + 40ms + 100ms = 240ms] + marker 300ms [200ms ops + 100ms KV] = 540ms <= 600ms)
+  const hangOps = {
+    prepare() {
+      const s: any = {
+        bind: () => s,
+        first: () => new Promise(() => undefined),
+        run: () => new Promise(() => undefined),
+      }
+      return s
+    },
+    batch: () => new Promise(() => undefined),
+  } as unknown as D1Database
+  const hangKv = {
+    async get(key: string) {
+      return key === LEARNING_ROUTING_KV_KEY ? JSON.stringify({ mode: 'dual_write_read_d1' }) : null
+    },
+    put: () => new Promise<void>(() => undefined),
+  } as unknown as KVNamespace
+  const learning = createFakeLearningD1()
+  const alerts: Array<{ event: string; summary: string }> = []
+  const logs = createCapturingLogger()
+  const background: Promise<unknown>[] = []
+  const ctx = { waitUntil: (p: Promise<unknown>) => { background.push(p) } }
+
+  let bgDb: D1Database | null = null
+  const businessReturn = await withWorkerLearningMirror(
+    {
+      KV: hangKv,
+      LEARNING_DB: learning.db,
+      OPS_DB: hangOps,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-card935-all-three-hang-32b',
+    },
+    ctx,
+    async (env) => {
+      bgDb = env.LEARNING_DB!
+      return 'business_ok'
+    },
+    {
+      httpTimeoutMs: 100,
+      retryDelayMs: 40,
+      invocationBudgetMs: 300,
+      markerTimeoutMs: 300,
+      breaker: new MirrorCircuitBreaker(),
+      logger: logs.logger,
+      onAlert: (event, summary) => { alerts.push({ event, summary }) },
+      fetchImpl: ((_url: any, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })))
+        })) as typeof fetch,
+    },
+  )
+  assert.equal(businessReturn, 'business_ok', 'Business result must be unaffected')
+
+  const t0 = Date.now()
+  for (let i = 0; i < 5; i += 1) {
+    const res = await bgDb!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(i).run()
+    assert.equal(res.success, true, 'D1 business write must succeed while all 3 mirror targets hang')
+    for (let j = 0; j < background.length; j += 1) await background[j]
+  }
+  const elapsed = Date.now() - t0
+  // Scaled 30s budget = 600ms (with small event-loop slack < 1000ms; 5x unguarded would be ~2700ms+)
+  assert.ok(elapsed < 1_000, `All 3 unresponsive across 5 flushes must stay <= 1x scaled 30s budget (600ms), took ${elapsed}ms`)
+  assert.ok(alerts.some((a) => a.event === 'outbox_fallback'), 'Must emit outbox_fallback alert')
+  assert.ok(logs.lines.some((l) => l.includes('marker_timeout')), 'Must emit ERROR log on timeout')
+})
+
+test('Card #935 (SPEC 12/24 補六): foreground keeps r7 budget accounting; d1_only unchanged; node-runner healthy ops never exhaust 10s ops cap', async () => {
+  // 1. Foreground healthy HTTP still caps at 15s (identical to r7!)
+  const hFgHttp = createCard935FakeClockHarness({ controllerStatus: 200, opsMode: 'ok', controllerLatencyMs: 150 })
+  await withWorkerLearningMirror(
+    hFgHttp.env,
+    hFgHttp.ctx,
+    async (env) => {
+      for (let i = 0; i < 105; i += 1) {
+        for (let j = 0; j < 200; j += 1) {
+          await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (?)').bind(j).run()
+        }
+        await hFgHttp.drain()
+      }
+    },
+    {
+      now: hFgHttp.now,
+      sleep: hFgHttp.sleep,
+      fetchImpl: hFgHttp.fetchImpl,
+      breaker: new MirrorCircuitBreaker(3, 300_000, hFgHttp.now),
+      logger: hFgHttp.logs.logger,
+      metrics: hFgHttp.metrics,
+    },
+  )
+  assert.ok(
+    hFgHttp.metrics.budgetExceededFlushes >= 1,
+    'Foreground healthy HTTP must still honor r7 15s invocation budget cap',
+  )
+
+  // 2. d1_only: identical to main (0 proxy, 0 ops/KV/controller calls)
+  const offKv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'd1_only' }) })
+  const offLearning = createFakeLearningD1()
+  const offOps = createFakeOpsD1()
+  let offSameEnv = false
+  const offEnv = {
+    KV: offKv.kv,
+    LEARNING_DB: offLearning.db,
+    OPS_DB: offOps.db,
+    MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+    MULTI_D1_STRICT: 'true',
+  }
+  await withWorkerLearningMirror(offEnv, null, async (env) => {
+    offSameEnv = env === offEnv && env.LEARNING_DB === offLearning.db
+    await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (1)').run()
+  })
+  assert.equal(offSameEnv, true)
+  assert.equal(offOps.outboxRows.size, 0)
+
+  // 3. Node-runner long-running job (ops 50ms per marker): 250 healthy ops markers (= 12.5s > 10s)
+  //    MUST ALL persist to ops D1 (0 KV lost markers!); failing ops markers still cap at 10s (200 attempts)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-card935-node-'))
+  try {
+    let nodeNowMs = 1_767_200_000_000
+    const nodeOps = createFakeOpsD1()
+    const timedOpsDb = {
+      prepare(sql: string) {
+        const inner = nodeOps.db.prepare(sql)
+        const wrap = (stmt: D1PreparedStatement): any => ({
+          bind: (...v: unknown[]) => wrap(stmt.bind(...v)),
+          async run() { nodeNowMs += 50; return stmt.run() },
+          async all() { nodeNowMs += 50; return stmt.all() },
+          async first() { nodeNowMs += 50; return stmt.first() },
+        })
+        return wrap(inner)
+      },
+    } as unknown as D1Database
+    const nodeKv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+    const nodeMetrics = createEmptyLearningMirrorMetrics()
+    const failingLearningDb = {
+      prepare() {
+        const s: any = {
+          bind: () => s,
+          async run() { throw new Error('D1_ERROR: Network connection lost.') },
+        }
+        return s
+      },
+    } as unknown as D1Database
+
+    await withNodeSpoolLearningMirror(
+      {
+        KV: nodeKv.kv,
+        LEARNING_DB: failingLearningDb,
+        OPS_DB: timedOpsDb,
+        MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+        MULTI_D1_STRICT: 'true',
+      },
+      {
+        source: 'node:screener',
+        runId: 'card935-node-healthy-ops',
+        jobTables: ['strategy_decision_log'],
+        spoolPath: path.join(tmpDir, 'node-healthy.jsonl'),
+        now: () => nodeNowMs,
+        metrics: nodeMetrics,
+        logger: createCapturingLogger().logger,
+      },
+      async (env) => {
+        for (let i = 0; i < 250; i += 1) {
+          await assert.rejects(
+            () => env.LEARNING_DB!.prepare('INSERT INTO strategy_decision_log (id) VALUES (?)').bind(i).run(),
+            /Network connection lost/,
+          )
+        }
+      },
+    )
+    assert.equal(nodeMetrics.outboxWrites, 251, '1 inflight + 250 healthy ops markers (>10s) must ALL land in ops D1')
+    assert.equal(nodeKv.getCounts().putCalls, 0, 'Healthy ops D1 in node-runner must emit 0 KV lost markers')
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})

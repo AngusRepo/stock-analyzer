@@ -468,8 +468,10 @@ export interface InvocationOutboxBudget {
   opsTimeoutMs: number
   /** Cumulative ops D1 time (capped at opsTimeoutMs). */
   opsElapsedMs: number
-  /** Cumulative KV fallback time (capped at the totalTimeoutMs - opsTimeoutMs reserve). */
+  /** Cumulative failed/timed-out KV fallback time (capped at the totalTimeoutMs - opsTimeoutMs reserve). */
   kvElapsedMs: number
+  /** When true (background waitUntil / long-running node jobs), only failed/timed-out ops D1 calls deduct opsElapsedMs (SPEC 12/24 補六). */
+  opsFailuresOnly: boolean
   opsTimedOut: boolean
   budgetExhausted: boolean
   coalescedTables: Set<string>
@@ -485,6 +487,7 @@ function remainingKvReserveMs(budget: InvocationOutboxBudget): number {
 
 export function createInvocationOutboxBudget(
   totalTimeoutMs = D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS,
+  options: { opsFailuresOnly?: boolean } = {},
 ): InvocationOutboxBudget {
   const total = Math.max(1, Math.floor(totalTimeoutMs))
   return {
@@ -492,6 +495,7 @@ export function createInvocationOutboxBudget(
     opsTimeoutMs: computeMarkerOpsTimeoutMs(total),
     opsElapsedMs: 0,
     kvElapsedMs: 0,
+    opsFailuresOnly: options.opsFailuresOnly === true,
     opsTimedOut: false,
     budgetExhausted: false,
     coalescedTables: new Set<string>(),
@@ -823,6 +827,8 @@ export interface LearningMirrorSink {
   onUnmirroredContext?(methodName: string, tables: string[]): Promise<void>
   onD1CommitUnknown?(tables: string[]): Promise<void>
   flushCoalescedTimeoutMarker?(): Promise<void>
+  /** Signals transition from foreground invocation to background waitUntil phase (SPEC 12/24 補六). */
+  enterBackgroundPhase?(): void
 }
 
 export interface LearningMirrorLogger {
@@ -931,6 +937,8 @@ export interface OpsOutboxWriterOptions {
   totalTimeoutMs?: number
   /** Shared per-invocation timeout & coalescing state (SPEC 12/23 補三 #6–#7 / CR r5 F2 S2/S3). */
   invocationBudget?: InvocationOutboxBudget
+  /** Override whether ops D1 elapsed budget only counts failed/timed-out calls (SPEC 12/24 補六). */
+  opsFailuresOnly?: boolean
 }
 
 async function writeKvLostFallbackMarker(
@@ -1000,8 +1008,8 @@ async function estimateGlobalPendingOutboxBytes(
   opsDb: D1Database,
   cache?: { fetched: boolean; bytes: number | null },
   timeoutMs?: number | null,
-): Promise<{ bytes: number | null; timedOut: boolean }> {
-  if (cache?.fetched) return { bytes: cache.bytes, timedOut: false }
+): Promise<{ bytes: number | null; timedOut: boolean; fromCache: boolean }> {
+  if (cache?.fetched) return { bytes: cache.bytes, timedOut: false, fromCache: true }
   let result: number | null = null
   let timedOut = false
   try {
@@ -1025,7 +1033,7 @@ async function estimateGlobalPendingOutboxBytes(
     cache.fetched = true
     cache.bytes = result
   }
-  return { bytes: result, timedOut }
+  return { bytes: result, timedOut, fromCache: false }
 }
 
 /**
@@ -1074,7 +1082,8 @@ export async function flushCoalescedOutboxBudget(
       },
     )
     persisted = kvRes.ok
-    budget.kvElapsedMs += Math.max(0, nowFn() - startMs)
+    // SPEC 12/24 補六 #1: only failed or timed-out KV puts deduct from the 5s reserve.
+    if (!persisted) budget.kvElapsedMs += Math.max(0, nowFn() - startMs)
     if (kvRes.timedOut) {
       budget.budgetExhausted = true
     }
@@ -1102,10 +1111,12 @@ export async function writeOpsOutboxRecord(
   const nowFn = options.now ?? Date.now
   const callStartMs = nowFn()
   const budget = options.invocationBudget
-  // SPEC 12/23 補三 #5: ops D1 (estimate + insert + resolve, all writes of the invocation) shares 10s; KV keeps its own 5s.
+  // SPEC 12/23 補三 #5 & 12/24 補六: ops D1 shares 10s; KV keeps its own 5s (failures-only).
   const totalMs =
     options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0 ? options.totalTimeoutMs : null
-  const localBudget = budget ?? (totalMs !== null ? createInvocationOutboxBudget(totalMs) : null)
+  const localBudget =
+    budget ?? (totalMs !== null ? createInvocationOutboxBudget(totalMs, { opsFailuresOnly: options.opsFailuresOnly }) : null)
+  const onlyCountOpsFailures = options.opsFailuresOnly ?? localBudget?.opsFailuresOnly ?? false
   const remainingOpsMs = (): number | null =>
     localBudget === null ? null : Math.max(0, localBudget.opsTimeoutMs - localBudget.opsElapsedMs)
   const remainingKvMs = (): number | null => (localBudget === null ? null : remainingKvReserveMs(localBudget))
@@ -1158,8 +1169,11 @@ export async function writeOpsOutboxRecord(
               options.invocationPendingBytesCache,
               estTimeout,
             )
-          : { bytes: null, timedOut: false }
-        if (localBudget) localBudget.opsElapsedMs += Math.max(0, nowFn() - estStartMs)
+          : { bytes: null, timedOut: false, fromCache: true }
+        const estFailed = !estRes.fromCache && (estRes.timedOut || estRes.bytes === null)
+        if (localBudget && (!onlyCountOpsFailures || estFailed)) {
+          localBudget.opsElapsedMs += Math.max(0, nowFn() - estStartMs)
+        }
         opsTimedOutDuringEstimate = estRes.timedOut
         if (opsTimedOutDuringEstimate && budget) {
           budget.opsTimedOut = true
@@ -1211,7 +1225,8 @@ export async function writeOpsOutboxRecord(
       },
     )
     if (localBudget) {
-      localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
+      // SPEC 12/24 補六 #1: only failed or timed-out KV puts deduct from the 5s reserve.
+      if (!kvRes.ok) localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
       if (kvRes.timedOut) localBudget.budgetExhausted = true
     }
     return { persistedToOutbox: false, persistedToKv: kvRes.ok, effectiveKind }
@@ -1270,7 +1285,9 @@ export async function writeOpsOutboxRecord(
     } else {
       await opsWriteTask()
     }
-    if (localBudget) localBudget.opsElapsedMs += Math.max(0, nowFn() - opsStartMs)
+    if (localBudget && !onlyCountOpsFailures) {
+      localBudget.opsElapsedMs += Math.max(0, nowFn() - opsStartMs)
+    }
 
     if (options.metrics) {
       options.metrics.outboxWrites += 1
@@ -1303,7 +1320,8 @@ export async function writeOpsOutboxRecord(
       },
     )
     if (localBudget) {
-      localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
+      // SPEC 12/24 補六 #1: only failed or timed-out KV puts deduct from the 5s reserve.
+      if (!kvRes.ok) localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
       if (kvRes.timedOut) localBudget.budgetExhausted = true
     }
     return { persistedToOutbox: false, persistedToKv: kvRes.ok, effectiveKind }
@@ -1441,6 +1459,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   const invocationPayloadBytesCounter = { total: 0 }
   const invocationPendingBytesCache = { fetched: false, bytes: null as number | null }
   const invocationOutboxBudget = createInvocationOutboxBudget(markerTimeoutMs)
+  let backgroundPhase = false
   let invocationDegradedErrorClass: CanonicalOutboxErrorClass | null = null
   let invocationMirrorElapsedMs = 0
   const breakerMarkedTablesThisInvocation = new Set<string>()
@@ -1529,6 +1548,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
     errorClass: CanonicalOutboxErrorClass,
     kind: 'payload' | 'table_dirty',
     reasonTag?: string,
+    writerOpts: OpsOutboxWriterOptions = outboxWriterOpts,
   ): Promise<LearningMirrorSinkResult> {
     const res = await writeOpsOutboxRecord(
       {
@@ -1540,7 +1560,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         errorClass,
         payload: kind === 'payload' ? payload : null,
       },
-      outboxWriterOpts,
+      writerOpts,
     )
     const persisted = res.persistedToOutbox || res.persistedToKv
     const reasonPart = reasonTag ? ` reason=${reasonTag}` : ''
@@ -1562,8 +1582,19 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
   }
 
   return {
+    enterBackgroundPhase(): void {
+      backgroundPhase = true
+      invocationOutboxBudget.opsFailuresOnly = true
+    },
+
     async sendFlush(payload, context): Promise<LearningMirrorSinkResult> {
       const effectiveTables = resolveEffectiveMarkerTables(context.tables, contextTables)
+      // SPEC 12/24 補六 #2: after finishInvocation() (waitUntil background phase), HTTP 15s and
+      // ops D1 10s budgets only deduct failed or timed-out calls; foreground keeps r7 accounting.
+      const isBackground = backgroundPhase || context.useBudgetMarker
+      const flushOutboxOpts: OpsOutboxWriterOptions = isBackground
+        ? { ...outboxWriterOpts, opsFailuresOnly: true }
+        : outboxWriterOpts
 
       // SPEC §3.3 (M5 waitUntil 30s budget): write-ahead budget marker before starting flush.
       let budgetMarkerFlushId: string | null = null
@@ -1580,7 +1611,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
             errorClass: 'budget',
             payload: null,
           },
-          outboxWriterOpts,
+          flushOutboxOpts,
         )
         budgetMarkerInOutbox = markerRes.persistedToOutbox
         metrics.budgetMarkersWritten += 1
@@ -1592,6 +1623,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         const left = invocationOutboxBudget.opsTimeoutMs - invocationOutboxBudget.opsElapsedMs
         if (invocationOutboxBudget.opsTimedOut || left <= 0) return
         const startMs = now()
+        let failed = false
         try {
           const marked = await raceWithMarkerTimeout(
             markOpsOutboxState(opsDb, budgetMarkerFlushId, 'applied', { now, logger }),
@@ -1599,13 +1631,17 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
             'ops_d1_mark_applied',
           )
           if (marked) metrics.budgetMarkersResolved += 1
+          else failed = true
         } catch {
+          failed = true
           invocationOutboxBudget.opsTimedOut = true
           logger.error(
             `[pg_mirror] budget_marker_resolve_timeout flush_id=${budgetMarkerFlushId} source=${source}`,
           )
         } finally {
-          invocationOutboxBudget.opsElapsedMs += Math.max(0, now() - startMs)
+          if (!isBackground || failed) {
+            invocationOutboxBudget.opsElapsedMs += Math.max(0, now() - startMs)
+          }
         }
       }
 
@@ -1631,7 +1667,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
               errorClass: 'breaker_open',
               payload: null,
             },
-            outboxWriterOpts,
+            flushOutboxOpts,
           )
           if (res.persistedToOutbox || res.persistedToKv) {
             breakerMarkedTablesThisInvocation.add(table)
@@ -1652,6 +1688,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
           invocationDegradedErrorClass,
           'payload',
           'order_preserved',
+          flushOutboxOpts,
         )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
@@ -1661,7 +1698,14 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       if (invocationMirrorElapsedMs >= invocationBudgetMs) {
         metrics.budgetExceededFlushes += 1
         invocationDegradedErrorClass = 'budget'
-        const res = await persistFallbackOutbox(payload, effectiveTables, 'budget', 'payload', 'invocation_budget')
+        const res = await persistFallbackOutbox(
+          payload,
+          effectiveTables,
+          'budget',
+          'payload',
+          'invocation_budget',
+          flushOutboxOpts,
+        )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
       }
@@ -1677,6 +1721,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
           'unmirrored_context',
           'payload',
           'controller_url_missing',
+          flushOutboxOpts,
         )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
@@ -1689,6 +1734,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
           'unmirrored_context',
           'table_dirty',
           'hmac_key_missing',
+          flushOutboxOpts,
         )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
@@ -1704,6 +1750,7 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
           'budget',
           'payload',
           'payload_too_large',
+          flushOutboxOpts,
         )
         await resolveBudgetMarkerIfNeeded(Boolean(res.alreadyPersisted))
         return res
@@ -1719,7 +1766,9 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
         bodyText,
         Math.min(httpTimeoutMs, remainingBeforeAttempt1),
       )
-      invocationMirrorElapsedMs += Math.max(0, now() - attemptStartedAt)
+      if (!isBackground || !attemptRes.ok) {
+        invocationMirrorElapsedMs += Math.max(0, now() - attemptStartedAt)
+      }
 
       if (!attemptRes.ok && attemptRes.errorClass && isRetryableHttpError(attemptRes.errorClass)) {
         const remainingBeforeRetry = invocationBudgetMs - invocationMirrorElapsedMs
@@ -1737,7 +1786,9 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
               bodyText,
               Math.min(httpTimeoutMs, remainingForAttempt2),
             )
-            invocationMirrorElapsedMs += Math.max(0, now() - attempt2Start)
+            if (!isBackground || !attemptRes.ok) {
+              invocationMirrorElapsedMs += Math.max(0, now() - attempt2Start)
+            }
           }
         }
       }
@@ -1753,7 +1804,14 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
       const finalErrorClass: CanonicalOutboxErrorClass = attemptRes.errorClass ?? 'connect'
       breaker.recordFailure()
       invocationDegradedErrorClass = finalErrorClass
-      const fallbackRes = await persistFallbackOutbox(payload, effectiveTables, finalErrorClass, 'payload')
+      const fallbackRes = await persistFallbackOutbox(
+        payload,
+        effectiveTables,
+        finalErrorClass,
+        'payload',
+        undefined,
+        flushOutboxOpts,
+      )
       await resolveBudgetMarkerIfNeeded(Boolean(fallbackRes.alreadyPersisted))
       return fallbackRes
     },
@@ -2129,6 +2187,7 @@ export class LearningMirrorRecorder {
     this.invocationFinished = true
     await this.flush({ useBudgetMarker: false })
     await this.settleCoalescedMarkers()
+    this.sink.enterBackgroundPhase?.()
   }
 }
 

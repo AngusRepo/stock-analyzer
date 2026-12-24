@@ -453,7 +453,7 @@ def prepare_policy_drawdown_halt_packet(*,raw_config,merged_config,risk_config,e
 
 
 def prepare_policy_circuit_dead_fields_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):
-    """A link that removes retired circuit.highVolReducedPosPct and optional positionScales.lossStreak (board#134 ②)."""
+    """A link that removes retired circuit dead fields (board#134 ②: highVolReducedPosPct, positionScales.lossStreak; board#939: bullAlignmentThreshold)."""
     from services.l4_policy_activation import circuit_dead_fields_change_document
     from services.paired_nav_journal import digest as approval_digest
     if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
@@ -474,6 +474,10 @@ def prepare_policy_circuit_dead_fields_packet(*,raw_config,merged_config,risk_co
             if not isinstance(raw_scales,dict) or 'lossStreak' not in raw_scales:
                 raise ValueError('l4_policy_circuit_dead_fields_raw_missing:positionScales.lossStreak')
             del raw_scales['lossStreak']
+        elif path=='bullAlignmentThreshold':
+            if 'bullAlignmentThreshold' not in raw_circuit:
+                raise ValueError('l4_policy_circuit_dead_fields_raw_missing:bullAlignmentThreshold')
+            del raw_circuit['bullAlignmentThreshold']
     return {'schema_version':'l4-policy-circuit-dead-fields-packet-v1','activation':activation,
         'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
         'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),

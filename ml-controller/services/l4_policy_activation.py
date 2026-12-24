@@ -835,8 +835,20 @@ def circuit_scales_change_document(trading_config, *, engineering_receipt_checks
     return activation, config
 
 
-def next_circuit_dead_fields_config(trading_config):
-    """Remove retired circuit.highVolReducedPosPct and (if still present) circuit.positionScales.lossStreak (board#134)."""
+CIRCUIT_DEAD_FIELDS = frozenset({
+    'highVolReducedPosPct',
+    'positionScales.lossStreak',
+    'bullAlignmentThreshold',
+})
+
+
+def next_circuit_dead_fields_config(trading_config, *, target_paths=None):
+    """Remove retired circuit dead fields (board#134: highVolReducedPosPct, positionScales.lossStreak; board#939: bullAlignmentThreshold).
+
+    When `target_paths` is supplied (chain replay / validation), removes only those exact paths
+    so historical activations remain deterministic even if another retired field was still in KV
+    at that earlier step. When `target_paths` is None (prepare), removes every present retired field.
+    """
     l4 = trading_config.get('l4Distribution')
     if not isinstance(l4, dict) or l4.get('scope') != 'paper':
         raise _fail('circuit_dead_fields_source_policy')
@@ -858,32 +870,53 @@ def next_circuit_dead_fields_config(trading_config):
             or isinstance(high_vol_scale, bool) or type(high_vol_scale) not in (int, float)
             or not math.isfinite(high_vol_scale) or not (0 < high_vol_scale <= 1)):
         raise _fail('high_vol_owner_disagrees')
-    config = deepcopy(trading_config)
-    removed = []
-    if 'highVolReducedPosPct' in circuit:
-        reduced = circuit['highVolReducedPosPct']
-        if isinstance(reduced, bool) or type(reduced) not in (int, float) or not math.isfinite(reduced):
-            raise _fail('high_vol_owner_disagrees')
-        if max_pos * high_vol_scale != reduced:
-            raise _fail('high_vol_owner_disagrees')
-        del config['circuit']['highVolReducedPosPct']
-        removed.append('highVolReducedPosPct')
+
+    if target_paths is not None:
+        if (not isinstance(target_paths, list) or not target_paths
+                or any(not isinstance(path, str) for path in target_paths)
+                or target_paths != sorted(set(target_paths))
+                or not set(target_paths) <= CIRCUIT_DEAD_FIELDS):
+            raise _fail('circuit_dead_fields_change')
+        to_remove = list(target_paths)
     else:
-        raise _fail('circuit_dead_fields_nothing_to_remove' if 'lossStreak' not in scales else 'high_vol_reduced_pos_pct_missing')
-    if 'lossStreak' in scales:
-        streak_scale = scales['lossStreak']
-        if isinstance(streak_scale, bool) or type(streak_scale) not in (int, float) or streak_scale != guard_scale:
-            raise _fail('loss_streak_owner_disagrees')
-        del config['circuit']['positionScales']['lossStreak']
-        removed.append('positionScales.lossStreak')
-    removed = sorted(removed)
-    if not removed:
-        raise _fail('circuit_dead_fields_nothing_to_remove')
-    return config, removed
+        to_remove = []
+        if 'highVolReducedPosPct' in circuit:
+            to_remove.append('highVolReducedPosPct')
+        if 'lossStreak' in scales:
+            to_remove.append('positionScales.lossStreak')
+        if 'bullAlignmentThreshold' in circuit:
+            to_remove.append('bullAlignmentThreshold')
+        to_remove.sort()
+        if not to_remove:
+            raise _fail('circuit_dead_fields_nothing_to_remove')
+
+    config = deepcopy(trading_config)
+    for path in to_remove:
+        if path == 'highVolReducedPosPct':
+            if 'highVolReducedPosPct' not in circuit:
+                raise _fail('high_vol_reduced_pos_pct_missing')
+            reduced = circuit['highVolReducedPosPct']
+            if isinstance(reduced, bool) or type(reduced) not in (int, float) or not math.isfinite(reduced):
+                raise _fail('high_vol_owner_disagrees')
+            if max_pos * high_vol_scale != reduced:
+                raise _fail('high_vol_owner_disagrees')
+            del config['circuit']['highVolReducedPosPct']
+        elif path == 'positionScales.lossStreak':
+            if 'lossStreak' not in scales:
+                raise _fail('circuit_dead_fields_change')
+            streak_scale = scales['lossStreak']
+            if isinstance(streak_scale, bool) or type(streak_scale) not in (int, float) or streak_scale != guard_scale:
+                raise _fail('loss_streak_owner_disagrees')
+            del config['circuit']['positionScales']['lossStreak']
+        elif path == 'bullAlignmentThreshold':
+            if 'bullAlignmentThreshold' not in circuit:
+                raise _fail('circuit_dead_fields_change')
+            del config['circuit']['bullAlignmentThreshold']
+    return config, to_remove
 
 
 def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
-    """Circuit dead-fields link v2: remove circuit.highVolReducedPosPct and optional positionScales.lossStreak."""
+    """Circuit dead-fields link v2: remove present retired circuit fields (highVolReducedPosPct, positionScales.lossStreak, bullAlignmentThreshold)."""
     config, removed = next_circuit_dead_fields_config(trading_config)
     if not engineering_receipt_checksum or not source_reference:
         raise _fail('review_reference')
@@ -1178,7 +1211,7 @@ def expected_configuration(state, activation):
             raise _fail('circuit_scales_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == CIRCUIT_DEAD_FIELDS_SCHEMA:
-        config, removed = next_circuit_dead_fields_config(trading)
+        config, removed = next_circuit_dead_fields_config(trading, target_paths=activation.get('removed_circuit_paths'))
         if (activation.get('removed_circuit_paths') != removed
                 or activation.get('previous_circuit_checksum') != digest(trading.get('circuit'))
                 or activation.get('next_circuit_checksum') != digest(config['circuit'])

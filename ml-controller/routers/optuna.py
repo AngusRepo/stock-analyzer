@@ -1622,8 +1622,8 @@ class L2SensitivityReq(BaseModel):
 
 @router.post("/l2_sensitivity")
 def run_l2_sensitivity(req: L2SensitivityReq = Body(default=L2SensitivityReq())):
-    """11-dim L2/circuit Optuna search against Mode B replay (bandit deferred; SLTP-add,
-    medium scale, sellConfThreshold and the buy-confidence dims retired, Wei 10/30).
+    """9-dim L2/circuit Optuna search against Mode B replay (bandit deferred; SLTP-add,
+    medium scale, sellConfThreshold, the buy-confidence dims, and bullAlignmentThreshold retired).
 
     Search space source-of-truth:
       trading:config.optuna_l2.search_space.dims (KV-driven, D4 citation)

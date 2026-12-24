@@ -277,6 +277,7 @@ function buildSellShadowSnapshots(
             streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
             oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
             boardTradePrice: quote.boardTradePrice ?? null,
+            boardTradeSourceTime: quote.boardTradeSourceTime ?? null,
             timingReceipt: quote.timingReceipt,
           }]
         : [],
@@ -314,7 +315,7 @@ export function resolvePositionExitSellFill(
   const unfilled: Array<{ lot_type: 'board_lot' | 'odd_lot'; shares: number; reason: string; limit_price?: number; snapshot?: AuthoritativeExecutionSnapshot }> = []
   for (const leg of legs) {
     const quote = leg.lotType === 'odd_lot' ? books.oddLot : books.boardLot
-    if (!quote || quote.lotType !== leg.lotType) {
+    if (!quote || quote.lotType !== leg.lotType || quote.bookUsable === false) {
       unfilled.push({
         lot_type: leg.lotType,
         shares: leg.shares,
@@ -370,6 +371,7 @@ export function resolvePositionExitSellFill(
         streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
         oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
         boardTradePrice: quote.boardTradePrice ?? null,
+        boardTradeSourceTime: quote.boardTradeSourceTime ?? null,
         timingReceipt: quote.timingReceipt,
       }],
     })

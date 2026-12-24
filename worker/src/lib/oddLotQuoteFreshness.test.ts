@@ -7,10 +7,14 @@ import {
   ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT,
   STREAM_HEARTBEAT_MAX_AGE_MS,
   oddLotBookBoardDeviationTicks,
+  twPriceTickDistance,
   resolveAuthoritativeBuyExecutionSnapshot,
   resolveAuthoritativeSellExecutionSnapshot,
   type ExecutionBookObservation,
 } from './authoritativeExecutionSnapshot'
+import { shioajiBookObservation } from './paperExecutionBook'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC } from './paperIntradayData'
+import { runIntradayCheck } from './paperEntryTasks'
 import {
   DEFAULT_TRADING_CONFIG,
   EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
@@ -30,6 +34,10 @@ import { atrPriorWarmupFromTrs } from './atrPriorWarmup'
 import { latchSecondBreakout } from './paperSecondBreakoutState'
 import { replacePendingBuyState } from './pendingBuyStore'
 import { SWING_POLICY_VERSION } from './paperSwingPolicy'
+import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
+import { buildMarketRegimeState } from './marketRegimeState'
+import { L4_FEATURE_SCHEMA, L4_ACCEPTANCE_CHECKS } from './l4ReleaseEvidence'
+import { useV2PrivatePolicy } from './l4NativeFixture.testSupport'
 
 const cfgWith = (executionQuoteMaxAgeMs?: ExecutionQuoteMaxAgeMs): TradingConfig => ({
   ...DEFAULT_TRADING_CONFIG,
@@ -377,46 +385,451 @@ test('#816 F1: all 3 mismatched board-lot vs stale odd-lot scenarios in pollIntr
   assert.equal(caseC.sells[0].price, 44.2)
 })
 
-test('#816 F1 defense-in-depth: authoritativeExecutionSnapshot enforces oddLotStaleBoardPriceMaxTicks boundary', () => {
+test('#816 F1/F2 defense-in-depth + mutation gaps #2/#4: timingReceipt deviation, 100-500 tick ladder, and boardTradeSourceTime eligibility', () => {
   const nowMs = Date.parse('2026-12-24T10:15:00.000+08:00')
-  const makeObs = (sourceAgeMs: number, boardTradePrice: number | null): ExecutionBookObservation => ({
-    source: 'shioaji_hub',
-    lotType: 'odd_lot',
-    bid: 44.2,
-    ask: 44.4,
-    bidPrices: [44.2, 44.15],
-    askPrices: [44.4, 44.45],
-    bidVolumes: [300, 300],
-    askVolumes: [300, 300],
-    volumeUnit: 'shares',
-    sourceTime: new Date(nowMs - sourceAgeMs).toISOString(),
-    receivedAt: new Date(nowMs - 50).toISOString(),
-    ageMs: 50,
-    sessionEpoch: 7,
-    streamHeartbeatAgeMs: 200,
-    oddLotConnectionAlive: true,
-    boardTradePrice,
-    confirmationMode: 'quote_session_static_book',
-  })
+  const makeObs = (
+    sourceAgeMs: number,
+    boardTradePrice: number | null,
+    opts?: {
+      bid?: number
+      ask?: number
+      withReceipt?: boolean
+      boardTradeSourceTime?: string | null
+    },
+  ): ExecutionBookObservation => {
+    const bid = opts?.bid ?? 44.2
+    const ask = opts?.ask ?? 44.4
+    const obs: ExecutionBookObservation = {
+      source: 'shioaji_hub',
+      lotType: 'odd_lot',
+      bid,
+      ask,
+      bidPrices: [bid, Math.round((bid - 0.05) * 100) / 100],
+      askPrices: [ask, Math.round((ask + 0.05) * 100) / 100],
+      bidVolumes: [300, 300],
+      askVolumes: [300, 300],
+      volumeUnit: 'shares',
+      sourceTime: new Date(nowMs - sourceAgeMs).toISOString(),
+      receivedAt: new Date(nowMs - 50).toISOString(),
+      ageMs: 50,
+      sessionEpoch: 7,
+      streamHeartbeatAgeMs: 200,
+      oddLotConnectionAlive: true,
+      boardTradePrice,
+      boardTradeSourceTime: opts?.boardTradeSourceTime,
+      confirmationMode: 'quote_session_static_book',
+    }
+    if (opts?.withReceipt) {
+      obs.timingReceipt = {
+        requestStartedAtMs: nowMs - 80,
+        responseReceivedAtMs: nowMs,
+        quoteAgeMs: 0,
+        sourceAgeMs,
+      }
+    }
+    return obs
+  }
+
+  // Mutation gap #4: Taiwan 100-500 price band tick ladder (0.5 tick size).
+  assert.equal(twPriceTickDistance(100.0, 103.0), 6)
+  assert.equal(twPriceTickDistance(100.5, 103.0), 5)
+  assert.equal(oddLotBookBoardDeviationTicks(103.0, 100.0, 100.5), 5)
+  assert.equal(oddLotBookBoardDeviationTicks(103.5, 100.0, 100.5), 6)
 
   for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthoritativeSellExecutionSnapshot]) {
-    const limitPrice = resolver === resolveAuthoritativeBuyExecutionSnapshot ? 44.4 : 44.2
-    const run = (obs: ExecutionBookObservation, maxTicks = 5) => resolver({
-      limitPrice,
+    for (const withReceipt of [false, true]) {
+      const limitPrice = resolver === resolveAuthoritativeBuyExecutionSnapshot ? 44.4 : 44.2
+      const run = (obs: ExecutionBookObservation, maxTicks = 5, customLimit = limitPrice) => resolver({
+        limitPrice: customLimit,
+        lotType: 'odd_lot',
+        nowMs,
+        maxAgeMs: 1500,
+        sourceMaxAgeMs: { boardLot: 3_000, oddLot: 600_000, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: maxTicks },
+        observations: [obs],
+      })
+      // 5 ticks below 44.20 (43.95) -> allowed at X=5, blocked at X=4.
+      assert.equal(run(makeObs(300_000, 43.95, { withReceipt }), 5).status, 'ready')
+      assert.equal(run(makeObs(300_000, 43.95, { withReceipt }), 4).status, 'blocked')
+      // Mutation gap #2: timingReceipt path MUST reject stale (>10s) odd-lot book deviating > X ticks!
+      assert.equal(run(makeObs(300_000, 43.90, { withReceipt }), 5).status, 'blocked')
+      assert.equal(run(makeObs(300_000, 43.90, { withReceipt }), 6).status, 'ready')
+      // Fresh <= 10s odd-lot book is NOT blocked even when board price is far away.
+      assert.equal(run(makeObs(5_000, 40.0, { withReceipt }), 5).status, 'ready')
+
+      // Mutation gap #4 in execution snapshot across 100-500 band (tick=0.5):
+      // bid=100.0, ask=100.5 -> board=103.0 is 5 ticks (ready at X=5), board=103.5 is 6 ticks (blocked at X=5).
+      const bandLimit = resolver === resolveAuthoritativeBuyExecutionSnapshot ? 100.5 : 100.0
+      assert.equal(run(makeObs(300_000, 103.0, { bid: 100.0, ask: 100.5, withReceipt }), 5, bandLimit).status, 'ready')
+      assert.equal(run(makeObs(300_000, 103.5, { bid: 100.0, ask: 100.5, withReceipt }), 5, bandLimit).status, 'blocked')
+
+      // F2 (SPEC Supplement #4): board-lot trade 12s & 60s old newer than 300s odd-lot book -> BLOCKED;
+      // board-lot trade 60s old OLDER than 20s odd-lot book -> READY (must not reject fresher book).
+      assert.equal(
+        run(makeObs(300_000, 40.0, { withReceipt, boardTradeSourceTime: new Date(nowMs - 12_000).toISOString() }), 5).status,
+        'blocked',
+      )
+      assert.equal(
+        run(makeObs(300_000, 40.0, { withReceipt, boardTradeSourceTime: new Date(nowMs - 60_000).toISOString() }), 5).status,
+        'blocked',
+      )
+      assert.equal(
+        run(makeObs(20_000, 40.0, { withReceipt, boardTradeSourceTime: new Date(nowMs - 60_000).toISOString() }), 5).status,
+        'ready',
+      )
+    }
+  }
+})
+
+test('#816 mutation gap #3: paperIntradayData preserves proxy board_trade_price & board_trade_source_time into authoritative snapshot', async () => {
+  const f = l4NativeFixture()
+  const nowMs = Date.parse('2026-12-24T10:15:00.000+08:00')
+  f.ports.nowMs = nowMs
+  const srcIso = new Date(nowMs - 300_000).toISOString()
+  const recvIso = new Date(nowMs - 50).toISOString()
+  const boardTradeIso = new Date(nowMs - 12_000).toISOString()
+  f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.endsWith('/orderbooks')) {
+      return Response.json({
+        status: 'ok',
+        data: {
+          '6199': {
+            status: 'ok', symbol: '6199', lot_type: 'odd_lot',
+            price: 40.0, board_trade_price: 40.0, board_trade_source_time: boardTradeIso, board_trade_age_ms: 12_000,
+            bid_prices: [44.2, 44.15], ask_prices: [44.4, 44.45],
+            bid_volumes: [300, 300], ask_volumes: [300, 300],
+            source_time: srcIso, received_at: recvIso, confirmed_at: recvIso,
+            confirmation_mode: 'quote_session_static_book', session_epoch: 7,
+            stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true,
+            quote_age_ms: 50, source_age_ms: 300_000,
+          },
+        },
+      })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  try {
+    const books = (await withPaperExecutionScope(f.ports, () => batchGetExecutionOrderbooks(['6199'], {
+      SHIOAJI_PROXY_URL: 'https://fixture.invalid',
+      marketDataLotType: 'odd_lot',
+    }))).result
+    const book = books.get('6199')
+    assert.ok(book, 'expected normalized odd-lot book')
+    assert.equal(book.boardTradePrice, 40.0, 'paperIntradayData must read board_trade_price from proxy payload')
+    assert.equal(book.boardTradeSourceTime, boardTradeIso, 'paperIntradayData must read board_trade_source_time from proxy payload')
+    assert.equal(book.boardTradeAgeMs, 12_000)
+    const snap = resolveAuthoritativeSellExecutionSnapshot({
+      limitPrice: 44.2,
       lotType: 'odd_lot',
       nowMs,
       maxAgeMs: 1500,
-      sourceMaxAgeMs: { boardLot: 3_000, oddLot: 600_000, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: maxTicks },
-      observations: [obs],
+      sourceMaxAgeMs: { boardLot: 3_000, oddLot: 600_000, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: 5 },
+      observations: [shioajiBookObservation(book)],
     })
-    // 5 ticks below 44.20 (43.95) -> allowed at X=5, blocked at X=4.
-    assert.equal(run(makeObs(300_000, 43.95), 5).status, 'ready')
-    assert.equal(run(makeObs(300_000, 43.95), 4).status, 'blocked')
-    // 6 ticks below 44.20 (43.90) -> blocked at X=5, allowed at X=6.
-    assert.equal(run(makeObs(300_000, 43.90), 5).status, 'blocked')
-    assert.equal(run(makeObs(300_000, 43.90), 6).status, 'ready')
-    // Fresh <= 10s odd-lot book is NOT blocked even when board price is far away.
-    assert.equal(run(makeObs(5_000, 40.0), 5).status, 'ready')
+    assert.equal(snap.status, 'blocked', 'dropping board_trade_price in paperIntradayData would allow stale 44.20 book to pass!')
+  } finally {
+    f.close()
+  }
+})
+
+test('#816 F1 (SPEC Supplement #3): odd-lot 503 carrying board_trade_price + timestamp evaluates stop-loss AND P9/NAV with empty /quotes & /snapshots (3s & 8s x all 4 503 modes)', async () => {
+  const modes = [
+    { name: 'deviates_gt_5_ticks', status: 'stale_depth', confirmation_mode: 'stale_odd_lot_book_deviates_from_board_price', source_age_ms: 300_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5 },
+    { name: 'over_600s', status: 'stale_depth', confirmation_mode: 'odd_lot_book_max_age_exceeded', source_age_ms: 601_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5 },
+    { name: 'connection_dead', status: 'stale_depth', confirmation_mode: 'stream_heartbeat_stale', source_age_ms: 90_000, stream_heartbeat_age_ms: 65_000, odd_lot_connection_alive: false, bid_levels: 5, ask_levels: 5 },
+    { name: 'one_sided_book', status: 'no_depth', confirmation_mode: 'symbol_event', source_age_ms: 500, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 0, ask_levels: 5 },
+  ] as const
+
+  for (const boardAgeSec of [3, 8]) {
+    for (const mode of modes) {
+      const f = l4NativeFixture()
+      const day = '2026-12-24'
+      f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+      f.ports.nowMs = Date.parse(`${day}T10:30:00.000+08:00`)
+      f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+      const boardTradeIso = new Date(f.ports.nowMs - boardAgeSec * 1000).toISOString()
+      const recvIso = new Date(f.ports.nowMs - 50).toISOString()
+      const oddError = {
+        status: mode.status, symbol: '6199', lot_type: 'odd_lot', depth_available: false,
+        confirmation_mode: mode.confirmation_mode,
+        source_time: new Date(f.ports.nowMs - mode.source_age_ms).toISOString(),
+        received_at: recvIso, confirmed_at: null,
+        source_age_ms: mode.source_age_ms, stream_heartbeat_age_ms: mode.stream_heartbeat_age_ms,
+        odd_lot_connection_alive: mode.odd_lot_connection_alive,
+        bid_levels: mode.bid_levels, ask_levels: mode.ask_levels,
+        board_trade_price: 40.0, board_trade_source_time: boardTradeIso, board_trade_age_ms: boardAgeSec * 1000,
+        session_epoch: 17,
+      }
+      f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const body = init?.body ? JSON.parse(String(init.body)) : {}
+        if (url.endsWith('/orderbooks') && body.lot_type === 'odd_lot') {
+          return Response.json({
+            detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '6199': oddError }, lot_type: 'odd_lot' },
+          }, { status: 503 })
+        }
+        if (url.endsWith('/orderbooks') && body.lot_type === 'board_lot') {
+          return Response.json({
+            status: 'ok', count: 1, error_count: 0, errors: {}, lot_type: 'board_lot',
+            data: {
+              '2330': {
+                status: 'ok', symbol: '2330', lot_type: 'board_lot',
+                price: 100.0, last: 100.0, bid_prices: [99.5, 99.0], ask_prices: [100.0, 100.5],
+                bid_volumes: [50, 50], ask_volumes: [50, 50],
+                source_time: recvIso, received_at: recvIso, confirmed_at: recvIso,
+                confirmation_mode: 'symbol_event', session_epoch: 17,
+                quote_age_ms: 50, source_age_ms: 50, stream_heartbeat_age_ms: 50,
+              },
+            },
+          })
+        }
+        if (url.endsWith('/quotes') || url.endsWith('/snapshots')) {
+          // Real proxy behavior in 1.5s-10s gap: /quotes & /snapshots return EMPTY for 6199!
+          return Response.json({
+            status: 'empty', count: 0, error_count: 1, data: {},
+            errors: { '6199': { status: 'stale_tick', quote_age_ms: boardAgeSec * 1000, max_quote_age_ms: 1500, session_epoch: 17 } },
+          })
+        }
+        return new Response('not seeded', { status: 404 })
+      }
+
+      // 2 positions in account so P9 / NAV requires BOTH to be quoted!
+      f.sqls.paper.exec(
+        "INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) VALUES"
+        + "(1,'6199','odd holding',244,44.1,44.1,'2026-12-21',42.0),"
+        + "(1,'2330','board holding',1000,100.0,100.0,'2026-12-21',90.0)",
+      )
+      const risk: any = { halt: false, forceLiquidate: false, maxPositionPct: 0.25, buyConfThreshold: 0.6, sellConfThreshold: 0.65, targetExposurePct: 0.8 }
+      try {
+        // Execution-only path MUST still return empty Map on 503 (never executable!).
+        const execBooks = (await withPaperExecutionScope(f.ports, () => batchGetExecutionOrderbooks(['6199'], {
+          SHIOAJI_PROXY_URL: 'https://fixture.invalid', marketDataLotType: 'odd_lot',
+        }))).result
+        assert.equal(execBooks.size, 0, `${mode.name}@${boardAgeSec}s: execution orderbook must remain empty on 503`)
+
+        // Read-only evaluation in pollIntradayStopLoss MUST evaluate stop-loss + compute & write P9/NAV, with 0 fills!
+        const result = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))).result
+        assert.equal(result.status, 'ok', `${mode.name}@${boardAgeSec}s: both positions must be quoted`)
+        assert.equal(result.quoted, 2)
+        assert.deepEqual(result.missing_symbols, [])
+
+        const sells = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='6199' AND side='sell'").all() as any[]
+        assert.equal(sells.length, 0, `${mode.name}@${boardAgeSec}s: MUST NOT fill against blocked 503 odd-lot book`)
+
+        const events = f.sqls.paper.prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='6199'").all() as any[]
+        assert.ok(
+          events.some((e) => e.status === 'pending' && e.reason === 'tw_equity_odd_lot_book_required' && String(e.detail_json).includes('停損')),
+          `${mode.name}@${boardAgeSec}s: MUST record pending stop-loss waiting for odd-lot book; got ${JSON.stringify(events)}`,
+        )
+        assert.ok(
+          !events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+          `${mode.name}@${boardAgeSec}s: MUST NOT silently fail as holding_authoritative_market_data_unavailable`,
+        )
+
+        // P9 / NAV MUST be computed using 40.0 for 6199 (cash 1_000_000 + 244*40 + 1000*100 = 1_109_760) and written!
+        const p9Row = f.sqls.paper.prepare('SELECT trade_date, last_nav, peak_nav FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date=?').get(day) as any
+        assert.ok(p9Row, `${mode.name}@${boardAgeSec}s: P9 row MUST be written to paper_intraday_nav_risk_v1`)
+        assert.equal(p9Row.last_nav, 1_000_000 + 244 * 40 + 1000 * 100, `${mode.name}@${boardAgeSec}s: P9 NAV must include 6199 @ 40.0`)
+        assert.ok(f.kvs.get(`risk:p9:1:${day}`), `${mode.name}@${boardAgeSec}s: P9 KV mirror must be written`)
+      } finally {
+        f.close()
+      }
+    }
+  }
+})
+
+test('#816 F1 single /orderbook/{symbol} 503 fallback preserves read-only board_trade_price for batchGetIntradayOHLC', async () => {
+  const f = l4NativeFixture()
+  const nowMs = Date.parse('2026-12-24T10:30:00.000+08:00')
+  f.ports.nowMs = nowMs
+  const boardTradeIso = new Date(nowMs - 8_000).toISOString()
+  f.ports.fetchFrozen = async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.endsWith('/orderbooks')) return new Response('Not Found', { status: 404 })
+    if (url.includes('/orderbook/6199')) {
+      return Response.json({
+        detail: {
+          status: 'stale_depth', symbol: '6199', lot_type: 'odd_lot',
+          confirmation_mode: 'odd_lot_book_max_age_exceeded',
+          board_trade_price: 40.0, board_trade_source_time: boardTradeIso, board_trade_age_ms: 8_000,
+        },
+      }, { status: 503 })
+    }
+    if (url.endsWith('/quotes') || url.endsWith('/snapshots')) {
+      return Response.json({ status: 'empty', count: 0, error_count: 1, data: {}, errors: { '6199': { status: 'stale_tick' } } })
+    }
+    return new Response('not found', { status: 404 })
+  }
+  try {
+    const quotes = (await withPaperExecutionScope(f.ports, () => batchGetIntradayOHLC(['6199'], {
+      SHIOAJI_PROXY_URL: 'https://fixture.invalid', requireBrokerQuote: true, marketDataLotType: 'odd_lot',
+    }))).result
+    const q = quotes.get('6199')
+    assert.ok(q, 'single /orderbook 503 with board_trade_price must yield read-only reference quote')
+    assert.equal(q.last, 40.0)
+    assert.equal(q.bookUsable, false)
+    assert.equal(q.bid, undefined)
+    assert.equal(q.ask, undefined)
+    assert.equal(q.boardTradeSourceTime, boardTradeIso)
+  } finally {
+    f.close()
+  }
+})
+
+test('#816 mutation gap #5: final buy execution path in paperEntryTasks.ts forwards KV odd-lot thresholds', async () => {
+  const f = l4NativeFixture()
+  const day = '2026-10-16'
+  const at = (clock: string) => Date.parse(`${day}T${clock.length === 5 ? clock + ':00' : clock}+08:00`)
+  const id = 'e'.repeat(64)
+  f.env.PAPER_INTRADAY_ENTRY_OWNER = 'or15_vwap_v1'
+  f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  const signalDate = '2026-10-15'
+  f.kvs.set('ml:adaptive_params', JSON.stringify({
+    ...DEFAULT_ADAPTIVE_PARAMS, recent_accuracy_30d: 0.6,
+    computed_at: `${signalDate}T14:40:00+08:00`,
+    provenance: { ...DEFAULT_ADAPTIVE_PARAMS.provenance, source: 'ml-controller', fallback: false },
+  }))
+  f.sqls.core.prepare("INSERT INTO market_risk(date,twii_close,risk_score,risk_level) VALUES(?,30000,10,'green'),(?,30000,10,'green')").run(signalDate, '2026-10-14')
+  f.sqls.market.prepare('INSERT INTO market_breadth(date,advance_ratio,bull_alignment_pct) VALUES(?,0.6,60)').run(signalDate)
+  f.sqls.market.prepare("INSERT INTO market_regime_factor_packets(date,schema_version,score,level,factor_json,contribution_json,source_json,freshness_json,missing_reason_json,lineage_json,generated_at) VALUES(?,'market-regime-factor-packet-v1',10,'green','[]','{}','{}','{}','{}','{}',?)")
+    .run(signalDate, `${signalDate}T14:00:00Z`)
+  f.kvs.set('market_regime_state', JSON.stringify(buildMarketRegimeState({ label: 'bull_market', runDate: signalDate, computedAt: `${signalDate}T14:00:00Z` })))
+  f.seedRiskQuality(signalDate)
+  const l3 = { artifact_id: 'l3-fixture', cohort_id: 'cohort-fixture', payload_checksum: 'a'.repeat(64), base_artifact_set_checksum: 'b'.repeat(64) }
+  f.sqls.learning.exec('CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1(singleton_id INTEGER PRIMARY KEY,artifact_id TEXT,cohort_id TEXT,payload_checksum TEXT,base_artifact_set_checksum TEXT)')
+  f.sqls.learning.prepare('INSERT OR REPLACE INTO active8_ensemble_pointer_v1(singleton_id,artifact_id,cohort_id,payload_checksum,base_artifact_set_checksum) VALUES(1,?,?,?,?)')
+    .run(l3.artifact_id, l3.cohort_id, l3.payload_checksum, l3.base_artifact_set_checksum)
+  const modelChecksum = 'c'.repeat(64)
+  const receipt = {
+    schema_version: 'l4-paper-acceptance-v1',
+    feature_schema: L4_FEATURE_SCHEMA,
+    model_checksum: modelChecksum,
+    checks: Object.fromEntries(L4_ACCEPTANCE_CHECKS.map((key) => [key, true])),
+    acceptance_mode: 'paper_experiment',
+    efficacy_status: 'unproven',
+    experiment_authorization: { approved: true, scope: 'paper', model_checksum: modelChecksum, source_reference: 'synthetic-test-only' },
+  }
+  useV2PrivatePolicy(f.cfg, {
+    schema_version: 'l4-distribution-v1',
+    feature_schema: L4_FEATURE_SCHEMA,
+    model_checksum: modelChecksum,
+    l3_identity: l3,
+    release: {
+      scope: 'paper',
+      decision: 'PASS',
+      model_checksum: modelChecksum,
+      acceptance_mode: 'paper_experiment',
+      efficacy_status: 'unproven',
+      validation_receipt: receipt,
+      validation_receipt_checksum: 'f'.repeat(64),
+    },
+  })
+  ;(f.cfg as any).l4Distribution.scope = 'paper'
+  f.cfg.position.executionQuoteMaxAgeMs = {
+    book: 1500, l5Board: 3000, l5OddLot: 180_000, signal: 90_000,
+    oddLotConnectionAlive: 20_000, oddLotStaleBoardPriceMaxTicks: 3,
+  }
+  f.kvs.set('trading:config', JSON.stringify(f.cfg))
+  f.sqls.paper.exec(readFileSync(new URL('../../domain-migrations/paper/0007_daily_plan_reviews.sql', import.meta.url), 'utf8'))
+  f.sqls.ops.prepare(
+    "INSERT OR IGNORE INTO pipeline_stage_runs(business_date,stage,canonical_run_id,status) VALUES(?,'pipeline_execution',?,'success'),(?,'pipeline_execution',?,'success')",
+  ).run('2026-10-15', 'fixture-2026-10-15', day, 'fixture-' + day)
+
+  const oddLotOrderbookBodies: Array<Record<string, unknown>> = []
+  f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const body = init?.body ? JSON.parse(String(init.body)) : {}
+    const odd = url.includes('lot_type=odd_lot') || body.lot_type === 'odd_lot'
+    if (url.endsWith('/orderbooks') && odd) oddLotOrderbookBodies.push(body)
+    if (url.includes('/orderbook/watchlist')) return Response.json({ status: 'ok', count: 1, symbols: ['2327'], lot_type: odd ? 'odd_lot' : 'board_lot' })
+    const nowIso = new Date(f.ports.nowMs).toISOString()
+    const recvIso = new Date(f.ports.nowMs - 50).toISOString()
+    const srcIso = new Date(f.ports.nowMs - 50_000).toISOString()
+    const book = {
+      symbol: '2327', status: 'ok',
+      confirmation_mode: 'quote_session_static_book', session_epoch: 7,
+      source_time: odd ? srcIso : recvIso, received_at: recvIso, confirmed_at: recvIso,
+      quote_age_ms: 50, source_age_ms: odd ? 50_000 : 50,
+      stream_heartbeat_age_ms: 100, odd_lot_connection_alive: true,
+      lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+      last: 100.5, price: 100.5, open: 100, high: 101.0, low: 99.5, reference_price: 100, total_volume: 10000,
+      bid: 100.0, ask: 100.5,
+      bid_prices: [100.0, 99.5, 99.0, 98.5, 98.0], ask_prices: [100.5, 101.0, 101.5, 102.0, 102.5],
+      bid_volumes: [5000, 5000, 5000, 5000, 5000], ask_volumes: [5000, 5000, 5000, 5000, 5000],
+    }
+    if (url.endsWith('/orderbooks') || url.endsWith('/snapshots') || url.endsWith('/quotes')) {
+      return Response.json({ data: { '2327': book } })
+    }
+    if (url.includes('/orderbook/') || url.includes('/snapshot/')) return Response.json({ data: book })
+    if (url.includes('/kbars')) {
+      const px = url.includes('/0050') ? 100 : 100
+      const open = at('09:00')
+      const rows = Array.from({ length: 30 }, (_, i) => {
+        const c = px === 100 && !url.includes('/0050') ? (i >= 28 ? 100.5 : i >= 15 ? 99.5 : 100) : 100
+        return { ts: new Date(open + i * 60_000).toISOString(), open: c, high: c, low: i < 15 ? 92.0 : c, close: c, volume: 100 }
+      })
+      return Response.json({
+        status: 'ok', source: 'streaming_tick_accumulator', completed_only: true,
+        subscribed_at: new Date(at('08:55')).toISOString(),
+        data: rows,
+      })
+    }
+    if (url.includes('twse.com.tw')) return Response.json({ stat: 'OK', fields: ['證券代號', '證券名稱', '公布日期', '處置起迄時間', '日期', '暫停交易日期', '恢復交易日期', '恢復交易時間'], data: [] })
+    if (url.includes('tpex.org.tw') || url.includes('/tpex/openapi/')) return Response.json([])
+    if (url.includes('trend')) return Response.json({ slope_5min: 0.002 })
+    return new Response('not seeded', { status: 404 })
+  }
+
+  // Seed market history for 2327 and 0050 so correlation & volume validation pass.
+  const insertPrice = f.sqls.market.prepare(
+    'INSERT OR IGNORE INTO stock_prices(stock_id,date,open,high,low,close,volume) VALUES(?,?,?,?,?,?,?)',
+  )
+  for (let i = 0; i < 60; i++) {
+    const d = new Date(Date.UTC(2026, 7, 17 + i)).toISOString().slice(0, 10)
+    insertPrice.run(1, d, 100, 130, 90, 100, 500_000)
+    insertPrice.run(2, d, 100, 101, 99, i === 59 ? 100 : 98, 500_000)
+  }
+  f.sqls.core.exec("INSERT OR IGNORE INTO stocks(id,symbol,name,market) VALUES(1,'2327','Yageo','TWSE'),(2,'0050','Taiwan50','TWSE')")
+  const l4Plan: any = {
+    schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution', execution_scope: 'paper', account_id: 1,
+    signal_date: '2026-10-15', plan_id: id, parent_plan_id: null, policy_identity: 'b'.repeat(64), model_checksum: modelChecksum,
+    l3_identity: l3,
+    nav_at_decision: 1e6, account_anchor: { order_watermark: 0, cash: 1e6, positions: [], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+    weights: { '2327': 0.04 }, targets: { '2327': { weight: 0.04, current_weight: 0, locked: false, expected_return_gross: 0.03 } },
+    constraints: { exposure_cap: 0.45, name_cap: 0.125, min_weight: 0.03, max_positions: 5 },
+    proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+    opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+  }
+  f.sqls.paper.prepare('INSERT INTO l4_portfolio_plans_v1(plan_id,account_id,signal_date,policy_identity,allocation_snapshot_id,payload_json,activated) VALUES(?,1,?,?,?,?,1)')
+    .run(id, l4Plan.signal_date, l4Plan.policy_identity, 'f'.repeat(64), JSON.stringify(l4Plan))
+  f.sqls.paper.prepare('UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1').run(id)
+  await withPaperExecutionScope(f.ports, () => replacePendingBuyState(f.env, {
+    tradeDate: day, sourceRecoDate: '2026-10-15', status: 'ready',
+    pendingBuys: [{
+      symbol: '2327', name: 'Yageo', signal: 'STRONG_BUY', confidence: 0.9, ml_entry_price: 100,
+      ml_stop_loss: 92, ml_target1: 120, ml_target2: 135, reason: 'fixture',
+      watch_points: ['l4_plan:' + id], debate_verdict: 'BUY', risk_pct: 0.02, kelly_pct: 0.1,
+    }],
+  }))
+
+  f.ports.nowMs = at('09:30')
+  try {
+    await withPaperExecutionScope(f.ports, () => runIntradayCheck(f.env))
+    const buys = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='2327' AND side='buy'").all() as any[]
+    const evs = f.sqls.paper.prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='2327'").all() as any[]
+    assert.equal(buys.length, 1, `expected odd-lot buy order to fill via final execution path; bodies=${JSON.stringify(oddLotOrderbookBodies)} events=${JSON.stringify(evs)}`)
+    assert.ok(buys[0].shares > 0 && buys[0].shares < 1000, `expected odd-lot share count <1000, got ${buys[0].shares}`)
+    assert.ok(
+      oddLotOrderbookBodies.length >= 2,
+      `expected both odd-lot L5 check and final buy execution /orderbooks calls; got ${oddLotOrderbookBodies.length}`,
+    )
+    const finalExecutionBody = oddLotOrderbookBodies[oddLotOrderbookBodies.length - 1]
+    assert.equal(finalExecutionBody.odd_lot_book_max_age_ms, 180_000, 'final buy execution must forward KV l5OddLot')
+    assert.equal(finalExecutionBody.odd_lot_connection_alive_max_age_ms, 20_000, 'final buy execution must forward KV oddLotConnectionAlive')
+    assert.equal(finalExecutionBody.odd_lot_stale_board_price_max_ticks, 3, 'final buy execution must forward KV oddLotStaleBoardPriceMaxTicks')
+  } finally {
+    f.close()
   }
 })
 

@@ -84,6 +84,7 @@ export interface ExecutionBookObservation {
   streamHeartbeatAgeMs?: number | null
   oddLotConnectionAlive?: boolean | null
   boardTradePrice?: number | null
+  boardTradeSourceTime?: string | null
   confirmationMode?: string | null
   timingReceipt?: ExecutionBookTimingReceipt
 }
@@ -242,9 +243,23 @@ function normalizedAge(
     const obsBid1 = positive(observation.bid) ?? positive(observation.bidPrices?.[0])
     const obsAsk1 = positive(observation.ask) ?? positive(observation.askPrices?.[0])
     const obsBoardTradePrice = positive(observation.boardTradePrice)
-    const staleOddLotDeviatesFromBoard = (ageMs: number): boolean => (
+    const obsBoardTradeTimeRaw = observation.boardTradeSourceTime
+    const obsBoardTradeTimeMs = obsBoardTradeTimeRaw != null ? Date.parse(obsBoardTradeTimeRaw) : null
+    const boardTradeEligibleForDeviation = (evalNowMs: number): boolean => {
+      if (obsBoardTradePrice == null) return false
+      if (obsBoardTradeTimeRaw == null) return true
+      if (obsBoardTradeTimeMs == null || !Number.isFinite(obsBoardTradeTimeMs)) return false
+      const boardAgeMs = evalNowMs - obsBoardTradeTimeMs
+      if (boardAgeMs < -5_000) return false
+      if (twDateAt(obsBoardTradeTimeMs) !== twDateAt(sourceTime)) return false
+      // board#816 SPEC Supplement #4: apply deviation check when board-lot trade is within 10s
+      // OR strictly newer than the odd-lot book (same TW trading day).
+      return boardAgeMs <= ODD_LOT_SHORT_SOURCE_AGE_MS || obsBoardTradeTimeMs > sourceTime
+    }
+    const staleOddLotDeviatesFromBoard = (ageMs: number, evalNowMs: number): boolean => (
       isOddLot
       && ageMs > ODD_LOT_SHORT_SOURCE_AGE_MS
+      && boardTradeEligibleForDeviation(evalNowMs)
       && obsBoardTradePrice != null
       && obsBid1 != null
       && obsAsk1 != null
@@ -259,8 +274,8 @@ function normalizedAge(
       if (isOddLot) {
         // board#816 Rules ③ & ④: single-symbol odd-lot book age is bounded by KV l5OddLot in BOTH modes.
         if (timing.sourceAgeMs > maxSourceAge) return null
-        // board#816 SPEC Supplement #2: block stale (>10s) odd-lot book when fresh board-lot trade deviates > X ticks.
-        if (staleOddLotDeviatesFromBoard(timing.sourceAgeMs)) return null
+        // board#816 SPEC Supplements #2 & #4: block stale (>10s) odd-lot book when eligible board-lot trade deviates > X ticks.
+        if (staleOddLotDeviatesFromBoard(timing.sourceAgeMs, nowMs)) return null
         // board#816 Rule ②: aged odd-lot books (> short threshold) and all static books require live stream connection.
         const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
           || timing.sourceAgeMs > ODD_LOT_SHORT_SOURCE_AGE_MS
@@ -284,7 +299,7 @@ function normalizedAge(
         || confirmedAt < sourceTime) return null
     if (isOddLot) {
       if (sourceAge > maxSourceAge) return null
-      if (staleOddLotDeviatesFromBoard(sourceAge)) return null
+      if (staleOddLotDeviatesFromBoard(sourceAge, nowMs)) return null
       const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
         || sourceAge > ODD_LOT_SHORT_SOURCE_AGE_MS
       if (requireConnectionAlive

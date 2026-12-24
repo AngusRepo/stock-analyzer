@@ -1,6 +1,6 @@
 import { paperExecutionFetch, paperExecutionNow } from './paperExecutionScope'
 import { isValidTwTickPrice } from './twMarketRules'
-import { nonNegativeAge, type ExecutionBookTimingReceipt } from './executionBookTiming'
+import { nonNegativeAge, twDateAt, type ExecutionBookTimingReceipt } from './executionBookTiming'
 
 export interface IntradayOHLC {
   last: number
@@ -21,6 +21,10 @@ export interface IntradayOHLC {
   streamHeartbeatAgeMs?: number
   oddLotConnectionAlive?: boolean
   boardTradePrice?: number
+  boardTradeSourceTime?: string
+  boardTradeAgeMs?: number
+  /** False when synthesized from an odd-lot 503 board_trade_price (read-only for stop-loss/TP/P9/NAV; never executable). */
+  bookUsable?: boolean
   totalVolume?: number
   quoteTime?: string
   lastTradeTime?: string
@@ -92,6 +96,8 @@ function compactOrderbookDiagnostic(symbol: string, payload: any, fallbackStatus
     detail?.stream_heartbeat_age_ms != null ? `stream_heartbeat_age=${detail.stream_heartbeat_age_ms}` : null,
     detail?.odd_lot_connection_alive != null ? `odd_lot_connection_alive=${Boolean(detail.odd_lot_connection_alive)}` : null,
     detail?.odd_lot_book_max_age_ms != null ? `odd_lot_book_max_age=${detail.odd_lot_book_max_age_ms}` : null,
+    detail?.board_trade_price != null ? `board_trade_price=${detail.board_trade_price}` : null,
+    detail?.board_trade_age_ms != null ? `board_trade_age=${detail.board_trade_age_ms}` : null,
     detail?.max_quote_age_ms != null ? `max=${detail.max_quote_age_ms}` : null,
     detail?.refresh_wait_seconds != null ? `wait=${detail.refresh_wait_seconds}s` : null,
     detail?.source_time ? `source_time=${String(detail.source_time)}` : null,
@@ -370,6 +376,9 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
     ? payload.odd_lot_connection_alive : undefined
   const rawBoardTradePrice = Number(payload?.board_trade_price)
   const boardTradePrice = Number.isFinite(rawBoardTradePrice) && rawBoardTradePrice > 0 ? rawBoardTradePrice : undefined
+  const boardTradeSourceTime = typeof payload?.board_trade_source_time === 'string' && payload.board_trade_source_time.trim()
+    ? payload.board_trade_source_time.trim() : undefined
+  const boardTradeAgeMs = nonNegativeAge(payload?.board_trade_age_ms)
   return {
     last, referencePrice, bid, ask, bidVolume, askVolume,
     bidPrices: bidPrices.length > 0 ? bidPrices : bid == null ? [] : [bid],
@@ -378,7 +387,44 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
     askVolumes: askVolumes.length > 0 ? askVolumes : askVolume == null ? [] : [askVolume],
     volumeUnit: lotType === 'board_lot' ? 'lots' : 'shares',
     quoteTime, lastTradeTime, confirmationTime, confirmationMode, quoteAgeMs, sourceAgeMs, timingReceipt,
-    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs, oddLotConnectionAlive, boardTradePrice,
+    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs, oddLotConnectionAlive,
+    boardTradePrice, boardTradeSourceTime, boardTradeAgeMs, bookUsable: true,
+  }
+}
+
+/**
+ * board#816 SPEC Supplement #3: when an odd-lot orderbook returns 503 (e.g., stale book deviates
+ * from board price, >600s cap, connection dead, one-sided book) AND carries a same-TW-day
+ * board_trade_price + board_trade_source_time, preserve it as a read-only reference quote for
+ * stop-loss / TP / P9 / NAV evaluation only. Bid/ask are intentionally omitted and bookUsable is
+ * false so execution paths can never fill against the blocked book.
+ */
+function extractOddLotReadOnlyReferenceQuote(payload: any, lotType: string): IntradayOHLC | null {
+  if (lotType !== 'odd_lot') return null
+  const detail = payload?.detail ?? payload?.data ?? payload ?? {}
+  const status = String(detail?.status ?? payload?.status ?? '').trim().toLowerCase()
+  if (status === 'simtrade_only' || status === 'simtrade_active') return null
+  const boardTradePrice = finiteTwTickPrice(detail?.board_trade_price)
+  if (boardTradePrice == null) return null
+  const boardTradeSourceTime = typeof detail?.board_trade_source_time === 'string' && detail.board_trade_source_time.trim()
+    ? detail.board_trade_source_time.trim()
+    : undefined
+  if (!boardTradeSourceTime) return null
+  const parsedMs = Date.parse(boardTradeSourceTime)
+  const nowMs = paperExecutionNow()
+  if (!Number.isFinite(parsedMs) || parsedMs > nowMs + 5_000) return null
+  if (twDateAt(parsedMs) !== twDateAt(nowMs)) return null
+  const boardTradeAgeMs = nonNegativeAge(detail?.board_trade_age_ms) ?? Math.max(0, Math.round(nowMs - parsedMs))
+  return {
+    last: boardTradePrice,
+    source: 'shioaji',
+    lotType: 'odd_lot',
+    boardTradePrice,
+    boardTradeSourceTime,
+    boardTradeAgeMs,
+    quoteTime: boardTradeSourceTime,
+    lastTradeTime: boardTradeSourceTime,
+    bookUsable: false,
   }
 }
 
@@ -486,6 +532,7 @@ export async function batchGetIntradayMonitoringOHLC(
 async function fetchSingleOrderbookQuotes(
   symbols: string[],
   env?: IntradayEnv,
+  readOnlyFallbacks?: Map<string, IntradayOHLC>,
 ): Promise<Map<string, IntradayOHLC>> {
   const map = new Map<string, IntradayOHLC>()
   const proxyUrl = env?.SHIOAJI_PROXY_URL
@@ -505,7 +552,27 @@ async function fetchSingleOrderbookQuotes(
       signal: AbortSignal.timeout(3000),
     })
     if (!res.ok) {
-      const diagnostic = await readOrderbookDiagnostic(symbol, res, lotType)
+      let diagnostic: string
+      const lot = lotType ? `;lot_type=${lotType}` : ''
+      try {
+        const text = await res.text()
+        if (!text) {
+          diagnostic = `${symbol}:http_${res.status}${lot}`
+        } else {
+          try {
+            const parsed = JSON.parse(text)
+            diagnostic = compactOrderbookDiagnostic(symbol, parsed, `http_${res.status}`, lotType)
+            if (readOnlyFallbacks) {
+              const ref = extractOddLotReadOnlyReferenceQuote(parsed, lotType)
+              if (ref) readOnlyFallbacks.set(symbol, ref)
+            }
+          } catch {
+            diagnostic = `${symbol}:http_${res.status}${lot};body=${text.slice(0, 120).replace(/[\s;]+/g, '_')}`
+          }
+        }
+      } catch {
+        diagnostic = `${symbol}:http_${res.status}${lot};body_unavailable`
+      }
       env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
       return
@@ -517,6 +584,10 @@ async function fetchSingleOrderbookQuotes(
       const diagnostic = compactOrderbookDiagnostic(symbol, payload, undefined, lotType)
       env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
+      if (readOnlyFallbacks) {
+        const ref = extractOddLotReadOnlyReferenceQuote(payload, lotType)
+        if (ref) readOnlyFallbacks.set(symbol, ref)
+      }
       return
     }
     map.set(symbol, normalized)
@@ -530,6 +601,7 @@ async function fetchSingleOrderbookQuotes(
 async function fetchFreshOrderbookQuotes(
   symbols: string[],
   env?: IntradayEnv,
+  readOnlyFallbacks?: Map<string, IntradayOHLC>,
 ): Promise<Map<string, IntradayOHLC>> {
   const map = new Map<string, IntradayOHLC>()
   const proxyUrl = env?.SHIOAJI_PROXY_URL
@@ -557,7 +629,13 @@ async function fetchFreshOrderbookQuotes(
       for (const [symbol, payload] of Object.entries(data)) {
         const normalized = normalizeShioajiOrderbook(payload, { requestStartedAtMs, responseReceivedAtMs })
         if (normalized) map.set(symbol, normalized)
-        else env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, payload, 'invalid_book', lotType))
+        else {
+          env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, payload, 'invalid_book', lotType))
+          if (readOnlyFallbacks) {
+            const ref = extractOddLotReadOnlyReferenceQuote(payload, lotType)
+            if (ref) readOnlyFallbacks.set(symbol, ref)
+          }
+        }
       }
       const errors = json?.errors && typeof json.errors === 'object' ? Object.entries(json.errors) : []
       for (const [symbol, error] of errors.slice(0, 8)) {
@@ -566,6 +644,12 @@ async function fetchFreshOrderbookQuotes(
         console.warn(`[Price] orderbook unavailable: ${diagnostic}`)
       }
       for (const [symbol, error] of errors.slice(8)) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
+      if (readOnlyFallbacks) {
+        for (const [symbol, error] of errors) {
+          const ref = extractOddLotReadOnlyReferenceQuote(error, lotType)
+          if (ref) readOnlyFallbacks.set(symbol, ref)
+        }
+      }
       if (errors.length > 8) console.warn(`[Price] orderbook unavailable: ${errors.length - 8} additional symbols omitted`)
       return map
     }
@@ -576,7 +660,13 @@ async function fetchFreshOrderbookQuotes(
       const detail = payload?.detail ?? payload
       const hasStructuredErrors = detail?.errors != null && typeof detail.errors === 'object' && !Array.isArray(detail.errors)
       const errors = hasStructuredErrors ? Object.entries(detail.errors) : []
-      for (const [symbol, error] of errors) env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
+      for (const [symbol, error] of errors) {
+        env?.onOrderbookDiagnostic?.(symbol, compactOrderbookDiagnostic(symbol, error, undefined, lotType))
+        if (readOnlyFallbacks) {
+          const ref = extractOddLotReadOnlyReferenceQuote(error, lotType)
+          if (ref) readOnlyFallbacks.set(symbol, ref)
+        }
+      }
       const diagnostic = compactOrderbookDiagnostic('batch', detail, `http_${res.status}`, lotType)
       if (errors.length === 0) for (const symbol of symbols) env?.onOrderbookDiagnostic?.(symbol, diagnostic)
       console.warn(`[Price] batch orderbook unavailable: ${diagnostic}`)
@@ -584,7 +674,7 @@ async function fetchFreshOrderbookQuotes(
         const erroredSymbols = new Set(errors.map(([symbol]) => symbol))
         const fallbackSymbols = symbols.filter((symbol) => !erroredSymbols.has(symbol))
         if (fallbackSymbols.length === 0) return map
-        return fetchSingleOrderbookQuotes(fallbackSymbols, env)
+        return fetchSingleOrderbookQuotes(fallbackSymbols, env, readOnlyFallbacks)
       }
     }
   } catch (e) {
@@ -592,7 +682,7 @@ async function fetchFreshOrderbookQuotes(
     console.warn(`[Price] batch orderbook failed, fallback single orderbook: ${e}`)
   }
 
-  return fetchSingleOrderbookQuotes(symbols, env)
+  return fetchSingleOrderbookQuotes(symbols, env, readOnlyFallbacks)
 }
 
 /**
@@ -976,7 +1066,8 @@ export async function batchGetIntradayOHLC(
   }
 
   if (env?.requireBrokerQuote) {
-    const orderbookMap = await fetchFreshOrderbookQuotes(symbols, env)
+    const readOnlyFallbacks = new Map<string, IntradayOHLC>()
+    const orderbookMap = await fetchFreshOrderbookQuotes(symbols, env, readOnlyFallbacks)
     const missingSymbols = symbols.filter((symbol) => !orderbookMap.has(symbol))
     if (missingSymbols.length > 0) {
       const monitoringMap = await fetchShioajiMonitoringQuotes(missingSymbols, env)
@@ -984,6 +1075,20 @@ export async function batchGetIntradayOHLC(
       if (monitoringMap.size > 0) {
         console.warn(
           `[Price] broker quote degraded: ${monitoringMap.size}/${symbols.length} symbols using Shioaji monitoring snapshots without executable book`,
+        )
+      }
+      const stillMissing = missingSymbols.filter((symbol) => !orderbookMap.has(symbol))
+      let oddLotReadOnlyCount = 0
+      for (const symbol of stillMissing) {
+        const refQuote = readOnlyFallbacks.get(symbol)
+        if (refQuote) {
+          orderbookMap.set(symbol, refQuote)
+          oddLotReadOnlyCount += 1
+        }
+      }
+      if (oddLotReadOnlyCount > 0) {
+        console.warn(
+          `[Price] broker quote degraded: ${oddLotReadOnlyCount}/${symbols.length} odd-lot symbols using 503 board_trade_price read-only reference without executable book`,
         )
       }
     }

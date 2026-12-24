@@ -314,33 +314,68 @@ def _odd_lot_book_board_deviation_ticks(board_price: float, bid1: float, ask1: f
     return _tw_price_tick_distance(ask1, board_price)
 
 
+def _same_session_trade_tick(
+    store: dict[str, dict],
+    symbol: str,
+) -> tuple[float | None, datetime | None, int | None]:
+    """Return latest valid same-session, same-TW-day trade tick (price, source_time, age_ms)."""
+    now = get_tw_now()
+    tick = store.get(symbol) or {}
+    if tick.get("session_epoch") != _session_epoch:
+        return None, None, None
+    tick_source = parse_quote_time(tick.get("timestamp"))
+    received_age = tick_age_ms(tick)
+    if (
+        received_age is None
+        or tick_source is None
+        or tick_source.date() != now.date()
+    ):
+        return None, None, None
+    source_age_ms = (now - tick_source).total_seconds() * 1000
+    if source_age_ms < 0:
+        return None, None, None
+    try:
+        price = float(tick.get("price"))
+    except (TypeError, ValueError):
+        return None, None, None
+    if not math.isfinite(price) or price <= 0:
+        return None, None, None
+    return price, tick_source, int(max(received_age, source_age_ms))
+
+
 def _fresh_trade_tick(
     store: dict[str, dict],
     symbol: str,
     max_age_ms: int = 10_000,
 ) -> tuple[float | None, datetime | None]:
     """Return latest valid same-session, same-TW-day trade tick price/source within max_age_ms."""
-    now = get_tw_now()
-    tick = store.get(symbol) or {}
-    if tick.get("session_epoch") != _session_epoch:
-        return None, None
-    tick_source = parse_quote_time(tick.get("timestamp"))
-    tick_age = tick_age_ms(tick)
-    if (
-        tick_age is None
-        or tick_age > max_age_ms
-        or tick_source is None
-        or tick_source.date() != now.date()
-        or not (0 <= (now - tick_source).total_seconds() * 1000 <= max_age_ms)
-    ):
-        return None, None
-    try:
-        price = float(tick.get("price"))
-    except (TypeError, ValueError):
-        return None, None
-    if not math.isfinite(price) or price <= 0:
+    price, tick_source, age_ms = _same_session_trade_tick(store, symbol)
+    if price is None or tick_source is None or age_ms is None or age_ms > max_age_ms:
         return None, None
     return price, tick_source
+
+
+def _eligible_odd_lot_board_trade_tick(
+    symbol: str,
+    book_source_time: datetime | None,
+    *,
+    short_window_ms: int = ODD_LOT_SHORT_SOURCE_AGE_MS,
+) -> tuple[float | None, datetime | None, int | None]:
+    """board#816 SPEC Supplements #1/#2/#4:
+    A same-day, same-session board-lot trade tick applies to odd-lot reference pricing and
+    stale-book deviation checks whenever:
+      1. it is within short_window_ms (10s), OR
+      2. it is strictly newer than the odd-lot book's source timestamp (tick_source > book_source_time).
+    When the odd-lot book is newer than a >10s board-lot trade, return (None, None, None) so the
+    fresher odd-lot book is not overridden by an older trade."""
+    price, tick_source, age_ms = _same_session_trade_tick(last_trade_ticks, symbol)
+    if price is None or tick_source is None or age_ms is None:
+        return None, None, None
+    if age_ms <= short_window_ms:
+        return price, tick_source, age_ms
+    if book_source_time is not None and tick_source > book_source_time:
+        return price, tick_source, age_ms
+    return None, None, None
 
 
 def static_book_max_source_age_ms(lot_type: str = "board_lot", odd_lot_max_age_ms: int | None = None) -> int:
@@ -454,11 +489,12 @@ def orderbook_effective_confirmation(
         return None, "stale_symbol_event" if direct else "unconfirmed"
     if odd_lot and (source_age_ms > max_source_age_ms or direct_age_ms > max_source_age_ms):
         return None, "odd_lot_book_max_age_exceeded"
-    # board#816 SPEC Supplement #2: when an odd-lot book is older than 10s and a fresh board-lot
-    # trade price lies outside [odd_bid1, odd_ask1] by strictly more than X Taiwan stock ticks,
-    # reject execution on the stale book (caller records "waiting for book" + alert).
+    # board#816 SPEC Supplements #2 & #4: when an odd-lot book is older than 10s and an eligible
+    # board-lot trade price (within 10s OR same-day, same-session, newer than the odd-lot book)
+    # lies outside [odd_bid1, odd_ask1] by strictly more than X Taiwan stock ticks, reject execution
+    # on the stale book (caller uses 503 board_trade_price read-only to evaluate stop-loss / P9).
     if odd_lot and source_age_ms > ODD_LOT_SHORT_SOURCE_AGE_MS and bid_prices and ask_prices:
-        board_price, _ = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+        board_price, _, _ = _eligible_odd_lot_board_trade_tick(symbol, source_time)
         if board_price is not None:
             max_ticks = odd_lot_stale_board_price_max_ticks(odd_lot_stale_board_max_ticks)
             if _odd_lot_book_board_deviation_ticks(board_price, float(bid_prices[0]), float(ask_prices[0])) > max_ticks + 1e-9:
@@ -3245,7 +3281,18 @@ def _orderbook_diagnostic(
     conn_alive_limit_ms = odd_lot_connection_alive_max_age_ms(odd_lot_connection_alive_ms)
     odd_book_limit_ms = odd_lot_book_max_age_ms(odd_lot_max_age_ms)
     stale_board_max_ticks = odd_lot_stale_board_price_max_ticks(odd_lot_stale_board_max_ticks)
-    board_tick_price, _ = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+    if lot_type == "odd_lot":
+        # board#816 SPEC Supplement #3: EVERY odd-lot 503 (deviates >X ticks, >600s, connection dead,
+        # one-sided book, waiting callback) carries same-day same-session board_trade_price + timestamp
+        # + age so Worker can still evaluate stop-loss / TP / P9 / NAV read-only without filling.
+        board_tick_price, board_tick_source, board_tick_age_ms = _same_session_trade_tick(last_trade_ticks, symbol)
+    else:
+        board_tick_price, board_tick_source = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+        board_tick_age_ms = (
+            int(max(0, (get_tw_now() - board_tick_source).total_seconds() * 1000))
+            if board_tick_source is not None
+            else None
+        )
     return {
         "status": status,
         "symbol": symbol,
@@ -3265,6 +3312,8 @@ def _orderbook_diagnostic(
         "odd_lot_book_max_age_ms": odd_book_limit_ms,
         "odd_lot_stale_board_price_max_ticks": stale_board_max_ticks,
         "board_trade_price": board_tick_price,
+        "board_trade_source_time": board_tick_source.isoformat() if board_tick_source else None,
+        "board_trade_age_ms": board_tick_age_ms,
         "quote_age_ms": orderbook_age_ms(
             depth,
             symbol,
@@ -3452,11 +3501,12 @@ def _orderbook_payload(
         bid_concentration = (bid_volumes[0] / total_bid_vol) if total_bid_vol > 0 and bid_volumes else 0
         source_time = orderbook_source_time(depth)
         confirmation_time, confirmation_mode = orderbook_effective_confirmation(depth, symbol, lot_type, **diag_kw)
-        # board#816 F1 / SPEC Supplement #1: stop-loss/TP/P9/NAV reference price uses 10s board-lot
-        # trade price FIRST, then 10s odd-lot trade price (for odd-lot), then book midpoint.
+        # board#816 SPEC Supplements #1 & #4: for odd-lot, stop-loss/TP/P9/NAV reference price uses
+        # eligible board-lot trade price FIRST (within 10s OR same-day, same-session, newer than the
+        # odd-lot book), then 10s odd-lot trade price, then book midpoint.
         # Odd-lot tick comparison remains strictly isolated in orderbook_effective_confirmation().
-        board_tick_price, board_tick_source = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
         if lot_type == "odd_lot":
+            board_tick_price, board_tick_source, board_tick_age_ms = _eligible_odd_lot_board_trade_tick(symbol, source_time)
             odd_tick_price, odd_tick_source = _fresh_trade_tick(last_odd_trade_ticks, symbol, max_age_ms=10_000)
             if board_tick_price is not None:
                 last_price = board_tick_price
@@ -3474,6 +3524,12 @@ def _orderbook_payload(
                 tick_source = None
                 reference_price_source = "odd_lot_bidask_mid"
         else:
+            board_tick_price, board_tick_source = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+            board_tick_age_ms = (
+                int(max(0, (get_tw_now() - board_tick_source).total_seconds() * 1000))
+                if board_tick_source is not None
+                else None
+            )
             use_tick_price = board_tick_price is not None
             last_price = board_tick_price if use_tick_price else depth.get("price")
             tick_source = board_tick_source if use_tick_price else None
@@ -3493,6 +3549,8 @@ def _orderbook_payload(
             "price_source": "streaming_tick" if use_tick_price else "streaming_bidask_mid",
             "reference_price_source": reference_price_source,
             "board_trade_price": board_tick_price,
+            "board_trade_source_time": board_tick_source.isoformat() if board_tick_source else None,
+            "board_trade_age_ms": board_tick_age_ms,
             "last_trade_source_time": tick_source.isoformat() if use_tick_price and tick_source else None,
             "bid_prices": bid_prices,
             "bid_volumes": bid_volumes,

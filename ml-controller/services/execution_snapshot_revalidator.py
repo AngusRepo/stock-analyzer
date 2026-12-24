@@ -248,11 +248,29 @@ def revalidate_authoritative_snapshots(
                     or parsed_time.astimezone(TW_TZ).date() != eval_tw_date
                 ):
                     errors.append(f"authoritative_hub_source_time_stale:{current_lot}")
-                # board#816 SPEC Supplement #2 defense-in-depth parity with proxy & Worker:
-                # reject stale (>10s) odd-lot book if fresh board-lot trade deviates > X ticks outside [bid1, ask1].
+                # board#816 SPEC Supplements #2 & #4 defense-in-depth parity with proxy & Worker:
+                # reject stale (>10s) odd-lot book if an eligible board-lot trade (within 10s OR
+                # same-TW-day and strictly newer than the odd-lot book) deviates > X ticks outside [bid1, ask1].
                 board_trade_price = _finite_number(observation.get("board_trade_price"))
+                raw_board_trade_time = observation.get("board_trade_source_time")
+                board_trade_eligible = True
+                if raw_board_trade_time is not None:
+                    board_trade_time = parse_time(raw_board_trade_time)
+                    if board_trade_time is None:
+                        board_trade_eligible = False
+                    else:
+                        board_trade_age_ms = (eval_now - board_trade_time).total_seconds() * 1000
+                        board_trade_eligible = (
+                            board_trade_time.astimezone(TW_TZ).date() == parsed_time.astimezone(TW_TZ).date()
+                            and board_trade_age_ms >= -5_000
+                            and (
+                                board_trade_age_ms <= ODD_LOT_SHORT_SOURCE_AGE_MS
+                                or board_trade_time > parsed_time
+                            )
+                        )
                 if (
                     source_age_ms > ODD_LOT_SHORT_SOURCE_AGE_MS
+                    and board_trade_eligible
                     and board_trade_price is not None
                     and board_trade_price > 0
                     and bid > 0

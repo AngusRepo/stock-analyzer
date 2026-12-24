@@ -570,3 +570,208 @@ def test_s3a_reconnect_clears_stale_odd_lot_trade_ticks(monkeypatch):
     assert proxy.last_odd_trade_ticks == {}
     assert proxy.last_odd_ticks == {}
     assert proxy.odd_tick_subscribed == set()
+
+
+def test_m1_both_fresh_board_and_odd_ticks_picks_board_trade_price(monkeypatch):
+    """CR r2 mutation gap #1: when BOTH board-lot trade and odd-lot trade are fresh (<10s)
+    with different prices, odd-lot payload['price'] MUST pick board-lot trade price first."""
+    proxy = _load_proxy_main()
+    now = datetime(2026, 12, 24, 10, 20, 0, tzinfo=proxy.TW_TZ)
+    _setup_live_proxy(proxy, monkeypatch, now, epoch=16)
+    proxy.odd_bidask_subscribed.add("1216")
+    proxy.last_odd_bidasks["1216"] = _odd_book("1216", now - timedelta(seconds=12), bid1=78.5, ask1=79.0, epoch=16)
+    proxy.last_ticks["0050"] = {
+        "symbol": "0050", "price": 195.0,
+        "timestamp": now.isoformat(), "updated_at": now.isoformat(), "session_epoch": 16,
+    }
+    # Both ticks are 2s old (<10s) with distinct prices: board=79.4 (4 ticks above 79.0 <= 5), odd=78.7 (inside book).
+    proxy.last_trade_ticks["1216"] = {
+        "symbol": "1216", "price": 79.4,
+        "timestamp": (now - timedelta(seconds=2)).isoformat(),
+        "updated_at": (now - timedelta(seconds=2)).isoformat(),
+        "session_epoch": 16,
+    }
+    proxy.last_odd_trade_ticks["1216"] = {
+        "symbol": "1216", "price": 78.7,
+        "timestamp": (now - timedelta(seconds=2)).isoformat(),
+        "updated_at": (now - timedelta(seconds=2)).isoformat(),
+        "session_epoch": 16, "intraday_odd": True, "lot_type": "odd_lot",
+    }
+
+    code, payload = proxy._orderbook_payload("1216", lot_type="odd_lot", refresh=False)
+    assert code == 200
+    assert payload["price"] == 79.4
+    assert payload["reference_price_source"] == "board_lot_tick"
+    assert payload["board_trade_price"] == 79.4
+    assert payload["board_trade_source_time"] == (now - timedelta(seconds=2)).isoformat()
+    assert payload["board_trade_age_ms"] == 2_000
+
+
+def test_f1_all_odd_lot_503_modes_include_board_trade_price_and_timestamp(monkeypatch):
+    """SPEC Supplement #3 (F1): ALL odd-lot 503 responses (deviates >X ticks, >600s, connection dead,
+    one-sided book) MUST include board_trade_price + board_trade_source_time + board_trade_age_ms
+    whenever a same-day, same-session board-lot trade tick exists — even in the 1.5s-10s gap where
+    /quotes and /snapshots return empty."""
+    for board_age_s in (3, 8):
+        proxy = _load_proxy_main()
+        now = datetime(2026, 12, 24, 10, 30, 0, tzinfo=proxy.TW_TZ)
+        _setup_live_proxy(proxy, monkeypatch, now, epoch=17)
+        monkeypatch.setattr(proxy, "orderbook_refresh_wait_seconds", lambda: 0.01)
+        monkeypatch.setattr(proxy, "recover_orderbook_symbol_async", lambda *_a, **_kw: None)
+        proxy.odd_bidask_subscribed.add("6199")
+
+        tick_ts = now - timedelta(seconds=board_age_s)
+        proxy.last_trade_ticks["6199"] = {
+            "symbol": "6199", "price": 40.0,
+            "timestamp": tick_ts.isoformat(),
+            "updated_at": tick_ts.isoformat(),
+            "session_epoch": 17,
+        }
+        # Confirm real /quotes & /snapshots return empty in the 1.5s-10s gap.
+        quotes_res = proxy.batch_quotes(proxy.BatchRequest(symbols=["6199"]))
+        snaps_res = proxy.batch_snapshots(proxy.BatchRequest(symbols=["6199"]))
+        assert quotes_res["data"] == {}
+        assert snaps_res["data"] == {}
+
+        def assert_503_has_board_ref(payload_dict: dict, expected_price: float = 40.0):
+            assert payload_dict["board_trade_price"] == expected_price
+            assert payload_dict["board_trade_source_time"] == tick_ts.isoformat()
+            assert payload_dict["board_trade_age_ms"] == board_age_s * 1000
+
+        # (a) stale_odd_lot_book_deviates_from_board_price (300s odd-lot book 44.20/44.40, board=40.0)
+        proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=300), bid1=44.20, ask1=44.40, epoch=17)
+        proxy.last_ticks["0050"] = {
+            "symbol": "0050", "price": 195.0,
+            "timestamp": now.isoformat(), "updated_at": now.isoformat(), "session_epoch": 17,
+        }
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["confirmation_mode"] == "stale_odd_lot_book_deviates_from_board_price"
+        assert_503_has_board_ref(diag)
+        try:
+            proxy.batch_orderbooks(proxy.BatchRequest(symbols=["6199"], lot_type="odd_lot"))
+            assert False, "expected 503 batch_orderbooks for deviating stale odd-lot book"
+        except proxy.HTTPException as exc:
+            assert exc.status_code == 503
+            assert_503_has_board_ref(exc.detail["errors"]["6199"])
+
+        # (b) odd_lot_book_max_age_exceeded (601s book)
+        proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=601), bid1=44.20, ask1=44.40, epoch=17)
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["confirmation_mode"] == "odd_lot_book_max_age_exceeded"
+        assert_503_has_board_ref(diag)
+
+        # (c) connection dead: stream_heartbeat_stale (65s) AND quote_session_up=False / connected=False
+        proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=90), bid1=40.0, ask1=40.1, epoch=17)
+        proxy.last_ticks["0050"] = {
+            "symbol": "0050", "price": 195.0,
+            "timestamp": (now - timedelta(seconds=65)).isoformat(),
+            "updated_at": (now - timedelta(seconds=65)).isoformat(),
+            "session_epoch": 17,
+        }
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["odd_lot_connection_alive"] is False
+        assert_503_has_board_ref(diag)
+
+        proxy.connected = False
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["status"] == "proxy_disconnected" and diag["odd_lot_connection_alive"] is False
+        assert_503_has_board_ref(diag)
+        proxy.connected = True
+
+        # (d) one-sided odd-lot book (limit-down empty bid, ask only) — both <=1.5s (no_depth) and >1.5s (stale_depth)
+        proxy.last_ticks["0050"] = {
+            "symbol": "0050", "price": 195.0,
+            "timestamp": now.isoformat(), "updated_at": now.isoformat(), "session_epoch": 17,
+        }
+        one_sided_fresh = _odd_book("6199", now - timedelta(milliseconds=500), bid1=40.0, ask1=40.0, epoch=17)
+        one_sided_fresh["bid_prices"] = []
+        one_sided_fresh["bid_volumes"] = []
+        proxy.last_odd_bidasks["6199"] = one_sided_fresh
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["status"] == "no_depth" and diag["bid_levels"] == 0
+        assert_503_has_board_ref(diag)
+
+        one_sided_aged = _odd_book("6199", now - timedelta(seconds=30), bid1=40.0, ask1=40.0, epoch=17)
+        one_sided_aged["bid_prices"] = []
+        one_sided_aged["bid_volumes"] = []
+        proxy.last_odd_bidasks["6199"] = one_sided_aged
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["bid_levels"] == 0
+        assert_503_has_board_ref(diag)
+
+        # Prior-day or prior-session board-lot tick must NOT be returned on 503.
+        proxy.last_trade_ticks["6199"]["timestamp"] = (now - timedelta(days=1)).isoformat()
+        proxy.last_trade_ticks["6199"]["updated_at"] = (now - timedelta(days=1)).isoformat()
+        code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+        assert code == 503 and diag["board_trade_price"] is None and diag["board_trade_source_time"] is None
+
+
+def test_f2_board_trade_older_than_10s_applies_when_newer_than_odd_lot_book(monkeypatch):
+    """SPEC Supplement #4 (F2): a same-day, same-session board-lot trade older than 10s STILL applies
+    to both reference price and X-tick deviation whenever it is newer than the odd-lot book.
+    When the odd-lot book is newer than a >10s board-lot trade, the fresher odd-lot book is NOT overridden."""
+    proxy = _load_proxy_main()
+    now = datetime(2026, 12, 24, 10, 45, 0, tzinfo=proxy.TW_TZ)
+    _setup_live_proxy(proxy, monkeypatch, now, epoch=18)
+    proxy.odd_bidask_subscribed.add("6199")
+    proxy.last_ticks["0050"] = {
+        "symbol": "0050", "price": 195.0,
+        "timestamp": now.isoformat(), "updated_at": now.isoformat(), "session_epoch": 18,
+    }
+
+    # (1) Board-lot trade 12s old (40.0) vs 300s-old odd-lot book (44.20/44.40) -> blocks stale book (503) & carries 40.0!
+    proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=300), bid1=44.20, ask1=44.40, epoch=18)
+    ts_12s = now - timedelta(seconds=12)
+    proxy.last_trade_ticks["6199"] = {
+        "symbol": "6199", "price": 40.0,
+        "timestamp": ts_12s.isoformat(), "updated_at": ts_12s.isoformat(), "session_epoch": 18,
+    }
+    code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+    assert code == 503
+    assert diag["confirmation_mode"] == "stale_odd_lot_book_deviates_from_board_price"
+    assert diag["board_trade_price"] == 40.0
+    assert diag["board_trade_source_time"] == ts_12s.isoformat()
+    assert diag["board_trade_age_ms"] == 12_000
+
+    # (2) Board-lot trade 12s old within 5 ticks (44.20) vs 300s-old odd-lot book (44.20/44.40) -> 200 OK with price=44.20!
+    proxy.last_trade_ticks["6199"]["price"] = 44.20
+    code, ok = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+    assert code == 200
+    assert ok["price"] == 44.20
+    assert ok["reference_price_source"] == "board_lot_tick"
+    assert ok["board_trade_price"] == 44.20
+    assert ok["board_trade_source_time"] == ts_12s.isoformat()
+    assert ok["board_trade_age_ms"] == 12_000
+
+    # (3) Board-lot trade 60s old (40.0) vs 300s-old odd-lot book (44.20/44.40) -> blocks stale book (503)!
+    ts_60s = now - timedelta(seconds=60)
+    proxy.last_trade_ticks["6199"] = {
+        "symbol": "6199", "price": 40.0,
+        "timestamp": ts_60s.isoformat(), "updated_at": ts_60s.isoformat(), "session_epoch": 18,
+    }
+    code, diag = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+    assert code == 503
+    assert diag["confirmation_mode"] == "stale_odd_lot_book_deviates_from_board_price"
+    assert diag["board_trade_price"] == 40.0
+    assert diag["board_trade_source_time"] == ts_60s.isoformat()
+    assert diag["board_trade_age_ms"] == 60_000
+
+    # (4) Board-lot trade 60s old (40.0) is OLDER than 20s-old odd-lot book (44.20/44.40) -> MUST NOT override fresher book!
+    proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=20), bid1=44.20, ask1=44.40, epoch=18)
+    code, ok = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+    assert code == 200
+    assert ok["price"] == 44.30
+    assert ok["reference_price_source"] == "odd_lot_bidask_mid"
+    assert ok["board_trade_price"] is None
+    assert ok["board_trade_source_time"] is None
+
+    # (5) Previous-session board-lot trade (stale epoch) does NOT override even when newer than odd-lot book.
+    proxy.last_odd_bidasks["6199"] = _odd_book("6199", now - timedelta(seconds=300), bid1=44.20, ask1=44.40, epoch=18)
+    proxy.last_trade_ticks["6199"] = {
+        "symbol": "6199", "price": 40.0,
+        "timestamp": ts_12s.isoformat(), "updated_at": ts_12s.isoformat(), "session_epoch": 17,
+    }
+    code, ok = proxy._orderbook_payload("6199", lot_type="odd_lot", refresh=False)
+    assert code == 200
+    assert ok["price"] == 44.30
+    assert ok["board_trade_price"] is None

@@ -20,6 +20,7 @@ export function shioajiBookObservation(book: IntradayOHLC): ExecutionBookObserva
     sessionEpoch:book.sessionEpoch,streamHeartbeatAgeMs:book.streamHeartbeatAgeMs,
     oddLotConnectionAlive:book.oddLotConnectionAlive,
     boardTradePrice:book.boardTradePrice,
+    boardTradeSourceTime:book.boardTradeSourceTime,
     confirmationMode:book.confirmationMode,timingReceipt:book.timingReceipt,
   }
 }

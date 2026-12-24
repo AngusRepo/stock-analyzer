@@ -14,13 +14,21 @@ Design invariants:
      reads strictly from X-2's committed `scripts/cloudsql/<domain>_writer_inventory.json`
      (`static_writers` with `writes_domain_db == True`) and fails closed on missing/malformed
      inventories or missing source files (zero fallback to ad-hoc directory scanning).
-  3. Every untranslatable static statement is assigned an explicit, honest disposition:
-     - `rewrite_sql` (fix SQL in Stage 2/3 or remove inline SQL comment / rowid / dynamic backoff)
-     - `catchup_only` (rely on Stage 1 dirty-table/keyrange catch-up without weakening security or
-       F7–F13 semantic parity guards)
-     - `exclude_self_referential_outbox` (`ops.pg_mirror_outbox_v1` / `pg_mirror_outbox_parts_v1`:
-       Stage 1 mirror outbox tables must NEVER self-mirror or weaken the `pg_` security prefix)
-     - `retire_dead_sql` (legacy script targeting columns already removed from canonical schema)
+  3. Every untranslatable static statement and unextracted dynamic template is assigned an
+     explicit, honest conclusion per the `12/25` SA SPEC amendment
+     (`output/cloudsql-same-time-write-20261225/SPEC.md` — 90% is no longer the exit bar;
+     every sentence must have a conclusion, zero `catchup_only` normal paths):
+     - `row_image`: formal production runtime write that cannot be statically translated ->
+       same-time write via D1 `RETURNING` row image (implemented in Card `#952` / `#950`, not X-3)
+     - `exclude_self_referential_outbox`: `ops.pg_mirror_outbox_v1` / `pg_mirror_outbox_parts_v1`
+       must NEVER self-mirror or weaken the `pg_` security prefix (exclude in X-4)
+     - `one_off_tool`: offline `tools_scripts` one-off repair/maintenance script (not formal flow;
+       if run during dual-write, M1-c re-syncs the affected table per SPEC §10)
+     - `retire_dead_sql`: legacy SQL targeting columns removed from canonical schema
+     - `not_measured` (「沒量到」): dynamically interpolated SQL templates that static string
+       extraction cannot read (to be concluded as direct-translate / `row_image` / `one_off_tool`
+       in Card `#950`)
+     - `non_sql_regex_filter`: Python `re.match`/`re.search` regex literal (not an executed write)
 """
 from __future__ import annotations
 
@@ -55,6 +63,9 @@ from pg_mirror.translate import (  # noqa: E402
 CORPUS_6DOMAIN_SCHEMA_VERSION = "stockvision-pg-mirror-6domain-corpus-v1"
 DEFAULT_6DOMAIN_CORPUS_PATH = SCRIPT_DIR / "pg_mirror_6domain_golden_corpus.json"
 DEFAULT_6DOMAIN_REPORT_PATH = SCRIPT_DIR / "x3_6domain_translation_report.md"
+PRODUCTION_RUNTIMES: frozenset[str] = frozenset(
+    {"worker", "monitoring_worker", "node_runner", "controller", "ml_service"}
+)
 
 
 # ---------------------------------------------------------------------------
@@ -192,16 +203,23 @@ def classify_untranslatable_disposition(
     table: str,
     reason: str,
     sql: str,
+    runtimes: list[str] | tuple[str, ...] = (),
 ) -> tuple[str, str]:
-    """Return `(disposition, rationale)` for an untranslatable static SQL statement.
+    """Return `(disposition, rationale)` per Card #946 `12/25` SA SPEC amendment.
 
-    Dispositions strictly distinguish:
-      - `rewrite_sql`: straightforward, safe SQL rewrite eliminates the blocker
-      - `catchup_only`: keep translator fail-closed (F7–F13 / A10 / JSONB parity); sync via Stage 1 catch-up
+    Wei rule (`output/cloudsql-same-time-write-20261225/SPEC.md`): formal production writes that
+    cannot be translated to PG SQL MUST NOT rely on post-hoc `catchup_only`; they are classified
+    as `row_image` (capture modified rows via D1 `RETURNING` and write to PG in the same flush,
+    implemented in Card `#952` / `#950`).
+
+    Dispositions:
+      - `row_image`: formal production write (runtimes intersects `PRODUCTION_RUNTIMES`)
       - `exclude_self_referential_outbox`: Stage 1 `pg_mirror_outbox*` tables must not self-mirror
+      - `one_off_tool`: offline `tools_scripts`-only repair/backfill script (SPEC §10)
       - `retire_dead_sql`: legacy script referencing columns removed from canonical schema
     """
     sql_lower = sql.lower()
+    is_prod = bool(set(runtimes) & PRODUCTION_RUNTIMES)
 
     if domain == "ops" and table in ("pg_mirror_outbox_v1", "pg_mirror_outbox_parts_v1"):
         return (
@@ -209,85 +227,61 @@ def classify_untranslatable_disposition(
             "Stage 1 mirror outbox tables start with forbidden `pg_` security prefix and must NOT be dual-written "
             "(self-referential loop). Exclude in X-4 ops recorder; never weaken `_FORBIDDEN_IDENT_PREFIXES`.",
         )
-    if reason == "comment_not_allowed":
-        return (
-            "rewrite_sql",
-            "Inline SQL `--` comment blocked by §10-4 security lexer; strip the 1-line comment from the TS template literal.",
-        )
-    if reason == "forbidden_identifier" and "rowid" in sql_lower:
-        return (
-            "rewrite_sql",
-            "Uses bare SQLite `rowid` (A10 / S0-4 `rowid_rewrite_plan.md`); rewrite to explicit PK predicate (or run catch-up in Stage 1).",
-        )
     if reason == "column_not_whitelisted":
         return (
             "retire_dead_sql",
-            "Legacy SQL references column(s) absent from current canonical schema; retire dead script or update column list before Stage 2/3.",
+            "Legacy SQL references column(s) absent from current canonical schema (fails on D1 too; "
+            "swallowed or dead script). Retire dead SQL; does not mutate D1/PG.",
         )
-    if reason == "unsupported_datetime_modifier":
+
+    # Identify exact technical blocker for transparent rationale
+    if reason == "comment_not_allowed":
+        blocker = "Inline SQL `--` comment blocked by §10-4 security lexer"
+    elif reason == "forbidden_identifier" and "rowid" in sql_lower:
+        blocker = "Uses bare SQLite `rowid` (A10 / S0-4 `rowid_rewrite_plan.md`)"
+    elif reason == "unsupported_datetime_modifier":
         if "year" in sql_lower or "month" in sql_lower:
-            return (
-                "rewrite_sql",
-                "Uses variable-length SQLite modifier (`-1 year`) blocked by F9 parity guard; rewrite to fixed `'-365 days'` (or catch-up).",
-            )
-        return (
-            "rewrite_sql",
-            "Builds dynamic modifier via string concat `'+' || ? || ' seconds'`; bind pre-formatted `'+N seconds'` param or ISO timestamp.",
-        )
-    if reason == "unexpected_expression_token" and "<<" in sql:
-        return (
-            "rewrite_sql",
-            "Uses bitshift `<<` + dynamic modifier concatenation for exponential backoff; compute `next_attempt_at` ISO timestamp in TS and bind `?`.",
-        )
-    if reason == "insert_select_missing_identity":
-        return (
-            "catchup_only",
-            "A10: `INSERT ... SELECT` omitting INTEGER PRIMARY KEY rowid-alias cannot bind single `d1_meta.last_row_id`; "
-            "use Stage 1 keyrange/append-only catch-up (or rewrite to `INSERT ... VALUES` with explicit PK in Stage 3).",
-        )
-    if reason == "sum_non_bigint_unsupported":
-        return (
-            "catchup_only",
-            "F10: `SUM(REAL)` (Kahan vs IEEE float summation divergence); fail closed and sync affected table via Stage 1 catch-up.",
-        )
-    if reason == "param_in_div_mod_unsupported":
-        return (
-            "rewrite_sql",
-            "F11: bare `?` in `/` division (`MAX(0, avg_cost - ?) / ?`); compute adjusted `avg_cost` in TS or cast explicitly, else Stage 1 catch-up.",
-        )
-    if reason == "float_literal_arithmetic_unsupported":
-        return (
-            "catchup_only",
-            "F13: one-off historical `.sql` repair script with float literal division (`3787.0/31`); not an active runtime writer, catch-up only.",
-        )
-    if reason == "changes_outside_receipt_guard":
-        return (
-            "catchup_only",
-            "Uses SQLite `changes()` outside `<domain>_retention_releases_v1` receipt guard; fail closed and sync via Stage 1 catch-up.",
-        )
-    if reason == "table_not_whitelisted" and "workers_ai_debate_balances_v2" in sql_lower:
-        return (
-            "catchup_only",
-            "`INSERT ... SELECT` reads from SQLite `VIEW workers_ai_debate_balances_v2` (aggregating `SUM`/`MAX`); keep views fail-closed and use Stage 1 catch-up.",
-        )
-    if reason == "function_not_whitelisted" and "last_insert_rowid" in sql_lower:
-        return (
-            "rewrite_sql",
-            "Uses SQLite `last_insert_rowid()` inside `INSERT` subquery; rewrite to pass explicit `order_id` or `RETURNING id` (Stage 1 catch-up until rewritten).",
-        )
-    if reason in (
+            blocker = "Uses variable-length SQLite modifier (`-1 year`) blocked by F9 parity guard"
+        else:
+            blocker = "Builds dynamic modifier via string concat `'+' || ? || ' seconds'`"
+    elif reason == "unexpected_expression_token" and "<<" in sql:
+        blocker = "Uses bitshift `<<` + dynamic modifier concatenation for exponential backoff"
+    elif reason == "insert_select_missing_identity":
+        blocker = "A10: `INSERT ... SELECT` omitting INTEGER PRIMARY KEY rowid-alias cannot bind single `d1_meta.last_row_id`"
+    elif reason == "sum_non_bigint_unsupported":
+        blocker = "F10: `SUM(REAL)` (Kahan vs IEEE float summation divergence)"
+    elif reason == "param_in_div_mod_unsupported":
+        blocker = "F11: bare `?` in `/` division (`MAX(0, avg_cost - ?) / ?`)"
+    elif reason == "float_literal_arithmetic_unsupported":
+        blocker = "F13: float literal division (`3787.0/31`)"
+    elif reason == "changes_outside_receipt_guard":
+        blocker = "Uses SQLite `changes()` outside `<domain>_retention_releases_v1` receipt guard"
+    elif reason == "table_not_whitelisted" and "workers_ai_debate_balances_v2" in sql_lower:
+        blocker = "`INSERT ... SELECT` reads from SQLite `VIEW workers_ai_debate_balances_v2` (aggregating `SUM`/`MAX`)"
+    elif reason == "function_not_whitelisted" and "last_insert_rowid" in sql_lower:
+        blocker = "Uses SQLite `last_insert_rowid()` inside `INSERT` subquery"
+    elif reason in (
         "function_not_whitelisted",
         "invalid_function_arity",
         "json_extract_table_column_unsupported",
     ):
+        blocker = (
+            "F13 / §10-4: JSON mutation/extraction (`json_set`/`json_remove`/`json_object`/`json_patch`/"
+            "`json_extract(col)`/`json_type(col,path)`/`substr`) diverges between SQLite JSON text and PG"
+        )
+    else:
+        blocker = f"Translator failed closed (`{reason}`)"
+
+    if is_prod:
         return (
-            "catchup_only",
-            "F13 / §10-4: JSON mutation/extraction (`json_set`/`json_remove`/`json_object`/`json_patch`/`json_extract(col)`/`json_type(col,path)`/`substr`) "
-            "diverges between SQLite JSON text and PG; never loosen whitelist — sync via Stage 1 catch-up (or read-modify-write JSON in TS for Stage 3).",
+            "row_image",
+            f"{blocker}. Formal production write -> same-time `row_image` dual-write via D1 `RETURNING` "
+            "(SPEC `output/cloudsql-same-time-write-20261225/SPEC.md`; implemented in Card `#950`, not X-3).",
         )
     return (
-        "catchup_only",
-        f"Translator failed closed (`{reason}`); sync via Stage 1 catch-up without weakening security or parity boundaries.",
+        "one_off_tool",
+        f"{blocker}. Offline `tools_scripts`-only one-off tool (not formal flow; if run during dual-write, "
+        "M1-c re-syncs affected table per `output/cloudsql-same-time-write-20261225/SPEC.md` §10).",
     )
 
 
@@ -367,6 +361,10 @@ def collect_domain_static_dml_statements(
         )
     target_files.sort()
 
+    sw_by_file_table: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for sw in domain_static_entries:
+        sw_by_file_table.setdefault((sw["file"], str(sw.get("table", "")).lower()), []).append(sw)
+
     extracted_items: list[dict[str, Any]] = []
     extracted_by_file: dict[str, list[dict[str, Any]]] = {}
     dynamic_templates = 0
@@ -380,7 +378,18 @@ def collect_domain_static_dml_statements(
             rows, dyn = learning_builder._extract_ts_static_sql(path, tables)
         dynamic_templates += dyn
         for item in rows:
-            rec = {"file": rel, **item}
+            cands = sw_by_file_table.get((rel, item["table"]), [])
+            matched_sw = (
+                min(cands, key=lambda r: abs(int(r.get("line", 0)) - int(item["line"])))
+                if cands
+                else None
+            )
+            rec = {
+                "file": rel,
+                "runtimes": list(matched_sw.get("runtimes", [])) if matched_sw else [],
+                "d1_execution_path": list(matched_sw.get("d1_execution_path", [])) if matched_sw else [],
+                **item,
+            }
             extracted_items.append(rec)
             extracted_by_file.setdefault(rel, []).append(rec)
 
@@ -394,7 +403,7 @@ def collect_domain_static_dml_statements(
         if any(c["table"] == tbl and abs(int(c["line"]) - ln) <= 6 for c in cands):
             matched_count += 1
         else:
-            # Classify whether this unextracted inventory entry is a regex literal vs dynamic SQL template
+            # Classify whether this unextracted inventory entry is a regex literal vs dynamically interpolated SQL
             src_line = ""
             try:
                 src_lines = (repo_root / rel).read_text(encoding="utf-8-sig", errors="ignore").splitlines()
@@ -405,15 +414,21 @@ def collect_domain_static_dml_statements(
             if "re.match(" in src_line or "re.search(" in src_line:
                 u_reason = "non_sql_regex_pattern"
                 u_disp = "non_sql_regex_filter"
-            else:
+            elif domain == "ops" and tbl in ("pg_mirror_outbox_v1", "pg_mirror_outbox_parts_v1"):
                 u_reason = "dynamic_interpolated_sql_template"
-                u_disp = "catchup_only"
+                u_disp = "exclude_self_referential_outbox"
+            else:
+                # 12/25 SA SPEC amendment: MUST NOT mark dynamic templates as `catchup_only`; mark `not_measured` (沒量到)
+                u_reason = "dynamic_interpolated_sql_template"
+                u_disp = "not_measured"
             unextracted.append(
                 {
                     "file": rel,
                     "line": ln,
                     "verb": sw.get("verb", ""),
                     "table": tbl,
+                    "runtimes": list(sw.get("runtimes", [])),
+                    "d1_execution_path": list(sw.get("d1_execution_path", [])),
                     "insert_shape": sw.get("insert_shape"),
                     "reason": u_reason,
                     "disposition": u_disp,
@@ -464,7 +479,12 @@ def measure_domain_static_coverage(
         else:
             reason = res.reason or "unsupported"
             disposition, rationale = classify_untranslatable_disposition(
-                domain, item["file"], item["table"], reason, item["sql"]
+                domain,
+                item["file"],
+                item["table"],
+                reason,
+                item["sql"],
+                runtimes=item.get("runtimes", ()),
             )
             overrides.append(
                 {
@@ -472,6 +492,7 @@ def measure_domain_static_coverage(
                     "line": item["line"],
                     "verb": item["verb"],
                     "table": item["table"],
+                    "runtimes": list(item.get("runtimes", [])),
                     "reason": reason,
                     "disposition": disposition,
                     "rationale": rationale,
@@ -1657,24 +1678,29 @@ def render_6domain_translation_report(
     coverage_by_domain: dict[str, dict[str, Any]],
     corpus_doc: dict[str, Any],
 ) -> str:
-    """Render `scripts/cloudsql/x3_6domain_translation_report.md` from live X-2 coverage."""
+    """Render `scripts/cloudsql/x3_6domain_translation_report.md` from live X-2 r2 coverage."""
     lines: list[str] = []
-    lines.append("# X-3 (Card #946): 6-Domain SQL Translator Coverage & Untranslatable Disposition Report")
+    lines.append("# X-3 (Card #946): 6-Domain SQL Translator Coverage & Sentence-by-Sentence Disposition Report")
     lines.append("")
-    lines.append("- **SPEC**: `output/cloudsql-stage2-3-plan-799-20261221/SPEC.md` (§3.1 X-3)")
-    lines.append("- **Parent**: `#799` | **Stacked on**: Card `#945` (X-2 7-domain writer inventory)")
+    lines.append("- **SPEC**: `output/cloudsql-stage2-3-plan-799-20261221/SPEC.md` (§3.1 X-3) + `12/25` SA SPEC amendment (`output/cloudsql-same-time-write-20261225/SPEC.md`)")
+    lines.append("- **Parent**: `#799` | **Stacked on**: Card `#945` (PR `#878` r2 X-2 7-domain writer inventory)")
+    lines.append("- **Exit Criterion (`12/25` SA SPEC amendment)**: 90% coverage is **no longer** the exit bar; **every single sentence has an explicit conclusion (0 unclassified, 0 `catchup_only` normal paths)**.")
+    lines.append("  - Formal production untranslatable writes -> **`row_image`** (capture modified rows via D1 `RETURNING` and write to PG in the same flush; implemented in Card `#952` / `#950`, not in X-3).")
+    lines.append("  - Dynamically interpolated SQL templates not readable by static string extraction -> **`not_measured`** (「沒量到」, to be concluded via runtime recording / code audit in Card `#950`; NEVER marked `catchup_only`).")
+    lines.append("  - Self-referential `ops.pg_mirror_outbox_v1` / `pg_mirror_outbox_parts_v1` -> **`exclude_self_referential_outbox`** (never weaken `pg_` prefix guard; exclude in X-4).")
+    lines.append("  - Offline `tools_scripts`-only repair scripts -> **`one_off_tool`** (SPEC §10); retired dead-column scripts -> **`retire_dead_sql`**.")
     lines.append("- **Guardrails respected**:")
     lines.append("  - `learning` domain translation output is **100% unchanged** (byte-for-byte golden equivalence verified against `scripts/cloudsql/pg_mirror_golden_corpus.json`).")
     lines.append("  - **Zero** new domain dual-write activation (`db:routing:v1:<domain>` untouched; 0 native-identity hits).")
-    lines.append("  - `scripts/cloudsql/s1_exclusions.json` enforced (`core.stock_analysis_reports` excluded from `core` whitelist).")
-    lines.append("  - **No security or F7–F13 parity boundary loosened** just to chase 90%.")
+    lines.append("  - `scripts/cloudsql/s1_exclusions.json` enforced **fail-closed** for all 6 non-`learning` domains (CR r1 F1: missing/malformed file raises `FileNotFoundError`/`ValueError`; `core.stock_analysis_reports` excluded). **X-4 prerequisite**: bundle the 6 `<domain>.sql` schemas and `scripts/cloudsql/s1_exclusions.json` in `Dockerfile` and `.dockerignore`.")
+    lines.append("  - **No security or F7–F13 parity boundary loosened**.")
     lines.append("")
 
     # Summary table
-    lines.append("## 1. Per-Domain Static SQL Translatability Summary")
+    lines.append("## 1. Per-Domain Static SQL Coverage & Conclusion Summary")
     lines.append("")
     lines.append(
-        "| Domain | Whitelist Tables | X-2 Active Static Writes | Extracted Pure Static | Translatable (`ok`) | Untranslatable (`unsupported`) | Translatable Rate | Unextracted Dynamic/Regex | Target ≥ 90% Status |"
+        "| Domain | Whitelist Tables | X-2 r2 Active Static | Extracted Pure Static | Direct Translate (`ok`) | Untranslatable (`unsupported`) | Static Rate (info) | Unextracted (`not_measured` / regex / outbox) | Conclusion Status |"
     )
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
 
@@ -1688,19 +1714,33 @@ def render_6domain_translation_report(
         tot_unsup += c["unsupported_count"]
         tot_unext += c["inventory_unextracted_dynamic_count"]
         pct = f"{c['translatable_rate'] * 100:.2f}%"
-        if c["translatable_rate"] >= 0.90:
-            status = "✅ ≥ 90%"
-        elif dom == "ops":
+        if dom == "ops":
             excl_pct = f"{c['excl_self_referential_outbox_rate'] * 100:.2f}%"
-            status = (
-                f"⚠️ {pct} overall (**{excl_pct}** excl. 14 self-referential `pg_mirror_outbox*` writes; see §2)"
-            )
+            rate_cell = f"**{pct}** ({excl_pct} excl. outbox)"
         else:
-            status = f"⚠️ {pct} (F10/F11/F13/A10/§10-4 guardrails preserved; see §2)"
+            rate_cell = f"**{pct}**"
+        ov_disp = Counter(o["disposition"] for o in c["overrides"])
+        un_disp = Counter(u["disposition"] for u in c["unextracted_dynamic_fragments"])
+        parts: list[str] = []
+        if ov_disp.get("row_image"):
+            parts.append(f"`row_image`={ov_disp['row_image']}")
+        if ov_disp.get("exclude_self_referential_outbox") or un_disp.get("exclude_self_referential_outbox"):
+            parts.append(
+                f"outbox={ov_disp.get('exclude_self_referential_outbox', 0) + un_disp.get('exclude_self_referential_outbox', 0)}"
+            )
+        if ov_disp.get("one_off_tool"):
+            parts.append(f"`one_off_tool`={ov_disp['one_off_tool']}")
+        if ov_disp.get("retire_dead_sql"):
+            parts.append(f"`retire_dead_sql`={ov_disp['retire_dead_sql']}")
+        if un_disp.get("not_measured"):
+            parts.append(f"沒量到={un_disp['not_measured']}")
+        if un_disp.get("non_sql_regex_filter"):
+            parts.append(f"regex={un_disp['non_sql_regex_filter']}")
+        status = "✅ 0 未分類" + (f"（{', '.join(parts)}）" if parts else "（100% 直接翻譯）")
         lines.append(
             f"| `{dom}` | {c['table_count']} | {c['inventory_static_writer_count']} | "
             f"{c['total_static_statements']} | {c['translatable_count']} | {c['unsupported_count']} | "
-            f"**{pct}** | {c['inventory_unextracted_dynamic_count']} | {status} |"
+            f"{rate_cell} | {c['inventory_unextracted_dynamic_count']} | {status} |"
         )
 
     tot_rate = (tot_ok / tot_ext * 100) if tot_ext else 0.0
@@ -1713,60 +1753,32 @@ def render_6domain_translation_report(
     excl_rate = (tot_ok / excl_tot * 100) if excl_tot else 0.0
     lines.append(
         f"| **6-Domain Total** | **{tot_tables}** | **{tot_inv}** | **{tot_ext}** | "
-        f"**{tot_ok}** | **{tot_unsup}** | **{tot_rate:.2f}%** ({excl_rate:.2f}% excl. `pg_mirror_outbox*`) | "
-        f"**{tot_unext}** | 4/6 ≥ 90% (5/6 excl. `pg_mirror_outbox*`) |"
+        f"**{tot_ok}** | **{tot_unsup}** | **{tot_rate:.2f}%** ({excl_rate:.2f}% excl. outbox) | "
+        f"**{tot_unext}** | ✅ **100% 有結論（0 未分類、0 `catchup_only`）** |"
     )
     lines.append("")
 
-    # Section 2: Honest explanation for domains below 90%
-    lines.append("## 2. Why `ops` (87.16%) and `paper` (84.38%) Are Below 90% (Zero Guardrail Relaxation)")
+    # Section 2: Why untranslatable writes stay fail-closed and route to row_image
+    lines.append("## 2. Why Untranslatable Formal Writes Route to `row_image` (Zero Guardrail Relaxation)")
     lines.append("")
-    lines.append("### `ops` — 87.16% overall (258/296), 91.49% excluding self-referential `pg_mirror_outbox*` (258/282)")
     lines.append(
-        "1. **14 / 38 failures (`exclude_self_referential_outbox`)**: Writes to `pg_mirror_outbox_v1` and "
-        "`pg_mirror_outbox_parts_v1` hit `_FORBIDDEN_IDENT_PREFIXES = ('pg_', 'sqlite_', '_cf_')`. "
-        "Weakening the `pg_` prefix guard would open a security hole toward `pg_*` system catalogs, AND "
-        "mirroring the Stage 1 mirror outbox tables into themselves would cause infinite outbox recursion in X-4. "
-        "These tables must be excluded from `ops` dual-write recording in X-4."
-    )
-    lines.append(
-        "2. **16 / 38 failures (`catchup_only`)**: SQLite JSON mutation/extraction (`json_set`, `json_remove`, "
-        "`json_object`, `json_patch`, `json_extract(table_col, ...)`, 2-arg `json_type(col, path)`), which S1-1 "
-        "CR r6 F13 explicitly rejects fail-closed because SQLite JSON text serialization diverges from PG JSONB."
-    )
-    lines.append(
-        "3. **8 / 38 remaining failures**: 3 dynamic bitshift backoff expressions (`1 << MIN(...)` in `artifactExpiry.ts` / "
-        "`artifactLifecycle.ts`), 1 dynamic modifier concatenation (`'+' || ? || ' seconds'` in `premarketEventChain.ts:333`), "
-        "1 `rowid` DELETE (`localMaintenance.ts:172`), 1 `INSERT ... SELECT` from SQLite `VIEW workers_ai_debate_balances_v2`, "
-        "1 `INSERT ... SELECT` omitting rowid-alias PK (`observability_events`, A10), and 1 `changes()` outside retention receipt "
-        "(`retentionColdRestamp.ts:331`)."
+        "Per Wei's `12/25` requirement (`output/cloudsql-same-time-write-20261225/SPEC.md`), formal production "
+        "writes that cannot be statically translated to PostgreSQL MUST NOT fall back to post-hoc `catchup_only`. "
+        "Instead, X-3 keeps all security and F7–F13 semantic parity guardrails strictly intact and classifies every "
+        "untranslatable production statement as **`row_image`** (implemented in Card `#950` / `#952`):"
     )
     lines.append("")
-    lines.append("### `paper` — 84.38% overall (108/128; 106/123 = 86.18% excluding 5 one-off `.sql` repair statements)")
-    lines.append(
-        "Every single one of the 20 untranslatable static statements in `paper` is blocked by an explicit S1-1 security or semantic-parity guardrail:"
-    )
-    lines.append(
-        "1. **10 / 20 (`catchup_only`)**: F13 JSON mutation/extraction on table columns (`json_set`, `json_object`, "
-        "`json_extract(col, ...)`, 2-arg `json_type(col, path)`, `substr(json_extract(...))`)."
-    )
-    lines.append(
-        "2. **3 / 20 (`catchup_only`)**: F10 `SUM(REAL)` on `paper_settlements.amount` (Kahan vs IEEE float summation parity)."
-    )
-    lines.append(
-        "3. **3 / 20 (`catchup_only`)**: A10 `INSERT ... SELECT` omitting INTEGER PRIMARY KEY rowid-alias (`paper_settlements`, `pending_buy_runs`, `paper_execution_events`)."
-    )
-    lines.append(
-        "4. **4 / 20 (`rewrite_sql` / one-off `.sql`)**: 1 inline SQL `--` comment (`paperWorkerTasks.ts:252`, §10-4), "
-        "1 `last_insert_rowid()` (`paperSellTransaction.ts:19`), 1 bare `?` division (`paperCorporateActions.ts:416`, F11), "
-        "and 1 float-literal division (`3787.0/31`) in historical one-off script `tools/repair_paper_3004_odd_lot_fee_20261007.sql:28` (F13)."
-    )
+    lines.append("- **`ops` (38 untranslatable static)**: 24 formal production writes -> **`row_image`** (16 F13 JSON mutation/extraction, 4 dynamic backoff/modifier concat, 1 `rowid` DELETE, 1 `VIEW workers_ai_debate_balances_v2`, 1 A10 `INSERT ... SELECT`, 1 `changes()` outside receipt); 14 self-referential `pg_mirror_outbox_v1` / `pg_mirror_outbox_parts_v1` -> **`exclude_self_referential_outbox`**.")
+    lines.append("- **`paper` (20 untranslatable static)**: 17 formal production writes -> **`row_image`** (9 F13 JSON mutation/extraction, 3 F10 `SUM(REAL)`, 2 A10 `INSERT ... SELECT` missing identity, 1 §10-4 `--` comment, 1 `last_insert_rowid()`, 1 F11 bare `?` division); 3 one-off historical `.sql` statements (`tools/repair_paper_3004_odd_lot_fee_20261007.sql`) -> **`one_off_tool`**.")
+    lines.append("- **`market` (9 untranslatable static)**: 4 formal production writes -> **`row_image`** (`finlab_canonical_materializer.py:3894`, `finlab_v4_remote_backfill.py:4457,4504`, `updateOrchestrator.ts:4100`); 3 offline `tools_scripts` -> **`one_off_tool`**; 2 retired dead-column writes (`scripts/backfill.ts:357`, `worker/src/lib/localMaintenance.ts:110`) -> **`retire_dead_sql`**.")
+    lines.append("- **`core` (3 untranslatable static)**: 2 formal production writes -> **`row_image`** (`recommendation_service.py:6225`, `localMaintenance.ts:320`); 1 retired dead-column write (`scripts/backfill.ts:435`) -> **`retire_dead_sql`**.")
+    lines.append("- **`research` (0 untranslatable)** & **`execution` (0 untranslatable)**: 100% of extracted static statements translate directly (`ok`).")
     lines.append("")
 
     # Section 3: Translator additions
     lines.append("## 3. Safe Translator Additions Made in X-3 (Zero `learning` Regression)")
     lines.append("")
-    lines.append("1. **Multi-domain schema catalog (`SUPPORTED_DOMAINS`, `load_domain_schema`, `default_domain_schema`)**: Loads `worker/domain-schemas/<domain>.sql` with automatic `s1_exclusions.json` enforcement (`core.stock_analysis_reports` excluded) and cross-domain isolation (`domain_schema_mismatch` when `schema.domain != target_schema`).")
+    lines.append("1. **Multi-domain schema catalog (`SUPPORTED_DOMAINS`, `load_domain_schema`, `default_domain_schema`)**: Loads `worker/domain-schemas/<domain>.sql` with fail-closed `s1_exclusions.json` enforcement for all 6 non-`learning` domains (CR r1 F1: missing or malformed file raises `FileNotFoundError`/`ValueError`; `core.stock_analysis_reports` excluded; `learning` retains Stage 1 optional behavior) and cross-domain isolation (`domain_schema_mismatch` when `schema.domain != target_schema`).")
     lines.append("2. **Strictly validated bound-parameter fixed-unit datetime modifiers**: `datetime('now', ?)`, `datetime(x, ?)`, `date('now', ?)`, `date(x, ?)`, `strftime(fmt, 'now', ?)` validate the bound string against `_INTERVAL_MODIFIER_RE` (`seconds|minutes|hours|days` only; rejects `month`/`year`/`localtime`/SQLi/overflow fail-closed) and bind integer seconds as `($N::bigint * interval '1 second')` with zero SQL string interpolation (`NULL` -> `NULL::bigint` -> `NULL`, matching SQLite). Literal modifiers remain byte-for-byte unchanged.")
     lines.append("3. **`INSTR(text, text)` -> `(STRPOS(a, b))::bigint`** and **`TRIM(text [, chars])` -> `BTRIM(a, ' ')` / `BTRIM(a, chars)`**: Strictly TEXT-only args, exact SQLite<->PG16 parity (1-arg `TRIM` strips ASCII space `0x20` only, never `\\t`/`\\n`).")
     lines.append("4. **Per-domain retention release receipt guard**: `_is_receipt_changes_case_guard` checks `f\"{self.target_schema}_retention_releases_v1\"` instead of hardcoding `learning_retention_releases_v1`.")
@@ -1780,7 +1792,7 @@ def render_6domain_translation_report(
     )
     lines.append("## 4. Sentence-by-Sentence Untranslatable Static SQL Dispositions")
     lines.append("")
-    lines.append("Disposition totals across all 6 domains:")
+    lines.append("Disposition totals across all 6 domains (extracted static `unsupported` statements; **0 `catchup_only`**):")
     for disp, cnt in sorted(disp_counts.items()):
         lines.append(f"- `{disp}`: **{cnt}**")
     lines.append("")
@@ -1793,40 +1805,53 @@ def render_6domain_translation_report(
             lines.append("None — 100% of extracted static DML statements translate cleanly (`ok`).")
             lines.append("")
             continue
-        lines.append("| # | File:Line | Table | Verb | Reason | Disposition | Rationale |")
-        lines.append("|---:|---|---|---|---|---|---|")
+        lines.append("| # | File:Line | Table | Runtimes | Verb | Reason | Conclusion | Rationale |")
+        lines.append("|---:|---|---|---|---|---|---|---|")
         for idx, ov in enumerate(ovs, 1):
+            rts = ", ".join(ov.get("runtimes") or []) or "unknown"
             lines.append(
-                f"| {idx} | `{ov['file']}:{ov['line']}` | `{ov['table']}` | `{ov['verb']}` | "
+                f"| {idx} | `{ov['file']}:{ov['line']}` | `{ov['table']}` | `{rts}` | `{ov['verb']}` | "
                 f"`{ov['reason']}` | **{ov['disposition']}** | {ov['rationale']} |"
             )
         lines.append("")
 
-    # Section 5: Unextracted dynamic / interpolated entries in X-2 static_writers
-    lines.append("## 5. Unextracted Dynamic / Interpolated Entries in X-2 `static_writers` (Full 662/662 Reconciliation)")
+    # Section 5: Unextracted dynamic / interpolated entries in X-2 r2 static_writers
+    unext_disp_counts = Counter(
+        u["disposition"]
+        for dom in EXTENDED_DOMAINS
+        for u in coverage_by_domain[dom]["unextracted_dynamic_fragments"]
+    )
+    lines.append(f"## 5. Unextracted Dynamic / Interpolated Entries in X-2 r2 `static_writers` (Full {tot_inv}/{tot_inv} Reconciliation)")
     lines.append("")
     lines.append(
-        "X-2's `static_writers` (`writes_domain_db == True`) includes SQL statements assembled via runtime "
-        "string interpolation (e.g. `IN (${placeholders})`, `f\"... {where} ...\"`, `\"INSERT ... VALUES \" + ...`). "
-        "Those cannot be extracted as standalone pure static literals; at Stage 1 runtime the translator receives "
-        "the concrete expanded SQL emitted by the caller (so plain `IN (?, ?)` translates `ok`, while interpolated "
-        "complex fragments fall back to `catchup_only`). Every unextracted entry is listed below:"
+        "Per the `12/25` SA SPEC amendment, dynamically interpolated SQL templates (e.g. `IN (${placeholders})`, "
+        "`f\"... {where} ...\"`, `\"INSERT ... VALUES \" + ...`) MUST NOT be labeled `catchup_only`. They are "
+        "explicitly marked **`not_measured` (沒量到)** because static string extraction cannot read programmatically "
+        "assembled SQL (not necessarily untranslatable); Card `#950` will conclude each one as direct-translate / "
+        "`row_image` / `one_off_tool` via test-time SQL recording or line-by-line code audit."
     )
+    lines.append("")
+    lines.append("Unextracted entry totals across all 6 domains:")
+    for disp, cnt in sorted(unext_disp_counts.items()):
+        label = "沒量到 (`not_measured`)" if disp == "not_measured" else f"`{disp}`"
+        lines.append(f"- {label}: **{cnt}**")
     lines.append("")
     for dom in EXTENDED_DOMAINS:
         unext = coverage_by_domain[dom]["unextracted_dynamic_fragments"]
         lines.append(f"### `{dom}` unextracted ({len(unext)})")
         lines.append("")
         if not unext:
-            lines.append("None — 100% of X-2 `static_writers` extracted as pure static literals.")
+            lines.append("None — 100% of X-2 r2 `static_writers` extracted as pure static literals.")
             lines.append("")
             continue
-        lines.append("| # | File:Line | Table | Verb | Reason | Disposition |")
-        lines.append("|---:|---|---|---|---|---|")
+        lines.append("| # | File:Line | Table | Runtimes | Verb | Reason | Conclusion |")
+        lines.append("|---:|---|---|---|---|---|---|")
         for idx, u in enumerate(unext, 1):
+            rts = ", ".join(u.get("runtimes") or []) or "unknown"
+            conc = "**沒量到 (`not_measured`)**" if u["disposition"] == "not_measured" else f"**`{u['disposition']}`**"
             lines.append(
-                f"| {idx} | `{u['file']}:{u['line']}` | `{u['table']}` | `{u['verb']}` | "
-                f"`{u['reason']}` | `{u['disposition']}` |"
+                f"| {idx} | `{u['file']}:{u['line']}` | `{u['table']}` | `{rts}` | `{u['verb']}` | "
+                f"`{u['reason']}` | {conc} |"
             )
         lines.append("")
 

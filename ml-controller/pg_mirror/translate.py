@@ -410,18 +410,57 @@ def _find_exclusions_json() -> Path | None:
     return None
 
 
-def _load_excluded_tables(path: Path | None, domain: str) -> frozenset[str]:
+def _load_excluded_tables(
+    path: Path | None,
+    domain: str,
+    *,
+    require_file: bool = False,
+) -> frozenset[str]:
+    """Load per-domain excluded tables from `s1_exclusions.json`.
+
+    CR r1 F1 (fail-closed): for all non-`learning` domains (`require_file=True`), a missing file,
+    unreadable/invalid JSON, or non-list `excluded_tables` field MUST raise (`FileNotFoundError`
+    or `ValueError`) rather than silently returning an empty set. `learning` keeps `require_file=False`
+    so existing Stage 1 controller images (which do not bundle `s1_exclusions.json`) stay unaffected.
+    """
     if path is None or not path.is_file():
+        if require_file:
+            raise FileNotFoundError(
+                f"s1_exclusions_missing: {path!r} is required for non-learning domain {domain!r} (fail-closed)"
+            )
         return frozenset()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    excluded = data.get("excluded_tables", [])
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        if require_file:
+            raise ValueError(
+                f"s1_exclusions_invalid_json: failed to parse {path} for domain {domain!r}"
+            ) from exc
+        return frozenset()
+    if not isinstance(data, dict):
+        if require_file:
+            raise ValueError(
+                f"s1_exclusions_invalid_schema: {path} root must be a JSON object for domain {domain!r}"
+            )
+        return frozenset()
+    excluded = data.get("excluded_tables")
     if not isinstance(excluded, list):
+        if require_file:
+            raise ValueError(
+                f"s1_exclusions_invalid_schema: {path} 'excluded_tables' must be a list for domain {domain!r}"
+            )
         return frozenset()
-    return frozenset(
-        str(e["table"]).lower()
-        for e in excluded
-        if isinstance(e, dict) and e.get("domain") == domain and e.get("table")
-    )
+    result: set[str] = set()
+    for entry in excluded:
+        if not isinstance(entry, dict):
+            if require_file:
+                raise ValueError(
+                    f"s1_exclusions_invalid_schema: {path} contains non-object entry in 'excluded_tables'"
+                )
+            continue
+        if entry.get("domain") == domain and entry.get("table"):
+            result.add(str(entry["table"]).lower())
+    return frozenset(result)
 
 
 def _decl_to_pg_type(decl_type: str) -> str:
@@ -601,12 +640,16 @@ def load_domain_schema(
     type_overrides_path: Path | None = None,
     exclusions_path: Path | None = None,
 ) -> LearningSchemaCatalog:
-    """Load DomainSchemaCatalog from worker/domain-schemas/<domain>.sql respecting s1_exclusions.json."""
+    """Load DomainSchemaCatalog from worker/domain-schemas/<domain>.sql respecting s1_exclusions.json.
+
+    Non-`learning` domains fail closed (`FileNotFoundError` / `ValueError`) if `s1_exclusions.json`
+    is missing or malformed (CR r1 F1). `learning` retains optional behavior for Stage 1 compatibility.
+    """
     if domain not in SUPPORTED_DOMAINS:
         raise ValueError(f"unsupported_domain: {domain!r}")
     path = schema_sql_path or _find_domain_schema_sql(domain)
     excl_path = exclusions_path if exclusions_path is not None else _find_exclusions_json()
-    excluded_tables = _load_excluded_tables(excl_path, domain)
+    excluded_tables = _load_excluded_tables(excl_path, domain, require_file=(domain != "learning"))
     ddl = path.read_text(encoding="utf-8")
     con = sqlite3.connect(":memory:")
     try:

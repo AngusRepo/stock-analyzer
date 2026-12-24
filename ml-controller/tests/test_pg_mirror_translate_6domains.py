@@ -31,6 +31,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 
@@ -47,6 +48,7 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_SCRIPTS_DIR)):
 
 import build_pg_mirror_6domain_corpus as builder_6d  # noqa: E402
 import build_pg_mirror_corpus as learning_builder  # noqa: E402
+from pg_mirror import translate as translate_mod  # noqa: E402
 from pg_mirror import (  # noqa: E402
     ALLOWED_FUNCTIONS,
     EXTENDED_DOMAINS,
@@ -248,6 +250,109 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
         with self.assertRaises(ValueError):
             load_domain_schema("not_a_domain")
 
+    def test_f1_missing_or_malformed_s1_exclusions_fails_closed_for_non_learning_only(self) -> None:
+        """CR r1 F1: missing or malformed s1_exclusions.json MUST raise for all 6 non-learning domains
+        (never silently allow excluded tables like core.stock_analysis_reports), while learning keeps
+        its Stage 1 optional behavior so existing controller images stay unaffected."""
+        with tempfile.TemporaryDirectory() as td:
+            missing_path = Path(td) / "does_not_exist_s1_exclusions.json"
+
+            # 1. Missing file: ALL 6 extended domains fail closed with FileNotFoundError
+            for dom in EXTENDED_DOMAINS:
+                with self.assertRaises(FileNotFoundError, msg=f"[{dom}] missing s1_exclusions.json must raise"):
+                    load_domain_schema(dom, exclusions_path=missing_path)
+
+            # 2. Auto-discovery returns None (simulates controller image without s1_exclusions.json):
+            #    translate_dml(..., target_schema="core") MUST raise FileNotFoundError, NEVER return ok!
+            default_domain_schema.cache_clear()
+            try:
+                with mock.patch.object(translate_mod, "_find_exclusions_json", return_value=None):
+                    with self.assertRaises(FileNotFoundError):
+                        load_domain_schema("core")
+                    with self.assertRaises(FileNotFoundError):
+                        translate_dml(
+                            "DELETE FROM stock_analysis_reports WHERE id = ?",
+                            [1],
+                            target_schema="core",
+                        )
+                    # Learning MUST continue working unchanged even when s1_exclusions.json is absent!
+                    learning_cat = load_domain_schema("learning")
+                    self.assertIn("predictions", learning_cat.tables)
+                    r_learn = translate_dml(
+                        "DELETE FROM predictions WHERE id = ?",
+                        [1],
+                        target_schema="learning",
+                    )
+                    self.assertEqual(r_learn.status, "ok")
+            finally:
+                default_domain_schema.cache_clear()
+
+            # 3. Malformed s1_exclusions.json (`excluded_tables` not a list, missing key, non-object entries, invalid JSON)
+            malformed_payloads = [
+                '{"excluded_tables": {}}',
+                '{"excluded_tables": "stock_analysis_reports"}',
+                '{"schema_version": "v1"}',
+                '{"excluded_tables": ["not-an-object"]}',
+                '["root-not-an-object"]',
+                "{invalid-json",
+            ]
+            for idx, payload in enumerate(malformed_payloads):
+                bad_file = Path(td) / f"bad_excl_{idx}.json"
+                bad_file.write_text(payload, encoding="utf-8")
+                for dom in ("core", "market", "ops"):
+                    with self.assertRaises(ValueError, msg=f"[{dom}] malformed exclusions payload #{idx} must raise"):
+                        load_domain_schema(dom, exclusions_path=bad_file)
+                # Learning remains unaffected (Stage 1 backward-compatibility)
+                self.assertIn("predictions", load_domain_schema("learning", exclusions_path=bad_file).tables)
+
+    def test_suggestion_1_receipt_changes_case_guard_rejected_on_non_receipt_tables(self) -> None:
+        """CR r1 Suggestion 1: exact retention receipt shape `CASE WHEN changes()=? THEN ? ELSE -1 END`
+        MUST return `unsupported` (`changes_outside_receipt_guard`) on ANY non-receipt table."""
+        non_receipt_cases = [
+            (
+                "market",
+                "INSERT INTO stock_prices (stock_id, date, volume) VALUES (?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+                [2330, "2026-12-20", 1, 1],
+            ),
+            (
+                "ops",
+                "INSERT INTO scheduler_locks (lock_key, owner, run_date) VALUES (?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+                ["k1", "o1", 1, 1],
+            ),
+            (
+                "core",
+                "INSERT INTO stocks (symbol, name, pinned) VALUES (?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+                ["2330", "TSMC", 1, 1],
+            ),
+            (
+                "paper",
+                "INSERT INTO paper_accounts (id, name, cash) VALUES (?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+                [1, "a", 1, 1],
+            ),
+            (
+                "research",
+                "INSERT INTO backtest_results (run_date, strategy, total_trades) VALUES (?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END)",
+                ["2026-12-20", "s1", 1, 1],
+            ),
+            (
+                "execution",
+                "INSERT INTO broker_execution_intents "
+                "(intent_id, idempotency_key, account_id, trade_date, symbol, side, status, packet_hash, approval_scope, requested_shares, limit_price, intent_json, packet_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN changes()=? THEN ? ELSE -1 END, ?, ?, ?)",
+                ["i1", "ik1", 1, "2026-12-20", "2330", "buy", "RESERVED", "h", "s", 1, 1, 100.0, "{}", "{}"],
+            ),
+        ]
+        for dom, sql, params in non_receipt_cases:
+            res = translate_dml(
+                sql,
+                params,
+                d1_meta={"prev_changes": 1, "last_row_id": 1},
+                target_schema=dom,
+            )
+            self.assertEqual(res.status, "unsupported", f"[{dom}] changes() receipt guard leaked onto non-receipt table!")
+            self.assertEqual(res.reason, "changes_outside_receipt_guard", f"[{dom}] unexpected reason: {res.reason}")
+            self.assertEqual(res.statements, ())
+
     def test_all_6domain_golden_corpus_cases_translate_and_match_sqlite(self) -> None:
         domains_seen: set[str] = set()
         for case in self.corpus_6d["cases"]:
@@ -321,21 +426,19 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
 
     def test_6domain_x2_inventory_static_coverage_and_report_freshness(self) -> None:
         cov = builder_6d.measure_all_6domain_static_coverage(REPO_ROOT)
-        valid_dispositions = {
-            "rewrite_sql",
-            "catchup_only",
+        valid_override_dispositions = {
+            "row_image",
             "exclude_self_referential_outbox",
+            "one_off_tool",
             "retire_dead_sql",
         }
-        # 4 domains >= 90%; ops >= 90% excluding self-referential pg_mirror_outbox*; paper >= 84%
-        self.assertGreaterEqual(cov["market"]["translatable_rate"], 0.90)
-        self.assertGreaterEqual(cov["core"]["translatable_rate"], 0.90)
-        self.assertGreaterEqual(cov["research"]["translatable_rate"], 0.90)
-        self.assertGreaterEqual(cov["execution"]["translatable_rate"], 0.90)
-        self.assertGreaterEqual(cov["ops"]["excl_self_referential_outbox_rate"], 0.90)
-        self.assertGreaterEqual(cov["ops"]["translatable_rate"], 0.85)
-        self.assertGreaterEqual(cov["paper"]["translatable_rate"], 0.84)
+        valid_unextracted_dispositions = {
+            "not_measured",
+            "non_sql_regex_filter",
+            "exclude_self_referential_outbox",
+        }
 
+        # 12/25 SA SPEC amendment: every sentence MUST have an explicit conclusion (0 unclassified, 0 catchup_only)
         for dom in EXTENDED_DOMAINS:
             c = cov[dom]
             self.assertEqual(c["source"], "x2_inventory")
@@ -346,9 +449,13 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
                 f"[{dom}] X-2 static_writers accounting mismatch",
             )
             for ov in c["overrides"]:
-                self.assertIn(ov["disposition"], valid_dispositions, f"[{dom}] invalid disposition: {ov}")
+                self.assertNotEqual(ov["disposition"], "catchup_only", f"[{dom}] catchup_only forbidden by 12/25 SPEC: {ov}")
+                self.assertIn(ov["disposition"], valid_override_dispositions, f"[{dom}] invalid disposition: {ov}")
                 for key in ("file", "line", "verb", "table", "reason", "rationale"):
                     self.assertTrue(ov.get(key), f"[{dom}] override missing {key}: {ov}")
+            for un in c["unextracted_dynamic_fragments"]:
+                self.assertNotEqual(un["disposition"], "catchup_only", f"[{dom}] dynamic template must not be catchup_only: {un}")
+                self.assertIn(un["disposition"], valid_unextracted_dispositions, f"[{dom}] invalid unextracted disposition: {un}")
 
         # Report file must stay 100% in sync with live coverage
         fresh_report = builder_6d.render_6domain_translation_report(cov, self.corpus_6d)
@@ -358,6 +465,7 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
             fresh_report,
             "x3_6domain_translation_report.md is stale; regenerate via build_pg_mirror_6domain_corpus.py --write-report",
         )
+        self.assertNotIn("catchup_only", fresh_report.replace("0 `catchup_only`", "").replace("`catchup_only`", ""))
 
         # Fail-closed checks for missing or mismatched inventory
         with tempfile.TemporaryDirectory() as td:
@@ -722,4 +830,64 @@ class TestPgMirrorTranslate6DomainsLivePg(unittest.TestCase):
             failures,
             [],
             f"PG16 6-domain PREPARE gate failed on {len(failures)} statement(s):\n" + "\n".join(failures[:15]),
+        )
+
+    def test_4_pg16_execute_all_6domain_static_ok_statements_suggestion_2(self) -> None:
+        """CR r1 Suggestion 2: ACTUALLY EXECUTE every translated `ok` static statement from all 6 domains'
+        X-2 inventories on live local PG16 inside rolled-back savepoints using `psycopg.RawCursor` (`$1..$n`).
+
+        Verifies 0 SQL syntax/type/column/ambiguity/conflict-target/operator execution errors (`42xxx`,
+        `22xxx`, `0Axxx`, `54xxx`) across all 528+ translated static statements; only data-only integrity
+        violations (`23xxx` CHECK/FK/NOT NULL/UNIQUE from generic synthetic NULL binds) are tolerated."""
+        executed_stmts = 0
+        executed_clean_zero_err = 0
+        unexpected_errors: list[str] = []
+
+        with self.psycopg.connect(self.dsn) as pconn:
+            with pconn.cursor() as cur:
+                cur.execute("SET TIME ZONE 'UTC'")
+            with self.psycopg.RawCursor(pconn) as rcur:
+                for dom in EXTENDED_DOMAINS:
+                    _, static_items, _, _ = builder_6d.collect_domain_static_dml_statements(
+                        REPO_ROOT, dom, self.schemas[dom]
+                    )
+                    for item in static_items:
+                        no_str = re.sub(r"'(?:''|[^'])*'", "''", item["sql"])
+                        nparams = len(re.findall(r"\?\d*", no_str))
+                        res = translate_dml(
+                            item["sql"],
+                            [None] * nparams,
+                            d1_meta={"last_row_id": 1, "changes": 1},
+                            schema=self.schemas[dom],
+                            target_schema=dom,
+                        )
+                        if res.status != "ok":
+                            continue
+                        for idx, stmt in enumerate(res.statements):
+                            executed_stmts += 1
+                            sp = f"sv_x3_exec_{executed_stmts}"
+                            rcur.execute(f"SAVEPOINT {sp}")
+                            try:
+                                rcur.execute(stmt.sql, stmt.params)
+                                executed_clean_zero_err += 1
+                            except Exception as exc:
+                                sqlstate = getattr(exc, "sqlstate", None) or ""
+                                # Only data-integrity violations (23xxx: NOT NULL / FK / CHECK / UNIQUE)
+                                # from synthetic [None]*nparams are expected; any syntax/type/planner error fails!
+                                if not sqlstate.startswith("23"):
+                                    unexpected_errors.append(
+                                        f"{dom}:{item['file']}:{item['line']}[{idx}] ({sqlstate}): {exc}"
+                                    )
+                            finally:
+                                rcur.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                                rcur.execute(f"RELEASE SAVEPOINT {sp}")
+            pconn.rollback()
+
+        self.assertGreaterEqual(executed_stmts, 520, f"Expected >=520 executed static PG16 statements, got {executed_stmts}")
+        self.assertGreaterEqual(executed_clean_zero_err, 250, f"Expected >=250 zero-error executions, got {executed_clean_zero_err}")
+        self.assertEqual(
+            unexpected_errors,
+            [],
+            f"PG16 live execution gate hit {len(unexpected_errors)} non-23xxx error(s):\n"
+            + "\n".join(unexpected_errors[:15]),
         )

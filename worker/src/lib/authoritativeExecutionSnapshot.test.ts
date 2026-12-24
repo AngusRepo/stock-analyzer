@@ -1,11 +1,17 @@
 import {
+  ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT,
   resolveAuthoritativeBuyExecutionSnapshot,
   resolveAuthoritativeSellExecutionSnapshot,
   STREAM_HEARTBEAT_MAX_AGE_MS,
+  type AuthoritativeSourceMaxAgeMs,
 } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 
-const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
+const DEFAULT_SOURCE_MAX_AGE_MS: AuthoritativeSourceMaxAgeMs = {
+  boardLot: 3_000,
+  oddLot: 600_000,
+  oddLotConnectionAlive: ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT,
+}
 
 function assert(condition: unknown, message: string): void {
   if (!condition) throw new Error(message)
@@ -90,13 +96,15 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     {...book,timingReceipt:{...book.timingReceipt,requestStartedAtMs:nowMs-1501}},
     {...book,timingReceipt:{...book.timingReceipt,responseReceivedAtMs:nowMs+1}},
     {...book,timingReceipt:{...book.timingReceipt,sourceAgeMs:NaN}},
-    {...book,streamHeartbeatAgeMs:10_001},
-    {...book,streamHeartbeatAgeMs:9950},
+    {...book,streamHeartbeatAgeMs:60_001},
+    {...book,streamHeartbeatAgeMs:59_950},
+    {...book,oddLotConnectionAlive:false},
     {...book,sessionEpoch:0},
     {...book,sourceTime:'2026-10-07T11:00:26+08:00'},
     {...book,receivedAt:'2026-10-08T11:00:25+08:00'},
     {...book,receivedAt:'bad-time'},
-    {...book,confirmationMode:'symbol_event',timingReceipt:{...book.timingReceipt,sourceAgeMs:10_001}},
+    {...book,confirmationMode:'symbol_event',timingReceipt:{...book.timingReceipt,sourceAgeMs:600_001}},
+    {...book,confirmationMode:'quote_session_static_book',timingReceipt:{...book.timingReceipt,sourceAgeMs:600_001}},
     {...book,timingReceipt:undefined as unknown as typeof book.timingReceipt},
     {...book,source:'finlab_l5' as unknown as typeof book.source},
   ]) assert(resolve(observation).status==='blocked','invalid transport, dead stream, future broker event or stale source must fail closed')
@@ -110,15 +118,16 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
     ).status === 'blocked',
     'KV l5OddLot=5000 must reject a 7000ms odd-lot symbol_event observation via timingReceipt',
   )
-  // STREAM_HEARTBEAT_MAX_AGE_MS (10_000) is independent of l5OddLot: static book stays ready at 7000ms heartbeat even when oddLot=5000.
-  assert(STREAM_HEARTBEAT_MAX_AGE_MS === 10_000, 'stream heartbeat limit must remain 10000ms')
+  // board#816: board-lot STREAM_HEARTBEAT_MAX_AGE_MS stays 10_000; odd-lot connection-alive is independent of l5OddLot.
+  assert(STREAM_HEARTBEAT_MAX_AGE_MS === 10_000, 'board-lot stream heartbeat limit must remain 10000ms')
+  assert(ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT === 60_000, 'odd-lot connection-alive default must be 60000ms')
   assert(
     resolve(
       { ...book, confirmationMode: 'quote_session_static_book', streamHeartbeatAgeMs: 7_000 },
       nowMs,
-      { boardLot: 3_000, oddLot: 5_000 },
+      { boardLot: 3_000, oddLot: 7_000, oddLotConnectionAlive: 60_000 },
     ).status === 'ready',
-    'quote_session_static_book heartbeat check must stay governed by STREAM_HEARTBEAT_MAX_AGE_MS, not l5OddLot',
+    'quote_session_static_book heartbeat check is governed by oddLotConnectionAlive, independent of l5OddLot',
   )
 }
 
@@ -157,9 +166,11 @@ for (const resolver of [resolveAuthoritativeBuyExecutionSnapshot, resolveAuthori
   assert(snapshot({ ...staticOdd, confirmationMode: 'symbol_event' }, { boardLot: 3_000, oddLot: 5_000 }).status === 'blocked',
     '#710 T1: KV l5OddLot=5000 must reject 7.7s odd-lot symbol_event without timingReceipt')
   assert(snapshot({ ...staticOdd, sourceTime: new Date(nowMs - 176_000).toISOString() }).status === 'ready',
-    'an unchanged same-session book remains usable while actual stream callbacks continue')
-  assert(snapshot({ ...staticOdd, streamHeartbeatAgeMs: 11_000 }).status === 'blocked',
-    'an inactive callback stream cannot confirm the book')
+    'an unchanged same-session book within 600s remains usable while actual stream callbacks continue')
+  assert(snapshot({ ...staticOdd, sourceTime: new Date(nowMs - 601_000).toISOString() }).status === 'blocked',
+    'board#816 Rule ③: odd-lot book beyond 600s fails even while stream callbacks continue')
+  assert(snapshot({ ...staticOdd, streamHeartbeatAgeMs: 61_000 }).status === 'blocked',
+    'an inactive callback stream (>60s) cannot confirm the odd-lot book')
   assert(snapshot({ ...staticOdd, confirmationMode: undefined as unknown as string }).status === 'blocked',
     'static exemption requires explicit Proxy confirmation')
   assert(snapshot({ ...staticOdd, sessionEpoch: 0 }).status === 'blocked',

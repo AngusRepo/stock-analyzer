@@ -18,6 +18,7 @@ export function shioajiBookObservation(book: IntradayOHLC): ExecutionBookObserva
     bidVolumes:book.bidVolumes,askVolumes:book.askVolumes,volumeUnit:book.volumeUnit,
     sourceTime:book.quoteTime,receivedAt:book.confirmationTime,ageMs:book.quoteAgeMs,
     sessionEpoch:book.sessionEpoch,streamHeartbeatAgeMs:book.streamHeartbeatAgeMs,
+    oddLotConnectionAlive:book.oddLotConnectionAlive,
     confirmationMode:book.confirmationMode,timingReceipt:book.timingReceipt,
   }
 }

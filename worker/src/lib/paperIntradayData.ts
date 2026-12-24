@@ -19,6 +19,7 @@ export interface IntradayOHLC {
   volumeUnit?: 'lots' | 'shares'
   sessionEpoch?: number
   streamHeartbeatAgeMs?: number
+  oddLotConnectionAlive?: boolean
   totalVolume?: number
   quoteTime?: string
   lastTradeTime?: string
@@ -51,6 +52,8 @@ type IntradayEnv = {
   PROXY_SERVICE_TOKEN?: string
   requireBrokerQuote?: boolean
   marketDataLotType?: 'board_lot' | 'odd_lot'
+  oddLotBookMaxAgeMs?: number
+  oddLotConnectionAliveMaxAgeMs?: number
   symbolMarkets?: ReadonlyMap<string, string | null> | Readonly<Record<string, string | null | undefined>>
   onYahooQuoteFailure?: (failure: YahooQuoteFailure) => void
   yahooOptions?: YahooFetchOptions
@@ -59,7 +62,7 @@ type IntradayEnv = {
   onMonitoringQuoteDiagnostic?: (symbol: string, diagnostic: string) => void
 }
 
-export type ExecutionOrderbookEnv = Pick<IntradayEnv, 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN' | 'marketDataLotType' | 'onOrderbookDiagnostic'>
+export type ExecutionOrderbookEnv = Pick<IntradayEnv, 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN' | 'marketDataLotType' | 'oddLotBookMaxAgeMs' | 'oddLotConnectionAliveMaxAgeMs' | 'onOrderbookDiagnostic'>
 type NormalizeSnapshotOptions = { includeExecutableBook?: boolean }
 
 function proxyHeaders(env?: IntradayEnv, json = false): Record<string, string> {
@@ -85,6 +88,8 @@ function compactOrderbookDiagnostic(symbol: string, payload: any, fallbackStatus
     detail?.symbol_confirmation_age_ms != null ? `symbol_confirmation_age=${detail.symbol_confirmation_age_ms}` : null,
     detail?.source_age_ms != null ? `source_age=${detail.source_age_ms}` : null,
     detail?.stream_heartbeat_age_ms != null ? `stream_heartbeat_age=${detail.stream_heartbeat_age_ms}` : null,
+    detail?.odd_lot_connection_alive != null ? `odd_lot_connection_alive=${Boolean(detail.odd_lot_connection_alive)}` : null,
+    detail?.odd_lot_book_max_age_ms != null ? `odd_lot_book_max_age=${detail.odd_lot_book_max_age_ms}` : null,
     detail?.max_quote_age_ms != null ? `max=${detail.max_quote_age_ms}` : null,
     detail?.refresh_wait_seconds != null ? `wait=${detail.refresh_wait_seconds}s` : null,
     detail?.source_time ? `source_time=${String(detail.source_time)}` : null,
@@ -356,8 +361,11 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
 
   const lotType = String(payload?.lot_type ?? '').toLowerCase() === 'odd_lot' ? 'odd_lot' : 'board_lot'
   const sessionEpoch = Number.isFinite(Number(payload?.session_epoch)) ? Number(payload.session_epoch) : undefined
-  const streamHeartbeatAgeMs = typeof payload?.stream_heartbeat_age_ms === 'number'
-    && Number.isFinite(payload.stream_heartbeat_age_ms) ? payload.stream_heartbeat_age_ms : undefined
+  const rawHeartbeatAge = payload?.stream_heartbeat_age_ms ?? payload?.stream_activity_age_ms
+  const streamHeartbeatAgeMs = typeof rawHeartbeatAge === 'number'
+    && Number.isFinite(rawHeartbeatAge) ? rawHeartbeatAge : undefined
+  const oddLotConnectionAlive = typeof payload?.odd_lot_connection_alive === 'boolean'
+    ? payload.odd_lot_connection_alive : undefined
   return {
     last, referencePrice, bid, ask, bidVolume, askVolume,
     bidPrices: bidPrices.length > 0 ? bidPrices : bid == null ? [] : [bid],
@@ -366,7 +374,7 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
     askVolumes: askVolumes.length > 0 ? askVolumes : askVolume == null ? [] : [askVolume],
     volumeUnit: lotType === 'board_lot' ? 'lots' : 'shares',
     quoteTime, lastTradeTime, confirmationTime, confirmationMode, quoteAgeMs, sourceAgeMs, timingReceipt,
-    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs,
+    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs, oddLotConnectionAlive,
   }
 }
 
@@ -482,7 +490,12 @@ async function fetchSingleOrderbookQuotes(
 
   const results = await Promise.allSettled(symbols.map(async (symbol) => {
     const requestStartedAtMs = paperExecutionNow()
-    const res = await paperExecutionFetch(`${proxyUrl}/orderbook/${symbol}?lot_type=${encodeURIComponent(lotType)}`, {
+    const params = new URLSearchParams({ lot_type: lotType })
+    if (lotType === 'odd_lot') {
+      if (env?.oddLotBookMaxAgeMs != null) params.set('odd_lot_book_max_age_ms', String(env.oddLotBookMaxAgeMs))
+      if (env?.oddLotConnectionAliveMaxAgeMs != null) params.set('odd_lot_connection_alive_max_age_ms', String(env.oddLotConnectionAliveMaxAgeMs))
+    }
+    const res = await paperExecutionFetch(`${proxyUrl}/orderbook/${symbol}?${params.toString()}`, {
       headers: proxyHeaders(env),
       signal: AbortSignal.timeout(3000),
     })
@@ -520,10 +533,15 @@ async function fetchFreshOrderbookQuotes(
 
   try {
     const requestStartedAtMs = paperExecutionNow()
+    const bodyPayload: Record<string, unknown> = { symbols, lot_type: lotType }
+    if (lotType === 'odd_lot') {
+      if (env?.oddLotBookMaxAgeMs != null) bodyPayload.odd_lot_book_max_age_ms = env.oddLotBookMaxAgeMs
+      if (env?.oddLotConnectionAliveMaxAgeMs != null) bodyPayload.odd_lot_connection_alive_max_age_ms = env.oddLotConnectionAliveMaxAgeMs
+    }
     const res = await paperExecutionFetch(`${proxyUrl}/orderbooks`, {
       method: 'POST',
       headers: proxyHeaders(env, true),
-      body: JSON.stringify({ symbols, lot_type: lotType }),
+      body: JSON.stringify(bodyPayload),
       signal: AbortSignal.timeout(10000),
     })
     if (res.ok) {

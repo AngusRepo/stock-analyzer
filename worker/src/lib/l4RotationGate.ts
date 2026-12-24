@@ -704,8 +704,17 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const onOrderbookDiagnostic=(_sym:string,diag:string)=>{
       if(isSimtradeDiagOrText(diag))liveSimtradeDetected=true
     }
+    const oddLotProxyThresholds = {
+      oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+      oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+    }
     const readExecBook=async(lot:'board_lot'|'odd_lot')=>{
-      const b=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lot,onOrderbookDiagnostic})).get(replacement)
+      const b=(await batchGetExecutionOrderbooks([replacement],{
+        ...env,
+        ...(lot==='odd_lot'?oddLotProxyThresholds:{}),
+        marketDataLotType:lot,
+        onOrderbookDiagnostic,
+      })).get(replacement)
       return b && (b.lotType??'board_lot')===lot && b.ask!=null && b.last>0 ? b : undefined
     }
     // #240(a)/(b) + ROTGATE-ODDLOT-QUOTE-1129:
@@ -723,7 +732,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     }
     const oddLotOnly=continuation!=null && continuation.remainingShares<1000
     let lotType:'board_lot'|'odd_lot'=oddLotOnly?'odd_lot':'board_lot'
-    let signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:lotType,requireBrokerQuote:true,onOrderbookDiagnostic})).get(replacement)
+    let signalBook=(await batchGetIntradayOHLC([replacement],{...env,...(lotType==='odd_lot'?oddLotProxyThresholds:{}),marketDataLotType:lotType,requireBrokerQuote:true,onOrderbookDiagnostic})).get(replacement)
     if(liveSimtradeDetected){recordSkip('simtrade_or_call_auction');continue}
     recordSignalBookSource(signalBook)
     let book=signalBook && signalBook.ask!=null && signalBook.last>0 ? await readExecBook(lotType) : undefined
@@ -731,7 +740,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     recordBookEvidence(lotType,book)
     if(!oddLotOnly && !book) {
       lotType='odd_lot'
-      signalBook=(await batchGetIntradayOHLC([replacement],{...env,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
+      signalBook=(await batchGetIntradayOHLC([replacement],{...env,...oddLotProxyThresholds,marketDataLotType:'odd_lot',requireBrokerQuote:true})).get(replacement)
       recordSignalBookSource(signalBook)
       if(!signalBook || signalBook.ask==null || signalBook.last<=0){recordBookEvidence('odd_lot',undefined);recordSkip('board_book_unavailable_odd_lot_fallback_failed');continue}
       book=await readExecBook('odd_lot')
@@ -768,7 +777,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(quantity<1){recordSkip('zero_target_shares');continue}
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
-    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot}
+    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot,oddLotConnectionAlive:quoteMaxAgeMs.oddLotConnectionAlive}
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(book)]})
     if(snapshot.status==='ready' && snapshot.ageMs!=null)recordBookEvidence(lotType,book,snapshot.ageMs)
@@ -797,7 +806,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     quantity=Math.min(quantity,validation.adjustedOrder?.shares??quantity)
     quantity=lotType==='board_lot'?Math.floor(quantity/1000)*1000:Math.min(999,quantity)
     if(quantity<1){recordSkip('zero_target_shares');continue}
-    const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,marketDataLotType:lotType,onOrderbookDiagnostic})).get(replacement)
+    const fresh=(await batchGetExecutionOrderbooks([replacement],{...env,...(lotType==='odd_lot'?oddLotProxyThresholds:{}),marketDataLotType:lotType,onOrderbookDiagnostic})).get(replacement)
     if(liveSimtradeDetected){recordSkip('simtrade_or_call_auction');continue}
     const freshLotMatches=fresh!=null && (fresh.lotType??'board_lot')===lotType
     recordBookEvidence(lotType,freshLotMatches?fresh:undefined)

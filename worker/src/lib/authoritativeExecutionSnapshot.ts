@@ -5,13 +5,27 @@ import { executionBookTimingAges, twDateAt, type ExecutionBookTimingReceipt } fr
 export interface AuthoritativeSourceMaxAgeMs {
   boardLot: number
   oddLot: number
+  /** board#816 Rule ②: odd-lot stream connection-alive window (ms), from trading:config.position.executionQuoteMaxAgeMs.oddLotConnectionAlive. */
+  oddLotConnectionAlive?: number
 }
 
 /**
- * Shioaji stream heartbeat age ceiling (ms) for `quote_session_static_book` liveness checks.
- * Distinct from `l5OddLot` exchange source age (`trading:config.position.executionQuoteMaxAgeMs.l5OddLot`).
+ * Board-lot Shioaji stream heartbeat age ceiling (ms) for `quote_session_static_book` liveness checks.
+ * Unchanged by board#816.
  */
 export const STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
+
+/**
+ * board#816 Rule ②: default odd-lot stream connection-alive window (ms) when not explicitly passed in `sourceMaxAgeMs`.
+ * Callers wire `trading:config.position.executionQuoteMaxAgeMs.oddLotConnectionAlive` (default 60_000 ms).
+ */
+export const ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT = 60_000
+
+/**
+ * board#816 Rule ④: odd-lot `symbol_event` source age beyond this short threshold requires explicit Rule ②
+ * connection-alive evidence (streamHeartbeatAgeMs within oddLotConnectionAlive); missing/dead connection fails closed.
+ */
+export const ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
 
 export interface ExecutionBookObservation {
   source: 'shioaji_hub' | 'finlab_l5'
@@ -30,6 +44,7 @@ export interface ExecutionBookObservation {
   ageMs?: number | null
   sessionEpoch?: number | null
   streamHeartbeatAgeMs?: number | null
+  oddLotConnectionAlive?: boolean | null
   confirmationMode?: string | null
   timingReceipt?: ExecutionBookTimingReceipt
 }
@@ -175,30 +190,59 @@ function normalizedAge(
     const sourceTime = Date.parse(observation.sourceTime)
     const confirmedAt = Date.parse(observation.receivedAt)
     const sourceAge = nowMs - sourceTime
-    const maxSourceAge = observation.lotType === 'odd_lot' ? sourceMaxAgeMs.oddLot : sourceMaxAgeMs.boardLot
+    const isOddLot = observation.lotType === 'odd_lot'
+    const maxSourceAge = isOddLot ? sourceMaxAgeMs.oddLot : sourceMaxAgeMs.boardLot
     if (!Number.isFinite(maxSourceAge) || maxSourceAge <= 0) return null
+    const maxHeartbeatAge = isOddLot
+      ? (sourceMaxAgeMs.oddLotConnectionAlive ?? ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT)
+      : STREAM_HEARTBEAT_MAX_AGE_MS
+    if (!Number.isFinite(maxHeartbeatAge) || maxHeartbeatAge <= 0) return null
+    if (isOddLot && observation.oddLotConnectionAlive === false) return null
     if (observation.timingReceipt) {
       const timing = executionBookTimingAges(observation.timingReceipt, nowMs)
       if (!timing || !Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
         || confirmedAt < sourceTime
         || twDateAt(sourceTime) !== twDateAt(confirmedAt)
-        || twDateAt(confirmedAt) !== twDateAt(observation.timingReceipt.responseReceivedAtMs)
-        || (observation.confirmationMode === 'symbol_event' && timing.sourceAgeMs > maxSourceAge)
-        || (observation.confirmationMode === 'quote_session_static_book'
+        || twDateAt(confirmedAt) !== twDateAt(observation.timingReceipt.responseReceivedAtMs)) return null
+      if (isOddLot) {
+        // board#816 Rules ③ & ④: single-symbol odd-lot book age is bounded by KV l5OddLot in BOTH modes.
+        if (timing.sourceAgeMs > maxSourceAge) return null
+        // board#816 Rule ②: aged odd-lot books (> short threshold) and all static books require live stream connection.
+        const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
+          || timing.sourceAgeMs > ODD_LOT_SHORT_SOURCE_AGE_MS
+        if (requireConnectionAlive
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs) || observation.streamHeartbeatAgeMs < 0
-            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+            || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > maxHeartbeatAge)) return null
+      } else {
+        // Board-lot rules: 100% unchanged.
+        if ((observation.confirmationMode === 'symbol_event' && timing.sourceAgeMs > maxSourceAge)
+          || (observation.confirmationMode === 'quote_session_static_book'
+            && (typeof observation.streamHeartbeatAgeMs !== 'number'
+              || !Number.isFinite(observation.streamHeartbeatAgeMs) || observation.streamHeartbeatAgeMs < 0
+              || observation.streamHeartbeatAgeMs + timing.elapsedUpperBoundMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+      }
       return timing.quoteAgeMs
     }
     if (!Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
         || sourceAge < 0
-        || (observation.confirmationMode === 'symbol_event' && sourceAge > maxSourceAge)
+        || confirmedAt > nowMs
+        || confirmedAt < sourceTime) return null
+    if (isOddLot) {
+      if (sourceAge > maxSourceAge) return null
+      const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
+        || sourceAge > ODD_LOT_SHORT_SOURCE_AGE_MS
+      if (requireConnectionAlive
+        && (typeof observation.streamHeartbeatAgeMs !== 'number'
+          || !Number.isFinite(observation.streamHeartbeatAgeMs)
+          || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > maxHeartbeatAge)) return null
+    } else {
+      if ((observation.confirmationMode === 'symbol_event' && sourceAge > maxSourceAge)
         || (observation.confirmationMode === 'quote_session_static_book'
           && (typeof observation.streamHeartbeatAgeMs !== 'number'
             || !Number.isFinite(observation.streamHeartbeatAgeMs)
-            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > STREAM_HEARTBEAT_MAX_AGE_MS))
-        || confirmedAt > nowMs
-        || confirmedAt < sourceTime) return null
+            || observation.streamHeartbeatAgeMs < 0 || observation.streamHeartbeatAgeMs > STREAM_HEARTBEAT_MAX_AGE_MS))) return null
+    }
     return Math.max(...ages, nowMs - confirmedAt)
   }
   for (const text of [observation.sourceTime, observation.receivedAt]) {

@@ -1830,19 +1830,46 @@ export function l4SecondWaitingDeadlineFillEnabled(config: Pick<TradingConfig, '
   return value
 }
 
-export interface ExecutionQuoteMaxAgeMs { book: number; l5Board: number; l5OddLot: number; signal: number }
-/** The values in force before E3 (env/hardcoded), so an unset KV field changes no decision. */
-export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ExecutionQuoteMaxAgeMs> =
-  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 10_000, signal: 90_000 })
-/** Per-field bounds: an executable book is seconds old at most; the signal quote is a recovery price check. */
-export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ExecutionQuoteMaxAgeMs, readonly [number, number]>> =
-  Object.freeze({ book: [500, 10_000], l5Board: [500, 30_000], l5OddLot: [500, 60_000], signal: [5_000, 180_000] })
+export interface ExecutionQuoteMaxAgeMs {
+  book: number
+  l5Board: number
+  l5OddLot: number
+  signal: number
+  /** board#816 Rule ②: odd-lot stream connection-alive window (ms). Optional in KV for 4-key backwards compatibility; defaults to 60_000. */
+  oddLotConnectionAlive?: number
+}
+export interface ResolvedExecutionQuoteMaxAgeMs {
+  book: number
+  l5Board: number
+  l5OddLot: number
+  signal: number
+  oddLotConnectionAlive: number
+}
+/**
+ * PAPER-EXEC-FILL-GAP E3 + board#816 Rules ②/③/④: default execution quote freshness bounds when KV omits the key.
+ * Board-lot defaults (book 1500, l5Board 3000, signal 90_000) remain unchanged; odd-lot defaults align with
+ * M1-c's 12/24 3-day sampling (l5OddLot 600_000 ms single-symbol cap, oddLotConnectionAlive 60_000 ms stream liveness).
+ */
+export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ResolvedExecutionQuoteMaxAgeMs> =
+  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 600_000, signal: 90_000, oddLotConnectionAlive: 60_000 })
+/** Per-field bounds: board-lot stays seconds-old; odd-lot supports configurable 600s single-symbol cap + 60s liveness. */
+export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ResolvedExecutionQuoteMaxAgeMs, readonly [number, number]>> =
+  Object.freeze({
+    book: [500, 10_000],
+    l5Board: [500, 30_000],
+    l5OddLot: [500, 1_800_000],
+    signal: [5_000, 180_000],
+    oddLotConnectionAlive: [5_000, 300_000],
+  })
+const EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS = ['book', 'l5Board', 'l5OddLot', 'signal'] as const
 function validExecutionQuoteMaxAgeMsShapeAndBounds(value: unknown): value is ExecutionQuoteMaxAgeMs {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const keys = Object.keys(value).sort().join(',')
-  if (keys !== 'book,l5Board,l5OddLot,signal') return false
-  return Object.entries(value).every(([k, v]) => {
-    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ExecutionQuoteMaxAgeMs]
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+  if (!EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS.every((k) => k in obj)) return false
+  if (!keys.every((k) => k in EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS)) return false
+  return Object.entries(obj).every(([k, v]) => {
+    const [min, max] = EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS[k as keyof ResolvedExecutionQuoteMaxAgeMs]
     return Number.isSafeInteger(v) && (v as number) >= min && (v as number) <= max
   })
 }
@@ -1858,12 +1885,15 @@ function executionQuoteMaxAgeCrossFieldError(value: ExecutionQuoteMaxAgeMs): str
 function validExecutionQuoteMaxAgeMs(value: unknown): value is ExecutionQuoteMaxAgeMs {
   return validExecutionQuoteMaxAgeMsShapeAndBounds(value) && executionQuoteMaxAgeCrossFieldError(value) == null
 }
-/** PAPER-EXEC-FILL-GAP E3: the one reader of execution quote freshness. An invalid KV value fails closed. */
-export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+/** PAPER-EXEC-FILL-GAP E3 + board#816: the one reader of execution quote freshness. An invalid KV value fails closed. */
+export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>): ResolvedExecutionQuoteMaxAgeMs {
   const value = config.position.executionQuoteMaxAgeMs
   if (value === undefined) return { ...EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT }
   if (!validExecutionQuoteMaxAgeMs(value)) throw new Error('execution_quote_max_age_invalid')
-  return { ...value }
+  return {
+    ...value,
+    oddLotConnectionAlive: value.oddLotConnectionAlive ?? EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.oddLotConnectionAlive,
+  }
 }
 
 export interface L5MinDepthLevels { boardLot: number; oddLot: number }
@@ -2751,7 +2781,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined) {
     if (!validExecutionQuoteMaxAgeMsShapeAndBounds(config.position.executionQuoteMaxAgeMs)) {
-      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal, each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-60000, signal 5000-180000)')
+      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal (and optional oddLotConnectionAlive), each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-1800000, signal 5000-180000, oddLotConnectionAlive 5000-300000)')
     } else {
       const crossFieldError = executionQuoteMaxAgeCrossFieldError(config.position.executionQuoteMaxAgeMs)
       if (crossFieldError) errors.push(crossFieldError)

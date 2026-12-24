@@ -49,6 +49,7 @@ import {
   getTradingConfig,
   resolveSltpForRegime,
   type ExecutionQuoteMaxAgeMs,
+  type ResolvedExecutionQuoteMaxAgeMs,
   type TradingConfig,
 } from './tradingConfig'
 import { assessOr15VwapHolding } from './or15VwapHolding'
@@ -231,7 +232,7 @@ function resolveExitSellFill(
  * #710 T1 / PAPER-EXEC-FILL-GAP E3: exit never waits on an invalid trading:config.position.executionQuoteMaxAgeMs;
  * fall back to the full EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT bundle (book / l5Board / l5OddLot / signal together).
  */
-export function resolveExitExecutionQuoteMaxAgeMs(cfg: Pick<TradingConfig, 'position'>): ExecutionQuoteMaxAgeMs {
+export function resolveExitExecutionQuoteMaxAgeMs(cfg: Pick<TradingConfig, 'position'>): ResolvedExecutionQuoteMaxAgeMs {
   try {
     return executionQuoteMaxAgeMs(cfg)
   } catch (error) {
@@ -274,6 +275,7 @@ function buildSellShadowSnapshots(
             sessionEpoch: quote.sessionEpoch ?? null,
             confirmationMode: quote.confirmationMode ?? null,
             streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
+            oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
             timingReceipt: quote.timingReceipt,
           }]
         : [],
@@ -365,6 +367,7 @@ export function resolvePositionExitSellFill(
         sessionEpoch: quote.sessionEpoch ?? null,
         confirmationMode: quote.confirmationMode ?? null,
         streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
+        oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
         timingReceipt: quote.timingReceipt,
       }],
     })
@@ -607,7 +610,12 @@ export function buildExitIntentKey(input: {
 async function fetchFreshPositionExitBooks(
   symbol: string,
   shares: number,
-  env: { SHIOAJI_PROXY_URL?: string; PROXY_SERVICE_TOKEN?: string },
+  env: {
+    SHIOAJI_PROXY_URL?: string
+    PROXY_SERVICE_TOKEN?: string
+    oddLotBookMaxAgeMs?: number
+    oddLotConnectionAliveMaxAgeMs?: number
+  },
 ): Promise<{ boardLot: IntradayOHLC | null; oddLot: IntradayOHLC | null }> {
   const normalizedShares = Math.max(0, Math.floor(Number(shares)))
   const [boardLotMap, oddLotMap] = await Promise.all([
@@ -1287,20 +1295,23 @@ export async function pollIntradayStopLoss(
     const seen = holdingQuoteDiagnostics.get(symbol) ?? []
     if (!seen.includes(diagnostic) && seen.length < 8) holdingQuoteDiagnostics.set(symbol, [...seen, diagnostic])
   }
-  const quoteEnv = {
-    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-    requireBrokerQuote: true,
-    onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
-    onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
-  }
-  // PAPER-EXEC-FILL-GAP E3 / #710 T1: one owner with the entry path. An exit never waits on a config error: an invalid
-  // KV value (rejected at write by validateTradingConfig) falls back to the full default bundle and is logged.
+  // PAPER-EXEC-FILL-GAP E3 / #710 T1 / board#816: one owner with the entry path. An exit never waits on a config error:
+  // an invalid KV value (rejected at write by validateTradingConfig) falls back to the full default bundle and is logged.
   const executionQuoteAges = resolveExitExecutionQuoteMaxAgeMs(cfg)
   const executionMaxAgeMs = executionQuoteAges.book
   const exitSourceMaxAgeMs: AuthoritativeSourceMaxAgeMs = {
     boardLot: executionQuoteAges.l5Board,
     oddLot: executionQuoteAges.l5OddLot,
+    oddLotConnectionAlive: executionQuoteAges.oddLotConnectionAlive,
+  }
+  const quoteEnv = {
+    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+    requireBrokerQuote: true,
+    oddLotBookMaxAgeMs: executionQuoteAges.l5OddLot,
+    oddLotConnectionAliveMaxAgeMs: executionQuoteAges.oddLotConnectionAlive,
+    onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
+    onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }
   const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
     batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),

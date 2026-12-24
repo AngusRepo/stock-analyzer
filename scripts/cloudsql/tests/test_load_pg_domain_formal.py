@@ -26,11 +26,20 @@ if str(CLOUDSQL_DIR) not in sys.path:
 
 import load_pg_domain as lpd  # noqa: E402
 
-FAKE_HOST = "10.123.45.67"
+FAKE_REMOTE_HOST = "10.123.45.67"
+FORMAL_PROXY_PORT = 15432
 # scheme 拆開寫，避免 P12 secret scan 把假 DSN 當成真的
 PG_SCHEME = "postgresql"
 FAKE_PASS = "Fake-S3cret/P@ss word!"
-FORMAL_ARGS = ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision"]
+FORMAL_ARGS = [
+    "--formal-target",
+    "--formal-instance",
+    "stockvision-pg-formal",
+    "--formal-db",
+    "stockvision",
+    "--formal-proxy-port",
+    str(FORMAL_PROXY_PORT),
+]
 _IDENT_PAIR_RE = re.compile(r'"([^"]+)"\."([^"]+)"')
 
 
@@ -231,20 +240,20 @@ def _fake_psycopg(connect: Any) -> types.ModuleType:
 class FakeGcloud:
     """Mock for subprocess.run used by _run_gcloud_capture."""
 
-    def __init__(self, *, host: str = FAKE_HOST, password: str = FAKE_PASS, fail: str | None = None) -> None:
-        self.host, self.password, self.fail = host, password, fail
+    def __init__(self, *, password: str = FAKE_PASS, fail: str | None = None) -> None:
+        self.password, self.fail = password, fail
         self.calls: list[dict[str, Any]] = []
 
     def __call__(self, argv: list[str], **kwargs: Any) -> Any:
         self.calls.append({"argv": list(argv), **kwargs})
         res = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        if argv[1:4] == ["sql", "instances", "describe"]:
+            raise AssertionError("gcloud sql instances describe must NEVER be called in formal proxy mode")
         if self.fail and self.fail in argv:
             res.returncode = 1
-            res.stderr = f"ERROR: project leaked-project-777 host {self.host} denied"
+            res.stderr = f"ERROR: project leaked-project-777 host {FAKE_REMOTE_HOST} denied"
             return res
-        if argv[1:4] == ["sql", "instances", "describe"]:
-            res.stdout = f"{self.host}\n"
-        elif argv[1:4] == ["secrets", "versions", "access"]:
+        if argv[1:4] == ["secrets", "versions", "access"]:
             res.stdout = f"{self.password}\n"
         else:  # pragma: no cover
             res.returncode = 2
@@ -256,7 +265,7 @@ def _clean_env() -> dict[str, str]:
 
 
 def _secret_variants() -> list[str]:
-    return [FAKE_HOST, FAKE_PASS, urllib.parse.quote(FAKE_PASS, safe=""), urllib.parse.quote_plus(FAKE_PASS)]
+    return [FAKE_REMOTE_HOST, FAKE_PASS, urllib.parse.quote(FAKE_PASS, safe=""), urllib.parse.quote_plus(FAKE_PASS)]
 
 
 class _Base(unittest.TestCase):
@@ -307,11 +316,12 @@ class TestFormalTargetGuards(_Base):
     def test_allowlist_mismatch_refused_before_gcloud(self) -> None:
         self._prep()
         cases = [
-            ["--formal-target", "--formal-instance", "stockvision-pg-test", "--formal-db", "stockvision"],
-            ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision_test"],
-            ["--formal-target", "--formal-instance", "stockvision-pg-formal "  , "--formal-db", "stockvision"],
-            ["--formal-target", "--formal-db", "stockvision"],
-            ["--formal-target", "--formal-instance", "stockvision-pg-formal"],
+            ["--formal-target", "--formal-instance", "stockvision-pg-test", "--formal-db", "stockvision", "--formal-proxy-port", "15432"],
+            ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision_test", "--formal-proxy-port", "15432"],
+            ["--formal-target", "--formal-instance", "stockvision-pg-formal ", "--formal-db", "stockvision", "--formal-proxy-port", "15432"],
+            ["--formal-target", "--formal-db", "stockvision", "--formal-proxy-port", "15432"],
+            ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-proxy-port", "15432"],
+            ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision"],
             ["--formal-target"],
         ]
         for extra in cases:
@@ -323,9 +333,44 @@ class TestFormalTargetGuards(_Base):
                 self.assertEqual(gc.calls, [])
                 self.assertEqual(db.connect_calls, [])
 
+    def test_missing_or_invalid_formal_proxy_port_refused_before_gcloud(self) -> None:
+        self._prep()
+        base = ["--formal-target", "--formal-instance", "stockvision-pg-formal", "--formal-db", "stockvision"]
+        for extra in (
+            base,
+            [*base, "--formal-proxy-port", "0"],
+            [*base, "--formal-proxy-port", "-1"],
+            [*base, "--formal-proxy-port", "65536"],
+            [*base, "--formal-proxy-port", "99999"],
+        ):
+            with self.subTest(extra=extra):
+                db, gc = FakeDB(), FakeGcloud()
+                rc, _, err = self._main(extra, db=db, gcloud=gc)
+                self.assertEqual(rc, 2)
+                self.assertIn("REFUSED", err)
+                self.assertIn("--formal-proxy-port", err)
+                self.assertEqual(gc.calls, [])
+                self.assertEqual(db.connect_calls, [])
+        # Non-integer port rejected by argparse (exit 2) before gcloud/connect
+        db, gc = FakeDB(), FakeGcloud()
+        with self.assertRaises(SystemExit) as sysex:
+            self._main([*base, "--formal-proxy-port", "not-a-port"], db=db, gcloud=gc)
+        self.assertEqual(sysex.exception.code, 2)
+        self.assertEqual(gc.calls, [])
+        self.assertEqual(db.connect_calls, [])
+        # Direct helper / resolver validation rejects None, bool, out-of-range, non-int
+        for bad_port in (None, False, True, 0, -5, 65536, "15432"):
+            with self.subTest(bad_port=bad_port):
+                with self.assertRaisesRegex(RuntimeError, "REFUSED.*--formal-proxy-port"):
+                    lpd.resolve_formal_connection("stockvision-pg-formal", "stockvision", bad_port)  # type: ignore[arg-type]
+
     def test_formal_flags_without_formal_target_refused(self) -> None:
         self._prep()
-        for extra in (["--formal-instance", "stockvision-pg-formal"], ["--formal-db", "stockvision"]):
+        for extra in (
+            ["--formal-instance", "stockvision-pg-formal"],
+            ["--formal-db", "stockvision"],
+            ["--formal-proxy-port", "15432"],
+        ):
             with self.subTest(extra=extra):
                 db, gc = FakeDB(), FakeGcloud()
                 env = {**_clean_env(), "PG_DSN": "host=localhost dbname=sv_test"}
@@ -336,7 +381,7 @@ class TestFormalTargetGuards(_Base):
 
     def test_mixing_with_dsn_or_libpq_env_refused(self) -> None:
         self._prep()
-        for key in ("PG_DSN", "CLOUDSQL_TEST_PG_DSN", "PGHOSTADDR", "PGSERVICE", "PGPASSWORD"):
+        for key in ("PG_DSN", "CLOUDSQL_TEST_PG_DSN", "PGHOSTADDR", "PGSERVICE", "PGPASSWORD", "PGSSLMODE"):
             for val in ("host=localhost dbname=sv_test", ""):
                 with self.subTest(key=key, val=val):
                     db, gc = FakeDB(), FakeGcloud()
@@ -370,7 +415,7 @@ class TestFormalTargetGuards(_Base):
         with self.assertRaisesRegex(lpd.LoadValidationError, "max-rows-per-table are forbidden"):
             lpd.load_domain_to_pg(dsn="", logical_schema=_logical(), ddl_dir=self.ddl, data_dir=self.data,
                                   max_rows_per_table=200, target_mode="formal",
-                                  connect_kwargs={"host": "h", "password": "p", "dbname": lpd.FORMAL_DB_ALLOWLIST})
+                                  connect_kwargs={"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": "p", "dbname": lpd.FORMAL_DB_ALLOWLIST})
 
     def test_test_mode_refuses_remote_or_non_test_dsn(self) -> None:
         # CR M1: assert_safe_test_dsn must actually guard test mode (main and load_domain_to_pg).
@@ -396,7 +441,7 @@ class TestFormalTargetGuards(_Base):
         self.assertIn("--allow-repo-schema", err)
         self.assertEqual(gc.calls, [])
 
-    def _direct(self, db: FakeDB, **kw: Any) -> dict:
+    def _direct(self, db: FakeDB, *, env: dict[str, str] | None = None, **kw: Any) -> dict:
         self._prep()
         base = dict(
             dsn="",
@@ -404,21 +449,41 @@ class TestFormalTargetGuards(_Base):
             ddl_dir=self.ddl,
             data_dir=self.data,
             target_mode="formal",
-            connect_kwargs={"host": FAKE_HOST, "password": FAKE_PASS, "dbname": "stockvision", "port": 5432},
+            connect_kwargs={
+                "host": "127.0.0.1",
+                "port": FORMAL_PROXY_PORT,
+                "password": FAKE_PASS,
+                "dbname": "stockvision",
+            },
         )
         base.update(kw)
-        with mock.patch.dict(sys.modules, {"psycopg": _fake_psycopg(db.connect)}):
+        with mock.patch.dict(os.environ, env if env is not None else _clean_env(), clear=True), \
+                mock.patch.dict(sys.modules, {"psycopg": _fake_psycopg(db.connect)}):
             return lpd.load_domain_to_pg(**base)
 
-    def test_load_level_refuses_recreate_repo_schema_and_dsn(self) -> None:
+    def test_load_level_refuses_recreate_repo_schema_dsn_and_non_proxy_kwargs(self) -> None:
         for kw, needle in (
             ({"recreate_schema": True}, "--recreate-schema"),
             ({"allow_repo_schema": True}, "--allow-repo-schema"),
             ({"dsn": "host=localhost dbname=sv_test"}, "DSN"),
-            ({"connect_kwargs": {"host": FAKE_HOST, "password": FAKE_PASS, "dbname": "postgres"}}, "allowlisted"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "postgres"}}, "allowlisted"),
             ({"connect_kwargs": None}, "allowlisted"),
+            # Host MUST be 127.0.0.1 only (never public IP / localhost / ::1 / socket)
+            ({"connect_kwargs": {"host": FAKE_REMOTE_HOST, "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision"}}, "127.0.0.1"),
+            ({"connect_kwargs": {"host": "localhost", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision"}}, "127.0.0.1"),
+            ({"connect_kwargs": {"host": "::1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision"}}, "127.0.0.1"),
+            ({"connect_kwargs": {"host": "/tmp", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision"}}, "127.0.0.1"),
+            # Direct sslmode / hostaddr / service keys forbidden
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision", "sslmode": "require"}}, "sslmode"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision", "hostaddr": FAKE_REMOTE_HOST}}, "hostaddr"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision", "service": "prod"}}, "service"),
+            # Missing or invalid port rejected
+            ({"connect_kwargs": {"host": "127.0.0.1", "password": FAKE_PASS, "dbname": "stockvision"}}, "--formal-proxy-port"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": 0, "password": FAKE_PASS, "dbname": "stockvision"}}, "--formal-proxy-port"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": 65536, "password": FAKE_PASS, "dbname": "stockvision"}}, "--formal-proxy-port"),
+            ({"connect_kwargs": {"host": "127.0.0.1", "port": True, "password": FAKE_PASS, "dbname": "stockvision"}}, "--formal-proxy-port"),
         ):
-            with self.subTest(kw=list(kw)):
+            with self.subTest(kw=kw):
                 db = FakeDB(schema_exists=True)
                 with self.assertRaises(lpd.LoadValidationError) as ctx:
                     self._direct(db, **kw)
@@ -426,6 +491,37 @@ class TestFormalTargetGuards(_Base):
                 self.assertIn(needle, str(ctx.exception))
                 self.assertEqual(db.connect_calls, [])
                 self.assertFalse(db.executed(r"DROP SCHEMA"))
+
+    def test_load_level_refuses_dirty_env_in_formal_mode(self) -> None:
+        db = FakeDB()
+        with self.assertRaises(lpd.LoadValidationError) as ctx:
+            self._direct(db, env={**_clean_env(), "PGSSLMODE": "require"})
+        self.assertIn("REFUSED", str(ctx.exception))
+        self.assertIn("PGSSLMODE", str(ctx.exception))
+        self.assertEqual(db.connect_calls, [])
+
+    def test_load_level_formal_guards_run_without_psycopg(self) -> None:
+        """Guards must fire before importing psycopg (matching CI without psycopg)."""
+        self._prep()
+        with mock.patch.dict(os.environ, _clean_env(), clear=True), \
+                mock.patch.dict(sys.modules, {"psycopg": None}):
+            for bad_ck, needle in (
+                ({"host": FAKE_REMOTE_HOST, "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision"}, "127.0.0.1"),
+                ({"host": "127.0.0.1", "port": FORMAL_PROXY_PORT, "password": FAKE_PASS, "dbname": "stockvision", "sslmode": "require"}, "sslmode"),
+                ({"host": "127.0.0.1", "password": FAKE_PASS, "dbname": "stockvision"}, "--formal-proxy-port"),
+            ):
+                with self.subTest(needle=needle):
+                    with self.assertRaises(lpd.LoadValidationError) as ctx:
+                        lpd.load_domain_to_pg(
+                            dsn="",
+                            logical_schema=_logical(),
+                            ddl_dir=self.ddl,
+                            data_dir=self.data,
+                            target_mode="formal",
+                            connect_kwargs=bad_ck,
+                        )
+                    self.assertIn("REFUSED", str(ctx.exception))
+                    self.assertIn(needle, str(ctx.exception))
 
     def test_test_mode_rejects_connect_kwargs(self) -> None:
         db = FakeDB()
@@ -470,28 +566,27 @@ class TestFormalTargetGuards(_Base):
         self.assertEqual(rc, 0, err)
         self.assertIn("LOAD_READBACK_OK", out)
 
-        # Connection: runbook cloud mode, kwargs only (no DSN string), sslmode=require, timeout=15
+        # Connection: local cloud-sql-proxy on 127.0.0.1:<port>, kwargs only, NO sslmode=require, timeout=15
         self.assertEqual(len(db.connect_calls), 1)
         args, kwargs = db.connect_calls[0]
         self.assertEqual(args, ())
         self.assertEqual(
             kwargs,
             {
-                "host": FAKE_HOST,
-                "port": 5432,
+                "host": "127.0.0.1",
+                "port": FORMAL_PROXY_PORT,
                 "user": "postgres",
                 "password": FAKE_PASS,
                 "dbname": "stockvision",
-                "sslmode": "require",
                 "connect_timeout": 15,
             },
         )
-        # gcloud: exact commands, password never in argv, env inherited (CLOUDSDK_PYTHON)
+        self.assertEqual(kwargs["host"], "127.0.0.1")
+        self.assertNotIn("sslmode", kwargs)
+        # gcloud: ONLY secrets versions access (NEVER sql instances describe), password never in argv
         self.assertEqual(
             [c["argv"] for c in gc.calls],
             [
-                ["gcloud", "sql", "instances", "describe", "stockvision-pg-formal",
-                 "--format=value(ipAddresses[0].ipAddress)", "--verbosity=error"],
                 ["gcloud", "secrets", "versions", "access", "latest",
                  "--secret=stockvision-pg-formal-admin-pass", "--verbosity=error"],
             ],
@@ -512,6 +607,20 @@ class TestFormalTargetGuards(_Base):
         blob = self.out.read_text(encoding="utf-8") + out + err
         for s in _secret_variants():
             self.assertNotIn(s, blob)
+
+    def test_module_docstring_and_constants_reflect_local_proxy_only(self) -> None:
+        doc = lpd.__doc__ or ""
+        self.assertIn("--formal-proxy-port", doc)
+        self.assertIn("127.0.0.1", doc)
+        self.assertIn("cloud-sql-proxy", doc)
+        self.assertNotIn("gcloud sql instances describe", doc)
+        self.assertNotIn("sslmode=require", doc)
+        self.assertEqual(lpd.FORMAL_PROXY_HOST, "127.0.0.1")
+        self.assertFalse(hasattr(lpd, "FORMAL_SSLMODE"))
+        self.assertFalse(hasattr(lpd, "FORMAL_PG_PORT"))
+        src = Path(lpd.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("instances\", \"describe\"", src)
+        self.assertNotIn("sslmode=require", src)
 
     def test_formal_existing_schema_with_only_empty_tables_allowed(self) -> None:
         self._prep()
@@ -538,8 +647,8 @@ class TestFormalTargetGuards(_Base):
         def _boom(*a: Any, **k: Any) -> Any:
             db.connect_calls.append((a, k))
             raise RuntimeError(
-                f'connection to server at "{FAKE_HOST}", port 5432 failed: password={FAKE_PASS} '
-                f"uri={PG_SCHEME}://postgres:{q1}@{FAKE_HOST}:5432/stockvision plus={q2}"
+                f'connection to server at "{FAKE_REMOTE_HOST}", port {FORMAL_PROXY_PORT} failed: password={FAKE_PASS} '
+                f"uri={PG_SCHEME}://postgres:{q1}@{FAKE_REMOTE_HOST}:{FORMAL_PROXY_PORT}/stockvision plus={q2}"
             )
 
         db.connect = _boom  # type: ignore[assignment]
@@ -579,7 +688,7 @@ class TestFormalTargetGuards(_Base):
             diag = _Diag()
 
         def _boom(*a: Any, **k: Any) -> Any:
-            raise _PgErr(f"password authentication failed host={FAKE_HOST} pw={FAKE_PASS}")
+            raise _PgErr(f"password authentication failed host={FAKE_REMOTE_HOST} pw={FAKE_PASS}")
 
         db.connect = _boom  # type: ignore[assignment]
         rc, out, err = self._main(FORMAL_ARGS, db=db, gcloud=FakeGcloud())
@@ -590,30 +699,28 @@ class TestFormalTargetGuards(_Base):
 
     def test_gcloud_failure_suppresses_stderr_and_never_connects(self) -> None:
         self._prep()
-        for fail in ("describe", "access"):
-            with self.subTest(fail=fail):
-                db, gc = FakeDB(), FakeGcloud(fail=fail)
-                rc, out, err = self._main(FORMAL_ARGS, db=db, gcloud=gc)
-                self.assertEqual(rc, 2)
-                self.assertIn("LOAD_READBACK_STOP", err)
-                self.assertNotIn("leaked-project-777", err + out)
-                self.assertNotIn(FAKE_HOST, err + out)
-                self.assertEqual(db.connect_calls, [])
-
-    def test_gcloud_returns_non_ip_host_refused(self) -> None:
-        self._prep()
-        db = FakeDB()
-        rc, out, err = self._main(FORMAL_ARGS, db=db, gcloud=FakeGcloud(host="evil.example.com"))
+        db, gc = FakeDB(), FakeGcloud(fail="access")
+        rc, out, err = self._main(FORMAL_ARGS, db=db, gcloud=gc)
         self.assertEqual(rc, 2)
-        self.assertNotIn("evil.example.com", err + out)
+        self.assertIn("LOAD_READBACK_STOP", err)
+        self.assertNotIn("leaked-project-777", err + out)
+        self.assertNotIn(FAKE_REMOTE_HOST, err + out)
+        self.assertEqual(db.connect_calls, [])
+
+    def test_gcloud_empty_password_refused(self) -> None:
+        self._prep()
+        db, gc = FakeDB(), FakeGcloud(password="")
+        rc, out, err = self._main(FORMAL_ARGS, db=db, gcloud=gc)
+        self.assertEqual(rc, 2)
+        self.assertIn("LOAD_READBACK_STOP", err)
         self.assertEqual(db.connect_calls, [])
 
     def test_load_layer_masks_secrets_on_its_own(self) -> None:
-        """load_domain_to_pg must scrub host/password itself (not rely on main's second pass)."""
+        """load_domain_to_pg must scrub password and IPs itself (not rely on main's second pass)."""
         db = FakeDB()
 
         def _boom(*a: Any, **k: Any) -> Any:
-            raise RuntimeError(f"cannot reach host={FAKE_HOST} password={FAKE_PASS}")
+            raise RuntimeError(f"cannot reach host={FAKE_REMOTE_HOST} password={FAKE_PASS}")
 
         db.connect = _boom  # type: ignore[assignment]
         with self.assertRaises(lpd.LoadValidationError) as ctx:
@@ -627,7 +734,7 @@ class TestFormalTargetGuards(_Base):
 
         def _raw(**kw: Any) -> Any:
             ck = kw["connect_kwargs"]
-            raise RuntimeError(f"leak host={ck['host']} pw={ck['password']}")
+            raise RuntimeError(f"leak host={FAKE_REMOTE_HOST} pw={ck['password']}")
 
         with mock.patch.object(lpd, "load_domain_to_pg", _raw):
             rc, out, err = self._main(FORMAL_ARGS, db=FakeDB(), gcloud=FakeGcloud())
@@ -645,7 +752,7 @@ class TestFormalTargetGuards(_Base):
             sqlstate = "23505"
             diag = _Diag()
 
-        out = lpd.format_safe_pg_error(_PgErr("x"), table_name="prices", pk_repr=f"{FAKE_PASS}", secrets=(FAKE_HOST, FAKE_PASS))
+        out = lpd.format_safe_pg_error(_PgErr("x"), table_name="prices", pk_repr=f"{FAKE_PASS}", secrets=(FAKE_PASS,))
         self.assertIn("sqlstate=23505", out)
         self.assertNotIn(FAKE_PASS, out)
         # test mode (no secrets) output stays byte-identical to the pre-change structured format
@@ -655,8 +762,8 @@ class TestFormalTargetGuards(_Base):
         )
 
     def test_sanitize_error_text_secrets_unit(self) -> None:
-        txt = f"h={FAKE_HOST} p={FAKE_PASS} q={urllib.parse.quote(FAKE_PASS, safe='')}"
-        out = lpd.sanitize_error_text(txt, "", (FAKE_HOST, FAKE_PASS))
+        txt = f"h={FAKE_REMOTE_HOST} p={FAKE_PASS} q={urllib.parse.quote(FAKE_PASS, safe='')}"
+        out = lpd.sanitize_error_text(txt, "", (FAKE_PASS,))
         for s in _secret_variants():
             self.assertNotIn(s, out)
 

@@ -33,15 +33,19 @@ r2/r3 Hardening (PR #661 F1, F5, F6, F7, F8 + r3 SA Option 1):
         closed (exit non-zero). Any unparseable timestamp, incomplete run, or unresolvable `dataset_id`
         with `deleted_rows > 0` also fails closed.
 
-Formal-target mode (2026-12-19, `--formal-target --formal-instance stockvision-pg-formal --formal-db stockvision`):
+Formal-target mode (Card #932 / 12/23 補五, `--formal-target --formal-instance stockvision-pg-formal --formal-db stockvision --formal-proxy-port <PORT>`):
   - Instance / DB are hard-coded allowlist constants (no env override); any mismatch -> REFUSED.
+  - Connects ONLY through a local `cloud-sql-proxy` listener at `127.0.0.1:<--formal-proxy-port>`
+    (mTLS + IAM `cloudsql.instances.connect` is handled by the proxy; public-IP lookup and direct
+    TLS connection are removed per W-2). Missing or out-of-range `--formal-proxy-port` (1..65535)
+    -> REFUSED.
   - Never reads `PG_DSN` / `CLOUDSQL_TEST_PG_DSN`; their presence (or libpq target env such as
-    `PGHOSTADDR` / `PGSERVICE`) -> REFUSED.
-  - Host via `gcloud sql instances describe`, password via `gcloud secrets versions access` (runbook
-    `run_pg_admin_python` cloud mode); both kept in memory only (never argv / file / stdout) and redacted
-    from every error. `sslmode=require`, `connect_timeout=15`.
-  - `--recreate-schema` and `--allow-repo-schema` -> REFUSED; any existing non-empty table in the target
-    schema -> REFUSED (only empty / absent tables may be loaded); TRUNCATE is never issued.
+    `PGHOSTADDR` / `PGSERVICE` / `PGSSLMODE`) -> REFUSED.
+  - Admin password via `gcloud secrets versions access` kept in memory only (never argv / file /
+    stdout) and redacted from every error. `connect_timeout=15`.
+  - `--recreate-schema`, `--allow-repo-schema`, and `--tables` / `--max-rows-per-table` -> REFUSED;
+    any existing non-empty table in the target schema -> REFUSED (only empty / absent tables may be
+    loaded); TRUNCATE is never issued.
 """
 from __future__ import annotations
 
@@ -49,7 +53,6 @@ import argparse
 from collections import Counter
 import datetime as dt
 import hashlib
-import ipaddress
 import json
 import math
 import os
@@ -98,15 +101,17 @@ class RetentionReexportRequiredError(RetentionReplayError):
 
 _ALLOWED_LOCAL_HOSTS = frozenset({"", "localhost", "127.0.0.1", "::1"})
 
-# Formal-target allowlist (values mirror cloudsql_formal_runbook.sh defaults; NO env override here).
+# Formal-target allowlist (local cloud-sql-proxy only; NO public IP / NO env override here).
 FORMAL_INSTANCE_ALLOWLIST = "stockvision-pg-formal"
 FORMAL_DB_ALLOWLIST = "stockvision"
 FORMAL_ADMIN_USER = "postgres"
 FORMAL_ADMIN_PASS_SECRET = "stockvision-pg-formal-admin-pass"
-FORMAL_PG_PORT = 5432
-FORMAL_SSLMODE = "require"
+FORMAL_PROXY_HOST = "127.0.0.1"
+FORMAL_PROXY_PORT_MIN = 1
+FORMAL_PROXY_PORT_MAX = 65535
 FORMAL_CONNECT_TIMEOUT_SEC = 15
 FORMAL_GCLOUD_TIMEOUT_SEC = 120
+_FORMAL_ALLOWED_CONNECT_KEYS = frozenset({"host", "port", "user", "password", "dbname", "connect_timeout"})
 # Env vars that could redirect / mix the formal connection with a test DSN or another target.
 FORMAL_FORBIDDEN_ENV = (
     "PG_DSN",
@@ -121,6 +126,7 @@ FORMAL_FORBIDDEN_ENV = (
     "PGSERVICE",
     "PGSERVICEFILE",
     "PGOPTIONS",
+    "PGSSLMODE",
 )
 KNOWN_STOCKVISION_DOMAINS = frozenset({"learning", "market", "ops", "core", "paper", "research", "execution"})
 # Worker aliased datasetIds from worker/src/lib/retentionArchiveOnly.ts (legacy_hot_r2_v1)
@@ -277,12 +283,32 @@ def format_safe_pg_error(
     return sanitize_error_text(" | ".join(cleaned_lines), dsn, secrets)
 
 
-def assert_formal_target_args(instance: str | None, db: str | None) -> None:
-    """Formal mode: instance & DB must exactly equal the hard-coded allowlist constants."""
+def validate_formal_proxy_port(proxy_port: Any) -> int:
+    """Formal mode requires an explicit integer TCP port in 1..65535 for local cloud-sql-proxy."""
+    if proxy_port is None or isinstance(proxy_port, bool) or not isinstance(proxy_port, int):
+        raise RuntimeError(
+            f"REFUSED: --formal-proxy-port is required and must be an integer between "
+            f"{FORMAL_PROXY_PORT_MIN} and {FORMAL_PROXY_PORT_MAX}"
+        )
+    if not (FORMAL_PROXY_PORT_MIN <= proxy_port <= FORMAL_PROXY_PORT_MAX):
+        raise RuntimeError(
+            f"REFUSED: --formal-proxy-port={proxy_port} out of range "
+            f"({FORMAL_PROXY_PORT_MIN}..{FORMAL_PROXY_PORT_MAX})"
+        )
+    return proxy_port
+
+
+def assert_formal_target_args(
+    instance: str | None,
+    db: str | None,
+    proxy_port: int | None = None,
+) -> int:
+    """Formal mode: instance & DB must exactly equal the hard-coded allowlist constants and proxy_port must be valid."""
     if instance != FORMAL_INSTANCE_ALLOWLIST:
         raise RuntimeError(f"REFUSED: --formal-instance must be exactly {FORMAL_INSTANCE_ALLOWLIST!r}")
     if db != FORMAL_DB_ALLOWLIST:
         raise RuntimeError(f"REFUSED: --formal-db must be exactly {FORMAL_DB_ALLOWLIST!r}")
+    return validate_formal_proxy_port(proxy_port)
 
 
 def assert_formal_env_clean(env: dict[str, str] | None = None) -> None:
@@ -313,21 +339,9 @@ def _run_gcloud_capture(args: list[str], label: str) -> str:
     return proc.stdout or ""
 
 
-def resolve_formal_connection(instance: str, db: str) -> dict[str, Any]:
-    """Runbook `run_pg_admin_python` cloud mode: host via instances describe, password via Secret Manager."""
-    assert_formal_target_args(instance, db)
-    host = "".join(
-        _run_gcloud_capture(
-            ["sql", "instances", "describe", FORMAL_INSTANCE_ALLOWLIST, "--format=value(ipAddresses[0].ipAddress)"],
-            "sql instances describe",
-        ).split()
-    )
-    if not host:
-        raise RuntimeError(f"Failed to resolve Cloud SQL instance IP for {FORMAL_INSTANCE_ALLOWLIST!r}")
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        raise RuntimeError("Resolved Cloud SQL host is not an IP address (value suppressed)") from None
+def resolve_formal_connection(instance: str, db: str, proxy_port: int | None) -> dict[str, Any]:
+    """Formal mode via local cloud-sql-proxy on 127.0.0.1:<proxy_port>; password via Secret Manager only."""
+    valid_port = assert_formal_target_args(instance, db, proxy_port)
     password = _run_gcloud_capture(
         ["secrets", "versions", "access", "latest", f"--secret={FORMAL_ADMIN_PASS_SECRET}"],
         "secrets versions access",
@@ -335,12 +349,11 @@ def resolve_formal_connection(instance: str, db: str) -> dict[str, Any]:
     if not password:
         raise RuntimeError(f"Failed to fetch admin password from Secret Manager {FORMAL_ADMIN_PASS_SECRET!r}")
     return {
-        "host": host,
-        "port": FORMAL_PG_PORT,
+        "host": FORMAL_PROXY_HOST,
+        "port": valid_port,
         "user": FORMAL_ADMIN_USER,
         "password": password,
         "dbname": FORMAL_DB_ALLOWLIST,
-        "sslmode": FORMAL_SSLMODE,
         "connect_timeout": FORMAL_CONNECT_TIMEOUT_SEC,
     }
 
@@ -826,13 +839,28 @@ def load_domain_to_pg(
             raise LoadValidationError("REFUSED: --allow-repo-schema is forbidden in formal target mode")
         if dsn:
             raise LoadValidationError("REFUSED: formal target mode never accepts a DSN")
-        if not connect_kwargs or connect_kwargs.get("dbname") != FORMAL_DB_ALLOWLIST:
-            raise LoadValidationError("REFUSED: formal target mode requires allowlisted connect kwargs")
-        secret_values = tuple(str(connect_kwargs.get(k) or "") for k in ("host", "password"))
-        truncate_before_copy = False  # formal: only empty/absent tables, never TRUNCATE
         # CR M2: a committed partial load would leave the formal DB non-empty and unrecoverable without DROP.
         if selected_tables or max_rows_per_table is not None:
             raise LoadValidationError("REFUSED: --tables/--max-rows-per-table are forbidden in formal target mode")
+        if not isinstance(connect_kwargs, dict) or connect_kwargs.get("dbname") != FORMAL_DB_ALLOWLIST:
+            raise LoadValidationError("REFUSED: formal target mode requires allowlisted connect kwargs")
+        disallowed_keys = sorted(set(connect_kwargs) - _FORMAL_ALLOWED_CONNECT_KEYS)
+        if disallowed_keys:
+            raise LoadValidationError(
+                f"REFUSED: formal target mode forbids connect_kwargs keys {disallowed_keys} "
+                "(local cloud-sql-proxy only)"
+            )
+        if connect_kwargs.get("host") != FORMAL_PROXY_HOST:
+            raise LoadValidationError(
+                f"REFUSED: formal target mode host must be {FORMAL_PROXY_HOST!r} (local cloud-sql-proxy only)"
+            )
+        try:
+            validate_formal_proxy_port(connect_kwargs.get("port"))
+            assert_formal_env_clean()
+        except RuntimeError as exc:
+            raise LoadValidationError(str(exc)) from None
+        secret_values = (str(connect_kwargs.get("password") or ""),)
+        truncate_before_copy = False  # formal: only empty/absent tables, never TRUNCATE
     elif connect_kwargs is not None:
         raise LoadValidationError("REFUSED: connect_kwargs are only accepted in formal target mode")
     else:
@@ -1564,10 +1592,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--retention-run-items-jsonl", type=Path, default=None)
     parser.add_argument("--export-completed-at-utc", default=None)
     parser.add_argument("--out", type=Path, default=None)
-    # Formal-target mode (Cloud SQL formal instance via gcloud; never a DSN)
-    parser.add_argument("--formal-target", action="store_true", help="Load into the allowlisted Cloud SQL formal instance.")
+    # Formal-target mode (Cloud SQL formal instance via local cloud-sql-proxy; never a DSN or public IP)
+    parser.add_argument(
+        "--formal-target",
+        action="store_true",
+        help="Load into the allowlisted Cloud SQL formal instance via local cloud-sql-proxy.",
+    )
     parser.add_argument("--formal-instance", default=None, help=f"Must be exactly {FORMAL_INSTANCE_ALLOWLIST!r}.")
     parser.add_argument("--formal-db", default=None, help=f"Must be exactly {FORMAL_DB_ALLOWLIST!r}.")
+    parser.add_argument(
+        "--formal-proxy-port",
+        type=int,
+        default=None,
+        help="Required local cloud-sql-proxy TCP port on 127.0.0.1 (1..65535) when --formal-target is set.",
+    )
     args = parser.parse_args(argv)
 
     # F1: Always remove any stale --out report BEFORE starting so a failed rerun never leaves a stale OK file!
@@ -1577,7 +1615,7 @@ def main(argv: list[str] | None = None) -> int:
     target_mode = "formal" if args.formal_target else "test"
     if args.formal_target:
         try:
-            assert_formal_target_args(args.formal_instance, args.formal_db)
+            assert_formal_target_args(args.formal_instance, args.formal_db, args.formal_proxy_port)
             assert_formal_env_clean()
             if args.recreate_schema:
                 raise RuntimeError("REFUSED: --recreate-schema is forbidden in formal target mode")
@@ -1588,8 +1626,8 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as exc:
             sys.stderr.write(f"{exc}\n")
             return 2
-    elif args.formal_instance is not None or args.formal_db is not None:
-        sys.stderr.write("REFUSED: --formal-instance/--formal-db require --formal-target\n")
+    elif args.formal_instance is not None or args.formal_db is not None or args.formal_proxy_port is not None:
+        sys.stderr.write("REFUSED: --formal-instance/--formal-db/--formal-proxy-port require --formal-target\n")
         return 2
 
     logical_schema = json.loads(args.logical_schema.read_text(encoding="utf-8"))
@@ -1641,14 +1679,15 @@ def main(argv: list[str] | None = None) -> int:
     secret_values: tuple[str, ...] = ()
     if args.formal_target:
         try:
-            connect_kwargs = resolve_formal_connection(args.formal_instance, args.formal_db)
+            connect_kwargs = resolve_formal_connection(args.formal_instance, args.formal_db, args.formal_proxy_port)
         except Exception as exc:
             sys.stderr.write(f"LOAD_READBACK_STOP: {sanitize_error_text(str(exc))}\n")
             return 2
-        secret_values = (str(connect_kwargs["host"]), str(connect_kwargs["password"]))
+        secret_values = (str(connect_kwargs["password"]),)
         print(
-            f"[cred-hygiene] formal target resolved via gcloud "
-            f"(instance={FORMAL_INSTANCE_ALLOWLIST} db={FORMAL_DB_ALLOWLIST} password_len={len(secret_values[1])})"
+            f"[cred-hygiene] formal target resolved via local proxy "
+            f"(instance={FORMAL_INSTANCE_ALLOWLIST} db={FORMAL_DB_ALLOWLIST} "
+            f"host={FORMAL_PROXY_HOST} port={connect_kwargs['port']} password_len={len(secret_values[0])})"
         )
     else:
         dsn = (os.environ.get("PG_DSN") or os.environ.get("CLOUDSQL_TEST_PG_DSN") or "").strip()

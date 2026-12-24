@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
@@ -331,3 +332,66 @@ def snapshot_config(
     }
     writer(SNAPSHOT_INDEX_KEY, [entry, *entries][:SNAPSHOT_MAX_ENTRIES])
     return snapshot_id
+
+
+_PROB_URL_RE = re.compile(r"(?:https?|gs)://\S+", re.IGNORECASE)
+
+
+def format_probability_table_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
+    """Format a probability-table upload/readback error for receipt & alerts, redacting bucket/URL."""
+    detail = _PROB_URL_RE.sub("<redacted-url>", str(exc))
+    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
+        detail = re.sub(
+            rf"(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])",
+            "<redacted-bucket>",
+            detail,
+        )
+    prefix = f"{type(exc).__name__}: " if detail else type(exc).__name__
+    return f"failed:{(prefix + detail)[:200]}"
+
+
+def upload_probability_table_for_packet(bucket: Any, packet: dict[str, Any]) -> dict[str, Any]:
+    """Shared write-once GCS uploader for ``packet['probability_table']`` (board#413 / board#838).
+
+    Never raises: a probability-table upload/readback failure MUST NOT block ``r33-row`` cutover,
+    but returns a redacted ``failed:...`` reason and ``alert`` token so callers record & alert.
+    """
+    prob_entry = packet.get("probability_table")
+    if isinstance(prob_entry, dict) and "payload" in prob_entry:
+        try:
+            from services.r33_probability_table import table_bytes as prob_table_bytes
+
+            prob_path = prob_entry["path"]
+            prob_blob = bucket.blob(prob_path)
+            prob_body = prob_table_bytes(prob_entry["payload"])
+            try:
+                prob_blob.upload_from_string(prob_body, content_type="application/json", if_generation_match=0)
+            except Exception as exc:
+                if type(exc).__name__ != "PreconditionFailed" and getattr(exc, "code", None) != 412:
+                    raise
+            if prob_blob.download_as_bytes() != prob_body:
+                raise RuntimeError("stored_probability_table_differs")
+            return {
+                "status": "uploaded",
+                "probability_table_path": prob_path,
+                "alert": None,
+            }
+        except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
+            reason = format_probability_table_failure(exc, bucket_name=getattr(bucket, "name", None))
+            return {
+                "status": "failed",
+                "probability_table": reason,
+                "alert": f"probability_table_upload_failed:{reason}",
+            }
+    if isinstance(prob_entry, dict) and prob_entry.get("error"):
+        err = str(prob_entry["error"])[:200]
+        return {
+            "status": "skipped",
+            "probability_table": f"skipped:{err}",
+            "alert": f"probability_table_prepare_failed:{err}",
+        }
+    return {
+        "status": "skipped",
+        "probability_table": "skipped:absent",
+        "alert": None,
+    }

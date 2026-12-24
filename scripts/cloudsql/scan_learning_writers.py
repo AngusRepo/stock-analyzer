@@ -724,6 +724,7 @@ CONTROLLER_PROCESS_ENTRYPOINTS: dict[str, str] = {
     "controller:screener-v2": "ml-controller/screener_job_main.py",
     "controller:s12-structure-batch": "ml-controller/s12_structure_job_main.py",
     "controller:strategy-mining-research": "ml-controller/strategy_mining_job_main.py",
+    "controller:r33-auto-promotion": "ml-controller/r33_auto_promotion_job_main.py",
 }
 
 

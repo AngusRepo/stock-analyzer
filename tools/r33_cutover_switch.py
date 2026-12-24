@@ -430,16 +430,10 @@ def prepare(args):
                       'steps': list(r33_switch.STEPS)}))
 
 
-_URL_RE = re.compile(r'(?:https?|gs)://\S+', re.IGNORECASE)
-
-
 def _format_prob_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
-    """Format a probability-table upload/readback error for receipt & stderr, redacting bucket/URL."""
-    detail = _URL_RE.sub('<redacted-url>', str(exc))
-    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
-        detail = re.sub(rf'(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])', '<redacted-bucket>', detail)
-    prefix = f'{type(exc).__name__}: ' if detail else type(exc).__name__
-    return f'failed:{(prefix + detail)[:200]}'
+    """Format a probability-table upload/readback error via shared ``r33_cutover_io`` owner."""
+    from services.r33_cutover_io import format_probability_table_failure
+    return format_probability_table_failure(exc, bucket_name=bucket_name)
 
 
 def _execute(step, packet, observed):
@@ -484,28 +478,17 @@ def _execute(step, packet, observed):
         if blob.download_as_bytes() != body:
             raise RuntimeError('stored_serving_table_differs')
         receipt = {'serving_table_path': path}
-        prob_entry = packet.get('probability_table')
-        if isinstance(prob_entry, dict) and 'payload' in prob_entry:
-            try:
-                from services.r33_probability_table import table_bytes as prob_table_bytes
-                prob_path = prob_entry['path']
-                prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
-                try:
-                    prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
-                except PreconditionFailed:
-                    pass
-                if prob_blob.download_as_bytes() != prob_body:
-                    raise RuntimeError('stored_probability_table_differs')
-                receipt['probability_table_path'] = prob_path
-            except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
-                reason = _format_prob_failure(exc, bucket_name=getattr(bucket, 'name', None))
-                receipt['probability_table'] = reason
-                print(f'warning: probability table upload failed ({reason}); continuing r33-row D1 INSERT',
-                      file=sys.stderr)
-        elif isinstance(prob_entry, dict) and prob_entry.get('error'):
-            receipt['probability_table'] = f"skipped:{prob_entry['error']}"
-        else:
-            receipt['probability_table'] = 'skipped:absent'
+        from services.r33_cutover_io import upload_probability_table_for_packet
+        prob_res = upload_probability_table_for_packet(bucket, packet)
+        if 'probability_table_path' in prob_res:
+            receipt['probability_table_path'] = prob_res['probability_table_path']
+        elif 'probability_table' in prob_res:
+            receipt['probability_table'] = prob_res['probability_table']
+            if prob_res.get('status') == 'failed':
+                print(
+                    f"warning: probability table upload failed ({prob_res['probability_table']}); continuing r33-row D1 INSERT",
+                    file=sys.stderr,
+                )
         row = packet['ensemble_row']
         columns = list(row)
         _learning().execute(

@@ -43,7 +43,7 @@ OOF_MATERIALIZE_JOB_NAME="${OOF_MATERIALIZE_JOB_NAME:-active8-oof-materialize}"
 L4_DISTRIBUTION_JOB_NAME="${L4_DISTRIBUTION_JOB_NAME:-l4-distribution-refresh}"
 L4_DISTRIBUTION_JOB_TIMEOUT="${L4_DISTRIBUTION_JOB_TIMEOUT:-3600s}"
 R33_AUTO_PROMOTION_JOB_NAME="${R33_AUTO_PROMOTION_JOB_NAME:-r33-auto-promotion}"
-R33_AUTO_PROMOTION_JOB_TIMEOUT="${R33_AUTO_PROMOTION_JOB_TIMEOUT:-1800s}"
+R33_AUTO_PROMOTION_JOB_TIMEOUT="${R33_AUTO_PROMOTION_JOB_TIMEOUT:-2400s}"
 DATASET_SNAPSHOT_JOB_NAME="${DATASET_SNAPSHOT_JOB_NAME:-dataset-snapshot-export}"
 OPTUNA_JOB_TIMEOUT="${OPTUNA_JOB_TIMEOUT:-10800s}"
 BACKTEST_RESEARCH_JOB_TIMEOUT="${BACKTEST_RESEARCH_JOB_TIMEOUT:-3600s}"
@@ -1199,8 +1199,14 @@ sync_dataset_snapshot_job() {
 sync_r33_auto_promotion_job() {
   local env_file="$1"
   local service_account_args=()
+  local cloudsql_update_args=()
+  local cloudsql_create_args=()
   if [ -n "${VERIFY_JOB_SERVICE_ACCOUNT:-}" ]; then
     service_account_args=(--service-account="$VERIFY_JOB_SERVICE_ACCOUNT")
+  fi
+  if [ -n "${CLOUD_SQL_CONNECTION_NAME:-}" ]; then
+    cloudsql_update_args=(--add-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME")
+    cloudsql_create_args=(--set-cloudsql-instances="$CLOUD_SQL_CONNECTION_NAME")
   fi
 
   if gcloud run jobs describe "$R33_AUTO_PROMOTION_JOB_NAME" \
@@ -1219,6 +1225,7 @@ sync_r33_auto_promotion_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --update-labels="$PROVENANCE_LABELS" \
+        ${cloudsql_update_args[@]+"${cloudsql_update_args[@]}"} \
         --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "R33 auto-promotion job update failed" >&2
@@ -1238,6 +1245,7 @@ sync_r33_auto_promotion_job() {
         --max-retries=0 \
         "${service_account_args[@]}" \
         --labels="$PROVENANCE_LABELS" \
+        ${cloudsql_create_args[@]+"${cloudsql_create_args[@]}"} \
         --set-secrets="$RUN_SECRET_BINDINGS" \
         --env-vars-file="$env_file"; then
       echo "R33 auto-promotion job create failed" >&2

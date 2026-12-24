@@ -54,6 +54,7 @@ from services.r33_cutover_io import (
     merged_config_readback_eventually,
     parse_auto_promotion_mode,
     snapshot_config,
+    upload_probability_table_for_packet,
 )
 from services.tw_trading_calendar import is_trading_day as tw_is_trading_day
 
@@ -61,6 +62,8 @@ logger = logging.getLogger(__name__)
 
 POLICY_SCHEMA = "r33-auto-promotion-policy-v1"
 DEFAULT_POLICY_PATH = Path(__file__).resolve().parent / "r33_auto_promotion_policy.json"
+DEFAULT_WORKER_PROVENANCE_PATH = Path(__file__).resolve().parent / "r33_worker_unit_provenance.json"
+WORKER_PROVENANCE_SCHEMA = "r33-worker-unit-provenance-v1"
 
 AUTO_PROMOTION_TABLE = "r33_auto_promotion_v1"
 AUTO_PROMOTION_PREFIX = "r33/auto_promotion"
@@ -80,12 +83,13 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 TERMINAL_D1_STATUSES = frozenset({"verified", "held", "rolled_back"})
 ACTIVE_D1_STATUSES = frozenset({"applying", "applied_unverified", "rolling_back", "rollback_failed"})
-# Non-terminal hold reasons that must be re-evaluated on subsequent runs (SPEC §14-2, §14-6a, F11).
+# Non-terminal hold reasons that must be re-evaluated on subsequent runs (SPEC §14-2, §14-6a, §14-15, F2, F11).
 NON_TERMINAL_HOLD_REASONS = frozenset({
     "hold:opb_warm_start_disabled",
     "hold:controller_source_sha_missing",
     "hold:controller_source_sha_mismatch",
     "hold:auto_promotion_table_missing",
+    "hold:worker_not_the_deployed_source",
 })
 # Deterministic degradation errors that represent sealed-content failures (permanent hold);
 # any other exception (5xx, timeout, transport) is transient and retried on next run (SPEC §14-2, §14-10).
@@ -136,6 +140,14 @@ class KillSwitchHalted(RuntimeError):
         super().__init__(f"halted_by_kill_switch:{step}:{observed_mode}")
         self.step = step
         self.observed_mode = observed_mode
+
+
+class WorkerHealthUnreachableError(RuntimeError):
+    """Raised when live Worker /api/health cannot be read after retries (distinct from version mismatch, F2)."""
+
+    def __init__(self, detail: str = "unreadable"):
+        super().__init__(f"worker_health_unreachable:{detail}")
+        self.detail = detail
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -345,6 +357,14 @@ def validate_policy(policy: Any) -> dict[str, Any]:
     if type(max_run) is not int or max_run < 60:
         raise ValueError("auto_promotion_policy_invalid:runtime.max_run_seconds")
 
+    # SPEC §14-13 (Wei 12/22 AQ): transient failure clean unwind auto-retry limit (owner: policy JSON).
+    retry_cfg = policy.get("transient_unwind_retry")
+    if not isinstance(retry_cfg, dict):
+        raise ValueError("auto_promotion_policy_missing:transient_unwind_retry")
+    max_retry_days = retry_cfg.get("max_trading_days")
+    if type(max_retry_days) is not int or max_retry_days < 1:
+        raise ValueError("auto_promotion_policy_invalid:transient_unwind_retry.max_trading_days")
+
     return policy
 
 
@@ -440,49 +460,50 @@ def _is_cohort_newer(
     return candidate_cohort_id > live_cohort_id
 
 
-def _extract_cohort_month_key(cohort_id: str, archive_at: str | None = None) -> str | None:
-    """Prefer cohort_id / archive month over knowledge_cutoff_date (S4: LNY Feb cohort cutoff in Jan)."""
-    dates = _EMBEDDED_DATE_RE.findall(cohort_id)
-    if dates:
-        return dates[-1]
-    yms = _EMBEDDED_YM_RE.findall(cohort_id)
-    if yms:
-        return yms[-1]
-    if isinstance(archive_at, str):
-        parsed = _parse_utc_timestamp(archive_at)
-        if parsed is not None:
-            return parsed.astimezone(TW_TZ).date().isoformat()
-        if _ISO_DATE_RE.fullmatch(archive_at.strip()):
-            return archive_at.strip()
-        if _YEAR_MONTH_RE.fullmatch(archive_at.strip()):
-            return archive_at.strip()
+def _extract_cohort_month_key(archive_at: str | None = None) -> str | None:
+    """Resolve cohort month strictly from sealing/selection timestamp in Asia/Taipei (F3 / SPEC §14-14).
+
+    Never inspect embedded dates inside ``cohort_id`` because production cohort IDs embed the
+    training signal end date (e.g. ``...-2027-01-29-tr60-te21`` for Feb 2027 monthly training).
+    """
+    if not isinstance(archive_at, str) or not archive_at.strip():
+        return None
+    s = archive_at.strip()
+    parsed = _parse_utc_timestamp(s)
+    if parsed is not None:
+        return parsed.astimezone(TW_TZ).date().isoformat()
+    if _ISO_DATE_RE.fullmatch(s):
+        return s
+    if _YEAR_MONTH_RE.fullmatch(s):
+        return s
     return None
 
 
 def _cohort_meets_first_auto(
     *,
     cohort_id: str,
-    knowledge_cutoff_date: str | None,
+    knowledge_cutoff_date: str | None = None,
     first_auto_cohort: str,
     archive_at: str | None = None,
 ) -> bool:
+    """Check whether a cohort meets ``first_auto_cohort`` (F3 / SPEC §14-14).
+
+    Exact ``cohort_id == first_auto_cohort`` matches directly; otherwise compare the cohort's
+    sealing time (``sealed_at`` / selection ``created_at`` converted to Asia/Taipei) against
+    ``first_auto_cohort``. Never parse embedded signal dates from ``cohort_id``.
+    """
+    del knowledge_cutoff_date  # unused by design (F3 / §14-14: cutoff/signal date may fall in prior month)
     target = first_auto_cohort.strip()
     if cohort_id == target:
         return True
-    # S4: compare cohort_id / seal-archive month FIRST so a Feb cohort whose cutoff
-    # fell on late Jan (Lunar New Year) is NOT mistakenly blocked as pre-2027-02.
-    cand_key = _extract_cohort_month_key(cohort_id, archive_at)
+    cand_key = _extract_cohort_month_key(archive_at)
     if cand_key is None:
-        cand_key = _extract_cohort_date_key(cohort_id, knowledge_cutoff_date)
+        return False
     if _YEAR_MONTH_RE.fullmatch(target):
-        if cand_key is not None and len(cand_key) >= 7:
-            return cand_key[:7] >= target
-        return cohort_id >= target
+        return len(cand_key) >= 7 and cand_key[:7] >= target
     if _ISO_DATE_RE.fullmatch(target):
-        if cand_key is not None:
-            return cand_key >= target if len(cand_key) == 10 else (cand_key + "-01") >= target
-        return cohort_id >= target
-    return cohort_id >= target
+        return cand_key >= target if len(cand_key) == 10 else (cand_key + "-01") >= target
+    return False
 
 
 def _strip_volatile_receipt_keys(payload: dict[str, Any], volatile_keys: frozenset[str] = _VOLATILE_RECEIPT_KEYS) -> dict[str, Any]:
@@ -748,11 +769,18 @@ def _resolve_health_module():
 
 
 def _call_r33_switch_prepare(policy: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    """Call ``r33_switch.prepare``, forwarding ``nonregression_thresholds`` when AP-6 is merged."""
+    """Call ``r33_switch.prepare``, forwarding ``nonregression_thresholds`` and ``probability_table`` when supported."""
     sig = inspect.signature(r33_switch.prepare)
     if "nonregression_thresholds" in sig.parameters:
         kwargs["nonregression_thresholds"] = policy
-    return r33_switch.prepare(**kwargs)
+    prob_table = kwargs.pop("probability_table", None)
+    if "probability_table" in sig.parameters and prob_table is not None:
+        kwargs["probability_table"] = prob_table
+    packet = r33_switch.prepare(**kwargs)
+    if "probability_table" not in sig.parameters and prob_table is not None:
+        packet["probability_table"] = deepcopy(prob_table)
+        r33_switch.seal(packet)
+    return packet
 
 
 def _call_r33_switch_validate_packet(
@@ -848,12 +876,14 @@ class AutoPromotionDeps:
     check_worker_serves: Callable[[str], dict[str, Any]] | None = None
     expected_deployed_sha: Callable[[], str | None] | None = None
     degradation_runner: Callable[..., dict[str, Any]] | None = None
+    prepare_probability_table: Callable[..., dict[str, Any]] | None = None
     health_module: Any = None
     pipeline_status_reader: Callable[..., dict[str, Any] | str | None] | None = None
     now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc)
     run_id_fn: Callable[[], str] = lambda: uuid.uuid4().hex[:12]
     controller_source_sha: Callable[[], str] = lambda: os.environ.get("STOCKVISION_SOURCE_SHA", "").strip()
     policy_path: str | Path | None = None
+    worker_provenance_path: str | Path | None = None
     readback_window_seconds: float = KV_READBACK_WINDOW_SECONDS
     readback_interval_seconds: float = KV_READBACK_INTERVAL_SECONDS
     monotonic_fn: Callable[[], float] = time.monotonic
@@ -903,52 +933,188 @@ def _default_precheck_forward(
     )
 
 
-def _default_check_worker_serves(source_sha: str) -> dict[str, Any]:
-    """Verify the live Worker serves this controller source SHA (F11)."""
+def _load_worker_compatible_shas_from_manifest(
+    source_sha: str,
+    provenance_path: str | Path | None = None,
+) -> tuple[set[str], str | None]:
+    """Load build-time baked Worker-compatible SHAs from ``r33_worker_unit_provenance.json`` (F2 / §14-15)."""
+    path = Path(provenance_path) if provenance_path is not None else DEFAULT_WORKER_PROVENANCE_PATH
+    if not path.is_file():
+        return set(), None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return set(), None
+    if not isinstance(doc, dict) or doc.get("schema_version") != WORKER_PROVENANCE_SCHEMA:
+        return set(), None
+    declared_head = str(doc.get("controller_source_sha") or "").strip().lower()
+    if not declared_head or declared_head != source_sha.strip().lower():
+        return set(), None
+    raw_shas = doc.get("worker_unit_compatible_shas")
+    if not isinstance(raw_shas, list):
+        return set(), None
+    valid = {
+        s.strip().lower()
+        for s in raw_shas
+        if isinstance(s, str) and _HEX40_RE.fullmatch(s.strip().lower())
+    }
+    return valid, str(path)
+
+
+def _load_worker_compatible_shas_from_env(source_sha: str) -> set[str]:
+    raw = os.environ.get("STOCKVISION_WORKER_COMPATIBLE_SHAS", "").strip()
+    if not raw:
+        return set()
+    parsed = {
+        tok.strip().lower()
+        for tok in raw.split(",")
+        if _HEX40_RE.fullmatch(tok.strip().lower())
+    }
+    return parsed if source_sha.strip().lower() in parsed else set()
+
+
+def _default_check_worker_serves(
+    source_sha: str,
+    *,
+    provenance_path: str | Path | None = None,
+    fetch_health: Callable[[str], dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = 3,
+    retry_delays: tuple[float, ...] = (2.0, 4.0),
+) -> dict[str, Any]:
+    """Verify the live Worker serves this controller source's Worker unit (F2 / §14-15 / F11).
+
+    1. Retries ``/api/health`` up to ``max_attempts`` times on transient read errors.
+    2. Strictly separates ``unreachable`` (``worker_health_unreachable``) from version
+       ``mismatch`` (``worker_not_the_deployed_source``).
+    3. Accepts exact SHA match, OR a live Worker SHA listed in the build-time
+       ``r33_worker_unit_provenance.json`` manifest (computed from ``deploy_units`` at
+       image build time so Cloud Run never needs ``.git``), OR ``STOCKVISION_WORKER_COMPATIBLE_SHAS``
+       env, OR local ``deploy_units`` git history when running outside Docker.
+    """
     import urllib.request
 
+    norm_source = str(source_sha or "").strip().lower()
     worker_base = os.environ.get("STOCKVISION_WORKER_URL", "").strip().rstrip("/")
     url = (
         f"{worker_base}/api/health"
         if worker_base
         else "https://stockvision-worker.angus-solo-dev.workers.dev/api/health"
     )
-    live_sha = ""
-    error_detail: str | None = None
-    try:
+
+    def _http_fetch(target_url: str) -> dict[str, Any]:
         req = urllib.request.Request(
-            url, headers={"Cache-Control": "no-cache", "User-Agent": "stockvision-r33-auto-promotion"}
+            target_url,
+            headers={"Cache-Control": "no-cache", "User-Agent": "stockvision-r33-auto-promotion"},
         )
         with urllib.request.urlopen(req, timeout=15) as resp:
             doc = json.loads(resp.read().decode("utf-8"))
-        candidate = ((doc.get("provenance") or {}).get("sourceSha")) if isinstance(doc, dict) else None
-        if isinstance(candidate, str) and _HEX40_RE.fullmatch(candidate.strip().lower()):
-            live_sha = candidate.strip().lower()
-        else:
-            error_detail = f"worker_source_sha_invalid:{candidate!r}"
-    except Exception as exc:
-        error_detail = f"worker_health_unreadable:{type(exc).__name__}:{exc}"
+        if not isinstance(doc, dict):
+            raise ValueError("worker_health_not_object")
+        return doc
 
-    serves = bool(live_sha and source_sha and live_sha == source_sha.strip().lower())
-    if not serves and live_sha and source_sha:
-        # In local/CI checkouts with git history, allow older Worker SHA when Worker unit is unchanged.
+    fetcher = fetch_health or _http_fetch
+    live_sha = ""
+    error_detail: str | None = None
+    attempts = 0
+    total_attempts = max(1, int(max_attempts))
+    for attempt in range(1, total_attempts + 1):
+        attempts = attempt
+        try:
+            doc = fetcher(url)
+            candidate = ((doc.get("provenance") or {}).get("sourceSha")) if isinstance(doc, dict) else None
+            if isinstance(candidate, str) and _HEX40_RE.fullmatch(candidate.strip().lower()):
+                live_sha = candidate.strip().lower()
+                error_detail = None
+                break
+            error_detail = f"worker_source_sha_invalid:{candidate!r}"
+        except Exception as exc:
+            error_detail = f"worker_health_unreadable:{type(exc).__name__}:{exc}"
+        if attempt < total_attempts:
+            delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)] if retry_delays else 0.0
+            if delay > 0:
+                sleep_fn(delay)
+
+    if not live_sha:
+        return {
+            "status": "unreachable",
+            "live_worker_sha": "unreadable",
+            "controller_source_sha": norm_source,
+            "serves_source": False,
+            "kv_config_blocked": True,
+            "unreachable": True,
+            "reason": "worker_health_unreachable",
+            "attempts": attempts,
+            "error": error_detail or "worker_health_unreadable",
+        }
+
+    serves = False
+    match_source: str | None = None
+    if norm_source and live_sha == norm_source:
+        serves = True
+        match_source = "exact_sha"
+    if not serves and norm_source:
+        manifest_shas, _ = _load_worker_compatible_shas_from_manifest(norm_source, provenance_path)
+        if live_sha in manifest_shas:
+            serves = True
+            match_source = "build_provenance_manifest"
+    if not serves and norm_source:
+        env_shas = _load_worker_compatible_shas_from_env(norm_source)
+        if live_sha in env_shas:
+            serves = True
+            match_source = "env_compatible_shas"
+    if not serves and norm_source:
+        # Local/CI checkout fallback when .git and tools/deploy_units.py are available.
         try:
             import deploy_units as _du
 
-            if _du.is_ancestor(live_sha, source_sha) and not _du.touched_units(
-                _du.git("diff", "--name-only", live_sha, source_sha).splitlines()
-            )["worker"]:
-                serves = True
+            if _du.is_ancestor(live_sha, norm_source):
+                changed = _du.git("diff", "--name-only", live_sha, norm_source).splitlines()
+                touched = (
+                    _du.worker_unit_touched(changed)
+                    if hasattr(_du, "worker_unit_touched")
+                    else _du.touched_units(changed)["worker"]
+                )
+                if not touched:
+                    serves = True
+                    match_source = "git_deploy_units"
         except Exception:
             pass
 
     return {
-        "live_worker_sha": live_sha or "unreadable",
-        "controller_source_sha": source_sha,
+        "status": "ok" if serves else "mismatch",
+        "live_worker_sha": live_sha,
+        "controller_source_sha": norm_source,
         "serves_source": serves,
         "kv_config_blocked": not serves,
-        **({"error": error_detail} if error_detail else {}),
+        "unreachable": False,
+        "reason": None if serves else "worker_not_the_deployed_source",
+        "match_source": match_source,
+        "attempts": attempts,
     }
+
+
+def _default_prepare_probability_table(
+    *,
+    bundle: dict[str, Any],
+    bundle_path: str,
+    serving_table: dict[str, Any],
+    bucket: Any,
+    ops_query: Callable[[str, list[Any]], list[dict[str, Any]]],
+) -> dict[str, Any]:
+    """Call PR #854's single-owner ``r33_probability_table.prepare_probability_table`` (board#838 / #413)."""
+    from services import r33_probability_table
+
+    prep_fn = getattr(r33_probability_table, "prepare_probability_table", None)
+    if prep_fn is None:
+        return {"error": "prepare_probability_table_unavailable"}
+    return prep_fn(
+        bundle=bundle,
+        bundle_path=bundle_path,
+        serving_table=serving_table,
+        bucket=bucket,
+        ops_query=ops_query,
+    )
 
 
 def _default_promote_forward(packet: dict[str, Any], confirm: bool) -> dict[str, Any]:
@@ -1154,6 +1320,7 @@ def build_default_deps(*, policy_path: str | Path | None = None) -> AutoPromotio
         precheck_forward=lambda packet, **kw: _default_precheck_forward(packet, learning_query=learning.query, **kw),
         check_worker_serves=_default_check_worker_serves,
         degradation_runner=None,
+        prepare_probability_table=_default_prepare_probability_table,
         health_module=None,
         pipeline_status_reader=_default_pipeline_status_reader(ops.query, kv_read_fn=kv_read),
         policy_path=policy_path,
@@ -1407,16 +1574,270 @@ def _assert_step_boundary_safe(
         raise LockLostError(step=step)
 
 
-def _assert_worker_serves_or_raise(source_sha: str, deps: AutoPromotionDeps) -> dict[str, Any]:
-    """Verify live Worker serves controller source SHA before kv-config/grant writes (F11)."""
+def _evaluate_worker_serves(source_sha: str, deps: AutoPromotionDeps) -> dict[str, Any]:
+    """Run Worker version check (supporting build-time provenance path when default checker is used)."""
     checker = deps.check_worker_serves
     if checker is None:
-        return {"skipped": True, "controller_source_sha": source_sha, "serves_source": True, "kv_config_blocked": False}
-    check = checker(source_sha)
-    if not isinstance(check, dict) or check.get("kv_config_blocked") or check.get("serves_source") is not True:
-        live = check.get("live_worker_sha", "unknown") if isinstance(check, dict) else "invalid"
+        return {
+            "status": "ok",
+            "skipped": True,
+            "controller_source_sha": source_sha,
+            "serves_source": True,
+            "kv_config_blocked": False,
+            "unreachable": False,
+        }
+    try:
+        sig = inspect.signature(checker)
+        kwargs: dict[str, Any] = {}
+        if "provenance_path" in sig.parameters and deps.worker_provenance_path is not None:
+            kwargs["provenance_path"] = deps.worker_provenance_path
+        if "sleep_fn" in sig.parameters:
+            kwargs["sleep_fn"] = deps.sleep_fn
+        result = checker(source_sha, **kwargs)
+    except Exception as exc:
+        return {
+            "status": "unreachable",
+            "live_worker_sha": "unreadable",
+            "controller_source_sha": source_sha,
+            "serves_source": False,
+            "kv_config_blocked": True,
+            "unreachable": True,
+            "reason": "worker_health_unreachable",
+            "error": f"{type(exc).__name__}:{exc}",
+        }
+    if not isinstance(result, dict):
+        return {
+            "status": "unreachable",
+            "live_worker_sha": "unreadable",
+            "controller_source_sha": source_sha,
+            "serves_source": False,
+            "kv_config_blocked": True,
+            "unreachable": True,
+            "reason": "worker_health_unreachable",
+            "error": "worker_check_returned_non_dict",
+        }
+    # Normalize unreachable vs mismatch if a test stub returned only live_worker_sha='unreadable'.
+    out = dict(result)
+    if "unreachable" not in out:
+        out["unreachable"] = (
+            out.get("live_worker_sha") == "unreadable"
+            or str(out.get("reason") or "") == "worker_health_unreachable"
+        )
+    return out
+
+
+def _assert_worker_serves_or_raise(source_sha: str, deps: AutoPromotionDeps) -> dict[str, Any]:
+    """Verify live Worker serves controller source SHA before kv-config/grant writes (F2 / F11)."""
+    check = _evaluate_worker_serves(source_sha, deps)
+    if check.get("unreachable"):
+        raise WorkerHealthUnreachableError(str(check.get("error") or check.get("live_worker_sha") or "unreadable"))
+    if check.get("kv_config_blocked") or check.get("serves_source") is not True:
+        live = check.get("live_worker_sha", "unknown")
         raise RuntimeError(f"worker_not_the_deployed_source:{live}")
     return check
+
+
+def _forward_packet_pointer_path(cohort_id: str) -> str:
+    return f"{AUTO_PROMOTION_PREFIX}/{cohort_id}/current_packet.json"
+
+
+def _load_active_forward_packet(
+    bucket: Any,
+    cohort_id: str,
+) -> tuple[dict[str, Any] | None, str | None, str | None, dict[str, Any] | None]:
+    """Load active forward packet via mutable ``current_packet.json``, falling back to legacy ``packet.json`` (F4)."""
+    prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
+    ptr_doc, _ = _read_gcs_json(bucket, _forward_packet_pointer_path(cohort_id))
+    if isinstance(ptr_doc, dict) and not ptr_doc.get("unwound"):
+        pkt_path = ptr_doc.get("packet_path")
+        if isinstance(pkt_path, str) and pkt_path.strip():
+            pkt, sha = _read_gcs_json(bucket, pkt_path.strip())
+            if isinstance(pkt, dict) and sha is not None:
+                return pkt, sha, pkt_path.strip(), ptr_doc
+    if ptr_doc is None:
+        legacy_path = f"{prefix}/packet.json"
+        pkt, sha = _read_gcs_json(bucket, legacy_path)
+        if isinstance(pkt, dict) and sha is not None:
+            return pkt, sha, legacy_path, None
+    return None, None, None, ptr_doc if isinstance(ptr_doc, dict) else None
+
+
+def _forward_packet_any_step_written(packet: dict[str, Any], deps: AutoPromotionDeps) -> bool:
+    """True iff at least one of the 5 forward cutover steps has already written its target state (F4).
+
+    Inspects target (``after``) states directly rather than calling ``step_states`` so overnight
+    changes to runtime-owned ``trading:config`` fields while all 5 steps are still pending NEVER
+    misclassify an untouched cutover as half-written.
+    """
+    obs = _observe_live_state(packet, deps)
+    writes = packet.get("writes") or {}
+    for step_name in ("kv-config", "admission", "grant"):
+        w = writes.get(step_name)
+        if isinstance(w, dict) and digest(obs.get(w["key"])) == digest(w.get("after")):
+            return True
+    # Also detect if kv-config's l3_identity already switched to candidate (even if runtime fields moved after).
+    kv_w = writes.get("kv-config")
+    cand_cid = (packet.get("ensemble_row") or {}).get("cohort_id")
+    if isinstance(kv_w, dict) and cand_cid:
+        live_cfg = obs.get(kv_w["key"])
+        live_l3_cid = (
+            (((live_cfg.get("l4Distribution") or {}).get("artifact") or {}).get("l3_identity") or {}).get("cohort_id")
+            if isinstance(live_cfg, dict)
+            else None
+        )
+        if live_l3_cid == cand_cid:
+            return True
+    if obs.get("r33_row") is not None:
+        return True
+    if _pointer_identity(obs.get("pointer")) == _pointer_identity(packet.get("ensemble_row")):
+        return True
+    return False
+
+
+def _packet_short_tag(packet: dict[str, Any]) -> str:
+    cs = str(packet.get("packet_checksum") or "").strip()
+    return cs[:12] if len(cs) >= 12 else digest(packet)[:12]
+
+
+def _step_receipt_paths(prefix: str, step: str, packet: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(attempt_scoped_path, legacy_path)`` for a forward step receipt."""
+    return f"{prefix}/steps/{step}-{_packet_short_tag(packet)}.json", f"{prefix}/steps/{step}.json"
+
+
+def _h1_receipt_paths(prefix: str, packet: dict[str, Any]) -> tuple[str, str]:
+    """Return ``(attempt_scoped_path, legacy_path)`` for an H1 receipt."""
+    return f"{prefix}/health/h1-{_packet_short_tag(packet)}.json", f"{prefix}/health/h1.json"
+
+
+_NON_TRANSIENT_FAILURE_TOKENS = (
+    "publisher_dry_run_not_promotable",
+    "promotion_not_committed",
+    "live_state_drift",
+    "stored_serving_table_differs",
+    "r33_row_readback_mismatch",
+    "worker_not_the_deployed_source",
+    "r33_switch:",
+    "cannot_unwind_committed_promotion",
+)
+
+_TRANSIENT_PLATFORM_FAILURE_TOKENS = (
+    "worker_health_unreachable",
+    "kv_write_failed",
+    "kv_write_transport_failed",
+    "kv_readback_failed",
+    "worker_merged_config_not_the_granted_config",
+    "active_grant_not_the_cutover_grant",
+    "500",
+    "502",
+    "503",
+    "504",
+    "429",
+    "timeout",
+    "timed out",
+    "overloaded",
+    "temporarily unavailable",
+    "service unavailable",
+    "connection reset",
+    "connection refused",
+    "connection aborted",
+    "network",
+    "unreadable",
+)
+
+
+def _is_transient_platform_failure(exc: Exception) -> bool:
+    """True iff ``exc`` represents a transient platform/network/5xx failure eligible for §14-13 retry."""
+    if isinstance(exc, WorkerHealthUnreachableError):
+        return True
+    msg = str(exc).lower()
+    if any(tok in msg for tok in _NON_TRANSIENT_FAILURE_TOKENS):
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    from urllib.error import HTTPError, URLError
+
+    if isinstance(exc, HTTPError):
+        return int(getattr(exc, "code", 0) or 0) in (408, 429) or int(getattr(exc, "code", 0) or 0) >= 500
+    if isinstance(exc, URLError):
+        return True
+    if any(tok in msg for tok in _TRANSIENT_PLATFORM_FAILURE_TOKENS):
+        return True
+    return False
+
+
+def _verify_four_places_reverted_to_prior(packet: dict[str, Any], deps: AutoPromotionDeps) -> bool:
+    """Verify all 4 live stores are back at the prior cohort after forward unwind (SPEC §14-13)."""
+    try:
+        obs = _observe_live_state(packet, deps)
+        for step_name in ("kv-config", "admission", "grant"):
+            w = packet["writes"][step_name]
+            if digest(obs.get(w["key"])) != digest(w["before"]):
+                return False
+        if obs.get("r33_row") is not None:
+            return False
+        if _pointer_identity(obs.get("pointer")) != _pointer_identity(packet.get("baseline_pointer")):
+            return False
+        prior_approval = packet["approval"]["prior_runtime_approval"]
+        prior_cfg = prior_approval["configuration"]["trading_config"]
+        ok_cfg, _ = _merged_config_matches_eventually(prior_cfg, deps)
+        if not ok_cfg:
+            return False
+        ok_adm, _ = _active_approval_matches_eventually(packet["writes"]["admission"]["before"], prior_approval, deps)
+        if not ok_adm:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _transient_retry_state_path(prefix: str) -> str:
+    return f"{prefix}/transient_retry_state.json"
+
+
+def _load_transient_retry_state(bucket: Any, prefix: str) -> dict[str, Any]:
+    doc, _ = _read_gcs_json(bucket, _transient_retry_state_path(prefix))
+    if isinstance(doc, dict):
+        days = [d for d in (doc.get("trading_days") or []) if isinstance(d, str)]
+        attempts = [a for a in (doc.get("attempts") or []) if isinstance(a, dict)]
+        return {"trading_days": days, "attempts": attempts}
+    return {"trading_days": [], "attempts": []}
+
+
+def _record_transient_retry_attempt(
+    bucket: Any,
+    *,
+    prefix: str,
+    cohort_id: str,
+    as_of: str,
+    failed_step: str,
+    reason: str,
+    max_trading_days: int,
+    now_iso: str,
+) -> tuple[int, int, dict[str, Any]]:
+    state = _load_transient_retry_state(bucket, prefix)
+    trading_days = list(state["trading_days"])
+    if as_of not in trading_days:
+        trading_days.append(as_of)
+    attempts = list(state["attempts"])
+    attempt_num = len(attempts) + 1
+    attempts.append(
+        {
+            "attempt": attempt_num,
+            "as_of": as_of,
+            "failed_step": failed_step,
+            "reason": reason[:300],
+            "recorded_at": now_iso,
+        }
+    )
+    updated = {
+        "cohort_id": cohort_id,
+        "trading_days": trading_days,
+        "attempts": attempts,
+        "max_trading_days": max_trading_days,
+        "updated_at": now_iso,
+    }
+    _write_mutable_json(bucket, _transient_retry_state_path(prefix), updated)
+    return attempt_num, len(trading_days), updated
 
 
 def _validate_controller_source_sha(deps: AutoPromotionDeps) -> tuple[str | None, str | None]:
@@ -2125,6 +2546,7 @@ def _execute_forward_steps_and_h1(
 
     steps_executed: list[str] = []
     any_written = False
+    probability_table_alert: str | None = None
     for step in r33_switch.STEPS:
         try:
             observed = _observe_live_state(packet, deps)
@@ -2151,9 +2573,12 @@ def _execute_forward_steps_and_h1(
                 ok, _ = _active_approval_matches_eventually(packet["admission"], packet["approval"], deps)
                 if not ok:
                     raise RuntimeError("active_grant_not_the_cutover_grant")
-            # F4/F6: Ensure step receipt exists (e.g. crash after promotion commit before writing steps/promotion.json).
-            step_path = f"{prefix}/steps/{step}.json"
-            if _read_gcs_bytes(deps.bucket, step_path) is None:
+            # F4/F6: Ensure step receipt exists (e.g. crash after promotion commit before writing step receipt).
+            step_path, legacy_step_path = _step_receipt_paths(prefix, step, packet)
+            existing_step_doc, _ = _read_gcs_json(deps.bucket, step_path)
+            if existing_step_doc is None:
+                existing_step_doc, _ = _read_gcs_json(deps.bucket, legacy_step_path)
+            if existing_step_doc is None:
                 backfill_receipt = {
                     "step": step,
                     "status": "done",
@@ -2164,6 +2589,10 @@ def _execute_forward_steps_and_h1(
                     "completed_at": _iso_utc(deps.now_fn()),
                 }
                 _write_once_or_reuse_json(deps.bucket, step_path, backfill_receipt)
+            elif step == "r33-row":
+                prev_alert = (existing_step_doc.get("detail") or {}).get("probability_table_alert")
+                if isinstance(prev_alert, str) and prev_alert:
+                    probability_table_alert = prev_alert
             continue
 
         # Pre-write checkpoint: kill switch + execution window + runtime budget + lock verify/renew (F9/F13/§14-7).
@@ -2290,6 +2719,21 @@ def _execute_forward_steps_and_h1(
                         raise
                 if st_blob.download_as_bytes() != st_body:
                     raise RuntimeError("stored_serving_table_differs")
+                # Board#838 / #413: Upload checksum-bound direction probability table using shared helper;
+                # failure MUST NOT block r33-row D1 INSERT, but records receipt & emits alert.
+                prob_res = upload_probability_table_for_packet(deps.bucket, packet)
+                if prob_res.get("probability_table_path"):
+                    step_detail["probability_table_path"] = prob_res["probability_table_path"]
+                if prob_res.get("probability_table"):
+                    step_detail["probability_table"] = prob_res["probability_table"]
+                if prob_res.get("alert"):
+                    probability_table_alert = str(prob_res["alert"])
+                    step_detail["probability_table_alert"] = probability_table_alert
+                    logger.warning(
+                        "[R33AutoPromo] probability table warning for cohort=%s (%s); continuing r33-row cutover",
+                        cohort_id,
+                        probability_table_alert,
+                    )
                 row = packet["ensemble_row"]
                 columns = list(row)
                 deps.learning_execute(
@@ -2333,7 +2777,8 @@ def _execute_forward_steps_and_h1(
                 "detail": step_detail,
                 "completed_at": _iso_utc(deps.now_fn()),
             }
-            _write_once_or_reuse_json(deps.bucket, f"{prefix}/steps/{step}.json", step_receipt)
+            step_path_scoped, _ = _step_receipt_paths(prefix, step, packet)
+            _write_once_or_reuse_json(deps.bucket, step_path_scoped, step_receipt)
             steps_executed.append(step)
         except Exception as exc:
             if "live_state_drift" in str(exc):
@@ -2346,7 +2791,7 @@ def _execute_forward_steps_and_h1(
                     "steps_executed": steps_executed,
                     "policy_checksum": policy_checksum,
                 }
-            # F6: If promotion already committed (e.g. crash while writing steps/promotion.json),
+            # F6: If promotion already committed (e.g. crash while writing steps/promotion receipt),
             # DO NOT unwind or mark rollback_failed — stay in `applying` so next run completes receipt & runs H1!
             if step == "promotion":
                 try:
@@ -2362,25 +2807,114 @@ def _execute_forward_steps_and_h1(
             )
             if had_prior_writes:
                 unwind = _unwind_partial_forward(packet, deps, failed_step=step)
+                now_iso = _iso_utc(deps.now_fn())
+                unwind_ok = unwind.get("status") == "rolled_back" and unwind.get("unwound") is not False
+                transient_fail = _is_transient_platform_failure(exc)
+                four_places_ok = _verify_four_places_reverted_to_prior(packet, deps) if unwind_ok else False
+                eligible_for_retry = unwind_ok and transient_fail and four_places_ok
                 unwind_receipt = {
                     "cohort_id": cohort_id,
                     "failed_step": step,
                     "error": str(exc),
+                    "transient_platform_failure": transient_fail,
+                    "four_places_verified_reverted": four_places_ok,
+                    "eligible_for_transient_retry": eligible_for_retry,
                     "unwind": unwind,
                     "policy_checksum": policy_checksum,
-                    "recorded_at": _iso_utc(deps.now_fn()),
+                    "recorded_at": now_iso,
                 }
                 _, u_sha = _write_once_json(
                     deps.bucket,
                     f"{prefix}/rollback/unwind-{step}-{run_id}.json",
                     unwind_receipt,
                 )
-                final_status = "rolled_back" if unwind.get("status") == "rolled_back" else "rollback_failed"
+                if eligible_for_retry:
+                    # Mark current forward packet unwound so next trading day rebuilds from live values.
+                    ptr_doc, _ = _read_gcs_json(deps.bucket, _forward_packet_pointer_path(cohort_id))
+                    _write_mutable_json(
+                        deps.bucket,
+                        _forward_packet_pointer_path(cohort_id),
+                        {
+                            **(ptr_doc if isinstance(ptr_doc, dict) else {}),
+                            "packet_checksum": packet.get("packet_checksum"),
+                            "unwound": True,
+                            "updated_at": now_iso,
+                        },
+                    )
+                    max_retry_days = int((policy.get("transient_unwind_retry") or {}).get("max_trading_days") or 3)
+                    attempt_num, day_num, _ = _record_transient_retry_attempt(
+                        deps.bucket,
+                        prefix=prefix,
+                        cohort_id=cohort_id,
+                        as_of=as_of,
+                        failed_step=step,
+                        reason=f"step_failed:{step}:{exc}",
+                        max_trading_days=max_retry_days,
+                        now_iso=now_iso,
+                    )
+                    if day_num < max_retry_days:
+                        # SPEC §14-13 (Wei 12/22 AQ): Retryable state (D1 'decided', NOT terminal 'rolled_back'),
+                        # notify with attempt count, auto-retry next trading day up to max_trading_days.
+                        retry_reason = f"transient_unwind_retry:{day_num}/{max_retry_days}:step_failed:{step}:{exc}"
+                        _d1_upsert(
+                            deps.learning_execute,
+                            cohort_id=cohort_id,
+                            status="decided",
+                            now_iso=now_iso,
+                            receipt_checksum=u_sha,
+                            policy_checksum=policy_checksum,
+                            hold_reason=retry_reason,
+                        )
+                        return {
+                            "status": "error",
+                            "mode": "on",
+                            "cohort_id": cohort_id,
+                            "failed_step": step,
+                            "reason": retry_reason,
+                            "retryable": True,
+                            "retry_attempt": attempt_num,
+                            "retry_trading_day": day_num,
+                            "max_retry_trading_days": max_retry_days,
+                            "unwind": unwind,
+                            "receipt_checksum": u_sha,
+                            "policy_checksum": policy_checksum,
+                        }
+                    # 3rd trading day still failed -> terminal rolled_back, notify manual cutover required.
+                    exhausted_reason = (
+                        f"transient_unwind_retry_exhausted:{day_num}/{max_retry_days}:"
+                        f"manual_cutover_required:step_failed:{step}:{exc}"
+                    )
+                    _d1_upsert(
+                        deps.learning_execute,
+                        cohort_id=cohort_id,
+                        status="rolled_back",
+                        now_iso=now_iso,
+                        receipt_checksum=u_sha,
+                        policy_checksum=policy_checksum,
+                        hold_reason=exhausted_reason,
+                    )
+                    return {
+                        "status": "rolled_back",
+                        "mode": "on",
+                        "cohort_id": cohort_id,
+                        "failed_step": step,
+                        "reason": exhausted_reason,
+                        "retryable": False,
+                        "retry_attempt": attempt_num,
+                        "retry_trading_day": day_num,
+                        "max_retry_trading_days": max_retry_days,
+                        "manual_cutover_required": True,
+                        "unwind": unwind,
+                        "receipt_checksum": u_sha,
+                        "policy_checksum": policy_checksum,
+                    }
+
+                final_status = "rolled_back" if unwind_ok else "rollback_failed"
                 _d1_upsert(
                     deps.learning_execute,
                     cohort_id=cohort_id,
                     status=final_status,
-                    now_iso=_iso_utc(deps.now_fn()),
+                    now_iso=now_iso,
                     receipt_checksum=u_sha,
                     policy_checksum=policy_checksum,
                     hold_reason=f"step_failed:{step}:{exc}",
@@ -2401,10 +2935,11 @@ def _execute_forward_steps_and_h1(
             raise
 
     # All 5 steps done -> H1 immediate post-write health check (AP-5).
-    # F4: If health/h1.json already exists for this packet (crash before D1 upsert applied_unverified),
-    # reuse its immutable receipt & sha instead of raising write_once_receipt_conflict!
-    h1_path = f"{prefix}/health/h1.json"
+    # F4: Reuse already-written H1 receipt matching this packet_checksum on crash-before-D1 retry.
+    h1_path, legacy_h1_path = _h1_receipt_paths(prefix, packet)
     existing_h1, existing_h1_sha = _read_gcs_json(deps.bucket, h1_path)
+    if existing_h1 is None:
+        existing_h1, existing_h1_sha = _read_gcs_json(deps.bucket, legacy_h1_path)
     if (
         isinstance(existing_h1, dict)
         and existing_h1_sha is not None
@@ -2464,7 +2999,7 @@ def _execute_forward_steps_and_h1(
         policy_checksum=policy_checksum,
         hold_reason=None,
     )
-    return {
+    res: dict[str, Any] = {
         "status": "applied_unverified",
         "mode": "on",
         "cohort_id": cohort_id,
@@ -2475,6 +3010,9 @@ def _execute_forward_steps_and_h1(
         "h1": h1_result,
         "policy_checksum": policy_checksum,
     }
+    if probability_table_alert:
+        res["probability_table_alert"] = probability_table_alert
+    return res
 
 
 def _resolve_cutover_completed_at(
@@ -2485,16 +3023,20 @@ def _resolve_cutover_completed_at(
 ) -> datetime | None:
     """Resolve the UTC timestamp when forward cutover completed (for §14-6b first-night H2)."""
     prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
-    h1_doc, _ = _read_gcs_json(deps.bucket, f"{prefix}/health/h1.json")
-    if isinstance(h1_doc, dict):
-        ts = _parse_utc_timestamp(h1_doc.get("checked_at"))
-        if ts is not None:
-            return ts
-    promo_doc, _ = _read_gcs_json(deps.bucket, f"{prefix}/steps/promotion.json")
-    if isinstance(promo_doc, dict):
-        ts = _parse_utc_timestamp(promo_doc.get("completed_at"))
-        if ts is not None:
-            return ts
+    h1_scoped, h1_legacy = _h1_receipt_paths(prefix, packet)
+    for h1_candidate in (h1_scoped, h1_legacy):
+        h1_doc, _ = _read_gcs_json(deps.bucket, h1_candidate)
+        if isinstance(h1_doc, dict):
+            ts = _parse_utc_timestamp(h1_doc.get("checked_at"))
+            if ts is not None:
+                return ts
+    promo_scoped, promo_legacy = _step_receipt_paths(prefix, "promotion", packet)
+    for promo_candidate in (promo_scoped, promo_legacy):
+        promo_doc, _ = _read_gcs_json(deps.bucket, promo_candidate)
+        if isinstance(promo_doc, dict):
+            ts = _parse_utc_timestamp(promo_doc.get("completed_at"))
+            if ts is not None:
+                return ts
     ts = _parse_utc_timestamp((packet.get("approval") or {}).get("approved_at"))
     return ts
 
@@ -2560,7 +3102,7 @@ def _evaluate_h2_for_cohort(
 ) -> dict[str, Any]:
     """Run H2 post-pipeline verification for an ``applied_unverified`` cohort (F3 / §14-4 / §14-6b)."""
     prefix = f"{AUTO_PROMOTION_PREFIX}/{cohort_id}"
-    packet, _ = _read_gcs_json(deps.bucket, f"{prefix}/packet.json")
+    packet, _, _, _ = _load_active_forward_packet(deps.bucket, cohort_id)
     if packet is None:
         return {
             "status": "inconclusive",
@@ -2809,28 +3351,23 @@ def _verify_min_prior_cohorts_retained(
         )
 
     # Collect prior distinct cohorts from ensemble artifacts & roster selection history.
-    try:
-        art_rows = deps.learning_query(
-            "SELECT cohort_id, knowledge_cutoff_date, created_at FROM active8_ensemble_artifacts_v1 "
-            "WHERE cohort_id IS NOT NULL AND cohort_id != ? "
-            "ORDER BY created_at DESC LIMIT 20",
-            [candidate_cohort_id],
-        )
-    except Exception:
-        art_rows = []
+    # F5: Never swallow D1 read exceptions as empty lists (must propagate -> retryable error, NOT terminal held!).
+    art_rows = deps.learning_query(
+        "SELECT cohort_id, knowledge_cutoff_date, created_at FROM active8_ensemble_artifacts_v1 "
+        "WHERE cohort_id IS NOT NULL AND cohort_id != ? "
+        "ORDER BY created_at DESC LIMIT 20",
+        [candidate_cohort_id],
+    )
     for row in art_rows:
         cid = str(row.get("cohort_id") or "").strip()
         if _is_prior(cid, row.get("knowledge_cutoff_date")):
             prior_candidates.append(cid)
 
-    try:
-        sel_rows = deps.learning_query(
-            "SELECT cohort_id, knowledge_cutoff_date, created_at FROM r33_roster_selection_v1 "
-            "WHERE cohort_id != ? ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 20",
-            [candidate_cohort_id],
-        )
-    except Exception:
-        sel_rows = []
+    sel_rows = deps.learning_query(
+        "SELECT cohort_id, knowledge_cutoff_date, created_at FROM r33_roster_selection_v1 "
+        "WHERE cohort_id != ? ORDER BY knowledge_cutoff_date DESC, created_at DESC LIMIT 20",
+        [candidate_cohort_id],
+    )
     for row in sel_rows:
         cid = str(row.get("cohort_id") or "").strip()
         if _is_prior(cid, row.get("knowledge_cutoff_date")):
@@ -2910,6 +3447,8 @@ def _record_hold(
         "policy_checksum": policy_checksum,
         **(extra or {}),
     }
+    if mode == "dry_run" and prefix is not None:
+        out["receipt_prefix"] = prefix
     if retryable:
         out["retryable"] = True
     return out
@@ -3024,7 +3563,75 @@ def _run_under_lock(
             active_cohort = active["cohort_id"]
             active_status = active["status"]
             if active_status in ("rolling_back", "rollback_failed"):
-                fwd_pkt, _ = _read_gcs_json(deps.bucket, f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/packet.json")
+                # F6: Check rollback/current_packet.json FIRST before inspecting forward packet or unwinding!
+                # If reverse cutover already completed all 5 steps and only crashed on final receipt/D1 writes,
+                # backfill current_packet.json + result receipt + D1 rolled_back instead of trying to unwind forward.
+                rb_prefix = f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/rollback"
+                rb_state_path = f"{rb_prefix}/current_packet.json"
+                rb_state_doc, _ = _read_gcs_json(deps.bucket, rb_state_path)
+                rb_pkt_path: str | None = None
+                if isinstance(rb_state_doc, dict) and isinstance(rb_state_doc.get("packet_path"), str) and rb_state_doc["packet_path"].strip():
+                    rb_pkt_path = rb_state_doc["packet_path"].strip()
+                elif rb_state_doc is None and _read_gcs_bytes(deps.bucket, f"{rb_prefix}/packet.json") is not None:
+                    rb_pkt_path = f"{rb_prefix}/packet.json"
+
+                rb_pkt: dict[str, Any] | None = None
+                if rb_pkt_path is not None:
+                    rb_pkt, _ = _read_gcs_json(deps.bucket, rb_pkt_path)
+
+                if isinstance(rb_pkt, dict):
+                    try:
+                        rb_obs = _observe_live_state(rb_pkt, deps)
+                        rb_states = r33_switch.step_states(rb_pkt, rb_obs)
+                    except (RuntimeError, KeyError, TypeError):
+                        rb_states = {}
+                    if rb_states and all(rb_states.get(s) == "done" for s in r33_switch.STEPS):
+                        now_iso = _iso_utc(deps.now_fn())
+                        _write_mutable_json(
+                            deps.bucket,
+                            rb_state_path,
+                            {
+                                "packet_path": rb_pkt_path,
+                                "packet_checksum": rb_pkt.get("packet_checksum"),
+                                "unwound": True,
+                                "completed": True,
+                                "updated_at": now_iso,
+                            },
+                        )
+                        trigger_reason = str(active.get("hold_reason") or "rollback_completed")
+                        rec_receipt = {
+                            "cohort_id": active_cohort,
+                            "trigger_reason": trigger_reason,
+                            "rollback_packet_path": rb_pkt_path,
+                            "rollback_result": {
+                                "status": "rolled_back",
+                                "recovered_completed_rollback": True,
+                                "step_states": rb_states,
+                            },
+                            "policy_checksum": policy_checksum,
+                            "recorded_at": now_iso,
+                        }
+                        _, r_sha = _write_once_json(deps.bucket, f"{rb_prefix}/result-{run_id}.json", rec_receipt)
+                        _d1_upsert(
+                            deps.learning_execute,
+                            cohort_id=active_cohort,
+                            status="rolled_back",
+                            now_iso=now_iso,
+                            receipt_checksum=r_sha,
+                            policy_checksum=policy_checksum,
+                            hold_reason=trigger_reason,
+                        )
+                        return {
+                            "status": "rolled_back",
+                            "mode": "on",
+                            "cohort_id": active_cohort,
+                            "reason": trigger_reason,
+                            "recovered_completed_rollback": True,
+                            "receipt_checksum": r_sha,
+                            "policy_checksum": policy_checksum,
+                        }
+
+                fwd_pkt, _, _, _ = _load_active_forward_packet(deps.bucket, active_cohort)
                 if fwd_pkt is None:
                     return {
                         "status": "rollback_failed",
@@ -3034,7 +3641,23 @@ def _run_under_lock(
                         "reason": "forward_packet_missing_for_rollback_resume",
                         "policy_checksum": policy_checksum,
                     }
-                # F6: Inspect live pointer BEFORE deciding reverse-cutover vs unwind retry vs H1 recovery!
+
+                # If a reverse packet exists (not yet all 5 done), resume reverse cutover (NOT forward unwind).
+                if isinstance(rb_pkt, dict):
+                    return _execute_rollback_for_cohort(
+                        cohort_id=active_cohort,
+                        forward_packet=fwd_pkt,
+                        trigger_reason=str(active.get("hold_reason") or "resume_rollback"),
+                        policy=policy,
+                        policy_checksum=policy_checksum,
+                        as_of=as_of,
+                        run_id=run_id,
+                        deps=deps,
+                        lock=lock,
+                        run_started_mono=run_started_mono,
+                    )
+
+                # No reverse packet exists -> inspect live pointer for forward unwind retry vs H1 recovery vs rollback.
                 live_obs = _observe_live_state(fwd_pkt, deps)
                 live_ptr_id = _pointer_identity(live_obs["pointer"])
                 baseline_ptr_id = _pointer_identity(fwd_pkt.get("baseline_pointer"))
@@ -3098,8 +3721,11 @@ def _run_under_lock(
 
                 if live_ptr_id == candidate_ptr_id:
                     # F6: If promotion committed and all 5 steps are done, and no H1 receipt exists
-                    # (crash while writing steps/promotion.json), complete receipt & proceed to H1!
-                    h1_existing, _ = _read_gcs_json(deps.bucket, f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/health/h1.json")
+                    # (crash while writing promotion receipt), complete receipt & proceed to H1!
+                    h1_scoped, h1_legacy = _h1_receipt_paths(f"{AUTO_PROMOTION_PREFIX}/{active_cohort}", fwd_pkt)
+                    h1_existing, _ = _read_gcs_json(deps.bucket, h1_scoped)
+                    if h1_existing is None:
+                        h1_existing, _ = _read_gcs_json(deps.bucket, h1_legacy)
                     if h1_existing is None:
                         try:
                             fwd_states = r33_switch.step_states(fwd_pkt, live_obs)
@@ -3144,27 +3770,22 @@ def _run_under_lock(
                     run_started_mono=run_started_mono,
                 )
             if active_status == "applying":
-                fwd_pkt, _ = _read_gcs_json(deps.bucket, f"{AUTO_PROMOTION_PREFIX}/{active_cohort}/packet.json")
-                if fwd_pkt is None:
-                    return {
-                        "status": "drift",
-                        "mode": "on",
-                        "cohort_id": active_cohort,
-                        "reason": "applying_packet_missing",
-                        "policy_checksum": policy_checksum,
-                    }
-                return _execute_forward_steps_and_h1(
-                    cohort_id=active_cohort,
-                    packet=fwd_pkt,
-                    policy=policy,
-                    policy_checksum=policy_checksum,
-                    as_of=as_of,
-                    run_id=run_id,
-                    deps=deps,
-                    health_mod=health_mod,
-                    lock=lock,
-                    run_started_mono=run_started_mono,
-                )
+                fwd_pkt, _, _, _ = _load_active_forward_packet(deps.bucket, active_cohort)
+                if fwd_pkt is not None and _forward_packet_any_step_written(fwd_pkt, deps):
+                    return _execute_forward_steps_and_h1(
+                        cohort_id=active_cohort,
+                        packet=fwd_pkt,
+                        policy=policy,
+                        policy_checksum=policy_checksum,
+                        as_of=as_of,
+                        run_id=run_id,
+                        deps=deps,
+                        health_mod=health_mod,
+                        lock=lock,
+                        run_started_mono=run_started_mono,
+                    )
+                # F4: D1 was marked 'applying' but all 5 steps are STILL pending (zero cutover writes happened,
+                # e.g. crash before kv-config). Discard stale packet & fall through to re-evaluate/rebuild fresh!
 
     # 4. Evaluate candidate cohort from r33_roster_selection_v1 (or rehearsal.cohort_id per §14-1).
     rehearsal_target_cohort = rehearsal.get("cohort_id") if rehearsal is not None else None
@@ -3210,6 +3831,20 @@ def _run_under_lock(
                     "reason": f"already_{existing_row['status']}",
                     "policy_checksum": policy_checksum,
                 }
+
+        # SPEC §14-13: After a clean transient unwind earlier on the same trading day, wait until next trading day.
+        retry_state = _load_transient_retry_state(deps.bucket, prefix)
+        if as_of in retry_state["trading_days"]:
+            max_retry_days = int((policy.get("transient_unwind_retry") or {}).get("max_trading_days") or 3)
+            return {
+                "status": "wait",
+                "mode": mode,
+                "cohort_id": cohort_id,
+                "reason": "transient_unwind_retry_waiting_next_trading_day",
+                "retry_trading_day": len(retry_state["trading_days"]),
+                "max_retry_trading_days": max_retry_days,
+                "policy_checksum": policy_checksum,
+            }
 
         # F13: Engine enforces execution time window before starting a new cutover (0 writes outside window).
         in_win, win_info = _in_execution_window(deps.now_fn(), policy)
@@ -3403,15 +4038,15 @@ def _run_under_lock(
             deps=deps,
         )
 
-    # Gate 5: cohort >= first_auto_cohort (S4: prefer cohort_id/archive month over cutoff date;
-    # bypassed only in dry_run with explicit rehearsal).
+    # Gate 5: cohort >= first_auto_cohort (F3 / SPEC §14-14: judge by sealed_at / selection created_at
+    # in Asia/Taipei; NEVER embedded signal date in cohort_id; bypassed only in dry_run with rehearsal).
     first_auto = policy["first_auto_cohort"]
     first_auto_bypassed = False
     if not _cohort_meets_first_auto(
         cohort_id=cohort_id,
         knowledge_cutoff_date=cand_cutoff,
         first_auto_cohort=first_auto,
-        archive_at=bundle.get("sealed_at") or sel.get("created_at"),
+        archive_at=bundle.get("sealed_at") or bundle.get("created_at") or sel.get("created_at"),
     ):
         if mode == "dry_run" and rehearsal is not None:
             first_auto_bypassed = True
@@ -3443,15 +4078,26 @@ def _run_under_lock(
             retryable=True,
         )
 
-    # Gate 6b (S2): Confirm min_prior_cohorts_retained prior cohort bundles still exist in GCS before prepare.
-    prior_ok, prior_info = _verify_min_prior_cohorts_retained(
-        candidate_cohort_id=cohort_id,
-        candidate_cutoff=cand_cutoff,
-        effective_live_cohort=effective_live_cohort,
-        min_prior_retained=policy["min_prior_cohorts_retained"],
-        rehearsal_bypass=(mode == "dry_run" and rehearsal is not None and first_auto_bypassed),
-        deps=deps,
-    )
+    # Gate 6b (S2 / F5): Confirm min_prior_cohorts_retained prior cohort bundles still exist in GCS.
+    # Transient D1/GCS read errors propagate as retryable 'error' (NEVER terminal held!).
+    try:
+        prior_ok, prior_info = _verify_min_prior_cohorts_retained(
+            candidate_cohort_id=cohort_id,
+            candidate_cutoff=cand_cutoff,
+            effective_live_cohort=effective_live_cohort,
+            min_prior_retained=policy["min_prior_cohorts_retained"],
+            rehearsal_bypass=(mode == "dry_run" and rehearsal is not None and first_auto_bypassed),
+            deps=deps,
+        )
+    except Exception as exc:
+        return {
+            "status": "error",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": f"prior_cohorts_retention_read_error:{type(exc).__name__}:{exc}",
+            "retryable": True,
+            "policy_checksum": policy_checksum,
+        }
     if not prior_ok:
         return _record_hold(
             mode=mode,
@@ -3461,6 +4107,45 @@ def _run_under_lock(
             policy_checksum=policy_checksum,
             deps=deps,
             extra={"prior_cohorts_retention": prior_info},
+        )
+
+    # Gate 6c (F2 / SPEC §14-15): Verify live Worker serves this controller's Worker unit BEFORE
+    # writing packet or D1 'applying', AND in dry_run (recording result into dry_run receipt).
+    worker_check = _evaluate_worker_serves(current_sha, deps)
+    if worker_check.get("unreachable"):
+        if mode == "dry_run":
+            _write_once_json(
+                deps.bucket,
+                f"{prefix}/worker_check.json",
+                {
+                    "cohort_id": cohort_id,
+                    "mode": mode,
+                    "worker_check": worker_check,
+                    "policy_checksum": policy_checksum,
+                    "checked_at": _iso_utc(deps.now_fn()),
+                },
+            )
+        return {
+            "status": "error",
+            "mode": mode,
+            "cohort_id": cohort_id,
+            "reason": "worker_health_unreachable",
+            "retryable": True,
+            "worker_check": worker_check,
+            "policy_checksum": policy_checksum,
+        }
+    if worker_check.get("kv_config_blocked") or worker_check.get("serves_source") is not True:
+        return _record_hold(
+            mode=mode,
+            cohort_id=cohort_id,
+            hold_reason="hold:worker_not_the_deployed_source",
+            prefix=prefix if mode == "dry_run" else None,
+            policy_checksum=policy_checksum,
+            deps=deps,
+            write_d1=False,
+            write_decision_receipt=(mode == "dry_run"),
+            retryable=True,
+            extra={"worker_check": worker_check},
         )
 
     # Gate 7: Non-regression check via AP-6 build_for_cohort.
@@ -3636,50 +4321,67 @@ def _run_under_lock(
     }
     runtime_key = deps.runtime_key()
     now = deps.now_fn().astimezone(timezone.utc)
-    # In dry_run rehearsal when live pointer is already on target cohort (e.g. AP-12 replaying
-    # 12/07 cutover with assume_live_cohort=<11月>), derive consistent in-memory baseline inputs
-    # (preferring prior_grant.prior_runtime_approval if it matches effective_live_cohort; never
-    # mutating any live state).
+    # In dry_run rehearsal when assumed live cohort differs from the real live pointer (e.g. AP-12
+    # replaying 12月 bundle while 12月 or 1月 is live, with assume_live_cohort=11月), derive consistent
+    # in-memory baseline inputs (walking prior_runtime_approval chain for effective_live_cohort; never
+    # mutating any live state) (F7).
     prepare_raw = raw_cfg
     prepare_merged = merged_cfg
     prepare_prior = prior_grant
     prepare_old_admission = old_admission
     prepare_pointer = pointer
     prepare_runtime_before = deps.kv_read(runtime_key)
-    rehearsal_target_already_live = (
-        mode == "dry_run" and rehearsal is not None and pointer.get("cohort_id") == cohort_id
+    rehearsal_baseline_virtual = (
+        mode == "dry_run" and rehearsal is not None and str(pointer.get("cohort_id") or "") != effective_live_cohort
     )
-    if rehearsal_target_already_live:
-        embedded_prior = prior_grant.get("prior_runtime_approval") if isinstance(prior_grant, dict) else None
-        embedded_adm = embedded_prior.get("admission") if isinstance(embedded_prior, dict) else None
-        embedded_l3 = (
-            ((embedded_adm.get("strategy_bundle") or {}).get("candidate_l3_identity"))
-            if isinstance(embedded_adm, dict)
-            else None
-        )
-        if (
-            isinstance(embedded_prior, dict)
-            and isinstance(embedded_adm, dict)
-            and isinstance(embedded_l3, dict)
-            and embedded_l3.get("cohort_id") == effective_live_cohort
-        ):
-            prepare_prior = deepcopy(embedded_prior)
-            prepare_old_admission = deepcopy(embedded_adm)
-            prepare_merged = deepcopy(embedded_prior["configuration"]["trading_config"])
+    if rehearsal_baseline_virtual:
+        matched_prior: dict[str, Any] | None = None
+        cursor = prior_grant.get("prior_runtime_approval") if isinstance(prior_grant, dict) else None
+        seen_depth = 0
+        while isinstance(cursor, dict) and seen_depth < 16:
+            seen_depth += 1
+            c_adm = cursor.get("admission")
+            c_l3 = (
+                ((c_adm.get("strategy_bundle") or {}).get("candidate_l3_identity"))
+                if isinstance(c_adm, dict)
+                else None
+            )
+            if isinstance(c_adm, dict) and isinstance(c_l3, dict) and c_l3.get("cohort_id") == effective_live_cohort:
+                matched_prior = cursor
+                break
+            cursor = cursor.get("prior_runtime_approval")
+
+        if matched_prior is not None:
+            matched_adm = matched_prior["admission"]
+            matched_l3 = matched_adm["strategy_bundle"]["candidate_l3_identity"]
+            prepare_prior = deepcopy(matched_prior)
+            prepare_old_admission = deepcopy(matched_adm)
+            prepare_merged = deepcopy(matched_prior["configuration"]["trading_config"])
             prepare_raw = deepcopy(raw_cfg)
             prepare_raw["l4Distribution"] = deepcopy(prepare_merged["l4Distribution"])
             if "exit" in prepare_merged:
                 prepare_raw["exit"] = {**(prepare_raw.get("exit") or {}), **prepare_merged["exit"]}
-            prepare_pointer = {**pointer, **{k: embedded_l3[k] for k in r33_switch.IDENTITY_KEYS}}
-            prepare_runtime_before = deepcopy(embedded_prior)
+            prepare_pointer = {**pointer, **{k: matched_l3[k] for k in r33_switch.IDENTITY_KEYS}}
+            prepare_runtime_before = deepcopy(matched_prior)
         else:
-            prepare_pointer = {**pointer, "cohort_id": effective_live_cohort}
+            # Synthesize consistent virtual baseline for effective_live_cohort (using its D1 row identity if present).
+            assumed_rows = deps.learning_query(
+                "SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum "
+                "FROM active8_ensemble_artifacts_v1 WHERE cohort_id=? ORDER BY created_at DESC LIMIT 1",
+                [effective_live_cohort],
+            )
+            assumed_id = (
+                {k: assumed_rows[0][k] for k in r33_switch.IDENTITY_KEYS if k in assumed_rows[0]}
+                if assumed_rows
+                else {"cohort_id": effective_live_cohort}
+            )
+            prepare_pointer = {**pointer, **assumed_id}
             prepare_merged = deepcopy(merged_cfg)
-            prepare_merged["l4Distribution"]["artifact"]["l3_identity"]["cohort_id"] = effective_live_cohort
+            prepare_merged["l4Distribution"]["artifact"]["l3_identity"].update(assumed_id)
             prepare_raw = deepcopy(raw_cfg)
             prepare_raw["l4Distribution"] = deepcopy(prepare_merged["l4Distribution"])
             prepare_old_admission = deepcopy(old_admission)
-            prepare_old_admission["strategy_bundle"]["candidate_l3_identity"]["cohort_id"] = effective_live_cohort
+            prepare_old_admission["strategy_bundle"]["candidate_l3_identity"].update(assumed_id)
             prepare_old_admission["configuration"]["trading_config"] = deepcopy(prepare_merged)
             prepare_prior = deepcopy(prior_grant)
             prepare_prior["admission"] = deepcopy(prepare_old_admission)
@@ -3689,61 +4391,68 @@ def _run_under_lock(
             )
             prepare_runtime_before = deepcopy(prepare_prior)
 
-    # F4: In mode=on, if packet.json already exists from an interrupted run (crash before D1 upsert),
-    # reuse & re-validate the existing packet instead of regenerating with a new approved_at timestamp!
-    packet_path = f"{prefix}/packet.json"
-    existing_packet, existing_packet_sha = (
-        _read_gcs_json(deps.bucket, packet_path) if mode == "on" else (None, None)
-    )
-    if existing_packet is not None and existing_packet_sha is not None:
-        packet = existing_packet
-        packet_sha = existing_packet_sha
+    # Board#838 / #413: Prepare checksum-bound direction probability table via PR #854 single owner.
+    # Never blocks cutover: errors are recorded in packet['probability_table'] = {'error': ...}.
+    prob_table: dict[str, Any] | None = None
+    prob_table_summary: dict[str, Any] | None = None
+    if deps.prepare_probability_table is not None:
         try:
-            _call_r33_switch_validate_packet(packet, now=now, rollback=False, policy=policy)
-        except Exception as exc:
-            return _record_hold(
-                mode=mode,
-                cohort_id=cohort_id,
-                hold_reason=f"hold:existing_packet_invalid:{exc}",
-                prefix=prefix,
-                policy_checksum=policy_checksum,
-                deps=deps,
-                degradation_status="pass",
-                degradation_receipt_checksum=deg_sha,
+            prob_table = deps.prepare_probability_table(
+                bundle=bundle,
+                bundle_path=bundle_path,
+                serving_table=serving_table,
+                bucket=deps.bucket,
+                ops_query=deps.ops_query,
             )
-        if str(packet.get("controller_source_sha") or "").strip().lower() != current_sha:
-            return {
-                "status": "halted_by_source_sha_mismatch",
-                "mode": "on",
-                "cohort_id": cohort_id,
-                "reason": "controller_source_sha_changed_since_prepare",
-                "policy_checksum": policy_checksum,
-            }
-        # Verify live values still match packet's baseline (if live drifted after packet creation -> hold).
-        try:
-            obs_existing = _observe_live_state(packet, deps)
-            st_existing = r33_switch.step_states(packet, obs_existing)
-            if st_existing["kv-config"] == "pending":
-                old_adm_pkt = packet["writes"]["admission"]["before"]
-                r33_switch.check_prior(
-                    packet["approval"]["prior_runtime_approval"],
-                    live_prior=deps.verify_active_approval(old_adm_pkt),
-                    merged_config=deps.load_merged_config(),
-                    admission=old_adm_pkt,
-                    pointer=obs_existing["pointer"],
+        except Exception as exc:  # noqa: BLE001
+            prob_table = {"error": (str(exc) or type(exc).__name__)[:200]}
+    if isinstance(prob_table, dict):
+        from services.r33_probability_table import probability_table_summary
+
+        prob_table_summary = probability_table_summary(prob_table)
+
+    # F4: In mode=on, ONLY reuse an existing packet when at least one step has already been written.
+    # When all 5 steps are still pending (zero cutover writes happened), discard any old packet and
+    # rebuild fresh with a run_id-scoped path so overnight runtime-owned config changes or controller
+    # deploys NEVER lock out the month!
+    reused_forward_packet = False
+    existing_ptr_doc: dict[str, Any] | None = None
+    if mode == "on":
+        existing_packet, existing_packet_sha, existing_packet_path, existing_ptr_doc = _load_active_forward_packet(
+            deps.bucket, cohort_id
+        )
+        if existing_packet is not None and existing_packet_sha is not None and _forward_packet_any_step_written(existing_packet, deps):
+            reused_forward_packet = True
+            packet = existing_packet
+            packet_sha = existing_packet_sha
+            packet_path = existing_packet_path or f"{prefix}/packet.json"
+            try:
+                _call_r33_switch_validate_packet(packet, now=now, rollback=False, policy=policy)
+            except Exception as exc:
+                return _record_hold(
+                    mode=mode,
+                    cohort_id=cohort_id,
+                    hold_reason=f"hold:existing_packet_invalid:{exc}",
+                    prefix=prefix,
+                    policy_checksum=policy_checksum,
+                    deps=deps,
+                    degradation_status="pass",
+                    degradation_receipt_checksum=deg_sha,
                 )
-        except Exception as exc:
-            return _record_hold(
-                mode=mode,
-                cohort_id=cohort_id,
-                hold_reason=f"hold:live_state_changed_after_packet:{exc}",
-                prefix=prefix,
-                policy_checksum=policy_checksum,
-                deps=deps,
-                degradation_status="pass",
-                degradation_receipt_checksum=deg_sha,
-            )
+            if str(packet.get("controller_source_sha") or "").strip().lower() != current_sha:
+                return {
+                    "status": "halted_by_source_sha_mismatch",
+                    "mode": "on",
+                    "cohort_id": cohort_id,
+                    "reason": "controller_source_sha_changed_since_prepare",
+                    "policy_checksum": policy_checksum,
+                }
+        else:
+            packet_path = f"{prefix}/packet-{run_id}.json"
     else:
+        packet_path = f"{prefix}/packet.json"
+
+    if not reused_forward_packet:
         packet = _call_r33_switch_prepare(
             policy,
             raw_config=prepare_raw,
@@ -3773,22 +4482,52 @@ def _run_under_lock(
             config_changes=None,
             nonregression_receipt=nr_raw,
             nonregression_sha256=nr_sha,
+            probability_table=prob_table,
         )
         packet["controller_source_sha"] = current_sha
         packet["policy_checksum"] = policy_checksum
         r33_switch.seal(packet)
         _, packet_sha = _write_once_json(deps.bucket, packet_path, packet)
+        if mode == "on":
+            _write_mutable_json(
+                deps.bucket,
+                _forward_packet_pointer_path(cohort_id),
+                {
+                    "packet_path": packet_path,
+                    "packet_checksum": packet["packet_checksum"],
+                    "unwound": False,
+                    "updated_at": _iso_utc(deps.now_fn()),
+                },
+            )
 
     # 6. H0 pre-write health check (AP-5 + F2 read-only virtual-candidate publisher precheck).
-    # F4: In mode=on, reuse an already-written health/h0.json matching this packet_checksum on crash-before-D1 retry.
-    h0_path = f"{prefix}/health/h0.json"
-    existing_h0, existing_h0_sha = _read_gcs_json(deps.bucket, h0_path) if mode == "on" else (None, None)
-    if (
-        isinstance(existing_h0, dict)
-        and existing_h0_sha is not None
-        and existing_h0.get("packet_checksum") == packet["packet_checksum"]
-        and existing_h0.get("status") in ("pass", "fail_attributable", "inconclusive")
-    ):
+    # F4: Reuse existing H0 receipt matching this packet_checksum on crash-before-D1 retry;
+    # fresh rebuilds write to run-scoped health/h0-<run_id>.json so write-once never conflicts.
+    h0_path = f"{prefix}/health/h0-{run_id}.json" if mode == "on" else f"{prefix}/health/h0.json"
+    existing_h0: dict[str, Any] | None = None
+    existing_h0_sha: str | None = None
+    if mode == "on" and reused_forward_packet:
+        cand_h0_paths = [
+            p
+            for p in (
+                (existing_ptr_doc or {}).get("h0_path"),
+                f"{prefix}/health/h0.json",
+            )
+            if isinstance(p, str) and p.strip()
+        ]
+        for cand_p in cand_h0_paths:
+            doc, sha = _read_gcs_json(deps.bucket, cand_p)
+            if (
+                isinstance(doc, dict)
+                and sha is not None
+                and doc.get("packet_checksum") == packet["packet_checksum"]
+                and doc.get("status") in ("pass", "fail_attributable", "inconclusive")
+            ):
+                existing_h0, existing_h0_sha = doc, sha
+                h0_path = cand_p
+                break
+
+    if existing_h0 is not None and existing_h0_sha is not None:
         h0_result_enriched = {
             "status": existing_h0["status"],
             "reasons": list(existing_h0.get("reasons") or []),
@@ -3797,30 +4536,41 @@ def _run_under_lock(
         h0_sha = existing_h0_sha
     else:
         observed = _observe_live_state(packet, deps)
-        if rehearsal_target_already_live:
-            observed = {
-                **observed,
-                "trading:config": prepare_raw,
-                KEY: prepare_old_admission,
-                runtime_key: prepare_runtime_before,
-                "pointer": prepare_pointer,
-                "r33_row": None,
-            }
+        # F7: In ANY dry_run rehearsal, if target's r33_row already exists in D1 (archived or live),
+        # mask it in memory as unwritten AND pass allow_existing_target_row=True to precheck.
+        rehearsal_target_row_exists = (
+            mode == "dry_run" and rehearsal is not None and observed.get("r33_row") is not None
+        )
+        if rehearsal_baseline_virtual or rehearsal_target_row_exists:
+            masked = dict(observed)
+            if rehearsal_baseline_virtual:
+                masked.update(
+                    {
+                        "trading:config": prepare_raw,
+                        KEY: prepare_old_admission,
+                        runtime_key: prepare_runtime_before,
+                        "pointer": prepare_pointer,
+                    }
+                )
+            if rehearsal_target_row_exists:
+                masked["r33_row"] = None
+            observed = masked
         initial_states = r33_switch.step_states(packet, observed)
+        allow_existing_row = rehearsal_baseline_virtual or rehearsal_target_row_exists
         if deps.precheck_forward is not None:
             precheck_sig = inspect.signature(deps.precheck_forward)
             precheck_kwargs: dict[str, Any] = {}
-            if "expected_baseline_pointer" in precheck_sig.parameters and rehearsal_target_already_live:
+            if "expected_baseline_pointer" in precheck_sig.parameters and rehearsal_baseline_virtual:
                 precheck_kwargs["expected_baseline_pointer"] = prepare_pointer
-            if "allow_existing_target_row" in precheck_sig.parameters and rehearsal_target_already_live:
+            if "allow_existing_target_row" in precheck_sig.parameters and allow_existing_row:
                 precheck_kwargs["allow_existing_target_row"] = True
             pub_precheck = deps.precheck_forward(packet, **precheck_kwargs)
         else:
             pub_precheck = _default_precheck_forward(
                 packet,
                 learning_query=deps.learning_query,
-                expected_baseline_pointer=prepare_pointer if rehearsal_target_already_live else None,
-                allow_existing_target_row=rehearsal_target_already_live,
+                expected_baseline_pointer=prepare_pointer if rehearsal_baseline_virtual else None,
+                allow_existing_target_row=allow_existing_row,
             )
         h0_result = health_mod.h0(
             prepare_ok=True,
@@ -3863,6 +4613,8 @@ def _run_under_lock(
             "prior_cohort_id": effective_live_cohort,
             "rehearsal": rehearsal,
             "before_first_auto_cohort_bypassed_for_rehearsal": first_auto_bypassed,
+            "worker_check": worker_check,
+            "probability_table": prob_table_summary,
             "packet_checksum": packet["packet_checksum"],
             "packet_receipt_sha256": packet_sha,
             "degradation_status": "pass",
@@ -3883,16 +4635,21 @@ def _run_under_lock(
             "decision_checksum": decision_sha,
             "packet_checksum": packet["packet_checksum"],
             "degradation_receipt_checksum": deg_sha,
+            "worker_check": worker_check,
+            "probability_table": prob_table_summary,
             "h0": h0_result_enriched,
             "policy_checksum": policy_checksum,
         }
 
-    # 8. Mode=on: write decision.json, mark applying in D1, execute 5 steps + H1.
+    # 8. Mode=on: write run-scoped decision receipt, update pointer, mark applying in D1, execute 5 steps + H1.
+    decision_path = f"{prefix}/decision-{run_id}.json"
     decision_doc = {
         "status": "decided",
         "mode": "on",
         "cohort_id": cohort_id,
         "prior_cohort_id": effective_live_cohort,
+        "worker_check": worker_check,
+        "probability_table": prob_table_summary,
         "packet_checksum": packet["packet_checksum"],
         "packet_receipt_sha256": packet_sha,
         "degradation_status": "pass",
@@ -3903,7 +4660,19 @@ def _run_under_lock(
         "policy_checksum": policy_checksum,
         "decided_at": _iso_utc(deps.now_fn()),
     }
-    _, decision_sha = _write_once_or_reuse_json(deps.bucket, f"{prefix}/decision.json", decision_doc)
+    _, decision_sha = _write_once_or_reuse_json(deps.bucket, decision_path, decision_doc)
+    _write_mutable_json(
+        deps.bucket,
+        _forward_packet_pointer_path(cohort_id),
+        {
+            "packet_path": packet_path,
+            "packet_checksum": packet["packet_checksum"],
+            "h0_path": h0_path,
+            "decision_path": decision_path,
+            "unwound": False,
+            "updated_at": _iso_utc(deps.now_fn()),
+        },
+    )
     _d1_upsert(
         deps.learning_execute,
         cohort_id=cohort_id,
@@ -3958,9 +4727,15 @@ def get_auto_promotion_status(
     receipts: dict[str, Any] | None = None
     target_cohort = cohort_id or (record.get("cohort_id") if isinstance(record, dict) else None)
     if target_cohort:
-        decision_doc, decision_sha = _read_gcs_json(
-            rt.bucket, f"{AUTO_PROMOTION_PREFIX}/{target_cohort}/decision.json"
-        )
+        ptr_doc, _ = _read_gcs_json(rt.bucket, _forward_packet_pointer_path(target_cohort))
+        decision_doc: dict[str, Any] | None = None
+        decision_sha: str | None = None
+        if isinstance(ptr_doc, dict) and isinstance(ptr_doc.get("decision_path"), str):
+            decision_doc, decision_sha = _read_gcs_json(rt.bucket, ptr_doc["decision_path"])
+        if decision_doc is None:
+            decision_doc, decision_sha = _read_gcs_json(
+                rt.bucket, f"{AUTO_PROMOTION_PREFIX}/{target_cohort}/decision.json"
+            )
         receipts = {
             "decision_present": decision_doc is not None,
             "decision_checksum": decision_sha,

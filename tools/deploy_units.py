@@ -119,6 +119,66 @@ def touched_units(changed: list[str], root: Path = ROOT) -> dict[str, bool]:
     return result
 
 
+def worker_unit_touched(changed: list[str], root: Path = ROOT) -> bool:
+    """True iff any path in ``changed`` alters the Worker deploy unit (deploy_units semantics)."""
+    unit_dir, script = UNITS['worker']
+    outside = outside_inputs(unit_dir, root) if (root / unit_dir / 'src').is_dir() else set()
+    inputs = UNIT_SHARED['worker'] | {script} | outside
+    return any(path in inputs or in_unit('worker', path) for path in changed)
+
+
+def _git_in(root: Path, *args: str) -> str:
+    return subprocess.run(['git', *args], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def worker_compatible_shas(
+    head: str | None = None,
+    *,
+    root: Path = ROOT,
+    max_commits: int = 200,
+) -> list[str]:
+    """First-parent ancestors of ``head`` (starting with ``head``) whose Worker unit matches ``head``.
+
+    Baked into the controller image at build time (SPEC §14-15 / board#838 F2) so Cloud Run can
+    accept a live Worker deployed from an earlier main commit when subsequent releases only
+    changed non-Worker code (no git history exists inside the container).
+    """
+    target = (head or _git_in(root, 'rev-parse', 'HEAD')).strip().lower()
+    if not SHA.match(target):
+        raise ValueError(f'worker_compatible_shas_invalid_head:{target!r}')
+    commits = [
+        line.strip().lower()
+        for line in _git_in(root, 'rev-list', '--first-parent', f'--max-count={max_commits}', target).splitlines()
+        if SHA.match(line.strip().lower())
+    ]
+    compatible: list[str] = []
+    for sha in commits:
+        if sha == target:
+            compatible.append(sha)
+            continue
+        changed = _git_in(root, 'diff', '--name-only', sha, target).splitlines()
+        if worker_unit_touched(changed, root=root):
+            break
+        compatible.append(sha)
+    return compatible
+
+
+def build_worker_unit_provenance(
+    head: str | None = None,
+    *,
+    root: Path = ROOT,
+    max_commits: int = 200,
+) -> dict[str, object]:
+    """Build-time manifest listing every main SHA whose Worker unit matches ``head``."""
+    target = (head or _git_in(root, 'rev-parse', 'HEAD')).strip().lower()
+    shas = worker_compatible_shas(target, root=root, max_commits=max_commits)
+    return {
+        'schema_version': 'r33-worker-unit-provenance-v1',
+        'controller_source_sha': target,
+        'worker_unit_compatible_shas': shas,
+    }
+
+
 def git(*args: str) -> str:
     return subprocess.run(['git', *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
 
@@ -274,10 +334,15 @@ if __name__ == '__main__':
     monitoring_args.add_argument('--choice', choices=['changed', 'monitoring', 'all'], default='changed')
     monitoring_args.add_argument('--live', default='', help="the monitoring Worker's live source SHA ('' if unreadable)")
     sub.add_parser('gate').add_argument('--base', default='')
+    wp_args = sub.add_parser('worker-provenance')
+    wp_args.add_argument('--head', default='')
+    wp_args.add_argument('--max-commits', type=int, default=200)
     args = parser.parse_args()
     if args.action in ('plan', 'monitoring'):
         result = plan(args.choice) if args.action == 'plan' else monitoring_decision(args.choice, args.live)
         for key, value in result.items():
             print(f'{key}={value}')
+    elif args.action == 'worker-provenance':
+        print(json.dumps(build_worker_unit_provenance(args.head or None, max_commits=args.max_commits), sort_keys=True))
     else:
         gate(args.base)

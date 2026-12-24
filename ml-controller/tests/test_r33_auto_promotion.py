@@ -1268,11 +1268,18 @@ def test_group8_equivalence_with_manual_cutover_five_steps_before_and_after():
 # ── H2 Transitions (pass / wait / inconclusive / fail_attributable -> rollback) & Unwind ──
 
 
+def _load_active_pkt(w) -> dict:
+    """Load the active mode=on forward packet via current_packet.json (F4 run-scoped paths)."""
+    pkt, _, _, _ = engine._load_active_forward_packet(w.bucket, w.cohort_id)
+    assert pkt is not None, f"active forward packet missing for {w.cohort_id}"
+    return pkt
+
+
 def test_h2_pass_wait_inconclusive_and_rollback_transitions():
     w = _make_world(mode="on")
     r1 = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
     assert r1["status"] == "applied_unverified"
-    pkt = json.loads(w.bucket.objects[f"{engine.AUTO_PROMOTION_PREFIX}/{w.cohort_id}/packet.json"].decode("utf-8"))
+    pkt = _load_active_pkt(w)
     eff_date = pkt["approval"]["approved_r33_cutover"]["first_night"]["effective_signal_date"]
     assert eff_date == "2027-02-09"
 
@@ -1328,7 +1335,7 @@ def test_h2_fail_attributable_triggers_rollback_and_marks_rolled_back_or_critica
     w = _make_world(mode="on")
     r1 = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
     assert r1["status"] == "applied_unverified"
-    pkt = json.loads(w.bucket.objects[f"{engine.AUTO_PROMOTION_PREFIX}/{w.cohort_id}/packet.json"].decode("utf-8"))
+    pkt = _load_active_pkt(w)
 
     # Seed an attributable failure (model missing for whole day)
     w.ops_state["pipeline_status"] = {"status": "success", "run_date": "2027-02-09"}
@@ -1407,10 +1414,15 @@ def test_midway_step_failure_unwinds_already_written_steps():
 
     w.deps.kv_write = _fail_on_grant
     res = engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)
-    assert res["status"] == "rolled_back"
+    # SPEC §14-13: Transient KV failure cleanly unwound -> retryable error (day 1/3, D1='decided'), NOT terminal rolled_back!
+    assert res["status"] == "error"
+    assert res["retryable"] is True
+    assert res["retry_trading_day"] == 1
+    assert res["max_retry_trading_days"] == 3
     assert res["failed_step"] == "grant"
     assert res["unwind"]["unwound"] is True
     assert res["unwind"]["steps_unwound"] == ["grant", "admission", "kv-config"]
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "decided"
     # Live KV restored to exact pre-cutover values
     assert w.kv_json["trading:config"] == w.raw
     assert w.kv_json[ADMISSION_KEY] == w.old_admission
@@ -1766,7 +1778,7 @@ def test_f3_h2_at_next_day_2030_verifies_first_night_and_surfaces_d1_errors_as_u
     # 1. Cutover on 2027-02-08 at TW 20:30 (12:30 UTC).
     r1 = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
     assert r1["status"] == "applied_unverified"
-    pkt = json.loads(w.bucket.objects[f"{engine.AUTO_PROMOTION_PREFIX}/{w.cohort_id}/packet.json"].decode("utf-8"))
+    pkt = _load_active_pkt(w)
     # effective_signal_date stays next trading day (2027-02-09) per §14-6b!
     assert pkt["approval"]["approved_r33_cutover"]["first_night"]["effective_signal_date"] == "2027-02-09"
 
@@ -1838,17 +1850,17 @@ def test_f3_h2_at_next_day_2030_verifies_first_night_and_surfaces_d1_errors_as_u
 
 
 @pytest.mark.parametrize(
-    "crash_after_receipt",
+    "crash_pattern",
     [
-        "degradation_check.json",
-        "packet.json",
-        "health/h0.json",
-        "decision.json",
-        "steps/promotion.json",
-        "health/h1.json",
+        "/degradation_check.json",
+        "/packet-",
+        "/health/h0-",
+        "/decision-",
+        "/steps/promotion-",
+        "/health/h1-",
     ],
 )
-def test_f4_crash_after_every_receipt_before_d1_upsert_recovers_cleanly(crash_after_receipt):
+def test_f4_crash_after_every_receipt_before_d1_upsert_recovers_cleanly(crash_pattern):
     """F4: Crash right after writing any timestamped receipt (before D1 write) must recover on retry."""
     w = _make_world(mode="on")
     crashed = {"done": False}
@@ -1860,9 +1872,9 @@ def test_f4_crash_after_every_receipt_before_d1_upsert_recovers_cleanly(crash_af
 
         def _upload(data, content_type=None, if_generation_match=None):
             orig_upload(data, content_type=content_type, if_generation_match=if_generation_match)
-            if not crashed["done"] and name.endswith("/" + crash_after_receipt):
+            if not crashed["done"] and crash_pattern in name:
                 crashed["done"] = True
-                raise KeyboardInterrupt("simulated_crash_after_" + crash_after_receipt)
+                raise KeyboardInterrupt("simulated_crash_after_" + crash_pattern)
 
         b.upload_from_string = _upload
         return b
@@ -1963,16 +1975,14 @@ def test_f6_unwind_failure_retries_unwind_and_committed_promotion_recovers_to_h1
     assert w.kv_json["trading:config"] == w.raw
     assert w.kv_json[ADMISSION_KEY] == w.old_admission
 
-    # Case B: promotion commits, then writing steps/promotion.json fails -> stays applying (NO rollback_failed), recovers to H1!
+    # Case B: promotion commits, then writing steps/promotion receipt fails -> stays applying (NO rollback_failed), recovers to H1!
     w2 = _make_world(mode="on")
     orig_blob = w2.bucket.blob
     fail_once = {"flag": True}
 
     def _fail_promo_receipt(name: str):
         b = orig_blob(name)
-        if name.endswith("/steps/promotion.json") and fail_once["flag"]:
-            orig_up = b.upload_from_string
-
+        if "/steps/promotion-" in name and fail_once["flag"]:
             def _boom(*a, **k):
                 fail_once["flag"] = False
                 raise RuntimeError("gcs_503_promotion_receipt")
@@ -1989,7 +1999,7 @@ def test_f6_unwind_failure_retries_unwind_and_committed_promotion_recovers_to_h1
     w2.bucket.blob = orig_blob
     r_ok = engine.run_auto_promotion(as_of=w2.as_of, deps=w2.deps)
     assert r_ok["status"] == "applied_unverified"
-    assert f"{engine.AUTO_PROMOTION_PREFIX}/{w2.cohort_id}/steps/promotion.json" in w2.bucket.objects
+    assert any(k.startswith(f"{engine.AUTO_PROMOTION_PREFIX}/{w2.cohort_id}/steps/promotion-") for k in w2.bucket.objects)
 
 
 def test_f7_worker_merged_config_edge_cache_lag_retries_cleanly():
@@ -2022,7 +2032,7 @@ def test_f8_rollback_rebuilds_fresh_packet_after_clean_unwind(monkeypatch):
     """F8: After rollback attempt 1 unwinds cleanly (unwound=True), attempt 2 discards stale packet & rebuilds."""
     w = _make_world(mode="on")
     assert engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)["status"] == "applied_unverified"
-    pkt = json.loads(w.bucket.objects[f"{engine.AUTO_PROMOTION_PREFIX}/{w.cohort_id}/packet.json"].decode("utf-8"))
+    pkt = _load_active_pkt(w)
 
     # Trigger H2 attributable failure -> rollback attempt 1 fails and unwinds cleanly.
     w.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
@@ -2178,14 +2188,18 @@ def test_f11_source_sha_guard_and_worker_serves_check():
     assert r1["retryable"] is True
     assert w1.kv_writes == []
 
-    # 2. Worker unit mismatch blocks before kv-config write (0 KV writes!).
+    # 2. Worker unit mismatch blocks BEFORE packet and applying writes (F2 / §14-15: retryable hold, 0 KV/D1/packet writes!).
     w2 = _make_world(mode="on")
     w2.worker_serves_state["serves_source"] = False
     w2.worker_serves_state["kv_config_blocked"] = True
     w2.worker_serves_state["live_worker_sha"] = "b" * 40
-    with pytest.raises(RuntimeError, match="worker_not_the_deployed_source"):
-        engine.run_auto_promotion(as_of=w2.as_of, deps=w2.deps)
+    r2 = engine.run_auto_promotion(as_of=w2.as_of, deps=w2.deps)
+    assert r2["status"] == "held"
+    assert r2["hold_reason"] == "hold:worker_not_the_deployed_source"
+    assert r2["retryable"] is True
     assert w2.kv_writes == []
+    assert w2.cohort_id not in w2.learning.auto_rows
+    assert not any("/packet" in p for p in w2.bucket.write_log)
 
     # 3. Source SHA changes mid-cutover (during applying resume) -> halted_by_source_sha_mismatch.
     w3 = _make_world(mode="on")
@@ -2263,8 +2277,11 @@ def test_f13_mid_run_window_close_and_max_run_seconds_stop_at_step_boundary():
 
 def test_s1_s2_s3_s4_and_rehearsal_cohort_id(monkeypatch):
     """S1 (no health fallback), S2 (min_prior_cohorts_retained=2), S3 (fail-closed estimator), S4 (LNY Feb), §14-1."""
-    # S1: Missing services.r33_auto_promotion_health fails closed (no silent stub).
+    # S1 / r2 F1: Missing services.r33_auto_promotion_health fails closed even when already imported in-process.
+    import services as _services_pkg
+
     monkeypatch.setitem(sys.modules, "services.r33_auto_promotion_health", None)
+    monkeypatch.delattr(_services_pkg, "r33_auto_promotion_health", raising=False)
     with pytest.raises(RuntimeError, match="health_module_unavailable"):
         engine._resolve_health_module()
 
@@ -2366,3 +2383,900 @@ def test_section14_7_job_main_executes_and_posts_scheduler_callback(monkeypatch)
     assert callbacks[-1]["severity"] == "critical"
     assert "severity=critical" in callbacks[-1]["summary"]
     assert callbacks[-1]["metadata"]["outcome"] == "rollback_failed"
+
+
+# ── r3 CR Regression & New Contract Tests (F1-F7, S1-S2, §14-13/14/15, #413 prob table) ──
+
+
+def test_r3_f2_worker_version_check_build_provenance_retries_unreachable_vs_mismatch_and_dry_run(tmp_path):
+    """F2 / SPEC §14-15: Build-time provenance manifest (no git), retries, unreachable vs mismatch, pre-packet, dry_run."""
+    ctrl_sha = "a" * 40
+    older_compat_sha = "b" * 40
+    unlisted_sha = "c" * 40
+    prov_path = tmp_path / "r33_worker_unit_provenance.json"
+    prov_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "r33-worker-unit-provenance-v1",
+                "controller_source_sha": ctrl_sha,
+                "worker_unit_compatible_shas": [ctrl_sha, older_compat_sha],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Older Worker SHA listed in build-time provenance manifest -> accepted WITHOUT git!
+    res_compat = engine._default_check_worker_serves(
+        ctrl_sha,
+        provenance_path=prov_path,
+        fetch_health=lambda _url: {"provenance": {"sourceSha": older_compat_sha}},
+        sleep_fn=lambda _s: None,
+    )
+    assert res_compat["serves_source"] is True
+    assert res_compat["unreachable"] is False
+    assert res_compat["match_source"] == "build_provenance_manifest"
+    assert res_compat["live_worker_sha"] == older_compat_sha
+
+    # 2. Unlisted Worker SHA -> mismatch (unreachable=False, reason=worker_not_the_deployed_source).
+    res_mismatch = engine._default_check_worker_serves(
+        ctrl_sha,
+        provenance_path=prov_path,
+        fetch_health=lambda _url: {"provenance": {"sourceSha": unlisted_sha}},
+        sleep_fn=lambda _s: None,
+    )
+    assert res_mismatch["serves_source"] is False
+    assert res_mismatch["unreachable"] is False
+    assert res_mismatch["reason"] == "worker_not_the_deployed_source"
+
+    # 3. Manifest for a DIFFERENT controller_source_sha -> fail-closed mismatch.
+    res_wrong_manifest = engine._default_check_worker_serves(
+        "d" * 40,
+        provenance_path=prov_path,
+        fetch_health=lambda _url: {"provenance": {"sourceSha": older_compat_sha}},
+        sleep_fn=lambda _s: None,
+    )
+    assert res_wrong_manifest["serves_source"] is False
+    assert res_wrong_manifest["unreachable"] is False
+
+    # 4. Transient /api/health errors retry and succeed on attempt 3.
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _flaky_health(_url):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise TimeoutError("worker_timeout")
+        return {"provenance": {"sourceSha": older_compat_sha}}
+
+    res_retry_ok = engine._default_check_worker_serves(
+        ctrl_sha,
+        provenance_path=prov_path,
+        fetch_health=_flaky_health,
+        sleep_fn=lambda s: sleeps.append(s),
+    )
+    assert res_retry_ok["serves_source"] is True
+    assert res_retry_ok["attempts"] == 3
+    assert len(sleeps) == 2
+
+    # 5. All retries fail -> unreachable (distinct from mismatch!).
+    res_unreach = engine._default_check_worker_serves(
+        ctrl_sha,
+        provenance_path=prov_path,
+        fetch_health=lambda _url: (_ for _ in ()).throw(ConnectionError("reset_by_peer")),
+        sleep_fn=lambda _s: None,
+    )
+    assert res_unreach["serves_source"] is False
+    assert res_unreach["unreachable"] is True
+    assert res_unreach["reason"] == "worker_health_unreachable"
+    assert res_unreach["attempts"] == 3
+
+    # 6. mode=on: unreachable -> retryable error BEFORE packet & D1 applying; recovers once reachable.
+    w_on = _make_world(mode="on")
+    w_on.deps.check_worker_serves = lambda sha: {
+        "status": "unreachable",
+        "live_worker_sha": "unreadable",
+        "controller_source_sha": sha,
+        "serves_source": False,
+        "kv_config_blocked": True,
+        "unreachable": True,
+        "reason": "worker_health_unreachable",
+        "attempts": 3,
+    }
+    r_unreach = engine.run_auto_promotion(as_of=w_on.as_of, deps=w_on.deps)
+    assert r_unreach["status"] == "error"
+    assert r_unreach["reason"] == "worker_health_unreachable"
+    assert r_unreach["retryable"] is True
+    assert w_on.cohort_id not in w_on.learning.auto_rows
+    assert not any("/packet" in p for p in w_on.bucket.write_log)
+
+    # Once Worker becomes reachable with compatible SHA, cutover succeeds!
+    w_on.deps.check_worker_serves = lambda sha: engine._default_check_worker_serves(
+        sha,
+        provenance_path=prov_path,
+        fetch_health=lambda _u: {"provenance": {"sourceSha": older_compat_sha}},
+        sleep_fn=lambda _s: None,
+    )
+    r_ok = engine.run_auto_promotion(as_of=w_on.as_of, deps=w_on.deps)
+    assert r_ok["status"] == "applied_unverified", r_ok
+
+    # 7. mode=dry_run ALSO runs Worker check and writes it into dry_run decision.json (and holds on mismatch).
+    w_dry = _make_world(mode="dry_run", has_auto_table=False)
+    r_dry = engine.run_auto_promotion(as_of=w_dry.as_of, deps=w_dry.deps)
+    assert r_dry["status"] == "dry_run"
+    assert r_dry["worker_check"]["serves_source"] is True
+    dry_dec = json.loads(w_dry.bucket.objects[f"{r_dry['receipt_prefix']}/decision.json"].decode("utf-8"))
+    assert dry_dec["worker_check"]["serves_source"] is True
+
+    w_dry_bad = _make_world(mode="dry_run", has_auto_table=False)
+    w_dry_bad.worker_serves_state["serves_source"] = False
+    w_dry_bad.worker_serves_state["kv_config_blocked"] = True
+    w_dry_bad.worker_serves_state["live_worker_sha"] = unlisted_sha
+    r_dry_bad = engine.run_auto_promotion(as_of=w_dry_bad.as_of, deps=w_dry_bad.deps)
+    assert r_dry_bad["status"] == "held"
+    assert r_dry_bad["hold_reason"] == "hold:worker_not_the_deployed_source"
+    bad_dec = json.loads(w_dry_bad.bucket.objects[f"{r_dry_bad['receipt_prefix']}/decision.json"].decode("utf-8"))
+    assert bad_dec["worker_check"]["live_worker_sha"] == unlisted_sha
+
+
+def test_r3_f2_deploy_units_worker_compatible_shas_and_release_build_baking(tmp_path):
+    """F2 / SPEC §14-15: tools/deploy_units.worker_compatible_shas tracks Worker unit changes accurately."""
+    import subprocess
+    import tools.deploy_units as du
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args):
+        return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+    _git("init", "-q", "-b", "main")
+    _git("config", "user.email", "t@t")
+    _git("config", "user.name", "t")
+    (repo / "worker" / "src").mkdir(parents=True)
+    (repo / "ml-controller").mkdir(parents=True)
+    (repo / "worker" / "src" / "index.ts").write_text("export const v = 1;\n", encoding="utf-8")
+    (repo / "ml-controller" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-qm", "c1 worker v1")
+    sha1 = _git("rev-parse", "HEAD")
+
+    # Controller-only commit -> sha1 remains Worker-compatible with sha2!
+    (repo / "ml-controller" / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-qm", "c2 controller only")
+    sha2 = _git("rev-parse", "HEAD")
+
+    prov2 = du.build_worker_unit_provenance(sha2, root=repo)
+    assert prov2["controller_source_sha"] == sha2
+    assert prov2["worker_unit_compatible_shas"] == [sha2, sha1]
+
+    # Worker change -> breaks compatibility with sha1 & sha2; only sha3 is compatible!
+    (repo / "worker" / "src" / "index.ts").write_text("export const v = 2;\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-qm", "c3 worker v2")
+    sha3 = _git("rev-parse", "HEAD")
+
+    # Another controller-only commit -> sha3 and sha4 compatible, sha1/sha2 NOT compatible!
+    (repo / "ml-controller" / "app.py").write_text("x = 3\n", encoding="utf-8")
+    _git("add", "-A")
+    _git("commit", "-qm", "c4 controller only")
+    sha4 = _git("rev-parse", "HEAD")
+
+    prov4 = du.build_worker_unit_provenance(sha4, root=repo)
+    assert prov4["worker_unit_compatible_shas"] == [sha4, sha3]
+    assert sha2 not in prov4["worker_unit_compatible_shas"]
+    assert sha1 not in prov4["worker_unit_compatible_shas"]
+
+
+def test_r3_f3_first_auto_cohort_uses_sealed_at_tw_month_with_real_cohort_id_format():
+    """F3 / SPEC §14-14: Real cohort_id embeds signal end date (2027-01-29); must judge by sealed_at TW month."""
+    real_feb_id = "r33-monthly-2026-01-19-2027-01-29-tr60-te21"
+    real_jan_id = "r33-monthly-2026-01-19-2026-12-31-tr60-te21"
+
+    # Feb cohort sealed on 2027-02-05 -> PASSES first_auto_cohort='2027-02' even though cohort_id embeds 2027-01-29!
+    assert engine._cohort_meets_first_auto(
+        cohort_id=real_feb_id,
+        knowledge_cutoff_date="2027-01-29",
+        first_auto_cohort="2027-02",
+        archive_at="2027-02-05T10:00:00Z",
+    ) is True
+
+    # UTC Jan 31 18:00Z == TW Feb 1 02:00+08:00 -> PASSES 2027-02!
+    assert engine._cohort_meets_first_auto(
+        cohort_id=real_feb_id,
+        knowledge_cutoff_date="2027-01-29",
+        first_auto_cohort="2027-02",
+        archive_at="2027-01-31T18:00:00Z",
+    ) is True
+
+    # Jan cohort sealed on 2027-01-05 -> BLOCKED by first_auto_cohort='2027-02'.
+    assert engine._cohort_meets_first_auto(
+        cohort_id=real_jan_id,
+        knowledge_cutoff_date="2027-01-05",
+        first_auto_cohort="2027-02",
+        archive_at="2027-01-05T10:00:00Z",
+    ) is False
+
+    # Missing archive_at (when cohort_id != exact target) -> fail-closed False.
+    assert engine._cohort_meets_first_auto(
+        cohort_id=real_feb_id,
+        knowledge_cutoff_date="2027-02-05",
+        first_auto_cohort="2027-02",
+        archive_at=None,
+    ) is False
+
+    # Full engine run with real Feb cohort_id embedding 2027-01-29 and sealed_at in 2027-02 -> promotes cleanly!
+    w = _make_world(
+        mode="on",
+        cohort_id=real_feb_id,
+        knowledge_cutoff="2027-02-05",
+        full_fit_max="2027-01-29",
+        live_cohort="r33-monthly-2026-01-19-2026-12-31-tr60-te21",
+        live_cutoff="2027-01-05",
+        as_of="2027-02-08",
+    )
+    w.bundle["sealed_at"] = "2027-02-05T10:00:00Z"
+    w.bucket.seed_json(w.bundle_path, w.bundle)
+    new_bsha = engine._sha256_bytes(w.bucket.objects[w.bundle_path])
+    nr_raw_new, _ = _nonregression(cohort_id=real_feb_id, bundle_sha256=new_bsha, recipe=("LightGBM",))
+    orig_deg = w.deps.degradation_runner
+
+    def _deg_with_new_sha(*a, **k):
+        res_d = orig_deg(*a, **k)
+        res_d["series"] = json.loads(nr_raw_new.decode("utf-8"))
+        return res_d
+
+    w.deps.degradation_runner = _deg_with_new_sha
+    res = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert res["status"] == "applied_unverified", res
+    assert res["cohort_id"] == real_feb_id
+
+
+def test_r3_f4_pending_packet_rebuilds_fresh_after_overnight_config_change_or_controller_deploy():
+    """F4: When all 5 steps are still pending (even if D1='applying'), discard stale packet & rebuild fresh."""
+    # Case A: Night 1 writes packet-<run1>.json, then precheck hits transient 503 (0 KV writes).
+    # Overnight: runtime-owned trading:config field changes AND controller deploys a new SHA.
+    w = _make_world(mode="on")
+    fail_precheck = {"flag": True}
+    orig_precheck = w.deps.precheck_forward
+
+    def _flaky_precheck(pkt, **kw):
+        if fail_precheck["flag"]:
+            fail_precheck["flag"] = False
+            raise RuntimeError("d1_503_transient")
+        return orig_precheck(pkt, **kw)
+
+    w.deps.precheck_forward = _flaky_precheck
+    with pytest.raises(RuntimeError, match="d1_503_transient"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert w.kv_writes == []
+
+    # Overnight drift: runtime-owned field in raw trading:config changed + new controller SHA deployed!
+    w.kv_json["trading:config"]["alphaFramework"] = {"allocation": {"controller": {"day": 2}}}
+    w.deps.controller_source_sha = lambda: "d" * 40
+    w.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
+    r2 = engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    assert r2["status"] == "applied_unverified", r2
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "applied_unverified"
+
+    # Case B: D1 already marked 'applying', crashed BEFORE kv-config write (all 5 steps still pending).
+    # Overnight runtime config + controller SHA change -> MUST rebuild fresh (NOT held/halted)!
+    w2 = _make_world(mode="on")
+    orig_kv_write = w2.deps.kv_write
+    fail_first_kv = {"flag": True}
+
+    def _crash_before_kv(k, v):
+        if fail_first_kv["flag"]:
+            fail_first_kv["flag"] = False
+            raise KeyboardInterrupt("crash_before_first_kv_write")
+        orig_kv_write(k, v)
+
+    w2.deps.kv_write = _crash_before_kv
+    with pytest.raises(KeyboardInterrupt, match="crash_before_first_kv_write"):
+        engine.run_auto_promotion(as_of="2027-02-08", deps=w2.deps)
+    assert w2.learning.auto_rows[w2.cohort_id]["status"] == "applying"
+    assert "trading:config" not in w2.kv_writes
+
+    w2.deps.kv_write = orig_kv_write
+    w2.kv_json["trading:config"]["alphaFramework"] = {"allocation": {"controller": {"day": 3}}}
+    w2.deps.controller_source_sha = lambda: "e" * 40
+    w2.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
+    r_b = engine.run_auto_promotion(as_of="2027-02-09", deps=w2.deps)
+    assert r_b["status"] == "applied_unverified", r_b
+
+
+def test_r3_f5_min_prior_cohorts_d1_exception_returns_retryable_error_not_terminal_held():
+    """F5: D1 overloaded during _verify_min_prior_cohorts_retained must NOT become terminal held."""
+    w = _make_world(mode="on")
+    orig_query = w.deps.learning_query
+    inject_503 = {"flag": True}
+
+    def _flaky_query(sql: str, params: list):
+        if inject_503["flag"] and "FROM active8_ensemble_artifacts_v1" in sql and "cohort_id !=" in sql:
+            raise RuntimeError("D1 overloaded")
+        return orig_query(sql, params)
+
+    w.deps.learning_query = _flaky_query
+    r1 = engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)
+    assert r1["status"] == "error", r1
+    assert r1["retryable"] is True
+    assert "prior_cohorts_retention_read_error" in r1["reason"]
+    assert w.cohort_id not in w.learning.auto_rows  # ZERO terminal held written!
+
+    # Next run after D1 recovers promotes cleanly!
+    inject_503["flag"] = False
+    r2 = engine.run_auto_promotion(as_of=w.as_of, deps=w.deps)
+    assert r2["status"] == "applied_unverified", r2
+
+
+@pytest.mark.parametrize(
+    "crash_target",
+    ["current_packet_completed", "result_receipt", "d1_rolled_back"],
+)
+def test_r3_f6_completed_reverse_cutover_crashed_before_final_recording_recovers_to_rolled_back(monkeypatch, crash_target):
+    """F6: Reverse 5 steps succeeded, then crash on any final recording -> next run backfills rolled_back & unblocks next month."""
+    w = _make_world(mode="on")
+    assert engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)["status"] == "applied_unverified"
+    fwd_pkt = _load_active_pkt(w)
+
+    # Seed H2 attributable failure on 2027-02-09.
+    w.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
+    w.ops_state["pipeline_status"] = {"status": "success", "run_date": "2027-02-08"}
+    w.ops_state["coverage_rows"] = [
+        {
+            "cron_name": "r33-serving-coverage",
+            "created_at": "2027-02-08 14:10:00",
+            "meta": json.dumps(
+                {
+                    "schema_version": "r33-serving-coverage-v1",
+                    "signal_date": "2027-02-08",
+                    "models_fully_missing": ["TabM"],
+                    "day_aborted": True,
+                    "by_model": {m: {"missing": 0, "total": 50} for m in fwd_pkt["ensemble"]["model_order"]},
+                    "uninformative_models": [],
+                }
+            ),
+        }
+    ]
+
+    # Build a realistic reverse packet whose 5 steps all become 'done' when executed!
+    def _fake_prepare_reverse(**kwargs):
+        rev_pkt = deepcopy(fwd_pkt)
+        rev_pkt["writes"]["kv-config"] = {"key": "trading:config", "before": deepcopy(w.kv_json["trading:config"]), "after": deepcopy(w.raw)}
+        rev_pkt["writes"]["admission"] = {"key": ADMISSION_KEY, "before": deepcopy(w.kv_json[ADMISSION_KEY]), "after": deepcopy(w.old_admission)}
+        rev_pkt["writes"]["grant"] = {"key": RUNTIME_KEY, "before": deepcopy(w.kv_json[RUNTIME_KEY]), "after": deepcopy(w.prior)}
+        rev_pkt["ensemble_row"] = {
+            **deepcopy(w.learning.ensemble_rows[w.pointer["artifact_id"]]),
+            "artifact_id": w.pointer["artifact_id"],
+            "cohort_id": "2027-01",
+            "payload_checksum": w.pointer["payload_checksum"],
+            "base_artifact_set_checksum": w.pointer["base_artifact_set_checksum"],
+        }
+        rev_pkt["baseline_pointer"] = deepcopy(w.learning.pointer)
+        r33_switch.seal(rev_pkt)
+        return rev_pkt
+
+    def _fake_exec_reverse(rev_pkt, **kwargs):
+        # Apply all 5 reverse steps to live state (pointer back to 2027-01, KV back to prior, candidate r33-row left in history!).
+        w.kv_json["trading:config"] = deepcopy(w.raw)
+        w.merged = deepcopy(w.prior["configuration"]["trading_config"])
+        w.kv_json[ADMISSION_KEY] = deepcopy(w.old_admission)
+        w.kv_json[RUNTIME_KEY] = deepcopy(w.prior)
+        w.learning.pointer = deepcopy(w.pointer)
+        return {"status": "rolled_back", "steps_executed": list(r33_switch.STEPS), "unwound": True}
+
+    monkeypatch.setattr(engine, "_build_reverse_cutover_packet", _fake_prepare_reverse)
+    monkeypatch.setattr(r33_switch, "execute_reverse_cutover", _fake_exec_reverse, raising=False)
+    # Keep step_states simple & faithful for our synthetic reverse packet.
+    orig_step_states = r33_switch.step_states
+
+    def _rev_step_states(pkt, obs):
+        if pkt.get("ensemble_row", {}).get("cohort_id") == "2027-01":
+            all_done = (
+                obs["pointer"]["cohort_id"] == "2027-01"
+                and engine.digest(obs["trading:config"]) == engine.digest(w.raw)
+                and engine.digest(obs[ADMISSION_KEY]) == engine.digest(w.old_admission)
+                and engine.digest(obs[RUNTIME_KEY]) == engine.digest(w.prior)
+                and obs["r33_row"] is not None
+            )
+            return {s: ("done" if all_done else "pending") for s in r33_switch.STEPS}
+        return orig_step_states(pkt, obs)
+
+    monkeypatch.setattr(r33_switch, "step_states", _rev_step_states)
+
+    # Inject crash on the exact target final recording write after reverse 5 steps already committed!
+    orig_blob = w.bucket.blob
+    orig_exec = w.deps.learning_execute
+    crashed = {"done": False}
+    cur_pkt_writes = {"n": 0}
+
+    if crash_target in ("current_packet_completed", "result_receipt"):
+        def _crash_blob(name: str):
+            b = orig_blob(name)
+            orig_up = b.upload_from_string
+
+            def _up(data, content_type=None, if_generation_match=None):
+                if crash_target == "current_packet_completed" and name.endswith("/rollback/current_packet.json"):
+                    cur_pkt_writes["n"] += 1
+                    if cur_pkt_writes["n"] == 2 and not crashed["done"]:
+                        crashed["done"] = True
+                        raise RuntimeError("crash_on_rollback_current_packet_completed")
+                if crash_target == "result_receipt" and "/rollback/result-" in name and not crashed["done"]:
+                    crashed["done"] = True
+                    raise RuntimeError("crash_on_rollback_result_receipt")
+                return orig_up(data, content_type=content_type, if_generation_match=if_generation_match)
+
+            b.upload_from_string = _up
+            return b
+
+        w.bucket.blob = _crash_blob
+    elif crash_target == "d1_rolled_back":
+        def _crash_d1(sql: str, params: list):
+            if "INSERT INTO r33_auto_promotion_v1" in sql and len(params) >= 2 and params[1] == "rolled_back" and not crashed["done"]:
+                crashed["done"] = True
+                raise RuntimeError("crash_on_d1_rolled_back")
+            return orig_exec(sql, params)
+
+        w.deps.learning_execute = _crash_d1
+
+    with pytest.raises(RuntimeError, match="crash_on_"):
+        engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    # D1 is still stuck in 'rolling_back', while live pointer is ALREADY back at 2027-01!
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "rolling_back"
+    assert w.learning.pointer["cohort_id"] == "2027-01"
+
+    # Restore I/O -> next run MUST recover cleanly to rolled_back (NOT rollback_failed:r33_row_not_removed!).
+    w.bucket.blob = orig_blob
+    w.deps.learning_execute = orig_exec
+    w.clock_state["now"] = datetime(2027, 2, 10, 12, 30, 0, tzinfo=timezone.utc)
+    r_rec = engine.run_auto_promotion(as_of="2027-02-10", deps=w.deps)
+    assert r_rec["status"] == "rolled_back", r_rec
+    assert r_rec.get("recovered_completed_rollback") is True
+    assert r_rec.get("severity") != "critical"
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "rolled_back"
+
+
+def test_r3_f7_rehearsal_dec_archived_bundle_while_jan_is_live_with_real_sqlite_publisher(monkeypatch):
+    """F7: 1/12-1/14 rehearsal (live=2027-01, target=2026-12 archived, assume_live=2026-11) passes real SQLite precheck."""
+    from nav_bundle_sqlite import SQLiteBundle
+    from services import active8_nav_adoption, active8_paper_admission, model_artifact_registry as registry
+    from services import model_serving_resolver
+
+    db = SQLiteBundle()
+    db.conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS r33_roster_selection_v1 (
+            cohort_id TEXT NOT NULL PRIMARY KEY,
+            manifest_checksum TEXT NOT NULL,
+            knowledge_cutoff_date TEXT NOT NULL,
+            schema_version TEXT NOT NULL,
+            status TEXT NOT NULL,
+            selected_json TEXT NOT NULL,
+            evidence_json TEXT NOT NULL,
+            receipt_path TEXT,
+            receipt_checksum TEXT,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    monkeypatch.setattr(registry, "d1_client", db)
+    monkeypatch.setattr(model_serving_resolver, "_artifact_structure_block_reason", lambda *a, **k: None)
+
+    # Build a world targeting Dec (2026-12) assuming Nov (2026-11), then move LIVE state forward to Jan (2027-01)!
+    w = _make_world(
+        mode="dry_run",
+        cohort_id="2026-12",
+        knowledge_cutoff="2026-12-05",
+        full_fit_max="2026-11-28",
+        live_cohort="2026-11",
+        live_cutoff="2026-11-05",
+        has_auto_table=False,
+        as_of="2027-01-12",
+    )
+    nov_prior = deepcopy(w.prior)
+    nov_adm = deepcopy(w.old_admission)
+    nov_ptr = deepcopy(w.pointer)
+    w.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-11/bundle.json", {"cohort_id": "2026-11", "knowledge_cutoff_date": "2026-11-05"})
+    w.bucket.seed_json(f"{BUNDLE_PREFIX}/2026-10/bundle.json", {"cohort_id": "2026-10", "knowledge_cutoff_date": "2026-10-05"})
+
+    # Nest Jan -> Dec -> Nov in prior_runtime_approval chain, and set live pointer to Jan (2027-01)!
+    dec_grant = deepcopy(nov_prior)
+    dec_grant["prior_runtime_approval"] = deepcopy(nov_prior)
+    dec_grant["admission"]["strategy_bundle"]["candidate_l3_identity"]["cohort_id"] = "2026-12"
+    jan_adm = deepcopy(nov_adm)
+    jan_adm["strategy_bundle"]["candidate_l3_identity"]["cohort_id"] = "2027-01"
+    jan_adm["strategy_bundle"]["candidate_l3_identity"]["artifact_id"] = "ens-live-2027-01"
+    jan_grant = deepcopy(nov_prior)
+    jan_grant["admission"] = deepcopy(jan_adm)
+    jan_grant["prior_runtime_approval"] = dec_grant
+    jan_grant["approval_checksum"] = engine.digest({k: v for k, v in jan_grant.items() if k != "approval_checksum"})
+
+    w.kv_json[ADMISSION_KEY] = deepcopy(jan_adm)
+    w.kv_json[RUNTIME_KEY] = deepcopy(jan_grant)
+    w.kv_json["trading:config"]["l4Distribution"]["artifact"]["l3_identity"]["cohort_id"] = "2027-01"
+    w.merged["l4Distribution"]["artifact"]["l3_identity"]["cohort_id"] = "2027-01"
+
+    # Seed real SQLite with:
+    # - 2027-01 LIVE pointer & ensemble row (production)
+    # - 2026-12 ALREADY EXISTING ensemble row (state='archived', production_effect=0) -> triggers F7!
+    # - 2026-12 base artifacts ALSO in state='archived' (as in prod after Jan promotion)!
+    jan_ens_payload = json.loads(w.learning.ensemble_rows[nov_ptr["artifact_id"]]["payload_json"])
+    jan_ens_payload["cohort_id"] = "2027-01"
+    jan_ens_payload["payload_checksum"] = "9" * 64
+    db.insert("active8_ensemble_artifacts_v1", {
+        "artifact_id": "ens-live-2027-01",
+        "cohort_id": "2027-01",
+        "training_run_id": "run-2027-01",
+        "knowledge_cutoff_date": "2027-01-05",
+        "schema_version": "active8-oof-ensemble-serving-artifact-v1",
+        "payload_json": json.dumps(jan_ens_payload),
+        "payload_checksum": "9" * 64,
+        "base_artifact_set_checksum": "8" * 64,
+        "validation_decision": "PASS",
+        "validation_json": "{}",
+        "archive_uri": "gs://stockvision-models/r33/monthly_candidates/2027-01/bundle.json",
+        "state": "production",
+        "production_effect": 1,
+    })
+    db.insert("active8_ensemble_pointer_v1", {
+        "singleton_id": 1,
+        "artifact_id": "ens-live-2027-01",
+        "cohort_id": "2027-01",
+        "payload_checksum": "9" * 64,
+        "base_artifact_set_checksum": "8" * 64,
+        "promotion_reason": "seed_jan_live",
+        "promotion_evidence_json": "{}",
+    })
+    # Pre-seed Dec's archived ensemble row with the EXACT artifact_id r33_switch.prepare will generate!
+    probe_deg = w.deps.degradation_runner("2026-12", "2026-11", "prev-bundle", gcs=w.bucket, policy=engine.load_policy()[0], ops_query=w.deps.ops_query)
+    probe_nr_raw = engine._canonical_bytes(probe_deg["series"])
+    probe_nr_sha = engine._sha256_bytes(probe_nr_raw)
+    dec_ens_row_probe = r33_switch.prepare(
+        raw_config=deepcopy(w.raw),
+        merged_config=deepcopy(nov_prior["configuration"]["trading_config"]),
+        prior=nov_prior,
+        old_admission=nov_adm,
+        pointer=nov_ptr,
+        current_plan_id=w.paper_state["plan_id"],
+        bundle=w.bundle,
+        bundle_path=w.bundle_path,
+        bundle_sha256=engine._sha256_bytes(w.bucket.objects[w.bundle_path]),
+        serving_table=w.serving_table,
+        training_label_known_max="2026-11-28",
+        source_evidence={"evidence_files": {"bundle": engine._sha256_bytes(w.bucket.objects[w.bundle_path])}},
+        exit_rules=engine._extract_live_exit_rules(nov_prior["configuration"]["trading_config"]),
+        business_date="2027-01-12",
+        effective_signal_date="2027-01-13",
+        wei_approval={"approved": True, "scope": "paper", "approved_at": "2026-12-21T23:00:00Z", "source_reference": "r33_auto_promotion_policy:test"},
+        source_reference="r33_auto_promotion_policy:test",
+        approved_at="2027-01-12T12:30:00Z",
+        runtime_key=RUNTIME_KEY,
+        runtime_before=nov_prior,
+        archive_uri=f"gs://stockvision-models/{w.bundle_path}",
+        serving_sanity=w.sanity,
+        oof_checks_report=r33_switch.check_oof_checks_report(w.bucket.objects[w.bundle["oof_checks"]["path"]], w.bundle),
+        now=datetime(2027, 1, 12, 12, 30, 0, tzinfo=timezone.utc),
+        nonregression_receipt=probe_nr_raw,
+        nonregression_sha256=probe_nr_sha,
+    )["ensemble_row"]
+    db.insert("active8_ensemble_artifacts_v1", {
+        **dec_ens_row_probe,
+        "state": "archived",
+        "production_effect": 0,
+    })
+    db.insert("active8_ensemble_artifacts_v1", {
+        "artifact_id": nov_ptr["artifact_id"],
+        "cohort_id": "2026-11",
+        "training_run_id": "run-2026-11",
+        "knowledge_cutoff_date": "2026-11-05",
+        "schema_version": "active8-oof-ensemble-serving-artifact-v1",
+        "payload_json": w.learning.ensemble_rows[nov_ptr["artifact_id"]]["payload_json"],
+        "payload_checksum": nov_ptr["payload_checksum"],
+        "base_artifact_set_checksum": nov_ptr["base_artifact_set_checksum"],
+        "validation_decision": "PASS",
+        "validation_json": "{}",
+        "archive_uri": "gs://stockvision-models/r33/monthly_candidates/2026-11/bundle.json",
+        "state": "archived",
+        "production_effect": 0,
+    })
+    db.insert("r33_roster_selection_v1", w.learning.selection_rows[0])
+    evidence = {
+        "registration": {
+            "oof_promotion_evidence": {
+                "schema_version": "model-cpcv-evidence-v1",
+                "method": "outer_purged_walk_forward_rank_ic",
+                "folds": 7,
+                "decision": "PASS",
+            }
+        }
+    }
+    for name, item in sorted(w.bundle["artifacts"].items()):
+        db.insert("model_artifact_registry", {
+            "artifact_id": item["artifact_id"],
+            "model_name": name,
+            "version": item["version"],
+            "candidate_type": "oof_full_fit_release",
+            "state": "archived",  # Archived after Jan cutover!
+            "artifact_path": item["artifact_path"],
+            "metadata_path": item["metadata_path"],
+            "training_run_id": w.bundle["training_run_id"],
+            "checksum": item["checksum"],
+            "offline_evidence_json": json.dumps(evidence),
+        })
+        db.insert("model_champion_pointers", {
+            "model_name": name,
+            "champion_version": f"{name}-2027-01-v1",
+            "champion_artifact_id": f"{name}:2027-01",
+            "promotion_reason": "seed_jan_live",
+            "promotion_evidence_json": "{}",
+        })
+
+    monkeypatch.setattr(active8_paper_admission, "verify_active_approval", lambda adm: deepcopy(jan_grant))
+    monkeypatch.setattr(active8_nav_adoption, "verify_current_configuration", lambda cfg: deepcopy(cfg))
+    monkeypatch.setattr(
+        "services.active8_paper_admission.validate_admission",
+        lambda admission, *, artifact, now=None: deepcopy(admission),
+    )
+    monkeypatch.setattr(
+        "services.active8_paper_admission.validate_runtime_approval",
+        lambda approval, admission, *, now=None: deepcopy(approval),
+    )
+    monkeypatch.setattr(
+        "services.r33_cutover.verify_serving",
+        lambda approval, admission, artifact: None,
+    )
+    w.deps.learning_query = db.query
+    w.deps.learning_execute = lambda *a, **k: (_ for _ in ()).throw(AssertionError("dry_run_must_not_write_d1"))
+    w.deps.verify_active_approval = lambda adm: deepcopy(jan_grant)
+    w.deps.precheck_forward = None  # Use REAL _default_precheck_forward + REAL SQLite!
+
+    res = engine.run_auto_promotion(
+        as_of="2027-01-12",
+        rehearsal={"cohort_id": "2026-12", "assume_live_cohort": "2026-11"},
+        deps=w.deps,
+    )
+    assert res["status"] == "dry_run", res
+    assert res["cohort_id"] == "2026-12"
+    assert res["h0"]["status"] == "pass"
+    assert w.kv_writes == []
+    assert not any(not p.startswith(engine.DRY_RUN_PREFIX) for p in w.bucket.write_log)
+
+
+def test_r3_s14_13_transient_unwind_auto_retries_up_to_3_trading_days_then_terminates():
+    """SPEC §14-13 (Wei 12/22 AQ): Transient platform failure cleanly unwound retries up to 3 trading days, then terminal."""
+    # 1. Fail 3 consecutive trading days -> Day 1 & Day 2 retryable (D1='decided'), Day 3 terminal rolled_back + manual_cutover_required.
+    w = _make_world(mode="on")
+    orig_write = w.deps.kv_write
+    fail_grant = {"enabled": True}
+
+    def _fail_grant_503(key, val):
+        if key == RUNTIME_KEY and fail_grant["enabled"] and val != w.prior:
+            raise RuntimeError("kv_write_failed:503_service_unavailable:" + key)
+        orig_write(key, val)
+
+    w.deps.kv_write = _fail_grant_503
+
+    # Day 1 (2027-02-08) -> retry 1/3, D1='decided' (NOT rolled_back!).
+    r1 = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert r1["status"] == "error", r1
+    assert r1["retryable"] is True
+    assert r1["retry_trading_day"] == 1
+    assert r1["max_retry_trading_days"] == 3
+    assert "transient_unwind_retry:1/3" in r1["reason"]
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "decided"
+
+    # Same trading day re-run -> wait until next trading day!
+    r1_same = engine.run_auto_promotion(as_of="2027-02-08", deps=w.deps)
+    assert r1_same["status"] == "wait"
+    assert r1_same["reason"] == "transient_unwind_retry_waiting_next_trading_day"
+
+    # Day 2 (2027-02-09) -> retry 2/3, D1='decided'.
+    w.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
+    r2 = engine.run_auto_promotion(as_of="2027-02-09", deps=w.deps)
+    assert r2["status"] == "error", r2
+    assert r2["retryable"] is True
+    assert r2["retry_trading_day"] == 2
+    assert "transient_unwind_retry:2/3" in r2["reason"]
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "decided"
+
+    # Day 3 (2027-02-10) -> exhausted 3/3 -> terminal rolled_back + manual_cutover_required!
+    w.clock_state["now"] = datetime(2027, 2, 10, 12, 30, 0, tzinfo=timezone.utc)
+    r3 = engine.run_auto_promotion(as_of="2027-02-10", deps=w.deps)
+    assert r3["status"] == "rolled_back", r3
+    assert r3["retryable"] is False
+    assert r3["manual_cutover_required"] is True
+    assert r3["retry_trading_day"] == 3
+    assert "transient_unwind_retry_exhausted:3/3" in r3["reason"]
+    assert w.learning.auto_rows[w.cohort_id]["status"] == "rolled_back"
+
+    # Day 4 -> terminal noop already_rolled_back!
+    w.clock_state["now"] = datetime(2027, 2, 11, 12, 30, 0, tzinfo=timezone.utc)
+    r4 = engine.run_auto_promotion(as_of="2027-02-11", deps=w.deps)
+    assert r4["status"] == "noop"
+    assert r4["reason"] == "already_rolled_back"
+
+    # 2. Recovery on Day 2 succeeds cleanly with fresh packet (no write-once collision on step/h1 receipts!).
+    w_rec = _make_world(mode="on")
+    orig_w_rec = w_rec.deps.kv_write
+    fail_day1 = {"flag": True}
+
+    def _fail_day1_only(key, val):
+        if key == RUNTIME_KEY and fail_day1["flag"] and val != w_rec.prior:
+            raise TimeoutError("kv_write_timeout")
+        orig_w_rec(key, val)
+
+    w_rec.deps.kv_write = _fail_day1_only
+    rd1 = engine.run_auto_promotion(as_of="2027-02-08", deps=w_rec.deps)
+    assert rd1["status"] == "error" and rd1["retryable"] is True
+    fail_day1["flag"] = False
+    w_rec.clock_state["now"] = datetime(2027, 2, 9, 12, 30, 0, tzinfo=timezone.utc)
+    rd2 = engine.run_auto_promotion(as_of="2027-02-09", deps=w_rec.deps)
+    assert rd2["status"] == "applied_unverified", rd2
+
+    # 3. Non-transient cohort/publisher attributable failure -> immediately terminal rolled_back (NO auto-retry!).
+    w_attr = _make_world(mode="on")
+    w_attr.deps.promote_forward = lambda pkt, confirm: {"status": "blocked", "can_promote": False, "decision": "bad_bundle"}
+    r_attr = engine.run_auto_promotion(as_of="2027-02-08", deps=w_attr.deps)
+    assert r_attr["status"] == "rolled_back"
+    assert w_attr.learning.auto_rows[w_attr.cohort_id]["status"] == "rolled_back"
+
+
+def test_r3_s2_lock_generation_mismatch_blocks_without_conditional_upload_enforcement():
+    """S2: Proves explicit live_gen != self.generation check in GcsLeaseLock.verify_and_renew is load-bearing."""
+
+    class _PermissiveBlob:
+        def __init__(self, store, name):
+            self._store = store
+            self.name = name
+            self.generation = None
+
+        def reload(self):
+            entry = self._store.get(self.name)
+            if entry is None:
+                raise FileNotFoundError("not_found")
+            self.generation = entry["gen"]
+
+        def upload_from_string(self, data, content_type=None, if_generation_match=None):
+            # Intentionally DOES NOT enforce if_generation_match on overwrite (only checks initial 0),
+            # so ONLY verify_and_renew's explicit `live_gen != self.generation` check can stop takeover!
+            cur = self._store.get(self.name)
+            if if_generation_match == 0 and cur is not None:
+                exc = RuntimeError("precondition_failed")
+                exc.code = 412
+                raise exc
+            new_gen = (cur["gen"] + 1) if cur else 1
+            self._store[self.name] = {"data": data, "gen": new_gen}
+            self.generation = new_gen
+
+        def download_as_bytes(self):
+            return self._store[self.name]["data"]
+
+        def delete(self, if_generation_match=None):
+            self._store.pop(self.name, None)
+
+    class _PermissiveBucket:
+        def __init__(self):
+            self.store = {}
+
+        def blob(self, name):
+            return _PermissiveBlob(self.store, name)
+
+    bucket = _PermissiveBucket()
+    now_box = {"t": datetime(2027, 2, 8, 12, 30, 0, tzinfo=timezone.utc)}
+    lock_a = engine.GcsLeaseLock(
+        bucket=bucket,
+        path=engine.LOCK_PATH_ON,
+        holder="run-a",
+        mode="on",
+        lease_seconds=900,
+        now_fn=lambda: now_box["t"],
+    )
+    ok_a, _ = lock_a.acquire()
+    assert ok_a is True and lock_a.generation == 1
+
+    # Lease expires; run-b takes over -> generation advances to 2.
+    now_box["t"] += timedelta(seconds=901)
+    lock_b = engine.GcsLeaseLock(
+        bucket=bucket,
+        path=engine.LOCK_PATH_ON,
+        holder="run-b",
+        mode="on",
+        lease_seconds=900,
+        now_fn=lambda: now_box["t"],
+    )
+    ok_b, _ = lock_b.acquire()
+    assert ok_b is True and lock_b.generation == 2
+
+    # run-a calls verify_and_renew -> MUST return False and NOT overwrite run-b's lock!
+    assert lock_a.verify_and_renew() is False
+    assert bucket.store[engine.LOCK_PATH_ON]["gen"] == 2
+    assert json.loads(bucket.store[engine.LOCK_PATH_ON]["data"].decode("utf-8"))["holder"] == "run-b"
+
+
+def test_r3_card413_probability_table_produced_uploaded_and_upload_failure_alerts_without_blocking():
+    """Board#838 / #413: Auto cutover fits & uploads probability table via shared helper; upload failure alerts without blocking."""
+    import r33_auto_promotion_job_main as job_main
+    from services import r33_probability_table as prob_mod
+    from services.r33_isotonic_calibration import checksum as cal_checksum
+
+    def _make_valid_prob_table(*, bundle, bundle_path, serving_table, bucket, ops_query):
+        st_cs = serving_table["payload_checksum"]
+        src_cs = (serving_table.get("inputs") or {}).get("source_calibration_checksum") or "5" * 64
+        body = {
+            "schema_version": prob_mod.SCHEMA,
+            "target": prob_mod.TARGET,
+            "weighting": "each_day_equal",
+            "model_order": list(serving_table["model_order"]),
+            "variant": serving_table["variant"],
+            "horizon_sessions": int(serving_table["horizon_sessions"]),
+            "round_trip_cost": 0.00371,
+            "cost_owner": prob_mod.cost_owner(),
+            "min_block_weight": float((serving_table.get("inputs") or {}).get("min_block_weight", 0.0)),
+            "pava_tie_rule": serving_table.get("pava_tie_rule") or next(iter(sorted(prob_mod.PAVA_TIE_RULES))),
+            "serving_table_checksum": st_cs,
+            "source_calibration_checksum": src_cs,
+            "blocks": [{"score_lo": -1.0, "score_hi": 1.0, "probability": 0.62, "weight": 100.0, "n": 100}],
+            "diagnostics": {
+                "rows": 100,
+                "days": 20,
+                "base_rate": 0.5,
+                "purged_leave_one_day_out": {"days": 20, "brier": 0.20, "brier_base_rate": 0.25, "brier_skill": 0.20},
+            },
+        }
+        payload = prob_mod.validate_probability_table(dict(body, payload_checksum=cal_checksum(body)))
+        path = prob_mod.table_path_for(bundle_path, st_cs)
+        return {"path": path, "payload": payload, "skill": 0.20, "serving_usable": True}
+
+    # Case 1: dry_run produces probability_table summary in receipt; mode=on uploads exact bytes to GCS & load_for_ensemble reads it back!
+    w_dry = _make_world(mode="dry_run", has_auto_table=False)
+    w_dry.deps.prepare_probability_table = _make_valid_prob_table
+    r_dry = engine.run_auto_promotion(as_of=w_dry.as_of, deps=w_dry.deps)
+    assert r_dry["status"] == "dry_run"
+    assert r_dry["probability_table"]["serving_usable"] is True
+    assert r_dry["probability_table"]["skill"] == 0.20
+    assert r_dry["probability_table"]["path"].endswith(".json")
+
+    w_on = _make_world(mode="on")
+    w_on.deps.prepare_probability_table = _make_valid_prob_table
+    r_on = engine.run_auto_promotion(as_of=w_on.as_of, deps=w_on.deps)
+    assert r_on["status"] == "applied_unverified", r_on
+    assert "probability_table_alert" not in r_on
+    prob_path = r_dry["probability_table"]["path"]
+    assert prob_path in w_on.bucket.objects
+    # Verify serving's real load_for_ensemble reads back & binds to the newly cut-over ensemble!
+    pkt_on = _load_active_pkt(w_on)
+    loaded = prob_mod.load_for_ensemble(
+        pkt_on["ensemble"],
+        read_bytes=lambda p: w_on.bucket.objects.get(p),
+        current_cost=lambda: 0.00371,
+    )
+    assert loaded is not None
+    assert loaded["schema_version"] == prob_mod.SCHEMA
+    assert loaded["serving_table_checksum"] == pkt_on["serving_table"]["payload_checksum"]
+
+    # Case 2: Simulated upload failure MUST NOT block cutover, MUST redact bucket/URL, and MUST surface alert!
+    w_fail = _make_world(mode="on")
+    w_fail.deps.prepare_probability_table = _make_valid_prob_table
+    orig_blob = w_fail.bucket.blob
+
+    def _fail_prob_upload(name: str):
+        b = orig_blob(name)
+        if "probability_above_cost_table." in name:
+            def _boom(*a, **k):
+                raise RuntimeError("GCS 503 on gs://stockvision-models/secret-path at https://storage.googleapis.com/x")
+
+            b.upload_from_string = _boom
+        return b
+
+    w_fail.bucket.blob = _fail_prob_upload
+    r_fail = engine.run_auto_promotion(as_of=w_fail.as_of, deps=w_fail.deps)
+    assert r_fail["status"] == "applied_unverified", r_fail  # Cutover STILL completed!
+    assert w_fail.learning.pointer["cohort_id"] == w_fail.cohort_id
+    alert = r_fail.get("probability_table_alert")
+    assert isinstance(alert, str) and alert.startswith("probability_table_upload_failed:failed:")
+    assert "gs://" not in alert and "https://" not in alert and "stockvision-models" not in alert
+    # Job callback preserves alert in metadata & summary while keeping status='success'.
+    cb = job_main.classify_auto_promotion_callback(r_fail, as_of=w_fail.as_of, run_id="r-prob", duration_ms=100)
+    assert cb["status"] == "success"
+    assert cb["metadata"]["probability_table_alert"] == alert
+    assert "warning=" in cb["summary"]

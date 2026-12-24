@@ -50,5 +50,8 @@
   },
   "runtime": {
     "max_run_seconds": 1500
+  },
+  "transient_unwind_retry": {
+    "max_trading_days": 3
   }
 }

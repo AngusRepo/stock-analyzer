@@ -69,18 +69,23 @@ def classify_auto_promotion_callback(
         error: str | None = None
     elif outcome in _SUCCESS_OUTCOMES:
         cb_status = "success"
+        prob_alert = result.get("probability_table_alert")
+        alert_part = f" warning={_safe_token(prob_alert)}" if prob_alert else ""
         summary = (
             f"r33-auto-promotion outcome={_safe_token(outcome)} "
-            f"cohort={cohort} mode={mode} as_of={as_of}"
+            f"cohort={cohort} mode={mode} as_of={as_of}{alert_part}"
         )
         error = None
     else:
         cb_status = "error"
         severity_part = f" severity={_safe_token(severity)}" if severity else ""
+        retry_day = result.get("retry_trading_day")
+        max_days = result.get("max_retry_trading_days")
+        retry_part = f" retry={retry_day}/{max_days}" if (retry_day and max_days) else ""
         reason_tok = _safe_token(reason, outcome)
         summary = (
             f"r33-auto-promotion status=error{severity_part} outcome={_safe_token(outcome)} "
-            f"cohort={cohort} mode={mode} as_of={as_of} reason={reason_tok}"
+            f"cohort={cohort} mode={mode} as_of={as_of}{retry_part} reason={reason_tok}"
         )
         error = str(reason or outcome)[:500]
 
@@ -92,6 +97,11 @@ def classify_auto_promotion_callback(
         "hold_reason": result.get("hold_reason"),
         "severity": severity,
         "retryable": bool(result.get("retryable", False)),
+        "retry_attempt": result.get("retry_attempt"),
+        "retry_trading_day": result.get("retry_trading_day"),
+        "max_retry_trading_days": result.get("max_retry_trading_days"),
+        "manual_cutover_required": bool(result.get("manual_cutover_required", False)),
+        "probability_table_alert": result.get("probability_table_alert"),
         "policy_checksum": result.get("policy_checksum"),
         "packet_checksum": result.get("packet_checksum"),
         "receipt_checksum": result.get("receipt_checksum"),
@@ -113,6 +123,11 @@ def classify_auto_promotion_callback(
             "reason": reason,
             "severity": severity,
             "retryable": bool(result.get("retryable", False)),
+            "retry_attempt": result.get("retry_attempt"),
+            "retry_trading_day": result.get("retry_trading_day"),
+            "max_retry_trading_days": result.get("max_retry_trading_days"),
+            "manual_cutover_required": bool(result.get("manual_cutover_required", False)),
+            "probability_table_alert": result.get("probability_table_alert"),
             "policy_checksum": result.get("policy_checksum"),
             "packet_checksum": result.get("packet_checksum"),
             "receipt_checksum": result.get("receipt_checksum"),

@@ -3510,8 +3510,12 @@ def precheck_active8_ensemble_bundle_promotion(
         )
     ]
     from services.model_serving_resolver import _artifact_structure_block_reason
+    adoptable_base_states = {"offline_failed", "offline_passed", "offline_strong_pass", "production"}
+    if allow_existing_target_row:
+        # F7 dry_run rehearsal of an archived historical cohort (e.g. 12月 bundle while 1月 is live).
+        adoptable_base_states = adoptable_base_states | {"archived"}
     for model_name in release_models:
-        if by_model[model_name].get("state") not in {"offline_failed", "offline_passed", "offline_strong_pass", "production"}:
+        if by_model[model_name].get("state") not in adoptable_base_states:
             blockers.append(f"{model_name}:nav_candidate_lifecycle_not_adoptable")
         structural = _artifact_structure_block_reason(
             by_model[model_name], model_name=model_name, artifact_role="direct_alpha"

@@ -118,6 +118,8 @@ EXPECTED_COMMAND_BINDING_MAP: dict[tuple[str, str], str] = {
     ("jobs create", "$L4_DISTRIBUTION_JOB_NAME"): "RUN_SECRET_BINDINGS",
     ("jobs update", "$DATASET_SNAPSHOT_JOB_NAME"): "RUN_SECRET_BINDINGS",
     ("jobs create", "$DATASET_SNAPSHOT_JOB_NAME"): "RUN_SECRET_BINDINGS",
+    ("jobs update", "$R33_AUTO_PROMOTION_JOB_NAME"): "RUN_SECRET_BINDINGS",
+    ("jobs create", "$R33_AUTO_PROMOTION_JOB_NAME"): "RUN_SECRET_BINDINGS",
 }
 
 
@@ -182,8 +184,8 @@ def test_every_cloud_run_deploy_update_and_create_passes_set_secrets() -> None:
     script = DEPLOY_SCRIPT.read_text(encoding="utf-8")
     commands = _extract_cloud_run_mutation_commands(script)
 
-    # 1 service deploy + 10 job updates + 9 job creates across all 11 resources.
-    assert len(commands) == 20, f"unexpected Cloud Run deploy/update/create count: {len(commands)}"
+    # 1 service deploy + 11 job updates + 10 job creates across all 12 resources.
+    assert len(commands) == 22, f"unexpected Cloud Run deploy/update/create count: {len(commands)}"
     observed_bindings: dict[tuple[str, str], str] = {}
     for line_no, cmd in commands:
         assert "--set-secrets=" in cmd, f"line {line_no} missing --set-secrets=: {cmd}"

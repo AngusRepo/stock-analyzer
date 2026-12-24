@@ -860,14 +860,18 @@ def prior_s0_unit(merged, *, live_residual_std, live_shares, overlap_sessions, e
             if merged['residual_std'] > 0 else round(1.0 / math.sqrt(equivalent_sessions), 6))
 
 
-def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k):
-    """SPEC §15 F1: disqualify a prior-matched arm when live_mean + k * live_se < 0.
+def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k, sessions=0):
+    """SPEC §15 F1 / §16 F1: disqualify a prior-matched arm when live_mean + k * live_se < 0.
 
-    `live_se` MUST be the §14 overlap-floored live SE (`merged['live_standard_error']`).
-    Not applied when there is no live evidence (`live_used` is False, i.e. f >= 1 or insufficient sessions).
+    `live_se` MUST be the §14 overlap-floored live SE computed on the guard's 60-day
+    same-context series (live + admitted warm-start rows, without excluding
+    `known_date <= evidence_through`, SPEC §16).
+    Not applied when there is insufficient evidence in that guard window
+    (`live_used` is False, i.e. f >= 1 or insufficient sessions).
     `guard_k` comes strictly from `opb.prior['live_bleed_guard_k']` (no runtime default).
     """
     k_val = float(guard_k)
+    n_sessions = int(sessions)
     if (not live_used or live_mean is None or live_se is None
             or not math.isfinite(float(live_mean)) or not math.isfinite(float(live_se))
             or float(live_se) <= 0.0):
@@ -879,6 +883,7 @@ def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k):
             'live_se': None,
             'k': k_val,
             'upper_bound': None,
+            'sessions': n_sessions,
         }
     lm = float(live_mean)
     ls = float(live_se)
@@ -892,7 +897,31 @@ def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k):
         'live_se': ls,
         'k': k_val,
         'upper_bound': upper,
+        'sessions': n_sessions,
     }
+
+
+def _compute_guard_live_inputs(deltas, market, *, window, half_life, lag, overlap_sessions):
+    """Compute `(live_mean, live_se, live_used, sessions)` for the SPEC §15/§16 live-bleed guard.
+
+    Uses the exact same window, market-neutral regression, and §14 `overlap_floored_live_se`
+    helper as posterior merge, evaluated on the guard series (same context, live + admitted
+    warm-start rows, without excluding `known_date <= evidence_through`).
+    """
+    stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
+    sessions = int(stats['samples'])
+    raw_mean = stats['mean']
+    raw_se = stats['standard_error']
+    if raw_mean is None or raw_se is None or not math.isfinite(raw_se) or raw_se <= 0.0:
+        return (float(raw_mean) if raw_mean is not None and math.isfinite(float(raw_mean)) else None), None, False, sessions
+    recent = np.asarray(list(deltas)[-window:], float)
+    proxy_arr = np.asarray(list(market)[-window:], float)
+    shares = _decay_shares(len(recent), half_life)
+    resid_std = _live_residual_std(recent, proxy_arr, shares)
+    eff_se = overlap_floored_live_se(float(raw_se), resid_std, shares, overlap_sessions)
+    if not math.isfinite(eff_se) or eff_se <= 0.0:
+        return float(raw_mean), None, False, sessions
+    return float(raw_mean), float(eff_se), True, sessions
 
 
 @lru_cache(maxsize=512)
@@ -1418,6 +1447,28 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         )
 
     prior_s0_units = tuple(_s0_unit_for(arm) for arm in challengers)
+    # SPEC §16 F1: feed the live-bleed guard the same context, same 60-day window (live + admitted
+    # warm-start rows) WITHOUT excluding `known_date <= evidence_through`, while keeping posterior
+    # merge, critical value, and `evidence_through` filtering completely untouched (zero double-count).
+    if prior_used and counted.get('excluded_by_prior_evidence_through', 0) > 0:
+        guard_series, _, guard_counted = _v3_series(
+            config, arms, ledger, context=context, signal_date=signal_date,
+            after_known_date=None,
+        )
+        if exec_aware:
+            guard_exit_window = guard_counted.get('max_exit_window')
+            if guard_exit_window is None:
+                guard_exit_window = int(config['hac_lag_sessions']) + 1
+            guard_lag = guard_exit_window - 1
+            guard_overlap = guard_exit_window
+        else:
+            guard_lag = config['hac_lag_sessions']
+            guard_overlap = 1
+    else:
+        guard_series = series
+        guard_lag = lag
+        guard_overlap = overlap_sessions
+
     bleed_blocked_arms = {}
     statistics = {}
     for arm in arms:
@@ -1435,11 +1486,17 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                 obs_for_c, prior_s0_units, alpha, window, half_life, lag,
                 config['critical_value_simulations'], overlap_sessions=overlap_sessions)
             lower = eff_mean - critical * eff_se if critical is not None else None
+            g_deltas, g_market, _, _ = guard_series[arm_id]
+            g_mean, g_se, g_used, g_sessions = _compute_guard_live_inputs(
+                g_deltas, g_market, window=window, half_life=half_life,
+                lag=guard_lag, overlap_sessions=guard_overlap,
+            )
             bleed_guard = evaluate_live_bleed_guard(
-                live_stats['mean'],
-                merged['live_standard_error'],
-                live_used=merged['live_used'],
+                g_mean,
+                g_se,
+                live_used=g_used,
                 guard_k=guard_k,
+                sessions=g_sessions,
             )
             if bleed_guard['blocked']:
                 bleed_blocked_arms[arm_id] = {
@@ -1448,6 +1505,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                     'live_se': bleed_guard['live_se'],
                     'k': bleed_guard['k'],
                     'upper_bound': bleed_guard['upper_bound'],
+                    'sessions': bleed_guard['sessions'],
                 }
             prior_ev = {'used': True, 'mean': float(prior_arm['mean']),
                         'standard_error': float(prior_arm['standard_error']),

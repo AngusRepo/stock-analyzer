@@ -1631,18 +1631,51 @@ def test_spec10_no_double_count_excludes_known_date_le_evidence_through():
         if r['signal_date'] in warm_days:
             r['row_kind'] = ROW_CUTOVER_WARM_START
 
-    # Case A (exact CR r2 repro): evidence_through == last known_date -> ALL 30 live+warm days MUST be excluded!
+    # Case A (CR r2 + SPEC §16): evidence_through == last known_date with -200 bp/day bleed ->
+    # ALL 30 live+warm days MUST STILL be excluded from posterior merge (zero double-counting:
+    # live.samples == 0, posterior == pure prior), while SPEC §16 live-bleed guard sees the 30
+    # bleeding sessions in the 60-day same-context window and blocks ra_3p5!
     _, opb_all_excl = select_arm(
         pol_full_overlap, arm_policies(pol_full_overlap, ENVELOPE), ledger_30,
         identity=pol_full_overlap['opb']['approved_policy_identity'],
         context=context_identity(pol_full_overlap, l3_identity), signal_date=DAY, envelope=ENVELOPE,
     )
-    assert opb_all_excl['arm_id'] == 'ra_3p5'
-    assert opb_all_excl['decision_reason'] == 'prior_only_edge'
-    assert opb_all_excl['arm_statistics']['ra_3p5']['live']['samples'] == 0
+    st_all_excl = opb_all_excl['arm_statistics']['ra_3p5']
+    assert st_all_excl['live']['samples'] == 0
+    assert st_all_excl['posterior']['mean'] == prior_base['arms'][d_3p5]['mean']
+    assert st_all_excl['posterior']['standard_error'] == st_all_excl['prior']['s0']
     assert opb_all_excl['rows_counted']['excluded_by_prior_evidence_through'] == len(ledger_30)
     assert opb_all_excl['rows_counted'][ROW_LIVE] == 0
     assert opb_all_excl['rows_counted'][ROW_CUTOVER_WARM_START] == 0
+    assert opb_all_excl['arm_id'] == 'base'
+    assert opb_all_excl['decision_reason'] == 'live_bleed_guard_fallback_base'
+    assert st_all_excl['live_bleed_guard']['evaluated'] is True
+    assert st_all_excl['live_bleed_guard']['blocked'] is True
+    assert st_all_excl['live_bleed_guard']['sessions'] == n_days
+    assert opb_all_excl['prior']['live_bleed_blocked_arms']['ra_3p5']['sessions'] == n_days
+
+    # Case A2: same evidence_through == last known_date with NON-bleeding positive rows (+0.002) ->
+    # all 30 live+warm days excluded from posterior (live.samples == 0, posterior == pure prior),
+    # guard evaluates 30 sessions and does NOT block, so ra_3p5 is selected via prior_only_edge.
+    pos_deltas_a2 = list(0.002 + rng.normal(0.0, 0.001, n_days))
+    ledger_30_pos = _make_ledger_rows(pol_full_overlap, l3_identity, arm_deltas={'ra_3p5': pos_deltas_a2}, market=market)
+    for r in ledger_30_pos:
+        if r['signal_date'] in warm_days:
+            r['row_kind'] = ROW_CUTOVER_WARM_START
+    _, opb_all_excl_pos = select_arm(
+        pol_full_overlap, arm_policies(pol_full_overlap, ENVELOPE), ledger_30_pos,
+        identity=pol_full_overlap['opb']['approved_policy_identity'],
+        context=context_identity(pol_full_overlap, l3_identity), signal_date=DAY, envelope=ENVELOPE,
+    )
+    st_a2 = opb_all_excl_pos['arm_statistics']['ra_3p5']
+    assert opb_all_excl_pos['arm_id'] == 'ra_3p5'
+    assert opb_all_excl_pos['decision_reason'] == 'prior_only_edge'
+    assert st_a2['live']['samples'] == 0
+    assert st_a2['posterior']['mean'] == prior_base['arms'][d_3p5]['mean']
+    assert opb_all_excl_pos['rows_counted']['excluded_by_prior_evidence_through'] == len(ledger_30_pos)
+    assert st_a2['live_bleed_guard']['evaluated'] is True
+    assert st_a2['live_bleed_guard']['blocked'] is False
+    assert st_a2['live_bleed_guard']['sessions'] == n_days
 
     # Case B (exact boundary mutation test: known_date == evidence_through MUST be excluded, > included!):
     # Set evidence_through = '2026-10-11' (exact known_date of day index 9).
@@ -2987,3 +3020,480 @@ def test_cr_r7_s1_s0_unit_for_short_window_debiasing_numeric():
     assert not math.isclose(c_debiased, c_undebiased, rel_tol=1e-4)
     assert math.isclose(st['critical_value'], c_debiased, rel_tol=1e-12, abs_tol=1e-15)
     assert not math.isclose(st['critical_value'], c_undebiased, rel_tol=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# SPEC §16 F1 (CR r8): Live-bleed guard sees pre-evidence_through sessions in same 60d window
+# (post-append 1d/10d, context-switch warmup-only, zero double-counting) + CR r8 S1 (k != 2.5)
+# ---------------------------------------------------------------------------
+def _make_exec_aware_h20_arms_and_policy(
+    *,
+    prior_cfg: dict,
+    warm_start: bool = False,
+    warm_max: int = 30,
+    simulations: int = 2000,
+):
+    h = 20
+    arms = [
+        {'id': 'base', 'definition_digest': digest({})},
+        {'id': 'fam_eq', 'definition_digest': digest({'score_weighting': 'family_equal'})},
+        {'id': 'ra_3p5', 'definition_digest': digest({'risk_aversion': 3.5})},
+        {'id': 'ra_8', 'definition_digest': digest({'risk_aversion': 8.0})},
+    ]
+    for a in arms:
+        a.update(effective_digest=a['definition_digest'], constraints={'exposure_cap': 0.45})
+    cfg = {
+        'enabled': True,
+        'schema_version': OPB_SCHEMA_V3,
+        'approved_policy_identity': 'I',
+        'reward': REWARD_EXECUTION_AWARE,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20,
+        'family_error_rate': 0.10,
+        'critical_value_simulations': simulations,
+        'hac_lag_sessions': h - 1,
+        'min_exposure_ratio': 0.30,
+        'inert_counterfactual': {'enabled': False, 'reference_exposure_cap': None, 'reference_name_cap': None},
+        'cutover_warm_start': {'enabled': warm_start, 'max_observations': warm_max if warm_start else 0},
+        'arm_reference_exposure_cap': 0.45,
+        'prior': validate_prior(prior_cfg),
+        'arms': arms,
+    }
+    pol = {'policy_schema': POLICY_SCHEMA, 'opb': cfg, 'constraints': {'cost_objective': ROUND_TRIP_COST}}
+    return arms, pol
+
+
+def _make_exec_aware_h20_rows(
+    arms: list[dict],
+    *,
+    n_days: int,
+    mu_map_bp: dict[str, float],
+    seed: int,
+    start_date,
+    context: str = 'C',
+    row_kind: str = ROW_LIVE,
+    sd_bp: float = 20.0,
+    h: int = 20,
+):
+    from datetime import timedelta
+
+    rng = np.random.default_rng(seed)
+    mk_series = np.random.default_rng(7000 + seed).standard_normal(n_days) * 0.01
+    days = [start_date + timedelta(days=i) for i in range(n_days + 1)]
+    rows = []
+    by_arm_deltas = {}
+    for a in arms:
+        aid = a['id']
+        mu = mu_map_bp[aid]
+        noise = np.zeros(n_days) if aid == 'base' else _gen_ma_overlap(rng, n_days, h)
+        arm_deltas = []
+        for i in range(n_days):
+            delta = 0.0 if aid == 'base' else (mu + sd_bp * float(noise[i])) * 1e-4
+            arm_deltas.append(delta)
+            rows.append({
+                'context_identity': context,
+                'status': 'complete',
+                'signal_date': days[i].isoformat(),
+                'known_date': days[i + 1].isoformat(),
+                'arm_digest': a['definition_digest'],
+                'session_offset': 1,
+                'schema_version': LEDGER_SCHEMA_V3,
+                'reward_semantic': REWARD_EXECUTION_AWARE,
+                'row_kind': row_kind,
+                'market_piece': float(mk_series[i]),
+                'arm_exposure': 0.45,
+                'base_exposure': 0.45,
+                'delta': delta,
+                'exit_window': h,
+                'exec_identical': 0,
+            })
+        by_arm_deltas[aid] = arm_deltas
+    known_dates = [days[i + 1].isoformat() for i in range(n_days)]
+    return rows, by_arm_deltas, list(mk_series), known_dates
+
+
+def test_spec16_f1_post_append_bleed_guard_1d_and_10d():
+    """SPEC §16 #5 (CR r8 F1): After `append_to_prior` advances `evidence_through`, at Day 1
+    and Day 10 after append, an arm bleeding -80 bp/day in the prior segment MUST STILL be
+    blocked (>= 100 seeds/cell, staying rate <= 10%), while evidence records the guard's
+    actual live_mean, live_se, k, and sessions."""
+    from datetime import date
+    from services.l4_opb_selection import _decay_shares, _live_residual_std, market_neutral_edge
+
+    h = 20
+    pre_days = 22  # Exact minimum append window (22 days -> 22+1=23d at Day 1, 22+10=32d at Day 10)
+    n_seeds = 100
+    d_fam = digest({'score_weighting': 'family_equal'})
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    base_prior = validate_prior({
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'a' * 64,
+        'evidence_through': '2026-04-26',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'spec16-post-append',
+        'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
+        'arms': {
+            d_fam: {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_3p5: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_8: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+        },
+    })
+    arms, _ = _make_exec_aware_h20_arms_and_policy(prior_cfg=base_prior)
+
+    stayed_by_offset = {1: 0, 10: 0}
+    blocked_by_offset = {1: 0, 10: 0}
+    for seed in range(n_seeds):
+        total_days = pre_days + 10
+        all_rows, by_arm, mk_all, known_all = _make_exec_aware_h20_rows(
+            arms,
+            n_days=total_days,
+            mu_map_bp={'base': 0.0, 'fam_eq': -80.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+            seed=2000 + seed,
+            start_date=date(2026, 5, 4),
+        )
+        # Real `append_to_prior` over the first 22 days advances evidence_through to day 22!
+        appended_prior = opb_prior.append_to_prior(
+            base_prior,
+            new_arm_series={
+                d_fam: (by_arm['fam_eq'][:pre_days], mk_all[:pre_days], known_all[:pre_days]),
+                d_3p5: (by_arm['ra_3p5'][:pre_days], mk_all[:pre_days], known_all[:pre_days]),
+                d_8: (by_arm['ra_8'][:pre_days], mk_all[:pre_days], known_all[:pre_days]),
+            },
+            cutoff_date=known_all[pre_days - 1],
+            arm_reference_exposure_cap=0.45,
+            exit_window=h,
+        )
+        assert appended_prior['evidence_through'] == known_all[pre_days - 1]
+        _, pol_app = _make_exec_aware_h20_arms_and_policy(prior_cfg=appended_prior)
+
+        for post_offset in (1, 10):
+            cutoff_n = pre_days + post_offset
+            sig_date = known_all[cutoff_n - 1]
+            rows_slice = [r for r in all_rows if r['known_date'] <= sig_date]
+            # signal_date must be strictly after evidence_through (guaranteed since post_offset >= 1)
+            _, ev = select_arm(
+                pol_app, arms, rows_slice,
+                identity='I', context='C', signal_date=sig_date, envelope={'exposure_cap': 0.45},
+            )
+            st = ev['arm_statistics']['fam_eq']
+            # Posterior ONLY sees post_offset days (< 23 -> pure prior, zero double-counting),
+            # and its lower bound stays strictly positive (without the guard, fam_eq would stay!).
+            assert st['live']['samples'] == post_offset
+            assert st['posterior']['mean'] == appended_prior['arms'][d_fam]['mean']
+            assert st['posterior']['lower_bound'] > 0.0
+            assert ev['rows_counted']['excluded_by_prior_evidence_through'] == pre_days * len(arms)
+            # Guard sees ALL (pre_days + post_offset) sessions in the 60-day window!
+            guard = st['live_bleed_guard']
+            assert guard['evaluated'] is True
+            assert guard['sessions'] == cutoff_n
+            assert guard['k'] == 2.5
+            if ev['arm_id'] == 'fam_eq':
+                stayed_by_offset[post_offset] += 1
+            if guard['blocked']:
+                blocked_by_offset[post_offset] += 1
+                blk = ev['prior']['live_bleed_blocked_arms']['fam_eq']
+                assert blk['sessions'] == cutoff_n
+                assert blk['live_mean'] == guard['live_mean']
+                assert blk['live_se'] == guard['live_se']
+                assert blk['k'] == 2.5
+                assert blk['live_mean'] + 2.5 * blk['live_se'] < 0.0
+                if seed == 0:
+                    # Independent formula verification on the unexcluded cutoff_n-day series.
+                    g_y = by_arm['fam_eq'][:cutoff_n]
+                    g_m = mk_all[:cutoff_n]
+                    exp_stats = market_neutral_edge(g_y, g_m, window=60, half_life=20, lag=h - 1)
+                    g_shares = _decay_shares(cutoff_n, 20.0)
+                    g_rs = _live_residual_std(np.asarray(g_y, float), np.asarray(g_m, float), g_shares)
+                    exp_se = overlap_floored_live_se(exp_stats['standard_error'], g_rs, g_shares, h)
+                    assert math.isclose(guard['live_mean'], exp_stats['mean'], rel_tol=1e-12, abs_tol=1e-15)
+                    assert math.isclose(guard['live_se'], exp_se, rel_tol=1e-12, abs_tol=1e-15)
+                    json.dumps(ev, allow_nan=False)
+
+    for post_offset in (1, 10):
+        rate = stayed_by_offset[post_offset] / n_seeds
+        assert rate <= 0.10, (
+            f'post-append +{post_offset}d: stay_rate={stayed_by_offset[post_offset]}/{n_seeds} ({rate:.3f}) > 0.10'
+        )
+        assert blocked_by_offset[post_offset] >= 90
+
+
+def test_spec16_f1_context_switch_warmup_only_bleed_guard():
+    """SPEC §16 #5 (CR r8 F1): After switching context where ONLY cutover_warm_start rows exist
+    and ALL dates are <= evidence_through, a bleeding arm MUST STILL be blocked, while rows from
+    another context NEVER leak into the guard."""
+    from datetime import date
+
+    h = 20
+    warm_days = 30
+    d_fam = digest({'score_weighting': 'family_equal'})
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    # All 30 warm-start rows end on 2026-06-03 == evidence_through; signal_date is 2026-06-04.
+    prior_cfg = validate_prior({
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'b' * 64,
+        'evidence_through': '2026-06-03',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'spec16-warmup-only',
+        'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
+        'arms': {
+            d_fam: {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_3p5: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_8: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+        },
+    })
+    arms, pol = _make_exec_aware_h20_arms_and_policy(prior_cfg=prior_cfg, warm_start=True, warm_max=30)
+
+    # Include healthy rows from OLD context C_old to prove guard stays strictly same-context!
+    old_ctx_rows, _, _, _ = _make_exec_aware_h20_rows(
+        arms, n_days=warm_days,
+        mu_map_bp={'base': 0.0, 'fam_eq': 200.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+        seed=88, start_date=date(2026, 5, 4), context='C_old', row_kind=ROW_LIVE,
+    )
+
+    stayed = 0
+    for seed in range(100):
+        warm_rows, _, _, known_dates = _make_exec_aware_h20_rows(
+            arms, n_days=warm_days,
+            mu_map_bp={'base': 0.0, 'fam_eq': -80.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+            seed=3000 + seed, start_date=date(2026, 5, 4), context='C_new', row_kind=ROW_CUTOVER_WARM_START,
+        )
+        assert max(known_dates) == '2026-06-03' == prior_cfg['evidence_through']
+        _, ev = select_arm(
+            pol, arms, old_ctx_rows + warm_rows,
+            identity='I', context='C_new', signal_date='2026-06-04', envelope={'exposure_cap': 0.45},
+        )
+        st = ev['arm_statistics']['fam_eq']
+        # Zero live/warm rows admitted into posterior (all <= evidence_through).
+        assert st['live']['samples'] == 0
+        assert ev['rows_counted'][ROW_LIVE] == 0
+        assert ev['rows_counted'][ROW_CUTOVER_WARM_START] == 0
+        assert ev['rows_counted']['excluded_by_prior_evidence_through'] == warm_days * len(arms)
+        assert st['posterior']['mean'] == prior_cfg['arms'][d_fam]['mean']
+        assert st['posterior']['lower_bound'] > 0.0
+        # Guard evaluates all 30 warmup sessions in C_new!
+        assert st['live_bleed_guard']['evaluated'] is True
+        assert st['live_bleed_guard']['sessions'] == warm_days
+        if ev['arm_id'] == 'fam_eq':
+            stayed += 1
+        elif st['live_bleed_guard']['blocked']:
+            assert ev['prior']['live_bleed_blocked_arms']['fam_eq']['sessions'] == warm_days
+    assert stayed / 100 <= 0.10, f'warmup-only context switch stay_rate={stayed}/100 > 0.10'
+
+    # Reverse cross-context isolation: bleeding rows in C_old MUST NOT block C_new when C_new has 0 rows!
+    bleeding_old_rows, _, _, _ = _make_exec_aware_h20_rows(
+        arms, n_days=warm_days,
+        mu_map_bp={'base': 0.0, 'fam_eq': -200.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+        seed=99, start_date=date(2026, 5, 4), context='C_old', row_kind=ROW_LIVE,
+    )
+    _, ev_iso = select_arm(
+        pol, arms, bleeding_old_rows,
+        identity='I', context='C_new', signal_date='2026-06-04', envelope={'exposure_cap': 0.45},
+    )
+    assert ev_iso['arm_id'] == 'fam_eq'
+    assert ev_iso['arm_statistics']['fam_eq']['live_bleed_guard']['evaluated'] is False
+    assert ev_iso['arm_statistics']['fam_eq']['live_bleed_guard']['sessions'] == 0
+
+
+def test_spec16_f1_zero_double_counting_posterior_and_critical_unchanged():
+    """SPEC §16 #2 & #5 (CR r8 F1): Prove posterior mean, posterior SE, critical value, and
+    lower bound are bit-for-bit identical whether pre-evidence_through rows are present in the
+    ledger or stripped — at Day 1, Day 10, AND Day 30 after append (zero double-counting)."""
+    from datetime import date
+
+    h = 20
+    pre_days = 25
+    d_fam = digest({'score_weighting': 'family_equal'})
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    base_prior = validate_prior({
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'c' * 64,
+        'evidence_through': '2026-04-26',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'spec16-zero-double-count',
+        'equivalent_sessions': 250,
+        'live_bleed_guard_k': 2.5,
+        'arms': {
+            d_fam: {'mean': 6.0e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_3p5: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            d_8: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+        },
+    })
+    arms, _ = _make_exec_aware_h20_arms_and_policy(prior_cfg=base_prior)
+
+    # 25 pre-append bleeding days (-90 bp/day) followed by 30 post-append bleeding days (-80 bp/day):
+    # appended prior still has positive lower bound (> 0), so without the guard fam_eq would win!
+    pre_rows, pre_by_arm, pre_mk, pre_known = _make_exec_aware_h20_rows(
+        arms, n_days=pre_days,
+        mu_map_bp={'base': 0.0, 'fam_eq': -90.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+        seed=4100, start_date=date(2026, 5, 4),
+    )
+    appended_prior = opb_prior.append_to_prior(
+        base_prior,
+        new_arm_series={
+            d_fam: (pre_by_arm['fam_eq'], pre_mk, pre_known),
+            d_3p5: (pre_by_arm['ra_3p5'], pre_mk, pre_known),
+            d_8: (pre_by_arm['ra_8'], pre_mk, pre_known),
+        },
+        cutoff_date=pre_known[-1],
+        arm_reference_exposure_cap=0.45,
+        exit_window=h,
+    )
+    et = appended_prior['evidence_through']
+    post_rows, _, _, post_known = _make_exec_aware_h20_rows(
+        arms, n_days=30,
+        mu_map_bp={'base': 0.0, 'fam_eq': -60.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+        seed=4200, start_date=date.fromisoformat(et),
+    )
+    assert min(post_known) > et
+    _, pol_app = _make_exec_aware_h20_arms_and_policy(prior_cfg=appended_prior)
+
+    for post_offset in (1, 10, 30):
+        sig_date = post_known[post_offset - 1]
+        post_slice = [r for r in post_rows if r['known_date'] <= sig_date]
+        full_slice = pre_rows + post_slice
+
+        _, ev_full = select_arm(
+            pol_app, arms, full_slice,
+            identity='I', context='C', signal_date=sig_date, envelope={'exposure_cap': 0.45},
+        )
+        _, ev_post_only = select_arm(
+            pol_app, arms, post_slice,
+            identity='I', context='C', signal_date=sig_date, envelope={'exposure_cap': 0.45},
+        )
+        # Posterior mean, SE, critical_value, lower_bound, and live stats MUST be bit-for-bit identical!
+        for aid in ('fam_eq', 'ra_3p5', 'ra_8'):
+            st_full = ev_full['arm_statistics'][aid]
+            st_post = ev_post_only['arm_statistics'][aid]
+            assert st_full['posterior'] == st_post['posterior']
+            assert st_full['live'] == st_post['live']
+            assert st_full['mean'] == st_post['mean']
+            assert st_full['standard_error'] == st_post['standard_error']
+            assert st_full['critical_value'] == st_post['critical_value']
+            assert st_full['lower_bound'] == st_post['lower_bound']
+        # Posterior lower bound is still positive (confirming the guard is doing real work!)
+        assert ev_full['arm_statistics']['fam_eq']['posterior']['lower_bound'] > 0.0
+        # Yet the live-bleed guard sees the full 60-day window (pre_days + post_offset) and blocks!
+        g_full = ev_full['arm_statistics']['fam_eq']['live_bleed_guard']
+        g_post = ev_post_only['arm_statistics']['fam_eq']['live_bleed_guard']
+        assert g_full['sessions'] == pre_days + post_offset
+        assert g_post['sessions'] == post_offset
+        assert g_full['blocked'] is True
+        assert ev_full['arm_id'] != 'fam_eq'
+        if post_offset in (1, 10):
+            assert g_post['evaluated'] is False
+            assert ev_post_only['arm_id'] == 'fam_eq'
+        else:
+            # At post_offset=30, posterior uses ONLY the 30 post-append days (live_used=True),
+            # while guard uses all 55 days (25 pre + 30 post), so guard.sessions=55 != live.samples=30!
+            assert ev_full['arm_statistics']['fam_eq']['live']['samples'] == 30
+            assert g_full['sessions'] == 55 and g_post['sessions'] == 30
+            assert g_full['live_mean'] != g_post['live_mean']
+
+
+def test_cr_r8_s1_live_bleed_guard_k_not_hardcoded_2p5():
+    """CR r8 Suggestion 1: Test live_bleed_guard_k != 2.5 (both k=1.5 vs k=2.5 and k=4.0 vs k=2.5)
+    on bleeding trajectories whose |live_mean| / live_se lies strictly between thresholds, so
+    hardcoding k=2.5 in runtime turns RED on BOTH directions."""
+    from datetime import date
+
+    d_fam = digest({'score_weighting': 'family_equal'})
+    d_3p5 = digest({'risk_aversion': 3.5})
+    d_8 = digest({'risk_aversion': 8.0})
+    n_days = 30
+
+    def _run_with_k(k_val: float, rows: list[dict]):
+        prior_cfg = validate_prior({
+            'schema': PRIOR_SCHEMA,
+            'evidence_sha256': 'd' * 64,
+            'evidence_through': '2026-04-26',
+            'reward': REWARD_EXECUTION_AWARE,
+            'arm_reference_exposure_cap': 0.45,
+            'allocator_note': f's1-k-{k_val}',
+            'equivalent_sessions': 250,
+            'live_bleed_guard_k': k_val,
+            'arms': {
+                d_fam: {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+                d_3p5: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+                d_8: {'mean': 0.0, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            },
+        })
+        arms, pol = _make_exec_aware_h20_arms_and_policy(prior_cfg=prior_cfg)
+        _, ev = select_arm(
+            pol, arms, rows,
+            identity='I', context='C', signal_date='2026-12-20', envelope={'exposure_cap': 0.45},
+        )
+        return ev, ev['arm_statistics']['fam_eq']
+
+    arms, _ = _make_exec_aware_h20_arms_and_policy(prior_cfg={
+        'schema': PRIOR_SCHEMA, 'evidence_sha256': 'd' * 64, 'evidence_through': '2026-04-26',
+        'reward': REWARD_EXECUTION_AWARE, 'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'probe', 'equivalent_sessions': 250, 'live_bleed_guard_k': 2.5,
+        'arms': {d_fam: {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4}},
+    })
+
+    # Find deterministic trajectory A with 1.5 < -live_mean / live_se < 2.5
+    # (k=1.5 MUST block; k=2.5 and k=4.0 MUST NOT block).
+    rows_a = None
+    for seed in range(50):
+        cand_rows, _, _, _ = _make_exec_aware_h20_rows(
+            arms, n_days=n_days,
+            mu_map_bp={'base': 0.0, 'fam_eq': -32.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+            seed=5000 + seed, start_date=date(2026, 5, 4),
+        )
+        _, st_probe = _run_with_k(2.5, cand_rows)
+        g = st_probe['live_bleed_guard']
+        if g['evaluated'] and g['live_se'] and 1.7 < (-g['live_mean'] / g['live_se']) < 2.3:
+            rows_a = cand_rows
+            break
+    assert rows_a is not None, 'failed to construct trajectory A in (1.7, 2.3)'
+
+    ev_a_15, st_a_15 = _run_with_k(1.5, rows_a)
+    ev_a_25, st_a_25 = _run_with_k(2.5, rows_a)
+    ev_a_40, st_a_40 = _run_with_k(4.0, rows_a)
+    assert st_a_15['live_bleed_guard']['k'] == 1.5
+    assert st_a_15['live_bleed_guard']['blocked'] is True
+    assert ev_a_15['arm_id'] != 'fam_eq'
+    assert st_a_25['live_bleed_guard']['blocked'] is False
+    assert ev_a_25['arm_id'] == 'fam_eq'
+    assert st_a_40['live_bleed_guard']['k'] == 4.0
+    assert st_a_40['live_bleed_guard']['blocked'] is False
+    assert ev_a_40['arm_id'] == 'fam_eq'
+
+    # Find deterministic trajectory B with 2.5 < -live_mean / live_se < 4.0
+    # (k=1.5 and k=2.5 MUST block; k=4.0 MUST NOT block).
+    rows_b = None
+    for seed in range(50):
+        cand_rows, _, _, _ = _make_exec_aware_h20_rows(
+            arms, n_days=n_days,
+            mu_map_bp={'base': 0.0, 'fam_eq': -52.0, 'ra_3p5': 0.0, 'ra_8': 0.0},
+            seed=6000 + seed, start_date=date(2026, 5, 4),
+        )
+        _, st_probe = _run_with_k(2.5, cand_rows)
+        g = st_probe['live_bleed_guard']
+        if g['evaluated'] and g['live_se'] and 2.8 < (-g['live_mean'] / g['live_se']) < 3.7:
+            rows_b = cand_rows
+            break
+    assert rows_b is not None, 'failed to construct trajectory B in (2.8, 3.7)'
+
+    ev_b_15, st_b_15 = _run_with_k(1.5, rows_b)
+    ev_b_25, st_b_25 = _run_with_k(2.5, rows_b)
+    ev_b_40, st_b_40 = _run_with_k(4.0, rows_b)
+    assert st_b_15['live_bleed_guard']['blocked'] is True
+    assert ev_b_15['arm_id'] != 'fam_eq'
+    assert st_b_25['live_bleed_guard']['blocked'] is True
+    assert ev_b_25['arm_id'] != 'fam_eq'
+    assert st_b_40['live_bleed_guard']['k'] == 4.0
+    assert st_b_40['live_bleed_guard']['blocked'] is False
+    assert ev_b_40['arm_id'] == 'fam_eq'
+    # Guard's underlying live_mean, live_se, and sessions stay identical across k values; only k and upper_bound move.
+    assert st_b_15['live_bleed_guard']['live_mean'] == st_b_40['live_bleed_guard']['live_mean']
+    assert st_b_15['live_bleed_guard']['live_se'] == st_b_40['live_bleed_guard']['live_se']
+    assert st_b_15['live_bleed_guard']['sessions'] == st_b_40['live_bleed_guard']['sessions'] == n_days

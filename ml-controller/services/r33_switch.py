@@ -1390,8 +1390,12 @@ def execute_reverse_cutover(
     - Validates the sealed rollback packet before any write.
     - Runs `kv-config -> admission -> grant -> r33-row (verify archived) -> promotion (reinstate)`.
     - Resumable from `step_states` when a prior run stopped mid-way.
-    - When `before_step(step)` raises (e.g. kill switch turned off), stops immediately at the step
-      boundary with 0 further writes and NO unwind, returning `status='halted_by_kill_switch'`.
+    - When `before_step(step)` raises an exception carrying a non-empty string `observed_mode`
+      attribute (kill switch turned off / dry_run), stops immediately at the step boundary with 0
+      further writes and NO unwind, returning `status='halted_by_kill_switch'`.
+    - When `before_step(step)` raises any other exception (e.g. lock lost, execution window closed,
+      run-time budget exceeded, worker check failure), propagates the exception directly with 0
+      further writes and NO unwind so callers handle it without misreporting kill switch.
     - Post-write readbacks retry within `readback_window` (default 90s / 5s) to absorb Cloudflare
       KV edge cache lag; pre-write `check_prior` reads once and fails closed.
     - On mid-way failure, unwinds already-written steps (and unconditionally restores the failed
@@ -1469,11 +1473,32 @@ def execute_reverse_cutover(
     granted_config = packet['approval']['configuration']['trading_config']
     steps_completed: list[str] = []
     receipts: dict[str, dict] = {}
-    current_step = 'kv-config'
-    try:
-        for step in STEPS:
-            current_step = step
-            if step in ('kv-config', 'admission', 'grant') and states[step] == 'done':
+
+    def _unwind_and_fail(step_name, exc, *, write_attempted):
+        unwind = unwind_cutover_steps(
+            packet,
+            kv_read=kv_read,
+            kv_write=kv_write,
+            load_merged_config=load_merged_config,
+            learning_query=learning_query,
+            snapshot_config=snapshot_config,
+            failed_step=step_name if write_attempted else None,
+            readback_window=readback_window,
+            readback_interval=readback_interval,
+            clock=clock,
+            sleep=sleep,
+        )
+        return _fail_result(
+            failed_step=step_name,
+            error=exc,
+            steps_completed=steps_completed,
+            receipts=receipts,
+            unwind=unwind,
+        )
+
+    for step in STEPS:
+        if step in ('kv-config', 'admission', 'grant') and states[step] == 'done':
+            try:
                 if step == 'kv-config':
                     _wait_merged_config(
                         load_merged_config, granted_config,
@@ -1484,18 +1509,22 @@ def execute_reverse_cutover(
                         verify_active_approval, packet['admission'], packet['approval'],
                         reason='active_grant_not_the_cutover_grant', **rb_kw,
                     )
-                steps_completed.append(step)
-                continue
+            except Exception as exc:
+                return _unwind_and_fail(step, exc, write_attempted=True)
+            steps_completed.append(step)
+            continue
 
-            if before_step is not None:
-                try:
-                    before_step(step)
-                except Exception as exc:
+        if before_step is not None:
+            try:
+                before_step(step)
+            except Exception as exc:
+                observed_mode = getattr(exc, 'observed_mode', None)
+                if isinstance(observed_mode, str) and observed_mode.strip():
                     return {
                         'status': 'halted_by_kill_switch',
                         'already_completed': False,
                         'halted_before_step': step,
-                        'observed_mode': getattr(exc, 'observed_mode', None),
+                        'observed_mode': observed_mode,
                         'failed_step': None,
                         'error': str(exc),
                         'unwound': False,
@@ -1507,7 +1536,12 @@ def execute_reverse_cutover(
                         'packet_checksum': packet_checksum,
                         'receipts': receipts,
                     }
+                # Non-kill-switch boundary abort (e.g. LockLostError, ExecutionWindowClosed,
+                # worker check failure): propagate directly with 0 further writes and NO unwind.
+                raise
 
+        step_write_attempted = False
+        try:
             if step in packet['writes']:
                 write = packet['writes'][step]
                 step_receipt = {}
@@ -1527,6 +1561,7 @@ def execute_reverse_cutover(
                         )
                     if kv_read(write['key']) != write['before']:
                         raise _fail('live_value_changed_before_write:' + write['key'])
+                step_write_attempted = True
                 kv_write(write['key'], write['after'])
                 if step == 'kv-config':
                     _wait_merged_config(
@@ -1589,6 +1624,7 @@ def execute_reverse_cutover(
                     verify_active_approval, packet['admission'], packet['approval'],
                     reason='active_grant_not_the_cutover_grant', **rb_kw,
                 )
+                step_write_attempted = True
                 promo = promote_reinstate(packet)
                 if not isinstance(promo, dict) or promo.get('status') != 'ok' or promo.get('readback_verified') is not True:
                     decision = promo.get('decision') if isinstance(promo, dict) else 'invalid_result'
@@ -1605,27 +1641,8 @@ def execute_reverse_cutover(
                 states = final_states
                 receipts['promotion'] = promo
                 steps_completed.append('promotion')
-    except Exception as exc:
-        unwind = unwind_cutover_steps(
-            packet,
-            kv_read=kv_read,
-            kv_write=kv_write,
-            load_merged_config=load_merged_config,
-            learning_query=learning_query,
-            snapshot_config=snapshot_config,
-            failed_step=current_step,
-            readback_window=readback_window,
-            readback_interval=readback_interval,
-            clock=clock,
-            sleep=sleep,
-        )
-        return _fail_result(
-            failed_step=current_step,
-            error=exc,
-            steps_completed=steps_completed,
-            receipts=receipts,
-            unwind=unwind,
-        )
+        except Exception as exc:
+            return _unwind_and_fail(step, exc, write_attempted=step_write_attempted)
 
     return {
         'status': 'rolled_back',

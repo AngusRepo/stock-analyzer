@@ -8,7 +8,7 @@
       "writes_learning_at_runtime_confidence": "inferred_static_only",
       "confidence_label_zh": "【推論】靜態 AST 與掛載範圍 import/call-graph closure 顯示 0 條可達 learning D1 寫入路徑；非執行期強制權限隔離。",
       "ml_service_direct_sql_dml_hits": [],
-      "mounted_scope_closure_files_count": 542,
+      "mounted_scope_closure_files_count": 547,
       "mounted_scope_reachable_writer_files_count": 23,
       "mounted_scope_reachable_writer_files": [
         "ml-controller/services/_predictions_schema.py",
@@ -35,8 +35,8 @@
         "ml-controller/services/recommendation_service.py",
         "ml-controller/services/rfs_comparison_store.py"
       ],
-      "services_imports_checked_count": 93,
-      "call_graph_reachable_symbols_count": 235,
+      "services_imports_checked_count": 95,
+      "call_graph_reachable_symbols_count": 237,
       "services_imports_with_d1_write": [],
       "opaque_services_module_refs": [],
       "mounted_scope_writer_modules_audit": [
@@ -211,7 +211,7 @@
               "kind": "FunctionDef",
               "has_d1_or_sql_write": false,
               "call_chain": [
-                "ml-service/app/serving_resolver.py:690",
+                "ml-service/app/serving_resolver.py:702",
                 "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
               ]
             },
@@ -253,7 +253,7 @@
               "kind": "FunctionDef",
               "has_d1_or_sql_write": false,
               "call_chain": [
-                "ml-service/app/serving_resolver.py:690",
+                "ml-service/app/serving_resolver.py:702",
                 "ml-controller/services/active8_nav_inference.py:81 (restore_frozen_nav_inference)"
               ]
             }
@@ -953,7 +953,7 @@
         },
         {
           "file": "ml-controller/services/r33_monthly_lifecycle.py",
-          "line": 483,
+          "line": 566,
           "verb": "INSERT INTO",
           "expr": "{SELECTION_TABLE}",
           "resolved_learning_tables": [

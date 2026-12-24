@@ -1539,3 +1539,241 @@ def test_rollback_step_states_rejects_non_archived_r33_row_states(monkeypatch, b
     assert res['failed_step'] == 'observe'
     assert 'r33-row=drift' in res['error']
     assert writes == []
+
+
+# =============================================================================
+# 6. CR r2 Regression Tests: F1 (non-kill-switch boundary aborts) & S1 (r33-row readback miss unwind)
+# =============================================================================
+
+class _FakeLockLostError(RuntimeError):
+    def __init__(self, *, step: str):
+        super().__init__(f'lock_lost:{step}')
+        self.step = step
+
+
+class _FakeExecutionWindowClosed(RuntimeError):
+    def __init__(self, *, step: str, reason: str):
+        super().__init__(f'{reason}:{step}')
+        self.step = step
+        self.reason = reason
+
+
+class _FakeWorkerCheckError(RuntimeError):
+    pass
+
+
+def _dispatch_like_engine(fn):
+    """Mirror r33_auto_promotion.py:1902-1950 exception dispatch (status & mode)."""
+    try:
+        res = fn()
+        return {'status': res['status'], 'mode': res.get('observed_mode') or 'on', 'raw': res}
+    except _FakeLockLostError as lost:
+        return {'status': 'lock_lost', 'mode': 'on', 'failed_step': lost.step}
+    except _FakeExecutionWindowClosed as win:
+        return {'status': 'wait', 'mode': 'on', 'halted_before_step': win.step, 'reason': win.reason}
+    except _FakeWorkerCheckError as werr:
+        return {'status': 'worker_not_ready', 'mode': 'on', 'error': str(werr)}
+
+
+@pytest.mark.parametrize('case_name,exc_factory,expected_status,expected_reason', [
+    ('lock_lost', lambda step: _FakeLockLostError(step=step), 'lock_lost', None),
+    (
+        'window_closed',
+        lambda step: _FakeExecutionWindowClosed(step=step, reason='outside_execution_window'),
+        'wait',
+        'outside_execution_window',
+    ),
+    (
+        'max_run_seconds',
+        lambda step: _FakeExecutionWindowClosed(step=step, reason='max_run_seconds_exceeded'),
+        'wait',
+        'max_run_seconds_exceeded',
+    ),
+    (
+        'worker_check',
+        lambda step: _FakeWorkerCheckError('worker_not_the_deployed_source:deadbeef'),
+        'worker_not_ready',
+        None,
+    ),
+])
+def test_reverse_cutover_non_kill_switch_before_step_aborts_propagate_without_unwind_or_kill_switch(
+    monkeypatch, case_name, exc_factory, expected_status, expected_reason
+):
+    """F1 (CR r2): Lock lost, window closed, time exhausted, and worker check failure must NEVER be
+    reported as halted_by_kill_switch (mode=off), must NOT trigger unwind, must emit 0 writes after
+    abort, and must remain cleanly resumable."""
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+
+    # Reproduce Claude's exact scenario: abort triggers before `grant` while mode remains `on`.
+    state = {'aborted': False}
+    writes_before_abort: list[str] = []
+    writes_after_abort: list[str] = []
+    promotes_after_abort: list[str] = []
+
+    def tracking_kv_write(key, value):
+        if state['aborted']:
+            writes_after_abort.append(key)
+        else:
+            writes_before_abort.append(key)
+        w['kv_write'](key, value)
+
+    def tracking_promote(pkt):
+        if state['aborted']:
+            promotes_after_abort.append(pkt['packet_checksum'])
+        return r33_switch.promote_r33_reinstate(pkt, learning_client=db)
+
+    def before_step(step):
+        if step == 'grant':
+            state['aborted'] = True
+            raise exc_factory(step)
+
+    dispatched = _dispatch_like_engine(
+        lambda: r33_switch.execute_reverse_cutover(
+            rev_packet,
+            now=w['clock']['now'],
+            kv_read=w['kv_read'],
+            kv_write=tracking_kv_write,
+            load_merged_config=w['load_merged'],
+            verify_active_approval=w['verify_approval'],
+            learning_query=db.query,
+            promote_reinstate=tracking_promote,
+            before_step=before_step,
+        )
+    )
+    assert dispatched['status'] == expected_status
+    assert dispatched['status'] != 'halted_by_kill_switch'
+    assert dispatched['mode'] == 'on'
+    if expected_reason is not None:
+        assert dispatched['reason'] == expected_reason
+    # 0 writes and 0 promotions after abort (and no unwind writes!).
+    assert writes_before_abort == ['trading:config', active8_paper_admission.KEY]
+    assert writes_after_abort == []
+    assert promotes_after_abort == []
+
+    # Verify kv-config and admission stayed at `after` (not unwound) and next run resumes to rolled_back.
+    obs = r33_switch._observe_live_state(rev_packet, kv_read=w['kv_read'], learning_query=db.query)
+    st = r33_switch.step_states(rev_packet, obs)
+    assert st['kv-config'] == 'done'
+    assert st['admission'] == 'done'
+    assert st['grant'] == 'pending'
+
+    state['aborted'] = False
+    resumed = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=tracking_kv_write,
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=tracking_promote,
+        before_step=lambda step: None,
+    )
+    assert resumed['status'] == 'rolled_back'
+    assert _db_snapshot_for_cohort(db, 'run-c1', w['packet_a']['ensemble_row']['artifact_id']) == w['snapshot_a_before']
+
+
+def test_reverse_cutover_worker_check_before_first_write_emits_zero_kv_writes_and_not_kill_switch(monkeypatch):
+    """F1 (CR r2): Worker check failing before step 1 write (either via before_step or check_worker_serves)
+    leaves KV completely untouched (0 KV writes) and is never misreported as halted_by_kill_switch."""
+    # Case A: via check_worker_serves parameter (runs before first write in kv-config).
+    w = _build_two_cohort_world(monkeypatch)
+    w['execute_forward_b']()
+    db = w['db']
+    w['clock']['iso'] = '2026-11-10T09:00:00+00:00'
+    rev_packet = w['prepare_reverse_to_a']()
+    kv_before = deepcopy(w['kv'])
+    writes: list[str] = []
+
+    res = r33_switch.execute_reverse_cutover(
+        rev_packet,
+        now=w['clock']['now'],
+        kv_read=w['kv_read'],
+        kv_write=lambda k, v: (writes.append(k), w['kv_write'](k, v)),
+        load_merged_config=w['load_merged'],
+        verify_active_approval=w['verify_approval'],
+        learning_query=db.query,
+        promote_reinstate=lambda pkt: pytest.fail('should not promote'),
+        check_worker_serves=lambda: (_ for _ in ()).throw(_FakeWorkerCheckError('worker_not_the_deployed_source:stale')),
+    )
+    assert res['status'] == 'rollback_failed'
+    assert res['status'] != 'halted_by_kill_switch'
+    assert res['failed_step'] == 'kv-config'
+    assert 'worker_not_the_deployed_source:stale' in res['error']
+    assert res['steps_unwound'] == []
+    assert writes == []
+    assert w['kv'] == kv_before
+
+    # Case B: exception with empty/None observed_mode must also propagate (never treated as kill switch).
+    for bad_mode in (None, '', '   '):
+        class _BlankObservedMode(RuntimeError):
+            def __init__(self, m):
+                self.observed_mode = m
+                super().__init__('non_kill_switch_error')
+
+        writes_b: list[str] = []
+        with pytest.raises(_BlankObservedMode):
+            r33_switch.execute_reverse_cutover(
+                rev_packet,
+                now=w['clock']['now'],
+                kv_read=w['kv_read'],
+                kv_write=lambda k, v: (writes_b.append(k), w['kv_write'](k, v)),
+                load_merged_config=w['load_merged'],
+                verify_active_approval=w['verify_approval'],
+                learning_query=db.query,
+                promote_reinstate=lambda pkt: pytest.fail('should not promote'),
+                before_step=lambda step, m=bad_mode: (_ for _ in ()).throw(_BlankObservedMode(m)),
+            )
+        assert writes_b == []
+
+
+def test_forward_cutover_unwind_unconditionally_deletes_r33_row_when_insert_succeeded_but_readback_missed(monkeypatch):
+    """S1 (CR r2): On a forward packet, if r33-row INSERT succeeded in D1 but initial observe readback
+    missed it (returned None), unwind_cutover_steps(..., failed_step='r33-row') MUST unconditionally
+    DELETE the candidate row and restore KV rather than leaving an orphan candidate row in D1."""
+    w = _build_two_cohort_world(monkeypatch)
+    db = w['db']
+    pkt_b = w['packet_b']
+    ens_b_id = pkt_b['ensemble_row']['artifact_id']
+    kv_before = deepcopy(w['kv'])
+    db_before = _full_db_state(db)
+
+    # Simulate forward cutover writing KV steps 1-3 AND inserting the candidate r33-row into D1.
+    for step in ('kv-config', 'admission', 'grant'):
+        w['kv_write'](pkt_b['writes'][step]['key'], pkt_b['writes'][step]['after'])
+    _insert_candidate_ensemble_row(db, pkt_b)
+    db.conn.commit()
+    assert len(db.query('SELECT * FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?', [ens_b_id])) == 1
+
+    # First read of active8_ensemble_artifacts_v1 during unwind observe misses the row (simulates readback failure).
+    stale_miss = {'remaining': 1}
+
+    def lagging_learning_query(sql, params=()):
+        if 'active8_ensemble_artifacts_v1' in sql and stale_miss['remaining'] > 0:
+            stale_miss['remaining'] -= 1
+            return []
+        return db.query(sql, params)
+
+    now = [0.0]
+    unwind = r33_switch.unwind_cutover_steps(
+        pkt_b,
+        kv_read=w['kv_read'],
+        kv_write=w['kv_write'],
+        load_merged_config=w['load_merged'],
+        learning_query=lagging_learning_query,
+        learning_execute=lambda sql, params: (db.conn.execute(sql, params), db.conn.commit()),
+        failed_step='r33-row',
+        clock=lambda: now[0],
+        sleep=lambda s: now.__setitem__(0, now[0] + s),
+    )
+    assert stale_miss['remaining'] == 0
+    assert unwind['status'] == 'rolled_back' and unwind['unwound'] is True
+    assert unwind['steps_unwound'] == ['r33-row', 'grant', 'admission', 'kv-config']
+    # Critical S1 check: orphan candidate row was actually deleted from D1 despite initial observe miss!
+    assert db.query('SELECT * FROM active8_ensemble_artifacts_v1 WHERE artifact_id=?', [ens_b_id]) == []
+    assert w['kv'] == kv_before
+    assert _full_db_state(db) == db_before

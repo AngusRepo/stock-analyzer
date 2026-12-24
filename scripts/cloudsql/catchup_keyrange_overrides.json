@@ -26,7 +26,7 @@
         "worker/src/lib/selectionReferenceEvidence.ts:1316 (INSERT INTO strategy_label_matrix_v4 ...)",
         "worker/src/lib/selectionReferenceEvidence.ts:1779 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
         "worker/src/lib/selectionReferenceEvidence.ts:1786 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/strategyLearning.ts:5231 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:5251 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/dataDomainShadowBackfill.ts:109,121,198,423 (retired migration-era shadow backfill dynamic INSERT/DELETE on strategy_label_matrix_v4)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:109-114 (retention DELETE by signal_date; currently code-blocked)"
       ],
@@ -42,8 +42,8 @@
         "idx_strategy_decision_log_date"
       ],
       "where_evidence": [
-        "worker/src/lib/strategyLearning.ts:1939,2990 (INSERT daily decisions)",
-        "worker/src/lib/strategyLearning.ts:5375 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:1939,3010 (INSERT daily decisions)",
+        "worker/src/lib/strategyLearning.ts:5395 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/strategyNeutralRelabel.ts:1671,2010 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
@@ -136,7 +136,7 @@
       ],
       "where_evidence": [
         "worker/src/lib/selectionReferenceEvidence.ts:664,1281,1285,1822 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
-        "worker/src/lib/strategyLearning.ts:5252 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearning.ts:5272 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
         "worker/src/lib/strategyLearningCutoverContinuity.ts:282 (UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/selectionReferenceRepair.ts:220,393 (repair INSERT OR IGNORE / UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:180 (archive source by signal_date)"

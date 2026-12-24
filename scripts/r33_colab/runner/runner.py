@@ -2953,7 +2953,17 @@ class R33ColabRunner:
                     or (own_name in last_own_alive)
                 ):
                     stopped_this_attempt.add(own_name)
-                    _try_stop(own_name, allow_not_found=ignore_not_found)
+                    # CR r3 F2: On retry attempts (`attempt > 1`), accept `not_found` because a prior
+                    # attempt's `colab stop` may have already terminated the VM before the network blipped;
+                    # `sessions_ok` + `not last_own_alive` + usage verification still guard against false positives!
+                    _try_stop(own_name, allow_not_found=(ignore_not_found or attempt > 1))
+
+                # CR r3 F2: Also retry any recorded own endpoints that still carry a stale error from an
+                # earlier failed attempt (e.g. transient network outage where `sessions` failed too).
+                for ep in own_eps:
+                    if ep in stop_errors and ep not in stopped_this_attempt:
+                        stopped_this_attempt.add(ep)
+                        _try_stop(ep, allow_not_found=True)
 
                 # Inspect `colab sessions`.
                 sessions_ok = False
@@ -3105,6 +3115,19 @@ class R33ColabRunner:
                     (not require_usage_verification)
                     or (usage_ok and (not usage_mismatch))
                 )
+                # CR r3 F2: If `colab sessions` is readable, our own VM is confirmed absent, `own_name`
+                # has no remaining stop error, and `colab usage` confirms 0 unaccounted assignments,
+                # clear any stale endpoint-fallback stop errors from earlier transient network failures.
+                if (
+                    sessions_ok
+                    and (not last_own_alive)
+                    and (own_name not in stop_errors)
+                    and usage_ok
+                    and (not usage_mismatch)
+                ):
+                    for ep in own_eps:
+                        stop_errors.pop(ep, None)
+
                 if sessions_ok and (not last_own_alive) and (not stop_errors) and usage_verified:
                     return VerifiedStopResult(
                         verified=True,
@@ -4055,39 +4078,64 @@ class R33ColabRunner:
                         own_endpoints=(),
                         pre_create_snapshot=pre_create_snapshot,
                     )
-                    new_named_foreign = [
+                    # CR r3 F3 (Wei 12/24 "最多 L4＋CPU 各一台"):
+                    # - Named foreign VM whose hardware is explicitly known & NOT L4 (e.g. CPU / T4)
+                    #   -> alert, absorb into `pre_create_snapshot` & `baseline_active_assignments`, continue!
+                    # - Named foreign VM that IS L4 OR has unknown hardware -> NEVER stop it, block retry!
+                    new_non_l4_foreign = [
                         e.identifier
                         for e in retry_live_entries
                         if (not e.is_unnamed_orphan)
                         and e.identifier != session_name
                         and e.identifier not in pre_create_snapshot
+                        and e.is_non_l4_known_hardware
                     ]
-                    if new_named_foreign:
-                        # F3: Named foreign VM (e.g. `mining-cpu`) appeared during wait -> alert & absorb!
-                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_named_foreign))
+                    new_blocking_named_foreign = [
+                        e.identifier
+                        for e in retry_live_entries
+                        if (not e.is_unnamed_orphan)
+                        and e.identifier != session_name
+                        and e.identifier not in pre_create_snapshot
+                        and not e.is_non_l4_known_hardware
+                    ]
+                    if new_non_l4_foreign:
+                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_non_l4_foreign))
                         foreign_sessions_present = True
                         baseline_active_assignments = max(
-                            baseline_active_assignments + len(new_named_foreign),
+                            baseline_active_assignments + len(new_non_l4_foreign),
                             len(pre_create_snapshot),
                         )
                         self._emit_alert(
                             code="foreign_session_detected_not_stopped",
-                            message=f"pre_retry_named_foreign_sessions_absorbed:{new_named_foreign}",
+                            message=f"pre_retry_named_non_l4_foreign_sessions_absorbed:{new_non_l4_foreign}",
                             session_name=session_name,
                             details={
                                 "attempt": attempt,
-                                "new_named_foreign": new_named_foreign,
+                                "new_named_foreign": new_non_l4_foreign,
                                 "pre_create_snapshot": sorted(pre_create_snapshot),
                                 "baseline_active_assignments": baseline_active_assignments,
                             },
                         )
                         self._log(
                             f"pre_retry_named_foreign_absorbed:attempt={attempt}"
-                            f":new_foreign={new_named_foreign}:baseline_assignments={baseline_active_assignments}"
+                            f":new_foreign={new_non_l4_foreign}:baseline_assignments={baseline_active_assignments}"
                         )
 
-                    if retry_part.unconfirmed_unnamed or retry_part.own_targets:
+                    if retry_part.unconfirmed_unnamed or retry_part.own_targets or new_blocking_named_foreign:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                        if new_blocking_named_foreign:
+                            self._emit_alert(
+                                code="foreign_session_detected_not_stopped",
+                                message=(
+                                    f"pre_retry_blocking_l4_or_unknown_foreign_untouched"
+                                    f":{new_blocking_named_foreign}"
+                                ),
+                                session_name=session_name,
+                                details={
+                                    "attempt": attempt,
+                                    "blocking_foreign_sessions": new_blocking_named_foreign,
+                                },
+                            )
                         vstop_pr = self._stop_and_verify_own_gone(
                             session_name,
                             own_endpoints=(),
@@ -4122,7 +4170,7 @@ class R33ColabRunner:
                             )
                         state["pending_session"] = None
                         self._save_state(state)
-                        unexpected_all = list(retry_part.own_targets)
+                        unexpected_all = list(retry_part.own_targets) + list(new_blocking_named_foreign)
                         msg = f"d9_l4_retry_blocked_session_present:active={unexpected_all}"
                         self._emit_alert(
                             code="d9_l4_retry_blocked_session_present",
@@ -4139,6 +4187,27 @@ class R33ColabRunner:
                         )
                         raise D9RetryReadbackViolationError(
                             _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                        )
+
+                    # CR r3 Suggestion 1: If a previously tracked foreign CPU VM closed while waiting,
+                    # shrink `pre_create_snapshot` & recompute `baseline_active_assignments` downward
+                    # so a hidden VM on the next attempt cannot hide under the closed CPU VM's quota!
+                    live_retry_keys = {e.identifier for e in retry_live_entries} | {
+                        e.endpoint for e in retry_live_entries if e.endpoint
+                    }
+                    vanished_foreign = [s for s in pre_create_snapshot if s not in live_retry_keys]
+                    if vanished_foreign:
+                        pre_create_snapshot = frozenset(
+                            s for s in pre_create_snapshot if s in live_retry_keys
+                        )
+                        foreign_sessions_present = bool(pre_create_snapshot)
+                        baseline_active_assignments = max(
+                            len(pre_create_snapshot),
+                            baseline_active_assignments - len(vanished_foreign),
+                        )
+                        self._log(
+                            f"pre_retry_vanished_foreign_recomputed:attempt={attempt}"
+                            f":vanished={vanished_foreign}:baseline_assignments={baseline_active_assignments}"
                         )
 
                 attempt_sibling_prior_cu = float(attempt_budget.get("sibling_same_stage_cu") or 0.0)
@@ -4427,19 +4496,29 @@ class R33ColabRunner:
                         own_endpoints=(),
                         pre_create_snapshot=pre_create_snapshot,
                     )
-                    new_named_foreign = [
+                    # CR r3 F3: Only absorb named foreign VMs with known non-L4 hardware (e.g. CPU/T4).
+                    # Another L4 or unknown-hardware named VM blocks retry (NEVER stopped!).
+                    new_non_l4_foreign = [
                         e.identifier
                         for e in live_entries
                         if (not e.is_unnamed_orphan)
                         and e.identifier != session_name
                         and e.identifier not in pre_create_snapshot
+                        and e.is_non_l4_known_hardware
                     ]
-                    if new_named_foreign:
-                        # F3: Named foreign VM (e.g. `mining-cpu`) appeared during 503 attempt -> alert & absorb!
-                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_named_foreign))
+                    new_blocking_named_foreign = [
+                        e.identifier
+                        for e in live_entries
+                        if (not e.is_unnamed_orphan)
+                        and e.identifier != session_name
+                        and e.identifier not in pre_create_snapshot
+                        and not e.is_non_l4_known_hardware
+                    ]
+                    if new_non_l4_foreign:
+                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_non_l4_foreign))
                         foreign_sessions_present = True
                         baseline_active_assignments = max(
-                            baseline_active_assignments + len(new_named_foreign),
+                            baseline_active_assignments + len(new_non_l4_foreign),
                             len(pre_create_snapshot),
                         )
                         if isinstance(state.get("pending_session"), dict):
@@ -4448,11 +4527,11 @@ class R33ColabRunner:
                             self._save_state(state)
                         self._emit_alert(
                             code="foreign_session_detected_not_stopped",
-                            message=f"d9_l4_retry_named_foreign_sessions_absorbed:{new_named_foreign}",
+                            message=f"d9_l4_retry_named_non_l4_foreign_sessions_absorbed:{new_non_l4_foreign}",
                             session_name=session_name,
                             details={
                                 "attempt": attempt,
-                                "new_named_foreign": new_named_foreign,
+                                "new_named_foreign": new_non_l4_foreign,
                                 "pre_create_snapshot": sorted(pre_create_snapshot),
                                 "baseline_active_assignments": baseline_active_assignments,
                             },
@@ -4491,8 +4570,21 @@ class R33ColabRunner:
                             cause=exc,
                         )
 
-                    if rb_part.own_targets:
+                    if rb_part.own_targets or new_blocking_named_foreign:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                        if new_blocking_named_foreign:
+                            self._emit_alert(
+                                code="foreign_session_detected_not_stopped",
+                                message=(
+                                    f"d9_l4_retry_blocking_l4_or_unknown_foreign_untouched"
+                                    f":{new_blocking_named_foreign}"
+                                ),
+                                session_name=session_name,
+                                details={
+                                    "attempt": attempt,
+                                    "blocking_foreign_sessions": new_blocking_named_foreign,
+                                },
+                            )
                         vstop_own = self._stop_and_verify_own_gone(
                             session_name,
                             own_endpoints=(),
@@ -4524,14 +4616,15 @@ class R33ColabRunner:
                             )
                         state["pending_session"] = None
                         self._save_state(state)
-                        msg = f"d9_l4_retry_blocked_session_present:active={list(rb_part.own_targets)}"
+                        unexpected_all = list(rb_part.own_targets) + list(new_blocking_named_foreign)
+                        msg = f"d9_l4_retry_blocked_session_present:active={unexpected_all}"
                         self._emit_alert(
                             code="d9_l4_retry_blocked_session_present",
                             message=msg,
                             session_name=session_name,
                             details={
                                 "attempt": attempt,
-                                "unexpected_sessions": list(rb_part.own_targets),
+                                "unexpected_sessions": unexpected_all,
                                 "active_sessions": live_sessions,
                                 "pre_create_snapshot": sorted(pre_create_snapshot),
                                 "own_targets_stopped": list(vstop_own.own_targets_stopped),

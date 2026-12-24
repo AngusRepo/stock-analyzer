@@ -136,7 +136,7 @@ _L4_UNAVAILABLE_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 _SESSION_NOT_FOUND_RE = re.compile(r"(?i)session\s+['\"]?[^'\"]+['\"]?\s+not\s+found")
 _COLAB_SESSION_LINE_RE = re.compile(
-    r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+Hardware:\s+.*)?$"
+    r"^\[([^\]]+)\]\s+(\S+)(?:\s+\|\s+.*)?$"
 )
 _UNNAMED_ENDPOINT_RE = re.compile(r"^m-s-[A-Za-z0-9_-]+$")
 
@@ -408,13 +408,51 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
     raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
 
 
+_COLAB_SESSION_HARDWARE_RE = re.compile(r"(?i)\|\s*Hardware\s*:\s*([^|\r\n]+)")
+_COLAB_SESSION_VARIANT_RE = re.compile(r"(?i)\|\s*Variant\s*:\s*([^|\r\n]+)")
+
+
+def _normalize_session_hardware(raw_hw: Any, *, raw_variant: Any = None) -> str | None:
+    """Normalize hardware accelerator/type from `colab sessions` (CR r3 F3).
+
+    Returns normalized uppercase string (e.g. `"L4"`, `"T4"`, `"CPU"`) or `None` when unknown.
+    """
+    hw = str(raw_hw or "").strip().upper()
+    variant = str(raw_variant or "").strip().upper()
+    if hw in ("", "NONE", "N/A", "NA", "-", "NULL", "UNKNOWN", "?"):
+        if variant == "CPU":
+            return "CPU"
+        return None
+    if hw == "NONE" and variant == "CPU":
+        return "CPU"
+    return hw
+
+
+def _extract_hardware_from_session_line(line: str) -> str | None:
+    """Extract normalized `Hardware` (or `CPU` when `Variant: CPU` & empty hardware) from a `colab sessions` line."""
+    hw_match = _COLAB_SESSION_HARDWARE_RE.search(line)
+    var_match = _COLAB_SESSION_VARIANT_RE.search(line)
+    raw_hw = hw_match.group(1).strip() if hw_match else None
+    raw_var = var_match.group(1).strip() if var_match else None
+    return _normalize_session_hardware(raw_hw, raw_variant=raw_var)
+
+
 @dataclass(frozen=True)
 class ColabSessionEntry:
-    """Structured session entry parsed from `colab sessions` preserving `[?]` orphan identity (F1)."""
+    """Structured session entry parsed from `colab sessions` preserving `[?]` orphan identity & hardware (F1/CR r3 F3)."""
 
     identifier: str
     is_unnamed_orphan: bool = False
     endpoint: str | None = None
+    hardware: str | None = None
+
+    @property
+    def is_non_l4_known_hardware(self) -> bool:
+        """True ONLY when hardware is explicitly known AND is NOT L4 (e.g. CPU, T4). Unknown or L4 -> False."""
+        hw = _normalize_session_hardware(self.hardware)
+        if hw is None:
+            return False
+        return "L4" not in hw
 
 
 def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
@@ -460,6 +498,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                             identifier=ep if is_orphan else bname,
                             is_unnamed_orphan=is_orphan,
                             endpoint=ep,
+                            hardware=_extract_hardware_from_session_line(s),
                         )
                     )
                 else:
@@ -467,6 +506,10 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
             elif isinstance(item, dict):
                 raw_name = str(item.get("name") or item.get("session_name") or "").strip()
                 raw_ep = str(item.get("endpoint") or item.get("id") or "").strip() or None
+                hw = _normalize_session_hardware(
+                    item.get("hardware") or item.get("accelerator") or item.get("gpu"),
+                    raw_variant=item.get("variant"),
+                )
                 explicit_orphan = bool(item.get("is_unnamed_orphan")) or raw_name == "?"
                 if explicit_orphan or (not raw_name and raw_ep):
                     ident = raw_ep or raw_name
@@ -476,6 +519,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                                 identifier=ident,
                                 is_unnamed_orphan=explicit_orphan,
                                 endpoint=raw_ep,
+                                hardware=hw,
                             )
                         )
                 elif raw_name:
@@ -484,6 +528,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                             identifier=raw_name,
                             is_unnamed_orphan=False,
                             endpoint=raw_ep,
+                            hardware=hw,
                         )
                     )
         return entries
@@ -520,6 +565,7 @@ def parse_colab_sessions_entries(stdout: str) -> list[ColabSessionEntry]:
                         identifier=ident,
                         is_unnamed_orphan=is_orphan,
                         endpoint=endpoint,
+                        hardware=_extract_hardware_from_session_line(line),
                     )
                 )
             continue
@@ -1111,6 +1157,7 @@ class ColabTransport:
                         identifier=ep if is_orphan else bname,
                         is_unnamed_orphan=is_orphan,
                         endpoint=ep,
+                        hardware=_extract_hardware_from_session_line(s),
                     )
                 )
             elif _UNNAMED_ENDPOINT_RE.fullmatch(s):

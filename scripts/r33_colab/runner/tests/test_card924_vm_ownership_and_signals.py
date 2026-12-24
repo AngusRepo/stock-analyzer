@@ -2921,12 +2921,13 @@ class TestCard924CrR2F3NamedForeignCpuVmParallel:
         )
         clock = FakeClock()
         alerts = []
+        cpu_line = "[mining-cpu] m-s-cpu-parallel-1 | Hardware: CPU | Shape: STANDARD | Variant: CPU"
         if appear_phase == "during_sleep_before_attempt_2":
             list_seq = [
-                [],               # preflight
-                [],               # attempt 1 503 readback (clean -> sleeps 30m)
-                ["mining-cpu"],   # pre-retry check before attempt 2: named CPU VM opened alongside!
-                ["mining-cpu"],   # teardown verify: mining-cpu untouched!
+                [],          # preflight
+                [],          # attempt 1 503 readback (clean -> sleeps 30m)
+                [cpu_line],  # pre-retry check before attempt 2: named CPU VM opened alongside!
+                [cpu_line],  # teardown verify: mining-cpu untouched!
             ]
             usage_seq = [
                 ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # preflight
@@ -2936,10 +2937,10 @@ class TestCard924CrR2F3NamedForeignCpuVmParallel:
             ]
         else:
             list_seq = [
-                [],               # preflight
-                ["mining-cpu"],   # attempt 1 503 readback: named CPU VM opened alongside!
-                ["mining-cpu"],   # pre-retry check before attempt 2
-                ["mining-cpu"],   # teardown verify
+                [],          # preflight
+                [cpu_line],  # attempt 1 503 readback: named CPU VM opened alongside!
+                [cpu_line],  # pre-retry check before attempt 2
+                [cpu_line],  # teardown verify
             ]
             usage_seq = [
                 ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # preflight
@@ -3419,3 +3420,457 @@ class TestCard924CrR2SuggestionsS1ToS6:
         with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
             r2.run(auth_grant=_make_grant(cfg, "g-r2-s6-2"), stage_items=stage_items, session_name="sv-r2-s6-2")
         assert t2.new_calls == []
+
+
+
+class TestCard924CrR3FixesF1F2F3AndS1:
+    """CR r3 F1, F2, F3, and Suggestion 1:
+    - F1: `c3_worker` inspects `session_state.json` before writing terminal status so ANY exception
+      that wrote `unconfirmed_vm` (including `D9RetryReadbackViolationError` & `SessionCleanupError`)
+      writes `status='interrupted'` (NEVER `'failed'`), keeping the confirmation card open for `resume`.
+    - F2: Simultaneous `stop_session` + `list_session_entries` + `query_usage` network outage at teardown
+      for 1 or 4 attempts (with recorded own `endpoint` populating `stop_errors[ep]`) recovers cleanly
+      on attempt 2 / 5 and returns `completed`.
+    - F3: `ColabSessionEntry` parses `| Hardware: ... |`; named CPU/T4 foreign VMs continue during L4 wait,
+      while another named L4 OR unknown-hardware foreign VM blocks retry without stopping the foreign VM.
+    - Suggestion 1: When a tracked foreign CPU VM closes during L4 wait, `baseline_active_assignments`
+      drops downward before attempt 2 so a hidden VM cannot hide under the closed CPU VM's quota.
+    """
+
+    @pytest.mark.parametrize("error_kind", ["d9_503_active_assignments_plus_1", "teardown_session_cleanup_error"])
+    def test_r3_f1_any_exception_with_unconfirmed_vm_writes_interrupted_and_allows_resume(
+        self, tmp_path: Path, error_kind: str
+    ) -> None:
+        """CR r3 F1: Worker -> Poller E2E for BOTH `D9RetryReadbackViolationError` (503 + active_assignments+1)
+        AND `SessionCleanupError` (post-run teardown stop failure) -> `status='interrupted'`, card stays open,
+        and after clearing `unconfirmed_vm` (+ `pending_session`), `preflight_errors` passes & `resume` works!"""
+        from scripts.r33_colab import runner as real_c3
+        from scripts.r33_colab.poller.c3_adapter import (
+            C3AdapterConfig,
+            DetachedC3RunnerAdapter,
+            atomic_write_json_0600,
+        )
+        from scripts.r33_colab.poller.c3_worker import execute_job_spec
+        from scripts.r33_colab.poller.poller import compute_request_sha256
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-r3-f1-{error_kind}"
+        )
+        # Ensure staged files are 0600 private as required by `c3_worker._load_stage_items`.
+        req_rel = f"walk_forward/oof_cohorts/{cfg.cohort_id}/oof_request.json"
+        req_doc = None
+        manifest_items = []
+        for it in stage_items:
+            os.chmod(it.local_path, 0o600)
+            if it.rel_path == req_rel:
+                req_doc = json.loads(it.local_path.read_text(encoding="utf-8"))
+            manifest_items.append(
+                {
+                    "rel_path": it.rel_path,
+                    "local_path": str(it.local_path),
+                    "sha256": it.sha256,
+                    "category": it.category,
+                }
+            )
+        assert isinstance(req_doc, dict)
+        req_sha = compute_request_sha256(req_doc)
+        manifest_path = tmp_path / "stage_manifest.json"
+        atomic_write_json_0600(
+            manifest_path,
+            {
+                "cohort_id": cfg.cohort_id,
+                "request_sha256": req_sha,
+                "run_key": cfg.run_key,
+                "items": manifest_items,
+            },
+        )
+        status_path = tmp_path / "worker_status.json"
+        spec_path = tmp_path / "job_spec.json"
+        atomic_write_json_0600(
+            spec_path,
+            {
+                "mode": "run",
+                "session_id": f"sv-r3-f1-{error_kind}",
+                "run_key": cfg.run_key,
+                "cohort_id": cfg.cohort_id,
+                "request_kind": "oof",
+                "request_path": req_rel,
+                "request_sha256": req_sha,
+                "stage": cfg.stage,
+                "producer_source_sha": sha,
+                "lock_sha256": cfg.lock_sha256,
+                "shim_sha256": cfg.shim_sha256,
+                "lock_receipt_path": str(cfg.lock_receipt_path),
+                "repo_root": str(cfg.repo_root),
+                "runs_root": str(cfg.runs_root),
+                "extra_runner_config": {
+                    "shim_source_root": str(cfg.shim_source_root),
+                    "gcs_bucket_name": cfg.gcs_bucket_name,
+                    "stop_max_attempts": 2,
+                    "stop_retry_backoff_s": [0.0, 0.0],
+                },
+                "stage_items_manifest": str(manifest_path),
+                "c3_grant": {
+                    "grant_id": f"g-r3-f1-{error_kind}",
+                    "run_key": cfg.run_key,
+                    "request_sha256": req_sha,
+                    "authorized_by": "AngusRepo",
+                    "authorized_at": "2027-01-03T00:00:00+00:00",
+                },
+                "worker_heartbeat_interval_seconds": 0,
+                "status_path": str(status_path),
+            },
+        )
+        clock = FakeClock()
+
+        if error_kind == "d9_503_active_assignments_plus_1":
+            t_worker = FakeColabTransport(
+                create_session_seq=[L4UnavailableError("HTTP 503 capacity temporarily unavailable")],
+                list_sessions_seq=[[], []],
+                usage_seq=[
+                    ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                    ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),
+                ],
+                default_shim_sha256=cfg.shim_sha256,
+                default_producer_sha=sha,
+                clock=clock,
+            )
+            expected_exc_name = "D9RetryReadbackViolationError"
+        else:
+            from scripts.r33_colab.runner import TransportError
+
+            class _StopAlwaysFailTransport(FakeColabTransport):
+                def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                    self.stop_calls.append((session_name, ignore_not_found))
+                    raise TransportError("teardown_stop_503_persistent")
+
+            t_worker = _StopAlwaysFailTransport(
+                status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+                default_shim_sha256=cfg.shim_sha256,
+                default_producer_sha=sha,
+                clock=clock,
+            )
+            expected_exc_name = "SessionCleanupError"
+
+        rc = execute_job_spec(
+            spec_path,
+            runner_module_loader=lambda: real_c3,
+            transport_factory=lambda _cls, _bin, _sec: t_worker,
+        )
+        assert rc == 1
+        st = json.loads(status_path.read_text(encoding="utf-8"))
+        # F1: BOTH exceptions leave `unconfirmed_vm` in `session_state.json`, so worker MUST write `interrupted`!
+        assert st["status"] == "interrupted"
+        assert st["c3_status"] == "unconfirmed_vm"
+        assert expected_exc_name in st["detail"]
+
+        state_path = cfg.run_dir / "session_state.json"
+        saved_state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved_state["unconfirmed_vm"] is not None
+
+        # Poller handles `interrupted`: keeps card open (NOT failed, NOT closed)!
+        closed_issues: list[int] = []
+
+        class _FakeBoard:
+            def post_issue_comment(self, issue_number: int, body: str) -> None:
+                return
+
+            def mark_issue_done(self, issue_number: int, **kw: Any) -> None:
+                closed_issues.append(issue_number)
+
+        class _FakeDiscord:
+            def send_message(self, content: str) -> None:
+                return
+
+        class _Dummy:
+            def write_json(self, path: str, payload: dict[str, Any]) -> None:
+                return
+
+        store = AuthStateStore(tmp_path / "poller_state.json")
+        rec = PollerRunRecord(
+            run_key=cfg.run_key,
+            cohort_id=cfg.cohort_id,
+            request_kind="oof",
+            request_path=req_rel,
+            request_sha256=req_sha,
+            issue_number=924,
+            issue_url="https://github.com/AngusRepo/stockvision-board/issues/924",
+            status="running",
+            active_session_id=f"sv-r3-f1-{error_kind}",
+        )
+        store.upsert_run(rec)
+        poller = ColabPoller(
+            gcs_store=_Dummy(),  # type: ignore[arg-type]
+            board_client=_FakeBoard(),  # type: ignore[arg-type]
+            discord_notifier=_FakeDiscord(),  # type: ignore[arg-type]
+            runner_client=_Dummy(),  # type: ignore[arg-type]
+            auth_store=store,
+            keychain=_Dummy(),  # type: ignore[arg-type]
+        )
+        report = PollCycleReport()
+        poller._handle_runner_status(
+            rec,
+            None,  # type: ignore[arg-type]
+            RunnerStatus(
+                session_id=f"sv-r3-f1-{error_kind}",
+                status="interrupted",
+                detail=st["detail"],
+            ),
+            report,
+        )
+        updated = store.get_run(cfg.run_key)
+        assert updated is not None
+        assert updated.status == "interrupted"
+        assert cfg.run_key in report.runs_interrupted
+        assert cfg.run_key not in report.runs_failed
+        assert closed_issues == []
+
+        # Before clearing, preflight blocks; after clearing `unconfirmed_vm` (+ `pending_session`),
+        # preflight passes and `updated.status == "interrupted"` accepts `resume`!
+        fake_colab = tmp_path / "colab"
+        fake_colab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_colab.chmod(0o755)
+        adapter = DetachedC3RunnerAdapter(
+            C3AdapterConfig(
+                repo_root=cfg.repo_root,
+                runs_root=cfg.runs_root,
+                lock_receipt_path=cfg.lock_receipt_path,
+                producer_source_sha=sha,
+                colab_bin=str(fake_colab),
+            ),
+            which_fn=lambda cmd: str(fake_colab) if "colab" in cmd else cmd,
+        )
+        assert f"unconfirmed_vm_present:{cfg.run_key}" in adapter.preflight_errors(None)
+
+        saved_state["unconfirmed_vm"] = None
+        saved_state["pending_session"] = None
+        saved_state["active_session"] = None
+        state_path.write_text(json.dumps(saved_state), encoding="utf-8")
+        os.chmod(state_path, 0o600)
+        assert not any(e.startswith("unconfirmed_vm_present:") for e in adapter.preflight_errors(None))
+
+    @pytest.mark.parametrize("outage_attempts", [1, 4])
+    def test_r3_f2_teardown_simultaneous_stop_and_sessions_network_outage_recovers_and_completes(
+        self, tmp_path: Path, outage_attempts: int
+    ) -> None:
+        """CR r3 F2: When `stop_session` AND `list_session_entries` AND `query_usage` ALL fail simultaneously
+        for 1 or 4 attempts at teardown (populating `stop_errors` for BOTH `session_name` and recorded `endpoint`),
+        network recovery on attempt 2 / 5 MUST clear stale errors and return `completed` cleanly!"""
+        from scripts.r33_colab.runner import TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-r3-f2-net-{outage_attempts}"
+        )
+        clock = FakeClock()
+
+        class _NetworkOutageTeardownTransport(FakeColabTransport):
+            def __init__(self, fail_rounds: int, **kw: Any) -> None:
+                super().__init__(**kw)
+                self._fail_rounds = fail_rounds
+                self._in_teardown = False
+                self._teardown_round = 0
+
+            def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
+                res = super().create_session(session_name, gpu_type=gpu_type)
+                res["endpoint"] = "m-s-own-net-ep"
+                return res
+
+            def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                if not self._in_teardown:
+                    self._in_teardown = True
+                if session_name == f"sv-r3-f2-net-{outage_attempts}":
+                    self._teardown_round += 1
+                self.stop_calls.append((session_name, ignore_not_found))
+                if self._teardown_round <= self._fail_rounds:
+                    raise TransportError(f"network_down_stop_round_{self._teardown_round}")
+                # Recovered! Remove own session if still active.
+                if session_name in self.active_sessions:
+                    self.active_sessions.remove(session_name)
+
+            def list_session_entries(self) -> list[ColabSessionEntry]:
+                self.sessions_checks += 1
+                if self._in_teardown and self._teardown_round <= self._fail_rounds:
+                    raise TransportError(f"network_down_sessions_round_{self._teardown_round}")
+                return [
+                    ColabSessionEntry(identifier=s, is_unnamed_orphan=s.startswith("m-s-"), endpoint=s)
+                    for s in self.active_sessions
+                ]
+
+            def query_usage(self) -> ColabUsageSnapshot:
+                if self._in_teardown and self._teardown_round <= self._fail_rounds:
+                    raise TransportError(f"network_down_usage_round_{self._teardown_round}")
+                if self._in_teardown:
+                    return ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=0)
+                return super().query_usage()
+
+        transport = _NetworkOutageTeardownTransport(
+            fail_rounds=outage_attempts,
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        res = runner.run(
+            auth_grant=_make_grant(cfg, f"g-r3-f2-net-{outage_attempts}"),
+            stage_items=stage_items,
+            session_name=f"sv-r3-f2-net-{outage_attempts}",
+        )
+        assert res.status == "completed"
+        assert res.session_stopped is True
+        assert res.sessions_verified_empty is True
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["active_session"] is None
+        assert state.get("unconfirmed_vm") is None
+        assert state["vm_verification_status"] == "confirmed"
+
+    def test_r3_f3_parse_colab_sessions_entries_hardware_extraction(self) -> None:
+        from scripts.r33_colab.runner.transport import parse_colab_sessions_entries
+
+        raw = (
+            "[other-l4] m-s-l4-1 | Hardware: L4 | Shape: STANDARD | Variant: GPU\n"
+            "[mining-cpu] m-s-cpu-1 | Hardware: CPU | Shape: STANDARD | Variant: CPU\n"
+            "[mining-cpu-none] m-s-cpu-2 | Hardware: None | Shape: STANDARD | Variant: CPU\n"
+            "[wei-t4] m-s-t4-1 | Hardware: T4 | Shape: STANDARD | Variant: GPU\n"
+            "[unknown-hw] m-s-unk-1 | Shape: STANDARD\n"
+        )
+        entries = parse_colab_sessions_entries(raw)
+        by_id = {e.identifier: e for e in entries}
+        assert by_id["other-l4"].hardware == "L4"
+        assert by_id["other-l4"].is_non_l4_known_hardware is False
+        assert by_id["mining-cpu"].hardware == "CPU"
+        assert by_id["mining-cpu"].is_non_l4_known_hardware is True
+        assert by_id["mining-cpu-none"].hardware == "CPU"
+        assert by_id["mining-cpu-none"].is_non_l4_known_hardware is True
+        assert by_id["wei-t4"].hardware == "T4"
+        assert by_id["wei-t4"].is_non_l4_known_hardware is True
+        assert by_id["unknown-hw"].hardware is None
+        assert by_id["unknown-hw"].is_non_l4_known_hardware is False
+
+    @pytest.mark.parametrize("appear_phase", ["pre_retry", "after_503"])
+    @pytest.mark.parametrize(
+        "label,session_line,foreign_name",
+        [
+            ("other_l4", "[other-l4] m-s-l4-other | Hardware: L4 | Shape: STANDARD | Variant: GPU", "other-l4"),
+            ("unknown_hw", "[mystery-vm] m-s-unk-1 | Shape: STANDARD", "mystery-vm"),
+        ],
+    )
+    def test_r3_f3_named_foreign_l4_or_unknown_hardware_blocks_retry_without_stopping_foreign(
+        self, tmp_path: Path, appear_phase: str, label: str, session_line: str, foreign_name: str
+    ) -> None:
+        """CR r3 F3: During L4 wait, another named L4 OR unknown-hardware VM MUST block retry
+        (NEVER open a 2nd L4 and NEVER stop the foreign VM)!"""
+        from scripts.r33_colab.runner import D9RetryReadbackViolationError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-r3-f3-{label}-{appear_phase}"
+        )
+        clock = FakeClock()
+        alerts = []
+        if appear_phase == "pre_retry":
+            list_seq = [
+                [],              # preflight
+                [],              # attempt 1 503 readback (clean -> sleeps 30m)
+                [session_line],  # pre-retry before attempt 2: L4 or unknown hw appeared!
+                [session_line],  # vstop check
+            ]
+            usage_seq = [
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),
+            ]
+        else:
+            list_seq = [
+                [],              # preflight
+                [session_line],  # attempt 1 503 readback: L4 or unknown hw appeared!
+                [session_line],  # vstop check
+            ]
+            usage_seq = [
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),
+            ]
+
+        transport = FakeColabTransport(
+            create_session_seq=[
+                L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
+                "ok",
+            ],
+            list_sessions_seq=list_seq,
+            usage_seq=usage_seq,
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        transport.active_sessions = [foreign_name]
+        grant = _make_grant(cfg, f"g-r3-f3-{label}-{appear_phase}")
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            on_alert=alerts.append,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_session_present"):
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-r3-f3-{label}")
+
+        assert len(transport.new_calls) == 1  # NEVER opened a 2nd L4!
+        assert transport.stop_calls == []     # NEVER stopped the foreign VM!
+        assert foreign_name in transport.active_sessions
+        assert grant.consumed is True
+        assert any(a.code == "d9_l4_retry_blocked_session_present" for a in alerts)
+
+    def test_r3_s1_cpu_vm_closes_during_wait_recomputes_baseline_and_catches_hidden_vm_on_attempt_2(
+        self, tmp_path: Path
+    ) -> None:
+        """CR r3 Suggestion 1: `mining-cpu` is open at preflight (`baseline_active_assignments=1`),
+        closes before attempt 2 -> pre-retry shrinks `pre_create_snapshot` & drops `baseline_active_assignments`
+        to `0` -> attempt 2 gets 503 with hidden VM (`sessions=[]`, `active_assignments=1`) -> CAUGHT!"""
+        from scripts.r33_colab.runner import D9RetryReadbackViolationError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r3-s1-cpu-closed"
+        )
+        clock = FakeClock()
+        cpu_line = "[mining-cpu] m-s-cpu-s1 | Hardware: CPU | Shape: STANDARD | Variant: CPU"
+        transport = FakeColabTransport(
+            create_session_seq=[
+                L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
+                L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
+                "ok",
+            ],
+            list_sessions_seq=[
+                [cpu_line],  # preflight: mining-cpu open (`baseline=1`)
+                [cpu_line],  # attempt 1 503 readback: still only mining-cpu (`active=1`, clean -> sleeps 30m)
+                [],          # pre-retry before attempt 2: mining-cpu CLOSED! (`baseline` drops `1 -> 0`!)
+                [],          # attempt 2 503 readback: sessions empty, BUT `active_assignments=1` (hidden VM!)
+            ],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),  # preflight
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),  # attempt 1 503 readback
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),  # attempt 2 503 readback (1 > 0!)
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_cu_charged"):
+            runner.run(
+                auth_grant=_make_grant(cfg, "g-r3-s1-1"),
+                stage_items=stage_items,
+                session_name="sv-r3-s1",
+            )
+        assert len(transport.new_calls) == 2  # Caught after attempt 2; attempt 3 NEVER called!
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["pending_session"] is not None
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None

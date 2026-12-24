@@ -167,6 +167,44 @@ def _build_filtered_runner_config(
     return runner_config_cls(**filtered)
 
 
+def _has_unconfirmed_vm_in_state(runs_root: Path | None, run_key: str) -> bool:
+    """Return True if `<runs_root>/<run_key>/session_state.json` (or any sibling run) has `unconfirmed_vm` (CR r3 F1)."""
+    if runs_root is None:
+        return False
+    root = Path(runs_root)
+    candidates: list[Path] = []
+    if run_key:
+        candidates.append(root / run_key / "session_state.json")
+    if root.is_dir():
+        try:
+            for child in sorted(root.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                p = child / "session_state.json"
+                if p not in candidates:
+                    candidates.append(p)
+        except OSError:
+            pass
+    for state_path in candidates:
+        if not state_path.is_file():
+            continue
+        try:
+            doc = read_verified_private_json(
+                state_path,
+                expected_mode=None,
+                forbid_group_other_write=True,
+                label="worker_unconfirmed_check",
+            )
+        except Exception:
+            try:
+                doc = json.loads(state_path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+        if isinstance(doc, Mapping) and doc.get("unconfirmed_vm"):
+            return True
+    return False
+
+
 def _load_existing_status(status_path: Path | None) -> dict[str, Any]:
     if status_path is None:
         return {}
@@ -204,6 +242,7 @@ def execute_job_spec(
     bucket_names: list[str] = []
     extra_secret_values: list[str] = []
     status_path: Path | None = None
+    runs_root_path: Path | None = None
     session_id = ""
     run_key = ""
     cohort_id = ""
@@ -332,6 +371,8 @@ def execute_job_spec(
         cohort_id = str(spec["cohort_id"])
         request_kind = str(spec["request_kind"])
         status_path = Path(spec["status_path"])
+        if spec.get("runs_root"):
+            runs_root_path = Path(spec["runs_root"])
 
         # Preserve prior alerts and reconnect_attempts across reconnects so poller alert seq
         # stays monotonic and reconnect_attempts cannot regress due to adapter/worker race (S4).
@@ -614,16 +655,31 @@ def execute_job_spec(
             extra_secrets=extra_secret_values,
             bucket_names=bucket_names,
         )
-        logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
-        # If reconnect discovered there is no active session recorded, treat as interrupted (ask Wei to resume).
-        terminal_status = (
-            "interrupted"
-            if "reconnect_no_active_session_recorded" in safe_msg
-            else "failed"
-        )
+        # Card #924 CR r3 F1: Before writing terminal status, inspect `session_state.json` —
+        # if ANY exception (e.g. `D9RetryReadbackViolationError`, `SessionCleanupError`, etc.)
+        # left `unconfirmed_vm` recorded, ALWAYS write `interrupted` (NEVER `failed`) so the
+        # confirmation card stays open and Wei can `resume` after clearing `unconfirmed_vm`!
+        has_unconfirmed = _has_unconfirmed_vm_in_state(runs_root_path, run_key)
+        if has_unconfirmed:
+            logger.warning(
+                "Detached C3 worker paused on unconfirmed_vm after %s (mode=%s): %s",
+                type(exc).__name__,
+                mode,
+                safe_msg,
+            )
+            terminal_status = "interrupted"
+            c3_status_val = "unconfirmed_vm"
+        elif "reconnect_no_active_session_recorded" in safe_msg:
+            logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
+            terminal_status = "interrupted"
+            c3_status_val = "worker_exception"
+        else:
+            logger.error("Detached C3 worker failed (%s): %s", type(exc).__name__, safe_msg)
+            terminal_status = "failed"
+            c3_status_val = "worker_exception"
         _write_terminal(
             status=terminal_status,
-            c3_status="worker_exception",
+            c3_status=c3_status_val,
             detail=f"{type(exc).__name__}:{safe_msg}",
             cu_used=None,
         )

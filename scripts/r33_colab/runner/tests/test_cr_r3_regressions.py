@@ -105,8 +105,18 @@ class TestF1MutualExclusionAndOrphanOwnership:
         )
         entries = parse_colab_sessions_entries(raw)
         assert entries == [
-            ColabSessionEntry(identifier="g5-stage1", is_unnamed_orphan=False, endpoint="m-s-research111"),
-            ColabSessionEntry(identifier="m-s-orphan998877", is_unnamed_orphan=True, endpoint="m-s-orphan998877"),
+            ColabSessionEntry(
+                identifier="g5-stage1",
+                is_unnamed_orphan=False,
+                endpoint="m-s-research111",
+                hardware="L4",
+            ),
+            ColabSessionEntry(
+                identifier="m-s-orphan998877",
+                is_unnamed_orphan=True,
+                endpoint="m-s-orphan998877",
+                hardware="L4",
+            ),
         ]
 
         # Real ColabTransport.list_session_entries() preserves exact flags through _cli().
@@ -117,43 +127,30 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert transport.list_session_entries() == entries
 
     def test_ra_d9_readback_does_not_stop_unrelated_research_session(self, tmp_path: Path) -> None:
-        """CR r2 Repro RA (updated for Wei 12/24 L4+CPU parallel / Card #924 CR r2 F3):
-        D9 round-2 sees named foreign `g5-stage1` -> NEVER stops `g5-stage1`, emits
-        `foreign_session_detected_not_stopped`, absorbs `g5-stage1` into snapshot, and continues retrying."""
+        """CR r2 Repro RA (+ Card #924 CR r3 F3): D9 round-2 sees `g5-stage1` (unknown hardware) ->
+        consumes grant, alerts, raises D9RetryReadbackViolationError, NEVER stops `g5-stage1`."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ra-1")
         clock = FakeClock()
         grant = _make_grant(cfg, "g-ra-1")
         received_alerts = []
 
-        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 sees named foreign `g5-stage1`,
-        # then Round 3 allocates L4 and completes without touching `g5-stage1`!
+        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 sees `g5-stage1` (no Hardware field -> unknown -> block!).
         transport = FakeColabTransport(
             create_session_seq=[
                 L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
                 L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
-                "ok",
             ],
             list_sessions_seq=[
                 [],              # pre-flight
                 [],              # round 1 readback (clean -> sleeps 30m)
-                ["g5-stage1"],   # pre-retry before attempt 2 (named foreign VM absorbed!)
-                ["g5-stage1"],   # round 2 readback
-                ["g5-stage1"],   # pre-retry before attempt 3
-                ["g5-stage1"],   # teardown verify (g5-stage1 still untouched!)
+                ["g5-stage1"],   # pre-retry before attempt 2 (unknown hardware -> block!)
             ],
-            usage_seq=[
-                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0),
-                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0),
-                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=1),
-                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=1),
-            ],
-            status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0)],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
             clock=clock,
         )
-        transport.active_sessions = ["g5-stage1"]
         runner = R33ColabRunner(
             cfg,
             transport,
@@ -162,13 +159,13 @@ class TestF1MutualExclusionAndOrphanOwnership:
             monotonic_fn=clock.monotonic,
             now_fn=clock.now_utc,
         )
-        res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-ra")
+        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_session_present"):
+            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-ra")
 
-        # Critical Wei 12/16 + 12/24 assertion: NEVER stop unrelated named VM `g5-stage1`, and complete L4 run!
-        assert res.status == "completed"
-        assert [s for s, _ in transport.stop_calls] == ["sv-r33-ra"]
-        assert "g5-stage1" in transport.active_sessions
+        # Critical Wei 12/16 + 12/24 assertion: NEVER stop unrelated VM `g5-stage1`, and block unknown-hw/L4!
+        assert transport.stop_calls == []
         assert grant.consumed is True
+        assert any(a.code == "d9_l4_retry_blocked_session_present" for a in received_alerts)
         assert any(a.code == "foreign_session_detected_not_stopped" for a in received_alerts)
 
     def test_rb_completed_run_preserves_result_when_other_session_alive_at_teardown(self, tmp_path: Path) -> None:

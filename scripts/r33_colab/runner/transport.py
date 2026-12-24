@@ -789,6 +789,11 @@ class ColabTransport:
     ) -> tuple[subprocess.CompletedProcess[str] | None, BaseException | None, bool]:
         """Run `colab new` in its own session so SIGTERM/SIGHUP/Ctrl-C never kill it mid-allocation (Card #924).
 
+        F2 signal-race guard: blocks SIGINT/SIGTERM/SIGHUP across `subprocess.Popen(...)` using
+        `signal.pthread_sigmask(SIG_BLOCK)` (POSIX main thread) and unblocks immediately inside `try:`
+        so a signal arriving during `Popen` is delivered inside `try:` and ALWAYS awaits `colab new`
+        instead of escaping before the `try:` block.
+
         Returns `(completed_proc, interrupt_exc, timed_out)`:
         - Normal completion: `(CompletedProcess, None, False)`
         - Normal timeout: `(None, None, True)`
@@ -806,8 +811,28 @@ class ColabTransport:
         }
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, **popen_kwargs)
+
+        can_sigmask = (
+            os.name != "nt"
+            and hasattr(signal, "pthread_sigmask")
+            and threading.current_thread() is threading.main_thread()
+        )
+        sigs_to_block = set(_termination_signals()) if can_sigmask else set()
+        prev_mask: set[int] | None = None
+        proc: subprocess.Popen[str] | None = None
         try:
+            if sigs_to_block:
+                prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs_to_block)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        finally:
+            if proc is None and prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+
+        assert proc is not None
+        try:
+            if prev_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+                prev_mask = None
             stdout, stderr = proc.communicate(timeout=timeout)
             return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr), None, False
         except subprocess.TimeoutExpired:
@@ -815,6 +840,9 @@ class ColabTransport:
             return None, None, True
         except BaseException as interrupt_exc:
             with shield_termination_signals():
+                if prev_mask is not None:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+                    prev_mask = None
                 remaining = (
                     max(0.0, deadline - self.monotonic_fn())
                     if deadline is not None
@@ -936,19 +964,28 @@ class ColabTransport:
                             endpoint=endpoint,
                             colab_new_succeeded=succeeded_intr,
                         )
+                        raw_intr_out = (
+                            f"{(proc_res.stderr or '')}\n{(proc_res.stdout or '')}".strip()
+                            if proc_res is not None
+                            else ""
+                        )
+                        backend_timed_out = bool(
+                            raw_intr_out
+                            and re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_intr_out)
+                        )
                         sig_detail = self.redact(f"{type(interrupt_exc).__name__}:{interrupt_exc}")
                         raise SessionCreationInterruptedError(
                             self.redact(
                                 f"colab_new_interrupted:{clean_name}:signal={sig_detail}"
                                 f":completed={proc_res is not None}:rc={proc_res.returncode if proc_res is not None else None}"
-                                f":timed_out={was_timeout}:stopped={stopped}:stop_error={stop_err}"
+                                f":timed_out={was_timeout or backend_timed_out}:stopped={stopped}:stop_error={stop_err}"
                             ),
                             session_name=clean_name,
                             endpoint=endpoint,
                             signal_detail=sig_detail,
                             colab_new_completed=(proc_res is not None),
                             colab_new_returncode=(proc_res.returncode if proc_res is not None else None),
-                            colab_new_timed_out=was_timeout,
+                            colab_new_timed_out=(was_timeout or backend_timed_out),
                             own_targets_stopped=stopped,
                             stop_error=stop_err,
                         ) from interrupt_exc

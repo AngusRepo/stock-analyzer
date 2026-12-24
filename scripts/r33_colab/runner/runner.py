@@ -256,6 +256,12 @@ DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
 DEFAULT_KEEPALIVE_TIMEOUT_S = 30
 KEEPALIVE_SCRIPT_FILENAME = "keepalive.py"
 
+# Card #924 CR r1 (F2/F3): unified verified stop retries & uncertain-create settle window.
+DEFAULT_STOP_MAX_ATTEMPTS = 3
+DEFAULT_STOP_RETRY_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 4.0)
+DEFAULT_CREATE_UNCERTAIN_SETTLE_POLLS = 6
+DEFAULT_CREATE_UNCERTAIN_SETTLE_INTERVAL_S = 10.0
+
 # Detached C1 pinned venv setup defaults (`board#818`): prevent Jupyter WebSocket
 # transient disconnect / colab-cli 1200s hang during silent `uv` installs.
 DEFAULT_VENV_SETUP_LAUNCH_TIMEOUT_S = 120
@@ -332,6 +338,24 @@ class SessionOwnershipPartition:
     own_targets: tuple[str, ...]
     unconfirmed_unnamed: tuple[str, ...]
     foreign_sessions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class VerifiedStopResult:
+    """Unified stop-and-verify outcome shared across crash recovery, pre-retry, and teardown (Card #924 F3)."""
+
+    verified: bool
+    own_targets_stopped: tuple[str, ...]
+    own_still_alive: tuple[str, ...]
+    foreign_sessions: tuple[str, ...]
+    unconfirmed_unnamed: tuple[str, ...]
+    usage: ColabUsageSnapshot | None
+    active_assignments: int | None
+    sessions_ok: bool
+    usage_ok: bool
+    stop_errors: dict[str, str]
+    failure_reason: str | None
+    attempts: int
 
 
 class StagingVerificationError(RunnerError):
@@ -557,6 +581,10 @@ class RunnerConfig:
     venv_setup_timeout_s: float = float(DEFAULT_VENV_SETUP_TIMEOUT_S)
     venv_setup_keepalive_interval_s: float = float(DEFAULT_VENV_SETUP_KEEPALIVE_INTERVAL_S)
     sibling_runs_roots: tuple[Path, ...] = ()
+    stop_max_attempts: int = DEFAULT_STOP_MAX_ATTEMPTS
+    stop_retry_backoff_s: tuple[float, ...] = DEFAULT_STOP_RETRY_BACKOFF_S
+    create_uncertain_settle_polls: int = DEFAULT_CREATE_UNCERTAIN_SETTLE_POLLS
+    create_uncertain_settle_interval_s: float = float(DEFAULT_CREATE_UNCERTAIN_SETTLE_INTERVAL_S)
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -2540,6 +2568,7 @@ class R33ColabRunner:
         *,
         own_endpoints: Collection[str] = (),
         pre_create_snapshot: Collection[str] = (),
+        own_vm_identified: bool = False,
     ) -> SessionOwnershipPartition:
         """Partition live sessions under strict Card #924 ownership (replaces post-snapshot `[?]` auto-stop).
 
@@ -2547,9 +2576,13 @@ class R33ColabRunner:
         1. Named live session whose exact name equals `session_name`.
         2. Live session whose endpoint equals an endpoint recorded for this boot in `own_endpoints`.
 
-        Unnamed `[?]` VMs not in `own_endpoints` and not in `pre_create_snapshot` enter
-        `unconfirmed_unnamed`: they MUST NEVER be stopped (nor auto-timeout-stopped); the runner
-        records them as `unconfirmed` in state and ledger, emits an alert, halts retries, and exits non-zero.
+        Unnamed `[?]` VMs not in `own_endpoints`:
+        - If `own_vm_identified=True` (boot succeeded with a recorded `endpoint` in `own_endpoints`),
+          any OTHER unnamed `[?]` VM cannot be ours (e.g., Wei opened Colab in a browser mid-run);
+          it enters `foreign_sessions` (left untouched, alerted, never fails a completed run — F4).
+        - If `own_vm_identified=False` (endpoint not recorded or `colab new` outcome uncertain) and
+          the `[?]` was NOT in `pre_create_snapshot`, it enters `unconfirmed_unnamed`: NEVER stopped,
+          recorded as `unconfirmed` in state and ledger, alerted, halts retries, and exits non-zero.
         All other named sessions and pre-existing `[?]` sessions in `pre_create_snapshot` enter
         `foreign_sessions` and are NEVER stopped.
         """
@@ -2581,7 +2614,7 @@ class R33ColabRunner:
             if entry.is_unnamed_orphan:
                 ep_key = ep or ident
                 in_pre_snap = (ep_key in pre_snap) or (ident in pre_snap)
-                if in_pre_snap:
+                if in_pre_snap or (own_vm_identified and bool(own_eps)):
                     if ep_key not in seen_foreign:
                         seen_foreign.add(ep_key)
                         foreign_sessions.append(ep_key)
@@ -2724,16 +2757,64 @@ class R33ColabRunner:
 
     def _check_and_block_if_unconfirmed_state(
         self,
-        state: Mapping[str, Any],
+        state: dict[str, Any],
         *,
         session_name: str,
         path: str,
     ) -> None:
-        """Refuse to retry/create any VM when `session_state.json` has an unresolved `unconfirmed` state (Card #924)."""
+        """Refuse to retry/create any VM when this run OR another run in `runs_root` has unresolved `unconfirmed_vm` (S1/S2).
+
+        S1: `unconfirmed_vm` is the single blocking flag — clearing `unconfirmed_vm` (setting it to
+        `null` or removing it from `session_state.json`) immediately unblocks and resets
+        `vm_verification_status` back to `"confirmed"`.
+        S2: Also scans `<runs_root>/*/session_state.json` so switching `run_key` cannot bypass an
+        unresolved `unconfirmed_vm` left by an earlier run on the same machine.
+        """
         raw_unconfirmed = state.get("unconfirmed_vm")
-        status_flag = str(state.get("vm_verification_status") or "").strip().lower()
-        if not raw_unconfirmed and status_flag != "unconfirmed":
-            return
+        if not raw_unconfirmed:
+            if str(state.get("vm_verification_status") or "").strip().lower() == "unconfirmed":
+                state["vm_verification_status"] = "confirmed"
+                self._save_state(state)
+        else:
+            self._raise_blocked_by_unconfirmed(
+                raw_unconfirmed=raw_unconfirmed,
+                blocking_run_key=self.config.run_key,
+                session_name=session_name,
+                path=path,
+            )
+
+        # S2: Scan other run directories under the same `runs_root` for unresolved `unconfirmed_vm`.
+        runs_root = Path(self.config.runs_root)
+        if runs_root.is_dir():
+            for child in sorted(runs_root.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name == self.config.run_key:
+                    continue
+                other_state_path = child / "session_state.json"
+                if not other_state_path.is_file():
+                    continue
+                try:
+                    other_doc = json.loads(other_state_path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(other_doc, Mapping) and other_doc.get("unconfirmed_vm"):
+                    other_key = str(other_doc.get("run_key") or child.name).strip() or child.name
+                    self._raise_blocked_by_unconfirmed(
+                        raw_unconfirmed=other_doc["unconfirmed_vm"],
+                        blocking_run_key=other_key,
+                        session_name=session_name,
+                        path=path,
+                    )
+
+    def _raise_blocked_by_unconfirmed(
+        self,
+        *,
+        raw_unconfirmed: Any,
+        blocking_run_key: str,
+        session_name: str,
+        path: str,
+    ) -> NoReturn:
         ep_list: list[str] = []
         prior_reason = "prior_unconfirmed_vm_state"
         prior_path = "unknown"
@@ -2744,8 +2825,9 @@ class R33ColabRunner:
             prior_reason = str(raw_unconfirmed.get("reason") or prior_reason)
             prior_path = str(raw_unconfirmed.get("path") or prior_path)
         msg = _redact_secrets(
-            f"unconfirmed_vm_blocks_retry(未確認):path={path}:prior_path={prior_path}"
-            f":endpoints={ep_list}:reason={prior_reason}; refusing to start/retry VM until human confirms",
+            f"unconfirmed_vm_blocks_retry(未確認):path={path}:blocking_run_key={blocking_run_key}"
+            f":prior_path={prior_path}:endpoints={ep_list}:reason={prior_reason}; "
+            "refusing to start/retry VM until human confirms (`colab sessions` and clear `unconfirmed_vm`)",
             extra_secrets=self._extra_secrets,
         )
         append_ledger_event(
@@ -2754,6 +2836,7 @@ class R33ColabRunner:
             {
                 "verification_status": "unconfirmed",
                 "label_zh": "未確認",
+                "blocking_run_key": blocking_run_key,
                 "unconfirmed_endpoints": ep_list,
                 "path": str(path),
                 "prior_path": prior_path,
@@ -2769,6 +2852,7 @@ class R33ColabRunner:
             details={
                 "verification_status": "unconfirmed",
                 "label_zh": "未確認",
+                "blocking_run_key": blocking_run_key,
                 "unconfirmed_endpoints": ep_list,
                 "path": str(path),
                 "prior_path": prior_path,
@@ -2783,6 +2867,413 @@ class R33ColabRunner:
             path=str(path),
             reason=prior_reason,
             session_name=session_name,
+        )
+
+    def _stop_and_verify_own_gone(
+        self,
+        session_name: str,
+        *,
+        own_endpoints: Collection[str] = (),
+        pre_create_snapshot: Collection[str] = (),
+        own_vm_identified: bool = False,
+        ignore_not_found: bool = False,
+        issue_initial_name_stop: bool = True,
+        require_usage_verification: bool = True,
+        initial_stop_error: str | None = None,
+        initial_stopped_targets: Sequence[str] = (),
+    ) -> VerifiedStopResult:
+        """Unified signal-shielded stop & verification helper shared by ALL 3 paths (Card #924 F3).
+
+        Never treats `colab sessions` errors/timeouts, unresolved `colab stop` failures, or
+        (when `require_usage_verification=True`) unreadable `colab usage` / unaccounted
+        `Active assignments` as "stopped". Retries `colab stop` up to `config.stop_max_attempts`
+        with backoff before failing closed.
+        """
+        max_attempts = max(1, int(self.config.stop_max_attempts))
+        backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
+        own_name = str(session_name or "").strip()
+        own_eps = tuple(dict.fromkeys(str(ep).strip() for ep in own_endpoints if ep and str(ep).strip()))
+
+        stopped_targets: list[str] = list(
+            dict.fromkeys(str(t).strip() for t in initial_stopped_targets if str(t or "").strip())
+        )
+        stop_errors: dict[str, str] = {}
+        if initial_stop_error and own_name:
+            stop_errors[own_name] = str(initial_stop_error)
+
+        last_own_alive: tuple[str, ...] = ()
+        last_foreign: tuple[str, ...] = ()
+        last_unconfirmed: tuple[str, ...] = ()
+        last_usage: ColabUsageSnapshot | None = None
+        last_active_assignments: int | None = None
+        last_sessions_ok = False
+        last_usage_ok = False
+        last_sessions_err: str | None = None
+        last_usage_err: str | None = None
+
+        def _try_stop(target: str, *, allow_not_found: bool) -> bool:
+            try:
+                self.transport.stop_session(target, ignore_not_found=allow_not_found)
+                if target not in stopped_targets:
+                    stopped_targets.append(target)
+                stop_errors.pop(target, None)
+                return True
+            except Exception as exc:
+                stop_errors[target] = _redact_secrets(
+                    f"{type(exc).__name__}:{exc}", extra_secrets=self._extra_secrets
+                )
+                self._log(f"verified_stop_failed:{target}:{stop_errors[target]}")
+                return False
+
+        with shield_termination_signals():
+            for attempt in range(1, max_attempts + 1):
+                stopped_this_attempt: set[str] = set()
+                if own_name and (
+                    (attempt == 1 and issue_initial_name_stop)
+                    or (own_name in stop_errors)
+                    or (own_name in last_own_alive)
+                ):
+                    stopped_this_attempt.add(own_name)
+                    _try_stop(own_name, allow_not_found=ignore_not_found)
+
+                # Inspect `colab sessions`.
+                sessions_ok = False
+                live_entries: list[ColabSessionEntry] = []
+                try:
+                    live_entries = self.transport.list_session_entries()
+                    sessions_ok = True
+                    last_sessions_err = None
+                except Exception as s_exc:
+                    last_sessions_err = _redact_secrets(
+                        f"list_sessions_failed:{type(s_exc).__name__}:{s_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    self._log(f"verified_stop_list_sessions_failed:attempt={attempt}:{last_sessions_err}")
+
+                if sessions_ok:
+                    part = self._partition_session_ownership(
+                        own_name,
+                        live_entries,
+                        own_endpoints=own_eps,
+                        pre_create_snapshot=pre_create_snapshot,
+                        own_vm_identified=own_vm_identified,
+                    )
+                    # Stop any remaining own targets (exact name or recorded own endpoint) not yet
+                    # attempted in this retry round (avoids back-to-back duplicate stops without backoff).
+                    pending_targets = [t for t in part.own_targets if t not in stopped_this_attempt]
+                    if pending_targets:
+                        for target in pending_targets:
+                            stopped_this_attempt.add(target)
+                            _try_stop(
+                                target,
+                                allow_not_found=(ignore_not_found or target != own_name),
+                            )
+                        try:
+                            live_entries = self.transport.list_session_entries()
+                            sessions_ok = True
+                            last_sessions_err = None
+                            part = self._partition_session_ownership(
+                                own_name,
+                                live_entries,
+                                own_endpoints=own_eps,
+                                pre_create_snapshot=pre_create_snapshot,
+                                own_vm_identified=own_vm_identified,
+                            )
+                        except Exception as s_exc2:
+                            sessions_ok = False
+                            last_sessions_err = _redact_secrets(
+                                f"list_sessions_reverify_failed:{type(s_exc2).__name__}:{s_exc2}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                    if sessions_ok:
+                        last_own_alive = part.own_targets
+                        last_foreign = part.foreign_sessions
+                        last_unconfirmed = part.unconfirmed_unnamed
+                else:
+                    # Even when `sessions` is unreadable, still best-effort stop explicitly known own endpoints.
+                    for ep in own_eps:
+                        if ep not in stopped_this_attempt:
+                            stopped_this_attempt.add(ep)
+                            _try_stop(ep, allow_not_found=True)
+
+                last_sessions_ok = sessions_ok
+
+                # Inspect `colab usage` (`Active assignments`).
+                usage_ok = False
+                usage_snap: ColabUsageSnapshot | None = None
+                aa_val: int | None = None
+                try:
+                    usage_snap = self.transport.query_usage()
+                    last_usage = usage_snap
+                    aa_val = usage_snap.active_assignments
+                    if aa_val is not None:
+                        usage_ok = True
+                        last_usage_err = None
+                    else:
+                        last_usage_err = "usage_active_assignments_missing"
+                except Exception as u_exc:
+                    last_usage_err = _redact_secrets(
+                        f"query_usage_failed:{type(u_exc).__name__}:{u_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    self._log(f"verified_stop_query_usage_failed:attempt={attempt}:{last_usage_err}")
+
+                last_usage_ok = usage_ok
+                last_active_assignments = aa_val
+
+                # When `require_usage_verification=True` (e.g. crash recovery / create-interrupted),
+                # if `sessions` returned empty (e.g. expired CLI auth / cache miss) while `usage`
+                # reports unaccounted `Active assignments`, proactively attempt name/endpoint stop!
+                accounted_other = len(last_foreign) + len(last_unconfirmed)
+                usage_mismatch = (
+                    sessions_ok
+                    and usage_ok
+                    and aa_val is not None
+                    and int(aa_val) > accounted_other
+                )
+                if require_usage_verification and usage_mismatch and not last_own_alive:
+                    proactive_targets = [
+                        t for t in (own_name, *own_eps) if t and t not in stopped_this_attempt
+                    ]
+                    for target in proactive_targets:
+                        stopped_this_attempt.add(target)
+                        _try_stop(target, allow_not_found=True)
+                    if proactive_targets:
+                        try:
+                            live_entries_re = self.transport.list_session_entries()
+                            part_re = self._partition_session_ownership(
+                                own_name,
+                                live_entries_re,
+                                own_endpoints=own_eps,
+                                pre_create_snapshot=pre_create_snapshot,
+                                own_vm_identified=own_vm_identified,
+                            )
+                            last_own_alive = part_re.own_targets
+                            last_foreign = part_re.foreign_sessions
+                            last_unconfirmed = part_re.unconfirmed_unnamed
+                            accounted_other = len(last_foreign) + len(last_unconfirmed)
+                        except Exception as s_re_exc:
+                            last_sessions_ok = False
+                            sessions_ok = False
+                            last_sessions_err = _redact_secrets(
+                                f"list_sessions_after_mismatch_failed:{type(s_re_exc).__name__}:{s_re_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                        try:
+                            usage_re = self.transport.query_usage()
+                            last_usage = usage_re
+                            aa_val = usage_re.active_assignments
+                            last_active_assignments = aa_val
+                            usage_ok = aa_val is not None
+                            last_usage_ok = usage_ok
+                            if not usage_ok:
+                                last_usage_err = "usage_active_assignments_missing"
+                        except Exception as u_re_exc:
+                            usage_ok = False
+                            last_usage_ok = False
+                            last_usage_err = _redact_secrets(
+                                f"query_usage_after_mismatch_failed:{type(u_re_exc).__name__}:{u_re_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                        usage_mismatch = (
+                            sessions_ok
+                            and usage_ok
+                            and aa_val is not None
+                            and int(aa_val) > accounted_other
+                        )
+
+                usage_verified = (
+                    (not require_usage_verification)
+                    or (usage_ok and (not usage_mismatch))
+                )
+                if sessions_ok and (not last_own_alive) and (not stop_errors) and usage_verified:
+                    return VerifiedStopResult(
+                        verified=True,
+                        own_targets_stopped=tuple(stopped_targets),
+                        own_still_alive=(),
+                        foreign_sessions=last_foreign,
+                        unconfirmed_unnamed=last_unconfirmed,
+                        usage=last_usage,
+                        active_assignments=last_active_assignments,
+                        sessions_ok=True,
+                        usage_ok=usage_ok,
+                        stop_errors={},
+                        failure_reason=None,
+                        attempts=attempt,
+                    )
+
+                if attempt < max_attempts:
+                    delay = float(backoff_sched[min(attempt - 1, len(backoff_sched) - 1)])
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+
+        reasons: list[str] = []
+        if not last_sessions_ok:
+            reasons.append(last_sessions_err or "sessions_unreadable")
+        if last_own_alive:
+            reasons.append(f"own_still_alive={list(last_own_alive)}")
+        if stop_errors:
+            reasons.append(f"stop_errors={stop_errors}")
+        if require_usage_verification:
+            if not last_usage_ok:
+                reasons.append(last_usage_err or "usage_unreadable")
+            elif last_active_assignments is not None and int(last_active_assignments) > (
+                len(last_foreign) + len(last_unconfirmed)
+            ):
+                reasons.append(
+                    f"active_assignments_mismatch:active={last_active_assignments}"
+                    f":accounted={len(last_foreign) + len(last_unconfirmed)}"
+                )
+        failure_reason = ";".join(reasons) or "stop_verification_failed"
+        return VerifiedStopResult(
+            verified=False,
+            own_targets_stopped=tuple(stopped_targets),
+            own_still_alive=last_own_alive,
+            foreign_sessions=last_foreign,
+            unconfirmed_unnamed=last_unconfirmed,
+            usage=last_usage,
+            active_assignments=last_active_assignments,
+            sessions_ok=last_sessions_ok,
+            usage_ok=last_usage_ok,
+            stop_errors=dict(stop_errors),
+            failure_reason=failure_reason,
+            attempts=max_attempts,
+        )
+
+    def _settle_uncertain_create_session(
+        self,
+        *,
+        session_name: str,
+        own_endpoints: Collection[str],
+        pre_create_snapshot: frozenset[str] | set[str],
+        already_stopped: Sequence[str] = (),
+        initial_stop_error: str | None = None,
+    ) -> tuple[bool, VerifiedStopResult]:
+        """F2 settle-poll window when `colab new` has no definitive result (timeout, interrupt, rc!=0).
+
+        Polls BOTH `colab sessions` AND `colab usage` (`Active assignments`) up to
+        `create_uncertain_settle_polls` × `create_uncertain_settle_interval_s` (default 60s):
+        - If our own VM (`session_name` or `own_endpoints`) appears -> stops it via
+          `_stop_and_verify_own_gone(..., require_usage_verification=True)`. Returns `(True, stop_res)`
+          ONLY when our own VM was positively identified AND verified stopped with 0 unconfirmed `[?]`.
+        - If an unconfirmed `[?]` appears -> NEVER stops it; stops polling and returns `(False, res)`
+          with `unconfirmed_unnamed` populated so caller keeps `pending_session` & marks `unconfirmed`.
+        - If nothing appears after the full settle window (or sessions/usage unreadable / `active_assignments`
+          mismatched) -> returns `(False, res)` so caller NEVER marks `confirmed` and KEEPS `pending_session`!
+        """
+        polls = max(0, int(self.config.create_uncertain_settle_polls))
+        interval_s = max(0.0, float(self.config.create_uncertain_settle_interval_s))
+        own_eps = tuple(dict.fromkeys(str(ep).strip() for ep in own_endpoints if ep and str(ep).strip()))
+
+        last_foreign: tuple[str, ...] = ()
+        last_unconfirmed: tuple[str, ...] = ()
+        last_usage: ColabUsageSnapshot | None = None
+        last_aa: int | None = None
+        last_sessions_ok = False
+        last_usage_ok = False
+        last_err: str | None = initial_stop_error
+
+        with shield_termination_signals():
+            for poll_idx in range(polls + 1):
+                if poll_idx > 0 and interval_s > 0.0:
+                    self.sleep_fn(interval_s)
+
+                sessions_ok = False
+                entries: list[ColabSessionEntry] = []
+                try:
+                    entries = self.transport.list_session_entries()
+                    sessions_ok = True
+                except Exception as s_exc:
+                    last_err = _redact_secrets(
+                        f"settle_list_sessions_failed:{type(s_exc).__name__}:{s_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                last_sessions_ok = sessions_ok
+
+                usage_ok = False
+                usage_snap: ColabUsageSnapshot | None = None
+                aa_val: int | None = None
+                try:
+                    usage_snap = self.transport.query_usage()
+                    last_usage = usage_snap
+                    aa_val = usage_snap.active_assignments
+                    usage_ok = aa_val is not None
+                    if not usage_ok:
+                        last_err = "settle_usage_active_assignments_missing"
+                except Exception as u_exc:
+                    last_err = _redact_secrets(
+                        f"settle_query_usage_failed:{type(u_exc).__name__}:{u_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                last_usage_ok = usage_ok
+                last_aa = aa_val
+
+                if sessions_ok:
+                    part = self._partition_session_ownership(
+                        session_name,
+                        entries,
+                        own_endpoints=own_eps,
+                        pre_create_snapshot=pre_create_snapshot,
+                        own_vm_identified=False,
+                    )
+                    last_foreign = part.foreign_sessions
+                    last_unconfirmed = part.unconfirmed_unnamed
+
+                    if part.own_targets:
+                        # Positively identified our own late-arriving VM -> stop & verify gone!
+                        stop_res = self._stop_and_verify_own_gone(
+                            session_name,
+                            own_endpoints=own_eps,
+                            pre_create_snapshot=pre_create_snapshot,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
+                            initial_stop_error=initial_stop_error,
+                            initial_stopped_targets=already_stopped,
+                        )
+                        confirmed = stop_res.verified and (not stop_res.unconfirmed_unnamed)
+                        return confirmed, stop_res
+
+                    if part.unconfirmed_unnamed:
+                        # Ambiguous unnamed `[?]` materialized -> NEVER stop it; fail closed immediately!
+                        return False, VerifiedStopResult(
+                            verified=False,
+                            own_targets_stopped=tuple(already_stopped),
+                            own_still_alive=(),
+                            foreign_sessions=part.foreign_sessions,
+                            unconfirmed_unnamed=part.unconfirmed_unnamed,
+                            usage=last_usage,
+                            active_assignments=last_aa,
+                            sessions_ok=True,
+                            usage_ok=usage_ok,
+                            stop_errors=({session_name: initial_stop_error} if initial_stop_error else {}),
+                            failure_reason=f"uncertain_create_unconfirmed_unnamed={list(part.unconfirmed_unnamed)}",
+                            attempts=poll_idx + 1,
+                        )
+
+                    accounted = len(part.foreign_sessions)
+                    if usage_ok and aa_val is not None and int(aa_val) > accounted:
+                        last_err = f"settle_active_assignments_mismatch:active={aa_val}:accounted={accounted}"
+
+        # Exhausted full settle window without positively identifying & stopping our own VM.
+        # Per F2: NEVER mark `confirmed`, KEEP `pending_session`, mark `unconfirmed`!
+        reason = last_err or (
+            f"create_session_uncertain_outcome_after_settle_window:polls={polls}:interval_s={interval_s}"
+        )
+        return False, VerifiedStopResult(
+            verified=False,
+            own_targets_stopped=tuple(already_stopped),
+            own_still_alive=(),
+            foreign_sessions=last_foreign,
+            unconfirmed_unnamed=last_unconfirmed,
+            usage=last_usage,
+            active_assignments=last_aa,
+            sessions_ok=last_sessions_ok,
+            usage_ok=last_usage_ok,
+            stop_errors=({session_name: initial_stop_error} if initial_stop_error else {}),
+            failure_reason=reason,
+            attempts=polls + 1,
         )
 
     @staticmethod
@@ -2929,13 +3420,14 @@ class R33ColabRunner:
     ) -> None:
         """Recover unclosed `active_session` and `pending_session` after Mac crash under strict Card #924 ownership.
 
-        Applies the unified Card #924 ownership rule (Path 1 — crash recovery):
-        - First refuses to start/retry if `session_state.json` already has an unresolved `unconfirmed` VM state.
+        Applies the unified Card #924 F3/F4 rule (Path 1 — crash recovery):
+        - First refuses to start/retry if this run or any sibling run in `runs_root` has `unconfirmed_vm`.
+        - Uses `_stop_and_verify_own_gone(..., require_usage_verification=True)` so `colab sessions`
+          error/timeout, empty sessions with mismatched/unreadable `Active assignments`, or `colab stop`
+          failure NEVER clear `active_session`/`pending_session` — instead keeps the marker, books CU,
+          marks `unconfirmed`, and refuses to open a second VM!
         - Stops ONLY live VMs matching the stale session's exact `session_name` or recorded `own_endpoints`.
         - NEVER stops foreign named VMs or unowned `[?]` VMs.
-        - If an unnamed `[?]` VM not in `pre_sessions_snapshot` and not in `own_endpoints` is present,
-          reconciles CU, clears the stale marker, marks `unconfirmed` in state & ledger with endpoints,
-          emits alert, and raises `UnconfirmedVmError` so human verification happens before any new VM.
         """
         self._check_and_block_if_unconfirmed_state(
             state,
@@ -2951,40 +3443,24 @@ class R33ColabRunner:
             old_name = str(active["session_name"])
             old_endpoints = self._extract_own_endpoints(active)
             old_pre_snap = frozenset(str(x) for x in (active.get("pre_sessions_snapshot") or []) if str(x))
-            own_targets: list[str] = []
-            foreign_sessions: list[str] = []
-            unconfirmed_unnamed: list[str] = []
-            stopped_targets: list[str] = []
-            try:
-                live_entries = self.transport.list_session_entries()
-                part = self._partition_session_ownership(
-                    old_name,
-                    live_entries,
-                    own_endpoints=old_endpoints,
-                    pre_create_snapshot=old_pre_snap,
-                )
-                own_targets = list(part.own_targets)
-                foreign_sessions = list(part.foreign_sessions)
-                unconfirmed_unnamed = list(part.unconfirmed_unnamed)
-            except Exception as exc:
-                self._log(f"run_start_stale_active_list_failed:{old_name}:{type(exc).__name__}:{exc}")
-
+            stop_res = self._stop_and_verify_own_gone(
+                old_name,
+                own_endpoints=old_endpoints,
+                pre_create_snapshot=old_pre_snap,
+                own_vm_identified=bool(old_endpoints),
+                ignore_not_found=True,
+                issue_initial_name_stop=False,
+                require_usage_verification=True,
+            )
             with shield_termination_signals():
-                for target in own_targets:
-                    # Strictly stop ONLY THIS run's own stale active session (exact name or recorded endpoint).
-                    try:
-                        self.transport.stop_session(target, ignore_not_found=True)
-                        stopped_targets.append(target)
-                    except Exception as stop_exc:
-                        self._log(f"run_start_stale_active_stop_failed:{target}:{stop_exc}")
-                if foreign_sessions:
+                if stop_res.foreign_sessions:
                     self._emit_alert(
                         code="foreign_session_detected_not_stopped",
-                        message=f"active_recovery_foreign_sessions_untouched:{foreign_sessions}",
+                        message=f"active_recovery_foreign_sessions_untouched:{list(stop_res.foreign_sessions)}",
                         session_name=old_name,
                         details={
-                            "foreign_sessions": foreign_sessions,
-                            "own_targets_stopped": stopped_targets,
+                            "foreign_sessions": list(stop_res.foreign_sessions),
+                            "own_targets_stopped": list(stop_res.own_targets_stopped),
                         },
                     )
                 chk = self._reconcile_unclosed_session_cu(
@@ -2993,32 +3469,42 @@ class R33ColabRunner:
                     stage_cu_cap=stage_cu_cap,
                     reason="run_start_unclosed_active_session",
                 )
-                state["active_session"] = None
+                if stop_res.verified:
+                    state["active_session"] = None
                 self._save_state(state)
-            stopped_stale = bool(stopped_targets)
+
+            stopped_stale = bool(stop_res.own_targets_stopped)
             self._emit_alert(
                 code="unclosed_active_session_recovered",
                 message=(
-                    f"reconciled_unclosed_active_session:{old_name}:stopped_stale={stopped_stale}"
-                    f":stopped={stopped_targets}:booked_cu={chk.total_effective_cu}"
+                    f"reconciled_unclosed_active_session:{old_name}:verified={stop_res.verified}"
+                    f":stopped_stale={stopped_stale}:stopped={list(stop_res.own_targets_stopped)}"
+                    f":booked_cu={chk.total_effective_cu}"
                 ),
                 session_name=old_name,
                 details={
+                    "verified": stop_res.verified,
                     "stopped_stale": stopped_stale,
-                    "stopped_targets": stopped_targets,
-                    "foreign_sessions_untouched": foreign_sessions,
+                    "stopped_targets": list(stop_res.own_targets_stopped),
+                    "foreign_sessions_untouched": list(stop_res.foreign_sessions),
+                    "failure_reason": stop_res.failure_reason,
                     **chk.to_dict(),
                 },
             )
-            if unconfirmed_unnamed:
+            if not stop_res.verified or stop_res.unconfirmed_unnamed:
+                unconf_eps = list(dict.fromkeys([*stop_res.unconfirmed_unnamed, *stop_res.own_still_alive]))
+                reason = (
+                    stop_res.failure_reason
+                    or "unconfirmed_unnamed_vm_during_active_session_recovery"
+                )
                 self._record_unconfirmed_vm_and_raise(
                     state=state,
                     session_name=old_name,
-                    endpoints=unconfirmed_unnamed,
+                    endpoints=unconf_eps,
                     path="crash_recovery",
-                    reason="unconfirmed_unnamed_vm_during_active_session_recovery",
-                    own_targets_stopped=stopped_targets,
-                    foreign_sessions_untouched=foreign_sessions,
+                    reason=f"active_session_recovery_unverified:{reason}",
+                    own_targets_stopped=stop_res.own_targets_stopped,
+                    foreign_sessions_untouched=stop_res.foreign_sessions,
                     authorized_at=str(active.get("authorized_at") or ""),
                 )
 
@@ -3026,39 +3512,24 @@ class R33ColabRunner:
             pending_name = str(pending["session_name"])
             pending_endpoints = self._extract_own_endpoints(pending)
             pre_snap = frozenset(str(x) for x in (pending.get("pre_sessions_snapshot") or []) if str(x))
-            own_targets = []
-            foreign_sessions = []
-            unconfirmed_unnamed = []
-            stopped_targets = []
-            try:
-                live_entries = self.transport.list_session_entries()
-                part = self._partition_session_ownership(
-                    pending_name,
-                    live_entries,
-                    own_endpoints=pending_endpoints,
-                    pre_create_snapshot=pre_snap,
-                )
-                own_targets = list(part.own_targets)
-                foreign_sessions = list(part.foreign_sessions)
-                unconfirmed_unnamed = list(part.unconfirmed_unnamed)
-            except Exception as exc:
-                self._log(f"run_start_pending_list_failed:{pending_name}:{type(exc).__name__}:{exc}")
-
+            stop_res = self._stop_and_verify_own_gone(
+                pending_name,
+                own_endpoints=pending_endpoints,
+                pre_create_snapshot=pre_snap,
+                own_vm_identified=bool(pending_endpoints),
+                ignore_not_found=True,
+                issue_initial_name_stop=False,
+                require_usage_verification=True,
+            )
             with shield_termination_signals():
-                for target in own_targets:
-                    try:
-                        self.transport.stop_session(target, ignore_not_found=True)
-                        stopped_targets.append(target)
-                    except Exception as stop_exc:
-                        self._log(f"run_start_pending_stop_failed:{target}:{stop_exc}")
-                if foreign_sessions:
+                if stop_res.foreign_sessions:
                     self._emit_alert(
                         code="foreign_session_detected_not_stopped",
-                        message=f"pending_recovery_foreign_sessions_untouched:{foreign_sessions}",
+                        message=f"pending_recovery_foreign_sessions_untouched:{list(stop_res.foreign_sessions)}",
                         session_name=pending_name,
                         details={
-                            "foreign_sessions": foreign_sessions,
-                            "own_targets_stopped": stopped_targets,
+                            "foreign_sessions": list(stop_res.foreign_sessions),
+                            "own_targets_stopped": list(stop_res.own_targets_stopped),
                         },
                     )
                 chk = self._reconcile_unclosed_session_cu(
@@ -3066,29 +3537,41 @@ class R33ColabRunner:
                     session_doc=pending,
                     stage_cu_cap=stage_cu_cap,
                     reason="run_start_unclosed_pending_session",
-                    usage_only_if_no_vm=(len(own_targets) == 0),
+                    usage_only_if_no_vm=(len(stop_res.own_targets_stopped) == 0 and len(stop_res.own_still_alive) == 0),
                 )
-                state["pending_session"] = None
+                if stop_res.verified:
+                    state["pending_session"] = None
                 self._save_state(state)
-            if stopped_targets or chk.session_effective_cu > 0.0:
+
+            if stop_res.own_targets_stopped or chk.session_effective_cu > 0.0:
                 self._emit_alert(
                     code="pending_session_recovered",
                     message=(
-                        f"recovered_pending_session:{pending_name}:stopped={stopped_targets}"
-                        f":booked_cu={chk.total_effective_cu}"
+                        f"recovered_pending_session:{pending_name}:verified={stop_res.verified}"
+                        f":stopped={list(stop_res.own_targets_stopped)}:booked_cu={chk.total_effective_cu}"
                     ),
                     session_name=pending_name,
-                    details={"stopped_targets": stopped_targets, **chk.to_dict()},
+                    details={
+                        "verified": stop_res.verified,
+                        "stopped_targets": list(stop_res.own_targets_stopped),
+                        "failure_reason": stop_res.failure_reason,
+                        **chk.to_dict(),
+                    },
                 )
-            if unconfirmed_unnamed:
+            if not stop_res.verified or stop_res.unconfirmed_unnamed:
+                unconf_eps = list(dict.fromkeys([*stop_res.unconfirmed_unnamed, *stop_res.own_still_alive]))
+                reason = (
+                    stop_res.failure_reason
+                    or "unconfirmed_unnamed_vm_during_pending_session_recovery"
+                )
                 self._record_unconfirmed_vm_and_raise(
                     state=state,
                     session_name=pending_name,
-                    endpoints=unconfirmed_unnamed,
+                    endpoints=unconf_eps,
                     path="crash_recovery",
-                    reason="unconfirmed_unnamed_vm_during_pending_session_recovery",
-                    own_targets_stopped=stopped_targets,
-                    foreign_sessions_untouched=foreign_sessions,
+                    reason=f"pending_session_recovery_unverified:{reason}",
+                    own_targets_stopped=stop_res.own_targets_stopped,
+                    foreign_sessions_untouched=stop_res.foreign_sessions,
                 )
 
     def _cleanup_orphan_after_create_error(
@@ -3425,9 +3908,14 @@ class R33ColabRunner:
                 try:
                     create_res = self.transport.create_session(session_name, gpu_type=ALLOWED_GPU_TYPE)
                 except (SessionCreationInterruptedError, KeyboardInterrupt) as intr_exc:
-                    # Card #924 §2.1: Signal arrived during `create_session`.
-                    # `colab new` was NOT killed; we awaited its exit/timeout and now finish
-                    # stopping ONLY our own VM, updating state & ledger under signal shielding.
+                    # Card #924 §2.1 + CR r1 F2/F3: Signal arrived during `create_session`.
+                    # - If `colab new` returned rc==0 (definitive): verify stop via `_stop_and_verify_own_gone`
+                    #   (with stop retries + sessions & usage check). Only clear `pending_session` and write
+                    #   `confirmed` when positively verified!
+                    # - If `colab new` had NO definitive result (timed out, rc!=0, backend "timed out",
+                    #   or interrupted before exit): run F2 settle-polls (`_settle_uncertain_create_session`).
+                    #   If still unseen/unverified after settle window, KEEP `pending_session`, write
+                    #   `unconfirmed` (NEVER `confirmed`), and raise `UnconfirmedVmError`!
                     with shield_termination_signals():
                         pending_doc = (
                             dict(state["pending_session"])
@@ -3455,60 +3943,44 @@ class R33ColabRunner:
                             new_timed_out = False
 
                         own_eps: tuple[str, ...] = (recorded_ep,) if recorded_ep else ()
-                        post_entries: list[ColabSessionEntry] = []
-                        list_err: str | None = None
-                        try:
-                            post_entries = self.transport.list_session_entries()
-                        except Exception as le:
-                            list_err = _redact_secrets(
-                                f"{type(le).__name__}:{le}", extra_secrets=self._extra_secrets
-                            )
-                        part = self._partition_session_ownership(
-                            session_name,
-                            post_entries,
-                            own_endpoints=own_eps,
-                            pre_create_snapshot=pre_create_snapshot,
-                        )
-                        extra_stopped: list[str] = []
-                        for target in part.own_targets:
-                            try:
-                                self.transport.stop_session(target, ignore_not_found=True)
-                                extra_stopped.append(target)
-                                stop_err = None
-                            except Exception as se:
-                                stop_err = _redact_secrets(
-                                    f"{type(se).__name__}:{se}", extra_secrets=self._extra_secrets
-                                )
-                        all_stopped = list(dict.fromkeys([*already_stopped, *extra_stopped]))
+                        if recorded_ep and isinstance(state.get("pending_session"), dict):
+                            state["pending_session"]["endpoint"] = recorded_ep
+                            state["pending_session"]["own_endpoints"] = [recorded_ep]
+                            pending_doc["endpoint"] = recorded_ep
+                            pending_doc["own_endpoints"] = [recorded_ep]
+                            self._save_state(state)
 
-                        # Verify own targets are completely gone after stop.
-                        own_still_alive: list[str] = []
-                        final_unconfirmed: list[str] = list(part.unconfirmed_unnamed)
-                        final_foreign: list[str] = list(part.foreign_sessions)
-                        if extra_stopped or (list_err is None):
-                            try:
-                                verify_entries = (
-                                    self.transport.list_session_entries()
-                                    if extra_stopped
-                                    else post_entries
-                                )
-                                vpart = self._partition_session_ownership(
-                                    session_name,
-                                    verify_entries,
-                                    own_endpoints=own_eps,
-                                    pre_create_snapshot=pre_create_snapshot,
-                                )
-                                own_still_alive = list(vpart.own_targets)
-                                final_unconfirmed = list(vpart.unconfirmed_unnamed)
-                                final_foreign = list(vpart.foreign_sessions)
-                            except Exception as ve:
-                                list_err = _redact_secrets(
-                                    f"{type(ve).__name__}:{ve}", extra_secrets=self._extra_secrets
-                                )
+                        definitive_success = bool(new_completed and new_rc == 0 and not new_timed_out)
+                        if definitive_success:
+                            vstop = self._stop_and_verify_own_gone(
+                                session_name,
+                                own_endpoints=own_eps,
+                                pre_create_snapshot=pre_create_snapshot,
+                                own_vm_identified=bool(own_eps),
+                                ignore_not_found=True,
+                                issue_initial_name_stop=(not already_stopped or bool(stop_err)),
+                                require_usage_verification=True,
+                                initial_stop_error=stop_err,
+                                initial_stopped_targets=already_stopped,
+                            )
+                            confirmed_clean = vstop.verified and (not vstop.unconfirmed_unnamed)
+                        else:
+                            confirmed_clean, vstop = self._settle_uncertain_create_session(
+                                session_name=session_name,
+                                own_endpoints=own_eps,
+                                pre_create_snapshot=pre_create_snapshot,
+                                already_stopped=already_stopped,
+                                initial_stop_error=stop_err,
+                            )
+
+                        all_stopped = list(vstop.own_targets_stopped)
+                        own_still_alive = list(vstop.own_still_alive)
+                        final_unconfirmed = list(vstop.unconfirmed_unnamed)
+                        final_foreign = list(vstop.foreign_sessions)
 
                         if not auth_grant.consumed:
                             self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        had_own_vm = bool(all_stopped or own_still_alive or (new_completed and new_rc == 0))
+                        had_own_vm = bool(all_stopped or own_still_alive or definitive_success)
                         reconciled = self._reconcile_unclosed_session_cu(
                             state=state,
                             session_doc=pending_doc,
@@ -3516,7 +3988,8 @@ class R33ColabRunner:
                             reason="create_session_signal_interrupted",
                             usage_only_if_no_vm=(not had_own_vm),
                         )
-                        state["pending_session"] = None
+                        if confirmed_clean:
+                            state["pending_session"] = None
                         state["active_session"] = None
                         state["last_interrupted_create"] = {
                             "session_name": session_name,
@@ -3529,6 +4002,8 @@ class R33ColabRunner:
                             "own_still_alive": own_still_alive,
                             "foreign_sessions_untouched": final_foreign,
                             "unconfirmed_endpoints": final_unconfirmed,
+                            "verification_status": "confirmed" if confirmed_clean else "unconfirmed",
+                            "failure_reason": vstop.failure_reason,
                             "interrupted_at": self.now_fn().astimezone(timezone.utc).isoformat(),
                         }
                         if final_foreign:
@@ -3541,18 +4016,45 @@ class R33ColabRunner:
                                     "own_targets_stopped": all_stopped,
                                 },
                             )
-                        if final_unconfirmed:
+                        if not confirmed_clean:
+                            # F2/F3: NEVER write `confirmed` and NEVER clear `pending_session`!
+                            unconf_eps = list(dict.fromkeys([*final_unconfirmed, *own_still_alive]))
+                            unconf_reason = (
+                                f"create_session_interrupted_unconfirmed:{sig_detail}"
+                                f":{vstop.failure_reason or 'uncertain_vm_state'}"
+                            )
+                            append_ledger_event(
+                                self.config.run_dir,
+                                "session_create_interrupted",
+                                {
+                                    "session_name": session_name,
+                                    "endpoint": recorded_ep,
+                                    "signal_detail": sig_detail,
+                                    "colab_new_completed": new_completed,
+                                    "colab_new_returncode": new_rc,
+                                    "colab_new_timed_out": new_timed_out,
+                                    "own_targets_stopped": all_stopped,
+                                    "own_still_alive": own_still_alive,
+                                    "foreign_sessions_untouched": final_foreign,
+                                    "unconfirmed_endpoints": unconf_eps,
+                                    "verification_status": "unconfirmed",
+                                    "failure_reason": vstop.failure_reason,
+                                    **reconciled.to_dict(),
+                                },
+                                extra_secrets=self._extra_secrets,
+                            )
                             self._record_unconfirmed_vm_and_raise(
                                 state=state,
                                 session_name=session_name,
-                                endpoints=final_unconfirmed,
+                                endpoints=unconf_eps,
                                 path="create_interrupted",
-                                reason=f"create_session_interrupted_unconfirmed_unnamed_vm:{sig_detail}",
+                                reason=unconf_reason,
                                 own_targets_stopped=all_stopped,
                                 foreign_sessions_untouched=final_foreign,
                                 authorized_at=auth_grant.authorized_at,
                                 cause=intr_exc,
                             )
+
                         self._save_state(state)
                         append_ledger_event(
                             self.config.run_dir,
@@ -3567,9 +4069,8 @@ class R33ColabRunner:
                                 "own_targets_stopped": all_stopped,
                                 "own_still_alive": own_still_alive,
                                 "foreign_sessions_untouched": final_foreign,
-                                "verification_status": "confirmed" if (not own_still_alive and not stop_err) else "cleanup_failed",
-                                "stop_error": stop_err,
-                                "list_error": list_err,
+                                "verification_status": "confirmed",
+                                "stop_error": None,
                                 **reconciled.to_dict(),
                             },
                             extra_secrets=self._extra_secrets,
@@ -3590,14 +4091,6 @@ class R33ColabRunner:
                             },
                             write_ledger=False,
                         )
-                        if own_still_alive or stop_err:
-                            raise SessionCleanupError(
-                                _redact_secrets(
-                                    f"create_interrupted_own_vm_cleanup_failed:{session_name}"
-                                    f":own_still_alive={own_still_alive}:stop_error={stop_err}",
-                                    extra_secrets=self._extra_secrets,
-                                )
-                            ) from intr_exc
                         if isinstance(intr_exc, SessionCreationInterruptedError):
                             raise
                         raise SessionCreationInterruptedError(
@@ -3612,7 +4105,7 @@ class R33ColabRunner:
                             colab_new_returncode=new_rc,
                             colab_new_timed_out=new_timed_out,
                             own_targets_stopped=all_stopped,
-                            stop_error=stop_err,
+                            stop_error=None,
                         ) from intr_exc
 
                 except L4UnavailableError as exc:
@@ -3845,27 +4338,89 @@ class R33ColabRunner:
                     continue
 
                 except Exception as exc:
-                    # Non-capacity failure (e.g. TimeoutExpired, HTTP 400, network failure):
-                    # Consume grant (D5: zero auto-retry) + stop ONLY strict own VM (NEVER unowned `[?]`).
+                    # Non-capacity failure (e.g. SessionCreationTimeoutError, HTTP 400, network failure):
+                    # Consume grant (D5: zero auto-retry) + apply unified F2/F3 verification!
                     with shield_termination_signals():
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        own_stopped, foreign_untouched, unconfirmed_eps = self._cleanup_orphan_after_create_error(
-                            session_name,
-                            pre_create_snapshot=pre_create_snapshot,
+                        is_uncertain_timeout = isinstance(exc, SessionCreationTimeoutError) or (
+                            "timed out" in str(exc).lower() or "timeout" in str(exc).lower()
                         )
-                        state["pending_session"] = None
-                        if unconfirmed_eps:
+                        if is_uncertain_timeout:
+                            # F2: Timeout has NO definitive backend outcome -> run settle-poll window
+                            # checking BOTH `colab sessions` AND `colab usage` (`Active assignments`).
+                            # Only clear `pending_session` if our own VM was positively identified & stopped;
+                            # otherwise KEEP `pending_session`, write `unconfirmed`, and raise `UnconfirmedVmError`!
+                            confirmed_own_stopped, settle_res = self._settle_uncertain_create_session(
+                                session_name=session_name,
+                                own_endpoints=(),
+                                pre_create_snapshot=pre_create_snapshot,
+                            )
+                            if settle_res.foreign_sessions:
+                                self._emit_alert(
+                                    code="foreign_session_detected_not_stopped",
+                                    message=f"create_timeout_foreign_sessions_untouched:{list(settle_res.foreign_sessions)}",
+                                    session_name=session_name,
+                                    details={
+                                        "foreign_sessions": list(settle_res.foreign_sessions),
+                                        "own_targets_stopped": list(settle_res.own_targets_stopped),
+                                    },
+                                )
+                            if not confirmed_own_stopped:
+                                unconf_eps = list(
+                                    dict.fromkeys([*settle_res.unconfirmed_unnamed, *settle_res.own_still_alive])
+                                )
+                                self._record_unconfirmed_vm_and_raise(
+                                    state=state,
+                                    session_name=session_name,
+                                    endpoints=unconf_eps,
+                                    path="create_error",
+                                    reason=f"{type(exc).__name__}:{exc}:{settle_res.failure_reason or 'uncertain_timeout'}",
+                                    own_targets_stopped=settle_res.own_targets_stopped,
+                                    foreign_sessions_untouched=settle_res.foreign_sessions,
+                                    authorized_at=auth_grant.authorized_at,
+                                    cause=exc,
+                                )
+                            state["pending_session"] = None
+                            self._save_state(state)
+                            raise
+
+                        # Definitive non-timeout error (e.g. HTTP 400 accelerator entitlement rejection):
+                        # Still verify via `_stop_and_verify_own_gone` before clearing `pending_session`.
+                        vstop = self._stop_and_verify_own_gone(
+                            session_name,
+                            own_endpoints=(),
+                            pre_create_snapshot=pre_create_snapshot,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
+                        )
+                        if vstop.foreign_sessions:
+                            self._emit_alert(
+                                code="foreign_session_detected_not_stopped",
+                                message=f"orphan_cleanup_skipped_foreign_sessions:{list(vstop.foreign_sessions)}",
+                                session_name=session_name,
+                                details={
+                                    "foreign_sessions": list(vstop.foreign_sessions),
+                                    "own_targets_stopped": list(vstop.own_targets_stopped),
+                                },
+                            )
+                        if not vstop.verified or vstop.unconfirmed_unnamed:
+                            unconf_eps = list(
+                                dict.fromkeys([*vstop.unconfirmed_unnamed, *vstop.own_still_alive])
+                            )
                             self._record_unconfirmed_vm_and_raise(
                                 state=state,
                                 session_name=session_name,
-                                endpoints=unconfirmed_eps,
+                                endpoints=unconf_eps,
                                 path="create_error",
-                                reason=f"{type(exc).__name__}:{exc}",
-                                own_targets_stopped=own_stopped,
-                                foreign_sessions_untouched=foreign_untouched,
+                                reason=f"{type(exc).__name__}:{exc}:{vstop.failure_reason or 'unverified_cleanup'}",
+                                own_targets_stopped=vstop.own_targets_stopped,
+                                foreign_sessions_untouched=vstop.foreign_sessions,
                                 authorized_at=auth_grant.authorized_at,
                                 cause=exc,
                             )
+                        state["pending_session"] = None
                         self._save_state(state)
                     raise
 
@@ -4513,115 +5068,98 @@ class R33ColabRunner:
         pre_create_snapshot: Collection[str] = (),
         unconfirmed_out: list[str] | None = None,
     ) -> tuple[bool, bool, ColabUsageSnapshot | None]:
-        """Mandatory signal-shielded `finally:` teardown honoring Card #924 strict VM ownership (Path 3).
+        """Mandatory signal-shielded `finally:` teardown honoring Card #924 F3/F4 strict VM ownership (Path 3).
 
-        - Shields SIGINT/SIGTERM/SIGHUP throughout teardown so follow-up signals cannot abort cleanup.
+        - Uses unified `_stop_and_verify_own_gone(...)` with `config.stop_max_attempts` retries under
+          `shield_termination_signals()`.
         - Stops ONLY unmistakably own VM(s): exact `session_name`, or `endpoint` recorded in
-          `own_endpoints` for this boot (e.g. if local name mapping was lost).
-        - Fails closed (`SessionCleanupError`) ONLY if an own VM remains alive.
-        - Foreign named sessions or pre-existing `[?]` in `pre_create_snapshot`: NEVER stopped;
-          emits `foreign_session_alive_at_teardown`, sets `sessions_verified_empty=False`, and
-          does NOT raise (so completed OOF is never discarded when a research VM is running).
-        - Unconfirmed new unnamed `[?]` VMs (not in `own_endpoints` and not in `pre_create_snapshot`):
-          NEVER stopped; populated into `unconfirmed_out` (so caller persists CU/state/manifest
-          and raises `UnconfirmedVmError` marking `unconfirmed` in state & ledger) and sets
-          `sessions_verified_empty=False`.
-        - S4: Also checks `colab usage` `active_assignments == 0`; if `> 0` while `colab sessions`
-          returned empty, emits alert `teardown_active_assignments_nonzero` and sets
-          `sessions_verified_empty=False`.
+          `own_endpoints` for this boot.
+        - Fails closed (`SessionCleanupError`) if `colab stop` fails after retries, `colab sessions`
+          is unreadable/times out, or any own VM remains alive (caller MUST keep `active_session`!).
+        - F4: When `own_endpoints` was recorded at boot (`own_vm_identified=True`) and our own VM is
+          confirmed stopped, any OTHER `[?]` VM (e.g. Wei opened Colab in a browser mid-run) is
+          classified as `foreign_sessions`: left untouched, alerted (`foreign_session_alive_at_teardown`),
+          `sessions_verified_empty=False`, and NEVER fails a completed run!
+        - When `own_endpoints` was NOT recorded (`own_vm_identified=False`), new unnamed `[?]` VMs
+          not in `pre_create_snapshot` enter `unconfirmed_out` (never stopped; caller records
+          `unconfirmed` and raises `UnconfirmedVmError`).
+        - S4: When `colab stop` succeeded and `colab sessions` is empty, `active_assignments > 0`
+          emits `teardown_active_assignments_nonzero` and sets `sessions_verified_empty=False`.
         """
-        with shield_termination_signals():
-            self.transport.stop_session(session_name, ignore_not_found=ignore_not_found)
-            live_entries = self.transport.list_session_entries()
-            part = self._partition_session_ownership(
-                session_name,
-                live_entries,
-                own_endpoints=own_endpoints,
-                pre_create_snapshot=pre_create_snapshot,
+        vstop = self._stop_and_verify_own_gone(
+            session_name,
+            own_endpoints=own_endpoints,
+            pre_create_snapshot=pre_create_snapshot,
+            own_vm_identified=bool(own_endpoints),
+            ignore_not_found=ignore_not_found,
+            issue_initial_name_stop=True,
+            require_usage_verification=False,
+        )
+        if not vstop.verified:
+            raise SessionCleanupError(
+                _redact_secrets(
+                    f"colab_session_cleanup_unverified:{session_name}"
+                    f":own_remaining={list(vstop.own_still_alive)}"
+                    f":sessions_ok={vstop.sessions_ok}"
+                    f":stop_errors={vstop.stop_errors}"
+                    f":reason={vstop.failure_reason}",
+                    extra_secrets=self._extra_secrets,
+                )
             )
 
-            # If an own VM still appears via its recorded endpoint (e.g., lost local session name),
-            # stop ONLY that recorded own endpoint and re-verify.
-            extra_own_ep_targets = [t for t in part.own_targets if t != session_name]
-            if extra_own_ep_targets:
-                for ep_target in extra_own_ep_targets:
-                    self.transport.stop_session(ep_target, ignore_not_found=True)
-                live_entries = self.transport.list_session_entries()
-                part = self._partition_session_ownership(
-                    session_name,
-                    live_entries,
-                    own_endpoints=own_endpoints,
-                    pre_create_snapshot=pre_create_snapshot,
-                )
-
-            if part.own_targets:
-                live_sessions = [e.identifier for e in live_entries]
-                raise SessionCleanupError(
-                    _redact_secrets(
-                        f"colab_session_still_active:{session_name}:own_remaining={list(part.own_targets)}"
-                        f":active={live_sessions}",
-                        extra_secrets=self._extra_secrets,
-                    )
-                )
-
-            post_usage: ColabUsageSnapshot | None = None
-            try:
-                post_usage = self.transport.query_usage()
-            except Exception as exc:
-                self._log(f"teardown_usage_query_skipped:{type(exc).__name__}:{exc}")
-
-            sessions_verified_empty = True
-            if part.unconfirmed_unnamed:
-                sessions_verified_empty = False
-                if unconfirmed_out is not None:
-                    for ep in part.unconfirmed_unnamed:
-                        if ep not in unconfirmed_out:
-                            unconfirmed_out.append(ep)
-                if part.foreign_sessions:
-                    self._emit_alert(
-                        code="foreign_session_alive_at_teardown",
-                        message=(
-                            f"other_sessions_still_active_at_teardown:own={session_name}"
-                            f":others={list(part.foreign_sessions)}"
-                        ),
-                        session_name=session_name,
-                        details={
-                            "own_session": session_name,
-                            "other_sessions": list(part.foreign_sessions),
-                        },
-                    )
-                self._log(
-                    f"session_stopped_with_unconfirmed_unnamed_vms:{session_name}"
-                    f":unconfirmed={list(part.unconfirmed_unnamed)}:foreign={list(part.foreign_sessions)}"
-                )
-            elif part.foreign_sessions:
-                sessions_verified_empty = False
-                other_sessions = list(part.foreign_sessions)
+        post_usage = vstop.usage
+        sessions_verified_empty = True
+        if vstop.unconfirmed_unnamed:
+            sessions_verified_empty = False
+            if unconfirmed_out is not None:
+                for ep in vstop.unconfirmed_unnamed:
+                    if ep not in unconfirmed_out:
+                        unconfirmed_out.append(ep)
+            if vstop.foreign_sessions:
                 self._emit_alert(
                     code="foreign_session_alive_at_teardown",
-                    message=f"other_sessions_still_active_at_teardown:own={session_name}:others={other_sessions}",
-                    session_name=session_name,
-                    details={"own_session": session_name, "other_sessions": other_sessions},
-                )
-                self._log(f"session_stopped_with_other_sessions_alive:{session_name}:others={other_sessions}")
-            elif post_usage is not None and post_usage.active_assignments is not None and post_usage.active_assignments > 0:
-                sessions_verified_empty = False
-                self._emit_alert(
-                    code="teardown_active_assignments_nonzero",
                     message=(
-                        f"colab_sessions_empty_but_active_assignments_nonzero:{session_name}"
-                        f":active_assignments={post_usage.active_assignments}"
+                        f"other_sessions_still_active_at_teardown:own={session_name}"
+                        f":others={list(vstop.foreign_sessions)}"
                     ),
                     session_name=session_name,
-                    details={"active_assignments": post_usage.active_assignments},
+                    details={
+                        "own_session": session_name,
+                        "other_sessions": list(vstop.foreign_sessions),
+                    },
                 )
-                self._log(
-                    f"session_stopped_but_active_assignments_nonzero:{session_name}"
+            self._log(
+                f"session_stopped_with_unconfirmed_unnamed_vms:{session_name}"
+                f":unconfirmed={list(vstop.unconfirmed_unnamed)}:foreign={list(vstop.foreign_sessions)}"
+            )
+        elif vstop.foreign_sessions:
+            sessions_verified_empty = False
+            other_sessions = list(vstop.foreign_sessions)
+            self._emit_alert(
+                code="foreign_session_alive_at_teardown",
+                message=f"other_sessions_still_active_at_teardown:own={session_name}:others={other_sessions}",
+                session_name=session_name,
+                details={"own_session": session_name, "other_sessions": other_sessions},
+            )
+            self._log(f"session_stopped_with_other_sessions_alive:{session_name}:others={other_sessions}")
+        elif post_usage is not None and post_usage.active_assignments is not None and post_usage.active_assignments > 0:
+            sessions_verified_empty = False
+            self._emit_alert(
+                code="teardown_active_assignments_nonzero",
+                message=(
+                    f"colab_sessions_empty_but_active_assignments_nonzero:{session_name}"
                     f":active_assignments={post_usage.active_assignments}"
-                )
-            else:
-                self._log(f"session_stopped_and_verified_empty:{session_name}")
-            return True, sessions_verified_empty, post_usage
+                ),
+                session_name=session_name,
+                details={"active_assignments": post_usage.active_assignments},
+            )
+            self._log(
+                f"session_stopped_but_active_assignments_nonzero:{session_name}"
+                f":active_assignments={post_usage.active_assignments}"
+            )
+        else:
+            self._log(f"session_stopped_and_verified_empty:{session_name}")
+        return True, sessions_verified_empty, post_usage
 
     def _poll_loop(
         self,
@@ -5075,8 +5613,26 @@ class R33ColabRunner:
                 )
                 state["downloaded_files"] = downloaded_files
                 state["excluded_outbox_paths"] = excluded_outbox_paths
-                state["active_session"] = None
-                state["pending_session"] = None
+                if cleanup_exc is None:
+                    state["active_session"] = None
+                    state["pending_session"] = None
+                else:
+                    # F3: Teardown stop/verify FAILED -> KEEP `active_session` intact AND mark
+                    # `unconfirmed` so next startup never clears ownership or opens a second VM!
+                    state["vm_verification_status"] = "unconfirmed"
+                    state["unconfirmed_vm"] = {
+                        "status": "unconfirmed",
+                        "label_zh": "未確認",
+                        "endpoints": list(session_own_endpoints),
+                        "path": "teardown",
+                        "reason": _redact_secrets(
+                            f"teardown_cleanup_failed:{cleanup_exc}",
+                            extra_secrets=self._extra_secrets,
+                        ),
+                        "session_name": session_name,
+                        "detected_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                        "action_required": "inspect_colab_sessions_confirm_vm_ownership_then_clear_unconfirmed_vm",
+                    }
                 self._save_state(state)
                 append_ledger_event(
                     self.config.run_dir,
@@ -5086,10 +5642,17 @@ class R33ColabRunner:
                         "status": final_status,
                         "session_stopped": session_stopped,
                         "sessions_verified_empty": sessions_verified_empty,
-                        "verification_status": "unconfirmed" if teardown_unconfirmed else "confirmed",
+                        "verification_status": (
+                            "unconfirmed" if (teardown_unconfirmed or cleanup_exc is not None) else "confirmed"
+                        ),
                         **(
                             {"unconfirmed_endpoints": list(teardown_unconfirmed)}
                             if teardown_unconfirmed
+                            else {}
+                        ),
+                        **(
+                            {"cleanup_error": _redact_secrets(str(cleanup_exc), extra_secrets=self._extra_secrets)}
+                            if cleanup_exc is not None
                             else {}
                         ),
                         "session_month": session_month,
@@ -5148,15 +5711,14 @@ class R33ColabRunner:
     ) -> RunResult:
         """Execute a full R33 Colab session with runs_root flock, pre-VM guards, D9×D5 auth, pinned venv + frozen shim, and poll."""
         with self._acquire_runner_lock(operation="run", session_name=session_name):
-            with convert_termination_signals_to_keyboard_interrupt():
-                return self._run_locked(
-                    auth_grant=auth_grant,
-                    stage_items=stage_items,
-                    session_name=session_name,
-                    vm_env=vm_env,
-                    code_tar_override=code_tar_override,
-                    shim_tar_override=shim_tar_override,
-                )
+            return self._run_locked(
+                auth_grant=auth_grant,
+                stage_items=stage_items,
+                session_name=session_name,
+                vm_env=vm_env,
+                code_tar_override=code_tar_override,
+                shim_tar_override=shim_tar_override,
+            )
 
     def _run_locked(
         self,
@@ -5498,185 +6060,205 @@ class R33ColabRunner:
             extra_secrets=self._extra_secrets,
         )
 
-        # From this point forward, a Colab VM exists: ANY failure MUST run `colab stop` + verify empty.
+        # From this point forward (pre-launch upload/setup/probe/launch), a Colab VM exists:
+        # F1: Convert SIGTERM/SIGHUP ONLY during pre-launch setup (NOT once detached job is running
+        # inside `_poll_loop`, where poller relies on SIGTERM exiting while leaving the VM & `active_session` alive!).
         launched = False
         pre_launch_session_lost = False
-        try:
-            self.heartbeat_writer.write(
-                cohort_id=self.config.cohort_id,
-                stage="staging",
-                run_key=self.config.run_key,
-                session_id=session_name,
-                authorized_at=auth_grant.authorized_at,
-                cu_used=cu_meter.cumulative_prior_cu,
-            )
-
-            # 8. Upload producer code tar, frozen shim tar, staged inputs, optional lock/stage_list, and resume tar.
-            code_parts = self.transport.upload_chunked(
-                session_name, code_tar.tar_path, "/content", self.config.stage_dir / "chunks_code"
-            )
-            shim_parts = self.transport.upload_chunked(
-                session_name, shim_tar.tar_path, "/content", self.config.stage_dir / "chunks_shim"
-            )
-            inputs_parts = self.transport.upload_chunked(
-                session_name, inputs_tar, "/content", self.config.stage_dir / "chunks_inputs"
-            )
-            resume_parts: list[str] = []
-            if resume_tar is not None:
-                resume_parts = self.transport.upload_chunked(
-                    session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
-                )
-            if self.config.venv_lock_path is not None:
-                self.transport.upload_file(session_name, Path(self.config.venv_lock_path), "/content/modal_lock.txt")
-            if self.config.stage_list_path is not None:
-                self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
-
-            unpack_script = self.config.stage_dir / "prepare_vm.py"
-            unpack_script.write_text(
-                _render_stage_unpack_script(
-                    remote_root=remote_root,
-                    code_tar_sha256=code_tar.tar_sha256,
-                    code_parts=code_parts,
-                    shim_tar_sha256=shim_tar.tar_sha256,
-                    shim_parts=shim_parts,
-                    inputs_tar_sha256=inputs_tar_sha,
-                    inputs_parts=inputs_parts,
-                    resume_tar_sha256=resume_tar_sha,
-                    resume_parts=resume_parts,
-                    venv_lock_sha256=venv_lock_sha,
-                    stage_list_sha256=stage_list_sha,
-                ),
-                encoding="utf-8",
-            )
-            rc, timed_out, out, err = self.transport.exec_script(
-                session_name, unpack_script, timeout=self.transport.cli_timeout_s
-            )
-            sentinel = _parse_last_json_obj(out)
-            if timed_out or rc != 0 or not (sentinel and sentinel.get("ok") is True):
-                detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
-                raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
-
-            # 8b. Optional C1 pinned venv build step (detached background + status polling, `board#818`).
-            if self.config.venv_setup_command:
-                self._run_detached_venv_setup(
-                    session_name=session_name,
-                    remote_root=remote_root,
-                    venv_setup_command=self.config.venv_setup_command,
-                )
-
-            # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
-            probe_script = self.config.stage_dir / "run_probe.py"
-            probe_script.write_text(
-                "import json, os, subprocess, sys\n"
-                f"CMD = {json.dumps(list(resolved_probe_cmd))}\n"
-                f"CWD = {json.dumps(remote_root + '/code')}\n"
-                "if not CMD or not os.path.isabs(CMD[0]) or not os.path.isfile(CMD[0]):\n"
-                "    print(f'pinned_venv_interpreter_missing:{CMD[:1]}', file=sys.stderr)\n"
-                "    sys.exit(127)\n"
-                "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
-                "if proc.stdout: print(proc.stdout)\n"
-                "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
-                "sys.exit(proc.returncode)\n",
-                encoding="utf-8",
-            )
-            p_rc, p_to, p_out, p_err = self.transport.exec_script(
-                session_name, probe_script, timeout=min(300.0, self.transport.cli_timeout_s)
-            )
-            if p_to or p_rc != 0:
-                detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
-                raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
-
-            # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + 30h hard self-kill).
-            launcher_script = self.config.stage_dir / f"launch_{self.config.run_key}.py"
-            launcher_script.write_text(
-                _render_detached_launcher_script(
-                    remote_root=remote_root,
-                    run_key=self.config.run_key,
+        with convert_termination_signals_to_keyboard_interrupt():
+            try:
+                self.heartbeat_writer.write(
                     cohort_id=self.config.cohort_id,
-                    run_mode=self.config.run_mode,
-                    producer_source_sha=self.config.producer_source_sha,
-                    max_vm_wall_s=self.config.max_vm_wall_s,
-                    entrypoint=resolved_entrypoint,
-                ),
-                encoding="utf-8",
-            )
-            l_rc, l_to, l_out, l_err = self.transport.exec_script(
-                session_name, launcher_script, timeout=min(180.0, self.transport.cli_timeout_s)
-            )
-            l_sentinel = _parse_last_json_obj(l_out)
-            if l_to or l_rc != 0 or not (l_sentinel and l_sentinel.get("ok") is True):
-                detail = _redact_secrets(l_err or l_out, extra_secrets=self._extra_secrets)[-800:]
-                raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
+                    stage="staging",
+                    run_key=self.config.run_key,
+                    session_id=session_name,
+                    authorized_at=auth_grant.authorized_at,
+                    cu_used=cu_meter.cumulative_prior_cu,
+                )
 
-            launched = True
-        except PinnedVenvError as exc:
-            if "vm_venv_setup_session_lost:" in str(exc):
-                pre_launch_session_lost = True
-            raise
-        finally:
-            if not launched:
-                with shield_termination_signals():
-                    active_meta = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
-                    pre_own_endpoints = self._extract_own_endpoints(active_meta)
-                    pre_snapshot_list = tuple(
-                        str(x) for x in (active_meta.get("pre_sessions_snapshot") or []) if str(x)
+                # 8. Upload producer code tar, frozen shim tar, staged inputs, optional lock/stage_list, and resume tar.
+                code_parts = self.transport.upload_chunked(
+                    session_name, code_tar.tar_path, "/content", self.config.stage_dir / "chunks_code"
+                )
+                shim_parts = self.transport.upload_chunked(
+                    session_name, shim_tar.tar_path, "/content", self.config.stage_dir / "chunks_shim"
+                )
+                inputs_parts = self.transport.upload_chunked(
+                    session_name, inputs_tar, "/content", self.config.stage_dir / "chunks_inputs"
+                )
+                resume_parts: list[str] = []
+                if resume_tar is not None:
+                    resume_parts = self.transport.upload_chunked(
+                        session_name, resume_tar, "/content", self.config.stage_dir / "chunks_resume"
                     )
-                    pre_unconfirmed: list[str] = []
-                    post_usage_pre: ColabUsageSnapshot | None = None
-                    cleanup_failed_exc: Exception | None = None
-                    try:
-                        _, _, post_usage_pre = self._stop_and_verify_cleanup(
-                            session_name,
-                            ignore_not_found=pre_launch_session_lost,
-                            own_endpoints=pre_own_endpoints,
-                            pre_create_snapshot=pre_snapshot_list,
-                            unconfirmed_out=pre_unconfirmed,
+                if self.config.venv_lock_path is not None:
+                    self.transport.upload_file(session_name, Path(self.config.venv_lock_path), "/content/modal_lock.txt")
+                if self.config.stage_list_path is not None:
+                    self.transport.upload_file(session_name, Path(self.config.stage_list_path), "/content/stage_list.json")
+
+                unpack_script = self.config.stage_dir / "prepare_vm.py"
+                unpack_script.write_text(
+                    _render_stage_unpack_script(
+                        remote_root=remote_root,
+                        code_tar_sha256=code_tar.tar_sha256,
+                        code_parts=code_parts,
+                        shim_tar_sha256=shim_tar.tar_sha256,
+                        shim_parts=shim_parts,
+                        inputs_tar_sha256=inputs_tar_sha,
+                        inputs_parts=inputs_parts,
+                        resume_tar_sha256=resume_tar_sha,
+                        resume_parts=resume_parts,
+                        venv_lock_sha256=venv_lock_sha,
+                        stage_list_sha256=stage_list_sha,
+                    ),
+                    encoding="utf-8",
+                )
+                rc, timed_out, out, err = self.transport.exec_script(
+                    session_name, unpack_script, timeout=self.transport.cli_timeout_s
+                )
+                sentinel = _parse_last_json_obj(out)
+                if timed_out or rc != 0 or not (sentinel and sentinel.get("ok") is True):
+                    detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
+                    raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
+
+                # 8b. Optional C1 pinned venv build step (detached background + status polling, `board#818`).
+                if self.config.venv_setup_command:
+                    self._run_detached_venv_setup(
+                        session_name=session_name,
+                        remote_root=remote_root,
+                        venv_setup_command=self.config.venv_setup_command,
+                    )
+
+                # 9. Mandatory VM env probe inside pinned venv (F2: never skipped, never system Py3.13).
+                probe_script = self.config.stage_dir / "run_probe.py"
+                probe_script.write_text(
+                    "import json, os, subprocess, sys\n"
+                    f"CMD = {json.dumps(list(resolved_probe_cmd))}\n"
+                    f"CWD = {json.dumps(remote_root + '/code')}\n"
+                    "if not CMD or not os.path.isabs(CMD[0]) or not os.path.isfile(CMD[0]):\n"
+                    "    print(f'pinned_venv_interpreter_missing:{CMD[:1]}', file=sys.stderr)\n"
+                    "    sys.exit(127)\n"
+                    "proc = subprocess.run(CMD, cwd=CWD, capture_output=True, text=True)\n"
+                    "if proc.stdout: print(proc.stdout)\n"
+                    "if proc.returncode != 0 and proc.stderr: print(proc.stderr, file=sys.stderr)\n"
+                    "sys.exit(proc.returncode)\n",
+                    encoding="utf-8",
+                )
+                p_rc, p_to, p_out, p_err = self.transport.exec_script(
+                    session_name, probe_script, timeout=min(300.0, self.transport.cli_timeout_s)
+                )
+                if p_to or p_rc != 0:
+                    detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
+                    raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
+
+                # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + 30h hard self-kill).
+                launcher_script = self.config.stage_dir / f"launch_{self.config.run_key}.py"
+                launcher_script.write_text(
+                    _render_detached_launcher_script(
+                        remote_root=remote_root,
+                        run_key=self.config.run_key,
+                        cohort_id=self.config.cohort_id,
+                        run_mode=self.config.run_mode,
+                        producer_source_sha=self.config.producer_source_sha,
+                        max_vm_wall_s=self.config.max_vm_wall_s,
+                        entrypoint=resolved_entrypoint,
+                    ),
+                    encoding="utf-8",
+                )
+                l_rc, l_to, l_out, l_err = self.transport.exec_script(
+                    session_name, launcher_script, timeout=min(180.0, self.transport.cli_timeout_s)
+                )
+                l_sentinel = _parse_last_json_obj(l_out)
+                if l_to or l_rc != 0 or not (l_sentinel and l_sentinel.get("ok") is True):
+                    detail = _redact_secrets(l_err or l_out, extra_secrets=self._extra_secrets)[-800:]
+                    raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
+
+                launched = True
+            except PinnedVenvError as exc:
+                if "vm_venv_setup_session_lost:" in str(exc):
+                    pre_launch_session_lost = True
+                raise
+            finally:
+                if not launched:
+                    with shield_termination_signals():
+                        active_meta = state.get("active_session") if isinstance(state.get("active_session"), Mapping) else {}
+                        pre_own_endpoints = self._extract_own_endpoints(active_meta)
+                        pre_snapshot_list = tuple(
+                            str(x) for x in (active_meta.get("pre_sessions_snapshot") or []) if str(x)
                         )
-                    except Exception as cleanup_err:
-                        cleanup_failed_exc = cleanup_err
-                        self._log(f"pre_launch_cleanup_error:{cleanup_err}")
-                    finally:
-                        # F3: Book CU consumed during failed staging/probe/launch before clearing active_session.
-                        pre_started_iso = str(active_meta.get("started_at_iso") or "")
-                        pre_month = str(active_meta.get("session_month") or "") or to_taipei_year_month(
-                            pre_started_iso or self.now_fn()
-                        )
-                        pre_prior_run_cu = float(active_meta.get("prior_cumulative_cu", cu_meter.cumulative_prior_cu))
-                        raw_m = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
-                        pre_prior_month_cu = float(active_meta.get("prior_month_cu", raw_m.get(pre_month, 0.0)))
-                        if post_usage_pre is None:
-                            try:
-                                post_usage_pre = self.transport.query_usage()
-                            except Exception:
-                                pass
-                        pre_chk = cu_meter.evaluate(
-                            wall_s=max(0.0, self.monotonic_fn() - session_started_mono),
-                            current_usage=post_usage_pre,
-                        )
-                        self._book_session_cu_in_state(
-                            state,
-                            prior_run_cu=pre_prior_run_cu,
-                            prior_month_cu=pre_prior_month_cu,
-                            session_month=pre_month,
-                            check_result=pre_chk,
-                            started_at_iso=pre_started_iso or None,
-                            monotonic_floor=True,
-                        )
-                        state["active_session"] = None
-                        state["pending_session"] = None
-                        self._save_state(state)
-                    if cleanup_failed_exc is not None:
-                        raise cleanup_failed_exc
-                    if pre_unconfirmed:
-                        self._record_unconfirmed_vm_and_raise(
-                            state=state,
-                            session_name=session_name,
-                            endpoints=pre_unconfirmed,
-                            path="teardown",
-                            reason="pre_launch_teardown_unconfirmed_unnamed_vm",
-                            own_targets_stopped=[session_name],
-                            authorized_at=auth_grant.authorized_at,
-                        )
+                        pre_unconfirmed: list[str] = []
+                        post_usage_pre: ColabUsageSnapshot | None = None
+                        cleanup_failed_exc: Exception | None = None
+                        try:
+                            _, _, post_usage_pre = self._stop_and_verify_cleanup(
+                                session_name,
+                                ignore_not_found=pre_launch_session_lost,
+                                own_endpoints=pre_own_endpoints,
+                                pre_create_snapshot=pre_snapshot_list,
+                                unconfirmed_out=pre_unconfirmed,
+                            )
+                        except Exception as cleanup_err:
+                            cleanup_failed_exc = cleanup_err
+                            self._log(f"pre_launch_cleanup_error:{cleanup_err}")
+                        finally:
+                            # F3: Book CU consumed during failed staging/probe/launch.
+                            # ONLY clear `active_session` if stop & verify succeeded!
+                            pre_started_iso = str(active_meta.get("started_at_iso") or "")
+                            pre_month = str(active_meta.get("session_month") or "") or to_taipei_year_month(
+                                pre_started_iso or self.now_fn()
+                            )
+                            pre_prior_run_cu = float(active_meta.get("prior_cumulative_cu", cu_meter.cumulative_prior_cu))
+                            raw_m = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+                            pre_prior_month_cu = float(active_meta.get("prior_month_cu", raw_m.get(pre_month, 0.0)))
+                            if post_usage_pre is None:
+                                try:
+                                    post_usage_pre = self.transport.query_usage()
+                                except Exception:
+                                    pass
+                            pre_chk = cu_meter.evaluate(
+                                wall_s=max(0.0, self.monotonic_fn() - session_started_mono),
+                                current_usage=post_usage_pre,
+                            )
+                            self._book_session_cu_in_state(
+                                state,
+                                prior_run_cu=pre_prior_run_cu,
+                                prior_month_cu=pre_prior_month_cu,
+                                session_month=pre_month,
+                                check_result=pre_chk,
+                                started_at_iso=pre_started_iso or None,
+                                monotonic_floor=True,
+                            )
+                            if cleanup_failed_exc is None:
+                                state["active_session"] = None
+                                state["pending_session"] = None
+                            else:
+                                state["vm_verification_status"] = "unconfirmed"
+                                state["unconfirmed_vm"] = {
+                                    "status": "unconfirmed",
+                                    "label_zh": "未確認",
+                                    "endpoints": list(pre_own_endpoints),
+                                    "path": "teardown",
+                                    "reason": _redact_secrets(
+                                        f"pre_launch_cleanup_failed:{cleanup_failed_exc}",
+                                        extra_secrets=self._extra_secrets,
+                                    ),
+                                    "session_name": session_name,
+                                    "detected_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                                    "action_required": "inspect_colab_sessions_confirm_vm_ownership_then_clear_unconfirmed_vm",
+                                }
+                            self._save_state(state)
+                        if cleanup_failed_exc is not None:
+                            raise cleanup_failed_exc
+                        if pre_unconfirmed:
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=pre_unconfirmed,
+                                path="teardown",
+                                reason="pre_launch_teardown_unconfirmed_unnamed_vm",
+                                own_targets_stopped=[session_name],
+                                authorized_at=auth_grant.authorized_at,
+                            )
 
         # 11. Hand off to 5-min poll loop (which owns `finally: colab stop` + `colab sessions` verification).
         return self._poll_loop(
@@ -5711,13 +6293,12 @@ class R33ColabRunner:
         `session_lost` (F3).
         """
         with self._acquire_runner_lock(operation="reconnect"):
-            with convert_termination_signals_to_keyboard_interrupt():
-                return self._reconnect_locked(
-                    code_tar_sha256=code_tar_sha256,
-                    image_id=image_id,
-                    env_tree_sha256=env_tree_sha256,
-                    shim_tar_sha256=shim_tar_sha256,
-                )
+            return self._reconnect_locked(
+                code_tar_sha256=code_tar_sha256,
+                image_id=image_id,
+                env_tree_sha256=env_tree_sha256,
+                shim_tar_sha256=shim_tar_sha256,
+            )
 
     def _reconnect_locked(
         self,
@@ -5798,53 +6379,80 @@ class R33ColabRunner:
         live_entries = self.transport.list_session_entries()
         live_sessions = [e.identifier for e in live_entries]
         if session_name not in live_sessions:
-            # F3 + Card #924: Session name vanished while Mac was down.
-            # If our own recorded endpoint is still alive (e.g. local name lost), stop ONLY our own endpoint.
+            # F3 + F4 + Card #924: Session name vanished while Mac was down.
+            # If our own recorded endpoint is still alive (e.g. local name lost), stop & verify
+            # via `_stop_and_verify_own_gone` (retrying on failure; NEVER clearing `active_session`
+            # if stop failed or own endpoint remains alive!).
             rec_part = self._partition_session_ownership(
                 session_name,
                 live_entries,
                 own_endpoints=active_own_endpoints,
                 pre_create_snapshot=active_pre_snap,
+                own_vm_identified=bool(active_own_endpoints),
             )
             stopped_own_eps: list[str] = []
+            stop_verified = True
+            stop_failure_reason: str | None = None
+            own_still_alive: list[str] = []
+            final_foreign = list(rec_part.foreign_sessions)
+            final_unconfirmed = list(rec_part.unconfirmed_unnamed)
+
+            if rec_part.own_targets:
+                vstop = self._stop_and_verify_own_gone(
+                    session_name,
+                    own_endpoints=active_own_endpoints,
+                    pre_create_snapshot=active_pre_snap,
+                    own_vm_identified=bool(active_own_endpoints),
+                    ignore_not_found=True,
+                    issue_initial_name_stop=False,
+                    require_usage_verification=True,
+                )
+                stop_verified = vstop.verified
+                stop_failure_reason = vstop.failure_reason
+                stopped_own_eps = list(vstop.own_targets_stopped)
+                own_still_alive = list(vstop.own_still_alive)
+                final_foreign = list(vstop.foreign_sessions)
+                final_unconfirmed = list(vstop.unconfirmed_unnamed)
+
             with shield_termination_signals():
-                for target in rec_part.own_targets:
-                    try:
-                        self.transport.stop_session(target, ignore_not_found=True)
-                        stopped_own_eps.append(target)
-                    except Exception as stop_exc:
-                        self._log(f"reconnect_lost_own_endpoint_stop_failed:{target}:{stop_exc}")
                 reconciled_check = self._reconcile_unclosed_session_cu(
                     state=state,
                     session_doc=active,
                     stage_cu_cap=persisted_record.stage_cu_cap,
                     reason="reconnect_session_lost",
                 )
-                state["active_session"] = None
-                state["pending_session"] = None
+                if stop_verified:
+                    state["active_session"] = None
+                    state["pending_session"] = None
                 self._save_state(state)
-            if rec_part.foreign_sessions:
+
+            if final_foreign:
                 self._emit_alert(
                     code="foreign_session_alive_at_teardown",
                     message=(
                         f"other_sessions_alive_on_reconnect_session_lost:own={session_name}"
-                        f":others={list(rec_part.foreign_sessions)}"
+                        f":others={final_foreign}"
                     ),
                     session_name=session_name,
                     details={
                         "own_session": session_name,
-                        "other_sessions": list(rec_part.foreign_sessions),
+                        "other_sessions": final_foreign,
                     },
                 )
-            if rec_part.unconfirmed_unnamed:
+            if not stop_verified or final_unconfirmed:
+                unconf_eps = list(dict.fromkeys([*final_unconfirmed, *own_still_alive]))
                 self._record_unconfirmed_vm_and_raise(
                     state=state,
                     session_name=session_name,
-                    endpoints=rec_part.unconfirmed_unnamed,
+                    endpoints=unconf_eps,
                     path="teardown",
-                    reason="reconnect_session_lost_unconfirmed_unnamed_vm",
+                    reason=(
+                        f"reconnect_session_lost_unverified:{stop_failure_reason}"
+                        if not stop_verified
+                        else "reconnect_session_lost_unconfirmed_unnamed_vm"
+                    ),
                     own_targets_stopped=stopped_own_eps,
-                    foreign_sessions_untouched=rec_part.foreign_sessions,
+                    foreign_sessions_untouched=final_foreign,
                     authorized_at=str(active.get("authorized_at") or ""),
                 )
             try:
@@ -5872,7 +6480,7 @@ class R33ColabRunner:
                 cu_summary=reconciled_check.to_dict(),
                 alerts=list(self.alerts),
                 session_stopped=True,
-                sessions_verified_empty=len(rec_part.foreign_sessions) == 0,
+                sessions_verified_empty=len(final_foreign) == 0,
                 detail=f"session_not_found_on_reconnect:{session_name}",
             )
 

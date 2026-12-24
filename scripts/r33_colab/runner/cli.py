@@ -100,6 +100,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Path to stage items JSON manifest (`[{rel_path, local_path, sha256, category}]` or `{items: [...]}`).",
     )
     parser.add_argument("--session-name", default=None, help="Colab session name for `colab new -s`.")
+    parser.add_argument(
+        "--create-settle-polls",
+        type=int,
+        default=None,
+        help="Optional settle-poll count after uncertain `colab new` (default: 6).",
+    )
+    parser.add_argument(
+        "--create-settle-interval-s",
+        type=float,
+        default=None,
+        help="Optional settle-poll interval in seconds after uncertain `colab new` (default: 10.0).",
+    )
+    parser.add_argument(
+        "--stop-max-attempts",
+        type=int,
+        default=None,
+        help="Optional max retry attempts for verified `colab stop` (default: 3).",
+    )
     return parser
 
 
@@ -121,6 +139,14 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
     if missing:
         raise ValueError(f"runner_cli_missing_required_args:{','.join(missing)}")
 
+    extra_cfg: dict[str, Any] = {}
+    if getattr(args, "create_settle_polls", None) is not None:
+        extra_cfg["create_uncertain_settle_polls"] = int(args.create_settle_polls)
+    if getattr(args, "create_settle_interval_s", None) is not None:
+        extra_cfg["create_uncertain_settle_interval_s"] = float(args.create_settle_interval_s)
+    if getattr(args, "stop_max_attempts", None) is not None:
+        extra_cfg["stop_max_attempts"] = int(args.stop_max_attempts)
+
     return RunnerConfig(
         run_key=str(args.run_key),
         cohort_id=str(args.cohort_id),
@@ -140,6 +166,7 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         stage_list_path=Path(args.stage_list_path) if args.stage_list_path else None,
         gcs_bucket_name=args.gcs_bucket_name,
         sibling_runs_roots=tuple(Path(p) for p in (args.sibling_runs_roots or ())),
+        **extra_cfg,
     )
 
 

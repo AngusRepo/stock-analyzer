@@ -475,7 +475,308 @@ test('CR r2 S1 & S3: 4-col grid uses xl:grid-cols-4 (2-col at 1024px) and P1 tag
       expected_nav_date: '2026-12-21',
     },
   })
-  const laggingP1Html = extractCellHtml(renderToStaticMarkup(<AccountRiskPanelBody data={laggingP1State} />), 'risk-cell-p1', 'risk-cell-p5')
-  assert.ok(laggingP1Html.includes('截至 12-18'), 'S3: P1 tag must show 截至 12-18 when nav_date lags expected prev trade date')
-  assert.ok(!laggingP1Html.includes('截至昨收'), 'S3: P1 tag must NOT say 截至昨收 when nav_date lags')
+  const laggingP1Html = renderToStaticMarkup(<AccountRiskPanelBody data={laggingP1State} />)
+  const laggingP1Cell = extractCellHtml(laggingP1Html, 'risk-cell-p1', 'risk-cell-p5')
+  assert.ok(laggingP1Cell.includes('截至 12-18'), 'S3: P1 tag must show 截至 12-18 when nav_date lags expected prev trade date')
+  assert.ok(!laggingP1Cell.includes('截至昨收'), 'S3: P1 tag must NOT say 截至昨收 when nav_date lags')
+})
+
+type StateAction<S> = S | ((prev: S) => S)
+
+interface MinimalHookDispatcher {
+  useRef<T>(initialValue: T): { current: T }
+  useState<S>(initialState: S | (() => S)): [S, (action: StateAction<S>) => void]
+  useCallback<T extends (...args: never[]) => unknown>(callback: T): T
+  useEffect(): void
+}
+
+function createDeferredComponentHarness<P>(Component: (props: P) => React.ReactElement) {
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE?: { H: unknown }
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE
+  assert.ok(internals, 'React client internals dispatcher hook is required for deferred-updater tests')
+
+  const refs: Array<{ current: unknown }> = []
+  const states: unknown[] = []
+  const pendingUpdates: Array<{ idx: number; action: StateAction<unknown> }> = []
+  let refCursor = 0
+  let stateCursor = 0
+
+  const dispatcher: MinimalHookDispatcher = {
+    useRef<T>(initialValue: T) {
+      const idx = refCursor++
+      if (idx >= refs.length) refs.push({ current: initialValue })
+      return refs[idx] as { current: T }
+    },
+    useState<S>(initialState: S | (() => S)) {
+      const idx = stateCursor++
+      if (idx >= states.length) {
+        states.push(typeof initialState === 'function' ? (initialState as () => S)() : initialState)
+      }
+      const setState = (action: StateAction<S>) => {
+        // Queue state updater instead of running synchronously, reproducing React's deferred
+        // updater execution after event dispatch completes and e.currentTarget becomes null.
+        pendingUpdates.push({ idx, action: action as StateAction<unknown> })
+      }
+      return [states[idx] as S, setState]
+    },
+    useCallback<T extends (...args: never[]) => unknown>(callback: T) {
+      return callback
+    },
+    useEffect() {
+      // No-op in headless harness
+    },
+  }
+
+  return {
+    render(props: P): React.ReactElement {
+      refCursor = 0
+      stateCursor = 0
+      const prevH = internals.H
+      internals.H = dispatcher
+      try {
+        return Component(props)
+      } finally {
+        internals.H = prevH
+      }
+    },
+    flushUpdates(): number {
+      const batch = pendingUpdates.splice(0, pendingUpdates.length)
+      for (const { idx, action } of batch) {
+        states[idx] = typeof action === 'function'
+          ? (action as (prev: unknown) => unknown)(states[idx])
+          : action
+      }
+      return batch.length
+    },
+  }
+}
+
+function findElementByTestId(
+  node: React.ReactNode,
+  testId: string,
+): React.ReactElement<Record<string, unknown>> | null {
+  if (node == null || typeof node !== 'object') return null
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const found = findElementByTestId(child, testId)
+      if (found) return found
+    }
+    return null
+  }
+  if (!React.isValidElement(node)) return null
+  const props = node.props as Record<string, unknown>
+  if (props['data-testid'] === testId) {
+    return node as React.ReactElement<Record<string, unknown>>
+  }
+  return findElementByTestId(props.children as React.ReactNode, testId)
+}
+
+function withFinePointerWindow(fn: () => void) {
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    writable: true,
+    value: {
+      innerWidth: 1440,
+      innerHeight: 900,
+      matchMedia: (query: string) => ({
+        matches: query.includes('hover: hover') && query.includes('pointer: fine'),
+      }),
+    },
+  })
+  try {
+    fn()
+  } finally {
+    if (desc) {
+      Object.defineProperty(globalThis, 'window', desc)
+    } else {
+      delete (globalThis as { window?: unknown }).window
+    }
+  }
+}
+
+test('Card #947: onMouseEnter reads getBoundingClientRect before setTooltip so deferred updater survives e.currentTarget === null', () => {
+  withFinePointerWindow(() => {
+    const data = makeBaseState()
+    const harness = createDeferredComponentHarness(AccountRiskPanelBody)
+    let tree = harness.render({ data })
+
+    const cells = [
+      { testId: 'risk-cell-p1', tipId: 'p1', rect: { left: 40, top: 120, bottom: 200, width: 280 } },
+      { testId: 'risk-cell-p5', tipId: 'p5', rect: { left: 340, top: 120, bottom: 200, width: 280 } },
+      { testId: 'risk-cell-p8', tipId: 'p8', rect: { left: 640, top: 120, bottom: 200, width: 280 } },
+      { testId: 'risk-cell-p9', tipId: 'p9', rect: { left: 940, top: 120, bottom: 200, width: 280 } },
+    ] as const
+
+    // Rapid hover back-and-forth (40 cycles across P1/P5/P8/P9), nulling e.currentTarget
+    // right after each handler returns and before flushing the deferred React state updater.
+    for (let i = 0; i < 40; i++) {
+      const target = cells[i % cells.length]
+      const cellEl = findElementByTestId(tree, target.testId)
+      assert.ok(cellEl, `missing ${target.testId}`)
+      const onMouseEnter = cellEl.props.onMouseEnter as (e: { currentTarget: HTMLElement | null }) => void
+      assert.equal(typeof onMouseEnter, 'function')
+
+      let rectCalls = 0
+      const syntheticEvent: { currentTarget: HTMLElement | null } = {
+        currentTarget: {
+          getBoundingClientRect: () => {
+            rectCalls++
+            return target.rect
+          },
+        } as unknown as HTMLElement,
+      }
+
+      onMouseEnter(syntheticEvent)
+      // Simulate React clearing SyntheticEvent.currentTarget after event dispatch ends.
+      syntheticEvent.currentTarget = null
+
+      assert.doesNotThrow(
+        () => harness.flushUpdates(),
+        'deferred setTooltip updater must not dereference e.currentTarget after it becomes null',
+      )
+      assert.equal(rectCalls, 1, 'getBoundingClientRect must run synchronously before setTooltip')
+
+      tree = harness.render({ data })
+      const tooltipEl = findElementByTestId(tree, 'account-risk-tooltip')
+      assert.ok(tooltipEl, `tooltip must render after hovering ${target.tipId}`)
+      assert.equal(tooltipEl.props['data-tip-for'], target.tipId)
+    }
+
+    // onMouseLeave closes unpinned tooltip
+    const lastTarget = cells[39 % cells.length]
+    const lastCellEl = findElementByTestId(tree, lastTarget.testId)
+    assert.ok(lastCellEl)
+    ;(lastCellEl.props.onMouseLeave as () => void)()
+    harness.flushUpdates()
+    tree = harness.render({ data })
+    assert.equal(findElementByTestId(tree, 'account-risk-tooltip'), null, 'onMouseLeave must close unpinned tooltip')
+  })
+})
+
+test('Card #947: handleInteract (onClick / onKeyDown) measures rect outside setTooltip updater and preserves pinned tooltip UX', () => {
+  withFinePointerWindow(() => {
+    const data = makeBaseState()
+    const harness = createDeferredComponentHarness(AccountRiskPanelBody)
+    let tree = harness.render({ data })
+
+    // 1. Click P1 to pin: trap getBoundingClientRect so calling it inside a deferred updater throws.
+    const p1El = findElementByTestId(tree, 'risk-cell-p1')
+    assert.ok(p1El)
+    let insideHandler = true
+    const clickEvent: { currentTarget: HTMLElement | null; stopPropagation: () => void } = {
+      stopPropagation: () => {},
+      currentTarget: {
+        getBoundingClientRect: () => {
+          if (!insideHandler) {
+            throw new Error('getBoundingClientRect must not be called inside deferred setTooltip updater')
+          }
+          return { left: 40, top: 120, bottom: 200, width: 280 }
+        },
+      } as unknown as HTMLElement,
+    }
+    ;(p1El.props.onClick as (e: typeof clickEvent) => void)(clickEvent)
+    insideHandler = false
+    clickEvent.currentTarget = null
+    assert.doesNotThrow(
+      () => harness.flushUpdates(),
+      'handleInteract click path must measure getBoundingClientRect before setTooltip',
+    )
+    tree = harness.render({ data })
+    const pinnedTooltip = findElementByTestId(tree, 'account-risk-tooltip')
+    assert.ok(pinnedTooltip, 'clicking P1 must open pinned tooltip')
+    assert.equal(pinnedTooltip.props['data-tip-for'], 'p1')
+
+    // 2. Hovering P5 while P1 is pinned must NOT overwrite P1 (and must survive currentTarget === null)
+    const p5El = findElementByTestId(tree, 'risk-cell-p5')
+    assert.ok(p5El)
+    const hoverP5Event: { currentTarget: HTMLElement | null } = {
+      currentTarget: {
+        getBoundingClientRect: () => ({ left: 340, top: 120, bottom: 200, width: 280 }),
+      } as unknown as HTMLElement,
+    }
+    ;(p5El.props.onMouseEnter as (e: typeof hoverP5Event) => void)(hoverP5Event)
+    hoverP5Event.currentTarget = null
+    harness.flushUpdates()
+    tree = harness.render({ data })
+    assert.equal(
+      findElementByTestId(tree, 'account-risk-tooltip')?.props['data-tip-for'],
+      'p1',
+      'pinned tooltip must NOT be overwritten when hovering another item',
+    )
+
+    // 3. MouseLeave on P1 while pinned must keep P1 open
+    const p1AfterPin = findElementByTestId(tree, 'risk-cell-p1')
+    assert.ok(p1AfterPin)
+    ;(p1AfterPin.props.onMouseLeave as () => void)()
+    harness.flushUpdates()
+    tree = harness.render({ data })
+    assert.equal(
+      findElementByTestId(tree, 'account-risk-tooltip')?.props['data-tip-for'],
+      'p1',
+      'onMouseLeave must NOT close a pinned tooltip',
+    )
+
+    // 4. Clicking P1 again toggles pinned tooltip closed
+    const p1Toggle = findElementByTestId(tree, 'risk-cell-p1')
+    assert.ok(p1Toggle)
+    ;(p1Toggle.props.onClick as (e: typeof clickEvent) => void)({
+      stopPropagation: () => {},
+      currentTarget: {
+        getBoundingClientRect: () => ({ left: 40, top: 120, bottom: 200, width: 280 }),
+      } as unknown as HTMLElement,
+    })
+    harness.flushUpdates()
+    tree = harness.render({ data })
+    assert.equal(findElementByTestId(tree, 'account-risk-tooltip'), null, 'clicking pinned item again must close tooltip')
+
+    // 5. Keyboard Enter on P8 also measures rect outside updater, and Space closes it
+    const p8El = findElementByTestId(tree, 'risk-cell-p8')
+    assert.ok(p8El)
+    let insideKeyHandler = true
+    const keyEvent: {
+      key: string
+      preventDefault: () => void
+      stopPropagation: () => void
+      currentTarget: HTMLElement | null
+    } = {
+      key: 'Enter',
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      currentTarget: {
+        getBoundingClientRect: () => {
+          if (!insideKeyHandler) {
+            throw new Error('getBoundingClientRect must not be called inside deferred setTooltip updater')
+          }
+          return { left: 640, top: 120, bottom: 200, width: 280 }
+        },
+      } as unknown as HTMLElement,
+    }
+    ;(p8El.props.onKeyDown as (e: typeof keyEvent) => void)(keyEvent)
+    insideKeyHandler = false
+    keyEvent.currentTarget = null
+    assert.doesNotThrow(
+      () => harness.flushUpdates(),
+      'handleInteract keyboard path must measure getBoundingClientRect before setTooltip',
+    )
+    tree = harness.render({ data })
+    assert.equal(findElementByTestId(tree, 'account-risk-tooltip')?.props['data-tip-for'], 'p8')
+
+    const p8AfterPin = findElementByTestId(tree, 'risk-cell-p8')
+    assert.ok(p8AfterPin)
+    ;(p8AfterPin.props.onKeyDown as (e: typeof keyEvent) => void)({
+      key: ' ',
+      preventDefault: () => {},
+      stopPropagation: () => {},
+      currentTarget: {
+        getBoundingClientRect: () => ({ left: 640, top: 120, bottom: 200, width: 280 }),
+      } as unknown as HTMLElement,
+    })
+    harness.flushUpdates()
+    tree = harness.render({ data })
+    assert.equal(findElementByTestId(tree, 'account-risk-tooltip'), null, 'Space on pinned item must toggle tooltip closed')
+  })
 })

@@ -415,6 +415,18 @@ def validate_safe_pg_dsn(
     }
 
 
+def formal_proxy_port_from_dsn(dsn: str) -> int | None:
+    """Port of an already validated single-host localhost DSN; None when absent or malformed."""
+    raw = dsn.strip()
+    if "://" in raw:
+        try:
+            return urllib.parse.urlparse(raw).port
+        except ValueError:
+            return None
+    ports = [t.split("=", 1)[1].strip() for t in shlex.split(raw) if t.split("=", 1)[0].strip().lower() == "port"]
+    return int(ports[-1]) if ports and ports[-1].isdigit() else None
+
+
 # ---------------------------------------------------------------------------
 # F1: Real PG Trigger-Based Dirty Capture (Zero Local JSON File!)
 # ---------------------------------------------------------------------------
@@ -2715,7 +2727,10 @@ def run_gap_reload(
         require_sslrootcert_exists=require_sslrootcert_exists,
     )
     if formal_target:
-        lpd.assert_formal_target_args(formal_instance, formal_db)
+        # Card #932: the formal instance is reachable only through a local cloud-sql-proxy listener.
+        if dsn_info["transport"] != "localhost_proxy":
+            raise GapReloadError("REFUSED: --formal-target requires a local cloud-sql-proxy DSN (127.0.0.1:<port>)")
+        lpd.assert_formal_target_args(formal_instance, formal_db, formal_proxy_port_from_dsn(dsn))
         if allow_repo_schema:
             raise GapReloadError("REFUSED: --allow-repo-schema is forbidden in --formal-target mode")
         if dsn_info["dbname"] and dsn_info["dbname"] != lpd.FORMAL_DB_ALLOWLIST:

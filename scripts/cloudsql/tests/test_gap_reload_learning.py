@@ -436,6 +436,29 @@ class TestGapReloadDsnAndGuardsOffline(unittest.TestCase):
                 )
             self.assertIn("ops D1 outbox store", str(cm_req.exception))
 
+    def test_card_932_formal_target_requires_local_proxy_port(self) -> None:
+        self.assertEqual(grl.formal_proxy_port_from_dsn(f"{PG_SCHEME}://admin@127.0.0.1:15432/stockvision"), 15432)
+        self.assertEqual(grl.formal_proxy_port_from_dsn("host=127.0.0.1 port=15433 dbname=stockvision"), 15433)
+        cases = (
+            (f"{PG_SCHEME}://admin@127.0.0.1/stockvision", "--formal-proxy-port"),
+            ("host=127.0.0.1 dbname=stockvision", "--formal-proxy-port"),
+            (f"{PG_SCHEME}://admin@db.example.test:5432/stockvision?sslmode=verify-ca&sslrootcert=system", "cloud-sql-proxy"),
+        )
+        for dsn, expected in cases:
+            with self.subTest(dsn=dsn), self.assertRaises(RuntimeError) as cm:
+                grl.run_gap_reload(
+                    dsn=dsn,
+                    logical_schema=_sample_logical_schema(),
+                    source=mock.Mock(),
+                    work_dir=Path("unused_932"),
+                    ops_store=None,
+                    formal_target=True,
+                    formal_instance="stockvision-pg-formal",
+                    formal_db="stockvision",
+                    local_mode=False,
+                )
+            self.assertIn(expected, str(cm.exception))
+
     def test_f2_f5_cli_rejects_ops_sqlite_in_prod_and_enforces_positive_budget(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tdp = Path(td)

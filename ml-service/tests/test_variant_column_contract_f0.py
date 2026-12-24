@@ -352,9 +352,9 @@ def test_real_fold_saves_artifacts_for_all_four_lightgbm_variants(
     assert result["oof_artifact"]["path"] == f"universal/oof/c/w1/{alias.lower()}.npz"
     assert f"universal/oof/c/w1/{alias.lower()}.npz" in bucket.values
 
-    # Verify frozen model artifact (.joblib) and metadata JSON were ACTUALLY saved
+    # Verify frozen model artifact (.txt) and metadata JSON were ACTUALLY saved
     version = result["version"]
-    model_path = f"universal/frozen_models/{alias.lower()}/{version}.joblib"
+    model_path = f"universal/frozen_models/{alias.lower()}/{version}.txt"
     meta_path = f"universal/frozen_models/{alias.lower()}/metadata_{version}.json"
     assert model_path in bucket.values, sorted(bucket.values)
     assert meta_path in bucket.values, sorted(bucket.values)
@@ -515,7 +515,7 @@ def test_real_full_fit_with_release_contract_and_attestation_for_all_four_lightg
     assert meta["model_name"] == alias
     assert meta["feature_count"] == expected_count == VARIANT_FEATURE_COUNTS[variant_key]
     assert meta["feature_names"] == variants.expected_feature_names(alias)
-    assert f"universal/{alias.lower()}/v-rel-890.joblib" in bucket.values
+    assert f"universal/{alias.lower()}/v-rel-890.txt" in bucket.values
     assert f"universal/{alias.lower()}/metadata_v-rel-890.json" in bucket.values
     assert market_challenger_metadata_blocker(alias, meta) is None
 
@@ -691,7 +691,7 @@ def test_real_fold_saves_artifacts_for_extratrees_mkt16o_and_mkt18o(
 
     # Market challenger fold saves frozen model under ExtraTrees with version = f"{base}-{alias.lower()}"
     version = result["version"]
-    model_path = f"universal/frozen_models/extratrees/{version}.joblib"
+    model_path = f"universal/frozen_models/extratrees/{version}.npz"
     meta_path = f"universal/frozen_models/extratrees/metadata_{version}.json"
     assert model_path in bucket.values, sorted(bucket.values)
     assert meta_path in bucket.values, sorted(bucket.values)

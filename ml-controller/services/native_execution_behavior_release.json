@@ -7,5 +7,9 @@
   "efficacy_status": "unproven",
   "authorization": "Wei 12/24 AQ「31 支都上，另 2 支過審就上 (Recommended)」(new-grant train-20261224)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261224-ng"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261224-ng",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:train-20261224-ng-p1",
+    "ml:active8:paper_runtime_approval:v1:train-20261224-ng-p2"
+  ]
 }

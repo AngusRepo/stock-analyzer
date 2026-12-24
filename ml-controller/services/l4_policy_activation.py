@@ -89,7 +89,11 @@ SWING_ENTRY_DEFAULTS = {
 }
 # trading:config.position switches a position link may add. Each is optional in the Worker, absent means
 # off (tradingConfig.ts l4SecondWaitingDeadlineFillEnabled), and only a real boolean passes its validator.
-POSITION_FIELDS = frozenset({'l4SecondWaitingDeadlineFill'})
+POSITION_BOOL_FIELDS = frozenset({'l4SecondWaitingDeadlineFill'})
+# board#802 B: one whole block, all three knobs written out. Ranges mirror tradingConfig.ts
+# L4_UNFILLABLE_FEEDBACK_BOUNDS; the Worker degrades a bad field silently, so a link refuses it here.
+UNFILLABLE_FEEDBACK_BOUNDS = {'consecutiveSessions': (1, 5), 'blockSessions': (1, 10)}
+POSITION_FIELDS = POSITION_BOOL_FIELDS | {'l4UnfillableFeedback'}
 # alphaFramework.allocation copies of the allocator knobs that policy v2 owns in l4Distribution.constraints
 # (NEW-H1f). Only these aliases are removable; allocation.{controller,opbArmPrior} are runtime-owned (E-7).
 V2_OWNED_ALLOCATION_ALIASES = {'alpha_strength': ('alphaStrength', 'alpha_strength'),
@@ -754,11 +758,19 @@ def swing_entry_value_change_document(trading_config, *, swing_entry_changes, en
 
 
 def validate_position_fields(fields):
-    """{key: value} a position link adds: whitelisted switches only, each a real bool (1, 0, "true" fail)."""
+    """{key: value} a position link adds: whitelisted switches (a real bool; 1, 0, "true" fail) or the
+    complete l4UnfillableFeedback block."""
     if not isinstance(fields, dict) or not fields or set(fields) - POSITION_FIELDS:
         raise _fail('position_fields')
-    if any(type(value) is not bool for value in fields.values()):
+    if any(type(value) is not bool for key, value in fields.items() if key in POSITION_BOOL_FIELDS):
         raise _fail('position_field_not_bool')
+    if 'l4UnfillableFeedback' in fields:
+        block = fields['l4UnfillableFeedback']
+        if (type(block) is not dict or set(block) != {'enabled', *UNFILLABLE_FEEDBACK_BOUNDS}
+                or type(block['enabled']) is not bool
+                or any(type(block[key]) is not int or not low <= block[key] <= high
+                       for key, (low, high) in UNFILLABLE_FEEDBACK_BOUNDS.items())):
+            raise _fail('position_unfillable_feedback')
     return fields
 
 
@@ -772,7 +784,7 @@ def apply_position_fields(config, fields):
     for key, value in fields.items():
         if key in position:
             raise _fail('position_field_present:' + key)
-        position[key] = value
+        position[key] = deepcopy(value)
     return result
 
 

@@ -99,7 +99,7 @@ gcloud run services update-traffic shioaji-research --region=asia-east1 --to-rev
      - **若未來需要保留／重新啟用 webhook**：不得僅靠手動補綁 token，必須先依 §6.1 於 `tools/deploy_shioaji.py`（`declared_secrets`）與 `infra/gcp-runtime-identities.json` 宣告 `STOP_BREACH_WEBHOOK_TOKEN`。
 2. **T4（建 Secret + IAM + 綁定 env／移除殘留 URL）**：
    - 產生高熵隨機 read token，透過 stdin 寫入 Secret Manager `stockvision-shioaji-proxy-health-read-token`（只讀回長度 > 0，不印值）。
-   - 授權 `stockvision-shioaji-proxy@gen-lang-client-0602998820.iam.gserviceaccount.com` 取得 `roles/secretmanager.secretAccessor`（與 `infra/gcp-runtime-identities.json` 一致）。
+   - 授權 `stockvision-shioaji-proxy` 取得 `roles/secretmanager.secretAccessor`（與 `infra/gcp-runtime-identities.json` 一致）。
    - 於本變更合入 `main` 後、核准 `cd-shioaji` **之前**（收盤後 13:31 TW 後；切勿在 merge 前綁定，否則舊宣告清單的 CD 會將其卸除），將 `PROXY_HEALTH_READ_TOKEN=stockvision-shioaji-proxy-health-read-token:latest` 綁定至 `shioaji-proxy` Cloud Run service，並**同一步移除 `STOP_BREACH_WEBHOOK_URL`**（`--remove-env-vars=STOP_BREACH_WEBHOOK_URL`；因 `tools/deploy_shioaji.py` 的 `reconcile_secrets` 對宣告清單為 fail-closed 且禁止 CD 自行執行 `--update-secrets`，且 Cloud Run 流量為 pinned，本步驟不會切流量）。
 3. **T5（收盤後部署 proxy）**：透過 `deploy-controller.yml`（`cd-shioaji`，非 08:30–13:31 TW 且避開月訓凍結期與其他 proxy 同日部署）部署 `shioaji-proxy`；讀回 `/health` 確認 `provenance.sourceSha == <merge-sha>`、`health_read_token_configured: true` 與 `stop_breach_webhook: "disabled"`。
 4. **T6（監控 Worker 切換 secret）**：

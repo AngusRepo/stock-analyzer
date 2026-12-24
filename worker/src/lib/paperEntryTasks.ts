@@ -12,7 +12,7 @@ import { getPrevTradingDay as getL4PreviousSession } from './paperMarketData'
 import { assertL4PlanCurrentPolicy, planIdFromWatchPoints, l4ExecutionTargetForSymbol, l4TargetExecutionDecision, minOrderTopUpBudget, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
-import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
+import { paperExecutionDate, paperExecutionNow, paperAccountId, scopedPaperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
 import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
@@ -23,6 +23,7 @@ import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarke
 import { calcCommission, calcTax, resolveLimitBuyFill } from './paperTradeMath'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
 import { forceDayTradeClose, pollIntradayStopLoss, type IntradayStopLossPollResult } from './paperExitTasks'
+import { recordDailyExecutionParams } from './paperExecutionParamsDaily'
 import {
   loadPendingBuySnapshot,
   markPendingBuyExecutionEvents,
@@ -493,6 +494,15 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  // Best-effort PIT daily execution params snapshot for OPB v3 replay (formal Paper only, never inside
+  // private native execution sandboxes; memoized per tradeDate and never blocks trading).
+  if (scopedPaperAccountId() === null) {
+    try {
+      await recordDailyExecutionParams(env, today, cfg, riskCfg)
+    } catch (snapshotErr) {
+      console.warn('[Intraday] daily execution params snapshot skipped:', snapshotErr instanceof Error ? snapshotErr.message : String(snapshotErr))
+    }
+  }
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
   }

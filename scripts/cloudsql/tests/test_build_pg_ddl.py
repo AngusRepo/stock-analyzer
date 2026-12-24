@@ -485,6 +485,106 @@ class TestBuildPgDdl(unittest.TestCase):
         )
         self.assertEqual(pg_mig_norm, expected_stmt)
 
+    def test_l4_opb_arm_replay_v3_pg_columns_and_signal_date_index_match_d1(self) -> None:
+        """Card #765: PG 0085 columns (excluding legacy_rowid), types, NOT NULL, and signal_date index match D1 0085."""
+        import re
+        import sqlite3
+
+        repo_root = Path(__file__).resolve().parents[3]
+        d1_mig = repo_root / "worker/domain-migrations/learning/0085_l4_opb_arm_replay_v3.sql"
+        pg_mig = repo_root / "scripts/cloudsql/pg_migrations/learning/0085_l4_opb_arm_replay_v3.sql"
+        learning_sql = repo_root / "worker/domain-schemas/learning.sql"
+        self.assertTrue(d1_mig.is_file(), f"missing {d1_mig}")
+        self.assertTrue(pg_mig.is_file(), f"missing {pg_mig}")
+        self.assertTrue(learning_sql.is_file(), f"missing {learning_sql}")
+
+        # 1. Extract authoritative D1 columns & indexes from D1 migration 0085
+        con = sqlite3.connect(":memory:")
+        try:
+            con.executescript(d1_mig.read_text(encoding="utf-8"))
+            d1_logical = sl._extract_logical_from_conn(
+                con, domain="learning", source="d1-0085", captured_at="2026-12-24T00:00:00Z"
+            )
+        finally:
+            con.close()
+
+        v3_tables = [t for t in d1_logical["tables"] if t["name"] == "l4_opb_arm_replay_v3"]
+        self.assertEqual(len(v3_tables), 1)
+        d1_cols = [
+            (
+                col["name"],
+                bpd.map_column_type("learning", "l4_opb_arm_replay_v3", col["name"], col["decl_type"]),
+                bool(col["notnull"]),
+            )
+            for col in v3_tables[0]["columns"]
+        ]
+
+        # 2. Parse PG migration 0085 CREATE TABLE block and compare columns/types/NOT NULL (excluding legacy_rowid)
+        pg_text = pg_mig.read_text(encoding="utf-8")
+        m_tbl = re.search(
+            r'CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+"learning"\."l4_opb_arm_replay_v3"\s*\((.*?)\n\);',
+            pg_text,
+            flags=re.DOTALL | re.IGNORECASE,
+        )
+        self.assertIsNotNone(m_tbl, "Could not locate CREATE TABLE learning.l4_opb_arm_replay_v3 in PG 0085")
+        assert m_tbl is not None
+        pg_cols_all: list[tuple[str, str, bool]] = []
+        col_re = re.compile(
+            r'^\s*"([a-zA-Z0-9_]+)"\s+(DOUBLE\s+PRECISION|BIGINT|TEXT|BOOLEAN|BYTEA|JSONB|TIMESTAMPTZ|TIMESTAMP)\b(.*)$',
+            flags=re.IGNORECASE,
+        )
+        for raw_line in m_tbl.group(1).splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("--") or line.upper().startswith("CONSTRAINT "):
+                continue
+            mc = col_re.match(line)
+            self.assertIsNotNone(mc, f"Unrecognized PG column definition line in 0085: {line!r}")
+            assert mc is not None
+            cname = mc.group(1)
+            ctype = " ".join(mc.group(2).upper().split())
+            rest = mc.group(3).upper()
+            not_null = "NOT NULL" in rest
+            pg_cols_all.append((cname, ctype, not_null))
+
+        legacy_entries = [c for c in pg_cols_all if c[0] == "legacy_rowid"]
+        self.assertEqual(legacy_entries, [("legacy_rowid", "BIGINT", True)])
+        pg_cols = [c for c in pg_cols_all if c[0] != "legacy_rowid"]
+        self.assertEqual(
+            pg_cols,
+            d1_cols,
+            f"PG 0085 columns != D1 0085 columns: missing_in_pg={set(d1_cols) - set(pg_cols)}, "
+            f"extra_in_pg={set(pg_cols) - set(d1_cols)}",
+        )
+
+        # 3. Verify idx_l4_opb_arm_replay_v3_signal_date(signal_date, context_identity) in D1 0085, learning.sql, and PG 0085
+        d1_sig_idx = [idx for idx in d1_logical["indexes"] if idx["name"] == "idx_l4_opb_arm_replay_v3_signal_date"]
+        self.assertEqual(len(d1_sig_idx), 1)
+        self.assertEqual(d1_sig_idx[0]["table"], "l4_opb_arm_replay_v3")
+        self.assertFalse(d1_sig_idx[0]["unique"])
+        self.assertEqual(d1_sig_idx[0]["cols"], ["signal_date", "context_identity"])
+        self.assertIsNone(d1_sig_idx[0]["where"])
+
+        con_full = sqlite3.connect(":memory:")
+        try:
+            con_full.executescript(learning_sql.read_text(encoding="utf-8"))
+            full_logical = sl._extract_logical_from_conn(
+                con_full, domain="learning", source="repo@working-tree", captured_at="2026-12-24T00:00:00Z"
+            )
+        finally:
+            con_full.close()
+        bundle = bpd.build_domain_ddl_bundle(full_logical)
+        expected_idx_stmt = (
+            'CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v3_signal_date" '
+            'ON "learning"."l4_opb_arm_replay_v3" ("signal_date", "context_identity");'
+        )
+        self.assertIn(expected_idx_stmt, bundle["20_indexes.sql"])
+        pg_norm = " ".join(
+            line.strip()
+            for line in pg_text.splitlines()
+            if line.strip() and not line.strip().startswith("--")
+        )
+        self.assertIn(expected_idx_stmt, pg_norm)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

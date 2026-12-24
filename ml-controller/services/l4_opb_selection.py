@@ -40,6 +40,7 @@ LEDGER_SCHEMA = 'l4-opb-arm-replay-v1'
 REWARD_SCOPE = 'full_information_arm_replay_paired_with_base'
 OPB_SCHEMA_V3 = 'l4-opb-selection-arms-v3'
 LEDGER_SCHEMA_V2 = 'l4-opb-arm-replay-v2'
+LEDGER_SCHEMA_V3 = 'l4-opb-arm-replay-v3'
 # One row per (signal day, arm, session of the five-session hold). The piece is the
 # session's contribution to the five-session label (entry open -> exit close sums
 # exactly; entry/rebalance cost on session 1). delta = arm_piece * base_exposure /
@@ -47,6 +48,12 @@ LEDGER_SCHEMA_V2 = 'l4-opb-arm-replay-v2'
 # same session's market-proxy piece and tests the intercept: return per unit of invested
 # weight, net of market beta, i.e. selection and weighting, not exposure timing.
 REWARD_EXPOSURE_NORMALIZED = 'exposure_normalized_market_neutral_daily_v1'
+# Execution-aware v3 reward (O4): entry gate + intraday exit rules (E1-E5, E7) over
+# PIT exit window H = exit.swingMaxHoldSessions + 1 (bounded by MAX_EXIT_WINDOW).
+REWARD_EXECUTION_AWARE = 'execution_aware_exposure_normalized_market_neutral_daily_v1'
+V3_REWARDS = (REWARD_EXPOSURE_NORMALIZED, REWARD_EXECUTION_AWARE)
+# Engineering upper bound on PIT exit_window (CHECK(exit_window BETWEEN 1 AND 20)).
+MAX_EXIT_WINDOW = 20
 # Market proxy of the v3 reward (its piece in the market-neutral regression, and the
 # replay's session calendar): KV trading:config l4Distribution.opb.market_proxy, owner
 # trading:config, never searched by Optuna (config/kv/manifest.json). This is the
@@ -230,6 +237,10 @@ def is_v3(policy):
     return ((policy or {}).get('opb') or {}).get('schema_version') == OPB_SCHEMA_V3
 
 
+def is_exec_aware_reward(policy):
+    return is_v3(policy) and ((policy or {}).get('opb') or {}).get('reward') == REWARD_EXECUTION_AWARE
+
+
 def _unit_interval(value, field):
     number = finite(value, field)
     if not 0 < number <= 1:
@@ -275,7 +286,8 @@ def validate_v3_config(config):
     """The v3 knobs are explicit KV fields; none has a code default."""
     if set(config) - V3_CONFIG_KEYS:
         raise ValueError('l4_distribution_opb_unknown_field')
-    if config.get('reward') != REWARD_EXPOSURE_NORMALIZED:
+    reward = config.get('reward')
+    if reward not in V3_REWARDS:
         raise ValueError('l4_distribution_opb_v3_reward_invalid')
     market_proxy(config)
     arm_reference_exposure_cap(config)
@@ -283,7 +295,8 @@ def validate_v3_config(config):
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not 0 < alpha <= .5:
         raise ValueError('l4_distribution_opb_v3_family_error_rate_invalid')
     lag = config.get('hac_lag_sessions')
-    if type(lag) is not int or not 0 <= lag <= 10:
+    max_lag = MAX_EXIT_WINDOW - 1 if reward == REWARD_EXECUTION_AWARE else 10
+    if type(lag) is not int or not 0 <= lag <= max_lag:
         raise ValueError('l4_distribution_opb_v3_hac_lag_invalid')
     simulations = config.get('critical_value_simulations')
     if type(simulations) is not int or not 1000 <= simulations <= 200000:
@@ -497,13 +510,17 @@ def market_neutral_edge(deltas, market, *, window, half_life, lag):
 
 
 @lru_cache(maxsize=512)
-def critical_value(observations, arms, family_error_rate, window, half_life, lag, simulations):
+def critical_value(observations, arms, family_error_rate, window, half_life, lag, simulations, overlap_sessions=1):
     """(1 - alpha) quantile of the largest arm intercept t-statistic under no edge, or None.
 
-    Null: each arm's session delta and the market piece are iid normal, arms
-    independent of each other (conservative when arms are positively
-    correlated). The statistic is the exact estimator selection uses, so its
-    small-sample behaviour (few effective sessions, HAC noise) is calibrated.
+    Null: when overlap_sessions == 1 (v2 default), each arm's session delta and the
+    market piece are iid normal, arms independent of each other (conservative when arms
+    are positively correlated). When overlap_sessions == H > 1 (execution-aware v3),
+    each arm's session series is an H-period overlapping moving average MA(H-1) of iid
+    normal innovations (matching H overlapping tranches sharing up to H-1 sessions),
+    while the market piece stays single-session iid normal. The statistic is the exact
+    estimator selection uses, so its small-sample behaviour (few effective sessions,
+    HAC lag bias/noise) is calibrated.
 
     The guarantee is per plan: on any one day, P(some zero-edge arm clears the
     bar) <= alpha. The test re-runs daily, so over months a zero-edge arm will
@@ -511,6 +528,9 @@ def critical_value(observations, arms, family_error_rate, window, half_life, lag
     negatively autocorrelated); a zero-edge arm costs nothing in expectation.
     """
     m = min(int(observations), int(window))
+    overlap = int(overlap_sessions)
+    if overlap < 1:
+        raise ValueError('l4_distribution_opb_v3_overlap_invalid')
     if m < 1 or arms < 1:
         return None
     shares = _decay_shares(m, half_life)
@@ -518,13 +538,26 @@ def critical_value(observations, arms, family_error_rate, window, half_life, lag
         return None
     rng = np.random.Generator(np.random.PCG64(CRITICAL_VALUE_SEED))
     statistic, left = [], int(simulations)
-    while left:
-        size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (int(arms) * m)))
-        series = rng.standard_normal((size, int(arms), m))
-        market = rng.standard_normal((size, 1, m))
-        alpha, _, error = _intercept_statistics(series, market, shares, lag)
-        statistic.append((alpha / error).max(axis=1))
-        left -= size
+    if overlap == 1:
+        while left:
+            size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (int(arms) * m)))
+            series = rng.standard_normal((size, int(arms), m))
+            market = rng.standard_normal((size, 1, m))
+            alpha, _, error = _intercept_statistics(series, market, shares, lag)
+            statistic.append((alpha / error).max(axis=1))
+            left -= size
+    else:
+        span = m + overlap - 1
+        scale = 1. / math.sqrt(overlap)
+        while left:
+            size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (int(arms) * span)))
+            innovations = rng.standard_normal((size, int(arms), span))
+            cs = np.concatenate([np.zeros((size, int(arms), 1)), np.cumsum(innovations, axis=-1)], axis=-1)
+            series = (cs[..., overlap:] - cs[..., :-overlap]) * scale
+            market = rng.standard_normal((size, 1, m))
+            alpha, _, error = _intercept_statistics(series, market, shares, lag)
+            statistic.append((alpha / error).max(axis=1))
+            left -= size
     return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
 
 
@@ -554,18 +587,22 @@ def _same_book(left, right):
 
 
 def _v3_series(config, arms, ledger, *, context, signal_date):
-    """Session series per arm from admitted, complete v2-ledger rows.
+    """Session series per arm from admitted, complete v2- or v3-ledger rows.
 
     For each session, the arm's delta is the mean over the signal days whose
     hold covers it. Warm-start rows (the new L3's fold-OOF replay of
     pre-cutover days, same context) count only when admitted, and only for
     the most recent `max_observations` signal days.
 
-    Each value is (deltas, market pieces, session dates, identical flags). A row whose
-    book equals base's row of the same signal day and session (IDENTICAL_BOOK_TOLERANCE)
-    has delta exactly 0; a session is identical when every row behind it is, and None
-    (unknown) when a row behind it carries no book.
+    Each value is (deltas, market pieces, session dates, identical flags). For v2
+    rows, a row whose S-day book equals base's row of the same signal day and
+    session (IDENTICAL_BOOK_TOLERANCE) has delta exactly 0; for execution-aware v3
+    rows, `exec_identical` (cumulative execution-path equality) is authoritative
+    and never falls back to S-day-only `_same_book`.
     """
+    exec_aware = config.get('reward') == REWARD_EXECUTION_AWARE
+    expected_schema = LEDGER_SCHEMA_V3 if exec_aware else LEDGER_SCHEMA_V2
+    expected_reward = REWARD_EXECUTION_AWARE if exec_aware else REWARD_EXPOSURE_NORMALIZED
     admitted = {ROW_LIVE}
     if config['inert_counterfactual']['enabled']:
         admitted.add(ROW_COUNTERFACTUAL_INERT)
@@ -575,19 +612,31 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
     floor = config['min_exposure_ratio']
     base_digest = next((arm['definition_digest'] for arm in arms if arm['id'] == 'base'), None)
     parsed, base_books = {}, {}
-    for row in ledger:
-        if (row.get('context_identity') == context and row.get('status') == 'complete'
-                and base_digest is not None and row.get('arm_digest') == base_digest):
-            base_books[(row.get('signal_date'), row.get('session_offset'))] = _book(row, parsed)
+    if not exec_aware:
+        for row in ledger:
+            if (row.get('context_identity') == context and row.get('status') == 'complete'
+                    and base_digest is not None and row.get('arm_digest') == base_digest):
+                base_books[(row.get('signal_date'), row.get('session_offset'))] = _book(row, parsed)
     kept, seen, market, conflicts = [], set(), {}, set()
     for row in ledger:
         if row.get('context_identity') != context or row.get('status') != 'complete':
             continue
         known, day, arm_digest = row.get('known_date'), row.get('signal_date'), row.get('arm_digest')
         offset = row.get('session_offset')
-        if (row.get('schema_version') != LEDGER_SCHEMA_V2 or row.get('reward_semantic') != REWARD_EXPOSURE_NORMALIZED
-                or row.get('row_kind') not in ROW_KINDS or type(offset) is not int
-                or not 1 <= offset <= HORIZON_SESSIONS
+        if exec_aware:
+            row_exit_window = row.get('exit_window')
+            raw_exec_identical = row.get('exec_identical')
+            valid_window = (type(row_exit_window) is int and 1 <= row_exit_window <= MAX_EXIT_WINDOW)
+            valid_offset = (type(offset) is int and valid_window and 1 <= offset <= row_exit_window)
+            valid_ident = (type(raw_exec_identical) is bool
+                           or (type(raw_exec_identical) is int and raw_exec_identical in (0, 1)))
+        else:
+            row_exit_window = HORIZON_SESSIONS
+            raw_exec_identical = None
+            valid_offset = (type(offset) is int and 1 <= offset <= HORIZON_SESSIONS)
+            valid_ident = True
+        if (row.get('schema_version') != expected_schema or row.get('reward_semantic') != expected_reward
+                or row.get('row_kind') not in ROW_KINDS or not valid_offset or not valid_ident
                 or not all(isinstance(value, str) for value in (known, day, arm_digest))
                 or not day < known <= signal_date):
             raise ValueError('l4_distribution_opb_reward_contract_invalid')
@@ -610,11 +659,14 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
         # A barely invested arm would have its piece multiplied by E_base/E_arm.
         thin = not base_exposure > 0 or arm_exposure < floor * base_exposure
         if row['row_kind'] in admitted and arm_id is not None and not thin:
-            book, base_book = _book(row, parsed), base_books.get((day, offset))
-            # None: no book to compare (a reward ledger frozen before the reader selected it).
-            identical = None if book is None or base_book is None else _same_book(book, base_book)
+            if exec_aware:
+                identical = bool(raw_exec_identical)
+            else:
+                book, base_book = _book(row, parsed), base_books.get((day, offset))
+                # None: no book to compare (a reward ledger frozen before the reader selected it).
+                identical = None if book is None or base_book is None else _same_book(book, base_book)
             value = 0. if identical else finite(row['delta'], 'opb_delta')
-            kept.append((row['row_kind'], arm_id, day, known, offset, value, piece, identical))
+            kept.append((row['row_kind'], arm_id, day, known, offset, value, piece, identical, row_exit_window))
     kept = [item for item in kept if item[2] not in conflicts]
     warm = sorted({day for kind, _, day, *_ in kept if kind == ROW_CUTOVER_WARM_START})
     limit = config['cutover_warm_start']['max_observations']
@@ -622,16 +674,21 @@ def _v3_series(config, arms, ledger, *, context, signal_date):
     sessions = {arm['id']: {} for arm in arms}
     counted = {kind: 0 for kind in ROW_KINDS}
     counted['conflicting_signal_days'] = len(conflicts)
-    for kind, arm_id, day, known, offset, value, piece, identical in kept:
+    admitted_exit_windows = []
+    for kind, arm_id, day, known, offset, value, piece, identical, row_exit_window in kept:
         if kind == ROW_CUTOVER_WARM_START and day not in allowed_warm:
             continue
         counted[kind] += 1
-        # Session 1 is open->close and session 2..5 close->close; the market piece
+        if exec_aware:
+            admitted_exit_windows.append(row_exit_window)
+        # Session 1 is open->close and session 2..H close->close; the market piece
         # follows the same convention, so average both within the session.
         bucket = sessions[arm_id].setdefault(known, [[], [], []])
         bucket[0].append(value)
         bucket[1].append(piece)
         bucket[2].append(identical)
+    if exec_aware:
+        counted['max_exit_window'] = max(admitted_exit_windows) if admitted_exit_windows else None
     series = {}
     for arm_id, by_session in sessions.items():
         ordered = sorted(by_session)
@@ -719,8 +776,17 @@ def select_arm(policy, arms, ledger, *, identity, context, signal_date, envelope
 
 
 def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, window, half_life, lag):
-    lag = config['hac_lag_sessions']
+    exec_aware = config.get('reward') == REWARD_EXECUTION_AWARE
     series, any_rows, counted = _v3_series(config, arms, ledger, context=context, signal_date=signal_date)
+    if exec_aware:
+        exit_window = counted.get('max_exit_window')
+        if exit_window is None:
+            exit_window = int(config['hac_lag_sessions']) + 1
+        lag = exit_window - 1
+        overlap_sessions = exit_window
+    else:
+        lag = config['hac_lag_sessions']
+        overlap_sessions = 1
     # Per challenger, over the sessions the statistic reads: how many are base's book.
     # An arm that is base's book in every one of them has no edge to test, so it is no
     # candidate and does not widen the family-wise critical value (an arm with no
@@ -741,14 +807,21 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                     critical_value_simulations=config['critical_value_simulations'],
                     inert_counterfactual=deepcopy(config['inert_counterfactual']),
                     cutover_warm_start=deepcopy(config['cutover_warm_start']))
+    if exec_aware:
+        evidence.update(exit_window=exit_window, overlap_sessions=overlap_sessions)
     statistics = {}
     for arm in arms:
         deltas, market, sessions, _ = series[arm['id']]
         stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
         candidate = arm['id'] != 'base' and not overlap.get(arm['id'], {}).get('identical_to_base')
-        critical = (critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
-                                   config['critical_value_simulations'])
-                    if candidate and stats['mean'] is not None else None)
+        if candidate and stats['mean'] is not None:
+            critical = (critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
+                                       config['critical_value_simulations'], overlap_sessions=overlap_sessions)
+                        if exec_aware else
+                        critical_value(stats['samples'], len(challengers), alpha, window, half_life, lag,
+                                       config['critical_value_simulations']))
+        else:
+            critical = None
         stats.update(critical_value=critical, last_session=sessions[-1] if sessions else None,
                      lower_bound=(stats['mean'] - critical * stats['standard_error'] if critical is not None else None),
                      **overlap.get(arm['id'], {}))

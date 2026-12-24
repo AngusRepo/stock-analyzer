@@ -4,13 +4,19 @@ import test from 'node:test'
 import { domainDdl } from './monitoringFixture.testSupport'
 import {
   LEDGER_CONTEXT_DAYS_V2_SQL,
+  LEDGER_CONTEXT_DAYS_V3_SQL,
   LEDGER_CONTEXT_DAY_CAP_V2,
+  LEDGER_CONTEXT_DAY_CAP_V3,
   LEDGER_CONTEXT_LAST_V2_SQL,
+  LEDGER_CONTEXT_LAST_V3_SQL,
   LEDGER_TAIL_ROWS_V2,
+  LEDGER_TAIL_ROWS_V3,
   LEDGER_TAIL_V2_SQL,
+  LEDGER_TAIL_V3_SQL,
   opbLedgerReport,
 } from './modelOps'
-import { opbReport, REPLAY_V1_SQL, REPLAY_V2_LATEST_CONTEXT_SQL, REPLAY_V2_SQL, replayTableForSchema } from './opb'
+import { opbReport, REPLAY_V1_SQL, REPLAY_V2_LATEST_CONTEXT_SQL, REPLAY_V2_SQL, REPLAY_V3_SQL, replayTableForSchema } from './opb'
+import { L4_OPB_V3_REWARD, L4_OPB_V3_REWARD_EXEC_AWARE } from '../lib/l4PolicySchema'
 import type { MonitoringEnv } from './env'
 
 const hex = (ch: string) => ch.repeat(64).slice(0, 64)
@@ -48,7 +54,7 @@ function createOpbSqliteEnv() {
   for (const ddl of domainDdl('paper', ['l4_portfolio_plans_v1', 'l4_policy_account_rewards_v1'])) {
     paper.exec(ddl)
   }
-  for (const ddl of domainDdl('learning', ['l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'meta_reward_ledger'])) {
+  for (const ddl of domainDdl('learning', ['l4_opb_arm_replay_v1', 'l4_opb_arm_replay_v2', 'l4_opb_arm_replay_v3', 'meta_reward_ledger'])) {
     learning.exec(ddl)
   }
   const env = {
@@ -64,6 +70,7 @@ function insertPlan(paper: DatabaseSync, row: {
   signal_date: string
   schema_version: string
   context_identity: string
+  reward?: string
   arm_id?: string
   activated?: number
   created_at?: string
@@ -72,6 +79,7 @@ function insertPlan(paper: DatabaseSync, row: {
     opb: {
       enabled: true,
       schema_version: row.schema_version,
+      ...(row.reward ? { reward: row.reward } : {}),
       context_identity: row.context_identity,
       arm_id: row.arm_id ?? 'base',
       status: 'learned_policy',
@@ -140,9 +148,64 @@ function insertReplayV2(learning: DatabaseSync, row: {
   )
 }
 
-test('replayTableForSchema routes v3+ selection-arms plans to v2 ledger and v2/null to v1', () => {
+function insertReplayV3(learning: DatabaseSync, row: {
+  context_identity: string
+  signal_date: string
+  known_date: string
+  arm_id: string
+  arm_digest: string
+  session_offset: number
+  exit_window?: number
+  exec_identical?: 0 | 1
+  row_kind?: 'live_context' | 'counterfactual_inert' | 'cutover_warm_start'
+  status?: 'complete' | 'no_exposure' | 'inert' | 'solve_failed' | 'exec_unavailable'
+}) {
+  learning.prepare(`
+    INSERT INTO l4_opb_arm_replay_v3 (
+      context_identity, signal_date, arm_digest, session_offset, arm_id,
+      schema_version, reward_semantic, row_kind, status, known_date,
+      arm_piece, base_piece, market_piece, arm_exposure, base_exposure,
+      arm_exec_exposure, base_exec_exposure, exit_window, exec_identical,
+      delta, effective_digest, weights_json, current_json, execution_json,
+      bars_digest, gate_params_digest, gate_source_digest, exit_params_digest, exit_source_digest,
+      params_source, score_source, snapshot_id, plan_id, replay_plan_id, consistency,
+      payload_checksum, materialized_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, 'l4-opb-arm-replay-v3',
+      'execution_aware_exposure_normalized_market_neutral_daily_v1', ?, ?, ?,
+      0.005, 0.003, 0.002, 0.8, 0.8, 0.6, 0.55, ?, ?,
+      0.002, ?, '{}', '{}', '{}',
+      ?, ?, ?, ?, ?,
+      'worker_daily_snapshot', 'serving', 's1', 'p1', 'rp1', 'ok', ?, '2026-12-18 15:00:00'
+    )
+  `).run(
+    row.context_identity,
+    row.signal_date,
+    row.arm_digest,
+    row.session_offset,
+    row.arm_id,
+    row.row_kind ?? 'live_context',
+    row.status ?? 'complete',
+    row.known_date,
+    row.exit_window ?? 11,
+    row.exec_identical ?? 0,
+    row.arm_digest,
+    hex('1'),
+    hex('2'),
+    hex('3'),
+    hex('4'),
+    hex('5'),
+    hex('0'),
+  )
+}
+
+test('replayTableForSchema routes v3+ execution-aware to v3, v3+ legacy reward to v2, and v2/null to v1', () => {
+  assert.equal(replayTableForSchema('l4-opb-selection-arms-v3', L4_OPB_V3_REWARD_EXEC_AWARE), 'v3')
+  assert.equal(replayTableForSchema('l4-opb-selection-arms-v4', L4_OPB_V3_REWARD_EXEC_AWARE), 'v3')
+  assert.equal(replayTableForSchema('l4-opb-selection-arms-v3', L4_OPB_V3_REWARD), 'v2')
   assert.equal(replayTableForSchema('l4-opb-selection-arms-v3'), 'v2')
   assert.equal(replayTableForSchema('l4-opb-selection-arms-v4'), 'v2')
+  assert.equal(replayTableForSchema('l4-opb-relative-arms-v2', L4_OPB_V3_REWARD_EXEC_AWARE), 'v1')
   assert.equal(replayTableForSchema('l4-opb-relative-arms-v2'), 'v1')
   assert.equal(replayTableForSchema(null), 'v1')
   assert.equal(replayTableForSchema(undefined), 'v1')
@@ -475,6 +538,30 @@ test('EXPLAIN QUERY PLAN: /v1/opb and /v1/opb/ledger v2/v1 queries use index SEA
         args: [hex('3')],
         expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v2\s+USING\s+COVERING\s+INDEX\s+idx_l4_opb_arm_replay_v2_known\b/i,
       },
+      {
+        name: 'REPLAY_V3_SQL',
+        sql: REPLAY_V3_SQL,
+        args: [hex('8'), '2026-11-10'],
+        expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v3\s+USING\s+INDEX\s+sqlite_autoindex_l4_opb_arm_replay_v3_1\b/i,
+      },
+      {
+        name: 'LEDGER_TAIL_V3_SQL',
+        sql: LEDGER_TAIL_V3_SQL,
+        args: [LEDGER_TAIL_ROWS_V3],
+        expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v3\s+USING\s+INTEGER\s+PRIMARY\s+KEY\b/i,
+      },
+      {
+        name: 'LEDGER_CONTEXT_DAYS_V3_SQL',
+        sql: LEDGER_CONTEXT_DAYS_V3_SQL,
+        args: [hex('8'), LEDGER_CONTEXT_DAY_CAP_V3],
+        expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v3\s+USING\s+COVERING\s+INDEX\s+sqlite_autoindex_l4_opb_arm_replay_v3_1\b/i,
+      },
+      {
+        name: 'LEDGER_CONTEXT_LAST_V3_SQL',
+        sql: LEDGER_CONTEXT_LAST_V3_SQL,
+        args: [hex('8')],
+        expectSearch: /\bSEARCH\s+l4_opb_arm_replay_v3\s+USING\s+COVERING\s+INDEX\s+idx_l4_opb_arm_replay_v3_known\b/i,
+      },
     ]
 
     for (const check of checks) {
@@ -671,6 +758,63 @@ test('REPLAY_V2_LATEST_CONTEXT_SQL (board#782): 0 SCAN / 0 TEMP B-TREE on 2,051 
     assert.equal(tieActual[0].signal_date, maxDate)
     assert.equal(tieActual[0].delta, 0.015)
     assert.deepEqual(canonicalQ4Rows(tieActual), canonicalQ4Rows(tieLegacy))
+  } finally {
+    close()
+  }
+})
+
+test('opbReport and opbLedgerReport: execution-aware v3 reward routes to l4_opb_arm_replay_v3 and ignores v2', async () => {
+  const { paper, learning, env, close } = createOpbSqliteEnv()
+  try {
+    const ctxExec = hex('8')
+    insertPlan(paper, {
+      plan_id: 'plan-2026-12-17',
+      signal_date: '2026-12-17',
+      schema_version: 'l4-opb-selection-arms-v3',
+      reward: L4_OPB_V3_REWARD_EXEC_AWARE,
+      context_identity: ctxExec,
+      arm_id: 'ra2_eref',
+    })
+    // Seed a v2 row under the same context to prove v3 exec-aware ignores v2.
+    insertReplayV2(learning, {
+      context_identity: ctxExec,
+      signal_date: '2026-12-10',
+      known_date: '2026-12-11',
+      arm_id: 'base',
+      arm_digest: hex('a'),
+      session_offset: 1,
+    })
+    // Seed v3 rows across 11 session offsets (H = maxHold + 1 = 11).
+    for (let offset = 1; offset <= 11; offset += 1) {
+      const known = `2026-12-${String(5 + offset).padStart(2, '0')}`
+      insertReplayV3(learning, {
+        context_identity: ctxExec,
+        signal_date: '2026-12-04',
+        known_date: known,
+        arm_id: 'ra2_eref',
+        arm_digest: hex('e'),
+        session_offset: offset,
+        exit_window: 11,
+        exec_identical: 0,
+      })
+    }
+
+    const report = await opbReport(env, Date.parse('2026-12-18T01:00:00Z'), 30)
+    assert.equal(report.summary.replay_table, 'v3')
+    assert.equal(report.summary.replay_rows_current_context, 11)
+    assert.equal(report.summary.replay_signal_days_current_context, 1)
+    assert.equal(report.summary.replay_complete_signal_days_current_context, 1)
+    assert.equal(report.summary.replay_last_signal_date, '2026-12-04')
+    assert.equal(report.summary.replay_last_known_date, '2026-12-16')
+    assert.equal(report.replay[0].exit_window, 11)
+    assert.equal(report.replay[0].arm_exec_exposure, 0.6)
+
+    const ledger = await opbLedgerReport(env, Date.parse('2026-12-17T08:30:00Z'))
+    assert.equal(ledger.summary.replay_table, 'v3')
+    assert.equal(ledger.summary.current_context_rows, 11)
+    assert.equal(ledger.summary.current_context_signal_days, 1)
+    assert.equal(ledger.summary.current_context_last_known_date, '2026-12-16')
+    assert.equal(ledger.summary.current_context_lag_trading_days, 0)
   } finally {
     close()
   }

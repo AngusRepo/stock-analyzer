@@ -1641,13 +1641,13 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             pg_raw.executescript(ddl_sql)
 
             expected_tables = parity.load_expected_learning_tables(required=True)
-            self.assertEqual(len(expected_tables), 145)
+            self.assertEqual(len(expected_tables), 146)
             ov = parity.load_keyrange_overrides(required=True)
             sm = parity.load_small_tables_allowlist(required=True)
             raw_specs = parity.discover_table_specs_from_sqlite(
                 d1_conn, overrides=ov, small_tables_allowlist=sm
             )
-            self.assertEqual(len(raw_specs), 145)
+            self.assertEqual(len(raw_specs), 146)
             self.assertEqual({s.name for s in raw_specs}, set(expected_tables))
             # Simulate post-ANALYZE PG where allowlisted small tables have known reltuples < 20_000
             import dataclasses
@@ -1726,7 +1726,7 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             self.assertEqual(rep.error_class, "vacuous_window")
             self.assertFalse(rep.acceptance)
             self.assertEqual(rep.tables_checked, 0)
-            self.assertEqual(rep.tables_vacuous + rep.tables_skipped, 145)
+            self.assertEqual(rep.tables_vacuous + rep.tables_skipped, 146)
             self.assertGreaterEqual(rep.tables_vacuous, 135)
             # CR r7 F1: 8 late-maturing tables are NEVER exempted even when whole-table empty!
             self.assertEqual(sorted(rep.unexpected_vacuous_tables), sorted(parity.DEFAULT_LATE_MATURING_TABLES))
@@ -1748,7 +1748,7 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             )
             self.assertEqual(rep_weekly.status, "ok")
             self.assertTrue(rep_weekly.acceptance)
-            self.assertEqual(rep_weekly.tables_checked, 145)
+            self.assertEqual(rep_weekly.tables_checked, 146)
             self.assertEqual(rep_weekly.tables_skipped, 0)
         finally:
             d1_conn.close()
@@ -3194,7 +3194,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             self.assertEqual(rep.diff_count, 0)
             self.assertEqual(rep.tables_checked, 11)  # 10 late-maturing + predictions
             self.assertEqual(rep.unexpected_vacuous_tables, [])
-            self.assertEqual(rep.tables_checked + rep.tables_vacuous + rep.tables_skipped, 145)
+            self.assertEqual(rep.tables_checked + rep.tables_vacuous + rep.tables_skipped, 146)
             self.assertGreater(rep.vacuous_reason_counts.get("table_empty", 0), 100)
             self.assertGreater(rep.vacuous_reason_counts.get("unwritten_table", 0), 0)
             self.assertEqual(rep.vacuous_reason_counts.get("no_new_rows_since:2026-12-10"), 1)
@@ -4275,6 +4275,70 @@ class TestCrR11FixesF1EarlyDiffFlushF2Ledger503AndS1Upsert(unittest.TestCase):
             self.assertEqual(rep.status, "error")
             self.assertEqual(rep.error_class, "rows_read_unavailable")
             self.assertIn("price_horizon_labels_v2", rep.unexpected_vacuous_tables)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
+    def test_l4_opb_arm_replay_v3_large_table_gets_signal_date_daily_parity_window(self) -> None:
+        """Card #765: Once l4_opb_arm_replay_v3 exceeds 20,000 rows, idx_l4_opb_arm_replay_v3_signal_date
+        gives it an indexed date_lookback daily parity window (NOT skipped) with 0 SCAN."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                estimated_rows_by_table={"l4_opb_arm_replay_v3": 25_000},
+                tables=["l4_opb_arm_replay_v3"],
+                daily_window_days=3,
+            )
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            self.assertFalse(spec.allow_small_table_scan)
+            self.assertIsNotNone(spec.window)
+            assert spec.window is not None
+            self.assertEqual(spec.window.mode, "date_lookback")
+            self.assertEqual(spec.window.column, "signal_date")
+            self.assertIn("idx_l4_opb_arm_replay_v3_signal_date", spec.window.supporting_indexes)
+
+            row_vals = (
+                "a" * 64, "2026-12-18", "b" * 64, 1, "base",
+                "l4-opb-arm-replay-v3",
+                "execution_aware_exposure_normalized_market_neutral_daily_v1",
+                "live_context", "complete", "2026-12-19",
+                0.01, 0.01, 0.005, 0.45, 0.45, 0.45, 0.45, 5, 1, 0.0,
+                "e" * 64, '{"2330":0.45}', '{}', '{}',
+                "1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64,
+                "worker_daily_snapshot", "serving", "snap-1", "plan-1", "rplan-1",
+                "verified", "f" * 64, "2026-12-19T01:00:00Z",
+            )
+            placeholders = ",".join("?" for _ in row_vals)
+            for conn in (d1_conn, pg_raw):
+                conn.execute(f"INSERT INTO l4_opb_arm_replay_v3 VALUES ({placeholders})", row_vals)
+                conn.commit()
+
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="v3-large-window-ok",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "ok")
+            self.assertEqual(rep.tables_checked, 1)
+            self.assertEqual(rep.tables_skipped, 0)
+            self.assertEqual(rep.diff_count, 0)
+            self.assertGreaterEqual(rep.explain_plans_verified, 3)
         finally:
             d1_conn.close()
             pg_raw.close()

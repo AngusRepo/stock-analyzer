@@ -1895,7 +1895,7 @@ def test_f1_and_s14_11_all_145_learning_tables_real_schema_d1_hard_limits() -> N
     sq = sqlite3.connect(":memory:")
     sq.executescript(schema_sql)
     catalog = catchup.load_table_catalog()
-    assert len(catalog) == 145
+    assert len(catalog) == 146
 
     # F1(a) verification: 45 updated_at tables lack an updated_at index, only model_champion_pointers has one!
     unindexed_ua = [t for t, m in catalog.items() if m.catchup_class == "updated_at" and not m.updated_at_indexed]
@@ -2011,7 +2011,7 @@ def test_f1_and_s14_11_all_145_learning_tables_real_schema_d1_hard_limits() -> N
                 raise AssertionError(f"unexpected outcome={outcome} for {tname}")
 
         assert set(weekend_tables) == explicit_weekend_tables, f"Unexpected weekend tables: {set(weekend_tables) - explicit_weekend_tables}"
-        assert len(reconciled_tables) == 131
+        assert len(reconciled_tables) == 132
         assert d1_lim.max_cols_seen <= 100
 
         # Prove F1(b) keyset pagination on 1,250 same-day rows (0 TEMP B-TREE, 0 duplicates, 0 drops!):

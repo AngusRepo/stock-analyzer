@@ -61,7 +61,12 @@ for (const c of payload.cases) {
     lotType: c.lotType,
     nowMs: c.nowMs,
     maxAgeMs: c.limits.book,
-    sourceMaxAgeMs: { boardLot: c.limits.l5_board, oddLot: c.limits.l5_odd_lot },
+    sourceMaxAgeMs: {
+      boardLot: c.limits.l5_board,
+      oddLot: c.limits.l5_odd_lot,
+      oddLotConnectionAlive: c.limits.odd_lot_connection_alive,
+      oddLotStaleBoardPriceMaxTicks: c.limits.odd_lot_stale_board_price_max_ticks,
+    },
     observations: [c.observation],
   })
   out[c.id] = { status: res.status, reason: res.reason }
@@ -96,7 +101,13 @@ def _iso(offset_ms: int) -> str:
     return (NOW - timedelta(milliseconds=offset_ms)).isoformat()
 
 
-DEFAULT_LIMITS = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
+DEFAULT_LIMITS = {
+    "book": 1500,
+    "l5_board": 3000,
+    "l5_odd_lot": 600_000,
+    "odd_lot_connection_alive": 60_000,
+    "odd_lot_stale_board_price_max_ticks": 5,
+}
 
 PARITY_CASES: list[dict[str, Any]] = [
     # 1. Static odd-lot (12/21 stock 1216: 25s unchanged source_time, healthy heartbeat) -> READY
@@ -139,6 +150,30 @@ PARITY_CASES: list[dict[str, Any]] = [
     },
     # 3. Static book heartbeat stale / missing / negative -> BLOCKED
     {
+        "id": "static_odd_lot_hb_45s_within_60s_ready",
+        "lot_type": "odd_lot",
+        "side": "buy",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 502_000,
+        "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 45_000,
+        "session_epoch": 7,
+        "expected_ready": True,
+    },
+    {
+        "id": "static_odd_lot_over_600s_blocked",
+        "lot_type": "odd_lot",
+        "side": "sell",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 600_001,
+        "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 200,
+        "session_epoch": 7,
+        "expected_ready": False,
+    },
+    {
         "id": "static_odd_lot_hb_stale",
         "lot_type": "odd_lot",
         "side": "buy",
@@ -146,7 +181,59 @@ PARITY_CASES: list[dict[str, Any]] = [
         "quote_age_ms": 200,
         "source_age_ms": 25_000,
         "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 60_001,
+        "session_epoch": 7,
+        "expected_ready": False,
+    },
+    {
+        "id": "static_odd_lot_connection_alive_false_blocked",
+        "lot_type": "odd_lot",
+        "side": "sell",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 25_000,
+        "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 200,
+        "odd_lot_connection_alive": False,
+        "session_epoch": 7,
+        "expected_ready": False,
+    },
+    {
+        "id": "static_board_lot_hb_10001ms_stale_blocked",
+        "lot_type": "board_lot",
+        "side": "buy",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 20_000,
+        "confirmed_age_ms": 200,
         "stream_heartbeat_age_ms": 10_001,
+        "session_epoch": 7,
+        "expected_ready": False,
+    },
+    # 3b. Stale odd-lot (>10s) board-lot trade price deviation guard (board#816 SPEC Supplement #2)
+    {
+        "id": "static_odd_lot_board_price_within_5_ticks_ready",
+        "lot_type": "odd_lot",
+        "side": "sell",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 300_000,
+        "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 200,
+        "board_trade_price": 99.5,  # 100.0 -> 99.5 is 5 ticks @ 0.1 below bid1=100.0 -> allowed at X=5
+        "session_epoch": 7,
+        "expected_ready": True,
+    },
+    {
+        "id": "static_odd_lot_board_price_over_5_ticks_blocked",
+        "lot_type": "odd_lot",
+        "side": "sell",
+        "confirmation_mode": "quote_session_static_book",
+        "quote_age_ms": 200,
+        "source_age_ms": 300_000,
+        "confirmed_age_ms": 200,
+        "stream_heartbeat_age_ms": 200,
+        "board_trade_price": 99.4,  # 100.0 -> 99.4 is 6 ticks @ 0.1 below bid1=100.0 -> blocked at X=5
         "session_epoch": 7,
         "expected_ready": False,
     },
@@ -365,6 +452,10 @@ def _run_gateway_case(case: dict[str, Any]) -> tuple[bool, list[str]]:
     }
     if case["stream_heartbeat_age_ms"] is not None:
         obs["stream_heartbeat_age_ms"] = case["stream_heartbeat_age_ms"]
+    if "odd_lot_connection_alive" in case:
+        obs["odd_lot_connection_alive"] = case["odd_lot_connection_alive"]
+    if "board_trade_price" in case:
+        obs["board_trade_price"] = case["board_trade_price"]
 
     class Resp:
         status_code = 200
@@ -404,6 +495,10 @@ def worker_ts_decisions() -> dict[str, dict[str, Any]]:
             obs["confirmationMode"] = case["confirmation_mode"]
         if case["stream_heartbeat_age_ms"] is not None:
             obs["streamHeartbeatAgeMs"] = case["stream_heartbeat_age_ms"]
+        if "odd_lot_connection_alive" in case:
+            obs["oddLotConnectionAlive"] = case["odd_lot_connection_alive"]
+        if "board_trade_price" in case:
+            obs["boardTradePrice"] = case["board_trade_price"]
         cases_payload.append(
             {
                 "id": case["id"],

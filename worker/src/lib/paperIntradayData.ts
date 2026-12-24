@@ -20,6 +20,7 @@ export interface IntradayOHLC {
   sessionEpoch?: number
   streamHeartbeatAgeMs?: number
   oddLotConnectionAlive?: boolean
+  boardTradePrice?: number
   totalVolume?: number
   quoteTime?: string
   lastTradeTime?: string
@@ -54,6 +55,7 @@ type IntradayEnv = {
   marketDataLotType?: 'board_lot' | 'odd_lot'
   oddLotBookMaxAgeMs?: number
   oddLotConnectionAliveMaxAgeMs?: number
+  oddLotStaleBoardPriceMaxTicks?: number
   symbolMarkets?: ReadonlyMap<string, string | null> | Readonly<Record<string, string | null | undefined>>
   onYahooQuoteFailure?: (failure: YahooQuoteFailure) => void
   yahooOptions?: YahooFetchOptions
@@ -62,7 +64,7 @@ type IntradayEnv = {
   onMonitoringQuoteDiagnostic?: (symbol: string, diagnostic: string) => void
 }
 
-export type ExecutionOrderbookEnv = Pick<IntradayEnv, 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN' | 'marketDataLotType' | 'oddLotBookMaxAgeMs' | 'oddLotConnectionAliveMaxAgeMs' | 'onOrderbookDiagnostic'>
+export type ExecutionOrderbookEnv = Pick<IntradayEnv, 'SHIOAJI_PROXY_URL' | 'PROXY_SERVICE_TOKEN' | 'marketDataLotType' | 'oddLotBookMaxAgeMs' | 'oddLotConnectionAliveMaxAgeMs' | 'oddLotStaleBoardPriceMaxTicks' | 'onOrderbookDiagnostic'>
 type NormalizeSnapshotOptions = { includeExecutableBook?: boolean }
 
 function proxyHeaders(env?: IntradayEnv, json = false): Record<string, string> {
@@ -366,6 +368,8 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
     && Number.isFinite(rawHeartbeatAge) ? rawHeartbeatAge : undefined
   const oddLotConnectionAlive = typeof payload?.odd_lot_connection_alive === 'boolean'
     ? payload.odd_lot_connection_alive : undefined
+  const rawBoardTradePrice = Number(payload?.board_trade_price)
+  const boardTradePrice = Number.isFinite(rawBoardTradePrice) && rawBoardTradePrice > 0 ? rawBoardTradePrice : undefined
   return {
     last, referencePrice, bid, ask, bidVolume, askVolume,
     bidPrices: bidPrices.length > 0 ? bidPrices : bid == null ? [] : [bid],
@@ -374,7 +378,7 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
     askVolumes: askVolumes.length > 0 ? askVolumes : askVolume == null ? [] : [askVolume],
     volumeUnit: lotType === 'board_lot' ? 'lots' : 'shares',
     quoteTime, lastTradeTime, confirmationTime, confirmationMode, quoteAgeMs, sourceAgeMs, timingReceipt,
-    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs, oddLotConnectionAlive,
+    source: 'shioaji', lotType, sessionEpoch, streamHeartbeatAgeMs, oddLotConnectionAlive, boardTradePrice,
   }
 }
 
@@ -494,6 +498,7 @@ async function fetchSingleOrderbookQuotes(
     if (lotType === 'odd_lot') {
       if (env?.oddLotBookMaxAgeMs != null) params.set('odd_lot_book_max_age_ms', String(env.oddLotBookMaxAgeMs))
       if (env?.oddLotConnectionAliveMaxAgeMs != null) params.set('odd_lot_connection_alive_max_age_ms', String(env.oddLotConnectionAliveMaxAgeMs))
+      if (env?.oddLotStaleBoardPriceMaxTicks != null) params.set('odd_lot_stale_board_price_max_ticks', String(env.oddLotStaleBoardPriceMaxTicks))
     }
     const res = await paperExecutionFetch(`${proxyUrl}/orderbook/${symbol}?${params.toString()}`, {
       headers: proxyHeaders(env),
@@ -537,6 +542,7 @@ async function fetchFreshOrderbookQuotes(
     if (lotType === 'odd_lot') {
       if (env?.oddLotBookMaxAgeMs != null) bodyPayload.odd_lot_book_max_age_ms = env.oddLotBookMaxAgeMs
       if (env?.oddLotConnectionAliveMaxAgeMs != null) bodyPayload.odd_lot_connection_alive_max_age_ms = env.oddLotConnectionAliveMaxAgeMs
+      if (env?.oddLotStaleBoardPriceMaxTicks != null) bodyPayload.odd_lot_stale_board_price_max_ticks = env.oddLotStaleBoardPriceMaxTicks
     }
     const res = await paperExecutionFetch(`${proxyUrl}/orderbooks`, {
       method: 'POST',

@@ -1837,6 +1837,8 @@ export interface ExecutionQuoteMaxAgeMs {
   signal: number
   /** board#816 Rule ②: odd-lot stream connection-alive window (ms). Optional in KV for 4-key backwards compatibility; defaults to 60_000. */
   oddLotConnectionAlive?: number
+  /** board#816 SPEC Supplement #2: max Taiwan stock ticks a fresh 10s board-lot trade may lie outside a stale (>10s) odd-lot [bid1, ask1]. Optional; defaults to 5. */
+  oddLotStaleBoardPriceMaxTicks?: number
 }
 export interface ResolvedExecutionQuoteMaxAgeMs {
   book: number
@@ -1844,15 +1846,24 @@ export interface ResolvedExecutionQuoteMaxAgeMs {
   l5OddLot: number
   signal: number
   oddLotConnectionAlive: number
+  oddLotStaleBoardPriceMaxTicks: number
 }
 /**
- * PAPER-EXEC-FILL-GAP E3 + board#816 Rules ②/③/④: default execution quote freshness bounds when KV omits the key.
+ * PAPER-EXEC-FILL-GAP E3 + board#816 Rules ②/③/④ + SPEC Supplement #2: default execution quote freshness bounds when KV omits the key.
  * Board-lot defaults (book 1500, l5Board 3000, signal 90_000) remain unchanged; odd-lot defaults align with
- * M1-c's 12/24 3-day sampling (l5OddLot 600_000 ms single-symbol cap, oddLotConnectionAlive 60_000 ms stream liveness).
+ * M1-c's 12/24 3-day sampling (l5OddLot 600_000 ms single-symbol cap, oddLotConnectionAlive 60_000 ms stream liveness,
+ * oddLotStaleBoardPriceMaxTicks 5 ticks calibrated via 12/23-12/24 replay).
  */
 export const EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT: Readonly<ResolvedExecutionQuoteMaxAgeMs> =
-  Object.freeze({ book: 1500, l5Board: 3000, l5OddLot: 600_000, signal: 90_000, oddLotConnectionAlive: 60_000 })
-/** Per-field bounds: board-lot stays seconds-old; odd-lot supports configurable 600s single-symbol cap + 60s liveness. */
+  Object.freeze({
+    book: 1500,
+    l5Board: 3000,
+    l5OddLot: 600_000,
+    signal: 90_000,
+    oddLotConnectionAlive: 60_000,
+    oddLotStaleBoardPriceMaxTicks: 5,
+  })
+/** Per-field bounds: board-lot stays seconds-old; odd-lot supports configurable 600s single-symbol cap + 60s liveness + stale-book board-price tick guard. */
 export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ResolvedExecutionQuoteMaxAgeMs, readonly [number, number]>> =
   Object.freeze({
     book: [500, 10_000],
@@ -1860,6 +1871,7 @@ export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS: Readonly<Record<keyof ResolvedEx
     l5OddLot: [500, 1_800_000],
     signal: [5_000, 180_000],
     oddLotConnectionAlive: [5_000, 300_000],
+    oddLotStaleBoardPriceMaxTicks: [1, 20],
   })
 const EXECUTION_QUOTE_MAX_AGE_REQUIRED_KEYS = ['book', 'l5Board', 'l5OddLot', 'signal'] as const
 function validExecutionQuoteMaxAgeMsShapeAndBounds(value: unknown): value is ExecutionQuoteMaxAgeMs {
@@ -1893,6 +1905,7 @@ export function executionQuoteMaxAgeMs(config: Pick<TradingConfig, 'position'>):
   return {
     ...value,
     oddLotConnectionAlive: value.oddLotConnectionAlive ?? EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: value.oddLotStaleBoardPriceMaxTicks ?? EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT.oddLotStaleBoardPriceMaxTicks,
   }
 }
 
@@ -2781,7 +2794,7 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
     errors.push('position.l4SecondWaitingDeadlineFill must be boolean')
   if (config.position.executionQuoteMaxAgeMs !== undefined) {
     if (!validExecutionQuoteMaxAgeMsShapeAndBounds(config.position.executionQuoteMaxAgeMs)) {
-      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal (and optional oddLotConnectionAlive), each an integer ms within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-1800000, signal 5000-180000, oddLotConnectionAlive 5000-300000)')
+      errors.push('position.executionQuoteMaxAgeMs must set book, l5Board, l5OddLot and signal (and optional oddLotConnectionAlive, oddLotStaleBoardPriceMaxTicks), each an integer within EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS (book 500-10000, l5Board 500-30000, l5OddLot 500-1800000, signal 5000-180000, oddLotConnectionAlive 5000-300000, oddLotStaleBoardPriceMaxTicks 1-20)')
     } else {
       const crossFieldError = executionQuoteMaxAgeCrossFieldError(config.position.executionQuoteMaxAgeMs)
       if (crossFieldError) errors.push(crossFieldError)

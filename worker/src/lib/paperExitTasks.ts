@@ -276,6 +276,7 @@ function buildSellShadowSnapshots(
             confirmationMode: quote.confirmationMode ?? null,
             streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
             oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
+            boardTradePrice: quote.boardTradePrice ?? null,
             timingReceipt: quote.timingReceipt,
           }]
         : [],
@@ -368,6 +369,7 @@ export function resolvePositionExitSellFill(
         confirmationMode: quote.confirmationMode ?? null,
         streamHeartbeatAgeMs: quote.streamHeartbeatAgeMs ?? null,
         oddLotConnectionAlive: quote.oddLotConnectionAlive ?? null,
+        boardTradePrice: quote.boardTradePrice ?? null,
         timingReceipt: quote.timingReceipt,
       }],
     })
@@ -615,6 +617,7 @@ async function fetchFreshPositionExitBooks(
     PROXY_SERVICE_TOKEN?: string
     oddLotBookMaxAgeMs?: number
     oddLotConnectionAliveMaxAgeMs?: number
+    oddLotStaleBoardPriceMaxTicks?: number
   },
 ): Promise<{ boardLot: IntradayOHLC | null; oddLot: IntradayOHLC | null }> {
   const normalizedShares = Math.max(0, Math.floor(Number(shares)))
@@ -1303,6 +1306,7 @@ export async function pollIntradayStopLoss(
     boardLot: executionQuoteAges.l5Board,
     oddLot: executionQuoteAges.l5OddLot,
     oddLotConnectionAlive: executionQuoteAges.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: executionQuoteAges.oddLotStaleBoardPriceMaxTicks,
   }
   const quoteEnv = {
     SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
@@ -1310,6 +1314,7 @@ export async function pollIntradayStopLoss(
     requireBrokerQuote: true,
     oddLotBookMaxAgeMs: executionQuoteAges.l5OddLot,
     oddLotConnectionAliveMaxAgeMs: executionQuoteAges.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: executionQuoteAges.oddLotStaleBoardPriceMaxTicks,
     onOrderbookDiagnostic: noteHoldingQuoteDiagnostic,
     onMonitoringQuoteDiagnostic: noteHoldingQuoteDiagnostic,
   }

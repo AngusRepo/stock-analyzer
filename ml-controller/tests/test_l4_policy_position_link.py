@@ -523,3 +523,87 @@ def test_unfillable_feedback_p1_grant_validates_and_tampered_block_fails_closed(
         seal(tampered)
         with pytest.raises(RuntimeError):
             validate_runtime_approval(tampered, admission, now=CLOCK)
+
+
+# ── board#816 F3: position.executionQuoteMaxAgeMs via prepare-position ────────
+EXECUTION_QUOTE_MAX_AGE_6KEY = {
+    'book': 1500,
+    'l5Board': 3000,
+    'l5OddLot': 600_000,
+    'signal': 90_000,
+    'oddLotConnectionAlive': 60_000,
+    'oddLotStaleBoardPriceMaxTicks': 5,
+}
+EXECUTION_QUOTE_MAX_AGE_DECLARED = {'executionQuoteMaxAgeMs': EXECUTION_QUOTE_MAX_AGE_6KEY}
+
+
+def test_execution_quote_max_age_bounds_match_worker_trading_config_ts():
+    import re
+    from pathlib import Path
+    from services.l4_policy_activation import EXECUTION_QUOTE_MAX_AGE_BOUNDS
+    ts_path = Path(__file__).resolve().parents[2] / 'worker' / 'src' / 'lib' / 'tradingConfig.ts'
+    text = ts_path.read_text(encoding='utf-8')
+    match = re.search(r'export const EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS.*?Object\.freeze\(\{\n(.*?)\n\s*\}\)', text, re.S)
+    assert match, 'EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS not found in worker/src/lib/tradingConfig.ts'
+    ts_bounds = {}
+    for key, low, high in re.findall(r'^\s*(\w+):\s*\[([0-9_]+),\s*([0-9_]+)\]', match.group(1), re.M):
+        ts_bounds[key] = (int(low.replace('_', '')), int(high.replace('_', '')))
+    assert ts_bounds, 'no bounds parsed from EXECUTION_QUOTE_MAX_AGE_MS_BOUNDS'
+    assert EXECUTION_QUOTE_MAX_AGE_BOUNDS == ts_bounds
+
+
+def test_prepare_position_cli_accepts_and_validates_execution_quote_max_age_ms(tmp_path, monkeypatch):
+    import json
+    import sys
+    from services import worker_config_client
+    tool, _clock, out, _calls = _prepare(tmp_path, monkeypatch, [{'http_status': 200, 'body': {}}])
+    raw, merged, risk = _position_world()
+    kv = {'trading:config': raw, 'trading:risk_config': risk}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv[key]))}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged)))
+    base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+
+    # Valid 6-key block succeeds.
+    arg = 'executionQuoteMaxAgeMs=' + json.dumps(EXECUTION_QUOTE_MAX_AGE_6KEY, separators=(',', ':'))
+    monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-position', *base, '--position-set', arg])
+    tool.main()
+    (packet,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['activation']['position_added_fields'] == EXECUTION_QUOTE_MAX_AGE_DECLARED
+    assert packet['next_config']['position']['executionQuoteMaxAgeMs'] == EXECUTION_QUOTE_MAX_AGE_6KEY
+    assert packet['next_merged_config']['position']['executionQuoteMaxAgeMs'] == EXECUTION_QUOTE_MAX_AGE_6KEY
+    assert packet['rollback_config'] == raw
+
+    # Valid 4-key block (omitting optional oddLotConnectionAlive & oddLotStaleBoardPriceMaxTicks) also succeeds.
+    (out / 'policy-chain.json').unlink()
+    four_key = {'book': 1500, 'l5Board': 3000, 'l5OddLot': 300_000, 'signal': 90_000}
+    monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-position', *base,
+                                      '--position-set', 'executionQuoteMaxAgeMs=' + json.dumps(four_key)])
+    tool.main()
+    (packet4,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet4['next_config']['position']['executionQuoteMaxAgeMs'] == four_key
+
+    # Out-of-range, unknown key, missing required key, non-int, and cross-field violations fail closed.
+    bad_blocks = [
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'book': 499},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'book': 10_001},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'l5Board': 30_001},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'l5OddLot': 1_800_001},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'signal': 4_999},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'oddLotConnectionAlive': 4_999},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'oddLotConnectionAlive': 300_001},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'oddLotStaleBoardPriceMaxTicks': 0},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'oddLotStaleBoardPriceMaxTicks': 21},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'oddLotStaleBoardPriceMaxTicks': True},
+        {**EXECUTION_QUOTE_MAX_AGE_6KEY, 'unknownKey': 1},
+        {'book': 1500, 'l5Board': 3000, 'l5OddLot': 600_000},  # missing signal
+        {'book': 4000, 'l5Board': 3000, 'l5OddLot': 600_000, 'signal': 90_000},  # book > l5Board
+        {'book': 4000, 'l5Board': 5000, 'l5OddLot': 3000, 'signal': 90_000},     # book > l5OddLot
+    ]
+    for bad in bad_blocks:
+        if (out / 'policy-chain.json').exists():
+            (out / 'policy-chain.json').unlink()
+        monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-position', *base,
+                                          '--position-set', 'executionQuoteMaxAgeMs=' + json.dumps(bad)])
+        with pytest.raises(ValueError, match='position_execution_quote_max_age'):
+            tool.main()
+        assert not (out / 'policy-chain.json').exists(), bad

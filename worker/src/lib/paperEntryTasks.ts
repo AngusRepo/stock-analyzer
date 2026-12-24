@@ -755,6 +755,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     boardLot: quoteMaxAgeMs.l5Board,
     oddLot: quoteMaxAgeMs.l5OddLot,
     oddLotConnectionAlive: quoteMaxAgeMs.oddLotConnectionAlive,
+    oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
   }
   const minDepthLevelsCfg = l5MinDepthLevels(cfg)
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(cfg)
@@ -1949,6 +1950,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         marketDataLotType: 'odd_lot',
         oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
         oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+        oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
       })).get(pending.symbol)
       const validated = !odd
         ? { quote: null, reason: 'no_book' as const }
@@ -2457,10 +2459,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
         `limit=${limitPrice};max_buy=${or15PricePlan.maxBuyPrice}`)
       continue
     }
+    const executionLotType = currentOhlc.lotType ?? 'board_lot'
     const executionBook = (await batchGetExecutionOrderbooks([pending.symbol], {
       SHIOAJI_PROXY_URL: env.SHIOAJI_PROXY_URL,
       PROXY_SERVICE_TOKEN: env.PROXY_SERVICE_TOKEN,
-      marketDataLotType: currentOhlc.lotType ?? 'board_lot',
+      marketDataLotType: executionLotType,
+      ...(executionLotType === 'odd_lot'
+        ? {
+          oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
+          oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+          oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+        }
+        : {}),
     })).get(pending.symbol)
     if (!executionBook || executionBook.source !== 'shioaji') {
       recordActiveExecutionStatus(pending.symbol, 'quote_unavailable', 'execution_book_unavailable')

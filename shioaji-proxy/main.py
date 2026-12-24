@@ -261,6 +261,88 @@ def odd_lot_connection_alive_max_age_ms(override: int | None = None) -> int:
     return max(5_000, min(value, 300_000))
 
 
+ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
+_TW_TICK_BANDS = (
+    (0.0, 10.0, 0.01),
+    (10.0, 50.0, 0.05),
+    (50.0, 100.0, 0.1),
+    (100.0, 500.0, 0.5),
+    (500.0, 1000.0, 1.0),
+    (1000.0, float("inf"), 5.0),
+)
+
+
+def odd_lot_stale_board_price_max_ticks(override: int | None = None) -> int:
+    """board#816 SPEC Supplement #2: max Taiwan stock ticks a fresh board-lot trade may lie
+    outside a stale (>10s) odd-lot [bid1, ask1] before execution is blocked. Default 5 ticks
+    (calibrated via 12/23-12/24 M1-c replay), configurable in [1, 20]."""
+    if override is not None:
+        try:
+            value = int(override)
+        except (TypeError, ValueError):
+            value = 5
+    else:
+        try:
+            value = int(os.environ.get("SHIOAJI_ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS", "5"))
+        except ValueError:
+            value = 5
+    return max(1, min(value, 20))
+
+
+def _tw_price_tick_distance(price_a: float, price_b: float) -> float:
+    """Exact tick distance between two positive TW stock prices across Taiwan tick ladder bands."""
+    if not (math.isfinite(price_a) and math.isfinite(price_b) and price_a > 0 and price_b > 0):
+        return 0.0
+    if price_a == price_b:
+        return 0.0
+    lo, hi = (price_a, price_b) if price_a < price_b else (price_b, price_a)
+    ticks = 0.0
+    for band_lo, band_hi, step in _TW_TICK_BANDS:
+        seg_lo = max(lo, band_lo)
+        seg_hi = min(hi, band_hi)
+        if seg_hi > seg_lo:
+            ticks += (seg_hi - seg_lo) / step
+    return ticks
+
+
+def _odd_lot_book_board_deviation_ticks(board_price: float, bid1: float, ask1: float) -> float:
+    """Tick distance from board_price to the nearest edge of [bid1, ask1] (0 when inside)."""
+    if bid1 <= board_price <= ask1:
+        return 0.0
+    if board_price < bid1:
+        return _tw_price_tick_distance(board_price, bid1)
+    return _tw_price_tick_distance(ask1, board_price)
+
+
+def _fresh_trade_tick(
+    store: dict[str, dict],
+    symbol: str,
+    max_age_ms: int = 10_000,
+) -> tuple[float | None, datetime | None]:
+    """Return latest valid same-session, same-TW-day trade tick price/source within max_age_ms."""
+    now = get_tw_now()
+    tick = store.get(symbol) or {}
+    if tick.get("session_epoch") != _session_epoch:
+        return None, None
+    tick_source = parse_quote_time(tick.get("timestamp"))
+    tick_age = tick_age_ms(tick)
+    if (
+        tick_age is None
+        or tick_age > max_age_ms
+        or tick_source is None
+        or tick_source.date() != now.date()
+        or not (0 <= (now - tick_source).total_seconds() * 1000 <= max_age_ms)
+    ):
+        return None, None
+    try:
+        price = float(tick.get("price"))
+    except (TypeError, ValueError):
+        return None, None
+    if not math.isfinite(price) or price <= 0:
+        return None, None
+    return price, tick_source
+
+
 def static_book_max_source_age_ms(lot_type: str = "board_lot", odd_lot_max_age_ms: int | None = None) -> int:
     return odd_lot_book_max_age_ms(odd_lot_max_age_ms) if normalize_lot_type(lot_type) == "odd_lot" else 3_000
 
@@ -344,6 +426,7 @@ def orderbook_effective_confirmation(
     *,
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> tuple[datetime | None, str]:
     direct = orderbook_symbol_confirmation_time(depth)
     now = get_tw_now()
@@ -371,6 +454,15 @@ def orderbook_effective_confirmation(
         return None, "stale_symbol_event" if direct else "unconfirmed"
     if odd_lot and (source_age_ms > max_source_age_ms or direct_age_ms > max_source_age_ms):
         return None, "odd_lot_book_max_age_exceeded"
+    # board#816 SPEC Supplement #2: when an odd-lot book is older than 10s and a fresh board-lot
+    # trade price lies outside [odd_bid1, odd_ask1] by strictly more than X Taiwan stock ticks,
+    # reject execution on the stale book (caller records "waiting for book" + alert).
+    if odd_lot and source_age_ms > ODD_LOT_SHORT_SOURCE_AGE_MS and bid_prices and ask_prices:
+        board_price, _ = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+        if board_price is not None:
+            max_ticks = odd_lot_stale_board_price_max_ticks(odd_lot_stale_board_max_ticks)
+            if _odd_lot_book_board_deviation_ticks(board_price, float(bid_prices[0]), float(ask_prices[0])) > max_ticks + 1e-9:
+                return None, "stale_odd_lot_book_deviates_from_board_price"
     if direct_age_ms <= orderbook_max_age_ms() and source_age_ms <= max_source_age_ms:
         return direct, "symbol_event"
     if not bid_prices or not ask_prices:
@@ -402,6 +494,7 @@ def orderbook_age_ms(
     *,
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> int | None:
     confirmation_time, _ = orderbook_effective_confirmation(
         depth,
@@ -409,6 +502,7 @@ def orderbook_age_ms(
         lot_type,
         odd_lot_max_age_ms=odd_lot_max_age_ms,
         odd_lot_connection_alive_ms=odd_lot_connection_alive_ms,
+        odd_lot_stale_board_max_ticks=odd_lot_stale_board_max_ticks,
     )
     if confirmation_time is None:
         return None
@@ -436,6 +530,7 @@ def orderbook_is_fresh(
     *,
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> bool:
     age = orderbook_age_ms(
         depth,
@@ -443,6 +538,7 @@ def orderbook_is_fresh(
         lot_type,
         odd_lot_max_age_ms=odd_lot_max_age_ms,
         odd_lot_connection_alive_ms=odd_lot_connection_alive_ms,
+        odd_lot_stale_board_max_ticks=odd_lot_stale_board_max_ticks,
     )
     return age is not None and age <= orderbook_max_age_ms()
 
@@ -2265,20 +2361,24 @@ def subscribe_symbol(
                 # KBAR-NOTRADE-1208: GCS I/O runs on its own thread, never on this subscribe path.
                 restore_symbol_bars_async(symbol)
         else:
-            # board#816 Rule ①: subscribe odd-lot trades (intraday_odd=True) into a dedicated store
+            # board#816 Rule ① + S2: subscribe odd-lot trades (intraday_odd=True) into a dedicated store
             # so odd-lot books compare against odd-lot ticks only (never board-lot ticks).
+            # Wrap independently from BidAsk so a Tick subscribe error logs a warning without blocking BidAsk.
             with _state_lock:
                 odd_tick_needed = symbol not in odd_tick_subscribed
             if odd_tick_needed:
-                current_api.quote.subscribe(
-                    contract,
-                    quote_type=sj.constant.QuoteType.Tick,
-                    version=sj.constant.QuoteVersion.v1,
-                    intraday_odd=True,
-                )
-                with _state_lock:
-                    odd_tick_subscribed.add(symbol)
-                print(f"[Shioaji] Odd-lot Tick subscribed: {symbol}")
+                try:
+                    current_api.quote.subscribe(
+                        contract,
+                        quote_type=sj.constant.QuoteType.Tick,
+                        version=sj.constant.QuoteVersion.v1,
+                        intraday_odd=True,
+                    )
+                    with _state_lock:
+                        odd_tick_subscribed.add(symbol)
+                    print(f"[Shioaji] Odd-lot Tick subscribed: {symbol}")
+                except Exception as exc:
+                    print(f"[Shioaji] Odd-lot Tick subscribe warning (continuing with BidAsk): {symbol} error={exc}")
 
         subscription_store = odd_bidask_subscribed if odd_lot else bidask_subscribed
         with _state_lock:
@@ -2298,15 +2398,19 @@ def subscribe_symbol(
             already_subscribed = False
 
         if not already_subscribed:
-            current_api.quote.subscribe(
-                contract,
-                quote_type=sj.constant.QuoteType.BidAsk,
-                version=sj.constant.QuoteVersion.v1,
-                intraday_odd=odd_lot,
-            )
-            with _state_lock:
-                subscription_store.add(symbol)
-            print(f"[Shioaji] BidAsk subscribed: {symbol} lot={lot_type}")
+            try:
+                current_api.quote.subscribe(
+                    contract,
+                    quote_type=sj.constant.QuoteType.BidAsk,
+                    version=sj.constant.QuoteVersion.v1,
+                    intraday_odd=odd_lot,
+                )
+                with _state_lock:
+                    subscription_store.add(symbol)
+                print(f"[Shioaji] BidAsk subscribed: {symbol} lot={lot_type}")
+            except Exception as exc:
+                print(f"[Shioaji] BidAsk subscribe failed: {symbol} lot={lot_type} error={exc}")
+                return False
         return True
 
     try:
@@ -2819,6 +2923,7 @@ class BatchRequest(BaseModel):
     lot_type: str = "board_lot"
     odd_lot_book_max_age_ms: int | None = None
     odd_lot_connection_alive_max_age_ms: int | None = None
+    odd_lot_stale_board_price_max_ticks: int | None = None
 
 class StopWatchItem(BaseModel):
     intent_key: str
@@ -3120,6 +3225,7 @@ def _orderbook_diagnostic(
     *,
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> dict:
     lot_type = normalize_lot_type(lot_type)
     stat = _stats_store(lot_type).get(symbol, {})
@@ -3132,11 +3238,14 @@ def _orderbook_diagnostic(
         lot_type,
         odd_lot_max_age_ms=odd_lot_max_age_ms,
         odd_lot_connection_alive_ms=odd_lot_connection_alive_ms,
+        odd_lot_stale_board_max_ticks=odd_lot_stale_board_max_ticks,
     )
     liveness_updated_at = liveness.get("updated_at") if liveness else None
     heartbeat_age_ms = quote_stream_heartbeat_age_ms()
     conn_alive_limit_ms = odd_lot_connection_alive_max_age_ms(odd_lot_connection_alive_ms)
     odd_book_limit_ms = odd_lot_book_max_age_ms(odd_lot_max_age_ms)
+    stale_board_max_ticks = odd_lot_stale_board_price_max_ticks(odd_lot_stale_board_max_ticks)
+    board_tick_price, _ = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
     return {
         "status": status,
         "symbol": symbol,
@@ -3154,12 +3263,15 @@ def _orderbook_diagnostic(
         "odd_lot_connection_alive": odd_lot_connection_is_alive(heartbeat_age_ms, conn_alive_limit_ms),
         "odd_lot_connection_alive_max_age_ms": conn_alive_limit_ms,
         "odd_lot_book_max_age_ms": odd_book_limit_ms,
+        "odd_lot_stale_board_price_max_ticks": stale_board_max_ticks,
+        "board_trade_price": board_tick_price,
         "quote_age_ms": orderbook_age_ms(
             depth,
             symbol,
             lot_type,
             odd_lot_max_age_ms=odd_lot_max_age_ms,
             odd_lot_connection_alive_ms=odd_lot_connection_alive_ms,
+            odd_lot_stale_board_max_ticks=odd_lot_stale_board_max_ticks,
         ),
         "symbol_confirmation_age_ms": orderbook_symbol_confirmation_age_ms(depth),
         "source_age_ms": orderbook_source_age_ms(depth),
@@ -3188,6 +3300,7 @@ def _wait_for_fresh_orderbook(
     *,
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> dict | None:
     deadline = time.monotonic() + orderbook_refresh_wait_seconds()
     depth_store = _depth_store(lot_type)
@@ -3202,6 +3315,7 @@ def _wait_for_fresh_orderbook(
             lot_type,
             odd_lot_max_age_ms=odd_lot_max_age_ms,
             odd_lot_connection_alive_ms=odd_lot_connection_alive_ms,
+            odd_lot_stale_board_max_ticks=odd_lot_stale_board_max_ticks,
         ):
             return depth
         time.sleep(0.05)
@@ -3217,6 +3331,7 @@ def _orderbook_payload(
     lot_type: str = "board_lot",
     odd_lot_max_age_ms: int | None = None,
     odd_lot_connection_alive_ms: int | None = None,
+    odd_lot_stale_board_max_ticks: int | None = None,
 ) -> tuple[int, dict]:
     symbol = symbol.upper().strip()
     lot_type = normalize_lot_type(lot_type)
@@ -3225,6 +3340,7 @@ def _orderbook_payload(
     diag_kw = {
         "odd_lot_max_age_ms": odd_lot_max_age_ms,
         "odd_lot_connection_alive_ms": odd_lot_connection_alive_ms,
+        "odd_lot_stale_board_max_ticks": odd_lot_stale_board_max_ticks,
     }
     try:
         if not api or not connected:
@@ -3297,6 +3413,11 @@ def _orderbook_payload(
             )
 
         if not orderbook_is_fresh(depth, symbol, lot_type, **diag_kw):
+            # board#816 S1: when an odd-lot book exceeds the single-symbol max age (600s),
+            # trigger a rate-limited re-subscribe attempt so a dropped subscription can self-heal.
+            _, stale_mode = orderbook_effective_confirmation(depth, symbol, lot_type, **diag_kw)
+            if lot_type == "odd_lot" and stale_mode == "odd_lot_book_max_age_exceeded":
+                recover_orderbook_symbol_async(symbol, "odd_lot_book_max_age_exceeded", lot_type)
             return 503, _orderbook_diagnostic(symbol, "stale_depth", depth=depth, lot_type=lot_type, **diag_kw)
 
         bid_prices = list(depth.get("bid_prices") or [])[:5]
@@ -3331,24 +3452,37 @@ def _orderbook_payload(
         bid_concentration = (bid_volumes[0] / total_bid_vol) if total_bid_vol > 0 and bid_volumes else 0
         source_time = orderbook_source_time(depth)
         confirmation_time, confirmation_mode = orderbook_effective_confirmation(depth, symbol, lot_type, **diag_kw)
-        # board#816 Rule ①: odd-lot last_price uses odd-lot trade ticks only, never board-lot ticks.
-        trade_tick_store = last_odd_trade_ticks if lot_type == "odd_lot" else last_trade_ticks
-        tick = trade_tick_store.get(symbol) or {}
-        tick_source = parse_quote_time(tick.get("timestamp"))
-        tick_age = tick_age_ms(tick) if tick.get("session_epoch") == _session_epoch else None
-        tick_price = tick.get("price") if (tick_age is not None and tick_age <= 10_000
-                                            and tick_source is not None
-                                            and 0 <= (get_tw_now() - tick_source).total_seconds() * 1000 <= 10_000) else None
-        try:
-            tick_price = float(tick_price) if tick_source and tick_source.date() == get_tw_now().date() else None
-        except (TypeError, ValueError):
-            tick_price = None
-        use_tick_price = tick_price is not None and math.isfinite(tick_price) and tick_price > 0
-        last_price = tick_price if use_tick_price else depth.get("price")
+        # board#816 F1 / SPEC Supplement #1: stop-loss/TP/P9/NAV reference price uses 10s board-lot
+        # trade price FIRST, then 10s odd-lot trade price (for odd-lot), then book midpoint.
+        # Odd-lot tick comparison remains strictly isolated in orderbook_effective_confirmation().
+        board_tick_price, board_tick_source = _fresh_trade_tick(last_trade_ticks, symbol, max_age_ms=10_000)
+        if lot_type == "odd_lot":
+            odd_tick_price, odd_tick_source = _fresh_trade_tick(last_odd_trade_ticks, symbol, max_age_ms=10_000)
+            if board_tick_price is not None:
+                last_price = board_tick_price
+                use_tick_price = True
+                tick_source = board_tick_source
+                reference_price_source = "board_lot_tick"
+            elif odd_tick_price is not None:
+                last_price = odd_tick_price
+                use_tick_price = True
+                tick_source = odd_tick_source
+                reference_price_source = "odd_lot_tick"
+            else:
+                last_price = depth.get("price")
+                use_tick_price = False
+                tick_source = None
+                reference_price_source = "odd_lot_bidask_mid"
+        else:
+            use_tick_price = board_tick_price is not None
+            last_price = board_tick_price if use_tick_price else depth.get("price")
+            tick_source = board_tick_source if use_tick_price else None
+            reference_price_source = "board_lot_tick" if use_tick_price else "board_lot_bidask_mid"
         stat = stats_store.get(symbol, {})
         heartbeat_age_ms = quote_stream_heartbeat_age_ms()
         conn_alive_limit_ms = odd_lot_connection_alive_max_age_ms(odd_lot_connection_alive_ms)
         odd_book_limit_ms = odd_lot_book_max_age_ms(odd_lot_max_age_ms)
+        stale_board_max_ticks = odd_lot_stale_board_price_max_ticks(odd_lot_stale_board_max_ticks)
 
         return 200, {
             "status": "ok",
@@ -3357,6 +3491,8 @@ def _orderbook_payload(
             "depth_available": len(bid_prices) >= 5 and len(ask_prices) >= 5,
             "price": last_price,
             "price_source": "streaming_tick" if use_tick_price else "streaming_bidask_mid",
+            "reference_price_source": reference_price_source,
+            "board_trade_price": board_tick_price,
             "last_trade_source_time": tick_source.isoformat() if use_tick_price and tick_source else None,
             "bid_prices": bid_prices,
             "bid_volumes": bid_volumes,
@@ -3378,6 +3514,7 @@ def _orderbook_payload(
             "odd_lot_connection_alive": odd_lot_connection_is_alive(heartbeat_age_ms, conn_alive_limit_ms),
             "odd_lot_connection_alive_max_age_ms": conn_alive_limit_ms,
             "odd_lot_book_max_age_ms": odd_book_limit_ms,
+            "odd_lot_stale_board_price_max_ticks": stale_board_max_ticks,
             "odd_tick_subscribed": symbol in odd_tick_subscribed,
             "quote_age_ms": orderbook_age_ms(depth, symbol, lot_type, **diag_kw),
             "symbol_confirmation_age_ms": orderbook_symbol_confirmation_age_ms(depth),
@@ -3401,6 +3538,7 @@ def orderbook(
     lot_type: str = "board_lot",
     odd_lot_book_max_age_ms: int | None = None,
     odd_lot_connection_alive_max_age_ms: int | None = None,
+    odd_lot_stale_board_price_max_ticks: int | None = None,
     authorization: str | None = Header(default=None),
 ):
     """Return latest streaming BidAsk L5 depth and derived orderbook features."""
@@ -3410,6 +3548,7 @@ def orderbook(
         lot_type=lot_type,
         odd_lot_max_age_ms=odd_lot_book_max_age_ms,
         odd_lot_connection_alive_ms=odd_lot_connection_alive_max_age_ms,
+        odd_lot_stale_board_max_ticks=odd_lot_stale_board_price_max_ticks,
     )
     if status_code != 200:
         raise HTTPException(status_code, payload)
@@ -3434,6 +3573,8 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
         override_kw["odd_lot_max_age_ms"] = req.odd_lot_book_max_age_ms
     if req.odd_lot_connection_alive_max_age_ms is not None:
         override_kw["odd_lot_connection_alive_ms"] = req.odd_lot_connection_alive_max_age_ms
+    if req.odd_lot_stale_board_price_max_ticks is not None:
+        override_kw["odd_lot_stale_board_max_ticks"] = req.odd_lot_stale_board_price_max_ticks
     accepted_symbols = watch_orderbook_symbols(clean_symbols, lot_type=lot_type)
     rejected_symbols = [symbol for symbol in clean_symbols if symbol not in accepted_symbols]
     for symbol in rejected_symbols:
@@ -3492,6 +3633,7 @@ def batch_orderbooks(req: BatchRequest, authorization: str | None = Header(defau
         "max_quote_age_ms": orderbook_max_age_ms(),
         "odd_lot_book_max_age_ms": odd_lot_book_max_age_ms(req.odd_lot_book_max_age_ms),
         "odd_lot_connection_alive_max_age_ms": odd_lot_connection_alive_max_age_ms(req.odd_lot_connection_alive_max_age_ms),
+        "odd_lot_stale_board_price_max_ticks": odd_lot_stale_board_price_max_ticks(req.odd_lot_stale_board_price_max_ticks),
         "refresh_wait_seconds": orderbook_refresh_wait_seconds(),
         "orderbook_watch": orderbook_health_summary(accepted_symbols, lot_type),
         "tw_time": get_tw_now().isoformat(),

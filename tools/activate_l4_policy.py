@@ -27,10 +27,10 @@
                   policy and risk_config unchanged), e.g. commissionDiscountFactor=0.25 (Wei 12/2: L4
                   decides on the commission net of the month-end rebate). Starts at the live step /
                   appends / continues like prepare-risk
-  prepare-position  position link: add absent trading:config.position switches (--position-set KEY=JSON,
-                  add-only, real booleans only, policy and risk_config unchanged), e.g.
-                  l4SecondWaitingDeadlineFill=true (board#644). Starts at the live step / appends /
-                  continues like prepare-risk
+  prepare-position  position link: add absent trading:config.position fields (--position-set KEY=JSON,
+                  add-only, policy and risk_config unchanged), e.g. l4SecondWaitingDeadlineFill=true
+                  (board#644), l4UnfillableFeedback={...} (board#802), or executionQuoteMaxAgeMs={...}
+                  (board#816). Starts at the live step / appends / continues like prepare-risk
   prepare-swing-entry  swing-entry link (board#249 Part B/C): add absent trading:config.position.swingEntry
                   fields (--swing-entry-set KEY=JSON, add-only, policy and risk_config unchanged). Starts at
                   the live step / appends / continues like prepare-fees
@@ -499,7 +499,7 @@ def main():
     parser.add_argument('--fees-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-fees: an absent trading:config.fees field and its value')
     parser.add_argument('--position-set', action='append', default=[], metavar='KEY=JSON',
-                        help='prepare-position: an absent trading:config.position switch and its boolean value')
+                        help='prepare-position: an absent trading:config.position field and its validated JSON value')
     parser.add_argument('--swing-entry-set', action='append', default=[], metavar='KEY=JSON',
                         help='prepare-swing-entry: an absent trading:config.position.swingEntry field and its JSON value')
     parser.add_argument('--swing-entry-change', action='append', default=[], metavar='KEY=FROM_JSON:TO_JSON',

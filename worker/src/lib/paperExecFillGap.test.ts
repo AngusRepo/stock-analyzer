@@ -106,13 +106,13 @@ test('E3: quote ages and the entry deadline have one KV owner (trading:config.po
   assert.deepEqual(executionQuoteMaxAgeMs(DEFAULT_TRADING_CONFIG),EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT)
   assert.deepEqual(
     EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT,
-    {book:1500,l5Board:3000,l5OddLot:600_000,signal:90_000,oddLotConnectionAlive:60_000},
-    'board-lot defaults unchanged; odd-lot defaults aligned with board#816 Rules ②/③/④',
+    {book:1500,l5Board:3000,l5OddLot:600_000,signal:90_000,oddLotConnectionAlive:60_000,oddLotStaleBoardPriceMaxTicks:5},
+    'board-lot defaults unchanged; odd-lot defaults aligned with board#816 Rules ②/③/④ + SPEC Supplement #2',
   )
   const custom={book:2000,l5Board:4000,l5OddLot:8000,signal:60_000}
-  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom})),{...custom,oddLotConnectionAlive:60_000})
+  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom})),{...custom,oddLotConnectionAlive:60_000,oddLotStaleBoardPriceMaxTicks:5})
   const custom5={...custom,l5OddLot:600_000,oddLotConnectionAlive:45_000}
-  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom5})),custom5)
+  assert.deepEqual(executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:custom5})),{...custom5,oddLotStaleBoardPriceMaxTicks:5})
   assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,book:100}})),/execution_quote_max_age_invalid/)
   // Per-field bounds: an executable book can never be minutes old.
   assert.throws(()=>executionQuoteMaxAgeMs(cfg({executionQuoteMaxAgeMs:{...custom,book:180_000}})),/execution_quote_max_age_invalid/)
@@ -202,7 +202,9 @@ test('E5(b): a first entry is sized at its limit price, so G5 (checked at the li
 
 test('#710 T1: exit quote-age fallback returns full default bundle (book/l5Board/l5OddLot/signal/oddLotConnectionAlive) on invalid cfg', () => {
   const valid = { book: 2000, l5Board: 4000, l5OddLot: 5000, signal: 60_000 }
-  assert.deepEqual(resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: valid })), { ...valid, oddLotConnectionAlive: 60_000 })
+  assert.deepEqual(resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: valid })), {
+    ...valid, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: 5,
+  })
   const fallback = resolveExitExecutionQuoteMaxAgeMs(cfg({ executionQuoteMaxAgeMs: { book: 100 } as any }))
   assert.deepEqual(fallback, EXECUTION_QUOTE_MAX_AGE_MS_DEFAULT)
   assert.deepEqual(

@@ -707,6 +707,7 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     const oddLotProxyThresholds = {
       oddLotBookMaxAgeMs: quoteMaxAgeMs.l5OddLot,
       oddLotConnectionAliveMaxAgeMs: quoteMaxAgeMs.oddLotConnectionAlive,
+      oddLotStaleBoardPriceMaxTicks: quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
     }
     const readExecBook=async(lot:'board_lot'|'odd_lot')=>{
       const b=(await batchGetExecutionOrderbooks([replacement],{
@@ -777,7 +778,12 @@ export async function checkL4RotationGate(env:Bindings,input:{plan:L4PortfolioPl
     if(quantity<1){recordSkip('zero_target_shares');continue}
     const ceiling=Math.min(auth.maxBuyPrice,continuation?.authorization.maxPrice??Infinity)
     const limitPrice=normalizeTwLimitPrice(Math.min(ceiling,book.ask),'buy')
-    const sourceMaxAgeMs={boardLot:quoteMaxAgeMs.l5Board,oddLot:quoteMaxAgeMs.l5OddLot,oddLotConnectionAlive:quoteMaxAgeMs.oddLotConnectionAlive}
+    const sourceMaxAgeMs={
+      boardLot:quoteMaxAgeMs.l5Board,
+      oddLot:quoteMaxAgeMs.l5OddLot,
+      oddLotConnectionAlive:quoteMaxAgeMs.oddLotConnectionAlive,
+      oddLotStaleBoardPriceMaxTicks:quoteMaxAgeMs.oddLotStaleBoardPriceMaxTicks,
+    }
     const snapshot=resolveAuthoritativeBuyExecutionSnapshot({limitPrice,lotType,
       maxAgeMs:quoteMaxAgeMs.book,sourceMaxAgeMs,observations:[shioajiBookObservation(book)]})
     if(snapshot.status==='ready' && snapshot.ageMs!=null)recordBookEvidence(lotType,book,snapshot.ageMs)

@@ -65,11 +65,11 @@ test('#744 validator: rejects book > l5Board and book > l5OddLot with single exa
   // Accepts boundary equality (book === l5Board === l5OddLot) and strictly ordered valid values
   const equalBounds: ExecutionQuoteMaxAgeMs = { book: 3000, l5Board: 3000, l5OddLot: 3000, signal: 90_000 }
   assert.deepEqual(validateTradingConfig(cfgWithAge(equalBounds)).filter(e => e.includes('executionQuoteMaxAgeMs')), [])
-  assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(equalBounds)), { ...equalBounds, oddLotConnectionAlive: 60_000 })
+  assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(equalBounds)), { ...equalBounds, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: 5 })
 
   const ordered: ExecutionQuoteMaxAgeMs = { book: 1000, l5Board: 1500, l5OddLot: 4000, signal: 90_000 }
   assert.deepEqual(validateTradingConfig(cfgWithAge(ordered)).filter(e => e.includes('executionQuoteMaxAgeMs')), [])
-  assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(ordered)), { ...ordered, oddLotConnectionAlive: 60_000 })
+  assert.deepEqual(executionQuoteMaxAgeMs(cfgWithAge(ordered)), { ...ordered, oddLotConnectionAlive: 60_000, oddLotStaleBoardPriceMaxTicks: 5 })
 })
 
 // Drive the real non-swing (or15_vwap_v1) entry path where fetchFinLabL5MarketDataSnapshot supplies

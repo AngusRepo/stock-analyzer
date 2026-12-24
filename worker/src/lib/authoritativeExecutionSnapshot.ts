@@ -7,6 +7,8 @@ export interface AuthoritativeSourceMaxAgeMs {
   oddLot: number
   /** board#816 Rule ②: odd-lot stream connection-alive window (ms), from trading:config.position.executionQuoteMaxAgeMs.oddLotConnectionAlive. */
   oddLotConnectionAlive?: number
+  /** board#816 SPEC Supplement #2: max Taiwan stock ticks a fresh 10s board-lot trade may lie outside a stale (>10s) odd-lot [bid1, ask1]. */
+  oddLotStaleBoardPriceMaxTicks?: number
 }
 
 /**
@@ -27,6 +29,42 @@ export const ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT = 60_000
  */
 export const ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
 
+/**
+ * board#816 SPEC Supplement #2: default max Taiwan stock ticks a fresh 10s board-lot trade may lie
+ * outside a stale (>10s) odd-lot [bid1, ask1] before execution is blocked. Calibrated via 12/23-12/24 replay.
+ */
+export const ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT = 5
+
+const TW_TICK_BANDS: ReadonlyArray<readonly [number, number, number]> = [
+  [0, 10, 0.01],
+  [10, 50, 0.05],
+  [50, 100, 0.1],
+  [100, 500, 0.5],
+  [500, 1000, 1.0],
+  [1000, Number.POSITIVE_INFINITY, 5.0],
+]
+
+/** Exact Taiwan tick-ladder distance between two positive stock prices across band boundaries. */
+export function twPriceTickDistance(priceA: number, priceB: number): number {
+  if (!Number.isFinite(priceA) || !Number.isFinite(priceB) || priceA <= 0 || priceB <= 0) return 0
+  if (priceA === priceB) return 0
+  const lo = Math.min(priceA, priceB)
+  const hi = Math.max(priceA, priceB)
+  let ticks = 0
+  for (const [bandLo, bandHi, step] of TW_TICK_BANDS) {
+    const segLo = Math.max(lo, bandLo)
+    const segHi = Math.min(hi, bandHi)
+    if (segHi > segLo) ticks += (segHi - segLo) / step
+  }
+  return ticks
+}
+
+/** Tick distance from boardPrice to the nearest side of [bid1, ask1] (0 when inside). */
+export function oddLotBookBoardDeviationTicks(boardPrice: number, bid1: number, ask1: number): number {
+  if (boardPrice >= bid1 && boardPrice <= ask1) return 0
+  return boardPrice < bid1 ? twPriceTickDistance(boardPrice, bid1) : twPriceTickDistance(ask1, boardPrice)
+}
+
 export interface ExecutionBookObservation {
   source: 'shioaji_hub' | 'finlab_l5'
   lotType: TwOrderLotType
@@ -45,6 +83,7 @@ export interface ExecutionBookObservation {
   sessionEpoch?: number | null
   streamHeartbeatAgeMs?: number | null
   oddLotConnectionAlive?: boolean | null
+  boardTradePrice?: number | null
   confirmationMode?: string | null
   timingReceipt?: ExecutionBookTimingReceipt
 }
@@ -197,7 +236,20 @@ function normalizedAge(
       ? (sourceMaxAgeMs.oddLotConnectionAlive ?? ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT)
       : STREAM_HEARTBEAT_MAX_AGE_MS
     if (!Number.isFinite(maxHeartbeatAge) || maxHeartbeatAge <= 0) return null
+    const maxBoardDeviationTicks = sourceMaxAgeMs.oddLotStaleBoardPriceMaxTicks ?? ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT
+    if (isOddLot && (!Number.isFinite(maxBoardDeviationTicks) || maxBoardDeviationTicks < 1)) return null
     if (isOddLot && observation.oddLotConnectionAlive === false) return null
+    const obsBid1 = positive(observation.bid) ?? positive(observation.bidPrices?.[0])
+    const obsAsk1 = positive(observation.ask) ?? positive(observation.askPrices?.[0])
+    const obsBoardTradePrice = positive(observation.boardTradePrice)
+    const staleOddLotDeviatesFromBoard = (ageMs: number): boolean => (
+      isOddLot
+      && ageMs > ODD_LOT_SHORT_SOURCE_AGE_MS
+      && obsBoardTradePrice != null
+      && obsBid1 != null
+      && obsAsk1 != null
+      && oddLotBookBoardDeviationTicks(obsBoardTradePrice, obsBid1, obsAsk1) > maxBoardDeviationTicks + 1e-9
+    )
     if (observation.timingReceipt) {
       const timing = executionBookTimingAges(observation.timingReceipt, nowMs)
       if (!timing || !Number.isFinite(sourceTime) || !Number.isFinite(confirmedAt)
@@ -207,6 +259,8 @@ function normalizedAge(
       if (isOddLot) {
         // board#816 Rules ③ & ④: single-symbol odd-lot book age is bounded by KV l5OddLot in BOTH modes.
         if (timing.sourceAgeMs > maxSourceAge) return null
+        // board#816 SPEC Supplement #2: block stale (>10s) odd-lot book when fresh board-lot trade deviates > X ticks.
+        if (staleOddLotDeviatesFromBoard(timing.sourceAgeMs)) return null
         // board#816 Rule ②: aged odd-lot books (> short threshold) and all static books require live stream connection.
         const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
           || timing.sourceAgeMs > ODD_LOT_SHORT_SOURCE_AGE_MS
@@ -230,6 +284,7 @@ function normalizedAge(
         || confirmedAt < sourceTime) return null
     if (isOddLot) {
       if (sourceAge > maxSourceAge) return null
+      if (staleOddLotDeviatesFromBoard(sourceAge)) return null
       const requireConnectionAlive = observation.confirmationMode === 'quote_session_static_book'
         || sourceAge > ODD_LOT_SHORT_SOURCE_AGE_MS
       if (requireConnectionAlive

@@ -31,6 +31,8 @@ class Response:
         received_age_ms: int = 0,
         stream_heartbeat_age_ms: object = UNSET,
         static_source_max_age_ms: object = UNSET,
+        odd_lot_connection_alive: object = UNSET,
+        board_trade_price: object = UNSET,
         session_epoch: int = 7,
         now: datetime = NOW,
     ) -> None:
@@ -44,6 +46,8 @@ class Response:
         self.received_age_ms = received_age_ms
         self.stream_heartbeat_age_ms = stream_heartbeat_age_ms
         self.static_source_max_age_ms = static_source_max_age_ms
+        self.odd_lot_connection_alive = odd_lot_connection_alive
+        self.board_trade_price = board_trade_price
         self.session_epoch = session_epoch
         self.now = now
 
@@ -65,6 +69,10 @@ class Response:
             obs["stream_heartbeat_age_ms"] = self.stream_heartbeat_age_ms
         if self.static_source_max_age_ms is not UNSET:
             obs["static_source_max_age_ms"] = self.static_source_max_age_ms
+        if self.odd_lot_connection_alive is not UNSET:
+            obs["odd_lot_connection_alive"] = self.odd_lot_connection_alive
+        if self.board_trade_price is not UNSET:
+            obs["board_trade_price"] = self.board_trade_price
         return {
             "status": "ok",
             "data": {"4953": obs},
@@ -100,7 +108,9 @@ def _packet(
         packet["execution_quote_max_age_ms"] = quote_max_age or {
             "book": 1500,
             "l5_board": 3000,
-            "l5_odd_lot": 10_000,
+            "l5_odd_lot": 600_000,
+            "odd_lot_connection_alive": 60_000,
+            "odd_lot_stale_board_price_max_ticks": 5,
         }
     if snapshot_max_age_ms is not None or session_epoch is not None:
         packet["execution_snapshots"] = {}
@@ -166,6 +176,7 @@ def test_static_odd_lot_confirmation_allows_unchanged_same_session_book_with_hea
     for mode, source_age_ms, heartbeat in (
         ("quote_session_static_book", 26_000, 200),
         ("quote_session_static_book", 176_000, 10_000),
+        ("quote_session_static_book", 502_000, 45_000),
         ("symbol_event", 7_700, UNSET),
     ):
         def post(url, headers, json, timeout):
@@ -189,7 +200,7 @@ def test_static_book_requires_healthy_stream_heartbeat_and_blocks_missing_invali
         (True, "authoritative_hub_stream_heartbeat_invalid:odd_lot"),
         (-1, "authoritative_hub_stream_heartbeat_invalid:odd_lot"),
         (float("nan"), "authoritative_hub_stream_heartbeat_invalid:odd_lot"),
-        (10_001, "authoritative_hub_stream_heartbeat_stale:odd_lot"),
+        (60_001, "authoritative_hub_stream_heartbeat_stale:odd_lot"),
     ):
         def post(url, headers, json, timeout):
             is_odd = json["lot_type"] == "odd_lot"
@@ -203,13 +214,34 @@ def test_static_book_requires_healthy_stream_heartbeat_and_blocks_missing_invali
         result = revalidate_authoritative_snapshots(_packet("buy"), env=_env(), post_fn=post, now=NOW)
         assert expected in result["errors"], (heartbeat, result["errors"])
 
+    # Board-lot static heartbeat limit remains strictly 10_000 ms (unchanged by board#816).
+    def post_board_stale(url, headers, json, timeout):
+        is_board = json["lot_type"] == "board_lot"
+        return Response(
+            json["lot_type"],
+            source_age_ms=20_000 if is_board else 0,
+            confirmation_mode="quote_session_static_book" if is_board else None,
+            stream_heartbeat_age_ms=10_001 if is_board else UNSET,
+        )
+    board_res = revalidate_authoritative_snapshots(_packet("buy"), env=_env(), post_fn=post_board_stale, now=NOW)
+    assert "authoritative_hub_stream_heartbeat_stale:board_lot" in board_res["errors"]
+
 
 def test_symbol_event_and_static_book_still_block_future_time_stale_confirmation_and_epoch_change() -> None:
     cases = [
-        # symbol_event respects signed l5_odd_lot (10_000 ms)
+        # symbol_event respects signed l5_odd_lot (600_000 ms)
         (
             "symbol_event",
-            10_001,
+            600_001,
+            0,
+            200,
+            7,
+            "authoritative_hub_source_time_stale:odd_lot",
+        ),
+        # static odd-lot ALSO enforces signed l5_odd_lot single-symbol max age (board#816 Rule ③ & F2)
+        (
+            "quote_session_static_book",
+            600_001,
             0,
             200,
             7,
@@ -272,6 +304,7 @@ def test_pre_prb_packet_accepts_signed_snapshot_max_age_even_when_env_still_500(
             received_age_ms=900,
             confirmation_mode="quote_session_static_book" if is_odd else None,
             stream_heartbeat_age_ms=200 if is_odd else UNSET,
+            static_source_max_age_ms=600_000 if is_odd else UNSET,
         )
 
     packet = _packet("buy", include_quote_max_age=False, snapshot_max_age_ms=1500)
@@ -339,3 +372,39 @@ def test_signed_quote_max_age_overrides_proxy_limit_and_enforces_hard_cap() -> N
     bad_packet = _packet("buy", quote_max_age={"book": 10_001, "l5_board": 12_000, "l5_odd_lot": 20_000})
     bad_result = revalidate_authoritative_snapshots(bad_packet, env=_env(), post_fn=post, now=NOW)
     assert bad_result["errors"] == ["execution_quote_max_age_invalid"]
+
+
+def test_odd_lot_stale_board_price_deviation_and_connection_dead_and_hub_param_forwarding() -> None:
+    sent_bodies: list[dict] = []
+
+    def make_post(board_trade_price: float | None, conn_alive: bool = True):
+        def post(url, headers, json, timeout):
+            sent_bodies.append(json)
+            is_odd = json["lot_type"] == "odd_lot"
+            return Response(
+                json["lot_type"],
+                bid=142.5,
+                ask=143.0,
+                source_age_ms=300_000 if is_odd else 0,
+                confirmation_mode="quote_session_static_book" if is_odd else None,
+                stream_heartbeat_age_ms=200 if is_odd else UNSET,
+                odd_lot_connection_alive=conn_alive if is_odd else UNSET,
+                board_trade_price=board_trade_price if is_odd else UNSET,
+            )
+        return post
+
+    # 5 ticks below 142.5 (tick=0.5 -> 140.0) passes at X=5, forwards all 3 odd-lot thresholds to hub.
+    ok = revalidate_authoritative_snapshots(_packet("sell"), env=_env(), post_fn=make_post(140.0), now=NOW)
+    assert ok["errors"] == []
+    odd_body = [b for b in sent_bodies if b["lot_type"] == "odd_lot"][-1]
+    assert odd_body["odd_lot_book_max_age_ms"] == 600_000
+    assert odd_body["odd_lot_connection_alive_max_age_ms"] == 60_000
+    assert odd_body["odd_lot_stale_board_price_max_ticks"] == 5
+
+    # 6 ticks below 142.5 (139.5) fails closed at X=5!
+    deviated = revalidate_authoritative_snapshots(_packet("sell"), env=_env(), post_fn=make_post(139.5), now=NOW)
+    assert "authoritative_hub_stale_odd_lot_board_price_deviation:odd_lot" in deviated["errors"]
+
+    # Explicit odd_lot_connection_alive=False fails closed even when heartbeat is 200ms!
+    dead = revalidate_authoritative_snapshots(_packet("sell"), env=_env(), post_fn=make_post(142.5, conn_alive=False), now=NOW)
+    assert "authoritative_hub_odd_lot_connection_dead:odd_lot" in dead["errors"]

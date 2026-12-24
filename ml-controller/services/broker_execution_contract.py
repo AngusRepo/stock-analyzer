@@ -18,10 +18,15 @@ SHADOW_SCHEMA_VERSION = "stockvision-execution-shadow-packet-v1"
 EXECUTION_QUOTE_MAX_AGE_BOUNDS_MS: dict[str, tuple[int, int]] = {
     "book": (500, 10_000),
     "l5_board": (500, 30_000),
-    "l5_odd_lot": (500, 60_000),
+    "l5_odd_lot": (500, 1_800_000),
     "signal": (5_000, 180_000),
+    "odd_lot_connection_alive": (5_000, 300_000),
+    "odd_lot_stale_board_price_max_ticks": (1, 20),
 }
 STREAM_HEARTBEAT_MAX_AGE_MS = 10_000
+ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT = 60_000
+ODD_LOT_SHORT_SOURCE_AGE_MS = 10_000
+ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT = 5
 TERMINAL_LEG_STATES = {"FILLED", "CANCELLED", "REJECTED"}
 NON_RETRYABLE_LEG_STATES = TERMINAL_LEG_STATES | {
     "SUBMITTING",
@@ -140,16 +145,37 @@ def resolve_execution_quote_max_age_ms(
         raw = packet.get("execution_quote_max_age_ms")
         if not isinstance(raw, Mapping):
             return None, ["execution_quote_max_age_invalid"]
-        allowed_keys = {"book", "l5_board", "l5Board", "l5_odd_lot", "l5OddLot", "signal"}
+        allowed_keys = {
+            "book",
+            "l5_board",
+            "l5Board",
+            "l5_odd_lot",
+            "l5OddLot",
+            "signal",
+            "odd_lot_connection_alive",
+            "oddLotConnectionAlive",
+            "odd_lot_stale_board_price_max_ticks",
+            "oddLotStaleBoardPriceMaxTicks",
+        }
         if any(str(key) not in allowed_keys for key in raw.keys()):
             return None, ["execution_quote_max_age_invalid"]
         book = _strict_int(raw.get("book"))
         l5_board, has_board = _extract_aliased_int(raw, "l5_board", "l5Board")
         l5_odd_lot, has_odd = _extract_aliased_int(raw, "l5_odd_lot", "l5OddLot")
+        odd_conn_alive, has_odd_conn = _extract_aliased_int(
+            raw, "odd_lot_connection_alive", "oddLotConnectionAlive"
+        )
+        odd_stale_ticks, has_odd_ticks = _extract_aliased_int(
+            raw, "odd_lot_stale_board_price_max_ticks", "oddLotStaleBoardPriceMaxTicks"
+        )
         if "signal" in raw:
             signal = _strict_int(raw.get("signal"))
             if not _in_bound("signal", signal):
                 return None, ["execution_quote_max_age_invalid"]
+        if has_odd_conn and not _in_bound("odd_lot_connection_alive", odd_conn_alive):
+            return None, ["execution_quote_max_age_invalid"]
+        if has_odd_ticks and not _in_bound("odd_lot_stale_board_price_max_ticks", odd_stale_ticks):
+            return None, ["execution_quote_max_age_invalid"]
         if (
             not has_board
             or not has_odd
@@ -160,7 +186,17 @@ def resolve_execution_quote_max_age_ms(
             or book > l5_odd_lot  # type: ignore[operator]
         ):
             return None, ["execution_quote_max_age_invalid"]
-        return {"book": book, "l5_board": l5_board, "l5_odd_lot": l5_odd_lot}, []
+        return {
+            "book": book,
+            "l5_board": l5_board,
+            "l5_odd_lot": l5_odd_lot,
+            "odd_lot_connection_alive": (
+                odd_conn_alive if has_odd_conn else ODD_LOT_CONNECTION_ALIVE_MAX_AGE_MS_DEFAULT
+            ),
+            "odd_lot_stale_board_price_max_ticks": (
+                odd_stale_ticks if has_odd_ticks else ODD_LOT_STALE_BOARD_PRICE_MAX_TICKS_DEFAULT
+            ),
+        }, []
 
     snapshots = packet.get("execution_snapshots")
     if isinstance(snapshots, Mapping):
@@ -183,7 +219,13 @@ def resolve_execution_quote_max_age_ms(
                 parsed_ages.append(snap_max)  # type: ignore[arg-type]
             if len(set(parsed_ages)) != 1:
                 return None, ["execution_quote_max_age_invalid"]
-            return {"book": parsed_ages[0], "l5_board": None, "l5_odd_lot": None}, []
+            return {
+                "book": parsed_ages[0],
+                "l5_board": None,
+                "l5_odd_lot": None,
+                "odd_lot_connection_alive": None,
+                "odd_lot_stale_board_price_max_ticks": None,
+            }, []
 
     if env is not None:
         raw_env = str(env.get("LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS") or "").strip()
@@ -191,7 +233,13 @@ def resolve_execution_quote_max_age_ms(
             env_max = _strict_env_int(raw_env)
             if not _in_bound("book", env_max):
                 return None, ["execution_quote_max_age_invalid"]
-            return {"book": env_max, "l5_board": None, "l5_odd_lot": None}, []
+            return {
+                "book": env_max,
+                "l5_board": None,
+                "l5_odd_lot": None,
+                "odd_lot_connection_alive": None,
+                "odd_lot_stale_board_price_max_ticks": None,
+            }, []
 
     return None, ["execution_quote_max_age_unavailable"]
 

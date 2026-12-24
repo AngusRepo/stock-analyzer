@@ -1319,7 +1319,7 @@ export async function resolveConfirmedHaltedHoldings(
         confirmed_meta: null,
         blocker: {
           symbol,
-          reason: 'halt_corporate_action_check_failed',
+          reason: 'corporate_suspension_source_missing',
           detail: { stage: 'corporate_suspension_snapshot_parse', session_date: sessionDate, error: corpState.parseError },
         },
       })
@@ -1337,7 +1337,7 @@ export async function resolveConfirmedHaltedHoldings(
         confirmed_meta: null,
         blocker: {
           symbol,
-          reason: 'halt_corporate_action_check_failed',
+          reason: 'corporate_suspension_source_missing',
           detail: {
             stage: 'corporate_suspension_coverage',
             session_date: sessionDate,

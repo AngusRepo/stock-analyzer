@@ -119,3 +119,35 @@ def test_missed_session_catchup_and_suspensions_schema_validation():
             scope_id='paper-account-1', symbols=['2431'], outstanding_action_ids=[],
             objects=ImmutableNativeObjects(Bucket()), reader=lambda **_: bad_snap, clock=lambda: now,
         )
+    # Catchup after market open (09:00+ TW) MUST be rejected with live_preopen_required!
+    after_open = datetime(2026, 9, 9, 1, 5, tzinfo=timezone.utc)  # 09:05 TW
+    with pytest.raises(ValueError, match='live_preopen_required'):
+        materialize_corporate_source(
+            session_date='2026-09-08', catchup_session_date='2026-09-09',
+            scope_id='paper-account-1', symbols=['2431'], outstanding_action_ids=[],
+            objects=ImmutableNativeObjects(Bucket()), reader=lambda **_: missed_snap, clock=lambda: after_open,
+        )
+    # Catchup with expanded symbol set MUST NOT overwrite an already-published historical delivery pointer!
+    from services.paired_nav_journal import digest
+    objs2 = ImmutableNativeObjects(Bucket())
+    t0 = datetime(2026, 9, 8, 0, 20, tzinfo=timezone.utc)
+    orig_snap = {
+        'schema_version': 'paper-corporate-source-v1', 'session_date': '2026-09-08',
+        'source_checksum': 'c' * 64, 'tax_basis': 'gross_before_personal_tax',
+        'covered_symbols': ['2330'], 'actions': [], 'blockers': {}, 'observed_at': t0.isoformat(),
+    }
+    materialize_corporate_source(
+        session_date='2026-09-08', scope_id='paper-account-1', symbols=['2330'],
+        outstanding_action_ids=[], objects=objs2, reader=lambda **_: orig_snap, clock=lambda: t0,
+    )
+    delivery_id = digest({'owner': 'paper-corporate-source-v1', 'session_date': '2026-09-08', 'scope_id': 'paper-account-1'})
+    orig_ptr = objs2.lookup_delivery(delivery_id)
+    assert orig_ptr is not None
+    expanded_snap = {**missed_snap, 'covered_symbols': ['2330', '2431']}
+    rec2 = materialize_corporate_source(
+        session_date='2026-09-08', catchup_session_date='2026-09-09',
+        scope_id='paper-account-1', symbols=['2330', '2431'], outstanding_action_ids=[],
+        objects=objs2, reader=lambda **_: expanded_snap, clock=lambda: now,
+    )
+    assert rec2['snapshot']['covered_symbols'] == ['2330', '2431']
+    assert objs2.lookup_delivery(delivery_id) == orig_ptr, 'catchup must never overwrite sealed historical delivery pointer'

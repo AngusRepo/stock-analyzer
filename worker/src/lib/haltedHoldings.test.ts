@@ -2496,7 +2496,7 @@ test('SPEC Appendix #17 (減資停牌第二來源 — 2431/6141/6108 實案日�
       sessionDate: '2026-12-04', symbols: ['2431'], mode: 'eod',
     }))).result
     assert.equal(uncovered.halted.has('2431'), false, 'uncovered holding must NOT be treated as halted')
-    assert.ok(uncovered.blockers.some((b) => b.symbol === '2431' && b.reason === 'halt_corporate_action_check_failed'),
+    assert.ok(uncovered.blockers.some((b) => b.symbol === '2431' && b.reason === 'corporate_suspension_source_missing'),
       `uncovered holding must emit fail-closed blocker, got=${JSON.stringify(uncovered.blockers)}`)
     f.setClock('2026-12-11', '14:20:00')
 
@@ -2691,4 +2691,158 @@ test('r3 Bonus #2 & #3: skips reference-close re-query for already-applied excha
     assert.equal(poll.status, 'partial', 'KV failure in resume fallback must stay fail-closed without throwing')
     assert.deepEqual(poll.missing_symbols, ['2454'])
   } finally { fKv.close() }
+})
+
+test('r4 F2: a holding bought today is outside this morning\'s corporate snapshot; one missing quote must not stop other buys', async () => {
+  for (const kvDown of [false, true]) {
+    const x = await createNativeEntryHarness({
+      signalDate: '2026-09-15', tradeDate: '2026-09-16',
+      heldHalted: { symbol: '2454', shares: 1000, lastCloseDate: '2026-09-15', lastClosePrice: 100, haltStartDate: '2026-09-16',
+        haltActive: 0, hasPreviousSessionClose: true, previousSessionClose: 100 },
+      initialRefreshStatus: 'fresh_today', twseHaltFeed: 'empty',
+    })
+    try {
+      x.f.sqls.market.exec('DELETE FROM canonical_trading_restrictions')
+      seedCorporateSnapshot(x.f.kvs, '2026-09-16', ['2330'])
+      if (kvDown) {
+        const get = x.f.env.KV.get.bind(x.f.env.KV)
+        x.f.env.KV.get = (async (key: string, opts?: any) => {
+          if (String(key).startsWith('market:corporate_actions')) throw new Error('kv_timeout')
+          return get(key, opts)
+        }) as any
+      }
+      x.at('09:25:00')
+      await x.runIntraday()
+      assert.equal(x.buys().length, 1)
+      assert.equal(x.buys()[0].symbol, '2330')
+    } finally { x.f.close() }
+  }
+})
+
+test('r4 F3: a position opened on the missed day does not block every later morning', async () => {
+  const f = createHaltedFixture()
+  try {
+    f.seedPrice(1, '2026-09-16', 100)
+    f.seedPrice(3, '2026-09-16', 50)
+    f.seedPosition('2330', 1000, 100, '2026-09-01')
+    f.seedPosition('8932', 1000, 50, '2026-09-16')
+    f.sqls.paper.prepare(
+      'INSERT INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-09-15', 'a'.repeat(64), '2026-09-15T00:30:00.000Z')
+    f.seedCorp('2026-09-16', ['2330'])
+    f.seedCorp('2026-09-17', ['2330', '8932'])
+    f.setClock('2026-09-17', '08:40:00')
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-17'))
+    assert.ok(f.sqls.paper.prepare("SELECT 1 FROM paper_corporate_sessions_v1 WHERE account_id=1 AND session_date='2026-09-17'").get())
+    // Held since before the missed day but absent from that day's snapshot: still fails loudly.
+    f.sqls.paper.exec("DELETE FROM paper_corporate_sessions_v1 WHERE session_date='2026-09-17'; UPDATE paper_positions SET entry_date='2026-09-01' WHERE symbol='8932'")
+    await assert.rejects(withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-17')),
+      /coverage_missing:2026-09-16:8932/)
+  } finally { f.close() }
+})
+
+// ─── SPEC Appendix #22 & r4 CR mutation gaps (6870, holiday skip, conversion-history read fail-closed) ─
+test('SPEC Appendix #22 (6870 12/17–12/25 停牌、12/28 復牌) & holiday skip on 12/28 launch morning', async () => {
+  const f = createHaltedFixture()
+  try {
+    f.sqls.core.exec("INSERT INTO stocks(id, symbol, name, market, listing_market, sector) VALUES (6870, '6870', 'Fixture6870', 'OTC', 'OTC', 'Tech')")
+    f.seedPrice(6870, '2026-12-16', 100, 1500) // synthetic price only
+    // Prove OTC close written on 2026-12-24
+    f.seedPrice(3, '2026-12-24', 50, 2000)
+    f.seedPrice(5, '2026-12-24', 60, 3000)
+    f.seedPrice(4, '2026-12-24', 150, 5000)
+    f.seedPosition('6870', 1000, 100, '2026-12-01')
+    // 0 rows in canonical_trading_restrictions!
+    f.seedFreshRefresh('2026-12-24', '2026-12-24T00:30:00Z')
+    f.seedRiskQuality('2026-12-24', 10)
+    seedFixtureRegimeState(f.kvs, '2026-12-24')
+    f.sqls.core.exec("INSERT INTO market_risk(date, twii_close, risk_score, risk_level) VALUES('2026-12-24', 22000, 10, 'green')")
+
+    // 1. During suspension (2026-12-24): 6870 confirmed halted via official.corporate_suspension
+    seedCorporateSnapshot(f.kvs, '2026-12-24', ['6870'], {
+      suspensions: [{
+        symbol: '6870', stop_date: '2026-12-17', resume_date: '2026-12-28',
+        kind: 'par_value_change', exchange: 'tpex_par', official_source: 'official.corporate_suspension',
+      }],
+    })
+    f.setClock('2026-12-24', '14:20:00')
+    const halted1224 = (await withPaperExecutionScope(f.ports, () => resolveConfirmedHaltedHoldings(f.env, {
+      sessionDate: '2026-12-24', symbols: ['6870'], mode: 'eod',
+    }))).result
+    assert.equal(halted1224.halted.get('6870')?.official_source, 'official.corporate_suspension')
+    assert.equal(halted1224.halted.get('6870')?.halt_start_date, '2026-12-17')
+    assert.equal(halted1224.halted.get('6870')?.price_date, '2026-12-16')
+    assert.equal(halted1224.halted.get('6870')?.last_close, 100)
+
+    // 2. 2026-12-24 corporate session completed + KV holiday:2026-12-25 set -> 2026-12-28 Monday morning
+    //    MUST skip 2026-12-25 (NOT treat it as a missed day / 0 missing-snapshot errors!) AND convert 6870 (ratio 4 -> 4000 sh)!
+    f.sqls.paper.prepare(
+      'INSERT INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-12-24', 'a'.repeat(64), '2026-12-24T00:30:00.000Z')
+    f.kvs.set('holiday:2026-12-25', '1')
+    // Deliberately NO market:corporate_actions:v1:2026-12-25 in KV! If holiday wasn't skipped, this would throw!
+    seedCorporateSnapshot(f.kvs, '2026-12-28', ['6870'], {
+      actions: [{
+        action_id: 'ex-6870-1228', symbol: '6870', kind: 'exchange',
+        ex_date: '2026-12-28', payable_date: '2026-12-28',
+        stock_per_share: 4, cash_per_share: 0, stop_date: '2026-12-17',
+      }],
+    })
+    f.setClock('2026-12-28', '08:40:00')
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-12-28'))
+    assert.equal((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='6870'").get() as any).shares, 4000)
+
+    // Post-exchange morning L4 context (signalDate = 2026-12-24) preserves exact NAV = 1,100,000!
+    const ctx1228 = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-12-24'))).result
+    assert.equal(ctx1228.complete, true)
+    assert.ok(Math.abs(ctx1228.nav - 1_100_000) < 1e-4, `6870 post-split NAV must stay 1,100,000 (got ${ctx1228.nav})`)
+    assert.equal(ctx1228.halted_holdings[0].price, 25)
+    assert.equal(ctx1228.halted_holdings[0].raw_price, 100)
+    assert.equal(ctx1228.halted_holdings[0].exchange_ratio, 4)
+  } finally { f.close() }
+})
+
+test('r4 CR mutation guard: conversion history read failure fails closed in both processCorporateActionsFromSource and resolveConfirmedHaltedHoldings', async () => {
+  const f = createHaltedFixture()
+  try {
+    f.seedPrice(1, '2026-09-10', 100, 5000)
+    f.seedTwseMarketClose('2026-09-15')
+    f.seedPosition('2330', 1000, 100, '2026-09-01')
+    f.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11' })
+    f.seedFreshRefresh('2026-09-15', '2026-09-15T00:30:00Z')
+    f.seedCorp('2026-09-15', ['2330'])
+    f.setClock('2026-09-15', '08:40:00')
+
+    // Simulate D1 returning success: false for corporate_share_conversion history lookup
+    let failMode: 'all' | 'post_exchange_only' = 'all'
+    const origPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
+    f.env.PAPER_DB.prepare = (sql: string) => {
+      const stmt = origPrepare(sql)
+      const isConvQuery = sql.includes("event_type = 'corporate_share_conversion'") || sql.includes("event_type='corporate_share_conversion'")
+      const shouldFail = failMode === 'all' ? isConvQuery : (isConvQuery && sql.includes('ORDER BY trade_date ASC, id ASC'))
+      if (shouldFail) {
+        const origBind = stmt.bind.bind(stmt)
+        stmt.bind = (...args: any[]) => {
+          const bound = origBind(...args)
+          bound.all = async () => ({ success: false, results: [] } as any)
+          return bound
+        }
+      }
+      return stmt
+    }
+
+    // 1. processCorporateActionsFromSource MUST reject with paper_corporate_conversion_history_read_failed!
+    await assert.rejects(
+      withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-15')),
+      /paper_corporate_conversion_history_read_failed/,
+    )
+
+    // 2. applyPostExchangeValuationAdjustments inside resolveConfirmedHaltedHoldings MUST fail closed!
+    failMode = 'post_exchange_only'
+    const res = (await withPaperExecutionScope(f.ports, () => resolveConfirmedHaltedHoldings(f.env, {
+      sessionDate: '2026-09-15', symbols: ['2330'], mode: 'eod',
+    }))).result
+    assert.equal(res.halted.has('2330'), false, 'conversion history read failure must fail closed')
+    assert.ok(res.blockers.some((b) => b.symbol === '2330' && b.reason === 'halt_post_exchange_valuation_uncomputable'))
+  } finally { f.close() }
 })

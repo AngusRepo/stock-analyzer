@@ -308,6 +308,7 @@ def fetch_paper_corporate_source(*, symbols: list[str], session_date: str,
         for symbol, reasons in part.get('blockers', {}).items():
             blockers.setdefault(symbol, []).extend(reasons)
     suspensions = [s for p in parts for s in p.get('suspensions', [])]
+    suspension_scan_errors = sorted({e for p in parts for e in p.get('suspension_scan_errors', [])})
     result = {'schema_version': 'paper-corporate-source-v1', 'session_date': session_date,
               'source': 'paper-corporate-union-v1', 'covered_symbols': sorted(set(symbols)),
               'observed_at': max(datetime.fromisoformat(p['observed_at']) for p in parts).isoformat(),
@@ -316,5 +317,7 @@ def fetch_paper_corporate_source(*, symbols: list[str], session_date: str,
               'source_components': parts}
     if suspensions:
         result['suspensions'] = suspensions
+    if suspension_scan_errors:
+        result['suspension_scan_errors'] = suspension_scan_errors
     result['source_checksum'] = digest(result)
     return result

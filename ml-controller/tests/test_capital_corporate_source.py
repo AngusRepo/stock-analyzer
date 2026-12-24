@@ -251,3 +251,71 @@ def test_active_capital_reduction_suspensions_emitted_with_stop_date_evidence():
             catalogs=empty_catalogs, client=client, clock=lambda: observed,
         )
     assert 'suspensions' not in res_normal
+
+
+@pytest.mark.parametrize('case', ['window_rejected', 'upcoming_event_unparseable'])
+def test_suspension_lookahead_never_fails_todays_source(case):
+    """Card #208 r4 F1: evidence look-ahead is optional; today's census stays the only hard gate."""
+    session = '2026-12-28'
+
+    def request(req):
+        if (par := empty_par_packet(req.url.path)) is not None:
+            return httpx.Response(200, json=par)
+        if req.url.path.endswith('TWTC9U'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['停止買賣日期', 'ETF代號'], 'data': []})
+        if req.url.path.endswith('revivt'):
+            return httpx.Response(200, json={'stat': 'ok', 'tables': [{'fields': ['恢復買賣日期', '股票代號'], 'data': [], 'totalCount': 0}]})
+        if req.url.path.endswith('TWTAVUDetail'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['layout changed'], 'data': []})
+        rows = []
+        if req.url.params['endDate'] != session.replace('-', ''):
+            if case == 'window_rejected':
+                return httpx.Response(200, json={'stat': 'end date after today'})
+            rows = [['116/02/03', '2330', 'fixture', '40.00', '53.33', '', '', '', '', 'x', '2330,20270119']]
+        return httpx.Response(200, json={'stat': 'OK', 'fields': ['恢復買賣日期', '股票代號'], 'data': rows})
+
+    catalogs = {dataset: pl.DataFrame({'date': [session], '2330': [None]}) for dataset in CATALOGS.values()}
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        result = fetch_capital_corporate_source(symbols=['2330'], session_date=session, catalogs=catalogs,
+            client=client, clock=lambda: datetime(2026, 12, 28, 0, 20, tzinfo=timezone.utc))
+    assert result['actions'] == [] and 'suspensions' not in result
+    assert result['suspension_scan_errors']
+
+
+def test_tpex_par_value_suspension_6870_emitted_during_window():
+    """Card #208 (SPEC Appendix #22): 6870 TPEx par-value change suspended 12/17-12/25, resumes 12/28 (dates only, synthetic price)."""
+    session = '2026-12-24'
+    empty_catalogs = {dataset: pl.DataFrame({'date': [session], '6870': [None]}) for dataset in CATALOGS.values()}
+    labels = ['證券代號/證券名稱:', '停止買賣日期:', '恢復買賣日期:',
+              '變更股票面額換股率:', '變更前股票面額:', '變更後股票面額:']
+    values = ['6870 / fixture', '115/12/17', '115/12/28', '4.00000000', '10.00', '2.50']
+    detail = '<table>' + ''.join(f'<tr><th>{k}</th><td>{v}</td></tr>' for k, v in zip(labels, values)) + '</table>'
+
+    def request(req):
+        if req.url.path.endswith('TWTB8U'):
+            return httpx.Response(200, json=empty_par_packet(req.url.path))
+        if req.url.path.endswith('pvChgRslt'):
+            packet = empty_par_packet(req.url.path)
+            if req.url.params['endDate'] != session.replace('-', '/'):
+                packet['tables'][0]['data'] = [['1151228', '6870', 'fixture', '100.00', '25.00', '27.50', '22.50', '25.00', detail]]
+                packet['tables'][0]['totalCount'] = 1
+            return httpx.Response(200, json=packet)
+        if req.url.path.endswith('TWTC9U'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['停止買賣日期', 'ETF代號'], 'data': []})
+        if req.url.path.endswith('revivt'):
+            return httpx.Response(200, json={'stat': 'ok', 'tables': [{'fields': ['恢復買賣日期', '股票代號'], 'data': [], 'totalCount': 0}]})
+        return httpx.Response(200, json={'stat': 'OK', 'fields': ['恢復買賣日期', '股票代號'], 'data': []})
+
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        res = fetch_capital_corporate_source(
+            symbols=['6870'], session_date=session, catalogs=empty_catalogs,
+            client=client, clock=lambda: datetime(2026, 12, 24, 0, 20, tzinfo=timezone.utc),
+        )
+    assert res['actions'] == []
+    assert 'suspension_scan_errors' not in res
+    assert len(res['suspensions']) == 1
+    assert res['suspensions'][0]['symbol'] == '6870'
+    assert res['suspensions'][0]['stop_date'] == '2026-12-17'
+    assert res['suspensions'][0]['resume_date'] == '2026-12-28'
+    assert res['suspensions'][0]['kind'] == 'par_value_change'
+    assert res['suspensions'][0]['official_source'] == 'official.corporate_suspension'

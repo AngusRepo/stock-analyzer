@@ -330,15 +330,16 @@ export async function processCorporateActionsFromSource(env: Bindings, sessionDa
     const missedDays = await listMissedTradingDaysBetween(lastCompleted.last_date, sessionDate, env.KV)
     if (missedDays.length > 0) {
       const [posResp, outstandingRows] = await Promise.all([
-        db.prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(accountId).all<{ symbol: string }>(),
+        db.prepare('SELECT symbol, entry_date FROM paper_positions WHERE account_id=? AND shares>0').bind(accountId).all<{ symbol: string; entry_date: string | null }>(),
         outstandingCorporateEntitlements(db, accountId),
       ])
       if (!posResp.success || !Array.isArray(posResp.results)) {
         throw new Error('paper_corporate_positions_read_failed')
       }
-      const requiredSymbols = [...new Set([
-        ...posResp.results.map((r) => String(r.symbol)),
-        ...outstandingRows.map((r) => r.symbol),
+      // A position opened on or after the missed day had no opening entitlement that day.
+      const requiredSymbolsOn = (missedDate: string) => [...new Set([
+        ...posResp.results.filter((r) => !r.entry_date || r.entry_date.slice(0, 10) < missedDate).map((r) => String(r.symbol)),
+        ...outstandingRows.filter((r) => r.ex_date <= missedDate).map((r) => r.symbol),
       ])].sort()
       const outstandingIds = outstandingRows.map((r) => r.action_id).sort()
       const mergedActions: CorporateAction[] = [...snapshot.actions]
@@ -346,6 +347,7 @@ export async function processCorporateActionsFromSource(env: Bindings, sessionDa
       const mergedCovered = new Set<string>(snapshot.covered_symbols)
 
       for (const missedDate of missedDays) {
+        const requiredSymbols = requiredSymbolsOn(missedDate)
         const rawMissed = await env.KV.get(`market:corporate_actions:v1:${missedDate}`)
         let missedSnapshot: CorporateActionSnapshot
         if (rawMissed) {

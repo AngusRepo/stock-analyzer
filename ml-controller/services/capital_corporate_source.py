@@ -290,6 +290,92 @@ def issuer_capital_terms(evidence, symbol, resume, terms):
     return instructions[0]
 
 
+def scan_active_suspensions(public, catalogs, symbols, session_date, etf_packet):
+    """Card #208 (SPEC Appendix #17): suspensions with stop_date <= session_date < resume_date.
+
+    Evidence only. A failed look-ahead must never fail today's corporate source: without
+    evidence the Worker keeps its existing missing-price stop for that one holding.
+    """
+    end = (date.fromisoformat(session_date) + timedelta(days=SUSPENSION_LOOKAHEAD_DAYS)).isoformat()
+    found, errors = {}, []
+
+    def guard(label, work):
+        try:
+            work()
+        except Exception as exc:  # noqa: BLE001 - reported below, never raised
+            errors.append(label + ':' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__))
+
+    def add(exchange, symbol, stop, resume):
+        if stop <= session_date < resume:
+            kind = 'etf_split' if exchange == 'etf' else 'par_value_change' if exchange.endswith('_par') else 'capital_reduction'
+            found[(symbol, stop, resume)] = {'symbol': symbol, 'stop_date': stop, 'resume_date': resume, 'kind': kind,
+                'exchange': exchange, 'official_source': 'official.corporate_suspension',
+                'action_id': event_id(exchange, symbol, resume, 'exchange')}
+
+    def pick(rows, width, symbol_at, resume_at):
+        for row in rows:
+            if len(row) == width and str(row[symbol_at]).strip() in symbols:
+                resume = action_date(row[resume_at])
+                if session_date < resume <= end:
+                    yield str(row[symbol_at]).strip(), resume, row
+
+    def twse(first=session_date, last=end):
+        packet = public(TWSE + 'TWTAUU', {'startDate': first.replace('-', ''), 'endDate': last.replace('-', ''), 'response': 'json'})
+        if packet.get('stat') == '很抱歉，沒有符合條件的資料!':
+            return
+        if packet.get('stat') != 'OK':
+            raise ValueError('capital_suspension_twse_window_rejected')
+        for symbol, resume, row in pick(packet['data'], 11, 1, 0):
+            def one(symbol=symbol, resume=resume, row=row):
+                link = [v.strip() for v in str(row[10]).split(',')]
+                detail = public(TWSE + 'TWTAVUDetail', {'STK_NO': symbol, 'FILE_DATE': link[1], 'response': 'json'})
+                if detail['fields'][2] != '停止買賣日期：' or str(detail['data'][0][0]).strip() != symbol:
+                    raise ValueError('capital_suspension_twse_detail_invalid')
+                add('twse', symbol, action_date(detail['data'][0][2]), resume)
+            guard('twse:' + symbol, one)
+
+    def tpex(first=session_date, last=end):
+        packet = public(TPEX, {'startDate': first.replace('-', '/'), 'endDate': last.replace('-', '/'), 'response': 'json'})
+        if packet.get('stat') != 'ok':
+            raise ValueError('capital_suspension_tpex_window_rejected')
+        for symbol, resume, row in pick(packet['tables'][0]['data'], 11, 1, 0):
+            guard('tpex:' + symbol, lambda symbol=symbol, resume=resume, row=row:
+                  add('tpex', symbol, detail_dates(row[10], symbol, resume), resume))
+
+    def detail_dates(html, symbol, resume):
+        table = DetailTable()
+        table.feed(html)
+        cells = dict(zip(table.cells[::2], table.cells[1::2]))
+        if next(iter(cells.values())).split('/')[0].strip() != symbol or action_date(cells['恢復買賣日期:']) != resume:
+            raise ValueError('capital_suspension_tpex_detail_invalid')
+        return action_date(cells['停止買賣日期:'])
+
+    def etf():
+        for symbol, resume, row in pick(etf_packet.get('data', []), 8, 1, 4):
+            add('etf', symbol, action_date(row[0]), resume)
+
+    def par():
+        _, packets = current_par_events(public, [], session_date, window_end=end)
+        for symbol, resume, row in pick(packets['twse_par'].get('data') or [], 9, 1, 0):
+            def one_twse_par(symbol=symbol, resume=resume, row=row):
+                pointer = [v.strip() for v in str(row[8]).split(',')]
+                add('twse_par', symbol, datetime.strptime(pointer[1], '%Y%m%d').date().isoformat(), resume)
+            guard('twse_par:' + symbol, one_twse_par)
+        for symbol, resume, row in pick((packets['tpex_par'].get('tables') or [{}])[0].get('data') or [], 9, 1, 0):
+            guard('tpex_par:' + symbol, lambda symbol=symbol, resume=resume, row=row:
+                  add('tpex_par', symbol, detail_dates(row[8], symbol, resume), resume))
+
+    for label, work in (('twse', twse), ('tpex', tpex), ('etf', etf), ('par', par)):
+        guard(label, work)
+    # Catalog events the official window did not return: look up that one resume date.
+    seen = {(symbol, resume) for symbol, _, resume in found}
+    for item in catalog_upcoming_suspensions(catalogs, symbols, session_date, end):
+        if item['exchange'] in ('twse', 'tpex') and (item['symbol'], item['resume_date']) not in seen:
+            work = twse if item['exchange'] == 'twse' else tpex
+            guard(item['exchange'] + ':' + item['symbol'], lambda work=work, day=item['resume_date']: work(day, day))
+    return [found[key] for key in sorted(found)], sorted(set(errors))
+
+
 def fetch_capital_corporate_source(*, symbols, session_date, outstanding_action_ids=(),
                                   catalogs=None, client=None, clock=None, issuer_reader=None):
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -312,18 +398,13 @@ def fetch_capital_corporate_source(*, symbols, session_date, outstanding_action_
         return cache[key]
     # A lagging FinLab catalog must not certify a false no-action day. Check
     # both exchanges' CURRENT official census independently, then take the union.
-    # Also scan upcoming resumes within SUSPENSION_LOOKAHEAD_DAYS so active
-    # corporate-action suspensions [stop_date, resume_date) are captured in
-    # `suspensions` as official suspension evidence (Card #208 SPEC Appendix #17).
-    window_end = (date.fromisoformat(session_date) + timedelta(days=SUSPENSION_LOOKAHEAD_DAYS)).isoformat()
     census = {}
     census['twse'] = public(TWSE + 'TWTAUU', {'startDate': session_date.replace('-', ''),
-        'endDate': window_end.replace('-', ''), 'response': 'json'})
+        'endDate': session_date.replace('-', ''), 'response': 'json'})
     census['tpex'] = public(TPEX, {'startDate': session_date.replace('-', '/'),
-        'endDate': window_end.replace('-', '/'), 'response': 'json'})
+        'endDate': session_date.replace('-', '/'), 'response': 'json'})
     split_url = 'https://www.twse.com.tw/rwd/zh/split/TWTC9U'
     census['etf'] = public(split_url, {'response': 'json'})
-    upcoming_suspension_candidates = []
     for exchange, packet in census.items():
         if exchange == 'twse' and packet.get('stat') == '很抱歉，沒有符合條件的資料!':
             rows = []
@@ -343,100 +424,15 @@ def fetch_capital_corporate_source(*, symbols, session_date, outstanding_action_
             if not isinstance(row, list) or len(row) != (8 if exchange == 'etf' else 11):
                 raise ValueError('capital_current_official_row_invalid')
             symbol, resume = str(row[1]).strip(), action_date(row[4 if exchange == 'etf' else 0])
-            if symbol not in symbols:
+            if symbol not in symbols or resume != session_date:
                 continue
-            if resume == session_date:
-                if not any(e['exchange'] == exchange and e['symbol'] == symbol and e['resume_date'] == resume for e in events):
-                    events.append({'exchange': exchange, 'symbol': symbol, 'resume_date': resume,
-                                   'catalog_date': None, 'discovered_by': 'official_current_census'})
-            elif session_date < resume <= window_end:
-                upcoming_suspension_candidates.append({'exchange': exchange, 'symbol': symbol, 'resume_date': resume, 'row': row})
-    par_events, par_census = current_par_events(public, symbols, session_date, window_end=window_end)
+            if not any(e['exchange'] == exchange and e['symbol'] == symbol and e['resume_date'] == resume for e in events):
+                events.append({'exchange': exchange, 'symbol': symbol, 'resume_date': resume,
+                               'catalog_date': None, 'discovered_by': 'official_current_census'})
+    par_events, par_census = current_par_events(public, symbols, session_date)
     events.extend(par_events)
     census.update(par_census)
-    # Also include any upcoming catalog entries not already returned by official census.
-    for cat_item in catalog_upcoming_suspensions(catalogs, symbols, session_date, window_end):
-        if not any(c['exchange'] == cat_item['exchange'] and c['symbol'] == cat_item['symbol']
-                   and c['resume_date'] == cat_item['resume_date'] for c in upcoming_suspension_candidates):
-            upcoming_suspension_candidates.append({**cat_item, 'row': None})
-    suspensions = []
-    seen_suspensions = set()
-    def _record_suspension(exchange_name, sym, stop_dt, resume_dt):
-        if not (stop_dt <= session_date < resume_dt):
-            return
-        key = (sym, stop_dt, resume_dt)
-        if key in seen_suspensions:
-            return
-        seen_suspensions.add(key)
-        kind = ('etf_split' if exchange_name == 'etf'
-                else 'par_value_change' if exchange_name.endswith('_par')
-                else 'capital_reduction')
-        suspensions.append({
-            'symbol': sym,
-            'stop_date': stop_dt,
-            'resume_date': resume_dt,
-            'kind': kind,
-            'exchange': exchange_name,
-            'official_source': 'official.corporate_suspension',
-            'action_id': event_id(exchange_name, sym, resume_dt, 'exchange'),
-        })
-    for cand in upcoming_suspension_candidates:
-        sym, resume, exch, row = cand['symbol'], cand['resume_date'], cand['exchange'], cand['row']
-        if exch == 'etf':
-            if row is not None:
-                _record_suspension(exch, sym, action_date(row[0]), resume)
-            else:
-                etf_rows = [r for r in census['etf'].get('data', []) if len(r) == 8 and str(r[1]).strip() == sym and action_date(r[4]) == resume]
-                if len(etf_rows) == 1:
-                    _record_suspension(exch, sym, action_date(etf_rows[0][0]), resume)
-        elif exch == 'twse':
-            target_row = row
-            if target_row is None:
-                packet = public(TWSE + 'TWTAUU', {'startDate': resume.replace('-', ''), 'endDate': resume.replace('-', ''), 'response': 'json'})
-                if packet.get('stat') == 'OK' and isinstance(packet.get('data'), list):
-                    matched = [r for r in packet['data'] if len(r) == 11 and str(r[1]).strip() == sym and action_date(r[0]) == resume]
-                    target_row = matched[0] if len(matched) == 1 else None
-            if target_row is not None:
-                link = [v.strip() for v in str(target_row[10]).split(',')]
-                if len(link) == 2 and link[0] == sym and re.fullmatch(r'\d{8}', link[1]):
-                    detail = public(TWSE + 'TWTAVUDetail', {'STK_NO': sym, 'FILE_DATE': link[1], 'response': 'json'})
-                    parsed = parse_twse_detail(detail, sym)
-                    _record_suspension(exch, sym, parsed['stop_date'], resume)
-        elif exch == 'tpex':
-            target_row = row
-            if target_row is None:
-                packet = public(TPEX, {'startDate': resume.replace('-', '/'), 'endDate': resume.replace('-', '/'), 'response': 'json'})
-                tables = packet.get('tables', [])
-                if packet.get('stat') == 'ok' and len(tables) == 1:
-                    matched = [r for r in tables[0].get('data', []) if len(r) == 11 and str(r[1]).strip() == sym and action_date(r[0]) == resume]
-                    target_row = matched[0] if len(matched) == 1 else None
-            if target_row is not None:
-                parsed = parse_tpex_detail(target_row[10], sym, resume)
-                _record_suspension(exch, sym, parsed['stop_date'], resume)
-    # Extract upcoming par-value change suspensions from already-fetched par_census packets.
-    for exch_par in ('twse_par', 'tpex_par'):
-        packet = par_census.get(exch_par) or {}
-        par_rows = (packet.get('data') or []) if exch_par == 'twse_par' else ((packet.get('tables') or [{}])[0].get('data') or [])
-        for row in par_rows:
-            if not isinstance(row, list) or len(row) != 9:
-                continue
-            sym, resume = str(row[1]).strip(), action_date(row[0])
-            if sym not in symbols or not (session_date < resume <= window_end):
-                continue
-            if exch_par == 'twse_par':
-                pointer = [v.strip() for v in str(row[8]).split(',')]
-                if len(pointer) == 3 and pointer[0] == sym and all(re.fullmatch(r'\d{8}', v) for v in pointer[1:]):
-                    stop_dt = datetime.strptime(pointer[1], '%Y%m%d').date().isoformat()
-                    _record_suspension(exch_par, sym, stop_dt, resume)
-            else:
-                table = DetailTable()
-                table.feed(row[8])
-                if len(table.cells) == 12 and table.cells[::2] == ['證券代號/證券名稱:', '停止買賣日期:',
-                    '恢復買賣日期:', '變更股票面額換股率:', '變更前股票面額:', '變更後股票面額:']:
-                    values = table.cells[1::2]
-                    if values[0].split('/')[0].strip() == sym and action_date(values[2]) == resume:
-                        _record_suspension(exch_par, sym, action_date(values[1]), resume)
-    suspensions.sort(key=lambda item: (item['symbol'], item['stop_date'], item['resume_date']))
+    suspensions, suspension_errors = scan_active_suspensions(public, catalogs, symbols, session_date, census['etf'])
     actions, evidence, blockers = [], [], {}
     for event in events:
         symbol, resume, exchange = event['symbol'], event['resume_date'], event['exchange']
@@ -528,5 +524,7 @@ def fetch_capital_corporate_source(*, symbols, session_date, outstanding_action_
               'raw_source': {'catalogs': raw, 'official': evidence, 'current_official_census': census}}
     if suspensions:
         result['suspensions'] = suspensions
+    if suspension_errors:
+        result['suspension_scan_errors'] = suspension_errors
     result['source_checksum'] = digest(result)
     return result

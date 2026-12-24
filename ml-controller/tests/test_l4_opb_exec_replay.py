@@ -2541,5 +2541,325 @@ def test_warm_day_resolve_override_factory_prev_day_ne_s_uses_prev_day_ops_pool_
     assert f_out_rt['five_session_risk_evidence'] == ref_prev_out_rt['five_session_risk_evidence']
 
 
+# ===========================================================================
+# 15. Pre-cutover Polish: Entry & Replacement `exec_unavailable` + SQLite Index Hint
+# ===========================================================================
 
+def test_exec_unavailable_on_entry_gate_fails_closed_not_zero_return(monkeypatch):
+    """Card #765 pre-cutover item 2(a): When TS CLI returns status='exec_unavailable' on the entry gate
+    (offset=1), controller MUST raise ExecUnavailableError / record status='exec_unavailable' (NEVER treat
+    it as an unfilled 0-return 'complete' order). Mutating/removing the entry-gate check at
+    l4_opb_exec_replay.py:1785 turns this test RED."""
+    import services.l4_opb_arm_replay as arm_replay_mod
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'challenger', 'risk_aversion': 3.5}])
+    ctx = context_identity(policy, policy['artifact']['l3_identity'])
+    arms_list = [(a['id'], a['definition_digest']) for a in arm_policies(
+        policy, {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+                 'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+    )]
+    base_d = dict(arms_list)['base']
+    chal_d = dict(arms_list)['challenger']
+
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute(
+        'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+    )
+    for sym, px in [('0050', 195.0), ('2330', 1000.0), ('2412', 120.0)]:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-01','finlab.price',?,?,?,?)", (sym, px, px, px, px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-02','finlab.price',?,?,?,?)", (sym, px, px * 1.02, px, px * 1.02))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.execute('CREATE TABLE l4_portfolio_plans_v1 (account_id INT, signal_date TEXT, activated INT, plan_id TEXT, allocation_snapshot_id TEXT, created_at TEXT, payload_json TEXT)')
+    paper_conn.execute('CREATE TABLE paper_orders (account_id INT, side TEXT, created_at TEXT, symbol TEXT, shares INT, price REAL, note TEXT)')
+    paper_conn.execute("INSERT INTO l4_portfolio_plans_v1 VALUES (1,'2026-12-01',1,'p1','s1','2026-12-01T16:00:00Z','{}')")
+    paper = SQLiteProxy(paper_conn)
+
+    fake_solved = {
+        'snapshot_id': 's1', 'plan_id': 'p1', 'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0, 'row_kind': ROW_LIVE, 'consistency': 'verified', 'solve_failed': {},
+        'targets': {
+            base_d: {'weights': {'2330': 0.45}, 'current': {}, 'replay_plan_id': 'rp-base',
+                     'effective_digest': '1' * 64, 'inert': False},
+            chal_d: {'weights': {'2412': 0.45}, 'current': {}, 'replay_plan_id': 'rp-chal',
+                     'effective_digest': '2' * 64, 'inert': False},
+        },
+        'plans': {
+            base_d: {'signal_date': '2026-12-01', 'weights': {'2330': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+            chal_d: {'signal_date': '2026-12-01', 'weights': {'2412': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+        },
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    entry_err_reason = 'invalid_swing_entry_config:bad_entry_param'
+    meta = {'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+            'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+            'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003}}
+
+    def cli_entry_chal_unavailable(payload):
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        if payload['mode'] == 'entry':
+            res = {}
+            for tgt in payload['targets']:
+                sym = tgt['symbol']
+                if sym == '2412':
+                    res[sym] = {'symbol': sym, 'status': 'exec_unavailable', 'filled': False, 'reason': entry_err_reason}
+                else:
+                    res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
+                                'fillMinute': '09:10', 'fillPrice': 1000.0, 'orLow': 990.0, 'reason': 'second_breakout',
+                                'flatOpenMinutes': 0}
+            return {'ok': True, 'meta': meta, 'results': res}
+        return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+
+    fake_fetch = lambda syms, s, e: ({sym: [{'ts': f'{s} 09:01:00', 'open': 100, 'high': 101, 'low': 99, 'close': 100, 'volume': 1}] for sym in syms}, len(syms) * 1000)
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+    cfg = {'l4Distribution': policy}
+
+    # (1) Night 1: challenger entry gate returns exec_unavailable -> MUST return failed/exec_unavailable_retry (NOT materialized!).
+    learning1 = _make_learning_db()
+    r1 = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-03',
+        paper=paper, learning=learning1, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_entry_chal_unavailable,
+    )
+    assert r1['status'] == 'failed'
+    assert r1['reason'] == 'exec_unavailable_retry'
+    assert entry_err_reason in r1['exec_failed_arms']['challenger']
+    assert learning1.query('SELECT * FROM l4_opb_arm_replay_v3') == []
+
+    # (2) Night 3 (final retry): challenger MUST book status='exec_unavailable' with reason (NOT 'complete' with 0 return!).
+    learning3 = _make_learning_db()
+    learning3.batch_execute([(
+        'INSERT INTO l4_opb_arm_replay_retry_v1 VALUES (?,?,?,?,?,?)',
+        [ctx, '2026-12-01', 'failed', '{}', 2, '2026-12-02T00:00:00+00:00'],
+    )])
+    r3 = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-03',
+        paper=paper, learning=learning3, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_entry_chal_unavailable,
+    )
+    assert r3['status'] == 'materialized'
+    rows3 = {r['arm_id']: r for r in learning3.query('SELECT arm_id, status, delta, execution_json FROM l4_opb_arm_replay_v3')}
+    assert rows3['base']['status'] == 'complete'
+    assert rows3['challenger']['status'] == STATUS_EXEC_UNAVAILABLE
+    assert entry_err_reason in json.loads(rows3['challenger']['execution_json'])['error']
+
+    # (3) Night 3 when base entry gate returns exec_unavailable -> terminal verdict not_applicable:exec_unavailable!
+    learning_base = _make_learning_db()
+    learning_base.batch_execute([(
+        'INSERT INTO l4_opb_arm_replay_retry_v1 VALUES (?,?,?,?,?,?)',
+        [ctx, '2026-12-01', 'failed', '{}', 2, '2026-12-02T00:00:00+00:00'],
+    )])
+
+    def cli_entry_base_unavailable(payload):
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        if payload['mode'] == 'entry':
+            return {'ok': True, 'meta': meta, 'results': {
+                t['symbol']: {'symbol': t['symbol'], 'status': 'exec_unavailable', 'filled': False, 'reason': entry_err_reason}
+                for t in payload['targets']
+            }}
+        return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+
+    r_base = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-03',
+        paper=paper, learning=learning_base, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_entry_base_unavailable,
+    )
+    assert r_base['status'] == 'not_applicable'
+    assert r_base['reason'] == 'exec_unavailable'
+    assert learning_base.query('SELECT status, reason FROM l4_opb_arm_replay_verdicts_v1') == [
+        {'status': 'not_applicable', 'reason': 'exec_unavailable'},
+    ]
+
+
+def test_exec_unavailable_on_replacement_gate_fails_closed_not_zero_return(monkeypatch):
+    """Card #765 pre-cutover item 2(b): When TS CLI returns status='exec_unavailable' on an offset >= 2
+    E2 replacement gate, controller MUST raise ExecUnavailableError / record status='exec_unavailable'
+    (NEVER silently ignore the failed replacement credit and book 'complete'). Mutating/removing the
+    replacement-gate check at l4_opb_exec_replay.py:1914 turns this test RED."""
+    import services.l4_opb_arm_replay as arm_replay_mod
+    import services.l4_opb_exec_replay as exec_mod
+
+    policy = _exec_policy(arms=[{'id': 'base'}, {'id': 'challenger', 'risk_aversion': 3.5}])
+    ctx = context_identity(policy, policy['artifact']['l3_identity'])
+    arms_list = [(a['id'], a['definition_digest']) for a in arm_policies(
+        policy, {'exposure_cap': 0.45, 'name_cap': 0.20, 'max_positions': 5,
+                 'min_weight': 0.03, 'buy_cost': 0.001425, 'sell_cost': 0.004425}
+    )]
+    base_d = dict(arms_list)['base']
+    chal_d = dict(arms_list)['challenger']
+
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute(
+        'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+    )
+    for sym, px in [('0050', 195.0), ('2330', 1000.0), ('2412', 120.0), ('2454', 1200.0)]:
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-01','finlab.price',?,?,?,?)", (sym, px, px, px, px))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-02','finlab.price',?,?,?,?)", (sym, px, px * 1.01, px, px * 1.01))
+        market_conn.execute("INSERT INTO canonical_market_daily VALUES (?,'2026-12-03','finlab.price',?,?,?,?)", (sym, px * 1.01, px * 1.02, px * 1.01, px * 1.02))
+    market = SQLiteProxy(market_conn)
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.execute('CREATE TABLE l4_portfolio_plans_v1 (account_id INT, signal_date TEXT, activated INT, plan_id TEXT, allocation_snapshot_id TEXT, created_at TEXT, payload_json TEXT)')
+    paper_conn.execute('CREATE TABLE paper_orders (account_id INT, side TEXT, created_at TEXT, symbol TEXT, shares INT, price REAL, note TEXT)')
+    paper_conn.execute("INSERT INTO l4_portfolio_plans_v1 VALUES (1,'2026-12-01',1,'p1','s1','2026-12-01T16:00:00Z','{}')")
+    paper = SQLiteProxy(paper_conn)
+
+    fake_solved = {
+        'snapshot_id': 's1', 'plan_id': 'p1', 'fees': {'buy_cost': 0.001425, 'sell_cost': 0.004425},
+        'nav': 1_000_000.0, 'row_kind': ROW_LIVE, 'consistency': 'verified', 'solve_failed': {},
+        'targets': {
+            base_d: {'weights': {'2330': 0.45}, 'current': {}, 'replay_plan_id': 'rp-base',
+                     'effective_digest': '1' * 64, 'inert': False},
+            chal_d: {'weights': {'2412': 0.45}, 'current': {}, 'replay_plan_id': 'rp-chal',
+                     'effective_digest': '2' * 64, 'inert': False},
+        },
+        'plans': {
+            base_d: {'signal_date': '2026-12-01', 'weights': {'2330': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+            chal_d: {'signal_date': '2026-12-01', 'weights': {'2412': 0.45}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}},
+        },
+    }
+    monkeypatch.setattr(arm_replay_mod, '_solve_arms', lambda **kw: deepcopy(fake_solved))
+
+    rep_err_reason = 'invalid_swing_entry_config:bad_replacement_param'
+    meta = {'gateParamsDigest': 'g' * 64, 'gateSourceDigest': 's' * 64,
+            'exitParamsDigest': 'e' * 64, 'exitSourceDigest': 'x' * 64,
+            'exitWindow': 11, 'exitParams': {'commission': 0.001425, 'tax': 0.003}}
+
+    def make_resolve(arms_with_replacement: set[str]):
+        def _fake_resolve(**kw):
+            aid = kw['arm_id']
+            if aid in arms_with_replacement:
+                return {
+                    'signal_date': '2026-12-02',
+                    'weights': {'2454': 0.25},
+                    'targets': {'2454': {'target_weight': 0.25, 'current_weight': 0.0}},
+                    'sealed_execution': {
+                        'exit_rules': {
+                            '2412' if aid == 'challenger' else '2330': {
+                                'mode': 'selected_ready_or_filled',
+                                'credits': [{'symbol': '2454'}],
+                            },
+                        },
+                    },
+                }
+            return {'signal_date': '2026-12-02', 'weights': {}, 'targets': {}, 'sealed_execution': {'exit_rules': {}}}
+        return _fake_resolve
+
+    def cli_replacement_unavailable(payload):
+        if payload['mode'] == 'params':
+            return {'ok': True, 'meta': meta}
+        if payload['mode'] == 'entry':
+            res = {}
+            for tgt in payload['targets']:
+                sym = tgt['symbol']
+                if payload['tradeDate'] == '2026-12-03' and sym == '2454':
+                    res[sym] = {'symbol': sym, 'status': 'exec_unavailable', 'filled': False, 'reason': rep_err_reason}
+                else:
+                    px = 1000.0 if sym == '2330' else 120.0
+                    res[sym] = {'symbol': sym, 'status': 'filled', 'filled': True, 'fillMs': 1764637800000,
+                                'fillMinute': '09:10', 'fillPrice': px, 'orLow': px * 0.99, 'reason': 'second_breakout',
+                                'flatOpenMinutes': 0}
+            return {'ok': True, 'meta': meta, 'results': res}
+        return {'ok': True, 'meta': meta, 'executionUnknownSymbols': [], 'events': [], 'closingPositions': {}}
+
+    fake_fetch = lambda syms, s, e: ({sym: [{'ts': f'{s} 09:01:00', 'open': 100, 'high': 101, 'low': 99, 'close': 100, 'volume': 1}] for sym in syms}, len(syms) * 1000)
+    ok_usage = lambda: {'remaining_bytes': 500_000_000}
+    snap_loader = lambda prev_d, trade_d: {'snapshot': prev_d}
+    cfg = {'l4Distribution': policy}
+
+    # (1) Night 1: challenger replacement gate on offset=2 returns exec_unavailable -> retry (offset=1 booked, offset=2 NOT booked).
+    monkeypatch.setattr(exec_mod, 'resolve_tranche_next_plan', make_resolve({'challenger'}))
+    learning1 = _make_learning_db()
+    r1 = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-04',
+        paper=paper, learning=learning1, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_replacement_unavailable,
+        snapshot_loader=snap_loader,
+    )
+    assert r1['status'] == 'failed'
+    assert r1['reason'] == 'exec_unavailable_retry'
+    assert rep_err_reason in r1['exec_failed_arms']['challenger']
+    off2_rows1 = learning1.query('SELECT * FROM l4_opb_arm_replay_v3 WHERE session_offset=2')
+    assert off2_rows1 == []
+
+    # (2) Night 3 (final retry): challenger offset=2 MUST book status='exec_unavailable' with reason (NOT 'complete'!).
+    learning3 = _make_learning_db()
+    learning3.batch_execute([(
+        'INSERT INTO l4_opb_arm_replay_retry_v1 VALUES (?,?,?,?,?,?)',
+        [ctx, '2026-12-01', 'failed', '{}', 2, '2026-12-03T00:00:00+00:00'],
+    )])
+    r3 = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-04',
+        paper=paper, learning=learning3, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_replacement_unavailable,
+        snapshot_loader=snap_loader,
+    )
+    assert r3['status'] == 'materialized'
+    rows_off2 = {
+        r['arm_id']: r
+        for r in learning3.query('SELECT arm_id, status, execution_json FROM l4_opb_arm_replay_v3 WHERE session_offset=2')
+    }
+    assert rows_off2['base']['status'] == 'complete'
+    assert rows_off2['challenger']['status'] == STATUS_EXEC_UNAVAILABLE
+    assert rep_err_reason in json.loads(rows_off2['challenger']['execution_json'])['error']
+
+    # (3) Night 3 when base replacement gate returns exec_unavailable -> terminal verdict not_applicable:exec_unavailable!
+    monkeypatch.setattr(exec_mod, 'resolve_tranche_next_plan', make_resolve({'base'}))
+    learning_base = _make_learning_db()
+    learning_base.batch_execute([(
+        'INSERT INTO l4_opb_arm_replay_retry_v1 VALUES (?,?,?,?,?,?)',
+        [ctx, '2026-12-01', 'failed', '{}', 2, '2026-12-03T00:00:00+00:00'],
+    )])
+    r_base = replay_day_exec_v3(
+        live=policy, signal_date='2026-12-01', business_date='2026-12-04',
+        paper=paper, learning=learning_base, market=market, raw_config=cfg,
+        research_fetch=fake_fetch, usage_fetch=ok_usage, cli_runner=cli_replacement_unavailable,
+        snapshot_loader=snap_loader,
+    )
+    assert r_base['status'] == 'not_applicable'
+    assert r_base['reason'] == 'exec_unavailable'
+    assert learning_base.query('SELECT status, reason FROM l4_opb_arm_replay_verdicts_v1') == [
+        {'status': 'not_applicable', 'reason': 'exec_unavailable'},
+    ]
+
+
+def test_incumbent_pit_orders_query_uses_symbol_index_via_plus_account_id_hint():
+    """Card #765 pre-cutover item 3(b): `+account_id=1` in load_incumbent_pit_states MUST cause SQLite
+    against the real paper.sql schema to choose `idx_paper_orders_symbol` rather than `idx_paper_orders_account`."""
+    from services.l4_opb_exec_replay import load_incumbent_pit_states
+
+    paper_conn = sqlite3.connect(':memory:')
+    paper_conn.executescript(PAPER_SCHEMA.read_text(encoding='utf-8'))
+    captured_order_sql: list[tuple[str, list]] = []
+
+    class _SpyPaper(SQLiteProxy):
+        def query(self, sql: str, params=()):
+            if 'FROM paper_orders' in sql:
+                captured_order_sql.append((sql, list(params)))
+            return super().query(sql, params)
+
+    market_conn = sqlite3.connect(':memory:')
+    market_conn.execute(
+        'CREATE TABLE canonical_market_daily (stock_id TEXT, date TEXT, source TEXT, open REAL, close REAL, adj_open REAL, adj_close REAL)'
+    )
+    with pytest.raises(ExecUnavailableError):
+        load_incumbent_pit_states(
+            _SpyPaper(paper_conn),
+            SQLiteProxy(market_conn),
+            signal_date='2026-12-10',
+            symbols=['2330'],
+            proxy='0050',
+        )
+
+    assert len(captured_order_sql) == 1
+    sql, params = captured_order_sql[0]
+    assert '+account_id=1' in sql
+    plan_lines = [row[3] for row in paper_conn.execute(f'EXPLAIN QUERY PLAN {sql}', params).fetchall()]
+    plan_text = ' | '.join(plan_lines)
+    assert 'idx_paper_orders_symbol' in plan_text, f'Expected idx_paper_orders_symbol in EXPLAIN: {plan_text}'
+    assert 'idx_paper_orders_account' not in plan_text, f'Unexpected idx_paper_orders_account in EXPLAIN: {plan_text}'
 

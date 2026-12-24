@@ -4279,6 +4279,70 @@ class TestCrR11FixesF1EarlyDiffFlushF2Ledger503AndS1Upsert(unittest.TestCase):
             d1_conn.close()
             pg_raw.close()
 
+    def test_l4_opb_arm_replay_v3_large_table_gets_signal_date_daily_parity_window(self) -> None:
+        """Card #765: Once l4_opb_arm_replay_v3 exceeds 20,000 rows, idx_l4_opb_arm_replay_v3_signal_date
+        gives it an indexed date_lookback daily parity window (NOT skipped) with 0 SCAN."""
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn,
+                overrides=ov,
+                small_tables_allowlist=sm,
+                estimated_rows_by_table={"l4_opb_arm_replay_v3": 25_000},
+                tables=["l4_opb_arm_replay_v3"],
+                daily_window_days=3,
+            )
+            self.assertEqual(len(specs), 1)
+            spec = specs[0]
+            self.assertFalse(spec.allow_small_table_scan)
+            self.assertIsNotNone(spec.window)
+            assert spec.window is not None
+            self.assertEqual(spec.window.mode, "date_lookback")
+            self.assertEqual(spec.window.column, "signal_date")
+            self.assertIn("idx_l4_opb_arm_replay_v3_signal_date", spec.window.supporting_indexes)
+
+            row_vals = (
+                "a" * 64, "2026-12-18", "b" * 64, 1, "base",
+                "l4-opb-arm-replay-v3",
+                "execution_aware_exposure_normalized_market_neutral_daily_v1",
+                "live_context", "complete", "2026-12-19",
+                0.01, 0.01, 0.005, 0.45, 0.45, 0.45, 0.45, 5, 1, 0.0,
+                "e" * 64, '{"2330":0.45}', '{}', '{}',
+                "1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64,
+                "worker_daily_snapshot", "serving", "snap-1", "plan-1", "rplan-1",
+                "verified", "f" * 64, "2026-12-19T01:00:00Z",
+            )
+            placeholders = ",".join("?" for _ in row_vals)
+            for conn in (d1_conn, pg_raw):
+                conn.execute(f"INSERT INTO l4_opb_arm_replay_v3 VALUES ({placeholders})", row_vals)
+                conn.commit()
+
+            rep = parity.run_parity(
+                table_specs=specs,
+                d1_reader=pg_d1_reader.SqliteLearningD1Reader(d1_conn),
+                pg_conn=_PgShimConnection(pg_raw),
+                mode="daily",
+                run_id="v3-large-window-ok",
+                run_date="2026-12-18",
+                now_utc=datetime(2026, 12, 18, 21, 0, 0, tzinfo=timezone.utc),
+            )
+            self.assertEqual(rep.status, "ok")
+            self.assertEqual(rep.tables_checked, 1)
+            self.assertEqual(rep.tables_skipped, 0)
+            self.assertEqual(rep.diff_count, 0)
+            self.assertGreaterEqual(rep.explain_plans_verified, 3)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
 
 if __name__ == "__main__":
     unittest.main()

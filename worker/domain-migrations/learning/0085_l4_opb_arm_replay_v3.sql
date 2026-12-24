@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_v3 (
 );
 CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_v3_known
   ON l4_opb_arm_replay_v3(context_identity, known_date);
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_v3_signal_date
+  ON l4_opb_arm_replay_v3(signal_date, context_identity);
 CREATE TRIGGER IF NOT EXISTS l4_opb_arm_replay_v3_no_update
 BEFORE UPDATE ON l4_opb_arm_replay_v3
 BEGIN SELECT RAISE(ABORT,'l4_opb_arm_replay_v3_immutable'); END;

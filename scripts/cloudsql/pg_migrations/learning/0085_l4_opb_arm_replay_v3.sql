@@ -80,6 +80,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS "l4_opb_arm_replay_v3_legacy_rowid_uidx"
 CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v3_known"
   ON "learning"."l4_opb_arm_replay_v3" ("context_identity", "known_date");
 
+CREATE INDEX IF NOT EXISTS "idx_l4_opb_arm_replay_v3_signal_date"
+  ON "learning"."l4_opb_arm_replay_v3" ("signal_date", "context_identity");
+
 -- Trigger: learning.l4_opb_arm_replay_v3.l4_opb_arm_replay_v3_no_update (BEFORE UPDATE)
 CREATE OR REPLACE FUNCTION "learning"."trgfn_l4_opb_arm_replay_v3_no_update"()
 RETURNS trigger

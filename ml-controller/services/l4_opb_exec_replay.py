@@ -429,7 +429,7 @@ def load_incumbent_pit_states(
     for sym in ordered_syms:
         order_rows = paper.query(
             'SELECT side, shares, price, created_at, note FROM paper_orders '
-            f'WHERE symbol=? AND created_at<=? AND account_id=1 ORDER BY created_at DESC LIMIT {INCUMBENT_ORDERS_LIMIT}',
+            f'WHERE symbol=? AND created_at<=? AND +account_id=1 ORDER BY created_at DESC LIMIT {INCUMBENT_ORDERS_LIMIT}',
             [sym, end_utc],
         )
         ordered_orders = list(reversed(order_rows or []))

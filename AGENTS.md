@@ -36,6 +36,7 @@
 | NAV 冷儲存（GCS Object Hold + D1 熱釋放 rollback 陷阱） | [docs/runbooks/nav-cold-storage.md](docs/runbooks/nav-cold-storage.md) |
 | W-REL release 排程與告警 runbook（`#566` 確認留存中） | [docs/runbooks/2026-10-31-wrel-release-operations.md](docs/runbooks/2026-10-31-wrel-release-operations.md) |
 | controller Cloud Build builder image digest pin 更新程序（`#737`） | [docs/runbooks/controller-cloud-build-builder-digest.md](docs/runbooks/controller-cloud-build-builder-digest.md) |
+| Paper 公司行動漏跑日的人工處理（`#208`） | [docs/runbooks/paper-corporate-actions-missed-session.md](docs/runbooks/paper-corporate-actions-missed-session.md) |
 | KV config as code、private GCS store、`activate_l4_policy` rollback | [config/kv/README.md](config/kv/README.md) |
 | Grafana 儀表板建置（禁 UI 手改，改 `infra/grafana/build/`） | [infra/grafana/README.md](infra/grafana/README.md) |
 | Execution Gateway Cloud Run singleton（`min=1/max=1/concurrency=1`） | [ml-controller/EXECUTION_GATEWAY_RUNTIME.md](ml-controller/EXECUTION_GATEWAY_RUNTIME.md) |

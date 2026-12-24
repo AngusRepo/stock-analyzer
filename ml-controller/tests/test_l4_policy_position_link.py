@@ -298,3 +298,228 @@ def test_tampered_position_p1_grant_fails_closed(source_grant, fault):
     seal(p1)
     with pytest.raises(RuntimeError):
         validate_runtime_approval(p1, admission, now=CLOCK)
+
+
+# --- board#934 (board#802 follow-up): trading:config.position.l4UnfillableFeedback ---
+
+UNFILLABLE_FEEDBACK = {'enabled': True, 'consecutiveSessions': 2, 'blockSessions': 3}
+UNFILLABLE_FEEDBACK_DECLARED = {'l4UnfillableFeedback': UNFILLABLE_FEEDBACK}
+
+
+def test_unfillable_feedback_packet_adds_only_the_block_and_validator_checks_every_knob():
+    from services.l4_policy_activation import POSITION_SCHEMA, validate_activation_chain
+    from services.paired_nav_journal import digest
+    raw, merged, risk = _position_world()
+    fields = deepcopy(UNFILLABLE_FEEDBACK_DECLARED)
+    packet = _position_packet(raw=raw, merged=merged, risk=risk, fields=fields)
+    # Deepcopy isolation: mutating the caller's input dict must not mutate packet configs or activation.
+    fields['l4UnfillableFeedback']['consecutiveSessions'] = 5
+    assert packet['activation']['schema_version'] == POSITION_SCHEMA
+    assert packet['activation']['position_added_fields'] == UNFILLABLE_FEEDBACK_DECLARED
+    assert packet['next_config'] == {**raw, 'position': {**raw['position'], **UNFILLABLE_FEEDBACK_DECLARED}}
+    assert packet['next_merged_config'] == {**merged, 'position': {**merged['position'], **UNFILLABLE_FEEDBACK_DECLARED}}
+    assert packet['rollback_config'] == raw and packet['rollback_risk_config'] == packet['next_risk_config'] == risk
+    assert packet['next_merged_config']['l4Distribution'] == merged['l4Distribution']
+    assert packet['next_config']['position']['l4UnfillableFeedback'] is not packet['next_merged_config']['position']['l4UnfillableFeedback']
+    flags = {'native_execution_policy': {'variables': {'LIVE_EXECUTION_CLIENT_ENABLED': 'false',
+                                                       'LIVE_EXECUTION_SUBMIT_GUARD_ENABLED': '0'}}}
+    before = {'trading_config': merged, 'risk_config': risk}
+
+    def after(trading):
+        return {'trading_config': deepcopy(trading), 'risk_config': deepcopy(risk), **deepcopy(flags)}
+
+    good = after(packet['next_merged_config'])
+    validate_activation_chain(before, good, [packet['activation']])
+    assert good['trading_config'] == merged
+    pos = merged['position']
+    # Changing any single knob (or omitting/adding fields) must be rejected by validate_activation_chain.
+    for mutated_block in (
+        {**UNFILLABLE_FEEDBACK, 'enabled': False},
+        {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': 3},
+        {**UNFILLABLE_FEEDBACK, 'blockSessions': 4},
+        {**UNFILLABLE_FEEDBACK, 'extra': 1},
+        {'enabled': True, 'consecutiveSessions': 2},
+    ):
+        with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+            validate_activation_chain(before, after({**merged, 'position': {**pos, 'l4UnfillableFeedback': mutated_block}}),
+                                      [packet['activation']])
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, after(merged), [packet['activation']])
+    # Forged activation with an out-of-range block (checksums recomputed) is rejected too.
+    bad_block = {**UNFILLABLE_FEEDBACK, 'blockSessions': 11}
+    bad_pos = {**pos, 'l4UnfillableFeedback': bad_block}
+    forged = {**packet['activation'], 'position_added_fields': {'l4UnfillableFeedback': bad_block},
+              'next_position_checksum': digest(bad_pos)}
+    with pytest.raises(RuntimeError, match='l4_execution_policy_activation_invalid'):
+        validate_activation_chain(before, after({**merged, 'position': bad_pos}), [forged])
+
+
+@pytest.mark.parametrize('block', [
+    True,
+    None,
+    [],
+    {},
+    {'enabled': True, 'consecutiveSessions': 2},
+    {'enabled': True, 'blockSessions': 3},
+    {'consecutiveSessions': 2, 'blockSessions': 3},
+    {**UNFILLABLE_FEEDBACK, 'extra': 1},
+    {**UNFILLABLE_FEEDBACK, 'enabled': 1},
+    {**UNFILLABLE_FEEDBACK, 'enabled': 0},
+    {**UNFILLABLE_FEEDBACK, 'enabled': 'true'},
+    {**UNFILLABLE_FEEDBACK, 'enabled': None},
+    {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': 0},
+    {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': 6},
+    {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': True},
+    {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': 2.0},
+    {**UNFILLABLE_FEEDBACK, 'consecutiveSessions': '2'},
+    {**UNFILLABLE_FEEDBACK, 'blockSessions': 0},
+    {**UNFILLABLE_FEEDBACK, 'blockSessions': 11},
+    {**UNFILLABLE_FEEDBACK, 'blockSessions': False},
+    {**UNFILLABLE_FEEDBACK, 'blockSessions': 3.0},
+])
+def test_unfillable_feedback_refuses_invalid_shape_types_and_bounds(block):
+    from services.l4_policy_activation import position_change_document
+    _, merged, _ = _position_world()
+    with pytest.raises(ValueError, match='^l4_policy_activation_invalid:position_unfillable_feedback$'):
+        position_change_document(merged, position_fields={'l4UnfillableFeedback': block},
+                                 engineering_receipt_checksum='e' * 64, source_reference='x')
+
+
+@pytest.mark.parametrize('block', [
+    {'enabled': False, 'consecutiveSessions': 1, 'blockSessions': 1},
+    {'enabled': True, 'consecutiveSessions': 5, 'blockSessions': 10},
+])
+def test_unfillable_feedback_accepts_boundary_values_and_stays_add_only(block):
+    raw, merged, risk = _position_world()
+    packet = _position_packet(raw=raw, merged=merged, risk=risk, fields={'l4UnfillableFeedback': block})
+    assert packet['next_config']['position']['l4UnfillableFeedback'] == block
+    assert packet['next_merged_config']['position']['l4UnfillableFeedback'] == block
+    with pytest.raises(ValueError, match='position_field_present:l4UnfillableFeedback'):
+        _position_packet(raw=raw, merged={**merged, 'position': {**merged['position'], 'l4UnfillableFeedback': block}},
+                         risk=risk, fields={'l4UnfillableFeedback': block})
+    with pytest.raises(ValueError, match='position_field_present:l4UnfillableFeedback'):
+        _position_packet(raw={**raw, 'position': {**raw['position'], 'l4UnfillableFeedback': block}},
+                         merged=merged, risk=risk, fields={'l4UnfillableFeedback': block})
+
+
+def test_unfillable_feedback_bounds_match_worker_trading_config_ts():
+    import re
+    from pathlib import Path
+    from services.l4_policy_activation import UNFILLABLE_FEEDBACK_BOUNDS
+    ts_path = Path(__file__).resolve().parents[2] / 'worker' / 'src' / 'lib' / 'tradingConfig.ts'
+    text = ts_path.read_text(encoding='utf-8')
+    match = re.search(r'export const L4_UNFILLABLE_FEEDBACK_BOUNDS = Object\.freeze\(\{\n(.*?)\n\}\)', text, re.S)
+    assert match, 'L4_UNFILLABLE_FEEDBACK_BOUNDS not found in worker/src/lib/tradingConfig.ts'
+    ts_bounds = {}
+    for key, low, high in re.findall(r'^\s*(\w+):\s*\[(\d+),\s*(\d+)\]', match.group(1), re.M):
+        ts_bounds[key] = (int(low), int(high))
+    assert ts_bounds, 'no bounds parsed from L4_UNFILLABLE_FEEDBACK_BOUNDS'
+    assert UNFILLABLE_FEEDBACK_BOUNDS == ts_bounds
+
+
+def test_prepare_position_cli_accepts_unfillable_feedback_json_block(tmp_path, monkeypatch):
+    import json
+    import sys
+    from services import worker_config_client
+    tool, _clock, out, _calls = _prepare(tmp_path, monkeypatch, [{'http_status': 200, 'body': {}}])
+    raw, merged, risk = _position_world()
+    kv = {'trading:config': raw, 'trading:risk_config': risk}
+    sys.modules['runtime_context'].kv_get = lambda key: {'http_status': 200, 'body': json.loads(json.dumps(kv[key]))}
+    monkeypatch.setattr(worker_config_client, 'load_active_trading_config', lambda *a, **kw: json.loads(json.dumps(merged)))
+    base = [a for a in sys.argv[1:] if a not in ('prepare', '--cost-objective', 'single_side_v1')]
+    arg = 'l4UnfillableFeedback={"enabled":true,"consecutiveSessions":2,"blockSessions":3}'
+    monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-position', *base, '--position-set', arg])
+    tool.main()
+    (packet,) = json.loads((out / 'policy-chain.json').read_text(encoding='utf-8'))
+    assert packet['activation']['position_added_fields'] == UNFILLABLE_FEEDBACK_DECLARED
+    assert packet['next_config']['position']['l4UnfillableFeedback'] == UNFILLABLE_FEEDBACK
+    assert packet['next_merged_config']['position']['l4UnfillableFeedback'] == UNFILLABLE_FEEDBACK
+    assert packet['rollback_config'] == raw
+    (out / 'policy-chain.json').unlink()
+    monkeypatch.setattr(sys, 'argv', ['activate_l4_policy.py', 'prepare-position', *base,
+                                      '--position-set', 'l4UnfillableFeedback={"enabled":true,"consecutiveSessions":6,"blockSessions":3}'])
+    with pytest.raises(ValueError, match='position_unfillable_feedback'):
+        tool.main()
+    assert not (out / 'policy-chain.json').exists()
+
+
+def test_unfillable_feedback_packet_next_merged_matches_real_worker_merge():
+    import json
+    import os
+    import subprocess
+    from pathlib import Path
+    from services.l4_policy_activation import UNFILLABLE_FEEDBACK_BOUNDS
+    worker_dir = Path(__file__).resolve().parents[2] / 'worker'
+    raw, _, risk = _position_world()
+    script = """
+const esbuild = require('esbuild');
+const code = `import {
+  buildChampionTradingConfig,
+  L4_UNFILLABLE_FEEDBACK_BOUNDS,
+  resolveL4UnfillableFeedbackConfig,
+} from './src/lib/tradingConfig';
+const payload = JSON.parse(process.env.UF_PAYLOAD);
+const merged = buildChampionTradingConfig(payload);
+console.log(JSON.stringify({
+  merged,
+  bounds: L4_UNFILLABLE_FEEDBACK_BOUNDS,
+  resolved: resolveL4UnfillableFeedbackConfig(merged),
+}));`;
+const built = esbuild.buildSync({stdin:{contents:code,resolveDir:process.cwd(),loader:'ts'},
+  bundle:true,platform:'node',format:'cjs',write:false});
+eval(built.outputFiles[0].text);
+"""
+
+    def worker_merge(raw_cfg):
+        done = subprocess.run(['node', '-e', script], cwd=worker_dir,
+                              env={**os.environ, 'UF_PAYLOAD': json.dumps(raw_cfg)},
+                              capture_output=True, encoding='utf-8', check=True, timeout=60)
+        return json.loads(done.stdout)
+
+    before = worker_merge(raw)
+    assert 'l4UnfillableFeedback' not in before['merged']['position']
+    assert before['bounds'] == {k: list(v) for k, v in UNFILLABLE_FEEDBACK_BOUNDS.items()}
+    packet = _position_packet(raw=raw, merged=before['merged'], risk=risk, fields=UNFILLABLE_FEEDBACK_DECLARED)
+    after = worker_merge(packet['next_config'])
+    assert after['merged']['position']['l4UnfillableFeedback'] == packet['next_merged_config']['position']['l4UnfillableFeedback']
+    assert after['merged']['position'] == packet['next_merged_config']['position']
+    assert after['resolved'] == {'values': UNFILLABLE_FEEDBACK, 'warnings': []}
+
+
+def test_unfillable_feedback_p1_grant_validates_and_tampered_block_fails_closed(source_grant):
+    from services.l4_policy_activation import activation_document, position_change_document, policy_grants
+    from services.paired_nav_journal import digest
+    admission, approval, manifest = source_grant
+    prior = approval['prior_runtime_approval']
+    config = prior['configuration']
+    trading = {**config['trading_config'], 'l4Distribution': deepcopy(V1_POLICY),
+               'position': {'maxPctOfPortfolio': .25, 'maxPositions': 5},
+               'circuit': {'maxPositionPct': .08, 'highVolReducedPosPct': .04}}
+    risk = {'system': {'killSwitch': False}, 'portfolio': {'dailyPnlLossLimitPct': -.03},
+            'position': {'maxSingleNamePct': .25}, 'order': {}}
+    _, v2_trading, v2_risk = activation_document(trading, risk, lookback=252, cost_objective='entry_round_trip_v1',
+        risk_defaults=RISK_DEFAULTS, engineering_receipt_checksum='c' * 64, source_reference='S')
+    config['trading_config'], config['risk_config'] = v2_trading, v2_risk
+    config['native_execution_policy']['variables']['LIVE_EXECUTION_SUBMIT_GUARD_ENABLED'] = '0'
+    seal(prior)
+    manifest['prior_approval_checksum'] = prior['approval_checksum']
+    manifest['prior_configuration_checksum'] = digest(config)
+    for name in ('trading_config', 'risk_config'):
+        approval['configuration'][name] = deepcopy(config[name])
+    approval['configuration']['native_execution_policy']['variables']['LIVE_EXECUTION_SUBMIT_GUARD_ENABLED'] = '0'
+    activation, next_config = position_change_document(v2_trading, position_fields=UNFILLABLE_FEEDBACK_DECLARED,
+        engineering_receipt_checksum='d' * 64, source_reference='unfillable-feedback')
+    manifest['policy_activations'] = [activation]
+    approval['approved_strategy_nav_source_change']['release_manifest_checksum'] = digest(manifest)
+    source = seal(approval)
+    (p1,) = policy_grants(source, [{'activation': activation, 'next_merged_config': next_config,
+                                    'next_risk_config': deepcopy(v2_risk)}])
+    assert validate_runtime_approval(source, admission, now=CLOCK) == source
+    assert validate_runtime_approval(p1, admission, now=CLOCK) == p1
+    assert p1['configuration']['trading_config']['position']['l4UnfillableFeedback'] == UNFILLABLE_FEEDBACK
+    for bad_field, bad_val in (('enabled', False), ('consecutiveSessions', 3), ('blockSessions', 4)):
+        tampered = deepcopy(p1)
+        tampered['configuration']['trading_config']['position']['l4UnfillableFeedback'][bad_field] = bad_val
+        seal(tampered)
+        with pytest.raises(RuntimeError):
+            validate_runtime_approval(tampered, admission, now=CLOCK)

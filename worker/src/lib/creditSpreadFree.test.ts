@@ -19,10 +19,18 @@ import {
   readCreditProxy,
   refreshCreditSpreadFree,
   resolveCreditStress,
+  sanitizeCreditFreeReasonCode,
   shiftIsoDate,
+  summarizeCreditFreeResult,
   type CreditHyOasRecord,
   type CreditProxyRecord,
 } from './creditSpreadFree'
+import { buildAdminWorkerDomainTaskMap } from './adminTriggerWorkerDomainTasks'
+import type { TriggerDeps } from './adminTriggerTaskMap'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { withPaperExecutionScope } from './paperExecutionScope'
+import { classifySchedulerSummary, schedulerRunLogSummary } from './schedulerRunLogger'
+import { schedulerSummaryZh } from './schedulerSummaryZh'
 import {
   buildEffectiveUsSignal,
   buildFearGreedIndex,
@@ -517,7 +525,7 @@ test('3.4 + 3.5 + W2: FRED_API_KEY failure -> CSV -> proxy (display-only, zero s
 
 // ─── 3.5 & 3.6 Source isolation & wiring contracts ───────────────────────────
 
-test('3.5 + 3.6 isolation & wiring contracts: no native imports, no us:leading/us_market_signals, no fake UA, waitUntil wired', () => {
+test('3.5 + 3.6 + 12/24 SA isolation & wiring contracts: no native imports, no fake UA, credit-free awaited after premarket chain', () => {
   const creditSrc = readFileSync('src/lib/creditSpreadFree.ts', 'utf8')
   assert.ok(!creditSrc.includes("from './usLeading'"), 'creditSpreadFree.ts must not import usLeading')
   assert.ok(!creditSrc.includes("from './paperExecutionScope'"), 'creditSpreadFree.ts must not import paperExecutionScope')
@@ -534,6 +542,12 @@ test('3.5 + 3.6 isolation & wiring contracts: no native imports, no us:leading/u
   assert.ok(handler.includes('refreshCreditSpreadFree'), "'us-leading' handler must invoke refreshCreditSpreadFree")
   assert.ok(handler.includes("console.warn('[credit-free] refresh:'"), "'us-leading' handler must warn on credit-free failure")
   assert.ok(!handler.includes('await c.executionCtx.waitUntil'), 'waitUntil must not be awaited')
+  assert.equal((handler.match(/c\.executionCtx\.waitUntil/g) ?? []).length, 1, 'only usdTwdRate stays in waitUntil; credit-free must be awaited')
+  assert.ok(handler.includes('credit_free'), "'us-leading' handler must attach credit_free to summary")
+  assert.ok(
+    handler.indexOf('ensurePremarketEventChain') < handler.indexOf('await creditFreePromise'),
+    'credit-free await must not block ensurePremarketEventChain',
+  )
   assert.ok(handler.includes('return signal'), "'us-leading' handler must preserve original return value")
 
   const otherSrc = readFileSync('src/routes/other.ts', 'utf8')
@@ -554,4 +568,296 @@ test('readCreditHyOas & readCreditProxy reject malformed KV payloads', async () 
   assert.equal(await readCreditHyOas(badOasKv), null)
   const badProxyKv = createMemoryKv({ [CREDIT_PROXY_KV_KEY]: '{not-json' })
   assert.equal(await readCreditProxy(badProxyKv), null)
+})
+
+// ─── 12/24 SA appendix: reason code sanitization, timeout & us-leading summary ─
+
+test('12/24 SA: failure reasons contain ONLY reason codes (zero URLs or response body) and support real timeout abort', async () => {
+  const kv = createMemoryKv()
+  // Fetch throws error embedding URL + secret + HTML body
+  const errFetch: typeof fetch = async (input) => {
+    throw new Error(`network down for ${String(input)} body=<html>secret-token-123</html>`)
+  }
+  const errRes = await refreshCreditSpreadFree({ KV: kv }, { fetch: errFetch })
+  assert.deepEqual(summarizeCreditFreeResult(errRes), {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_fetch_error', 'yahoo_hyg_fetch_error'],
+  })
+
+  // Invalid header + symbol mismatch must NOT echo response body snippets
+  const badBodyFetch: typeof fetch = async (input) => {
+    const url = String(input)
+    if (url.includes('fredgraph.csv')) {
+      return new Response('SECRET_HEADER_LEAK,OTHER\n2026-12-04,3.55\n2026-12-07,3.63', { status: 200 })
+    }
+    return Response.json({ chart: { result: [{ meta: { symbol: 'EVIL_BODY_LEAK' }, timestamp: [1], indicators: { adjclose: [{ adjclose: [1] }] } }] } })
+  }
+  const badBodyRes = await refreshCreditSpreadFree({ KV: kv }, { fetch: badBodyFetch })
+  assert.deepEqual(summarizeCreditFreeResult(badBodyRes), {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_invalid_header', 'yahoo_hyg_symbol_mismatch'],
+  })
+  for (const r of badBodyRes.reasons) {
+    assert.match(r, /^[a-z0-9_]+$/)
+    assert.ok(!r.includes('SECRET_HEADER_LEAK') && !r.includes('EVIL_BODY_LEAK') && !r.includes('http'))
+  }
+
+  // Real AbortSignal.timeout fires on hanging fetch -> fred_timeout / yahoo_hyg_timeout
+  // Note: Node's AbortSignal.timeout uses an unref'd timer, so keep the loop ref'd until abort fires.
+  const hangingFetch: typeof fetch = (_input, init) => new Promise<Response>((_resolve, reject) => {
+    const keepAlive = setTimeout(() => {}, 5_000)
+    init?.signal?.addEventListener('abort', () => {
+      clearTimeout(keepAlive)
+      reject(init.signal?.reason ?? new DOMException('timed out', 'TimeoutError'))
+    }, { once: true })
+  })
+  const timeoutRes = await refreshCreditSpreadFree({ KV: kv }, { fetch: hangingFetch, timeoutMs: 25 })
+  assert.deepEqual(summarizeCreditFreeResult(timeoutRes), {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_timeout', 'yahoo_hyg_timeout'],
+  })
+
+  // Sanitizer strips unexpected payloads/URLs defensively
+  assert.equal(sanitizeCreditFreeReasonCode('fred_fetch_error:https://fred.stlouisfed.org/secret'), 'fred_fetch_error')
+  assert.equal(sanitizeCreditFreeReasonCode('https://evil.example/<html>'), 'credit_free_unknown_error')
+})
+
+const MARKET_MIGRATION_0014 = readFileSync(
+  new URL('../../domain-migrations/market/0014_us_market_signals_session_date.sql', import.meta.url),
+  'utf8',
+)
+
+const FRED_API_FIXTURE = {
+  observations: [
+    { date: '2026-12-07', value: '3.63' },
+    { date: '2026-12-05', value: '.' },
+    { date: '2026-12-04', value: '3.55' },
+  ],
+}
+
+function usLeadingChart(times: string[], closes: number[]) {
+  return { chart: { result: [{ timestamp: times.map((t) => Date.parse(t) / 1000), indicators: { quote: [{ close: closes }] } }] } }
+}
+
+function makeUsLeadingBars(hour: string) {
+  return ['2026-12-03', '2026-12-04', '2026-12-07'].map((d) => `${d}T${hour}:00Z`)
+}
+
+async function runUsLeadingHandlerScenario(opts: {
+  fredApiKey?: string
+  creditFredRespond: (url: string, init?: RequestInit) => Promise<Response> | Response
+  creditYahooRespond: (url: string, init?: RequestInit) => Promise<Response> | Response
+  usLeadingFredCsvRespond?: (url: string) => Promise<Response> | Response
+  usLeadingFredApiRespond?: (url: string) => Promise<Response> | Response
+  throwOnCreditKvPut?: boolean
+  onPremarketChainAccess?: () => void
+  seedCreditKv?: boolean
+}) {
+  const f = l4NativeFixture()
+  const originalFetch = globalThis.fetch
+  const waitUntilPromises: Promise<unknown>[] = []
+  try {
+    f.sqls.market.exec(MARKET_MIGRATION_0014)
+    f.ports.nowMs = Date.parse('2026-12-07T22:30:00Z')
+    ;(f.env as any).FRED_API_KEY = opts.fredApiKey
+
+    if (opts.seedCreditKv) {
+      f.kvs.set(CREDIT_HY_OAS_KV_KEY, JSON.stringify(VALID_OAS_RECORD))
+      f.kvs.set(CREDIT_PROXY_KV_KEY, JSON.stringify(VALID_PROXY_RECORD))
+    }
+
+    if (opts.throwOnCreditKvPut) {
+      const origPut = f.env.KV.put.bind(f.env.KV)
+      f.env.KV.put = async (key: string, value: string, putOpts?: any) => {
+        if (key === CREDIT_HY_OAS_KV_KEY || key === CREDIT_PROXY_KV_KEY) {
+          throw new Error(`KV write boom for https://api.cloudflare.com/kv/${key} token=secret999`)
+        }
+        return origPut(key, value, putOpts)
+      }
+    }
+
+    if (opts.onPremarketChainAccess) {
+      Object.defineProperty(f.env, 'PAPER_DAILY_PLAN_OWNER', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          opts.onPremarketChainAccess?.()
+          return 'premarket_once_v1'
+        },
+      })
+    }
+
+    // usLeading uses paperExecutionFetch (f.ports.fetchFrozen)
+    f.ports.fetchFrozen = async (input: any) => {
+      const url = String(input)
+      if (url.includes('fredgraph.csv')) {
+        return opts.usLeadingFredCsvRespond
+          ? opts.usLeadingFredCsvRespond(url)
+          : new Response(FRED_CSV_FIXTURE, { status: 200, headers: { 'content-type': 'text/csv' } })
+      }
+      if (url.includes('api.stlouisfed.org')) {
+        return opts.usLeadingFredApiRespond
+          ? opts.usLeadingFredApiRespond(url)
+          : Response.json(FRED_API_FIXTURE)
+      }
+      if (url.includes('%5EVIX')) return Response.json(usLeadingChart(makeUsLeadingBars('08:00'), [18, 19, 21]))
+      return Response.json(usLeadingChart(makeUsLeadingBars('14:30'), [100, 101, 102]))
+    }
+
+    // refreshCreditSpreadFree (and waitUntil refreshUsdTwdRate) use globalThis.fetch
+    const creditRequests: Array<{ url: string; init?: RequestInit }> = []
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('fredgraph.csv')) {
+        creditRequests.push({ url, init })
+        return opts.creditFredRespond(url, init)
+      }
+      if (url.includes('/HYG?') || url.includes('/IEI?')) {
+        creditRequests.push({ url, init })
+        return opts.creditYahooRespond(url, init)
+      }
+      // usdTwdRate waitUntil background fetch
+      return new Response('ignored', { status: 503 })
+    }) as typeof fetch
+
+    const c = {
+      env: f.env,
+      req: { query: () => undefined, header: () => undefined },
+      executionCtx: {
+        waitUntil(p: Promise<unknown>) {
+          waitUntilPromises.push(Promise.resolve(p).catch(() => {}))
+        },
+      },
+    }
+    const taskMap = buildAdminWorkerDomainTaskMap(c, {} as TriggerDeps)
+    const result = (await withPaperExecutionScope(f.ports, () => taskMap['us-leading']())).result
+    await Promise.all(waitUntilPromises)
+    return {
+      result,
+      creditRequests,
+      oasKvRaw: f.kvs.get(CREDIT_HY_OAS_KV_KEY) ?? null,
+      proxyKvRaw: f.kvs.get(CREDIT_PROXY_KV_KEY) ?? null,
+      usLeadingKvRaw: f.kvs.get('us:leading:2026-12-08') ?? null,
+      env: f.env,
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    f.close()
+  }
+}
+
+test('12/24 SA: us-leading handler records credit_free & hy_source across single-source fail, both fail, KV throw, and non-blocking timeout', async () => {
+  const dates25 = makeTradingDates(25)
+  const yahooOk = (url: string) => {
+    const symbol = url.includes('/HYG?') ? 'HYG' : 'IEI'
+    const prices = dates25.map((_, i) => (symbol === 'HYG' ? 76 + i * 0.05 : 114 + i * 0.02))
+    return Response.json(buildYahooEtfFixture({ symbol, dates: dates25, adjCloses: prices }))
+  }
+  const fredOk = () => new Response(FRED_CSV_FIXTURE, { status: 200, headers: { 'content-type': 'text/csv' } })
+
+  // 1. OAS fails (HTTP 403), proxy succeeds; usLeading CSV fails -> falls back to FRED API
+  const s1 = await runUsLeadingHandlerScenario({
+    fredApiKey: 'test-key-1',
+    seedCreditKv: true,
+    creditFredRespond: () => new Response('forbidden', { status: 403 }),
+    creditYahooRespond: yahooOk,
+    usLeadingFredCsvRespond: () => new Response('forbidden', { status: 403 }),
+  })
+  assert.equal(s1.result.hy_source, 'fred_api')
+  assert.deepEqual(s1.result.credit_free, { oas: 'failed', proxy: 'ok', reasons: ['fred_http_403'] })
+  assert.equal(s1.oasKvRaw, JSON.stringify(VALID_OAS_RECORD), 'existing OAS KV must be preserved on failure')
+  assert.notEqual(s1.proxyKvRaw, JSON.stringify(VALID_PROXY_RECORD), 'proxy KV must update on success')
+  assert.equal(s1.creditRequests.filter((r) => r.url.includes('fredgraph.csv')).length, 1, 'must not retry FRED')
+  for (const req of s1.creditRequests) {
+    assert.equal(new Headers(req.init?.headers).get('user-agent'), null, 'must not spoof User-Agent')
+  }
+
+  // 2. OAS succeeds, proxy fails (Yahoo 429); usLeading CSV succeeds
+  const s2 = await runUsLeadingHandlerScenario({
+    fredApiKey: 'test-key-2',
+    seedCreditKv: true,
+    creditFredRespond: fredOk,
+    creditYahooRespond: () => new Response('rate limited', { status: 429 }),
+  })
+  assert.equal(s2.result.hy_source, 'fred_csv')
+  assert.deepEqual(s2.result.credit_free, { oas: 'ok', proxy: 'failed', reasons: ['yahoo_hyg_http_429'] })
+  assert.equal(s2.proxyKvRaw, JSON.stringify(VALID_PROXY_RECORD), 'existing proxy KV must be preserved on failure')
+
+  // 3. Both fail (HTML challenge bodies); usLeading has no key -> hy_source='none'
+  const s3 = await runUsLeadingHandlerScenario({
+    fredApiKey: undefined,
+    seedCreditKv: true,
+    creditFredRespond: () => new Response('<!DOCTYPE html><html>https://fred.stlouisfed.org/blocked</html>', { status: 200 }),
+    creditYahooRespond: () => new Response('<html>https://query1.finance.yahoo.com/consent</html>', { status: 200 }),
+    usLeadingFredCsvRespond: () => new Response('<html>blocked</html>', { status: 200 }),
+  })
+  assert.equal(s3.result.hy_source, 'none')
+  assert.deepEqual(s3.result.credit_free, {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_body_html', 'yahoo_hyg_body_html'],
+  })
+  assert.equal(s3.oasKvRaw, JSON.stringify(VALID_OAS_RECORD))
+  assert.equal(s3.proxyKvRaw, JSON.stringify(VALID_PROXY_RECORD))
+  const s3Log = schedulerRunLogSummary(s3.result, s3.env)
+  assert.equal(classifySchedulerSummary(JSON.stringify(s3.result).slice(0, 200)), 'success')
+  assert.ok(!s3Log.includes('https://') && !s3Log.includes('<html>'), 'summary must never leak URLs or HTML body')
+  assert.equal(JSON.parse(s3Log).hy_source, 'none')
+  assert.deepEqual(JSON.parse(s3Log).credit_free, s3.result.credit_free)
+  assert.ok(schedulerSummaryZh('us-leading', s3Log)?.includes('美股領先指標（2026-12-08）'))
+
+  // 4. KV.put throws exception -> us-leading still succeeds & summary records pure KV reason codes
+  const s4 = await runUsLeadingHandlerScenario({
+    fredApiKey: undefined,
+    creditFredRespond: fredOk,
+    creditYahooRespond: yahooOk,
+    throwOnCreditKvPut: true,
+  })
+  assert.equal(s4.result.hy_source, 'fred_csv')
+  assert.deepEqual(s4.result.credit_free, {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_kv_put_error', 'proxy_kv_put_error'],
+  })
+  const s4Log = schedulerRunLogSummary(s4.result, s4.env)
+  assert.ok(!s4Log.includes('api.cloudflare.com') && !s4Log.includes('secret999'))
+
+  // 5. Timeout + non-blocking ensurePremarketEventChain ordering proof
+  const events: string[] = []
+  let releaseCredit!: () => void
+  const creditGate = new Promise<void>((resolve) => { releaseCredit = resolve })
+  const s5 = await runUsLeadingHandlerScenario({
+    fredApiKey: undefined,
+    creditFredRespond: async () => {
+      events.push('credit_fred_started')
+      await creditGate
+      events.push('credit_fred_timeout')
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    },
+    creditYahooRespond: async () => {
+      await creditGate
+      throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    },
+    onPremarketChainAccess: () => {
+      events.push('premarket_chain_invoked')
+      releaseCredit()
+    },
+  })
+  assert.equal(s5.result.hy_source, 'fred_csv')
+  assert.deepEqual(s5.result.credit_free, {
+    oas: 'failed',
+    proxy: 'failed',
+    reasons: ['fred_timeout', 'yahoo_hyg_timeout'],
+  })
+  assert.ok(
+    events.indexOf('premarket_chain_invoked') >= 0 && events.indexOf('premarket_chain_invoked') < events.indexOf('credit_fred_timeout'),
+    `ensurePremarketEventChain must run before slow credit-free finishes; got events=${events.join(',')}`,
+  )
+  // us:leading KV must keep hy_source and stay isolated from credit_free
+  const storedUsLeading = JSON.parse(s5.usLeadingKvRaw!)
+  assert.equal(storedUsLeading.hy_source, 'fred_csv')
+  assert.equal(storedUsLeading.credit_free, undefined)
 })

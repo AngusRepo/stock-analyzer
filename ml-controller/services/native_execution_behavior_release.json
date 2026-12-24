@@ -1,11 +1,11 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:ae627fe1fdec2dedb4c503eb2d2ead34be5cc05a790f9d542cfc980650c43f41",
+  "execution_owner_version": "native-paper-v1:13d8584d00a8122fc7e8279916d80c49b811463ab9267647f21e1ad9b2790afa",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/23 AQ「12 張都上，含刪 2 檔 (Recommended)」(new-grant #628 #729 #736 #755 #799 #834 #821 #798 #831 #829 #835 #820)",
+  "authorization": "Wei 12/24 AQ「31 支都上，另 2 支過審就上 (Recommended)」(new-grant train-20261224)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261223-ng"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261224-ng"
 }

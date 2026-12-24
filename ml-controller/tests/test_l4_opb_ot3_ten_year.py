@@ -45,6 +45,8 @@ from services.l4_opb_selection import (
     context_identity,
     critical_value_with_prior,
     merge_prior_and_live,
+    overlap_floored_live_se,
+    overlap_se_factor,
     prior_effective_se,
     select_arm,
     validate_arms,
@@ -585,7 +587,8 @@ def test_3_positive_prior_strongly_negative_live_returns_to_base():
     assert st['live']['mean'] < -0.003
     assert st['posterior']['mean'] < 0
     p0 = 1.0 / (st['prior']['s0'] ** 2)
-    p1 = 1.0 / (st['live']['standard_error'] ** 2)
+    assert st['live']['effective_standard_error'] >= st['live']['standard_error']
+    p1 = 1.0 / (st['live']['effective_standard_error'] ** 2)
     assert math.isclose(st['posterior']['mean'], (st['prior']['mean'] * p0 + st['live']['mean'] * p1) / (p0 + p1), rel_tol=1e-12)
     assert math.isclose(st['posterior']['standard_error'], (p0 + p1) ** -0.5, rel_tol=1e-12)
 
@@ -821,8 +824,12 @@ def test_6_zero_edge_simulation_controls_false_leave_rate():
         if any(p['mean'] - c0 * prior_effective_se(p, equivalent_sessions=eq_sessions)[0] > 0 for p in prior_arms):
             false_leaves_prior_only += 1
         any_leave = False
+        live_shares_25 = _decay_shares(25, half_life)
         for p, (ls, rs) in zip(prior_arms, live_arms, strict=True):
-            merged = merge_prior_and_live(p, ls, equivalent_sessions=eq_sessions, live_residual_std=rs)
+            merged = merge_prior_and_live(
+                p, ls, equivalent_sessions=eq_sessions, live_residual_std=rs,
+                live_shares=live_shares_25, overlap_sessions=1,
+            )
             if merged['mean'] - c_3arm * merged['standard_error'] > 0:
                 any_leave = True
                 break
@@ -1110,6 +1117,7 @@ def test_8_max_per_sector_range_enforced_live_and_replay_isolated_for_old_snapsh
         'evidence_through': EVIDENCE_THROUGH,
         'reward': REWARD_EXPOSURE_NORMALIZED,
         'arm_reference_exposure_cap': 0.45,
+        'equivalent_sessions': 250,
         'arms': s3_arms,
     }, sort_keys=True, separators=(',', ':')).encode('utf-8')
     prior_s3 = {
@@ -1878,6 +1886,42 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     opb_both_eref_030_file.write_text(json.dumps(opb_both_eref_030), encoding='utf-8')
     with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arm_reference_exposure_cap'):
         _run_prepare(tmp_path / 'out_both_eref_030', opb_both_eref_030_file, ['--prior-evidence', str(built_ev_path)])
+    # CR r5 Suggestion 1 (SPEC §13 #3): evidence file records equivalent_sessions, and mutating 250 -> 10000 MUST reject!
+    assert json.loads(built_ev_path.read_text(encoding='utf-8'))['equivalent_sessions'] == 250
+    tampered_prior_eq = {**deepcopy(built_prior), 'equivalent_sessions': 10000}
+    opb_tampered_eq_file = tmp_path / 'opb_tampered_eq.json'
+    opb_tampered_eq_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_eq}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions'):
+        _run_prepare(tmp_path / 'out_tampered_eq', opb_tampered_eq_file, ['--prior-evidence', str(built_ev_path)])
+    # CR r5 Suggestion 2: mutating arm `sessions` alone (keeping mean/SE/sha/evidence untouched) MUST reject!
+    tampered_prior_sessions = deepcopy(built_prior)
+    tampered_prior_sessions['arms'][d_3p5]['sessions'] = 9999
+    opb_tampered_sessions_file = tmp_path / 'opb_tampered_sessions.json'
+    opb_tampered_sessions_file.write_text(json.dumps({**opb_base, 'prior': tampered_prior_sessions}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
+        _run_prepare(tmp_path / 'out_tampered_sessions', opb_tampered_sessions_file, ['--prior-evidence', str(built_ev_path)])
+    # CR r5 Suggestion 2: mutating BOTH opb.reward and prior.reward (on an exec-aware live policy so
+    # next_opb_policy allows the v3->v3 transition!) while passing the exposure-normalized evidence file
+    # MUST hit `_verify_prior_evidence_bytes` reward check and reject!
+    live_l4_ea = deepcopy(live_l4)
+    live_l4_ea['opb']['reward'] = REWARD_EXECUTION_AWARE
+    live_l4_ea['opb']['approved_policy_identity'] = l4_distribution_runtime.distribution_policy_identity(live_l4_ea, l3_identity)
+    live_trading_ea = {'l4Distribution': live_l4_ea}
+    opb_ea_with_en_ev = {
+        **opb_base,
+        'reward': REWARD_EXECUTION_AWARE,
+        'prior': {**deepcopy(built_prior), 'reward': REWARD_EXECUTION_AWARE},
+    }
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:reward'):
+        prepare_policy_opb_packet(
+            raw_config=deepcopy(live_trading_ea),
+            merged_config=deepcopy(live_trading_ea),
+            risk_config=deepcopy(live_risk),
+            opb=opb_ea_with_en_ev,
+            engineering_receipt={'ok': True},
+            source_reference='test-reward-ev-build',
+            prior_evidence_bytes=built_ev_path.read_bytes(),
+        )
     # Valid prior + matching evidence file SUCCEEDS
     capsys.readouterr()
     out_ok = tmp_path / 'out_ok_prior'
@@ -1888,7 +1932,7 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     chain = json.loads((out_ok / 'policy-chain.json').read_text(encoding='utf-8'))
     assert chain[0]['prior_evidence_sha256'] == built_prior['evidence_sha256']
 
-    # Appended prior + its evidence file also PASSES content verification and REJECTS tampered numbers!
+    # Appended prior + its evidence file also PASSES content verification and REJECTS tampered numbers/eq/reward/sessions!
     app_prior, app_ev_bytes = opb_prior.append_to_prior(
         built_prior,
         new_arm_series={
@@ -1902,6 +1946,7 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
         arm_reference_exposure_cap=0.45,
         return_evidence=True,
     )
+    assert json.loads(app_ev_bytes.decode('utf-8'))['equivalent_sessions'] == 250
     app_ev_path = tmp_path / 'appended_evidence.json'
     app_ev_path.write_bytes(app_ev_bytes)
     opb_app_file = tmp_path / 'opb_app_prior.json'
@@ -1915,6 +1960,34 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
     opb_app_bad_file.write_text(json.dumps({**opb_base, 'prior': tampered_app}), encoding='utf-8')
     with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
         _run_prepare(tmp_path / 'out_bad_app', opb_app_bad_file, ['--prior-evidence', str(app_ev_path)])
+    # Append evidence has NO nested `evidence` dict: testing reward + equivalent_sessions + sessions here
+    # specifically exercises the top-level checks in `_verify_prior_evidence_bytes`!
+    tampered_app_eq = {**deepcopy(app_prior), 'equivalent_sessions': 10000}
+    opb_app_bad_eq_file = tmp_path / 'opb_app_bad_eq.json'
+    opb_app_bad_eq_file.write_text(json.dumps({**opb_base, 'prior': tampered_app_eq}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions'):
+        _run_prepare(tmp_path / 'out_bad_app_eq', opb_app_bad_eq_file, ['--prior-evidence', str(app_ev_path)])
+    opb_ea_with_app_en_ev = {
+        **opb_base,
+        'reward': REWARD_EXECUTION_AWARE,
+        'prior': {**deepcopy(app_prior), 'reward': REWARD_EXECUTION_AWARE},
+    }
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:reward'):
+        prepare_policy_opb_packet(
+            raw_config=deepcopy(live_trading_ea),
+            merged_config=deepcopy(live_trading_ea),
+            risk_config=deepcopy(live_risk),
+            opb=opb_ea_with_app_en_ev,
+            engineering_receipt={'ok': True},
+            source_reference='test-reward-ev-append',
+            prior_evidence_bytes=app_ev_bytes,
+        )
+    tampered_app_sess = deepcopy(app_prior)
+    tampered_app_sess['arms'][d_3p5]['sessions'] = 1234
+    opb_app_bad_sess_file = tmp_path / 'opb_app_bad_sess.json'
+    opb_app_bad_sess_file.write_text(json.dumps({**opb_base, 'prior': tampered_app_sess}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_evidence_content_mismatch:arms'):
+        _run_prepare(tmp_path / 'out_bad_app_sess', opb_app_bad_sess_file, ['--prior-evidence', str(app_ev_path)])
 
 
 # ---------------------------------------------------------------------------
@@ -2147,3 +2220,321 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
             cutoff_date='2026-12-31',
             exit_window=20,
         )
+
+
+# ---------------------------------------------------------------------------
+# SPEC §13 #4 (CR r5 F1 & F2): Overlap-aware live SE floor & append SE floors (reward=exec-aware, H=20)
+# ---------------------------------------------------------------------------
+def _gen_ma_overlap(rng: np.random.Generator, n: int, h: int = 20) -> np.ndarray:
+    innovations = rng.standard_normal(n + h - 1)
+    cs = np.concatenate([[0.0], np.cumsum(innovations)])
+    return (cs[h:] - cs[:-h]) / math.sqrt(float(h))
+
+
+def _run_exec_aware_h20_select(
+    n_days: int,
+    *,
+    mu_prior_bp: float = 3.6,
+    mu_live_bp: float = 3.6,
+    sd_bp: float = 20.0,
+    prior_se_bp: float = 1.0,
+    eq_sessions: int = 250,
+    seed: int = 0,
+    warm_start: bool = False,
+    simulations: int = 6000,
+):
+    from datetime import date, timedelta
+    rng = np.random.default_rng(seed)
+    h = 20
+    arms = [
+        {'id': 'base', 'definition_digest': digest({})},
+        {'id': 'fam_eq', 'definition_digest': digest({'score_weighting': 'family_equal'})},
+        {'id': 'ra_3p5', 'definition_digest': digest({'risk_aversion': 3.5})},
+        {'id': 'ra_8', 'definition_digest': digest({'risk_aversion': 8.0})},
+    ]
+    for a in arms:
+        a.update(effective_digest=a['definition_digest'], constraints={'exposure_cap': 0.45})
+    prior_arms = {
+        arms[1]['definition_digest']: {
+            'mean': mu_prior_bp * 1e-4,
+            'standard_error': prior_se_bp * 1e-4,
+            'sessions': 2000,
+            'residual_std': sd_bp * 1e-4,
+        },
+        arms[2]['definition_digest']: {
+            'mean': 0.0,
+            'standard_error': prior_se_bp * 1e-4,
+            'sessions': 2000,
+            'residual_std': sd_bp * 1e-4,
+        },
+        arms[3]['definition_digest']: {
+            'mean': 0.0,
+            'standard_error': prior_se_bp * 1e-4,
+            'sessions': 2000,
+            'residual_std': sd_bp * 1e-4,
+        },
+    }
+    cfg = {
+        'enabled': True,
+        'schema_version': OPB_SCHEMA_V3,
+        'approved_policy_identity': 'I',
+        'reward': REWARD_EXECUTION_AWARE,
+        'reward_window_observations': 60,
+        'reward_half_life_observations': 20,
+        'family_error_rate': 0.10,
+        'critical_value_simulations': simulations,
+        'hac_lag_sessions': h - 1,
+        'min_exposure_ratio': 0.30,
+        'inert_counterfactual': {'enabled': False, 'reference_exposure_cap': None, 'reference_name_cap': None},
+        'cutover_warm_start': {'enabled': warm_start, 'max_observations': 30 if warm_start else 0},
+        'arm_reference_exposure_cap': 0.45,
+        'arms': arms,
+        'prior': validate_prior({
+            'schema': PRIOR_SCHEMA,
+            'evidence_sha256': 'a' * 64,
+            'evidence_through': '2026-04-26',
+            'reward': REWARD_EXECUTION_AWARE,
+            'arm_reference_exposure_cap': 0.45,
+            'allocator_note': 'spec13-h20-test',
+            'equivalent_sessions': eq_sessions,
+            'arms': prior_arms,
+        }),
+    }
+    d0 = date(2026, 5, 4)
+    days = [d0 + timedelta(days=i) for i in range(n_days + 1)]
+    mk_series = np.random.default_rng(999 + seed).standard_normal(n_days) * 0.01
+    rows = []
+    for a, mu in ((arms[0], 0.0), (arms[1], mu_live_bp), (arms[2], 0.0), (arms[3], 0.0)):
+        noise = np.zeros(n_days) if a['id'] == 'base' else _gen_ma_overlap(rng, n_days, h)
+        for i in range(n_days):
+            delta = 0.0 if a['id'] == 'base' else (mu + sd_bp * float(noise[i])) * 1e-4
+            rows.append({
+                'context_identity': 'C',
+                'status': 'complete',
+                'signal_date': days[i].isoformat(),
+                'known_date': days[i + 1].isoformat(),
+                'arm_digest': a['definition_digest'],
+                'session_offset': 1,
+                'schema_version': LEDGER_SCHEMA_V3,
+                'reward_semantic': REWARD_EXECUTION_AWARE,
+                'row_kind': ROW_CUTOVER_WARM_START if warm_start else ROW_LIVE,
+                'market_piece': float(mk_series[i]),
+                'arm_exposure': 0.45,
+                'base_exposure': 0.45,
+                'delta': delta,
+                'exit_window': h,
+                'exec_identical': 0,
+            })
+    pol = {'policy_schema': POLICY_SCHEMA, 'opb': cfg, 'constraints': {'cost_objective': ROUND_TRIP_COST}}
+    _, ev = select_arm(
+        pol, arms, rows, identity='I', context='C', signal_date='2026-12-20', envelope={'exposure_cap': 0.45},
+    )
+    return ev, ev['arm_statistics']['fam_eq']
+
+
+def test_spec13_f1_overlap_se_floor_exec_aware_h20_selection_and_warm_start():
+    from services.l4_opb_selection import _decay_shares
+
+    # 1. Exact formula check: banded O(n*H) overlap_se_factor matches dense matrix sqrt(w^T R w) to 1e-12.
+    for h in (1, 5, 20):
+        for n in (1, 22, 23, 30, 60):
+            w = _decay_shares(n, 20.0)
+            idx = np.arange(n)
+            r_mat = np.clip(1.0 - np.abs(idx[:, None] - idx[None, :]) / float(h), 0.0, None)
+            expected = math.sqrt(float(w @ r_mat @ w))
+            assert math.isclose(overlap_se_factor(w, h), expected, rel_tol=1e-12, abs_tol=1e-15)
+
+    # Fail-closed guard: overlap_sessions > 1 without live_shares must raise rather than silently drop floor.
+    with pytest.raises(ValueError, match='l4_distribution_opb_live_shares_required'):
+        merge_prior_and_live(
+            {'mean': 3.6e-4, 'standard_error': 1.0e-4, 'sessions': 2000, 'residual_std': 20e-4},
+            {'samples': 30, 'effective_samples': 25.0, 'mean': 3.6e-4, 'standard_error': 1.5e-4},
+            equivalent_sessions=250,
+            live_residual_std=20e-4,
+            live_shares=None,
+            overlap_sessions=20,
+        )
+
+    # 2. SPEC §13 #4(a): Live consistent with prior (+3.6 bp/day, SE 1.0 bp, eq=250, std=20 bp, H=20):
+    # selection rate of matching arm MUST be >= 90% at live 22, 23, 30, and 60 days across 20 seeds.
+    n_seeds = 20
+    for n_days in (22, 23, 30, 60):
+        picks = 0
+        for seed in range(n_seeds):
+            ev, st = _run_exec_aware_h20_select(n_days, seed=seed)
+            if ev['arm_id'] == 'fam_eq':
+                picks += 1
+            if n_days >= 23:
+                assert st['live']['effective_standard_error'] >= st['live']['standard_error']
+                assert st['critical_value'] < 3.5
+        assert picks / n_seeds >= 0.90, f'n={n_days}: selection rate {picks}/{n_seeds} < 90%'
+
+    # 3. SPEC §13 #4(a) warm-start: 30-day cutover_warm_start on day 1 MUST also keep selection rate >= 90%.
+    warm_picks = 0
+    for seed in range(n_seeds):
+        ev, st = _run_exec_aware_h20_select(30, seed=seed, warm_start=True)
+        assert ev['rows_counted'][ROW_CUTOVER_WARM_START] > 0
+        if ev['arm_id'] == 'fam_eq':
+            warm_picks += 1
+    assert warm_picks / n_seeds >= 0.90, f'30d warm-start selection rate {warm_picks}/{n_seeds} < 90%'
+
+    # 4. SPEC §13 #4(c): Strongly negative live edge under H=20 MUST still revert to base.
+    ev_neg, st_neg = _run_exec_aware_h20_select(60, mu_prior_bp=3.6, mu_live_bp=-120.0, seed=7)
+    assert ev_neg['arm_id'] == 'base'
+    assert ev_neg['status'] == 'no_calibrated_edge'
+    assert ev_neg['decision_reason'] == 'posterior_below_threshold'
+    assert st_neg['posterior']['lower_bound'] < 0.0
+
+
+def test_spec13_f1_exec_aware_h20_zero_edge_controls_false_leave_rate():
+    from services.l4_opb_selection import _decay_shares, _live_residual_std, market_neutral_edge
+
+    alpha = 0.10
+    n_arms = 3
+    n_days = 30
+    h = 20
+    lag = h - 1
+    window, half_life, eq_sessions, sims = 60, 20.0, 250, 8000
+    s0_unit = round(1.0 / math.sqrt(eq_sessions), 6)
+    c_h20 = critical_value_with_prior(n_days, (s0_unit,) * n_arms, alpha, window, half_life, lag, sims, overlap_sessions=h)
+    # Without the F1 floor, c_h20 exploded to ~8.8; with the floor it stays calibrated near ~1.9-2.2.
+    assert 1.5 < c_h20 < 2.8
+
+    rng = np.random.default_rng(20261224)
+    shares = _decay_shares(n_days, half_life)
+    trials = 400
+    false_leaves = 0
+    for _ in range(trials):
+        mk = rng.standard_normal(n_days)
+        any_leave = False
+        for _a in range(n_arms):
+            pr = {
+                'mean': float(rng.standard_normal() / math.sqrt(eq_sessions)),
+                'standard_error': 1.0 / math.sqrt(2000.0),
+                'sessions': 2000,
+                'residual_std': 1.0,
+            }
+            y = _gen_ma_overlap(rng, n_days, h)
+            ls = market_neutral_edge(list(y), list(mk), window=window, half_life=half_life, lag=lag)
+            rs = _live_residual_std(y, mk, shares)
+            merged = merge_prior_and_live(
+                pr, ls, equivalent_sessions=eq_sessions, live_residual_std=rs,
+                live_shares=shares, overlap_sessions=h,
+            )
+            if merged['mean'] - c_h20 * merged['standard_error'] > 0.0:
+                any_leave = True
+                break
+        if any_leave:
+            false_leaves += 1
+    mc_upper = alpha + 3.0 * math.sqrt(alpha * (1.0 - alpha) / trials)
+    assert false_leaves / trials <= mc_upper, f'false_leave={false_leaves}/{trials} > {mc_upper:.4f}'
+
+
+def test_spec13_f2_append_22d_h20_weight_capped_at_session_share():
+    from datetime import date, timedelta
+    from services.l4_opb_selection import _intercept_statistics, _live_residual_std
+
+    d_arm = digest({'score_weighting': 'family_equal'})
+    d_new = digest({'risk_aversion': 3.5})
+    h = 20
+    lag = h - 1
+    old_sessions = 2000
+    new_sessions = 22
+    session_share = new_sessions / float(old_sessions + new_sessions)
+
+    # 1. SPEC §13 #4(d): Across 20 seeds of 22-day MA(19) append into 2000-day prior,
+    # new data's posterior weight w_new / (w_old + w_new) MUST be <= 22 / (2000 + 22).
+    max_weight_share = 0.0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        base_prior = validate_prior({
+            'schema': PRIOR_SCHEMA,
+            'evidence_sha256': 'b' * 64,
+            'evidence_through': '2026-04-26',
+            'reward': REWARD_EXECUTION_AWARE,
+            'arm_reference_exposure_cap': 0.45,
+            'allocator_note': 'f2-test',
+            'equivalent_sessions': 250,
+            'arms': {
+                d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
+            },
+        })
+        y = list(_gen_ma_overlap(rng, new_sessions, h) * 20e-4)
+        mk = list(rng.standard_normal(new_sessions) * 0.01)
+        ds = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(new_sessions)]
+        updated = opb_prior.append_to_prior(
+            base_prior, new_arm_series={d_arm: (y, mk, ds)}, cutoff_date=ds[-1], exit_window=h,
+        )
+        old_se = base_prior['arms'][d_arm]['standard_error']
+        post_se = updated['arms'][d_arm]['standard_error']
+        w_old = 1.0 / (old_se ** 2)
+        w_tot = 1.0 / (post_se ** 2)
+        w_new_share = (w_tot - w_old) / w_tot
+        max_weight_share = max(max_weight_share, w_new_share)
+        assert w_new_share <= session_share + 1e-12
+
+    # 2. 12 consecutive monthly 22-day zero-edge MA(19) appends preserve ten-year evidence (not collapsing to ~0.6 bp).
+    final_means_bp = []
+    for seed in range(15):
+        rng = np.random.default_rng(100 + seed)
+        p = validate_prior({
+            'schema': PRIOR_SCHEMA,
+            'evidence_sha256': 'c' * 64,
+            'evidence_through': '2026-04-26',
+            'reward': REWARD_EXECUTION_AWARE,
+            'arm_reference_exposure_cap': 0.45,
+            'allocator_note': 'f2-12m',
+            'equivalent_sessions': 250,
+            'arms': {
+                d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
+            },
+        })
+        day = date(2026, 5, 1)
+        for _ in range(12):
+            y = list(_gen_ma_overlap(rng, new_sessions, h) * 20e-4)
+            mk = list(rng.standard_normal(new_sessions) * 0.01)
+            ds = [(day + timedelta(days=i)).isoformat() for i in range(new_sessions)]
+            day += timedelta(days=30)
+            p = opb_prior.append_to_prior(p, new_arm_series={d_arm: (y, mk, ds)}, cutoff_date=ds[-1], exit_window=h)
+        final_means_bp.append(p['arms'][d_arm]['mean'] * 1e4)
+    assert float(np.median(final_means_bp)) > 2.5
+
+    # 3. Independently kills Floor 2a (overlap floor in estimate_arm_prior):
+    # brand-new arm appended with 22 MA(19) days MUST have SE >= resid_std * overlap_se_factor(uniform_22, 20).
+    rng_a = np.random.default_rng(2026)
+    y_a = _gen_ma_overlap(rng_a, new_sessions, h) * 20e-4
+    mk_a = rng_a.standard_normal(new_sessions) * 0.01
+    shares_u = np.full(new_sessions, 1.0 / new_sessions, dtype=float)
+    _, _, raw_hac_se = _intercept_statistics(y_a, mk_a, shares_u, lag)
+    rs_a = _live_residual_std(y_a, mk_a, shares_u)
+    expected_floor_a = overlap_floored_live_se(float(raw_hac_se), rs_a, shares_u, h)
+    assert expected_floor_a > float(raw_hac_se) * 1.5
+    ds_a = [(date(2026, 5, 1) + timedelta(days=i)).isoformat() for i in range(new_sessions)]
+    prior_base = validate_prior({
+        'schema': PRIOR_SCHEMA,
+        'evidence_sha256': 'd' * 64,
+        'evidence_through': '2026-04-26',
+        'reward': REWARD_EXECUTION_AWARE,
+        'arm_reference_exposure_cap': 0.45,
+        'allocator_note': 'f2-floor2a',
+        'equivalent_sessions': 250,
+        'arms': {
+            d_arm: {'mean': 3.6e-4, 'standard_error': 1.6e-4, 'sessions': old_sessions, 'residual_std': 20e-4},
+        },
+    })
+    app_new = opb_prior.append_to_prior(
+        prior_base, new_arm_series={d_new: (list(y_a), list(mk_a), ds_a)}, cutoff_date=ds_a[-1], exit_window=h,
+    )
+    assert math.isclose(app_new['arms'][d_new]['standard_error'], expected_floor_a, rel_tol=1e-12)
+
+    # 4. Independently kills Floor 2b (session-share floor `old_se * sqrt(n0/n1)`):
+    # calm-month 22-day append with tiny resid_std (2 bp -> Floor 2a ~1.4 bp << Floor 2b ~15.2 bp)
+    # MUST STILL cap new data weight at <= 22 / (2000 + 22)!
+    y_calm = list(_gen_ma_overlap(np.random.default_rng(77), new_sessions, h) * 2e-4)
+    mk_calm = list(np.random.default_rng(78).standard_normal(new_sessions) * 0.01)
+    app_calm = opb_prior.append_to_prior(
+        prior_base, new_arm_series={d_arm: (y_calm, mk_calm, ds_a)}, cutoff_date=ds_a[-1], exit_window=h,
+    )
+    w0_c = 1.0 / (prior_base['arms'][d_arm]['standard_error'] ** 2)
+    wt_c = 1.0 / (app_calm['arms'][d_arm]['standard_error'] ** 2)
+    assert (wt_c - w0_c) / wt_c <= session_share + 1e-12

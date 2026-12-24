@@ -713,11 +713,61 @@ def prior_effective_se(prior_arm, *, equivalent_sessions, live_residual_std=None
     return float(s0), float(resid_std)
 
 
-def merge_prior_and_live(prior_arm, live_stats, *, equivalent_sessions, live_residual_std=None):
-    """Precision-weighted combination of prior and live market-neutral edge (SPEC §4.1 & §8 #4, #9).
+def overlap_se_factor(shares, overlap_sessions):
+    """Theoretical SE multiplier sqrt(sum_i sum_j w_i w_j max(0, 1 - |i - j| / H)) under MA(H-1).
+
+    `shares` is a 1D non-negative weight vector (normalized to sum to 1); `overlap_sessions`
+    is H >= 1. Computed via the exact banded diagonal sum in O(n * min(H, n)) time and O(n)
+    memory so it handles both short live windows (n <= 60) and ten-year series (n > 2000).
+    """
+    overlap = int(overlap_sessions)
+    if overlap < 1:
+        raise ValueError('l4_distribution_opb_v3_overlap_invalid')
+    w = np.asarray(shares, dtype=float)
+    if w.ndim != 1 or w.size < 1 or not np.isfinite(w).all() or (w < 0.0).any():
+        raise ValueError('l4_distribution_opb_live_shares_invalid')
+    total = float(w.sum())
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError('l4_distribution_opb_live_shares_invalid')
+    w = w / total
+    n = w.size
+    quad = float(np.dot(w, w))
+    max_k = min(overlap - 1, n - 1)
+    for k in range(1, max_k + 1):
+        quad += 2.0 * (1.0 - float(k) / float(overlap)) * float(np.dot(w[k:], w[:-k]))
+    return float(math.sqrt(max(0.0, quad)))
+
+
+def overlap_floored_live_se(hac_se, residual_std, shares, overlap_sessions):
+    """Overlap-aware SE floor shared by merge_prior_and_live, critical_value_with_prior, and opb_prior.
+
+    SPEC §13 #1/#2:
+        live_se = max(hac_se, residual_std * sqrt(sum_i sum_j w_i w_j max(0, 1 - |i - j| / H)))
+    Supports both scalar floats (live merge / prior build & append) and numpy ndarrays
+    (vectorized Monte Carlo calibration in critical_value_with_prior).
+    """
+    factor = overlap_se_factor(shares, overlap_sessions)
+    if isinstance(hac_se, np.ndarray) or isinstance(residual_std, np.ndarray):
+        hac_arr = np.asarray(hac_se, dtype=float)
+        rs_arr = np.asarray(residual_std, dtype=float)
+        floor = np.where(np.isfinite(rs_arr) & (rs_arr > 0.0), rs_arr * factor, 0.0)
+        return np.maximum(hac_arr, floor)
+    hac_val = float(hac_se)
+    if residual_std is not None:
+        rs_val = float(residual_std)
+        if math.isfinite(rs_val) and rs_val > 0.0:
+            return max(hac_val, rs_val * factor)
+    return hac_val
+
+
+def merge_prior_and_live(prior_arm, live_stats, *, equivalent_sessions, live_residual_std=None,
+                         live_shares=None, overlap_sessions=1):
+    """Precision-weighted combination of prior and live market-neutral edge (SPEC §4.1, §8 #4/#9, §13 #1).
 
     When live samples are insufficient to estimate SE, or live SE is zero / non-positive
     (e.g. all live sessions had the same book as base so deltas are 0), posterior = prior.
+    Applies the overlap-aware SE floor (`overlap_floored_live_se`) to `live_se` using the
+    exact same helper called by `critical_value_with_prior`.
     """
     prior_mean = float(prior_arm['mean'])
     se_prior = float(prior_arm['standard_error'])
@@ -731,14 +781,31 @@ def merge_prior_and_live(prior_arm, live_stats, *, equivalent_sessions, live_res
     if live_mean is None or live_se is None or not math.isfinite(live_se) or live_se <= 0:
         return {'mean': prior_mean, 'standard_error': s0, 's0': s0,
                 'prior_residual_std': prior_resid_std, 'residual_std': resid_std,
-                'residual_std_rule': 'max_prior_live_conservative', 'live_used': False}
+                'residual_std_rule': 'max_prior_live_conservative', 'live_used': False,
+                'live_standard_error': None, 'live_hac_standard_error': None}
+    overlap = int(overlap_sessions)
+    if overlap < 1:
+        raise ValueError('l4_distribution_opb_v3_overlap_invalid')
+    raw_live_se = float(live_se)
+    if live_shares is not None:
+        eff_live_se = overlap_floored_live_se(raw_live_se, live_residual_std, live_shares, overlap)
+    elif overlap > 1:
+        raise ValueError('l4_distribution_opb_live_shares_required')
+    else:
+        eff_n = live_stats.get('effective_samples')
+        if (live_residual_std is not None and math.isfinite(float(live_residual_std)) and float(live_residual_std) > 0.0
+                and eff_n is not None and math.isfinite(float(eff_n)) and float(eff_n) > 0.0):
+            eff_live_se = max(raw_live_se, float(live_residual_std) / math.sqrt(float(eff_n)))
+        else:
+            eff_live_se = raw_live_se
     p0 = 1.0 / (s0 * s0)
-    p1 = 1.0 / (live_se * live_se)
+    p1 = 1.0 / (eff_live_se * eff_live_se)
     post_mean = (prior_mean * p0 + float(live_mean) * p1) / (p0 + p1)
     post_se = 1.0 / math.sqrt(p0 + p1)
     return {'mean': float(post_mean), 'standard_error': float(post_se), 's0': s0,
             'prior_residual_std': prior_resid_std, 'residual_std': resid_std,
-            'residual_std_rule': 'max_prior_live_conservative', 'live_used': True}
+            'residual_std_rule': 'max_prior_live_conservative', 'live_used': True,
+            'live_standard_error': float(eff_live_se), 'live_hac_standard_error': raw_live_se}
 
 
 @lru_cache(maxsize=512)
@@ -750,6 +817,8 @@ def critical_value_with_prior(observations, prior_s0_units, family_error_rate, w
     without a matched prior. When every entry is None, delegates directly to `critical_value`.
     Under zero edge, each arm's prior draw is conservatively N(0, s0_j^2) (since s0 >= SE_prior)
     and its live series follows the same null (iid or MA(overlap - 1)) as `critical_value`.
+    Prior-matched arms apply the exact same `overlap_floored_live_se` helper as
+    `merge_prior_and_live` (SPEC §13 #1).
     """
     arms = len(prior_s0_units)
     if arms < 1:
@@ -778,34 +847,28 @@ def critical_value_with_prior(observations, prior_s0_units, family_error_rate, w
         return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
     s0_arr = np.array([0.0 if v is None else float(v) for v in prior_s0_units], dtype=float)[None, :]
     p0_arr = np.array([0.0 if v is None else 1.0 / (float(v) * float(v)) for v in prior_s0_units], dtype=float)[None, :]
-    if overlap == 1:
-        while left:
+    span = m + overlap - 1
+    scale = 1. / math.sqrt(overlap)
+    while left:
+        if overlap == 1:
             size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (arms * m)))
             series = rng.standard_normal((size, arms, m))
-            market = rng.standard_normal((size, 1, m))
-            alpha, _, error = _intercept_statistics(series, market, shares, lag)
-            prior_draw = rng.standard_normal((size, arms)) * s0_arr
-            p1 = 1.0 / (error * error)
-            prec = p0_arr + p1
-            t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
-            statistic.append(t_stat.max(axis=1))
-            left -= size
-    else:
-        span = m + overlap - 1
-        scale = 1. / math.sqrt(overlap)
-        while left:
+        else:
             size = min(left, max(1, CRITICAL_VALUE_CHUNK_CELLS // (arms * span)))
             innovations = rng.standard_normal((size, arms, span))
             cs = np.concatenate([np.zeros((size, arms, 1)), np.cumsum(innovations, axis=-1)], axis=-1)
             series = (cs[..., overlap:] - cs[..., :-overlap]) * scale
-            market = rng.standard_normal((size, 1, m))
-            alpha, _, error = _intercept_statistics(series, market, shares, lag)
-            prior_draw = rng.standard_normal((size, arms)) * s0_arr
-            p1 = 1.0 / (error * error)
-            prec = p0_arr + p1
-            t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
-            statistic.append(t_stat.max(axis=1))
-            left -= size
+        market = rng.standard_normal((size, 1, m))
+        alpha, beta, error = _intercept_statistics(series, market, shares, lag)
+        resid = series - alpha[..., None] - beta[..., None] * market
+        resid_std = np.sqrt(np.maximum(0.0, (shares * resid * resid).sum(axis=-1) / shares.sum()))
+        error = overlap_floored_live_se(error, resid_std, shares, overlap)
+        prior_draw = rng.standard_normal((size, arms)) * s0_arr
+        p1 = 1.0 / (error * error)
+        prec = p0_arr + p1
+        t_stat = (prior_draw * p0_arr + alpha * p1) / np.sqrt(prec)
+        statistic.append(t_stat.max(axis=1))
+        left -= size
     return float(np.quantile(np.concatenate(statistic), 1. - float(family_error_rate)))
 
 
@@ -1197,6 +1260,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
     challengers = [arm for arm in arms if _is_prior_candidate(arm)]
     live_by_arm = {}
     live_resid_by_arm = {}
+    live_shares_by_arm = {}
     for arm in arms:
         deltas, market, sessions, _ = series[arm['id']]
         live_stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
@@ -1204,8 +1268,11 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         if live_stats['mean'] is not None:
             recent = np.asarray(list(deltas)[-window:], float)
             proxy_arr = np.asarray(list(market)[-window:], float)
-            live_resid_by_arm[arm['id']] = _live_residual_std(recent, proxy_arr, _decay_shares(len(recent), half_life))
+            arm_shares = _decay_shares(len(recent), half_life)
+            live_shares_by_arm[arm['id']] = arm_shares
+            live_resid_by_arm[arm['id']] = _live_residual_std(recent, proxy_arr, arm_shares)
         else:
+            live_shares_by_arm[arm['id']] = None
             live_resid_by_arm[arm['id']] = None
 
     matched_arms, unmatched_arms = [], []
@@ -1217,7 +1284,9 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
             matched_arms.append(arm_id)
             merged_by_arm[arm_id] = merge_prior_and_live(
                 prior_arm, live_by_arm[arm_id][0], equivalent_sessions=eq_sessions,
-                live_residual_std=live_resid_by_arm[arm_id])
+                live_residual_std=live_resid_by_arm[arm_id],
+                live_shares=live_shares_by_arm[arm_id],
+                overlap_sessions=overlap_sessions)
         else:
             unmatched_arms.append(arm_id)
             merged_by_arm[arm_id] = None
@@ -1244,14 +1313,25 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
     }
 
     # Build per-challenger unit-scale s0 vector for joint family-wise critical value calibration.
+    # For an overlapping MA(H-1) live series with marginal std sigma, E[weighted_var] = sigma^2 * (1 - f^2)
+    # where f = overlap_se_factor(w, H). Dividing live_rs by sqrt(1 - f^2) removes the small-sample MA(H-1)
+    # downward bias in live_rs so s0_unit matches critical_value_with_prior's unit-variance null without
+    # double-penalizing short windows (n ~ H) while still adapting to live volatility regimes.
     def _s0_unit_for(arm):
         arm_id = arm['id']
         merged = merged_by_arm.get(arm_id)
         if merged is None:
             return None
         live_rs = live_resid_by_arm.get(arm_id)
+        arm_shares = live_shares_by_arm.get(arm_id)
         if live_rs is not None and live_rs > 0:
-            return round(merged['s0'] / live_rs, 6)
+            if arm_shares is not None:
+                f = overlap_se_factor(arm_shares, overlap_sessions)
+                dof = max(1e-6, 1.0 - f * f)
+                sigma_hat = live_rs / math.sqrt(dof)
+            else:
+                sigma_hat = live_rs
+            return round(merged['s0'] / sigma_hat, 6)
         return round(merged['s0'] / merged['residual_std'], 6) if merged['residual_std'] > 0 else round(1.0 / math.sqrt(eq_sessions), 6)
 
     prior_s0_units = tuple(_s0_unit_for(arm) for arm in challengers)
@@ -1280,6 +1360,11 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
         else:
             eff_mean = live_stats['mean']
             eff_se = live_stats['standard_error']
+            if (prior_used and candidate and live_stats['mean'] is not None
+                    and eff_se is not None and math.isfinite(eff_se) and eff_se > 0
+                    and live_shares_by_arm[arm_id] is not None):
+                eff_se = overlap_floored_live_se(
+                    eff_se, live_resid_by_arm[arm_id], live_shares_by_arm[arm_id], overlap_sessions)
             if candidate and live_stats['mean'] is not None:
                 critical = critical_value_with_prior(
                     live_stats['samples'], prior_s0_units, alpha, window, half_life, lag,
@@ -1297,6 +1382,10 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
                                    else 'identical_to_base' if not candidate
                                    else 'definition_digest_mismatch')}
         live_ev = {**live_stats, 'residual_std': live_resid_by_arm[arm_id]}
+        if merged is not None and merged['live_used']:
+            live_ev['effective_standard_error'] = merged['live_standard_error']
+        elif prior_used and candidate and live_stats['mean'] is not None and eff_se is not None:
+            live_ev['effective_standard_error'] = eff_se
         post_ev = {'mean': eff_mean, 'standard_error': eff_se, 'critical_value': critical, 'lower_bound': lower}
         stats = {**live_stats, 'mean': eff_mean, 'standard_error': eff_se,
                  'critical_value': critical, 'last_session': sessions[-1] if sessions else None,

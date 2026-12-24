@@ -21,8 +21,12 @@ SPEC §4.1 + §8 #1-#3 + §11 #2-#4 / CR r1 F5 / CR r3 F1:
     trading days have accumulated before running `--append` (un-appended days remain counted live without loss).
   - `exposure_normalized_market_neutral_daily_v1` (H = 5 -> lag = 4): **>= 7 trading days** per arm.
 - Emits exact canonical evidence bytes to `--evidence-out` whose sha256 equals `evidence_sha256`
-  and whose top-level `arms`, `evidence_through`, `reward`, and `arm_reference_exposure_cap` match the prior
-  for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
+  and whose top-level `arms`, `evidence_through`, `reward`, `arm_reference_exposure_cap`, and
+  `equivalent_sessions` match the prior for `tools/activate_l4_policy.py prepare-opb --prior-evidence`.
+- Applies the shared overlap-aware SE floor (`overlap_floored_live_se`, SPEC §13 #1/#2) with equal
+  weights and `H = holding_window`, plus the session-share floor
+  `new_se >= old_se * sqrt(old_sessions / new_sessions)` on `--append` so short appended windows
+  never outweigh their session share.
 - Derives Bartlett HAC `lag` strictly from the reward's holding window (NO default 4):
   - `exposure_normalized_market_neutral_daily_v1`: H = 5 -> lag = 4
   - `execution_aware_exposure_normalized_market_neutral_daily_v1`: H = exit_window (e.g. 20) -> lag = H - 1 (19)
@@ -83,6 +87,7 @@ from services.l4_opb_selection import (
     _intercept_statistics,
     _live_residual_std,
     _v3_series,
+    overlap_floored_live_se,
     validate_prior,
 )
 
@@ -157,10 +162,18 @@ def derive_hac_lag(*, reward: str, exit_window: int | None = None) -> tuple[int,
     raise ValueError('opb_prior_reward_unknown')
 
 
-def estimate_arm_prior(deltas: list[float], market: list[float], *, lag: int) -> dict[str, Any] | None:
-    """Uniform-weight market-neutral intercept + Bartlett HAC SE + residual std for one arm's sessions."""
+def estimate_arm_prior(
+    deltas: list[float],
+    market: list[float],
+    *,
+    lag: int,
+    overlap_sessions: int = 1,
+) -> dict[str, Any] | None:
+    """Uniform-weight market-neutral intercept + overlap-floored Bartlett HAC SE + residual std."""
     if type(lag) is not int or lag < 0:
         raise ValueError('opb_prior_lag_invalid')
+    if type(overlap_sessions) is not int or overlap_sessions < 1:
+        raise ValueError('opb_prior_overlap_sessions_invalid')
     if len(deltas) != len(market):
         raise ValueError('opb_prior_series_length_mismatch')
     n = len(deltas)
@@ -176,6 +189,7 @@ def estimate_arm_prior(deltas: list[float], market: list[float], *, lag: int) ->
     se_val = float(se)
     if not math.isfinite(se_val) or se_val <= 0:
         return None
+    se_val = overlap_floored_live_se(se_val, resid_std, shares, overlap_sessions)
     entry: dict[str, Any] = {
         'mean': float(alpha),
         'standard_error': se_val,
@@ -364,7 +378,9 @@ def build_prior(
     """Build a new validated l4-opb-prior-v1 payload from per-arm daily series."""
     _validate_iso_date(cutoff_date, err='opb_prior_cutoff_date_invalid')
     eref = _validate_arm_reference_exposure_cap(arm_reference_exposure_cap)
-    derived_lag, _ = derive_hac_lag(reward=reward, exit_window=exit_window)
+    if type(equivalent_sessions) is not int or not 1 <= equivalent_sessions <= 10_000:
+        raise ValueError('opb_prior_equivalent_sessions_invalid')
+    derived_lag, holding_window = derive_hac_lag(reward=reward, exit_window=exit_window)
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
@@ -377,6 +393,7 @@ def build_prior(
         'mode': 'build',
         'reward': reward,
         'arm_reference_exposure_cap': eref,
+        'equivalent_sessions': equivalent_sessions,
         'lag': use_lag,
         'cutoff_date': cutoff_date,
         'arms': {},
@@ -388,7 +405,7 @@ def build_prior(
         clean_dates = _validate_strictly_increasing_dates(dates, cutoff_date=cutoff_date)
         if not clean_dates:
             continue
-        est = estimate_arm_prior(deltas, market, lag=use_lag)
+        est = estimate_arm_prior(deltas, market, lag=use_lag, overlap_sessions=holding_window)
         if est is None:
             if len(deltas) < min_sessions:
                 short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
@@ -419,6 +436,7 @@ def build_prior(
         'evidence_through': latest_date,
         'reward': reward,
         'arm_reference_exposure_cap': eref,
+        'equivalent_sessions': equivalent_sessions,
         'arms': arms_out,
     }
     evidence_bytes = _canonical_json(evidence_payload).encode('utf-8')
@@ -429,7 +447,7 @@ def build_prior(
         'reward': reward,
         'arm_reference_exposure_cap': eref,
         'allocator_note': allocator_note,
-        'equivalent_sessions': int(equivalent_sessions),
+        'equivalent_sessions': equivalent_sessions,
         'arms': arms_out,
     })
     return (prior, evidence_bytes) if return_evidence else prior
@@ -471,11 +489,14 @@ def append_to_prior(
     prev_through = prev['evidence_through']
     if cutoff_date <= prev_through:
         raise ValueError('opb_prior_append_cutoff_not_after_evidence_through')
-    derived_lag, _ = derive_hac_lag(reward=prev['reward'], exit_window=exit_window)
+    derived_lag, holding_window = derive_hac_lag(reward=prev['reward'], exit_window=exit_window)
     if lag is not None and lag != derived_lag:
         raise ValueError('opb_prior_lag_mismatch_holding_window')
     use_lag = derived_lag
     min_sessions = use_lag + REGRESSION_PARAMETERS + 1
+    eff_eq_sessions = prev['equivalent_sessions'] if equivalent_sessions is None else equivalent_sessions
+    if type(eff_eq_sessions) is not int or not 1 <= eff_eq_sessions <= 10_000:
+        raise ValueError('opb_prior_equivalent_sessions_invalid')
 
     merged_arms: dict[str, dict[str, Any]] = deepcopy(prev['arms'])
     appended_meta: dict[str, Any] = {}
@@ -491,7 +512,7 @@ def append_to_prior(
             continue
         if clean_dates[0] <= prev_through:
             raise ValueError('opb_prior_append_date_overlap')
-        est = estimate_arm_prior(deltas, market, lag=use_lag)
+        est = estimate_arm_prior(deltas, market, lag=use_lag, overlap_sessions=holding_window)
         if est is None:
             if len(deltas) < min_sessions:
                 short_arms.append(f'{arm_digest}(n={len(deltas)},min_sessions={min_sessions})')
@@ -512,10 +533,14 @@ def append_to_prior(
         if old is None:
             merged_arms[arm_digest] = est
             continue
-        w0 = 1.0 / (float(old['standard_error']) ** 2)
-        w1 = 1.0 / (float(est['standard_error']) ** 2)
+        old_se = float(old['standard_error'])
         n0 = int(old['sessions'])
         n1 = int(est['sessions'])
+        # SPEC §13 #2: est['standard_error'] already has the F1 overlap-aware SE floor (equal weights,
+        # H=holding_window); add the second session-share floor so w1 / (w0 + w1) <= n1 / (n0 + n1).
+        new_se = max(float(est['standard_error']), old_se * math.sqrt(float(n0) / float(n1)))
+        w0 = 1.0 / (old_se ** 2)
+        w1 = 1.0 / (new_se ** 2)
         combined: dict[str, Any] = {
             'mean': float((float(old['mean']) * w0 + float(est['mean']) * w1) / (w0 + w1)),
             'standard_error': float(1.0 / math.sqrt(w0 + w1)),
@@ -548,6 +573,7 @@ def append_to_prior(
         'cutoff_date': cutoff_date,
         'reward': prev['reward'],
         'arm_reference_exposure_cap': prev_eref,
+        'equivalent_sessions': eff_eq_sessions,
         'lag': use_lag,
         'appended': appended_meta,
         'arms': merged_arms,
@@ -560,7 +586,7 @@ def append_to_prior(
         'reward': prev['reward'],
         'arm_reference_exposure_cap': prev_eref,
         'allocator_note': allocator_note if allocator_note is not None else prev['allocator_note'],
-        'equivalent_sessions': int(equivalent_sessions) if equivalent_sessions is not None else int(prev['equivalent_sessions']),
+        'equivalent_sessions': eff_eq_sessions,
         'arms': merged_arms,
     })
     return (next_prior, evidence_bytes) if return_evidence else next_prior
@@ -684,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
         'mode': mode,
         'reward': reward,
         'arm_reference_exposure_cap': result['arm_reference_exposure_cap'],
+        'equivalent_sessions': result['equivalent_sessions'],
         'min_exposure_ratio': eff_min_exposure,
         'holding_window': holding_window,
         'derived_hac_lag': derived_lag,

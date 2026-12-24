@@ -387,6 +387,14 @@ def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
                 or not math.isfinite(n_eref) or float(n_eref) != float(prior['arm_reference_exposure_cap'])):
             raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arm_reference_exposure_cap')
 
+    ev_eq = ev_doc.get('equivalent_sessions')
+    if type(ev_eq) is not int or ev_eq != prior['equivalent_sessions']:
+        raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions')
+    if 'equivalent_sessions' in nested_ev:
+        n_eq = nested_ev['equivalent_sessions']
+        if type(n_eq) is not int or n_eq != prior['equivalent_sessions']:
+            raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:equivalent_sessions')
+
     ev_arms = ev_doc.get('arms')
     pr_arms = prior['arms']
     if not isinstance(ev_arms, dict) or set(ev_arms) != set(pr_arms):

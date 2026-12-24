@@ -83,6 +83,24 @@ CAST_TYPE_MAP: dict[str, str] = {
     "BYTEA": "BYTEA",
 }
 
+SUPPORTED_DOMAINS: tuple[str, ...] = (
+    "learning",
+    "market",
+    "ops",
+    "core",
+    "paper",
+    "research",
+    "execution",
+)
+EXTENDED_DOMAINS: tuple[str, ...] = (
+    "market",
+    "ops",
+    "core",
+    "paper",
+    "research",
+    "execution",
+)
+
 # Strictly whitelisted SQLite function names (lowercase).
 # Every function not in this set is rejected fail-closed as `unsupported`.
 ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
@@ -98,6 +116,8 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "sum",
         "abs",
         "changes",
+        "instr",
+        "trim",
         "datetime",
         "date",
         "strftime",
@@ -142,6 +162,17 @@ _INTERVAL_MODIFIER_RE = re.compile(
     r"^\s*([+-]?\d+)\s+(seconds?|minutes?|hours?|days?)\s*$",
     re.IGNORECASE,
 )
+_INTERVAL_UNIT_SECONDS: dict[str, int] = {
+    "second": 1,
+    "seconds": 1,
+    "minute": 60,
+    "minutes": 60,
+    "hour": 3600,
+    "hours": 3600,
+    "day": 86400,
+    "days": 86400,
+}
+_MAX_INTERVAL_MODIFIER_SECONDS = 100 * 365 * 86400  # 100 years hard bound against interval overflow
 
 _SAFE_IDENT_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _INT_STR_RE = re.compile(r"^[+-]?\d+$")
@@ -305,10 +336,14 @@ class TableSchema:
 class LearningSchemaCatalog:
     tables: Mapping[str, TableSchema]
     type_overrides: tuple[dict[str, Any], ...] = ()
+    domain: str = "learning"
 
     @property
     def table_names(self) -> frozenset[str]:
         return frozenset(self.tables.keys())
+
+
+DomainSchemaCatalog = LearningSchemaCatalog
 
 
 @dataclass(frozen=True)
@@ -343,17 +378,50 @@ class _UnsupportedSQL(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _find_learning_schema_sql() -> Path:
+def _find_domain_schema_sql(domain: str) -> Path:
+    if domain not in SUPPORTED_DOMAINS:
+        raise ValueError(f"unsupported_domain: {domain!r}")
     here = Path(__file__).resolve()
     candidates = [
-        here.parents[2] / "worker" / "domain-schemas" / "learning.sql",
-        here.parents[1] / "worker" / "domain-schemas" / "learning.sql",
-        Path("/app/worker/domain-schemas/learning.sql"),
+        here.parents[2] / "worker" / "domain-schemas" / f"{domain}.sql",
+        here.parents[1] / "worker" / "domain-schemas" / f"{domain}.sql",
+        Path(f"/app/worker/domain-schemas/{domain}.sql"),
     ]
     for cand in candidates:
         if cand.is_file():
             return cand
-    raise FileNotFoundError("Unable to locate worker/domain-schemas/learning.sql")
+    raise FileNotFoundError(f"Unable to locate worker/domain-schemas/{domain}.sql")
+
+
+def _find_learning_schema_sql() -> Path:
+    return _find_domain_schema_sql("learning")
+
+
+def _find_exclusions_json() -> Path | None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "scripts" / "cloudsql" / "s1_exclusions.json",
+        here.parents[1] / "scripts" / "cloudsql" / "s1_exclusions.json",
+        Path("/app/scripts/cloudsql/s1_exclusions.json"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _load_excluded_tables(path: Path | None, domain: str) -> frozenset[str]:
+    if path is None or not path.is_file():
+        return frozenset()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    excluded = data.get("excluded_tables", [])
+    if not isinstance(excluded, list):
+        return frozenset()
+    return frozenset(
+        str(e["table"]).lower()
+        for e in excluded
+        if isinstance(e, dict) and e.get("domain") == domain and e.get("table")
+    )
 
 
 def _decl_to_pg_type(decl_type: str) -> str:
@@ -369,7 +437,7 @@ def _decl_to_pg_type(decl_type: str) -> str:
     return "TEXT"
 
 
-def _load_type_overrides(path: Path | None) -> tuple[dict[str, Any], ...]:
+def _load_type_overrides(path: Path | None, *, domain: str = "learning") -> tuple[dict[str, Any], ...]:
     if path is None or not path.is_file():
         return ()
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -377,7 +445,7 @@ def _load_type_overrides(path: Path | None) -> tuple[dict[str, Any], ...]:
     if not isinstance(overrides, list):
         return ()
     return tuple(
-        o for o in overrides if isinstance(o, dict) and o.get("domain") == "learning"
+        o for o in overrides if isinstance(o, dict) and o.get("domain") == domain
     )
 
 
@@ -388,13 +456,18 @@ def _extract_index_where(index_sql: str | None) -> str | None:
     return m.group(1).strip() if m else None
 
 
-def load_learning_schema_from_sqlite(
+def load_domain_schema_from_sqlite(
     con: sqlite3.Connection,
     *,
+    domain: str = "learning",
     type_overrides_path: Path | None = None,
+    excluded_tables: frozenset[str] = frozenset(),
 ) -> LearningSchemaCatalog:
-    """Introspect a SQLite connection (e.g. loaded from learning.sql) into a LearningSchemaCatalog."""
-    overrides = _load_type_overrides(type_overrides_path)
+    """Introspect a SQLite connection (e.g. loaded from <domain>.sql) into a DomainSchemaCatalog."""
+    if domain not in SUPPORTED_DOMAINS:
+        raise ValueError(f"unsupported_domain: {domain!r}")
+    overrides = _load_type_overrides(type_overrides_path, domain=domain)
+    excluded_norm = frozenset(t.lower() for t in excluded_tables)
     tables: dict[str, TableSchema] = {}
 
     rows = con.execute(
@@ -412,6 +485,8 @@ def load_learning_schema_from_sqlite(
 
     for tbl_raw, ddl_sql in rows:
         tbl = tbl_raw.lower()
+        if tbl in excluded_norm:
+            continue
         ddl_upper = (ddl_sql or "").upper()
         without_rowid = _WITHOUT_ROWID_MARKER in ddl_upper
 
@@ -503,7 +578,47 @@ def load_learning_schema_from_sqlite(
             without_rowid=without_rowid,
         )
 
-    return LearningSchemaCatalog(tables=tables, type_overrides=overrides)
+    return LearningSchemaCatalog(tables=tables, type_overrides=overrides, domain=domain)
+
+
+def load_learning_schema_from_sqlite(
+    con: sqlite3.Connection,
+    *,
+    type_overrides_path: Path | None = None,
+) -> LearningSchemaCatalog:
+    """Introspect a SQLite connection (e.g. loaded from learning.sql) into a LearningSchemaCatalog."""
+    return load_domain_schema_from_sqlite(
+        con,
+        domain="learning",
+        type_overrides_path=type_overrides_path,
+    )
+
+
+def load_domain_schema(
+    domain: str,
+    schema_sql_path: Path | None = None,
+    *,
+    type_overrides_path: Path | None = None,
+    exclusions_path: Path | None = None,
+) -> LearningSchemaCatalog:
+    """Load DomainSchemaCatalog from worker/domain-schemas/<domain>.sql respecting s1_exclusions.json."""
+    if domain not in SUPPORTED_DOMAINS:
+        raise ValueError(f"unsupported_domain: {domain!r}")
+    path = schema_sql_path or _find_domain_schema_sql(domain)
+    excl_path = exclusions_path if exclusions_path is not None else _find_exclusions_json()
+    excluded_tables = _load_excluded_tables(excl_path, domain)
+    ddl = path.read_text(encoding="utf-8")
+    con = sqlite3.connect(":memory:")
+    try:
+        con.executescript(ddl)
+        return load_domain_schema_from_sqlite(
+            con,
+            domain=domain,
+            type_overrides_path=type_overrides_path,
+            excluded_tables=excluded_tables,
+        )
+    finally:
+        con.close()
 
 
 def load_learning_schema(
@@ -512,19 +627,21 @@ def load_learning_schema(
     type_overrides_path: Path | None = None,
 ) -> LearningSchemaCatalog:
     """Load LearningSchemaCatalog from worker/domain-schemas/learning.sql."""
-    path = schema_sql_path or _find_learning_schema_sql()
-    ddl = path.read_text(encoding="utf-8")
-    con = sqlite3.connect(":memory:")
-    try:
-        con.executescript(ddl)
-        return load_learning_schema_from_sqlite(con, type_overrides_path=type_overrides_path)
-    finally:
-        con.close()
+    return load_domain_schema(
+        "learning",
+        schema_sql_path=schema_sql_path,
+        type_overrides_path=type_overrides_path,
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def default_domain_schema(domain: str) -> LearningSchemaCatalog:
+    return load_domain_schema(domain)
 
 
 @functools.lru_cache(maxsize=1)
 def default_learning_schema() -> LearningSchemaCatalog:
-    return load_learning_schema()
+    return default_domain_schema("learning")
 
 
 # ---------------------------------------------------------------------------
@@ -982,6 +1099,12 @@ class _ParamCollector:
             self._out_params[idx] = normalize_param(self._out_params[idx], pg_type)
             self._out_types[idx] = pg_type
 
+    def replace_slot(self, slot: int, value: Any, pg_type: str | None) -> None:
+        idx = slot - 1
+        if 0 <= idx < len(self._out_params):
+            self._out_params[idx] = normalize_param(value, pg_type)
+            self._out_types[idx] = pg_type
+
     def slot_value(self, slot: int) -> Any:
         idx = slot - 1
         if 0 <= idx < len(self._out_params):
@@ -1186,6 +1309,23 @@ def _format_interval_modifier(mod: str) -> str:
     amount = m.group(1)
     unit = m.group(2).lower()
     return f"interval '{amount} {unit}'"
+
+
+def _parse_interval_modifier_seconds(mod: str) -> int:
+    """Parse a strictly validated fixed-unit SQLite datetime modifier into signed integer seconds.
+
+    Rejects variable-length units (`month`, `year`), calendar keywords (`localtime`, `start of day`),
+    non-strings, injection text, and overflow magnitudes fail-closed (F9).
+    """
+    m = _INTERVAL_MODIFIER_RE.match(mod)
+    if not m:
+        raise _UnsupportedSQL("unsupported_datetime_modifier")
+    amount = int(m.group(1))
+    unit_secs = _INTERVAL_UNIT_SECONDS[m.group(2).lower()]
+    total = amount * unit_secs
+    if abs(total) > _MAX_INTERVAL_MODIFIER_SECONDS:
+        raise _UnsupportedSQL("unsupported_datetime_modifier")
+    return total
 
 
 def _cast_expr_sql(expr: _Expr, target_pg_type: str, params: _ParamCollector) -> str:
@@ -3131,7 +3271,7 @@ class _Parser:
     def _is_receipt_changes_case_guard(self) -> bool:
         """Check whether the upcoming tokens (right after `CASE`) match the exact retention
         release receipt shape: `WHEN changes() = ? THEN ? ELSE -1 END`."""
-        if self.primary_table != "learning_retention_releases_v1":
+        if self.primary_table != f"{self.target_schema}_retention_releases_v1":
             return False
         t = [self._peek(i) for i in range(12)]
         # WHEN changes ( ) = ? THEN ? ELSE - 1 END
@@ -3321,7 +3461,7 @@ class _Parser:
         return self._render_whitelisted_function(fn, args, distinct_arg, expected_type, in_select)
 
     def _arg_type_hint(self, fn: str, arg_idx: int, expected_type: str | None) -> str | None:
-        if fn in ("json_extract", "json_valid", "json_type", "json_array_length", "date", "datetime", "strftime", "julianday"):
+        if fn in ("json_extract", "json_valid", "json_type", "json_array_length", "date", "datetime", "strftime", "julianday", "instr", "trim"):
             return "TEXT"
         if fn == "json_object" and arg_idx % 2 == 0:
             return "TEXT"
@@ -3427,6 +3567,26 @@ class _Parser:
             if len(args) != 1 or distinct_arg:
                 raise _UnsupportedSQL("invalid_function_arity")
             return _Expr(sql=f"ABS({args[0].sql})", pg_type=args[0].pg_type or "DOUBLE PRECISION")
+
+        if fn == "instr":
+            if len(args) != 2 or distinct_arg:
+                raise _UnsupportedSQL("invalid_function_arity")
+            # Strictly TEXT-only: PG STRPOS(text, text) matches SQLite INSTR(text, text) 1-based codepoint semantics
+            # (including empty needle -> 1, not found -> 0, NULL -> NULL, Unicode codepoints).
+            a0 = _cast_expr_sql(args[0], "TEXT", self.params)
+            a1 = _cast_expr_sql(args[1], "TEXT", self.params)
+            return _Expr(sql=f"(STRPOS({a0}, {a1}))::bigint", pg_type="BIGINT")
+
+        if fn == "trim":
+            if len(args) not in (1, 2) or distinct_arg:
+                raise _UnsupportedSQL("invalid_function_arity")
+            # Strictly TEXT-only: SQLite 1-arg TRIM(x) strips ASCII space (0x20) only, never \t/\n/\r;
+            # PG BTRIM(x, ' ') preserves exact parity. 2-arg TRIM(x, chars) == PG BTRIM(x, chars).
+            a0 = _cast_expr_sql(args[0], "TEXT", self.params)
+            if len(args) == 1:
+                return _Expr(sql=f"BTRIM({a0}, ' ')", pg_type="TEXT")
+            a1 = _cast_expr_sql(args[1], "TEXT", self.params)
+            return _Expr(sql=f"BTRIM({a0}, {a1})", pg_type="TEXT")
 
         if fn == "changes":
             if len(args) != 0 or distinct_arg:
@@ -3577,6 +3737,29 @@ class _Parser:
                 raise _UnsupportedSQL("unsupported_datetime_value", table=self.primary_table)
             return
 
+    def _render_interval_modifier(self, mod_arg: _Expr) -> str:
+        """Render a literal or strictly-validated bound-parameter fixed-unit interval modifier.
+
+        - String literal: emits `interval '<N> <unit>'` identically to S1-1 (zero learning drift).
+        - Bound parameter: validates against `_INTERVAL_MODIFIER_RE` (seconds/minutes/hours/days only,
+          rejecting months/years/keywords/SQLi), converts to integer seconds, and binds strictly as
+          `($slot::bigint * interval '1 second')` with zero SQL string interpolation. `None` binds
+          `NULL::bigint`, producing `NULL` identically to SQLite `datetime('now', NULL)`.
+        """
+        if mod_arg.raw_string is not None:
+            return _format_interval_modifier(mod_arg.raw_string)
+        if mod_arg.is_param and mod_arg.param_slot is not None:
+            raw_mod = self.params.slot_value(mod_arg.param_slot)
+            if raw_mod is None:
+                self.params.replace_slot(mod_arg.param_slot, None, "BIGINT")
+                return f"(${mod_arg.param_slot}::bigint * interval '1 second')"
+            if not isinstance(raw_mod, str):
+                raise _UnsupportedSQL("unsupported_datetime_modifier", table=self.primary_table)
+            secs = _parse_interval_modifier_seconds(raw_mod)
+            self.params.replace_slot(mod_arg.param_slot, secs, "BIGINT")
+            return f"(${mod_arg.param_slot}::bigint * interval '1 second')"
+        raise _UnsupportedSQL("unsupported_datetime_modifier", table=self.primary_table)
+
     def _render_datetime_func(self, args: list[_Expr]) -> _Expr:
         if len(args) == 0:
             return _Expr(
@@ -3586,18 +3769,14 @@ class _Parser:
         if args[0].raw_string is not None and args[0].raw_string.strip().lower() == "now":
             ts_expr = "(statement_timestamp() AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
-                if mod_arg.raw_string is None:
-                    raise _UnsupportedSQL("unsupported_datetime_modifier")
-                ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
+                ts_expr = f"({ts_expr} + {self._render_interval_modifier(mod_arg)})"
             return _Expr(sql=f"to_char({ts_expr}, 'YYYY-MM-DD HH24:MI:SS')", pg_type="TEXT")
         if len(args) >= 1:
             self._validate_datetime_arg(args[0])
             a0 = _cast_expr_sql(args[0], "TEXT", self.params)
             ts_expr = f"(({a0})::timestamptz AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
-                if mod_arg.raw_string is None:
-                    raise _UnsupportedSQL("unsupported_datetime_modifier")
-                ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
+                ts_expr = f"({ts_expr} + {self._render_interval_modifier(mod_arg)})"
             return _Expr(
                 sql=(
                     f"(CASE WHEN sv_compat.julianday({a0}) IS NOT NULL "
@@ -3616,18 +3795,14 @@ class _Parser:
         if args[0].raw_string is not None and args[0].raw_string.strip().lower() == "now":
             ts_expr = "(statement_timestamp() AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
-                if mod_arg.raw_string is None:
-                    raise _UnsupportedSQL("unsupported_datetime_modifier")
-                ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
+                ts_expr = f"({ts_expr} + {self._render_interval_modifier(mod_arg)})"
             return _Expr(sql=f"to_char({ts_expr}, 'YYYY-MM-DD')", pg_type="TEXT")
         if len(args) >= 1:
             self._validate_datetime_arg(args[0])
             a0 = _cast_expr_sql(args[0], "TEXT", self.params)
             ts_expr = f"(({a0})::timestamptz AT TIME ZONE 'UTC')"
             for mod_arg in args[1:]:
-                if mod_arg.raw_string is None:
-                    raise _UnsupportedSQL("unsupported_datetime_modifier")
-                ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
+                ts_expr = f"({ts_expr} + {self._render_interval_modifier(mod_arg)})"
             return _Expr(
                 sql=(
                     f"(CASE WHEN sv_compat.julianday({a0}) IS NOT NULL "
@@ -3647,9 +3822,7 @@ class _Parser:
             raise _UnsupportedSQL("unsupported_strftime_source")
         ts_expr = "(statement_timestamp() AT TIME ZONE 'UTC')"
         for mod_arg in args[2:]:
-            if mod_arg.raw_string is None:
-                raise _UnsupportedSQL("unsupported_datetime_modifier")
-            ts_expr = f"({ts_expr} + {_format_interval_modifier(mod_arg.raw_string)})"
+            ts_expr = f"({ts_expr} + {self._render_interval_modifier(mod_arg)})"
         return _Expr(sql=f"to_char({ts_expr}, {_quote_pg_string(pg_fmt)})", pg_type="TEXT")
 
     def _render_julianday_func(self, args: list[_Expr]) -> _Expr:
@@ -3734,7 +3907,26 @@ def translate_dml(
             reason="invalid_params_container",
         )
 
-    catalog = schema if schema is not None else default_learning_schema()
+    if schema is None:
+        if target_schema not in SUPPORTED_DOMAINS:
+            return TranslationResult(
+                status="unsupported",
+                statements=(),
+                table=None,
+                tables=(),
+                reason="invalid_target_schema",
+            )
+        catalog = default_domain_schema(target_schema)
+    else:
+        if schema.domain != target_schema:
+            return TranslationResult(
+                status="unsupported",
+                statements=(),
+                table=None,
+                tables=(),
+                reason="domain_schema_mismatch",
+            )
+        catalog = schema
     parser: _Parser | None = None
 
     def _resolve_unsupported_tables(
@@ -3743,7 +3935,12 @@ def translate_dml(
         reason: str,
     ) -> tuple[str | None, tuple[str, ...], tuple[str, ...]]:
         # Never attribute schema-prefixed injections (e.g. public.predictions) to a learning table
-        if reason in ("schema_prefix_not_allowed", "table_not_whitelisted", "invalid_target_schema"):
+        if reason in (
+            "schema_prefix_not_allowed",
+            "table_not_whitelisted",
+            "invalid_target_schema",
+            "domain_schema_mismatch",
+        ):
             return exc_table, exc_tables, ()
         tbl = exc_table or (parser.primary_table if parser is not None else None)
         all_refs: list[str] = list(exc_tables)
@@ -3826,7 +4023,32 @@ def translate_flush_entries(
 
     Returns a 1-to-1 `list[TranslationResult]` aligned with `entries`.
     """
-    catalog = schema if schema is not None else default_learning_schema()
+    if schema is None:
+        if not isinstance(target_schema, str) or target_schema not in SUPPORTED_DOMAINS:
+            return [
+                TranslationResult(
+                    status="unsupported",
+                    statements=(),
+                    table=None,
+                    tables=(),
+                    reason="invalid_target_schema",
+                )
+                for _ in entries
+            ]
+        catalog = default_domain_schema(target_schema)
+    else:
+        if schema.domain != target_schema:
+            return [
+                TranslationResult(
+                    status="unsupported",
+                    statements=(),
+                    table=None,
+                    tables=(),
+                    reason="domain_schema_mismatch",
+                )
+                for _ in entries
+            ]
+        catalog = schema
     results: list[TranslationResult] = []
     prev_group: Any = None
     prev_changes: int | None = None

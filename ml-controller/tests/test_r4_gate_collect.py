@@ -99,7 +99,9 @@ CREATE TABLE paper_orders (id INTEGER PRIMARY KEY, account_id INTEGER, side TEXT
     "ops": """
 CREATE TABLE pipeline_stage_runs (business_date TEXT, stage TEXT, last_error TEXT);
 CREATE TABLE scheduler_execution_tickets_v1 (ticket_id TEXT PRIMARY KEY, scheduler_job_id TEXT, business_date TEXT,
-  ticket_kind TEXT, status TEXT, last_error TEXT, updated_at TEXT);""",
+  ticket_kind TEXT, status TEXT, last_error TEXT, updated_at TEXT);
+CREATE TABLE ops_chain_stage_state_v1 (business_date TEXT NOT NULL, chain_id TEXT NOT NULL, stage_id TEXT NOT NULL,
+  status TEXT NOT NULL, PRIMARY KEY (business_date, chain_id, stage_id)) WITHOUT ROWID;""",
     "execution": """
 CREATE TABLE live_account_observations_v1 (account_scope TEXT, request_id TEXT, observed_at TEXT, sha256 TEXT,
   payload_json TEXT);""",
@@ -389,10 +391,13 @@ def test_the_release_timeline_sets_grant_and_owner_per_day():
 def test_health_counters():
     world = World()
     d1, d2, d3, d4, d5 = WINDOW[1:6]
+    # Card #949: all runs (including superseded) count toward each symbol's earliest created_at (MIN).
+    # 2330 first appeared before 08:45 TW in superseded run 2 and was rewritten in ready run 1 -> 0;
+    # 2317 first appeared at 08:45:01 TW -> 1; 2454 only appeared at 11:00 TW in superseded run 2 -> 1.
     world.run("paper", "INSERT INTO pending_buy_runs VALUES (1,?,'ready'),(2,?,'superseded')", [d1, d1])
     world.run("paper", "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
-                       "(1,'2330',?),(1,'2317',?),(2,'2454',?)",
-              [f"{d1} 00:44:59", f"{d1} 00:45:01", f"{d1} 03:00:00"])
+                       "(2,'2330',?),(1,'2330',?),(1,'2317',?),(2,'2454',?)",
+              [f"{d1} 00:44:59", f"{d1} 05:21:00", f"{d1} 00:45:01", f"{d1} 03:00:00"])
     world.run("paper", "UPDATE paper_execution_events SET detail_json=? WHERE trade_date=?",
               [json.dumps({"mark_evidence": {"2330": {"price_date": WINDOW[0]},
                                              "2317": {"price_date": d2, "quote_time": f"{d2}T16:30:00Z"},
@@ -409,7 +414,7 @@ def test_health_counters():
     world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{d4}"])
     evidence, _, _ = _collect(world)
     health = {row["date"]: row["health"] for row in evidence["paper_days"]}
-    assert health[d1]["pending_buys_after_0845"] == 1
+    assert health[d1]["pending_buys_after_0845"] == 2
     assert health[d2]["nav_quote_date_mismatch"] == 3
     assert health[d3]["nav_quote_date_mismatch"] == 1 and health[d3]["evening_chain_incomplete"] == 1
     assert health[d4]["nav_quote_date_mismatch"] == 1 and health[d4]["evening_chain_incomplete"] == 1
@@ -1385,6 +1390,225 @@ def test_card_918_offline_blob_none_partial_clone_rejects_unreadable_prior_manif
     assert _gate(ev)["gates"]["G1_identity"]["status"] == "FAIL"
 
 
+# ---- Card #949 (832-G2b): pending_buys_after_0845 MIN across all runs & as_of same-evening stages ----
+
+EXPECTED_SAME_EVENING_STAGES: tuple[str, ...] = (
+    "market-close-refresh",
+    "daily-snapshot",
+    "finlab-v4-backfill",
+    "update",
+    "indicator-queue",
+    "regime-compute",
+    "strategy-learning-mature-evidence",
+    "screener",
+    "allocator-ev-readiness",
+    "ml-predict",
+)
+
+
+def _seed_same_evening_stages(
+    world: World,
+    day: str,
+    *,
+    overrides: dict[str, str] | None = None,
+    omit: set[str] | None = None,
+    include_next_morning_pending: bool = True,
+) -> None:
+    """Populate ops_chain_stage_state_v1 with prod chain_ids (daily-snapshot in intraday_guard, others in daily_readiness)."""
+    overrides = overrides or {}
+    omit = omit or set()
+    for stage in EXPECTED_SAME_EVENING_STAGES:
+        if stage in omit:
+            continue
+        chain_id = "intraday_guard" if stage == "daily-snapshot" else "daily_readiness"
+        status = overrides.get(stage, "success")
+        world.run(
+            "ops",
+            "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+            [day, chain_id, stage, status],
+        )
+    if include_next_morning_pending:
+        for next_morning_stage in ("pipeline", "recommendation"):
+            world.run(
+                "ops",
+                "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+                [day, "daily_readiness", next_morning_stage, "pending"],
+            )
+
+
+def test_card_949_pending_buys_0729_superseded_rewritten_intraday_counts_zero():
+    """Card #949 #1/#4: symbol entering at 07:29 TW (prev day 23:29 UTC) in a superseded run and
+    rewritten repeatedly through 13:21 TW (05:21 UTC) in the latest ready run -> 0."""
+    world = World()
+    day = WINDOW[2]  # 2026-11-11
+    prev_cal_day = collect._day_minus(day, 1)
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (10,?,'superseded'),(11,?,'superseded'),(12,?,'ready')",
+        [day, day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(10,'2330',?),(11,'2330',?),(12,'2330',?),"
+        "(10,'2317',?),(12,'2317',?),"
+        "(10,'2454',?),(12,'2454',?)",
+        [
+            f"{prev_cal_day} 23:29:00",  # 07:29 TW
+            f"{day} 02:15:00",           # 10:15 TW rewrite
+            f"{day} 05:21:00",           # 13:21 TW latest ready run
+            f"{prev_cal_day} 23:29:05",  # 07:29:05 TW
+            f"{day} 05:21:00",           # 13:21 TW
+            f"{day} 00:45:00",           # exactly 08:45:00 TW -> on time
+            f"{day} 05:21:00",           # 13:21 TW
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 0
+
+
+def test_card_949_pending_buys_first_seen_after_0845_counts_once_per_symbol():
+    """Card #949 #1/#4: symbol first appearing at 10:00 TW (or 08:46 TW) across all runs -> 1 per symbol,
+    even if rewritten multiple times; exactly 08:45:00 TW -> 0."""
+    world = World()
+    day = WINDOW[2]
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (20,?,'superseded'),(21,?,'ready')",
+        [day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(20,'2330',?),(21,'2330',?),"  # 08:45:00 TW then 13:21 TW -> 0
+        "(20,'2317',?),(21,'2317',?),"  # first at 10:00:00 TW then 13:21 TW -> 1
+        "(21,'2454',?)",                # first at 08:46:00 TW -> 1
+        [
+            f"{day} 00:45:00",
+            f"{day} 05:21:00",
+            f"{day} 02:00:00",
+            f"{day} 05:21:00",
+            f"{day} 00:46:00",
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 2
+
+
+def test_card_949_evening_chain_as_of_root_success_uses_root_basis():
+    """Card #949 #2: on as_of when root is already success -> 0 with basis='root' and no stage query."""
+    world = World()
+    as_of = WINDOW[-1]
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {"day": as_of, "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("root_status", ["triggered", "running", None])
+def test_card_949_evening_chain_as_of_non_terminal_root_all_10_stages_success_is_zero(root_status):
+    """Card #949 #2/#4: on as_of with root='triggered'/'running'/missing and all 10 required stages
+    'success' (while pipeline & recommendation remain 'pending') -> 0, basis='same_evening_stages'."""
+    world = World()
+    as_of = WINDOW[-1]
+    if root_status is None:
+        world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{as_of}"])
+    else:
+        world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status=? WHERE ticket_id=?", [root_status, f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, include_next_morning_pending=True)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "stages": {stage: "success" for stage in EXPECTED_SAME_EVENING_STAGES},
+    }
+    assert tuple(collect.SAME_EVENING_REQUIRED_STAGES) == EXPECTED_SAME_EVENING_STAGES
+    assert "pipeline" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert "recommendation" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert len(collect.SAME_EVENING_REQUIRED_STAGES) == 10
+
+
+def test_card_949_evening_chain_as_of_root_error_is_always_one_without_checking_stages():
+    """Card #949 #2/#4: on as_of when root is 'error', ALWAYS return 1 even if all 10 stages are 'success',
+    and do NOT query ops_chain_stage_state_v1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {"day": as_of, "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+def test_card_949_evening_chain_as_of_any_stage_missing_is_one(stage):
+    """Card #949 #2/#4: missing ANY ONE of the 10 required stages on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, omit={stage})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["stages"][stage] == "missing"
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+@pytest.mark.parametrize("bad_status", ["running", "pending", "error", "skipped", "blocked"])
+def test_card_949_evening_chain_as_of_any_stage_non_success_is_one(stage, bad_status):
+    """Card #949 #2/#4: ANY ONE of the 10 required stages with non-success status on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, overrides={stage: bad_status})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["stages"][stage] == bad_status
+
+
+def test_card_949_evening_chain_as_of_stage_table_unreadable_fails_closed():
+    """Card #949 #2: if ops_chain_stage_state_v1 cannot be read on as_of, return 1 (fail closed)."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    world.run("ops", "DROP TABLE ops_chain_stage_state_v1")
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "stages": {stage: "unreadable" for stage in EXPECTED_SAME_EVENING_STAGES},
+    }
+
+
+def test_card_949_evening_chain_non_as_of_day_still_requires_root_success():
+    """Card #949 #2/#4: for any day != as_of, root='triggered' with all 10 stages 'success' is STILL 1."""
+    world = World()
+    earlier_day = WINDOW[-2]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{earlier_day}"])
+    _seed_same_evening_stages(world, earlier_day)
+    evidence, _, _ = _collect(world)
+    health_earlier = next(r["health"] for r in evidence["paper_days"] if r["date"] == earlier_day)
+    health_as_of = next(r["health"] for r in evidence["paper_days"] if r["date"] == WINDOW[-1])
+    assert health_earlier["evening_chain_incomplete"] == 1
+    assert health_as_of["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {"day": WINDOW[-1], "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
 def test_card_918_receipt_main_sha_must_be_in_main_history(tmp_path):
     """Card #918 #3: receipt.release.main_sha must be in main's commit history; an unrelated
     unmerged branch SHA or nonexistent SHA must be rejected by Collector and fail G1."""
@@ -1878,3 +2102,222 @@ def test_card_929_prior_manifest_corrupt_or_nondict_json_is_rejected(tmp_path, b
     assert ev["release_timeline"] == []
     assert ev["paper_days"] == []
     assert _gate(ev)["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+# ---- Card #949 (832-G2b): pending_buys_after_0845 MIN across all runs & as_of same-evening stages ----
+
+EXPECTED_SAME_EVENING_STAGES: tuple[str, ...] = (
+    "market-close-refresh",
+    "daily-snapshot",
+    "finlab-v4-backfill",
+    "update",
+    "indicator-queue",
+    "regime-compute",
+    "strategy-learning-mature-evidence",
+    "screener",
+    "allocator-ev-readiness",
+    "ml-predict",
+)
+
+
+def _seed_same_evening_stages(
+    world: World,
+    day: str,
+    *,
+    overrides: dict[str, str] | None = None,
+    omit: set[str] | None = None,
+    include_next_morning_pending: bool = True,
+) -> None:
+    """Populate ops_chain_stage_state_v1 with prod chain_ids (daily-snapshot in intraday_guard, others in daily_readiness)."""
+    overrides = overrides or {}
+    omit = omit or set()
+    for stage in EXPECTED_SAME_EVENING_STAGES:
+        if stage in omit:
+            continue
+        chain_id = "intraday_guard" if stage == "daily-snapshot" else "daily_readiness"
+        status = overrides.get(stage, "success")
+        world.run(
+            "ops",
+            "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+            [day, chain_id, stage, status],
+        )
+    if include_next_morning_pending:
+        for next_morning_stage in ("pipeline", "recommendation"):
+            world.run(
+                "ops",
+                "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+                [day, "daily_readiness", next_morning_stage, "pending"],
+            )
+
+
+def test_card_949_pending_buys_0729_superseded_rewritten_intraday_counts_zero():
+    """Card #949 #1/#4: symbol entering at 07:29 TW (prev day 23:29 UTC) in a superseded run and
+    rewritten repeatedly through 13:21 TW (05:21 UTC) in the latest ready run -> 0."""
+    world = World()
+    day = WINDOW[2]  # 2026-11-11
+    prev_cal_day = collect._day_minus(day, 1)
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (10,?,'superseded'),(11,?,'superseded'),(12,?,'ready')",
+        [day, day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(10,'2330',?),(11,'2330',?),(12,'2330',?),"
+        "(10,'2317',?),(12,'2317',?),"
+        "(10,'2454',?),(12,'2454',?)",
+        [
+            f"{prev_cal_day} 23:29:00",  # 07:29 TW
+            f"{day} 02:15:00",           # 10:15 TW rewrite
+            f"{day} 05:21:00",           # 13:21 TW latest ready run
+            f"{prev_cal_day} 23:29:05",  # 07:29:05 TW
+            f"{day} 05:21:00",           # 13:21 TW
+            f"{day} 00:45:00",           # exactly 08:45:00 TW -> on time
+            f"{day} 05:21:00",           # 13:21 TW
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 0
+
+
+def test_card_949_pending_buys_first_seen_after_0845_counts_once_per_symbol():
+    """Card #949 #1/#4: symbol first appearing at 10:00 TW (or 08:46 TW) across all runs -> 1 per symbol,
+    even if rewritten multiple times; exactly 08:45:00 TW -> 0."""
+    world = World()
+    day = WINDOW[2]
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (20,?,'superseded'),(21,?,'ready')",
+        [day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(20,'2330',?),(21,'2330',?),"  # 08:45:00 TW then 13:21 TW -> 0
+        "(20,'2317',?),(21,'2317',?),"  # first at 10:00:00 TW then 13:21 TW -> 1
+        "(21,'2454',?)",                # first at 08:46:00 TW -> 1
+        [
+            f"{day} 00:45:00",
+            f"{day} 05:21:00",
+            f"{day} 02:00:00",
+            f"{day} 05:21:00",
+            f"{day} 00:46:00",
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 2
+
+
+def test_card_949_evening_chain_as_of_root_success_uses_root_basis():
+    """Card #949 #2: on as_of when root is already success -> 0 with basis='root' and no stage query."""
+    world = World()
+    as_of = WINDOW[-1]
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {"day": as_of, "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("root_status", ["triggered", "running", None])
+def test_card_949_evening_chain_as_of_non_terminal_root_all_10_stages_success_is_zero(root_status):
+    """Card #949 #2/#4: on as_of with root='triggered'/'running'/missing and all 10 required stages
+    'success' (while pipeline & recommendation remain 'pending') -> 0, basis='same_evening_stages'."""
+    world = World()
+    as_of = WINDOW[-1]
+    if root_status is None:
+        world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{as_of}"])
+    else:
+        world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status=? WHERE ticket_id=?", [root_status, f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, include_next_morning_pending=True)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "stages": {stage: "success" for stage in EXPECTED_SAME_EVENING_STAGES},
+    }
+    assert tuple(collect.SAME_EVENING_REQUIRED_STAGES) == EXPECTED_SAME_EVENING_STAGES
+    assert "pipeline" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert "recommendation" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert len(collect.SAME_EVENING_REQUIRED_STAGES) == 10
+
+
+def test_card_949_evening_chain_as_of_root_error_is_always_one_without_checking_stages():
+    """Card #949 #2/#4: on as_of when root is 'error', ALWAYS return 1 even if all 10 stages are 'success',
+    and do NOT query ops_chain_stage_state_v1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='error' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {"day": as_of, "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+def test_card_949_evening_chain_as_of_any_stage_missing_is_one(stage):
+    """Card #949 #2/#4: missing ANY ONE of the 10 required stages on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, omit={stage})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["stages"][stage] == "missing"
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+@pytest.mark.parametrize("bad_status", ["running", "pending", "error", "skipped", "blocked"])
+def test_card_949_evening_chain_as_of_any_stage_non_success_is_one(stage, bad_status):
+    """Card #949 #2/#4: ANY ONE of the 10 required stages with non-success status on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, overrides={stage: bad_status})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["stages"][stage] == bad_status
+
+
+def test_card_949_evening_chain_as_of_stage_table_unreadable_fails_closed():
+    """Card #949 #2: if ops_chain_stage_state_v1 cannot be read on as_of, return 1 (fail closed)."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    world.run("ops", "DROP TABLE ops_chain_stage_state_v1")
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "stages": {stage: "unreadable" for stage in EXPECTED_SAME_EVENING_STAGES},
+    }
+
+
+def test_card_949_evening_chain_non_as_of_day_still_requires_root_success():
+    """Card #949 #2/#4: for any day != as_of, root='triggered' with all 10 stages 'success' is STILL 1."""
+    world = World()
+    earlier_day = WINDOW[-2]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{earlier_day}"])
+    _seed_same_evening_stages(world, earlier_day)
+    evidence, _, _ = _collect(world)
+    health_earlier = next(r["health"] for r in evidence["paper_days"] if r["date"] == earlier_day)
+    health_as_of = next(r["health"] for r in evidence["paper_days"] if r["date"] == WINDOW[-1])
+    assert health_earlier["evening_chain_incomplete"] == 1
+    assert health_as_of["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {"day": WINDOW[-1], "basis": "root", "stages": None}
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)

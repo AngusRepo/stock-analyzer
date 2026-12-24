@@ -64,6 +64,44 @@ ACCOUNT_OBSERVATION_LATEST_SQL = (
     "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
     "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1"
 )
+# Card #949 (832-G2b): earliest created_at per symbol across ALL runs (including superseded)
+# on trade_date, using only idx_pending_buy_runs_trade_date and idx_pending_buy_items_run (0 SCAN).
+PENDING_BUYS_AFTER_0845_SQL = (
+    "SELECT i.symbol, MIN(i.created_at) AS first_created_at "
+    "FROM pending_buy_runs r "
+    "JOIN pending_buy_items i ON i.run_id=r.id "
+    "WHERE r.trade_date=? "
+    "GROUP BY i.symbol "
+    "HAVING MIN(i.created_at)>?"
+)
+EVENING_CHAIN_ROOT_SQL = (
+    "SELECT status FROM scheduler_execution_tickets_v1 "
+    "WHERE scheduler_job_id='evening-chain' "
+    "AND business_date=? AND ticket_kind='physical_root' "
+    "ORDER BY updated_at DESC, ticket_id DESC LIMIT 1"
+)
+# Card #949 (832-G2b): same-evening required stages for as_of when root is neither success nor error.
+# Excludes pipeline and recommendation (those finish ~07:30 the next trading day).
+# daily-snapshot lives in intraday_guard; the other 9 live in daily_readiness.
+SAME_EVENING_CHAIN_IDS: tuple[str, ...] = ("daily_readiness", "intraday_guard")
+SAME_EVENING_REQUIRED_STAGES: tuple[str, ...] = (
+    "market-close-refresh",
+    "daily-snapshot",
+    "finlab-v4-backfill",
+    "update",
+    "indicator-queue",
+    "regime-compute",
+    "strategy-learning-mature-evidence",
+    "screener",
+    "allocator-ev-readiness",
+    "ml-predict",
+)
+SAME_EVENING_STAGES_SQL = (
+    "SELECT stage_id, status FROM ops_chain_stage_state_v1 "
+    "WHERE business_date=? "
+    f"AND chain_id IN ({','.join('?' for _ in SAME_EVENING_CHAIN_IDS)}) "
+    f"AND stage_id IN ({','.join('?' for _ in SAME_EVENING_REQUIRED_STAGES)})"
+)
 
 
 def _default_read_manifest(commit: str, *, repo: Path | None = None) -> Mapping[str, Any]:
@@ -319,6 +357,7 @@ class Collector:
         self._timeline_checked = False
         self._verified_timeline: list[dict[str, Any]] | None = None
         self._timeline_error: str | None = None
+        self._evening_chain_basis: dict[str, Any] | None = None
 
     def q(self, domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
         return self._query(domain, sql, params)
@@ -456,11 +495,10 @@ class Collector:
                 "l3_identity": l3_sha, "allocator_identity": policy_identity}
 
     def pending_buys_after_0845(self, day: str) -> int:
+        """Count symbols whose earliest created_at across ALL runs (including superseded) on day is > 08:45 TW."""
         cutoff = datetime.fromisoformat(f"{day}T08:45:00").replace(tzinfo=TW).astimezone(timezone.utc)
-        rows = self.q("paper", "SELECT COUNT(*) AS n FROM pending_buy_items i JOIN pending_buy_runs r ON r.id=i.run_id "
-                               "WHERE r.trade_date=? AND r.status!='superseded' AND i.created_at>?",
-                      [day, cutoff.strftime("%Y-%m-%d %H:%M:%S")])
-        return int(rows[0]["n"])
+        rows = self.q("paper", PENDING_BUYS_AFTER_0845_SQL, [day, cutoff.strftime("%Y-%m-%d %H:%M:%S")])
+        return len(rows)
 
     def nav_quote_date_mismatch(self, day: str) -> int:
         """Marks not dated the valuation session, unfinished valuations, or no verified valuation."""
@@ -501,14 +539,64 @@ class Collector:
         tickets = self.q("ops", f"{TICKET_SCOPE_VIOLATIONS_SQL_PREFIX}{like})", params)
         return int(stages[0]["n"]) + int(tickets[0]["n"])
 
-    def evening_chain_incomplete(self, day: str) -> int:
-        """The latest evening-chain root ticket is success only after closeEveningChainRootIfComplete."""
-        rows = self.q("ops", "SELECT status FROM scheduler_execution_tickets_v1 WHERE scheduler_job_id='evening-chain' "
-                             "AND business_date=? AND ticket_kind='physical_root' "
-                             "ORDER BY updated_at DESC, ticket_id DESC LIMIT 1", [day])
-        return 0 if rows and rows[0]["status"] == "success" else 1
+    def _same_evening_stages_status(self, day: str) -> tuple[int, dict[str, str]]:
+        """Check all 10 SAME_EVENING_REQUIRED_STAGES in ops_chain_stage_state_v1; fail closed on missing/error/read failure."""
+        try:
+            rows = self.q(
+                "ops",
+                SAME_EVENING_STAGES_SQL,
+                [day, *SAME_EVENING_CHAIN_IDS, *SAME_EVENING_REQUIRED_STAGES],
+            )
+        except Exception:  # noqa: BLE001
+            return 1, {stage: "unreadable" for stage in SAME_EVENING_REQUIRED_STAGES}
+        observed: dict[str, list[str]] = {}
+        for row in rows:
+            stage_id = row.get("stage_id")
+            if isinstance(stage_id, str):
+                status = row.get("status")
+                observed.setdefault(stage_id, []).append(str(status) if status is not None else "missing")
+        stages: dict[str, str] = {}
+        incomplete = 0
+        for stage in SAME_EVENING_REQUIRED_STAGES:
+            statuses = observed.get(stage)
+            if not statuses:
+                stages[stage] = "missing"
+                incomplete = 1
+            elif all(s == "success" for s in statuses):
+                stages[stage] = "success"
+            else:
+                stages[stage] = next(s for s in statuses if s != "success")
+                incomplete = 1
+        return incomplete, stages
 
-    def paper_days(self, window: list[str], previous: Mapping[str, str]) -> list[dict[str, Any]]:
+    def evening_chain_incomplete(self, day: str, *, as_of: str | None = None) -> int:
+        """Check evening-chain completion for day.
+
+        Non-as_of days require the latest evening-chain physical_root ticket to be 'success'.
+        On as_of: root='error' is always 1 (stages are not consulted); root='success' is 0;
+        otherwise all 10 SAME_EVENING_REQUIRED_STAGES in ops_chain_stage_state_v1 must be 'success'.
+        """
+        rows = self.q("ops", EVENING_CHAIN_ROOT_SQL, [day])
+        root_status = rows[0]["status"] if rows else None
+        if day != as_of:
+            return 0 if root_status == "success" else 1
+        if root_status == "error":
+            self._evening_chain_basis = {"day": day, "basis": "root", "stages": None}
+            return 1
+        if root_status == "success":
+            self._evening_chain_basis = {"day": day, "basis": "root", "stages": None}
+            return 0
+        incomplete, stages = self._same_evening_stages_status(day)
+        self._evening_chain_basis = {"day": day, "basis": "same_evening_stages", "stages": stages}
+        return incomplete
+
+    def paper_days(
+        self,
+        window: list[str],
+        previous: Mapping[str, str],
+        *,
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
         out = []
         for day in window:
             identity = self.identity(day, previous[day])
@@ -518,7 +606,7 @@ class Collector:
                 "pending_buys_after_0845": self.pending_buys_after_0845(day),
                 "nav_quote_date_mismatch": self.nav_quote_date_mismatch(day),
                 "paper_execution_scope_violation": self.scope_violations(day),
-                "evening_chain_incomplete": self.evening_chain_incomplete(day)}})
+                "evening_chain_incomplete": self.evening_chain_incomplete(day, as_of=as_of)}})
         if out:
             self.gaps.extend(f"health_undefined:{field}" for field in UNDEFINED_HEALTH)
         return out
@@ -663,6 +751,7 @@ class Collector:
         return verified
 
     def collect(self, calendar_start: str | None = None) -> dict[str, Any]:
+        self._evening_chain_basis = None
         start_day = self._resolve_calendar_start(calendar_start)
         as_of, ad_hoc, days, _ = self.calendar(start_day)
         window = [d for d in days if start_day <= d <= as_of]
@@ -679,7 +768,7 @@ class Collector:
         evidence["d12_replay_receipts"] = self._validate_receipts()
         verified_timeline, _ = self._validate_timeline()
         evidence["release_timeline"] = verified_timeline if verified_timeline is not None else []
-        evidence["paper_days"] = self.paper_days(window, previous)
+        evidence["paper_days"] = self.paper_days(window, previous, as_of=as_of)
         evidence["net_excess_days"] = self.net_excess_days(window, previous)
         if isinstance(self.signal, Mapping) and {"oos_days", "oof"} <= set(self.signal):
             evidence["signal"] = {"oos_days": self.signal["oos_days"], "oof": self.signal["oof"]}
@@ -697,6 +786,7 @@ class Collector:
             "signal_sha256": gate.sha256_of(self.signal) if self.signal is not None else None,
             "manual_fields": [f for f in MANUAL_FIELDS if f in self.manual]
             + ["release_timeline (grant/owner/authorization, verified against manifest_commit)"],
+            "evening_chain_basis": self._evening_chain_basis,
             "gaps": self.gaps,
         }
         return evidence

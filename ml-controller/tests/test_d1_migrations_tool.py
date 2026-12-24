@@ -378,3 +378,102 @@ def test_ops_0035_market_sessions_retain_probe_and_idempotency(monkeypatch, caps
         }
     finally:
         conn.close()
+
+
+def test_card_756_pr_c_debate_drop_migrations_parse_classify_and_guard(monkeypatch, capsys):
+    # Card #756 (PR-C): pure DROP migrations for paper.debate_memory, research.debate_ab_log,
+    # and legacy stockvision-db (triggers + indexes + tables).
+    paper_drop = '0018_drop_debate_memory.sql'
+    research_drop = '0007_drop_debate_ab_log.sql'
+    legacy_drop = '0123_drop_legacy_debate_tables.sql'
+
+    paper_path = WORKER / DATABASES['paper'][1] / paper_drop
+    research_path = WORKER / DATABASES['research'][1] / research_drop
+    legacy_path = WORKER / DATABASES['legacy'][1] / legacy_drop
+
+    # 1. parse(): every trigger/index/table has present=False.
+    m_paper = parse(paper_path)
+    assert sorted(m_paper.effects) == sorted([
+        ('index', 'idx_debate_memory_sym_date', False),
+        ('index', 'idx_debate_memory_date', False),
+        ('table', 'debate_memory', False),
+    ])
+    m_research = parse(research_path)
+    assert sorted(m_research.effects) == sorted([
+        ('index', 'idx_debate_ab_date', False),
+        ('index', 'idx_debate_ab_model', False),
+        ('index', 'idx_debate_ab_symbol', False),
+        ('table', 'debate_ab_log', False),
+    ])
+    m_legacy = parse(legacy_path)
+    assert sorted(m_legacy.effects) == sorted([
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_insert', False),
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_update', False),
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_delete', False),
+        ('index', 'idx_debate_ab_date', False),
+        ('index', 'idx_debate_ab_model', False),
+        ('index', 'idx_debate_ab_symbol', False),
+        ('table', 'debate_ab_log', False),
+        ('index', 'idx_debate_memory_sym_date', False),
+        ('index', 'idx_debate_memory_date', False),
+        ('table', 'debate_memory', False),
+    ])
+
+    # 2. Forbidden objects & syntax guard (S3/S4/S5 + pure DROP + no LIKE/GLOB).
+    for path in (paper_path, research_path, legacy_path):
+        raw = path.read_text(encoding='utf-8')
+        low = raw.lower()
+        assert 'drop column' not in low, path.name
+        assert 'create ' not in low, path.name
+        assert 'workers_ai_debate_' not in low, path.name
+        assert 'decision_logs' not in low, path.name
+        assert 'pending_buy_items' not in low, path.name
+        assert 'pending_buy_runs' not in low, path.name
+        assert ' like ' not in low and ' glob ' not in low, path.name
+
+    # 3. End-to-end SQLite replay + unrecorded 0002 regression check (never partial!).
+    for db, drop_name, dropped_tables, dropped_indexes in [
+        ('paper', paper_drop, ('debate_memory',), ('idx_debate_memory_sym_date', 'idx_debate_memory_date')),
+        ('research', research_drop, ('debate_ab_log',), ('idx_debate_ab_date', 'idx_debate_ab_model', 'idx_debate_ab_symbol')),
+    ]:
+        conn = _pre_fix_d1(monkeypatch, db, drop_name)
+        try:
+            before = {r['name']: r for r in tool.status(db)}
+            assert before[drop_name]['status'] == 'pending'
+
+            tool.apply(db, execute=True)
+            assert f'apply {db} {drop_name}' in capsys.readouterr().out
+            after = {r['name']: r for r in tool.status(db)}
+            assert after[drop_name]['status'] == 'recorded'
+
+            # Dropped tables and indexes are gone from sqlite_master.
+            rem = conn.execute(
+                "SELECT type, name FROM sqlite_master WHERE name IN (%s)" % ','.join('?' * (len(dropped_tables) + len(dropped_indexes))),
+                (*dropped_tables, *dropped_indexes),
+            ).fetchall()
+            assert rem == []
+
+            # Unrecorded drop migration classifies applied_unrecorded, AND unrecorded
+            # 0002_runtime_owned_tables.sql MUST NOT classify as partial (explicit DROP INDEX owns them).
+            conn.execute('DELETE FROM d1_migrations WHERE name IN (?, ?)', (drop_name, '0002_runtime_owned_tables.sql'))
+            unrec = {r['name']: r for r in tool.status(db)}
+            assert unrec[drop_name]['status'] == 'applied_unrecorded'
+            assert unrec['0002_runtime_owned_tables.sql']['status'] != 'partial', unrec['0002_runtime_owned_tables.sql']
+        finally:
+            conn.close()
+
+    # 4. Legacy classify: present -> pending, absent -> applied_unrecorded.
+    legacy_present = {
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_insert'): 'CREATE TRIGGER trg_dd_epoch_research_debate_ab_log_insert ...',
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_update'): 'CREATE TRIGGER trg_dd_epoch_research_debate_ab_log_update ...',
+        ('trigger', 'trg_dd_epoch_research_debate_ab_log_delete'): 'CREATE TRIGGER trg_dd_epoch_research_debate_ab_log_delete ...',
+        ('index', 'idx_debate_ab_date'): 'CREATE INDEX idx_debate_ab_date ON debate_ab_log(date DESC)',
+        ('index', 'idx_debate_ab_model'): 'CREATE INDEX idx_debate_ab_model ON debate_ab_log(model_assigned, date DESC)',
+        ('index', 'idx_debate_ab_symbol'): 'CREATE INDEX idx_debate_ab_symbol ON debate_ab_log(symbol, date DESC)',
+        ('table', 'debate_ab_log'): 'CREATE TABLE debate_ab_log (id INTEGER PRIMARY KEY)',
+        ('index', 'idx_debate_memory_sym_date'): 'CREATE INDEX idx_debate_memory_sym_date ON debate_memory(symbol, debate_date DESC)',
+        ('index', 'idx_debate_memory_date'): 'CREATE INDEX idx_debate_memory_date ON debate_memory(debate_date)',
+        ('table', 'debate_memory'): 'CREATE TABLE debate_memory (id INTEGER PRIMARY KEY)',
+    }
+    assert classify([m_legacy], set(), legacy_present)[0]['status'] == 'pending'
+    assert classify([m_legacy], set(), {})[0]['status'] == 'applied_unrecorded'

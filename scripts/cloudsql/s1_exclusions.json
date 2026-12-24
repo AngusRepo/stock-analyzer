@@ -8,6 +8,18 @@
       "table": "stock_analysis_reports",
       "reason": "Excluded from S1 Cloud SQL migration per Card #646 (report artifact retired/moved out of core D1)",
       "ref": "board#646"
+    },
+    {
+      "domain": "paper",
+      "table": "debate_memory",
+      "reason": "Retired LLM debate table dropped in Card #756 PR-C; excluded from Cloud SQL PG migration and 12/19 prod schema diff",
+      "ref": "board#756"
+    },
+    {
+      "domain": "research",
+      "table": "debate_ab_log",
+      "reason": "Retired LLM debate A/B log table dropped in Card #756 PR-C; excluded from Cloud SQL PG migration and 12/19 prod schema diff",
+      "ref": "board#756"
     }
   ],
   "excluded_indexes": [
@@ -17,6 +29,41 @@
       "index": "idx_strategy_decision_log_ref_v2_pending",
       "reason": "ref_v2_move drain index is not migrated to Cloud SQL; replaced by monthly partitioning (B5 / A10)",
       "ref": "migration-guardrails.md#A10"
+    },
+    {
+      "domain": "paper",
+      "table": "debate_memory",
+      "index": "idx_debate_memory_sym_date",
+      "reason": "Index on retired paper.debate_memory dropped in Card #756 PR-C",
+      "ref": "board#756"
+    },
+    {
+      "domain": "paper",
+      "table": "debate_memory",
+      "index": "idx_debate_memory_date",
+      "reason": "Index on retired paper.debate_memory dropped in Card #756 PR-C",
+      "ref": "board#756"
+    },
+    {
+      "domain": "research",
+      "table": "debate_ab_log",
+      "index": "idx_debate_ab_date",
+      "reason": "Index on retired research.debate_ab_log dropped in Card #756 PR-C",
+      "ref": "board#756"
+    },
+    {
+      "domain": "research",
+      "table": "debate_ab_log",
+      "index": "idx_debate_ab_model",
+      "reason": "Index on retired research.debate_ab_log dropped in Card #756 PR-C",
+      "ref": "board#756"
+    },
+    {
+      "domain": "research",
+      "table": "debate_ab_log",
+      "index": "idx_debate_ab_symbol",
+      "reason": "Index on retired research.debate_ab_log dropped in Card #756 PR-C",
+      "ref": "board#756"
     }
   ],
   "allowed_system_tables": [

@@ -443,22 +443,6 @@ CREATE TABLE IF NOT EXISTS pbo_results (
   UNIQUE(run_date, source)
 );
 
-CREATE TABLE IF NOT EXISTS debate_ab_log (
-  id                INTEGER PRIMARY KEY AUTOINCREMENT,
-  ts                TEXT NOT NULL,
-  date              TEXT NOT NULL,
-  symbol            TEXT NOT NULL,
-  model_assigned    TEXT NOT NULL,
-  model_actual      TEXT,
-  verdict           TEXT,
-  conviction_score  REAL,
-  summary_len       INTEGER,
-  debate_rounds     INTEGER,
-  tokens_in         INTEGER,
-  tokens_out        INTEGER,
-  meta              TEXT
-);
-
 CREATE TABLE IF NOT EXISTS strategy_mining_runs (
   run_id TEXT PRIMARY KEY,
   run_date TEXT,
@@ -571,12 +555,6 @@ CREATE TABLE IF NOT EXISTS active_strategy_backtest_results (
   evidence_json TEXT,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
-CREATE INDEX IF NOT EXISTS idx_debate_ab_date   ON debate_ab_log(date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_debate_ab_model  ON debate_ab_log(model_assigned, date DESC);
-
-CREATE INDEX IF NOT EXISTS idx_debate_ab_symbol ON debate_ab_log(symbol, date DESC);
 
 CREATE INDEX IF NOT EXISTS idx_strategy_mining_runs_date ON strategy_mining_runs(run_date, cadence, status);
 

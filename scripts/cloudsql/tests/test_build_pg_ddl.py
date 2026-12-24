@@ -485,6 +485,66 @@ class TestBuildPgDdl(unittest.TestCase):
         )
         self.assertEqual(pg_mig_norm, expected_stmt)
 
+    def test_card_756_paper_and_research_pg_ddl_omit_debate_tables_and_paired_pg_drops_exist(self) -> None:
+        """Card #756 (PR-C): PG DDL for paper/research omits debate_memory/debate_ab_log & paired PG DROP SQL exists."""
+        import sqlite3
+
+        repo_root = Path(__file__).resolve().parents[3]
+        excl = bpd.load_exclusions(repo_root / "scripts/cloudsql/s1_exclusions.json")
+
+        specs = [
+            (
+                "paper",
+                "debate_memory",
+                ["idx_debate_memory_sym_date", "idx_debate_memory_date"],
+                "scripts/cloudsql/pg_migrations/paper/0018_drop_debate_memory.sql",
+            ),
+            (
+                "research",
+                "debate_ab_log",
+                ["idx_debate_ab_date", "idx_debate_ab_model", "idx_debate_ab_symbol"],
+                "scripts/cloudsql/pg_migrations/research/0007_drop_debate_ab_log.sql",
+            ),
+        ]
+        for dom, tbl, idxs, pg_mig_rel in specs:
+            schema_sql = repo_root / f"worker/domain-schemas/{dom}.sql"
+            self.assertTrue(schema_sql.is_file(), f"missing {schema_sql}")
+            con = sqlite3.connect(":memory:")
+            try:
+                con.executescript(schema_sql.read_text(encoding="utf-8"))
+                logical = sl._extract_logical_from_conn(
+                    con, domain=dom, source="repo@working-tree", captured_at="2026-12-25T00:00:00Z"
+                )
+            finally:
+                con.close()
+
+            bundle = bpd.build_domain_ddl_bundle(logical, exclusions=excl)
+            for fname in ("10_tables.sql", "20_indexes.sql", "30_foreign_keys.sql", "50_identity_setval.sql"):
+                self.assertNotIn(f'"{tbl}"', bundle[fname], f"{dom}/{fname} must not emit {tbl}")
+            for idx in idxs:
+                self.assertNotIn(f'"{idx}"', bundle["20_indexes.sql"], f"{dom}/20_indexes.sql must not emit {idx}")
+
+            # Even if compiled against an older pre-DROP logical JSON (e.g. 12/19 snapshot),
+            # s1_exclusions.json must still omit the retired debate table & its indexes from PG DDL.
+            if (LOGICAL_DIR / f"{dom}.json").is_file():
+                old_logical = json.loads((LOGICAL_DIR / f"{dom}.json").read_text(encoding="utf-8"))
+                old_bundle = bpd.build_domain_ddl_bundle(old_logical, exclusions=excl)
+                self.assertNotIn(f'"{tbl}"', old_bundle["10_tables.sql"])
+                self.assertNotIn(f'"{tbl}"', old_bundle["50_identity_setval.sql"])
+                for idx in idxs:
+                    self.assertNotIn(f'"{idx}"', old_bundle["20_indexes.sql"])
+
+            # Paired PG 16 DROP migration exists, drops every index + table with IF EXISTS, and obeys S3/S4/S5.
+            pg_mig = repo_root / pg_mig_rel
+            self.assertTrue(pg_mig.is_file(), f"missing paired PG DROP migration {pg_mig}")
+            sql_text = pg_mig.read_text(encoding="utf-8")
+            for idx in idxs:
+                self.assertIn(f'DROP INDEX IF EXISTS "{dom}"."{idx}";', sql_text)
+            self.assertIn(f'DROP TABLE IF EXISTS "{dom}"."{tbl}";', sql_text)
+            low = sql_text.lower()
+            for forbidden in ("drop column", "workers_ai_debate_", "decision_logs", "pending_buy_items", "pending_buy_runs"):
+                self.assertNotIn(forbidden, low, f"{pg_mig_rel} must not mention {forbidden}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -179,16 +179,66 @@ class TestSchemaLogical(unittest.TestCase):
             any(e["domain"] == "core" and e["table"] == "stock_analysis_reports" for e in excl["excluded_tables"])
         )
         self.assertTrue(
+            any(e["domain"] == "paper" and e["table"] == "debate_memory" for e in excl["excluded_tables"])
+        )
+        self.assertTrue(
+            any(e["domain"] == "research" and e["table"] == "debate_ab_log" for e in excl["excluded_tables"])
+        )
+        self.assertTrue(
             any(
                 e["domain"] == "learning" and e["index"] == "idx_strategy_decision_log_ref_v2_pending"
                 for e in excl["excluded_indexes"]
             )
         )
+        for dom, idx in (
+            ("paper", "idx_debate_memory_sym_date"),
+            ("paper", "idx_debate_memory_date"),
+            ("research", "idx_debate_ab_date"),
+            ("research", "idx_debate_ab_model"),
+            ("research", "idx_debate_ab_symbol"),
+        ):
+            self.assertTrue(
+                any(e["domain"] == dom and e["index"] == idx for e in excl["excluded_indexes"]),
+                f"missing excluded index {dom}.{idx}",
+            )
         self.assertIn("d1_migrations", excl["allowed_system_tables"])
         self.assertIn("_cf_", excl["allowed_system_table_prefixes"])
         self.assertIn("sqlite_autoindex_", excl["allowed_system_index_prefixes"])
         self.assertIn("legacy_rowid", excl["pg_expected_additions"])
         self.assertIn("nan_check", excl["pg_expected_additions"])
+
+    def test_card_756_retired_debate_tables_excluded_in_prod_vs_repo_diff(self) -> None:
+        """Card #756 + #944: pre-DROP prod snapshots with debate_memory/debate_ab_log classify excluded_by_policy."""
+        excl = sl.load_exclusions()
+        for dom, tbl, idxs in (
+            ("paper", "debate_memory", ["idx_debate_memory_sym_date", "idx_debate_memory_date"]),
+            ("research", "debate_ab_log", ["idx_debate_ab_date", "idx_debate_ab_model", "idx_debate_ab_symbol"]),
+        ):
+            prod_logical = {
+                "schema_version": sl.LOGICAL_SCHEMA_VERSION,
+                "domain": dom,
+                "source": "prod@unit",
+                "tables": [{"name": tbl, "columns": [], "uniques": [], "checks": [], "fks": []}],
+                "indexes": [{"name": idx, "table": tbl, "unique": False, "cols": ["id"], "where": None} for idx in idxs],
+                "triggers": [],
+                "views": [],
+                "capture_meta": {"types_captured": ["table", "index", "trigger", "view"]},
+            }
+            repo_logical = {
+                "schema_version": sl.LOGICAL_SCHEMA_VERSION,
+                "domain": dom,
+                "source": "repo@unit",
+                "tables": [],
+                "indexes": [],
+                "triggers": [],
+                "views": [],
+            }
+            diff = sl.diff_logical_schemas(prod_logical, repo_logical, exclusions=excl)
+            po = {(o["type"], o["name"]): o["classification"] for o in diff["prod_only_objects"]}
+            self.assertEqual(po[("table", tbl)], "excluded_by_policy")
+            for idx in idxs:
+                self.assertEqual(po[("index", idx)], "excluded_by_policy")
+            self.assertEqual(diff["counts"]["prod_only_needs_sa_decision"], 0)
 
     def test_f2_v2_fields_and_f3_prod_rowid_order_and_diff(self) -> None:
         """Verify ALL 5 F2 fields + F3 rowid trigger creation_order extraction & --diff detection."""

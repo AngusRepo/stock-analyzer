@@ -86,13 +86,26 @@ READ_RETRY_MAX = 2
 READ_RETRY_INTERVAL_S = 30.0
 GCS_READ_TIMEOUT_S = 60.0
 HTTP_READ_TIMEOUT_S = 60.0
+READINESS_TIMEOUT_S = 600.0
 HTTP_WRITE_TIMEOUT_S = 120.0
 
 MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024
 CD_WORKFLOWS = ("deploy-controller.yml", "deploy-cloudflare.yml")
 ACTIVE_CD_STATUSES = frozenset({"in_progress", "waiting", "queued", "requested", "pending"})
 
-REQUIRED_IMPORTS = ("polars", "pytest", "torch", "neuralforecast")
+REQUIRED_IMPORTS = (
+    "polars",
+    "pytest",
+    "torch",
+    "neuralforecast",
+    "httpx",
+    "modal",
+    "google.cloud.storage",
+    "google.api_core.exceptions",
+)
+LANE_INVENTORY_PATH_MARKERS: dict[str, tuple[str, ...]] = {
+    "institutional_amount_summary": ("/raw/institutional_amount_summary_full_vintage/",),
+}
 AUX_DAILY_FIELD_SPECS = (
     ("margin", ("margin_balance", "margin")),
     ("short", ("short_balance", "short")),
@@ -127,6 +140,7 @@ SECRET_ENV_NAMES = (
     "GITHUB_TOKEN",
 )
 PROJECT_ENV_NAMES = ("GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT")
+SA_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*gserviceaccount\.com\b", re.IGNORECASE)
 DEFAULT_DEPLOY_FREEZE_NOTICE = "controller／Modal deploy 凍結開始，到 bundle 封存讀回為止"
 
 
@@ -207,7 +221,7 @@ def _redaction_rules(env: dict[str, str] | None = None, bucket_name: str = "") -
 
 
 def sanitize_text(text: str, *, env: dict[str, str] | None = None, bucket_name: str = "") -> str:
-    out = str(text)
+    out = SA_EMAIL_RE.sub("<service-account>", str(text))
     for needle, replacement in _redaction_rules(env=env, bucket_name=bucket_name):
         if needle:
             out = out.replace(needle, replacement)
@@ -239,7 +253,28 @@ def _write_json(path: Path, payload: Any, *, env: dict[str, str] | None = None, 
     return _sha256_bytes(raw)
 
 
-def _is_retryable_read_exception(exc: Exception) -> bool:
+def _is_timeout_exception(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    try:
+        import httpx
+        if isinstance(exc, httpx.TimeoutException):
+            return True
+    except Exception:
+        pass
+    return type(exc).__name__ in {
+        "TimeoutError",
+        "ReadTimeout",
+        "WriteTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "TimeoutException",
+    }
+
+
+def _is_retryable_read_exception(exc: Exception, *, retry_on_timeout: bool = True) -> bool:
+    if not retry_on_timeout and _is_timeout_exception(exc):
+        return False
     if isinstance(exc, (TransientReadError, TimeoutError, ConnectionError, OSError)):
         return True
     try:
@@ -264,6 +299,7 @@ def read_with_retry(
     max_retries: int = READ_RETRY_MAX,
     retry_interval_s: float = READ_RETRY_INTERVAL_S,
     sleep: Callable[[float], None] = time.sleep,
+    retry_on_timeout: bool = True,
 ) -> Any:
     """Retry read-only operations on transport errors or HTTP 5xx only (max 2 retries, 30s)."""
     last_exc: Exception | None = None
@@ -277,7 +313,7 @@ def read_with_retry(
             return result
         except Exception as exc:
             last_exc = exc
-            if not _is_retryable_read_exception(exc) or attempt >= max_retries:
+            if not _is_retryable_read_exception(exc, retry_on_timeout=retry_on_timeout) or attempt >= max_retries:
                 raise
             sleep(retry_interval_s)
     assert last_exc is not None
@@ -471,6 +507,18 @@ def _default_run_subprocess(argv: list[str], cwd: Path, env: dict[str, str]) -> 
     return proc.returncode, proc.stdout, proc.stderr
 
 
+def _default_inspect_capture_inventory(bucket_name: str, sequence_gcs_prefix: str, run_date: str) -> dict[str, Any]:
+    from services.capture_inventory import inspect_capture_inventory
+    bucket = _default_gcs_bucket(bucket_name)
+    return inspect_capture_inventory(
+        bucket,
+        sequence_gcs_prefix=sequence_gcs_prefix,
+        run_date=run_date,
+        per_field_auxiliary=True,
+        require_aligned_history=True,
+    )
+
+
 @dataclass
 class ChainDeps:
     env: dict[str, str] = field(default_factory=lambda: dict(os.environ))
@@ -492,6 +540,7 @@ class ChainDeps:
     modal_spawn_capture: Callable[[dict[str, Any]], str] = _default_modal_spawn_capture
     modal_wait_call: Callable[[str, float], dict[str, Any]] = _default_modal_wait_call
     run_subprocess: Callable[[list[str], Path, dict[str, str]], tuple[int, str, str]] = _default_run_subprocess
+    inspect_capture_inventory: Callable[[str, str, str], dict[str, Any]] = _default_inspect_capture_inventory
     required_price_sessions: Callable[[], int] = _default_required_price_sessions
     python_executable: str = sys.executable
     retry_interval_s: float = READ_RETRY_INTERVAL_S
@@ -597,6 +646,118 @@ def _parquet_min_date(raw_bytes: bytes) -> str:
     return str(min_val)[:10]
 
 
+def _inspect_institutional_amount_summary_net_parquet(
+    raw_bytes: bytes,
+) -> tuple[str | None, str | None, int, list[str]]:
+    """Inspect 7th-lane net_amount.parquet using capture_inventory's official-column contract."""
+    import polars as pl
+    from services.capture_inventory import (
+        OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS,
+        first_market_amount_covered_date,
+    )
+
+    first_date, actual_cols = first_market_amount_covered_date(raw_bytes)
+    if actual_cols != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+        return None, None, 0, actual_cols
+    frame = pl.read_parquet(io.BytesIO(raw_bytes))
+    listed = pl.col(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS[0]).cast(pl.Float64, strict=False)
+    otc = pl.col(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS[1]).cast(pl.Float64, strict=False)
+    days = (
+        frame.select(
+            pl.col("date").cast(pl.String).str.slice(0, 10).alias("date"),
+            (listed.is_finite() & otc.is_finite()).fill_null(False).alias("ok"),
+        )
+        .filter(pl.col("ok"))["date"]
+        .unique()
+    )
+    if len(days) == 0:
+        return None, None, 0, actual_cols
+    return first_date, str(days.max()), int(len(days)), actual_cols
+
+
+def _parse_registered_lanes(raw: Any, *, field_label: str) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        items = [part.strip() for part in stripped.split(",")]
+    elif isinstance(raw, (list, tuple)):
+        if len(raw) == 0:
+            return None
+        if any(not isinstance(item, str) for item in raw):
+            raise ValueError(f"rehearsal_registered_lanes_invalid:{field_label}")
+        items = [item.strip() for item in raw]
+    else:
+        raise ValueError(f"rehearsal_registered_lanes_invalid:{field_label}")
+    if any(not item for item in items) or len(set(items)) != len(items):
+        raise ValueError(f"rehearsal_registered_lanes_malformed:{field_label}")
+    unknown = sorted(set(items) - set(CAPTURE_LANES))
+    if unknown:
+        raise ValueError(f"rehearsal_registered_lanes_unknown:{field_label}:" + ",".join(unknown))
+    return tuple(items)
+
+
+def _resolve_rehearsal_required_lanes(
+    claim_doc: dict[str, Any],
+    manifest: dict[str, Any],
+) -> tuple[tuple[str, ...], str]:
+    """Resolve rehearsal required lanes from claim and/or manifest registration (never from produced datasets)."""
+    try:
+        claim_lanes = _parse_registered_lanes(claim_doc.get("lanes"), field_label="claim.lanes")
+        claim_req = _parse_registered_lanes(claim_doc.get("requested_lanes"), field_label="claim.requested_lanes")
+        manifest_req = _parse_registered_lanes(manifest.get("requested_lanes"), field_label="manifest.requested_lanes")
+        manifest_lanes = _parse_registered_lanes(manifest.get("lanes"), field_label="manifest.lanes")
+    except ValueError as exc:
+        raise StepStopped("S2", str(exc)) from exc
+
+    if claim_lanes is not None and claim_req is not None and set(claim_lanes) != set(claim_req):
+        raise StepStopped("S2", "rehearsal_registered_lanes_mismatch:claim_lanes_vs_claim_requested_lanes")
+    resolved_claim = claim_lanes if claim_lanes is not None else claim_req
+
+    if manifest_req is not None and manifest_lanes is not None and set(manifest_req) != set(manifest_lanes):
+        raise StepStopped("S2", "rehearsal_registered_lanes_mismatch:manifest_requested_lanes_vs_manifest_lanes")
+    resolved_manifest = manifest_req if manifest_req is not None else manifest_lanes
+
+    if resolved_claim is not None and resolved_manifest is not None and set(resolved_claim) != set(resolved_manifest):
+        raise StepStopped(
+            "S2",
+            f"rehearsal_registered_lanes_mismatch:claim={sorted(resolved_claim)}:manifest={sorted(resolved_manifest)}",
+        )
+    if resolved_claim is not None:
+        return resolved_claim, "claim"
+    if resolved_manifest is not None:
+        return resolved_manifest, "manifest.requested_lanes"
+    raise StepStopped("S2", "rehearsal_registered_lanes_missing:neither_claim_nor_manifest_declares_lanes")
+
+
+def _format_unverified_lanes(unverified_lanes: list[str] | tuple[str, ...]) -> str:
+    return f"rehearsal_unverified_lanes=[{','.join(unverified_lanes)}]"
+
+
+def _inventory_issues_outside_lanes(
+    issues: list[Any],
+    unverified_lanes: list[str] | tuple[str, ...],
+) -> list[Any]:
+    allowed_markers = tuple(
+        marker
+        for lane in unverified_lanes
+        for marker in LANE_INVENTORY_PATH_MARKERS.get(lane, ())
+    )
+    if not allowed_markers:
+        return list(issues)
+    outside: list[Any] = []
+    for item in issues:
+        if not isinstance(item, dict):
+            outside.append(item)
+            continue
+        path = str(item.get("path") or "")
+        if not any(marker in path for marker in allowed_markers):
+            outside.append(item)
+    return outside
+
+
 def _extract_sequence_sources(manifest: dict[str, Any]) -> list[str]:
     source = manifest.get("source")
     if isinstance(source, dict) and isinstance(source.get("source_gcs_prefixes"), list):
@@ -626,20 +787,52 @@ def _validate_sequence_manifest(
     return errors
 
 
-def _pit_binding_fields(receipt_doc: dict[str, Any]) -> dict[str, Any]:
+def _pit_binding_fields(
+    receipt_doc: dict[str, Any],
+    *,
+    ignore_lanes: tuple[str, ...] = (),
+    include_certified: bool = True,
+) -> dict[str, Any]:
     inner = receipt_doc.get("receipt") if isinstance(receipt_doc.get("receipt"), dict) else receipt_doc
-    keys = (
-        "point_in_time_vintage_certified",
+    ignored = set(ignore_lanes)
+    out: dict[str, Any] = {}
+    if include_certified and "point_in_time_vintage_certified" in inner:
+        out["point_in_time_vintage_certified"] = inner.get("point_in_time_vintage_certified")
+    for k in (
+        "schema_version",
         "contract_version",
         "contract_sha256",
         "capture_run_root",
         "sequence_manifest_checksum",
         "sequence_gcs_prefix",
-        "lane_manifests",
         "auxiliary_field_captures",
         "revision_mask_sha256",
-    )
-    return {k: inner.get(k) for k in keys if k in inner}
+    ):
+        if k in inner:
+            out[k] = inner.get(k)
+    if "lane_manifests" in inner:
+        lm = inner.get("lane_manifests")
+        if isinstance(lm, dict):
+            out["lane_manifests"] = {k: v for k, v in lm.items() if k not in ignored}
+        else:
+            out["lane_manifests"] = lm
+    if isinstance(inner.get("capture"), dict):
+        cap = inner["capture"]
+        out["capture"] = {
+            k: cap.get(k)
+            for k in ("capture_id", "business_date", "sequence_manifest_checksum")
+            if k in cap
+        }
+    if isinstance(inner.get("lanes"), dict):
+        out["lanes"] = {k: v for k, v in inner["lanes"].items() if k not in ignored}
+    if isinstance(inner.get("revision_masks"), dict):
+        out["revision_masks"] = {
+            k: {fk: fv for fk, fv in v.items() if fk in ("file", "sha256", "cells", "verified")}
+            if isinstance(v, dict)
+            else v
+            for k, v in inner["revision_masks"].items()
+        }
+    return out
 
 
 def _check_gcs_upload_metadata(manifest: dict[str, Any], expected_prefix: str) -> list[str]:
@@ -804,10 +997,16 @@ class MonthlyCaptureChainRunner:
                         raise StepStopped("S0", "resume_authorization_mismatch")
                 else:
                     self.authorization = prior_auth
-                # Restore saved S0 source_sha if available for resume checks
+                # Restore saved S0 source_sha and S2 rehearsal_unverified_lanes if available for resume checks
                 s0_ev = self.store.latest_step_event(run_id, "S0", statuses={"passed"})
                 if s0_ev and (s0_ev.get("details") or {}).get("source_sha"):
                     self.context["source_sha"] = s0_ev["details"]["source_sha"]
+                if self.rehearsal:
+                    s2_ev = self.store.latest_step_event(run_id, "S2", statuses={"passed"})
+                    if s2_ev and isinstance((s2_ev.get("details") or {}).get("rehearsal_unverified_lanes"), list):
+                        self.context["rehearsal_unverified_lanes"] = list(
+                            s2_ev["details"]["rehearsal_unverified_lanes"]
+                        )
             else:
                 # Switching run_id requires a brand-new authorization string (SPEC §1.1 & §1.4).
                 if not self.authorization or self.authorization == prior_auth:
@@ -1052,6 +1251,11 @@ class MonthlyCaptureChainRunner:
         }
 
     def _run_s2(self, *, end_date: str, run_id: str) -> dict[str, Any]:
+        from services.capture_inventory import (
+            INSTITUTIONAL_AMOUNT_SUMMARY_FIELDS,
+            INSTITUTIONAL_AMOUNT_SUMMARY_SCHEMA,
+            OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS,
+        )
         from services.training_session_calendar import price_session_dates
 
         capture_root = f"{CAPTURE_GCS_PREFIX}/{run_id}"
@@ -1064,12 +1268,31 @@ class MonthlyCaptureChainRunner:
 
         try:
             manifest = json.loads(self._gcs_download_ro(f"{capture_root}/manifest.json").decode("utf-8"))
+            claim_doc = (
+                json.loads(self._gcs_download_ro(f"{CLAIM_PREFIX}/{run_id}.json").decode("utf-8"))
+                if self.rehearsal
+                else None
+            )
+        except Exception as exc:
+            raise StepStopped("S2", f"capture_gcs_read_failed:{type(exc).__name__}:{exc}") from exc
+
+        if self.rehearsal:
+            if not isinstance(claim_doc, dict):
+                raise StepStopped("S2", "rehearsal_claim_invalid_shape")
+            required_lanes, required_lanes_source = _resolve_rehearsal_required_lanes(claim_doc, manifest)
+            rehearsal_unverified_lanes = [lane for lane in CAPTURE_LANES if lane not in set(required_lanes)]
+        else:
+            required_lanes = CAPTURE_LANES
+            required_lanes_source = "capture_lanes_contract"
+            rehearsal_unverified_lanes = []
+        self.context["rehearsal_unverified_lanes"] = list(rehearsal_unverified_lanes)
+
+        check_inst_amount_lane = "institutional_amount_summary" in set(required_lanes)
+        try:
             calendar = json.loads(self._gcs_download_ro(f"{price_root}/training_calendar.json").decode("utf-8"))
             close_bytes = self._gcs_download_ro(f"{price_root}/close.parquet")
             mv_bytes = self._gcs_download_ro(f"{price_root}/market_value.parquet")
             foreign_bytes = self._gcs_download_ro(f"{chip_root}/foreign_net.parquet")
-            inst_amount_bytes = self._gcs_download_ro(f"{inst_amount_root}/net_amount.parquet")
-            inst_amount_manifest = json.loads(self._gcs_download_ro(f"{inst_amount_root}/manifest.json").decode("utf-8"))
             aux_manifest = json.loads(self._gcs_download_ro(f"{aux_root}/manifest.json").decode("utf-8"))
             broker_receipt = json.loads(self._gcs_download_ro(f"{long_root}/broker.json").decode("utf-8"))
             holding_receipt = json.loads(self._gcs_download_ro(f"{long_root}/holding.json").decode("utf-8"))
@@ -1088,7 +1311,6 @@ class MonthlyCaptureChainRunner:
         price_start = _parquet_min_date(close_bytes)
         market_value_start = _parquet_min_date(mv_bytes)
         institutional_start = _parquet_min_date(foreign_bytes)
-        institutional_amount_start = _parquet_min_date(inst_amount_bytes)
         broker_start = str(broker_receipt.get("start") or "")[:10]
         holding_start = str(holding_receipt.get("start") or "")[:10]
 
@@ -1111,7 +1333,80 @@ class MonthlyCaptureChainRunner:
             for item in datasets
             if isinstance(item, dict) and item.get("lane") and (item.get("artifacts") or item.get("finlab_rows"))
         })
-        missing_lanes = sorted(set(CAPTURE_LANES) - set(produced_lanes))
+        missing_lanes = sorted(set(required_lanes) - set(produced_lanes))
+
+        failures: list[str] = []
+        institutional_amount_start: str | None = None
+        inst_amount_check: dict[str, Any]
+        if check_inst_amount_lane:
+            expected_inst_files = (
+                f"{inst_amount_root}/manifest.json",
+                *(f"{inst_amount_root}/{field}.parquet" for field in INSTITUTIONAL_AMOUNT_SUMMARY_FIELDS),
+            )
+            missing_inst_files = [path for path in expected_inst_files if not self._gcs_exists_ro(path)]
+            if missing_inst_files:
+                failures.append("institutional_amount_summary_missing_files=" + ",".join(missing_inst_files))
+            inst_amount_manifest: dict[str, Any] | None = None
+            inst_manifest_path = f"{inst_amount_root}/manifest.json"
+            if inst_manifest_path not in missing_inst_files:
+                try:
+                    inst_amount_manifest = json.loads(self._gcs_download_ro(inst_manifest_path).decode("utf-8"))
+                except Exception as exc:
+                    raise StepStopped("S2", f"capture_gcs_read_failed:{type(exc).__name__}:{exc}") from exc
+                if inst_amount_manifest.get("schema_version") != INSTITUTIONAL_AMOUNT_SUMMARY_SCHEMA:
+                    failures.append(
+                        f"institutional_amount_summary_schema_mismatch={inst_amount_manifest.get('schema_version')}"
+                    )
+                if inst_amount_manifest.get("columns") != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+                    failures.append(
+                        "institutional_amount_summary_manifest_columns_mismatch:"
+                        f"expected={list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS)}:"
+                        f"actual={inst_amount_manifest.get('columns')}"
+                    )
+            inst_net_path = f"{inst_amount_root}/net_amount.parquet"
+            inst_end: str | None = None
+            inst_days = 0
+            inst_cols: list[str] = []
+            if inst_net_path not in missing_inst_files:
+                try:
+                    inst_amount_bytes = self._gcs_download_ro(inst_net_path)
+                except Exception as exc:
+                    raise StepStopped("S2", f"capture_gcs_read_failed:{type(exc).__name__}:{exc}") from exc
+                institutional_amount_start, inst_end, inst_days, inst_cols = (
+                    _inspect_institutional_amount_summary_net_parquet(inst_amount_bytes)
+                )
+                if inst_cols != list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS):
+                    failures.append(
+                        "institutional_amount_summary_columns_mismatch:"
+                        f"expected={list(OFFICIAL_MARKET_FOREIGN_AMOUNT_COLUMNS)}:actual={inst_cols}"
+                    )
+                else:
+                    if not institutional_amount_start or institutional_amount_start > first_expected_session:
+                        failures.append(
+                            f"source_starts_after_expected:institutional_amount_summary="
+                            f"{institutional_amount_start}>{first_expected_session}"
+                        )
+                    if not inst_end or inst_end < end_date:
+                        failures.append(
+                            f"institutional_amount_summary_end_date_short:expected={end_date}:actual={inst_end}"
+                        )
+                    if inst_days < required_sessions:
+                        failures.append(
+                            f"institutional_amount_summary_sessions_insufficient:{inst_days}<{required_sessions}"
+                        )
+            inst_amount_check = {
+                "checked": True,
+                "missing_files": missing_inst_files,
+                "start_date": institutional_amount_start,
+                "end_date": inst_end,
+                "covered_sessions": inst_days,
+                "columns": inst_cols,
+            }
+        else:
+            inst_amount_check = {
+                "checked": False,
+                "reason": "rehearsal_lane_not_registered",
+            }
 
         source_starts = {
             "price": price_start,
@@ -1123,9 +1418,6 @@ class MonthlyCaptureChainRunner:
             "aux_daily": aux_starts,
         }
 
-        failures: list[str] = []
-        if inst_amount_manifest.get("schema_version") != "finlab-institutional-amount-summary-single-capture-v1":
-            failures.append(f"institutional_amount_summary_schema_mismatch={inst_amount_manifest.get('schema_version')}")
         if manifest.get("backfill_status") != "ready":
             failures.append(f"backfill_status={manifest.get('backfill_status')}")
         blockers = manifest.get("source_key_blockers") or []
@@ -1143,7 +1435,6 @@ class MonthlyCaptureChainRunner:
             ("price", price_start),
             ("market_value", market_value_start),
             ("institutional", institutional_start),
-            ("institutional_amount_summary", institutional_amount_start),
             ("broker", broker_start),
         ):
             if not start_val or start_val > first_expected_session:
@@ -1170,8 +1461,12 @@ class MonthlyCaptureChainRunner:
             "calendar_start": calendar.get("start"),
             "calendar_end": calendar.get("end"),
             "first_expected_session": first_expected_session,
+            "required_lanes": list(required_lanes),
+            "required_lanes_source": required_lanes_source,
             "produced_lanes": produced_lanes,
             "missing_lanes": missing_lanes,
+            "rehearsal_unverified_lanes": list(rehearsal_unverified_lanes),
+            "institutional_amount_summary_check": inst_amount_check,
             "source_starts": source_starts,
             "missing_sequence_inputs": missing_seq_files,
             "failures": failures,
@@ -1186,13 +1481,27 @@ class MonthlyCaptureChainRunner:
                 f"{';'.join(failures)} | source_starts={starts_summary}",
                 evidence_files=ev_files,
                 evidence_path=ev_path,
-                details={"source_starts": source_starts, "failures": failures},
+                details={
+                    "source_starts": source_starts,
+                    "failures": failures,
+                    "rehearsal_unverified_lanes": list(rehearsal_unverified_lanes),
+                },
             )
+
+        if self.rehearsal and rehearsal_unverified_lanes:
+            self._say(f"[S2] {_format_unverified_lanes(rehearsal_unverified_lanes)}")
+            self.store.data["rehearsal_unverified_lanes"] = list(rehearsal_unverified_lanes)
 
         return {
             "evidence_files": ev_files,
             "evidence_path": ev_path,
-            "details": {"sessions": sessions, "source_starts": source_starts},
+            "details": {
+                "sessions": sessions,
+                "source_starts": source_starts,
+                "required_lanes": list(required_lanes),
+                "required_lanes_source": required_lanes_source,
+                "rehearsal_unverified_lanes": list(rehearsal_unverified_lanes),
+            },
         }
 
     def _run_s3(self, *, end_date: str, run_id: str) -> dict[str, Any]:
@@ -1364,17 +1673,57 @@ class MonthlyCaptureChainRunner:
             except ValueError:
                 continue
 
-        if rc_cert != 0:
-            raise StepStopped("S4", f"pit_certification_cli_failed:rc={rc_cert}:reasons={parsed_cli.get('reasons')}")
-        if parsed_cli.get("point_in_time_vintage_certified") is not True:
-            raise StepStopped("S4", f"pit_not_certified:reasons={parsed_cli.get('reasons')}")
-        if parsed_cli.get("reasons") != []:
-            raise StepStopped("S4", f"pit_reasons_nonempty:{parsed_cli.get('reasons')}")
+        unverified_lanes = list(self.context.get("rehearsal_unverified_lanes") or []) if self.rehearsal else []
+        rehearsal_tolerated_pit_reasons: list[str] = []
         if parsed_cli.get("capture_run_root") != expected_capture_root:
+            if rc_cert != 0 and not parsed_cli:
+                raise StepStopped("S4", f"pit_certification_cli_failed:rc={rc_cert}:reasons={parsed_cli.get('reasons')}")
             raise StepStopped(
                 "S4",
                 f"pit_capture_run_root_mismatch:expected={expected_capture_root}:actual={parsed_cli.get('capture_run_root')}",
             )
+
+        if rc_cert == 0 and parsed_cli.get("point_in_time_vintage_certified") is True and parsed_cli.get("reasons") == []:
+            pass
+        elif self.rehearsal and unverified_lanes:
+            reasons = parsed_cli.get("reasons")
+            allowed_lane_reasons = {f"lane_manifest_unbound:{lane}" for lane in unverified_lanes}
+            allowed_all = allowed_lane_reasons | {"capture_inventory_not_ready"}
+            if (
+                not isinstance(reasons, list)
+                or not reasons
+                or any(r not in allowed_all for r in reasons)
+                or not any(r in allowed_lane_reasons for r in reasons)
+            ):
+                raise StepStopped("S4", f"pit_certification_cli_failed:rc={rc_cert}:reasons={reasons}")
+            if "capture_inventory_not_ready" in reasons:
+                try:
+                    inv = read_with_retry(
+                        lambda: self.deps.inspect_capture_inventory(self.bucket, seq_prefix, end_date),
+                        label="rehearsal_s4_inventory",
+                        retry_interval_s=self.deps.retry_interval_s,
+                        sleep=self.deps.sleep,
+                    )
+                except Exception as exc:
+                    raise StepStopped("S4", f"rehearsal_pit_inventory_read_failed:{type(exc).__name__}:{exc}") from exc
+                issues = inv.get("issues") if isinstance(inv, dict) else None
+                if not isinstance(issues, list) or not issues:
+                    raise StepStopped("S4", "rehearsal_pit_inventory_issues_missing")
+                outside = _inventory_issues_outside_lanes(issues, unverified_lanes)
+                if outside:
+                    raise StepStopped(
+                        "S4",
+                        f"rehearsal_pit_inventory_issues_outside_unverified_lanes:{len(outside)}",
+                    )
+            rehearsal_tolerated_pit_reasons = list(reasons)
+        else:
+            if rc_cert != 0:
+                raise StepStopped("S4", f"pit_certification_cli_failed:rc={rc_cert}:reasons={parsed_cli.get('reasons')}")
+            if parsed_cli.get("point_in_time_vintage_certified") is not True:
+                raise StepStopped("S4", f"pit_not_certified:reasons={parsed_cli.get('reasons')}")
+            if parsed_cli.get("reasons") != []:
+                raise StepStopped("S4", f"pit_reasons_nonempty:{parsed_cli.get('reasons')}")
+
         if not local_receipt.exists():
             raise StepStopped("S4", "pit_certification_local_output_missing")
 
@@ -1388,10 +1737,25 @@ class MonthlyCaptureChainRunner:
             remote_bytes = self._gcs_download_ro(receipt_gcs_path)
             local_doc = json.loads(local_bytes.decode("utf-8"))
             remote_doc = json.loads(remote_bytes.decode("utf-8"))
-            local_bind = _pit_binding_fields(local_doc)
-            remote_bind = _pit_binding_fields(remote_doc)
-            if local_bind != remote_bind or remote_bind.get("point_in_time_vintage_certified") is not True:
+            remote_inner = remote_doc.get("receipt") if isinstance(remote_doc.get("receipt"), dict) else remote_doc
+            include_certified = not bool(unverified_lanes)
+            local_bind = _pit_binding_fields(
+                local_doc,
+                ignore_lanes=tuple(unverified_lanes),
+                include_certified=include_certified,
+            )
+            remote_bind = _pit_binding_fields(
+                remote_doc,
+                ignore_lanes=tuple(unverified_lanes),
+                include_certified=include_certified,
+            )
+            if local_bind != remote_bind or remote_inner.get("point_in_time_vintage_certified") is not True:
                 raise StepStopped("S4", "rehearsal_pit_receipt_binding_mismatch")
+            if rehearsal_tolerated_pit_reasons:
+                self._say(
+                    f"[S4] rehearsal tolerated PIT gaps strictly in {_format_unverified_lanes(unverified_lanes)}: "
+                    f"{rehearsal_tolerated_pit_reasons}"
+                )
             ev_path, ev_sha = self._save_evidence("s4_pit_receipt_summary.json", {
                 "mode": "rehearsal",
                 "uploaded": False,
@@ -1399,42 +1763,81 @@ class MonthlyCaptureChainRunner:
                 "local_sha256": local_sha,
                 "remote_sha256": _sha256_bytes(remote_bytes),
                 "binding_match": True,
+                "rehearsal_unverified_lanes": list(unverified_lanes),
+                "rehearsal_tolerated_pit_reasons": rehearsal_tolerated_pit_reasons,
                 "cli_output": parsed_cli,
             })
             return {
                 "evidence_files": {"s4_pit_receipt_summary.json": ev_sha, "pit_certification.json": local_sha},
                 "evidence_path": ev_path,
-                "details": {"receipt_gcs_path": receipt_gcs_path, "local_sha256": local_sha, "uploaded": False},
+                "details": {
+                    "receipt_gcs_path": receipt_gcs_path,
+                    "local_sha256": local_sha,
+                    "uploaded": False,
+                    "rehearsal_unverified_lanes": list(unverified_lanes),
+                    "rehearsal_tolerated_pit_reasons": rehearsal_tolerated_pit_reasons,
+                },
             }
 
         upload_outcome = "uploaded"
-        try:
-            self.deps.gcs_upload_write_once(
-                self.bucket, receipt_gcs_path, local_bytes, "application/json", GCS_READ_TIMEOUT_S
-            )
-        except WriteOnceConflictError:
-            existing_bytes = self._gcs_download_ro(receipt_gcs_path)
-            if existing_bytes != local_bytes:
-                raise StepStopped("S4", f"pit_receipt_write_once_conflict:{receipt_gcs_path}")
-            upload_outcome = "identical_existing"
+        effective_sha = local_sha
+        prior_upload = self.store.latest_step_event(run_id, "S4", statuses={"upload_attempted"})
+        reused_prior = False
+        if prior_upload is not None:
+            prior_details = prior_upload.get("details") or {}
+            prior_sha = prior_details.get("local_sha256")
+            prior_path = prior_details.get("receipt_gcs_path")
+            if prior_sha and prior_path == receipt_gcs_path and self._gcs_exists_ro(receipt_gcs_path):
+                existing_bytes = self._gcs_download_ro(receipt_gcs_path)
+                if _sha256_bytes(existing_bytes) == prior_sha:
+                    local_doc = json.loads(local_bytes.decode("utf-8"))
+                    remote_doc = json.loads(existing_bytes.decode("utf-8"))
+                    if _pit_binding_fields(local_doc) == _pit_binding_fields(remote_doc):
+                        local_receipt.write_bytes(existing_bytes)
+                        effective_sha = prior_sha
+                        upload_outcome = "reused_prior_upload"
+                        reused_prior = True
+
+        if not reused_prior:
+            upload_now = self.deps.now_utc()
+            self.store.append_event({
+                "step": "S4",
+                "run_id": run_id,
+                "authorization": self.authorization,
+                "started_at": upload_now,
+                "finished_at": upload_now,
+                "status": "upload_attempted",
+                "reason": None,
+                "evidence_files": {},
+                "details": {"receipt_gcs_path": receipt_gcs_path, "local_sha256": local_sha},
+            })
+            try:
+                self.deps.gcs_upload_write_once(
+                    self.bucket, receipt_gcs_path, local_bytes, "application/json", GCS_READ_TIMEOUT_S
+                )
+            except WriteOnceConflictError:
+                existing_bytes = self._gcs_download_ro(receipt_gcs_path)
+                if existing_bytes != local_bytes:
+                    raise StepStopped("S4", f"pit_receipt_write_once_conflict:{receipt_gcs_path}")
+                upload_outcome = "identical_existing"
 
         readback_bytes = self._gcs_download_ro(receipt_gcs_path)
         readback_sha = _sha256_bytes(readback_bytes)
-        if readback_sha != local_sha:
-            raise StepStopped("S4", f"pit_receipt_readback_sha256_mismatch:local={local_sha}:remote={readback_sha}")
+        if readback_sha != effective_sha:
+            raise StepStopped("S4", f"pit_receipt_readback_sha256_mismatch:local={effective_sha}:remote={readback_sha}")
 
         ev_path, ev_sha = self._save_evidence("s4_pit_receipt_summary.json", {
             "mode": "live",
             "upload_outcome": upload_outcome,
             "receipt_gcs_path": receipt_gcs_path,
-            "local_sha256": local_sha,
+            "local_sha256": effective_sha,
             "readback_sha256": readback_sha,
             "cli_output": parsed_cli,
         })
         return {
-            "evidence_files": {"s4_pit_receipt_summary.json": ev_sha, "pit_certification.json": local_sha},
+            "evidence_files": {"s4_pit_receipt_summary.json": ev_sha, "pit_certification.json": effective_sha},
             "evidence_path": ev_path,
-            "details": {"receipt_gcs_path": receipt_gcs_path, "receipt_sha256": local_sha, "upload_outcome": upload_outcome},
+            "details": {"receipt_gcs_path": receipt_gcs_path, "receipt_sha256": effective_sha, "upload_outcome": upload_outcome},
         }
 
     def _run_s5(self, *, end_date: str, run_id: str) -> dict[str, Any]:
@@ -1448,11 +1851,12 @@ class MonthlyCaptureChainRunner:
                     method="POST",
                     body={"end_date": end_date},
                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                    timeout=HTTP_READ_TIMEOUT_S,
+                    timeout=READINESS_TIMEOUT_S,
                 ),
                 label="r33_readiness",
                 retry_interval_s=self.deps.retry_interval_s,
                 sleep=self.deps.sleep,
+                retry_on_timeout=False,
             )
         except Exception as exc:
             raise StepStopped("S5", f"readiness_request_failed:{exc}") from exc
@@ -1468,17 +1872,54 @@ class MonthlyCaptureChainRunner:
         if warnings:
             self._say(f"[S5] readiness warnings (non-blocking): {json.dumps(warnings, ensure_ascii=False)}")
 
-        if body.get("verdict") != "ready":
-            raise StepStopped("S5", f"readiness_verdict_not_ready:{body.get('verdict')}",
-                              evidence_files=ev_files, evidence_path=ev_path)
-        blocking = body.get("blocking_checks")
-        if blocking != []:
-            raise StepStopped("S5", f"readiness_blocking_checks:{blocking}",
-                              evidence_files=ev_files, evidence_path=ev_path)
-
+        unverified_lanes = list(self.context.get("rehearsal_unverified_lanes") or []) if self.rehearsal else []
         checks_by_name = {
             c.get("name"): c for c in (body.get("checks") or []) if isinstance(c, dict) and c.get("name")
         }
+
+        if not (self.rehearsal and unverified_lanes):
+            if body.get("verdict") != "ready":
+                raise StepStopped("S5", f"readiness_verdict_not_ready:{body.get('verdict')}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+            blocking = body.get("blocking_checks")
+            if blocking != []:
+                raise StepStopped("S5", f"readiness_blocking_checks:{blocking}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+
+            seq_check = checks_by_name.get("sequence_selection") or {}
+            if seq_check.get("status") != "pass":
+                raise StepStopped("S5", f"readiness_sequence_selection_not_pass:{seq_check.get('status')}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+            selected_prefix = str(seq_check.get("selected_sequence_gcs_prefix") or "").rstrip("/")
+            if selected_prefix != seq_prefix:
+                raise StepStopped("S5", f"readiness_selected_prefix_mismatch:expected={seq_prefix}:actual={selected_prefix}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+            selected_sessions = seq_check.get("selected_price_sessions")
+            required_sessions = self.deps.required_price_sessions()
+            if not isinstance(selected_sessions, int) or selected_sessions < required_sessions:
+                raise StepStopped("S5", f"readiness_sessions_insufficient:{selected_sessions}<{required_sessions}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+
+            pit_check = checks_by_name.get("pit_certification") or {}
+            if pit_check.get("status") != "pass":
+                raise StepStopped("S5", f"readiness_pit_certification_not_pass:{pit_check.get('status')}",
+                                  evidence_files=ev_files, evidence_path=ev_path)
+
+            return {
+                "evidence_files": ev_files,
+                "evidence_path": ev_path,
+                "details": {
+                    "verdict": "ready",
+                    "selected_sequence_gcs_prefix": selected_prefix,
+                    "selected_price_sessions": selected_sessions,
+                    "warnings": warnings,
+                    "rehearsal_unverified_lanes": list(unverified_lanes),
+                },
+            }
+
+        # Rehearsal mode with unverified legacy lanes (e.g. 12/04 lacking 7th lane):
+        # sequence_selection stays strictly fail-closed; only pit_certification and
+        # capture_inventory gaps proven to stem exclusively from unverified_lanes are tolerated.
         seq_check = checks_by_name.get("sequence_selection") or {}
         if seq_check.get("status") != "pass":
             raise StepStopped("S5", f"readiness_sequence_selection_not_pass:{seq_check.get('status')}",
@@ -1493,19 +1934,70 @@ class MonthlyCaptureChainRunner:
             raise StepStopped("S5", f"readiness_sessions_insufficient:{selected_sessions}<{required_sessions}",
                               evidence_files=ev_files, evidence_path=ev_path)
 
+        blocking = body.get("blocking_checks")
+        if not isinstance(blocking, list):
+            raise StepStopped("S5", f"readiness_blocking_checks_invalid:{blocking}",
+                              evidence_files=ev_files, evidence_path=ev_path)
+        allowed_blocking = {"pit_certification", "capture_inventory"}
+        unexpected_blocking = [name for name in blocking if name not in allowed_blocking]
+        if unexpected_blocking:
+            raise StepStopped("S5", f"readiness_blocking_checks:{unexpected_blocking}",
+                              evidence_files=ev_files, evidence_path=ev_path)
+
         pit_check = checks_by_name.get("pit_certification") or {}
         if pit_check.get("status") != "pass":
-            raise StepStopped("S5", f"readiness_pit_certification_not_pass:{pit_check.get('status')}",
+            pit_reasons = pit_check.get("reasons")
+            pit_binding_reasons = pit_check.get("binding_reasons") or []
+            allowed_pit_lane = {f"lane_manifest_unbound:{lane}" for lane in unverified_lanes}
+            allowed_pit_all = allowed_pit_lane | {"receipt_flag_not_derived"}
+            if (
+                pit_check.get("status") != "fail"
+                or bool(pit_binding_reasons)
+                or not isinstance(pit_reasons, list)
+                or not pit_reasons
+                or any(r not in allowed_pit_all for r in pit_reasons)
+                or not any(r in allowed_pit_lane for r in pit_reasons)
+            ):
+                raise StepStopped(
+                    "S5",
+                    f"readiness_pit_certification_not_pass:{pit_check.get('status')}:reasons={pit_reasons}",
+                    evidence_files=ev_files,
+                    evidence_path=ev_path,
+                )
+
+        inv_check = checks_by_name.get("capture_inventory") or {}
+        if "capture_inventory" in blocking or (inv_check and inv_check.get("status") != "pass"):
+            inv_issues = (inv_check.get("inventory") or {}).get("issues")
+            if not isinstance(inv_issues, list) or not inv_issues or _inventory_issues_outside_lanes(inv_issues, unverified_lanes):
+                raise StepStopped(
+                    "S5",
+                    f"readiness_capture_inventory_issues_outside_unverified_lanes:{inv_check.get('status')}",
+                    evidence_files=ev_files,
+                    evidence_path=ev_path,
+                )
+
+        verdict = body.get("verdict")
+        if verdict == "ready" and blocking == []:
+            pass
+        elif verdict == "not_ready" and blocking:
+            self._say(
+                f"[S5] rehearsal tolerated readiness blocking_checks={blocking} strictly in "
+                f"{_format_unverified_lanes(unverified_lanes)}"
+            )
+        else:
+            raise StepStopped("S5", f"readiness_verdict_not_ready:{verdict}",
                               evidence_files=ev_files, evidence_path=ev_path)
 
         return {
             "evidence_files": ev_files,
             "evidence_path": ev_path,
             "details": {
-                "verdict": "ready",
+                "verdict": verdict,
                 "selected_sequence_gcs_prefix": selected_prefix,
                 "selected_price_sessions": selected_sessions,
                 "warnings": warnings,
+                "rehearsal_unverified_lanes": list(unverified_lanes),
+                "rehearsal_tolerated_blocking_checks": list(blocking),
             },
         }
 
@@ -1628,6 +2120,16 @@ class MonthlyCaptureChainRunner:
             manifest = json.loads(self._gcs_download_ro(f"{capture_root}/manifest.json").decode("utf-8"))
             if manifest.get("backfill_status") != "ready":
                 raise StepStopped("S2", "resume_capture_manifest_not_ready")
+            if self.rehearsal:
+                claim_doc = json.loads(self._gcs_download_ro(f"{CLAIM_PREFIX}/{run_id}.json").decode("utf-8"))
+                if not isinstance(claim_doc, dict):
+                    raise StepStopped("S2", "rehearsal_claim_invalid_shape")
+                required_lanes, _src = _resolve_rehearsal_required_lanes(claim_doc, manifest)
+                unverified_lanes = [lane for lane in CAPTURE_LANES if lane not in set(required_lanes)]
+                saved_unverified = (ev.get("details") or {}).get("rehearsal_unverified_lanes")
+                if isinstance(saved_unverified, list) and saved_unverified != unverified_lanes:
+                    raise StepStopped("S2", "resume_rehearsal_unverified_lanes_mismatch")
+                self.context["rehearsal_unverified_lanes"] = list(unverified_lanes)
         elif step == "S3":
             seq_prefix = f"{SEQUENCE_RUNS_PREFIX}/{run_id}"
             manifest = json.loads(self._gcs_download_ro(f"{seq_prefix}/prep/sequence_manifest.json").decode("utf-8-sig"))
@@ -1806,7 +2308,17 @@ class MonthlyCaptureChainRunner:
                 return 10 + STEP_NUM[step]
 
         if self.rehearsal:
-            self._say(f"[DONE] rehearsal passed for {run_id} (S0..S5, 0 cloud writes)")
+            unverified = list(self.context.get("rehearsal_unverified_lanes") or [])
+            if unverified:
+                self._say(
+                    f"[DONE] rehearsal completed (partial; NOT all {len(CAPTURE_LANES)} lanes verified) "
+                    f"for {run_id} (S0..S5, 0 cloud writes) {_format_unverified_lanes(unverified)}"
+                )
+            else:
+                self._say(
+                    f"[DONE] rehearsal passed for {run_id} (S0..S5, 0 cloud writes) "
+                    f"{_format_unverified_lanes(unverified)}"
+                )
         elif not self.through_trigger:
             self._say(f"[DONE] S0..S5 passed for {run_id}; S6 not run (no --through-trigger).")
             self._say(

@@ -280,6 +280,25 @@ test('board#527 程式模板句型 fixture：每個句型都有中文句、必�
   // finlab-taxonomy-refresh 的 macro_context=skipped 不得翻成「異常」
   const taxOk = codeShapes.jobs.find((j) => j.id === 'finlab-taxonomy-refresh' && j.summary.includes('updated=12'))!
   assert.doesNotMatch(schedulerSummaryZh(taxOk.id, taxOk.summary)!, /異常/)
+  // Card #938: rotc_listed_drift 週檢句型（0 / >0 / error）皆正常翻譯且不殘留代碼
+  const taxZero = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=2 cleared=0 rotc_listed_drift=0',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=0', taxZero)
+  assert.ok(taxZero!.includes('興櫃轉板週檢無漏'))
+  const taxDrift = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=0 cleared=0 rotc_listed_drift=9 rotc_listed_symbols=4565,7801,7843,7861,7869,7872,7889,7901,8058',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=9', taxDrift)
+  assert.ok(taxDrift!.includes('偵測 9 檔興櫃疑已轉上市櫃'))
+  const taxErr = schedulerSummaryZh(
+    'finlab-taxonomy-refresh',
+    'FinLab V4 backfill run_id=r1 status=ready canonical=True rows=1800 macro_context=skipped external_evidence=skipped projection canonical_symbols=1800 core_symbols=1900 updated=0 cleared=0 rotc_listed_drift=error',
+  )
+  assertHuman('finlab-taxonomy-refresh rotc_listed_drift=error', taxErr)
+  assert.ok(taxErr!.includes('興櫃轉板週檢異常'))
 })
 
 test('board#527 未知 reason 不外洩代碼；schedulerLastErrorZh 遇 weekly-backtest blocker 不丟例外', () => {

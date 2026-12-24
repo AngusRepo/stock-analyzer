@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { auditRotcToListedDrift, type RotcToListedAuditReceipt } from './rotcToListedAudit'
 
 export const FINLAB_TAXONOMY_OWNER = 'finlab_taxonomy_tags'
 export const FINLAB_INDUSTRY_SOURCE = 'finlab.security_categories'
@@ -101,18 +102,41 @@ export async function loadPrimaryFinLabIndustries(
   return new Map((results ?? []).map((row) => [String(row.symbol), String(row.tag)]))
 }
 
-/** M6: once a weekly taxonomy refresh has written the owner, project it onto core stocks.sector. */
-export async function completeFinLabTaxonomyRefresh(env: Bindings, summary: string): Promise<{
+/** M6 + Card #938: once a weekly taxonomy refresh has written the owner, project it onto
+ *  core stocks.sector and run the read-only ROTC-to-listed venue drift audit. */
+export async function completeFinLabTaxonomyRefresh(
+  env: Bindings,
+  summary: string,
+  opts: {
+    runId?: string | null
+    runDate?: string | null
+    auditDeps?: Parameters<typeof auditRotcToListedDrift>[1] extends { deps?: infer D } ? D : never
+  } = {},
+): Promise<{
   status: 'success' | 'error'
   summary: string
   error?: string
+  rotc_listed_audit?: RotcToListedAuditReceipt
 }> {
   try {
     const projection = await syncFinLabIndustryProjection(env)
+    const audit = await auditRotcToListedDrift(env, {
+      runId: opts.runId ?? null,
+      runDate: opts.runDate ?? null,
+      rotcSymbols: projection.rotc_symbols,
+      deps: opts.auditDeps,
+    })
+    const driftSuffix = audit.receipt.status === 'error'
+      ? ' rotc_listed_drift=error'
+      : audit.receipt.drift_count > 0
+        ? ` rotc_listed_drift=${audit.receipt.drift_count} rotc_listed_symbols=${audit.receipt.symbols.slice(0, 20).map((item) => item.symbol).join(',')}`
+        : ' rotc_listed_drift=0'
     return {
       status: 'success',
       summary: `${summary} projection canonical_symbols=${projection.canonical_symbols} `
-        + `core_symbols=${projection.core_symbols} updated=${projection.updated} cleared=${projection.cleared}`,
+        + `core_symbols=${projection.core_symbols} updated=${projection.updated} cleared=${projection.cleared}`
+        + driftSuffix,
+      rotc_listed_audit: audit.receipt,
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
@@ -126,18 +150,25 @@ export async function syncFinLabIndustryProjection(env: Bindings): Promise<{
   core_symbols: number
   updated: number
   cleared: number
+  rotc_symbols: string[]
 }> {
   const canonical = await loadPrimaryFinLabIndustries(env)
   if (!canonical.size) throw new Error('finlab_taxonomy_owner_empty:industry')
   const coreDb = databaseForDataDomain(env, 'core')
   const { results } = await coreDb.prepare(
-    'SELECT symbol, sector FROM stocks ORDER BY symbol',
-  ).all<{ symbol: string; sector: string | null }>()
-  const changed = (results ?? []).filter((row) => {
+    'SELECT symbol, sector, listing_market, delisted_date FROM stocks ORDER BY symbol',
+  ).all<{ symbol: string; sector: string | null; listing_market?: string | null; delisted_date?: string | null }>()
+  const rows = results ?? []
+  const changed = rows.filter((row) => {
     const next = canonical.get(String(row.symbol)) ?? null
     const current = String(row.sector ?? '').trim() || null
     return current !== next
   })
+  const rotcSymbols = rows
+    .filter((row) => String(row.listing_market ?? '').trim() === 'ROTC' && !String(row.delisted_date ?? '').trim())
+    .map((row) => String(row.symbol).trim())
+    .filter(Boolean)
+    .sort()
   for (let offset = 0; offset < changed.length; offset += 80) {
     await coreDb.batch(changed.slice(offset, offset + 80).map((row) =>
       coreDb.prepare(
@@ -155,8 +186,9 @@ export async function syncFinLabIndustryProjection(env: Bindings): Promise<{
   return {
     owner: FINLAB_TAXONOMY_OWNER,
     canonical_symbols: canonical.size,
-    core_symbols: (results ?? []).length,
+    core_symbols: rows.length,
     updated: changed.length,
     cleared: changed.filter((row) => !canonical.has(String(row.symbol))).length,
+    rotc_symbols: rotcSymbols,
   }
 }

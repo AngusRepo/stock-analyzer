@@ -7,6 +7,7 @@ import {
   runFinLabTaxonomyRefresh,
 } from './controllerResearchWorkflows'
 import { completeFinLabTaxonomyRefresh } from './finlabTaxonomy'
+import { ROTC_LISTED_AUDIT_RECEIPT_KEY, type RotcToListedAuditReceipt } from './rotcToListedAudit'
 import { classifySchedulerSummary } from './schedulerRunLogger'
 import type { Bindings } from '../types'
 
@@ -28,7 +29,15 @@ class FakeDb {
   updates: Array<[string | null, string]> = []
   constructor(
     public owner: Array<{ symbol: string; tag: string }>,
-    public stocks: Array<{ symbol: string; sector: string | null }>,
+    public stocks: Array<{ symbol: string; sector: string | null; listing_market?: string | null; delisted_date?: string | null }>,
+    public sessions: Array<{ session_date: string }> = [
+      { session_date: '2026-12-17' },
+      { session_date: '2026-12-18' },
+      { session_date: '2026-12-21' },
+      { session_date: '2026-12-22' },
+      { session_date: '2026-12-23' },
+    ],
+    public listedDrifts: Array<{ stock_id: string; first_recent_date: string; latest_date: string; trading_days: number }> = [],
   ) {}
   prepare(sql: string) {
     const db = this
@@ -38,6 +47,8 @@ class FakeDb {
       async all() {
         if (sql.includes('FROM finlab_taxonomy_tags')) return { results: db.owner }
         if (sql.includes('FROM stocks')) return { results: db.stocks }
+        if (sql.includes('FROM finlab_source_sessions_v1')) return { results: db.sessions }
+        if (sql.includes('FROM canonical_market_daily')) return { results: db.listedDrifts }
         return { results: [] }
       },
       async first() { return null },
@@ -117,7 +128,46 @@ test('completion: a new listing takes its owner industry, a classified stock is 
   assert.equal(result.status, 'success')
   // Only 3718 (NULL -> 光電業) changes; 2330 keeps its sector; NVDA stays NULL (no second sector source).
   assert.deepEqual(db.updates, [['光電業', '3718']])
-  assert.match(result.summary, /projection canonical_symbols=2 core_symbols=3 updated=1 cleared=0$/)
+  assert.match(result.summary, /projection canonical_symbols=2 core_symbols=3 updated=1 cleared=0 rotc_listed_drift=0$/)
+  assert.equal(result.rotc_listed_audit?.drift_count, 0)
+  const receipt = await kv.get(ROTC_LISTED_AUDIT_RECEIPT_KEY, 'json') as RotcToListedAuditReceipt
+  assert.equal(receipt.drift_count, 0)
+  assert.equal(receipt.read_only, true)
+})
+
+test('completion: ROTC-to-listed drift writes receipt and triggers operator alert without modifying stocks.listing_market', async () => {
+  const db = new FakeDb(
+    [{ symbol: '2330', tag: '半導體業' }],
+    [
+      { symbol: '2330', sector: '半導體業', listing_market: 'TWSE' },
+      { symbol: '8058', sector: null, listing_market: 'ROTC' },
+    ],
+    undefined,
+    [{ stock_id: '8058', first_recent_date: '2026-12-17', latest_date: '2026-12-23', trading_days: 5 }],
+  )
+  const kv = new FakeKV()
+  const alerted: string[] = []
+  const result = await completeFinLabTaxonomyRefresh(
+    { DB: db, KV: kv } as unknown as Bindings,
+    'FinLab V4 backfill run_id=r2',
+    {
+      runId: 'r2',
+      runDate: '2026-12-27',
+      auditDeps: {
+        sendOnce: async (_env, _key, _src, msg) => { alerted.push(msg); return 'discord' },
+        writeLog: async () => {},
+      },
+    },
+  )
+  assert.equal(result.status, 'success')
+  assert.deepEqual(db.updates, [])
+  assert.match(result.summary, /rotc_listed_drift=1 rotc_listed_symbols=8058$/)
+  assert.equal(alerted.length, 1)
+  assert.match(alerted[0], /8058/)
+  const receipt = await kv.get(ROTC_LISTED_AUDIT_RECEIPT_KEY, 'json') as RotcToListedAuditReceipt
+  assert.equal(receipt.drift_count, 1)
+  assert.equal(receipt.symbols[0].symbol, '8058')
+  assert.equal(receipt.read_only, true)
 })
 
 test('completion: an empty owner is an error and writes nothing', async () => {

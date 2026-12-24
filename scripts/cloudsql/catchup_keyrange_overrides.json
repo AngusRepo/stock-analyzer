@@ -341,8 +341,8 @@
         "idx_l4_opb_arm_replay_retry_v1_attempt"
       ],
       "where_evidence": [
-        "ml-controller/services/l4_opb_arm_replay.py:743,749,752,757 (INSERT/DELETE by context_identity/signal_date and DELETE WHERE last_attempt_at < ?)",
-        "ml-controller/services/l4_opb_cutover_warm_start.py:1027,1030,1039,1044,1206,1394 (UPDATE/INSERT/DELETE by context_identity/signal_date)"
+        "ml-controller/services/l4_opb_arm_replay.py:776,782,785,790 (INSERT/DELETE by context_identity/signal_date and DELETE WHERE last_attempt_at < ?)",
+        "ml-controller/services/l4_opb_cutover_warm_start.py:1079,1082,1091,1096,1273,1464 (UPDATE/INSERT/DELETE by context_identity/signal_date)"
       ],
       "unbounded_mutation_notes": "Small queue table (<20k rows); pre-registered with last_attempt_at index."
     }

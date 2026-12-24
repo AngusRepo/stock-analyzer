@@ -28,6 +28,11 @@ import {
   recordDailyExecutionParams,
   verifyExecutionParamsSnapshotRow,
 } from './paperExecutionParamsDaily'
+import { assessSecondBreakout } from './paperSecondBreakout'
+import { SWING_LAST_ENTRY_MINUTE_FROM_OPEN, type SwingEntryInput } from './paperSwingPolicy'
+import { resolveSwingEntryConfig } from './tradingConfig'
+import { resolveTwEquityPriceBand } from './twEquityMarketContract'
+import { normalizeTwLimitPrice } from './twMarketRules'
 import { s12KbarRowToBar, s12ResearchKbarRowToBar, type S12KbarRow } from './s12ResearchKbarParser'
 
 const B0_FIXTURE_URL = new URL('./fixtures/opbExecReplay/b0_entry_parity.json.gz', import.meta.url)
@@ -883,16 +888,50 @@ test('paper_execution_params_daily_v1: insert-or-verify, immutability, M6 digest
     assert.equal(reparsed.gateParamsDigest, storedNonDefault.gate_params_digest)
     assert.equal(reparsed.exitParamsDigest, storedNonDefault.exit_params_digest)
 
-    // Invalid exit config & invalid swingEntry fail closed.
+    // Invalid exit config & invalid core swingEntry fail closed; unknown keys & auxiliary fields follow resolveSwingEntryConfig (warning only).
     await assert.rejects(parseExecutionParams({ position: cfg.position, fees: cfg.fees, exit: {} }), /swing_exit_rules_invalid/)
     await assert.rejects(
-      parseExecutionParams(baseTradingConfig({ swingEntry: { unknownKnob: 1 } })),
-      /execution_params_swing_entry_invalid:unknown_key/,
+      parseExecutionParams(baseTradingConfig({ swingEntry: { atrMultiplier: -1 } })),
+      /execution_params_swing_entry_invalid/,
     )
     await assert.rejects(
-      parseExecutionParams(baseTradingConfig({ swingEntry: { orTouchToleranceTicks: -1 } })),
-      /execution_params_swing_entry_invalid:orTouchToleranceTicks/,
+      parseExecutionParams(baseTradingConfig({ swingEntry: { orWindowMinutes: 13 } })),
+      /execution_params_swing_entry_invalid/,
     )
+    const unknownKnobMeta = await parseExecutionParams(baseTradingConfig({ swingEntry: { unknownKnob: 1 } }))
+    assert.equal(unknownKnobMeta.gateParams.atrMultiplier, 1.5)
+    const degradedAuxMeta = await parseExecutionParams(baseTradingConfig({ swingEntry: { orTouchToleranceTicks: -1 } }))
+    assert.equal(degradedAuxMeta.gateParams.orTouchToleranceTicks, 0)
+
+    // CR r7 F1: prod 9-key position.swingEntry (including signalRecheckMaxRetries & signalRecheckMaxWaitMs)
+    // parses cleanly via resolveSwingEntryConfig with zero errors/warnings and writes daily snapshot.
+    const prodNineKeySwingEntry = {
+      orWindowMinutes: 15,
+      rsThreshold: 0,
+      atrMultiplier: 1.5,
+      firstSignalStart: '09:20',
+      orTouchToleranceTicks: 0,
+      rsBetaAdjusted: false,
+      backfillCutoff: null,
+      signalRecheckMaxRetries: 1,
+      signalRecheckMaxWaitMs: 2000,
+    }
+    const prodNineKeyCfg = baseTradingConfig({ swingEntry: prodNineKeySwingEntry })
+    const swingRes = resolveSwingEntryConfig(prodNineKeyCfg as any)
+    assert.equal(swingRes.ok, true)
+    assert.deepEqual(swingRes.errors, [])
+    assert.deepEqual(swingRes.warnings, [])
+    assert.deepEqual(swingRes.missingFields, [])
+    const prodSnap = await recordDailyExecutionParams(env, '2026-12-20', prodNineKeyCfg)
+    assert.equal(prodSnap.status, 'inserted')
+    const storedProdSnap = (await readDailyExecutionParams(d1, '2026-12-20'))!
+    assert.equal(await verifyExecutionParamsSnapshotRow(storedProdSnap), true)
+    const reparsedProdSnap = await parseExecutionParams(
+      JSON.parse(storedProdSnap.raw_config_json),
+      JSON.parse(storedProdSnap.risk_params_json),
+    )
+    assert.equal(reparsedProdSnap.gateParamsDigest, storedProdSnap.gate_params_digest)
+    assert.equal(reparsedProdSnap.gateParams.firstSignalOffsetMinutes, 20)
 
     // EXPLAIN QUERY PLAN: PK read must SEARCH with zero SCAN and zero TEMP B-TREE.
     const plan = db.prepare(`EXPLAIN QUERY PLAN ${READ_DAILY_EXECUTION_PARAMS_SQL}`).all('2026-12-18')
@@ -1105,4 +1144,126 @@ test('Wei AQ Q2(b) OR15 cross-source parity (paper_or_range_v1 vs research kbars
   assert.equal(caStop.events.length, 1)
   assert.equal(caStop.events[0].reason, 'hard_stop')
   assert.equal(caStop.events[0].minute, '09:20')
+})
+
+// ─── 8. CR r7 F2: entryConfig parity (atrMultiplier=2) & unsupported flags ───
+
+test('CR r7 F2: OPB replay passes entryConfig into assessSecondBreakout (atrMultiplier=2 matches live) and fails closed on rsBetaAdjusted / backfillCutoff', async () => {
+  const tradeDate = '2026-12-03'
+  const prevSession = '2026-12-02'
+  const open = Date.parse(`${tradeDate}T09:00:00+08:00`)
+  const end = open + SWING_LAST_ENTRY_MINUTE_FROM_OPEN * MIN
+  const benchKbars = makeSyntheticKbars(tradeDate, () => ({ open: 100, high: 100.2, low: 99.8, close: 100 }))
+  // 5m blocks:
+  //   0..14 (OR15): [100, 101], close=100.2, TR=1.0 each
+  //   15..19 (blk3): high=100.9 (<101, no signal at 09:20), low=100.1, close=100.5, TR=0.8
+  //   20..24 (blk4, signal at 09:25): high=102.0 (>=101), low=100.5, close=101.9, TR=1.5
+  //     atr5 = (1.0+1.0+1.0+0.8+1.5)/5 = 1.06; delta = 101.9 - 100.2 = 1.7
+  //     default atrMultiplier=1.5 -> threshold=1.59 < 1.7 (PASS, first_signal fill at 09:25)
+  //     override atrMultiplier=2.0 -> threshold=2.12 > 1.7 (VETO -> weak_waiting, unfilled)
+  //   25..end: flat 101.2 (no second breakout above 102.0)
+  const stockKbars = makeSyntheticKbars(tradeDate, (m) => {
+    if (m < 15) return { open: 100, high: 101, low: 100, close: 100.2, volume: 100 }
+    if (m < 20) return { open: 100.2, high: 100.9, low: 100.1, close: 100.5, volume: 100 }
+    if (m < 25) return { open: 100.5, high: 102.0, low: 100.5, close: 101.9, volume: 100 }
+    return { open: 101.2, high: 101.3, low: 101.1, close: 101.2, volume: 100 }
+  })
+
+  const buildLiveInput = (cfg: ReturnType<typeof baseTradingConfig>): SwingEntryInput => {
+    const resolved = resolveSwingEntryConfig(cfg as any)
+    assert.equal(resolved.ok, true)
+    const todayBars = sessionBars(
+      stockKbars.map(s12ResearchKbarRowToBar).filter((b): b is NonNullable<typeof b> => b != null),
+      tradeDate,
+    ).bars
+    const benchBars = sessionBars(
+      benchKbars.map(s12ResearchKbarRowToBar).filter((b): b is NonNullable<typeof b> => b != null),
+      tradeDate,
+    ).bars
+    return {
+      tradeDate,
+      nowMs: end + 30_000,
+      label: 'start',
+      bars: todayBars,
+      benchmarkBars: benchBars,
+      previousClose: 100,
+      benchmarkPreviousClose: 100,
+      benchmarkPriorCloses: [{ date: prevSession, close: 100 }],
+      previousSession: prevSession,
+      quote: { price: 100, observedAtMs: end + 30_000 },
+      limitUp: resolveTwEquityPriceBand(100).limitUp ?? Number.NaN,
+      maxBuyPrice: normalizeTwLimitPrice(101 * 1.018, 'buy'),
+      boughtToday: false,
+      alreadyHeld: false,
+      planReady: true,
+      candidateAllowed: true,
+      quoteMaxAgeMs: 10 * MIN,
+      entryDeadlineMs: Date.parse(`${tradeDate}T13:20:00+08:00`),
+      entryConfig: resolved.values,
+    }
+  }
+
+  // 1) Default atrMultiplier=1.5 passes and fills at 09:25, matching live assessSecondBreakout.
+  const cfgDefault = baseTradingConfig({ swingEntry: { atrMultiplier: 1.5 } })
+  const liveDefault = assessSecondBreakout(buildLiveInput(cfgDefault))
+  const replayDefault = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgDefault,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
+  })
+  assert.equal(liveDefault.status, 'passed')
+  assert.equal(replayDefault.results['2330'].status, 'filled')
+  assert.equal(replayDefault.results['2330'].evidenceStatus, liveDefault.status)
+  assert.equal(replayDefault.results['2330'].firstSignalMs, liveDefault.firstSignalMs)
+  assert.equal(replayDefault.results['2330'].triggerMs, liveDefault.triggerMs)
+  assert.equal(replayDefault.results['2330'].triggerKind, liveDefault.triggerKind)
+
+  // 2) Override atrMultiplier=2.0 vetoes first signal -> weak_waiting / unfilled, matching live assessSecondBreakout exactly.
+  const cfgAtr2 = baseTradingConfig({ swingEntry: { atrMultiplier: 2 } })
+  const liveAtr2 = assessSecondBreakout(buildLiveInput(cfgAtr2))
+  const replayAtr2 = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: cfgAtr2,
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
+  })
+  assert.equal(liveAtr2.status, 'weak_waiting')
+  assert.equal(replayAtr2.results['2330'].status, 'unfilled')
+  assert.equal(replayAtr2.results['2330'].filled, false)
+  assert.equal(replayAtr2.results['2330'].evidenceStatus, liveAtr2.status)
+  assert.equal(replayAtr2.results['2330'].firstSignalMs, liveAtr2.firstSignalMs)
+  assert.equal(replayAtr2.results['2330'].triggerMs, liveAtr2.triggerMs ?? null)
+  assert.equal(replayAtr2.results['2330'].triggerKind, liveAtr2.triggerKind ?? null)
+  assert.equal(replayAtr2.results['2330'].reason, liveAtr2.reason)
+
+  // 3) rsBetaAdjusted=true -> exec_unavailable with explicit reason (never silently runs with defaults).
+  const replayBeta = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: baseTradingConfig({ swingEntry: { rsBetaAdjusted: true } }),
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
+  })
+  assert.equal(replayBeta.results['2330'].status, 'exec_unavailable')
+  assert.equal(replayBeta.results['2330'].filled, false)
+  assert.equal(replayBeta.results['2330'].reason, 'exec_unavailable:rs_beta_adjusted_unsupported')
+
+  // 4) backfillCutoff !== null -> exec_unavailable with explicit reason (never silently runs with defaults).
+  const replayBackfill = await replayEntrySession({
+    tradeDate,
+    previousSession: prevSession,
+    rawTradingConfig: baseTradingConfig({ swingEntry: { backfillCutoff: '10:30' } }),
+    nav: 1_000_000,
+    benchmark: { symbol: '0050', previousClose: 100, rawKbars: benchKbars },
+    targets: [{ symbol: '2330', deltaWeight: 0.1, targetWeight: 0.1, currentWeight: 0, previousClose: 100, rawKbars: stockKbars }],
+  })
+  assert.equal(replayBackfill.results['2330'].status, 'exec_unavailable')
+  assert.equal(replayBackfill.results['2330'].filled, false)
+  assert.equal(replayBackfill.results['2330'].reason, 'exec_unavailable:backfill_cutoff_unsupported')
 })

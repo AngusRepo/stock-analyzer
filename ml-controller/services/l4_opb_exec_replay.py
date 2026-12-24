@@ -1782,7 +1782,10 @@ def replay_day_exec_v3(
                     gate_res = _run_entry_gate(arm_buys, prev_session_for_entry)
                     for sym, bt in arm_buys.items():
                         gr = gate_res.get(sym)
-                        if not gr or gr.get('status') == 'execution_unknown':
+                        if not gr or gr.get('status') in ('execution_unknown', 'exec_unavailable'):
+                            reason = str(gr.get('reason') or '') if gr else ''
+                            if gr and gr.get('status') == 'exec_unavailable' and reason:
+                                raise ExecUnavailableError(reason)
                             raise ExecUnavailableError(f'entry_execution_unknown:{sym}')
                         filled = bool(gr.get('filled'))
                         fill_px = float(gr['fillPrice']) if filled and gr.get('fillPrice') is not None else None
@@ -1908,7 +1911,10 @@ def replay_day_exec_v3(
                         rep_res = _run_entry_gate(rep_map, prev_day)
                         for csym, bt in rep_map.items():
                             gr = rep_res.get(csym)
-                            if not gr or gr.get('status') == 'execution_unknown':
+                            if not gr or gr.get('status') in ('execution_unknown', 'exec_unavailable'):
+                                reason = str(gr.get('reason') or '') if gr else ''
+                                if gr and gr.get('status') == 'exec_unavailable' and reason:
+                                    raise ExecUnavailableError(reason)
                                 raise ExecUnavailableError(f'replacement_execution_unknown:{csym}')
                             if gr.get('filled') and gr.get('fillPrice') is not None:
                                 replacement_fills_for_exit.append({

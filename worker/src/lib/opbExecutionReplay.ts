@@ -28,7 +28,7 @@ import { resolvePositionExit, type PositionExitOwner } from './positionExitArbit
 import { s12ResearchKbarRowToBar, type S12KbarRow } from './s12ResearchKbarParser'
 import { l4EntryDeadlineMs } from './tradingConfig'
 import { resolveTwEquityPriceBand } from './twEquityMarketContract'
-import { normalizeTwLimitPrice, stepDownTwPriceTicks } from './twMarketRules'
+import { normalizeTwLimitPrice } from './twMarketRules'
 
 const MIN = 60_000
 const TW_OFFSET_MS = 8 * 3600_000
@@ -161,14 +161,6 @@ export async function computeOpeningRangeBatch(req: OpeningRangeRequest): Promis
   return { meta, results }
 }
 
-function scaleBenchmarkBars(bars: IntradayRollingBar[], prevClose: number, beta: number): IntradayRollingBar[] {
-  const scale = (p: number) => prevClose * (1 + beta * (p / prevClose - 1))
-  return bars.map((b) => {
-    const [h, l] = beta >= 0 ? [scale(b.high), scale(b.low)] : [scale(b.low), scale(b.high)]
-    return { ...b, open: scale(b.open), high: h, low: l, close: scale(b.close) }
-  })
-}
-
 export interface EntryReplayTargetInput {
   symbol: string
   deltaWeight: number
@@ -201,7 +193,7 @@ export interface EntryReplayRequest {
 
 export interface EntryReplayTargetResult {
   symbol: string
-  status: 'filled' | 'unfilled' | 'execution_unknown'
+  status: 'filled' | 'unfilled' | 'execution_unknown' | 'exec_unavailable'
   filled: boolean
   fillMs: number | null
   fillMinute: string | null
@@ -235,6 +227,19 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
 
   const meta = await parseExecutionParams(req.rawTradingConfig, req.rawRiskConfig)
   const { gateParams } = meta
+  const entryConfig: NonNullable<SwingEntryInput['entryConfig']> = {
+    orWindowMinutes: gateParams.orWindowMinutes,
+    rsThreshold: gateParams.rsThreshold,
+    atrMultiplier: gateParams.atrMultiplier,
+    firstSignalStart: gateParams.firstSignalStart,
+    firstSignalOffsetMinutes: gateParams.firstSignalOffsetMinutes,
+    orTouchToleranceTicks: gateParams.orTouchToleranceTicks,
+    rsBetaAdjusted: gateParams.rsBetaAdjusted,
+    backfillCutoff: gateParams.backfillCutoff,
+  }
+  const unsupportedReasons: string[] = []
+  if (entryConfig.rsBetaAdjusted) unsupportedReasons.push('rs_beta_adjusted_unsupported')
+  if (entryConfig.backfillCutoff !== null) unsupportedReasons.push('backfill_cutoff_unsupported')
   const flatOpen = req.flatOpen !== false
 
   const benchParsed = (req.benchmark?.rawKbars ?? [])
@@ -258,6 +263,27 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
       .filter((b): b is IntradayRollingBar => b != null)
     const today = sessionBars(symParsed, req.tradeDate, { flatOpen })
     const prev = sessionBars(symParsed, req.previousSession, { flatOpen })
+
+    if (unsupportedReasons.length > 0) {
+      results[sym] = {
+        symbol: sym,
+        status: 'exec_unavailable',
+        filled: false,
+        fillMs: null,
+        fillMinute: null,
+        fillPrice: null,
+        reason: `exec_unavailable:${unsupportedReasons.join(',')}`,
+        evidenceStatus: 'none',
+        firstSignalMs: null,
+        triggerMs: null,
+        triggerKind: null,
+        orHigh: null,
+        orLow: null,
+        flatOpenMinutes: today.flat,
+        unpatchedMinutes: today.unpatched,
+      }
+      continue
+    }
 
     const pc = target.previousClose
     const rawPrevClose = target.rawPreviousClose ?? pc
@@ -351,17 +377,10 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
 
     const orHigh = target.orRange?.high ?? computedOr!.orHigh
     const orLow = target.orRange?.low ?? computedOr!.orLow
-    let orRange: { high: number; low: number } | undefined = target.orRange
+    const orRange: { high: number; low: number } | undefined = target.orRange
       ? { high: target.orRange.high, low: target.orRange.low }
       : undefined
-    if (gateParams.orTouchToleranceTicks > 0) {
-      orRange = { high: stepDownTwPriceTicks(orHigh, gateParams.orTouchToleranceTicks), low: orLow }
-    }
-
-    let benchmarkBars = benchToday.bars
-    if (gateParams.rsBetaAdjusted && target.beta != null && Number.isFinite(target.beta)) {
-      benchmarkBars = scaleBenchmarkBars(benchToday.bars, benchPrevClose, target.beta)
-    }
+    const benchmarkBars = benchToday.bars
 
     const limitUp = resolveTwEquityPriceBand(pc).limitUp ?? Number.NaN
     const maxBuyPrice = normalizeTwLimitPrice(orHigh * (1 + gateParams.strongBreakoutMaxEntryChasePct), 'buy')
@@ -386,6 +405,7 @@ export async function replayEntrySession(req: EntryReplayRequest): Promise<Entry
       orRange,
       quoteMaxAgeMs: 10 * MIN,
       entryDeadlineMs,
+      entryConfig,
     }
 
     const evalInput: SwingEntryInput = {

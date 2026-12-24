@@ -14,27 +14,17 @@ import {
   L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT,
   l4EntryDeadlineMs,
   l4SecondWaitingDeadlineFillEnabled,
+  resolveSwingEntryConfig,
 } from './tradingConfig'
 
 export const PAPER_EXECUTION_PARAMS_DAILY_SCHEMA = 'paper-execution-params-daily-v1' as const
-
-export const SWING_ENTRY_PARAMS_DEFAULTS = Object.freeze({
-  orWindowMinutes: 15,
-  rsThreshold: 0,
-  atrMultiplier: 1.5,
-  firstSignalStart: '09:20',
-  orTouchToleranceTicks: 0,
-  backfillCutoff: null as string | null,
-  rsBetaAdjusted: false,
-})
-
-const SWING_ENTRY_ALLOWED_KEYS = new Set(Object.keys(SWING_ENTRY_PARAMS_DEFAULTS))
 
 export interface ExecutionGateParams {
   orWindowMinutes: number
   rsThreshold: number
   atrMultiplier: number
   firstSignalStart: string
+  firstSignalOffsetMinutes: number
   orTouchToleranceTicks: number
   backfillCutoff: string | null
   rsBetaAdjusted: boolean
@@ -156,73 +146,6 @@ function finiteNum(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
 }
 
-function validTwClock(value: unknown, minHhmm: string, maxHhmm: string): value is string {
-  if (typeof value !== 'string' || !/^\d{2}:\d{2}$/.test(value)) return false
-  const ms = Date.parse(`2026-01-05T${value}:00+08:00`)
-  const lo = Date.parse(`2026-01-05T${minHhmm}:00+08:00`)
-  const hi = Date.parse(`2026-01-05T${maxHhmm}:00+08:00`)
-  return Number.isFinite(ms) && ms >= lo && ms <= hi
-}
-
-function parseSwingEntryParams(raw: unknown): {
-  orWindowMinutes: number
-  rsThreshold: number
-  atrMultiplier: number
-  firstSignalStart: string
-  orTouchToleranceTicks: number
-  backfillCutoff: string | null
-  rsBetaAdjusted: boolean
-} {
-  if (raw === undefined || raw === null) {
-    return { ...SWING_ENTRY_PARAMS_DEFAULTS }
-  }
-  if (!isPlainObject(raw)) {
-    throw new Error('execution_params_swing_entry_invalid:not_object')
-  }
-  for (const key of Object.keys(raw)) {
-    if (!SWING_ENTRY_ALLOWED_KEYS.has(key)) {
-      throw new Error(`execution_params_swing_entry_invalid:unknown_key:${key}`)
-    }
-  }
-  const orWindowMinutes = raw.orWindowMinutes ?? SWING_ENTRY_PARAMS_DEFAULTS.orWindowMinutes
-  if (!Number.isSafeInteger(orWindowMinutes) || orWindowMinutes < 5 || orWindowMinutes > 60) {
-    throw new Error('execution_params_swing_entry_invalid:orWindowMinutes')
-  }
-  const rsThreshold = raw.rsThreshold ?? SWING_ENTRY_PARAMS_DEFAULTS.rsThreshold
-  if (!finiteNum(rsThreshold) || rsThreshold < -0.2 || rsThreshold > 0.2) {
-    throw new Error('execution_params_swing_entry_invalid:rsThreshold')
-  }
-  const atrMultiplier = raw.atrMultiplier ?? SWING_ENTRY_PARAMS_DEFAULTS.atrMultiplier
-  if (!finiteNum(atrMultiplier) || atrMultiplier <= 0 || atrMultiplier > 10) {
-    throw new Error('execution_params_swing_entry_invalid:atrMultiplier')
-  }
-  const firstSignalStart = raw.firstSignalStart ?? SWING_ENTRY_PARAMS_DEFAULTS.firstSignalStart
-  if (!validTwClock(firstSignalStart, '09:05', '13:15')) {
-    throw new Error('execution_params_swing_entry_invalid:firstSignalStart')
-  }
-  const orTouchToleranceTicks = raw.orTouchToleranceTicks ?? SWING_ENTRY_PARAMS_DEFAULTS.orTouchToleranceTicks
-  if (!Number.isSafeInteger(orTouchToleranceTicks) || orTouchToleranceTicks < 0 || orTouchToleranceTicks > 10) {
-    throw new Error('execution_params_swing_entry_invalid:orTouchToleranceTicks')
-  }
-  const backfillCutoff = raw.backfillCutoff === undefined ? SWING_ENTRY_PARAMS_DEFAULTS.backfillCutoff : raw.backfillCutoff
-  if (backfillCutoff !== null && !validTwClock(backfillCutoff, '09:20', '13:20')) {
-    throw new Error('execution_params_swing_entry_invalid:backfillCutoff')
-  }
-  const rsBetaAdjusted = raw.rsBetaAdjusted ?? SWING_ENTRY_PARAMS_DEFAULTS.rsBetaAdjusted
-  if (typeof rsBetaAdjusted !== 'boolean') {
-    throw new Error('execution_params_swing_entry_invalid:rsBetaAdjusted')
-  }
-  return {
-    orWindowMinutes,
-    rsThreshold,
-    atrMultiplier,
-    firstSignalStart,
-    orTouchToleranceTicks,
-    backfillCutoff,
-    rsBetaAdjusted,
-  }
-}
-
 let cachedSourceDigests: Promise<{ gateSourceDigest: string; exitSourceDigest: string }> | null = null
 
 export async function executionSourceDigests(): Promise<{ gateSourceDigest: string; exitSourceDigest: string }> {
@@ -275,7 +198,21 @@ export async function parseExecutionParams(
     ? pos.l4EntryContinuationDeadline
     : L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT
   const secondWaitingDeadlineFill = l4SecondWaitingDeadlineFillEnabled(normalizedPosForAccessors)
-  const swingEntry = parseSwingEntryParams(pos.swingEntry)
+  const swingEntryResolution = resolveSwingEntryConfig({ position: pos } as any)
+  if (!swingEntryResolution.ok) {
+    const detail = swingEntryResolution.errors.map((e) => `${e.field}:${e.reason}`).join(';')
+    throw new Error(`execution_params_swing_entry_invalid:${detail}`)
+  }
+  const swingEntry = {
+    orWindowMinutes: swingEntryResolution.values.orWindowMinutes,
+    rsThreshold: swingEntryResolution.values.rsThreshold,
+    atrMultiplier: swingEntryResolution.values.atrMultiplier,
+    firstSignalStart: swingEntryResolution.values.firstSignalStart,
+    firstSignalOffsetMinutes: swingEntryResolution.values.firstSignalOffsetMinutes,
+    orTouchToleranceTicks: swingEntryResolution.values.orTouchToleranceTicks,
+    backfillCutoff: swingEntryResolution.values.backfillCutoff,
+    rsBetaAdjusted: swingEntryResolution.values.rsBetaAdjusted,
+  }
 
   const fees = rawTradingConfig.fees
   if (!isPlainObject(fees)) {

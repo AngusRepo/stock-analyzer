@@ -1641,13 +1641,13 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             pg_raw.executescript(ddl_sql)
 
             expected_tables = parity.load_expected_learning_tables(required=True)
-            self.assertEqual(len(expected_tables), 145)
+            self.assertEqual(len(expected_tables), 146)
             ov = parity.load_keyrange_overrides(required=True)
             sm = parity.load_small_tables_allowlist(required=True)
             raw_specs = parity.discover_table_specs_from_sqlite(
                 d1_conn, overrides=ov, small_tables_allowlist=sm
             )
-            self.assertEqual(len(raw_specs), 145)
+            self.assertEqual(len(raw_specs), 146)
             self.assertEqual({s.name for s in raw_specs}, set(expected_tables))
             # Simulate post-ANALYZE PG where allowlisted small tables have known reltuples < 20_000
             import dataclasses
@@ -1726,7 +1726,7 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             self.assertEqual(rep.error_class, "vacuous_window")
             self.assertFalse(rep.acceptance)
             self.assertEqual(rep.tables_checked, 0)
-            self.assertEqual(rep.tables_vacuous + rep.tables_skipped, 145)
+            self.assertEqual(rep.tables_vacuous + rep.tables_skipped, 146)
             self.assertGreaterEqual(rep.tables_vacuous, 135)
             # CR r7 F1: 8 late-maturing tables are NEVER exempted even when whole-table empty!
             self.assertEqual(sorted(rep.unexpected_vacuous_tables), sorted(parity.DEFAULT_LATE_MATURING_TABLES))
@@ -1748,7 +1748,7 @@ class TestCrR4FixesF1ToF5AndSpec14(unittest.TestCase):
             )
             self.assertEqual(rep_weekly.status, "ok")
             self.assertTrue(rep_weekly.acceptance)
-            self.assertEqual(rep_weekly.tables_checked, 145)
+            self.assertEqual(rep_weekly.tables_checked, 146)
             self.assertEqual(rep_weekly.tables_skipped, 0)
         finally:
             d1_conn.close()
@@ -3194,7 +3194,7 @@ class TestCrR7FixesF1DataProvenVacuousAndF2SingleScanL0L1(unittest.TestCase):
             self.assertEqual(rep.diff_count, 0)
             self.assertEqual(rep.tables_checked, 11)  # 10 late-maturing + predictions
             self.assertEqual(rep.unexpected_vacuous_tables, [])
-            self.assertEqual(rep.tables_checked + rep.tables_vacuous + rep.tables_skipped, 145)
+            self.assertEqual(rep.tables_checked + rep.tables_vacuous + rep.tables_skipped, 146)
             self.assertGreater(rep.vacuous_reason_counts.get("table_empty", 0), 100)
             self.assertGreater(rep.vacuous_reason_counts.get("unwritten_table", 0), 0)
             self.assertEqual(rep.vacuous_reason_counts.get("no_new_rows_since:2026-12-10"), 1)

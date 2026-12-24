@@ -24,6 +24,12 @@ import {
   resolveExpectedMatureSignalDate,
 } from './matureSelectionEvidenceRecovery'
 import { STRATEGY_EVIDENCE_V5_LIVE_FRONTIER_START_DATE } from './strategyEvidenceV5Contract'
+import {
+  createLearningReadPacer,
+  createPacedLearningD1,
+  type LearningReadPacer,
+  type LearningReadPacingOptions,
+} from './learningReadPacing'
 
 export type EveningChainEvidenceClosure = {
   businessDate: string
@@ -322,14 +328,40 @@ export async function auditEveningChainEvidenceClosure(
   env: Bindings,
   businessDateInput: string,
   producerRunIdInput: string,
-  options: { requireSectorBreadth?: boolean } = {},
+  options: {
+    requireSectorBreadth?: boolean
+    learningDb?: D1Database
+    pacer?: LearningReadPacer
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+  } = {},
 ): Promise<EveningChainEvidenceClosure> {
   const businessDate = dateOnly(businessDateInput)
   const producerRunId = String(producerRunIdInput ?? '').trim()
   if (!producerRunId) throw new Error('evening_chain_closure_producer_run_id_missing')
   const marketDb = databaseForDataDomain(env, 'market')
-  const learningDb = databaseForDataDomain(env, 'learning')
+  const rawLearningDb = options.learningDb ?? databaseForDataDomain(env, 'learning')
+  const shouldWrapPacer = !options.learningDb && Boolean(
+    options.pacer || options.pacing || options.assertLease || options.pagePauseMs !== undefined,
+  )
+  const ownsPacer = shouldWrapPacer && !options.pacer
+  const pacer = shouldWrapPacer
+    ? (options.pacer ?? createLearningReadPacer({
+        ...options.pacing,
+        stage: 'before_promotion',
+        pagePauseMs: options.pagePauseMs,
+        assertLease: options.assertLease,
+      }))
+    : null
+  const learningDb = pacer ? createPacedLearningD1(rawLearningDb, pacer) : rawLearningDb
+  const learningDbPaced = Boolean(options.learningDb || pacer)
+  const pacedEnv: Bindings = learningDbPaced
+    ? ({ ...env, LEARNING_DB: learningDb, DB: learningDb } as Bindings)
+    : env
   const opsDb = databaseForDataDomain(env, 'ops')
+  let completed = false
+  try {
 
   const current = await learningDb.prepare(`
     SELECT COUNT(*) reference_rows,
@@ -637,7 +669,11 @@ export async function auditEveningChainEvidenceClosure(
     }
   }
 
-  const matureBacklog = await inspectMatureSelectionEvidenceGaps(env, businessDate)
+  const matureBacklog = await inspectMatureSelectionEvidenceGaps(
+    pacedEnv,
+    businessDate,
+    learningDbPaced ? { learningDbPaced: true } : {},
+  )
   const recoverableBacklog = matureBacklog.gaps.filter(isMatureSelectionEvidenceGapRecoverable)
   if (recoverableBacklog.length > 0) {
     throw new Error(
@@ -660,6 +696,7 @@ export async function auditEveningChainEvidenceClosure(
     )
   }
 
+  completed = true
   return {
     businessDate,
     referenceRows,
@@ -689,6 +726,9 @@ export async function auditEveningChainEvidenceClosure(
     formalBacklogDates: formalFrontier.backlog.map((row) => row.date),
     formalExcludedDates: formalFrontier.exclusions.map(row => row.signal_date),
     historicalCoverage: formalFrontier.exclusions.length ? 'known_missing_source' : 'complete',
+  }
+  } finally {
+    if (ownsPacer && pacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 

@@ -3199,38 +3199,57 @@ export async function verifyOrRepairCanonicalStrategyDecisionGrid(
   options: {
     date: string
     canonicalProducerRunId: string
+    pagePauseMs?: number
+    assertLease?: () => Promise<void>
+    pacing?: Omit<LearningReadPacingOptions, 'stage' | 'pagePauseMs' | 'assertLease'>
+    pacer?: LearningReadPacer
   },
 ): Promise<{
   repaired: boolean
   parity: CanonicalStrategyDecisionGridParity
   repair?: Awaited<ReturnType<typeof repairHistoricalStrategyDecisionGrid>>
 }> {
+  const ownsPacer = !options.pacer
+  const pacer = options.pacer ?? createLearningReadPacer({
+    ...options.pacing,
+    stage: 'decision_grid_verify_or_repair',
+    pagePauseMs: options.pagePauseMs,
+    assertLease: options.assertLease,
+  })
+  const pacedDb = createPacedLearningD1(db, pacer)
+  let completed = false
   try {
-    const parity = await assertCanonicalStrategyDecisionGridParity(db, options)
-    const decisionRows = await countCanonicalHardGateDecisionRows(db, options)
-    if (decisionRows > parity.expectedRows) {
-      throw new Error(
-        `historical_strategy_decision_grid_overflow:${options.date}:${decisionRows}/${parity.expectedRows}`,
-      )
+    try {
+      const parity = await assertCanonicalStrategyDecisionGridParity(pacedDb, options)
+      const decisionRows = await countCanonicalHardGateDecisionRows(pacedDb, options)
+      if (decisionRows > parity.expectedRows) {
+        throw new Error(
+          `historical_strategy_decision_grid_overflow:${options.date}:${decisionRows}/${parity.expectedRows}`,
+        )
+      }
+      completed = true
+      return {
+        repaired: false,
+        parity,
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!message.startsWith('strategy_decision_canonical_parity_failed:')) {
+        throw error
+      }
+      const repair = await repairHistoricalStrategyDecisionGrid(pacedDb, {
+        ...options,
+        scope: 'mismatched_symbols',
+      })
+      completed = true
+      return {
+        repaired: true,
+        parity: repair.parity,
+        repair,
+      }
     }
-    return {
-      repaired: false,
-      parity,
-    }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (!message.startsWith('strategy_decision_canonical_parity_failed:')) {
-      throw error
-    }
-    const repair = await repairHistoricalStrategyDecisionGrid(db, {
-      ...options,
-      scope: 'mismatched_symbols',
-    })
-    return {
-      repaired: true,
-      parity: repair.parity,
-      repair,
-    }
+  } finally {
+    if (ownsPacer) pacer.finish(completed ? 'ok' : 'error')
   }
 }
 
@@ -4837,6 +4856,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
     repairHistoricalDecisionGrid?: (
       signalDate: string,
       producerRunId: string,
+      learningDb?: D1Database,
     ) => Promise<unknown>
   },
 ): Promise<{ attemptedDates: number; successfulDates: number; blockedDates: number; rebuiltDecisions: number; rebuiltMatrixRows: number }> {
@@ -5000,7 +5020,7 @@ export async function rebuildHistoricalStrategyEvidenceV5(
       let strategyKeys = new Set(decisions.map((row) => row.strategy_id + '|' + row.strategy_version))
       let expectedCells = referenceSymbols.size * strategyKeys.size
       if ((!strategyKeys.size || decisions.length !== expectedCells) && options.repairHistoricalDecisionGrid) {
-        await options.repairHistoricalDecisionGrid(date, producerRunId)
+        await options.repairHistoricalDecisionGrid(date, producerRunId, db)
         decisions = (await loadDecisionGrid()).results ?? []
         strategyKeys = new Set(decisions.map((row) => row.strategy_id + '|' + row.strategy_version))
         expectedCells = referenceSymbols.size * strategyKeys.size
@@ -5646,6 +5666,7 @@ export async function drainHistoricalStrategyEvidenceV5(
     repairHistoricalDecisionGrid?: (
       signalDate: string,
       producerRunId: string,
+      learningDb?: D1Database,
     ) => Promise<unknown>
   },
 ): Promise<{
@@ -5781,7 +5802,10 @@ export async function finalizeStrategyLearningEvidenceV5(
   options: {
     allowPromotion?: boolean
     persistPolicy?: boolean
-    beforePromotion?: () => Promise<unknown>
+    beforePromotion?: (context: {
+      learningDb: D1Database
+      pacer: LearningReadPacer
+    }) => Promise<unknown>
     identityDb?: D1Database
     historicalPriorityDate?: string | null
     pagePauseMs?: number
@@ -5795,6 +5819,7 @@ export async function finalizeStrategyLearningEvidenceV5(
     repairHistoricalDecisionGrid?: (
       signalDate: string,
       producerRunId: string,
+      learningDb?: D1Database,
     ) => Promise<unknown>
     cachedStageResults?: Record<string, unknown>
     onStageTransition?: StrategyLearningFinalizerStageRuntime['onStageTransition']
@@ -5815,15 +5840,6 @@ export async function finalizeStrategyLearningEvidenceV5(
   }
   const stageLease = (stage: string) =>
     options.assertLease ? () => options.assertLease!(stage) : undefined
-  const pauseForStageBoundary = async (stage: string) => {
-    const boundaryPacer = createLearningReadPacer({
-      ...stagePacing,
-      stage,
-      pagePauseMs: options.pagePauseMs,
-      assertLease: stageLease(stage),
-    })
-    await boundaryPacer.pauseIfNeeded()
-  }
   const decisionEvidence = await runStrategyLearningFinalizerStage(
     'decision_evidence',
     () => reconcileSelectionDecisionEvidenceV4(db, date, {
@@ -5890,8 +5906,24 @@ export async function finalizeStrategyLearningEvidenceV5(
     await runStrategyLearningFinalizerStage(
       'before_promotion',
       async () => {
-        await pauseForStageBoundary('before_promotion')
-        return options.beforePromotion!()
+        const beforePromotionPacer = createLearningReadPacer({
+          ...stagePacing,
+          stage: 'before_promotion',
+          pagePauseMs: options.pagePauseMs,
+          assertLease: stageLease('before_promotion'),
+        })
+        const pacedBeforePromotionDb = createPacedLearningD1(db, beforePromotionPacer)
+        let completed = false
+        try {
+          const result = await options.beforePromotion!({
+            learningDb: pacedBeforePromotionDb,
+            pacer: beforePromotionPacer,
+          })
+          completed = true
+          return result
+        } finally {
+          beforePromotionPacer.finish(completed ? 'ok' : 'error')
+        }
       },
       options,
     )

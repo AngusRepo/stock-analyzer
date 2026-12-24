@@ -16,6 +16,8 @@ export const LEARNING_READ_LEASE_CHECK_INTERVAL_MS = 60_000
 export type LearningReadPacingSharedState = {
   hasCompletedPage: boolean
   lastPageCostMs: number
+  leaseLost?: boolean
+  leaseLostError?: unknown
 }
 
 export function createLearningReadPacingSharedState(): LearningReadPacingSharedState {
@@ -134,12 +136,20 @@ export function createLearningReadPacer(options: LearningReadPacingOptions): Lea
   }
 
   const checkLease = async (): Promise<void> => {
+    if (state.leaseLost) throw state.leaseLostError
     if (!assertLease) return
-    await assertLease()
-    lastLeaseCheckedAt = now()
+    try {
+      await assertLease()
+      lastLeaseCheckedAt = now()
+    } catch (error) {
+      state.leaseLost = true
+      state.leaseLostError = error
+      throw error
+    }
   }
 
   const checkLeaseIfDue = async (): Promise<void> => {
+    if (state.leaseLost) throw state.leaseLostError
     if (!assertLease) return
     if (lastLeaseCheckedAt === null || now() - lastLeaseCheckedAt >= leaseCheckIntervalMs) {
       await checkLease()

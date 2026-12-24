@@ -1044,9 +1044,10 @@ export async function runPostVerifyCallbackChain(
   if (yieldToContinuation()) return 'continue'
 
   results.push(await runTask('model-ic-rolling', (env, budget) => runModelIcRollingRefresh(env, ctx.runDate, budget)))
-  results.push(await runTask('signal-strength-buckets', async env => {
+  results.push(await runTask('signal-strength-buckets', async (env, budget) => {
     const bucketRes = await runSignalStrengthBucketsRefresh(env, ctx.runDate!, {
       assertLease: () => assertChainStageAuthority(ctx, 'signal-strength-buckets:read-pacing'),
+      pacing: { deadlineAt: budget.deadlineAt },
     })
     return bucketRes.summary
   }, { critical: false, timeoutMs: SIGNAL_STRENGTH_BUCKETS_TIMEOUT_MS }))

@@ -5,8 +5,13 @@ import { test } from 'node:test'
 import {
   LEARNING_READ_OVERLOAD_MAX_RETRIES,
   LEARNING_READ_OVERLOAD_RETRY_DELAY_MS,
+  createLearningReadPacer,
   createLearningReadPacingSharedState,
 } from './learningReadPacing'
+import {
+  auditEveningChainEvidenceClosure,
+  summarizeEveningChainEvidenceClosure,
+} from './eveningChainEvidenceClosure'
 import {
   CANONICAL_SELECTION_ADJUSTMENT_SOURCE,
   CANONICAL_SELECTION_LABEL_SCHEMA_VERSION,
@@ -46,9 +51,11 @@ import {
   listStrategyRewardSourceRows,
   listStrategySpecsForLearning,
   refreshStrategyAdaptivePolicyState,
+  repairHistoricalStrategyDecisionGrid,
   seedDefaultStrategySpecRegistry,
+  verifyOrRepairCanonicalStrategyDecisionGrid,
 } from './strategyLearning'
-import { loadStrategyMarginalEdgeSource } from './strategyMarginalEdgeV4'
+import { loadStrategyMarginalEdgeSource, refreshStrategyMarginalEdgeV4 } from './strategyMarginalEdgeV4'
 import {
   ROUTE_ELIGIBILITY_HEADS_PER_STATEMENT,
   auditStrategyRouteBackfillEligibility,
@@ -634,6 +641,35 @@ test('A2: signal_strength_buckets cost-based pauses, single-query overload retry
     )
     assert.equal(readsAfterLoss, 0)
     assert.equal(writesAfterLoss, 0)
+
+    // S1: deadlineAt stops overload retry immediately when retry sleep would cross the task timeout budget
+    let deadlineClock = 500_000
+    let deadlineAttempts = 0
+    const deadlineSleeps: number[] = []
+    const deadlineErr = new Error('D1_ERROR: D1 DB is overloaded: near-deadline')
+    const deadlineEnv = {
+      ...f.env,
+      LEARNING_DB: createSqliteD1(f.learningSql, {
+        onQuery: () => {
+          deadlineAttempts += 1
+          return { error: deadlineErr }
+        },
+      }),
+    }
+    await assert.rejects(
+      () => runSignalStrengthBucketsRefresh(deadlineEnv, '2026-12-16', {
+        pagePauseMs: 0,
+        pacing: {
+          now: () => deadlineClock,
+          sleep: async (ms) => { deadlineSleeps.push(ms); deadlineClock += ms },
+          deadlineAt: deadlineClock + 8_000, // < 12_000ms retryDelayMs -> must not sleep past deadline
+          log: () => {},
+        },
+      }),
+      (e: unknown) => e === deadlineErr,
+    )
+    assert.equal(deadlineAttempts, 1, 'must abort retry instead of sleeping past deadlineAt')
+    assert.deepEqual(deadlineSleeps, [])
   } finally {
     f.learningSql.close()
     f.marketSql.close()
@@ -1130,10 +1166,42 @@ async function seedFullFinalizerFixture(dateCount = 12, symbolsPerDate = 10) {
     INSERT INTO daily_recommendations VALUES (?, ?, 0.7, NULL, NULL, 'BUY', 1, 1, 1, NULL)
   `)
 
+  const ops = new DatabaseSync(':memory:')
+  const market = new DatabaseSync(':memory:')
+  ops.exec(OPS_SCHEMA)
+  market.exec(MARKET_SCHEMA)
+
+  const headStmt = ops.prepare(`
+    INSERT INTO canonical_run_heads(logical_run_key, run_id, promoted_at)
+    VALUES (?, ?, '2026-10-01T00:00:00Z')
+  `)
+  const sessionStmt = market.prepare(`
+    INSERT INTO market_trading_sessions(session_date, source, sample_size)
+    VALUES (?, 'canonical_market_daily', 900)
+  `)
+  const projStatusStmt = ops.prepare(`
+    INSERT INTO price_horizon_projection_status(
+      signal_date, entry_date, exit_date, candidate_count, materialized_count,
+      rejected_count, status, source, projection_version
+    ) VALUES (?, ?, ?, ?, ?, 0, 'success', 'fixture', ?)
+  `)
+  db.prepare(`
+    INSERT INTO strategy_redundancy_artifacts_v1(
+      artifact_id, as_of_date, status, source_contract, strategy_count, paired_date_count,
+      oof_max_date, edge_count, effective_strategy_count, graph_json, evidence_artifact_id
+    ) VALUES ('sim-art-1', ?, 'pass', 'strategy-redundancy-oof-evidence-v1', ?, ?, ?, 0, ?, '{}', 'ev-sim-1')
+  `).run(asOfDate, runtimeSpecs.length, dates.length, dates[dates.length - 2], runtimeSpecs.length)
+
   for (let dIdx = 0; dIdx < dates.length; dIdx += 1) {
     const date = dates[dIdx]
     const runId = heads[date]
     const expectedCells = symbolsPerDate * runtimeSpecs.length
+    headStmt.run(`screener:${date}:TW:production:market_screener`, runId)
+    sessionStmt.run(date)
+    if (dIdx < dates.length - 1) {
+      const nextDate = new Date(baseMs + (dIdx + 1) * 86_400_000).toISOString().slice(0, 10)
+      projStatusStmt.run(date, nextDate, nextDate, symbolsPerDate, symbolsPerDate, PRICE_HORIZON_PROJECTION_VERSION)
+    }
     runStmt.run(
       runId, date, symbolsPerDate, runtimeSpecs.length, expectedCells, expectedCells,
       STRATEGY_FORMAL_LABELER_VERSION, SELECTION_REFERENCE_CONTRACT_VERSION,
@@ -1179,13 +1247,22 @@ async function seedFullFinalizerFixture(dateCount = 12, symbolsPerDate = 10) {
       }
     }
   }
-  return { db, core, heads, dates, asOfDate }
+  const makeClosureEnv = (learningD1: D1Database): any => ({
+    DB: learningD1,
+    LEARNING_DB: learningD1,
+    OPS_DB: createSqliteD1(ops),
+    MARKET_DB: createSqliteD1(market),
+    MULTI_D1_ACTIVE_DOMAINS: 'learning,ops,market',
+    MULTI_D1_STRICT: 'true',
+  })
+  return { db, core, ops, market, heads, dates, asOfDate, makeClosureEnv }
 }
 
-test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalizer cleanly in one pass, and removing pacing on any stage turns RED', async () => {
+test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalizer (including decision_grid_verify_or_repair + real before_promotion auditEveningChainEvidenceClosure) cleanly in one pass, and removing pacing on any stage turns RED', async () => {
   // 1. Full end-to-end finalizer run under 10s window (threshold = 4,000 ms, cost = 1,200 ms/query).
   // With cost-based pacing (pause = 2 * 1200 = 2400ms, cycle = 3600ms -> at most 3 queries in 10s = 3600ms <= 4000ms),
-  // EVERY stage + stage boundary completes in ONE pass with ZERO overloads!
+  // EVERY stage + stage boundary (including verifyOrRepair -> decision_evidence and before_promotion -> marginal_edge)
+  // completes in ONE pass with ZERO overloads!
   const full = await seedFullFinalizerFixture(12, 10)
   try {
     const clock = createFakeClock()
@@ -1199,18 +1276,49 @@ test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalize
     const logs: string[] = []
     const pacedDb = createSqliteD1(full.db, { onQuery: sim.onQuery })
     const coreDb = createSqliteD1(full.core)
+    const closureEnv = full.makeClosureEnv(pacedDb)
+    const sharedState = createLearningReadPacingSharedState()
 
+    const gridCheck = await verifyOrRepairCanonicalStrategyDecisionGrid(pacedDb, {
+      date: full.asOfDate,
+      canonicalProducerRunId: full.heads[full.asOfDate],
+      pacing: {
+        sharedState,
+        now: clock.now,
+        sleep: clock.sleep,
+        maxRetries: 0,
+        log: (line) => logs.push(line),
+      },
+    })
+    assert.equal(gridCheck.repaired, false)
+    assert.equal(sharedState.hasCompletedPage, true, 'verifyOrRepair must carry final cost into decision_evidence')
+
+    let beforePromotionSummary = ''
     const out = await finalizeStrategyLearningEvidenceV5(pacedDb, full.asOfDate, {
       allowPromotion: false,
       persistPolicy: true,
       identityDb: coreDb,
       resolveCanonicalScreenerRunIds: async () => full.heads,
       resolveHistoricalRegime: async () => 'BULL',
-      beforePromotion: async () => 'closure=ok',
+      repairHistoricalDecisionGrid: (signalDate, producerRunId, db) => repairHistoricalStrategyDecisionGrid(
+        db ?? pacedDb,
+        { date: signalDate, canonicalProducerRunId: producerRunId },
+      ),
+      beforePromotion: async ({ learningDb }) => {
+        const audit = await auditEveningChainEvidenceClosure(
+          closureEnv,
+          full.asOfDate,
+          full.heads[full.asOfDate],
+          { requireSectorBreadth: false, learningDb },
+        )
+        beforePromotionSummary = summarizeEveningChainEvidenceClosure(audit)
+        return beforePromotionSummary
+      },
       onStageTransition: async (stage, status) => {
         if (status === 'success') stageOrder.push(stage)
       },
       pacing: {
+        sharedState,
         now: clock.now,
         sleep: clock.sleep,
         maxRetries: 0, // Zero retries allowed: MUST pass purely via pacing + cross-stage carryover!
@@ -1223,7 +1331,12 @@ test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalize
     assert.ok(out.routeBackfillEligibility.length === 12)
     assert.ok(out.routeCalibration.runId.length > 0)
     assert.ok(out.policy !== null)
-    assert.ok(sim.totalQueries >= 40, `expected full multi-stage query workload, got ${sim.totalQueries}`)
+    assert.match(beforePromotionSummary, /formal_backlog=none/)
+    const beforePromotionLog = logs.find((l) => l.includes('stage=before_promotion'))
+    assert.ok(beforePromotionLog, `expected before_promotion pacing log, got: ${logs.join('\n')}`)
+    const bpQueries = Number(beforePromotionLog.match(/queries=(\d+)/)?.[1] ?? 0)
+    assert.ok(bpQueries >= 6, `before_promotion must execute real auditEveningChainEvidenceClosure learning-db queries (>=6), got ${bpQueries}`)
+    assert.ok(sim.totalQueries >= 50, `expected full multi-stage query workload, got ${sim.totalQueries}`)
     assert.ok(
       sim.maxWindowBusyMs <= 4_000,
       `10s sliding window busy time must stay <= 4000ms across all stages, got ${sim.maxWindowBusyMs}ms`,
@@ -1243,12 +1356,21 @@ test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalize
   } finally {
     full.db.close()
     full.core.close()
+    full.ops.close()
+    full.market.close()
   }
 
-  // 2. Mutation check: removing pacing (`pagePauseMs: 0`, `maxRetries: 0`) on ANY individual stage MUST overload & fail RED!
+  // 2. Mutation check: removing pacing (`pagePauseMs: 0`, `maxRetries: 0`) on ANY individual stage (including before_promotion!) MUST overload & fail RED!
   const stagesToVerifyRed: Array<{
     name: string
-    run: (db: D1Database, core: D1Database, heads: Record<string, string>, asOfDate: string, pacing: any) => Promise<unknown>
+    run: (
+      db: D1Database,
+      core: D1Database,
+      heads: Record<string, string>,
+      asOfDate: string,
+      pacing: any,
+      makeClosureEnv: (learningD1: D1Database) => any,
+    ) => Promise<unknown>
   }> = [
     {
       name: 'decision_evidence',
@@ -1311,6 +1433,31 @@ test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalize
       }),
     },
     {
+      name: 'before_promotion',
+      run: async (db, core, heads, asOfDate, pacing, makeClosureEnv) => {
+        // Prepare decision_reconciled + labels first using raw SQL so closure runs its full 8+ learning-db queries unpaced
+        const raw = (db as any).__raw as DatabaseSync
+        const cleanDb = createSqliteD1(raw)
+        await reconcileSelectionDecisionEvidenceV4(cleanDb, asOfDate, {
+          identityDb: core,
+          canonicalProducerRunId: heads[asOfDate],
+          pagePauseMs: 0,
+          pacing: { log: () => {} },
+        })
+        await materializeCanonicalSelectionLabelsV4(cleanDb, {
+          asOfDate,
+          canonicalRunIds: heads,
+          pagePauseMs: 0,
+          pacing: { log: () => {} },
+        })
+        return auditEveningChainEvidenceClosure(makeClosureEnv(db), asOfDate, heads[asOfDate], {
+          requireSectorBreadth: false,
+          pagePauseMs: 0,
+          pacing,
+        })
+      },
+    },
+    {
       name: 'marginal_edge',
       run: (db, _core, heads, asOfDate, pacing) => loadStrategyMarginalEdgeSource(db, asOfDate, '2025-01-01', heads, {
         pagePauseMs: 0,
@@ -1356,39 +1503,316 @@ test('B6 (Appendix): 10s sliding overload-window simulation runs ENTIRE finalize
           sleep: clock.sleep,
           maxRetries: 0,
           log: () => {},
-        }),
+        }, f.makeClosureEnv),
         /D1 DB is overloaded/,
         `removing pacing on stage ${stage.name} must trip the 10s overload window`,
       )
     } finally {
       f.db.close()
       f.core.close()
+      f.ops.close()
+      f.market.close()
     }
   }
 
-  // 3. Cross-stage carryover check: stage N ends with 2,000ms query -> stage N+1's FIRST query pauses 4,000ms!
-  const carry = createLearningReadPacingSharedState()
-  carry.hasCompletedPage = true
-  carry.lastPageCostMs = 2_000
-  const fCarry = await seedFullFinalizerFixture(2, 5)
+  // 3. Cross-stage carryover check: before_promotion final query cost MUST carry into marginal_edge's FIRST query pause!
+  const fCarry = await seedFullFinalizerFixture(12, 10)
   try {
-    const clock = createFakeClock()
-    const observedPauses: Array<{ pauseMs: number; costMs: number }> = []
-    await auditStrategyRouteBackfillEligibility(createSqliteD1(fCarry.db), fCarry.asOfDate, {
-      persist: false,
+    const cleanDb = createSqliteD1(fCarry.db)
+    await reconcileSelectionDecisionEvidenceV4(cleanDb, fCarry.asOfDate, {
+      identityDb: createSqliteD1(fCarry.core),
+      canonicalProducerRunId: fCarry.heads[fCarry.asOfDate],
+      pagePauseMs: 0,
+      pacing: { log: () => {} },
+    })
+    await materializeCanonicalSelectionLabelsV4(cleanDb, {
+      asOfDate: fCarry.asOfDate,
       canonicalRunIds: fCarry.heads,
+      pagePauseMs: 0,
+      pacing: { log: () => {} },
+    })
+    const clock = createFakeClock()
+    const carryState = createLearningReadPacingSharedState()
+    const timedDb = createSqliteD1(fCarry.db, {
+      onClockAdvance: (ms) => clock.advance(ms),
+      onQuery: () => ({ durationMs: 1_500 }),
+    })
+    await auditEveningChainEvidenceClosure(fCarry.makeClosureEnv(timedDb), fCarry.asOfDate, fCarry.heads[fCarry.asOfDate], {
+      requireSectorBreadth: false,
       pacing: {
+        sharedState: carryState,
         now: clock.now,
         sleep: clock.sleep,
-        sharedState: carry,
-        onPause: (pauseMs, costMs) => observedPauses.push({ pauseMs, costMs }),
         log: () => {},
       },
     })
-    assert.deepEqual(observedPauses[0], { pauseMs: 4_000, costMs: 2_000 }, 'first query of next stage must pause for previous stage last query cost')
+    assert.equal(carryState.hasCompletedPage, true, 'before_promotion must NOT clear sharedState on exit')
+    assert.equal(carryState.lastPageCostMs, 1_500)
+    const marginalEdgePauses: Array<{ pauseMs: number; costMs: number }> = []
+    await loadStrategyMarginalEdgeSource(timedDb, fCarry.asOfDate, '2025-01-01', fCarry.heads, {
+      pacing: {
+        sharedState: carryState,
+        now: clock.now,
+        sleep: clock.sleep,
+        onPause: (pauseMs, costMs) => marginalEdgePauses.push({ pauseMs, costMs }),
+        log: () => {},
+      },
+    })
+    assert.deepEqual(
+      marginalEdgePauses[0],
+      { pauseMs: 3_000, costMs: 1_500 },
+      'marginal_edge first query must pause for before_promotion final query cost',
+    )
   } finally {
     fCarry.db.close()
     fCarry.core.close()
+    fCarry.ops.close()
+    fCarry.market.close()
+  }
+})
+
+// ============================================================================
+// PART B7: verifyOrRepairCanonicalStrategyDecisionGrid + historical repairHistoricalDecisionGrid pacing
+// ============================================================================
+
+test('B7 (F1): verifyOrRepairCanonicalStrategyDecisionGrid retries only the overloaded query, carries cost into decision_evidence, repairs idempotently on ambiguous overload, and historical_evidence passes paced D1 into repairHistoricalDecisionGrid', async () => {
+  // 1. Parity verify overloads once on the parity JOIN query -> retries ONLY that query after 12s & carries cost forward
+  const f1 = await seedFullFinalizerFixture(3, 6)
+  try {
+    const clock = createFakeClock()
+    const sharedState = createLearningReadPacingSharedState()
+    const order: string[] = []
+    let parityFailedOnce = false
+    const flakyDb = createSqliteD1(f1.db, {
+      onClockAdvance: (ms) => clock.advance(ms),
+      onQuery: (ev) => {
+        if (ev.sql.includes('strategy_label_matrix_runs_v4')) {
+          order.push('header')
+          return { durationMs: 200 }
+        }
+        if (ev.sql.includes('matrix_evaluable_rows')) {
+          order.push('parity')
+          if (!parityFailedOnce) {
+            parityFailedOnce = true
+            return { error: new Error('D1_ERROR: D1 DB is overloaded') }
+          }
+          return { durationMs: 900 }
+        }
+        if (ev.sql.includes('SELECT COUNT(*) count') && ev.sql.includes('FROM strategy_decision_log')) {
+          order.push('count')
+          return { durationMs: 1_100 }
+        }
+        return { durationMs: 150 }
+      },
+    })
+
+    const verifyRes = await verifyOrRepairCanonicalStrategyDecisionGrid(flakyDb, {
+      date: f1.asOfDate,
+      canonicalProducerRunId: f1.heads[f1.asOfDate],
+      pacing: { sharedState, now: clock.now, sleep: clock.sleep, log: () => {} },
+    })
+    assert.equal(verifyRes.repaired, false)
+    assert.deepEqual(order, ['header', 'parity', 'parity', 'count'], 'only the overloaded parity query retried')
+    assert.equal(clock.sleeps.filter((ms) => ms === 12_000).length, 1)
+    assert.equal(sharedState.hasCompletedPage, true)
+    assert.equal(sharedState.lastPageCostMs, 1_100)
+
+    // Carryover into decision_evidence first query
+    const dePauses: Array<{ pauseMs: number; costMs: number }> = []
+    await reconcileSelectionDecisionEvidenceV4(flakyDb, f1.asOfDate, {
+      identityDb: createSqliteD1(f1.core),
+      canonicalProducerRunId: f1.heads[f1.asOfDate],
+      pacing: {
+        sharedState,
+        now: clock.now,
+        sleep: clock.sleep,
+        onPause: (pauseMs, costMs) => dePauses.push({ pauseMs, costMs }),
+        log: () => {},
+      },
+    })
+    assert.deepEqual(dePauses[0], { pauseMs: 2_200, costMs: 1_100 })
+  } finally {
+    f1.db.close()
+    f1.core.close()
+    f1.ops.close()
+    f1.market.close()
+  }
+
+  // 2. Parity mismatch triggers repair; ambiguous overload (commitBeforeError) on repair UPSERT retries ONLY that upsert idempotently!
+  const f2 = await seedFullFinalizerFixture(3, 6)
+  try {
+    // Delete 1 symbol's decisions so parity fails and triggers mismatched_symbols repair
+    f2.db.prepare('DELETE FROM strategy_decision_log WHERE date=? AND symbol=?').run(f2.asOfDate, '2000')
+    const clock = createFakeClock()
+    let upsertCalls = 0
+    let failedUpsertOnce = false
+    const flakyDb = createSqliteD1(f2.db, {
+      onClockAdvance: (ms) => clock.advance(ms),
+      onQuery: (ev) => {
+        if (ev.sql.includes('INSERT INTO strategy_decision_log')) {
+          upsertCalls += 1
+          if (!failedUpsertOnce) {
+            failedUpsertOnce = true
+            return { error: new Error('D1_ERROR: D1 DB is overloaded'), commitBeforeError: true }
+          }
+          return { durationMs: 300 }
+        }
+        return { durationMs: 100 }
+      },
+    })
+    const repaired = await verifyOrRepairCanonicalStrategyDecisionGrid(flakyDb, {
+      date: f2.asOfDate,
+      canonicalProducerRunId: f2.heads[f2.asOfDate],
+      pagePauseMs: 0,
+      pacing: { now: clock.now, sleep: clock.sleep, log: () => {} },
+    })
+    assert.equal(repaired.repaired, true)
+    assert.equal(repaired.parity.mismatchRows, 0)
+    assert.equal(upsertCalls, 2, 'only the overloaded repair upsert retried and succeeded idempotently')
+    assert.deepEqual(clock.sleeps, [12_000])
+  } finally {
+    f2.db.close()
+    f2.core.close()
+    f2.ops.close()
+    f2.market.close()
+  }
+
+  // 3. historical_evidence passes its paced D1 into repairHistoricalDecisionGrid callback
+  const f3 = await seedFullFinalizerFixture(3, 6)
+  try {
+    // Delete decisions on the pending rebuild date (asOfDate) so historical_evidence invokes repairHistoricalDecisionGrid
+    f3.db.prepare('DELETE FROM strategy_decision_log WHERE date=?').run(f3.asOfDate)
+    const clock = createFakeClock()
+    let callbackReceivedPacedDb = false
+    let repairUpsertAttempts = 0
+    const rawDb = createSqliteD1(f3.db, {
+      onClockAdvance: (ms) => clock.advance(ms),
+      onQuery: (ev) => {
+        if (ev.sql.includes('INSERT INTO strategy_decision_log')) {
+          repairUpsertAttempts += 1
+          if (repairUpsertAttempts === 1) {
+            return { error: new Error('D1_ERROR: D1 DB is overloaded') }
+          }
+        }
+        return { durationMs: 100 }
+      },
+    })
+    const histRes = await drainHistoricalStrategyEvidenceV5(rawDb, {
+      asOfDate: f3.asOfDate,
+      identityDb: createSqliteD1(f3.core),
+      resolveCanonicalScreenerRunIds: async () => f3.heads,
+      resolveHistoricalRegime: async () => 'BULL',
+      repairHistoricalDecisionGrid: (signalDate, producerRunId, pacedDb) => {
+        callbackReceivedPacedDb = Boolean(pacedDb && pacedDb !== rawDb)
+        return repairHistoricalStrategyDecisionGrid(pacedDb ?? rawDb, {
+          date: signalDate,
+          canonicalProducerRunId: producerRunId,
+        })
+      },
+      pagePauseMs: 0,
+      pacing: { now: clock.now, sleep: clock.sleep, log: () => {} },
+    })
+    assert.equal(callbackReceivedPacedDb, true, 'historical_evidence must pass paced D1 into repairHistoricalDecisionGrid')
+    assert.equal(repairUpsertAttempts, 2, 'overload inside repairHistoricalDecisionGrid must retry via paced D1')
+    assert.equal(histRes.successfulDates, 1)
+    assert.equal(clock.sleeps.filter((ms) => ms === 12_000).length, 1)
+  } finally {
+    f3.db.close()
+    f3.core.close()
+    f3.ops.close()
+    f3.market.close()
+  }
+})
+
+// ============================================================================
+// PART B8 (F2): Lease-loss latch blocks catch-block UPDATE after lease expiry (<60s)
+// ============================================================================
+
+test('B8 (F2): once lease loss is observed during retry wait, pacer latches it and blocks marginal_edge catch-block status=failed UPDATE with 0 post-loss DB queries', async () => {
+  const f = await seedFullFinalizerFixture(12, 10)
+  try {
+    const cleanDb = createSqliteD1(f.db)
+    await materializeCanonicalSelectionLabelsV4(cleanDb, {
+      asOfDate: f.asOfDate,
+      canonicalRunIds: f.heads,
+      pagePauseMs: 0,
+      pacing: { log: () => {} },
+    })
+
+    const clock = createFakeClock()
+    const sharedState = createLearningReadPacingSharedState()
+    let leaseActive = true
+    let triggeredWriteOverload = false
+    let queriesAfterLeaseLoss = 0
+    let failedStatusUpdateAttempts = 0
+
+    const flakyDb = createSqliteD1(f.db, {
+      onClockAdvance: (ms) => clock.advance(ms),
+      onQuery: (ev) => {
+        if (!leaseActive) {
+          queriesAfterLeaseLoss += 1
+          if (ev.sql.includes("SET status='failed'")) {
+            failedStatusUpdateAttempts += 1
+          }
+        }
+        if (ev.kind === 'batch' && ev.sql.includes('INSERT INTO strategy_marginal_edge_v4') && !triggeredWriteOverload) {
+          triggeredWriteOverload = true
+          return { error: new Error('D1_ERROR: D1 DB is overloaded') }
+        }
+        return { durationMs: 100 }
+      },
+    })
+
+    const leaseErr = new Error(`strategy_learning_lease_lost:${f.asOfDate}:run-edge:owner-1`)
+    let caught: unknown
+    try {
+      await refreshStrategyMarginalEdgeV4(flakyDb, f.asOfDate, {
+        allowPromotion: false,
+        canonicalRunIds: f.heads,
+        pagePauseMs: 0,
+        assertLease: async () => {
+          if (!leaseActive) throw leaseErr
+        },
+        pacing: {
+          sharedState,
+          now: clock.now,
+          sleep: async (ms) => {
+            await clock.sleep(ms)
+            // Lease expires during the 12s retry wait (only 12s < 60s since last successful check!)
+            if (ms === LEARNING_READ_OVERLOAD_RETRY_DELAY_MS) {
+              leaseActive = false
+            }
+          },
+          log: () => {},
+        },
+      })
+    } catch (e) {
+      caught = e
+    }
+
+    assert.equal(triggeredWriteOverload, true, 'must hit strategy_marginal_edge_v4 write overload')
+    assert.strictEqual(caught, leaseErr, 'must rethrow exact lease-loss error')
+    assert.equal(failedStatusUpdateAttempts, 0, 'catch-block UPDATE SET status=failed MUST execute 0 times after lease loss')
+    assert.equal(queriesAfterLeaseLoss, 0, '0 DB queries may execute after lease loss even within 60s interval')
+
+    // Sibling pacer sharing the same sharedState MUST also refuse all queries immediately with 0 DB calls
+    let siblingDbCalls = 0
+    const siblingPacer = createLearningReadPacer({
+      stage: 'sibling_after_loss',
+      sharedState,
+      assertLease: async () => {}, // even if assertLease wouldn't be due, latch MUST fire!
+      log: () => {},
+    })
+    await assert.rejects(
+      () => siblingPacer.runPage(async () => { siblingDbCalls += 1; return 'never' }),
+      (err: unknown) => err === leaseErr,
+    )
+    assert.equal(siblingDbCalls, 0)
+  } finally {
+    f.db.close()
+    f.core.close()
+    f.ops.close()
+    f.market.close()
   }
 })
 

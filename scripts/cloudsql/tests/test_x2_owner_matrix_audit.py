@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""X-2 (Card #945): 7-domain owner-matrix & split-owner audit CI verification tests."""
+"""X-2 (Card #945): 7-domain owner-matrix, split-owner audit, F1 execution paths, F2 full-inventory
+ratchet mutations, and F3 source-derived table-list verification tests."""
 from __future__ import annotations
 
+import copy
 import csv
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -60,16 +63,14 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
         self.assertTrue(res["ok"], f"learning delegated ratchet failed: {res['errors']}")
 
     def test_4_mutation_picking_multi_writer_winner_or_allowing_split_read_fails(self) -> None:
-        # Pick `execution` which is small and has multi-writer tables (`broker_execution_*`).
         exec_csv = REPO_ROOT / "scripts" / "cloudsql" / "owner_matrix_execution.csv"
         with exec_csv.open("r", encoding="utf-8", newline="") as fh:
             orig_rows = list(csv.DictReader(fh))
 
         with tempfile.TemporaryDirectory() as td:
-            # 4a. Unilaterally picking a winner for a multi-writer table MUST fail.
             bad_rows_a = [dict(r) for r in orig_rows]
             target = next(r for r in bad_rows_a if r["writer_owner_status"] == "multi_writer_needs_sa_decision")
-            target["unique_writer"] = "controller"
+            target["unique_writer"] = "controller_client"
             p_a = Path(td) / "bad_winner.csv"
             p_a.write_text(sdw.render_owner_matrix_csv(bad_rows_a), encoding="utf-8")
             res_a = sdw.check_owner_matrix_ratchet(
@@ -78,7 +79,6 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertFalse(res_a["ok"])
             self.assertIn("must NOT pick a winner", "\n".join(res_a["errors"]))
 
-            # 4b. Setting split_read_allowed=true MUST fail.
             bad_rows_b = [dict(r) for r in orig_rows]
             bad_rows_b[0]["split_read_allowed"] = "true"
             p_b = Path(td) / "bad_split_read.csv"
@@ -89,7 +89,6 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertFalse(res_b["ok"])
             self.assertIn("split_read_allowed must be 'false'", "\n".join(res_b["errors"]))
 
-            # 4c. Dropping a table row MUST fail.
             bad_rows_c = [dict(r) for r in orig_rows[1:]]
             p_c = Path(td) / "bad_missing_table.csv"
             p_c.write_text(sdw.render_owner_matrix_csv(bad_rows_c), encoding="utf-8")
@@ -99,7 +98,7 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertFalse(res_c["ok"])
             self.assertIn("table set mismatch", "\n".join(res_c["errors"]))
 
-    def test_5_every_application_job_covered_in_extended_inventories(self) -> None:
+    def test_5_every_application_job_and_modal_path_covered_in_extended_inventories(self) -> None:
         tools_dir = REPO_ROOT / "tools"
         if str(tools_dir) not in sys.path:
             sys.path.insert(0, str(tools_dir))
@@ -114,8 +113,267 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
                 expected_ctrl_jobs.issubset(ptl_keys),
                 f"{dom} missing application jobs: {sorted(expected_ctrl_jobs - ptl_keys)}",
             )
-            for req in ("worker", "monitoring_worker", "node:screener", "node:s12", "node:atomic", "node:native_paper", "modal:finlab_backfill", "modal:strategy_mining"):
+            for req in (
+                "worker",
+                "monitoring_worker",
+                "node:screener",
+                "node:s12",
+                "node:atomic",
+                "node:native_paper",
+                "modal:finlab_backfill",
+                "modal:external_evidence",
+                "modal:strategy_mining",
+            ):
                 self.assertIn(req, ptl_keys, f"{dom} missing runtime process `{req}`")
+
+    def test_6_f1_d1_execution_path_classification_and_three_modal_paths(self) -> None:
+        """CR r1 F1: lock exact d1_execution_path on canonical_market_daily, source_quality_metrics,
+        external_evidence_items, strategy_mining tables, learning trigger-only table, and worker/scripts."""
+        market_by_tbl = {r["table"]: r for r in self.live_matrices["market"]}
+        research_by_tbl = {r["table"]: r for r in self.live_matrices["research"]}
+        learning_by_tbl = {r["table"]: r for r in self.live_matrices["learning"]}
+        ops_by_tbl = {r["table"]: r for r in self.live_matrices["ops"]}
+
+        # Path A only: canonical_market_daily executes via controller_proxy (+ modal_direct_rest fallback).
+        cmd = market_by_tbl["canonical_market_daily"]
+        self.assertEqual(cmd["writer_owner_status"], "single_writer")
+        self.assertEqual(cmd["unique_writer"], "controller_proxy")
+        self.assertEqual(cmd["d1_execution_path"], "controller_proxy;modal_direct_rest(fallback)")
+
+        # Path A + Path B: source_quality_metrics & external_evidence_items hit BOTH controller_proxy and modal_direct_rest.
+        multi_keys = {
+            (r["domain"], r["table"])
+            for r in self.live_summary["multi_writer_tables_for_claude_sa"]
+        }
+        for tbl in ("source_quality_metrics", "external_evidence_items"):
+            row = market_by_tbl[tbl]
+            self.assertEqual(row["writer_owner_status"], "multi_writer_needs_sa_decision", f"{tbl} must be multi-writer")
+            self.assertEqual(row["unique_writer"], "CONFLICT_NEEDS_SA_DECISION")
+            self.assertEqual(
+                row["d1_execution_path"],
+                "controller_proxy;modal_direct_rest;modal_direct_rest(fallback)",
+            )
+            self.assertIn(("market", tbl), multi_keys)
+
+        # Path C: strategy mining tables execute strictly via Worker strategyMiningGateway (`worker_gateway`).
+        for tbl in (
+            "strategy_mining_runs",
+            "strategy_mining_candidates",
+            "strategy_backtest_results",
+            "strategy_similarity_matrix",
+            "strategy_promotion_ledger",
+        ):
+            row = research_by_tbl[tbl]
+            self.assertEqual(row["writer_owner_status"], "single_writer")
+            self.assertEqual(row["unique_writer"], "worker_gateway")
+            self.assertEqual(row["d1_execution_path"], "worker_gateway")
+
+        # Suggestion #2: learning.data_domain_control_revisions is written by 17 schema triggers.
+        dcr = learning_by_tbl["data_domain_control_revisions"]
+        self.assertEqual(dcr["writer_owner_status"], "trigger_only")
+        self.assertEqual(dcr["unique_writer"], "SCHEMA_TRIGGER")
+        self.assertIn("schema_trigger:17_triggers", dcr["non_prod_or_retired_writers"])
+
+        # Suggestion #1: worker/scripts/postVerifyReceiptReconcile.ts captured as tools_only in ops.
+        pvr = ops_by_tbl["post_verify_task_receipts_v1"]
+        self.assertIn("tools_only:worker/scripts/postVerifyReceiptReconcile.ts", pvr["non_prod_or_retired_writers"])
+        ops_inv = json.loads((REPO_ROOT / "scripts/cloudsql/ops_writer_inventory.json").read_text(encoding="utf-8"))
+        ws_entries = [
+            r for r in ops_inv["static_writers"]
+            if r["file"] == "worker/scripts/postVerifyReceiptReconcile.ts"
+        ]
+        self.assertEqual(len(ws_entries), 2)
+        for e in ws_entries:
+            self.assertEqual(e["d1_execution_path"], ["tools_only"])
+
+        # Every static & dynamic entry in all 6 extended inventories carries valid d1_execution_path values.
+        for dom in sdw.EXTENDED_DOMAINS:
+            inv = json.loads(
+                (REPO_ROOT / "scripts/cloudsql" / sdw.DOMAIN_BINDING_META[dom]["inventory_file"]).read_text(encoding="utf-8")
+            )
+            for row in inv["static_writers"] + inv["dynamic_writers"]:
+                self.assertIn("d1_execution_path", row, f"Missing d1_execution_path in {dom} {row['file']}")
+                self.assertTrue(row["d1_execution_path"], f"Empty d1_execution_path in {dom} {row['file']}")
+                for p in row["d1_execution_path"]:
+                    self.assertIn(p, sdw.ALLOWED_D1_EXECUTION_PATHS)
+
+    def test_7_f2_full_inventory_ratchet_catches_all_six_mutations_and_ignores_line_only(self) -> None:
+        """CR r1 F2: every one of the 6 inventory tamper mutations MUST turn RED; line-number shifts stay GREEN."""
+        market_path = REPO_ROOT / "scripts/cloudsql/market_writer_inventory.json"
+        base_market = json.loads(market_path.read_text(encoding="utf-8"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 0. Shifting ONLY line numbers MUST stay GREEN.
+            line_shifted = copy.deepcopy(base_market)
+            for bucket in ("static_writers", "dynamic_writers", "retention_writers"):
+                for rec in line_shifted[bucket]:
+                    rec["line"] = int(rec["line"]) + 17
+            p_line = td_path / "line_shifted.json"
+            p_line.write_text(json.dumps(line_shifted), encoding="utf-8")
+            res_line = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p_line, include_closures=True, closures=self.closures
+            )
+            self.assertTrue(res_line["ok"], f"Line-number-only shift MUST stay GREEN: {res_line['errors']}")
+
+            # 1. Deleting 1 static entry -> RED.
+            m1 = copy.deepcopy(base_market)
+            m1["static_writers"].pop(0)
+            p1 = td_path / "m1_del_static.json"
+            p1.write_text(json.dumps(m1), encoding="utf-8")
+            self.assertFalse(
+                sdw.check_domain_inventory_ratchet(
+                    REPO_ROOT, "market", inventory_path=p1, include_closures=True, closures=self.closures
+                )["ok"]
+            )
+
+            # 2. Removing 1 table from dynamic writer `resolved_domain_tables` -> RED.
+            m2 = copy.deepcopy(base_market)
+            dyn_row = next(r for r in m2["dynamic_writers"] if len(r.get("resolved_domain_tables") or []) >= 2)
+            dyn_row["resolved_domain_tables"].pop(0)
+            p2 = td_path / "m2_drop_resolved_table.json"
+            p2.write_text(json.dumps(m2), encoding="utf-8")
+            res2 = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p2, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res2["ok"], "Removing a table from resolved_domain_tables MUST fail ratchet")
+            self.assertIn("market.dynamic_writers", "\n".join(res2["errors"]))
+
+            # 3. Flipping `writes_domain_db` from True to False -> RED.
+            m3 = copy.deepcopy(base_market)
+            st_row = next(r for r in m3["static_writers"] if r["writes_domain_db"] is True)
+            st_row["writes_domain_db"] = False
+            p3 = td_path / "m3_flip_writes_domain_db.json"
+            p3.write_text(json.dumps(m3), encoding="utf-8")
+            res3 = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p3, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res3["ok"], "Flipping writes_domain_db to False MUST fail ratchet")
+            self.assertIn("market.static_writers", "\n".join(res3["errors"]))
+
+            # 4. Clearing `runtimes` (and `d1_execution_path`) -> RED.
+            m4 = copy.deepcopy(base_market)
+            m4["static_writers"][0]["runtimes"] = []
+            p4 = td_path / "m4_clear_runtimes.json"
+            p4.write_text(json.dumps(m4), encoding="utf-8")
+            res4 = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p4, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res4["ok"], "Clearing runtimes MUST fail ratchet")
+
+            m4b = copy.deepcopy(base_market)
+            m4b["static_writers"][0]["d1_execution_path"] = []
+            p4b = td_path / "m4b_clear_exec_path.json"
+            p4b.write_text(json.dumps(m4b), encoding="utf-8")
+            res4b = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p4b, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res4b["ok"], "Clearing d1_execution_path MUST fail ratchet")
+
+            # 5. Moving a written table into `unwritten_domain_tables` -> RED.
+            m5 = copy.deepcopy(base_market)
+            moved = m5["written_domain_tables"].pop(0)
+            m5["unwritten_domain_tables"] = sorted([*m5["unwritten_domain_tables"], moved])
+            p5 = td_path / "m5_move_to_unwritten.json"
+            p5.write_text(json.dumps(m5), encoding="utf-8")
+            res5 = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p5, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res5["ok"], "Moving a written table to unwritten_domain_tables MUST fail ratchet")
+            self.assertIn("market.written_domain_tables", "\n".join(res5["errors"]))
+
+            # 6. Clearing `retention_writers` -> RED.
+            m6 = copy.deepcopy(base_market)
+            self.assertTrue(m6["retention_writers"])
+            m6["retention_writers"] = []
+            p6 = td_path / "m6_clear_retention.json"
+            p6.write_text(json.dumps(m6), encoding="utf-8")
+            res6 = sdw.check_domain_inventory_ratchet(
+                REPO_ROOT, "market", inventory_path=p6, include_closures=True, closures=self.closures
+            )
+            self.assertFalse(res6["ok"], "Clearing retention_writers MUST fail ratchet")
+            self.assertIn("market.retention_writers", "\n".join(res6["errors"]))
+
+    def test_8_f3_source_derived_table_lists_green_on_main_and_mutations_fail(self) -> None:
+        """CR r1 F3: hardcoded dynamic table lists match live source files; mutating any of the 4 sources turns RED."""
+        live_res = sdw.verify_dynamic_table_lists_match_source(REPO_ROOT)
+        self.assertTrue(live_res["ok"], f"Live F3 source check failed: {live_res['errors']}")
+        self.assertEqual(
+            set(live_res["checks_run"]),
+            {
+                "retention_exact_delete",
+                "audit_json_targets",
+                "artifact_scrub_targets",
+                "finlab_canonical_materializer",
+            },
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            syn = Path(td)
+            shutil.copytree(REPO_ROOT / "worker/domain-schemas", syn / "worker/domain-schemas")
+            (syn / "worker/src/lib").mkdir(parents=True)
+            (syn / "ml-controller/services").mkdir(parents=True)
+            for rel in (
+                "worker/src/lib/retentionArchiveOnly.ts",
+                "worker/src/lib/retentionLearningDrainGates.ts",
+                "worker/src/lib/auditJsonArchive.ts",
+                "worker/src/lib/artifactLifecycle.ts",
+                "ml-controller/services/finlab_canonical_materializer.py",
+            ):
+                shutil.copy2(REPO_ROOT / rel, syn / rel)
+
+            self.assertTrue(sdw.verify_dynamic_table_lists_match_source(syn)["ok"])
+
+            # Mutation A (CR r1 F3 case 1): add `market.factor_scores` to retentionArchiveOnly.ts -> RED.
+            ao = syn / "worker/src/lib/retentionArchiveOnly.ts"
+            ao_orig = ao.read_text(encoding="utf-8-sig")
+            ao.write_text(
+                ao_orig.replace("marketSource('stock_prices', 'stock_id'),", "marketSource('stock_prices', 'stock_id'),\n      marketSource('factor_scores', 'stock_id'),", 1),
+                encoding="utf-8",
+            )
+            res_a = sdw.verify_dynamic_table_lists_match_source(syn, domain="market")
+            self.assertFalse(res_a["ok"])
+            self.assertIn("factor_scores", "\n".join(res_a["errors"]))
+            ao.write_text(ao_orig, encoding="utf-8")
+
+            # Mutation B (CR r1 F3 case 2): replace `pending_buy_items` with `paper_orders` in auditJsonArchive.ts -> RED.
+            aj = syn / "worker/src/lib/auditJsonArchive.ts"
+            aj_orig = aj.read_text(encoding="utf-8-sig")
+            aj.write_text(
+                aj_orig.replace("table: 'pending_buy_items',", "table: 'paper_orders',", 1),
+                encoding="utf-8",
+            )
+            res_b = sdw.verify_dynamic_table_lists_match_source(syn, domain="paper")
+            self.assertFalse(res_b["ok"])
+            self.assertIn("paper_orders", "\n".join(res_b["errors"]))
+            aj.write_text(aj_orig, encoding="utf-8")
+
+            # Mutation C: add `system_logs` to SCRUB_TARGETS in artifactLifecycle.ts -> RED.
+            al = syn / "worker/src/lib/artifactLifecycle.ts"
+            al_orig = al.read_text(encoding="utf-8-sig")
+            al.write_text(
+                al_orig.replace("'screener_funnel_items:id:evidence',", "'screener_funnel_items:id:evidence',\n  'system_logs:id:message',", 1),
+                encoding="utf-8",
+            )
+            res_c = sdw.verify_dynamic_table_lists_match_source(syn, domain="ops")
+            self.assertFalse(res_c["ok"])
+            self.assertIn("system_logs", "\n".join(res_c["errors"]))
+            al.write_text(al_orig, encoding="utf-8")
+
+            # Mutation D: add `_row_statements("stock_prices", ...)` to finlab_canonical_materializer.py -> RED.
+            mat = syn / "ml-controller/services/finlab_canonical_materializer.py"
+            mat_orig = mat.read_text(encoding="utf-8-sig")
+            mat.write_text(
+                mat_orig + '\ndef _synthetic_drift():\n    return _row_statements("stock_prices", [], [], [], [])\n',
+                encoding="utf-8",
+            )
+            res_d = sdw.verify_dynamic_table_lists_match_source(syn, domain="market")
+            self.assertFalse(res_d["ok"])
+            self.assertIn("stock_prices", "\n".join(res_d["errors"]))
+            mat.write_text(mat_orig, encoding="utf-8")
+
+            self.assertTrue(sdw.verify_dynamic_table_lists_match_source(syn)["ok"])
 
 
 if __name__ == "__main__":

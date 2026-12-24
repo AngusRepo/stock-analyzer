@@ -6,27 +6,35 @@ Extends S1-0 (`scan_learning_writers.py`, Card #784) across all 7 Cloud SQL migr
 `learning_writer_inventory.json` and `scan_learning_writers.py` 100% untouched / byte-for-byte
 unchanged (avoiding conflicts with PR #717 / #793 / #784 / #785):
 
-  1. Per-domain static + dynamic writer inventories across all 6 scan roots (`worker/src`,
-     `ml-controller`, `ml-service`, `scripts`, `tools`, `shioaji-research`):
+  1. Per-domain static + dynamic writer inventories across all 7 scan roots (`worker/src`,
+     `ml-controller`, `ml-service`, `scripts`, `tools`, `shioaji-research`, `worker/scripts`):
        - `learning` delegates directly to `scan_learning_writers.py` (`learning_writer_inventory.json`).
        - `market`, `ops`, `core`, `paper`, `research`, `execution` emit dedicated per-domain files:
          `scripts/cloudsql/<domain>_writer_inventory.json`.
        - Resolves 100% of dynamic SQL write expressions repo-wide (`dynamic_unresolved_count == 0`).
-       - Tracks execution runtimes: `worker` (W1), `monitoring_worker` (W2, read-only), `node_runner`
-         (W3: `node:screener`, `node:s12`, `node:atomic`, `node:native_paper`), `controller`
-         (C1 service + all 10 Cloud Run Jobs), `ml_service` (Modal apps), and `tools_scripts` (T1).
+       - Classifies BOTH logical runtimes (`worker`, `monitoring_worker`, `node_runner`, `controller`,
+         `ml_service`, `tools_scripts`) AND exact `d1_execution_path` where SQL actually executes
+         against D1 (`worker_binding`, `controller_client`, `controller_proxy`, `modal_direct_rest`,
+         `modal_direct_rest(fallback)`, `worker_gateway`, `node_runner`, `tools_only`).
   2. Per-domain CI ratchets (`--domain <name> --check` / `--all-domains --check`):
-       - Unregistered or deleted static/dynamic writer fails the domain ratchet.
-       - Unresolved dynamic SQL write anywhere in the repo fails every domain ratchet.
-       - Live `process_table_lists` closure drift fails the domain ratchet.
+       - Full committed-vs-live inventory equality comparison ignoring ONLY line numbers (catches
+         deleted/added static or dynamic writes, tampered `resolved_domain_tables`, flipped
+         `writes_domain_db`, cleared `runtimes`/`d1_execution_path`, moved written/unwritten tables,
+         cleared `retention_writers`, and `process_table_lists` drift).
+       - Source-derived hardcoded table-list verification against `retentionArchiveOnly.ts` +
+         `retentionLearningDrainGates.ts`, `auditJsonArchive.ts`, `artifactLifecycle.ts`
+         (`SCRUB_TARGETS`), and `finlab_canonical_materializer.py` (AST).
        - Forbidden `.exec(` / `.dump(` on any domain D1 binding in `worker/src` fails.
        - `monitoring_worker` read-only guard on all 7 domain D1 bindings (`readOnlyD1.ts`).
   3. Unique writer & unique reader source audit (SPEC §3.2 #8, Wei 12/20 split-owner rule):
        - Emits `scripts/cloudsql/owner_matrix_<domain>.csv` for all 7 domains (100% of tables in
          `worker/domain-schemas/<domain>.sql`) and `scripts/cloudsql/split_owner_audit_summary.json`.
-       - NEVER arbitrarily picks a winner when a table has >=2 active production writer runtimes:
-         marks `writer_owner_status = multi_writer_needs_sa_decision` and
-         `unique_writer = CONFLICT_NEEDS_SA_DECISION` for Claude SA decision.
+       - Multi-writer status is determined by `d1_execution_path` (primary production paths);
+         tables with >=2 primary execution paths are flagged `writer_owner_status =
+         multi_writer_needs_sa_decision` and `unique_writer = CONFLICT_NEEDS_SA_DECISION`
+         for Claude SA decision (never auto-picked).
+       - Schema-trigger-only tables (e.g. `learning.data_domain_control_revisions`, 17 triggers)
+         are explicitly tagged `writer_owner_status = trigger_only`, `unique_writer = SCHEMA_TRIGGER`.
        - Enforces single-source Stage 2 reading (`db:routing:v1:<domain>`, `split_read_allowed=false`).
 """
 from __future__ import annotations
@@ -68,6 +76,10 @@ EXTENDED_DOMAINS: tuple[str, ...] = (
     "paper",
     "research",
     "execution",
+)
+EXTENDED_SCAN_ROOTS: tuple[str, ...] = (
+    *slw.DEFAULT_SCAN_ROOTS,
+    "worker/scripts",
 )
 
 DOMAIN_INVENTORY_SCHEMA_VERSION = "stockvision-cloudsql-x2-domain-writer-inventory-v1"
@@ -126,16 +138,44 @@ DOMAIN_BINDING_META: dict[str, dict[str, str]] = {
     },
 }
 
+# Allowed D1 execution path enum (CR r1 F1): where SQL is actually sent to Cloudflare D1.
+ALLOWED_D1_EXECUTION_PATHS: frozenset[str] = frozenset(
+    {
+        "worker_binding",
+        "controller_client",
+        "controller_proxy",
+        "modal_direct_rest",
+        "modal_direct_rest(fallback)",
+        "worker_gateway",
+        "node_runner",
+        "tools_only",
+    }
+)
+# Primary production D1 execution paths used to determine unique_writer vs multi_writer_needs_sa_decision.
+# `modal_direct_rest(fallback)` is an explicit fallback on Path A (controller_proxy) and is always
+# preserved in `d1_execution_path`, while `tools_only` represents non-prod manual operator tools.
+PRIMARY_D1_EXECUTION_PATHS: frozenset[str] = frozenset(
+    {
+        "worker_binding",
+        "controller_client",
+        "controller_proxy",
+        "modal_direct_rest",
+        "worker_gateway",
+        "node_runner",
+    }
+)
+
 OWNER_MATRIX_COLUMNS: tuple[str, ...] = (
     "domain",
     "table",
     "migration_status",
     "writer_owner_status",
     "unique_writer",
+    "d1_execution_path",
     "writer_runtimes",
     "writer_processes",
     "multi_writer_pattern",
-    "retention_writer_runtimes",
+    "retention_writer_paths",
     "non_prod_or_retired_writers",
     "reader_runtimes",
     "stage1_read_source",
@@ -145,18 +185,33 @@ OWNER_MATRIX_COLUMNS: tuple[str, ...] = (
     "sa_action_required",
 )
 
-PRODUCTION_WRITER_RUNTIMES: frozenset[str] = frozenset(
-    {"worker", "monitoring_worker", "node_runner", "controller", "ml_service"}
-)
-
-# Modal runtime job bridges that invoke repo Python modules at production runtime.
-MODAL_FINLAB_BACKFILL_FILES: frozenset[str] = frozenset(
+# Path A: Modal generates SQL and sends via controller `/finlab/backfill/d1/query` & `/d1/batch`
+# (`ml-controller/routers/finlab.py:743-753,776-777,1015-1032`), falling back to direct CF REST
+# when controller URL is unset (`tools/finlab_v4_remote_backfill.py:435`).
+FINLAB_CONTROLLER_PROXY_FILES: frozenset[str] = frozenset(
     {
         "tools/finlab_v4_remote_backfill.py",
         "tools/finlab_macro_context_snapshot.py",
-        "tools/materialize_external_evidence_once.py",
         "tools/finlab_revenue_monthly_release.py",
         "ml-controller/services/finlab_canonical_materializer.py",
+    }
+)
+
+# Path B: Modal executes `tools/materialize_external_evidence_once.py` (`ml-service/modal_app.py:5682`),
+# which calls Cloudflare D1 REST directly via `urllib.request.urlopen` (`:88-90`) without controller proxy
+# or shared `d1_client.py`.
+MODAL_DIRECT_REST_FILES: frozenset[str] = frozenset(
+    {
+        "tools/materialize_external_evidence_once.py",
+    }
+)
+
+# Path C: Strategy mining runs with `STRATEGY_MINING_D1_WORKER_ONLY="1"` on BOTH Modal
+# (`ml-service/modal_strategy_mining_app.py:133`) and Cloud Run (`deploy_ml_controller.sh:1442`),
+# routing exclusively through `worker/src/lib/strategyMiningGateway.ts`.
+WORKER_GATEWAY_FILES: frozenset[str] = frozenset(
+    {
+        "ml-controller/strategy_mining_job_main.py",
     }
 )
 
@@ -366,8 +421,8 @@ RETENTION_STATIC_SITES_EXTENDED: dict[tuple[str, str, str, str], str] = {
     ): "Ops O-4 gated scheduler_execution_tickets_v1 retention prune",
 }
 
-# Retention exact DELETE tables per domain (from worker/src/lib/retentionArchiveOnly.ts
-# + worker/src/lib/retentionLearningDrainGates.ts).
+# Retention exact DELETE tables per domain (verified live against worker/src/lib/retentionArchiveOnly.ts
+# + worker/src/lib/retentionLearningDrainGates.ts by `verify_dynamic_table_lists_match_source`).
 RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     "learning": slw.RETENTION_EXACT_DELETE_LEARNING_TABLES,
     "market": (
@@ -413,6 +468,8 @@ RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Verified live against AST of `ml-controller/services/finlab_canonical_materializer.py`
+# by `verify_dynamic_table_lists_match_source`.
 FINLAB_MATERIALIZER_TABLES_BY_DOMAIN: dict[str, tuple[str, ...]] = {
     "market": (
         "canonical_broker_flow_daily",
@@ -822,7 +879,8 @@ MULTI_DOMAIN_DYNAMIC_WRITE_RESOLUTIONS: dict[tuple[str, str, str], dict[str, Any
         "evidence": (
             "ml-controller/services/finlab_canonical_materializer.py:2810,3168-3735 "
             "(emits D1 upsert statements for 16 market canonical tables, core.stocks, "
-            "and ops.data_source_inventory / ops.finlab_materialization_manifest; executed via Modal finlab backfill)"
+            "and ops.data_source_inventory / ops.finlab_materialization_manifest; "
+            "executed via controller_proxy with modal_direct_rest(fallback))"
         ),
     },
     (
@@ -935,6 +993,10 @@ _SQL_READ_TABLE_RE = re.compile(
     re.IGNORECASE,
 )
 _DELETE_FROM_RE = re.compile(r"\bDELETE\s+FROM\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)[\"`\]]?", re.IGNORECASE)
+_TRIGGER_DML_RE = re.compile(
+    r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE(?:\s+OR\s+\w+)?|DELETE\s+FROM)\s+[\"`\[]?([A-Za-z_][A-Za-z0-9_]*)",
+    re.IGNORECASE,
+)
 
 
 def find_repo_root(start: Path | None = None) -> Path:
@@ -965,12 +1027,23 @@ def load_domain_schema_info(repo_root: Path, domain: str) -> dict[str, Any]:
         for name, meta in tables_by_name.items()
         if meta.get("rowid_alias")
     }
+    trigger_writers_by_table: dict[str, list[str]] = defaultdict(list)
+    for tr in logical.get("triggers") or []:
+        body = str(tr.get("body") or "")
+        tr_name = str(tr.get("name") or "")
+        for m in _TRIGGER_DML_RE.finditer(body):
+            tl = m.group(1).lower()
+            if tl in tables_by_name and tr_name not in trigger_writers_by_table[tl]:
+                trigger_writers_by_table[tl].append(tr_name)
+    for tl in trigger_writers_by_table:
+        trigger_writers_by_table[tl].sort()
     return {
         "domain": domain,
         "logical": logical,
         "tables": set(tables_by_name.keys()),
         "tables_by_name": tables_by_name,
         "rowid_alias_tables": rowid_alias_tables,
+        "trigger_writers_by_table": dict(trigger_writers_by_table),
     }
 
 
@@ -995,18 +1068,15 @@ def _parse_shadow_backfill_tables_by_domain(
         return {d: sorted(t) for d, t in domain_tables_map.items()}
     txt = reg_path.read_text(encoding="utf-8-sig")
 
-    # Parse LEGACY_CONTROL_PLANE_TABLES
     cp_match = re.search(r"LEGACY_CONTROL_PLANE_TABLES\s*=\s*new Set\(\[([\s\S]*?)\]\)", txt)
     control_plane = set(re.findall(r"'([a-z0-9_]+)'", cp_match.group(1))) if cp_match else set()
 
-    # Parse POST_CUTOVER_NATIVE_TABLES per domain
     post_native: dict[str, set[str]] = defaultdict(set)
     pn_block = re.search(r"POST_CUTOVER_NATIVE_TABLES[\s\S]*?=\s*\{([\s\S]*?)\n\}", txt)
     if pn_block:
         for dom_m in re.finditer(r"\b([a-z]+)\s*:\s*new Set\(\[([\s\S]*?)\]\)", pn_block.group(1)):
             post_native[dom_m.group(1)].update(re.findall(r"'([a-z0-9_]+)'", dom_m.group(2)))
 
-    # Parse EXTENDED_PRODUCTION_TABLE_OWNERSHIP shadow_ready flags
     ext_shadow: dict[tuple[str, str], bool] = {}
     for m in re.finditer(
         r"table:\s*'([a-z0-9_]+)'\s*,\s*domain:\s*'([a-z]+)'[\s\S]*?shadow_ready:\s*(true|false)",
@@ -1014,7 +1084,6 @@ def _parse_shadow_backfill_tables_by_domain(
     ):
         ext_shadow[(m.group(2), m.group(1))] = m.group(3) == "true"
 
-    # Parse DOMAIN_TABLES base sets
     base_tables: dict[str, set[str]] = defaultdict(set)
     dt_block = re.search(r"const DOMAIN_TABLES[\s\S]*?=\s*\{([\s\S]*?)\n\}", txt)
     if dt_block:
@@ -1032,6 +1101,168 @@ def _parse_shadow_backfill_tables_by_domain(
                 ready.add(et)
         out[dom] = sorted(ready)
     return out
+
+
+def verify_dynamic_table_lists_match_source(
+    repo_root: Path,
+    *,
+    domain: str | None = None,
+) -> dict[str, Any]:
+    """CR r1 F3: parse source files directly and verify all hardcoded dynamic table lists stay in sync.
+
+    Checks:
+      1. `worker/src/lib/retentionArchiveOnly.ts` + `worker/src/lib/retentionLearningDrainGates.ts`
+         vs `RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN`.
+      2. `worker/src/lib/auditJsonArchive.ts` (`AUDIT_JSON_TARGETS`)
+         vs `MULTI_DOMAIN_DYNAMIC_WRITE_RESOLUTIONS[auditJsonArchive.ts]`.
+      3. `worker/src/lib/artifactLifecycle.ts` (`SCRUB_TARGETS`)
+         vs `MULTI_DOMAIN_DYNAMIC_WRITE_RESOLUTIONS[artifactLifecycle.ts]`.
+      4. `ml-controller/services/finlab_canonical_materializer.py` (AST)
+         vs `FINLAB_MATERIALIZER_TABLES_BY_DOMAIN`.
+    """
+    errors: list[str] = []
+    checks_run: list[str] = []
+    target_domains = [domain] if domain is not None else list(ALL_DOMAINS)
+
+    # Load available domain schemas in `repo_root`.
+    avail_schemas: dict[str, set[str]] = {}
+    table_to_domain: dict[str, str] = {}
+    for dom in ALL_DOMAINS:
+        if (repo_root / "worker" / "domain-schemas" / f"{dom}.sql").is_file():
+            tbls = load_domain_schema_info(repo_root, dom)["tables"]
+            avail_schemas[dom] = tbls
+            for t in tbls:
+                if t != "data_domain_cutover_probe_canary":
+                    table_to_domain[t] = dom
+
+    # 1. retentionArchiveOnly.ts + retentionLearningDrainGates.ts
+    ao_path = repo_root / "worker" / "src" / "lib" / "retentionArchiveOnly.ts"
+    dg_path = repo_root / "worker" / "src" / "lib" / "retentionLearningDrainGates.ts"
+    if ao_path.is_file() and dg_path.is_file():
+        checks_run.append("retention_exact_delete")
+        ao_src = slw._strip_ts_comments_preserve_newlines(ao_path.read_text(encoding="utf-8-sig"))
+        dg_src = slw._strip_ts_comments_preserve_newlines(dg_path.read_text(encoding="utf-8-sig"))
+        drain_specs = set(re.findall(r"\bdataset:\s*['\"]([a-z0-9_]+)['\"]", dg_src))
+
+        derived_ret: dict[str, set[str]] = defaultdict(set)
+        for tbl in re.findall(r"\bmarketSource\(\s*['\"]([a-z0-9_]+)['\"]", ao_src):
+            derived_ret["market"].add(tbl)
+        for dom_m, tbl in re.findall(r"\btableSource\(\s*['\"]([a-z]+)['\"]\s*,\s*['\"]([a-z0-9_]+)['\"]", ao_src):
+            if dom_m != "legacy":
+                derived_ret[dom_m].add(tbl)
+        for dom_m, tbl in re.findall(r"\barchiveOnlyTableSource\(\s*['\"]([a-z]+)['\"]\s*,\s*['\"]([a-z0-9_]+)['\"]", ao_src):
+            if dom_m == "learning" or (dom_m != "legacy" and tbl in drain_specs):
+                derived_ret[dom_m].add(tbl)
+        for dom_m, ds, tbl in re.findall(
+            r"\barchiveOnlyAliasedTableSource\(\s*['\"]([a-z]+)['\"]\s*,\s*['\"]([a-z0-9_]+)['\"]\s*,\s*['\"]([a-z0-9_]+)['\"]",
+            ao_src,
+        ):
+            if dom_m != "legacy" and ds in drain_specs:
+                derived_ret[dom_m].add(tbl)
+
+        for dom in target_domains:
+            expected = set(RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN.get(dom, ()))
+            got = derived_ret.get(dom, set())
+            if expected != got:
+                errors.append(
+                    f"Source drift in RETENTION_EXACT_DELETE_TABLES_BY_DOMAIN[{dom}]: "
+                    f"in_source_not_hardcoded={sorted(got - expected)} "
+                    f"in_hardcoded_not_source={sorted(expected - got)}"
+                )
+
+    # 2. auditJsonArchive.ts (AUDIT_JSON_TARGETS)
+    aj_path = repo_root / "worker" / "src" / "lib" / "auditJsonArchive.ts"
+    if aj_path.is_file():
+        checks_run.append("audit_json_targets")
+        aj_src = slw._strip_ts_comments_preserve_newlines(aj_path.read_text(encoding="utf-8-sig"))
+        m_aj = re.search(r"const\s+AUDIT_JSON_TARGETS\b[\s\S]*?=\s*\[([\s\S]*?)\n\]", aj_src)
+        if not m_aj:
+            errors.append("Failed to parse AUDIT_JSON_TARGETS in worker/src/lib/auditJsonArchive.ts")
+        else:
+            aj_tables = set(re.findall(r"\btable:\s*['\"]([a-z0-9_]+)['\"]", m_aj.group(1)))
+            aj_cfg = MULTI_DOMAIN_DYNAMIC_WRITE_RESOLUTIONS[
+                ("worker/src/lib/auditJsonArchive.ts", "UPDATE", "${target.table}")
+            ]["targets_by_domain"]
+            for dom in target_domains:
+                if dom not in avail_schemas:
+                    continue
+                got = aj_tables & avail_schemas[dom]
+                expected = set(aj_cfg.get(dom, ()))
+                if expected != got:
+                    errors.append(
+                        f"Source drift in AUDIT_JSON_TARGETS[{dom}]: "
+                        f"in_source_not_hardcoded={sorted(got - expected)} "
+                        f"in_hardcoded_not_source={sorted(expected - got)}"
+                    )
+            if domain is None and len(avail_schemas) == len(ALL_DOMAINS):
+                unknown_aj = sorted(t for t in aj_tables if t not in table_to_domain)
+                if unknown_aj:
+                    errors.append(f"AUDIT_JSON_TARGETS references unknown table(s): {unknown_aj}")
+
+    # 3. artifactLifecycle.ts (SCRUB_TARGETS)
+    al_path = repo_root / "worker" / "src" / "lib" / "artifactLifecycle.ts"
+    if al_path.is_file() and ("ops" in target_domains) and ("ops" in avail_schemas):
+        checks_run.append("artifact_scrub_targets")
+        al_src = slw._strip_ts_comments_preserve_newlines(al_path.read_text(encoding="utf-8-sig"))
+        m_sc = re.search(r"const\s+SCRUB_TARGETS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)", al_src)
+        if not m_sc:
+            errors.append("Failed to parse SCRUB_TARGETS in worker/src/lib/artifactLifecycle.ts")
+        else:
+            sc_tables = {
+                entry.split(":")[0].lower()
+                for entry in re.findall(r"['\"]([a-z0-9_]+:[a-z0-9_]+:[a-z0-9_]+)['\"]", m_sc.group(1))
+            }
+            got_ops = sc_tables & avail_schemas["ops"]
+            expected_ops = set(
+                MULTI_DOMAIN_DYNAMIC_WRITE_RESOLUTIONS[
+                    ("worker/src/lib/artifactLifecycle.ts", "UPDATE", "${row.target_table}")
+                ]["targets_by_domain"].get("ops", ())
+            )
+            if expected_ops != got_ops:
+                errors.append(
+                    f"Source drift in SCRUB_TARGETS[ops]: "
+                    f"in_source_not_hardcoded={sorted(got_ops - expected_ops)} "
+                    f"in_hardcoded_not_source={sorted(expected_ops - got_ops)}"
+                )
+
+    # 4. finlab_canonical_materializer.py (AST)
+    mat_path = repo_root / "ml-controller" / "services" / "finlab_canonical_materializer.py"
+    if mat_path.is_file():
+        checks_run.append("finlab_canonical_materializer")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                mat_tree = ast.parse(mat_path.read_text(encoding="utf-8-sig"), filename=str(mat_path))
+        except SyntaxError as exc:
+            errors.append(f"Cannot AST-parse finlab_canonical_materializer.py: {exc}")
+        else:
+            mat_tables: set[str] = set()
+            for node in ast.walk(mat_tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                    if node.func.id in {"_row_statements", "_canonical_row_statements", "_upsert_statement"}:
+                        if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                            mat_tables.add(node.args[0].value.lower())
+            for dom in target_domains:
+                if dom not in avail_schemas:
+                    continue
+                got = mat_tables & avail_schemas[dom]
+                expected = set(FINLAB_MATERIALIZER_TABLES_BY_DOMAIN.get(dom, ()))
+                if expected != got:
+                    errors.append(
+                        f"Source drift in FINLAB_MATERIALIZER_TABLES_BY_DOMAIN[{dom}]: "
+                        f"in_source_not_hardcoded={sorted(got - expected)} "
+                        f"in_hardcoded_not_source={sorted(expected - got)}"
+                    )
+            if domain is None and len(avail_schemas) == len(ALL_DOMAINS):
+                unknown_mat = sorted(t for t in mat_tables if t not in table_to_domain)
+                if unknown_mat:
+                    errors.append(f"finlab_canonical_materializer.py references unknown table(s): {unknown_mat}")
+
+    return {
+        "ok": len(errors) == 0,
+        "checks_run": checks_run,
+        "errors": errors,
+    }
 
 
 def _compute_py_closure_with_relative(
@@ -1130,18 +1361,22 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         proc_name: _compute_py_closure_with_relative(repo_root, entry, edges_cache=py_edges_cache)
         for proc_name, entry in slw.CONTROLLER_PROCESS_ENTRYPOINTS.items()
     }
-    # Modal job bridge closures (explicitly verified entrypoints, avoiding pure-helper over-approximation).
-    modal_finlab_cl: set[str] = set()
-    for rel in sorted(MODAL_FINLAB_BACKFILL_FILES):
-        if (repo_root / rel).is_file():
-            modal_finlab_cl.add(rel)
-    # modal_strategy_mining_app.py:68-73 mounts tools/, app/, services/, feature_registry/, and
-    # strategy_mining_job_main.py only (never ml-controller/pg_mirror/), and runs with
-    # STRATEGY_MINING_D1_WORKER_ONLY=1 (research domain only via Worker gateway).
+    # Modal job bridges split into their 3 distinct D1 execution paths (CR r1 F1):
+    # - Path A (`modal:finlab_backfill`): SQL built on Modal, sent to controller `/finlab/backfill/d1/*`
+    #   (`controller_proxy`), with `modal_direct_rest(fallback)` when controller URL is unset.
+    # - Path B (`modal:external_evidence`): Modal calls `tools/materialize_external_evidence_once.py`,
+    #   which POSTs directly to Cloudflare D1 REST via `urllib` (`modal_direct_rest`).
+    # - Path C (`modal:strategy_mining`): invokes `ml-controller/strategy_mining_job_main.py` with
+    #   `STRATEGY_MINING_D1_WORKER_ONLY="1"` -> Worker `strategyMiningGateway.ts` (`worker_gateway`),
+    #   which strictly whitelists only the 6 strategy-mining tables (never monte_carlo/pbo).
+    modal_finlab_cl = {
+        rel for rel in sorted(FINLAB_CONTROLLER_PROXY_FILES) if (repo_root / rel).is_file()
+    }
+    modal_ext_ev_cl = {
+        rel for rel in sorted(MODAL_DIRECT_REST_FILES) if (repo_root / rel).is_file()
+    }
     modal_mining_cl = {
-        rel
-        for rel in ctrl_closures.get("controller:strategy-mining-research", set())
-        if not rel.startswith("ml-controller/pg_mirror/")
+        rel for rel in sorted(WORKER_GATEWAY_FILES) if (repo_root / rel).is_file()
     }
     return {
         "worker": worker_cl,
@@ -1150,13 +1385,70 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         "controller": ctrl_closures,
         "modal": {
             "modal:finlab_backfill": modal_finlab_cl,
+            "modal:external_evidence": modal_ext_ev_cl,
             "modal:strategy_mining": modal_mining_cl,
         },
     }
 
 
+def _classify_d1_execution_paths_for_file(rel: str, closures: dict[str, Any]) -> list[str]:
+    """Return sorted exact D1 execution path(s) for writes in `rel` (CR r1 F1)."""
+    # Path A: FinLab backfill -> controller `/finlab/backfill/d1/*` proxy + direct REST fallback.
+    if rel in FINLAB_CONTROLLER_PROXY_FILES:
+        return ["controller_proxy", "modal_direct_rest(fallback)"]
+    # Path B: Modal external evidence -> direct urllib REST to Cloudflare D1.
+    if rel in MODAL_DIRECT_REST_FILES:
+        return ["modal_direct_rest"]
+    # Path C: Strategy mining -> Worker `strategyMiningGateway.ts` (enforced on both Modal and Cloud Run).
+    if rel in WORKER_GATEWAY_FILES:
+        return ["worker_gateway"]
+
+    paths: set[str] = set()
+    if rel in closures.get("worker", set()):
+        paths.add("worker_binding")
+    elif rel.startswith("worker/src/") and not rel.startswith(("worker/src/monitoring/", "worker/src/node-runner/")):
+        paths.add("worker_binding")
+
+    nr_closures = closures.get("node_runner", {})
+    if rel in nr_closures.get("node:screener", set()) or rel in nr_closures.get("node:s12", set()):
+        paths.add("node_runner")
+
+    ctrl_closures = closures.get("controller", {})
+    # Exclude `controller:strategy-mining-research` when checking controller_client:
+    # strategy-mining-research sets STRATEGY_MINING_D1_WORKER_ONLY=1 and its gateway only allows
+    # the 6 strategy-mining tables (written inside WORKER_GATEWAY_FILES above).
+    in_non_mining_ctrl = any(
+        rel in cl for proc, cl in ctrl_closures.items() if proc != "controller:strategy-mining-research"
+    )
+    if in_non_mining_ctrl or rel.startswith("ml-controller/pg_mirror/"):
+        paths.add("controller_client")
+    elif rel.startswith(("ml-controller/services/", "ml-controller/routers/", "ml-controller/main.py")):
+        paths.add("controller_client")
+
+    if not paths:
+        if rel.startswith(("tools/", "scripts/", "ml-controller/scripts/", "worker/scripts/", "shioaji-research/")):
+            paths.add("tools_only")
+        else:
+            paths.add("tools_only")
+
+    result = sorted(paths)
+    for p in result:
+        if p not in ALLOWED_D1_EXECUTION_PATHS:
+            raise ValueError(f"Invalid d1_execution_path {p!r} for {rel}")
+    return result
+
+
 def _classify_runtimes_for_file(rel: str, closures: dict[str, Any]) -> list[str]:
-    """Return sorted canonical runtime names that can execute writes in `rel`."""
+    """Return sorted logical runtime names associated with `rel`."""
+    if rel in FINLAB_CONTROLLER_PROXY_FILES:
+        # Initiated on Modal, executed by controller `/finlab/backfill/d1/*` (fallback: Modal direct REST).
+        return ["controller", "ml_service"]
+    if rel in MODAL_DIRECT_REST_FILES:
+        return ["ml_service"]
+    if rel in WORKER_GATEWAY_FILES:
+        # Initiated on Modal / Cloud Run alternate job, executed by Worker strategyMiningGateway.ts.
+        return ["controller", "ml_service", "worker"]
+
     runtimes: set[str] = set()
     if rel in closures.get("worker", set()):
         runtimes.add("worker")
@@ -1164,26 +1456,23 @@ def _classify_runtimes_for_file(rel: str, closures: dict[str, Any]) -> list[str]
         runtimes.add("worker")
 
     nr_closures = closures.get("node_runner", {})
-    # node:atomic is read-only on OPS_DB; node:native_paper is :memory: SQLite only.
     if rel in nr_closures.get("node:screener", set()) or rel in nr_closures.get("node:s12", set()):
         runtimes.add("node_runner")
 
     ctrl_closures = closures.get("controller", {})
-    in_ctrl_job = any(rel in cl for cl in ctrl_closures.values())
-    if in_ctrl_job or rel.startswith("ml-controller/pg_mirror/"):
+    in_non_mining_ctrl = any(
+        rel in cl for proc, cl in ctrl_closures.items() if proc != "controller:strategy-mining-research"
+    )
+    if in_non_mining_ctrl or rel.startswith("ml-controller/pg_mirror/"):
         runtimes.add("controller")
-    elif (
-        rel.startswith(("ml-controller/services/", "ml-controller/routers/", "ml-controller/main.py"))
-        and rel != "ml-controller/services/finlab_canonical_materializer.py"
-    ):
+    elif rel.startswith(("ml-controller/services/", "ml-controller/routers/", "ml-controller/main.py")):
         runtimes.add("controller")
 
-    modal_closures = closures.get("modal", {})
-    if any(rel in cl for cl in modal_closures.values()) or rel.startswith("ml-service/"):
+    if rel.startswith("ml-service/"):
         runtimes.add("ml_service")
 
     if not runtimes:
-        if rel.startswith(("tools/", "scripts/", "ml-controller/scripts/", "shioaji-research/")):
+        if rel.startswith(("tools/", "scripts/", "ml-controller/scripts/", "worker/scripts/", "shioaji-research/")):
             runtimes.add("tools_scripts")
         elif rel.startswith("worker/src/monitoring/"):
             runtimes.add("monitoring_worker")
@@ -1251,11 +1540,17 @@ def _verify_monitoring_worker_read_only(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _classify_context_extended(rel: str, nr_closures: dict[str, set[str]]) -> str:
+    if rel.startswith("worker/scripts/"):
+        return "T1"
+    return slw._classify_context(rel, nr_closures)
+
+
 def scan_domain_writers(
     repo_root: Path,
     domain: str,
     *,
-    scan_roots: tuple[str, ...] = slw.DEFAULT_SCAN_ROOTS,
+    scan_roots: tuple[str, ...] = EXTENDED_SCAN_ROOTS,
     include_closures: bool = True,
     closures: dict[str, Any] | None = None,
     shadow_backfill_tables: dict[str, list[str]] | None = None,
@@ -1268,7 +1563,7 @@ def scan_domain_writers(
     if domain == "learning":
         return slw.scan_learning_writers(
             repo_root,
-            scan_roots=scan_roots,
+            scan_roots=slw.DEFAULT_SCAN_ROOTS,
             include_closures=include_closures,
         )
     if domain not in DOMAIN_BINDING_META:
@@ -1326,6 +1621,7 @@ def scan_domain_writers(
                         snippet = slw._extract_statement_snippet(txt, m.start(), m.end())
                         dyn_feats = slw._detect_sql_features(verb, snippet)
                         runtimes = _classify_runtimes_for_file(rel, eff_closures) if include_closures else []
+                        exec_paths = _classify_d1_execution_paths_for_file(rel, eff_closures) if include_closures else []
                         key = (rel, verb, expr)
                         res = _resolve_dynamic_entry_for_domain(key, domain, domain_tables, shadow_backfill_tables)
                         if res is None and rel.startswith("ml-controller/pg_mirror/"):
@@ -1335,8 +1631,9 @@ def scan_domain_writers(
                                     "line": line,
                                     "verb": verb,
                                     "expr": expr,
-                                    "context": slw._classify_context(rel, nr_closures),
+                                    "context": _classify_context_extended(rel, nr_closures),
                                     "runtimes": runtimes,
+                                    "d1_execution_path": exec_paths,
                                     "writes_domain_db": False,
                                     "resolved_domain_tables": [],
                                     "resolution_category": "pg_mirror_pg_side_sql",
@@ -1354,8 +1651,9 @@ def scan_domain_writers(
                                     "line": line,
                                     "verb": verb,
                                     "expr": expr,
-                                    "context": slw._classify_context(rel, nr_closures),
+                                    "context": _classify_context_extended(rel, nr_closures),
                                     "runtimes": runtimes,
+                                    "d1_execution_path": exec_paths,
                                     "writes_domain_db": None,
                                     "resolved_domain_tables": [],
                                     "resolution_category": "UNRESOLVED",
@@ -1373,8 +1671,9 @@ def scan_domain_writers(
                                     "line": line,
                                     "verb": verb,
                                     "expr": expr,
-                                    "context": slw._classify_context(rel, nr_closures),
+                                    "context": _classify_context_extended(rel, nr_closures),
                                     "runtimes": runtimes,
+                                    "d1_execution_path": exec_paths,
                                     "writes_domain_db": bool(res["writes_domain_db"]),
                                     "resolved_domain_tables": res["resolved_domain_tables"],
                                     "resolution_category": res["resolution_category"],
@@ -1404,6 +1703,7 @@ def scan_domain_writers(
                     ret_reason = RETENTION_STATIC_SITES_EXTENDED.get((domain, rel, verb, tl))
                     is_retention = ret_reason is not None
                     runtimes = _classify_runtimes_for_file(rel, eff_closures) if include_closures else []
+                    exec_paths = _classify_d1_execution_paths_for_file(rel, eff_closures) if include_closures else []
 
                     static_writers.append(
                         {
@@ -1411,8 +1711,9 @@ def scan_domain_writers(
                             "line": line,
                             "verb": verb,
                             "table": tl,
-                            "context": slw._classify_context(rel, nr_closures),
+                            "context": _classify_context_extended(rel, nr_closures),
                             "runtimes": runtimes,
+                            "d1_execution_path": exec_paths,
                             "writes_domain_db": writes_domain_db,
                             "non_domain_reason": non_domain_reason,
                             "is_retention": is_retention,
@@ -1427,9 +1728,6 @@ def scan_domain_writers(
     static_writers.sort(key=lambda r: (r["file"], r["line"], r["verb"], r["table"]))
     dynamic_writers.sort(key=lambda r: (r["file"], r["line"], r["verb"], r["expr"]))
 
-    # Per-file active domain tables (excluding retired migration helpers from process_table_lists?
-    # Keep consistent with S1-0: include all writes_domain_db=True in file_to_domain_tables so
-    # process closures match S1-0 semantics; retired helpers are tagged on each dynamic_writer row.)
     file_to_domain_tables: dict[str, set[str]] = defaultdict(set)
     for row in static_writers:
         if row["writes_domain_db"]:
@@ -1453,6 +1751,7 @@ def scan_domain_writers(
         process_table_lists["worker"] = {
             "entrypoint": "worker/src/index.ts",
             "runtime": "worker",
+            "d1_execution_path": ["worker_binding"],
             "context": "W1",
             "runtime_domain_writes_possible": len(worker_tables) > 0,
             "tables": worker_tables,
@@ -1461,6 +1760,7 @@ def scan_domain_writers(
         process_table_lists["monitoring_worker"] = {
             "entrypoint": "worker/src/monitoring/index.ts",
             "runtime": "monitoring_worker",
+            "d1_execution_path": [],
             "context": "W2",
             "runtime_domain_writes_possible": not mon_ro["is_read_only"],
             "runtime_reason": (
@@ -1476,6 +1776,7 @@ def scan_domain_writers(
                 process_table_lists[proc_name] = {
                     "entrypoint": entry,
                     "runtime": "node_runner",
+                    "d1_execution_path": [],
                     "context": "W3",
                     "runtime_domain_writes_possible": False,
                     "runtime_reason": (
@@ -1489,6 +1790,7 @@ def scan_domain_writers(
                 process_table_lists[proc_name] = {
                     "entrypoint": entry,
                     "runtime": "node_runner",
+                    "d1_execution_path": [],
                     "context": "SEALED_NATIVE_HOST",
                     "runtime_domain_writes_possible": False,
                     "runtime_reason": (
@@ -1502,6 +1804,7 @@ def scan_domain_writers(
                 process_table_lists[proc_name] = {
                     "entrypoint": entry,
                     "runtime": "node_runner",
+                    "d1_execution_path": ["node_runner"],
                     "context": "W3",
                     "runtime_domain_writes_possible": len(static_cl_tables) > 0,
                     "tables": static_cl_tables,
@@ -1509,20 +1812,29 @@ def scan_domain_writers(
 
         ctrl_closures = eff_closures.get("controller", {})
         for proc_name, entry in slw.CONTROLLER_PROCESS_ENTRYPOINTS.items():
-            py_cl = ctrl_closures.get(proc_name, set())
-            py_tables = sorted({t for f in py_cl for t in file_to_domain_tables.get(f, set())})
-            # For controller:service on `ops`, include pg_mirror outbox writes (apply.py/outbox.py)
-            if proc_name == "controller:service" and domain == "ops":
-                pg_mirror_ops = {
-                    t
-                    for f, ts in file_to_domain_tables.items()
-                    if f.startswith("ml-controller/pg_mirror/")
-                    for t in ts
-                }
-                py_tables = sorted(set(py_tables) | pg_mirror_ops)
+            if proc_name == "controller:strategy-mining-research":
+                # Enforced STRATEGY_MINING_D1_WORKER_ONLY="1" (deploy_ml_controller.sh:1442);
+                # writes strictly through worker/src/lib/strategyMiningGateway.ts (`worker_gateway`).
+                py_tables = sorted(
+                    {t for f in WORKER_GATEWAY_FILES for t in file_to_domain_tables.get(f, set())}
+                )
+                proc_exec_path = ["worker_gateway"]
+            else:
+                py_cl = ctrl_closures.get(proc_name, set())
+                py_tables = sorted({t for f in py_cl for t in file_to_domain_tables.get(f, set())})
+                if proc_name == "controller:service" and domain == "ops":
+                    pg_mirror_ops = {
+                        t
+                        for f, ts in file_to_domain_tables.items()
+                        if f.startswith("ml-controller/pg_mirror/")
+                        for t in ts
+                    }
+                    py_tables = sorted(set(py_tables) | pg_mirror_ops)
+                proc_exec_path = ["controller_client"]
             entry_rec: dict[str, Any] = {
                 "entrypoint": entry,
                 "runtime": "controller",
+                "d1_execution_path": proc_exec_path,
                 "context": "C1" if proc_name == "controller:service" else "C2",
                 "runtime_domain_writes_possible": len(py_tables) > 0
                 or (
@@ -1543,7 +1855,7 @@ def scan_domain_writers(
                 entry_rec["node_child_tables"] = process_table_lists["node:s12"]["tables"]
             process_table_lists[proc_name] = entry_rec
 
-        # Modal runtime processes (`ml-service`)
+        # Modal runtime processes split by exact D1 execution path (CR r1 F1):
         modal_closures = eff_closures.get("modal", {})
         modal_finlab_tables = sorted(
             {t for f in modal_closures.get("modal:finlab_backfill", set()) for t in file_to_domain_tables.get(f, set())}
@@ -1551,9 +1863,21 @@ def scan_domain_writers(
         process_table_lists["modal:finlab_backfill"] = {
             "entrypoint": "ml-service/modal_app.py",
             "runtime": "ml_service",
+            "d1_execution_path": ["controller_proxy", "modal_direct_rest(fallback)"],
             "context": "MODAL",
             "runtime_domain_writes_possible": len(modal_finlab_tables) > 0,
             "tables": modal_finlab_tables,
+        }
+        modal_ext_ev_tables = sorted(
+            {t for f in modal_closures.get("modal:external_evidence", set()) for t in file_to_domain_tables.get(f, set())}
+        )
+        process_table_lists["modal:external_evidence"] = {
+            "entrypoint": "ml-service/modal_app.py",
+            "runtime": "ml_service",
+            "d1_execution_path": ["modal_direct_rest"],
+            "context": "MODAL",
+            "runtime_domain_writes_possible": len(modal_ext_ev_tables) > 0,
+            "tables": modal_ext_ev_tables,
         }
         modal_mining_tables = sorted(
             {t for f in modal_closures.get("modal:strategy_mining", set()) for t in file_to_domain_tables.get(f, set())}
@@ -1561,6 +1885,7 @@ def scan_domain_writers(
         process_table_lists["modal:strategy_mining"] = {
             "entrypoint": "ml-service/modal_strategy_mining_app.py",
             "runtime": "ml_service",
+            "d1_execution_path": ["worker_gateway"],
             "context": "MODAL",
             "runtime_domain_writes_possible": len(modal_mining_tables) > 0,
             "tables": modal_mining_tables,
@@ -1796,6 +2121,49 @@ def scan_forbidden_domain_d1_methods(repo_root: Path, domain: str) -> list[dict[
     return sorted(dedup.values(), key=lambda x: (x["file"], x["line"], x["method"]))
 
 
+def _strip_line_field(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    stripped = [{k: v for k, v in rec.items() if k != "line"} for rec in records]
+    stripped.sort(key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False))
+    return stripped
+
+
+def _normalize_inventory_for_ratchet(inv: dict[str, Any]) -> dict[str, Any]:
+    """Normalize an extended domain inventory for full equality comparison ignoring ONLY line numbers (CR r1 F2).
+
+    Also ignores `pg_mirror_pg_side_sql` dynamic entries (governed separately by S1-0 pg_mirror ratchet)
+    and adjusts `summary.dynamic_writes_total` accordingly so PG-side SQL changes in `ml-controller/pg_mirror/`
+    do not cause unrelated churn while every domain field is strictly enforced.
+    """
+    raw_dyn = inv.get("dynamic_writers") or []
+    filtered_dyn = [r for r in raw_dyn if r.get("resolution_category") != "pg_mirror_pg_side_sql"]
+    summary = dict(inv.get("summary") or {})
+    if "dynamic_writes_total" in summary:
+        summary["dynamic_writes_total"] = len(filtered_dyn)
+
+    mri = dict(inv.get("multi_row_idless_inserts") or {})
+    if "rowid_alias_multi_row_idless_sites" in mri:
+        mri["rowid_alias_multi_row_idless_sites"] = _strip_line_field(
+            list(mri.get("rowid_alias_multi_row_idless_sites") or [])
+        )
+
+    return {
+        "schema_version": inv.get("schema_version"),
+        "domain": inv.get("domain"),
+        "spec_ref": inv.get("spec_ref"),
+        "scan_roots": list(inv.get("scan_roots") or []),
+        "table_count": inv.get("table_count"),
+        "summary": summary,
+        "sql_feature_summary": dict(inv.get("sql_feature_summary") or {}),
+        "written_domain_tables": list(inv.get("written_domain_tables") or []),
+        "unwritten_domain_tables": list(inv.get("unwritten_domain_tables") or []),
+        "static_writers": _strip_line_field(list(inv.get("static_writers") or [])),
+        "dynamic_writers": _strip_line_field(filtered_dyn),
+        "retention_writers": _strip_line_field(list(inv.get("retention_writers") or [])),
+        "process_table_lists": inv.get("process_table_lists") or {},
+        "multi_row_idless_inserts": mri,
+    }
+
+
 def check_domain_inventory_ratchet(
     repo_root: Path,
     domain: str,
@@ -1804,7 +2172,7 @@ def check_domain_inventory_ratchet(
     include_closures: bool = True,
     closures: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Verify committed `<domain>_writer_inventory.json` against live repo scan."""
+    """Verify committed `<domain>_writer_inventory.json` against full live repo scan (ignoring ONLY line numbers)."""
     if domain == "learning":
         return slw.check_inventory_ratchet(
             repo_root,
@@ -1840,7 +2208,7 @@ def check_domain_inventory_ratchet(
     )
     errors: list[str] = []
 
-    # 1. Static writers multiset ratchet: fail if live has ANY writer not registered (or more occurrences).
+    # 1. Explicit high-signal diagnostics for unregistered static/dynamic writers & unresolved dynamic writes.
     live_static = Counter((r["file"], r["verb"], r["table"]) for r in live["static_writers"])
     reg_static = Counter((r["file"], r["verb"], r["table"]) for r in committed.get("static_writers", []))
     for key, live_cnt in sorted(live_static.items()):
@@ -1851,7 +2219,6 @@ def check_domain_inventory_ratchet(
                 f"(live={live_cnt}, registered={reg_cnt})"
             )
 
-    # 2. Dynamic writers multiset ratchet + zero unresolved allowed.
     for row in live["dynamic_writers"]:
         if row["resolution_category"] == "UNRESOLVED":
             errors.append(
@@ -1873,7 +2240,7 @@ def check_domain_inventory_ratchet(
                 f"(live={live_cnt}, registered={reg_cnt})"
             )
 
-    # 3. Live schema table coverage parity.
+    # 2. Live schema table coverage parity.
     schema_tables = load_domain_schema_info(repo_root, domain)["tables"]
     live_written = set(live["written_domain_tables"])
     live_unwritten = set(live["unwritten_domain_tables"])
@@ -1888,7 +2255,7 @@ def check_domain_inventory_ratchet(
             f"missing={sorted(schema_tables - committed_tables)} extra={sorted(committed_tables - schema_tables)}"
         )
 
-    # 4. Live process_table_lists ratchet.
+    # 3. Live process_table_lists granular drift diagnostics.
     if include_closures:
         live_ptl = live.get("process_table_lists") or {}
         reg_ptl = committed.get("process_table_lists") or {}
@@ -1931,7 +2298,36 @@ def check_domain_inventory_ratchet(
             if extra_committed:
                 errors.append(f"{domain}.process_table_lists has stale unknown process(es): {extra_committed}")
 
-    # 5. Forbidden .exec() / .dump() check on this domain's D1 binding.
+    # 4. CR r1 F2: full committed-vs-live inventory equality comparison ignoring ONLY line numbers.
+    norm_live = _normalize_inventory_for_ratchet(live)
+    norm_comm = _normalize_inventory_for_ratchet(committed)
+    for section in (
+        "schema_version",
+        "domain",
+        "spec_ref",
+        "scan_roots",
+        "table_count",
+        "summary",
+        "sql_feature_summary",
+        "written_domain_tables",
+        "unwritten_domain_tables",
+        "static_writers",
+        "dynamic_writers",
+        "retention_writers",
+        "process_table_lists",
+        "multi_row_idless_inserts",
+    ):
+        if norm_comm.get(section) != norm_live.get(section):
+            errors.append(
+                f"Full-inventory ratchet drift in {domain}.{section} "
+                f"(committed differs from live scan; only line numbers are ignored)"
+            )
+
+    # 5. CR r1 F3: verify hardcoded dynamic table lists still match live source files.
+    src_check = verify_dynamic_table_lists_match_source(repo_root, domain=domain)
+    errors.extend(src_check["errors"])
+
+    # 6. Forbidden .exec() / .dump() check on this domain's D1 binding.
     exec_dump = scan_forbidden_domain_d1_methods(repo_root, domain)
     for v in exec_dump:
         errors.append(
@@ -1956,7 +2352,7 @@ def scan_all_domain_readers(
     domain_tables_map: dict[str, set[str]],
     closures: dict[str, Any],
     *,
-    scan_roots: tuple[str, ...] = slw.DEFAULT_SCAN_ROOTS,
+    scan_roots: tuple[str, ...] = EXTENDED_SCAN_ROOTS,
 ) -> dict[tuple[str, str], set[str]]:
     """Scan SQL SELECT/FROM/JOIN readers across all 7 domains and classify by runtime.
 
@@ -1991,7 +2387,6 @@ def scan_all_domain_readers(
                 txt = p.read_text(encoding="utf-8-sig", errors="replace")
                 if fname.endswith((".ts", ".js", ".mjs")):
                     txt = slw._strip_ts_comments_preserve_newlines(txt)
-                # Blank out `DELETE FROM <tbl>` before scanning FROM/JOIN references.
                 cleaned = _DELETE_FROM_RE.sub("DELETE_REMOVED ", txt)
                 matched_tables: set[str] = set()
                 for m in _SQL_READ_TABLE_RE.finditer(cleaned):
@@ -2016,7 +2411,7 @@ def scan_all_domain_readers(
                     rts.add("controller")
                 if rel.startswith("ml-service/") or rel in modal_all:
                     rts.add("ml_service")
-                if not rts and rel.startswith(("tools/", "scripts/", "ml-controller/scripts/", "shioaji-research/")):
+                if not rts and rel.startswith(("tools/", "scripts/", "ml-controller/scripts/", "worker/scripts/", "shioaji-research/")):
                     rts.add("tools_scripts")
 
                 for tl in matched_tables:
@@ -2026,19 +2421,19 @@ def scan_all_domain_readers(
 
 
 def _classify_multi_writer_pattern(
-    writer_runtimes: set[str],
-    business_runtimes: set[str],
-    retention_only_runtimes: set[str],
+    primary_paths: set[str],
+    business_paths: set[str],
+    retention_only_paths: set[str],
 ) -> str:
-    if len(writer_runtimes) <= 1:
+    if len(primary_paths) <= 1:
         return "none"
-    if len(business_runtimes) == 1 and retention_only_runtimes:
-        biz = next(iter(business_runtimes))
-        rets = "+".join(sorted(retention_only_runtimes))
+    if len(business_paths) == 1 and retention_only_paths:
+        biz = next(iter(business_paths))
+        rets = "+".join(sorted(retention_only_paths))
         return f"business({biz})+retention_only({rets})"
-    if writer_runtimes == {"worker", "node_runner"}:
+    if primary_paths == {"worker_binding", "node_runner"}:
         return "shared_ts_worker_and_node_runner"
-    return "cross_runtime:" + "+".join(sorted(writer_runtimes))
+    return "cross_path:" + "+".join(sorted(primary_paths))
 
 
 def build_owner_matrices_and_audit(
@@ -2049,15 +2444,13 @@ def build_owner_matrices_and_audit(
 ) -> tuple[dict[str, list[dict[str, str]]], dict[str, Any]]:
     """Build per-domain `owner_matrix_<domain>.csv` rows and unified split-owner audit summary.
 
-    NEVER unilaterally picks a winner for multi-writer tables: marks them
-    `writer_owner_status = multi_writer_needs_sa_decision` and
-    `unique_writer = CONFLICT_NEEDS_SA_DECISION` for Claude SA decision.
+    CR r1 F1: determines unique writer vs multi-writer strictly from `d1_execution_path`
+    (primary production D1 execution paths). NEVER arbitrarily picks a winner when a table
+    has >=2 primary execution paths (`CONFLICT_NEEDS_SA_DECISION` for Claude SA).
     """
     eff_closures = closures if closures is not None else compute_runtime_closures(repo_root)
-    domain_tables_map = {
-        dom: load_domain_schema_info(repo_root, dom)["tables"]
-        for dom in ALL_DOMAINS
-    }
+    schema_infos = {dom: load_domain_schema_info(repo_root, dom) for dom in ALL_DOMAINS}
+    domain_tables_map = {dom: info["tables"] for dom, info in schema_infos.items()}
     shadow_bf = _parse_shadow_backfill_tables_by_domain(repo_root, domain_tables_map)
     excluded_pairs = _load_s1_excluded_tables(repo_root)
     readers_map = scan_all_domain_readers(repo_root, domain_tables_map, eff_closures)
@@ -2081,62 +2474,60 @@ def build_owner_matrices_and_audit(
     for dom in ALL_DOMAINS:
         inv = invs[dom]
         tbls = sorted(domain_tables_map[dom])
+        trigger_writers = schema_infos[dom]["trigger_writers_by_table"]
         is_learning = dom == "learning"
         writes_key = "writes_learning_db" if is_learning else "writes_domain_db"
         resolved_key = "resolved_learning_tables" if is_learning else "resolved_domain_tables"
 
-        # Per-table writer details
+        table_exec_paths: dict[str, set[str]] = defaultdict(set)
+        table_primary_paths: dict[str, set[str]] = defaultdict(set)
+        table_business_paths: dict[str, set[str]] = defaultdict(set)
+        table_retention_paths: dict[str, set[str]] = defaultdict(set)
         table_prod_runtimes: dict[str, set[str]] = defaultdict(set)
-        table_business_runtimes: dict[str, set[str]] = defaultdict(set)
-        table_retention_runtimes: dict[str, set[str]] = defaultdict(set)
         table_non_prod_writers: dict[str, set[str]] = defaultdict(set)
         table_writer_files: dict[str, set[str]] = defaultdict(set)
         table_processes: dict[str, set[str]] = defaultdict(set)
 
-        # Static writers
+        def _record_write(table_name: str, rel: str, is_ret: bool, is_retired: bool) -> None:
+            if is_retired:
+                table_non_prod_writers[table_name].add(f"retired_migration_helper:{rel}")
+                return
+            epaths = _classify_d1_execution_paths_for_file(rel, eff_closures)
+            prim = {p for p in epaths if p in PRIMARY_D1_EXECUTION_PATHS}
+            if prim:
+                table_exec_paths[table_name].update(epaths)
+                table_primary_paths[table_name].update(prim)
+                table_writer_files[table_name].add(rel)
+                rts = _classify_runtimes_for_file(rel, eff_closures)
+                table_prod_runtimes[table_name].update(
+                    r for r in rts if r in {"worker", "node_runner", "controller", "ml_service"}
+                )
+                if is_ret:
+                    table_retention_paths[table_name].update(prim)
+                else:
+                    table_business_paths[table_name].update(prim)
+            else:
+                table_non_prod_writers[table_name].add(f"tools_only:{rel}")
+
         for row in inv["static_writers"]:
             if not row.get(writes_key):
                 continue
-            t = row["table"]
-            rel = row["file"]
-            is_ret = bool(row.get("is_retention"))
-            rts = row.get("runtimes") if "runtimes" in row else _classify_runtimes_for_file(rel, eff_closures)
-            prod_rts = {r for r in rts if r in PRODUCTION_WRITER_RUNTIMES}
-            if prod_rts:
-                table_prod_runtimes[t].update(prod_rts)
-                table_writer_files[t].add(rel)
-                if is_ret:
-                    table_retention_runtimes[t].update(prod_rts)
-                else:
-                    table_business_runtimes[t].update(prod_rts)
-            else:
-                table_non_prod_writers[t].add(f"tools_scripts:{rel}")
+            _record_write(row["table"], row["file"], bool(row.get("is_retention")), False)
 
-        # Dynamic writers
         for row in inv["dynamic_writers"]:
             if not row.get(writes_key):
                 continue
-            rel = row["file"]
-            is_ret = bool(row.get("is_retention"))
             is_retired = bool(row.get("is_retired_migration_helper")) or (
-                row.get("resolution_category") in {"learning_shadow_backfill", "retired_shadow_backfill", "ops_control_plane_copy_tool"}
+                row.get("resolution_category") in {
+                    "learning_shadow_backfill",
+                    "retired_shadow_backfill",
+                    "ops_control_plane_copy_tool",
+                }
             )
-            rts = row.get("runtimes") if "runtimes" in row else _classify_runtimes_for_file(rel, eff_closures)
-            prod_rts = {r for r in rts if r in PRODUCTION_WRITER_RUNTIMES}
             for t in row.get(resolved_key, []):
-                if is_retired:
-                    table_non_prod_writers[t].add(f"retired_migration_helper:{rel}")
-                elif prod_rts:
-                    table_prod_runtimes[t].update(prod_rts)
-                    table_writer_files[t].add(rel)
-                    if is_ret:
-                        table_retention_runtimes[t].update(prod_rts)
-                    else:
-                        table_business_runtimes[t].update(prod_rts)
-                else:
-                    table_non_prod_writers[t].add(f"tools_scripts:{rel}")
+                _record_write(t, row["file"], bool(row.get("is_retention")), is_retired)
 
-        # Exact process mapping from process_table_lists (excluding retired migration helpers)
+        # Map exact processes from process_table_lists
         ptl = inv.get("process_table_lists") or {}
         retired_only_files = {
             "worker/src/lib/dataDomainShadowBackfill.ts",
@@ -2146,57 +2537,78 @@ def build_owner_matrices_and_audit(
             possible_key = "runtime_learning_writes_possible" if is_learning else "runtime_domain_writes_possible"
             if not prec.get(possible_key):
                 continue
+            proc_paths = set(prec.get("d1_execution_path") or [])
+            if not proc_paths:
+                # Learning S1-0 process_table_lists doesn't carry d1_execution_path; infer from proc_name
+                if proc_name == "worker":
+                    proc_paths = {"worker_binding"}
+                elif proc_name.startswith("node:"):
+                    proc_paths = {"node_runner"}
+                elif proc_name == "controller:strategy-mining-research":
+                    proc_paths = {"worker_gateway"}
+                elif proc_name.startswith("controller:"):
+                    proc_paths = {"controller_client"}
             for t in prec.get("tables") or []:
-                # Only attribute process if the table actually has a non-retired write in that runtime
-                if t in table_prod_runtimes:
-                    # Verify process belongs to one of the active prod runtimes for `t`
-                    proc_rt = (
-                        "worker"
-                        if proc_name == "worker"
-                        else "monitoring_worker"
-                        if proc_name == "monitoring_worker"
-                        else "node_runner"
-                        if proc_name.startswith("node:")
-                        else "ml_service"
-                        if proc_name.startswith("modal:")
-                        else "controller"
-                    )
-                    if proc_rt in table_prod_runtimes[t]:
-                        table_processes[t].add(proc_name)
+                if t in table_primary_paths and (proc_paths & table_primary_paths[t]):
+                    table_processes[t].add(proc_name)
 
-        # Also catch any controller-only files in ml-controller/services/ not reached by a specific job
-        # or modal processes for learning (none) / extended domains.
         for t in tbls:
-            for rt in table_prod_runtimes[t]:
-                if rt == "worker" and "worker" not in table_processes[t]:
+            for p in table_primary_paths[t]:
+                if p == "worker_binding" and "worker" not in table_processes[t]:
                     table_processes[t].add("worker")
-                elif rt == "controller" and not any(p.startswith("controller:") for p in table_processes[t]):
+                elif p == "controller_client" and not any(
+                    pr.startswith("controller:") and pr != "controller:strategy-mining-research"
+                    for pr in table_processes[t]
+                ):
                     table_processes[t].add("controller:service_or_lib")
-                elif rt == "ml_service" and not any(p.startswith("modal:") for p in table_processes[t]):
+                elif p == "controller_proxy":
+                    table_processes[t].add("controller:finlab_d1_proxy")
                     table_processes[t].add("modal:finlab_backfill")
+                elif p == "modal_direct_rest":
+                    table_processes[t].add("modal:external_evidence")
+                elif p == "worker_gateway":
+                    table_processes[t].add("worker:strategy_mining_gateway")
+                    table_processes[t].add("modal:strategy_mining")
 
         rows_out: list[dict[str, str]] = []
         single_cnt = 0
         multi_cnt = 0
         unwritten_cnt = 0
+        trigger_only_cnt = 0
         pattern_counts: Counter[str] = Counter()
 
         for t in tbls:
             is_excl = (dom, t) in excluded_pairs
             mig_status = "excluded_s1" if is_excl else "in_scope"
-            prod_rts = sorted(table_prod_runtimes[t])
-            biz_rts = table_business_runtimes[t]
-            ret_only_rts = table_retention_runtimes[t] - biz_rts
+            prim_paths = sorted(table_primary_paths[t])
+            all_paths = sorted(table_exec_paths[t])
+            biz_paths = table_business_paths[t]
+            ret_only_paths = table_retention_paths[t] - biz_paths
+            trigs = trigger_writers.get(t, [])
 
-            if len(prod_rts) == 0:
-                status = "unwritten"
-                unique_writer = "NONE"
-                sa_action = "none"
-                unwritten_cnt += 1
-                pattern = "none"
-            elif len(prod_rts) == 1:
+            non_prod_entries = set(table_non_prod_writers[t])
+            if trigs:
+                non_prod_entries.add(f"schema_trigger:{len(trigs)}_triggers")
+
+            if len(prim_paths) == 0:
+                if trigs:
+                    status = "trigger_only"
+                    unique_writer = "SCHEMA_TRIGGER"
+                    sa_action = "none"
+                    trigger_only_cnt += 1
+                    pattern = "none"
+                else:
+                    status = "unwritten"
+                    unique_writer = "NONE"
+                    sa_action = "none"
+                    unwritten_cnt += 1
+                    pattern = "none"
+                # If only tools_only writes exist, expose `tools_only` in d1_execution_path.
+                if not all_paths and any(e.startswith("tools_only:") for e in non_prod_entries):
+                    all_paths = ["tools_only"]
+            elif len(prim_paths) == 1:
                 status = "single_writer"
-                unique_writer = prod_rts[0]
+                unique_writer = prim_paths[0]
                 sa_action = "none"
                 single_cnt += 1
                 pattern = "none"
@@ -2205,15 +2617,17 @@ def build_owner_matrices_and_audit(
                 unique_writer = "CONFLICT_NEEDS_SA_DECISION"
                 sa_action = "claude_sa_resolve_multi_writer"
                 multi_cnt += 1
-                pattern = _classify_multi_writer_pattern(set(prod_rts), biz_rts, ret_only_rts)
+                pattern = _classify_multi_writer_pattern(set(prim_paths), biz_paths, ret_only_paths)
                 pattern_counts[pattern] += 1
                 all_multi_writer_tables.append(
                     {
                         "domain": dom,
                         "table": t,
-                        "writer_runtimes": prod_rts,
-                        "business_writer_runtimes": sorted(biz_rts),
-                        "retention_only_writer_runtimes": sorted(ret_only_rts),
+                        "d1_execution_path": all_paths,
+                        "primary_d1_execution_paths": prim_paths,
+                        "business_d1_execution_paths": sorted(biz_paths),
+                        "retention_only_d1_execution_paths": sorted(ret_only_paths),
+                        "writer_runtimes": sorted(table_prod_runtimes[t]),
                         "writer_processes": sorted(table_processes[t]),
                         "multi_writer_pattern": pattern,
                         "writer_files": sorted(table_writer_files[t] - retired_only_files),
@@ -2228,11 +2642,12 @@ def build_owner_matrices_and_audit(
                     "migration_status": mig_status,
                     "writer_owner_status": status,
                     "unique_writer": unique_writer,
-                    "writer_runtimes": ";".join(prod_rts),
+                    "d1_execution_path": ";".join(all_paths),
+                    "writer_runtimes": ";".join(sorted(table_prod_runtimes[t])),
                     "writer_processes": ";".join(sorted(table_processes[t])),
                     "multi_writer_pattern": pattern,
-                    "retention_writer_runtimes": ";".join(sorted(table_retention_runtimes[t])),
-                    "non_prod_or_retired_writers": ";".join(sorted(table_non_prod_writers[t])),
+                    "retention_writer_paths": ";".join(sorted(table_retention_paths[t])),
+                    "non_prod_or_retired_writers": ";".join(sorted(non_prod_entries)),
                     "reader_runtimes": ";".join(reader_rts),
                     "stage1_read_source": "retired_excluded_s1" if is_excl else "d1",
                     "stage2_read_source": (
@@ -2251,6 +2666,7 @@ def build_owner_matrices_and_audit(
             "total_tables": len(tbls),
             "single_writer_tables": single_cnt,
             "multi_writer_tables": multi_cnt,
+            "trigger_only_tables": trigger_only_cnt,
             "unwritten_tables": unwritten_cnt,
             "multi_writer_pattern_counts": dict(sorted(pattern_counts.items())),
             "owner_matrix_csv": f"scripts/cloudsql/{DOMAIN_BINDING_META[dom]['owner_matrix_file']}",
@@ -2261,10 +2677,12 @@ def build_owner_matrices_and_audit(
         "spec_ref": X2_SPEC_REF,
         "card_ref": "AngusRepo/stockvision-board#945",
         "policy": (
-            "Wei 12/20 split-owner rule: every table lists its unique writer or flags "
-            "CONFLICT_NEEDS_SA_DECISION (>=2 active production writer runtimes) for Claude SA "
-            "without arbitrarily choosing a winner; Stage 2 read source is single-source per domain "
-            "via db:routing:v1:<domain> (split_read_allowed=false)."
+            "Wei 12/20 split-owner rule & CR r1 F1: every table lists its exact d1_execution_path "
+            "(worker_binding, controller_client, controller_proxy, modal_direct_rest, "
+            "modal_direct_rest(fallback), worker_gateway, node_runner, tools_only). Multi-writer status "
+            "is determined by primary d1_execution_path (>=2 -> CONFLICT_NEEDS_SA_DECISION for Claude SA, "
+            "never auto-picked); Stage 2 read source is single-source per domain via db:routing:v1:<domain> "
+            "(split_read_allowed=false)."
         ),
         "monitoring_worker_read_only_verification": mon_ro,
         "totals": {
@@ -2272,6 +2690,7 @@ def build_owner_matrices_and_audit(
             "total_tables": sum(d["total_tables"] for d in summary_domains.values()),
             "single_writer_tables": sum(d["single_writer_tables"] for d in summary_domains.values()),
             "multi_writer_tables": sum(d["multi_writer_tables"] for d in summary_domains.values()),
+            "trigger_only_tables": sum(d["trigger_only_tables"] for d in summary_domains.values()),
             "unwritten_tables": sum(d["unwritten_tables"] for d in summary_domains.values()),
         },
         "domains": summary_domains,
@@ -2337,19 +2756,30 @@ def check_owner_matrix_ratchet(
         rts = [x for x in row["writer_runtimes"].split(";") if x]
         if "monitoring_worker" in rts:
             errors.append(f"{cpath.name}: {row['table']} lists read-only monitoring_worker as writer")
-        if len(rts) >= 2:
+        exec_paths = [x for x in row["d1_execution_path"].split(";") if x]
+        invalid_paths = [p for p in exec_paths if p not in ALLOWED_D1_EXECUTION_PATHS]
+        if invalid_paths:
+            errors.append(f"{cpath.name}: {row['table']} invalid d1_execution_path value(s): {invalid_paths}")
+        prim_paths = [p for p in exec_paths if p in PRIMARY_D1_EXECUTION_PATHS]
+        if len(prim_paths) >= 2:
             if row["writer_owner_status"] != "multi_writer_needs_sa_decision":
-                errors.append(f"{cpath.name}: {row['table']} has {len(rts)} writers but status={row['writer_owner_status']}")
+                errors.append(
+                    f"{cpath.name}: {row['table']} has {len(prim_paths)} execution paths but status={row['writer_owner_status']}"
+                )
             if row["unique_writer"] != "CONFLICT_NEEDS_SA_DECISION":
-                errors.append(f"{cpath.name}: {row['table']} multi-writer must NOT pick a winner (got {row['unique_writer']!r})")
-        elif len(rts) == 1:
-            if row["writer_owner_status"] != "single_writer" or row["unique_writer"] != rts[0]:
+                errors.append(
+                    f"{cpath.name}: {row['table']} multi-writer must NOT pick a winner (got {row['unique_writer']!r})"
+                )
+        elif len(prim_paths) == 1:
+            if row["writer_owner_status"] != "single_writer" or row["unique_writer"] != prim_paths[0]:
                 errors.append(f"{cpath.name}: {row['table']} single-writer mismatch")
         else:
-            if row["writer_owner_status"] != "unwritten" or row["unique_writer"] != "NONE":
+            if row["writer_owner_status"] == "trigger_only":
+                if row["unique_writer"] != "SCHEMA_TRIGGER":
+                    errors.append(f"{cpath.name}: {row['table']} trigger_only must have unique_writer='SCHEMA_TRIGGER'")
+            elif row["writer_owner_status"] != "unwritten" or row["unique_writer"] != "NONE":
                 errors.append(f"{cpath.name}: {row['table']} unwritten mismatch")
 
-    # Exact row-by-row parity with live scan
     live_by_tbl = {r["table"]: r for r in live_rows}
     committed_by_tbl = {r["table"]: r for r in committed_rows}
     for tbl in sorted(schema_tables):
@@ -2457,7 +2887,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Wrote {csv_path.relative_to(repo_root)} "
                 f"(tables={ds['total_tables']}, single={ds['single_writer_tables']}, "
-                f"multi_sa={ds['multi_writer_tables']}, unwritten={ds['unwritten_tables']})"
+                f"multi_sa={ds['multi_writer_tables']}, trigger_only={ds['trigger_only_tables']}, "
+                f"unwritten={ds['unwritten_tables']})"
             )
         if set(domains) == set(ALL_DOMAINS):
             sum_path = repo_root / "scripts" / "cloudsql" / "split_owner_audit_summary.json"
@@ -2466,7 +2897,8 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"Wrote {sum_path.relative_to(repo_root)} "
                 f"(total_tables={t['total_tables']}, single={t['single_writer_tables']}, "
-                f"multi_sa={t['multi_writer_tables']}, unwritten={t['unwritten_tables']})"
+                f"multi_sa={t['multi_writer_tables']}, trigger_only={t['trigger_only_tables']}, "
+                f"unwritten={t['unwritten_tables']})"
             )
 
     if args.check or (not args.write and not args.write_owner_matrix):
@@ -2483,6 +2915,9 @@ def main(argv: list[str] | None = None) -> int:
             all_errors.extend(res.get("errors", []))
             if "live_inventory" in res:
                 live_invs[dom] = res["live_inventory"]
+
+        src_res = verify_dynamic_table_lists_match_source(repo_root)
+        all_errors.extend(src_res["errors"])
 
         matrices, _ = build_owner_matrices_and_audit(
             repo_root,
@@ -2506,7 +2941,10 @@ def main(argv: list[str] | None = None) -> int:
             for err in all_errors:
                 print(f"FAIL: {err}", file=sys.stderr)
             return 1
-        print(f"OK: X-2 ratchets passed for domains={','.join(domains)} (unresolved=0, monitoring_read_only=True)")
+        print(
+            f"OK: X-2 ratchets passed for domains={','.join(domains)} "
+            f"(unresolved=0, source_checks={','.join(src_res['checks_run'])}, monitoring_read_only=True)"
+        )
     return 0
 
 

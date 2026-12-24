@@ -8,13 +8,14 @@
     "ml-service",
     "scripts",
     "tools",
-    "shioaji-research"
+    "shioaji-research",
+    "worker/scripts"
   ],
   "table_count": 64,
   "summary": {
-    "static_writes_total": 328,
-    "static_writes_domain_db": 326,
-    "static_files_domain_db": 82,
+    "static_writes_total": 330,
+    "static_writes_domain_db": 328,
+    "static_files_domain_db": 83,
     "dynamic_writes_total": 58,
     "dynamic_writes_domain_db": 19,
     "dynamic_unresolved_count": 0,
@@ -31,10 +32,10 @@
     "json_funcs": 24,
     "multi_row_values": 2,
     "on_conflict": 75,
-    "returning": 57,
+    "returning": 58,
     "rowid_predicate": 4,
     "scalar_max_min_ifnull": 11,
-    "server_clock": 203,
+    "server_clock": 204,
     "with_cte": 2
   },
   "written_domain_tables": [
@@ -115,6 +116,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -134,6 +138,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -156,6 +163,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -176,6 +186,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -193,6 +206,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -214,6 +230,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -234,6 +253,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -251,6 +273,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -270,6 +295,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -287,6 +315,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -306,6 +337,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -323,6 +357,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -344,6 +381,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -363,6 +403,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -384,6 +427,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -404,6 +450,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -421,6 +470,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -442,6 +494,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -461,6 +516,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -482,6 +540,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -501,6 +562,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -522,6 +586,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -539,6 +606,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -558,6 +628,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -574,7 +647,12 @@
       "table": "system_logs",
       "context": "C1/C2",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -594,7 +672,12 @@
       "table": "finlab_materialization_receipts_v1",
       "context": "C1/C2",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -615,6 +698,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -638,6 +724,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -659,6 +748,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -678,6 +770,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -700,6 +795,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -721,6 +819,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -740,6 +841,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -761,6 +865,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -781,6 +888,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -798,6 +908,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -817,6 +930,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -835,6 +951,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -852,6 +971,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -872,6 +994,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -894,6 +1019,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -911,6 +1039,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -933,6 +1064,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -954,6 +1088,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -972,7 +1109,12 @@
       "table": "finlab_backfill_runs",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -992,7 +1134,12 @@
       "table": "source_diff_report",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1010,7 +1157,12 @@
       "table": "gap_fill_candidates",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1028,7 +1180,12 @@
       "table": "source_key_attempts",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1046,7 +1203,12 @@
       "table": "source_key_report",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1067,7 +1229,12 @@
       "table": "system_logs",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1087,7 +1254,12 @@
       "table": "system_logs",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1107,7 +1279,12 @@
       "table": "canonical_adjusted_rebase_repairs_v1",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1127,7 +1304,12 @@
       "table": "canonical_adjusted_rebase_repairs_v1",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1147,6 +1329,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1164,6 +1349,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1183,6 +1371,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1201,6 +1392,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1218,6 +1412,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1239,6 +1436,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1258,6 +1458,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1279,12 +1482,60 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
         "json_funcs"
+      ],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/scripts/postVerifyReceiptReconcile.ts",
+      "line": 107,
+      "verb": "UPDATE",
+      "table": "post_verify_task_receipts_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "worker/scripts/postVerifyReceiptReconcile.ts",
+      "line": 133,
+      "verb": "UPDATE",
+      "table": "post_verify_task_receipts_v1",
+      "context": "T1",
+      "runtimes": [
+        "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning",
+        "server_clock"
       ],
       "insert_shape": "non_insert",
       "is_multi_row_insert": false,
@@ -1298,6 +1549,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1320,6 +1574,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1341,6 +1598,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1361,6 +1621,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1380,6 +1643,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1402,6 +1668,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1422,6 +1692,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1444,6 +1718,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1465,6 +1743,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1483,6 +1765,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1504,6 +1790,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1527,6 +1817,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1547,6 +1841,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1569,6 +1867,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1589,6 +1891,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1612,6 +1918,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1634,6 +1944,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1655,6 +1969,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1675,6 +1993,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1698,6 +2020,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1720,6 +2046,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1740,6 +2070,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1762,6 +2096,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1782,6 +2120,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1804,6 +2146,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1824,6 +2170,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1846,6 +2196,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -1867,6 +2221,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -1887,6 +2245,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1910,6 +2272,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -1930,6 +2296,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1953,6 +2323,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -1970,6 +2344,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -1991,6 +2368,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2011,6 +2391,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2030,6 +2413,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2052,6 +2438,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2073,6 +2462,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2090,6 +2482,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2111,6 +2506,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2130,6 +2528,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2151,6 +2552,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2171,6 +2575,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2190,6 +2597,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2212,6 +2622,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2233,6 +2646,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2250,6 +2666,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2272,6 +2691,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2292,6 +2714,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2314,6 +2739,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2334,6 +2762,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2353,6 +2784,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2375,6 +2809,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2392,6 +2829,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2413,6 +2853,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2432,6 +2875,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2454,6 +2900,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2471,6 +2920,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2492,6 +2944,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2511,6 +2966,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2533,6 +2991,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2550,6 +3011,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2572,6 +3036,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2589,6 +3056,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2610,6 +3080,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2627,6 +3100,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2649,6 +3125,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2668,6 +3147,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2690,6 +3172,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2710,6 +3195,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2732,6 +3220,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2752,6 +3243,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2774,6 +3268,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2793,6 +3290,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2815,6 +3315,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2832,6 +3335,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2853,6 +3359,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2873,6 +3382,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2890,6 +3402,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2912,6 +3427,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2932,6 +3450,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2954,6 +3475,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -2974,6 +3498,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -2996,6 +3523,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3015,6 +3545,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3036,6 +3569,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3055,6 +3591,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3076,6 +3615,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3096,6 +3638,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3113,6 +3658,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3132,6 +3680,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3149,6 +3700,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3172,6 +3726,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3189,6 +3746,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3209,6 +3769,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3232,6 +3795,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3251,6 +3817,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3272,6 +3841,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3291,6 +3863,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3312,6 +3887,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3336,6 +3915,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3355,6 +3938,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3373,6 +3960,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3395,6 +3986,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3415,6 +4010,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3437,6 +4036,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3456,6 +4059,9 @@
       "context": "W1+P",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3477,6 +4083,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3495,6 +4104,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3512,6 +4124,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3534,6 +4149,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3554,6 +4172,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3576,6 +4198,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3596,6 +4222,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3618,6 +4248,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3635,6 +4269,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3657,6 +4294,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": false,
       "non_domain_reason": "legacy_db_only: legacyHotDataRetirement.ts operates strictly on frozen legacy DB (worker/src/lib/legacyHotDataRetirement.ts:30-40,126,145), never OPS_DB",
       "is_retention": false,
@@ -3677,6 +4317,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": false,
       "non_domain_reason": "legacy_db_only: legacyHotDataRetirement.ts operates strictly on frozen legacy DB (worker/src/lib/legacyHotDataRetirement.ts:30-40,126,145), never OPS_DB",
       "is_retention": false,
@@ -3696,6 +4339,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3718,6 +4364,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3739,6 +4388,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3757,6 +4409,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3774,6 +4429,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3795,6 +4453,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3815,6 +4476,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3834,6 +4498,9 @@
       "context": "W1+P",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3857,6 +4524,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3875,6 +4545,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3892,6 +4565,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3913,6 +4589,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3936,6 +4615,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3957,6 +4639,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -3975,6 +4660,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -3997,6 +4686,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4015,6 +4708,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4037,6 +4734,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4057,6 +4758,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4079,6 +4784,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4100,6 +4809,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4120,6 +4833,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4137,6 +4853,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4158,6 +4877,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4176,6 +4898,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4193,6 +4918,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4213,6 +4941,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4237,6 +4968,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4257,6 +4991,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4281,6 +5018,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4304,6 +5045,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4326,6 +5070,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4347,6 +5094,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4366,6 +5116,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4388,6 +5141,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4408,6 +5164,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4430,6 +5189,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4451,6 +5213,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4471,6 +5236,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4495,6 +5263,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4515,6 +5286,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4537,6 +5311,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4557,6 +5334,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4581,6 +5361,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4602,6 +5385,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4622,6 +5408,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4645,6 +5434,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4666,6 +5458,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4685,6 +5480,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4707,6 +5505,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4728,6 +5529,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4745,6 +5549,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4765,6 +5572,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4787,6 +5597,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4806,6 +5619,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4829,6 +5645,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4849,6 +5668,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4871,6 +5693,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4890,6 +5715,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4914,6 +5742,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4934,6 +5765,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -4956,6 +5790,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4977,6 +5814,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -4997,6 +5837,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5016,6 +5859,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5038,6 +5884,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5057,6 +5906,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5080,6 +5932,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5099,6 +5954,9 @@
       "context": "W1+P",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5122,6 +5980,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5141,6 +6002,9 @@
       "context": "W1+P",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5163,6 +6027,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5183,6 +6050,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5202,6 +6072,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5225,6 +6098,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5245,6 +6122,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5267,6 +6148,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5285,6 +6170,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5308,6 +6197,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5328,6 +6221,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5350,6 +6247,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5370,6 +6271,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5392,6 +6296,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5411,6 +6318,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5433,6 +6343,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5452,6 +6365,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5474,6 +6390,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5495,6 +6414,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5514,6 +6436,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5536,6 +6461,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5555,6 +6483,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5577,6 +6508,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -5596,6 +6530,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5618,6 +6555,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": true,
@@ -5638,6 +6578,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5660,6 +6603,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5681,6 +6628,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5700,6 +6651,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5718,6 +6673,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5740,6 +6699,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5760,6 +6723,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5782,6 +6749,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5802,6 +6773,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5824,6 +6799,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5844,6 +6823,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5866,6 +6849,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5886,6 +6873,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5908,6 +6899,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5928,6 +6923,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5950,6 +6949,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -5970,6 +6973,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -5992,6 +6999,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6013,6 +7024,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6032,6 +7047,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6054,6 +7072,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6075,6 +7096,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6094,6 +7118,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6117,6 +7144,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6137,6 +7168,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6159,6 +7193,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6180,6 +7217,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6200,6 +7240,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6219,6 +7262,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6241,6 +7287,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6261,6 +7310,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6283,6 +7335,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6303,6 +7358,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6325,6 +7383,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6346,6 +7407,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6366,6 +7430,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6389,6 +7456,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6409,6 +7479,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6431,6 +7504,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6452,6 +7528,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6472,6 +7551,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6495,6 +7577,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6516,6 +7602,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6536,6 +7625,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6554,6 +7646,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6571,6 +7666,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6592,6 +7690,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6611,6 +7712,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6633,6 +7737,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6651,6 +7758,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6668,6 +7778,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6689,6 +7802,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6706,6 +7822,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6727,6 +7846,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "non_domain_reason": null,
       "is_retention": false,
@@ -6744,6 +7866,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -6767,6 +7892,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6789,6 +7917,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6808,6 +7939,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -6829,6 +7963,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6848,6 +7985,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -6869,6 +8009,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6888,6 +8031,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -6909,6 +8055,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6926,6 +8075,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -6945,6 +8097,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6963,6 +8118,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -6980,6 +8138,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7001,6 +8162,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -7019,6 +8183,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -7036,6 +8203,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7057,6 +8227,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -7075,6 +8248,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -7092,6 +8268,9 @@
       "context": "OTHER",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7113,6 +8292,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "pg_mirror_pg_side_sql",
@@ -7130,6 +8312,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7150,7 +8335,12 @@
       "expr": "{table}",
       "context": "C1/C2",
       "runtimes": [
+        "controller",
         "ml_service"
+      ],
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7165,7 +8355,7 @@
         "on_conflict",
         "scalar_max_min_ifnull"
       ],
-      "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810,3168-3735 (emits D1 upsert statements for 16 market canonical tables, core.stocks, and ops.data_source_inventory / ops.finlab_materialization_manifest; executed via Modal finlab backfill)"
+      "evidence": "ml-controller/services/finlab_canonical_materializer.py:2810,3168-3735 (emits D1 upsert statements for 16 market canonical tables, core.stocks, and ops.data_source_inventory / ops.finlab_materialization_manifest; executed via controller_proxy with modal_direct_rest(fallback))"
     },
     {
       "file": "ml-controller/services/native_paper_bootstrap.py",
@@ -7175,6 +8365,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7193,6 +8386,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7214,6 +8410,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:learning_constant_table",
@@ -7233,6 +8432,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7254,6 +8456,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:learning_constant_table",
@@ -7274,6 +8479,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:learning_constant_table",
@@ -7291,6 +8499,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7312,6 +8523,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:learning_constant_table",
@@ -7331,6 +8545,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7352,6 +8569,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:learning_constant_table",
@@ -7372,6 +8592,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:research_trial_ledger",
@@ -7389,6 +8612,9 @@
       "context": "C1/C2",
       "runtimes": [
         "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7410,6 +8636,9 @@
       "runtimes": [
         "controller"
       ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:local_sqlite_only",
@@ -7429,6 +8658,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7458,6 +8690,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "data_domain_backfill_cursors",
@@ -7486,6 +8721,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:market_retention_sql_generator_tool",
@@ -7503,6 +8741,9 @@
       "context": "T1",
       "runtimes": [
         "tools_scripts"
+      ],
+      "d1_execution_path": [
+        "tools_only"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7524,6 +8765,9 @@
       "runtimes": [
         "tools_scripts"
       ],
+      "d1_execution_path": [
+        "tools_only"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:market_sql_generator_tool",
@@ -7542,6 +8786,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7563,6 +8811,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7586,6 +8837,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7644,6 +8898,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "artifact_cleanup_cursors",
@@ -7699,6 +8956,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:dry_run_string_only",
@@ -7716,6 +8977,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
@@ -7735,6 +8999,9 @@
       "runtimes": [
         "worker"
       ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "writes_domain_db": false,
       "resolved_domain_tables": [],
       "resolution_category": "other_domain_or_non_prod:legacy_db_only",
@@ -7753,6 +9020,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7780,6 +9051,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_transitions_v1"
@@ -7803,6 +9078,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_state_v1"
@@ -7823,6 +9102,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7845,6 +9128,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_state_v1"
@@ -7865,6 +9152,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7887,6 +9178,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_state_v1"
@@ -7907,6 +9202,10 @@
       "runtimes": [
         "node_runner",
         "worker"
+      ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7931,6 +9230,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_state_v1"
@@ -7952,6 +9255,10 @@
         "node_runner",
         "worker"
       ],
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
         "ops_chain_stage_transitions_v1"
@@ -7971,6 +9278,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -7997,6 +9307,9 @@
       "context": "W1",
       "runtimes": [
         "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
       ],
       "writes_domain_db": true,
       "resolved_domain_tables": [
@@ -8194,6 +9507,9 @@
     "worker": {
       "entrypoint": "worker/src/index.ts",
       "runtime": "worker",
+      "d1_execution_path": [
+        "worker_binding"
+      ],
       "context": "W1",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8257,6 +9573,7 @@
     "monitoring_worker": {
       "entrypoint": "worker/src/monitoring/index.ts",
       "runtime": "monitoring_worker",
+      "d1_execution_path": [],
       "context": "W2",
       "runtime_domain_writes_possible": false,
       "runtime_reason": "worker/src/monitoring/env.ts:50-59 wraps all 7 domain bindings in readOnlyD1.ts (SELECT/WITH/EXPLAIN only)",
@@ -8265,6 +9582,9 @@
     "node:screener": {
       "entrypoint": "worker/src/node-runner/screenerJobMain.ts",
       "runtime": "node_runner",
+      "d1_execution_path": [
+        "node_runner"
+      ],
       "context": "W3",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8296,6 +9616,9 @@
     "node:s12": {
       "entrypoint": "worker/src/node-runner/s12StructureBatchJobMain.ts",
       "runtime": "node_runner",
+      "d1_execution_path": [
+        "node_runner"
+      ],
       "context": "W3",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8321,6 +9644,7 @@
     "node:atomic": {
       "entrypoint": "worker/src/node-runner/atomicPopulationJobMain.ts",
       "runtime": "node_runner",
+      "d1_execution_path": [],
       "context": "W3",
       "runtime_domain_writes_possible": false,
       "runtime_reason": "atomicPopulationJobMain.ts:19-45 binds only read-only OPS_DB with SELECT-only guard (throws atomic_population_read_only on any non-SELECT SQL)",
@@ -8348,6 +9672,7 @@
     "node:native_paper": {
       "entrypoint": "worker/src/node-runner/nativePaperJobMain.ts",
       "runtime": "node_runner",
+      "d1_execution_path": [],
       "context": "SEALED_NATIVE_HOST",
       "runtime_domain_writes_possible": false,
       "runtime_reason": "native_paper_sandbox.py executes strictly inside private sqlite3.connect(':memory:') with clean_env stripping all CF/GCP credentials",
@@ -8372,6 +9697,9 @@
     "controller:service": {
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8394,6 +9722,9 @@
     "controller:pipeline-v2": {
       "entrypoint": "ml-controller/pipeline_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8412,6 +9743,9 @@
     "controller:verify-v2": {
       "entrypoint": "ml-controller/verify_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8430,6 +9764,9 @@
     "controller:active8-oof-materialize": {
       "entrypoint": "ml-controller/oof_materialize_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8448,6 +9785,9 @@
     "controller:l4-distribution-refresh": {
       "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8466,6 +9806,9 @@
     "controller:dataset-snapshot-export": {
       "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8484,6 +9827,9 @@
     "controller:optuna-research-sweep": {
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8504,6 +9850,9 @@
     "controller:weekly-backtest-research": {
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8524,6 +9873,9 @@
     "controller:screener-v2": {
       "entrypoint": "ml-controller/screener_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8568,6 +9920,9 @@
     "controller:s12-structure-batch": {
       "entrypoint": "ml-controller/s12_structure_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "controller_client"
+      ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8606,16 +9961,20 @@
     "controller:strategy-mining-research": {
       "entrypoint": "ml-controller/strategy_mining_job_main.py",
       "runtime": "controller",
+      "d1_execution_path": [
+        "worker_gateway"
+      ],
       "context": "C2",
-      "runtime_domain_writes_possible": true,
-      "tables": [
-        "pg_mirror_outbox_parts_v1",
-        "pg_mirror_outbox_v1"
-      ]
+      "runtime_domain_writes_possible": false,
+      "tables": []
     },
     "modal:finlab_backfill": {
       "entrypoint": "ml-service/modal_app.py",
       "runtime": "ml_service",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)"
+      ],
       "context": "MODAL",
       "runtime_domain_writes_possible": true,
       "tables": [
@@ -8631,9 +9990,22 @@
         "system_logs"
       ]
     },
+    "modal:external_evidence": {
+      "entrypoint": "ml-service/modal_app.py",
+      "runtime": "ml_service",
+      "d1_execution_path": [
+        "modal_direct_rest"
+      ],
+      "context": "MODAL",
+      "runtime_domain_writes_possible": false,
+      "tables": []
+    },
     "modal:strategy_mining": {
       "entrypoint": "ml-service/modal_strategy_mining_app.py",
       "runtime": "ml_service",
+      "d1_execution_path": [
+        "worker_gateway"
+      ],
       "context": "MODAL",
       "runtime_domain_writes_possible": false,
       "tables": []

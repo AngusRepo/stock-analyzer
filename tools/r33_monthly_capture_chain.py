@@ -86,6 +86,7 @@ READ_RETRY_MAX = 2
 READ_RETRY_INTERVAL_S = 30.0
 GCS_READ_TIMEOUT_S = 60.0
 HTTP_READ_TIMEOUT_S = 60.0
+READINESS_TIMEOUT_S = 600.0
 HTTP_WRITE_TIMEOUT_S = 120.0
 
 MIN_FREE_DISK_BYTES = 10 * 1024 * 1024 * 1024
@@ -139,6 +140,7 @@ SECRET_ENV_NAMES = (
     "GITHUB_TOKEN",
 )
 PROJECT_ENV_NAMES = ("GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "CLOUDSDK_CORE_PROJECT")
+SA_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*gserviceaccount\.com\b", re.IGNORECASE)
 DEFAULT_DEPLOY_FREEZE_NOTICE = "controller／Modal deploy 凍結開始，到 bundle 封存讀回為止"
 
 
@@ -219,7 +221,7 @@ def _redaction_rules(env: dict[str, str] | None = None, bucket_name: str = "") -
 
 
 def sanitize_text(text: str, *, env: dict[str, str] | None = None, bucket_name: str = "") -> str:
-    out = str(text)
+    out = SA_EMAIL_RE.sub("<service-account>", str(text))
     for needle, replacement in _redaction_rules(env=env, bucket_name=bucket_name):
         if needle:
             out = out.replace(needle, replacement)
@@ -251,7 +253,28 @@ def _write_json(path: Path, payload: Any, *, env: dict[str, str] | None = None, 
     return _sha256_bytes(raw)
 
 
-def _is_retryable_read_exception(exc: Exception) -> bool:
+def _is_timeout_exception(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    try:
+        import httpx
+        if isinstance(exc, httpx.TimeoutException):
+            return True
+    except Exception:
+        pass
+    return type(exc).__name__ in {
+        "TimeoutError",
+        "ReadTimeout",
+        "WriteTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "TimeoutException",
+    }
+
+
+def _is_retryable_read_exception(exc: Exception, *, retry_on_timeout: bool = True) -> bool:
+    if not retry_on_timeout and _is_timeout_exception(exc):
+        return False
     if isinstance(exc, (TransientReadError, TimeoutError, ConnectionError, OSError)):
         return True
     try:
@@ -276,6 +299,7 @@ def read_with_retry(
     max_retries: int = READ_RETRY_MAX,
     retry_interval_s: float = READ_RETRY_INTERVAL_S,
     sleep: Callable[[float], None] = time.sleep,
+    retry_on_timeout: bool = True,
 ) -> Any:
     """Retry read-only operations on transport errors or HTTP 5xx only (max 2 retries, 30s)."""
     last_exc: Exception | None = None
@@ -289,7 +313,7 @@ def read_with_retry(
             return result
         except Exception as exc:
             last_exc = exc
-            if not _is_retryable_read_exception(exc) or attempt >= max_retries:
+            if not _is_retryable_read_exception(exc, retry_on_timeout=retry_on_timeout) or attempt >= max_retries:
                 raise
             sleep(retry_interval_s)
     assert last_exc is not None
@@ -1756,33 +1780,64 @@ class MonthlyCaptureChainRunner:
             }
 
         upload_outcome = "uploaded"
-        try:
-            self.deps.gcs_upload_write_once(
-                self.bucket, receipt_gcs_path, local_bytes, "application/json", GCS_READ_TIMEOUT_S
-            )
-        except WriteOnceConflictError:
-            existing_bytes = self._gcs_download_ro(receipt_gcs_path)
-            if existing_bytes != local_bytes:
-                raise StepStopped("S4", f"pit_receipt_write_once_conflict:{receipt_gcs_path}")
-            upload_outcome = "identical_existing"
+        effective_sha = local_sha
+        prior_upload = self.store.latest_step_event(run_id, "S4", statuses={"upload_attempted"})
+        reused_prior = False
+        if prior_upload is not None:
+            prior_details = prior_upload.get("details") or {}
+            prior_sha = prior_details.get("local_sha256")
+            prior_path = prior_details.get("receipt_gcs_path")
+            if prior_sha and prior_path == receipt_gcs_path and self._gcs_exists_ro(receipt_gcs_path):
+                existing_bytes = self._gcs_download_ro(receipt_gcs_path)
+                if _sha256_bytes(existing_bytes) == prior_sha:
+                    local_doc = json.loads(local_bytes.decode("utf-8"))
+                    remote_doc = json.loads(existing_bytes.decode("utf-8"))
+                    if _pit_binding_fields(local_doc) == _pit_binding_fields(remote_doc):
+                        local_receipt.write_bytes(existing_bytes)
+                        effective_sha = prior_sha
+                        upload_outcome = "reused_prior_upload"
+                        reused_prior = True
+
+        if not reused_prior:
+            upload_now = self.deps.now_utc()
+            self.store.append_event({
+                "step": "S4",
+                "run_id": run_id,
+                "authorization": self.authorization,
+                "started_at": upload_now,
+                "finished_at": upload_now,
+                "status": "upload_attempted",
+                "reason": None,
+                "evidence_files": {},
+                "details": {"receipt_gcs_path": receipt_gcs_path, "local_sha256": local_sha},
+            })
+            try:
+                self.deps.gcs_upload_write_once(
+                    self.bucket, receipt_gcs_path, local_bytes, "application/json", GCS_READ_TIMEOUT_S
+                )
+            except WriteOnceConflictError:
+                existing_bytes = self._gcs_download_ro(receipt_gcs_path)
+                if existing_bytes != local_bytes:
+                    raise StepStopped("S4", f"pit_receipt_write_once_conflict:{receipt_gcs_path}")
+                upload_outcome = "identical_existing"
 
         readback_bytes = self._gcs_download_ro(receipt_gcs_path)
         readback_sha = _sha256_bytes(readback_bytes)
-        if readback_sha != local_sha:
-            raise StepStopped("S4", f"pit_receipt_readback_sha256_mismatch:local={local_sha}:remote={readback_sha}")
+        if readback_sha != effective_sha:
+            raise StepStopped("S4", f"pit_receipt_readback_sha256_mismatch:local={effective_sha}:remote={readback_sha}")
 
         ev_path, ev_sha = self._save_evidence("s4_pit_receipt_summary.json", {
             "mode": "live",
             "upload_outcome": upload_outcome,
             "receipt_gcs_path": receipt_gcs_path,
-            "local_sha256": local_sha,
+            "local_sha256": effective_sha,
             "readback_sha256": readback_sha,
             "cli_output": parsed_cli,
         })
         return {
-            "evidence_files": {"s4_pit_receipt_summary.json": ev_sha, "pit_certification.json": local_sha},
+            "evidence_files": {"s4_pit_receipt_summary.json": ev_sha, "pit_certification.json": effective_sha},
             "evidence_path": ev_path,
-            "details": {"receipt_gcs_path": receipt_gcs_path, "receipt_sha256": local_sha, "upload_outcome": upload_outcome},
+            "details": {"receipt_gcs_path": receipt_gcs_path, "receipt_sha256": effective_sha, "upload_outcome": upload_outcome},
         }
 
     def _run_s5(self, *, end_date: str, run_id: str) -> dict[str, Any]:
@@ -1796,11 +1851,12 @@ class MonthlyCaptureChainRunner:
                     method="POST",
                     body={"end_date": end_date},
                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                    timeout=HTTP_READ_TIMEOUT_S,
+                    timeout=READINESS_TIMEOUT_S,
                 ),
                 label="r33_readiness",
                 retry_interval_s=self.deps.retry_interval_s,
                 sleep=self.deps.sleep,
+                retry_on_timeout=False,
             )
         except Exception as exc:
             raise StepStopped("S5", f"readiness_request_failed:{exc}") from exc

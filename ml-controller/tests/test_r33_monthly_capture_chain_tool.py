@@ -118,6 +118,7 @@ class FakeWorld:
         self.next_fc_id = "fc-capture-001"
 
         self.http_calls: list[tuple[str, str, Any]] = []
+        self.http_timeouts: list[tuple[str, str, float]] = []
         self.subprocess_calls: list[tuple[list[str], Path]] = []
         self.sleeps: list[float] = []
         self.now_mono = 0.0
@@ -146,6 +147,7 @@ class FakeWorld:
         self.readiness_pit_binding_reasons: list[str] = []
         self.readiness_capture_inventory_check: dict[str, Any] | None = None
         self.readiness_transient_failures_left = 0
+        self.readiness_exc_sequence: list[Exception | None] = []
 
         self.health_transient_failures_left = 0
         self.sha_change_after_s5: str | None = None
@@ -396,6 +398,7 @@ class FakeWorld:
         def http_request(url: str, *, method: str = "GET", body: Any = None,
                          headers: dict[str, str] | None = None, timeout: float = 60.0) -> dict[str, Any]:
             self.http_calls.append((method, url, body))
+            self.http_timeouts.append((method, url, timeout))
             if url.endswith("/health"):
                 if self.health_transient_failures_left > 0:
                     self.health_transient_failures_left -= 1
@@ -419,6 +422,10 @@ class FakeWorld:
                     },
                 }
             if url.endswith("/walk_forward/oof/r33-readiness"):
+                if self.readiness_exc_sequence:
+                    exc = self.readiness_exc_sequence.pop(0)
+                    if exc is not None:
+                        raise exc
                 if self.readiness_transient_failures_left > 0:
                     self.readiness_transient_failures_left -= 1
                     return {"http_status": 502, "body": {"error": "bad gateway"}}
@@ -1755,3 +1762,230 @@ def test_rehearsal_real_pit_certification_derive_and_verify_receipt_integration(
     assert "rehearsal_unverified_lanes=[institutional_amount_summary]" in last_line
     assert "partial" in last_line
     assert world.modal_spawns == [] and world.gcs_uploads == []
+
+
+# ---------------------------------------------------------------------------
+# CR r1 fixes: F1 (S5 readiness timeout >= 300s, no retry on timeout),
+# S1 (formal-mode S4/S5 fail-closed on 7th-lane PIT gap),
+# S2 (S4 upload-then-resume SHA reuse), S3 (SA email redaction).
+# ---------------------------------------------------------------------------
+
+
+def test_f1_s5_readiness_uses_long_timeout_and_does_not_retry_timeout_but_retries_5xx_and_connect(tmp_path, capsys):
+    import httpx
+
+    assert chain.READINESS_TIMEOUT_S >= 300.0
+    assert chain.HTTP_READ_TIMEOUT_S == 60.0
+
+    # (a) Happy path: S5 passes timeout >= 300s (600s) while /health stays at 60s
+    world_ok = FakeWorld(tmp_path / "ok")
+    rc_ok = chain.main(
+        ["run", "--state-dir", str(world_ok.state_dir), "--authorization", "wei-go-20270102-f1ok"],
+        deps=world_ok.make_deps(),
+    )
+    assert rc_ok == 0
+    s5_timeouts = [t for _, u, t in world_ok.http_timeouts if u.endswith("/walk_forward/oof/r33-readiness")]
+    health_timeouts = [t for _, u, t in world_ok.http_timeouts if u.endswith("/health")]
+    assert s5_timeouts and all(t >= 300.0 for t in s5_timeouts)
+    assert s5_timeouts == [chain.READINESS_TIMEOUT_S]
+    assert health_timeouts == [chain.HTTP_READ_TIMEOUT_S]
+
+    # (b) Client-side timeout (TimeoutError and httpx.ReadTimeout) MUST NOT retry (attempts == 1, 0 sleeps)
+    for tag, timeout_exc in (
+        ("builtin_timeout", TimeoutError("readiness timed out")),
+        ("httpx_read_timeout", httpx.ReadTimeout("readiness read timed out")),
+    ):
+        world_to = FakeWorld(tmp_path / tag)
+        world_to.seed_sequence_manifest(world_to.run_id)
+        world_to.readiness_exc_sequence = [timeout_exc, timeout_exc, timeout_exc]
+        rc_to = chain.main(
+            ["run", "--state-dir", str(world_to.state_dir), "--authorization", f"wei-go-20270102-{tag[:4]}"],
+            deps=world_to.make_deps(),
+        )
+        out_to = capsys.readouterr().out
+        assert rc_to == 15
+        assert "readiness_request_failed" in out_to
+        s5_attempts = sum(1 for _, u, _ in world_to.http_calls if u.endswith("/walk_forward/oof/r33-readiness"))
+        assert s5_attempts == 1
+        assert world_to.sleeps == []
+
+    # (c) 5xx and ConnectionError MUST STILL retry and succeed
+    world_5xx = FakeWorld(tmp_path / "retry5xx")
+    world_5xx.seed_sequence_manifest(world_5xx.run_id)
+    world_5xx.readiness_transient_failures_left = 1
+    rc_5xx = chain.main(
+        ["run", "--state-dir", str(world_5xx.state_dir), "--authorization", "wei-go-20270102-r5xx"],
+        deps=world_5xx.make_deps(),
+    )
+    assert rc_5xx == 0
+    assert sum(1 for _, u, _ in world_5xx.http_calls if u.endswith("/walk_forward/oof/r33-readiness")) == 2
+    assert world_5xx.sleeps == [30.0]
+
+    world_conn = FakeWorld(tmp_path / "retryconn")
+    world_conn.seed_sequence_manifest(world_conn.run_id)
+    world_conn.readiness_exc_sequence = [ConnectionError("connection reset")]
+    rc_conn = chain.main(
+        ["run", "--state-dir", str(world_conn.state_dir), "--authorization", "wei-go-20270102-rcon"],
+        deps=world_conn.make_deps(),
+    )
+    assert rc_conn == 0
+    assert sum(1 for _, u, _ in world_conn.http_calls if u.endswith("/walk_forward/oof/r33-readiness")) == 2
+    assert world_conn.sleeps == [30.0]
+
+
+def test_formal_mode_stops_at_s4_and_s5_on_seventh_lane_pit_gap(tmp_path, capsys):
+    """CR r1 suggestion #1: formal (non-rehearsal) mode MUST stop at S4 and S5 on 7th-lane PIT gaps."""
+    seventh_prefix = f"{chain.CAPTURE_GCS_PREFIX}/finlab-v4-3y-r33full-20261231/raw/institutional_amount_summary_full_vintage"
+    seventh_issues = [{"code": "manifest_missing", "path": f"{seventh_prefix}/manifest.json"}]
+
+    # (a) Formal mode S4 receives lane_manifest_unbound:institutional_amount_summary -> MUST stop at S4 (exit 14)
+    w_s4 = FakeWorld(tmp_path / "formal_s4")
+    w_s4.pit_certified = False
+    w_s4.pit_reasons = ["capture_inventory_not_ready", "lane_manifest_unbound:institutional_amount_summary"]
+    w_s4.rehearsal_inventory_result = {"status": "blocked", "issues": seventh_issues}
+    rc_s4 = chain.main(
+        ["run", "--state-dir", str(w_s4.state_dir), "--authorization", "wei-go-20270102-fs4"],
+        deps=w_s4.make_deps(),
+    )
+    out_s4 = capsys.readouterr().out
+    assert rc_s4 == 14
+    assert "lane_manifest_unbound:institutional_amount_summary" in out_s4
+    assert w_s4.gcs_uploads == []
+
+    # (b) Formal mode S5 receives pit_certification fail for 7th lane -> MUST stop at S5 (exit 15)
+    w_s5 = FakeWorld(tmp_path / "formal_s5")
+    w_s5.readiness_verdict = "not_ready"
+    w_s5.readiness_blocking = ["pit_certification"]
+    w_s5.readiness_pit_status = "fail"
+    w_s5.readiness_pit_reasons = ["lane_manifest_unbound:institutional_amount_summary", "receipt_flag_not_derived"]
+    w_s5.readiness_pit_binding_reasons = []
+    w_s5.readiness_capture_inventory_check = {
+        "name": "capture_inventory",
+        "status": "warn",
+        "inventory": {"status": "blocked", "issues": seventh_issues},
+    }
+    rc_s5 = chain.main(
+        ["run", "--state-dir", str(w_s5.state_dir), "--authorization", "wei-go-20270102-fs5", "--through-trigger"],
+        deps=w_s5.make_deps(),
+    )
+    assert rc_s5 == 15
+    assert not any("/api/admin/trigger/active8-oof-monthly" in u for _, u, _ in w_s5.http_calls)
+
+    # (c) Defense-in-depth: even if context has rehearsal_unverified_lanes populated on a live runner,
+    #     _run_s4 and _run_s5 MUST still ignore it and fail closed because self.rehearsal is False!
+    w_def = FakeWorld(tmp_path / "formal_defense")
+    w_def.pit_certified = False
+    w_def.pit_reasons = ["capture_inventory_not_ready", "lane_manifest_unbound:institutional_amount_summary"]
+    w_def.rehearsal_inventory_result = {"status": "blocked", "issues": seventh_issues}
+    w_def.readiness_verdict = "not_ready"
+    w_def.readiness_blocking = ["pit_certification"]
+    w_def.readiness_pit_status = "fail"
+    w_def.readiness_pit_reasons = ["lane_manifest_unbound:institutional_amount_summary", "receipt_flag_not_derived"]
+    w_def.readiness_pit_binding_reasons = []
+    w_def.readiness_capture_inventory_check = {
+        "name": "capture_inventory",
+        "status": "warn",
+        "inventory": {"status": "blocked", "issues": seventh_issues},
+    }
+    runner = chain.MonthlyCaptureChainRunner(
+        deps=w_def.make_deps(),
+        state_dir=w_def.state_dir,
+        authorization="wei-go-20270102-fdef",
+        end_date_arg=None,
+        run_id_arg=None,
+        resume=False,
+        rehearsal=False,
+        through_trigger=False,
+    )
+    runner.store.init_new(
+        run_id=w_def.run_id,
+        end_date=w_def.end_date,
+        authorization="wei-go-20270102-fdef",
+        rehearsal=False,
+        through_trigger=False,
+    )
+    runner.context["rehearsal_unverified_lanes"] = ["institutional_amount_summary"]
+    with pytest.raises(chain.StepStopped) as exc_s4:
+        runner._run_s4(end_date=w_def.end_date, run_id=w_def.run_id)
+    assert exc_s4.value.step == "S4"
+    with pytest.raises(chain.StepStopped) as exc_s5:
+        runner._run_s5(end_date=w_def.end_date, run_id=w_def.run_id)
+    assert exc_s5.value.step == "S5"
+
+
+def test_s4_upload_interrupted_before_pass_resume_reuses_prior_upload_despite_new_generated_at(tmp_path):
+    """CR r1 suggestion #2: interrupting after S4 upload before pass is recorded must resume cleanly."""
+    world = FakeWorld(tmp_path)
+    r1_bytes = world.make_pit_receipt_bytes(world.run_id, nonce="gen-t1")
+    r2_bytes = world.make_pit_receipt_bytes(world.run_id, nonce="gen-t2")
+    assert r1_bytes != r2_bytes
+    world.pit_receipt_bytes = r1_bytes
+
+    deps1 = world.make_deps()
+    orig_download = deps1.gcs_download_bytes
+    fail_once = {"triggered": False}
+
+    def fail_readback_once(bucket: str, blob_path: str, timeout: float = 60.0) -> bytes:
+        if blob_path.endswith("/pit_certification.json") and not fail_once["triggered"]:
+            fail_once["triggered"] = True
+            raise RuntimeError("interrupted_after_upload_before_pass")
+        return orig_download(bucket, blob_path, timeout)
+
+    deps1.gcs_download_bytes = fail_readback_once
+    rc1 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-s4res"],
+        deps=deps1,
+    )
+    assert rc1 == 14
+    assert len(world.gcs_uploads) == 1
+
+    # Resume generates a new receipt with different generated_at (nonce) but identical bindings ->
+    # MUST reuse the prior uploaded receipt (matching upload_attempted sha) with 0 new uploads!
+    world.pit_receipt_bytes = r2_bytes
+    rc2 = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--resume"],
+        deps=world.make_deps(),
+    )
+    assert rc2 == 0
+    assert len(world.gcs_uploads) == 1
+    s4_summary = json.loads((world.state_dir / "s4_pit_receipt_summary.json").read_text(encoding="utf-8"))
+    assert s4_summary["upload_outcome"] == "reused_prior_upload"
+    assert s4_summary["local_sha256"] == hashlib.sha256(r1_bytes).hexdigest()
+
+
+def test_sanitize_redacts_gcp_service_account_emails_in_errors_and_state(tmp_path, capsys):
+    """CR r1 suggestion #3: GCS 403 error messages carrying SA emails must never leak to stdout or state."""
+    sa_iam = f"capture-runner@{FAKE_PROJECT}.iam.gserviceaccount.com"
+    sa_compute = "1234567890-compute@developer.gserviceaccount.com"
+
+    redacted = chain.sanitize_text(
+        f"403 GET https://storage.googleapis.com/{FAKE_BUCKET}: {sa_iam} and {sa_compute} lack storage.objects.get",
+        env={"GCS_BUCKET_NAME": FAKE_BUCKET, "GCP_PROJECT_ID": FAKE_PROJECT},
+        bucket_name=FAKE_BUCKET,
+    )
+    assert sa_iam not in redacted
+    assert sa_compute not in redacted
+    assert FAKE_BUCKET not in redacted
+    assert FAKE_PROJECT not in redacted
+    assert redacted.count("<service-account>") == 2
+
+    world = FakeWorld(tmp_path)
+    deps = world.make_deps()
+
+    def gcs_403(bucket: str, blob_path: str, timeout: float = 60.0) -> bytes:
+        raise PermissionError(f"403 {sa_iam} does not have storage.objects.get access to {bucket}/{blob_path}")
+
+    deps.gcs_download_bytes = gcs_403
+    rc = chain.main(
+        ["run", "--state-dir", str(world.state_dir), "--authorization", "wei-go-20270102-sa403"],
+        deps=deps,
+    )
+    captured = capsys.readouterr()
+    assert rc == 12
+    combined = "\n".join(
+        [captured.out, captured.err]
+        + [p.read_text(encoding="utf-8") for p in sorted(world.state_dir.rglob("*.json"))]
+    )
+    assert sa_iam not in combined
+    assert FAKE_BUCKET not in combined
+    assert "<service-account>" in combined

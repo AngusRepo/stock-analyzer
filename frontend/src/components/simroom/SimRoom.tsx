@@ -12,18 +12,21 @@ import type { DataHealthView } from '@/lib/barHealthView'
 
 const COND_TEXT: Record<CondTone, string> = { ok: '通過', warn: '等待中', fail: '未通過', na: '尚未檢查', rec: '僅記錄' }
 const ALLOC_PALETTE = ['#3b82f6', '#6366f1', '#0ea5e9', '#8b5cf6', '#2563eb', '#7c3aed', '#0284c7', '#4f46e5']
-const POST_GLYPH: Record<PostOutcome, RowStatus> = { filled: 'filled', trig: 'trig', untriggered: 'wait', blocked: 'stop' }
+const POST_GLYPH: Record<PostOutcome, RowStatus> = { filled: 'filled', trig: 'trig', untriggered: 'wait', blocked: 'stop', data_missing: 'wait' }
 
 function StatusGlyph({ status, view, bare = false, outcome, text }: { status: RowStatus; view: SimroomView; bare?: boolean; outcome?: PostOutcome; text?: string | null }) {
+  const isDataMissing = view === 'postmarket' && outcome === 'data_missing'
   if (view === 'postmarket' && outcome) status = POST_GLYPH[outcome]
   const label = view === 'postmarket' && outcome ? POST_OUTCOME_LABEL[outcome] : text ?? ROW_STATUS_LABEL[status]
-  const shape = {
-    filled: <><circle cx="6" cy="6" r="5.5" fill="var(--ok)" /><path d="M3.3 6.2 5.2 8 8.8 4.2" stroke="#fff" strokeWidth="1.6" fill="none" /></>,
-    trig: <circle cx="6" cy="6" r="5" fill="var(--ok)" />,
-    near: <><circle cx="6" cy="6" r="4.5" fill="none" stroke="var(--ok)" strokeWidth="2" /><path d="M6 1.5a4.5 4.5 0 0 1 0 9z" fill="var(--ok)" /></>,
-    wait: <circle cx="6" cy="6" r="4.5" fill="none" stroke="#8992a3" strokeWidth="1.5" />,
-    stop: <><circle cx="6" cy="6" r="4.5" fill="none" stroke="#8992a3" strokeWidth="1.5" /><path d="M3 9 9 3" stroke="#8992a3" strokeWidth="1.5" /></>,
-  }[status]
+  const shape = isDataMissing
+    ? <><circle cx="6" cy="6" r="4.5" fill="none" stroke="var(--warn)" strokeWidth="1.5" strokeDasharray="2 1.5" /><line x1="6" y1="3.4" x2="6" y2="6.6" stroke="var(--warn)" strokeWidth="1.4" /><circle cx="6" cy="8.6" r="0.8" fill="var(--warn)" /></>
+    : {
+      filled: <><circle cx="6" cy="6" r="5.5" fill="var(--ok)" /><path d="M3.3 6.2 5.2 8 8.8 4.2" stroke="#fff" strokeWidth="1.6" fill="none" /></>,
+      trig: <circle cx="6" cy="6" r="5" fill="var(--ok)" />,
+      near: <><circle cx="6" cy="6" r="4.5" fill="none" stroke="var(--ok)" strokeWidth="2" /><path d="M6 1.5a4.5 4.5 0 0 1 0 9z" fill="var(--ok)" /></>,
+      wait: <circle cx="6" cy="6" r="4.5" fill="none" stroke="#8992a3" strokeWidth="1.5" />,
+      stop: <><circle cx="6" cy="6" r="4.5" fill="none" stroke="#8992a3" strokeWidth="1.5" /><path d="M3 9 9 3" stroke="#8992a3" strokeWidth="1.5" /></>,
+    }[status]
   return <span className="st" title={label}><svg width="12" height="12" aria-hidden="true">{shape}</svg>{!bare && <span className="stl">{label}</span>}</span>
 }
 
@@ -53,13 +56,13 @@ function MarketTickers({ market, nowMs }: { market: DisplayMarket | null | undef
 const ORH_LATCH_DEADLINE_MINUTES = 9 * 60 + 21
 
 /** 價格梯：▏參考價 ┃觸發價（ORH） ░到追價上限 │VWAP ● 現價。 */
-export function PriceLadder({ row, width = 190, height = 26, showDistance = true, orhPending = false }: { row: SimRow; width?: number; height?: number; showDistance?: boolean; orhPending?: boolean }) {
+export function PriceLadder({ row, width = 190, height = 26, showDistance = true, orhPending = false, post = false }: { row: SimRow; width?: number; height?: number; showDistance?: boolean; orhPending?: boolean; post?: boolean }) {
   if (row.lock) return <span className="chip lock" title="開盤區間高點已達漲停">鎖漲停 · 買不到</span>
   const px = row.price
   const trigger = row.trigger
   const values = [trigger, row.chase, row.vwap, px, row.refFlag ? null : row.refPrice].filter((v): v is number => v != null)
-  if (row.completed) return <span className="text-muted-foreground">—</span>
   if (trigger == null || values.length < 2) {
+    if (row.completed || post) return <span className="text-muted-foreground">—</span>
     if (trigger == null) return orhPending
       ? <span className="text-muted-foreground" title="觸發價（09:00–09:14 開盤區間高點）在 09:20 進場窗打開的第一輪寫入">觸發價 09:20 定</span>
       : <span className="text-warn" title="09:20 進場窗已開，仍沒有開盤區間高點紀錄">缺觸發價資料</span>
@@ -78,19 +81,19 @@ export function PriceLadder({ row, width = 190, height = 26, showDistance = true
     row.chase != null ? `追價上限 ${formatPrice(row.chase)}` : null,
     row.vwap != null ? `VWAP ${formatPrice(row.vwap)}` : null,
     row.refPrice != null ? `選股參考價 ${formatPrice(row.refPrice)}${row.refFlag ? '（與現價差 >20%，不在梯上）' : ''}` : null,
-    px != null ? `現價 ${formatPrice(px)}${row.quoteAsOf ? ` · ${formatTime(row.quoteAsOf, '—', true)}` : ''}${row.stale ? (row.quoteAgeSec == null ? '（報價時間不明或晚於本機時間，不採用）' : `（報價已 ${formatQuoteAge(row.quoteAgeSec)}，超過 ${STALE_QUOTE_SEC} 秒）`) : ''}` : '還沒有報價',
+    px != null ? `${post ? '最後價' : '現價'} ${formatPrice(px)}${row.quoteAsOf ? ` · ${formatTime(row.quoteAsOf, '—', true)}` : ''}${!post && row.stale ? (row.quoteAgeSec == null ? '（報價時間不明或晚於本機時間，不採用）' : `（報價已 ${formatQuoteAge(row.quoteAgeSec)}，超過 ${STALE_QUOTE_SEC} 秒）`) : ''}` : '還沒有報價',
   ].filter(Boolean).join('\n')
   return (
     <span className="inline-flex items-center" title={tip}>
       <svg width={width} height={height} style={{ verticalAlign: 'middle' }} aria-label={tip}>
         <line x1="4" x2={width - 4} y1={mid} y2={mid} stroke="#292c37" strokeWidth="2" />
         {row.chase != null && <rect x={x(trigger)} y={mid - 4} width={Math.max(0, x(row.chase) - x(trigger))} height="8" fill="var(--ok)" opacity=".18" />}
-        {px != null && !row.stale && <line x1={Math.min(x(px), x(trigger))} x2={Math.max(x(px), x(trigger))} y1={mid} y2={mid} stroke={seg} strokeWidth="3" />}
+        {px != null && (!row.stale || post) && <line x1={Math.min(x(px), x(trigger))} x2={Math.max(x(px), x(trigger))} y1={mid} y2={mid} stroke={seg} strokeWidth="3" />}
         {!row.refFlag && row.refPrice != null && <line x1={x(row.refPrice)} x2={x(row.refPrice)} y1={mid - 4} y2={mid + 4} stroke="#5b6272" strokeWidth="1" />}
         {row.vwap != null && <line x1={x(row.vwap)} x2={x(row.vwap)} y1={mid - 3} y2={mid + 3} stroke="#8992a3" strokeWidth="1" />}
         <line x1={x(trigger)} x2={x(trigger)} y1={mid - 8} y2={mid + 8} stroke="#e8ecf3" strokeWidth="2" />
         {row.chase != null && <line x1={x(row.chase)} x2={x(row.chase)} y1={mid - 5} y2={mid + 5} stroke="#e8ecf3" strokeWidth="1" strokeDasharray="2 1" />}
-        {px != null && <circle cx={x(px)} cy={mid} r="4" fill={row.stale ? '#5b6272' : '#fff'} />}
+        {px != null && <circle cx={x(px)} cy={mid} r="4" fill={row.stale && !post ? '#5b6272' : '#fff'} />}
       </svg>
       {showDistance && (row.stale
         ? <span className="chip stale" style={{ marginLeft: 4 }} title={row.quoteAgeSec == null ? '報價時間不明或晚於本機時間，不顯示距離' : `報價超過 ${STALE_QUOTE_SEC} 秒，不顯示距離`}>{staleQuoteLabel(row)}</span>
@@ -197,10 +200,23 @@ function GateHeader({ groups = CONDITION_GROUPS }: { groups?: typeof CONDITION_G
   return <span className="gates">{groups.map((g) => <span key={g.title} className="gseg" style={{ width: g.keys.length * 17 + 40 }}>{g.title}</span>)}</span>
 }
 
-/** 卡在哪：第一個未通過或等待中的關卡＋實際數值；已結束寫結束原因；已成交不另寫。 */
-function BlockerCell({ row, premarket = false }: { row: SimRow; premarket?: boolean }) {
+/** 卡在哪：盤中顯示第一個未通過或等待中的關卡＋實際數值；盤後顯示當日沒買說明（最多 3 個未通過條件，全文放 title）；已成交不另寫。 */
+function BlockerCell({ row, premarket = false, post = false }: { row: SimRow; premarket?: boolean; post?: boolean }) {
   if (row.status === 'filled' && !row.partial) return null
-  if (row.completed) return <div className="why">{row.blockerText ?? '已結束'}</div>
+  if (post && row.postSummary) {
+    return (
+      <div className={`why post-why${row.previewError ? ' error' : ''}`} title={row.postReasonTitle ?? row.postSummary}>
+        {row.postSummary}
+      </div>
+    )
+  }
+  if (row.completed) {
+    return (
+      <div className={`why${row.previewError ? ' error' : ''}`} title={row.postReasonTitle ?? undefined}>
+        {row.blockerText ?? '已結束'}
+      </div>
+    )
+  }
   const c = row.firstBlocker >= 0 ? row.conditions[row.firstBlocker] : null
   if (!c) {
     // 沒有卡住的關卡：全部（不含僅記錄）都通過才寫「關卡全過」；還有關卡沒檢查就不下結論。
@@ -447,7 +463,7 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
   // 09:21 前（且不是看盤後）缺 ORH 是正常的「待定」；之後缺才是缺資料。
   const orhPending = view !== 'postmarket' && clock.minutes < ORH_LATCH_DEADLINE_MINUTES
   const partialCount = rows.filter((r) => r.partial && r.fill).length
-  const outcomes = rows.reduce<Record<PostOutcome, number>>((acc, r) => { acc[postOutcome(r)] += 1; return acc }, { filled: 0, trig: 0, untriggered: 0, blocked: 0 })
+  const outcomes = rows.reduce<Record<PostOutcome, number>>((acc, r) => { acc[postOutcome(r)] += 1; return acc }, { filled: 0, trig: 0, untriggered: 0, blocked: 0, data_missing: 0 })
 
   const select = (symbol: string, rowEl?: HTMLElement) => {
     setSelected(symbol)
@@ -512,8 +528,9 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
   ) : (
     <div className="sr-kpis">
       <div className="sr-kpi">今日成交 <b>{outcomes.filled}</b> / {rows.length}{partialCount > 0 && <span className="ml-1">（含部分 {partialCount}）</span>}</div>
-      <div className="sr-kpi">規則擋下 <b>{outcomes.blocked}</b></div>
       <div className="sr-kpi" title="含沒觸發就過了送單期限">未觸發 <b>{outcomes.untriggered}</b></div>
+      <div className="sr-kpi">規則擋下 <b>{outcomes.blocked}</b></div>
+      <div className="sr-kpi">資料不足 <b>{outcomes.data_missing}</b></div>
       {outcomes.trig > 0 && <div className="sr-kpi">委託未成交 <b>{outcomes.trig}</b></div>}
       {marketKpis}
       {kpis}
@@ -605,9 +622,9 @@ export function SimRoom({ clock, closed, rows, view, onViewChange, kpis, status,
                     <td className="l" data-label={post ? '結果' : '狀態'}><StatusGlyph status={row.status} view={view} outcome={postOutcome(row)} text={row.statusText} /></td>
                     <td className="l sym" data-label="標的"><b>{row.symbol}</b><span>{row.name}</span><RefFlag row={row} /><RowMarks row={row} /><FeedLine health={dataHealth?.[row.symbol]} /></td>
                     <td className="px" data-label={post ? '最後價 · 漲跌' : '現價 · 漲跌'}>{formatPrice(row.price)}{row.price != null && <div className="chg"><Change row={row} /></div>}</td>
-                    <td className="l ladder wide" data-label={post ? '價格梯' : '價格梯 · 距觸發'}>{row.completed ? <span className="text-muted-foreground">—</span> : <PriceLadder row={row} width={160} showDistance={!post} orhPending={orhPending} />}</td>
-                    {post && <td data-label="成交">{row.fill ? `${formatPrice(row.fill.avgPrice)} × ${formatNumber(row.fill.shares, 0)}` : '—'}</td>}
-                    <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} /><BlockerCell row={row} /></td>
+                    <td className="l ladder wide" data-label={post ? '價格梯' : '價格梯 · 距觸發'}><PriceLadder row={row} width={160} showDistance={!post} orhPending={orhPending} post={post} /></td>
+                    {post && <td data-label="成交">{row.fill ? `${formatPrice(row.fill.avgPrice)} × ${formatNumber(row.fill.shares, 0)}` : <span className="text-muted-foreground">未成交</span>}</td>}
+                    <td className="l dotcell" data-label="進場關卡"><GateProgress row={row} /><BlockerCell row={row} post={post} /></td>
                     <td data-label="配置"><AllocCell row={row} maxWeight={maxWeight} /></td>
                   </tr>
                 </FragmentRow>

@@ -1988,19 +1988,6 @@ export type ModelPoolWorkbenchResponse = {
   overview: ModelPoolOverview | null
 }
 
-/** Which verified controller observation a workbench half came from (Worker snapshot cache). */
-// /api/paper/gate-calibration: one outcome per pending_buy check plus paper_orders buys over the
-// Taiwan trading-date window; total_events = filled + deferred + blocked + skipped.
-export type PaperGateCalibrationRow = {
-  outcome: 'deferred' | 'blocked' | 'skipped'
-  event_type: 'pending_buy'
-  status: string
-  reason: string
-  source: string | null
-  count: number
-  last_seen: string | null
-}
-
 /** GET /api/paper/bar-health：今日波段進場檢查的分 K 資料健康（來源、換源、報價年齡、開盤區間完整度、最近錯誤）。 */
 export type BarHealthSymbol = {
   symbol: string
@@ -2104,51 +2091,6 @@ export type PortfolioRiskResponse = {
   holdings: Array<{ symbol: string; shares: number; close: number | null; weight_nav: number | null; sector: string | null;
     beta: number | null; beta_overlap: number; adv: number | null; adv_ratio: number | null; days_to_liquidate: number | null }>
   missing_settings: Array<{ metric: PortfolioRiskMetric['key']; band: 'limit' | 'warn'; note: string }>
-}
-
-export type PaperGateIntradayCounts = {
-  filled: number
-  deferred: number
-  blocked: number
-  skipped: number
-  total: number
-}
-
-export type PaperGateIntradayBucket = PaperGateIntradayCounts & {
-  start: string
-  end: string
-}
-
-export type PaperGateIntraday = {
-  schema_version: 'paper-gate-intraday-v1'
-  timezone: string
-  bucket_minutes: number
-  session_start: string
-  session_end: string
-  time_basis: string
-  buckets: PaperGateIntradayBucket[]
-  outside_session: {
-    before: PaperGateIntradayCounts
-    after: PaperGateIntradayCounts
-    unknown: PaperGateIntradayCounts
-  }
-}
-
-export type PaperGateCalibrationResponse = {
-  status: 'success'
-  days: number
-  window_start: string
-  window_end: string
-  denominator_definition: string
-  total_events: number
-  filled_events: number
-  deferred_events: number
-  blocked_events: number
-  skipped_events: number
-  /** Subset of skipped_events. */
-  cancelled_events: number
-  rows: PaperGateCalibrationRow[]
-  intraday?: PaperGateIntraday
 }
 
 export type ModelPoolWorkbenchSnapshotMeta = {
@@ -2357,7 +2299,6 @@ export const paperApi = {
   riskAudit:       (date?: string, options?: ApiRequestOptions) => get<any>(`/paper/quadrant-filter${date ? `?date=${date}` : ''}`, options),
   displayQuotes: (symbols: string[], options?: ApiRequestOptions) => get<any>('/paper/display-quotes?symbols=' + encodeURIComponent(symbols.join(',')), options),
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
-  gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
   barHealth: () => get<BarHealthResponse>('/paper/bar-health'),
   drawdownCheck: () => get<DrawdownCheckResponse>('/paper/drawdown-check'),
   portfolioRisk: () => get<PortfolioRiskResponse>('/paper/portfolio-risk'),

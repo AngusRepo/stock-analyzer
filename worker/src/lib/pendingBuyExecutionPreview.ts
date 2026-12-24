@@ -17,7 +17,7 @@ export interface PendingBuyExecutionPreview {
   /** null: the env names no OR15 owner (retired S12 owner or unset); the preview then carries no entry signal. */
   entry_owner?: EntryOwner | null
   or15?: {
-    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number} | null
+    atr_once?: {policy:string;status:string;reason:string;firstSignalMs?:number;delta?:number;atr5?:number;threshold?:number;firstDelta?:number;firstThreshold?:number;priorHigh?:number;evaluatedMs?:number;triggerMs?:number;triggerKind?:string;signals?:unknown[];authorization?:{submitUntilMs?:number}} | null
     conditions?: Record<string, boolean | null>
     stock_return?: number | null
     benchmark_return?: number | null

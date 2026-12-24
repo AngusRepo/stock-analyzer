@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import type { PortfolioRiskMetric, PortfolioRiskResponse } from './api'
-import { bulletView, missingSettingsText, navHeaderText, riskReasonText, scaleMax } from './portfolioRiskView'
+import { bulletView, marketRiskHeaderView, missingSettingsText, navHeaderText, riskReasonText, scaleMax } from './portfolioRiskView'
 
 // 12/03 prod 唯讀：持股 2543／9925／9958、12/02 收盤價、trading:risk_config／trading:config 現值、市場風險紅燈。
 const risk: PortfolioRiskResponse = {
@@ -153,4 +154,63 @@ test('sector: ETF English codes display in Chinese while unknown codes and Chine
     detail: { ...m('sector').detail, sector: 'commodity_etf', symbols: ['00999'] },
   }
   assert.equal(bulletView(unknownMetric, risk).detail, 'commodity_etf：00999；進場關卡同產業 ≤ 2 檔（目前 1）')
+})
+
+test('Card #948 Part A: marketRiskHeaderView preserves lamp + score and fails closed on error', () => {
+  const green = marketRiskHeaderView({
+    runtimeRisk: { status: 'ready', level: 'green', score: 72.4, date: '2026-12-24', haltNewBuys: false, blockers: [] },
+  })
+  assert.equal(green.state, 'ready')
+  if (green.state === 'ready') {
+    assert.equal(green.lightLabel, '綠燈')
+    assert.equal(green.scoreText, '72／100')
+    assert.equal(green.summaryText, '市場風險 綠燈 · 72／100')
+    assert.equal(green.shield, 'check')
+  }
+
+  const blocked = marketRiskHeaderView({
+    runtimeRisk: { status: 'blocked', level: 'black', score: null, date: '2026-12-24', haltNewBuys: true, blockers: ['market_risk_missing'] },
+  })
+  assert.equal(blocked.state, 'ready')
+  if (blocked.state === 'ready') {
+    assert.equal(blocked.lightLabel, '黑燈')
+    assert.equal(blocked.scoreText, null)
+    assert.equal(blocked.summaryText, '市場風險 黑燈 · 資料阻擋 · 停止新買')
+    assert.equal(blocked.shield, 'alert')
+  }
+
+  const failed = marketRiskHeaderView(undefined, { isError: true, isLoading: false })
+  assert.deepEqual(failed, { state: 'error', label: '讀取失敗' })
+
+  const loading = marketRiskHeaderView(undefined, { isError: false, isLoading: true })
+  assert.deepEqual(loading, { state: 'loading', label: '載入中' })
+})
+
+test('Card #948 Part A contract: PortfolioRiskPanel is single-column on Tab 1 right rail, gate-calibration removed, Tab 2 histogram full width', () => {
+  const panel = readFileSync(new URL('../components/PortfolioRiskPanel.tsx', import.meta.url), 'utf8')
+  const bot = readFileSync(new URL('../pages/BotDashboard.tsx', import.meta.url), 'utf8')
+  const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8')
+
+  assert.ok(panel.includes('marketApi.riskRuntime'), 'PortfolioRiskPanel reads marketApi.riskRuntime')
+  assert.ok(panel.includes('tradingMarketRisk(risk)'), 'PortfolioRiskPanel uses tradingMarketRisk without re-cutting scores')
+  assert.ok(panel.includes('讀取失敗') && panel.includes('refetchRisk'), 'market risk header fails closed with retry button')
+  assert.ok(panel.includes('grid grid-cols-1 gap-y-3') && !panel.includes('md:grid-cols-2'), '5 bullet rows stack in single column for 4/12 right rail')
+  assert.ok(!panel.includes('truncate'), 'PortfolioRiskPanel must not truncate text on narrow screens')
+
+  assert.ok(!bot.includes('BotStatusPanel') && !bot.includes('GateCalibrationPanel') && !bot.includes('GateIntradayChart'), 'gate-calibration UI removed from BotDashboard')
+  assert.ok(!bot.includes('gate-calibration') && !api.includes('/paper/gate-calibration'), 'gate-calibration client query removed')
+  assert.ok(!bot.includes('排程紀錄在'), 'redundant /scheduler footer note removed')
+
+  const tab1Idx = bot.indexOf("activeTab === 'trading'")
+  const tab2Idx = bot.indexOf('title="績效比較"')
+  const prIdx = bot.indexOf('<PortfolioRiskPanel />')
+  const trajIdx = bot.indexOf('<TrajectorySection />')
+  assert.ok(prIdx > tab1Idx && prIdx < trajIdx && trajIdx < tab2Idx, 'PortfolioRiskPanel sits above TrajectorySection on Tab 1')
+  assert.equal(bot.indexOf('<PortfolioRiskPanel />', prIdx + 1), -1, 'PortfolioRiskPanel removed from Tab 2')
+
+  const tab2Block = bot.slice(tab2Idx)
+  const histIdx = tab2Block.indexOf('<RealizedPnlHistogramCard />')
+  assert.ok(histIdx > 0, 'Tab 2 still renders RealizedPnlHistogramCard')
+  const aroundHist = tab2Block.slice(Math.max(0, histIdx - 220), histIdx + 120)
+  assert.ok(!aroundHist.includes('xl:grid-cols-2'), 'RealizedPnlHistogramCard spans full width on Tab 2')
 })

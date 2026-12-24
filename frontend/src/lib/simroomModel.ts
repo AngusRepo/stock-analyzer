@@ -8,7 +8,7 @@ import { checklistBullet, checklistEvidence, checklistNumbers, checklistUnknownR
 import { buildPendingBuyTradeView, type PendingBuyExecutionPreview } from './pendingBuyTradePreview'
 import { currentDisplayPrice } from './pendingBuyDisplay'
 import { formatPartialFillRemaining, formatPendingBuyExecutionBadge, type PendingBuyExecutionBadge } from './pendingBuyExecutionUi'
-import { humanEntryReason } from './orderReason'
+import { humanEntryReason, stripReasonDecoration } from './orderReason'
 import { resolveDailyReviewDisplay } from './dailyReviewDisplay'
 
 // ─── 時段 ────────────────────────────────────────────────────────────────────
@@ -102,23 +102,56 @@ export function allocatorActionLabel(action: unknown): string | null {
 // 一旦為 false 就是當日終局（不會再等到）；其他 false 是「還在等」。
 const TERMINAL_KEYS = new Set(['plan', 'opening_limit', 'buy_limit', 'chase', 'position'])
 
-/**
- * 當日終局的原因分兩類（盤後「未觸發」與「規則擋下」靠這個分）。對照 Worker：
- * - 時窗結束、從未觸發：or15VwapEntry.ts 13:30 後 wait('or15_entry_window_closed')；paperSwingPolicy／paperSwingAssessment
- *   的 swing_entry_window_closed；paperSecondBreakout 的 swing_recovery_expired；paperSwingExecution 的
- *   swing_next_bar_submission_missed（訊號後沒趕上送單時窗）；swing_recovery_not_observed_live；paper_outside_continuous_session。
- * - 規則判定擋下：ATR 否決、開盤區間／可成交價漲停、追價上限、計畫未授權、已持有。
- */
-export const UNTRIGGERED_REASONS = new Set([
+// 當日終局的「未觸發」原因（會讓盤中列進入 stop 終態）。
+const TERMINAL_UNTRIGGERED_REASONS = new Set([
   'or15_entry_window_closed', 'swing_entry_window_closed', 'swing_recovery_expired', 'swing_recovery_not_observed_live',
   'swing_next_bar_submission_missed', 'paper_outside_continuous_session',
 ])
+// 盤中仍在等待訊號的原因（盤中保持 wait／near，盤後未成交歸類為「未觸發」）。
+const WAITING_SIGNAL_REASONS = new Set([
+  'swing_atr_waiting_first_signal', 'swing_second_breakout_waiting', 'swing_waiting_or_touch',
+  'swing_waiting_vwap', 'swing_waiting_relative_strength', 'swing_waiting_next_bar', 'swing_entry_window_not_open',
+  'or15_waiting_breakout', 'or15_signal_expired', 'or15_breakout_lost', 'or15_quote_below_breakout_or_vwap',
+  'deadline_not_second_waiting', 'deadline_window_not_open', 'deadline_window_closed',
+])
+/**
+ * 盤後「未觸發」原因：仍在等訊號（`swing_atr_waiting_first_signal`、`swing_second_breakout_waiting` 等）或時段結束。
+ */
+export const UNTRIGGERED_REASONS = new Set([
+  ...TERMINAL_UNTRIGGERED_REASONS,
+  ...WAITING_SIGNAL_REASONS,
+])
+/** 盤後「規則擋下」原因：進場結構／價格否決、風控、配置器、L4 限制。 */
 export const BLOCKING_REASONS = new Set([
   'swing_atr_day_veto', 'swing_opening_range_at_limit', 'swing_buy_at_limit', 'swing_chase_limit',
   'swing_plan_not_authorized', 'swing_existing_position_or_daily_fill', 'daily_plan_existing_position',
   'l4_target_zeroed_by_daily_review',
+  'or15_limit_above_selection_max_buy', 'or15_depth_fill_above_selection_max_buy', 'or15_market_risk_guard',
+  'l4_hard_risk_veto', 'l4_target_locked', 'l4_target_met_or_cash_reserved', 'l4_target_capped', 'l4_sparse_weight',
+  'position_sector_cap', 'position_correlation_cap', 'position_correlation_waiting_exit',
+  'paper_order_risk_blocked', 'restricted_execution_gate', 'max_daily_buy_orders_reached',
+  'portfolio_risk_halt', 'holding_risk_evidence_unavailable',
+  'p8_daily_loss', 'p8_fail_closed', 'p9_intraday_drawdown_halt', 'p9_state_unavailable',
+  'intraday_nav_marks_missing', 'regime_gate_closed', 'execution_hard_risk_veto', 'in_plan_backfill_out',
+  'swing_execution_window_or_price_changed', 'cash_limit', 'market_risk_halt', 'account_risk_halt',
+  'p1_mdd_halt', 'p5_stop_cooldown', 'stop_day_freeze', 'cooldown_active',
+  'allocator_no_plan', 'allocator_full_requires_replacement', 'allocator_replace_requires_sell_first', 'allocator_budget_below_min',
+  'wide_l5_spread', 'thin_top_ask', 'weak_l5_imbalance', 'l5_depth_incomplete',
 ])
-const TERMINAL_REASONS = new Set([...UNTRIGGERED_REASONS, ...BLOCKING_REASONS])
+/** 盤後「資料不足」原因：分 K 或報價缺漏，沒辦法檢查完。 */
+export const DATA_MISSING_REASONS = new Set([
+  'swing_minutes_missing', 'swing_opening_range_unverified', 'swing_fresh_execution_quote_missing',
+  'swing_benchmark_previous_close_missing', 'swing_benchmark_reference_inconsistent', 'swing_benchmark_timestamp_missing',
+  'swing_price_contract_missing', 'swing_volume_missing', 'swing_turnover_volume_units_invalid',
+  'swing_invalid_minute', 'swing_conflicting_minute', 'swing_ma60_evidence_missing',
+  'swing_atr_warmup_missing', 'swing_atr_first_signal_evidence_missing', 'swing_beta_unavailable',
+  'or15_opening_bars_missing', 'or15_minute_bars_stale', 'or15_latest_bar_gap', 'or15_market_data_unavailable',
+  'quote_unavailable', 'stale_quote', 'authoritative_market_data_unavailable',
+  'execution_book_unavailable', 'execution_book_stale_or_incomplete',
+  'missing_l5_quote', 'stale_l5_quote', 'missing_executable_l1',
+  'broker_quote_required', 'untrusted_quote_source', 'non_shioaji_source', 'normalize_failed',
+])
+const TERMINAL_REASONS = new Set([...TERMINAL_UNTRIGGERED_REASONS, ...BLOCKING_REASONS])
 const TERMINAL_EXECUTION = new Set(['skipped', 'cancelled', 'expired', 'rejected'])
 
 // ─── 列 ──────────────────────────────────────────────────────────────────────
@@ -216,8 +249,16 @@ export interface SimRow {
   finalizedAt: string | null
   fill: { shares: number; avgPrice: number | null; at: string | null } | null
   checkedAt: string | null
-  /** 已結束的待買紀錄（只有終態，沒有價格與條件證據）。 */
+  /** 已結束的待買紀錄（盤後仍保留最後一次完整檢查的關卡格子與價格梯）。 */
   completed: boolean
+  /** Worker 查詢 execution_preview 失敗（fail-closed：畫面寫「原因讀取失敗」，不當成委託已取消）。 */
+  previewError: boolean
+  /** 盤後結果分類（由最後一次檢查與擋單紀錄推導）。 */
+  postOutcomeValue: PostOutcome
+  /** 盤後右側精簡沒買說明（最多 3 個未通過條件）。 */
+  postSummary: string | null
+  /** 盤後右側完整中文說明（放 title，包含超過 3 個條件時的全量明細）。 */
+  postReasonTitle: string | null
 }
 
 function pos(v: unknown): number | null {
@@ -232,12 +273,322 @@ export const NEAR_PCT = 1
 /** 報價超過 90 秒不採用（fail-closed）。 */
 export const STALE_QUOTE_SEC = 90
 
-export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.now()): SimRow {
-  const preview: PendingBuyExecutionPreview | null | undefined = item?.execution_preview
-  const evidence = checklistEvidence(preview, nowMs)
+function reasonHead(code: unknown): string {
+  if (typeof code !== 'string' || !code.trim()) return ''
+  return stripReasonDecoration(code.trim()).split(':')[0]
+}
+
+function fmtCompactPrice(value: unknown): string | null {
+  const n = pos(value)
+  if (n == null) return null
+  return Number(n.toFixed(2)).toString()
+}
+
+function fmtCompactPct(value: unknown): string | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  const pct = Number((value * 100).toFixed(2))
+  if (pct === 0) return '0%'
+  return pct > 0 ? `+${pct}%` : `${pct}%`
+}
+
+function assessmentClockHHMM(a: PendingBuyExecutionPreview['or15'] | null | undefined): string | null {
+  if (!a) return null
+  const raw = a.latest_bar_ms ?? a.assessed_at_ms ?? a.checked_at
+  const ms = typeof raw === 'number' ? raw : eventMs(raw)
+  if (!Number.isFinite(ms)) return null
+  const d = new Date(ms + 8 * 3600_000)
+  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+}
+
+/** 僅在 ATR 狀態為 waiting 且 signals 陣列明確為空時，才能說「整天沒有出現進場訊號」。 */
+function isNoSignalAllDay(a: PendingBuyExecutionPreview['or15'] | null | undefined): boolean {
+  const atr = a?.atr_once
+  return Boolean(atr && atr.status === 'waiting' && Array.isArray(atr.signals) && atr.signals.length === 0)
+}
+
+function detailParam(detail: string | null | undefined, key: string): string | null {
+  if (!detail) return null
+  const m = detail.match(new RegExp(`(?:^|[;:])${key}=([^;]*)`))
+  return m?.[1]?.trim() || null
+}
+
+function latestWatchExecutionReason(watchPoints: unknown): string {
+  const points = Array.isArray(watchPoints) ? watchPoints : []
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const parts = String(points[i] ?? '').split(':')
+    if (parts[0] === 'execution' && parts[2]) return parts[2].trim()
+  }
+  return ''
+}
+
+function formatBlockingSummary(
+  rawReason: string,
+  detail: string | null | undefined,
+  a: PendingBuyExecutionPreview['or15'] | null | undefined,
+  allocator: PendingBuyExecutionPreview['allocator'] | null | undefined,
+  reviewReasonText: string | null,
+): string {
+  const head = reasonHead(rawReason)
+  if (head === 'swing_chase_limit' || head === 'or15_limit_above_selection_max_buy' || head === 'or15_depth_fill_above_selection_max_buy') {
+    const q = fmtCompactPrice(a?.quote_price)
+    const cap = fmtCompactPrice(a?.max_buy_price)
+    if (q && cap) return `超過追價上限：現價 ${q}，上限 ${cap}`
+    return humanEntryReason(rawReason, '超過追價上限')
+  }
+  if (head === 'swing_buy_at_limit') {
+    const q = fmtCompactPrice(a?.quote_price)
+    const lu = fmtCompactPrice(a?.limit_up)
+    if (q && lu) return `可成交價已達漲停：現價 ${q}，漲停 ${lu}`
+    return humanEntryReason(rawReason, '可成交價已達漲停')
+  }
+  if (head === 'swing_opening_range_at_limit') {
+    const orh = fmtCompactPrice(a?.or_high)
+    const lu = fmtCompactPrice(a?.limit_up)
+    if (orh && lu) return `開盤區間高點已達漲停：觸發價 ${orh}，漲停 ${lu}`
+    return humanEntryReason(rawReason, '開盤區間高點已達漲停')
+  }
+  if (head === 'swing_atr_day_veto') {
+    const atr = a?.atr_once
+    const d = typeof atr?.delta === 'number' && Number.isFinite(atr.delta) ? Number(atr.delta.toFixed(2)).toString() : null
+    const t = typeof atr?.threshold === 'number' && Number.isFinite(atr.threshold) ? Number(atr.threshold.toFixed(2)).toString() : null
+    if (d && t) return `首次動能不足：動能 ${d}，門檻 ${t}`
+    return humanEntryReason(rawReason, '首次進場訊號動能未通過')
+  }
+  if (head === 'l4_target_zeroed_by_daily_review') {
+    const base = humanEntryReason(rawReason, '當日風控覆核將目標改為 0%')
+    return reviewReasonText ? `${base}：${reviewReasonText}` : base
+  }
+  if (head === 'position_sector_cap') {
+    const sector = detailParam(detail, 'sector')
+    const holdings = detailParam(detail, 'holdings')
+    const cap = detailParam(detail, 'cap')
+    const base = humanEntryReason(rawReason, '同產業持股已達上限')
+    if (sector && holdings && cap) return `${base}（${sector} ${holdings}/${cap}）`
+    if (sector) return `${base}（${sector}）`
+    return base
+  }
+  if (head === 'l4_hard_risk_veto') {
+    const l5FromDetail = (detailParam(detail, 'l5_reasons') ?? '').split('|').filter(Boolean)
+    const l5Reasons = l5FromDetail.length ? l5FromDetail : (allocator?.l5_reasons ?? [])
+    const base = humanEntryReason(rawReason, '進場風控或五檔品質未通過')
+    if (l5Reasons.length) {
+      const translated = l5Reasons.map((r) => humanEntryReason(r, '五檔品質未通過'))
+      return `${base}：${translated.join('、')}`
+    }
+    return base
+  }
+  return humanEntryReason(rawReason, '進場規則擋下')
+}
+
+function collectFailedConditionClauses(
+  conditions: Record<string, boolean | null>,
+  a: PendingBuyExecutionPreview['or15'] | null | undefined,
+  reviewReasonText: string | null,
+): string[] {
+  const clauses: string[] = []
+  for (const key of CONDITION_KEYS) {
+    if (key === 'ma60') continue
+    if (conditions[key] !== false) continue
+    if (key === 'plan') {
+      clauses.push(reviewReasonText ? `目標權重歸零（${reviewReasonText}）` : '未授權或目標權重為 0')
+    } else if (key === 'opening_limit') {
+      const orh = fmtCompactPrice(a?.or_high), lu = fmtCompactPrice(a?.limit_up)
+      clauses.push(orh && lu ? `開盤高點 ${orh} 已達漲停 ${lu}` : '開盤區間高點已達漲停')
+    } else if (key === 'atr_once') {
+      const atr = a?.atr_once
+      if (atr?.status === 'weak_waiting') {
+        const ph = fmtCompactPrice(atr.priorHigh)
+        clauses.push(ph ? `首次動能不足，未出現二次突破（需收盤高於 ${ph}）` : '首次動能不足，未出現二次突破')
+      } else {
+        const d = typeof atr?.delta === 'number' && Number.isFinite(atr.delta) ? Number(atr.delta.toFixed(2)).toString() : null
+        const t = typeof atr?.threshold === 'number' && Number.isFinite(atr.threshold) ? Number(atr.threshold.toFixed(2)).toString() : null
+        clauses.push(d && t ? `動能 ${d} 未達門檻 ${t}` : '動能條件未通過')
+      }
+    } else if (key === 'bars') {
+      clauses.push('分 K 棒不完整')
+    } else if (key === 'or_touch') {
+      // 注意：signal_high 只是最後一根 5 分 K 的高點，不是當天最高價，絕不可寫「今天最高」。
+      const px = fmtCompactPrice(a?.signal_high) ?? fmtCompactPrice(a?.quote_price) ?? fmtCompactPrice(a?.signal_close)
+      const orh = fmtCompactPrice(a?.or_high)
+      if (px && orh) clauses.push(`${px}，未到觸發價 ${orh}`)
+      else if (orh) clauses.push(`未到觸發價 ${orh}`)
+      else clauses.push('未觸及開盤區間高點')
+    } else if (key === 'vwap') {
+      const vwap = fmtCompactPrice(a?.vwap)
+      clauses.push(vwap ? `低於均價 ${vwap}` : '低於均價')
+    } else if (key === 'relative_strength') {
+      const sRet = fmtCompactPct(a?.stock_return)
+      const bRet = fmtCompactPct(a?.benchmark_return)
+      if (sRet && bRet) clauses.push(`漲幅 ${sRet}，輸 0050 的 ${bRet}`)
+      else clauses.push('漲幅輸 0050')
+    } else if (key === 'window') {
+      clauses.push('已過送單期限')
+    } else if (key === 'quote') {
+      clauses.push('缺少最新報價')
+    } else if (key === 'buy_limit') {
+      const q = fmtCompactPrice(a?.quote_price), lu = fmtCompactPrice(a?.limit_up)
+      clauses.push(q && lu ? `現價 ${q} 達漲停 ${lu}` : '現價已達漲停')
+    } else if (key === 'chase') {
+      const q = fmtCompactPrice(a?.quote_price), cap = fmtCompactPrice(a?.max_buy_price)
+      clauses.push(q && cap ? `超過追價上限：現價 ${q}，上限 ${cap}` : '超過追價上限')
+    } else if (key === 'position') {
+      clauses.push('已持有或今日已成交')
+    }
+  }
+  return clauses
+}
+
+function buildPostmarketDiagnosis(input: {
+  exec: string
+  previewError: boolean
+  status: RowStatus
+  partial: boolean
+  fill: SimRow['fill']
+  blockedAfterSignal: boolean
+  preview: PendingBuyExecutionPreview | null | undefined
+  finalAssessment: PendingBuyExecutionPreview['or15'] | null
+  conditions: Record<string, boolean | null>
+  lock: boolean
+  atrVeto: boolean
+  reviewReasonText: string | null
+  watchPoints: unknown
+}): { outcome: PostOutcome; summary: string | null; title: string | null } {
+  const { exec, previewError, status, partial, fill, blockedAfterSignal, preview, finalAssessment, conditions, lock, atrVeto, reviewReasonText, watchPoints } = input
+  if (status === 'filled' || (partial && fill)) return { outcome: 'filled', summary: null, title: null }
+  if (previewError) return { outcome: 'data_missing', summary: '原因讀取失敗', title: '原因讀取失敗' }
+  if (status === 'trig') return { outcome: 'trig', summary: null, title: null }
+
+  const blocker = preview?.last_blocker ?? null
+  const blockerHead = reasonHead(blocker?.reason)
+  const blockerMs = eventMs(blocker?.checked_at)
+  const assessMs = eventMs(finalAssessment?.checked_at)
+  const blockerNotOlder = !finalAssessment || !Number.isFinite(assessMs) || !Number.isFinite(blockerMs) || blockerMs >= assessMs
+  const blockerWins = Boolean(blocker?.reason) && (
+    blockedAfterSignal
+    || blockerNotOlder
+    || (!DATA_MISSING_REASONS.has(blockerHead) && (conditions.plan === false || finalAssessment?.action === 'pass' || exec === 'skipped' || exec === 'rejected'))
+  )
+  if (blockerWins && blocker?.reason) {
+    if (!blockedAfterSignal && DATA_MISSING_REASONS.has(blockerHead)) {
+      const text = `資料不足，沒有檢查完：${humanEntryReason(blocker.reason, '行情或分 K 資料缺漏')}`
+      return { outcome: 'data_missing', summary: text, title: text }
+    }
+    const text = formatBlockingSummary(blocker.reason, blocker.detail, finalAssessment, preview?.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: text, title: text }
+  }
+
+  if (finalAssessment) {
+    const rawReason = String(finalAssessment.reason ?? '').trim()
+    const head = reasonHead(rawReason)
+    const hardRuleBlocked = BLOCKING_REASONS.has(head)
+      || lock
+      || atrVeto
+      || conditions.plan === false
+      || conditions.opening_limit === false
+      || conditions.position === false
+    if (hardRuleBlocked) {
+      const effReason = BLOCKING_REASONS.has(head)
+        ? rawReason
+        : (lock || conditions.opening_limit === false)
+          ? 'swing_opening_range_at_limit'
+          : atrVeto
+            ? 'swing_atr_day_veto'
+            : conditions.plan === false
+              ? (reviewReasonText ? 'l4_target_zeroed_by_daily_review' : 'swing_plan_not_authorized')
+              : 'swing_existing_position_or_daily_fill'
+      const text = formatBlockingSummary(effReason, null, finalAssessment, preview?.allocator, reviewReasonText)
+      return { outcome: 'blocked', summary: text, title: text }
+    }
+
+    if (DATA_MISSING_REASONS.has(head) || conditions.bars === false || (conditions.quote === false && !UNTRIGGERED_REASONS.has(head))) {
+      const detail = rawReason
+        ? humanEntryReason(rawReason, '行情或分 K 資料缺漏')
+        : conditions.bars === false
+          ? '分 K 棒不完整'
+          : '缺少最新報價'
+      const text = `資料不足，沒有檢查完：${detail}`
+      return { outcome: 'data_missing', summary: text, title: text }
+    }
+
+    if (finalAssessment.action === 'pass' && preview?.allocator?.action === 'skip' && preview.allocator.reason) {
+      const allocHead = reasonHead(preview.allocator.reason)
+      if (DATA_MISSING_REASONS.has(allocHead)) {
+        const text = `資料不足，沒有檢查完：${humanEntryReason(preview.allocator.reason, '行情或五檔資料缺漏')}`
+        return { outcome: 'data_missing', summary: text, title: text }
+      }
+      const text = formatBlockingSummary(preview.allocator.reason, null, finalAssessment, preview.allocator, reviewReasonText)
+      return { outcome: 'blocked', summary: text, title: text }
+    }
+
+    const allClauses = collectFailedConditionClauses(conditions, finalAssessment, reviewReasonText)
+    const shownClauses = allClauses.slice(0, 3)
+    const hhmm = assessmentClockHHMM(finalAssessment)
+    const allDay = isNoSignalAllDay(finalAssessment)
+    const formatClauses = (list: string[]) => {
+      if (allDay) {
+        if (!list.length) return '整天沒有出現進場訊號'
+        if (hhmm) return `整天沒有出現進場訊號。${hhmm} 時${/^\d/.test(list[0]) ? ' ' : '，'}${list.join('；')}`
+        return `整天沒有出現進場訊號。${list.join('；')}`
+      }
+      if (!list.length) return `最後一次檢查時：${humanEntryReason(rawReason, '未觸發進場訊號')}`
+      if (hhmm) return `最後一次檢查時（${hhmm}）${list.join('；')}`
+      return `最後一次檢查時：${list.join('；')}`
+    }
+    return {
+      outcome: 'untriggered',
+      summary: formatClauses(shownClauses),
+      title: formatClauses(allClauses),
+    }
+  }
+
+  if (preview?.allocator?.action === 'skip' && preview.allocator.reason) {
+    const allocHead = reasonHead(preview.allocator.reason)
+    if (DATA_MISSING_REASONS.has(allocHead)) {
+      const text = `資料不足，沒有檢查完：${humanEntryReason(preview.allocator.reason, '行情或五檔資料缺漏')}`
+      return { outcome: 'data_missing', summary: text, title: text }
+    }
+    const text = formatBlockingSummary(preview.allocator.reason, null, null, preview.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: text, title: text }
+  }
+
+  const wpReason = latestWatchExecutionReason(watchPoints)
+  const wpHead = reasonHead(wpReason)
+  if (wpHead && BLOCKING_REASONS.has(wpHead)) {
+    const text = formatBlockingSummary(wpReason, null, null, preview?.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: text, title: text }
+  }
+  if (wpHead && DATA_MISSING_REASONS.has(wpHead)) {
+    const text = `資料不足，沒有檢查完：${humanEntryReason(wpReason, '行情或分 K 資料缺漏')}`
+    return { outcome: 'data_missing', summary: text, title: text }
+  }
+  if (wpHead && UNTRIGGERED_REASONS.has(wpHead)) {
+    const text = `最後一次檢查時：${humanEntryReason(wpReason, '未觸發進場訊號')}`
+    return { outcome: 'untriggered', summary: text, title: text }
+  }
+
+  if (exec === 'expired') return { outcome: 'untriggered', summary: '未觸發，送單期限已過', title: '未觸發，送單期限已過' }
+  if (exec === 'skipped') return { outcome: 'blocked', summary: '進場條件未通過，今日略過', title: '進場條件未通過，今日略過' }
+  if (exec === 'rejected') return { outcome: 'blocked', summary: '委託被拒', title: '委託被拒' }
+  if (exec === 'cancelled') return { outcome: 'data_missing', summary: '資料不足，沒有檢查完：沒有當日進場檢查紀錄', title: '資料不足，沒有檢查完：沒有當日進場檢查紀錄' }
+  if (status === 'near' || status === 'wait') return { outcome: 'untriggered', summary: '最後一次檢查時：尚未觸發進場訊號', title: '最後一次檢查時：尚未觸發進場訊號' }
+  return { outcome: 'blocked', summary: '進場規則擋下', title: '進場規則擋下' }
+}
+
+export function buildSimRow(
+  item: any,
+  quote: DisplayQuote | null,
+  nowMs = Date.now(),
+  options: { useFinalAssessment?: boolean } = {},
+): SimRow {
+  const previewError = item?.execution_preview_error === true
+  const preview: PendingBuyExecutionPreview | null | undefined = previewError ? null : item?.execution_preview
+  const finalAssessment = preview?.daily_assessment ?? preview?.last_or15_assessment ?? preview?.or15 ?? null
+  const evidence = options.useFinalAssessment
+    ? { signal: finalAssessment, historical: false, conditions: { ...(finalAssessment?.conditions ?? {}) }, checkedAt: finalAssessment?.checked_at ?? null }
+    : checklistEvidence(preview, nowMs)
   const signal = evidence.signal
   const daily = preview?.daily_assessment ?? signal
-  const or15 = preview?.or15 ?? null
+  const or15 = options.useFinalAssessment ? finalAssessment : (preview?.or15 ?? null)
   const conditions: Record<string, boolean | null> = { ...evidence.conditions }
   for (const key of ['ma60', 'opening_limit', 'atr_once']) {
     if (typeof conditions[key] !== 'boolean' && typeof daily?.conditions?.[key] === 'boolean') conditions[key] = daily.conditions[key] as boolean
@@ -250,7 +601,7 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
       reasons: plan.review_reasons,
     })
     : null
-  conditions.plan = plan ? plan.target_weight > 0 && !plan.locked : null
+  conditions.plan = plan ? plan.target_weight > 0 && !plan.locked : (typeof conditions.plan === 'boolean' ? conditions.plan : null)
   const fills = item?.today_fills
   const exec = String(item?.execution_status ?? '').toLowerCase()
   // Worker paperEntryTasks：L4 partially_filled 的剩餘股數每輪重跑進場檢查（keep 時續等，否則才 cancel／expire）。
@@ -304,12 +655,15 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
   const prevClose = pos(assessed?.previous_close ?? or15?.previous_close)
   const refPrice = pos(item?.ml_entry_price)
 
-  const price = quote ? pos(quote.price) : null
+  const fallbackPostPrice = options.useFinalAssessment
+    ? (pos(finalAssessment?.quote_price) ?? pos(finalAssessment?.signal_close))
+    : null
+  const price = quote ? pos(quote.price) : fallbackPostPrice
   const asOfMs = quote?.as_of ? Date.parse(quote.as_of) : NaN
   // 報價時間比現在還晚（裝置時鐘落後）＝時間不明，不 clamp 成 0 秒，否則 90 秒 fail-closed 失效。
-  const quoteAgeSec = Number.isFinite(asOfMs) && asOfMs <= nowMs ? (nowMs - asOfMs) / 1000 : null
+  const quoteAgeSec = quote && Number.isFinite(asOfMs) && asOfMs <= nowMs ? (nowMs - asOfMs) / 1000 : null
   // fail-closed：有價格但時間缺、解析不了或在未來，也當過期，不拿來算距離。
-  const stale = price != null && (quoteAgeSec == null || quoteAgeSec > STALE_QUOTE_SEC)
+  const stale = quote != null && price != null && (quoteAgeSec == null || quoteAgeSec > STALE_QUOTE_SEC)
   // 過期報價不是今天的（或日期不明）：它的漲跌是別天的，不上「漲跌」欄。
   const otherDayQuote = stale && (quoteAgeSec == null || twDay(asOfMs) !== twDay(nowMs))
   const reference = pos(quote?.reference_price) ?? prevClose
@@ -351,6 +705,22 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
   // 部分成交後當日終止（擋下屬終態、漲停鎖死等）：剩餘股數不再買，但已成交的部分是事實，不寫成「今日不進場」。
   const partialStopped = partial && fills?.shares > 0 && status === 'stop'
   const partialStopText = partialStopped ? `已部分成交 ${Number(fills.shares).toLocaleString('en-US')} 股・今日不再加碼` : null
+  const fill = fills?.shares > 0 ? { shares: Number(fills.shares), avgPrice: pos(fills.average_price), at: fills.last_fill_at ?? null } : null
+  const diagnosis = buildPostmarketDiagnosis({
+    exec,
+    previewError,
+    status,
+    partial,
+    fill,
+    blockedAfterSignal,
+    preview,
+    finalAssessment,
+    conditions,
+    lock,
+    atrVeto,
+    reviewReasonText: reviewDisplay?.reasonText ?? null,
+    watchPoints: item?.watch_points,
+  })
   return {
     symbol: String(item?.symbol ?? ''),
     name: String(item?.name ?? ''),
@@ -383,12 +753,14 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     // 已成交的列不再標「第一個卡住的關卡」（成交後「未持有」必然不通過，標了會誤導）。
     firstBlocker: status === 'filled' ? -1 : firstBlocker,
     // 不認得的代碼不轉成英文片語顯示；畫面寫通用句，原碼在 reasonCode（tooltip）。
-    blockerText: partialStopText
-      ? (reason ? `${partialStopText}（${humanEntryReason(reason, '進場條件未通過')}）` : partialStopText)
-      : reason === 'l4_target_zeroed_by_daily_review' && reviewDisplay?.reasonText
-        ? `${humanEntryReason(reason, '當日風控覆核將目標改為 0%')}：${reviewDisplay.reasonText}`
-      : reason ? humanEntryReason(reason, status === 'stop' || blockedAfterSignal ? '今日進場條件未通過' : '進場條件檢查中')
-      : trade.gateReason ?? (allocatorAction === 'buy' || allocatorAction === 'add' ? 'L4 配置可買，等待進場條件' : null),
+    blockerText: previewError
+      ? '原因讀取失敗'
+      : partialStopText
+        ? (reason ? `${partialStopText}（${humanEntryReason(reason, '進場條件未通過')}）` : partialStopText)
+        : reason === 'l4_target_zeroed_by_daily_review' && reviewDisplay?.reasonText
+          ? `${humanEntryReason(reason, '當日風控覆核將目標改為 0%')}：${reviewDisplay.reasonText}`
+        : reason ? humanEntryReason(reason, status === 'stop' || blockedAfterSignal ? '今日進場條件未通過' : '進場條件檢查中')
+        : trade.gateReason ?? (allocatorAction === 'buy' || allocatorAction === 'add' ? 'L4 配置可買，等待進場條件' : null),
     reasonCode: reason || null,
     weight: plan ? plan.target_weight : null,
     originalWeight: reviewDisplay?.originalWeight ?? (plan ? plan.target_weight : null),
@@ -399,39 +771,61 @@ export function buildSimRow(item: any, quote: DisplayQuote | null, nowMs = Date.
     allocValue: trade.targetValue,
     estimatedShares: refFlag ? null : trade.estimatedShares,
     finalizedAt: plan?.finalized_at ?? null,
-    fill: fills?.shares > 0 ? { shares: Number(fills.shares), avgPrice: pos(fills.average_price), at: fills.last_fill_at ?? null } : null,
+    fill,
     checkedAt: trade.checkedAt,
     completed: false,
+    previewError,
+    postOutcomeValue: diagnosis.outcome,
+    postSummary: diagnosis.summary,
+    postReasonTitle: diagnosis.title,
   }
 }
 
 const COMPLETED_TEXT: Record<string, string> = {
   filled: '已成交',
-  cancelled: '委託已取消',
+  cancelled: '資料不足，沒有檢查完：沒有當日進場檢查紀錄',
   skipped: '進場條件未通過，今日略過',
   expired: '未觸發，送單期限已過',
   rejected: '委託被拒',
 }
 
-/** 已結束（成交／取消／略過／過期／拒絕）的待買紀錄：只有終態，沒有盤中條件。 */
-export function buildCompletedRow(item: any): SimRow {
+/** 已結束（成交／取消／略過／過期／拒絕）的待買紀錄：保留最後一次完整檢查的關卡格子、價格梯與未買原因。 */
+export function buildCompletedRow(item: any, quote: DisplayQuote | null = null, nowMs = Date.now()): SimRow {
   const exec = String(item?.execution_status ?? '').toLowerCase()
-  const row = buildSimRow({ ...item, execution_preview: null }, null)
-  return { ...row, status: exec === 'filled' ? 'filled' : 'stop', reasonCode: exec || null, blockerText: COMPLETED_TEXT[exec] ?? '已結束', firstBlocker: -1, completed: true }
+  const row = buildSimRow(item, quote, nowMs, { useFinalAssessment: true })
+  const filled = exec === 'filled' || (row.fill != null && !row.partial)
+  return {
+    ...row,
+    status: filled ? 'filled' : 'stop',
+    reasonCode: row.reasonCode ?? (exec || null),
+    blockerText: row.previewError ? '原因讀取失敗' : (row.postSummary ?? COMPLETED_TEXT[exec] ?? '已結束'),
+    firstBlocker: -1,
+    completed: true,
+    postOutcomeValue: filled ? 'filled' : row.postOutcomeValue,
+  }
 }
 
-/** 盤後結果分類：過期（沒觸發就過了送單期限）算「未觸發」，不算「規則擋下」。 */
-export type PostOutcome = 'filled' | 'trig' | 'untriggered' | 'blocked'
-export const POST_OUTCOME_LABEL: Record<PostOutcome, string> = { filled: '已成交', trig: '委託未成交', untriggered: '未觸發', blocked: '規則擋下' }
+/** 盤後結果分類：看當天最後的原因（未觸發／規則擋下／資料不足／已成交／委託未成交）。 */
+export type PostOutcome = 'filled' | 'trig' | 'untriggered' | 'blocked' | 'data_missing'
+export const POST_OUTCOME_LABEL: Record<PostOutcome, string> = {
+  filled: '已成交',
+  trig: '委託未成交',
+  untriggered: '未觸發',
+  blocked: '規則擋下',
+  data_missing: '資料不足',
+}
 export function postOutcome(row: SimRow): PostOutcome {
   if (row.status === 'filled' || (row.partial && row.fill)) return 'filled'
+  if (row.previewError) return 'data_missing'
   if (row.status === 'trig') return 'trig'
+  if (row.postOutcomeValue) return row.postOutcomeValue
   // 訊號通過後被風控／配置擋下：不是沒觸發，是規則擋下。
   if (row.blockedAfterSignal) return 'blocked'
   if (row.status === 'near' || row.status === 'wait') return 'untriggered'
   // 時窗結束、從未觸發（含已結束列的 expired）＝未觸發；只有規則判定才算規則擋下。
   if (row.completed && row.reasonCode === 'expired') return 'untriggered'
   if (row.reasonCode && UNTRIGGERED_REASONS.has(row.reasonCode)) return 'untriggered'
+  if (row.reasonCode && DATA_MISSING_REASONS.has(row.reasonCode)) return 'data_missing'
   return 'blocked'
 }
 

@@ -82,7 +82,6 @@ import { executeContinuousPaperBatch, isPaperContinuousSession } from '../lib/pa
 import { getRiskConfig } from '../lib/riskConfig'
 import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
-import { buildPaperGateCalibration } from '../lib/paperGateCalibration'
 import { loadBarHealth } from '../lib/paperBarHealth'
 import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
 import { isAccountRiskStateCacheable, loadAccountRiskState } from '../lib/accountRiskState'
@@ -98,7 +97,7 @@ import {
 } from '../lib/paperPortfolioRisk'
 import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
-import { twDaysAgo, twToday } from '../lib/dateUtils'
+import { twToday } from '../lib/dateUtils'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
 
 const paper = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -1284,28 +1283,47 @@ paper.get('/pending-buys', async (c) => {
       ? { ...item, archived: true, status_label: ARCHIVED_STATUS_LABEL }
       : item
   )
+  const completedBuyItems = (runHistory.runs.find((run) => run.trade_date === snapshot.date && run.run_id === Number(snapshot.meta?.run_id))?.items ?? [])
+    .filter((item) => ['filled', 'skipped', 'cancelled', 'expired', 'rejected'].includes(item.execution_status ?? ''))
+  const allPreviewSymbols = [...new Set([
+    ...snapshot.pendingBuys.map((item) => item.symbol),
+    ...completedBuyItems.map((item) => item.symbol),
+  ])]
+  let executionPreviewError = false
   const executionPreviews = await loadPendingBuyExecutionPreviews(
-    c.env, snapshot.date, snapshot.pendingBuys.map((item) => item.symbol),
+    c.env, snapshot.date, allPreviewSymbols,
   ).catch((error) => {
+    executionPreviewError = true
     console.warn('[paper/pending-buys] execution preview unavailable:', error)
     return new Map()
   })
   const pendingPrices = await getIntradayPriceMap(
-    c.env.KV, snapshot.pendingBuys.map((item) => item.symbol), 90_000,
+    c.env.KV, allPreviewSymbols, 90_000,
   ).catch((error) => {
     console.warn('[paper/pending-buys] intraday prices unavailable:', error)
     return new Map()
   })
-  const displayContext = await loadPendingDisplayContext(c.env, snapshot.date, pendingBuys)
+  const displayContext = await loadPendingDisplayContext(c.env, snapshot.date, [...pendingBuys, ...completedBuyItems])
   // Lets /bot tell a closed day apart before the open and after the close too. Same cache-only
   // closure reader as the premarket display (weekend, holiday:YYYY-MM-DD, recorded TWSE closure);
   // null when that lookup itself failed.
   const tradingDay = await recordedClosure(c.env.KV, twToday).then((closed) => !closed, () => null)
+  const fallbackPreview = ['or15_vwap_v1', 'or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
+    ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null }
+    : null
+  const previewForSymbol = (symbol: string) => (executionPreviewError ? null : (executionPreviews.get(symbol) ?? fallbackPreview))
   const pendingBuysForResponse = pendingBuys.map((item) => annotateArchivedItem({
     ...displayContext.get(item.symbol),
     ...removeLegacyPendingBuyScoreFields(item),
-    execution_preview: executionPreviews.get(item.symbol) ?? (['or15_vwap_v1','or15-5m-orl8-20-v1'].includes(String(c.env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim())
-      ? { entry_owner: c.env.PAPER_INTRADAY_ENTRY_OWNER, or15: null, allocator: null } : null),
+    execution_preview: previewForSymbol(item.symbol),
+    ...(executionPreviewError ? { execution_preview_error: true } : {}),
+    market_price: pendingPrices.get(item.symbol) ?? null,
+  }))
+  const completedBuysForResponse = completedBuyItems.map((item) => annotateArchivedItem({
+    ...displayContext.get(item.symbol),
+    ...removeLegacyPendingBuyScoreFields(item),
+    execution_preview: previewForSymbol(item.symbol),
+    ...(executionPreviewError ? { execution_preview_error: true } : {}),
     market_price: pendingPrices.get(item.symbol) ?? null,
   }))
   for (const run of runHistory.runs ?? []) {
@@ -1319,6 +1337,7 @@ paper.get('/pending-buys', async (c) => {
     is_stale: snapshot.is_stale,
     resolved_from: snapshot.resolved_from,
     source: snapshot.source,
+    execution_preview_error: executionPreviewError,
     ...(pendingRunsArchive.archived
       ? {
           archived: pendingBuysForResponse.length === 0,
@@ -1330,9 +1349,7 @@ paper.get('/pending-buys', async (c) => {
     execution_policy: executionPolicy,
     state,
     pendingBuys: pendingBuysForResponse,
-    completedBuys: (runHistory.runs.find((run) => run.trade_date === snapshot.date && run.run_id === Number(snapshot.meta?.run_id))?.items ?? [])
-      .filter((item) => ['filled','skipped','cancelled','expired','rejected'].includes(item.execution_status ?? ''))
-      .map((item) => annotateArchivedItem(removeLegacyPendingBuyScoreFields(item))),
+    completedBuys: completedBuysForResponse,
     runHistory: projectExpiredRunHistory(stripLegacyPendingBuyRunHistory(runHistory), snapshot.meta?.run_id, displayMeta),
   })
 })
@@ -1498,24 +1515,6 @@ paper.get('/account-risk-state', async (c) => {
   } catch (error) {
     console.warn('[paper/account-risk-state] read failed:', error)
     return c.json({ status: 'error', error: 'account_risk_state_unavailable' }, 503)
-  }
-})
-
-// GET /api/paper/gate-calibration — recent execution gate distribution.
-
-paper.get('/gate-calibration', async (c) => {
-  const rawDays = Number.parseInt(c.req.query('days') ?? '7', 10)
-  const days = Math.max(1, Math.min(Number.isFinite(rawDays) ? rawDays : 7, 60))
-  try {
-    return c.json(await buildPaperGateCalibration(paperDomainDatabase(c.env), {
-      accountId: ACCOUNT_ID,
-      days,
-      windowStart: twDaysAgo(days - 1),
-      windowEnd: twToday(),
-    }))
-  } catch (error) {
-    console.warn('[paper/gate-calibration] read failed:', error)
-    return c.json({ status: 'error', error: 'gate_calibration_unavailable' }, 503)
   }
 })
 

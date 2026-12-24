@@ -1,0 +1,205 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { DatabaseSync } from 'node:sqlite'
+import { test } from 'node:test'
+import { paper } from '../routes/paper'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { withPaperExecutionScope } from './paperExecutionScope'
+
+const PAPER_SCHEMA = readFileSync('domain-schemas/paper.sql', 'utf8')
+
+function seedPendingBuyRun(sql: DatabaseSync, tradeDate: string) {
+  sql.prepare(`INSERT INTO pending_buy_runs (id, trade_date, source_reco_date, status, debate_status, candidate_count, created_at)
+    VALUES (101, ?, '2026-12-23', 'ready', 'completed', 4, '2026-12-24 00:40:00')`).run(tradeDate)
+  const insertItem = sql.prepare(`INSERT INTO pending_buy_items
+    (run_id, symbol, name, signal, confidence, ml_entry_price, reason, watch_points_json, execution_status)
+    VALUES (101, ?, ?, 'BUY', 0.8, ?, 'l4_plan', ?, ?)`)
+  // 1 active pending buy + 3 completed (cancelled) buys (12/24 structure: 3045, 2820, 2633).
+  insertItem.run('2330', '台積電', 1000, JSON.stringify(['l4_plan:plan-1224']), 'pending')
+  insertItem.run('3045', '台灣大', 125.5, JSON.stringify(['l4_plan:plan-1224', 'execution:cancelled:rod_cancelled']), 'cancelled')
+  insertItem.run('2820', '華票', 16.5, JSON.stringify(['l4_plan:plan-1224', 'execution:cancelled:rod_cancelled']), 'cancelled')
+  insertItem.run('2633', '台灣高鐵', 29.2, JSON.stringify(['l4_plan:plan-1224', 'execution:cancelled:rod_cancelled']), 'cancelled')
+}
+
+function seedExecutionEvents(sql: DatabaseSync, tradeDate: string) {
+  const insertEvent = sql.prepare(`INSERT INTO paper_execution_events
+    (account_id, trade_date, symbol, event_type, status, reason, detail_json, source, created_at)
+    VALUES (1, ?, ?, 'intraday_technical_decision', 'defer', ?, ?, 'or15-5m-orl8-20-v1', ?)`)
+  insertEvent.run(
+    tradeDate,
+    '3045',
+    'swing_atr_waiting_first_signal',
+    JSON.stringify({
+      signal: {
+        action: 'defer',
+        reason: 'swing_atr_waiting_first_signal',
+        orHigh: 126.5,
+        orLow: 125.0,
+        vwap: 125.72,
+        signalHigh: 125.5,
+        signalClose: 125.5,
+        quotePrice: 125.5,
+        maxBuyPrice: 128.5,
+        limitUp: 138.0,
+        previousClose: 125.5,
+        stockReturn: 0,
+        benchmarkReturn: 0.0241,
+        relativeReturn: -0.0241,
+        latestBarMs: Date.parse('2026-12-24T13:20:00+08:00'),
+        atrOnce: { policy: 'atr5-sma-second-breakout-s-v2', status: 'waiting', reason: 'swing_atr_waiting_first_signal', signals: [] },
+        conditions: { plan: true, ma60: true, opening_limit: true, bars: true, or_touch: false, vwap: false, relative_strength: false },
+      },
+    }),
+    '2026-12-24 05:20:05',
+  )
+  insertEvent.run(
+    tradeDate,
+    '2820',
+    'swing_atr_waiting_first_signal',
+    JSON.stringify({
+      signal: {
+        action: 'defer',
+        reason: 'swing_atr_waiting_first_signal',
+        orHigh: 16.8,
+        vwap: 16.55,
+        signalHigh: 16.65,
+        signalClose: 16.6,
+        atrOnce: { policy: 'atr5-sma-second-breakout-s-v2', status: 'waiting', reason: 'swing_atr_waiting_first_signal', signals: [] },
+        conditions: { plan: true, opening_limit: true, bars: true, or_touch: false, vwap: true, relative_strength: false },
+      },
+    }),
+    '2026-12-24 05:20:06',
+  )
+  insertEvent.run(
+    tradeDate,
+    '2330',
+    'swing_waiting_or_touch',
+    JSON.stringify({
+      signal: {
+        action: 'defer',
+        reason: 'swing_waiting_or_touch',
+        orHigh: 1010,
+        vwap: 1002,
+        signalHigh: 1005,
+        signalClose: 1004,
+        conditions: { plan: true, opening_limit: true, bars: true, or_touch: false, vwap: true, relative_strength: true },
+      },
+    }),
+    '2026-12-24 05:20:04',
+  )
+}
+
+test('Part B: GET /pending-buys attaches execution_preview to completedBuys via ONE combined query (union of pending + completed symbols)', async () => {
+  const f = l4NativeFixture()
+  const tradeDate = '2026-12-24'
+  const origNow = Date.now
+  Date.now = () => Date.parse('2026-12-24T14:00:00+08:00')
+  try {
+    f.env.STOCKVISION_AUTH_TOKEN = 'fixture-only'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = 'or15-5m-orl8-20-v1'
+    seedPendingBuyRun(f.sqls.paper, tradeDate)
+    seedExecutionEvents(f.sqls.paper, tradeDate)
+
+    let previewSqlCount = 0
+    const origPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
+    f.env.PAPER_DB.prepare = ((query: string) => {
+      if (query.includes('WITH candidate_events AS') && query.includes('paper_execution_events')) {
+        previewSqlCount += 1
+      }
+      return origPrepare(query)
+    }) as typeof f.env.PAPER_DB.prepare
+
+    const res = await withPaperExecutionScope(f.ports, async () => await paper.request('/pending-buys', { headers: { Authorization: 'Bearer fixture-only' } }, f.env))
+    assert.equal(res.result.status, 200)
+    const body = await res.result.json() as any
+
+    assert.equal(previewSqlCount, 1, 'execution previews for pendingBuys and completedBuys MUST run in ONE combined SQL query')
+    assert.equal(body.execution_preview_error, false)
+    assert.equal(body.pendingBuys.length, 1)
+    assert.equal(body.completedBuys.length, 3)
+
+    const p2330 = body.pendingBuys.find((x: any) => x.symbol === '2330')
+    assert.equal(p2330?.execution_preview?.daily_assessment?.or_high, 1010)
+
+    const c3045 = body.completedBuys.find((x: any) => x.symbol === '3045')
+    assert.ok(c3045?.execution_preview, 'completedBuys[3045] must carry execution_preview')
+    assert.equal(c3045.execution_preview.daily_assessment?.reason, 'swing_atr_waiting_first_signal')
+    assert.equal(c3045.execution_preview.daily_assessment?.or_high, 126.5)
+    assert.equal(c3045.execution_preview.daily_assessment?.signal_high, 125.5)
+    assert.equal(c3045.execution_preview.daily_assessment?.vwap, 125.72)
+    assert.deepEqual(c3045.execution_preview.daily_assessment?.atr_once?.signals, [])
+
+    const c2820 = body.completedBuys.find((x: any) => x.symbol === '2820')
+    assert.equal(c2820?.execution_preview?.daily_assessment?.or_high, 16.8)
+  } finally {
+    Date.now = origNow
+    f.close()
+  }
+})
+
+test('Part B: when execution preview query fails, /pending-buys surfaces execution_preview_error=true (fail-closed)', async () => {
+  const f = l4NativeFixture()
+  const tradeDate = '2026-12-24'
+  const origNow = Date.now
+  Date.now = () => Date.parse('2026-12-24T14:00:00+08:00')
+  try {
+    f.env.STOCKVISION_AUTH_TOKEN = 'fixture-only'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = 'or15-5m-orl8-20-v1'
+    seedPendingBuyRun(f.sqls.paper, tradeDate)
+
+    const origPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
+    f.env.PAPER_DB.prepare = ((query: string) => {
+      if (query.includes('WITH candidate_events AS') && query.includes('paper_execution_events')) {
+        return {
+          bind: () => ({
+            all: async () => { throw new Error('d1_preview_failed') },
+          }),
+        } as any
+      }
+      return origPrepare(query)
+    }) as typeof f.env.PAPER_DB.prepare
+
+    const res = await withPaperExecutionScope(f.ports, async () => await paper.request('/pending-buys', { headers: { Authorization: 'Bearer fixture-only' } }, f.env))
+    assert.equal(res.result.status, 200)
+    const body = await res.result.json() as any
+    assert.equal(body.execution_preview_error, true)
+    for (const item of [...body.pendingBuys, ...body.completedBuys]) {
+      assert.equal(item.execution_preview, null)
+      assert.equal(item.execution_preview_error, true)
+    }
+  } finally {
+    Date.now = origNow
+    f.close()
+  }
+})
+
+test('Part A: GET /api/paper/gate-calibration route is removed (returns 404)', async () => {
+  const f = l4NativeFixture()
+  try {
+    f.env.STOCKVISION_AUTH_TOKEN = 'fixture-only'
+    const res = await paper.request('/gate-calibration', { headers: { Authorization: 'Bearer fixture-only' } }, f.env)
+    assert.equal(res.status, 404)
+  } finally {
+    f.close()
+  }
+})
+
+test('Part B EXPLAIN: combined union preview SQL uses trade_date index with 0 SCAN', () => {
+  const db = new DatabaseSync(':memory:')
+  const table = PAPER_SCHEMA.match(/CREATE TABLE IF NOT EXISTS paper_execution_events \([\s\S]*?\n\);/)
+  assert.ok(table)
+  db.exec(table[0])
+  for (const [ddl] of PAPER_SCHEMA.matchAll(/CREATE (?:UNIQUE )?INDEX IF NOT EXISTS \w+\s+ON paper_execution_events\b[^;]*;/g)) db.exec(ddl)
+  const previewSrc = readFileSync('src/lib/pendingBuyExecutionPreview.ts', 'utf8')
+  const match = previewSrc.match(/prepare\(`\s*(WITH candidate_events AS[\s\S]*?ORDER BY id ASC)\s*`\)/)
+  assert.ok(match)
+  const sql = match[1].replaceAll('${placeholders}', '?,?,?,?')
+  const plan = db.prepare('EXPLAIN QUERY PLAN ' + sql).all(
+    1, '2026-12-24', '2330', '3045', '2820', '2633',
+    1, '2026-12-24', '2330', '3045', '2820', '2633',
+  ).map((r: any) => String(r.detail))
+  assert.doesNotMatch(plan.join(' | '), /\bSCAN paper_execution_events\b/)
+  const searches = plan.filter((d) => /SEARCH paper_execution_events USING INDEX idx_paper_execution_events_date \(trade_date=\?/.test(d))
+  assert.equal(searches.length, 2, plan.join(' | '))
+  db.close()
+})

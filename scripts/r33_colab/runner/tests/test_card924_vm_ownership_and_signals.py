@@ -738,7 +738,8 @@ class TestCard924ForeignUnnamedDuring503RetryAndHalt:
         assert state["unconfirmed_vm"]["status"] == "unconfirmed"
         assert state["unconfirmed_vm"]["label_zh"] == "未確認"
         assert state["unconfirmed_vm"]["endpoints"] == expected_endpoints
-        assert state["pending_session"] is None
+        # CR r2 F2: keep `pending_session` intact when unconfirmed!
+        assert state["pending_session"] is not None
 
         ledger_events = _read_ledger_events(cfg.run_dir)
         unconfirmed_events = [e for e in ledger_events if e.get("event") == "unconfirmed_unnamed_vm"]
@@ -2452,3 +2453,969 @@ class TestCard924CrR1F4AndS1S2S3:
             assert state.get("unconfirmed_vm") is None
         finally:
             server.close()
+
+
+
+class TestCard924CrR2F1ReconnectAndPollLiveness:
+    """CR r2 F1: `reconnect()` & mid-poll liveness check re-check `colab sessions` + `colab usage`
+    before declaring `session_lost`, NEVER clearing `active_session` when `Active assignments`
+    mismatches or `sessions`/`usage` cannot be verified."""
+
+    @staticmethod
+    def _seed_active_run(tmp_path: Path, *, run_key: str, session_name: str) -> tuple[Any, str, Any, FakeClock]:
+        from scripts.r33_colab.runner import (
+            ImmutableRunRecord,
+            build_frozen_shim_tar,
+            build_producer_code_tar,
+            write_or_verify_run_json,
+        )
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=run_key, stage="monthly_oof"
+        )
+        clock = FakeClock(start_epoch=datetime(2027, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+        started_iso = clock.now_utc().isoformat()
+        code_tar = build_producer_code_tar(repo, sha, cfg.stage_dir / "code.tar")
+        shim_tar = build_frozen_shim_tar(
+            cfg.shim_source_root,
+            cfg.stage_dir / "shim.tar",
+            expected_shim_sha256=cfg.shim_sha256,
+        )
+        write_or_verify_run_json(
+            cfg.run_dir,
+            ImmutableRunRecord(
+                run_key=cfg.run_key,
+                cohort_id=cfg.cohort_id,
+                run_mode=cfg.run_mode,
+                stage=cfg.stage,
+                producer_source_sha=sha,
+                request_sha256=cfg.request_sha256,
+                lock_sha256=cfg.lock_sha256,
+                code_tar_sha256=code_tar.tar_sha256,
+                shim_sha256=cfg.shim_sha256,
+                env_tree_sha256=shim_tar.env_tree_sha256,
+                shim_tar_sha256=shim_tar.tar_sha256,
+                image_id=code_tar.modal_app_image_id,
+                stage_cu_cap=cfg.stage_cu_cap,
+            ),
+        )
+        (cfg.run_dir / "session_state.json").write_text(
+            json.dumps(
+                {
+                    "run_key": cfg.run_key,
+                    "stage": cfg.stage,
+                    "used_grant_ids": ["g-init"],
+                    "cumulative_cu": 0.0,
+                    "active_session": {
+                        "session_name": session_name,
+                        "endpoint": "m-s-live-ep-1",
+                        "own_endpoints": ["m-s-live-ep-1"],
+                        "pre_sessions_snapshot": [],
+                        "remote_status_path": "/content/r33_colab/work/status.json",
+                        "remote_outbox_dir": "/content/r33_colab/outbox",
+                        "authorized_at": started_iso,
+                        "started_at_iso": started_iso,
+                        "session_month": "2027-01",
+                        "prior_cumulative_cu": 0.0,
+                        "prior_month_cu": 0.0,
+                        "usage_start": {"remaining_cu": 2500.0, "used_cu": None},
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        return cfg, code_tar.tar_sha256, (sha, stage_items), clock
+
+    def test_reconnect_empty_sessions_glitch_then_reappears_continues_polling_without_stopping(
+        self, tmp_path: Path
+    ) -> None:
+        """Reconnect sees empty `sessions` on poll 1 (while `active_assignments=1`), then session reappears on poll 2
+        -> continues polling WITHOUT stopping VM, finishes `completed`, and stops cleanly at teardown."""
+        cfg, code_tar_sha, (sha, _), clock = self._seed_active_run(
+            tmp_path, run_key="r33-r2-f1-glitch", session_name="sv-r2-f1-glitch"
+        )
+        transport = FakeColabTransport(
+            list_sessions_seq=[
+                [],                     # poll 1 glitch: empty!
+                ["sv-r2-f1-glitch"],    # poll 2: session reappears!
+                [],                     # teardown verify after stop
+            ],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=1),  # poll 1 confirms VM still active!
+                ColabUsageSnapshot(remaining_cu=2498.5, active_assignments=1),  # poll_loop CU check
+                ColabUsageSnapshot(remaining_cu=2498.0, active_assignments=0),  # teardown verify
+            ],
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        transport.active_sessions = ["sv-r2-f1-glitch"]
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        res = runner.reconnect(code_tar_sha256=code_tar_sha)
+        assert res.status == "completed"
+        assert res.session_stopped is True
+        # Stopped ONLY once at normal completion teardown (NEVER prematurely stopped during reconnect)!
+        assert [s for s, _ in transport.stop_calls] == ["sv-r2-f1-glitch"]
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["active_session"] is None
+
+    def test_reconnect_empty_sessions_with_nonzero_active_assignments_keeps_active_session_and_blocks_second_vm(
+        self, tmp_path: Path
+    ) -> None:
+        """CR r2 F1 table row 1: `reconnect()` sees empty `colab sessions` while `colab usage` still reports
+        `active_assignments=1` -> MUST NOT declare `session_lost` or clear `active_session`; marks `unconfirmed`,
+        raises `UnconfirmedVmError`, and next `run()` executes 0 `colab new` calls!"""
+        cfg, code_tar_sha, (sha, stage_items), clock = self._seed_active_run(
+            tmp_path, run_key="r33-r2-f1-mismatch", session_name="sv-r2-f1-mismatch"
+        )
+        transport = FakeColabTransport(
+            list_sessions_seq=[[], [], []],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=1)],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        with pytest.raises(UnconfirmedVmError):
+            runner.reconnect(code_tar_sha256=code_tar_sha)
+
+        assert transport.stop_calls == []
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["active_session"] is not None
+        assert state["active_session"]["session_name"] == "sv-r2-f1-mismatch"
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None
+
+        # Next `run()` MUST refuse before `colab new` (0 VMs opened)!
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(
+                auth_grant=_make_grant(cfg, "g-r2-f1-blocked-2nd"),
+                stage_items=stage_items,
+                session_name="sv-r2-f1-never-2nd",
+            )
+        assert t2.new_calls == []
+
+    def test_reconnect_first_list_sessions_failure_retries_and_succeeds_or_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        """CR r2 F1 sub-req #5: transient `list_session_entries` error on 1st reconnect poll retries and recovers;
+        persistent `list_session_entries` errors keep `active_session` and raise `UnconfirmedVmError` (not raw TransportError)."""
+        from scripts.r33_colab.runner import TransportError
+
+        # Part A: fails once, then succeeds on retry 2 -> completes cleanly!
+        cfg_ok, code_tar_sha_ok, (sha_ok, _), clock_ok = self._seed_active_run(
+            tmp_path / "ok", run_key="r33-r2-f1-list-ok", session_name="sv-r2-f1-list-ok"
+        )
+
+        class _FlakyListTransport(FakeColabTransport):
+            def __init__(self, fail_times: int, **kw: Any) -> None:
+                super().__init__(**kw)
+                self._fail_left = fail_times
+
+            def list_session_entries(self) -> list[ColabSessionEntry]:
+                self.sessions_checks += 1
+                if self._fail_left > 0:
+                    self._fail_left -= 1
+                    raise TransportError("transient_sessions_503")
+                return super().list_session_entries()
+
+        t_ok = _FlakyListTransport(
+            fail_times=1,
+            list_sessions_seq=[["sv-r2-f1-list-ok"], []],
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg_ok.shim_sha256,
+            default_producer_sha=sha_ok,
+            clock=clock_ok,
+        )
+        t_ok.active_sessions = ["sv-r2-f1-list-ok"]
+        r_ok = R33ColabRunner(
+            cfg_ok, t_ok, sleep_fn=clock_ok.sleep, monotonic_fn=clock_ok.monotonic, now_fn=clock_ok.now_utc
+        )
+        res = r_ok.reconnect(code_tar_sha256=code_tar_sha_ok)
+        assert res.status == "completed"
+        assert res.session_stopped is True
+
+        # Part B: fails all liveness polls -> keeps `active_session`, marks `unconfirmed`, raises `UnconfirmedVmError`!
+        cfg_bad, code_tar_sha_bad, (sha_bad, _), clock_bad = self._seed_active_run(
+            tmp_path / "bad", run_key="r33-r2-f1-list-bad", session_name="sv-r2-f1-list-bad"
+        )
+        t_bad = _FlakyListTransport(
+            fail_times=99,
+            default_shim_sha256=cfg_bad.shim_sha256,
+            default_producer_sha=sha_bad,
+            clock=clock_bad,
+        )
+        r_bad = R33ColabRunner(
+            cfg_bad, t_bad, sleep_fn=clock_bad.sleep, monotonic_fn=clock_bad.monotonic, now_fn=clock_bad.now_utc
+        )
+        with pytest.raises(UnconfirmedVmError):
+            r_bad.reconnect(code_tar_sha256=code_tar_sha_bad)
+        st_bad = json.loads((cfg_bad.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert st_bad["active_session"] is not None
+        assert st_bad["vm_verification_status"] == "unconfirmed"
+
+    def test_mid_poll_3_status_errors_empty_sessions_with_active_assignments_1_fails_closed_keeps_active(
+        self, tmp_path: Path
+    ) -> None:
+        """CR r2 F1 table row 2: 3 consecutive status.json errors -> `colab sessions` empty while `usage` still
+        shows `active_assignments=1` -> `session_lost` teardown enforces usage verification, raises `SessionCleanupError`,
+        KEEPS `active_session`, writes `unconfirmed` in state & ledger (NEVER `confirmed`), and blocks 2nd VM!"""
+        from scripts.r33_colab.runner import SessionCleanupError, TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-f1-midpoll"
+        )
+        clock = FakeClock()
+        transport = FakeColabTransport(
+            status_seq=[
+                TransportError("status_err_1"),
+                TransportError("status_err_2"),
+                TransportError("status_err_3"),
+            ],
+            list_sessions_seq=[
+                [],  # preflight
+                [],  # liveness check + teardown (sessions keeps returning empty!)
+            ],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # preflight
+                ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=1),  # poll + liveness + teardown!
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        with pytest.raises(SessionCleanupError):
+            runner.run(
+                auth_grant=_make_grant(cfg, "g-r2-f1-midpoll-1"),
+                stage_items=stage_items,
+                session_name="sv-r2-f1-midpoll",
+            )
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["active_session"] is not None
+        assert state["active_session"]["session_name"] == "sv-r2-f1-midpoll"
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None
+        ledger_events = _read_ledger_events(cfg.run_dir)
+        closed_events = [e for e in ledger_events if e.get("event") == "session_closed"]
+        assert closed_events and closed_events[-1]["verification_status"] == "unconfirmed"
+
+        # 2nd run MUST open 0 VMs!
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(
+                auth_grant=_make_grant(cfg, "g-r2-f1-midpoll-2"),
+                stage_items=stage_items,
+                session_name="sv-r2-f1-midpoll-2",
+            )
+        assert t2.new_calls == []
+
+    def test_mid_poll_3_status_errors_empty_sessions_glitch_reappears_continues_polling(
+        self, tmp_path: Path
+    ) -> None:
+        """3 consecutive status errors -> 1st `sessions` empty while `active_assignments=1`, 2nd recheck sees our
+        session alive -> keeps polling and completes `completed` without falsely stopping VM!"""
+        from scripts.r33_colab.runner import TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-f1-midpoll-recover"
+        )
+        clock = FakeClock()
+        transport = FakeColabTransport(
+            status_seq=[
+                TransportError("status_err_1"),
+                TransportError("status_err_2"),
+                {"state": "completed", "completed_tasks": ["w0"], "outbox_files": []},
+            ],
+            list_sessions_seq=[
+                [],                              # preflight
+                [],                              # liveness initial empty glitch!
+                ["sv-r2-f1-midpoll-recover"],    # liveness recheck 2: session back!
+                [],                              # teardown verify after completed
+            ],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=0),
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        res = runner.run(
+            auth_grant=_make_grant(cfg, "g-r2-f1-midpoll-rec"),
+            stage_items=stage_items,
+            session_name="sv-r2-f1-midpoll-recover",
+        )
+        assert res.status == "completed"
+        assert [s for s, _ in transport.stop_calls] == ["sv-r2-f1-midpoll-recover"]
+
+
+class TestCard924CrR2F2Retry503FailClosed:
+    """CR r2 F2: All 3 503-readback & pre-retry failure rows keep `pending_session`, write `unconfirmed`,
+    and ensure the 2nd startup calls `colab new` 0 times."""
+
+    def test_503_empty_sessions_but_active_assignments_plus_1_keeps_pending_marks_unconfirmed_blocks_2nd_run(
+        self, tmp_path: Path
+    ) -> None:
+        """F2 row 1: after 503, `sessions` is empty while `usage` reports +1 `Active assignments` ->
+        KEEPS `pending_session`, writes `unconfirmed`, and 2nd startup makes 0 `colab new` calls!"""
+        from scripts.r33_colab.runner import D9RetryReadbackViolationError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-f2-row1"
+        )
+        clock = FakeClock()
+        t1 = FakeColabTransport(
+            create_session_seq=[L4UnavailableError("HTTP 503 capacity temporarily unavailable")],
+            list_sessions_seq=[[], []],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),
+            ],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        r1 = R33ColabRunner(cfg, t1, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_cu_charged"):
+            r1.run(auth_grant=_make_grant(cfg, "g-r2-f2-r1-1"), stage_items=stage_items, session_name="sv-r2-f2-r1")
+
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["pending_session"] is not None
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None
+
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(auth_grant=_make_grant(cfg, "g-r2-f2-r1-2"), stage_items=stage_items, session_name="sv-r2-f2-r1-2")
+        assert t2.new_calls == []
+
+    @pytest.mark.parametrize("phase", ["after_503", "pre_retry_attempt_2"])
+    def test_503_or_pre_retry_sessions_unreadable_keeps_pending_marks_unconfirmed_blocks_2nd_run(
+        self, tmp_path: Path, phase: str
+    ) -> None:
+        """F2 row 2: `colab sessions` fails after 503 or before attempt 2 -> KEEPS `pending_session`,
+        writes `unconfirmed`, and 2nd startup makes 0 `colab new` calls!"""
+        from scripts.r33_colab.runner import TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-r2-f2-row2-{phase}"
+        )
+        clock = FakeClock()
+
+        class _UnreadableOnPhaseTransport(FakeColabTransport):
+            def __init__(self, fail_on_call_ge: int, **kw: Any) -> None:
+                super().__init__(**kw)
+                self._fail_on_call_ge = fail_on_call_ge
+                self._calls = 0
+
+            def list_session_entries(self) -> list[ColabSessionEntry]:
+                self._calls += 1
+                self.sessions_checks += 1
+                if self._calls >= self._fail_on_call_ge:
+                    raise TransportError("colab_sessions_network_failure")
+                return []
+
+        fail_call = 2 if phase == "after_503" else 3
+        t1 = _UnreadableOnPhaseTransport(
+            fail_on_call_ge=fail_call,
+            create_session_seq=[L4UnavailableError("HTTP 503 capacity temporarily unavailable"), "ok"],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0)],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        r1 = R33ColabRunner(cfg, t1, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError):
+            r1.run(auth_grant=_make_grant(cfg, f"g-r2-f2-r2-{phase}-1"), stage_items=stage_items, session_name="sv-r2-f2-r2")
+        assert len(t1.new_calls) == 1
+
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["pending_session"] is not None
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None
+
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(auth_grant=_make_grant(cfg, f"g-r2-f2-r2-{phase}-2"), stage_items=stage_items, session_name="sv-r2-f2-r2-2")
+        assert t2.new_calls == []
+
+    def test_503_own_vm_present_but_stop_fails_keeps_pending_marks_unconfirmed_blocks_2nd_run(
+        self, tmp_path: Path
+    ) -> None:
+        """F2 row 3: own VM appears after 503, `colab stop` fails all retries -> KEEPS `pending_session`,
+        writes `unconfirmed`, and 2nd startup makes 0 `colab new` calls!"""
+        from scripts.r33_colab.runner import TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-f2-row3"
+        )
+        clock = FakeClock()
+
+        class _OwnStopFailAfter503Transport(FakeColabTransport):
+            def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                self.stop_calls.append((session_name, ignore_not_found))
+                raise TransportError("colab_stop_failed_500")
+
+        t1 = _OwnStopFailAfter503Transport(
+            create_session_seq=[L4UnavailableError("HTTP 503 capacity temporarily unavailable")],
+            list_sessions_seq=[[], ["sv-r2-f2-r3"]],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1)],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        r1 = R33ColabRunner(cfg, t1, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError):
+            r1.run(auth_grant=_make_grant(cfg, "g-r2-f2-r3-1"), stage_items=stage_items, session_name="sv-r2-f2-r3")
+        assert len(t1.stop_calls) == cfg.stop_max_attempts
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["pending_session"] is not None
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"] is not None
+
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(auth_grant=_make_grant(cfg, "g-r2-f2-r3-2"), stage_items=stage_items, session_name="sv-r2-f2-r3-2")
+        assert t2.new_calls == []
+
+
+class TestCard924CrR2F3NamedForeignCpuVmParallel:
+    """CR r2 F3 (Wei 12/24 L4+CPU parallel): A newly opened NAMED foreign VM (e.g. `mining-cpu`) during
+    L4 capacity wait MUST NOT fail the monthly run; it is alerted, absorbed into snapshot & baseline,
+    left untouched, and the next attempt allocates L4 and completes!"""
+
+    @pytest.mark.parametrize("appear_phase", ["during_sleep_before_attempt_2", "on_attempt_1_503_readback"])
+    def test_named_foreign_cpu_vm_appearing_during_l4_wait_allows_retry_and_completes(
+        self, tmp_path: Path, appear_phase: str
+    ) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key=f"r33-r2-f3-{appear_phase}"
+        )
+        clock = FakeClock()
+        alerts = []
+        if appear_phase == "during_sleep_before_attempt_2":
+            list_seq = [
+                [],               # preflight
+                [],               # attempt 1 503 readback (clean -> sleeps 30m)
+                ["mining-cpu"],   # pre-retry check before attempt 2: named CPU VM opened alongside!
+                ["mining-cpu"],   # teardown verify: mining-cpu untouched!
+            ]
+            usage_seq = [
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # preflight
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # attempt 1 503 readback
+                ColabUsageSnapshot(remaining_cu=2499.8, active_assignments=2),  # poll (L4 + CPU)
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),  # teardown verify (only CPU left)
+            ]
+        else:
+            list_seq = [
+                [],               # preflight
+                ["mining-cpu"],   # attempt 1 503 readback: named CPU VM opened alongside!
+                ["mining-cpu"],   # pre-retry check before attempt 2
+                ["mining-cpu"],   # teardown verify
+            ]
+            usage_seq = [
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0),  # preflight
+                ColabUsageSnapshot(remaining_cu=2499.9, active_assignments=1),  # attempt 1 503 readback (matches CPU!)
+                ColabUsageSnapshot(remaining_cu=2499.7, active_assignments=2),  # poll
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=1),  # teardown verify
+            ]
+
+        transport = FakeColabTransport(
+            create_session_seq=[
+                L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
+                "ok",
+            ],
+            list_sessions_seq=list_seq,
+            usage_seq=usage_seq,
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        transport.active_sessions = ["mining-cpu"]
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            on_alert=alerts.append,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        res = runner.run(
+            auth_grant=_make_grant(cfg, f"g-r2-f3-{appear_phase}"),
+            stage_items=stage_items,
+            session_name=f"sv-r2-f3-{appear_phase}",
+        )
+        assert res.status == "completed"
+        assert len(transport.new_calls) == 2
+        assert [s for s, _ in transport.stop_calls] == [f"sv-r2-f3-{appear_phase}"]
+        assert "mining-cpu" in transport.active_sessions
+        assert any(a.code == "foreign_session_detected_not_stopped" for a in alerts)
+        assert not any(a.code.startswith("d9_l4_retry_blocked") for a in alerts)
+
+
+class TestCard924CrR2F4PollerUnconfirmedInteraction:
+    """CR r2 F4: `c3_adapter.preflight_errors` blocks BEFORE TOTP when `unconfirmed_vm` exists under
+    `runs_root`, and `c3_worker` records `status='interrupted'` (NEVER `'failed'`) on `UnconfirmedVmError`
+    so the monthly confirmation card stays open and Wei can `resume` after clearing."""
+
+    def test_c3_adapter_preflight_blocks_before_totp_when_unconfirmed_vm_exists(self, tmp_path: Path) -> None:
+        from scripts.r33_colab.poller.c3_adapter import (
+            C3AdapterConfig,
+            DetachedC3RunnerAdapter,
+        )
+
+        runs_root = tmp_path / "runs"
+        stale_run = runs_root / "r33-old-unconf"
+        stale_run.mkdir(parents=True, exist_ok=True)
+        state_path = stale_run / "session_state.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "run_key": "r33-old-unconf",
+                    "vm_verification_status": "unconfirmed",
+                    "unconfirmed_vm": {
+                        "status": "unconfirmed",
+                        "label_zh": "未確認",
+                        "endpoints": ["m-s-stale-unconf"],
+                        "path": "pre_retry",
+                        "reason": "d9_l4_retry_unconfirmed_unnamed_vm",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(state_path, 0o600)
+
+        lock_receipt = tmp_path / "lock_receipt.json"
+        lock_receipt.write_text(json.dumps({"image_id": "im-1"}), encoding="utf-8")
+        fake_colab = tmp_path / "colab"
+        fake_colab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_colab.chmod(0o755)
+
+        adapter = DetachedC3RunnerAdapter(
+            C3AdapterConfig(
+                repo_root=tmp_path,
+                runs_root=runs_root,
+                lock_receipt_path=lock_receipt,
+                producer_source_sha="a" * 40,
+                colab_bin=str(fake_colab),
+            ),
+            which_fn=lambda cmd: str(fake_colab) if "colab" in cmd else cmd,
+        )
+        errs = adapter.preflight_errors(None)
+        assert "unconfirmed_vm_present:r33-old-unconf" in errs
+
+        # Once operator clears `unconfirmed_vm` -> preflight passes cleanly!
+        state_path.write_text(
+            json.dumps({"run_key": "r33-old-unconf", "unconfirmed_vm": None}),
+            encoding="utf-8",
+        )
+        os.chmod(state_path, 0o600)
+        errs_after = adapter.preflight_errors(None)
+        assert not any(e.startswith("unconfirmed_vm_present:") for e in errs_after)
+
+    def test_c3_worker_writes_interrupted_on_unconfirmed_vm_error_so_poller_allows_resume(
+        self, tmp_path: Path
+    ) -> None:
+        from types import SimpleNamespace
+
+        from scripts.r33_colab.poller.c3_adapter import atomic_write_json_0600
+        from scripts.r33_colab.poller.c3_worker import execute_job_spec
+
+        runs_root = tmp_path / "runs"
+        runs_root.mkdir(parents=True, exist_ok=True)
+        lock_receipt = tmp_path / "lock_receipt.json"
+        lock_receipt.write_text(json.dumps({"image_id": "im-f4"}), encoding="utf-8")
+        stage_file = tmp_path / "req.json"
+        req_doc = {"cohort_id": "2027-01", "mode": "oof"}
+        stage_file.write_text(json.dumps(req_doc, sort_keys=True), encoding="utf-8")
+        os.chmod(stage_file, 0o600)
+        from scripts.r33_colab.poller.poller import compute_request_sha256
+
+        req_sha = compute_request_sha256(req_doc)
+        manifest_path = tmp_path / "stage_manifest.json"
+        atomic_write_json_0600(
+            manifest_path,
+            {
+                "cohort_id": "2027-01",
+                "request_sha256": req_sha,
+                "run_key": "r33-f4-monthly",
+                "items": [
+                    {
+                        "rel_path": "walk_forward/oof_cohorts/2027-01/oof_request.json",
+                        "local_path": str(stage_file),
+                        "sha256": sha256_bytes(stage_file.read_bytes()),
+                        "category": "config",
+                    }
+                ],
+            },
+        )
+        status_path = tmp_path / "worker_status.json"
+        spec_path = tmp_path / "job_spec.json"
+        atomic_write_json_0600(
+            spec_path,
+            {
+                "mode": "run",
+                "session_id": "sv-f4-monthly",
+                "run_key": "r33-f4-monthly",
+                "cohort_id": "2027-01",
+                "request_kind": "oof",
+                "request_path": "walk_forward/oof_cohorts/2027-01/oof_request.json",
+                "request_sha256": req_sha,
+                "stage": "monthly_oof",
+                "producer_source_sha": "a" * 40,
+                "lock_sha256": "b" * 64,
+                "shim_sha256": "c" * 64,
+                "lock_receipt_path": str(lock_receipt),
+                "repo_root": str(tmp_path),
+                "runs_root": str(runs_root),
+                "stage_items_manifest": str(manifest_path),
+                "c3_grant": {
+                    "grant_id": "g-f4",
+                    "run_key": "r33-f4-monthly",
+                    "request_sha256": req_sha,
+                    "authorized_by": "AngusRepo",
+                    "authorized_at": "2027-01-03T00:00:00+00:00",
+                },
+                "worker_heartbeat_interval_seconds": 0,
+                "status_path": str(status_path),
+            },
+        )
+
+        class _FakeRunner:
+            def __init__(self, **_kw: Any) -> None:
+                pass
+
+            def run(self, **_kw: Any) -> Any:
+                raise UnconfirmedVmError(
+                    "unconfirmed_vm_blocks_retry(未確認)",
+                    unconfirmed_endpoints=("m-s-f4-ep",),
+                    path="crash_recovery",
+                    reason="prior_unconfirmed",
+                )
+
+        fake_mod = SimpleNamespace(
+            RunnerConfig=lambda **kw: SimpleNamespace(**kw),
+            R33ColabRunner=_FakeRunner,
+            ColabTransport=lambda **kw: SimpleNamespace(**kw),
+            AuthGrant=lambda **kw: SimpleNamespace(**kw),
+            StageItem=lambda **kw: SimpleNamespace(**kw),
+            UnconfirmedVmError=UnconfirmedVmError,
+        )
+        rc = execute_job_spec(spec_path, runner_module_loader=lambda: fake_mod)
+        assert rc == 1
+        st = json.loads(status_path.read_text(encoding="utf-8"))
+        # F4: MUST be `interrupted` (NEVER `failed`!), so poller leaves confirmation card open for `resume`!
+        assert st["status"] == "interrupted"
+        assert st["c3_status"] == "unconfirmed_vm"
+        assert "UnconfirmedVmError" in st["detail"]
+
+        # Verify ColabPoller marks record `interrupted` (NOT `failed` and NOT closed)!
+        closed_issues: list[int] = []
+
+        class _FakeBoard:
+            def post_issue_comment(self, issue_number: int, body: str) -> None:
+                return
+
+            def mark_issue_done(self, issue_number: int, **kw: Any) -> None:
+                closed_issues.append(issue_number)
+
+        class _FakeDiscord:
+            def send_message(self, content: str) -> None:
+                return
+
+        class _Dummy:
+            def write_json(self, path: str, payload: dict[str, Any]) -> None:
+                return
+
+        store = AuthStateStore(tmp_path / "poller_state.json")
+        rec = PollerRunRecord(
+            run_key="r33-f4-monthly",
+            cohort_id="2027-01",
+            request_kind="oof",
+            request_path="walk_forward/oof_cohorts/2027-01/oof_request.json",
+            request_sha256=req_sha,
+            issue_number=999,
+            issue_url="https://github.com/AngusRepo/stockvision-board/issues/999",
+            status="running",
+            active_session_id="sv-f4-monthly",
+        )
+        store.upsert_run(rec)
+        poller = ColabPoller(
+            gcs_store=_Dummy(),  # type: ignore[arg-type]
+            board_client=_FakeBoard(),  # type: ignore[arg-type]
+            discord_notifier=_FakeDiscord(),  # type: ignore[arg-type]
+            runner_client=_Dummy(),  # type: ignore[arg-type]
+            auth_store=store,
+            keychain=_Dummy(),  # type: ignore[arg-type]
+        )
+        report = PollCycleReport()
+        poller._handle_runner_status(
+            rec,
+            None,  # type: ignore[arg-type]
+            RunnerStatus(
+                session_id="sv-f4-monthly",
+                status="interrupted",
+                detail=st["detail"],
+            ),
+            report,
+        )
+        updated = store.get_run("r33-f4-monthly")
+        assert updated is not None
+        assert updated.status == "interrupted"
+        assert "r33-f4-monthly" in report.runs_interrupted
+        assert "r33-f4-monthly" not in report.runs_failed
+        assert closed_issues == []
+
+
+class TestCard924CrR2SuggestionsS1ToS6:
+    """CR r2 S1–S6:
+    - S1: Verified stop via `reconnect()` clears stale `unconfirmed_vm`.
+    - S2: Stop retry window spans ~60s across 5 attempts.
+    - S3: Unconfirmed remediation message explicitly instructs clearing `pending_session` too.
+    - S4: Connection-reset `create_session` error (no HTTP 4xx) runs 60s settle-poll.
+    - S5: Teardown with visible foreign CPU VM AND extra unaccounted `active_assignments` still emits
+      `teardown_active_assignments_nonzero`.
+    - S6: Pre-launch teardown failure keeps `active_session`, marks `unconfirmed`, blocks 2nd run (kills M6).
+    """
+
+    def test_s1_verified_stop_on_reconnect_clears_prior_unconfirmed_vm(self, tmp_path: Path) -> None:
+        cfg, code_tar_sha, (sha, stage_items), clock = (
+            TestCard924CrR2F1ReconnectAndPollLiveness._seed_active_run(
+                tmp_path, run_key="r33-r2-s1", session_name="sv-r2-s1"
+            )
+        )
+        # Seed a stale `unconfirmed_vm` from an earlier teardown stop failure!
+        state_path = cfg.run_dir / "session_state.json"
+        doc = json.loads(state_path.read_text(encoding="utf-8"))
+        doc["vm_verification_status"] = "unconfirmed"
+        doc["unconfirmed_vm"] = {"status": "unconfirmed", "endpoints": [], "path": "teardown", "reason": "prior_stop_fail"}
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+
+        transport = FakeColabTransport(
+            list_sessions_seq=[["sv-r2-s1"], []],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2498.5, active_assignments=0),
+            ],
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        transport.active_sessions = ["sv-r2-s1"]
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        res = runner.reconnect(code_tar_sha256=code_tar_sha)
+        assert res.status == "completed"
+        final_state = json.loads(state_path.read_text(encoding="utf-8"))
+        assert final_state["active_session"] is None
+        assert final_state["unconfirmed_vm"] is None
+        assert final_state["vm_verification_status"] == "confirmed"
+
+    def test_s2_stop_retry_backoff_spans_60s_and_recovers_after_3_transient_failures(self, tmp_path: Path) -> None:
+        from scripts.r33_colab.runner import (
+            DEFAULT_STOP_MAX_ATTEMPTS,
+            DEFAULT_STOP_RETRY_BACKOFF_S,
+            TransportError,
+        )
+
+        assert DEFAULT_STOP_MAX_ATTEMPTS >= 5
+        assert sum(DEFAULT_STOP_RETRY_BACKOFF_S[: DEFAULT_STOP_MAX_ATTEMPTS - 1]) >= 35.0
+        assert sum(DEFAULT_STOP_RETRY_BACKOFF_S) >= 60.0
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-s2"
+        )
+        clock = FakeClock()
+
+        class _Transient3StopTransport(FakeColabTransport):
+            def __init__(self, **kw: Any) -> None:
+                super().__init__(**kw)
+                self._fail_left = 3
+
+            def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                self.stop_calls.append((session_name, ignore_not_found))
+                if self._fail_left > 0:
+                    self._fail_left -= 1
+                    raise TransportError("transient_network_drop_20s")
+                super().stop_session(session_name, ignore_not_found=ignore_not_found)
+
+        transport = _Transient3StopTransport(
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        res = runner.run(auth_grant=_make_grant(cfg, "g-r2-s2"), stage_items=stage_items, session_name="sv-r2-s2")
+        assert res.status == "completed"
+        assert res.session_stopped is True
+
+    def test_s3_unconfirmed_message_mentions_clearing_pending_session(self, tmp_path: Path) -> None:
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-s3"
+        )
+        clock = FakeClock()
+        transport = FakeColabTransport(
+            create_session_seq=[L4UnavailableError("HTTP 503 capacity temporarily unavailable")],
+            list_sessions_seq=[[], ["m-s-s3-unnamed"]],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0)],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        with pytest.raises(UnconfirmedVmError) as exc_info:
+            runner.run(auth_grant=_make_grant(cfg, "g-r2-s3"), stage_items=stage_items, session_name="sv-r2-s3")
+        assert "pending_session" in str(exc_info.value)
+
+    def test_s4_connection_reset_on_create_session_runs_settle_poll_and_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        """S4: Non-timeout connection reset (no clear HTTP 4xx) runs 60s settle-poll, catches late own VM
+        or keeps `pending_session` & marks `unconfirmed` if still unseen."""
+        from scripts.r33_colab.runner import TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-s4"
+        )
+        clock = FakeClock()
+        transport = FakeColabTransport(
+            create_session_seq=[TransportError("Connection reset by peer during colab new")],
+            list_sessions_seq=[[], []],
+            usage_seq=[ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=0)],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        runner = R33ColabRunner(
+            cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc
+        )
+        with pytest.raises(UnconfirmedVmError):
+            runner.run(auth_grant=_make_grant(cfg, "g-r2-s4"), stage_items=stage_items, session_name="sv-r2-s4")
+        # Verified full settle window ran (preflight + 1 + 6 settle polls = 8 checks) and kept `pending_session`!
+        assert transport.sessions_checks >= cfg.create_uncertain_settle_polls + 1
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["pending_session"] is not None
+        assert state["vm_verification_status"] == "unconfirmed"
+
+    def test_s5_teardown_with_foreign_cpu_and_extra_active_assignment_emits_nonzero_alert(
+        self, tmp_path: Path
+    ) -> None:
+        """S5: When foreign CPU VM is visible (1) AND `active_assignments` is 2 (1 unaccounted extra!),
+        teardown emits BOTH `foreign_session_alive_at_teardown` AND `teardown_active_assignments_nonzero`!"""
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-s5"
+        )
+        clock = FakeClock()
+        alerts = []
+        transport = FakeColabTransport(
+            list_sessions_seq=[
+                ["mining-cpu"],  # preflight
+                ["mining-cpu"],  # teardown verify: 1 visible foreign CPU VM
+            ],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2500.0, active_assignments=1),  # preflight
+                ColabUsageSnapshot(remaining_cu=2499.5, active_assignments=2),  # poll
+                ColabUsageSnapshot(remaining_cu=2499.0, active_assignments=2),  # teardown: 2 > 1 visible!
+            ],
+            status_seq=[{"state": "completed", "completed_tasks": ["w0"], "outbox_files": []}],
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        transport.active_sessions = ["mining-cpu"]
+        runner = R33ColabRunner(
+            cfg,
+            transport,
+            on_alert=alerts.append,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+            now_fn=clock.now_utc,
+        )
+        res = runner.run(auth_grant=_make_grant(cfg, "g-r2-s5"), stage_items=stage_items, session_name="sv-r2-s5")
+        assert res.status == "completed"
+        assert res.sessions_verified_empty is False
+        alert_codes = {a.code for a in alerts}
+        assert "foreign_session_alive_at_teardown" in alert_codes
+        assert "teardown_active_assignments_nonzero" in alert_codes
+
+    def test_s6_pre_launch_teardown_failure_keeps_active_session_marks_unconfirmed_blocks_2nd_vm(
+        self, tmp_path: Path
+    ) -> None:
+        """S6 (kills CR r2 mutation M6): Pre-launch probe failure whose teardown `colab stop` fails
+        MUST KEEP `active_session`, write `unconfirmed`, and block the 2nd run (`colab new == 0`)."""
+        from scripts.r33_colab.runner import SessionCleanupError, TransportError
+
+        repo, sha = _make_mini_git_repo(tmp_path)
+        cfg, stage_items = _make_config_and_inputs(
+            tmp_path, repo=repo, producer_sha=sha, run_key="r33-r2-s6"
+        )
+        clock = FakeClock()
+
+        class _PreLaunchStopFailTransport(FakeColabTransport):
+            def stop_session(self, session_name: str, *, ignore_not_found: bool = False) -> None:
+                self.stop_calls.append((session_name, ignore_not_found))
+                raise TransportError("pre_launch_stop_500")
+
+        t1 = _PreLaunchStopFailTransport(
+            fail_probe=True,
+            default_shim_sha256=cfg.shim_sha256,
+            default_producer_sha=sha,
+            clock=clock,
+        )
+        r1 = R33ColabRunner(cfg, t1, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(SessionCleanupError):
+            r1.run(auth_grant=_make_grant(cfg, "g-r2-s6-1"), stage_items=stage_items, session_name="sv-r2-s6")
+
+        state = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+        assert state["active_session"] is not None
+        assert state["active_session"]["session_name"] == "sv-r2-s6"
+        assert state["vm_verification_status"] == "unconfirmed"
+        assert state["unconfirmed_vm"]["path"] == "teardown"
+
+        # 2nd run MUST refuse before `colab new`!
+        t2 = FakeColabTransport(default_shim_sha256=cfg.shim_sha256, default_producer_sha=sha, clock=clock)
+        r2 = R33ColabRunner(cfg, t2, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc)
+        with pytest.raises(UnconfirmedVmError, match="unconfirmed_vm_blocks_retry"):
+            r2.run(auth_grant=_make_grant(cfg, "g-r2-s6-2"), stage_items=stage_items, session_name="sv-r2-s6-2")
+        assert t2.new_calls == []

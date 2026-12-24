@@ -413,6 +413,12 @@ def execute_job_spec(
             if isinstance(runner_busy_cls, type) and issubclass(runner_busy_cls, BaseException)
             else ()
         )
+        unconfirmed_vm_cls = getattr(runner_mod, "UnconfirmedVmError", None)
+        unconfirmed_exc_types: tuple[type[BaseException], ...] = (
+            (unconfirmed_vm_cls,)
+            if isinstance(unconfirmed_vm_cls, type) and issubclass(unconfirmed_vm_cls, BaseException)
+            else ()
+        )
 
         extra_cfg = dict(spec.get("extra_runner_config") or {})
         extra_redact = list(extra_cfg.get("extra_secrets_to_redact") or ())
@@ -527,6 +533,26 @@ def execute_job_spec(
                     stage_items=stage_items,
                     session_name=session_id,
                 )
+        except unconfirmed_exc_types as exc:
+            # Card #924 CR r2 F4: NEVER mark terminal `failed` on UnconfirmedVmError — write
+            # `interrupted` so the confirmation card stays open and Wei can `resume` after clearing!
+            safe_msg = redact_sensitive_text(
+                str(exc),
+                extra_secrets=extra_secret_values,
+                bucket_names=bucket_names,
+            )
+            logger.warning(
+                "Detached C3 worker paused on UnconfirmedVmError (mode=%s): %s",
+                mode,
+                safe_msg,
+            )
+            _write_terminal(
+                status="interrupted",
+                c3_status="unconfirmed_vm",
+                detail=f"{type(exc).__name__}:{safe_msg}" if safe_msg else type(exc).__name__,
+                cu_used=None,
+            )
+            return 1
         except busy_exc_types as exc:
             # F1 (CR r4): Explicit RunnerBusyError handling before generic Exception.
             # NEVER mark terminal failed in either reconnect or run mode.

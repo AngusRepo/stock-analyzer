@@ -256,11 +256,14 @@ DEFAULT_TERMINAL_DOWNLOAD_RETRY_DELAY_S = 30.0
 DEFAULT_KEEPALIVE_TIMEOUT_S = 30
 KEEPALIVE_SCRIPT_FILENAME = "keepalive.py"
 
-# Card #924 CR r1 (F2/F3): unified verified stop retries & uncertain-create settle window.
-DEFAULT_STOP_MAX_ATTEMPTS = 3
-DEFAULT_STOP_RETRY_BACKOFF_S: tuple[float, ...] = (1.0, 2.0, 4.0)
+# Card #924 CR r1/r2 (F1/F2/F3/S2): unified verified stop retries (~62s), uncertain-create settle window,
+# and session-missing liveness recheck defaults.
+DEFAULT_STOP_MAX_ATTEMPTS = 5
+DEFAULT_STOP_RETRY_BACKOFF_S: tuple[float, ...] = (2.0, 5.0, 10.0, 20.0, 25.0)
 DEFAULT_CREATE_UNCERTAIN_SETTLE_POLLS = 6
 DEFAULT_CREATE_UNCERTAIN_SETTLE_INTERVAL_S = 10.0
+DEFAULT_LIVENESS_RECHECK_POLLS = 3
+DEFAULT_LIVENESS_RECHECK_INTERVAL_S = 5.0
 
 # Detached C1 pinned venv setup defaults (`board#818`): prevent Jupyter WebSocket
 # transient disconnect / colab-cli 1200s hang during silent `uv` installs.
@@ -356,6 +359,18 @@ class VerifiedStopResult:
     stop_errors: dict[str, str]
     failure_reason: str | None
     attempts: int
+
+
+@dataclass(frozen=True)
+class _LivenessCheckResult:
+    """Result of `_verify_session_missing_or_alive` across reconnect & mid-poll liveness checks (CR r2 F1)."""
+
+    status: str  # "alive" | "own_endpoint_alive" | "confirmed_gone" | "unverified"
+    live_entries: tuple[ColabSessionEntry, ...]
+    partition: SessionOwnershipPartition | None
+    usage: ColabUsageSnapshot | None
+    failure_reason: str | None = None
+    attempts: int = 1
 
 
 class StagingVerificationError(RunnerError):
@@ -585,6 +600,8 @@ class RunnerConfig:
     stop_retry_backoff_s: tuple[float, ...] = DEFAULT_STOP_RETRY_BACKOFF_S
     create_uncertain_settle_polls: int = DEFAULT_CREATE_UNCERTAIN_SETTLE_POLLS
     create_uncertain_settle_interval_s: float = float(DEFAULT_CREATE_UNCERTAIN_SETTLE_INTERVAL_S)
+    liveness_recheck_polls: int = DEFAULT_LIVENESS_RECHECK_POLLS
+    liveness_recheck_interval_s: float = float(DEFAULT_LIVENESS_RECHECK_INTERVAL_S)
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -2693,7 +2710,8 @@ class R33ColabRunner:
         msg = _redact_secrets(
             f"unconfirmed_unnamed_vm(未確認):path={path}:endpoints={ep_list}"
             f":reason={clean_reason}; unnamed [?] VM(s) left untouched — stopped background retries "
-            "for human verification (check `colab sessions` and clear `unconfirmed_vm` in session_state.json)",
+            "for human verification (check `colab sessions` and clear `unconfirmed_vm` in session_state.json; "
+            "確定不是自己的，請連 `pending_session` 一起清成 `null`)",
             extra_secrets=self._extra_secrets,
         )
         with shield_termination_signals():
@@ -2827,7 +2845,8 @@ class R33ColabRunner:
         msg = _redact_secrets(
             f"unconfirmed_vm_blocks_retry(未確認):path={path}:blocking_run_key={blocking_run_key}"
             f":prior_path={prior_path}:endpoints={ep_list}:reason={prior_reason}; "
-            "refusing to start/retry VM until human confirms (`colab sessions` and clear `unconfirmed_vm`)",
+            "refusing to start/retry VM until human confirms (`colab sessions` and clear `unconfirmed_vm`; "
+            "確定不是自己的，請連 `pending_session` 一起清成 `null`)",
             extra_secrets=self._extra_secrets,
         )
         append_ledger_event(
@@ -3276,6 +3295,173 @@ class R33ColabRunner:
             attempts=polls + 1,
         )
 
+    def _verify_session_missing_or_alive(
+        self,
+        session_name: str,
+        *,
+        own_endpoints: Collection[str] = (),
+        pre_create_snapshot: Collection[str] = (),
+        initial_entries: Sequence[ColabSessionEntry] | None = None,
+    ) -> _LivenessCheckResult:
+        """CR r2 F1: Re-check `colab sessions` + `colab usage` before declaring `session_lost`.
+
+        - Retries transient `list_session_entries()` failures and empty-list glitches up to
+          `config.liveness_recheck_polls` times.
+        - If `session_name` reappears -> returns `status="alive"` (caller keeps polling, NEVER stops VM).
+        - If our own recorded endpoint is still alive as `[?]` -> returns `status="own_endpoint_alive"`.
+        - ONLY returns `status="confirmed_gone"` when `list_session_entries()` is readable,
+          `own_targets` is empty, `unconfirmed_unnamed` is empty, AND `colab usage` confirms
+          `active_assignments <= len(foreign_sessions)`.
+        - Otherwise returns `status="unverified"` so caller keeps `active_session` and marks `unconfirmed`.
+        """
+        max_polls = max(1, int(self.config.liveness_recheck_polls))
+        interval_s = max(0.0, float(self.config.liveness_recheck_interval_s))
+        own_name = str(session_name or "").strip()
+        own_eps = tuple(dict.fromkeys(str(ep).strip() for ep in own_endpoints if ep and str(ep).strip()))
+
+        last_entries: tuple[ColabSessionEntry, ...] = ()
+        last_part: SessionOwnershipPartition | None = None
+        last_usage: ColabUsageSnapshot | None = None
+        last_reason: str | None = None
+
+        for poll_idx in range(max_polls):
+            if poll_idx > 0 and interval_s > 0.0:
+                self.sleep_fn(interval_s)
+
+            if poll_idx == 0 and initial_entries is not None:
+                entries = list(initial_entries)
+                sessions_ok = True
+            else:
+                sessions_ok = False
+                entries = []
+                try:
+                    entries = self.transport.list_session_entries()
+                    sessions_ok = True
+                except Exception as s_exc:
+                    last_reason = _redact_secrets(
+                        f"liveness_list_sessions_failed:{type(s_exc).__name__}:{s_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    self._log(f"liveness_recheck_sessions_failed:poll={poll_idx + 1}:{last_reason}")
+
+            if not sessions_ok:
+                continue
+
+            last_entries = tuple(entries)
+            if any((not e.is_unnamed_orphan) and e.identifier == own_name for e in entries):
+                return _LivenessCheckResult(
+                    status="alive",
+                    live_entries=last_entries,
+                    partition=None,
+                    usage=last_usage,
+                    failure_reason=None,
+                    attempts=poll_idx + 1,
+                )
+
+            part = self._partition_session_ownership(
+                own_name,
+                entries,
+                own_endpoints=own_eps,
+                pre_create_snapshot=pre_create_snapshot,
+                own_vm_identified=bool(own_eps),
+            )
+            last_part = part
+            if part.own_targets:
+                return _LivenessCheckResult(
+                    status="own_endpoint_alive",
+                    live_entries=last_entries,
+                    partition=part,
+                    usage=last_usage,
+                    failure_reason=f"own_endpoint_still_alive:{list(part.own_targets)}",
+                    attempts=poll_idx + 1,
+                )
+
+            usage_ok = False
+            aa_val: int | None = None
+            try:
+                usage_snap = self.transport.query_usage()
+                last_usage = usage_snap
+                aa_val = usage_snap.active_assignments
+                usage_ok = aa_val is not None
+                if not usage_ok:
+                    last_reason = "liveness_usage_active_assignments_missing"
+            except Exception as u_exc:
+                last_reason = _redact_secrets(
+                    f"liveness_query_usage_failed:{type(u_exc).__name__}:{u_exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+                self._log(f"liveness_recheck_usage_failed:poll={poll_idx + 1}:{last_reason}")
+
+            accounted_other = len(part.foreign_sessions) + len(part.unconfirmed_unnamed)
+            if usage_ok and aa_val is not None and int(aa_val) <= accounted_other and not part.unconfirmed_unnamed:
+                return _LivenessCheckResult(
+                    status="confirmed_gone",
+                    live_entries=last_entries,
+                    partition=part,
+                    usage=last_usage,
+                    failure_reason=None,
+                    attempts=poll_idx + 1,
+                )
+
+            if part.unconfirmed_unnamed:
+                last_reason = f"liveness_unconfirmed_unnamed={list(part.unconfirmed_unnamed)}"
+            elif usage_ok and aa_val is not None and int(aa_val) > accounted_other:
+                last_reason = (
+                    f"liveness_active_assignments_mismatch:active={aa_val}:accounted={accounted_other}"
+                )
+
+        return _LivenessCheckResult(
+            status="unverified",
+            live_entries=last_entries,
+            partition=last_part,
+            usage=last_usage,
+            failure_reason=last_reason or "liveness_unverified_after_recheck",
+            attempts=max_polls,
+        )
+
+    @staticmethod
+    def _is_definitive_create_rejection(exc: BaseException) -> bool:
+        """CR r2 S4: Return True ONLY when `create_session` failed with a clear HTTP 4xx / backend refusal.
+
+        Any timeout, dropped connection, EOF, broken pipe, HTTP 5xx, or ambiguous transport error
+        returns False so the runner runs the 60s `_settle_uncertain_create_session` check instead
+        of prematurely assuming no VM was provisioned server-side.
+        """
+        if isinstance(exc, SessionCreationTimeoutError):
+            return False
+        text = str(exc or "").lower()
+        uncertain_tokens = (
+            "timed out",
+            "timeout",
+            "connection reset",
+            "connection aborted",
+            "broken pipe",
+            "remote end closed",
+            "disconnected",
+            "eof",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "service unavailable",
+            "bad gateway",
+        )
+        if any(tok in text for tok in uncertain_tokens):
+            return False
+        if re.search(r"\bhttp\s*4\d\d\b", text):
+            return True
+        definitive_tokens = (
+            "bad request",
+            "unauthorized",
+            "forbidden",
+            "rejected",
+            "entitlement",
+            "precondition failed",
+            "invalid_session_name",
+            "disallowed_gpu_type",
+        )
+        return any(tok in text for tok in definitive_tokens)
+
     @staticmethod
     def _usage_from_state_dict(raw: Any) -> ColabUsageSnapshot | None:
         if not isinstance(raw, Mapping):
@@ -3471,6 +3657,9 @@ class R33ColabRunner:
                 )
                 if stop_res.verified:
                     state["active_session"] = None
+                    if not stop_res.unconfirmed_unnamed and not state.get("pending_session"):
+                        state["unconfirmed_vm"] = None
+                        state["vm_verification_status"] = "confirmed"
                 self._save_state(state)
 
             stopped_stale = bool(stop_res.own_targets_stopped)
@@ -3541,6 +3730,9 @@ class R33ColabRunner:
                 )
                 if stop_res.verified:
                     state["pending_session"] = None
+                    if not stop_res.unconfirmed_unnamed and not state.get("active_session"):
+                        state["unconfirmed_vm"] = None
+                        state["vm_verification_status"] = "confirmed"
                 self._save_state(state)
 
             if stop_res.own_targets_stopped or chk.session_effective_cu > 0.0:
@@ -3806,13 +3998,44 @@ class R33ColabRunner:
                     )
                     raise
 
-                # Card #924 Path 2 (Pre-retry check before attempt >= 2):
-                # Re-verify live sessions before retrying `colab new` under the unified ownership rule.
+                # Card #924 Path 2 (Pre-retry check before attempt >= 2) + CR r2 F2/F3:
+                # - Unified `_stop_and_verify_own_gone` on unreadable sessions / own VM / unconfirmed `[?]`.
+                # - Never clear `pending_session` if verification fails or unconfirmed `[?]` exists!
+                # - F3 (Wei 12/24 L4+CPU parallel): newly opened NAMED foreign VMs (e.g. `mining-cpu`)
+                #   are alerted and folded into `pre_create_snapshot` / `baseline_active_assignments` /
+                #   `foreign_sessions_present` without blocking L4 retry!
                 if attempt > 1:
                     try:
                         retry_live_entries = self.transport.list_session_entries()
                     except Exception as rb_exc:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                        vstop_rb = self._stop_and_verify_own_gone(
+                            session_name,
+                            own_endpoints=(),
+                            pre_create_snapshot=pre_create_snapshot,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
+                        )
+                        if not vstop_rb.verified or vstop_rb.unconfirmed_unnamed:
+                            unconf_eps = list(
+                                dict.fromkeys([*vstop_rb.unconfirmed_unnamed, *vstop_rb.own_still_alive])
+                            )
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=unconf_eps,
+                                path="pre_retry",
+                                reason=(
+                                    f"d9_l4_pre_retry_sessions_failed:{type(rb_exc).__name__}:{rb_exc}"
+                                    f":{vstop_rb.failure_reason or 'unverified'}"
+                                ),
+                                own_targets_stopped=vstop_rb.own_targets_stopped,
+                                foreign_sessions_untouched=vstop_rb.foreign_sessions,
+                                authorized_at=auth_grant.authorized_at,
+                                cause=rb_exc,
+                            )
                         state["pending_session"] = None
                         self._save_state(state)
                         msg = f"d9_l4_pre_retry_sessions_failed:{type(rb_exc).__name__}:{rb_exc}"
@@ -3832,37 +4055,74 @@ class R33ColabRunner:
                         own_endpoints=(),
                         pre_create_snapshot=pre_create_snapshot,
                     )
-                    unexpected_retry_foreign = [
-                        s for s in retry_part.foreign_sessions if s not in pre_create_snapshot
+                    new_named_foreign = [
+                        e.identifier
+                        for e in retry_live_entries
+                        if (not e.is_unnamed_orphan)
+                        and e.identifier != session_name
+                        and e.identifier not in pre_create_snapshot
                     ]
-                    if retry_part.unconfirmed_unnamed:
-                        self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        own_stopped, foreign_untouched, _ = self._cleanup_orphan_after_create_error(
-                            session_name,
-                            pre_create_snapshot=pre_create_snapshot,
-                            live_entries=retry_live_entries,
+                    if new_named_foreign:
+                        # F3: Named foreign VM (e.g. `mining-cpu`) appeared during wait -> alert & absorb!
+                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_named_foreign))
+                        foreign_sessions_present = True
+                        baseline_active_assignments = max(
+                            baseline_active_assignments + len(new_named_foreign),
+                            len(pre_create_snapshot),
                         )
-                        state["pending_session"] = None
-                        self._record_unconfirmed_vm_and_raise(
-                            state=state,
+                        self._emit_alert(
+                            code="foreign_session_detected_not_stopped",
+                            message=f"pre_retry_named_foreign_sessions_absorbed:{new_named_foreign}",
                             session_name=session_name,
-                            endpoints=retry_part.unconfirmed_unnamed,
-                            path="pre_retry",
-                            reason=f"d9_l4_pre_retry_unconfirmed_unnamed_vm:attempt={attempt}",
-                            own_targets_stopped=own_stopped,
-                            foreign_sessions_untouched=foreign_untouched,
-                            authorized_at=auth_grant.authorized_at,
+                            details={
+                                "attempt": attempt,
+                                "new_named_foreign": new_named_foreign,
+                                "pre_create_snapshot": sorted(pre_create_snapshot),
+                                "baseline_active_assignments": baseline_active_assignments,
+                            },
                         )
-                    if retry_part.own_targets or unexpected_retry_foreign:
+                        self._log(
+                            f"pre_retry_named_foreign_absorbed:attempt={attempt}"
+                            f":new_foreign={new_named_foreign}:baseline_assignments={baseline_active_assignments}"
+                        )
+
+                    if retry_part.unconfirmed_unnamed or retry_part.own_targets:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        own_stopped, foreign_untouched, _ = self._cleanup_orphan_after_create_error(
+                        vstop_pr = self._stop_and_verify_own_gone(
                             session_name,
+                            own_endpoints=(),
                             pre_create_snapshot=pre_create_snapshot,
-                            live_entries=retry_live_entries,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
                         )
+                        if (not vstop_pr.verified) or vstop_pr.unconfirmed_unnamed or retry_part.unconfirmed_unnamed:
+                            unconf_eps = list(
+                                dict.fromkeys(
+                                    [
+                                        *retry_part.unconfirmed_unnamed,
+                                        *vstop_pr.unconfirmed_unnamed,
+                                        *vstop_pr.own_still_alive,
+                                    ]
+                                )
+                            )
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=unconf_eps,
+                                path="pre_retry",
+                                reason=(
+                                    f"d9_l4_pre_retry_unconfirmed_or_stop_failed:attempt={attempt}"
+                                    f":{vstop_pr.failure_reason or 'unconfirmed_unnamed_vm'}"
+                                ),
+                                own_targets_stopped=vstop_pr.own_targets_stopped,
+                                foreign_sessions_untouched=vstop_pr.foreign_sessions,
+                                authorized_at=auth_grant.authorized_at,
+                            )
                         state["pending_session"] = None
                         self._save_state(state)
-                        unexpected_all = list(retry_part.own_targets) + unexpected_retry_foreign
+                        unexpected_all = list(retry_part.own_targets)
                         msg = f"d9_l4_retry_blocked_session_present:active={unexpected_all}"
                         self._emit_alert(
                             code="d9_l4_retry_blocked_session_present",
@@ -3873,8 +4133,8 @@ class R33ColabRunner:
                                 "unexpected_sessions": unexpected_all,
                                 "active_sessions": [e.identifier for e in retry_live_entries],
                                 "pre_create_snapshot": sorted(pre_create_snapshot),
-                                "own_targets_stopped": own_stopped,
-                                "foreign_sessions_untouched": foreign_untouched,
+                                "own_targets_stopped": list(vstop_pr.own_targets_stopped),
+                                "foreign_sessions_untouched": list(vstop_pr.foreign_sessions),
                             },
                         )
                         raise D9RetryReadbackViolationError(
@@ -4109,16 +4369,47 @@ class R33ColabRunner:
                         ) from intr_exc
 
                 except L4UnavailableError as exc:
-                    # Mandatory Wei D9×D5 readback guard + Card #924 strict VM ownership:
-                    # - Own session present -> stop ONLY own session, consume grant, raise.
-                    # - Unconfirmed unnamed `[?]` (L4, T4, or any GPU) -> NEVER stop! Record
-                    #   `unconfirmed` in state & ledger with endpoint list, alert, halt retries, raise!
-                    # - Unexpected named foreign session -> NEVER stop! Alert, consume grant, raise.
+                    # Mandatory Wei D9×D5 readback guard + Card #924 CR r2 F2/F3 strict VM ownership:
+                    # - Unreadable `sessions`/`usage`, stop failure, or `active_assignments` mismatch:
+                    #   KEEP `pending_session` and record `unconfirmed` so next startup opens 0 VMs!
+                    # - Own session present -> `_stop_and_verify_own_gone(..., require_usage_verification=True)`.
+                    # - Unconfirmed unnamed `[?]` (L4, T4, or any GPU) -> NEVER stop! KEEP `pending_session`,
+                    #   record `unconfirmed` in state & ledger with endpoint list, alert, halt retries, raise!
+                    # - F3 (Wei 12/24 L4+CPU parallel): new NAMED foreign VM (e.g. `mining-cpu`) -> NEVER stop,
+                    #   alert, fold into `pre_create_snapshot` / `baseline_active_assignments` / `foreign_sessions_present`,
+                    #   and continue waiting/retrying L4!
                     try:
                         live_entries = self.transport.list_session_entries()
                         live_sessions = [e.identifier for e in live_entries]
                     except Exception as rb_exc:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+                        vstop_rb = self._stop_and_verify_own_gone(
+                            session_name,
+                            own_endpoints=(),
+                            pre_create_snapshot=pre_create_snapshot,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
+                        )
+                        if not vstop_rb.verified or vstop_rb.unconfirmed_unnamed:
+                            unconf_eps = list(
+                                dict.fromkeys([*vstop_rb.unconfirmed_unnamed, *vstop_rb.own_still_alive])
+                            )
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=unconf_eps,
+                                path="pre_retry",
+                                reason=(
+                                    f"d9_l4_retry_readback_sessions_failed:{type(rb_exc).__name__}:{rb_exc}"
+                                    f":{vstop_rb.failure_reason or 'unverified'}"
+                                ),
+                                own_targets_stopped=vstop_rb.own_targets_stopped,
+                                foreign_sessions_untouched=vstop_rb.foreign_sessions,
+                                authorized_at=auth_grant.authorized_at,
+                                cause=rb_exc,
+                            )
                         state["pending_session"] = None
                         self._save_state(state)
                         msg = f"d9_l4_retry_readback_sessions_failed:{type(rb_exc).__name__}:{rb_exc}"
@@ -4136,50 +4427,115 @@ class R33ColabRunner:
                         own_endpoints=(),
                         pre_create_snapshot=pre_create_snapshot,
                     )
+                    new_named_foreign = [
+                        e.identifier
+                        for e in live_entries
+                        if (not e.is_unnamed_orphan)
+                        and e.identifier != session_name
+                        and e.identifier not in pre_create_snapshot
+                    ]
+                    if new_named_foreign:
+                        # F3: Named foreign VM (e.g. `mining-cpu`) appeared during 503 attempt -> alert & absorb!
+                        pre_create_snapshot = frozenset(set(pre_create_snapshot) | set(new_named_foreign))
+                        foreign_sessions_present = True
+                        baseline_active_assignments = max(
+                            baseline_active_assignments + len(new_named_foreign),
+                            len(pre_create_snapshot),
+                        )
+                        if isinstance(state.get("pending_session"), dict):
+                            state["pending_session"]["pre_sessions_snapshot"] = sorted(pre_create_snapshot)
+                            state["pending_session"]["foreign_sessions_present"] = True
+                            self._save_state(state)
+                        self._emit_alert(
+                            code="foreign_session_detected_not_stopped",
+                            message=f"d9_l4_retry_named_foreign_sessions_absorbed:{new_named_foreign}",
+                            session_name=session_name,
+                            details={
+                                "attempt": attempt,
+                                "new_named_foreign": new_named_foreign,
+                                "pre_create_snapshot": sorted(pre_create_snapshot),
+                                "baseline_active_assignments": baseline_active_assignments,
+                            },
+                        )
+
                     if rb_part.unconfirmed_unnamed:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        own_stopped, foreign_untouched, unconfirmed_eps = self._cleanup_orphan_after_create_error(
+                        vstop_unc = self._stop_and_verify_own_gone(
                             session_name,
+                            own_endpoints=(),
                             pre_create_snapshot=pre_create_snapshot,
-                            live_entries=live_entries,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=False,
                         )
-                        state["pending_session"] = None
+                        unconf_eps = list(
+                            dict.fromkeys(
+                                [
+                                    *rb_part.unconfirmed_unnamed,
+                                    *vstop_unc.unconfirmed_unnamed,
+                                    *vstop_unc.own_still_alive,
+                                ]
+                            )
+                        )
+                        # F2: KEEP `pending_session` intact when unconfirmed!
                         self._record_unconfirmed_vm_and_raise(
                             state=state,
                             session_name=session_name,
-                            endpoints=unconfirmed_eps or rb_part.unconfirmed_unnamed,
+                            endpoints=unconf_eps,
                             path="pre_retry",
                             reason=f"d9_l4_retry_unconfirmed_unnamed_vm:attempt={attempt}:{exc}",
-                            own_targets_stopped=own_stopped,
-                            foreign_sessions_untouched=foreign_untouched,
+                            own_targets_stopped=vstop_unc.own_targets_stopped,
+                            foreign_sessions_untouched=vstop_unc.foreign_sessions,
                             authorized_at=auth_grant.authorized_at,
                             cause=exc,
                         )
 
-                    unexpected_live_sessions = [
-                        s for s in live_sessions if s not in pre_create_snapshot
-                    ]
-                    if unexpected_live_sessions or rb_part.own_targets:
+                    if rb_part.own_targets:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        own_stopped, foreign_untouched, _ = self._cleanup_orphan_after_create_error(
+                        vstop_own = self._stop_and_verify_own_gone(
                             session_name,
+                            own_endpoints=(),
                             pre_create_snapshot=pre_create_snapshot,
-                            live_entries=live_entries,
+                            own_vm_identified=False,
+                            ignore_not_found=True,
+                            issue_initial_name_stop=False,
+                            require_usage_verification=True,
                         )
+                        if not vstop_own.verified or vstop_own.unconfirmed_unnamed:
+                            # F2: Own VM found after 503 and `colab stop` / verify FAILED -> KEEP `pending_session`
+                            # and mark `unconfirmed` so next startup opens 0 VMs!
+                            unconf_eps = list(
+                                dict.fromkeys([*vstop_own.unconfirmed_unnamed, *vstop_own.own_still_alive])
+                            )
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=unconf_eps,
+                                path="pre_retry",
+                                reason=(
+                                    f"d9_l4_retry_own_vm_stop_unverified:attempt={attempt}"
+                                    f":{vstop_own.failure_reason or 'stop_failed'}"
+                                ),
+                                own_targets_stopped=vstop_own.own_targets_stopped,
+                                foreign_sessions_untouched=vstop_own.foreign_sessions,
+                                authorized_at=auth_grant.authorized_at,
+                                cause=exc,
+                            )
                         state["pending_session"] = None
                         self._save_state(state)
-                        msg = f"d9_l4_retry_blocked_session_present:active={unexpected_live_sessions}"
+                        msg = f"d9_l4_retry_blocked_session_present:active={list(rb_part.own_targets)}"
                         self._emit_alert(
                             code="d9_l4_retry_blocked_session_present",
                             message=msg,
                             session_name=session_name,
                             details={
                                 "attempt": attempt,
-                                "unexpected_sessions": unexpected_live_sessions,
+                                "unexpected_sessions": list(rb_part.own_targets),
                                 "active_sessions": live_sessions,
                                 "pre_create_snapshot": sorted(pre_create_snapshot),
-                                "own_targets_stopped": own_stopped,
-                                "foreign_sessions_untouched": foreign_untouched,
+                                "own_targets_stopped": list(vstop_own.own_targets_stopped),
+                                "foreign_sessions_untouched": list(vstop_own.foreign_sessions),
                             },
                         )
                         raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
@@ -4188,16 +4544,17 @@ class R33ColabRunner:
                         usage_after = self.transport.query_usage()
                     except Exception as rb_exc:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        state["pending_session"] = None
-                        self._save_state(state)
-                        msg = f"d9_l4_retry_readback_usage_failed:{type(rb_exc).__name__}:{rb_exc}"
-                        self._emit_alert(
-                            code="d9_l4_retry_readback_failed",
-                            message=msg,
+                        # F2: Cannot read `colab usage` after 503 -> KEEP `pending_session` & mark `unconfirmed`!
+                        self._record_unconfirmed_vm_and_raise(
+                            state=state,
                             session_name=session_name,
-                            details={"attempt": attempt},
+                            endpoints=(),
+                            path="pre_retry",
+                            reason=f"d9_l4_retry_readback_usage_failed:{type(rb_exc).__name__}:{rb_exc}",
+                            foreign_sessions_untouched=rb_part.foreign_sessions,
+                            authorized_at=auth_grant.authorized_at,
+                            cause=rb_exc,
                         )
-                        raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from rb_exc
 
                     delta = usage_after.delta_from(usage_baseline) if usage_baseline is not None else None
                     assignments_increased = (
@@ -4234,14 +4591,44 @@ class R33ColabRunner:
                         )
                     if cu_charged:
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        state["pending_session"] = None
-                        self._save_state(state)
                         msg = (
                             f"d9_l4_retry_blocked_cu_charged:delta={delta}"
                             f":active_assignments={usage_after.active_assignments}"
                             f":baseline_assignments={baseline_active_assignments}"
                             f":baseline_known={usage_baseline is not None}"
                         )
+                        # F2: Sessions empty/unchanged while `active_assignments` jumped or CU charged ->
+                        # KEEP `pending_session` and persist `unconfirmed_vm` so next startup opens 0 VMs!
+                        clean_msg = _redact_secrets(msg, extra_secrets=self._extra_secrets)
+                        with shield_termination_signals():
+                            state["vm_verification_status"] = "unconfirmed"
+                            state["unconfirmed_vm"] = {
+                                "status": "unconfirmed",
+                                "label_zh": "未確認",
+                                "endpoints": [],
+                                "path": "pre_retry",
+                                "reason": clean_msg,
+                                "session_name": session_name,
+                                "detected_at": self.now_fn().astimezone(timezone.utc).isoformat(),
+                                "action_required": (
+                                    "inspect_colab_sessions_confirm_vm_ownership_then_clear_unconfirmed_vm"
+                                    "_and_pending_session"
+                                ),
+                            }
+                            self._save_state(state)
+                            append_ledger_event(
+                                self.config.run_dir,
+                                "unconfirmed_unnamed_vm",
+                                {
+                                    "verification_status": "unconfirmed",
+                                    "label_zh": "未確認",
+                                    "unconfirmed_endpoints": [],
+                                    "path": "pre_retry",
+                                    "reason": clean_msg,
+                                    "session_name": session_name,
+                                },
+                                extra_secrets=self._extra_secrets,
+                            )
                         self._emit_alert(
                             code="d9_l4_retry_blocked_cu_charged",
                             message=msg,
@@ -4253,9 +4640,10 @@ class R33ColabRunner:
                                 "baseline_active_assignments": baseline_active_assignments,
                                 "foreign_sessions_present": foreign_sessions_present,
                                 "foreign_burn_allowance_cu": foreign_burn_allowance_cu,
+                                "verification_status": "unconfirmed",
                             },
                         )
-                        raise D9RetryReadbackViolationError(_redact_secrets(msg, extra_secrets=self._extra_secrets)) from exc
+                        raise D9RetryReadbackViolationError(clean_msg) from exc
 
                     # Verified 0 unexpected active sessions and no unexpected CU charged -> grant NOT consumed; eligible for D9 wait retry.
                     self._log(
@@ -4338,16 +4726,14 @@ class R33ColabRunner:
                     continue
 
                 except Exception as exc:
-                    # Non-capacity failure (e.g. SessionCreationTimeoutError, HTTP 400, network failure):
-                    # Consume grant (D5: zero auto-retry) + apply unified F2/F3 verification!
+                    # Non-capacity failure (e.g. SessionCreationTimeoutError, connection reset, HTTP 400):
+                    # Consume grant (D5: zero auto-retry) + apply unified F2/F3/S4 verification!
                     with shield_termination_signals():
                         self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-                        is_uncertain_timeout = isinstance(exc, SessionCreationTimeoutError) or (
-                            "timed out" in str(exc).lower() or "timeout" in str(exc).lower()
-                        )
-                        if is_uncertain_timeout:
-                            # F2: Timeout has NO definitive backend outcome -> run settle-poll window
-                            # checking BOTH `colab sessions` AND `colab usage` (`Active assignments`).
+                        is_uncertain_outcome = not self._is_definitive_create_rejection(exc)
+                        if is_uncertain_outcome:
+                            # F2 + S4: Timeout OR dropped connection / ambiguous error without clear HTTP 4xx ->
+                            # run 60s settle-poll window checking BOTH `colab sessions` AND `colab usage`.
                             # Only clear `pending_session` if our own VM was positively identified & stopped;
                             # otherwise KEEP `pending_session`, write `unconfirmed`, and raise `UnconfirmedVmError`!
                             confirmed_own_stopped, settle_res = self._settle_uncertain_create_session(
@@ -5067,24 +5453,25 @@ class R33ColabRunner:
         own_endpoints: Collection[str] = (),
         pre_create_snapshot: Collection[str] = (),
         unconfirmed_out: list[str] | None = None,
+        require_usage_verification: bool = False,
     ) -> tuple[bool, bool, ColabUsageSnapshot | None]:
-        """Mandatory signal-shielded `finally:` teardown honoring Card #924 F3/F4 strict VM ownership (Path 3).
+        """Mandatory signal-shielded `finally:` teardown honoring Card #924 F3/F4/F1/S5 strict VM ownership (Path 3).
 
         - Uses unified `_stop_and_verify_own_gone(...)` with `config.stop_max_attempts` retries under
           `shield_termination_signals()`.
         - Stops ONLY unmistakably own VM(s): exact `session_name`, or `endpoint` recorded in
           `own_endpoints` for this boot.
         - Fails closed (`SessionCleanupError`) if `colab stop` fails after retries, `colab sessions`
-          is unreadable/times out, or any own VM remains alive (caller MUST keep `active_session`!).
+          is unreadable/times out, any own VM remains alive, or (when `require_usage_verification=True`,
+          such as `session_lost` teardown) `colab usage` is unreadable / reports unaccounted
+          `Active assignments` (caller MUST keep `active_session`!).
         - F4: When `own_endpoints` was recorded at boot (`own_vm_identified=True`) and our own VM is
           confirmed stopped, any OTHER `[?]` VM (e.g. Wei opened Colab in a browser mid-run) is
           classified as `foreign_sessions`: left untouched, alerted (`foreign_session_alive_at_teardown`),
           `sessions_verified_empty=False`, and NEVER fails a completed run!
-        - When `own_endpoints` was NOT recorded (`own_vm_identified=False`), new unnamed `[?]` VMs
-          not in `pre_create_snapshot` enter `unconfirmed_out` (never stopped; caller records
-          `unconfirmed` and raises `UnconfirmedVmError`).
-        - S4: When `colab stop` succeeded and `colab sessions` is empty, `active_assignments > 0`
-          emits `teardown_active_assignments_nonzero` and sets `sessions_verified_empty=False`.
+        - S5: Independently checks `active_assignments > len(foreign_sessions) + len(unconfirmed_unnamed)`
+          so even when a foreign CPU VM is visible alongside an unaccounted extra assignment,
+          `teardown_active_assignments_nonzero` is still emitted!
         """
         vstop = self._stop_and_verify_own_gone(
             session_name,
@@ -5093,7 +5480,7 @@ class R33ColabRunner:
             own_vm_identified=bool(own_endpoints),
             ignore_not_found=ignore_not_found,
             issue_initial_name_stop=True,
-            require_usage_verification=False,
+            require_usage_verification=require_usage_verification,
         )
         if not vstop.verified:
             raise SessionCleanupError(
@@ -5101,6 +5488,8 @@ class R33ColabRunner:
                     f"colab_session_cleanup_unverified:{session_name}"
                     f":own_remaining={list(vstop.own_still_alive)}"
                     f":sessions_ok={vstop.sessions_ok}"
+                    f":usage_ok={vstop.usage_ok}"
+                    f":active_assignments={vstop.active_assignments}"
                     f":stop_errors={vstop.stop_errors}"
                     f":reason={vstop.failure_reason}",
                     extra_secrets=self._extra_secrets,
@@ -5142,22 +5531,36 @@ class R33ColabRunner:
                 details={"own_session": session_name, "other_sessions": other_sessions},
             )
             self._log(f"session_stopped_with_other_sessions_alive:{session_name}:others={other_sessions}")
-        elif post_usage is not None and post_usage.active_assignments is not None and post_usage.active_assignments > 0:
+
+        accounted_visible = len(vstop.foreign_sessions) + len(vstop.unconfirmed_unnamed)
+        if (
+            post_usage is not None
+            and post_usage.active_assignments is not None
+            and int(post_usage.active_assignments) > accounted_visible
+        ):
+            # S5: Always emit `teardown_active_assignments_nonzero` when `active_assignments`
+            # exceeds visible accounted sessions (even when a foreign CPU VM is also present!).
             sessions_verified_empty = False
             self._emit_alert(
                 code="teardown_active_assignments_nonzero",
                 message=(
                     f"colab_sessions_empty_but_active_assignments_nonzero:{session_name}"
                     f":active_assignments={post_usage.active_assignments}"
+                    f":accounted_visible={accounted_visible}"
                 ),
                 session_name=session_name,
-                details={"active_assignments": post_usage.active_assignments},
+                details={
+                    "active_assignments": post_usage.active_assignments,
+                    "accounted_visible": accounted_visible,
+                    "foreign_sessions": list(vstop.foreign_sessions),
+                },
             )
             self._log(
                 f"session_stopped_but_active_assignments_nonzero:{session_name}"
                 f":active_assignments={post_usage.active_assignments}"
+                f":accounted_visible={accounted_visible}"
             )
-        else:
+        elif sessions_verified_empty:
             self._log(f"session_stopped_and_verified_empty:{session_name}")
         return True, sessions_verified_empty, post_usage
 
@@ -5268,57 +5671,80 @@ class R33ColabRunner:
         )
 
         def _check_session_liveness_on_error_streak(*, error_source: str) -> bool:
-            """Return True if VM session vanished and caller must abort poll loop as `session_lost`."""
+            """Return True if VM session vanished and caller must abort poll loop as `session_lost`.
+
+            CR r2 F1: Before declaring `session_lost` on an empty `colab sessions` response,
+            re-checks `colab sessions` + `colab usage` (`_verify_session_missing_or_alive`).
+            If our session name reappears -> keep polling (NEVER stop VM).
+            If still missing -> abort to `finally:` which runs `_stop_and_verify_cleanup`
+            with `require_usage_verification=True` so mismatched `Active assignments` keeps
+            `active_session` and writes `unconfirmed` instead of clearing state!
+            """
             nonlocal final_status, final_detail, last_cu_check, last_alive_mono
-            live_sessions: list[str] | None = None
+            live_entries: list[ColabSessionEntry] | None = None
             try:
-                live_sessions = self.transport.list_sessions()
+                live_entries = self.transport.list_session_entries()
             except Exception as sess_exc:
                 # Mac offline / network down: cannot verify server sessions; wait for recovery.
                 self._log(
                     f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
                 )
-            if live_sessions is None:
+            if live_entries is None:
                 return False
-            if session_name not in live_sessions:
-                # F3: VM vanished mid-run! Abort immediately & cap wall-clock at last_alive_mono.
-                alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
-                last_cu_check = cu_meter.evaluate(
-                    wall_s=alive_wall_s,
-                    current_usage=current_usage,
+            if any((not e.is_unnamed_orphan) and e.identifier == session_name for e in live_entries):
+                # Confirmed VM is still alive on Colab server.
+                last_alive_mono = self.monotonic_fn()
+                return False
+
+            # F1: Re-check `sessions` + `usage` before declaring `session_lost`!
+            liveness = self._verify_session_missing_or_alive(
+                session_name,
+                own_endpoints=session_own_endpoints,
+                pre_create_snapshot=session_pre_snapshot,
+                initial_entries=live_entries,
+            )
+            if liveness.status == "alive":
+                last_alive_mono = self.monotonic_fn()
+                return False
+
+            # VM vanished mid-run (or unverified mismatch to be fail-closed in `finally:`)!
+            alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+            last_cu_check = cu_meter.evaluate(
+                wall_s=alive_wall_s,
+                current_usage=(liveness.usage or current_usage),
+            )
+            final_status = "session_lost"
+            final_detail = (
+                f"vm_session_lost_mid_poll:{session_name}"
+                f":source={error_source}:consecutive_errors={consecutive_status_errors}"
+                f":liveness={liveness.status}"
+            )
+            try:
+                self.heartbeat_writer.write(
+                    cohort_id=self.config.cohort_id,
+                    stage="session_lost",
+                    run_key=self.config.run_key,
+                    session_id=session_name,
+                    authorized_at=authorized_at,
+                    cu_used=last_cu_check.total_effective_cu,
+                    detail=final_detail,
                 )
-                final_status = "session_lost"
-                final_detail = (
-                    f"vm_session_lost_mid_poll:{session_name}"
-                    f":source={error_source}:consecutive_errors={consecutive_status_errors}"
-                )
-                try:
-                    self.heartbeat_writer.write(
-                        cohort_id=self.config.cohort_id,
-                        stage="session_lost",
-                        run_key=self.config.run_key,
-                        session_id=session_name,
-                        authorized_at=authorized_at,
-                        cu_used=last_cu_check.total_effective_cu,
-                        detail=final_detail,
-                    )
-                except Exception as hb_exc:
-                    self._log(f"heartbeat_write_transient_error:{type(hb_exc).__name__}:{hb_exc}")
-                self._emit_alert(
-                    code="session_lost",
-                    message=final_detail,
-                    session_name=session_name,
-                    details={
-                        "error_source": error_source,
-                        "consecutive_errors": consecutive_status_errors,
-                        "alive_wall_s": round(alive_wall_s, 3),
-                        "active_sessions": live_sessions,
-                    },
-                )
-                return True
-            # Confirmed VM is still alive on Colab server.
-            last_alive_mono = self.monotonic_fn()
-            return False
+            except Exception as hb_exc:
+                self._log(f"heartbeat_write_transient_error:{type(hb_exc).__name__}:{hb_exc}")
+            self._emit_alert(
+                code="session_lost",
+                message=final_detail,
+                session_name=session_name,
+                details={
+                    "error_source": error_source,
+                    "consecutive_errors": consecutive_status_errors,
+                    "alive_wall_s": round(alive_wall_s, 3),
+                    "liveness_status": liveness.status,
+                    "liveness_reason": liveness.failure_reason,
+                    "active_sessions": [e.identifier for e in liveness.live_entries],
+                },
+            )
+            return True
 
         try:
             while True:
@@ -5586,6 +6012,7 @@ class R33ColabRunner:
                         own_endpoints=session_own_endpoints,
                         pre_create_snapshot=session_pre_snapshot,
                         unconfirmed_out=teardown_unconfirmed,
+                        require_usage_verification=(final_status == "session_lost"),
                     )
                 except Exception as exc:
                     cleanup_exc = exc
@@ -5616,6 +6043,10 @@ class R33ColabRunner:
                 if cleanup_exc is None:
                     state["active_session"] = None
                     state["pending_session"] = None
+                    if not teardown_unconfirmed:
+                        # CR r2 S1: Verified stop clears any prior `unconfirmed_vm` (e.g. after reconnect recovery).
+                        state["unconfirmed_vm"] = None
+                        state["vm_verification_status"] = "confirmed"
                 else:
                     # F3: Teardown stop/verify FAILED -> KEEP `active_session` intact AND mark
                     # `unconfirmed` so next startup never clears ownership or opens a second VM!
@@ -6231,6 +6662,9 @@ class R33ColabRunner:
                             if cleanup_failed_exc is None:
                                 state["active_session"] = None
                                 state["pending_session"] = None
+                                if not pre_unconfirmed:
+                                    state["unconfirmed_vm"] = None
+                                    state["vm_verification_status"] = "confirmed"
                             else:
                                 state["vm_verification_status"] = "unconfirmed"
                                 state["unconfirmed_vm"] = {
@@ -6376,28 +6810,27 @@ class R33ColabRunner:
         session_name = str(active["session_name"])
         active_own_endpoints = self._extract_own_endpoints(active)
         active_pre_snap = tuple(str(x) for x in (active.get("pre_sessions_snapshot") or []) if str(x))
-        live_entries = self.transport.list_session_entries()
-        live_sessions = [e.identifier for e in live_entries]
-        if session_name not in live_sessions:
-            # F3 + F4 + Card #924: Session name vanished while Mac was down.
-            # If our own recorded endpoint is still alive (e.g. local name lost), stop & verify
-            # via `_stop_and_verify_own_gone` (retrying on failure; NEVER clearing `active_session`
-            # if stop failed or own endpoint remains alive!).
-            rec_part = self._partition_session_ownership(
-                session_name,
-                live_entries,
-                own_endpoints=active_own_endpoints,
-                pre_create_snapshot=active_pre_snap,
-                own_vm_identified=bool(active_own_endpoints),
-            )
+        # CR r2 F1: Re-check `colab sessions` + `colab usage` before declaring `session_lost`!
+        # - Retries transient `list_session_entries()` failures and empty-list glitches.
+        # - If `session_name` reappears -> continue straight to `_poll_loop` (NEVER stop VM!).
+        # - ONLY declares `session_lost` & clears `active_session` when `Active assignments`
+        #   confirms only accounted foreign VMs remain (or own recorded endpoint was stopped & verified).
+        # - Otherwise keeps `active_session`, books conservative CU, marks `unconfirmed`, and raises!
+        liveness = self._verify_session_missing_or_alive(
+            session_name,
+            own_endpoints=active_own_endpoints,
+            pre_create_snapshot=active_pre_snap,
+        )
+        if liveness.status != "alive":
+            rec_part = liveness.partition
             stopped_own_eps: list[str] = []
-            stop_verified = True
-            stop_failure_reason: str | None = None
+            stop_verified = liveness.status == "confirmed_gone"
+            stop_failure_reason: str | None = liveness.failure_reason
             own_still_alive: list[str] = []
-            final_foreign = list(rec_part.foreign_sessions)
-            final_unconfirmed = list(rec_part.unconfirmed_unnamed)
+            final_foreign = list(rec_part.foreign_sessions) if rec_part is not None else []
+            final_unconfirmed = list(rec_part.unconfirmed_unnamed) if rec_part is not None else []
 
-            if rec_part.own_targets:
+            if liveness.status == "own_endpoint_alive":
                 vstop = self._stop_and_verify_own_gone(
                     session_name,
                     own_endpoints=active_own_endpoints,
@@ -6421,9 +6854,12 @@ class R33ColabRunner:
                     stage_cu_cap=persisted_record.stage_cu_cap,
                     reason="reconnect_session_lost",
                 )
-                if stop_verified:
+                if stop_verified and not final_unconfirmed:
                     state["active_session"] = None
                     state["pending_session"] = None
+                    # CR r2 S1: Verified gone clears any stale `unconfirmed_vm`.
+                    state["unconfirmed_vm"] = None
+                    state["vm_verification_status"] = "confirmed"
                 self._save_state(state)
 
             if final_foreign:

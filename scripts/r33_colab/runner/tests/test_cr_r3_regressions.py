@@ -117,29 +117,43 @@ class TestF1MutualExclusionAndOrphanOwnership:
         assert transport.list_session_entries() == entries
 
     def test_ra_d9_readback_does_not_stop_unrelated_research_session(self, tmp_path: Path) -> None:
-        """CR r2 Repro RA: D9 round-2 sees `g5-stage1` -> consumes grant, alerts, raises, NEVER stops `g5-stage1`."""
+        """CR r2 Repro RA (updated for Wei 12/24 L4+CPU parallel / Card #924 CR r2 F3):
+        D9 round-2 sees named foreign `g5-stage1` -> NEVER stops `g5-stage1`, emits
+        `foreign_session_detected_not_stopped`, absorbs `g5-stage1` into snapshot, and continues retrying."""
         repo, sha = _make_mini_git_repo(tmp_path)
         cfg, stage_items = _make_config_and_inputs(tmp_path, repo=repo, producer_sha=sha, run_key="r33-ra-1")
         clock = FakeClock()
         grant = _make_grant(cfg, "g-ra-1")
         received_alerts = []
 
-        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 L4Unavailable readback: `g5-stage1`!
+        # Pre-flight: empty. Round 1 L4Unavailable readback: empty. Round 2 sees named foreign `g5-stage1`,
+        # then Round 3 allocates L4 and completes without touching `g5-stage1`!
         transport = FakeColabTransport(
             create_session_seq=[
                 L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
                 L4UnavailableError("HTTP 503 capacity temporarily unavailable"),
+                "ok",
             ],
             list_sessions_seq=[
                 [],              # pre-flight
                 [],              # round 1 readback (clean -> sleeps 30m)
-                ["g5-stage1"],   # round 2 readback (research VM appeared!)
+                ["g5-stage1"],   # pre-retry before attempt 2 (named foreign VM absorbed!)
+                ["g5-stage1"],   # round 2 readback
+                ["g5-stage1"],   # pre-retry before attempt 3
+                ["g5-stage1"],   # teardown verify (g5-stage1 still untouched!)
             ],
-            usage_seq=[ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0)],
+            usage_seq=[
+                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=0),
+                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=1),
+                ColabUsageSnapshot(remaining_cu=2467.06, active_assignments=1),
+            ],
+            status_seq=[{"state": "completed", "completed_tasks": ["done"], "outbox_files": []}],
             default_shim_sha256=cfg.shim_sha256,
             default_producer_sha=sha,
             clock=clock,
         )
+        transport.active_sessions = ["g5-stage1"]
         runner = R33ColabRunner(
             cfg,
             transport,
@@ -148,13 +162,13 @@ class TestF1MutualExclusionAndOrphanOwnership:
             monotonic_fn=clock.monotonic,
             now_fn=clock.now_utc,
         )
-        with pytest.raises(D9RetryReadbackViolationError, match="d9_l4_retry_blocked_session_present"):
-            runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-ra")
+        res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-r33-ra")
 
-        # Critical Wei 12/16 AQ assertion: NEVER stop unrelated research VM `g5-stage1`!
-        assert transport.stop_calls == []
+        # Critical Wei 12/16 + 12/24 assertion: NEVER stop unrelated named VM `g5-stage1`, and complete L4 run!
+        assert res.status == "completed"
+        assert [s for s, _ in transport.stop_calls] == ["sv-r33-ra"]
+        assert "g5-stage1" in transport.active_sessions
         assert grant.consumed is True
-        assert any(a.code == "d9_l4_retry_blocked_session_present" for a in received_alerts)
         assert any(a.code == "foreign_session_detected_not_stopped" for a in received_alerts)
 
     def test_rb_completed_run_preserves_result_when_other_session_alive_at_teardown(self, tmp_path: Path) -> None:
@@ -534,11 +548,17 @@ class TestF3MacCrashCuReconciliationAndPersistence:
         runner = R33ColabRunner(
             cfg, transport, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, now_fn=clock.now_utc,
         )
-        res = runner.reconnect(code_tar_sha256=code_tar.tar_sha256)
-        assert res.status == "session_lost"
-        assert res.cu_summary["total_effective_cu"] == pytest.approx(10 * 2.73, abs=1e-3)
+        from scripts.r33_colab.runner import UnconfirmedVmError
+
+        with pytest.raises(UnconfirmedVmError):
+            runner.reconnect(code_tar_sha256=code_tar.tar_sha256)
+        # Card #924 CR r2 F1: When `colab usage` is offline during reconnect liveness check,
+        # conservatively book wall-clock CU (10h + 10s liveness rechecks = ~27.308 CU),
+        # KEEP `active_session`, and mark `unconfirmed`!
         saved = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
-        assert saved["cumulative_cu"] == pytest.approx(27.3, abs=1e-3)
+        assert saved["cumulative_cu"] == pytest.approx(27.307583, abs=1e-2)
+        assert saved["active_session"] is not None
+        assert saved["vm_verification_status"] == "unconfirmed"
 
     def test_per_poll_cu_persisted_and_live_reconnect_never_double_counts(self, tmp_path: Path) -> None:
         """Each poll writes `cumulative_cu` + `monthly_cu`; live reconnect uses `prior_cumulative_cu` so 0 double count."""

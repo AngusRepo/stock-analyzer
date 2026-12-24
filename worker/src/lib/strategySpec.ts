@@ -599,6 +599,258 @@ const SEMANTIC_V2_LOWER_IS_BETTER = new Set([
   'finlab701_financial_statement_財務成本',
 ])
 
+const SEMANTIC_V2_DIRECTIONAL_SIGNALS: Readonly<Record<string, { rawSource: string; signal: string }>> = {
+  tech_gap_down: {
+    rawSource: 'techGapDown',
+    signal: 'factorSignals.finlabCsV2TechGapDownNoGapRank',
+  },
+}
+
+export const DERIVE_RAW_SIGNAL_NESTED_KEYS = ['vwap_bias', 'vwap_5d', 'vwap_bias_5d'] as const
+
+const SIGNAL_PATH_PREFIX_ALIASES: Readonly<Record<string, string>> = {
+  'technical.': 'technicalIndicators.',
+  'factor.': 'factorSignals.',
+  'factors.': 'factorSignals.',
+}
+
+const MARGIN_BALANCE_FEATURE_REF_SIGNALS = [
+  'factorSignals.formal137MarginBalanceRank',
+  'factorSignals.margin_balance_rank',
+  'factorSignals.marginBalanceRank',
+  'factorSignals.margin_balance_normalized',
+  'factorSignals.finlabCsMarginBalanceRank',
+] as const
+
+const US_SENTIMENT_SCORE_FEATURE_REF_SIGNALS = [
+  'factorSignals.formal137UsSentimentScoreRank',
+  'factorSignals.us_sentiment_score_rank',
+  'factorSignals.usSentimentScoreRank',
+  'factorSignals.us_sentiment_score_normalized',
+] as const
+
+const US_SENTIMENT_SCORE_RAW_FACTOR_KEYS = [
+  'us_sentiment_score',
+  'usSentimentScore',
+] as const
+
+const FEATURE_REF_SIGNAL_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  l1_closeAboveMa60Pct: ['factorSignals.finlabCsCloseAboveMa60PctRank', 'closeAboveMa60Pct', 'technicalIndicators.closeAboveMa60Pct', 'factorSignals.closeAboveMa60Pct'],
+  l1_volumeExpansion20: ['factorSignals.finlabCsVolumeExpansion20Rank', 'volumeExpansion20', 'technicalIndicators.volumeExpansion20', 'factorSignals.volumeExpansion20'],
+  l1_return20d: ['factorSignals.finlabCsReturn20dRank', 'return20d', 'technicalIndicators.return20d', 'factorSignals.return20d'],
+  l1_return5d: ['return5d', 'technicalIndicators.return5d', 'factorSignals.return5d', 'factorSignals.return_5d'],
+  l1_monthlyRevenueMoM: ['factorSignals.finlabCsMonthlyRevenueMoMRank', 'monthlyRevenueMoM', 'factorSignals.monthlyRevenueMoM'],
+  l1_monthlyRevenueYoY: ['factorSignals.finlabCsMonthlyRevenueYoYRank', 'monthlyRevenueYoY', 'factorSignals.monthlyRevenueYoY'],
+  l1_revenueGrowthYoY: ['revenueGrowthYoY', 'factorSignals.revenueGrowthYoY'],
+  l1_roe: ['roe', 'factorSignals.roe'],
+  l1_eps: ['eps', 'factorSignals.eps'],
+  l1_brokerNetAmount5d: ['factorSignals.finlabCsBrokerNetAmount5dRank', 'factorSignals.l1_brokerNetAmount5d', 'brokerNetAmount5d', 'factorSignals.brokerNetAmount5d'],
+  l1_brokerCount: ['brokerCount', 'factorSignals.brokerCount'],
+  l1_brokerConcentration: ['brokerConcentration', 'factorSignals.brokerConcentration'],
+  tech_sma_20_pos: ['closeAboveMa20Pct', 'technicalIndicators.closeAboveMa20Pct', 'factorSignals.closeAboveMa20Pct'],
+  tech_adx_14: ['technicalIndicators.adx14'],
+  tech_emv_14: ['factorSignals.finlabCsTechEmv14Rank', 'technicalIndicators.tech_emv_14', 'factorSignals.tech_emv_14'],
+  tech_roc_10: ['factorSignals.finlabCsTechRoc10Rank', 'technicalIndicators.tech_roc_10', 'factorSignals.tech_roc_10'],
+  tech_gap_down: ['factorSignals.finlabCsTechGapDownRank', 'technicalIndicators.tech_gap_down', 'factorSignals.tech_gap_down'],
+  vola_cv_90d: ['factorSignals.finlabCsVolaCv90dLowRank', 'technicalIndicators.vola_cv_90d', 'factorSignals.vola_cv_90d'],
+  mom_rsi_14: ['technicalIndicators.rsi14', 'factorSignals.rsi14'],
+  VSTD_10: ['factorSignals.finlabCsVstd10Rank', 'technicalIndicators.VSTD_10', 'factorSignals.VSTD_10'],
+  l1_macdHist: ['technicalIndicators.macdHist'],
+  l1_diTrend: ['technicalIndicators.diTrend'],
+  l1_squeezeRelease: ['technicalIndicators.squeezeRelease'],
+  l1_squeezeMomentum: ['technicalIndicators.squeezeMomentum'],
+  l1_bbBandwidthPct: ['factorSignals.finlabCsBbBandwidthPctRank', 'technicalIndicators.bbBandwidthPct'],
+  l1_bestOrderBlockStrength: ['factorSignals.finlabCsBestOrderBlockStrengthRank', 'technicalIndicators.bestOrderBlockStrength'],
+  l1_smcBullishScore: ['factorSignals.finlabCsSmcBullishScoreRank', 'technicalIndicators.smcBullishScore', 'factorSignals.smcBullishScore'],
+  l1_smcNetScore: ['factorSignals.finlabCsSmcNetScoreRank', 'technicalIndicators.smcNetScore', 'factorSignals.smcNetScore'],
+  vwap_bias: ['factorSignals.finlabCsVwapBiasRank', 'factorSignals.vwap_bias', 'technicalIndicators.vwap_bias', 'vwapBias'],
+  vwap_5d: ['factorSignals.vwap_5d', 'technicalIndicators.vwap_5d', 'vwap5d'],
+  vwap_bias_5d: ['factorSignals.finlabCsVwapBias5dRank', 'factorSignals.vwap_bias_5d', 'technicalIndicators.vwap_bias_5d', 'vwapBias5d'],
+  vol_share_turnover_21d: ['factorSignals.finlabCsVolShareTurnover21dRank', 'factorSignals.vol_share_turnover_21d', 'factorSignals.volShareTurnover21d'],
+  val_ep: ['pe', 'factorSignals.pe'],
+  val_bp: ['pb', 'factorSignals.pb'],
+  val_dp: ['dividendYield', 'factorSignals.dividendYield'],
+  finlab701_fundamental_features_EBITDA: ['factorSignals.finlabCsEbitdaRank', 'factorSignals.ebitda'],
+  finlab701_financial_statement_流動負債: ['factorSignals.finlabCsCurrentLiabilitiesRank', 'factorSignals.currentLiabilities'],
+  finlab701_fundamental_features_每股現金流量: ['factorSignals.finlabCsCashFlowPerShareRank', 'factorSignals.cashFlowPerShare'],
+  finlab701_financial_statement_不動產廠房及設備: ['factorSignals.finlabCsPropertyPlantEquipmentRank', 'factorSignals.propertyPlantEquipment'],
+  finlab701_financial_statement_營業費用: ['factorSignals.finlabCsOperatingExpensesRank', 'factorSignals.operatingExpenses'],
+  finlab701_fundamental_features_每股稅前淨利: ['factorSignals.finlabCsPretaxIncomePerShareRank', 'factorSignals.pretaxIncomePerShare'],
+  finlab701_financial_statement_營業活動之淨現金流入_流出: ['factorSignals.finlabCsOperatingCashFlowStatementRank', 'factorSignals.operatingCashFlowStatement'],
+  finlab701_fundamental_features_營運資金: ['factorSignals.finlabCsWorkingCapitalRank', 'factorSignals.workingCapital'],
+  finlab701_fundamental_features_自由現金流量: ['factorSignals.finlabCsFreeCashFlowRank', 'factorSignals.freeCashFlow'],
+  finlab701_financial_statement_財務成本: ['factorSignals.finlabCsFinancialCostRank', 'factorSignals.financialCost'],
+  finlab701_financial_statement_非流動資產: ['factorSignals.finlabCsNonCurrentAssetsRank', 'factorSignals.nonCurrentAssets'],
+  finlab701_financial_statement_本期現金及約當現金增加_減少_數: ['factorSignals.finlabCsCashAndCashEquivalentsIncreaseDecreaseRank', 'factorSignals.cashAndCashEquivalentsIncreaseDecrease'],
+  finlab701_financial_statement_其他應付款: ['factorSignals.finlabCsOtherPayablesRank', 'factorSignals.otherPayables'],
+  KLOW2: ['factorSignals.finlabCsKlow2LowRank', 'factorSignals.KLOW2', 'technicalIndicators.KLOW2'],
+  KSFT: ['factorSignals.finlabCsKsftLowRank', 'factorSignals.KSFT', 'technicalIndicators.KSFT'],
+  KSFT2: ['factorSignals.KSFT2', 'technicalIndicators.KSFT2'],
+  CNTD_20: ['factorSignals.CNTD_20', 'technicalIndicators.CNTD_20'],
+  CNTN_20: ['factorSignals.CNTN_20', 'technicalIndicators.CNTN_20'],
+  ma10_bias: ['ma10Bias', 'factorSignals.ma10_bias', 'factorSignals.ma10Bias', 'technicalIndicators.ma10Bias'],
+  return_5d: ['return5d', 'factorSignals.return_5d', 'factorSignals.return5d', 'technicalIndicators.return5d'],
+  advance_ratio: ['factorSignals.advance_ratio', 'factorSignals.advanceRatio'],
+}
+
+export interface StrategySignalKeyWhitelist {
+  factorSignals: Set<string>
+  technicalIndicators: Set<string>
+  keepAllFactorSignals: boolean
+  keepAllTechnicalIndicators: boolean
+}
+
+function normalizeSignalPath(signalPath: string): string {
+  const path = cleanText(signalPath)
+  if (!path) return ''
+  return Object.entries(SIGNAL_PATH_PREFIX_ALIASES).reduce(
+    (current, [from, to]) => current.startsWith(from) ? `${to}${current.slice(from.length)}` : current,
+    path,
+  )
+}
+
+/**
+ * Derive the exact nested `factorSignals` / `technicalIndicators` key whitelist
+ * directly from the runtime spec definitions (including semantic-v2 challengers)
+ * and the single-source-of-truth alias/code-read tables in this module.
+ * Fail-open on dynamic or unresolvable paths so no potentially-used field is dropped.
+ */
+export function collectRequiredStrategySignalKeys(
+  specs: readonly StrategySpec[],
+  extra?: {
+    factorSignals?: readonly string[]
+    technicalIndicators?: readonly string[]
+  },
+): StrategySignalKeyWhitelist {
+  const factorSignals = new Set<string>(DERIVE_RAW_SIGNAL_NESTED_KEYS)
+  const technicalIndicators = new Set<string>(DERIVE_RAW_SIGNAL_NESTED_KEYS)
+  let keepAllFactorSignals = false
+  let keepAllTechnicalIndicators = false
+
+  for (const key of extra?.factorSignals ?? []) {
+    const clean = cleanText(key)
+    if (clean) factorSignals.add(clean)
+  }
+  for (const key of extra?.technicalIndicators ?? []) {
+    const clean = cleanText(key)
+    if (clean) technicalIndicators.add(clean)
+  }
+
+  const isDynamicToken = (value: string): boolean => !value || /[*${}[\]]/.test(value) || value.includes('.')
+
+  const addSignalPath = (rawPath: unknown) => {
+    if (typeof rawPath !== 'string') {
+      keepAllFactorSignals = true
+      keepAllTechnicalIndicators = true
+      return
+    }
+    const normalized = normalizeSignalPath(rawPath)
+    if (!normalized) {
+      keepAllFactorSignals = true
+      keepAllTechnicalIndicators = true
+      return
+    }
+    if (normalized === 'factorSignals' || normalized.startsWith('factorSignals.')) {
+      const leaf = normalized === 'factorSignals' ? '' : normalized.slice('factorSignals.'.length)
+      if (isDynamicToken(leaf)) keepAllFactorSignals = true
+      else factorSignals.add(leaf)
+      return
+    }
+    if (normalized === 'technicalIndicators' || normalized.startsWith('technicalIndicators.')) {
+      const leaf = normalized === 'technicalIndicators' ? '' : normalized.slice('technicalIndicators.'.length)
+      if (isDynamicToken(leaf)) keepAllTechnicalIndicators = true
+      else technicalIndicators.add(leaf)
+      return
+    }
+    if (/[*${}[\]]/.test(normalized)) {
+      keepAllFactorSignals = true
+      keepAllTechnicalIndicators = true
+    }
+  }
+
+  const expandedSpecs: StrategySpec[] = []
+  for (const spec of specs) {
+    if (!spec || typeof spec !== 'object') continue
+    expandedSpecs.push(spec)
+    if (
+      STRATEGY_SEMANTIC_V2_ALPHA_IDS.has(spec.id)
+      && spec.version !== STRATEGY_SPEC_SEMANTIC_VERSION
+      && (spec.thresholds?.featureRefs?.weightedScore?.terms?.length ?? 0) > 0
+    ) {
+      expandedSpecs.push(strategySpecForSemanticV2Challenger(spec))
+    }
+  }
+
+  for (const spec of expandedSpecs) {
+    const t = spec.thresholds
+    if (!t || typeof t !== 'object') continue
+
+    for (const key of Object.keys(t.minTechnicalIndicators ?? {})) {
+      if (isDynamicToken(key)) keepAllTechnicalIndicators = true
+      else technicalIndicators.add(key)
+    }
+    for (const key of Object.keys(t.maxTechnicalIndicators ?? {})) {
+      if (isDynamicToken(key)) keepAllTechnicalIndicators = true
+      else technicalIndicators.add(key)
+    }
+    for (const key of Object.keys(t.minFactorSignals ?? {})) {
+      if (isDynamicToken(key)) keepAllFactorSignals = true
+      else factorSignals.add(key)
+    }
+    for (const key of Object.keys(t.maxFactorSignals ?? {})) {
+      if (isDynamicToken(key)) keepAllFactorSignals = true
+      else factorSignals.add(key)
+    }
+
+    for (const condition of [
+      ...(t.dsl?.all ?? []),
+      ...(t.dsl?.any ?? []),
+      ...(t.dsl?.not ?? []),
+    ]) {
+      addSignalPath(condition?.signal)
+    }
+
+    for (const term of [
+      ...(t.featureRefs?.all ?? []),
+      ...(t.featureRefs?.any ?? []),
+      ...(t.featureRefs?.not ?? []),
+      ...(t.featureRefs?.weightedScore?.terms ?? []),
+    ]) {
+      const featureRef = cleanText(term?.featureRef)
+      const explicitSignal = cleanText(term?.signal)
+      if (!featureRef && !explicitSignal) {
+        keepAllFactorSignals = true
+        keepAllTechnicalIndicators = true
+        continue
+      }
+      if (featureRef === 'margin_balance') {
+        for (const sig of MARGIN_BALANCE_FEATURE_REF_SIGNALS) addSignalPath(sig)
+      } else if (featureRef === 'us_sentiment_score') {
+        for (const sig of US_SENTIMENT_SCORE_FEATURE_REF_SIGNALS) addSignalPath(sig)
+        for (const key of US_SENTIMENT_SCORE_RAW_FACTOR_KEYS) factorSignals.add(key)
+      } else if (explicitSignal) {
+        addSignalPath(explicitSignal)
+      } else if (featureRef) {
+        addSignalPath(featureRef)
+        if (!isDynamicToken(featureRef)) {
+          factorSignals.add(featureRef)
+          technicalIndicators.add(featureRef)
+        }
+        for (const alias of FEATURE_REF_SIGNAL_ALIASES[featureRef] ?? []) {
+          addSignalPath(alias)
+        }
+      }
+    }
+  }
+
+  return {
+    factorSignals,
+    technicalIndicators,
+    keepAllFactorSignals,
+    keepAllTechnicalIndicators,
+  }
+}
+
 export function strategySpecForSemanticV2Challenger(spec: StrategySpec): StrategySpec {
   if (!STRATEGY_SEMANTIC_V2_ALPHA_IDS.has(spec.id) || spec.version === STRATEGY_SPEC_SEMANTIC_VERSION) {
     return spec
@@ -607,9 +859,7 @@ export function strategySpecForSemanticV2Challenger(spec: StrategySpec): Strateg
   if (!weighted?.terms.length) throw new Error('strategy_semantic_v2_weighted_score_missing:' + spec.id)
   const terms = weighted.terms.map((term) => {
     const capital = SEMANTIC_V2_CAPITAL_SIGNALS[term.featureRef]
-    const directional = term.featureRef === 'tech_gap_down'
-      ? { rawSource: 'techGapDown', signal: 'factorSignals.finlabCsV2TechGapDownNoGapRank' }
-      : null
+    const directional = SEMANTIC_V2_DIRECTIONAL_SIGNALS[term.featureRef] ?? null
     const signal = capital?.signal ?? directional?.signal ?? term.signal ?? term.featureRef
     const crossSectional = Boolean(directional)
       || signal.includes('finlabCs')
@@ -841,9 +1091,9 @@ export function deriveStrategyRawSignals(
     volumeExpansion20: finiteNumber(raw.volumeExpansion20),
     return20d: finiteNumber(raw.return20d),
     return60d: finiteNumber(raw.return60d),
-    vwapBias: finiteNumber(raw.vwapBias ?? raw.vwap_bias ?? rawFactorSignals?.vwap_bias ?? rawTechnicalIndicators?.vwap_bias),
-    vwap5d: finiteNumber(raw.vwap5d ?? raw.vwap_5d ?? rawFactorSignals?.vwap_5d ?? rawTechnicalIndicators?.vwap_5d),
-    vwapBias5d: finiteNumber(raw.vwapBias5d ?? raw.vwap_bias_5d ?? rawFactorSignals?.vwap_bias_5d ?? rawTechnicalIndicators?.vwap_bias_5d),
+    vwapBias: finiteNumber(raw.vwapBias ?? raw.vwap_bias ?? rawFactorSignals?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[0]] ?? rawTechnicalIndicators?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[0]]),
+    vwap5d: finiteNumber(raw.vwap5d ?? raw.vwap_5d ?? rawFactorSignals?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[1]] ?? rawTechnicalIndicators?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[1]]),
+    vwapBias5d: finiteNumber(raw.vwapBias5d ?? raw.vwap_bias_5d ?? rawFactorSignals?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[2]] ?? rawTechnicalIndicators?.[DERIVE_RAW_SIGNAL_NESTED_KEYS[2]]),
     foreignNet5d: finiteNumber(raw.foreignNet5d),
     trustNet5d: finiteNumber(raw.trustNet5d),
     dealerNet5d: finiteNumber(raw.dealerNet5d),
@@ -970,17 +1220,8 @@ function meetsSignalMap(
 }
 
 function signalValue(raw: StrategyRawSignals, signalPath: string): unknown {
-  const path = cleanText(signalPath)
-  if (!path) return null
-  const aliases: Record<string, string> = {
-    'technical.': 'technicalIndicators.',
-    'factor.': 'factorSignals.',
-    'factors.': 'factorSignals.',
-  }
-  const normalized = Object.entries(aliases).reduce(
-    (current, [from, to]) => current.startsWith(from) ? `${to}${current.slice(from.length)}` : current,
-    path,
-  )
+  const normalized = normalizeSignalPath(signalPath)
+  if (!normalized) return null
   const parts = normalized.split('.').filter(Boolean)
   let cursor: unknown = raw as Record<string, unknown>
   for (const part of parts) {
@@ -991,13 +1232,7 @@ function signalValue(raw: StrategyRawSignals, signalPath: string): unknown {
 }
 
 function marginBalanceFeatureRefValue(raw: StrategyRawSignals): unknown {
-  for (const signal of [
-    'factorSignals.formal137MarginBalanceRank',
-    'factorSignals.margin_balance_rank',
-    'factorSignals.marginBalanceRank',
-    'factorSignals.margin_balance_normalized',
-    'factorSignals.finlabCsMarginBalanceRank',
-  ]) {
+  for (const signal of MARGIN_BALANCE_FEATURE_REF_SIGNALS) {
     const value = signalValue(raw, signal)
     if (finiteNumber(value) != null) return value
   }
@@ -1005,19 +1240,15 @@ function marginBalanceFeatureRefValue(raw: StrategyRawSignals): unknown {
 }
 
 function usSentimentScoreFeatureRefValue(raw: StrategyRawSignals): unknown {
-  for (const signal of [
-    'factorSignals.formal137UsSentimentScoreRank',
-    'factorSignals.us_sentiment_score_rank',
-    'factorSignals.usSentimentScoreRank',
-    'factorSignals.us_sentiment_score_normalized',
-  ]) {
+  for (const signal of US_SENTIMENT_SCORE_FEATURE_REF_SIGNALS) {
     const value = signalValue(raw, signal)
     if (finiteNumber(value) != null) return value
   }
   // Board #232: neutral US sentiment ([0.45, 0.55]) omits rank in formal137;
   // evaluate as rank midpoint (0.5 = unbiased) instead of marking the strategy unevaluable.
   const rawSentiment = finiteNumber(
-    raw.factorSignals?.us_sentiment_score ?? raw.factorSignals?.usSentimentScore,
+    raw.factorSignals?.[US_SENTIMENT_SCORE_RAW_FACTOR_KEYS[0]]
+    ?? raw.factorSignals?.[US_SENTIMENT_SCORE_RAW_FACTOR_KEYS[1]],
   )
   if (rawSentiment != null && rawSentiment >= 0.45 && rawSentiment <= 0.55) {
     return 0.5
@@ -1045,65 +1276,7 @@ function featureRefValue(raw: StrategyRawSignals, term: StrategyFeatureRefTerm):
   const technicalDirect = raw.technicalIndicators?.[featureRef]
   if (finiteNumber(technicalDirect) != null) return technicalDirect
 
-  const aliases: Record<string, string[]> = {
-    l1_closeAboveMa60Pct: ['factorSignals.finlabCsCloseAboveMa60PctRank', 'closeAboveMa60Pct', 'technicalIndicators.closeAboveMa60Pct', 'factorSignals.closeAboveMa60Pct'],
-    l1_volumeExpansion20: ['factorSignals.finlabCsVolumeExpansion20Rank', 'volumeExpansion20', 'technicalIndicators.volumeExpansion20', 'factorSignals.volumeExpansion20'],
-    l1_return20d: ['factorSignals.finlabCsReturn20dRank', 'return20d', 'technicalIndicators.return20d', 'factorSignals.return20d'],
-    l1_return5d: ['return5d', 'technicalIndicators.return5d', 'factorSignals.return5d', 'factorSignals.return_5d'],
-    l1_monthlyRevenueMoM: ['factorSignals.finlabCsMonthlyRevenueMoMRank', 'monthlyRevenueMoM', 'factorSignals.monthlyRevenueMoM'],
-    l1_monthlyRevenueYoY: ['factorSignals.finlabCsMonthlyRevenueYoYRank', 'monthlyRevenueYoY', 'factorSignals.monthlyRevenueYoY'],
-    l1_revenueGrowthYoY: ['revenueGrowthYoY', 'factorSignals.revenueGrowthYoY'],
-    l1_roe: ['roe', 'factorSignals.roe'],
-    l1_eps: ['eps', 'factorSignals.eps'],
-    l1_brokerNetAmount5d: ['factorSignals.finlabCsBrokerNetAmount5dRank', 'factorSignals.l1_brokerNetAmount5d', 'brokerNetAmount5d', 'factorSignals.brokerNetAmount5d'],
-    l1_brokerCount: ['brokerCount', 'factorSignals.brokerCount'],
-    l1_brokerConcentration: ['brokerConcentration', 'factorSignals.brokerConcentration'],
-    tech_sma_20_pos: ['closeAboveMa20Pct', 'technicalIndicators.closeAboveMa20Pct', 'factorSignals.closeAboveMa20Pct'],
-    tech_adx_14: ['technicalIndicators.adx14'],
-    tech_emv_14: ['factorSignals.finlabCsTechEmv14Rank', 'technicalIndicators.tech_emv_14', 'factorSignals.tech_emv_14'],
-    tech_roc_10: ['factorSignals.finlabCsTechRoc10Rank', 'technicalIndicators.tech_roc_10', 'factorSignals.tech_roc_10'],
-    tech_gap_down: ['factorSignals.finlabCsTechGapDownRank', 'technicalIndicators.tech_gap_down', 'factorSignals.tech_gap_down'],
-    vola_cv_90d: ['factorSignals.finlabCsVolaCv90dLowRank', 'technicalIndicators.vola_cv_90d', 'factorSignals.vola_cv_90d'],
-    mom_rsi_14: ['technicalIndicators.rsi14', 'factorSignals.rsi14'],
-    VSTD_10: ['factorSignals.finlabCsVstd10Rank', 'technicalIndicators.VSTD_10', 'factorSignals.VSTD_10'],
-    l1_macdHist: ['technicalIndicators.macdHist'],
-    l1_diTrend: ['technicalIndicators.diTrend'],
-    l1_squeezeRelease: ['technicalIndicators.squeezeRelease'],
-    l1_squeezeMomentum: ['technicalIndicators.squeezeMomentum'],
-    l1_bbBandwidthPct: ['factorSignals.finlabCsBbBandwidthPctRank', 'technicalIndicators.bbBandwidthPct'],
-    l1_bestOrderBlockStrength: ['factorSignals.finlabCsBestOrderBlockStrengthRank', 'technicalIndicators.bestOrderBlockStrength'],
-    l1_smcBullishScore: ['factorSignals.finlabCsSmcBullishScoreRank', 'technicalIndicators.smcBullishScore', 'factorSignals.smcBullishScore'],
-    l1_smcNetScore: ['factorSignals.finlabCsSmcNetScoreRank', 'technicalIndicators.smcNetScore', 'factorSignals.smcNetScore'],
-    vwap_bias: ['factorSignals.finlabCsVwapBiasRank', 'factorSignals.vwap_bias', 'technicalIndicators.vwap_bias', 'vwapBias'],
-    vwap_5d: ['factorSignals.vwap_5d', 'technicalIndicators.vwap_5d', 'vwap5d'],
-    vwap_bias_5d: ['factorSignals.finlabCsVwapBias5dRank', 'factorSignals.vwap_bias_5d', 'technicalIndicators.vwap_bias_5d', 'vwapBias5d'],
-    vol_share_turnover_21d: ['factorSignals.finlabCsVolShareTurnover21dRank', 'factorSignals.vol_share_turnover_21d', 'factorSignals.volShareTurnover21d'],
-    val_ep: ['pe', 'factorSignals.pe'],
-    val_bp: ['pb', 'factorSignals.pb'],
-    val_dp: ['dividendYield', 'factorSignals.dividendYield'],
-    finlab701_fundamental_features_EBITDA: ['factorSignals.finlabCsEbitdaRank', 'factorSignals.ebitda'],
-    finlab701_financial_statement_流動負債: ['factorSignals.finlabCsCurrentLiabilitiesRank', 'factorSignals.currentLiabilities'],
-    finlab701_fundamental_features_每股現金流量: ['factorSignals.finlabCsCashFlowPerShareRank', 'factorSignals.cashFlowPerShare'],
-    finlab701_financial_statement_不動產廠房及設備: ['factorSignals.finlabCsPropertyPlantEquipmentRank', 'factorSignals.propertyPlantEquipment'],
-    finlab701_financial_statement_營業費用: ['factorSignals.finlabCsOperatingExpensesRank', 'factorSignals.operatingExpenses'],
-    finlab701_fundamental_features_每股稅前淨利: ['factorSignals.finlabCsPretaxIncomePerShareRank', 'factorSignals.pretaxIncomePerShare'],
-    finlab701_financial_statement_營業活動之淨現金流入_流出: ['factorSignals.finlabCsOperatingCashFlowStatementRank', 'factorSignals.operatingCashFlowStatement'],
-    finlab701_fundamental_features_營運資金: ['factorSignals.finlabCsWorkingCapitalRank', 'factorSignals.workingCapital'],
-    finlab701_fundamental_features_自由現金流量: ['factorSignals.finlabCsFreeCashFlowRank', 'factorSignals.freeCashFlow'],
-    finlab701_financial_statement_財務成本: ['factorSignals.finlabCsFinancialCostRank', 'factorSignals.financialCost'],
-    finlab701_financial_statement_非流動資產: ['factorSignals.finlabCsNonCurrentAssetsRank', 'factorSignals.nonCurrentAssets'],
-    finlab701_financial_statement_本期現金及約當現金增加_減少_數: ['factorSignals.finlabCsCashAndCashEquivalentsIncreaseDecreaseRank', 'factorSignals.cashAndCashEquivalentsIncreaseDecrease'],
-    finlab701_financial_statement_其他應付款: ['factorSignals.finlabCsOtherPayablesRank', 'factorSignals.otherPayables'],
-    KLOW2: ['factorSignals.finlabCsKlow2LowRank', 'factorSignals.KLOW2', 'technicalIndicators.KLOW2'],
-    KSFT: ['factorSignals.finlabCsKsftLowRank', 'factorSignals.KSFT', 'technicalIndicators.KSFT'],
-    KSFT2: ['factorSignals.KSFT2', 'technicalIndicators.KSFT2'],
-    CNTD_20: ['factorSignals.CNTD_20', 'technicalIndicators.CNTD_20'],
-    CNTN_20: ['factorSignals.CNTN_20', 'technicalIndicators.CNTN_20'],
-    ma10_bias: ['ma10Bias', 'factorSignals.ma10_bias', 'factorSignals.ma10Bias', 'technicalIndicators.ma10Bias'],
-    return_5d: ['return5d', 'factorSignals.return_5d', 'factorSignals.return5d', 'technicalIndicators.return5d'],
-    advance_ratio: ['factorSignals.advance_ratio', 'factorSignals.advanceRatio'],
-  }
-  for (const alias of aliases[featureRef] ?? []) {
+  for (const alias of FEATURE_REF_SIGNAL_ALIASES[featureRef] ?? []) {
     const value = signalValue(raw, alias)
     if (finiteNumber(value) != null) return value
   }

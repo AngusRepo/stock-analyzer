@@ -1448,7 +1448,7 @@ export function buildLayer1StrategyBreadthPlan<T extends StrategyCandidatePoolCa
     lowLoadTotalCap: Math.max(basePolicy.lowLoadTotalCap, targetSize),
     hardTotalCap: Math.max(basePolicy.hardTotalCap, Math.ceil(targetSize * 4 / 3)),
   }
-  const provisionalRouterPlan = buildMultiStrategyPleRoutingPlan(featureEnrichedUniverse, specs, {
+  let provisionalRouterPlan: ReturnType<typeof buildMultiStrategyPleRoutingPlan<T>> | null = buildMultiStrategyPleRoutingPlan(featureEnrichedUniverse, specs, {
     maxSlateSize: policy.hardTotalCap,
     regime: options.regime,
     evidenceMode: options.evidenceMode,
@@ -1472,6 +1472,10 @@ export function buildLayer1StrategyBreadthPlan<T extends StrategyCandidatePoolCa
     routeVetoAuthoritative: provisionalRouterPlan.telemetry.route_veto_applied,
   })
   const adaptiveTargetSizeBeforeDynamicQuota = adaptiveCapacity.target
+  const adaptiveTargetSize = adaptiveTargetSizeBeforeDynamicQuota
+  // Release dead provisional routing plan before pool selection and final routing so V8
+  // does not retain two full 860-candidate annotated plans simultaneously (128MB Worker cap).
+  if (adaptiveTargetSize > 0) provisionalRouterPlan = null
   const selection = planStrategyFirstCandidateSelection(featureEnrichedUniverse, specs, {
     regime: options.regime,
     evidenceMode: options.evidenceMode,
@@ -1483,7 +1487,6 @@ export function buildLayer1StrategyBreadthPlan<T extends StrategyCandidatePoolCa
     mlQueueCapOverride: Math.max(1, adaptiveTargetSizeBeforeDynamicQuota),
   })
   const dynamicEffectiveQuota = resolveDynamicEffectiveQuota(selection.pools)
-  const adaptiveTargetSize = adaptiveTargetSizeBeforeDynamicQuota
   const routerPlan = adaptiveTargetSize > 0
     ? buildMultiStrategyPleRoutingPlan(featureEnrichedUniverse, specs, {
         maxSlateSize: adaptiveTargetSize,
@@ -1498,7 +1501,7 @@ export function buildLayer1StrategyBreadthPlan<T extends StrategyCandidatePoolCa
         previousSlateSymbols: options.previousSlateSymbols,
         promotedRouteCalibration: options.promotedRouteCalibration,
       })
-    : provisionalRouterPlan
+    : provisionalRouterPlan!
 
   const strategySelected = adaptiveTargetSize > 0 ? routerPlan.mlSlate : []
   const breadthEvidenceTargetSize = strategySelected.length

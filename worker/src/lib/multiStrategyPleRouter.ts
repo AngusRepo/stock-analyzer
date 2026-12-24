@@ -493,6 +493,16 @@ function rawSignalQuality(candidate: StrategyCandidatePoolCandidate, evidenceMod
   return round3(clamp(45 + trendScore * 0.32 + flowScore * 0.32 + qualityScore * 0.24, 0, 100))
 }
 
+/**
+ * Single-source-of-truth nested signal keys read directly by `marketHeatScore`
+ * in this module (used by streaming relabel pruning so runtime-read signals
+ * outside strategy specs are never stripped).
+ */
+export const PLE_ROUTER_REQUIRED_SIGNAL_KEYS = {
+  technicalIndicators: ['rsi14', 'adx14', 'macdHist'] as const,
+  factorSignals: ['rsi14'] as const,
+}
+
 function marketHeatScore(candidate: StrategyCandidatePoolCandidate, evidenceMode?: StrategyEvidenceMode): number {
   const input = strategyInputFromCandidate(candidate)
   const raw = deriveStrategyRawSignals(input, { evidenceMode })
@@ -1528,10 +1538,11 @@ export function buildMultiStrategyPleRoutingPlan<T extends StrategyCandidatePool
     rawQuality: average(states.map((state) => state.raw_quality)),
     marketHeat: average(states.map((state) => marketHeatScore(state.candidate, options.evidenceMode))),
   }
-  const provisional = states.map((state, index) => annotateCandidate(
+  let provisional: Array<T & MultiStrategyPleAnnotatedCandidate> | null = states.map((state, index) => annotateCandidate(
     state, challengerStates[index], prior, maxSlateSize, 101, options, contextBaselines,
   ))
   const routeFloor = resolveAdaptiveRouteFloor(provisional, options)
+  provisional = null
   const minRouteScore = routeFloor.value
   const routeVetoAuthoritative = false
   const challengerServing = options.promotedRouteCalibration?.routeVersion === STRATEGY_EVIDENCE_ALIGNED_ROUTE_VERSION

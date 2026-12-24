@@ -81,7 +81,10 @@ export function replayFrozenPostRoute(input: {
     const policy = packet.policy as Record<string, unknown>
     if (!policy || !['highFreqPenalty', 'newMoneyBonus'].every(key => typeof policy[key] === 'number' && Number.isFinite(policy[key]))
       || policy.technicalRowsPerSymbol !== 65 || !Number.isInteger(policy.recentSessionsMaxExcluded)
-      || (policy.recentSessionsMaxExcluded as number) < -1) throw new Error('atomic_overlay_policy_invalid')
+      || (policy.recentSessionsMaxExcluded as number) < -1
+      || (policy.newsSentimentScoreEnabled !== undefined && typeof policy.newsSentimentScoreEnabled !== 'boolean')) {
+      throw new Error('atomic_overlay_policy_invalid')
+    }
     if (!Array.isArray(foreign) || !Array.isArray(theme?.combinedBuzz)) throw new Error('atomic_overlay_context_invalid')
     const scored = structuredClone(input.universe) as ReplayCandidate[]
     if (scored.some(row => typeof row.score !== 'number' || !Number.isFinite(row.score) || typeof row.reason !== 'string')) {
@@ -92,7 +95,8 @@ export function replayFrozenPostRoute(input: {
       || history.some(row => typeof row.date !== 'string' || row.date > packet.signalDate
         || ![row.close, row.high, row.low, row.volume].every(Number.isFinite))) throw new Error('atomic_overlay_raw_value_invalid')
     const excluded = new Set<string>()
-    applyScreenerNewsSentiment(scored, eligible, news)
+    // Packets captured before the KV switch existed ran with the tilt applied.
+    applyScreenerNewsSentiment(scored, eligible, news, { enabled: policy.newsSentimentScoreEnabled !== false })
     applyScreenerBuzz(scored, eligible, {
       hotConcepts: new Set(theme.combinedBuzz.slice(0, 10).map((row: any) => row.concept)),
       symbolConceptTags: frozenMap(theme.symbolConceptTags), conceptBuzzScore: frozenMap(theme.conceptBuzzScore),

@@ -11,14 +11,6 @@ from services.dataset_snapshot_exporter import SENTIMENT_SCORES_SQL, SHAREHOLDIN
 
 MARKET_MIGRATIONS = Path(__file__).resolve().parents[2] / "worker" / "domain-migrations" / "market"
 
-FORMER_SENTIMENT_SQL = """
-        SELECT stock_id, date(published_at) as date,
-               AVG(CASE sentiment WHEN 'positive' THEN 1 WHEN 'negative' THEN -1 ELSE 0 END) as score
-        FROM news
-        WHERE date(published_at) >= ? AND date(published_at) <= ?
-        GROUP BY stock_id, date(published_at)
-        ORDER BY stock_id, date
-        """
 FORMER_SHAREHOLDING_SQL = """
         SELECT stock_id, CASE WHEN length(date)=8 THEN substr(date,1,4)||'-'||substr(date,5,2)||'-'||substr(date,7,2) ELSE date END AS date, total_shares, holder_count, retail_shares,
                retail_pct, large_holder_shares, large_holder_pct, created_at
@@ -95,7 +87,13 @@ def _plan(db, sql, params):
     return [row["detail"] for row in db.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
 
 
-def test_news_filter_matches_former_rows_and_seeks():
+def _sentiment_binds(start, end, cutoff="2026-04-30T13:45:00Z"):
+    bounds = {"cutoff_time": "21:45:00", "start": start, "end": end, "cutoff": cutoff, "backfill": "%:backfill"}
+    return [bounds[name] for name in exporter.SENTIMENT_SCORES_BIND_SHAPE]
+
+
+def test_news_groups_partition_by_known_date_and_seek():
+    """Chunk reads split the known TW date: their concatenation is one read of the whole range."""
     db = _market_db()
     published = [
         "2026-04-12T23:59:59Z", "2026-04-13T00:00:00Z", "2026-04-13T15:59:59Z", "2026-04-14T01:00:00+08:00",
@@ -104,14 +102,23 @@ def test_news_filter_matches_former_rows_and_seeks():
     ]
     for index, stamp in enumerate(published):
         for stock in (2330, 1101):
-            db.execute("INSERT INTO news (stock_id, title, published_at, sentiment) VALUES (?, ?, ?, ?)",
-                       (stock, f"n{index}", stamp, ("positive", "negative", "neutral")[index % 3]))
-    for start, end in [("2026-04-13", "2026-04-13"), ("2026-04-13", "2026-04-17"), ("2026-04-14", "2026-04-15"),
-                       ("2026-04-18", "2026-04-22"), ("2026-04-01", "2026-04-30")]:
-        assert _rows(db, SENTIMENT_SCORES_SQL, [start, end, start, end]) == _rows(db, FORMER_SENTIMENT_SQL, [start, end]), (start, end)
-    assert len(_rows(db, SENTIMENT_SCORES_SQL, ["2026-04-01", "2026-04-30"] * 2)) > 8
-    plan = _plan(db, SENTIMENT_SCORES_SQL, ["2026-04-13", "2026-04-17"] * 2)
-    assert any(detail.startswith("SEARCH news USING ") and "published_at>?" in detail for detail in plan), plan
+            # Every third row is first ingested a day late: it is grouped on its ingest date.
+            db.execute("INSERT INTO news (stock_id, title, published_at, created_at, sentiment) VALUES (?, ?, ?, "
+                       "CASE WHEN ? % 3 = 0 THEN datetime(?, '+1 day') ELSE datetime(?) END, ?)",
+                       (stock, f"n{index}", stamp, index, stamp, stamp, ("positive", "negative", "neutral")[index % 3]))
+    whole = _rows(db, SENTIMENT_SCORES_SQL, _sentiment_binds("2026-04-01", "2026-04-30"))
+    assert sum(row["n"] for row in whole) == 2 * len(published)
+    for size in (1, 2, 5):
+        day, parts = date(2026, 4, 1), []
+        while day <= date(2026, 4, 30):
+            end = min(day + timedelta(days=size - 1), date(2026, 4, 30))
+            parts += _rows(db, SENTIMENT_SCORES_SQL, _sentiment_binds(day.isoformat(), end.isoformat()))
+            day = end + timedelta(days=1)
+        key = lambda row: (row["stock_id"], row["tw_date"], row["after_cutoff"])
+        assert sorted(parts, key=key) == sorted(whole, key=key), size
+    plan = _plan(db, SENTIMENT_SCORES_SQL, _sentiment_binds("2026-04-13", "2026-04-17"))
+    assert any(detail.startswith("SEARCH news USING INDEX idx_news_published_id") and "published_at>?" in detail
+               for detail in plan), plan
     assert not any(detail.startswith("SCAN news") for detail in plan), plan
 
 

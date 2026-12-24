@@ -400,6 +400,16 @@
           "default_owner": "worker/src/lib/tradingConfig.ts:DEFAULT_TRADING_CONFIG",
           "optuna": false,
           "note": "Deprecated (Wei 2026-12-11 AQ, board#620 / #227): T1.4 checkDailyDrawdown removed from riskTriggers.ts; single-day loss control is owned exclusively by P8 (trading:risk_config.portfolio.dailyPnlLossLimit and portfolio.dailyPnlLossLimitPct in riskChecks/p8DailyPnl.ts). Kept in KV and DEFAULT_TRADING_CONFIG so the config identity matches the live Paper grant; remove on the next planned re-pin."
+        },
+        "screener.newsSentimentScoreEnabled": {
+          "owner": "trading:config",
+          "type": "boolean",
+          "range": "true | false",
+          "optional": true,
+          "absent_means": false,
+          "default_owner": "none: absent is off (worker/src/lib/marketScreener.ts reads sc.newsSentimentScoreEnabled === true); no code default, so the merged config the Paper grant pins is unchanged",
+          "optuna": false,
+          "note": "Wei 2026-12-05 (#454 #3): TW news must not move the screener score. Gates the news-sentiment tilt in applyScreenerNewsSentiment (worker/src/lib/screenerPostRouteOverlays.ts: +5 / +3 requested, only the -3 negative tilt reaches Score V2). Off: the score is untouched and each candidate with a non-zero requested tilt gets a screener funnel item stage news_sentiment (reason *_shadow, evidence wouldApplyDelta) plus a [Step 4a] debug summary. The frozen overlay replay records the flag in the packet policy; packets without it replay as applied (legacy). Changed by hand only; not in any Optuna or GA search space."
         }
       }
     },

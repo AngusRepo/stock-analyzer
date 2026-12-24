@@ -56,6 +56,7 @@ const SYNC_REQUIRED_TASKS = new Set([
   'mops-openapi-archive',
   'pg-mirror-catchup',
   'pg-mirror-parity',
+  'tw-news-ingest', 'tw-news-ingest-premarket', 'tw-news-official-daily',
   'weekly-drift-retrain',
   'weekly-readiness', 'monthly-readiness',
   'model-ic-full-check',

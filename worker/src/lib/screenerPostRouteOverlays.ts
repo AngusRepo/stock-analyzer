@@ -49,8 +49,11 @@ export function applyScoreV2NewsThemeAdjustment(
   return appliedRankingDelta
 }
 
+/** News sentiment tilt. `enabled` comes from KV trading:config.screener.newsSentimentScoreEnabled
+ * (absent = off, Wei 12/5): when off the score is untouched and each candidate with a non-zero
+ * requested tilt still gets a shadow event saying what the tilt would have done. */
 export function applyScreenerNewsSentiment(scored: OverlayCandidate[], overlayEligibleSymbols: Set<string>,
-  newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>) {
+  newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>, options: { enabled: boolean }): OverlayEvent[] {
       const sentimentMap = new Map<string, { pos: number; neg: number; total: number }>()
       for (const r of (newsAgg ?? [])) {
         if (!sentimentMap.has(r.symbol)) sentimentMap.set(r.symbol, { pos: 0, neg: 0, total: 0 })
@@ -60,16 +63,40 @@ export function applyScreenerNewsSentiment(scored: OverlayCandidate[], overlayEl
         if (r.sentiment === 'negative') s.neg += r.cnt
       }
 
+      const events: OverlayEvent[] = []
       for (const c of scored) {
         if (!overlayEligibleSymbols.has(c.symbol)) continue
         const s = sentimentMap.get(c.symbol)
         if (!s || s.total === 0) continue
         const posRatio = s.pos / s.total
         const negRatio = s.neg / s.total
-        if (posRatio > 0.6) applyScoreV2NewsThemeAdjustment(c, 5, 'positive_news_sentiment')
-        else if (posRatio > 0.4) applyScoreV2NewsThemeAdjustment(c, 3, 'positive_news_sentiment')
-        else if (negRatio > 0.4) applyScoreV2NewsThemeAdjustment(c, -3, 'negative_news_sentiment', ['negative_news_sentiment'])
+        const [requestedDelta, reason, riskFlags]: [number, string, string[]] =
+          posRatio > 0.6 ? [5, 'positive_news_sentiment', []]
+            : posRatio > 0.4 ? [3, 'positive_news_sentiment', []]
+              : negRatio > 0.4 ? [-3, 'negative_news_sentiment', ['negative_news_sentiment']]
+                : [0, '', []]
+        if (requestedDelta === 0) continue
+        const before = c.score
+        const appliedDelta = options.enabled
+          ? applyScoreV2NewsThemeAdjustment(c, requestedDelta, reason, riskFlags)
+          : 0
+        // Same adjustment on a copy: the points the tilt would have moved the score by.
+        const wouldApplyDelta = options.enabled
+          ? appliedDelta
+          : applyScoreV2NewsThemeAdjustment({ score: c.score, score_components: c.score_components }, requestedDelta, reason, riskFlags)
+        events.push({
+          symbol: c.symbol,
+          name: c.name,
+          stage: 'news_sentiment',
+          decision: 'observe',
+          reasonCode: options.enabled ? reason : `${reason}_shadow`,
+          scoreBefore: before,
+          scoreAfter: c.score,
+          evidence: { enabled: options.enabled, pos: s.pos, neg: s.neg, total: s.total,
+            requestedDelta, appliedDelta, wouldApplyDelta },
+        })
       }
+      return events
 }
 
 export function applyScreenerBuzz(scored: OverlayCandidate[], overlayEligibleSymbols: Set<string>, context: OverlayThemeContext) {

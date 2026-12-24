@@ -19,7 +19,7 @@ const spec: StrategySpec = { id: 'base', version: 'strategy-spec-v1', name: 'bas
   ownerType: 'strategy', promotionStatus: 'production', familyId: 'TREND_RECLAIM_CONTINUATION', variantId: 'base',
   alphaBucket: 'trend_following', supportedRegimes: ['bull'], thesis: 'local', thresholds: { minFactorSignals: { base: .5 } },
   candidatePolicy: { poolQuota: 10, costBudget: 10 }, riskNotes: [], createdBy: 'p5_strategy_governance' }
-async function fixture() {
+async function fixture(newsSentimentScoreEnabled?: boolean) {
   const symbols = ['1000', '1001', '1002']
   const universe = symbols.map((symbol, i) => ({ symbol, name: symbol, sector: 'Semiconductor', industry: 'Semiconductor',
     score: 60, reason: 'base', chip_score: 20, tech_score: 18, momentum_score: 10,
@@ -55,7 +55,8 @@ async function fixture() {
   await capture.partitioned('recent_sessions', [...eligible], symbols, async scope => ({ rows: recent.filter(row => scope.includes(row.symbol)), missing_identity_symbols: [] }))
   // Exact sequence from actual formal call sites, before serialization.
   const scored = structuredClone(universe), excluded = new Set<string>()
-  applyScreenerNewsSentiment(scored, eligible, news.filter(row => eligible.has(row.symbol)))
+  applyScreenerNewsSentiment(scored, eligible, news.filter(row => eligible.has(row.symbol)),
+    { enabled: newsSentimentScoreEnabled !== false })
   applyScreenerBuzz(scored, eligible, { ...theme, hotConcepts: new Set() })
   applyScreenerExternalRisk(scored, eligible, materializeExternalEvidenceRisk([{ symbols: [...eligible], rows: riskRows }]), built.plan.coarseQueue, excluded)
   scored.sort((a, b) => b.score - a.score)
@@ -79,7 +80,8 @@ async function fixture() {
   capture.record('core_seed_materialization', { owner: 'screener_pre_ml_seed_request', write_status: 'acknowledged', rows: materializeScreenerCoreSeeds(finalSeed, ctx) })
   const packet = capture.freeze({ signalDate: identity.signalDate, universeSymbols: symbols, formalSymbols: [...eligible],
     finalSeed, safetyExcludedSymbols: [...excluded], policy: { regime: 'bull', highFreqPenalty: 6, newMoneyBonus: 2,
-      technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: 2 } })
+      technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: 2,
+      ...(newsSentimentScoreEnabled === undefined ? {} : { newsSentimentScoreEnabled }) } })
   return { built, packet, finalSeed }
 }
 
@@ -164,4 +166,40 @@ test('candidate recent-session safety can legitimately leave no picks; never top
     plan: { breadthPool: [], coarseQueue: [] }, specs: built.source.inputs.specs })
   assert.equal(empty.status, 'replayed', 'explicit zero admission is not missing source or manufactured performance')
   if (empty.status === 'replayed') assert.deepEqual(empty.finalSeed, [])
+})
+
+test('news sentiment KV switch: off keeps the score and records the shadow; the packet policy replays either way', async () => {
+  const on = await fixture(true), off = await fixture(false)
+  assert.deepEqual(on.finalSeed.map(row => [row.symbol, row.score]), [['1000', 45]])
+  assert.deepEqual(off.finalSeed.map(row => [row.symbol, row.score]), [['1000', 48]], 'the -3 negative tilt is not applied when off')
+  for (const { built, packet, finalSeed } of [on, off]) {
+    const baseline = replayFrozenPostRoute({ packet, universe: built.source.inputs.universe, plan: built.plan, specs: built.source.inputs.specs })
+    assert.equal(baseline.status, 'replayed')
+    if (baseline.status !== 'replayed') throw new Error('missing replay')
+    assert.deepEqual(baseline.finalSeed, finalSeed)
+  }
+  const invalid = structuredClone(off.packet);
+  (invalid.policy as any).newsSentimentScoreEnabled = 'false'
+  assert.throws(() => replayFrozenPostRoute({ packet: invalid, universe: off.built.source.inputs.universe,
+    plan: off.built.plan, specs: off.built.source.inputs.specs }), /atomic_overlay_policy_invalid/)
+
+  const candidate = () => [{ symbol: '1000', name: 'x', score: 60, reason: 'base',
+    score_components: JSON.stringify(buildScoreV2Components({ mlEdge: 15, chipFlow: 15, technicalStructure: 15, fundamentalQuality: 15 })) },
+    { symbol: '1001', name: 'y', score: 60, reason: 'base',
+    score_components: JSON.stringify(buildScoreV2Components({ mlEdge: 15, chipFlow: 15, technicalStructure: 15, fundamentalQuality: 15 })) }]
+  const rows = [{ symbol: '1000', sentiment: 'negative', cnt: 3 }, { symbol: '1001', sentiment: 'positive', cnt: 4 }]
+  const eligible = new Set(['1000', '1001'])
+  const shadow = candidate(), shadowBefore = structuredClone(shadow)
+  const shadowEvents = applyScreenerNewsSentiment(shadow, eligible, rows, { enabled: false })
+  assert.deepEqual(shadow, shadowBefore, 'off: score and score_components untouched')
+  assert.deepEqual(shadowEvents.map(event => [event.symbol, event.stage, event.reasonCode, event.evidence?.requestedDelta,
+    event.evidence?.appliedDelta, event.evidence?.wouldApplyDelta]), [
+    ['1000', 'news_sentiment', 'negative_news_sentiment_shadow', -3, 0, -3],
+    ['1001', 'news_sentiment', 'positive_news_sentiment_shadow', 5, 0, 0],
+  ])
+  const live = candidate()
+  const liveEvents = applyScreenerNewsSentiment(live, eligible, rows, { enabled: true })
+  assert.deepEqual(live.map(row => row.score), [57, 60])
+  assert.deepEqual(liveEvents.map(event => [event.reasonCode, event.evidence?.appliedDelta]),
+    [['negative_news_sentiment', -3], ['positive_news_sentiment', 0]])
 })

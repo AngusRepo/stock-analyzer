@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Card #790 (S1-6 r7): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
+"""Card #790 (S1-6 r8): Activation, Kill Switch, Quiesce Check, Drain, Readback, Canary, and Mark-Dirty CLI
 for Cloud SQL Stage 1 (`learning` domain dual-write mirror).
 
 ==============================================================================
@@ -117,42 +117,49 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
    - Invariant: Once any table records `status='diff'` for a `run_date` (`daily`:
      `level IN ('L0','L1','L2')`; `weekly`: `level = 'weekly'`), that day is terminal
      `diff` (`acceptance=false`) even after catch-up/reconciliation and rerun. There is
-     intentionally NO automated CLI unblock command; parity resets naturally on the next
-     trading day.
+     intentionally NO automated CLI unblock command; `daily` resets naturally on the
+     next trading day, while `weekly` resets naturally on the next weekly run.
    - If M1-c must manually unblock a `run_date` (ONLY after root-cause investigation and
      verified reconciliation proving PG == D1), M1-c MUST clear BOTH PG and Worker KV
      together and leave an audit record (board card / incident log with `run_date`,
-     `mode`, affected tables, root cause, reconciliation proof, and UTC timestamp):
+     `mode`, affected tables, root cause, reconciliation proof, archived KV state, and
+     UTC timestamp):
      a) Inspect first, then delete ONLY that date+mode's `status='diff'` data-table rows
         in PG `sv_mirror.parity_runs_v1` (via Auth Proxy as admin; NEVER delete control
-        marker rows `table_name LIKE '__%'`):
+        marker rows where `left(table_name, 2) = '__'`; use `left(table_name, 2) <> '__'`
+        rather than SQL `LIKE` because `_` is a single-character wildcard):
           -- Daily (`mode=daily`):
           SELECT run_id, run_date, table_name, level, diff_count, status
             FROM sv_mirror.parity_runs_v1
            WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
-             AND level IN ('L0', 'L1', 'L2') AND table_name NOT LIKE '__%';
+             AND level IN ('L0', 'L1', 'L2') AND left(table_name, 2) <> '__';
           DELETE FROM sv_mirror.parity_runs_v1
            WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
-             AND level IN ('L0', 'L1', 'L2') AND table_name NOT LIKE '__%';
+             AND level IN ('L0', 'L1', 'L2') AND left(table_name, 2) <> '__';
           -- Weekly (`mode=weekly`):
           SELECT run_id, run_date, table_name, level, diff_count, status
             FROM sv_mirror.parity_runs_v1
            WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
-             AND level = 'weekly' AND table_name NOT LIKE '__%';
+             AND level = 'weekly' AND left(table_name, 2) <> '__';
           DELETE FROM sv_mirror.parity_runs_v1
            WHERE run_date = '<YYYY-MM-DD>' AND status = 'diff'
-             AND level = 'weekly' AND table_name NOT LIKE '__%';
-     b) Delete BOTH corresponding Worker KV keys for that `<mode>` (`daily` or `weekly`)
-        so Worker does not no-op on terminal `diff` and monitoring does not read stale
-        `diff`:
+             AND level = 'weekly' AND left(table_name, 2) <> '__';
+     b) BEFORE deleting KV state, read and archive the JSON contents of
+        `pg_mirror:parity:state:<mode>:<YYYY-MM-DD>` into the audit record (deleting
+        this key also removes the day's accumulated `unexpected_vacuous_tables` list;
+        if that list is non-empty, M1-c MUST complete the §8 root-cause review and
+        sign-off before counting any rerun as passed). Then delete BOTH corresponding
+        Worker KV keys for that `<mode>` (`daily` or `weekly`) so Worker does not no-op
+        on terminal `diff` and monitoring does not read stale `diff`:
           - Per-day segmented state key: `pg_mirror:parity:state:<mode>:<YYYY-MM-DD>`
             (i.e. `pg_mirror:parity:state:daily:<YYYY-MM-DD>` or
             `pg_mirror:parity:state:weekly:<YYYY-MM-DD>`)
           - Latest summary key: `pg_mirror:parity:v1:<mode>`
             (i.e. `pg_mirror:parity:v1:daily` or `pg_mirror:parity:v1:weekly`)
-     c) Read back PG (`SELECT COUNT(*) ... WHERE status = 'diff'` == 0) and both KV keys
-        (HTTP 404 / absent), then trigger a fresh parity rerun and verify
-        `acceptance=true` before recording the unblock completion in the audit log.
+     c) Read back PG (`SELECT COUNT(*) ... WHERE status = 'diff' AND left(table_name, 2) <> '__'` == 0)
+        and both KV keys (HTTP 404 / absent), then trigger a fresh parity rerun and
+        verify `acceptance=true` (plus §8 sign-off if archived KV state had unexpected
+        empty tables) before recording the unblock completion in the audit log.
 
 8. Parity Acceptance Judgment Rule — Worker-to-Controller 260s Timeout + Unexpected
    Empty Tables (SPEC 12/23 補三 #1–#2; prerequisite for 12/30 flip & 1/6 exit gate):
@@ -161,15 +168,25 @@ OPERATIONAL RUNBOOK & E-7 GOVERNANCE (SPEC §3.7, §3.10, §4.1, §11-6..§11-8,
      Worker fetch timeout (`260 s` = `time_budget_sec 240s + 20s`, logged as
      `failed: /internal/pg-mirror/learning/parity mode=<daily|weekly> ... error_class=timeout`),
      the timed-out segment's response body never reaches Worker, so any in-flight
-     `unexpected_vacuous_tables` list from that segment is lost before the retry
-     re-compares D1 vs PG (same-day `diff` rows are still preserved in PG per Appendix #7).
+     unexpected-empty table list from that segment is lost before the retry re-compares
+     D1 vs PG (same-day `diff` rows are still preserved in PG per Appendix #7).
    - Mandatory M1-c judgment rule (applied to daily/weekly acceptance & 1/6 Stage 1 exit):
-     If a day's logs show BOTH:
+     If a day's logs show:
        (1) Worker-waiting-for-controller timeout (`error_class=timeout` on
            `/internal/pg-mirror/learning/parity`, 260 s), AND
-       (2) unexpected empty table(s) (`unexpected_vacuous_tables` in controller logs or
-           `sv_mirror.parity_runs_v1` `status='skipped'` with `metrics_json`
-           `parity_status='vacuous'` for an unexpected empty table) BEFORE the rerun,
+       (2) BEFORE the rerun, unexpected empty table(s) occurred — checked via BOTH:
+           - Controller log: `[pg_mirror.parity] run_complete` with `unexpected_vacuous=` > 0
+             (NOTE: if `[pg_mirror.parity] run_complete` is missing because controller
+             aborted mid-run, logs and PG rows may be incomplete and M1-c MUST NOT
+             assume there were zero unexpected empty tables; inspect and sign off).
+           - PG `sv_mirror.parity_runs_v1` (distinguishes unexpected
+             `vacuous_reason = 'window_empty_both_sides'` from expected empty reasons
+             such as `'table_empty'` or `'no_new_rows_since:...'`):
+               SELECT DISTINCT table_name
+                 FROM sv_mirror.parity_runs_v1
+                WHERE run_date = '<YYYY-MM-DD>' AND status = 'skipped'
+                  AND metrics_json::jsonb->>'parity_status' = 'vacuous'
+                  AND metrics_json::jsonb->>'vacuous_reason' = 'window_empty_both_sides';
      then that day does NOT automatically count as passed (`acceptance=true` alone is
      insufficient). M1-c MUST inspect the controller/Worker logs, verify why those
      table(s) were unexpectedly empty before the rerun (confirming no silent data loss),

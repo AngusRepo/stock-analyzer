@@ -311,7 +311,7 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             "gap_reload",
             "reconcile",
             "65",
-            # SPEC 12/23 Appendix #9 & 12/23 補三 #3: manual same-day diff unblock runbook
+            # SPEC 12/23 Appendix #9 & 12/23 補三 #3 (r8 F1/S1/S2): manual same-day diff unblock runbook
             "sv_mirror.parity_runs_v1",
             "pg_mirror:parity:state:<mode>:<YYYY-MM-DD>",
             "pg_mirror:parity:state:daily:<YYYY-MM-DD>",
@@ -319,17 +319,28 @@ class TestPgMirrorActivateOffline(unittest.TestCase):
             "pg_mirror:parity:v1:<mode>",
             "pg_mirror:parity:v1:daily",
             "pg_mirror:parity:v1:weekly",
-            "table_name NOT LIKE '__%'",
-            # SPEC 12/23 補三 #1-#2: 260s Worker-to-controller timeout + unexpected empty tables rule
+            "left(table_name, 2) <> '__'",
+            "left(table_name, 2) = '__'",
+            "next weekly run",
+            # SPEC 12/23 補三 #1-#2 (r8 F2): 260s Worker-to-controller timeout + unexpected empty tables rule
             "260 s",
             "/internal/pg-mirror/learning/parity",
             "error_class=timeout",
-            "unexpected_vacuous_tables",
+            "[pg_mirror.parity] run_complete",
+            "unexpected_vacuous=",
+            "metrics_json::jsonb->>'parity_status' = 'vacuous'",
+            "metrics_json::jsonb->>'vacuous_reason' = 'window_empty_both_sides'",
+            "MUST NOT",
             "1/6",
             # CR r6 S1 operational rule
             "NEVER delete `db:routing:v1:learning`",
         ):
             self.assertIn(token, doc)
+        # r8 F1: NEVER allow unescaped SQL `LIKE '__%'` wildcard bug in runbook SQL or notes!
+        self.assertNotIn("LIKE '__%'", doc)
+        self.assertNotIn("NOT LIKE '__%'", doc)
+        # r8 F2: Controller logs print `unexpected_vacuous=<N>`, NEVER `unexpected_vacuous_tables`!
+        self.assertNotIn("`unexpected_vacuous_tables` in controller logs", doc)
 
     def test_cr_r6_s1_deleted_or_unknown_kv_after_prior_activation_requires_post_kill(self) -> None:
         """CR r6 S1: Deleted routing KV key or unknown/corrupt KV value after prior activation MUST be
@@ -2654,6 +2665,219 @@ class TestPgMirrorActivateLivePG16(unittest.TestCase):
                             with conn.cursor() as cur:
                                 cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
                                 cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+
+    def test_r8_live_pg_runbook_docstring_sql_executes_verbatim_for_f1_and_f2(self) -> None:
+        """CR r8 F1 & F2 (live PG16): Extract ALL SQL statements directly from `pg_mirror_activate.__doc__`
+        (§7 daily/weekly SELECT & DELETE unblock queries + §8 unexpected vacuous SELECT query) and execute
+        them verbatim against live PG16!
+
+        Proves:
+          1. §8 unexpected vacuous SELECT returns ONLY `window_empty_both_sides` tables (excludes expected
+             `table_empty`, `no_new_rows_since:...`, non-vacuous `skipped`, and other dates).
+          2. §7 daily SELECT & DELETE match and remove ONLY target-date `daily` (`L0`/`L1`/`L2`) `diff`
+             data-table rows while preserving ALL `__*` control rows (even with `status='diff'`), `ok`/vacuous
+             rows, `weekly` rows, and other dates.
+          3. §7 weekly SELECT & DELETE match and remove ONLY target-date `weekly` `diff` data-table rows
+             while preserving ALL `__*` control rows, `ok`/vacuous rows, and other dates.
+        """
+        dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+        self.assertTrue(dsn, "CLOUDSQL_TEST_PG_DSN required (fail-closed, never skip).")
+        import psycopg  # type: ignore
+        import re as _re
+
+        doc = pma.__doc__ or ""
+        sql_blocks = [
+            m.group(0).strip()
+            for m in _re.finditer(
+                r"(?m)^[ ]{10,}(?:SELECT|DELETE)\b[^`]*?FROM\s+sv_mirror\.parity_runs_v1[^`]*?;",
+                doc,
+            )
+        ]
+        # Expect exact 5 SQL statements in docstring order:
+        # [0] daily SELECT, [1] daily DELETE, [2] weekly SELECT, [3] weekly DELETE, [4] §8 vacuous SELECT
+        self.assertEqual(
+            len(sql_blocks),
+            5,
+            f"Expected 5 SQL blocks in pg_mirror_activate.__doc__, extracted {len(sql_blocks)}: {sql_blocks!r}",
+        )
+        daily_select_sql, daily_delete_sql, weekly_select_sql, weekly_delete_sql, vacuous_select_sql = [
+            s.replace("<YYYY-MM-DD>", "2026-12-30") for s in sql_blocks
+        ]
+        self.assertTrue(daily_select_sql.startswith("SELECT"))
+        self.assertTrue(daily_delete_sql.startswith("DELETE"))
+        self.assertTrue(weekly_select_sql.startswith("SELECT"))
+        self.assertTrue(weekly_delete_sql.startswith("DELETE"))
+        self.assertTrue(vacuous_select_sql.startswith("SELECT"))
+
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
+                cur.execute(
+                    """
+                    CREATE SCHEMA sv_mirror;
+                    CREATE TABLE sv_mirror.parity_runs_v1 (
+                      run_id TEXT NOT NULL,
+                      run_date TEXT NOT NULL,
+                      table_name TEXT NOT NULL,
+                      level TEXT NOT NULL CHECK (level IN ('L0', 'L1', 'L2', 'weekly')),
+                      metrics_json TEXT NOT NULL,
+                      diff_count INTEGER NOT NULL DEFAULT 0 CHECK (diff_count >= 0),
+                      status TEXT NOT NULL CHECK (status IN ('ok', 'diff', 'error', 'skipped')),
+                      PRIMARY KEY (run_id, table_name, level)
+                    );
+                    """
+                )
+
+        try:
+            seed_rows = [
+                # Target date (2026-12-30) daily diffs (multi-char table names that `NOT LIKE '__%'` previously MISSED!)
+                ("run-d1", "2026-12-30", "predictions", "L0", '{"diff":2}', 2, "diff"),
+                ("run-d1", "2026-12-30", "predictions", "L1", '{"diff":1}', 1, "diff"),
+                ("run-d1", "2026-12-30", "strategy_decision_log", "L2", '{"diff":3}', 3, "diff"),
+                # Target date daily ok
+                ("run-d1", "2026-12-30", "persona_opinions", "L0", '{"ok":true}', 0, "ok"),
+                # Target date weekly diff & ok
+                ("run-w1", "2026-12-30", "predictions", "weekly", '{"diff":5}', 5, "diff"),
+                ("run-w1", "2026-12-30", "persona_opinions", "weekly", '{"ok":true}', 0, "ok"),
+                # Target date control marker rows (including synthetic status='diff' to prove left(table_name,2)<>'__' protects them!)
+                ("post-kill-pending-1", "2026-12-30", "__reload_pending__", "L0", '{"event":"reload_pending"}', 0, "skipped"),
+                ("kill-1", "2026-12-30", "__kill_switch__", "L0", '{"event":"kill_switch"}', 0, "skipped"),
+                ("ctrl-diff-d", "2026-12-30", "__ctrl_sentinel__", "L0", '{"event":"sentinel"}', 1, "diff"),
+                ("ctrl-diff-w", "2026-12-30", "__ctrl_sentinel__", "weekly", '{"event":"sentinel"}', 1, "diff"),
+                # Prior date (2026-12-29) daily & weekly diffs (MUST remain untouched!)
+                ("run-prev-d", "2026-12-29", "predictions", "L0", '{"diff":4}', 4, "diff"),
+                ("run-prev-w", "2026-12-29", "predictions", "weekly", '{"diff":6}', 6, "diff"),
+                # Target date vacuous rows: 1 unexpected (`window_empty_both_sides`) + 2 expected + 1 non-vacuous skipped
+                (
+                    "run-d1",
+                    "2026-12-30",
+                    "price_horizon_labels_v1",
+                    "L1",
+                    json.dumps({"parity_status": "vacuous", "vacuous": True, "vacuous_reason": "window_empty_both_sides"}),
+                    0,
+                    "skipped",
+                ),
+                (
+                    "run-d1",
+                    "2026-12-30",
+                    "price_horizon_labels_v1",
+                    "L2",
+                    json.dumps({"parity_status": "vacuous", "vacuous": True, "vacuous_reason": "window_empty_both_sides"}),
+                    0,
+                    "skipped",
+                ),
+                (
+                    "run-d1",
+                    "2026-12-30",
+                    "stock_memories",
+                    "L1",
+                    json.dumps({"parity_status": "vacuous", "vacuous": True, "vacuous_reason": "table_empty"}),
+                    0,
+                    "skipped",
+                ),
+                (
+                    "run-d1",
+                    "2026-12-30",
+                    "ipo_shadow_batches_v1",
+                    "L1",
+                    json.dumps({"parity_status": "vacuous", "vacuous": True, "vacuous_reason": "no_new_rows_since:2026-12-10"}),
+                    0,
+                    "skipped",
+                ),
+                (
+                    "run-d1",
+                    "2026-12-30",
+                    "skipped_other_table",
+                    "L0",
+                    json.dumps({"reason": "layer_error"}),
+                    0,
+                    "skipped",
+                ),
+                # Prior date unexpected vacuous (MUST NOT match 2026-12-30 query)
+                (
+                    "run-prev-d",
+                    "2026-12-29",
+                    "meta_shadow_decisions",
+                    "L1",
+                    json.dumps({"parity_status": "vacuous", "vacuous": True, "vacuous_reason": "window_empty_both_sides"}),
+                    0,
+                    "skipped",
+                ),
+            ]
+            with psycopg.connect(dsn) as conn:
+                with conn.cursor() as cur:
+                    cur.executemany(
+                        """
+                        INSERT INTO sv_mirror.parity_runs_v1
+                          (run_id, run_date, table_name, level, metrics_json, diff_count, status)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        seed_rows,
+                    )
+                conn.commit()
+
+                # 1. Execute §8 unexpected vacuous SELECT verbatim
+                with conn.cursor() as cur:
+                    cur.execute(vacuous_select_sql)
+                    vac_tables = [r[0] for r in cur.fetchall()]
+                self.assertEqual(vac_tables, ["price_horizon_labels_v1"])
+
+                # 2. Execute §7 daily SELECT verbatim -> must find ALL 3 daily diff data-table rows, 0 control/weekly/other-date
+                with conn.cursor() as cur:
+                    cur.execute(daily_select_sql)
+                    daily_found = sorted((r[2], r[3], r[4]) for r in cur.fetchall())
+                self.assertEqual(
+                    daily_found,
+                    [
+                        ("predictions", "L0", 2),
+                        ("predictions", "L1", 1),
+                        ("strategy_decision_log", "L2", 3),
+                    ],
+                )
+
+                # 3. Execute §7 daily DELETE verbatim -> removes ONLY those 3 rows!
+                with conn.cursor() as cur:
+                    cur.execute(daily_delete_sql)
+                    self.assertEqual(cur.rowcount, 3)
+                conn.commit()
+
+                with conn.cursor() as cur:
+                    cur.execute(daily_select_sql)
+                    self.assertEqual(cur.fetchall(), [])
+                    # Control rows, other date diffs, daily ok, vacuous, and weekly diff MUST remain intact!
+                    cur.execute("SELECT COUNT(*) FROM sv_mirror.parity_runs_v1 WHERE left(table_name, 2) = '__'")
+                    self.assertEqual(int(cur.fetchone()[0]), 4)
+                    cur.execute("SELECT COUNT(*) FROM sv_mirror.parity_runs_v1 WHERE run_date = '2026-12-29' AND status = 'diff'")
+                    self.assertEqual(int(cur.fetchone()[0]), 2)
+
+                # 4. Execute §7 weekly SELECT verbatim -> must find ONLY 2026-12-30 weekly diff data-table row!
+                with conn.cursor() as cur:
+                    cur.execute(weekly_select_sql)
+                    weekly_found = sorted((r[2], r[3], r[4]) for r in cur.fetchall())
+                self.assertEqual(weekly_found, [("predictions", "weekly", 5)])
+
+                # 5. Execute §7 weekly DELETE verbatim -> removes ONLY that 1 weekly diff row!
+                with conn.cursor() as cur:
+                    cur.execute(weekly_delete_sql)
+                    self.assertEqual(cur.rowcount, 1)
+                conn.commit()
+
+                with conn.cursor() as cur:
+                    cur.execute(weekly_select_sql)
+                    self.assertEqual(cur.fetchall(), [])
+                    # Control rows, other date diffs, ok rows, and vacuous rows ALL remain intact!
+                    cur.execute("SELECT COUNT(*) FROM sv_mirror.parity_runs_v1 WHERE left(table_name, 2) = '__'")
+                    self.assertEqual(int(cur.fetchone()[0]), 4)
+                    cur.execute("SELECT COUNT(*) FROM sv_mirror.parity_runs_v1 WHERE run_date = '2026-12-29' AND status = 'diff'")
+                    self.assertEqual(int(cur.fetchone()[0]), 2)
+                    cur.execute("SELECT COUNT(*) FROM sv_mirror.parity_runs_v1 WHERE run_date = '2026-12-30' AND status = 'ok'")
+                    self.assertEqual(int(cur.fetchone()[0]), 2)
+                    cur.execute(vacuous_select_sql)
+                    self.assertEqual([r[0] for r in cur.fetchall()], ["price_horizon_labels_v1"])
+        finally:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DROP SCHEMA IF EXISTS sv_mirror CASCADE")
 
 
 if __name__ == "__main__":

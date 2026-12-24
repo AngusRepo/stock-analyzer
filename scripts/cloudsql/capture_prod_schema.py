@@ -67,7 +67,15 @@ EXPECTED_DOMAINS: tuple[str, ...] = (
 )
 ALLOWED_METADATA_TABLES: frozenset[str] = frozenset({"sqlite_master", "sqlite_sequence"})
 MAX_METADATA_ROW_ESTIMATE = 1000
-DEFAULT_ROWS_READ_BUDGET = 1500
+# Recalculated in Card #944 (X-1 / #799 12/22 #4):
+#   - 2026-12-19 prod capture actual across 7 domains: 1,491 rows_read
+#     (1,331 sqlite_master objects + 73 sqlite_sequence rows + 87 EXPLAIN/estimate/scan overhead)
+#     against the prior 1,500 budget (only 9 rows of headroom remaining).
+#   - origin/main (d1e77e7e8) projected 7-domain sqlite_master: 1,351 rows (+20 net objects from
+#     post-12/19 migrations ops/0036, paper/0016, learning/0086) -> projected 1,511 rows_read.
+#   - Formula: ceil(max(1491, 1511) * 1.5 / 1000) * 1000 = 3000 (1.99x baseline, +1,489 rows
+#     headroom; 2x circuit breaker = 6,000 rows).
+DEFAULT_ROWS_READ_BUDGET = 3000
 DEFAULT_WRANGLER_TIMEOUT_SEC = 60
 
 # F3: Capture rowid ORDER BY rowid to preserve exact SQLite trigger creation order

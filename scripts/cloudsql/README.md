@@ -37,7 +37,7 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
 
 | Sub-card | Script / File | Purpose & Typical Invocation |
 |---|---|---|
-| **S0-1** | `capture_prod_schema.py` | Read-only prod D1 `sqlite_master` + `sqlite_sequence` capture (`--plan` default, 0 remote calls; `--apply` weekend-gated with `.export_d1.lock`, EXPLAIN + `MAX(rowid) <= 1000`, `rows_read` 2x circuit breaker). |
+| **S0-1** | `capture_prod_schema.py` | Read-only prod D1 `sqlite_master` + `sqlite_sequence` capture (`--plan` default, 0 remote calls; `--apply` weekend-gated with `.export_d1.lock`, EXPLAIN + `MAX(rowid) <= 1000`, `DEFAULT_ROWS_READ_BUDGET = 3000` with `2x` circuit breaker = `6000`). |
 | **S0-1** | `schema_logical.py` | Extract SPEC §3 #3 v2 logical schema JSON (incl. `autoincrement`, `strict`, `collate`, FK `deferrable`/`initially_deferred`, trigger `creation_order`) and run item-by-item prod-vs-repo `--diff` (`--fail-on-diff` gate). |
 | **S0-1** | `s1_exclusions.json` | Committed S1 exclusion & system-object whitelist (`core.stock_analysis_reports`, `idx_strategy_decision_log_ref_v2_pending`, `d1_migrations`, `_cf_*`, `sqlite_*`, `legacy_rowid`, NaN CHECK). |
 | **S0-2** | `build_pg_ddl.py`, `sqlite_expr_to_pg.py`, `pg_catalog_diff.py` | Generate PG 16 DDL bundles per domain + translate SQLite CHECK/WHERE/expression syntax + verify PG catalog parity (including `datcollate = 'C'`). |
@@ -53,13 +53,18 @@ Offline migration tooling, schema verification, dialect audit, and formal Cloud 
 - **Generated artifacts** (prod captures, logical schemas, diffs, DDL bundles, JSONL exports, type reports, rewrite plans) MUST be written to FireCuda:
   `/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/`
   and MUST **NOT** be committed to git.
-- **Committed JSON config/contract/inventory files under `scripts/cloudsql/`**:
+- **Committed JSON config/contract/inventory & curated X-1 diff files under `scripts/cloudsql/`**:
   1. `scripts/cloudsql/s1_exclusions.json` (S0-1)
   2. `scripts/cloudsql/trigger_error_contract.json` (S0-3)
   3. `scripts/cloudsql/learning_writer_inventory.json` (S1-0 writer ratchet inventory & per-process table lists)
   4. `scripts/cloudsql/learning_pg_migration_manifest.json` (S1-0 Q4 learning D1→PG migration baseline manifest)
   5. `scripts/cloudsql/s1_0_verification_evidence.json` (S1-0 path:line verification evidence)
   6. `scripts/cloudsql/catchup_keyrange_overrides.json` (S1-0 draft bounded catch-up windows for `full` tables)
+  7. `scripts/cloudsql/schema_diffs/diff_{ops,core,paper,research,execution}_20261219.md` (Card #944 / X-1 sanitized 5-domain prod-vs-repo disposition reports; raw `*.json` diffs remain on FireCuda)
+- **Capture Rows-Read Budget Derivation (Card #944 / #799 12/22 #4)**:
+  - 2026-12-19 prod capture actual across 7 domains: `1,491` rows_read (`1,331` `sqlite_master` objects + `73` `sqlite_sequence` rows + `87` EXPLAIN/estimate/scan overhead) vs old `1,500` budget (only 9 rows left).
+  - Current `origin/main` (`d1e77e7e8`) projected 7-domain `sqlite_master`: `1,351` rows (`+20` net objects from post-12/19 migrations `ops/0036`, `paper/0016`, `learning/0086`) -> projected `1,511` rows_read.
+  - Formula: `ceil(max(1491, 1511) * 1.5 / 1000) * 1000 = 3000` (`DEFAULT_ROWS_READ_BUDGET = 3000`, `1.99x` baseline, `+1,489` rows headroom; `2x` circuit breaker = `6,000`). Per-domain `MAX(rowid)` gate remains `1,000` (largest domain `learning` observed `674`, 67.4%).
 - **Public Repo Hygiene (E1)**: NEVER commit real GCS bucket names, GCP project IDs/numbers, IP addresses, Cloudflare account IDs, D1 UUIDs, or live connection strings.
 
 ---

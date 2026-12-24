@@ -466,13 +466,21 @@ export function computeMarkerOpsTimeoutMs(totalTimeoutMs: number): number {
 export interface InvocationOutboxBudget {
   totalTimeoutMs: number
   opsTimeoutMs: number
-  elapsedMs: number
+  /** Cumulative ops D1 time (capped at opsTimeoutMs). */
+  opsElapsedMs: number
+  /** Cumulative KV fallback time (capped at the totalTimeoutMs - opsTimeoutMs reserve). */
+  kvElapsedMs: number
   opsTimedOut: boolean
   budgetExhausted: boolean
   coalescedTables: Set<string>
   coalescedCount: number
   coalescedEntryCount: number
   coalescedErrorClass: CanonicalOutboxErrorClass | null
+}
+
+/** KV reserve left in this invocation; ops D1 time never eats into it (SPEC 12/23 補三 #5). */
+function remainingKvReserveMs(budget: InvocationOutboxBudget): number {
+  return Math.max(0, budget.totalTimeoutMs - budget.opsTimeoutMs - budget.kvElapsedMs)
 }
 
 export function createInvocationOutboxBudget(
@@ -482,7 +490,8 @@ export function createInvocationOutboxBudget(
   return {
     totalTimeoutMs: total,
     opsTimeoutMs: computeMarkerOpsTimeoutMs(total),
-    elapsedMs: 0,
+    opsElapsedMs: 0,
+    kvElapsedMs: 0,
     opsTimedOut: false,
     budgetExhausted: false,
     coalescedTables: new Set<string>(),
@@ -1048,7 +1057,7 @@ export async function flushCoalescedOutboxBudget(
   budget.coalescedErrorClass = null
 
   const flushId = generateFlushId(`coalesced:${options.source}`)
-  const remaining = budget.totalTimeoutMs - budget.elapsedMs
+  const remaining = remainingKvReserveMs(budget)
   let persisted = false
   if (!budget.budgetExhausted && remaining > 0) {
     const startMs = nowFn()
@@ -1065,8 +1074,8 @@ export async function flushCoalescedOutboxBudget(
       },
     )
     persisted = kvRes.ok
-    budget.elapsedMs += Math.max(0, nowFn() - startMs)
-    if (kvRes.timedOut || (!persisted && budget.elapsedMs >= budget.totalTimeoutMs)) {
+    budget.kvElapsedMs += Math.max(0, nowFn() - startMs)
+    if (kvRes.timedOut) {
       budget.budgetExhausted = true
     }
   }
@@ -1093,21 +1102,13 @@ export async function writeOpsOutboxRecord(
   const nowFn = options.now ?? Date.now
   const callStartMs = nowFn()
   const budget = options.invocationBudget
-  const effectiveTotalTimeoutMs =
-    budget !== undefined
-      ? Math.max(0, budget.totalTimeoutMs - budget.elapsedMs)
-      : options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
-        ? options.totalTimeoutMs
-        : null
-  const deadlineMs = effectiveTotalTimeoutMs !== null ? callStartMs + effectiveTotalTimeoutMs : null
-  const remainingBudgetMs = (): number | null => (deadlineMs === null ? null : deadlineMs - nowFn())
-  // SPEC 12/23 補三 #5 (CR r5 S1): cap ops D1 at 10s (2/3), always reserving 5s (1/3) for KV fallback.
-  const opsMaxMs =
-    budget !== undefined
-      ? budget.opsTimeoutMs
-      : options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
-        ? computeMarkerOpsTimeoutMs(options.totalTimeoutMs)
-        : null
+  // SPEC 12/23 補三 #5: ops D1 (estimate + insert + resolve, all writes of the invocation) shares 10s; KV keeps its own 5s.
+  const totalMs =
+    options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0 ? options.totalTimeoutMs : null
+  const localBudget = budget ?? (totalMs !== null ? createInvocationOutboxBudget(totalMs) : null)
+  const remainingOpsMs = (): number | null =>
+    localBudget === null ? null : Math.max(0, localBudget.opsTimeoutMs - localBudget.opsElapsedMs)
+  const remainingKvMs = (): number | null => (localBudget === null ? null : remainingKvReserveMs(localBudget))
   const maxPartBytes = options.maxPartBytes ?? OUTBOX_MAX_PART_BYTES
   const maxInvPayloadBytes = options.maxInvocationPayloadBytes ?? OUTBOX_MAX_INVOCATION_PAYLOAD_BYTES
   const globalPendingCapBytes = options.globalPendingCapBytes ?? OUTBOX_GLOBAL_PENDING_CAP_BYTES
@@ -1118,9 +1119,9 @@ export async function writeOpsOutboxRecord(
     options.allowEmptyTables === true,
   )
 
-  // SPEC 12/23 補三 #6 (CR r5 S2): once ops D1 or KV timed out in this invocation, coalesce
-  // subsequent marker/outbox writes immediately without waiting another 10-15s per write.
-  if (budget && (budget.budgetExhausted || budget.opsTimedOut || effectiveTotalTimeoutMs === 0)) {
+  // SPEC 12/23 補三 #6 (CR r5 S2): once ops D1 or KV timed out (or ops budget reached 10s) in this invocation,
+  // coalesce subsequent marker/outbox writes immediately without waiting another 10-15s per write.
+  if (budget && (budget.budgetExhausted || budget.opsTimedOut || remainingOpsMs() === 0)) {
     for (const t of effectiveTables) budget.coalescedTables.add(t)
     budget.coalescedCount += 1
     budget.coalescedEntryCount += Math.max(1, Math.floor(input.entryCount))
@@ -1149,11 +1150,7 @@ export async function writeOpsOutboxRecord(
       if (payloadBytes > maxInvPayloadBytes || invUsed + payloadBytes > maxInvPayloadBytes) {
         effectiveKind = 'table_dirty'
       } else {
-        const estRem = remainingBudgetMs()
-        const estTimeout =
-          opsMaxMs !== null && estRem !== null
-            ? Math.min(estRem, opsMaxMs)
-            : opsMaxMs ?? estRem
+        const estTimeout = remainingOpsMs()
         const estStartMs = nowFn()
         const estRes = options.opsDb
           ? await estimateGlobalPendingOutboxBytes(
@@ -1162,7 +1159,7 @@ export async function writeOpsOutboxRecord(
               estTimeout,
             )
           : { bytes: null, timedOut: false }
-        if (budget) budget.elapsedMs += Math.max(0, nowFn() - estStartMs)
+        if (localBudget) localBudget.opsElapsedMs += Math.max(0, nowFn() - estStartMs)
         opsTimedOutDuringEstimate = estRes.timedOut
         if (opsTimedOutDuringEstimate && budget) {
           budget.opsTimedOut = true
@@ -1200,7 +1197,7 @@ export async function writeOpsOutboxRecord(
       )
     }
     const kvStartMs = nowFn()
-    const kvTimeout = remainingBudgetMs()
+    const kvTimeout = remainingKvMs()
     const kvRes = await writeKvLostFallbackMarker(
       options.kv,
       effectiveTables,
@@ -1213,11 +1210,9 @@ export async function writeOpsOutboxRecord(
         timeoutMs: kvTimeout,
       },
     )
-    if (budget) {
-      budget.elapsedMs += Math.max(0, nowFn() - kvStartMs)
-      if (kvRes.timedOut || (!kvRes.ok && ((kvTimeout !== null && kvTimeout <= 0) || budget.elapsedMs >= budget.totalTimeoutMs))) {
-        budget.budgetExhausted = true
-      }
+    if (localBudget) {
+      localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
+      if (kvRes.timedOut) localBudget.budgetExhausted = true
     }
     return { persistedToOutbox: false, persistedToKv: kvRes.ok, effectiveKind }
   }
@@ -1264,11 +1259,7 @@ export async function writeOpsOutboxRecord(
       }
     }
 
-    const opsRem = remainingBudgetMs()
-    const boundedOpsTimeout =
-      opsRem !== null && opsMaxMs !== null
-        ? Math.min(opsRem, opsMaxMs)
-        : opsRem ?? opsMaxMs
+    const boundedOpsTimeout = remainingOpsMs()
     if (boundedOpsTimeout !== null) {
       if (boundedOpsTimeout <= 0) {
         const timeoutErr = new Error('pg_mirror_marker_timeout:ops_d1')
@@ -1279,7 +1270,7 @@ export async function writeOpsOutboxRecord(
     } else {
       await opsWriteTask()
     }
-    if (budget) budget.elapsedMs += Math.max(0, nowFn() - opsStartMs)
+    if (localBudget) localBudget.opsElapsedMs += Math.max(0, nowFn() - opsStartMs)
 
     if (options.metrics) {
       options.metrics.outboxWrites += 1
@@ -1287,7 +1278,7 @@ export async function writeOpsOutboxRecord(
     }
     return { persistedToOutbox: true, persistedToKv: false, effectiveKind }
   } catch (err) {
-    if (budget) budget.elapsedMs += Math.max(0, nowFn() - opsStartMs)
+    if (localBudget) localBudget.opsElapsedMs += Math.max(0, nowFn() - opsStartMs)
     const isOpsTimeout = err instanceof Error && err.name === 'TimeoutError'
     if (isOpsTimeout && budget) {
       budget.opsTimedOut = true
@@ -1298,7 +1289,7 @@ export async function writeOpsOutboxRecord(
       `kind=${effectiveKind} error_class=${input.errorClass}${reasonTag} table_count=${effectiveTables.length}`,
     )
     const kvStartMs = nowFn()
-    const kvTimeout = remainingBudgetMs()
+    const kvTimeout = remainingKvMs()
     const kvRes = await writeKvLostFallbackMarker(
       options.kv,
       effectiveTables,
@@ -1311,11 +1302,9 @@ export async function writeOpsOutboxRecord(
         timeoutMs: kvTimeout,
       },
     )
-    if (budget) {
-      budget.elapsedMs += Math.max(0, nowFn() - kvStartMs)
-      if (kvRes.timedOut || (!kvRes.ok && ((kvTimeout !== null && kvTimeout <= 0) || budget.elapsedMs >= budget.totalTimeoutMs))) {
-        budget.budgetExhausted = true
-      }
+    if (localBudget) {
+      localBudget.kvElapsedMs += Math.max(0, nowFn() - kvStartMs)
+      if (kvRes.timedOut) localBudget.budgetExhausted = true
     }
     return { persistedToOutbox: false, persistedToKv: kvRes.ok, effectiveKind }
   }
@@ -1599,8 +1588,25 @@ export function createWorkerHttpMirrorSink(options: WorkerHttpMirrorSinkOptions)
 
       const resolveBudgetMarkerIfNeeded = async (durablyHandled: boolean): Promise<void> => {
         if (!budgetMarkerFlushId || !budgetMarkerInOutbox || !durablyHandled) return
-        const marked = await markOpsOutboxState(opsDb, budgetMarkerFlushId, 'applied', { now, logger })
-        if (marked) metrics.budgetMarkersResolved += 1
+        // CR r6 F3: a hanging ops UPDATE must not block flushChain; an unresolved marker stays pending (safe).
+        const left = invocationOutboxBudget.opsTimeoutMs - invocationOutboxBudget.opsElapsedMs
+        if (invocationOutboxBudget.opsTimedOut || left <= 0) return
+        const startMs = now()
+        try {
+          const marked = await raceWithMarkerTimeout(
+            markOpsOutboxState(opsDb, budgetMarkerFlushId, 'applied', { now, logger }),
+            left,
+            'ops_d1_mark_applied',
+          )
+          if (marked) metrics.budgetMarkersResolved += 1
+        } catch {
+          invocationOutboxBudget.opsTimedOut = true
+          logger.error(
+            `[pg_mirror] budget_marker_resolve_timeout flush_id=${budgetMarkerFlushId} source=${source}`,
+          )
+        } finally {
+          invocationOutboxBudget.opsElapsedMs += Math.max(0, now() - startMs)
+        }
       }
 
       // 1. Circuit breaker open -> skip HTTP, write deduplicated table_dirty per table per invocation.
@@ -1898,7 +1904,18 @@ export class LearningMirrorRecorder {
     return this.contextTables
   }
 
-  private scheduleBackgroundWork(promise: Promise<unknown>): void {
+  /** Writes inside waitUntil run after finishInvocation(): settle their coalesced markers here (CR r6 F1). */
+  private async settleCoalescedMarkers(): Promise<void> {
+    if (!this.sink.flushCoalescedTimeoutMarker) return
+    try {
+      await this.sink.flushCoalescedTimeoutMarker()
+    } catch {
+      this.logger.error(`[pg_mirror] coalesced_marker_flush_error source=${this.source}`)
+    }
+  }
+
+  private scheduleBackgroundWork(work: Promise<unknown>): void {
+    const promise = this.invocationFinished ? work.finally(() => this.settleCoalescedMarkers()) : work
     const safePromise = promise.catch(() => {
       this.logger.error(`[pg_mirror] background_task_error source=${this.source}`)
     })
@@ -2072,6 +2089,7 @@ export class LearningMirrorRecorder {
         `[pg_mirror] d1_commit_unknown_marker_failed source=${this.source} reason=${reason} table_count=${tables.length}`,
       )
     }
+    if (this.invocationFinished) await this.settleCoalescedMarkers()
   }
 
   async flush(options: { useBudgetMarker?: boolean } = {}): Promise<void> {
@@ -2110,13 +2128,7 @@ export class LearningMirrorRecorder {
   async finishInvocation(): Promise<void> {
     this.invocationFinished = true
     await this.flush({ useBudgetMarker: false })
-    if (this.sink.flushCoalescedTimeoutMarker) {
-      try {
-        await this.sink.flushCoalescedTimeoutMarker()
-      } catch {
-        this.logger.error(`[pg_mirror] coalesced_marker_flush_error source=${this.source}`)
-      }
-    }
+    await this.settleCoalescedMarkers()
   }
 }
 
@@ -2650,7 +2662,7 @@ export function createAtomicReadOnlyDetectionD1(
 
   const outboxOpts: OpsOutboxWriterOptions = {
     opsDb: applyMarkerBudgetClient(opsDb, opsMarkerTimeoutMs),
-    kv: applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs),
+    kv: applyMarkerBudgetClient(options.kv ?? null, Math.max(1, markerTimeoutMs - opsMarkerTimeoutMs)),
     hmacKey: null, // Atomic node never holds HMAC key and never writes payloads.
     fallbackContextTables: NODE_ATOMIC_LEARNING_WRITE_TABLES, // SPEC §11-11: S1-0 inventory (atomic = 0 tables)
     allowEmptyTables: true,

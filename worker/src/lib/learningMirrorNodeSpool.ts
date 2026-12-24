@@ -119,7 +119,7 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
   const opsMarkerTimeoutMs = computeMarkerOpsTimeoutMs(markerTimeoutMs)
   const invocationOutboxBudget = createInvocationOutboxBudget(markerTimeoutMs)
-  const markerKv = applyMarkerBudgetClient(options.kv ?? null, markerTimeoutMs)
+  const markerKv = applyMarkerBudgetClient(options.kv ?? null, Math.max(1, markerTimeoutMs - opsMarkerTimeoutMs))
 
   // SPEC 12/23 補二 #4 & 補三 #5–#7 / CR r5 F2: dedicated 1-attempt, 0-retry, 0-429-sleep REST
   // clients sharing ONE 15s per-invocation budget (ops D1 max 10s, 5s reserved for KV fallback)

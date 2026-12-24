@@ -3118,3 +3118,120 @@ test('CR r5 F2 (S4): node-runner inflight outboxOpts.totalTimeoutMs & RestD1Data
     Math.random = origRandom
   }
 })
+
+// ── 21. CR r6 F1/F2/F3: per-invocation budget must never drop a table while KV is healthy ─
+
+function r6Harness(options: { failLearning?: boolean; ops: (call: number, sql: string) => Promise<unknown> | unknown }) {
+  const kv = createFakeKv({ [LEARNING_ROUTING_KV_KEY]: JSON.stringify({ mode: 'dual_write_read_d1' }) })
+  const outboxTables = new Set<string>()
+  let calls = 0
+  const mk = (sql: string, params: unknown[] = []): any => ({
+    sql,
+    params,
+    bind: (...next: unknown[]) => mk(sql, next),
+    async first() { await options.ops(++calls, sql); return { total_bytes: 0 } },
+    async run() { await options.ops(++calls, sql); note(params); return { success: true, meta: { changes: 1 } } },
+  })
+  const note = (params: unknown[]) => {
+    for (const p of params) if (typeof p === 'string' && p.startsWith('["')) for (const t of JSON.parse(p)) outboxTables.add(t)
+  }
+  const ops = {
+    prepare: (sql: string) => mk(sql),
+    async batch(stmts: any[]) { await options.ops(++calls, 'batch'); for (const s of stmts) note(s.params); return [] },
+  } as unknown as D1Database
+  const learningStmt: any = {
+    bind: () => learningStmt,
+    async run() {
+      if (options.failLearning) throw new Error('D1_ERROR: Network connection lost.')
+      return { success: true, meta: { changes: 1, last_row_id: 1 } }
+    },
+  }
+  const background: Promise<unknown>[] = []
+  return {
+    ctx: { waitUntil: (p: Promise<unknown>) => { background.push(p) } },
+    env: {
+      KV: kv.kv,
+      LEARNING_DB: { prepare: () => learningStmt } as unknown as D1Database,
+      OPS_DB: ops,
+      MULTI_D1_ACTIVE_DOMAINS: 'learning,ops',
+      MULTI_D1_STRICT: 'true',
+      ML_CONTROLLER_URL: 'https://controller.internal',
+      PG_MIRROR_HMAC_KEY: 'unit-test-hmac-key-r6-invocation-budget-32b',
+    },
+    async drain() { for (let i = 0; i < background.length; i += 1) await background[i] },
+    outboxTables,
+    kvTables: () => new Set([...kv.store.entries()]
+      .filter(([k]) => k.startsWith(PG_MIRROR_LOST_KEY_PREFIX))
+      .flatMap(([, v]) => parsePgMirrorLostValue(v.value) ?? [])),
+  }
+}
+const R6_TABLES = ['predictions', 'strategy_decision_log', 'persona_opinions', 'strategy_reward_ledger']
+/** Marker timers are unref'd, so a fully hanging fake needs something else to keep the loop alive. */
+const r6Test = (name: string, fn: () => Promise<void>) => test(name, async () => {
+  const keepAlive = setInterval(() => undefined, 50)
+  try { await fn() } finally { clearInterval(keepAlive) }
+})
+const r6Sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const r6Http = (status: number) => ({
+  retryDelayMs: 1,
+  sleep: async () => undefined,
+  fetchImpl: (async () => new Response('{}', { status })) as typeof fetch,
+  breaker: new MirrorCircuitBreaker(),
+  logger: createCapturingLogger().logger,
+})
+
+for (const failLearning of [true, false]) {
+  r6Test(`CR r6 F1: waitUntil writes after an ops timeout still leave a KV marker for every table (learning ${failLearning ? 'unknown' : 'ok + controller 503'})`, async () => {
+    const h = r6Harness({ failLearning, ops: () => new Promise(() => undefined) })
+    await withWorkerLearningMirror(h.env, h.ctx, async (env) => {
+      h.ctx.waitUntil((async () => {
+        await r6Sleep(10)
+        for (const t of R6_TABLES) {
+          await env.LEARNING_DB!.prepare(`INSERT INTO ${t} (id) VALUES (1)`).run().catch(() => undefined)
+          await r6Sleep(5)
+        }
+      })())
+    }, { markerTimeoutMs: 150, ...r6Http(503) })
+    await h.drain()
+    assert.deepEqual([...h.kvTables()].sort(), [...R6_TABLES].sort())
+  })
+}
+
+r6Test('CR r6 F2: slow-but-healthy ops D1 cannot use up the KV reserve (estimate then hanging insert)', async () => {
+  const h = r6Harness({ ops: (call) => (call === 1 ? r6Sleep(180) : new Promise(() => undefined)) })
+  const t0 = Date.now()
+  await withWorkerLearningMirror(h.env, h.ctx, async (env) => {
+    await env.LEARNING_DB!.prepare('INSERT INTO predictions (id) VALUES (1)').run()
+  }, { markerTimeoutMs: 300, ...r6Http(503) })
+  assert.ok(Date.now() - t0 < 600)
+  assert.deepEqual([...h.kvTables()], ['predictions'])
+})
+
+r6Test('CR r6 F2: many healthy outbox writes past the budget still end in one KV marker, never only a log', async () => {
+  const h = r6Harness({ ops: () => r6Sleep(40) })
+  await withWorkerLearningMirror(h.env, h.ctx, async (env) => {
+    for (let i = 0; i < 16; i += 1) {
+      const t = R6_TABLES[Math.floor(i / 4)]
+      for (let j = 0; j < 200; j += 1) await env.LEARNING_DB!.prepare(`INSERT INTO ${t} (id) VALUES (1)`).run()
+      await r6Sleep(140)
+    }
+  }, { markerTimeoutMs: 450, ...r6Http(503) })
+  assert.ok(!h.outboxTables.has('strategy_reward_ledger'), 'precondition: budget ran out before the last table')
+  assert.ok(h.kvTables().has('strategy_reward_ledger'))
+})
+
+r6Test('CR r6 F3: a hanging budget-marker UPDATE does not block later flushes', async () => {
+  const h = r6Harness({ ops: (_call, sql) => (/^\s*UPDATE/.test(sql) ? new Promise(() => undefined) : undefined) })
+  let posts = 0
+  await withWorkerLearningMirror(h.env, h.ctx, async (env) => {
+    h.ctx.waitUntil((async () => {
+      await r6Sleep(10)
+      for (const t of R6_TABLES) {
+        await env.LEARNING_DB!.prepare(`INSERT INTO ${t} (id) VALUES (1)`).run()
+        await r6Sleep(20)
+      }
+    })())
+  }, { markerTimeoutMs: 150, ...r6Http(200), fetchImpl: (async () => { posts += 1; return new Response('{}') }) as typeof fetch })
+  await Promise.race([h.drain(), r6Sleep(1_500)])
+  assert.ok(posts >= 2, `later flushes must still be sent, got ${posts}`)
+})

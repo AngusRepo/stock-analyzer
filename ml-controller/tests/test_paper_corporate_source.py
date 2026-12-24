@@ -82,3 +82,40 @@ def test_unbookable_combined_terms_never_poison_published_source(problem):
         materialize_corporate_source(**args)
     snapshot = {**snapshot, 'actions': [{**action, 'capital_return_per_share': 0.}]}
     assert materialize_corporate_source(**args)['snapshot'] == snapshot
+
+
+def test_missed_session_catchup_and_suspensions_schema_validation():
+    objects = ImmutableNativeObjects(Bucket())
+    now = datetime(2026, 9, 9, 0, 20, tzinfo=timezone.utc)  # 08:20 TW pre-open on 2026-09-09
+    missed_snap = {
+        'schema_version': 'paper-corporate-source-v1', 'session_date': '2026-09-08',
+        'source_checksum': 'b' * 64, 'tax_basis': 'gross_before_personal_tax',
+        'covered_symbols': ['2431'], 'actions': [], 'blockers': {},
+        'suspensions': [{
+            'symbol': '2431', 'stop_date': '2026-09-01', 'resume_date': '2026-09-10',
+            'kind': 'capital_reduction', 'official_source': 'official.corporate_suspension',
+        }],
+        'observed_at': now.isoformat(),
+    }
+    rec = materialize_corporate_source(
+        session_date='2026-09-08', catchup_session_date='2026-09-09',
+        scope_id='paper-account-1', symbols=['2431'], outstanding_action_ids=[],
+        objects=objects, reader=lambda **_: missed_snap, clock=lambda: now,
+    )
+    assert rec['snapshot']['suspensions'][0]['official_source'] == 'official.corporate_suspension'
+    # Invalid catchup_session_date (<= session_date) rejected
+    with pytest.raises(ValueError, match='catchup_date_invalid'):
+        materialize_corporate_source(
+            session_date='2026-09-09', catchup_session_date='2026-09-09',
+            scope_id='paper-account-1', symbols=['2431'], outstanding_action_ids=[],
+            objects=objects, reader=lambda **_: missed_snap, clock=lambda: now,
+        )
+    # Invalid suspensions schema rejected
+    bad_snap = {**missed_snap, 'suspensions': [{'symbol': '2431', 'stop_date': '2026-09-10', 'resume_date': '2026-09-08',
+        'kind': 'capital_reduction', 'official_source': 'official.corporate_suspension'}]}
+    with pytest.raises(ValueError, match='suspensions_invalid'):
+        materialize_corporate_source(
+            session_date='2026-09-08', catchup_session_date='2026-09-09',
+            scope_id='paper-account-1', symbols=['2431'], outstanding_action_ids=[],
+            objects=ImmutableNativeObjects(Bucket()), reader=lambda **_: bad_snap, clock=lambda: now,
+        )

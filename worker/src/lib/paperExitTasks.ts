@@ -892,17 +892,21 @@ export async function runEODExit(env: Bindings): Promise<void> {
     (symbol: string) => !eodEffectivePriceMap.has(symbol) && !eodHaltedRes.confirmedHaltSymbols.has(symbol),
   )
   if (eodResumeCandidates.length > 0) {
-    const eodPrevCloses = await batchGetClosingPricesByDomain(env, eodResumeCandidates, prevDay).catch(() => new Map<string, number>())
-    const eodNoPrevClose = eodResumeCandidates.filter((symbol: string) => !eodPrevCloses.has(symbol))
-    if (eodNoPrevClose.length > 0) {
-      const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
-        previousSession: prevDay,
-        symbols: eodNoPrevClose,
-        refreshTradeDate: eodToday,
-      })
-      for (const [symbol, record] of priorHalted) {
-        eodEffectivePriceMap.set(symbol, record.last_close)
+    try {
+      const eodPrevCloses = await batchGetClosingPricesByDomain(env, eodResumeCandidates, prevDay).catch(() => new Map<string, number>())
+      const eodNoPrevClose = eodResumeCandidates.filter((symbol: string) => !eodPrevCloses.has(symbol))
+      if (eodNoPrevClose.length > 0) {
+        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+          previousSession: prevDay,
+          symbols: eodNoPrevClose,
+          refreshTradeDate: eodToday,
+        })
+        for (const [symbol, record] of priorHalted) {
+          eodEffectivePriceMap.set(symbol, record.last_close)
+        }
       }
+    } catch (error) {
+      console.warn('[EODExit] resume-day prior-session halted fallback failed (fail-closed):', error)
     }
   }
   const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
@@ -1350,18 +1354,22 @@ export async function pollIntradayStopLoss(
     .map((pos: any) => String(pos.symbol))
     .filter((symbol) => !effectivePriceMap.has(symbol) && !intradayHaltedResult.confirmedHaltSymbols.has(symbol))
   if (resumeValuationCandidates.length > 0) {
-    const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, intradayToday)
-    const prevCloses = await batchGetClosingPricesByDomain(env, resumeValuationCandidates, prevTradingDay).catch(() => new Map<string, number>())
-    const noPrevCloseSymbols = resumeValuationCandidates.filter((symbol) => !prevCloses.has(symbol))
-    if (noPrevCloseSymbols.length > 0) {
-      const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
-        previousSession: prevTradingDay,
-        symbols: noPrevCloseSymbols,
-        refreshTradeDate: intradayToday,
-      })
-      for (const [symbol, record] of priorHalted) {
-        effectivePriceMap.set(symbol, record.last_close)
+    try {
+      const prevTradingDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV, intradayToday)
+      const prevCloses = await batchGetClosingPricesByDomain(env, resumeValuationCandidates, prevTradingDay).catch(() => new Map<string, number>())
+      const noPrevCloseSymbols = resumeValuationCandidates.filter((symbol) => !prevCloses.has(symbol))
+      if (noPrevCloseSymbols.length > 0) {
+        const priorHalted = await resolvePriorSessionHaltedValuationFallback(env, {
+          previousSession: prevTradingDay,
+          symbols: noPrevCloseSymbols,
+          refreshTradeDate: intradayToday,
+        })
+        for (const [symbol, record] of priorHalted) {
+          effectivePriceMap.set(symbol, record.last_close)
+        }
       }
+    } catch (error) {
+      console.warn('[StopLoss] resume-day prior-session halted fallback failed (fail-closed):', error)
     }
   }
   const recordMissingHoldingQuote = async (pos: any): Promise<void> => {

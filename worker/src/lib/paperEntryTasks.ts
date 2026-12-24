@@ -1056,7 +1056,8 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     posHaltedResolution.blockers
       .filter((b) => b.reason === 'halt_corporate_action_during_suspension'
         || b.reason === 'halt_missing_prior_trading_day'
-        || b.reason === 'halt_corporate_action_check_failed')
+        || b.reason === 'halt_corporate_action_check_failed'
+        || b.reason === 'halt_post_exchange_valuation_uncomputable')
       .map((b) => b.symbol),
   )
   // AUD-20: a non-halted holding without a live quote is marked only at the previous session's exact close.

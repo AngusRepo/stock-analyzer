@@ -37,7 +37,7 @@ import {
   OFFICIAL_SOURCE_FAILURE_BACKOFF_MS,
 } from './tradingRestrictions'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
-import { fixtureProvenance } from './riskProtocol.testSupport'
+import { fixtureProvenance, fixtureQuality } from './riskProtocol.testSupport'
 import { paper as paperRoutes } from '../routes/paper'
 import { L4_ACCEPTANCE_CHECKS, L4_FEATURE_SCHEMA } from './l4ReleaseEvidence'
 
@@ -56,7 +56,11 @@ function seedCorporateSnapshot(
   kvs: Map<string, string>,
   sessionDate: string,
   coveredSymbols: string[],
-  overrides: { actions?: Array<Record<string, unknown>>; blockers?: Record<string, string[]> } = {},
+  overrides: {
+    actions?: Array<Record<string, unknown>>
+    suspensions?: Array<Record<string, unknown>>
+    blockers?: Record<string, string[]>
+  } = {},
 ) {
   kvs.set(`market:corporate_actions:v1:${sessionDate}`, JSON.stringify({
     schema_version: 'paper-corporate-source-v1',
@@ -65,6 +69,7 @@ function seedCorporateSnapshot(
     source_checksum: 'a'.repeat(64),
     covered_symbols: coveredSymbols,
     actions: overrides.actions ?? [],
+    ...(overrides.suspensions ? { suspensions: overrides.suspensions } : {}),
     blockers: overrides.blockers ?? {},
     tax_basis: 'gross_before_personal_tax',
   }))
@@ -716,7 +721,7 @@ test('SPEC §6 #2 & r1 F5 (停牌多天 + per-symbol cache): multi-day halt NAV,
     f.seedPosition('2454', 1000, 195)
     f.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-14' })
     f.seedFreshRefresh('2026-09-18', '2026-09-18T01:05:00Z')
-    f.seedCorp('2026-09-18', ['2330', '2454'])
+    f.seedCorp('2026-09-18', ['2330', '2454', '8932'])
     f.seedRiskQuality('2026-09-18', 10)
     seedFixtureRegimeState(f.kvs, '2026-09-18')
     f.sqls.core.exec("INSERT INTO market_risk(date, twii_close, risk_score, risk_level) VALUES('2026-09-18', 22000, 10, 'green')")
@@ -2084,4 +2089,606 @@ test('r2 Bonus #2 (盤前更新直接驗證): setupMorningPendingBuys refreshes 
     assert.equal(status.source_dates['official.twse_halt'], '2026-09-16')
     assert.equal(status.source_dates['official.tpex_halt'], '2026-09-16')
   } finally { x.f.close() }
+})
+
+// ─── r3 F1 / SPEC Appendix #14: Post-exchange halted valuation adjustment ──────
+test('r3 F1 (換股後停牌估值價調整): ratios 0.75, 0.5+cash, and 4 preserve exact NAV across all callers, prevent P9 false-trigger, and fail closed when uncomputable', async () => {
+  const cases = [
+    { label: 'ratio 0.75 (no cash)', ratio: 0.75, cashRefund: 0, expectedShares: 750, expectedPrice: 100 / 0.75 },
+    { label: 'ratio 0.5 (cash refund 5/sh)', ratio: 0.5, cashRefund: 5, expectedShares: 500, expectedPrice: (100 - 5) / 0.5 },
+    { label: 'ratio 4 (par-value split)', ratio: 4, cashRefund: 0, expectedShares: 4000, expectedPrice: 25 },
+  ]
+  for (const tc of cases) {
+    const f = createHaltedFixture()
+    try {
+      f.seedPrice(1, '2026-09-10', 100, 5000)
+      f.seedTwseMarketClose('2026-09-15')
+      f.seedPosition('2330', 1000, 100, '2026-09-01')
+      f.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+      f.seedFreshRefresh('2026-09-16', '2026-09-16T00:30:00Z')
+      f.seedCorp('2026-09-15', ['2330'])
+      f.seedRiskQuality('2026-09-15', 10)
+      seedFixtureRegimeState(f.kvs, '2026-09-15')
+      f.sqls.core.exec("INSERT INTO market_risk(date, twii_close, risk_score, risk_level) VALUES('2026-09-15', 22000, 10, 'green')")
+
+      // Pre-exchange NAV = cash 1,000,000 + 1,000 * 100 = 1,100,000
+      const actions: Array<Record<string, unknown>> = [{
+        action_id: `ex-${tc.ratio}`, symbol: '2330', kind: 'exchange',
+        ex_date: '2026-09-16', payable_date: '2026-09-16',
+        stock_per_share: tc.ratio, cash_per_share: 0,
+        ...(tc.cashRefund > 0 ? { capital_return_per_share: tc.cashRefund } : {}),
+        stop_date: '2026-09-11',
+      }]
+      if (tc.cashRefund > 0) {
+        actions.push({
+          action_id: `cash-${tc.ratio}`, symbol: '2330', kind: 'cash',
+          ex_date: '2026-09-16', payable_date: '2026-09-22',
+          stock_per_share: 0, cash_per_share: tc.cashRefund,
+        })
+      }
+      seedCorporateSnapshot(f.kvs, '2026-09-16', ['2330'], { actions })
+      f.setClock('2026-09-16', '08:40:00')
+
+      // 1. Morning corporate actions convert shares (1000 -> expectedShares) using raw pre-halt close 100.
+      await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-16'))
+      const pos = f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2330'").get() as any
+      assert.equal(pos.shares, tc.expectedShares, `${tc.label}: shares after conversion`)
+
+      // 2. Caller #1 (l4AccountContext): post-exchange NAV MUST equal pre-exchange NAV (1,100,000)!
+      const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-15'))).result
+      assert.equal(ctx.complete, true, `${tc.label}: L4 context must be complete`)
+      assert.ok(Math.abs(ctx.nav - 1_100_000) < 1e-4, `${tc.label}: L4 context NAV must stay 1,100,000 (got ${ctx.nav})`)
+      assert.equal(ctx.halted_holdings.length, 1)
+      assert.ok(Math.abs(ctx.halted_holdings[0].price - tc.expectedPrice) < 1e-6, `${tc.label}: adjusted price`)
+      assert.equal(ctx.halted_holdings[0].raw_price, 100, `${tc.label}: raw pre-halt close preserved in evidence`)
+      assert.equal(ctx.halted_holdings[0].price_date, '2026-09-10', `${tc.label}: raw price_date preserved`)
+      assert.equal(ctx.halted_holdings[0].exchange_ratio, tc.ratio, `${tc.label}: exchange_ratio recorded`)
+      if (tc.cashRefund > 0) {
+        assert.equal(ctx.halted_holdings[0].cash_refund_per_share, tc.cashRefund)
+      }
+
+      // 3. Caller #4 (pollIntradayStopLoss / P9): before live quote arrives, NAV must be 1,100,000 (no inflation/deflation!).
+      f.kvs.set('trading:risk_config', JSON.stringify({
+        ...RISK_CONFIG_FIXTURE,
+        portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, intradayDrawdownHalt: 0.05, blackTargetExposure: 0 },
+      }))
+      let liveQuotePrice: number | null = null
+      f.env.SHIOAJI_PROXY_URL = 'https://proxy.invalid'
+      f.env.PROXY_SERVICE_TOKEN = 'fixture-token'
+      f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const time = new Date(f.ports.nowMs).toISOString()
+        const odd = url.includes('lot_type=odd_lot') || String(init?.body ?? '').includes('odd_lot')
+        const makeQuote = (p: number) => ({
+          symbol: '2330', status: 'ok', source_time: time, received_at: time, confirmed_at: time,
+          quote_age_ms: 0, source_age_ms: 0, lot_type: odd ? 'odd_lot' : 'board_lot', volume_unit: odd ? 'shares' : 'lots',
+          last: p, price: p, open: p, high: p, low: p, reference_price: p, total_volume: 5000,
+          bid: p, ask: p + 0.5,
+          bid_prices: [p, p - 0.5, p - 1, p - 1.5, p - 2],
+          ask_prices: [p + 0.5, p + 1, p + 1.5, p + 2, p + 2.5],
+          bid_volume: odd ? 10000 : 100, ask_volume: odd ? 10000 : 100,
+          bid_volumes: odd ? [10000, 10000, 10000, 10000, 10000] : [100, 100, 100, 100, 100],
+          ask_volumes: odd ? [10000, 10000, 10000, 10000, 10000] : [100, 100, 100, 100, 100],
+        })
+        if (url.includes('orderbooks') || url.includes('snapshots') || url.includes('/quotes')) {
+          return Response.json({ data: liveQuotePrice == null ? {} : { '2330': makeQuote(liveQuotePrice) } })
+        }
+        if (url.includes('/orderbook/2330')) {
+          return Response.json({ data: liveQuotePrice == null ? null : makeQuote(liveQuotePrice) })
+        }
+        if (url.includes('/orderbook/')) return Response.json({ data: null })
+        return Response.json({ status: 'ok', data: {} })
+      }
+      f.setClock('2026-09-16', '09:10:00')
+      const pollPre = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env))).result
+      assert.equal(pollPre.quoted, 0, `${tc.label}: no live quote yet`)
+      const navBeforeQuote = f.sqls.paper.prepare(
+        "SELECT peak_nav, last_nav, halted FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date='2026-09-16'",
+      ).get() as any
+      assert.ok(Math.abs(Number(navBeforeQuote.peak_nav) - 1_100_000) < 1e-4, `${tc.label}: peak_nav before quote must be 1,100,000 (got ${navBeforeQuote.peak_nav})`)
+      assert.ok(Math.abs(Number(navBeforeQuote.last_nav) - 1_100_000) < 1e-4, `${tc.label}: last_nav before quote must be 1,100,000 (got ${navBeforeQuote.last_nav})`)
+      assert.equal(navBeforeQuote.halted, 0, `${tc.label}: P9 must NOT halt before quote`)
+
+      // 4. For ratio 4 (and all ratios): when live quote arrives at nearest valid TWSE tick of post-exchange price, P9 MUST NOT false-trigger!
+      liveQuotePrice = tc.expectedPrice >= 100 ? Math.round(tc.expectedPrice * 2) / 2 : tc.expectedPrice
+      f.setClock('2026-09-16', '09:30:00')
+      const pollPost = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env))).result
+      assert.equal(pollPost.quoted, 1, `${tc.label}: live quote must actually be received`)
+      const navAfterQuote = f.sqls.paper.prepare(
+        "SELECT peak_nav, last_nav, halted FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date='2026-09-16'",
+      ).get() as any
+      const expectedNavAfterQuote = 1_000_000 + tc.expectedShares * liveQuotePrice + 1000 * tc.cashRefund
+      assert.ok(Math.abs(Number(navAfterQuote.last_nav) - expectedNavAfterQuote) < 1e-4, `${tc.label}: last_nav after quote must match live quote`)
+      assert.equal(navAfterQuote.halted, 0, `${tc.label}: P9 MUST NOT false-trigger when live quote arrives!`)
+      assert.equal(f.ordersCount('2330'), 0, `${tc.label}: 0 false de-risk sells`)
+    } finally { f.close() }
+  }
+
+  // Case D: Uncomputable exchange ratio MUST fail closed!
+  const fBad = createHaltedFixture()
+  try {
+    fBad.seedPrice(1, '2026-09-10', 100, 5000)
+    fBad.seedTwseMarketClose('2026-09-15')
+    fBad.seedPosition('2330', 750, 133.33, '2026-09-01')
+    fBad.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+    fBad.seedFreshRefresh('2026-09-16', '2026-09-16T00:30:00Z')
+    fBad.seedCorp('2026-09-15', ['2330'])
+    fBad.seedCorp('2026-09-16', ['2330']) // snapshot has NO matching exchange action_id!
+    fBad.seedRiskQuality('2026-09-15', 10)
+    seedFixtureRegimeState(fBad.kvs, '2026-09-15')
+    fBad.sqls.core.exec("INSERT INTO market_risk(date, twii_close, risk_score, risk_level) VALUES('2026-09-15', 22000, 10, 'green')")
+    // Conversion event exists after price_date, but opening_basis & KV lack the exchange terms -> uncomputable!
+    fBad.sqls.paper.prepare(`
+      INSERT INTO paper_execution_events(account_id, trade_date, symbol, event_type, status, reason, detail_json, source, created_at)
+      VALUES (1, '2026-09-16', '2330', 'corporate_share_conversion', 'recorded', 'exchange', ?, 'paper_corporate_actions_v1', '2026-09-16T00:40:00Z')
+    `).run(JSON.stringify({ action_id: 'missing-terms-action', shares_before: 1000, shares_after: 750 }))
+    fBad.setClock('2026-09-16', '08:50:00')
+    const res = (await withPaperExecutionScope(fBad.ports, () => resolveConfirmedHaltedHoldings(fBad.env, {
+      sessionDate: '2026-09-15', symbols: ['2330'], mode: 'eod', refreshTradeDate: '2026-09-16',
+    }))).result
+    assert.equal(res.halted.has('2330'), false, 'uncomputable post-exchange ratio must fail closed')
+    assert.ok(res.blockers.some((b) => b.symbol === '2330' && b.reason === 'halt_post_exchange_valuation_uncomputable'))
+    const ctxBad = (await withPaperExecutionScope(fBad.ports, () => captureL4AccountContext(fBad.env, '2026-09-15'))).result
+    assert.equal(ctxBad.complete, false, 'L4 context must fail closed when post-exchange ratio cannot be computed')
+  } finally { fBad.close() }
+})
+
+// ─── r3 F2 / SPEC Appendix #15: Real missed-exchange catch-up ────────────────
+test('r3 F2 (漏換股補跑 — 正式格式快照): catches up from missed-day KV snapshot, falls back to controller source (fail loudly if unreachable), and handles 2 consecutive missed days', async () => {
+  // Subcase 1: Missed 2026-09-16 HAS KV snapshot; 2026-09-17 snapshot is REALISTIC prod format (actions: [], NO old exchange!).
+  const f1 = createHaltedFixture()
+  try {
+    f1.seedPrice(1, '2026-09-10', 100, 5000)
+    f1.seedTwseMarketClose('2026-09-15')
+    f1.seedPosition('2330', 1000, 100, '2026-09-01')
+    f1.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+    f1.seedFreshRefresh('2026-09-17', '2026-09-17T00:30:00Z')
+    f1.seedCorp('2026-09-15', ['2330'])
+    // Prior completed session was 2026-09-15; 2026-09-16 has NO row in paper_corporate_sessions_v1!
+    f1.sqls.paper.prepare(
+      'INSERT INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-09-15', 'a'.repeat(64), '2026-09-15T00:30:00.000Z')
+    // Missed day 2026-09-16 snapshot sits in KV (30d TTL) with exchange + companion cash refund.
+    seedCorporateSnapshot(f1.kvs, '2026-09-16', ['2330'], {
+      actions: [
+        {
+          action_id: 'ex-missed-0916', symbol: '2330', kind: 'exchange',
+          ex_date: '2026-09-16', payable_date: '2026-09-16',
+          stock_per_share: 0.75, cash_per_share: 0, capital_return_per_share: 2.5, stop_date: '2026-09-11',
+        },
+        {
+          action_id: 'cash-missed-0916', symbol: '2330', kind: 'cash',
+          ex_date: '2026-09-16', payable_date: '2026-09-22',
+          stock_per_share: 0, cash_per_share: 2.5,
+        },
+      ],
+    })
+    // REALISTIC prod 2026-09-17 snapshot: actions is EMPTY (no old exchange injected)!
+    seedCorporateSnapshot(f1.kvs, '2026-09-17', ['2330'], { actions: [] })
+    f1.setClock('2026-09-17', '08:40:00')
+
+    await withPaperExecutionScope(f1.ports, () => processCorporateActionsFromSource(f1.env, '2026-09-17'))
+    const pos1 = f1.sqls.paper.prepare("SELECT shares, avg_cost FROM paper_positions WHERE account_id=1 AND symbol='2330'").get() as any
+    assert.equal(pos1.shares, 750, 'must catch up missed 09-16 exchange from KV snapshot even when 09-17 actions=[]')
+    assert.equal(pos1.avg_cost, 130)
+    const ents1 = await outstandingCorporateEntitlements(f1.env.PAPER_DB, 1)
+    assert.equal(ents1.length, 1)
+    assert.equal(ents1[0].cash_due, 2500, 'companion capital refund must be booked together with missed exchange')
+  } finally { f1.close() }
+
+  // Subcase 2: Missed 2026-09-16 LACKS KV snapshot -> must query controller source (fail loudly if unreachable, succeed when reachable).
+  const f2 = createHaltedFixture()
+  const savedFetch = globalThis.fetch
+  try {
+    f2.seedPrice(1, '2026-09-10', 100, 5000)
+    f2.seedTwseMarketClose('2026-09-15')
+    f2.seedPosition('2330', 1000, 100, '2026-09-01')
+    f2.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+    f2.seedFreshRefresh('2026-09-17', '2026-09-17T00:30:00Z')
+    f2.seedCorp('2026-09-15', ['2330'])
+    f2.sqls.paper.prepare(
+      'INSERT INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-09-15', 'a'.repeat(64), '2026-09-15T00:30:00.000Z')
+    // NO market:corporate_actions:v1:2026-09-16 in KV! Only 2026-09-17 with realistic actions: [].
+    seedCorporateSnapshot(f2.kvs, '2026-09-17', ['2330'], { actions: [] })
+    f2.env.ML_CONTROLLER_URL = 'https://controller.invalid'
+    f2.env.ML_CONTROLLER_SECRET = 'fixture-secret'
+    f2.setClock('2026-09-17', '08:40:00')
+
+    // 2a: Controller unreachable -> MUST fail loudly (never silently skip!).
+    let controllerCalls = 0
+    globalThis.fetch = (async () => {
+      controllerCalls += 1
+      return new Response('controller_down', { status: 503 })
+    }) as typeof fetch
+    // Use real formal account scope (no private scopedPaperAccountId) so controller fallback runs.
+    const origNow = Date.now
+    Date.now = () => Date.parse('2026-09-17T00:40:00.000Z')
+    try {
+      await assert.rejects(
+        processCorporateActionsFromSource(f2.env, '2026-09-17'),
+        /paper_corporate_missed_session_source_unavailable:2026-09-16/,
+      )
+      assert.equal(controllerCalls, 1, 'must attempt to query controller for missing 2026-09-16 snapshot')
+      assert.equal((f2.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2330'").get() as any).shares, 1000)
+
+      // 2b: Controller returns valid missed-day receipt -> catches up cleanly & caches KV!
+      globalThis.fetch = (async (_url: any, init: any) => {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        assert.equal(body.session_date, '2026-09-16')
+        assert.equal(body.catchup_session_date, '2026-09-17')
+        return Response.json({
+          identity: { session_date: '2026-09-16', scope_id: 'paper-account-1' },
+          snapshot: {
+            schema_version: 'paper-corporate-source-v1',
+            session_date: '2026-09-16',
+            observed_at: '2026-09-16T00:20:00.000Z',
+            source_checksum: 'b'.repeat(64),
+            covered_symbols: ['2330'],
+            actions: [
+              {
+                action_id: 'ex-source-0916', symbol: '2330', kind: 'exchange',
+                ex_date: '2026-09-16', payable_date: '2026-09-16',
+                stock_per_share: 0.75, cash_per_share: 0, capital_return_per_share: 2.5, stop_date: '2026-09-11',
+              },
+              {
+                action_id: 'cash-source-0916', symbol: '2330', kind: 'cash',
+                ex_date: '2026-09-16', payable_date: '2026-09-22',
+                stock_per_share: 0, cash_per_share: 2.5,
+              },
+            ],
+            blockers: {},
+            tax_basis: 'gross_before_personal_tax',
+          },
+        })
+      }) as typeof fetch
+      await processCorporateActionsFromSource(f2.env, '2026-09-17')
+      assert.equal((f2.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2330'").get() as any).shares, 750)
+      assert.ok(f2.kvs.has('market:corporate_actions:v1:2026-09-16'), 'fetched missed snapshot must be cached in KV')
+      assert.equal((await outstandingCorporateEntitlements(f2.env.PAPER_DB, 1))[0].cash_due, 2500)
+    } finally {
+      Date.now = origNow
+    }
+  } finally {
+    globalThis.fetch = savedFetch
+    f2.close()
+  }
+
+  // Subcase 3: 2 consecutive missed trading days (09-16 AND 09-17 missed; 09-18 runs with realistic actions: []).
+  const f3 = createHaltedFixture()
+  try {
+    f3.seedPrice(1, '2026-09-10', 100, 5000)
+    f3.seedPrice(2, '2026-09-10', 200, 4000)
+    f3.seedTwseMarketClose('2026-09-15')
+    f3.seedTwseMarketClose('2026-09-16')
+    f3.seedPosition('2330', 1000, 100, '2026-09-01')
+    f3.seedPosition('2454', 1000, 200, '2026-09-01')
+    f3.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+    f3.seedHalt({ symbol: '2454', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-16', active: 0 })
+    f3.seedFreshRefresh('2026-09-18', '2026-09-18T00:30:00Z')
+    f3.seedCorp('2026-09-15', ['2330', '2454'])
+    f3.sqls.paper.prepare(
+      'INSERT INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-09-15', 'a'.repeat(64), '2026-09-15T00:30:00.000Z')
+    // Missed Day 1 (09-16): 2330 exchange (0.75)
+    seedCorporateSnapshot(f3.kvs, '2026-09-16', ['2330', '2454'], {
+      actions: [{
+        action_id: 'ex-day1-2330', symbol: '2330', kind: 'exchange',
+        ex_date: '2026-09-16', payable_date: '2026-09-16',
+        stock_per_share: 0.75, cash_per_share: 0, stop_date: '2026-09-11',
+      }],
+    })
+    // Missed Day 2 (09-17): 2454 exchange (0.5 + 5 cash refund)
+    seedCorporateSnapshot(f3.kvs, '2026-09-17', ['2330', '2454'], {
+      actions: [
+        {
+          action_id: 'ex-day2-2454', symbol: '2454', kind: 'exchange',
+          ex_date: '2026-09-17', payable_date: '2026-09-17',
+          stock_per_share: 0.5, cash_per_share: 0, capital_return_per_share: 5, stop_date: '2026-09-11',
+        },
+        {
+          action_id: 'cash-day2-2454', symbol: '2454', kind: 'cash',
+          ex_date: '2026-09-17', payable_date: '2026-09-25',
+          stock_per_share: 0, cash_per_share: 5,
+        },
+      ],
+    })
+    // Today (09-18): REALISTIC empty actions: []
+    seedCorporateSnapshot(f3.kvs, '2026-09-18', ['2330', '2454'], { actions: [] })
+    f3.setClock('2026-09-18', '08:40:00')
+
+    await withPaperExecutionScope(f3.ports, () => processCorporateActionsFromSource(f3.env, '2026-09-18'))
+    assert.equal((f3.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2330'").get() as any).shares, 750)
+    assert.equal((f3.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2454'").get() as any).shares, 500)
+    const ents3 = await outstandingCorporateEntitlements(f3.env.PAPER_DB, 1)
+    assert.equal(ents3.length, 1)
+    assert.equal(ents3[0].symbol, '2454')
+    assert.equal(ents3[0].cash_due, 5000)
+  } finally { f3.close() }
+})
+
+// ─── SPEC Appendix #16 & #17: Corporate-action stop_date as 2nd official halt source ─
+test('SPEC Appendix #17 (減資停牌第二來源 — 2431/6141/6108 實案日期): recognizes official.corporate_suspension with 0 rows in canonical_trading_restrictions, fails closed when uncovered, and converts on resume', async () => {
+  // Synthetic prices only (NO raw FinLab prices!). Exact dates from M1-c prod verification:
+  //   2431 (TWSE): suspended 2026-12-03..2026-12-11, resumes 2026-12-14, ratio 0.75
+  //   6141 (OTC):  suspended 2026-12-10..2026-12-18, resumes 2026-12-21, ratio 0.75
+  //   6108 (OTC):  suspended 2026-12-10..2026-12-17, resumes 2026-12-18, ratio 0.78
+  const f = createHaltedFixture()
+  try {
+    f.sqls.core.exec(`
+      INSERT INTO stocks(id, symbol, name, market, listing_market, sector)
+      VALUES
+        (2431, '2431', 'Fixture2431', 'TWSE', 'TWSE', 'Tech'),
+        (6141, '6141', 'Fixture6141', 'OTC', 'OTC', 'Tech'),
+        (6108, '6108', 'Fixture6108', 'OTC', 'OTC', 'Tech');
+    `)
+    // Seed synthetic pre-halt closes (NO raw FinLab prices!) + exchange close proof stocks
+    f.seedPrice(2431, '2026-12-02', 40, 2000)
+    f.seedPrice(6141, '2026-12-09', 60, 1500)
+    f.seedPrice(6108, '2026-12-09', 50, 1800)
+    for (const d of ['2026-12-04', '2026-12-11', '2026-12-17', '2026-12-18']) {
+      // Prove both TWSE and OTC exchange closes written on those dates (strict majority)
+      f.seedPrice(1, d, 100, 5000)
+      f.seedPrice(2, d, 200, 4000)
+      f.seedPrice(4, d, 150, 5000)
+      f.seedPrice(3, d, 50, 2000)
+      f.seedPrice(5, d, 60, 3000)
+    }
+    f.seedPosition('2431', 1000, 40, '2026-11-20')
+    f.seedPosition('6141', 1000, 60, '2026-11-20')
+    f.seedPosition('6108', 1000, 50, '2026-11-20')
+    // Deliberately 0 rows in canonical_trading_restrictions!
+    f.seedFreshRefresh('2026-12-11', '2026-12-11T00:30:00Z')
+    f.seedRiskQuality('2026-12-11', 10)
+    seedFixtureRegimeState(f.kvs, '2026-12-11')
+    f.sqls.core.exec("INSERT INTO market_risk(date, twii_close, risk_score, risk_level) VALUES('2026-12-11', 22000, 10, 'green')")
+
+    // 1. During suspension (2026-12-11): ALL THREE are suspended via corporate_actions suspensions[].
+    seedCorporateSnapshot(f.kvs, '2026-12-11', ['2431', '6141', '6108'], {
+      suspensions: [
+        { symbol: '2431', stop_date: '2026-12-03', resume_date: '2026-12-14', kind: 'capital_reduction', exchange: 'twse', official_source: 'official.corporate_suspension' },
+        { symbol: '6141', stop_date: '2026-12-10', resume_date: '2026-12-21', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+        { symbol: '6108', stop_date: '2026-12-10', resume_date: '2026-12-18', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+      ],
+    })
+    f.setClock('2026-12-11', '14:20:00')
+    const resolved = (await withPaperExecutionScope(f.ports, () => resolveConfirmedHaltedHoldings(f.env, {
+      sessionDate: '2026-12-11', symbols: ['2431', '6141', '6108'], mode: 'eod',
+    }))).result
+    assert.equal(resolved.halted.size, 3, 'all 3 capital-reduction suspended holdings must resolve via official.corporate_suspension')
+    assert.equal(resolved.halted.get('2431')?.official_source, 'official.corporate_suspension')
+    assert.equal(resolved.halted.get('2431')?.halt_start_date, '2026-12-03')
+    assert.equal(resolved.halted.get('2431')?.price_date, '2026-12-02')
+    assert.equal(resolved.halted.get('2431')?.last_close, 40)
+    assert.equal(resolved.halted.get('6141')?.official_source, 'official.corporate_suspension')
+    assert.equal(resolved.halted.get('6141')?.halt_start_date, '2026-12-10')
+    assert.equal(resolved.halted.get('6108')?.official_source, 'official.corporate_suspension')
+    assert.equal(resolved.halted.get('6108')?.halt_start_date, '2026-12-10')
+
+    const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-12-11'))).result
+    assert.equal(ctx.complete, true)
+    assert.deepEqual(ctx.locked_symbols, ['2431', '6108', '6141'])
+    assert.equal(ctx.nav, 1_000_000 + 1000 * 40 + 1000 * 60 + 1000 * 50)
+
+    // 2. validateL4PortfolioPlan MUST accept official.corporate_suspension evidence!
+    const validPlan = validateL4PortfolioPlan({
+      schema_version: 'l4-portfolio-plan-v1', owner: 'l4_distribution',
+      account_anchor: { order_watermark: 0, cash: 1_000_000, positions: [{ symbol: '2431', shares: 1000 }], settlement: { unsettledBuyAmount: 0, unsettledSellAmount: 0 } },
+      parent_plan_id: null, plan_id: 'a'.repeat(64), policy_identity: 'c'.repeat(64), model_checksum: 'b'.repeat(64),
+      signal_date: '2026-12-11', account_id: 1, nav_at_decision: 1_040_000,
+      weights: { '2431': 40_000 / 1_040_000 },
+      targets: { '2431': { weight: 40_000 / 1_040_000, current_weight: 40_000 / 1_040_000, locked: true, expected_return_gross: null } },
+      constraints: { exposure_cap: 0.8, name_cap: 0.25, min_weight: 0.03, max_positions: 5 },
+      proof: { within_tolerance: true, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 1, preselection: false },
+      opb: { enabled: false, status: 'disabled', arm_id: 'baseline' },
+      halted_holdings: [{
+        symbol: '2431', price: 40, price_date: '2026-12-02', source: 'halted_last_close',
+        halt_start_date: '2026-12-03', official_source: 'official.corporate_suspension', halted_trading_days: 7,
+      }],
+    })
+    assert.equal(validPlan.halted_holdings?.[0].official_source, 'official.corporate_suspension')
+
+    // 3. Uncovered holding fail-closed: on live 2026-12-04, corporate snapshot exists for 2026-12-04
+    //    but OMITS 2431 from covered_symbols (and 0 rows in canonical_trading_restrictions) -> MUST fail closed!
+    f.setClock('2026-12-04', '14:20:00')
+    seedCorporateSnapshot(f.kvs, '2026-12-04', ['2330']) // 2431 NOT covered!
+    const uncovered = (await withPaperExecutionScope(f.ports, () => resolveConfirmedHaltedHoldings(f.env, {
+      sessionDate: '2026-12-04', symbols: ['2431'], mode: 'eod',
+    }))).result
+    assert.equal(uncovered.halted.has('2431'), false, 'uncovered holding must NOT be treated as halted')
+    assert.ok(uncovered.blockers.some((b) => b.symbol === '2431' && b.reason === 'halt_corporate_action_check_failed'),
+      `uncovered holding must emit fail-closed blocker, got=${JSON.stringify(uncovered.blockers)}`)
+    f.setClock('2026-12-11', '14:20:00')
+
+    // 4. Resume day (2026-12-14) for 2431 with 0 rows in canonical_trading_restrictions:
+    //    corporate action snapshot stop_date confirms prior-session suspension, converts 1000 -> 750, and post-exchange NAV stays exact!
+    seedCorporateSnapshot(f.kvs, '2026-12-14', ['2431', '6141', '6108'], {
+      actions: [{
+        action_id: 'ex-2431-1214', symbol: '2431', kind: 'exchange',
+        ex_date: '2026-12-14', payable_date: '2026-12-14',
+        stock_per_share: 0.75, cash_per_share: 0, stop_date: '2026-12-03',
+      }],
+      suspensions: [
+        { symbol: '6141', stop_date: '2026-12-10', resume_date: '2026-12-21', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+        { symbol: '6108', stop_date: '2026-12-10', resume_date: '2026-12-18', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+      ],
+    })
+    f.setClock('2026-12-14', '08:40:00')
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-12-14'))
+    assert.equal((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='2431'").get() as any).shares, 750)
+    // Post-exchange morning L4 context (signalDate=2026-12-11) must preserve exact NAV 1,150,000!
+    const ctxResume = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-12-11'))).result
+    assert.equal(ctxResume.complete, true)
+    assert.ok(Math.abs(ctxResume.nav - 1_150_000) < 1e-4, `2431 post-exchange NAV must stay 1,150,000 (got ${ctxResume.nav})`)
+    const ev2431 = ctxResume.halted_holdings.find((h: any) => h.symbol === '2431')
+    assert.equal(ev2431?.official_source, 'official.corporate_suspension')
+    assert.equal(ev2431?.raw_price, 40)
+    assert.equal(ev2431?.exchange_ratio, 0.75)
+
+    // 5. Resume day (2026-12-18) for 6108 (TPEx, ratio 0.78) with 0 rows in canonical_trading_restrictions!
+    seedCorporateSnapshot(f.kvs, '2026-12-17', ['2431', '6141', '6108'], {
+      suspensions: [
+        { symbol: '6141', stop_date: '2026-12-10', resume_date: '2026-12-21', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+        { symbol: '6108', stop_date: '2026-12-10', resume_date: '2026-12-18', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+      ],
+    })
+    f.sqls.paper.prepare(
+      'INSERT OR REPLACE INTO paper_corporate_sessions_v1(account_id, session_date, source_checksum, processed_at) VALUES(1, ?, ?, ?)',
+    ).run('2026-12-17', 'a'.repeat(64), '2026-12-17T00:30:00.000Z')
+    seedCorporateSnapshot(f.kvs, '2026-12-18', ['2431', '6141', '6108'], {
+      actions: [{
+        action_id: 'ex-6108-1218', symbol: '6108', kind: 'exchange',
+        ex_date: '2026-12-18', payable_date: '2026-12-18',
+        stock_per_share: 0.78, cash_per_share: 0, stop_date: '2026-12-10',
+      }],
+      suspensions: [
+        { symbol: '6141', stop_date: '2026-12-10', resume_date: '2026-12-21', kind: 'capital_reduction', exchange: 'tpex', official_source: 'official.corporate_suspension' },
+      ],
+    })
+    f.setClock('2026-12-18', '08:40:00')
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-12-18'))
+    assert.equal((f.sqls.paper.prepare("SELECT shares FROM paper_positions WHERE account_id=1 AND symbol='6108'").get() as any).shares, 780)
+  } finally { f.close() }
+})
+
+// ─── r3 Bonus #1, #2, #3 ──────────────────────────────────────────────────────
+test('r3 Bonus #1 (runEODExit 復牌估值): runEODExit values unquoted resumed holding via prior halted close and executes EOD de-risk sell on normal holding', async () => {
+  // Reuse native harness (complete P3/P7/regime/orderbook fixtures):
+  // 2454 halted 09-14..09-15 (last close 09-11 = 100), resumed 09-16 (active=0, end_date=09-15), NO live EOD quote!
+  // 2330 is a liquid holding (25,000 sh @ 20 = 500k) + 2454 (1,000 sh @ 100 = 100k) + cash 100k -> NAV = 700k,
+  // exposure = 600k/700k = 85.7% > red target 40% (280k) -> EOD de-risk MUST sell 2330!
+  const x = await createNativeEntryHarness({
+    signalDate: '2026-09-15',
+    tradeDate: '2026-09-16',
+    heldHalted: {
+      symbol: '2454',
+      shares: 1000,
+      lastCloseDate: '2026-09-11',
+      lastClosePrice: 100,
+      haltStartDate: '2026-09-14',
+      liveQuoteOnTradeDate: null,
+    },
+    initialRefreshStatus: 'prior_night_plus_tpex_punish',
+    twseHaltFeed: 'resumed_today',
+  })
+  try {
+    x.f.sqls.paper.exec('UPDATE paper_accounts SET cash = 100000 WHERE id = 1')
+    // entry_price = 20, tp1_price = 30 -> normal TP1/stop-loss will NOT trigger at live price 20; ONLY EOD PortfolioRisk de-risk can sell 2330!
+    x.f.sqls.paper.prepare(
+      `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop,trailing_stop,highest_since_entry,tp1_price,tp2_price)
+       VALUES(1,'2330','TSMC',25000,20,20,'2026-09-01',15,16,20.5,30,40)`,
+    ).run()
+    // Trigger canonical RED market risk (stored v2 stress inputs -> score >= 73.1 -> level='red',
+    // deRiskExistingPositions = true, targetExposurePct = 0.40 < current 85.7% exposure!).
+    const stressInputs = {
+      date: '2026-09-15', vix: 40, twiiClose: 30000, twiiVol20: 40, twiiBias: -10,
+      foreignConsecutiveSell: 10, foreignNet5d: -500, marginRatio: 4.5, adlTrend: 'down', bullAlignmentPct: 10,
+    }
+    const redQ = fixtureQuality('2026-09-15', 78, 30000, 30000, undefined, stressInputs)
+    x.f.sqls.core.prepare(
+      'INSERT OR REPLACE INTO market_risk_quality_v1(date,schema_version,status,known_score,upper_score,json,checksum,updated_at) VALUES(?,?,?,?,?,?,?,?)',
+    ).run('2026-09-15', redQ.schema_version, redQ.status, 78, 78, redQ.json, redQ.checksum, '2026-09-15T14:00:00Z')
+    x.f.sqls.core.prepare(
+      "UPDATE market_risk SET risk_score = 78, risk_level = 'red' WHERE date = '2026-09-15'",
+    ).run()
+    const regState = JSON.parse(x.f.kvs.get('market_regime_state')!)
+    regState.regime_evidence.hmm_provenance = fixtureProvenance('2026-09-15', redQ.checksum)
+    x.f.kvs.set('market_regime_state', JSON.stringify(regState))
+    const cfgObj = JSON.parse(x.f.kvs.get('trading:config')!)
+    cfgObj.circuit = {
+      ...(cfgObj.circuit ?? {}),
+      positionScales: { highVol: 0.7, severeHighVol: 0.6, momentumZone: { RED: 0.5, YELLOW: 0.8 } },
+    }
+    x.f.kvs.set('trading:config', JSON.stringify(cfgObj))
+    x.f.kvs.set('trading:risk_config', JSON.stringify({
+      ...RISK_CONFIG_FIXTURE,
+      portfolio: { ...RISK_CONFIG_FIXTURE.portfolio, redTargetExposure: 0.40, regimeConfirmSessions: 1 },
+    }))
+    // Ensure monitoring /quotes & /snapshot fallback for missing 2454 does not overwrite 2330's executable orderbook.
+    const origFetch = x.f.ports.fetchFrozen
+    x.f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/quotes') || url.includes('snapshot')) return Response.json({ data: {} })
+      return origFetch(input, init)
+    }
+    x.at('13:20:00')
+    // runEODExit values resumed 2454 via paperExitTasks.ts:894 prior-session halted fallback,
+    // executes EOD PortfolioRisk de-risk sell on 2330, then throws paper_eod_quote_coverage_incomplete:2454.
+    await assert.rejects(
+      withPaperExecutionScope(x.f.ports, () => runEODExit(x.f.env)),
+      /paper_eod_quote_coverage_incomplete:2454$/,
+    )
+    const sells2330 = x.f.sqls.paper.prepare(
+      "SELECT shares, price, note FROM paper_orders WHERE account_id=1 AND symbol='2330' AND side='sell'",
+    ).all() as any[]
+    assert.ok(sells2330.length >= 1, 'runEODExit must value resumed 2454 via prior halted close so EOD de-risk sells 2330 instead of blocking!')
+    assert.match(String(sells2330[0].note ?? ''), /PortfolioRisk/, `sell must be EOD PortfolioRisk de-risk, got note=${sells2330[0].note}`)
+    assert.equal(x.f.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_orders WHERE account_id=1 AND symbol='2454'").get()!.n, 0)
+  } finally { x.f.close() }
+})
+
+test('r3 Bonus #2 & #3: skips reference-close re-query for already-applied exchanges AND pollIntradayStopLoss handles KV failure around getPrevTradingDay cleanly', async () => {
+  // Bonus #2: Already-applied exchange with pending cash refund must NOT re-query stock_prices on day D+1!
+  const f = createHaltedFixture()
+  try {
+    f.seedPrice(1, '2026-09-10', 100, 5000)
+    f.seedTwseMarketClose('2026-09-15')
+    f.seedPosition('2330', 1000, 100, '2026-09-01')
+    f.seedHalt({ symbol: '2330', source: 'official.twse_halt', startDate: '2026-09-11', endDate: '2026-09-15', active: 0 })
+    f.seedFreshRefresh('2026-09-16', '2026-09-16T00:30:00Z')
+    f.seedCorp('2026-09-15', ['2330'])
+    const actions0916 = [
+      {
+        action_id: 'ex-bonus2-0916', symbol: '2330', kind: 'exchange',
+        ex_date: '2026-09-16', payable_date: '2026-09-16',
+        stock_per_share: 0.75, cash_per_share: 0, capital_return_per_share: 2.5,
+      },
+      {
+        action_id: 'cash-bonus2-0916', symbol: '2330', kind: 'cash',
+        ex_date: '2026-09-16', payable_date: '2026-09-25',
+        stock_per_share: 0, cash_per_share: 2.5,
+      },
+    ]
+    seedCorporateSnapshot(f.kvs, '2026-09-16', ['2330'], { actions: actions0916 })
+    f.setClock('2026-09-16', '08:40:00')
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-16'))
+
+    // Next morning 2026-09-17: snapshot still carries both actions because cash refund hasn't paid yet.
+    seedCorporateSnapshot(f.kvs, '2026-09-17', ['2330'], { actions: actions0916 })
+    f.setClock('2026-09-17', '08:40:00')
+    let stockPricesReads = 0
+    const origPrepare = f.env.MARKET_DB.prepare.bind(f.env.MARKET_DB)
+    f.env.MARKET_DB.prepare = (sql: string) => {
+      if (sql.includes('stock_prices')) stockPricesReads += 1
+      return origPrepare(sql)
+    }
+    await withPaperExecutionScope(f.ports, () => processCorporateActionsFromSource(f.env, '2026-09-17'))
+    assert.equal(stockPricesReads, 0, 'already-applied exchange must skip reference-close stock_prices query on subsequent mornings')
+  } finally { f.close() }
+
+  // Bonus #3: KV outage during getPrevTradingDay inside pollIntradayStopLoss must not crash the poll loop.
+  const fKv = createHaltedFixture()
+  try {
+    fKv.seedPosition('2454', 1000, 100, '2026-09-01')
+    fKv.seedFreshRefresh('2026-09-16', '2026-09-16T00:30:00Z')
+    fKv.seedCorp('2026-09-16', ['2454'])
+    fKv.seedRiskQuality('2026-09-16', 10)
+    seedFixtureRegimeState(fKv.kvs, '2026-09-16')
+    const origGet = fKv.env.KV.get.bind(fKv.env.KV)
+    let sawRestrictionRefreshRead = false
+    let threwInResumeFallback = false
+    fKv.env.KV.get = (async (key: string, ...rest: any[]) => {
+      if (key === OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY) sawRestrictionRefreshRead = true
+      if (sawRestrictionRefreshRead && key.startsWith('holiday:')) {
+        threwInResumeFallback = true
+        throw new Error('simulated_kv_outage_at_resume_fallback')
+      }
+      return (origGet as any)(key, ...rest)
+    }) as any
+    fKv.setClock('2026-09-16', '10:00:00')
+    const poll = (await withPaperExecutionScope(fKv.ports, () => pollIntradayStopLoss(fKv.env))).result
+    assert.equal(threwInResumeFallback, true, 'test must actually trigger KV error at paperExitTasks getPrevTradingDay')
+    assert.equal(poll.status, 'partial', 'KV failure in resume fallback must stay fail-closed without throwing')
+    assert.deepEqual(poll.missing_symbols, ['2454'])
+  } finally { fKv.close() }
 })

@@ -7,6 +7,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { adjustCanonicalCorporatePriceBasis } from './canonicalTradeLifecycle'
 import { prepareCorporateOpeningBasis, readCorporateOpeningBasis } from './paperCorporateOpeningBasis'
 import { resolvePriorSessionHaltedValuationFallback } from './haltedHoldings'
+import { fetchMissedCorporateSnapshotFromSource } from './paperCorporateSource'
 
 export interface SubscriptionRights {
   ratio: number; issued_ratio: number; subscription_price: number
@@ -27,11 +28,21 @@ export interface CorporateAction {
   stock_per_share: number
   capital_return_per_share?: number
   official_share_ratio?: number
+  stop_date?: string
   cash_quantity_basis?: 'exchange_fraction'
   share_conversion_ratio?: number
   related_exchange_action_id?: string
   fractional_treatment?: 'book_entry_fee' | null
   cash_rounding?: 'floor_twd' | null
+}
+export interface CorporateActionSuspension {
+  symbol: string
+  stop_date: string
+  resume_date: string
+  kind: 'capital_reduction' | 'par_value_change' | 'etf_split' | 'exchange'
+  exchange?: string
+  official_source: 'official.corporate_suspension'
+  action_id?: string | null
 }
 export interface CorporateActionSnapshot {
   schema_version: 'paper-corporate-source-v1'
@@ -40,6 +51,7 @@ export interface CorporateActionSnapshot {
   source_checksum: string
   covered_symbols: string[]
   actions: CorporateAction[]
+  suspensions?: CorporateActionSuspension[]
   blockers: Record<string, string[]>
   tax_basis: 'gross_before_personal_tax'
 }
@@ -111,18 +123,36 @@ export function corporateCashEntitlement(eligible: number, action: CorporateActi
   return value
 }
 
-export function validateCorporateSnapshot(snapshot: CorporateActionSnapshot, sessionDate: string, nowMs: number): void {
+export function validateCorporateSnapshot(
+  snapshot: CorporateActionSnapshot,
+  sessionDate: string,
+  nowMs: number,
+  options?: { allowHistoricalSnapshot?: boolean },
+): void {
+  const allowHistorical = options?.allowHistoricalSnapshot === true
   if (snapshot?.schema_version !== 'paper-corporate-source-v1' || snapshot.session_date !== sessionDate
     || !day(sessionDate) || !/^[a-f0-9]{64}$/.test(snapshot.source_checksum)
     || !Number.isFinite(Date.parse(snapshot.observed_at)) || Date.parse(snapshot.observed_at) > nowMs
-    || nowMs - Date.parse(snapshot.observed_at) > 36 * 3600_000
+    || (!allowHistorical && nowMs - Date.parse(snapshot.observed_at) > 36 * 3600_000)
     || snapshot.tax_basis !== 'gross_before_personal_tax'
     || !Array.isArray(snapshot.covered_symbols) || !Array.isArray(snapshot.actions)
     || !snapshot.blockers || typeof snapshot.blockers !== 'object') throw new Error('paper_corporate_source_invalid')
+  if (snapshot.suspensions !== undefined) {
+    if (!Array.isArray(snapshot.suspensions)) throw new Error('paper_corporate_source_invalid')
+    for (const s of snapshot.suspensions) {
+      if (!s || typeof s.symbol !== 'string' || !snapshot.covered_symbols.includes(s.symbol)
+        || !day(s.stop_date) || !day(s.resume_date) || s.stop_date >= s.resume_date
+        || s.official_source !== 'official.corporate_suspension'
+        || !['capital_reduction', 'par_value_change', 'etf_split', 'exchange'].includes(s.kind)) {
+        throw new Error('paper_corporate_terms_invalid')
+      }
+    }
+  }
   const ids = new Set<string>()
   for (const a of snapshot.actions) {
     if (!a.action_id || ids.has(a.action_id) || !a.symbol || !snapshot.covered_symbols.includes(a.symbol)
       || !['cash', 'stock', 'exchange', 'subscription'].includes(a.kind) || !day(a.ex_date)
+      || (a.stop_date !== undefined && (!day(a.stop_date) || a.stop_date >= a.ex_date))
       || (a.payable_date !== null && (!day(a.payable_date) || a.payable_date < a.ex_date))
       || !nonnegative(a.cash_per_share) || !nonnegative(a.stock_per_share)
       || (a.capital_return_per_share != null && (a.kind !== 'exchange' || !nonnegative(a.capital_return_per_share)))
@@ -220,18 +250,156 @@ export async function corporateAccountRiskBounds(env: Pick<Bindings, 'DB'> & Par
   return corporateReceivableBounds(rows, new Map([...fallback, ...quotePrices]))
 }
 
+/**
+ * Card #208 (r3 F2 / SPEC Appendix #15): list Taiwan trading days strictly between
+ * `afterDate` and `beforeDate` (skipping weekends and `holiday:{date}` KV keys).
+ */
+async function listMissedTradingDaysBetween(
+  afterDate: string,
+  beforeDate: string,
+  kv?: KVNamespace,
+): Promise<string[]> {
+  if (!day(afterDate) || !day(beforeDate) || afterDate >= beforeDate) return []
+  const missed: string[] = []
+  let cursorMs = Date.parse(`${afterDate}T00:00:00.000Z`) + 86_400_000
+  const endMs = Date.parse(`${beforeDate}T00:00:00.000Z`)
+  for (let step = 0; step < 90 && cursorMs < endMs; step += 1) {
+    const dt = new Date(cursorMs)
+    const dow = dt.getUTCDay()
+    if (dow !== 0 && dow !== 6) {
+      const iso = dt.toISOString().slice(0, 10)
+      const isHoliday = kv ? Boolean(await kv.get(`holiday:${iso}`).catch(() => null)) : false
+      if (!isHoliday) missed.push(iso)
+    }
+    cursorMs += 86_400_000
+  }
+  return missed
+}
+
+async function loadAppliedExchangeActionIds(db: D1Database, accountId: number): Promise<Set<string>> {
+  const applied = new Set<string>()
+  const rows = await db.prepare(
+    "SELECT detail_json FROM paper_execution_events WHERE account_id=? AND event_type='corporate_share_conversion'",
+  ).bind(accountId).all<{ detail_json: string | null }>()
+  if (!rows.success || !Array.isArray(rows.results)) {
+    throw new Error('paper_corporate_conversion_history_read_failed')
+  }
+  for (const row of rows.results) {
+    if (!row.detail_json) continue
+    try {
+      const parsed = JSON.parse(row.detail_json)
+      if (typeof parsed?.action_id === 'string' && parsed.action_id) applied.add(parsed.action_id)
+    } catch {
+      // Ignore malformed legacy detail_json.
+    }
+  }
+  return applied
+}
+
 export async function processCorporateActionsFromSource(env: Bindings, sessionDate: string): Promise<void> {
   const raw = await env.KV.get(`market:corporate_actions:v1:${sessionDate}`)
   if (!raw) throw new Error('paper_corporate_source_snapshot_missing:' + sessionDate)
   const snapshot: CorporateActionSnapshot = JSON.parse(raw)
-  validateCorporateSnapshot(snapshot, sessionDate, paperExecutionDate().getTime())
-  const todaySymbols = [...new Set(snapshot.actions.filter(a => a.ex_date === sessionDate).map(a => a.symbol))]
+  const nowMs = paperExecutionDate().getTime()
+  validateCorporateSnapshot(snapshot, sessionDate, nowMs)
+
+  const db = paperDomainDatabase(env)
+  const accountId = paperAccountId()
+  // Fast retry path: if today's corporate session already committed, delegate directly without re-scanning missed days.
+  const alreadyDone = await db.prepare(
+    'SELECT source_checksum FROM paper_corporate_sessions_v1 WHERE account_id=? AND session_date=?',
+  ).bind(accountId, sessionDate).first<{ source_checksum: string }>()
+  if (alreadyDone) {
+    await processPaperCorporateActions(env, sessionDate, snapshot, new Map())
+    return
+  }
+
+  // Card #208 (r3 Bonus #2): load already-applied exchange action_ids up front so completed
+  // conversions with pending cash refunds never redundantly re-query reference closes.
+  const appliedExchangeIds = await loadAppliedExchangeActionIds(db, accountId)
+
+  // Card #208 (r3 F2 / SPEC Appendix #15): detect any missed trading days strictly between the
+  // last completed `paper_corporate_sessions_v1` session and `sessionDate`. For each missed day:
+  // load its KV snapshot (30d TTL) or query the corporate source if absent (fail loudly if unreachable),
+  // and collect any unapplied exchange + companion cash legs to replay atomically.
+  let effectiveSnapshot: CorporateActionSnapshot = snapshot
+  const lastCompleted = await db.prepare(
+    'SELECT MAX(session_date) AS last_date FROM paper_corporate_sessions_v1 WHERE account_id=? AND session_date<?',
+  ).bind(accountId, sessionDate).first<{ last_date: string | null }>()
+  if (lastCompleted?.last_date && day(lastCompleted.last_date)) {
+    const missedDays = await listMissedTradingDaysBetween(lastCompleted.last_date, sessionDate, env.KV)
+    if (missedDays.length > 0) {
+      const [posResp, outstandingRows] = await Promise.all([
+        db.prepare('SELECT symbol FROM paper_positions WHERE account_id=? AND shares>0').bind(accountId).all<{ symbol: string }>(),
+        outstandingCorporateEntitlements(db, accountId),
+      ])
+      if (!posResp.success || !Array.isArray(posResp.results)) {
+        throw new Error('paper_corporate_positions_read_failed')
+      }
+      const requiredSymbols = [...new Set([
+        ...posResp.results.map((r) => String(r.symbol)),
+        ...outstandingRows.map((r) => r.symbol),
+      ])].sort()
+      const outstandingIds = outstandingRows.map((r) => r.action_id).sort()
+      const mergedActions: CorporateAction[] = [...snapshot.actions]
+      const mergedActionIds = new Set<string>(mergedActions.map((a) => a.action_id))
+      const mergedCovered = new Set<string>(snapshot.covered_symbols)
+
+      for (const missedDate of missedDays) {
+        const rawMissed = await env.KV.get(`market:corporate_actions:v1:${missedDate}`)
+        let missedSnapshot: CorporateActionSnapshot
+        if (rawMissed) {
+          missedSnapshot = JSON.parse(rawMissed) as CorporateActionSnapshot
+          validateCorporateSnapshot(missedSnapshot, missedDate, nowMs, { allowHistoricalSnapshot: true })
+          for (const sym of requiredSymbols) {
+            if (!missedSnapshot.covered_symbols.includes(sym) || (missedSnapshot.blockers[sym]?.length ?? 0) > 0) {
+              throw new Error(`paper_corporate_missed_session_coverage_missing:${missedDate}:${sym}`)
+            }
+          }
+        } else {
+          missedSnapshot = await fetchMissedCorporateSnapshotFromSource(
+            env,
+            missedDate,
+            sessionDate,
+            requiredSymbols,
+            outstandingIds,
+          )
+        }
+        const missedExchanges = missedSnapshot.actions.filter(
+          (a) => a.kind === 'exchange' && a.ex_date === missedDate && !appliedExchangeIds.has(a.action_id),
+        )
+        if (missedExchanges.length === 0) continue
+        const exchangeKeys = new Set(missedExchanges.map((a) => `${a.symbol}|${a.ex_date}`))
+        for (const action of missedSnapshot.actions) {
+          const isTargetExchange = action.kind === 'exchange' && action.ex_date === missedDate && !appliedExchangeIds.has(action.action_id)
+          const isCompanionCash = action.kind === 'cash' && exchangeKeys.has(`${action.symbol}|${action.ex_date}`)
+          if (!isTargetExchange && !isCompanionCash) continue
+          if (!mergedActionIds.has(action.action_id)) {
+            mergedActions.push(action)
+            mergedActionIds.add(action.action_id)
+            mergedCovered.add(action.symbol)
+          }
+        }
+      }
+
+      if (mergedActions.length !== snapshot.actions.length) {
+        effectiveSnapshot = {
+          ...snapshot,
+          covered_symbols: [...mergedCovered].sort(),
+          actions: mergedActions,
+        }
+      }
+    }
+  }
+
+  const todaySymbols = [...new Set(effectiveSnapshot.actions.filter(a => a.ex_date === sessionDate).map(a => a.symbol))]
   const previousCloses = await corporateReferenceCloses(env, todaySymbols, sessionDate)
-  // Card #208 (r2 F3 / SPEC Appendix #13): also resolve reference closes for any unapplied prior-day
-  // exchange actions so missed conversions catch up automatically on the next run.
+  // Card #208 (r2 F3 / r3 F2 / r3 Bonus #2): resolve reference closes ONLY for unapplied prior-day
+  // exchange actions (skipping already-applied exchanges whose cash refund is still pending).
   const priorExchangeDates = new Map<string, Set<string>>()
-  for (const action of snapshot.actions) {
+  for (const action of effectiveSnapshot.actions) {
     if (action.kind !== 'exchange' || action.ex_date >= sessionDate) continue
+    if (appliedExchangeIds.has(action.action_id)) continue
     let set = priorExchangeDates.get(action.ex_date)
     if (!set) {
       set = new Set<string>()
@@ -246,15 +414,15 @@ export async function processCorporateActionsFromSource(env: Bindings, sessionDa
       if (!previousCloses.has(sym)) previousCloses.set(sym, price)
     }
   }
-  await processPaperCorporateActions(env, sessionDate, snapshot, previousCloses)
+  await processPaperCorporateActions(env, sessionDate, effectiveSnapshot, previousCloses)
 }
 
 /**
- * AUD-20 + Card #208 (r2 F3 / SPEC Appendix #13):
+ * AUD-20 + Card #208 (r2 F3 / SPEC Appendix #13 & #17):
  * The reference close is the previous trading session's exact close (weekend and holiday:* aware).
  * If a symbol has no previous-session close ONLY because it is confirmed officially halted on
- * `previousSession` (e.g. capital-reduction suspension ending on `sessionDate`), use the verified
- * pre-halt last close. Unconfirmed missing closes still fail closed (`paper_corporate_previous_close_missing`).
+ * `previousSession` (via exchange halt table OR corporate-action stop_date suspension), use the
+ * verified pre-halt last close. Unconfirmed missing closes still fail closed (`paper_corporate_previous_close_missing`).
  */
 export async function corporateReferenceCloses(env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>, symbols: string[],
   sessionDate: string): Promise<Map<string, number>> {
@@ -267,6 +435,7 @@ export async function corporateReferenceCloses(env: Pick<Bindings, 'DB' | 'KV'> 
       previousSession,
       symbols: missing,
       refreshTradeDate: sessionDate,
+      resumeSnapshotDate: sessionDate,
     }).catch(() => new Map())
     for (const [symbol, record] of priorHalted) {
       closes.set(symbol, record.last_close)

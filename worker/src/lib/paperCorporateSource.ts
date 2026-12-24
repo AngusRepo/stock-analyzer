@@ -59,3 +59,62 @@ export async function ensurePaperCorporateSource(env: Bindings, sessionDate: str
   await env.KV.put(key, raw, { expirationTtl: CORPORATE_ACTIONS_SNAPSHOT_TTL_SECONDS })
   if (await env.KV.get(key) !== raw) throw new Error('paper_corporate_source_publish_not_visible')
 }
+
+/**
+ * Card #208 (r3 F2 / SPEC Appendix #15):
+ * Backfill a missed trading day's corporate-action snapshot directly from the controller source
+ * when `market:corporate_actions:v1:<missedDate>` is absent from KV. Fails loudly if unreachable
+ * or invalid — never silently skips a missed corporate-action session.
+ */
+export async function fetchMissedCorporateSnapshotFromSource(
+  env: Bindings,
+  missedDate: string,
+  catchupSessionDate: string,
+  symbols: string[],
+  outstandingActionIds: string[] = [],
+): Promise<CorporateActionSnapshot> {
+  if (scopedPaperAccountId() !== null) {
+    throw new Error(`paper_corporate_missed_session_source_unavailable:${missedDate}:private_scope`)
+  }
+  const uniqueSymbols = [...new Set(symbols)].sort()
+  const uniqueOutstanding = [...new Set(outstandingActionIds)].sort()
+  let receipt: {
+    snapshot: CorporateActionSnapshot
+    identity?: { session_date?: string; scope_id?: string }
+  }
+  try {
+    receipt = await controllerPostJson<{
+      snapshot: CorporateActionSnapshot
+      identity?: { session_date?: string; scope_id?: string }
+    }>(
+      env,
+      '/paper/corporate-source',
+      {
+        session_date: missedDate,
+        scope_id: 'paper-account-1',
+        symbols: uniqueSymbols,
+        outstanding_action_ids: uniqueOutstanding,
+        catchup_session_date: catchupSessionDate,
+      },
+      180_000,
+    )
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error)
+    throw new Error(`paper_corporate_missed_session_source_unavailable:${missedDate}:${msg}`)
+  }
+  if (receipt?.identity?.session_date !== missedDate || receipt?.identity?.scope_id !== 'paper-account-1') {
+    throw new Error(`paper_corporate_missed_session_receipt_identity_mismatch:${missedDate}`)
+  }
+  validateCorporateSnapshot(receipt.snapshot, missedDate, paperExecutionNow(), { allowHistoricalSnapshot: true })
+  if (uniqueSymbols.some((s) => !receipt.snapshot.covered_symbols.includes(s))) {
+    throw new Error(`paper_corporate_missed_session_coverage_missing:${missedDate}`)
+  }
+  if (Object.values(receipt.snapshot.blockers).some((reasons) => Array.isArray(reasons) && reasons.length > 0)) {
+    throw new Error(`paper_corporate_missed_session_blocked:${missedDate}`)
+  }
+  const raw = JSON.stringify(receipt.snapshot)
+  await env.KV.put(`market:corporate_actions:v1:${missedDate}`, raw, {
+    expirationTtl: CORPORATE_ACTIONS_SNAPSHOT_TTL_SECONDS,
+  })
+  return receipt.snapshot
+}

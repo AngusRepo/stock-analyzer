@@ -33,7 +33,8 @@ const HALT_QUERY_CHUNK_SIZE = 80
 const MARKET_CLOSE_SAMPLE_LIMIT = 60
 const MAX_CLOCK_SKEW_MS = 5 * 60_000
 
-export type OfficialHaltSource = 'official.twse_halt' | 'official.tpex_halt'
+export type ExchangeHaltSource = 'official.twse_halt' | 'official.tpex_halt'
+export type OfficialHaltSource = ExchangeHaltSource | 'official.corporate_suspension'
 
 export interface HaltedHoldingRecord {
   symbol: string
@@ -41,7 +42,14 @@ export interface HaltedHoldingRecord {
   official_source: OfficialHaltSource
   /** Real last traded close date (< sessionDate). NEVER overwritten to sessionDate. */
   price_date: string
+  /** Effective valuation price (adjusted for post-exchange conversions if any). */
   last_close: number
+  /** Card #208 (r3 F1 / SPEC Appendix #14): raw pre-halt last close preserved when post-exchange adjusted. */
+  raw_last_close?: number
+  /** Card #208 (r3 F1 / SPEC Appendix #14): cumulative share-conversion ratio applied when post-exchange adjusted. */
+  exchange_ratio?: number
+  /** Card #208 (r3 F1 / SPEC Appendix #14): cash refund per share subtracted before dividing by exchange_ratio. */
+  cash_refund_per_share?: number
   source: typeof HALTED_HOLDING_MARK_SOURCE
   halted_trading_days: number
 }
@@ -50,6 +58,9 @@ export interface HaltedHoldingEvidence {
   symbol: string
   price: number
   price_date: string
+  raw_price?: number
+  exchange_ratio?: number
+  cash_refund_per_share?: number
   source: typeof HALTED_HOLDING_MARK_SOURCE
   halt_start_date: string
   official_source: OfficialHaltSource
@@ -74,6 +85,8 @@ export type HaltedHoldingBlockerReason =
   | 'halt_missing_prior_trading_day'
   | 'halt_corporate_action_during_suspension'
   | 'halt_corporate_action_check_failed'
+  | 'halt_post_exchange_valuation_uncomputable'
+  | 'corporate_suspension_source_missing'
   | 'halt_price_check_failed'
 
 export interface HaltedHoldingBlocker {
@@ -125,6 +138,11 @@ export interface ResolveConfirmedHaltedHoldingsInput {
    * still recognizes yesterday's closed halt row. Defaults to `sessionDate < twToday()`.
    */
   includeInactiveHistorical?: boolean
+  /**
+   * Card #208 (r4 / SPEC Appendix #17): optional resume-day corporate-action snapshot date (> sessionDate)
+   * whose `exchange` action `stop_date` can also confirm corporate-action suspension on `sessionDate`.
+   */
+  resumeSnapshotDate?: string
   refreshTtlMs?: number
 }
 
@@ -173,14 +191,14 @@ function isMissingColumnError(error: unknown): boolean {
  * Map a stock's canonical listing venue to its official exchange halt source.
  * Returns null for unknown/unsupported venues (fail-closed).
  */
-export function officialHaltSourceForVenue(venue: string | null | undefined): OfficialHaltSource | null {
+export function officialHaltSourceForVenue(venue: string | null | undefined): ExchangeHaltSource | null {
   const normalized = String(venue ?? '').trim().toUpperCase()
   if (normalized === 'TWSE' || normalized === 'LISTED') return 'official.twse_halt'
   if (normalized === 'OTC' || normalized === 'TPEX') return 'official.tpex_halt'
   return null
 }
 
-function venueMarketsForOfficialHaltSource(source: OfficialHaltSource): readonly [string, string] {
+function venueMarketsForOfficialHaltSource(source: ExchangeHaltSource): readonly [string, string] {
   return source === 'official.twse_halt' ? ['TWSE', 'LISTED'] : ['OTC', 'TPEX']
 }
 
@@ -192,7 +210,7 @@ function venueMarketsForOfficialHaltSource(source: OfficialHaltSource): readonly
 export function isOfficialHaltSourceFresh(
   refreshStatus: OfficialRestrictionRefreshStatus | null,
   checkedAt: string | null,
-  source: OfficialHaltSource,
+  source: ExchangeHaltSource,
   sessionDate: string,
   nowMs: number,
   refreshTtlMs = OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS,
@@ -291,6 +309,11 @@ export function toHaltedHoldingEvidence(record: HaltedHoldingRecord): HaltedHold
     symbol: record.symbol,
     price: record.last_close,
     price_date: record.price_date,
+    ...(record.raw_last_close !== undefined ? { raw_price: record.raw_last_close } : {}),
+    ...(record.exchange_ratio !== undefined ? { exchange_ratio: record.exchange_ratio } : {}),
+    ...(record.cash_refund_per_share !== undefined && record.cash_refund_per_share > 0
+      ? { cash_refund_per_share: record.cash_refund_per_share }
+      : {}),
     source: record.source,
     halt_start_date: record.halt_start_date,
     official_source: record.official_source,
@@ -359,9 +382,9 @@ async function hasMarketSessionCloseWritten(
   coreDb: D1Database,
   marketDb: D1Database,
   sessionDate: string,
-  expectedSource: OfficialHaltSource,
+  expectedSource: ExchangeHaltSource,
   excludeStockIds: ReadonlySet<number>,
-  memo: Map<OfficialHaltSource, boolean>,
+  memo: Map<ExchangeHaltSource, boolean>,
 ): Promise<boolean> {
   const cached = memo.get(expectedSource)
   if (cached !== undefined) return cached
@@ -430,6 +453,409 @@ async function hasMarketSessionCloseWritten(
   const written = writtenCount * 2 > eligibleSampleIds.length
   memo.set(expectedSource, written)
   return written
+}
+
+interface CorporateSuspensionWindow {
+  symbol: string
+  stop_date: string
+  resume_date: string
+  kind: string
+  action_id?: string | null
+}
+
+interface ParsedCorporateSnapshotLike {
+  session_date?: string
+  source_checksum?: string
+  covered_symbols?: unknown
+  actions?: Array<{
+    action_id?: string
+    symbol?: string
+    kind?: string
+    ex_date?: string
+    stop_date?: string
+    stock_per_share?: number
+    cash_per_share?: number
+    capital_return_per_share?: number
+    cash_quantity_basis?: string | null
+  }>
+  suspensions?: Array<{
+    symbol?: string
+    stop_date?: string
+    resume_date?: string
+    kind?: string
+    official_source?: string
+    action_id?: string | null
+  }>
+  blockers?: Record<string, string[]>
+}
+
+interface CorporateSuspensionLookupState {
+  hasSessionSnapshot: boolean
+  sessionChecksum: string | null
+  sessionCoveredSymbols: Set<string>
+  resumeChecksum: string | null
+  parseError: string | null
+  suspensionsBySymbol: Map<string, CorporateSuspensionWindow[]>
+}
+
+function collectSuspensionsFromSnapshot(
+  snapshot: ParsedCorporateSnapshotLike | null,
+  sessionDate: string,
+  out: Map<string, CorporateSuspensionWindow[]>,
+): void {
+  if (!snapshot || typeof snapshot !== 'object') return
+  const covered = new Set<string>(
+    Array.isArray(snapshot.covered_symbols)
+      ? snapshot.covered_symbols.filter((s): s is string => typeof s === 'string')
+      : [],
+  )
+  const addWindow = (win: CorporateSuspensionWindow) => {
+    if (!covered.has(win.symbol)) return
+    if (!isIsoDate(win.stop_date) || !isIsoDate(win.resume_date)) return
+    if (!(win.stop_date <= sessionDate && sessionDate < win.resume_date)) return
+    const list = out.get(win.symbol) ?? []
+    if (!list.some((x) => x.stop_date === win.stop_date && x.resume_date === win.resume_date)) {
+      list.push(win)
+      out.set(win.symbol, list)
+    }
+  }
+  if (Array.isArray(snapshot.suspensions)) {
+    for (const s of snapshot.suspensions) {
+      if (!s || typeof s.symbol !== 'string' || !isIsoDate(s.stop_date) || !isIsoDate(s.resume_date)) continue
+      addWindow({
+        symbol: s.symbol,
+        stop_date: s.stop_date,
+        resume_date: s.resume_date,
+        kind: String(s.kind ?? 'capital_reduction'),
+        action_id: s.action_id ?? null,
+      })
+    }
+  }
+  if (Array.isArray(snapshot.actions)) {
+    for (const a of snapshot.actions) {
+      if (
+        !a
+        || a.kind !== 'exchange'
+        || typeof a.symbol !== 'string'
+        || !isIsoDate(a.stop_date)
+        || !isIsoDate(a.ex_date)
+      ) continue
+      addWindow({
+        symbol: a.symbol,
+        stop_date: a.stop_date,
+        resume_date: a.ex_date,
+        kind: 'exchange',
+        action_id: a.action_id ?? null,
+      })
+    }
+  }
+}
+
+async function loadCorporateSuspensionState(
+  kv: KVNamespace | undefined,
+  sessionDate: string,
+  resumeSnapshotDates: readonly string[],
+): Promise<CorporateSuspensionLookupState> {
+  const empty: CorporateSuspensionLookupState = {
+    hasSessionSnapshot: false,
+    sessionChecksum: null,
+    sessionCoveredSymbols: new Set(),
+    resumeChecksum: null,
+    parseError: null,
+    suspensionsBySymbol: new Map(),
+  }
+  if (!kv) return empty
+  try {
+    const uniqueResumeDates = [...new Set(resumeSnapshotDates.filter((d) => isIsoDate(d) && d > sessionDate))].sort()
+    const [rawSession, ...rawResumes] = await Promise.all([
+      kv.get(`market:corporate_actions:v1:${sessionDate}`),
+      ...uniqueResumeDates.map((d) => kv.get(`market:corporate_actions:v1:${d}`).catch(() => null)),
+    ])
+    const out = new Map<string, CorporateSuspensionWindow[]>()
+    let hasSessionSnapshot = false
+    let sessionChecksum: string | null = null
+    const sessionCoveredSymbols = new Set<string>()
+    if (rawSession) {
+      const parsed = JSON.parse(rawSession) as ParsedCorporateSnapshotLike
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.covered_symbols)) {
+        return { ...empty, hasSessionSnapshot: true, parseError: `corporate_actions_snapshot_invalid:${sessionDate}` }
+      }
+      hasSessionSnapshot = true
+      sessionChecksum = typeof parsed.source_checksum === 'string' ? parsed.source_checksum : null
+      for (const s of parsed.covered_symbols) {
+        if (typeof s === 'string' && s) sessionCoveredSymbols.add(s)
+      }
+      collectSuspensionsFromSnapshot(parsed, sessionDate, out)
+    }
+    const resumeChecksums: string[] = []
+    for (const rawResume of rawResumes) {
+      if (!rawResume) continue
+      try {
+        const parsedResume = JSON.parse(rawResume) as ParsedCorporateSnapshotLike
+        if (typeof parsedResume?.source_checksum === 'string') resumeChecksums.push(parsedResume.source_checksum)
+        collectSuspensionsFromSnapshot(parsedResume, sessionDate, out)
+      } catch {
+        // Ignore corrupt optional resume snapshot; session snapshot remains authoritative.
+      }
+    }
+    return {
+      hasSessionSnapshot,
+      sessionChecksum,
+      sessionCoveredSymbols,
+      resumeChecksum: resumeChecksums.length > 0 ? resumeChecksums.join('|') : null,
+      parseError: null,
+      suspensionsBySymbol: out,
+    }
+  } catch (error) {
+    return {
+      ...empty,
+      parseError: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+/**
+ * Card #208 (r3 F1 / SPEC Appendix #14):
+ * Shared post-exchange halted valuation adjustment across all 4 callers
+ * (`l4AccountContext`, `paperEntryTasks`, `paperExitTasks` EOD & intraday stop-loss).
+ *
+ * When a symbol has already executed one or more `corporate_share_conversion` events strictly
+ * after `record.price_date` (on or before `asOfDate`), adjust its valuation price to:
+ *   `adjusted_price = (pre_halt_last_close - cash_refund_per_share) / exchange_ratio`
+ * (do not double-count cash refund already recorded in receivables).
+ * Preserves raw `price_date`, `raw_last_close`, and `exchange_ratio` on the record/evidence.
+ * If the ratio cannot be computed accurately, fails closed by removing the symbol from `halted`
+ * and recording `halt_post_exchange_valuation_uncomputable`.
+ */
+async function applyPostExchangeValuationAdjustments(
+  env: Pick<Bindings, 'DB' | 'KV'> & Partial<Bindings>,
+  result: ConfirmedHaltedHoldingsResult,
+  asOfDate: string,
+): Promise<ConfirmedHaltedHoldingsResult> {
+  if (result.halted.size === 0) return result
+  const accountId = paperAccountId()
+  const paperDb = paperDomainDatabase(env)
+  const symbols = [...result.halted.keys()]
+  const placeholders = symbols.map(() => '?').join(', ')
+
+  let convRows: Array<{ id: number; trade_date: string; symbol: string; detail_json: string | null }> = []
+  try {
+    const resp = await paperDb.prepare(`
+      SELECT id, trade_date, symbol, detail_json
+        FROM paper_execution_events
+       WHERE +account_id = CAST(? AS INTEGER)
+         AND event_type = 'corporate_share_conversion'
+         AND symbol IN (${placeholders})
+         AND trade_date <= ?
+       ORDER BY trade_date ASC, id ASC
+    `).bind(accountId, ...symbols, asOfDate).all<{ id: number; trade_date: string; symbol: string; detail_json: string | null }>()
+    if (!resp.success || !Array.isArray(resp.results)) {
+      throw new Error('corporate_share_conversion_query_unsuccessful')
+    }
+    convRows = resp.results
+  } catch (error) {
+    if (isMissingTableError(error)) return result
+    // Fail closed if conversion history cannot be verified.
+    for (const sym of symbols) {
+      result.halted.delete(sym)
+      result.blockers.push({
+        symbol: sym,
+        reason: 'halt_post_exchange_valuation_uncomputable',
+        detail: { stage: 'conversion_history_read', error: error instanceof Error ? error.message : String(error) },
+      })
+    }
+    return result
+  }
+
+  const conversionsBySymbol = new Map<string, Array<{
+    id: number
+    trade_date: string
+    ex_date: string | null
+    action_id: string | null
+    raw_detail: string | null
+  }>>()
+  for (const row of convRows) {
+    const sym = String(row.symbol ?? '').trim()
+    const record = result.halted.get(sym)
+    if (!record) continue
+    let actionId: string | null = null
+    let exDate: string | null = null
+    if (row.detail_json) {
+      try {
+        const parsed = JSON.parse(row.detail_json) as { action_id?: unknown; ex_date?: unknown }
+        if (typeof parsed?.action_id === 'string' && parsed.action_id) actionId = parsed.action_id
+        if (isIsoDate(parsed?.ex_date)) exDate = parsed.ex_date
+      } catch {
+        // Malformed detail_json will fail closed below when resolving ratio.
+      }
+    }
+    const effectiveEventDate = exDate ?? row.trade_date
+    if (effectiveEventDate > record.price_date || row.trade_date > record.price_date) {
+      const list = conversionsBySymbol.get(sym) ?? []
+      if (!actionId || !list.some((item) => item.action_id === actionId)) {
+        list.push({ id: row.id, trade_date: row.trade_date, ex_date: exDate, action_id: actionId, raw_detail: row.detail_json })
+        conversionsBySymbol.set(sym, list)
+      }
+    }
+  }
+  if (conversionsBySymbol.size === 0) return result
+
+  // Cache opening_basis and KV snapshots by date to avoid duplicate lookups across symbols.
+  const openingBasisCache = new Map<string, ParsedCorporateSnapshotLike['actions'] | null>()
+  const kvSnapshotCache = new Map<string, ParsedCorporateSnapshotLike['actions'] | null>()
+
+  const loadOpeningBasisActions = async (tradeDate: string): Promise<ParsedCorporateSnapshotLike['actions'] | null> => {
+    if (openingBasisCache.has(tradeDate)) return openingBasisCache.get(tradeDate) ?? null
+    try {
+      const row = await paperDb.prepare(`
+        SELECT detail_json
+          FROM paper_execution_events
+         WHERE +account_id = CAST(? AS INTEGER)
+           AND trade_date = ?
+           AND event_type = 'corporate_opening_basis'
+         ORDER BY id DESC
+         LIMIT 1
+      `).bind(accountId, tradeDate).first<{ detail_json: string | null }>()
+      const parsed = row?.detail_json ? (JSON.parse(row.detail_json) as { actions?: ParsedCorporateSnapshotLike['actions'] }) : null
+      const actions = Array.isArray(parsed?.actions) ? parsed.actions : null
+      openingBasisCache.set(tradeDate, actions)
+      return actions
+    } catch {
+      openingBasisCache.set(tradeDate, null)
+      return null
+    }
+  }
+
+  const loadKvSnapshotActions = async (dateStr: string): Promise<ParsedCorporateSnapshotLike['actions'] | null> => {
+    if (!env.KV || !isIsoDate(dateStr)) return null
+    if (kvSnapshotCache.has(dateStr)) return kvSnapshotCache.get(dateStr) ?? null
+    try {
+      const raw = await env.KV.get(`market:corporate_actions:v1:${dateStr}`)
+      const parsed = raw ? (JSON.parse(raw) as ParsedCorporateSnapshotLike) : null
+      const actions = Array.isArray(parsed?.actions) ? parsed.actions : null
+      kvSnapshotCache.set(dateStr, actions)
+      return actions
+    } catch {
+      kvSnapshotCache.set(dateStr, null)
+      return null
+    }
+  }
+
+  const resolveExchangeTerms = async (
+    symbol: string,
+    conv: { trade_date: string; ex_date: string | null; action_id: string | null },
+  ): Promise<{ ratio: number; cashRefundPerShare: number } | null> => {
+    if (!conv.action_id) return null
+    const candidateActionLists: Array<ParsedCorporateSnapshotLike['actions'] | null> = [
+      await loadOpeningBasisActions(conv.trade_date),
+    ]
+    if (conv.ex_date) candidateActionLists.push(await loadKvSnapshotActions(conv.ex_date))
+    if (conv.trade_date !== conv.ex_date) candidateActionLists.push(await loadKvSnapshotActions(conv.trade_date))
+
+    for (const actions of candidateActionLists) {
+      if (!actions) continue
+      const exAction = actions.find(
+        (a) => a && a.kind === 'exchange' && a.symbol === symbol && a.action_id === conv.action_id,
+      )
+      if (!exAction) continue
+      const ratio = positiveFinite(exAction.stock_per_share)
+      if (ratio == null) return null
+      const nonFractionCashSum = actions
+        .filter(
+          (a) =>
+            a
+            && a.kind === 'cash'
+            && a.symbol === symbol
+            && a.ex_date === exAction.ex_date
+            && !a.cash_quantity_basis,
+        )
+        .reduce((sum, a) => sum + (Number.isFinite(Number(a.cash_per_share)) ? Number(a.cash_per_share) : 0), 0)
+      const declaredReturn = Number(exAction.capital_return_per_share ?? 0)
+      if (!Number.isFinite(declaredReturn) || declaredReturn < 0 || !Number.isFinite(nonFractionCashSum) || nonFractionCashSum < 0) {
+        return null
+      }
+      const cashRefundPerShare = Math.max(declaredReturn, nonFractionCashSum)
+      return { ratio, cashRefundPerShare }
+    }
+    return null
+  }
+
+  for (const [symbol, conversions] of conversionsBySymbol) {
+    const record = result.halted.get(symbol)
+    if (!record) continue
+    const rawLastClose = record.raw_last_close ?? record.last_close
+    let effectivePrice = rawLastClose
+    let cumulativeRatio = 1
+    let totalCashRefund = 0
+    let failedDetail: Record<string, unknown> | null = null
+
+    for (const conv of conversions) {
+      const terms = await resolveExchangeTerms(symbol, conv)
+      if (!terms) {
+        failedDetail = {
+          stage: 'exchange_terms_unresolvable',
+          action_id: conv.action_id,
+          trade_date: conv.trade_date,
+          ex_date: conv.ex_date,
+          price_date: record.price_date,
+          raw_last_close: rawLastClose,
+        }
+        break
+      }
+      if (effectivePrice <= terms.cashRefundPerShare) {
+        failedDetail = {
+          stage: 'adjusted_price_non_positive',
+          action_id: conv.action_id,
+          exchange_ratio: terms.ratio,
+          cash_refund_per_share: terms.cashRefundPerShare,
+          price_before: effectivePrice,
+          price_date: record.price_date,
+          raw_last_close: rawLastClose,
+        }
+        break
+      }
+      const nextPrice = (effectivePrice - terms.cashRefundPerShare) / terms.ratio
+      if (positiveFinite(nextPrice) == null) {
+        failedDetail = {
+          stage: 'adjusted_price_invalid',
+          action_id: conv.action_id,
+          exchange_ratio: terms.ratio,
+          cash_refund_per_share: terms.cashRefundPerShare,
+          price_date: record.price_date,
+          raw_last_close: rawLastClose,
+        }
+        break
+      }
+      effectivePrice = nextPrice
+      cumulativeRatio *= terms.ratio
+      totalCashRefund += terms.cashRefundPerShare
+    }
+
+    if (failedDetail) {
+      result.halted.delete(symbol)
+      result.blockers.push({
+        symbol,
+        reason: 'halt_post_exchange_valuation_uncomputable',
+        detail: failedDetail,
+      })
+      continue
+    }
+
+    const adjustedRecord: HaltedHoldingRecord = {
+      ...record,
+      last_close: effectivePrice,
+      raw_last_close: rawLastClose,
+      exchange_ratio: cumulativeRatio,
+      cash_refund_per_share: totalCashRefund,
+    }
+    result.halted.set(symbol, adjustedRecord)
+    const meta = result.confirmedHaltMeta.get(symbol)
+    if (meta) {
+      result.confirmedHaltMeta.set(symbol, { ...meta, last_close: effectivePrice })
+    }
+  }
+
+  return result
 }
 
 async function detectCorporateActionsDuringSuspension(
@@ -640,20 +1066,30 @@ export async function resolveConfirmedHaltedHoldings(
   }
 
   const nowMs = paperExecutionNow()
+  const executionTodayTw = new Date(nowMs + 8 * 3600_000).toISOString().slice(0, 10)
   const todayTw = twToday()
   const refreshTtlMs = input.refreshTtlMs ?? OFFICIAL_RESTRICTION_DEFAULT_REFRESH_TTL_MS
   const includeInactive = input.includeInactiveHistorical ?? (sessionDate < todayTw)
   const accountId = paperAccountId()
+  const resumeSnapshotDates = includeInactive
+    ? [input.resumeSnapshotDate, input.refreshTradeDate, executionTodayTw, todayTw].filter((d): d is string => isIsoDate(d) && d > sessionDate)
+    : []
+  const postExchangeAsOfDate = [sessionDate, input.refreshTradeDate, input.resumeSnapshotDate, executionTodayTw, todayTw]
+    .filter((d): d is string => isIsoDate(d))
+    .sort()
+    .pop() ?? sessionDate
 
-  // Step 0a: Read official restriction refresh status from KV (fail-closed if KV read fails).
+  // Step 0a: Read official restriction refresh status + corporate-action suspension snapshot from KV.
   const readRefreshState = async (): Promise<{
     refreshStatus: OfficialRestrictionRefreshStatus | null
     checkedAt: string | null
+    corpState: CorporateSuspensionLookupState
     fingerprint: string
   }> => {
-    const [rawRefresh, rawCheckedAt] = await Promise.all([
+    const [rawRefresh, rawCheckedAt, corpState] = await Promise.all([
       env.KV.get(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY),
       env.KV.get(OFFICIAL_RESTRICTION_CHECKED_AT_KEY),
+      loadCorporateSuspensionState(env.KV, sessionDate, resumeSnapshotDates),
     ])
     const parsed = rawRefresh ? (JSON.parse(rawRefresh) as OfficialRestrictionRefreshStatus) : null
     const ck = rawCheckedAt ?? null
@@ -665,17 +1101,29 @@ export async function resolveConfirmedHaltedHoldings(
       tpex: parsed?.source_dates?.['official.tpex_halt'] ?? null,
       twse_fail: parsed?.source_failed_at?.['official.twse_halt'] ?? null,
       tpex_fail: parsed?.source_failed_at?.['official.tpex_halt'] ?? null,
+      corp_checksum: corpState.sessionChecksum,
+      corp_has: corpState.hasSessionSnapshot,
+      corp_resume_checksum: corpState.resumeChecksum,
     })
-    return { refreshStatus: parsed, checkedAt: ck, fingerprint: fp }
+    return { refreshStatus: parsed, checkedAt: ck, corpState, fingerprint: fp }
   }
 
   let refreshStatus: OfficialRestrictionRefreshStatus | null = null
   let checkedAt: string | null = null
+  let corpState: CorporateSuspensionLookupState = {
+    hasSessionSnapshot: false,
+    sessionChecksum: null,
+    sessionCoveredSymbols: new Set(),
+    resumeChecksum: null,
+    parseError: null,
+    suspensionsBySymbol: new Map(),
+  }
   let refreshFingerprint = ''
   try {
     const state = await readRefreshState()
     refreshStatus = state.refreshStatus
     checkedAt = state.checkedAt
+    corpState = state.corpState
     refreshFingerprint = state.fingerprint
   } catch (error) {
     return {
@@ -745,7 +1193,11 @@ export async function resolveConfirmedHaltedHoldings(
         && !privateL4ResearchAllowed(env.KV)
         && [...resolvedEntries.values()].some((e) => e.blocker?.reason === 'official_halt_source_stale')
       if (!hasStaleCachedBlocker) {
-        return buildResultFromEntries(sessionDate, resolvedEntries.values(), input, true)
+        return applyPostExchangeValuationAdjustments(
+          env,
+          buildResultFromEntries(sessionDate, resolvedEntries.values(), input, true),
+          postExchangeAsOfDate,
+        )
       }
       for (const [sym, entry] of resolvedEntries) {
         if (entry.blocker?.reason === 'official_halt_source_stale') {
@@ -814,7 +1266,7 @@ export async function resolveConfirmedHaltedHoldings(
   if (rowsBySymbol.size > 0 && input.refreshIfStale && !privateL4ResearchAllowed(env.KV)) {
     const refreshDate = isIsoDate(input.refreshTradeDate) ? input.refreshTradeDate : todayTw
     const anyStale = OFFICIAL_HALT_SOURCES.some((src) =>
-      !isOfficialHaltSourceFresh(refreshStatus, checkedAt, src as OfficialHaltSource, refreshDate, nowMs, refreshTtlMs).fresh,
+      !isOfficialHaltSourceFresh(refreshStatus, checkedAt, src as ExchangeHaltSource, refreshDate, nowMs, refreshTtlMs).fresh,
     )
     if (anyStale) {
       const refreshAttempt = await refreshOfficialSourcesIfStale(env as Bindings, refreshDate, OFFICIAL_HALT_SOURCES, {
@@ -824,6 +1276,7 @@ export async function resolveConfirmedHaltedHoldings(
         const nextState = await readRefreshState()
         refreshStatus = nextState.refreshStatus
         checkedAt = nextState.checkedAt
+        corpState = nextState.corpState
         refreshFingerprint = nextState.fingerprint
       } catch {
         // Keep previously read refresh status if post-refresh KV read fails.
@@ -838,11 +1291,79 @@ export async function resolveConfirmedHaltedHoldings(
     }
   }
 
-  const candidateSymbols = [...rowsBySymbol.keys()].sort()
-  const nonCandidateSymbols = uncachedSymbols.filter((symbol) => !rowsBySymbol.has(symbol))
+  // Card #208 (SPEC Appendix #17): Union Source 1 (canonical_trading_restrictions) with Source 2
+  // (official corporate-action stop_date suspension windows from market:corporate_actions:v1:<date>).
+  const candidateSymbolSet = new Set<string>([
+    ...rowsBySymbol.keys(),
+    ...uncachedSymbols.filter((symbol) => (corpState.suspensionsBySymbol.get(symbol)?.length ?? 0) > 0),
+  ])
+  const candidateSymbols = [...candidateSymbolSet].sort()
+  const nonCandidateSymbols = uncachedSymbols.filter((symbol) => !candidateSymbolSet.has(symbol))
   const entriesToCache: PerSymbolCachedHaltEntry[] = []
 
   for (const symbol of nonCandidateSymbols) {
+    // Card #208 (SPEC Appendix #17): if a corporate-action snapshot exists for sessionDate and
+    // omits this holding from covered_symbols (or fails to parse), fail closed rather than
+    // silently certifying non-halted. If the snapshot does not exist at all, record a non-cached
+    // corporate_suspension_source_missing blocker (preserves r1 F4 fallback for normal stocks with
+    // prior-session close while failing closed when prior close is also missing).
+    if (corpState.parseError) {
+      resolvedEntries.set(symbol, {
+        schema_version: 'halted-holdings-symbol-cache-v2',
+        session_date: sessionDate,
+        mode: input.mode,
+        include_inactive: includeInactive,
+        symbol,
+        refresh_fingerprint: refreshFingerprint,
+        record: null,
+        confirmed_meta: null,
+        blocker: {
+          symbol,
+          reason: 'halt_corporate_action_check_failed',
+          detail: { stage: 'corporate_suspension_snapshot_parse', session_date: sessionDate, error: corpState.parseError },
+        },
+      })
+      continue
+    }
+    if (corpState.hasSessionSnapshot && !corpState.sessionCoveredSymbols.has(symbol)) {
+      resolvedEntries.set(symbol, {
+        schema_version: 'halted-holdings-symbol-cache-v2',
+        session_date: sessionDate,
+        mode: input.mode,
+        include_inactive: includeInactive,
+        symbol,
+        refresh_fingerprint: refreshFingerprint,
+        record: null,
+        confirmed_meta: null,
+        blocker: {
+          symbol,
+          reason: 'halt_corporate_action_check_failed',
+          detail: {
+            stage: 'corporate_suspension_coverage',
+            session_date: sessionDate,
+            error: `corporate_actions_symbol_uncovered:${sessionDate}:${symbol}`,
+          },
+        },
+      })
+      continue
+    }
+    if (!corpState.hasSessionSnapshot) {
+      // Transient until corporate snapshot is published: do not cache, and do not emit a synthetic
+      // halted blocker for non-halted symbols (preserves existing intraday_nav_marks_missing contract
+      // while still leaving unquoted/missing-close holdings on their fail-closed path).
+      resolvedEntries.set(symbol, {
+        schema_version: 'halted-holdings-symbol-cache-v2',
+        session_date: sessionDate,
+        mode: input.mode,
+        include_inactive: includeInactive,
+        symbol,
+        refresh_fingerprint: refreshFingerprint,
+        record: null,
+        confirmed_meta: null,
+        blocker: null,
+      })
+      continue
+    }
     const entry: PerSymbolCachedHaltEntry = {
       schema_version: 'halted-holdings-symbol-cache-v2',
       session_date: sessionDate,
@@ -884,10 +1405,14 @@ export async function resolveConfirmedHaltedHoldings(
       if (input.reuseIntradayCache && entriesToCache.length > 0) {
         await writePerSymbolCacheEntries(env.KV, accountId, entriesToCache)
       }
-      return buildResultFromEntries(sessionDate, resolvedEntries.values(), input, false)
+      return applyPostExchangeValuationAdjustments(
+        env,
+        buildResultFromEntries(sessionDate, resolvedEntries.values(), input, false),
+        postExchangeAsOfDate,
+      )
     }
 
-    const marketCloseWrittenMemo = new Map<OfficialHaltSource, boolean>()
+    const marketCloseWrittenMemo = new Map<ExchangeHaltSource, boolean>()
     const candidateStockIds = new Set<number>(
       [...identities.values()].map((ident) => Number(ident.id)).filter((id) => Number.isSafeInteger(id) && id > 0),
     )
@@ -911,8 +1436,8 @@ export async function resolveConfirmedHaltedHoldings(
 
       const identity = identities.get(symbol)
       const venue = identity ? resolveVenue(identity) : null
-      const expectedSource = officialHaltSourceForVenue(venue)
-      if (!identity || !expectedSource) {
+      const expectedExchangeSource = officialHaltSourceForVenue(venue)
+      if (!identity || !expectedExchangeSource) {
         const entry = makeEntry(null, null, {
           symbol,
           reason: 'halt_market_unknown',
@@ -923,33 +1448,51 @@ export async function resolveConfirmedHaltedHoldings(
         continue
       }
 
-      const matchingRows = (rowsBySymbol.get(symbol) ?? []).filter((row) => row.source === expectedSource && isIsoDate(row.start_date))
-      if (matchingRows.length === 0) {
+      const matchingExchangeRows = (rowsBySymbol.get(symbol) ?? []).filter(
+        (row) => row.source === expectedExchangeSource && isIsoDate(row.start_date),
+      )
+      const matchingCorpSuspensions = corpState.suspensionsBySymbol.get(symbol) ?? []
+
+      // Condition 1 & 2 (Dual Official Halt Source — SPEC §2.1 & Appendix #17):
+      // Source 1: exchange halt table (official.twse_halt / official.tpex_halt) AND fresh.
+      // Source 2: corporate-action suspension window [stop_date, resume_date) (official.corporate_suspension).
+      // Either source confirming halt is sufficient; record the exact source in evidence.
+      let confirmedOfficialSource: OfficialHaltSource | null = null
+      let haltStartDate: string | null = null
+      if (matchingExchangeRows.length > 0) {
+        const freshness = isOfficialHaltSourceFresh(refreshStatus, checkedAt, expectedExchangeSource, sessionDate, nowMs, refreshTtlMs)
+        if (freshness.fresh) {
+          confirmedOfficialSource = expectedExchangeSource
+          haltStartDate = matchingExchangeRows.map((r) => r.start_date!).sort()[0]
+        } else if (matchingCorpSuspensions.length > 0) {
+          confirmedOfficialSource = 'official.corporate_suspension'
+          haltStartDate = matchingCorpSuspensions.map((s) => s.stop_date).sort()[0]
+        } else {
+          const entry = makeEntry(null, null, {
+            symbol,
+            reason: 'official_halt_source_stale',
+            detail: {
+              official_source: expectedExchangeSource,
+              freshness_reason: freshness.reason,
+              status_date: freshness.statusDate,
+              checked_at: freshness.checkedAt,
+            },
+          })
+          resolvedEntries.set(symbol, entry)
+          entriesToCache.push(entry)
+          continue
+        }
+      } else if (matchingCorpSuspensions.length > 0) {
+        confirmedOfficialSource = 'official.corporate_suspension'
+        haltStartDate = matchingCorpSuspensions.map((s) => s.stop_date).sort()[0]
+      } else {
         const entry = makeEntry(null, null, {
           symbol,
           reason: 'halt_market_unknown',
           detail: {
             venue,
-            expected_source: expectedSource,
+            expected_source: expectedExchangeSource,
             observed_sources: [...new Set((rowsBySymbol.get(symbol) ?? []).map((r) => r.source))],
-          },
-        })
-        resolvedEntries.set(symbol, entry)
-        entriesToCache.push(entry)
-        continue
-      }
-
-      // Condition 2: That exchange's official halt source must be fresh (reusing existing restriction freshness check).
-      const freshness = isOfficialHaltSourceFresh(refreshStatus, checkedAt, expectedSource, sessionDate, nowMs, refreshTtlMs)
-      if (!freshness.fresh) {
-        const entry = makeEntry(null, null, {
-          symbol,
-          reason: 'official_halt_source_stale',
-          detail: {
-            official_source: expectedSource,
-            freshness_reason: freshness.reason,
-            status_date: freshness.statusDate,
-            checked_at: freshness.checkedAt,
           },
         })
         resolvedEntries.set(symbol, entry)
@@ -984,7 +1527,7 @@ export async function resolveConfirmedHaltedHoldings(
             coreDb,
             marketDb,
             sessionDate,
-            expectedSource,
+            expectedExchangeSource,
             candidateStockIds,
             marketCloseWrittenMemo,
           )
@@ -993,7 +1536,7 @@ export async function resolveConfirmedHaltedHoldings(
             resolvedEntries.set(symbol, makeEntry(null, null, {
               symbol,
               reason: 'halt_market_close_not_written',
-              detail: { official_source: expectedSource, session_date: sessionDate },
+              detail: { official_source: confirmedOfficialSource, exchange_source: expectedExchangeSource, session_date: sessionDate },
             }))
             continue
           }
@@ -1007,15 +1550,10 @@ export async function resolveConfirmedHaltedHoldings(
         }
       }
 
-      // Pick earliest official halt start_date covering sessionDate (handles consecutive/extended halt notices).
-      const haltStartDate = matchingRows
-        .map((r) => r.start_date!)
-        .sort()[0]
-
       const baseConfirmedMeta: ConfirmedHaltOrderBlockMeta = {
         symbol,
         halt_start_date: haltStartDate,
-        official_source: expectedSource,
+        official_source: confirmedOfficialSource,
       }
 
       // Card #208 §2.2 & r1 F3 / SPEC Appendix #5:
@@ -1119,7 +1657,7 @@ export async function resolveConfirmedHaltedHoldings(
       const record: HaltedHoldingRecord = {
         symbol,
         halt_start_date: haltStartDate,
-        official_source: expectedSource,
+        official_source: confirmedOfficialSource,
         price_date: lastCloseRow.date,
         last_close: lastClosePrice,
         source: HALTED_HOLDING_MARK_SOURCE,
@@ -1135,7 +1673,11 @@ export async function resolveConfirmedHaltedHoldings(
     await writePerSymbolCacheEntries(env.KV, accountId, entriesToCache)
   }
 
-  return buildResultFromEntries(sessionDate, resolvedEntries.values(), input, false)
+  return applyPostExchangeValuationAdjustments(
+    env,
+    buildResultFromEntries(sessionDate, resolvedEntries.values(), input, false),
+    postExchangeAsOfDate,
+  )
 }
 
 async function writePerSymbolCacheEntries(
@@ -1226,6 +1768,7 @@ export async function resolvePriorSessionHaltedValuationFallback(
     previousSession: string
     symbols: readonly string[]
     refreshTradeDate?: string
+    resumeSnapshotDate?: string
   },
 ): Promise<Map<string, HaltedHoldingRecord>> {
   const unique = [...new Set(input.symbols.map((s) => String(s ?? '').trim()).filter(Boolean))]
@@ -1237,6 +1780,7 @@ export async function resolvePriorSessionHaltedValuationFallback(
     reuseIntradayCache: true,
     refreshIfStale: true,
     refreshTradeDate: input.refreshTradeDate ?? twToday(),
+    resumeSnapshotDate: input.resumeSnapshotDate ?? input.refreshTradeDate ?? twToday(),
     includeInactiveHistorical: true,
   })
   return resolved.halted

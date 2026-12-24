@@ -307,11 +307,14 @@ def fetch_paper_corporate_source(*, symbols: list[str], session_date: str,
     for part in parts:
         for symbol, reasons in part.get('blockers', {}).items():
             blockers.setdefault(symbol, []).extend(reasons)
+    suspensions = [s for p in parts for s in p.get('suspensions', [])]
     result = {'schema_version': 'paper-corporate-source-v1', 'session_date': session_date,
               'source': 'paper-corporate-union-v1', 'covered_symbols': sorted(set(symbols)),
               'observed_at': max(datetime.fromisoformat(p['observed_at']) for p in parts).isoformat(),
               'actions': actions, 'blockers': blockers, 'tax_basis': 'gross_before_personal_tax',
               'stock_delivery_source_complete': dividends.get('stock_delivery_source_complete', False),
               'source_components': parts}
+    if suspensions:
+        result['suspensions'] = suspensions
     result['source_checksum'] = digest(result)
     return result

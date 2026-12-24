@@ -1387,8 +1387,10 @@ def test_h2_f3_transient_filename_and_upstream_errors_are_inconclusive(stage, er
         "r33_ensemble_payload_checksum",
         "r33_rank_pool_l3_identity_mismatch",
         "r33_serving_calibration_not_crossfit",
-        "active8_paper_operator_approval_missing_changed_or_revoked",
+        "active8_paper_r33_identity_mismatch",
         "active8_nav_serving_snapshot_mismatch",
+        "active8_nav_serving_base_identity_mismatch",
+        "active8_nav_serving_structure_invalid",
         "artifact_integrity_checksum_invalid",
         "missing_registry_artifact",
         "l4_forward_r33_identity_mismatch",
@@ -1396,7 +1398,7 @@ def test_h2_f3_transient_filename_and_upstream_errors_are_inconclusive(stage, er
     ],
 )
 def test_h2_f3_exact_repo_attributable_codes_fail_attributable(error_code):
-    """Real repo-raised bundle defect codes without transient markers trigger fail_attributable."""
+    """Real repo-raised immutable bundle defect codes without transient markers trigger fail_attributable."""
     packet = _packet()
     result = health.h2(
         coverage_rows=[],
@@ -1410,6 +1412,154 @@ def test_h2_f3_exact_repo_attributable_codes_fail_attributable(error_code):
     assert result["evidence"]["attribution"] == {
         "attributable": True,
         "basis": f"error_code:{error_code}",
+    }
+
+
+# ---------------------------------------------------------------------------
+# CR r2 F1 & S2: Post-cutover config/approval/source/pointer drift & platform exceptions
+# ---------------------------------------------------------------------------
+
+def test_h2_r2_f1_attributable_codes_exclude_mutable_drift_and_are_disjoint():
+    """Guardrail (CR r2 F1): ATTRIBUTABLE_ERROR_CODES must never contain post-cutover mutable
+    drift tokens (changed/revoked/unverified/pointer_changed) and must be disjoint from
+    NON_ATTRIBUTABLE_ERROR_CODES."""
+    assert health.NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES
+    assert health.ATTRIBUTABLE_ERROR_CODES.isdisjoint(health.NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES)
+    assert health.ATTRIBUTABLE_ERROR_CODES.isdisjoint(health.NON_ATTRIBUTABLE_UPSTREAM_CODES)
+    assert health.ATTRIBUTABLE_ERROR_CODES.isdisjoint(health.NON_ATTRIBUTABLE_ERROR_CODES)
+    for forbidden_fragment in ("changed", "revoked", "unverified", "pointer_changed"):
+        offending = [code for code in health.ATTRIBUTABLE_ERROR_CODES if forbidden_fragment in code]
+        assert offending == [], f"Mutable drift codes found in ATTRIBUTABLE_ERROR_CODES: {offending}"
+
+
+@pytest.mark.parametrize("drift_code", sorted(health.NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES))
+def test_h2_r2_f1_every_post_cutover_config_approval_or_pointer_drift_code_is_inconclusive(drift_code):
+    """CR r2 F1 (Wei 12/05 #6): Every post-cutover config edit (e.g. Optuna trading:config push),
+    approval revocation, controller source redeploy, or concurrent pointer mutation must return
+    inconclusive (never fail_attributable / rollback)."""
+    packet = _packet()
+    result = health.h2(
+        coverage_rows=[],
+        plan_head=_plan_head(signal_date="2026-11-09", l3_id=packet["baseline_pointer"]),
+        packet=packet,
+        is_trading_day=True,
+        pipeline_status={
+            "status": "error",
+            "stage": "model_serving_resolver",
+            "error": f"RuntimeError: {drift_code}",
+            "run_date": DAY,
+        },
+        max_wait_trading_days=3,
+        waited_trading_days=1,
+    )
+    _assert_health_result_schema(result, health.STATUS_INCONCLUSIVE)
+    assert result["reasons"] == ["pipeline_failed_unrelated"]
+    assert result["evidence"]["attribution"] == {
+        "attributable": False,
+        "basis": f"config_drift_code:{drift_code}",
+    }
+
+
+def test_h2_r2_f1_config_drift_code_with_coverage_and_failed_pipeline_is_inconclusive():
+    """Even when coverage exists but a downstream stage fails with post-cutover config drift,
+    H2 must stay inconclusive rather than blaming the promoted roster."""
+    packet = _packet()
+    cov_row = _coverage_system_log_row(signal_date=DAY)
+    result = health.h2(
+        coverage_rows=[cov_row],
+        plan_head=_plan_head(signal_date="2026-11-09", l3_id=packet["baseline_pointer"]),
+        packet=packet,
+        is_trading_day=True,
+        pipeline_status={
+            "status": "error",
+            "error": "RuntimeError: active8_nav_current_configuration_changed_or_unverified",
+            "run_date": DAY,
+        },
+    )
+    _assert_health_result_schema(result, health.STATUS_INCONCLUSIVE)
+    assert result["reasons"] == ["pipeline_failed_unrelated"]
+    assert result["evidence"]["attribution"] == {
+        "attributable": False,
+        "basis": "config_drift_code:active8_nav_current_configuration_changed_or_unverified",
+    }
+
+
+@pytest.mark.parametrize(
+    ("raw_error", "expected_code"),
+    [
+        ("HTTPStatusError: Server error '520 ' for url 'https://api.example/predict'", "httpstatuserror"),
+        ("InternalError: modal backend internal failure", "internalerror"),
+        ("ExecutionError: modal container exited unexpectedly", "executionerror"),
+        ("OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB", "outofmemoryerror"),
+        ("torch.cuda.OutOfMemoryError: CUDA out of memory", "torch.cuda.outofmemoryerror"),
+        ("ServiceError: modal service temporarily unavailable", "serviceerror"),
+    ],
+)
+def test_h2_r2_s2_platform_exceptions_via_real_feature_gap_row_are_inconclusive(raw_error, expected_code):
+    """CR r2 S2: HTTPStatusError (e.g. 520), InternalError, ExecutionError, OutOfMemoryError,
+    and ServiceError in coverage feature_gap_row stay inconclusive (never rollback)."""
+    packet = _packet()
+    cov_row = _feature_gap_coverage_row(raw_error, signal_date=DAY)
+    result = health.h2(
+        coverage_rows=[cov_row],
+        plan_head=_plan_head(signal_date="2026-11-09", l3_id=packet["baseline_pointer"]),
+        packet=packet,
+        is_trading_day=True,
+        pipeline_status={
+            "status": "error",
+            "error": "RuntimeError: r33_model_missing_for_day:ExtraTrees,LightGBM,TabM",
+            "run_date": DAY,
+        },
+    )
+    _assert_health_result_schema(result, health.STATUS_INCONCLUSIVE)
+    assert result["reasons"] == [f"platform_model_outage:{expected_code}"]
+    assert result["evidence"]["coverage"]["platform_outage"]["is_platform_outage"] is True
+
+
+def test_h2_r2_s2_execution_error_wrapping_bundle_checksum_defect_still_fails_attributable():
+    """Negative guard for S2: ExecutionError wrapping a real bundle checksum defect in row_errors
+    must STILL fail closed as fail_attributable."""
+    packet = _packet()
+    cov_row = _feature_gap_coverage_row(
+        "ExecutionError: ValueError: artifact_checksum_mismatch",
+        signal_date=DAY,
+    )
+    result = health.h2(
+        coverage_rows=[cov_row],
+        plan_head=_plan_head(signal_date="2026-11-09", l3_id=packet["baseline_pointer"]),
+        packet=packet,
+        is_trading_day=True,
+        pipeline_status={"status": "error", "run_date": DAY},
+    )
+    _assert_health_result_schema(result, health.STATUS_FAIL_ATTRIBUTABLE)
+    assert "artifact_checksum_mismatch" in result["evidence"]["coverage"]["platform_outage"]["bundle_sample_hits"]
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "HTTPStatusError: Server error '520 ' for url 'https://api.example/predict'",
+        "HTTP 520 Origin Error while loading market data",
+        "InternalError: modal gRPC internal error",
+        "OutOfMemoryError: CUDA out of memory",
+        "ServiceError: modal control plane unavailable",
+    ],
+)
+def test_h2_r2_s2_transient_platform_exceptions_without_coverage_are_inconclusive(error_text):
+    """CR r2 S2: Platform exceptions without coverage classify as transient_infra_error -> inconclusive."""
+    packet = _packet()
+    result = health.h2(
+        coverage_rows=[],
+        plan_head=_plan_head(signal_date="2026-11-09", l3_id=packet["baseline_pointer"]),
+        packet=packet,
+        is_trading_day=True,
+        pipeline_status={"status": "error", "error": error_text, "run_date": DAY},
+    )
+    _assert_health_result_schema(result, health.STATUS_INCONCLUSIVE)
+    assert result["reasons"] == ["pipeline_failed_unrelated"]
+    assert result["evidence"]["attribution"] == {
+        "attributable": False,
+        "basis": "transient_infra_error",
     }
 
 

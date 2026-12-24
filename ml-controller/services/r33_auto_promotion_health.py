@@ -62,7 +62,7 @@ TRANSIENT_INFRA_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"(?<![0-9a-f])(?:http[\s_:/-]*)?(?:500|502|503|504|429)(?![0-9a-f])",
+        r"(?<![0-9a-f])(?:(?:http[\s_:/-]*)?(?:500|502|503|504|429)|http[\s_:/-]+(?:520|521|522|523|524))(?![0-9a-f])",
         re.IGNORECASE,
     ),
     re.compile(
@@ -72,6 +72,7 @@ TRANSIENT_INFRA_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
         r"connection[\s_]*(?:error|refused|reset|aborted|closed|timed?\s*out)|"
         r"connecterror|connectionreseterror|connectionrefusederror|connectionabortederror|"
         r"remoteprotocolerror|brokenpipeerror|networkerror|network[\s_]+unreachable|"
+        r"httpstatuserror|internalerror|serviceerror|outofmemoryerror|cuda[\s_]+out[\s_]+of[\s_]+memory|"
         r"temporary[\s_]+failure[\s_]+in[\s_]+name[\s_]+resolution|"
         r"name[\s_]+or[\s_]+service[\s_]+not[\s_]+known|dns[\s_]+(?:error|failure)|"
         r"ssl[\s_]+error|eof[\s_]+occurred|socket[\s_]+error|modal_connection_error"
@@ -81,7 +82,10 @@ TRANSIENT_INFRA_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 # Exact, complete error codes raised in this repository that positively attribute a serving
-# or cutover failure to the newly promoted R33 bundle (no broad prefix tokens or filenames).
+# or cutover failure to the newly promoted R33 bundle (no broad prefix tokens or filenames,
+# and ONLY immutable bundle defects: checksum, schema/contract, calibration, artifact
+# integrity, non-finite scores, or L3 identity — never post-cutover KV config/approval/
+# source/pointer mutations that H1 already proved matched at cutover time).
 ATTRIBUTABLE_ERROR_CODES: frozenset[str] = frozenset({
     # ml-controller/services/r33_serving_inputs.py
     "r33_model_missing_for_day",
@@ -114,36 +118,21 @@ ATTRIBUTABLE_ERROR_CODES: frozenset[str] = frozenset({
     "l4_forward_r33_identity_mismatch",
     "l4_forward_r33_roster_disagreement",
     "l4_forward_r33_feature_invalid",
-    # ml-controller/services/active8_paper_admission.py
-    "active8_paper_operator_approval_missing_changed_or_revoked",
+    # ml-controller/services/active8_paper_admission.py (immutable R33 artifact/mode/tag identity only)
     "active8_paper_r33_identity_mismatch",
-    "active8_paper_runtime_approval_invalid",
-    "active8_paper_runtime_execution_identity_invalid",
-    "active8_paper_runtime_source_identity_invalid",
-    "active8_paper_serving_approval_changed",
-    "active8_paper_serving_source_changed",
     # ml-controller/services/active8_nav_adoption.py & model_serving_resolver.py & registry
+    # (immutable artifact/checksum/receipt/review/structure/L3 identity checks only)
     "active8_nav_serving_snapshot_mismatch",
     "active8_nav_strategy_l3_identity_mismatch",
     "active8_nav_serving_artifact_missing",
     "active8_nav_serving_base_identity_mismatch",
-    "active8_nav_serving_commit_unverified",
     "active8_nav_serving_decision_invalid",
     "active8_nav_serving_original_review_mismatch",
-    "active8_nav_serving_pointer_ambiguous",
     "active8_nav_serving_receipt_invalid",
-    "active8_nav_serving_source_changed",
     "active8_nav_serving_source_or_time_invalid",
     "active8_nav_serving_structure_invalid",
     "active8_nav_serving_bundle_missing_for_model_pointer",
     "active8_nav_serving_bundle_missing_for_readiness",
-    "active8_nav_serving_authority_missing",
-    "active8_nav_serving_pointer_changed",
-    "active8_nav_serving_grant_not_original",
-    "active8_nav_current_configuration_changed_or_unverified",
-    "active8_nav_current_configuration_unverified",
-    "active8_bundle_atomic_readback_mismatch",
-    "active8_bundle_current_base_pointer_version_mismatch",
     "artifact_integrity_checksum_invalid",
     "artifact_integrity_checksum_missing",
     "immutable_artifact_identity_conflict",
@@ -182,6 +171,44 @@ NON_ATTRIBUTABLE_UPSTREAM_CODES: frozenset[str] = frozenset({
     "r33_rank_pool_screener_run_mismatch",
 })
 
+# Post-cutover configuration, operator-approval, runtime-source, or live pointer/commit
+# drift codes (CR r2 F1, Wei 12/05 #6). H1 already verified exact agreement at cutover
+# time; if these fire overnight, another writer edited KV (e.g. Optuna trading:config push),
+# revoked approval, mutated pointers, or deployed an unapproved controller revision.
+# Rollback cannot fix external drift and must NOT blame/retire a healthy monthly roster.
+NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES: frozenset[str] = frozenset({
+    "active8_nav_current_configuration_changed_or_unverified",
+    "active8_nav_current_configuration_unverified",
+    "active8_paper_operator_approval_missing_changed_or_revoked",
+    "active8_paper_serving_approval_changed",
+    "active8_paper_serving_source_changed",
+    "active8_nav_serving_source_changed",
+    "active8_paper_runtime_source_identity_invalid",
+    "active8_paper_runtime_execution_identity_invalid",
+    "active8_paper_runtime_approval_invalid",
+    "active8_nav_serving_pointer_changed",
+    "active8_nav_serving_commit_unverified",
+    "active8_nav_serving_authority_missing",
+    "active8_nav_serving_pointer_ambiguous",
+    "active8_nav_serving_grant_not_original",
+    "active8_bundle_atomic_readback_mismatch",
+    "active8_bundle_current_base_pointer_version_mismatch",
+})
+
+NON_ATTRIBUTABLE_ERROR_CODES: frozenset[str] = (
+    NON_ATTRIBUTABLE_UPSTREAM_CODES | NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES
+)
+
+_NON_ATTRIBUTABLE_CONFIG_DRIFT_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (code, re.compile(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", re.IGNORECASE))
+    for code in sorted(NON_ATTRIBUTABLE_CONFIG_DRIFT_CODES)
+)
+
+_NON_ATTRIBUTABLE_UPSTREAM_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (code, re.compile(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", re.IGNORECASE))
+    for code in sorted(NON_ATTRIBUTABLE_UPSTREAM_CODES)
+)
+
 # Platform / upstream reason codes that can appear in r33-serving-coverage
 # ``model_errors_by_model`` / ``row_errors_by_reason`` (produced by ``feature_gap_row`` /
 # ``row_error_code`` / ``modal_client``) and are unrelated to the promoted model bundle.
@@ -204,6 +231,13 @@ PLATFORM_MODEL_GAP_REASON_CODES: frozenset[str] = frozenset({
     "brokenpipeerror",
     "remoteprotocolerror",
     "networkerror",
+    "httpstatuserror",
+    "internalerror",
+    "executionerror",
+    "outofmemoryerror",
+    "torch.cuda.outofmemoryerror",
+    "cuda out of memory",
+    "serviceerror",
     "serviceunavailable",
     "gatewaytimeout",
     "badgateway",
@@ -211,11 +245,17 @@ PLATFORM_MODEL_GAP_REASON_CODES: frozenset[str] = frozenset({
     "http 502",
     "http 503",
     "http 504",
+    "http 520",
+    "http 522",
+    "http 524",
     "http 429",
     "http_500",
     "http_502",
     "http_503",
     "http_504",
+    "http_520",
+    "http_522",
+    "http_524",
     "http_429",
     "d1_timeout",
     "gcs_timeout",
@@ -940,12 +980,13 @@ def _is_platform_model_gap_reason(reason: Any) -> bool:
 def _is_pipeline_failure_attributable(ps_info: dict[str, Any]) -> tuple[bool, str | None]:
     """Determine if a pipeline failure without coverage can be positively attributed to the new bundle.
 
-    Precedence (Wei 12/05 #6 + CR r1 F3):
+    Precedence (Wei 12/05 #6 + CR r1 F3 + CR r2 F1):
       1. Explicit caller boolean ``attributable_to_bundle``.
-      2. Transient / infra patterns (timeout, 5xx/429, connection/network) -> NEVER attributable.
-      3. Known upstream data/screener codes -> NEVER attributable.
-      4. Exact repo-raised attributable error codes -> attributable.
-      5. Unknown / unattributed errors -> inconclusive (never rollback without proof).
+      2. Transient / infra patterns (timeout, 5xx/429/52x, connection/network, OOM) -> NEVER attributable.
+      3. Post-cutover config/approval/runtime-source/pointer drift codes -> NEVER attributable.
+      4. Known upstream data/screener codes -> NEVER attributable.
+      5. Exact repo-raised immutable bundle defect codes -> attributable.
+      6. Unknown / unattributed errors -> inconclusive (never rollback without proof).
     """
     if ps_info["attributable_to_bundle"] is True:
         return True, "explicit_attributable_flag"
@@ -956,9 +997,12 @@ def _is_pipeline_failure_attributable(ps_info: dict[str, Any]) -> tuple[bool, st
     if _is_transient_infra_error(text_blob):
         return False, "transient_infra_error"
 
-    lowered = text_blob.lower()
-    for code in NON_ATTRIBUTABLE_UPSTREAM_CODES:
-        if re.search(rf"(?<![a-z0-9_]){re.escape(code)}(?![a-z0-9_])", lowered):
+    for code, pattern in _NON_ATTRIBUTABLE_CONFIG_DRIFT_REGEXES:
+        if pattern.search(text_blob) is not None:
+            return False, f"config_drift_code:{code}"
+
+    for code, pattern in _NON_ATTRIBUTABLE_UPSTREAM_REGEXES:
+        if pattern.search(text_blob) is not None:
             return False, f"upstream_code:{code}"
 
     matched_code = _match_attributable_error_code(text_blob)

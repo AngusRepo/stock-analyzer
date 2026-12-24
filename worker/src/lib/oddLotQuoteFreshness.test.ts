@@ -532,12 +532,13 @@ test('#816 mutation gap #3: paperIntradayData preserves proxy board_trade_price 
   }
 })
 
-test('#816 F1 (SPEC Supplement #3): odd-lot 503 carrying board_trade_price + timestamp evaluates stop-loss AND P9/NAV with empty /quotes & /snapshots (3s & 8s x all 4 503 modes)', async () => {
+test('#816 F1 (SPEC Supplement #3 + CR r3 F1): odd-lot 503 carrying board_trade_price evaluates stop-loss & P9/NAV; alive-connection reports ok while dead-connection reports partial + missing_symbols + unavailable event', async () => {
   const modes = [
-    { name: 'deviates_gt_5_ticks', status: 'stale_depth', confirmation_mode: 'stale_odd_lot_book_deviates_from_board_price', source_age_ms: 300_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5 },
-    { name: 'over_600s', status: 'stale_depth', confirmation_mode: 'odd_lot_book_max_age_exceeded', source_age_ms: 601_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5 },
-    { name: 'connection_dead', status: 'stale_depth', confirmation_mode: 'stream_heartbeat_stale', source_age_ms: 90_000, stream_heartbeat_age_ms: 65_000, odd_lot_connection_alive: false, bid_levels: 5, ask_levels: 5 },
-    { name: 'one_sided_book', status: 'no_depth', confirmation_mode: 'symbol_event', source_age_ms: 500, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 0, ask_levels: 5 },
+    { name: 'deviates_gt_5_ticks', status: 'stale_depth', confirmation_mode: 'stale_odd_lot_book_deviates_from_board_price', source_age_ms: 300_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5, dead: false },
+    { name: 'over_600s', status: 'stale_depth', confirmation_mode: 'odd_lot_book_max_age_exceeded', source_age_ms: 601_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 5, ask_levels: 5, dead: false },
+    { name: 'one_sided_book', status: 'no_depth', confirmation_mode: 'symbol_event', source_age_ms: 500, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: true, bid_levels: 0, ask_levels: 5, dead: false },
+    { name: 'connection_dead_hb', status: 'stale_depth', confirmation_mode: 'stream_heartbeat_stale', source_age_ms: 90_000, stream_heartbeat_age_ms: 65_000, odd_lot_connection_alive: false, bid_levels: 5, ask_levels: 5, dead: true },
+    { name: 'connection_dead_disconnected', status: 'proxy_disconnected', confirmation_mode: null, source_age_ms: 90_000, stream_heartbeat_age_ms: 200, odd_lot_connection_alive: false, bid_levels: 5, ask_levels: 5, dead: true },
   ] as const
 
   for (const boardAgeSec of [3, 8]) {
@@ -609,9 +610,15 @@ test('#816 F1 (SPEC Supplement #3): odd-lot 503 carrying board_trade_price + tim
 
         // Read-only evaluation in pollIntradayStopLoss MUST evaluate stop-loss + compute & write P9/NAV, with 0 fills!
         const result = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))).result
-        assert.equal(result.status, 'ok', `${mode.name}@${boardAgeSec}s: both positions must be quoted`)
-        assert.equal(result.quoted, 2)
-        assert.deepEqual(result.missing_symbols, [])
+        if (mode.dead) {
+          assert.equal(result.status, 'partial', `${mode.name}@${boardAgeSec}s: dead connection must report status='partial'`)
+          assert.equal(result.quoted, 1, `${mode.name}@${boardAgeSec}s: only live-quoted position counts in quoted`)
+          assert.deepEqual(result.missing_symbols, ['6199'], `${mode.name}@${boardAgeSec}s: dead-connection symbol must be listed in missing_symbols`)
+        } else {
+          assert.equal(result.status, 'ok', `${mode.name}@${boardAgeSec}s: alive connection with stale odd-lot book must report status='ok'`)
+          assert.equal(result.quoted, 2)
+          assert.deepEqual(result.missing_symbols, [])
+        }
 
         const sells = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='6199' AND side='sell'").all() as any[]
         assert.equal(sells.length, 0, `${mode.name}@${boardAgeSec}s: MUST NOT fill against blocked 503 odd-lot book`)
@@ -621,10 +628,17 @@ test('#816 F1 (SPEC Supplement #3): odd-lot 503 carrying board_trade_price + tim
           events.some((e) => e.status === 'pending' && e.reason === 'tw_equity_odd_lot_book_required' && String(e.detail_json).includes('停損')),
           `${mode.name}@${boardAgeSec}s: MUST record pending stop-loss waiting for odd-lot book; got ${JSON.stringify(events)}`,
         )
-        assert.ok(
-          !events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
-          `${mode.name}@${boardAgeSec}s: MUST NOT silently fail as holding_authoritative_market_data_unavailable`,
-        )
+        if (mode.dead) {
+          assert.ok(
+            events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+            `${mode.name}@${boardAgeSec}s: dead connection MUST write holding_authoritative_market_data_unavailable; got ${JSON.stringify(events)}`,
+          )
+        } else {
+          assert.ok(
+            !events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+            `${mode.name}@${boardAgeSec}s: alive connection MUST NOT write holding_authoritative_market_data_unavailable`,
+          )
+        }
 
         // P9 / NAV MUST be computed using 40.0 for 6199 (cash 1_000_000 + 244*40 + 1000*100 = 1_109_760) and written!
         const p9Row = f.sqls.paper.prepare('SELECT trade_date, last_nav, peak_nav FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date=?').get(day) as any
@@ -671,9 +685,147 @@ test('#816 F1 single /orderbook/{symbol} 503 fallback preserves read-only board_
     assert.equal(q.bid, undefined)
     assert.equal(q.ask, undefined)
     assert.equal(q.boardTradeSourceTime, boardTradeIso)
+    assert.equal(q.connectionAlive, undefined, 'alive connection 503 must not mark connectionAlive=false')
   } finally {
     f.close()
   }
+})
+
+test('#816 CR r3 F1: all-positions dead connection does NOT early-return (still checks stop-loss & P9/NAV) while reporting partial + missing_symbols + unavailable event; alive stale-book only reports ok', async () => {
+  const runSingleOddLot = async (opts: { dead: boolean; status: string; confirmationMode: string | null; oddLotConnectionAlive?: boolean }) => {
+    const f = l4NativeFixture()
+    const day = '2026-12-24'
+    f.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    f.ports.nowMs = Date.parse(`${day}T10:30:00.000+08:00`)
+    f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+    const boardTradeIso = new Date(f.ports.nowMs - 8_000).toISOString()
+    f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (url.endsWith('/orderbooks') && body.lot_type === 'odd_lot') {
+        const err: Record<string, unknown> = {
+          status: opts.status, symbol: '6199', lot_type: 'odd_lot', depth_available: false,
+          confirmation_mode: opts.confirmationMode,
+          board_trade_price: 40.0, board_trade_source_time: boardTradeIso, board_trade_age_ms: 8_000,
+          session_epoch: 17,
+        }
+        if (opts.oddLotConnectionAlive !== undefined) err.odd_lot_connection_alive = opts.oddLotConnectionAlive
+        return Response.json({
+          detail: { status: 'empty', count: 0, error_count: 1, data: {}, errors: { '6199': err }, lot_type: 'odd_lot' },
+        }, { status: 503 })
+      }
+      if (url.endsWith('/quotes') || url.endsWith('/snapshots')) {
+        return Response.json({ status: 'empty', count: 0, error_count: 1, data: {}, errors: { '6199': { status: 'stale_tick' } } })
+      }
+      return new Response('not seeded', { status: 404 })
+    }
+    // Only 1 position in account (so missingQuotePositions.length === positions.length when dead!).
+    f.sqls.paper.exec(
+      "INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) "
+      + "VALUES(1,'6199','odd holding',244,44.1,44.1,'2026-12-21',42.0)",
+    )
+    const risk: any = { halt: false, forceLiquidate: false, maxPositionPct: 0.25, buyConfThreshold: 0.6, sellConfThreshold: 0.65, targetExposurePct: 0.8 }
+    try {
+      const poll = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))).result
+      const sells = f.sqls.paper.prepare("SELECT shares, price FROM paper_orders WHERE symbol='6199' AND side='sell'").all() as any[]
+      const events = f.sqls.paper.prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='6199'").all() as any[]
+      const p9Row = f.sqls.paper.prepare('SELECT trade_date, last_nav FROM paper_intraday_nav_risk_v1 WHERE account_id=1 AND trade_date=?').get(day) as any
+      return { poll, sells, events, p9Row, p9Kv: Boolean(f.kvs.get(`risk:p9:1:${day}`)) }
+    } finally {
+      f.close()
+    }
+  }
+
+  // Case 1: ALL positions have dead connection (proxy_disconnected, odd_lot_connection_alive omitted) ->
+  // MUST NOT early-return at L1290: stop-loss & P9/NAV MUST still execute, AND status='partial' + missing_symbols + unavailable event!
+  for (const deadCase of [
+    { dead: true, status: 'proxy_disconnected', confirmationMode: null },
+    { dead: true, status: 'stale_depth', confirmationMode: 'stream_heartbeat_stale' },
+    { dead: true, status: 'stale_depth', confirmationMode: 'quote_session_static_book', oddLotConnectionAlive: false },
+  ]) {
+    const res = await runSingleOddLot(deadCase)
+    assert.deepEqual(res.poll, { status: 'partial', positions: 1, quoted: 0, missing_symbols: ['6199'] })
+    assert.equal(res.sells.length, 0)
+    assert.ok(
+      res.events.some((e) => e.status === 'pending' && e.reason === 'tw_equity_odd_lot_book_required' && String(e.detail_json).includes('停損')),
+      `all-dead (${deadCase.status}/${deadCase.confirmationMode}) MUST still evaluate stop-loss (no early return): ${JSON.stringify(res.events)}`,
+    )
+    assert.ok(
+      res.events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+      `all-dead (${deadCase.status}/${deadCase.confirmationMode}) MUST write holding_authoritative_market_data_unavailable`,
+    )
+    assert.ok(res.p9Row, `all-dead (${deadCase.status}) MUST still compute & persist P9/NAV`)
+    assert.equal(res.p9Row.last_nav, 1_000_000 + 244 * 40.0)
+    assert.equal(res.p9Kv, true)
+  }
+
+  // Case 2: Connection alive, ONLY odd-lot book stale (>600s) -> status='ok', empty missing_symbols, NO unavailable event!
+  const aliveStale = await runSingleOddLot({
+    dead: false, status: 'stale_depth', confirmationMode: 'odd_lot_book_max_age_exceeded', oddLotConnectionAlive: true,
+  })
+  assert.deepEqual(aliveStale.poll, { status: 'ok', positions: 1, quoted: 1, missing_symbols: [] })
+  assert.equal(aliveStale.sells.length, 0)
+  assert.ok(
+    aliveStale.events.some((e) => e.status === 'pending' && e.reason === 'tw_equity_odd_lot_book_required' && String(e.detail_json).includes('停損')),
+  )
+  assert.ok(
+    !aliveStale.events.some((e) => e.reason === 'holding_authoritative_market_data_unavailable'),
+    'alive connection with stale odd-lot book MUST NOT write holding_authoritative_market_data_unavailable',
+  )
+  assert.equal(aliveStale.p9Row?.last_nav, 1_000_000 + 244 * 40.0)
+})
+
+test('#816 CR r3 S1: odd-lot 503 board_trade_price from yesterday (TW date) is rejected by paperIntradayData.ts', async () => {
+  const runWithBoardTradeIso = async (boardTradeIso: string) => {
+    const f = l4NativeFixture()
+    // 2026-12-24 09:05:00+08:00 (TW date = 2026-12-24)
+    f.ports.nowMs = Date.parse('2026-12-24T09:05:00.000+08:00')
+    f.ports.fetchFrozen = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const body = init?.body ? JSON.parse(String(init.body)) : {}
+      if (url.endsWith('/orderbooks') && body.lot_type === 'odd_lot') {
+        return Response.json({
+          detail: {
+            status: 'empty', count: 0, error_count: 1, data: {}, lot_type: 'odd_lot',
+            errors: {
+              '6199': {
+                status: 'stale_depth', symbol: '6199', lot_type: 'odd_lot',
+                confirmation_mode: 'odd_lot_book_max_age_exceeded',
+                odd_lot_connection_alive: true,
+                board_trade_price: 40.0,
+                board_trade_source_time: boardTradeIso,
+              },
+            },
+          },
+        }, { status: 503 })
+      }
+      if (url.endsWith('/quotes') || url.endsWith('/snapshots')) {
+        return Response.json({ status: 'empty', count: 0, error_count: 1, data: {}, errors: { '6199': { status: 'stale_tick' } } })
+      }
+      return new Response('not seeded', { status: 404 })
+    }
+    try {
+      return (await withPaperExecutionScope(f.ports, () => batchGetIntradayOHLC(['6199'], {
+        SHIOAJI_PROXY_URL: 'https://fixture.invalid', requireBrokerQuote: true, marketDataLotType: 'odd_lot',
+      }))).result
+    } finally {
+      f.close()
+    }
+  }
+
+  // Yesterday's TW trading close (2026-12-23 13:29:59+08:00) -> MUST be rejected!
+  const yesterdayClose = await runWithBoardTradeIso('2026-12-23T13:29:59.000+08:00')
+  assert.equal(yesterdayClose.size, 0, 'yesterday TW date board_trade_source_time must be rejected')
+
+  // Just before TW midnight (2026-12-23T23:59:59+08:00 = 2026-12-23T15:59:59Z) -> still yesterday TW date, MUST be rejected!
+  const beforeTwMidnight = await runWithBoardTradeIso('2026-12-23T15:59:59.000Z')
+  assert.equal(beforeTwMidnight.size, 0, '23:59:59+08:00 of previous TW day must be rejected')
+
+  // Same TW date (2026-12-24 09:01:00+08:00) -> accepted as read-only reference quote!
+  const todayTrade = await runWithBoardTradeIso('2026-12-24T09:01:00.000+08:00')
+  assert.equal(todayTrade.size, 1, 'same TW date board_trade_source_time must be accepted')
+  assert.equal(todayTrade.get('6199')?.last, 40.0)
+  assert.equal(todayTrade.get('6199')?.bookUsable, false)
 })
 
 test('#816 mutation gap #5: final buy execution path in paperEntryTasks.ts forwards KV odd-lot thresholds', async () => {

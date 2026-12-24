@@ -20,6 +20,8 @@ export interface IntradayOHLC {
   sessionEpoch?: number
   streamHeartbeatAgeMs?: number
   oddLotConnectionAlive?: boolean
+  /** False when a read-only fallback quote came from a dead market-data connection (e.g. proxy_disconnected / stream_heartbeat_stale). */
+  connectionAlive?: boolean
   boardTradePrice?: number
   boardTradeSourceTime?: string
   boardTradeAgeMs?: number
@@ -415,6 +417,14 @@ function extractOddLotReadOnlyReferenceQuote(payload: any, lotType: string): Int
   if (!Number.isFinite(parsedMs) || parsedMs > nowMs + 5_000) return null
   if (twDateAt(parsedMs) !== twDateAt(nowMs)) return null
   const boardTradeAgeMs = nonNegativeAge(detail?.board_trade_age_ms) ?? Math.max(0, Math.round(nowMs - parsedMs))
+  const confirmationMode = String(detail?.confirmation_mode ?? payload?.confirmation_mode ?? '').trim().toLowerCase()
+  const connectionDead = (
+    detail?.odd_lot_connection_alive === false
+    || status === 'proxy_disconnected'
+    || status === 'stream_heartbeat_stale'
+    || confirmationMode === 'proxy_disconnected'
+    || confirmationMode === 'stream_heartbeat_stale'
+  )
   return {
     last: boardTradePrice,
     source: 'shioaji',
@@ -425,6 +435,7 @@ function extractOddLotReadOnlyReferenceQuote(payload: any, lotType: string): Int
     quoteTime: boardTradeSourceTime,
     lastTradeTime: boardTradeSourceTime,
     bookUsable: false,
+    ...(connectionDead ? { connectionAlive: false } : {}),
   }
 }
 

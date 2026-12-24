@@ -1352,7 +1352,15 @@ export async function pollIntradayStopLoss(
   const confirmedHaltedMap = intradayHaltedResult.halted
   const confirmedHaltedSymbols = new Set<string>(confirmedHaltedMap.keys())
   const haltedQuotePositions = rawMissingQuotePositions.filter((pos: any) => confirmedHaltedSymbols.has(String(pos.symbol)))
-  const missingQuotePositions = rawMissingQuotePositions.filter((pos: any) => !confirmedHaltedSymbols.has(String(pos.symbol)))
+  // board#816 CR r3 F1: dead-connection read-only quotes (connectionAlive === false) stay in quoteMap so
+  // stop-loss / TP / P9 / NAV still evaluate with the last same-day board trade price, while ALSO counting
+  // as missingQuotePositions so status='partial', missing_symbols, and holding_authoritative_market_data_unavailable
+  // accurately surface the disconnect. Confirmed halted holdings (Card #208) remain excluded.
+  const missingQuotePositions = positions.filter((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    if (!quote) return !confirmedHaltedSymbols.has(String(pos.symbol))
+    return quote.connectionAlive === false
+  })
   if (haltedQuotePositions.length > 0) {
     await Promise.all(haltedQuotePositions.map((pos: any) => recordHaltedHoldingNoOrderEventOnce(env, {
       tradeDate: intradayToday,
@@ -1363,7 +1371,11 @@ export async function pollIntradayStopLoss(
     })))
   }
   const effectivePriceMap = new Map<string, number>()
-  for (const [symbol, quote] of quoteMap) effectivePriceMap.set(symbol, Number(quote.last))
+  for (const [symbol, quote] of quoteMap) {
+    if (Number.isFinite(quote.last) && quote.last > 0) {
+      effectivePriceMap.set(symbol, Number(quote.last))
+    }
+  }
   for (const [symbol, record] of confirmedHaltedMap) effectivePriceMap.set(symbol, record.last_close)
   // Card #208 (r2 F2 / SPEC Appendix #12): on a resumption day when the holding has no live quote yet
   // and no previous-session close because it was halted yesterday, mark at prior halted last close
@@ -1429,6 +1441,9 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
+  // Early-return ONLY when NO position has a usable price at all (do not short-circuit when positions
+  // have dead-connection read-only prices, confirmed halted last closes, or resume-day valuation marks,
+  // so stop-loss / TP / P9 evaluation still runs).
   if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
@@ -2041,11 +2056,15 @@ export async function pollIntradayStopLoss(
     console.warn(`[Intraday] partial holding quote coverage: missing=${missingQuotePositions.map((pos: any) => pos.symbol).join(',')}`)
   }
 
-  console.log(`[Intraday] checked ${positions.length} positions with ${quoteMap.size} quotes`)
+  const liveQuotedCount = positions.filter((pos: any) => {
+    const quote = quoteMap.get(pos.symbol)
+    return quote != null && quote.connectionAlive !== false
+  }).length
+  console.log(`[Intraday] checked ${positions.length} positions with ${quoteMap.size} quotes (live=${liveQuotedCount})`)
   return {
     status: missingQuotePositions.length > 0 ? 'partial' : 'ok',
     positions: positions.length,
-    quoted: quoteMap.size,
+    quoted: liveQuotedCount,
     missing_symbols: missingQuotePositions.map((pos: any) => String(pos.symbol)),
   }
 }

@@ -631,11 +631,18 @@ for (const sc of input.scenarios) {
     }
     return new Response('not seeded', { status: 404 })
   }
-  f.sqls.paper.exec(
-    `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) VALUES`
-    + `(1,'6199','odd holding',244,${sc.costPrice},${sc.costPrice},'2026-12-21',${sc.stopPrice}),`
-    + `(1,'2330','board holding',1000,100.0,100.0,'2026-12-21',90.0)`
-  )
+  if (sc.onlyOddPosition) {
+    f.sqls.paper.exec(
+      `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) VALUES`
+      + `(1,'6199','odd holding',244,${sc.costPrice},${sc.costPrice},'2026-12-21',${sc.stopPrice})`
+    )
+  } else {
+    f.sqls.paper.exec(
+      `INSERT INTO paper_positions(account_id,symbol,name,shares,avg_cost,entry_price,entry_date,initial_stop) VALUES`
+      + `(1,'6199','odd holding',244,${sc.costPrice},${sc.costPrice},'2026-12-21',${sc.stopPrice}),`
+      + `(1,'2330','board holding',1000,100.0,100.0,'2026-12-21',90.0)`
+    )
+  }
   const risk = { halt: false, forceLiquidate: false, maxPositionPct: 0.25, buyConfThreshold: 0.6, sellConfThreshold: 0.65, targetExposurePct: 0.8 }
   try {
     const poll = (await withPaperExecutionScope(f.ports, () => pollIntradayStopLoss(f.env, risk))).result
@@ -693,6 +700,7 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
         heartbeat_age_s: int = 0,
         one_sided: bool = False,
         disconnect: bool = False,
+        only_odd_position: bool = False,
     ) -> dict[str, Any]:
         proxy = _load_real_proxy()
         now_tw = datetime(2026, 12, 24, 10, 30, 0, tzinfo=proxy.TW_TZ)
@@ -781,6 +789,7 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
             "nowMs": int(now_tw.timestamp() * 1000),
             "costPrice": cost_price,
             "stopPrice": stop_price,
+            "onlyOddPosition": only_odd_position,
             "oddOrderbooksStatus": odd_status,
             "oddOrderbooksBody": odd_body,
             "boardOrderbooksStatus": 200,
@@ -797,6 +806,7 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
         build_real_proxy_scenario(sc_id="f1_over600s_8s", board_age_s=8, odd_age_s=601, board_price=40.0, cost_price=44.1, stop_price=42.0),
         build_real_proxy_scenario(sc_id="f1_dead_hb_3s", board_age_s=3, odd_age_s=90, board_price=40.0, cost_price=44.1, stop_price=42.0, heartbeat_age_s=65),
         build_real_proxy_scenario(sc_id="f1_dead_disc_8s", board_age_s=8, odd_age_s=90, board_price=40.0, cost_price=44.1, stop_price=42.0, disconnect=True),
+        build_real_proxy_scenario(sc_id="f1_all_dead_only_odd_disc", board_age_s=8, odd_age_s=90, board_price=40.0, cost_price=44.1, stop_price=42.0, disconnect=True, only_odd_position=True),
         build_real_proxy_scenario(sc_id="f1_onesided_3s", board_age_s=3, odd_age_s=1, board_price=40.0, cost_price=44.1, stop_price=42.0, one_sided=True),
         build_real_proxy_scenario(sc_id="f1_onesided_8s", board_age_s=8, odd_age_s=30, board_price=40.0, cost_price=44.1, stop_price=42.0, one_sided=True),
         # F2: 12s (cost 44.1 & cost 43), 60s, and 60s-older-than-20s-book
@@ -822,10 +832,10 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
     out = json.loads(run.stdout.strip().splitlines()[-1])
 
     expected_nav_at_40 = 1_000_000 + 244 * 40.0 + 1000 * 100.0
+    # Alive-connection 503 scenarios (only odd-lot book stale / deviates / one-sided): status='ok', no unavailable event.
     for sc_id in (
         "f1_deviates_3s", "f1_deviates_8s",
         "f1_over600s_3s", "f1_over600s_8s",
-        "f1_dead_hb_3s", "f1_dead_disc_8s",
         "f1_onesided_3s", "f1_onesided_8s",
         "f2_12s_cost44_1", "f2_12s_cost43_no_fake_tp1", "f2_60s_newer_than_300s",
     ):
@@ -840,6 +850,39 @@ def test_card816_real_proxy_handlers_into_worker_poll_intraday_stop_loss() -> No
         assert not any("停利" in str(e["detail_json"]) for e in res["events"]), f"{sc_id}: MUST NEVER trigger fake TP1: {res['events']}"
         assert res["p9Row"] is not None and res["p9Row"]["last_nav"] == expected_nav_at_40, f"{sc_id}: P9 NAV mismatch: {res['p9Row']}"
         assert res["p9Kv"] is True, f"{sc_id}: P9 KV must be written"
+
+    # Dead-connection 503 scenarios (CR r3 F1): MUST report partial + missing_symbols + unavailable event,
+    # while STILL evaluating stop-loss & P9/NAV (0 sells, no fake TP1)!
+    for sc_id in ("f1_dead_hb_3s", "f1_dead_disc_8s"):
+        res = out[sc_id]
+        assert res["poll"] == {"status": "partial", "positions": 2, "quoted": 1, "missing_symbols": ["6199"]}, f"{sc_id}: {res['poll']}"
+        assert res["sells"] == [], f"{sc_id}: MUST NOT fill on dead connection: {res['sells']}"
+        assert any(
+            e["status"] == "pending" and e["reason"] == "tw_equity_odd_lot_book_required" and "停損" in str(e["detail_json"])
+            for e in res["events"]
+        ), f"{sc_id}: MUST STILL evaluate stop-loss on dead connection: {res['events']}"
+        assert any(
+            e["reason"] == "holding_authoritative_market_data_unavailable"
+            for e in res["events"]
+        ), f"{sc_id}: dead connection MUST emit holding_authoritative_market_data_unavailable: {res['events']}"
+        assert not any("停利" in str(e["detail_json"]) for e in res["events"]), f"{sc_id}: MUST NEVER trigger fake TP1: {res['events']}"
+        assert res["p9Row"] is not None and res["p9Row"]["last_nav"] == expected_nav_at_40, f"{sc_id}: P9 NAV mismatch: {res['p9Row']}"
+        assert res["p9Kv"] is True, f"{sc_id}: P9 KV must be written"
+
+    # All-positions-dead-connection scenario (CR r3 F1 L1290 guard): MUST NOT early-return before stop-loss & P9/NAV!
+    all_dead = out["f1_all_dead_only_odd_disc"]
+    assert all_dead["poll"] == {"status": "partial", "positions": 1, "quoted": 0, "missing_symbols": ["6199"]}, f"all_dead: {all_dead['poll']}"
+    assert all_dead["sells"] == []
+    assert any(
+        e["status"] == "pending" and e["reason"] == "tw_equity_odd_lot_book_required" and "停損" in str(e["detail_json"])
+        for e in all_dead["events"]
+    ), f"all_dead MUST STILL evaluate stop-loss: {all_dead['events']}"
+    assert any(
+        e["reason"] == "holding_authoritative_market_data_unavailable"
+        for e in all_dead["events"]
+    ), f"all_dead MUST emit holding_authoritative_market_data_unavailable: {all_dead['events']}"
+    assert all_dead["p9Row"] is not None and all_dead["p9Row"]["last_nav"] == 1_000_000 + 244 * 40.0
+    assert all_dead["p9Kv"] is True
 
     # When 60s board-lot trade is OLDER than 20s odd-lot book (44.20/44.40, mid 44.30), fresher book is NOT overridden!
     older = out["f2_60s_older_than_20s_book"]

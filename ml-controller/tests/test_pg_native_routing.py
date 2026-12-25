@@ -583,6 +583,153 @@ class TestPgNativeRouting(unittest.TestCase):
                 self.assertEqual(fut.result(timeout=5.0), "d1")
         self.assertEqual(seen, ["d1"])
 
+    def test_f5_gateway_transient_kv_failure_requeues_fill_and_recovers_for_sell(self) -> None:
+        """CR r3 F5 repro: in d1_only mode, transient KV failure on fill event MUST retry/re-queue
+        (never drop fill, never latch permanent broker_event_persistence_failed) and auto-clear
+        on recovery so the fill is persisted (1 row) and subsequent sell orders succeed!"""
+        import sqlite3
+        import time
+        from pathlib import Path
+        from services.broker_execution_repository import D1BrokerExecutionRepository
+        from services.finlab_execution_gateway import (
+            PersistentFinlabExecutionGateway,
+            TRANSIENT_ROUTING_UNAVAILABLE_REASON,
+        )
+        from services import kv_client
+
+        schema_path = Path(__file__).resolve().parents[2] / "worker" / "domain-schemas" / "execution.sql"
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(schema_path.read_text(encoding="utf-8-sig"))
+
+        def q(sql, params=None, timeout=60.0):
+            return [dict(r) for r in conn.execute(sql, list(params or [])).fetchall()]
+
+        def ex(sql, params=None, timeout=60.0):
+            cur = conn.execute(sql, list(params or []))
+            conn.commit()
+            return {"success": True, "meta": {"changes": cur.rowcount}}
+
+        repo = D1BrokerExecutionRepository(query_fn=q, execute_fn=ex)
+
+        class _FakeApi:
+            stock_account = object()
+
+            def update_status(self, account, timeout=2000):
+                return None
+
+            def list_trades(self):
+                return []
+
+            def logout(self):
+                return None
+
+        class _FakeAccount:
+            def __init__(self):
+                self.api = _FakeApi()
+
+            def on_order_update(self, cb):
+                pass
+
+            def on_fill(self, cb):
+                pass
+
+            def on_connection(self, cb):
+                pass
+
+            def connect_realtime(self):
+                pass
+
+            def disconnect_realtime(self):
+                pass
+
+        fake_account = _FakeAccount()
+        placed_orders: list[dict[str, Any]] = []
+        gateway = PersistentFinlabExecutionGateway(
+            repo,
+            env={
+                "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+                "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+                "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+                "EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS": "0.05",
+            },
+            account_factory=lambda: fake_account,
+        )
+        gateway._place_direct = lambda **kw: placed_orders.append(kw) or "ORD-SELL-F5"  # type: ignore[method-assign]
+
+        # Fail the first 4 KV reads (forces 1 full re-queue cycle past the 3 in-loop retries!),
+        # then return valid d1_only config!
+        kv_state = {"remaining_failures": 0}
+
+        def flaky_kv_get(key: str, timeout: float = 30.0, *, strict: bool = False):
+            if key != "db:routing:v1:execution":
+                return None
+            if kv_state["remaining_failures"] > 0:
+                kv_state["remaining_failures"] -= 1
+                raise RuntimeError("transient_kv_503")
+            return json.dumps({"mode": "d1_only"})
+
+        try:
+            with mock.patch.object(kv_client, "get", side_effect=flaky_kv_get):
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    gateway.ensure_started()
+
+                # Inject transient KV outage across initial retry burst -> forces re-queue!
+                kv_state["remaining_failures"] = 4
+                gateway._on_fill(
+                    type(
+                        "Fill",
+                        (),
+                        {
+                            "org_event": {
+                                "event_id": "fill-f5-001",
+                                "trade_id": "ord-f5-1",
+                                "exchange_seq": "seq-f5-1",
+                                "order_lot": "Common",
+                                "quantity": 1,
+                                "price": 150.0,
+                                "ts": "2026-12-25T02:00:00Z",
+                            }
+                        },
+                    )()
+                )
+
+                # Wait until the re-queued event is persisted after KV recovers
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    ev_count = conn.execute("SELECT COUNT(*) FROM broker_execution_events").fetchone()[0]
+                    if ev_count == 1 and gateway.health()["healthy"]:
+                        break
+                    time.sleep(0.05)
+
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM broker_execution_events").fetchone()[0],
+                    1,
+                    "Re-queued fill event must be persisted once KV recovers (never dropped!)",
+                )
+                self.assertNotEqual(gateway.health()["unhealthy_reason"], "broker_event_persistence_failed")
+                self.assertTrue(gateway.health()["healthy"], gateway.health())
+
+                # Also verify reconcile transient KV failure uses TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                # and auto-clears immediately when submit_leg probes after recovery!
+                gateway._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    oid = gateway.submit_leg(
+                        symbol="2330",
+                        side="sell",
+                        quantity=1,
+                        price=150.0,
+                        odd_lot=False,
+                        exchange="TSE",
+                        client_tag="SELLF5",
+                    )
+                self.assertEqual(oid, "ORD-SELL-F5")
+                self.assertEqual(len(placed_orders), 1)
+                self.assertTrue(gateway.health()["healthy"], gateway.health())
+        finally:
+            gateway.close()
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

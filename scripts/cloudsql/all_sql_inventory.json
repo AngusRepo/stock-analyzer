@@ -5992,9 +5992,9 @@
       "lock_rationale": null
     },
     {
-      "statement_key": "execution:write:044e66f5111d609d",
+      "statement_key": "execution:write:3b8367645c2cec39",
       "file": "worker/src/lib/riskAudit.ts",
-      "function": "paths",
+      "function": "sendDailyDedupedDiscordAlert",
       "runtime": "worker",
       "domain": "execution",
       "domains": [
@@ -6006,17 +6006,17 @@
         "risk_audit_log"
       ],
       "dynamic": false,
-      "machine_translatable": "no",
-      "untranslatable_reason": "insert_select_missing_identity",
+      "machine_translatable": "yes",
+      "untranslatable_reason": null,
       "pg_native_status": "migrated_verified",
-      "requires_lock": true,
-      "lock": "pg_advisory_xact_lock('risk_audit_backfill:' || config_version)",
-      "lock_rationale": "F8 idempotent backfill checks config_version existence before insert; serialized per backfillId advisory lock in PG transaction."
+      "requires_lock": false,
+      "lock": "single_row",
+      "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "execution:write:0e5246124c27a8c1",
+      "statement_key": "execution:write:a45db2c743b0c6ad",
       "file": "worker/src/lib/riskAudit.ts",
-      "function": "paths",
+      "function": "sendDailyDedupedDiscordAlert",
       "runtime": "worker",
       "domain": "execution",
       "domains": [
@@ -6036,9 +6036,9 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "execution:write:35a7ae0229e3a5d9",
+      "statement_key": "execution:write:db5d3e9c129a4706",
       "file": "worker/src/lib/riskAudit.ts",
-      "function": "paths",
+      "function": "sendDailyDedupedDiscordAlert",
       "runtime": "worker",
       "domain": "execution",
       "domains": [
@@ -6050,12 +6050,12 @@
         "risk_audit_log"
       ],
       "dynamic": false,
-      "machine_translatable": "yes",
-      "untranslatable_reason": null,
+      "machine_translatable": "no",
+      "untranslatable_reason": "insert_select_missing_identity",
       "pg_native_status": "migrated_verified",
-      "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "requires_lock": true,
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+      "lock_rationale": "F4/F6/F8 idempotent backfill checks _backfill_id existence before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
     },
     {
       "statement_key": "execution:read:432be2d85abb6bbe",
@@ -56294,9 +56294,9 @@
       "lock_rationale": "single_row_predicate_only"
     },
     {
-      "statement_key": "ops:read:ec2a586edcb8e873",
+      "statement_key": "ops:read:a9ff7601004cc56a",
       "file": "worker/src/lib/pendingBuyOrchestrator.ts",
-      "function": "setupMorningPendingBuys",
+      "function": "writeMorningAudit",
       "runtime": "worker",
       "domain": "ops",
       "domains": [

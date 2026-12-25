@@ -5,9 +5,15 @@
   "rules": [
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE config_version = ?)",
-      "lock": "pg_advisory_xact_lock('risk_audit_backfill:' || config_version)",
-      "rationale": "F8 idempotent backfill checks config_version existence before insert; serialized per backfillId advisory lock in PG transaction."
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE json_extract(risk_state_json, '$._backfill_id') = ?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+        "routedLockedExecute"
+      ],
+      "rationale": "F4/F6/F8 idempotent backfill checks _backfill_id existence before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",

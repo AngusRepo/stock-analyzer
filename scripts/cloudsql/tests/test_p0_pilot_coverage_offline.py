@@ -365,6 +365,46 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
         errs = verify_parity_sha_lockfile(lock_path, pairs)
         self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
+    def test_f6_declared_write_locks_exist_in_production_code(self) -> None:
+        """CR r3 F6 offline guard: every non-single_row lock declared in sql_write_locks.json
+        MUST actually appear and be executed in the target production file (never a JSON-only promise!).
+        """
+        import json
+
+        locks_doc = json.loads((CLOUDSQL_DIR / "sql_write_locks.json").read_text(encoding="utf-8"))
+        rules = locks_doc.get("rules") or []
+        checked_non_single = 0
+        for rule in rules:
+            lock_expr = str(rule.get("lock") or "").strip()
+            if not lock_expr or lock_expr == "single_row":
+                continue
+            checked_non_single += 1
+            rel_file = str(rule["file"])
+            src = (REPO_ROOT / rel_file).read_text(encoding="utf-8-sig")
+            self.assertIn(
+                lock_expr,
+                src,
+                f"Declared lock {lock_expr!r} missing from production file {rel_file}!",
+            )
+            lock_timeout = str(rule.get("lock_timeout") or "").strip()
+            self.assertTrue(
+                lock_timeout and lock_timeout in src,
+                f"Declared lock_timeout {lock_timeout!r} missing from production file {rel_file}!",
+            )
+            markers = rule.get("code_lock_markers") or []
+            self.assertTrue(markers, f"Non-single_row lock rule for {rel_file} must declare code_lock_markers")
+            for marker in markers:
+                self.assertIn(
+                    marker,
+                    src,
+                    f"Lock execution marker {marker!r} missing from production file {rel_file}!",
+                )
+        self.assertGreaterEqual(
+            checked_non_single,
+            1,
+            "Expected at least 1 non-single_row PG lock rule verified in production code",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

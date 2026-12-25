@@ -471,17 +471,26 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             json_columns=("risk_state_json",),
             redact_values=True,
         )
-        # F8 idempotent backfill insert (1st insert creates row; 2nd insert with same backfillId is a no-op -> exactly 1 row!)
-        bf_id = "backfill:v1:2026-12-25:eod_exit:1:2330:sell:executed:default"
+        # F4/F6/F8 idempotent backfill insert (preserves recordedAt timestamp + original config_version,
+        # deduplicates via risk_state_json._backfill_id -> 1st insert creates 1 row, 2nd is a no-op -> 1 row!)
+        bf_id = "backfill:v1:20261225052000:eod_exit:1:deadbeef01234567"
+        bf_recorded_at = "2026-12-25 05:20:00"
+        bf_risk_state = json.dumps({"halt": False, "_backfill_id": bf_id})
         bf_params = (
-            "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
-            0.15, 0.65, 0.55, '{"halt":false}', None, bf_id, bf_id,
+            bf_recorded_at, "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
+            0.15, 0.65, 0.55, bf_risk_state, None, "cfg-orig-v1", bf_id,
         )
         _run_catalog_case(
             self, self.runner, executed, "exec.risk_audit.backfill_insert_idempotent",
             params=bf_params,
-            verify_d1_sql="SELECT trigger_event, account_id, symbol, side, decision, config_version FROM risk_audit_log WHERE config_version=? ORDER BY id",
-            verify_pg_sql="SELECT trigger_event, account_id, symbol, side, decision, config_version FROM execution.risk_audit_log WHERE config_version=$1 ORDER BY id",
+            verify_d1_sql=(
+                "SELECT timestamp, trigger_event, account_id, symbol, side, decision, config_version "
+                "FROM risk_audit_log WHERE json_extract(risk_state_json, '$._backfill_id')=? ORDER BY id"
+            ),
+            verify_pg_sql=(
+                "SELECT timestamp, trigger_event, account_id, symbol, side, decision, config_version "
+                "FROM execution.risk_audit_log WHERE (risk_state_json::jsonb ->> '_backfill_id')=$1 ORDER BY id"
+            ),
             verify_params=(bf_id,),
             redact_values=True,
         )
@@ -489,8 +498,8 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "exec.risk_audit.backfill_insert_idempotent",
             case_suffix=".duplicate_noop",
             params=bf_params,
-            verify_d1_sql="SELECT COUNT(*) AS cnt FROM risk_audit_log WHERE config_version=?",
-            verify_pg_sql="SELECT COUNT(*) AS cnt FROM execution.risk_audit_log WHERE config_version=$1",
+            verify_d1_sql="SELECT COUNT(*) AS cnt FROM risk_audit_log WHERE json_extract(risk_state_json, '$._backfill_id')=?",
+            verify_pg_sql="SELECT COUNT(*) AS cnt FROM execution.risk_audit_log WHERE (risk_state_json::jsonb ->> '_backfill_id')=$1",
             verify_params=(bf_id,),
             redact_values=True,
         )
@@ -588,6 +597,117 @@ class TestExecutionDomainParityLive(unittest.TestCase):
         self.assertEqual(err.exception.statement_id, "exec.s2.live_batch")
         rows = pg_transport.query("SELECT COUNT(*) AS cnt FROM execution.risk_audit_log")
         self.assertEqual(rows[0]["cnt"], 0, "Mid-batch failure must roll back 1st statement in PG16")
+
+    def test_f6_risk_audit_backfill_two_connection_advisory_lock_race(self) -> None:
+        """CR r3 F6 live PG16 proof:
+        1. Two independent connections racing with `SET LOCAL lock_timeout = '5s'` +
+           `SELECT pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))`
+           produce EXACTLY 1 row in BOTH orderings (conn1-first and conn2-first), preserving
+           original `timestamp` and `config_version`.
+        2. Negative control (removing the advisory lock) produces 2 duplicate rows -> proves
+           removing the lock breaks the invariant RED!
+        """
+        import re
+        import threading
+
+        def _to_psycopg(sql: str) -> str:
+            return re.sub(r"\$\d+", "%s", sql)
+
+        lock_timeout_sql = "SET LOCAL lock_timeout = '5s'"
+        lock_sql = _to_psycopg(
+            "SELECT pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))"
+        )
+        insert_sql = _to_psycopg(CATALOG["exec.risk_audit.backfill_insert_idempotent"].pg_sql)
+
+        def run_locked_race(bf_id: str, first_winner: int) -> None:
+            recorded_at = "2026-12-25 04:15:30"
+            orig_ver = "cfg-live-race-v7"
+            risk_json = json.dumps({"halt": False, "_backfill_id": bf_id})
+            params = (
+                recorded_at, "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
+                0.15, 0.65, 0.55, risk_json, None, orig_ver, bf_id,
+            )
+            c1 = _connect_pg()
+            c2 = _connect_pg()
+            c1.autocommit = False
+            c2.autocommit = False
+            winner_locked = threading.Event()
+            loser_started = threading.Event()
+            errors: list[BaseException] = []
+
+            def worker(idx: int, conn) -> None:
+                try:
+                    with conn.cursor() as cur:
+                        if idx != first_winner:
+                            winner_locked.wait(timeout=5.0)
+                            loser_started.set()
+                        cur.execute(lock_timeout_sql)
+                        cur.execute(lock_sql, (bf_id,))
+                        if idx == first_winner:
+                            winner_locked.set()
+                            # Hold advisory lock until loser is actually blocked waiting on it!
+                            loser_started.wait(timeout=5.0)
+                            threading.Event().wait(0.05)
+                        cur.execute(insert_sql, params)
+                    conn.commit()
+                except BaseException as exc:
+                    errors.append(exc)
+                    conn.rollback()
+
+            try:
+                t1 = threading.Thread(target=worker, args=(1, c1))
+                t2 = threading.Thread(target=worker, args=(2, c2))
+                t1.start()
+                t2.start()
+                t1.join(timeout=10.0)
+                t2.join(timeout=10.0)
+                self.assertEqual(errors, [], f"Locked race failed: {errors}")
+                with self.pg_conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT timestamp, config_version FROM execution.risk_audit_log "
+                        "WHERE (risk_state_json::jsonb ->> '_backfill_id') = %s",
+                        (bf_id,),
+                    )
+                    rows = cur.fetchall()
+                self.assertEqual(len(rows), 1, f"Ordering winner={first_winner} must produce EXACTLY 1 row, got {len(rows)}")
+                self.assertEqual(rows[0][0], recorded_at)
+                self.assertEqual(rows[0][1], orig_ver)
+            finally:
+                c1.close()
+                c2.close()
+
+        # Ordering A (conn 1 wins lock first) & Ordering B (conn 2 wins lock first)
+        run_locked_race("backfill:v1:race:orderA:0001", first_winner=1)
+        run_locked_race("backfill:v1:race:orderB:0002", first_winner=2)
+
+        # Negative control (mutation proof: WITHOUT advisory lock, 2 concurrent READ COMMITTED
+        # transactions both pass WHERE NOT EXISTS and insert 2 duplicate rows!)
+        unlocked_id = "backfill:v1:race:unlocked_neg:0003"
+        unlocked_params = (
+            "2026-12-25 04:16:00", "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
+            0.15, 0.65, 0.55, json.dumps({"halt": False, "_backfill_id": unlocked_id}), None, "cfg-neg", unlocked_id,
+        )
+        c1 = _connect_pg()
+        c2 = _connect_pg()
+        c1.autocommit = False
+        c2.autocommit = False
+        try:
+            with c1.cursor() as cur1, c2.cursor() as cur2:
+                cur1.execute(insert_sql, unlocked_params)
+                cur2.execute(insert_sql, unlocked_params)
+            c1.commit()
+            c2.commit()
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT COUNT(*) FROM execution.risk_audit_log "
+                    "WHERE (risk_state_json::jsonb ->> '_backfill_id') = %s",
+                    (unlocked_id,),
+                )
+                dup_count = cur.fetchone()[0]
+            self.assertEqual(dup_count, 2, "Unlocked concurrent inserts MUST reproduce 2 duplicate rows (proves lock is required)")
+        finally:
+            c1.close()
+            c2.close()
 
 
 @pytest.mark.live_pg

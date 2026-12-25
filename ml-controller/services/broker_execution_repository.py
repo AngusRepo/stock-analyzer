@@ -123,6 +123,8 @@ class BrokerExecutionRepository(Protocol):
     def system_sellable_shares(
         self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
     ) -> int: ...
+    def scope_buy_notional(self, approval_scope: str, *, exclude_key: str = "") -> float: ...
+    def open_buy_symbols(self, trade_date: str, *, exclude_key: str = "") -> list[str]: ...
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]: ...
     def list_legs(self, intent_id: str) -> list[dict[str, Any]]: ...
     def claim_leg(self, intent_id: str, leg_key: str) -> dict[str, Any] | None: ...
@@ -415,6 +417,29 @@ class D1BrokerExecutionRepository:
         for sym in sorted(ledgers.keys()):
             legs.extend(ledgers[sym]["unreconciled_prior_day_legs"])
         return legs
+
+    def scope_buy_notional(self, approval_scope: str, *, exclude_key: str = "") -> float:
+        """Cumulative buy notional already reserved/submitted under one trial authorization scope."""
+        rows = self._query(
+            """SELECT COALESCE(SUM(requested_shares * limit_price), 0) AS total
+               FROM broker_execution_intents
+               WHERE approval_scope=? AND side='buy' AND idempotency_key!=?
+                 AND status NOT IN ('BLOCKED','REJECTED')""",
+            [approval_scope, exclude_key],
+            5.0,
+        )
+        return float((rows[0] if rows else {}).get("total") or 0.0)
+
+    def open_buy_symbols(self, trade_date: str, *, exclude_key: str = "") -> list[str]:
+        """Symbols with non-rejected buy intents today that may not yet appear in broker positions."""
+        rows = self._query(
+            """SELECT DISTINCT symbol FROM broker_execution_intents
+               WHERE trade_date=? AND side='buy' AND idempotency_key!=?
+                 AND status NOT IN ('BLOCKED','REJECTED')""",
+            [trade_date, exclude_key],
+            5.0,
+        )
+        return sorted({str(row.get("symbol") or "").strip() for row in rows if str(row.get("symbol") or "").strip()})
 
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None:
         intent = self.find_intent(idempotency_key)

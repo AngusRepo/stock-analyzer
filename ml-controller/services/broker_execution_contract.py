@@ -6,10 +6,18 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
 from services.live_config import LiveConfigInvalid, buy_cash_required, in_continuous_session, live_limits
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_window,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    trial_approval_scope,
+)
 
 
 SCHEMA_VERSION = "stockvision-live-execution-packet-v1"
@@ -399,12 +407,18 @@ def validate_execution_packet(
     live_config: Mapping[str, Any] | None = None,
     fees: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     config, freshness = _limits(live_config, env, errors)
-    if config is not None and config["mode"] != "live":
-        errors.append("live_config_mode_not_live")
+    trial_enabled = is_trial_enabled(env)
+    trial_mode = config is not None and config["mode"] == "paper" and trial_enabled
+    if config is not None:
+        if config["mode"] == "live" and trial_enabled:
+            errors.append("live_trial_conflicts_with_formal_mode")
+        elif config["mode"] != "live" and not trial_mode:
+            errors.append("live_config_mode_not_live")
     if packet.get("schema_version") != SCHEMA_VERSION:
         errors.append("execution_packet_schema_invalid")
 
@@ -424,15 +438,40 @@ def validate_execution_packet(
     if expires_at is None or now >= expires_at:
         errors.append("execution_packet_expired")
 
+    intent_preview = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+    side_preview = str(intent_preview.get("side") or "").lower()
     approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
-    approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
-    approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
-    if str(approval.get("approved_by") or "").strip() != "Wei":
-        errors.append("explicit_wei_approval_required")
-    if not approved_scope or str(approval.get("scope") or "").strip() != approved_scope:
-        errors.append("live_trading_approval_scope_mismatch")
-    if approval_expiry is None or now >= approval_expiry:
-        errors.append("live_trading_approval_expired")
+    trial_auth: dict[str, Any] | None = None
+    if trial_mode:
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
+        try:
+            trial_auth, trial_sha = load_trial_authorization(env, loader=trial_authorization_loader)
+        except TrialAuthorizationError as exc:
+            errors.append(exc.reason)
+        else:
+            if (
+                str(approval.get("scope") or "").strip() != trial_approval_scope(trial_sha)
+                or str(approval.get("trial_authorization_sha256") or "").strip().lower() != trial_sha
+                or str(approval.get("release_sha") or "").strip() != trial_auth["release_sha"]
+            ):
+                errors.append("live_trial_approval_mismatch")
+            window_err = check_trial_window(trial_auth, now=now, side=side_preview)
+            if window_err:
+                errors.append(window_err)
+    else:
+        if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
+            errors.append("live_trial_cannot_substitute_formal")
+        approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+        approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if not approved_scope or is_trial_scope(approved_scope) or str(approval.get("scope") or "").strip() != approved_scope:
+            errors.append("live_trading_approval_scope_mismatch")
+        if approval_expiry is None or now >= approval_expiry:
+            errors.append("live_trading_approval_expired")
 
     controls = packet.get("controls") if isinstance(packet.get("controls"), Mapping) else {}
     required_true = ("risk_checks_passed", "market_session_open", "trading_day_confirmed", "broker_truth_ready")
@@ -493,6 +532,8 @@ def validate_execution_packet(
     side = str(intent.get("side") or "").lower()
     shares = requested_shares(intent)
     if side == "buy":
+        if trial_mode and trial_auth is not None and shares * price > float(trial_auth["max_single_order_twd"]):
+            errors.append("trial_single_order_cap_exceeded")
         cash = _positive(broker_truth.get("available_cash"))
         required = buy_cash_required(shares, price, fees)
         if required is None:

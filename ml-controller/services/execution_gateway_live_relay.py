@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 import httpx
 
-from services.broker_execution_contract import parse_time, signature_valid
+from services.broker_execution_contract import limit_price, parse_time, requested_shares, signature_valid
 from services.execution_submission_control import (
     D1SubmissionControl,
     notify_control_unreadable_blocked,
@@ -17,6 +17,14 @@ from services.execution_submission_control import (
     unreadable_control_reason,
 )
 from services.execution_gateway_shadow_relay import _safe_gateway_url, _truthy, fetch_google_identity_token
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_window,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    trial_approval_scope,
+)
 
 
 def _config(env: Mapping[str, str]) -> tuple[str, str, str]:
@@ -51,6 +59,8 @@ def relay_execution_live_submit(
     identity_token_provider: Callable[[str], str] | None = None,
     post_fn: Callable[..., Any] = httpx.post,
     submission_control: Any | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     values = env or os.environ
     if not _truthy(values.get("EXECUTION_GATEWAY_LIVE_RELAY_ENABLED")):
@@ -64,16 +74,48 @@ def relay_execution_live_submit(
     if not signature_valid(packet, signature, secret):
         return _not_sent("execution_packet_signature_invalid")
     approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
-    scope = str(values.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
-    expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
-    if not scope or approval.get("scope") != scope or expiry is None or expiry <= datetime.now(timezone.utc):
-        return _not_sent("live_trading_approval_unavailable")
+    intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+    side = str(intent.get("side") or "").lower()
+    moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    trial_enabled = is_trial_enabled(values)
+    trial_packet = str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope"))
+    if trial_enabled or trial_packet:
+        if not trial_enabled:
+            return _not_sent("live_trial_disabled")
+        if str(approval.get("kind") or "").strip() != "trial":
+            return _not_sent("live_trial_approval_kind_required")
+        try:
+            trial_auth, trial_sha = load_trial_authorization(values, loader=trial_authorization_loader)
+        except TrialAuthorizationError as exc:
+            return _not_sent(exc.reason)
+        if (
+            str(approval.get("scope") or "").strip() != trial_approval_scope(trial_sha)
+            or str(approval.get("trial_authorization_sha256") or "").strip().lower() != trial_sha
+            or str(approval.get("release_sha") or "").strip() != trial_auth["release_sha"]
+        ):
+            return _not_sent("live_trial_approval_mismatch")
+        window_err = check_trial_window(trial_auth, now=moment, side=side)
+        if window_err:
+            return _not_sent(window_err)
+        if side == "buy":
+            notional = requested_shares(intent) * limit_price(intent)
+            if notional <= 0 or notional > float(trial_auth["max_single_order_twd"]):
+                return _not_sent("trial_single_order_cap_exceeded")
+    else:
+        scope = str(values.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+        expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
+        if not scope or is_trial_scope(scope) or approval.get("scope") != scope or expiry is None or expiry <= moment:
+            return _not_sent("live_trading_approval_unavailable")
     # R17 controller lock: the durable pause/resume chain must read open.
     control: Any | None = None
     try:
         control = submission_control if submission_control is not None else D1SubmissionControl(
-            env=values, read_timeout=order_path_read_timeout(values))
-        closed = control.closed_reason()
+            env=values, read_timeout=order_path_read_timeout(values),
+            trial_authorization_loader=trial_authorization_loader)
+        if hasattr(control, "closed_reason_for_side"):
+            closed = control.closed_reason_for_side(side)
+        else:
+            closed = control.closed_reason()
     except Exception:
         closed = "live_submission_control_unavailable"
     if closed is not None:

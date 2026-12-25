@@ -11,12 +11,14 @@ from zoneinfo import ZoneInfo
 
 from services.live_config import LiveConfigInvalid, buy_cash_required, in_continuous_session, live_limits
 from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_window,
     is_trial_enabled,
     is_trial_scope,
     load_trial_authorization,
     trial_approval_scope,
+    try_trial_authorization_sha256,
 )
 
 
@@ -408,6 +410,8 @@ def validate_execution_packet(
     fees: Mapping[str, Any] | None = None,
     now: datetime | None = None,
     trial_authorization_loader: Callable[[], Any] | None = None,
+    service: str | None = None,
+    degraded_sell_control: Mapping[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -448,14 +452,44 @@ def validate_execution_packet(
         if str(approval.get("kind") or "").strip() != "trial":
             errors.append("live_trial_approval_kind_required")
         try:
-            trial_auth, trial_sha = load_trial_authorization(env, loader=trial_authorization_loader)
+            trial_auth, trial_sha = load_trial_authorization(
+                env,
+                loader=trial_authorization_loader,
+                service=service,
+                now=now,
+            )
         except TrialAuthorizationError as exc:
-            errors.append(exc.reason)
+            degraded_sell_ok = (
+                side_preview == "sell"
+                and exc.reason in DEGRADED_SELL_ONLY_REASONS
+                and isinstance(degraded_sell_control, Mapping)
+                and degraded_sell_control.get("status") == "live_submission_open"
+                and degraded_sell_control.get("authorization_kind") == "trial"
+                and degraded_sell_control.get("trial_phase") == "degraded_sell_only"
+                and is_trial_scope(approval.get("scope"))
+                and str(approval.get("scope") or "").strip() == str(degraded_sell_control.get("trial_approval_scope") or "").strip()
+                and str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                == str(degraded_sell_control.get("trial_authorization_sha256") or "").strip().lower()
+            )
+            if not degraded_sell_ok:
+                errors.append(exc.reason)
         else:
-            if (
-                str(approval.get("scope") or "").strip() != trial_approval_scope(trial_sha)
-                or str(approval.get("trial_authorization_sha256") or "").strip().lower() != trial_sha
-                or str(approval.get("release_sha") or "").strip() != trial_auth["release_sha"]
+            degraded_sell_packet = (
+                side_preview == "sell"
+                and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
+            )
+            scope_and_sha_ok = (
+                str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+            )
+            if degraded_sell_packet:
+                if not scope_and_sha_ok:
+                    errors.append("live_trial_approval_mismatch")
+            elif (
+                not scope_and_sha_ok
+                or approval.get("degraded_sell_only_reason") is not None
+                or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
             ):
                 errors.append("live_trial_approval_mismatch")
             window_err = check_trial_window(trial_auth, now=now, side=side_preview)
@@ -463,6 +497,10 @@ def validate_execution_packet(
                 errors.append(window_err)
     else:
         if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
+            errors.append("live_trial_cannot_substitute_formal")
+        formal_receipt = str(env.get("LIVE_GATE_RECEIPT_SHA256") or "").strip().lower()
+        trial_hash_present = try_trial_authorization_sha256(env, loader=trial_authorization_loader)
+        if formal_receipt and trial_hash_present and formal_receipt == trial_hash_present:
             errors.append("live_trial_cannot_substitute_formal")
         approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))

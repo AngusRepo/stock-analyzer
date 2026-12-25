@@ -12,12 +12,15 @@ import httpx
 from services.broker_execution_contract import limit_price, parse_time, requested_shares, signature_valid
 from services.execution_submission_control import (
     D1SubmissionControl,
+    _accepts_kwarg,
     notify_control_unreadable_blocked,
+    notify_trial_degraded_sell,
     order_path_read_timeout,
     unreadable_control_reason,
 )
 from services.execution_gateway_shadow_relay import _safe_gateway_url, _truthy, fetch_google_identity_token
 from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_window,
     is_trial_enabled,
@@ -76,60 +79,132 @@ def relay_execution_live_submit(
     approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
     intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
     side = str(intent.get("side") or "").lower()
+    trade_date = str(packet.get("trade_date") or intent.get("tradeDate") or "").strip() or None
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     trial_enabled = is_trial_enabled(values)
     trial_packet = str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope"))
+
+    def _get_control() -> Any:
+        return submission_control if submission_control is not None else D1SubmissionControl(
+            env=values,
+            read_timeout=order_path_read_timeout(values),
+            trial_authorization_loader=trial_authorization_loader,
+            service="controller",
+        )
+
+    def _read_control_state(ctrl: Any) -> Mapping[str, Any] | None:
+        binding_fn = getattr(ctrl, "active_trial_binding", None)
+        if callable(binding_fn):
+            try:
+                raw = binding_fn(fast_fail=True) if _accepts_kwarg(binding_fn, "fast_fail") else binding_fn()
+                return raw if isinstance(raw, Mapping) else None
+            except Exception:
+                return None
+        state_fn = getattr(ctrl, "state", None)
+        if not callable(state_fn):
+            return None
+        try:
+            raw = state_fn(fast_fail=True) if _accepts_kwarg(state_fn, "fast_fail") else state_fn()
+        except Exception:
+            return None
+        return raw if isinstance(raw, Mapping) else None
+
+    control: Any | None = None
     if trial_enabled or trial_packet:
         if not trial_enabled:
             return _not_sent("live_trial_disabled")
         if str(approval.get("kind") or "").strip() != "trial":
             return _not_sent("live_trial_approval_kind_required")
         try:
-            trial_auth, trial_sha = load_trial_authorization(values, loader=trial_authorization_loader)
+            trial_auth, trial_sha = load_trial_authorization(
+                values,
+                loader=trial_authorization_loader,
+                service="controller",
+                now=moment,
+            )
         except TrialAuthorizationError as exc:
-            return _not_sent(exc.reason)
-        if (
-            str(approval.get("scope") or "").strip() != trial_approval_scope(trial_sha)
-            or str(approval.get("trial_authorization_sha256") or "").strip().lower() != trial_sha
-            or str(approval.get("release_sha") or "").strip() != trial_auth["release_sha"]
-        ):
-            return _not_sent("live_trial_approval_mismatch")
-        window_err = check_trial_window(trial_auth, now=moment, side=side)
-        if window_err:
-            return _not_sent(window_err)
-        if side == "buy":
-            notional = requested_shares(intent) * limit_price(intent)
-            if notional <= 0 or notional > float(trial_auth["max_single_order_twd"]):
-                return _not_sent("trial_single_order_cap_exceeded")
+            degraded_sell_ok = False
+            if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                try:
+                    control = _get_control()
+                    ctrl_state = _read_control_state(control)
+                except Exception:
+                    ctrl_state = None
+                if (
+                    isinstance(ctrl_state, Mapping)
+                    and ctrl_state.get("status") == "live_submission_open"
+                    and ctrl_state.get("authorization_kind") == "trial"
+                    and ctrl_state.get("trial_phase") == "degraded_sell_only"
+                    and is_trial_scope(approval.get("scope"))
+                    and str(approval.get("scope") or "").strip() == str(ctrl_state.get("trial_approval_scope") or "").strip()
+                    and str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                    == str(ctrl_state.get("trial_authorization_sha256") or "").strip().lower()
+                ):
+                    degraded_sell_ok = True
+                    notifier = getattr(control, "notify_trial_degraded_sell", None)
+                    if callable(notifier):
+                        notifier(exc.reason, side=side, trading_date=trade_date)
+                    else:
+                        notify_trial_degraded_sell(
+                            reason=exc.reason,
+                            side=side,
+                            trading_date=trade_date,
+                            now=moment,
+                            env=values,
+                        )
+            if not degraded_sell_ok:
+                return _not_sent(exc.reason)
+        else:
+            degraded_sell_packet = (
+                side == "sell"
+                and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
+            )
+            scope_and_sha_ok = (
+                str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+            )
+            if degraded_sell_packet:
+                if not scope_and_sha_ok:
+                    return _not_sent("live_trial_approval_mismatch")
+            elif (
+                not scope_and_sha_ok
+                or approval.get("degraded_sell_only_reason") is not None
+                or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
+            ):
+                return _not_sent("live_trial_approval_mismatch")
+            window_err = check_trial_window(trial_auth, now=moment, side=side)
+            if window_err:
+                return _not_sent(window_err)
+            if side == "buy":
+                notional = requested_shares(intent) * limit_price(intent)
+                if notional <= 0 or notional > float(trial_auth["max_single_order_twd"]):
+                    return _not_sent("trial_single_order_cap_exceeded")
     else:
         scope = str(values.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
         if not scope or is_trial_scope(scope) or approval.get("scope") != scope or expiry is None or expiry <= moment:
             return _not_sent("live_trading_approval_unavailable")
     # R17 controller lock: the durable pause/resume chain must read open.
-    control: Any | None = None
     try:
-        control = submission_control if submission_control is not None else D1SubmissionControl(
-            env=values, read_timeout=order_path_read_timeout(values),
-            trial_authorization_loader=trial_authorization_loader)
+        if control is None:
+            control = _get_control()
         if hasattr(control, "closed_reason_for_side"):
-            closed = control.closed_reason_for_side(side)
+            fn = control.closed_reason_for_side
+            closed = fn(side, trading_date=trade_date) if _accepts_kwarg(fn, "trading_date") else fn(side)
         else:
             closed = control.closed_reason()
     except Exception:
         closed = "live_submission_control_unavailable"
     if closed is not None:
         if unreadable_control_reason(str(closed)) is not None:
-            packet_intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
-            side = str(packet_intent.get("side") or "").lower() or None
-            trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "").strip() or None
             notifier = getattr(control, "notify_blocked_if_unreadable", None)
             if callable(notifier):
-                notifier(str(closed), side=side, trading_date=trade_date)
+                notifier(str(closed), side=side or None, trading_date=trade_date)
             else:
                 notify_control_unreadable_blocked(
                     reason=str(closed),
-                    side=side,
+                    side=side or None,
                     trading_date=trade_date,
                     env=values,
                 )

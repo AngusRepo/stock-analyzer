@@ -44,7 +44,9 @@ except ModuleNotFoundError:  # allow pure domain tests without HTTP deps
 logger = logging.getLogger(__name__)
 
 from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
+    check_trial_approved_at,
     check_trial_window,
     is_sha256_hex,
     is_trial_enabled,
@@ -52,6 +54,7 @@ from services.live_trial import (
     load_trial_authorization,
     parse_aware_timestamp,
     trial_approval_scope,
+    try_trial_authorization_sha256,
 )
 
 
@@ -140,6 +143,37 @@ def build_unreadable_control_alert_payload(
                 "description": description,
                 "color": 0xED4245,
                 "footer": {"text": "StockVision · Live Submission Control (R17)"},
+            }
+        ]
+    }
+
+
+def build_trial_degraded_sell_alert_payload(
+    *,
+    reason: str,
+    side: str | None,
+    trading_date: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """Build a Discord embed payload for Wei 12/25 AQ trial degraded sell-only mode (no account/amounts)."""
+    tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "trial_authorization_read_failed"))[:120]
+    safe_day = re.sub(r"[^0-9-]", "", str(trading_date or ""))[:10] or at.astimezone(TW).date().isoformat()
+    safe_side = str(side or "unknown").strip().lower()
+    description = "\n".join([
+        f"**原因：** `{safe_reason}`",
+        f"**交易日：** `{safe_day}`",
+        f"**觸發委託方向：** `{safe_side}`",
+        f"**時間：** {tw_stamp}",
+        "試單授權異常或換版 SHA 不符（控制紀錄可讀且未停止）：已停止新買單（0 筆買單），既有試單持股賣單／停損照常送出。",
+    ])
+    return {
+        "embeds": [
+            {
+                "title": "⚠️ 實盤試單進入降級只賣模式 — 買單已停、賣單／停損照送",
+                "description": description,
+                "color": 0xF0B232,
+                "footer": {"text": "StockVision · Live Trial Switch (832-TR)"},
             }
         ]
     }
@@ -499,8 +533,81 @@ class SubmissionControlAlerter:
                             self._last_sent[key] = previous
         return sent
 
+    def notify_trial_degraded_sell(
+        self,
+        *,
+        reason: str,
+        side: str | None = None,
+        trading_date: str | None = None,
+        now: datetime | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Emit a deduplicated Discord alert when trial enters degraded sell-only mode (Wei 12/25 AQ)."""
+        normalized = str(reason or "").strip()
+        if normalized.startswith(f"{PAUSED}:"):
+            normalized = normalized.split(":", 1)[1]
+        if normalized not in DEGRADED_SELL_ONLY_REASONS:
+            return False
+        current = now if now is not None else self._now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        day = str(trading_date or "").strip() or current.astimezone(TW).date().isoformat()
+        dedupe_key = (day, f"trial_degraded:{normalized}")
+
+        with self._lock:
+            previous = self._last_sent.get(dedupe_key)
+            if previous is not None and (current - previous).total_seconds() < self._dedupe_window_seconds:
+                return False
+            self._last_sent[dedupe_key] = current
+
+        payload = build_trial_degraded_sell_alert_payload(
+            reason=normalized,
+            side=side,
+            trading_date=day,
+            at=current,
+        )
+        try:
+            if self._sender is not None:
+                outcome = self._sender(payload)
+                sent = True if outcome is None else bool(outcome)
+            else:
+                sent = _send_discord_webhook(payload, env=env if env is not None else self._env)
+        except Exception as exc:
+            logger.warning("[LiveSubmissionControl] trial degraded alert sender failed: %s", exc.__class__.__name__)
+            sent = False
+
+        if not sent:
+            with self._lock:
+                if self._last_sent.get(dedupe_key) == current:
+                    if previous is None:
+                        self._last_sent.pop(dedupe_key, None)
+                    else:
+                        self._last_sent[dedupe_key] = previous
+        return sent
+
 
 _DEFAULT_ALERTER = SubmissionControlAlerter()
+
+
+def notify_trial_degraded_sell(
+    *,
+    reason: str | None,
+    side: str | None = None,
+    trading_date: str | None = None,
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+    alerter: SubmissionControlAlerter | None = None,
+) -> bool:
+    if not reason:
+        return False
+    target = alerter if alerter is not None else _DEFAULT_ALERTER
+    return target.notify_trial_degraded_sell(
+        reason=reason,
+        side=side,
+        trading_date=trading_date,
+        now=now,
+        env=env,
+    )
 
 
 def notify_control_unreadable_blocked(
@@ -582,6 +689,7 @@ class D1SubmissionControl:
         submit_timeout_seconds: float | None = None,
         read_timeout: float | None = None,
         trial_authorization_loader: Callable[[], Any] | None = None,
+        service: str | None = None,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
@@ -609,6 +717,7 @@ class D1SubmissionControl:
         else:
             self._alerter = _DEFAULT_ALERTER
         self._trial_authorization_loader = trial_authorization_loader
+        self._service = service
 
     # ---- reads -------------------------------------------------------------
     def _chain(
@@ -649,7 +758,37 @@ class D1SubmissionControl:
             "gate_receipt_sha256": str(self._env.get("LIVE_GATE_RECEIPT_SHA256") or "").strip().lower(),
         }
 
-    def _resume_invalid_reason(self, row: Mapping[str, Any]) -> str | None:
+    @staticmethod
+    def _all_trial_hashes_in_chain(rows: list[dict[str, Any]]) -> set[str]:
+        """Every trial authorization sha256 ever recorded in a trial resume row (F4)."""
+        hashes: set[str] = set()
+        for row in rows:
+            if row["action"] == "resume" and is_trial_scope(row.get("approval_scope")):
+                sha = str(row.get("gate_receipt_sha256") or "").strip().lower()
+                if sha:
+                    hashes.add(sha)
+        return hashes
+
+    def _is_trial_receipt_conflict(self, receipt_sha: str, rows: list[dict[str, Any]] | None = None) -> bool:
+        """F4: True if receipt_sha equals the current trial auth hash or any historical trial hash."""
+        candidate = str(receipt_sha or "").strip().lower()
+        if not candidate:
+            return False
+        current_trial_sha = try_trial_authorization_sha256(
+            self._env,
+            loader=self._trial_authorization_loader,
+        )
+        if current_trial_sha is not None and candidate == current_trial_sha:
+            return True
+        if rows is not None and candidate in self._all_trial_hashes_in_chain(rows):
+            return True
+        return False
+
+    def _resume_invalid_reason(
+        self,
+        row: Mapping[str, Any],
+        rows: list[dict[str, Any]] | None = None,
+    ) -> str | None:
         """None when the formal resume row still authorizes Live; otherwise why it does not."""
         if is_trial_enabled(self._env):
             return "live_formal_resume_blocked_while_trial_enabled"
@@ -660,8 +799,12 @@ class D1SubmissionControl:
             return "live_approval_env_invalid"
         if not _SHA256.fullmatch(approval["gate_receipt_sha256"]):
             return "live_approval_env_invalid"
+        if self._is_trial_receipt_conflict(approval["gate_receipt_sha256"], rows):
+            return "live_formal_receipt_conflicts_with_trial_authorization"
         if any(row.get(key) != value for key, value in approval.items()):
             return "live_approval_changed_since_resume"
+        if self._is_trial_receipt_conflict(str(row.get("gate_receipt_sha256") or ""), rows):
+            return "live_formal_receipt_conflicts_with_trial_authorization"
         expires = _parse_time(row.get("approval_expires_at"))
         if expires is None or self._now() >= expires:
             return "live_approval_expired"
@@ -688,35 +831,71 @@ class D1SubmissionControl:
         auth_sha: str,
         rows: list[dict[str, Any]],
     ) -> bool:
-        """SPEC 附錄：試單 Rule 5: once paused, reopening requires a new authorization approved after the pause."""
+        """SPEC 附錄：試單 Rule 5 & F2: once paused, reopening requires a new authorization
+        approved strictly after the pause and never in the future."""
         pauses = [row["created_at"] for row in rows if row["action"] == "pause"]
         if not pauses:
             return True
         last_pause = _parse_time(pauses[-1])
         approved_at = parse_aware_timestamp(auth.get("wei_approved_at"))
-        if last_pause is None or approved_at is None or approved_at <= last_pause:
+        now_utc = self._now()
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+        if last_pause is None or approved_at is None or approved_at <= last_pause or approved_at > now_utc.astimezone(timezone.utc):
             return True
         return auth_sha in self._revoked_trial_hashes(rows)
 
-    def _trial_resume_state(self, row: Mapping[str, Any], rows: list[dict[str, Any]]) -> tuple[str | None, str | None]:
-        """Return (invalid_reason, trial_phase) for a trial resume row."""
+    def _trial_resume_state(
+        self,
+        row: Mapping[str, Any],
+        rows: list[dict[str, Any]],
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return (invalid_reason, trial_phase, phase_reason) for a trial resume row.
+
+        Wei 12/25 AQ: when the control chain is readable and the latest row is an active
+        unpaused trial resume, release SHA mismatch or unreadable/missing authorization
+        transitions to ``degraded_sell_only`` (0 buys, sells proceed + alert).
+        """
         if not is_trial_enabled(self._env):
-            return "live_trial_disabled", None
+            return "live_trial_disabled", None, None
+        now = self._now()
         try:
-            auth, auth_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+            auth, auth_sha = load_trial_authorization(
+                self._env,
+                loader=self._trial_authorization_loader,
+                service=self._service,
+                now=now,
+            )
         except TrialAuthorizationError as exc:
-            return exc.reason, None
+            if exc.reason == "trial_release_sha_mismatch" and exc.auth is not None and exc.auth_sha is not None:
+                expected_scope = trial_approval_scope(exc.auth_sha)
+                if row.get("approval_scope") != expected_scope or row.get("gate_receipt_sha256") != exc.auth_sha:
+                    return "trial_authorization_changed_since_resume", None, None
+                if self._trial_revoked_by_pause(exc.auth, exc.auth_sha, rows):
+                    return "live_trial_authorization_revoked_by_pause", None, None
+                if check_trial_window(exc.auth, now=now, side="sell") == "trial_authorization_not_started":
+                    return "trial_authorization_not_started", None, None
+                return None, "degraded_sell_only", "trial_release_sha_mismatch"
+            if exc.reason in {"trial_authorization_read_failed", "trial_authorization_missing"}:
+                row_sha = str(row.get("gate_receipt_sha256") or "").strip().lower()
+                if (
+                    is_sha256_hex(row_sha)
+                    and row.get("approval_scope") == trial_approval_scope(row_sha)
+                    and row_sha not in self._revoked_trial_hashes(rows)
+                ):
+                    return None, "degraded_sell_only", exc.reason
+            return exc.reason, None, None
         expected_scope = trial_approval_scope(auth_sha)
         if row.get("approval_scope") != expected_scope or row.get("gate_receipt_sha256") != auth_sha:
-            return "trial_authorization_changed_since_resume", None
+            return "trial_authorization_changed_since_resume", None, None
         if self._trial_revoked_by_pause(auth, auth_sha, rows):
-            return "live_trial_authorization_revoked_by_pause", None
-        window_buy = check_trial_window(auth, now=self._now(), side="buy")
+            return "live_trial_authorization_revoked_by_pause", None, None
+        window_buy = check_trial_window(auth, now=now, side="buy")
         if window_buy == "trial_authorization_not_started":
-            return "trial_authorization_not_started", None
+            return "trial_authorization_not_started", None, None
         if window_buy == "trial_authorization_expired":
-            return None, "expired_sell_only"
-        return None, "active"
+            return None, "expired_sell_only", "trial_authorization_expired"
+        return None, "active", None
 
     def state(
         self,
@@ -756,38 +935,101 @@ class D1SubmissionControl:
         # durable pause: restoring the env would reopen Live, so the UI keeps the
         # one-click pause available until a pause row is written.
         if is_trial_scope(latest.get("approval_scope")):
-            invalid, trial_phase = self._trial_resume_state(latest, rows)
+            invalid, trial_phase, phase_reason = self._trial_resume_state(latest, rows)
             if invalid:
                 return {**base, "status": PAUSED, "reason": invalid, "durable_pause": False}
             return {
                 **base,
                 "status": OPEN,
-                "reason": "trial_authorization_expired" if trial_phase == "expired_sell_only" else None,
+                "reason": phase_reason,
                 "durable_pause": False,
                 "authorization_kind": "trial",
                 "trial_phase": trial_phase,
             }
-        invalid = self._resume_invalid_reason(latest)
+        invalid = self._resume_invalid_reason(latest, rows)
         if invalid:
             return {**base, "status": PAUSED, "reason": invalid, "durable_pause": False}
         return {**base, "status": OPEN, "reason": None, "durable_pause": False, "authorization_kind": "formal"}
 
-    def closed_reason_for_side(self, side: str | None = None) -> str | None:
+    def active_trial_binding(self, *, fast_fail: bool = True) -> dict[str, Any] | None:
+        """Internal-only binding for the active unpaused trial resume row (never exposed via HTTP state()).
+
+        Used by controller/gateway order-path verification for Wei 12/25 AQ degraded sell-only
+        wind-down so approval scope and authorization hash never leak through public state endpoints.
+        """
+        try:
+            if fast_fail:
+                rows = self._chain(timeout=self._submit_timeout_seconds, max_attempts=1)
+            else:
+                rows = self._chain(timeout=self._read_timeout)
+        except Exception:
+            return None
+        latest = rows[-1]
+        if latest["action"] != "resume" or not is_trial_scope(latest.get("approval_scope")):
+            return None
+        invalid, trial_phase, phase_reason = self._trial_resume_state(latest, rows)
+        if invalid is not None:
+            return None
+        return {
+            "status": OPEN,
+            "authorization_kind": "trial",
+            "trial_phase": trial_phase,
+            "reason": phase_reason,
+            "trial_approval_scope": latest.get("approval_scope"),
+            "trial_authorization_sha256": latest.get("gate_receipt_sha256"),
+        }
+
+    def closed_reason_for_side(
+        self,
+        side: str | None = None,
+        *,
+        trading_date: str | None = None,
+    ) -> str | None:
         """None only when a new Live order of `side` may be submitted (strict 1-attempt, 1-2s cap).
 
-        During trial wind-down (after end_date, never paused), sells remain allowed
-        while buys and callers without side='sell' fail closed.
+        During trial wind-down (after end_date) or degraded sell-only (Wei 12/25 AQ:
+        release SHA mismatch / unreadable auth while control is readable & unpaused),
+        sells remain allowed (with alert in degraded mode) while buys fail closed.
         """
         state = self.state(fast_fail=True)
         if state["status"] != OPEN:
             return f"live_submission_paused:{state['reason']}"
-        if state.get("trial_phase") == "expired_sell_only" and str(side or "").lower() != "sell":
+        phase = state.get("trial_phase")
+        lowered_side = str(side or "").lower()
+        if phase == "expired_sell_only" and lowered_side != "sell":
             return "live_submission_paused:trial_authorization_expired"
+        if phase == "degraded_sell_only":
+            degraded = str(state.get("reason") or "trial_authorization_read_failed")
+            self.notify_trial_degraded_sell(
+                degraded,
+                side=lowered_side or None,
+                trading_date=trading_date,
+            )
+            if lowered_side != "sell":
+                return f"live_submission_paused:{degraded}"
         return None
 
-    def closed_reason(self, *, side: str | None = None) -> str | None:
+    def closed_reason(self, *, side: str | None = None, trading_date: str | None = None) -> str | None:
         """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""
-        return self.closed_reason_for_side(side)
+        return self.closed_reason_for_side(side, trading_date=trading_date)
+
+    def notify_trial_degraded_sell(
+        self,
+        reason: str | None,
+        *,
+        side: str | None = None,
+        trading_date: str | None = None,
+    ) -> bool:
+        """Emit a deduplicated Discord alert when trial enters degraded sell-only mode."""
+        if not reason:
+            return False
+        return self._alerter.notify_trial_degraded_sell(
+            reason=str(reason),
+            side=side,
+            trading_date=trading_date,
+            now=self._now(),
+            env=self._env,
+        )
 
     def notify_blocked_if_unreadable(
         self,
@@ -885,10 +1127,14 @@ class D1SubmissionControl:
             raise SubmissionControlConflict("live_approval_env_invalid")
         if requested != approval:
             raise SubmissionControlConflict("live_resume_approval_mismatch")
+        if self._is_trial_receipt_conflict(requested["gate_receipt_sha256"]):
+            raise SubmissionControlConflict("live_formal_receipt_conflicts_with_trial_authorization")
         expires = _parse_time(requested["approval_expires_at"])
         if expires is None or self._now() >= expires:
             raise SubmissionControlConflict("live_approval_expired")
         rows = self._chain()
+        if self._is_trial_receipt_conflict(requested["gate_receipt_sha256"], rows):
+            raise SubmissionControlConflict("live_formal_receipt_conflicts_with_trial_authorization")
         row = self._replay(rows, request_id, "resume")
         if row is None:
             if rows[-1]["action"] != "pause":
@@ -920,13 +1166,22 @@ class D1SubmissionControl:
         requested_sha = str(trial_authorization_sha256 or "").strip().lower()
         if not is_sha256_hex(requested_sha):
             raise SubmissionControlConflict("live_trial_resume_authorization_invalid")
+        now = self._now()
         try:
-            auth, auth_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+            auth, auth_sha = load_trial_authorization(
+                self._env,
+                loader=self._trial_authorization_loader,
+                service=self._service,
+                now=now,
+            )
         except TrialAuthorizationError as exc:
             raise SubmissionControlConflict(exc.reason) from None
+        approved_err = check_trial_approved_at(auth, now=now)
+        if approved_err:
+            raise SubmissionControlConflict(approved_err)
         if requested_sha != auth_sha:
             raise SubmissionControlConflict("live_trial_resume_authorization_mismatch")
-        if check_trial_window(auth, now=self._now(), side="buy") == "trial_authorization_expired":
+        if check_trial_window(auth, now=now, side="buy") == "trial_authorization_expired":
             raise SubmissionControlConflict("trial_authorization_expired")
         rows = self._chain()
         row = self._replay(rows, request_id, "resume")

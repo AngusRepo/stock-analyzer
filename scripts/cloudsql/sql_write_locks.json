@@ -32,6 +32,132 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteCalibration.ts",
+      "sql_contains": "INSERT INTO strategy_route_calibration_head_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))",
+      "rationale": "Promotes singleton route head from strategy_route_calibration_runs_v1 after checking NOT EXISTS(NAV owner); serialized with strategyRouteNavAdoption.ts via shared advisory lock (singleton row may not yet exist)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
+      "sql_contains": "INSERT INTO strategy_route_calibration_runs_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))",
+      "rationale": "Guard+write NAV route adoption batch inspects registry & head state before inserting promoted run; serialized with strategyRouteCalibration.ts via shared route-head advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteNavAdoption.ts",
+      "sql_contains": "INSERT INTO strategy_route_calibration_head_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))",
+      "rationale": "Guard+write NAV route adoption batch updates singleton route head after registry/head guards; serialized with strategyRouteCalibration.ts via shared route-head advisory lock."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "model_artifact_registry",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV publication guard+write batch checks EV fence + candidate row before archiving prior production & promoting candidate; serialized with opbNavRetirement.ts via shared owner advisory lock plus FOR UPDATE on candidate."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV publication guard+write batch upserts pointer (which may not exist on first adoption) under shared owner advisory lock with opbNavRetirement.ts."
+    },
+    {
+      "file": "worker/src/lib/opbNavPublication.ts",
+      "sql_contains": "model_champion_history",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV publication guard+write batch retires prior open history and appends exact receipt under shared owner advisory lock with opbNavRetirement.ts."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "model_champion_history",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV retirement guard+write batch checks ancestor history + EV context before closing & inserting history under shared owner advisory lock with opbNavPublication.ts."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "model_artifact_registry",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV retirement guard+write batch demotes production artifact under shared owner advisory lock with opbNavPublication.ts."
+    },
+    {
+      "file": "worker/src/lib/opbNavRetirement.ts",
+      "sql_contains": "model_champion_pointers",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || model_name))",
+      "rationale": "OPB NAV retirement guard+write batch deletes active pointer under shared owner advisory lock with opbNavPublication.ts."
+    },
+    {
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "sql_contains": "strategy_spec_registry",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:atomic_nav_adoption:' || policy_id))",
+      "rationale": "Atomic strategy NAV adoption guard+write batch checks registry count, row snapshots, and latest policy before swapping candidate/incumbent roles; serialized via policy_id advisory lock."
+    },
+    {
+      "file": "worker/src/lib/strategyAtomicNavAdoption.ts",
+      "sql_contains": "strategy_atomic_nav_adoptions_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:atomic_nav_adoption:' || policy_id))",
+      "rationale": "Atomic strategy NAV adoption guard+write batch inserts adoption receipt after verifying committed roles and new latest policy; serialized via policy_id advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "replaced_by_active8_bundle",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch archives prior base artifacts, promotes bundle, and updates pointers/history under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "active8_bundle_promoted",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch promotes base artifact under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "active8_ensemble_pointer_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch upserts singleton ensemble pointer referencing base pointer evidence under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "active8_ensemble_artifacts_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch archives prior ensemble and promotes new ensemble under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, {evidence}, CURRENT_TIMESTAMP)",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch writes anchor/ref model_champion_pointers under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "VALUES (?, ?, ?, ?, ?, NULL, 'model_champion_history', 'exact', {evidence})",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch appends model_champion_history referencing anchor pointer evidence under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "UPDATE model_champion_history SET retired_at=? WHERE model_name=? AND retired_at IS NULL",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))",
+      "rationale": "Active8 atomic bundle promotion batch retires open champion history under bundle advisory lock."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "sql_contains": "replaced_by_new_champion",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:model_promotion:' || model_name))",
+      "rationale": "Single-model promotion controller serializes archive/promote/pointer/history transition per model_name via advisory lock."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_sequential_state.py",
+      "sql_contains": "INSERT OR IGNORE INTO paired_nav_nominations_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:paired_nav_nominations'))",
+      "rationale": "Inspects MAX(family_ordinal) and NOT EXISTS(pair_id OR hypothesis_checksum) across nominations table before inserting; serialized via global nomination advisory lock (row may not yet exist)."
+    },
+    {
+      "file": "ml-controller/services/paired_nav_sequential_state.py",
+      "sql_contains": "INSERT OR IGNORE INTO paired_nav_assessment_reservations_v1",
+      "lock": "pg_advisory_xact_lock(hashtext('learning:paired_nav_assessment_pair:' || pair_id))",
+      "rationale": "Inspects latest payload_checksum ORDER BY look_ordinal DESC LIMIT 1 for pair_id before inserting next look; serialized per pair_id via advisory lock (first reservation row does not yet exist)."
     }
   ]
 }

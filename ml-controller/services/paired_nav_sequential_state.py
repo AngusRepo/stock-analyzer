@@ -28,8 +28,44 @@ POLICY = {
 POLICY_CHECKSUM = digest(POLICY)
 
 
-def validate_assessment_schema(query: Query) -> None:
+def validate_assessment_schema(query: Query, *, engine: str = 'd1') -> None:
     tables = ('paired_nav_nominations_v1', 'paired_nav_assessment_reservations_v1')
+    if engine == 'pg':
+        present = query(PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL, list(tables))
+        if {r['name'] for r in present} != set(tables):
+            raise RuntimeError('paired_nav_migration_0042_missing')
+        for table, required, keys in (
+            (tables[0], set(NOMINATION_COLUMNS) | {'payload_json', 'payload_checksum'},
+             {('pair_id',), ('hypothesis_checksum',), ('family_id', 'family_ordinal')}),
+            (tables[1], set(ASSESSMENT_COLUMNS) | {'payload_json', 'payload_checksum'},
+             {('pair_id', 'session_date'), ('pair_id', 'look_ordinal')}),
+        ):
+            if not required <= {r['name'] for r in query(PAIRED_NAV_SEQ_SCHEMA_COLUMNS_PG_SQL, [table])}:
+                raise RuntimeError('paired_nav_assessment_columns_incompatible:' + table)
+            unique = set()
+            for index in query(PAIRED_NAV_SEQ_SCHEMA_UNIQUE_INDEXES_PG_SQL, [table]):
+                if index['unique']:
+                    name = index['name']
+                    if re.fullmatch(r'[A-Za-z0-9_]+', name) is None:
+                        raise RuntimeError('paired_nav_assessment_index_invalid')
+                    unique.add(tuple(r['name'] for r in query(PAIRED_NAV_SEQ_SCHEMA_INDEX_COLUMNS_PG_SQL, [name])))
+            if not keys <= unique:
+                raise RuntimeError('paired_nav_assessment_uniqueness_missing:' + table)
+        for table, stem, reason in ((tables[0], 'nav_nomination', 'nav_nomination_immutable'),
+                                   (tables[1], 'nav_assessment', 'nav_assessment_immutable')):
+            triggers = {r['name']: r for r in query(PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL, [table])}
+            for suffix, operation in (('update', 'UPDATE'), ('delete', 'DELETE'), ('replace', 'INSERT')):
+                tr = triggers.get(f'{stem}_no_{suffix}_v1')
+                if (tr is None
+                        or tr.get('table_name') != table
+                        or str(tr.get('timing') or '').upper() != 'BEFORE'
+                        or str(tr.get('event') or '').upper() != operation
+                        or tr.get('raise_reason') != reason
+                        or (suffix == 'replace' and int(tr.get('has_ignore_guard') or 0) != 1)):
+                    raise RuntimeError('paired_nav_assessment_immutability_missing:' + stem + '_' + suffix)
+        return
+    if engine != 'd1':
+        raise ValueError(f'unsupported_assessment_schema_engine:{engine}')
     present = query("SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?)", list(tables))
     if {r['name'] for r in present} != set(tables):
         raise RuntimeError('paired_nav_migration_0042_missing')
@@ -276,6 +312,19 @@ class DailyAssessmentReservations:
 
 
 # Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+# Phase 2 wiring notes:
+# - Concurrency (SPEC 12/25): execute PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL /
+#   PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL (lock_timeout='5s') as the standalone first
+#   statement in the READ COMMITTED transaction before INSERT...SELECT...WHERE writes.
+# - F3: Call `validate_assessment_schema(pg_query, engine='pg')` on PG; D1 default path unchanged.
+PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtext('learning:paired_nav_nominations'))"
+)
+
+PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtext('learning:paired_nav_assessment_pair:' || $1::TEXT))"
+)
+
 PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL = (
     "SELECT tablename AS name "
     "FROM pg_catalog.pg_tables "
@@ -312,7 +361,15 @@ PAIRED_NAV_SEQ_SCHEMA_INDEX_COLUMNS_PG_SQL = (
 
 PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL = (
     "SELECT tg.tgname AS name, "
-    "pg_catalog.pg_get_triggerdef(tg.oid) || E'\\n' || pg_catalog.pg_get_functiondef(tg.tgfoid) AS sql "
+    "c.relname AS table_name, "
+    "CASE WHEN (tg.tgtype & 2) <> 0 THEN 'BEFORE' ELSE 'AFTER' END AS timing, "
+    "CASE "
+    "WHEN (tg.tgtype & 4) <> 0 THEN 'INSERT' "
+    "WHEN (tg.tgtype & 8) <> 0 THEN 'DELETE' "
+    "WHEN (tg.tgtype & 16) <> 0 THEN 'UPDATE' "
+    "ELSE 'OTHER' END AS event, "
+    "COALESCE((regexp_match(pg_catalog.pg_get_functiondef(tg.tgfoid), $$MESSAGE\\s*=\\s*'([^']+)'$$))[1], '') AS raise_reason, "
+    "CASE WHEN pg_catalog.pg_get_functiondef(tg.tgfoid) ~* '\\mRETURN\\s+NULL\\s*;' THEN 1 ELSE 0 END AS has_ignore_guard "
     'FROM pg_catalog.pg_trigger tg '
     'JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid '
     'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '

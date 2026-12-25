@@ -397,6 +397,67 @@ export async function readOpbNavControlExecution(db: D1Database, receipt: OpbNav
 }
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25): execute OPB_NAV_OWNER_LOCK_PG_SQL (with lock_timeout='5s') as the
+//   standalone first statement of the READ COMMITTED transaction before any guard/write; shared
+//   with opbNavRetirement.ts so publish & retire serialize on the same owner lock key.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"` instead of
+//   D1's `malformed JSON`; match guard aborts via `.includes('<reason>')`.
+export const OPB_NAV_OWNER_LOCK_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || $1::TEXT))
+`
+
+export const OPB_NAV_PUB_LOCK_CANDIDATE_PG_SQL = `
+  SELECT artifact_id
+    FROM learning.model_artifact_registry
+   WHERE artifact_id = $1::TEXT
+     FOR UPDATE
+`
+
+export const OPB_NAV_SERVING_EV_FENCE_PG_SQL = `
+  SELECT '['
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
+           || ',' || COALESCE(to_json(p.champion_version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(r.version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.artifact_json)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.payload_checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(x.source_artifact_checksum)::TEXT, 'null')
+           || ',' || COALESCE(to_json(s.owner_state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(s.champion_artifact_id)::TEXT, 'null') || ']',
+           ',' ORDER BY p.model_name ASC
+         )
+           FROM learning.model_champion_pointers p
+           LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
+           LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
+           LEFT JOIN learning.expected_return_owner_state_v2 s ON s.owner = p.model_name
+          WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
+       ), '') || ']'
+    || ','
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(model_name)::TEXT, 'null')
+           || ',' || COALESCE(to_json(artifact_id)::TEXT, 'null')
+           || ',' || COALESCE(to_json(model_fingerprint)::TEXT, 'null')
+           || ',' || COALESCE(to_json(model_version)::TEXT, 'null')
+           || ',' || COALESCE(to_json(state)::TEXT, 'null') || ']',
+           ','
+         )
+           FROM learning.expected_return_forward_guard_state
+          WHERE model_name = 'allocator_ev_fusion'
+       ), '') || ']'
+    || ']' AS token
+`
+
+export const OPB_NAV_PUB_GUARD_EV_CONTEXT_PG_SQL = `
+  SELECT CASE WHEN (${OPB_NAV_SERVING_EV_FENCE_PG_SQL}) = $1::TEXT
+    THEN 1 ELSE CAST(('opb_nav_ev_context_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
 export const OPB_NAV_PUB_FORMAL_BASELINE_PG_SQL = `
   SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
     FROM learning.active8_ensemble_pointer_v1

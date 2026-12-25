@@ -184,6 +184,12 @@ export const LATEST_METRIC_V1_ROWS_SQL = `
 `
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Node `pg` driver returns COUNT(*)::bigint as string; callers already coerce via `Number(row?.outcome_rows ?? 0)`.
+// - `created_at_norm` uses `round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0`
+//   before `date_trunc('second', ...)` to compensate for IEEE-754 float64 `-1µs` Julian-day roundtrip drift
+//   in `sv_compat.sqlite_datetime` (tracked separately in Card #962). Note: sub-ms `.9995s` values round up
+//   rather than truncate; stored `created_at` values are second-precision `YYYY-MM-DD HH:MM:SS` or ms-ISO-8601.
 export const OUTCOME_HORIZON_COUNT_PG_SQL = `
   SELECT COUNT(*) AS outcome_rows
     FROM learning.canonical_selection_outcomes_v1

@@ -1,7 +1,14 @@
 /** Original OPB owner lifecycle: retire incompatible control, never grant it.
  * Reuses registry/pointer/history and the existing guarded KV projection.
  */
-import { readOpbNavCommitReceipt, readOpbComparisonSource, verifyOpbPriorSource, type OpbNavIdentity } from './opbNavPublication'
+import {
+  readOpbNavCommitReceipt,
+  readOpbComparisonSource,
+  verifyOpbPriorSource,
+  OPB_NAV_OWNER_LOCK_PG_SQL,
+  OPB_NAV_SERVING_EV_FENCE_PG_SQL,
+  type OpbNavIdentity,
+} from './opbNavPublication'
 import { verifyNavFormalBaseline, type NavCurrentConfigReader } from './pairedNavPromotionContext'
 import { invalidateConfigCache, setTradingConfig, validateTradingConfig } from './tradingConfig'
 import { preserveStrategyGovernanceFromRaw } from './strategyGovernanceConfig'
@@ -264,75 +271,44 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
 }
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25): execute OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL (shared advisory lock
+//   key with opbNavPublication.ts, lock_timeout='5s') as the standalone first statement in the
+//   READ COMMITTED transaction before any guard/write.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
+//   `.includes('<reason>')`.
+export const OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL = OPB_NAV_OWNER_LOCK_PG_SQL
+
+// F4: Real Cloudflare D1 / Miniflare emits nested JSON arrays `[[[...]],[[...]]]` for
+// `SELECT json_array((SELECT json_group_array(json_array(...))), ...)` (no double-encoded string).
 export const OPB_NAV_RETIREMENT_LIVE_EV_STATE_PG_SQL = `
   SELECT '['
-    || to_json(
-         '[' || COALESCE((
-           SELECT string_agg(
-             '[' || COALESCE(to_json(owner)::TEXT, 'null')
-             || ',' || COALESCE(to_json(owner_state)::TEXT, 'null')
-             || ',' || COALESCE(to_json(champion_artifact_id)::TEXT, 'null') || ']',
-             ',' ORDER BY owner ASC
-           )
-             FROM learning.expected_return_owner_state_v2
-            WHERE owner IN ('l4_alpha_ev', 'allocator_ev_fusion')
-         ), '') || ']'
-       )::TEXT
+    || '[' || COALESCE((
+         SELECT string_agg(
+           '[' || COALESCE(to_json(owner)::TEXT, 'null')
+           || ',' || COALESCE(to_json(owner_state)::TEXT, 'null')
+           || ',' || COALESCE(to_json(champion_artifact_id)::TEXT, 'null') || ']',
+           ',' ORDER BY owner ASC
+         )
+           FROM learning.expected_return_owner_state_v2
+          WHERE owner IN ('l4_alpha_ev', 'allocator_ev_fusion')
+       ), '') || ']'
     || ','
-    || to_json(
-         '[' || COALESCE((
-           SELECT string_agg(
-             '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
-             || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
-             || ',' || COALESCE(to_json(x.serving_mode)::TEXT, 'null') || ']',
-             ',' ORDER BY p.model_name ASC
-           )
-             FROM learning.model_champion_pointers p
-             LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
-            WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
-         ), '') || ']'
-       )::TEXT
-    || ']' AS token
-`
-
-export const OPB_NAV_RETIREMENT_SERVING_EV_FENCE_PG_SQL = `
-  SELECT '['
     || '[' || COALESCE((
          SELECT string_agg(
            '[' || COALESCE(to_json(p.model_name)::TEXT, 'null')
-           || ',' || COALESCE(to_json(p.champion_version)::TEXT, 'null')
            || ',' || COALESCE(to_json(p.champion_artifact_id)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.state)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(r.version)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.artifact_json)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.payload_checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(x.source_artifact_checksum)::TEXT, 'null')
-           || ',' || COALESCE(to_json(s.owner_state)::TEXT, 'null')
-           || ',' || COALESCE(to_json(s.champion_artifact_id)::TEXT, 'null') || ']',
+           || ',' || COALESCE(to_json(x.serving_mode)::TEXT, 'null') || ']',
            ',' ORDER BY p.model_name ASC
          )
            FROM learning.model_champion_pointers p
-           LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = p.champion_artifact_id
            LEFT JOIN learning.expected_return_artifact_payloads x ON x.artifact_id = p.champion_artifact_id
-           LEFT JOIN learning.expected_return_owner_state_v2 s ON s.owner = p.model_name
           WHERE p.model_name IN ('l4_alpha_ev', 'allocator_ev_fusion')
-       ), '') || ']'
-    || ','
-    || '[' || COALESCE((
-         SELECT string_agg(
-           '[' || COALESCE(to_json(model_name)::TEXT, 'null')
-           || ',' || COALESCE(to_json(artifact_id)::TEXT, 'null')
-           || ',' || COALESCE(to_json(model_fingerprint)::TEXT, 'null')
-           || ',' || COALESCE(to_json(model_version)::TEXT, 'null')
-           || ',' || COALESCE(to_json(state)::TEXT, 'null') || ']',
-           ','
-         )
-           FROM learning.expected_return_forward_guard_state
-          WHERE model_name = 'allocator_ev_fusion'
        ), '') || ']'
     || ']' AS token
 `
+
+export const OPB_NAV_RETIREMENT_SERVING_EV_FENCE_PG_SQL = OPB_NAV_SERVING_EV_FENCE_PG_SQL
 
 export const OPB_NAV_RETIREMENT_FALLBACK_HISTORY_PG_SQL = `
   SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,

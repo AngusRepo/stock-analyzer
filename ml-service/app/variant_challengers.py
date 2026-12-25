@@ -21,6 +21,7 @@ import numpy as np
 ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 FOLD_FUNCTION = "train_wf_tree_variant_challenger"
 RELEASE_FUNCTION = "train_tree_variant_challenger_release"
+MODERNNCA_FUNCTION = "train_modernnca_universal"
 MASTER_FUNCTION = "train_master_universal"
 
 # variant -> canonical transform spec (single key or '+'-joined D1 transform chain).
@@ -31,6 +32,11 @@ VARIANT_TRANSFORMS: dict[str, str] = {
     "chipfund": "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss",
     "h20": "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
     "resid3": "label_resid3",
+    "notech_mkt16o": "market_block:mkt16o+feature_pool:notech38+daily_rank_gauss",
+    "chipfund_mkt16o": "market_block:mkt16o+feature_pool:chipfund21+daily_rank_gauss",
+    "h20_mkt16o": "label_horizon:20+market_block:mkt16o+feature_pool:all131+daily_rank_gauss",
+    "mkt16o": "market_block:mkt16o",
+    "resid3_mkt16o": "label_resid3+market_block:mkt16o",
 }
 
 # Families a variant can be based on (SPEC §3.4: expanded to all pooled/config families).
@@ -85,18 +91,33 @@ def _lifecycle_slots() -> dict[str, dict]:
             continue
         family, variant, _transform = variant_base(alias)
         if family == "MASTER":
+            gate_arm = variant_requires_market_block(alias) or "mkt16"
+            target_mode = "resid3" if "resid3" in variant else "5d"
             slots[slot] = {
                 "modal_function": MASTER_FUNCTION,
                 "payload_config": {
                     "challenger_model": family,
                     "oof_model_alias": alias,
                     "data_variant": variant,
-                    "target_mode": "resid3" if variant == "resid3" else "5d",
-                    "gate_mode": "mkt16",
+                    "target_mode": target_mode,
+                    "gate_mode": gate_arm,
                 },
             }
-        else:
+        elif family == "ModernNCA":
             payload_cfg: dict[str, Any] = {
+                "challenger_model": family,
+                "oof_model_alias": alias,
+                "data_variant": variant,
+            }
+            arm = variant_requires_market_block(alias)
+            if arm:
+                payload_cfg["variant_market_arm"] = arm
+            slots[slot] = {
+                "modal_function": MODERNNCA_FUNCTION,
+                "payload_config": payload_cfg,
+            }
+        else:
+            payload_cfg = {
                 "challenger_model": family,
                 "oof_model_alias": alias,
                 "data_variant": variant,
@@ -200,15 +221,31 @@ def release_request(tree_payload: dict, alias: str, model_payload: dict) -> dict
     """UniversalTrainRequest / trainer fields of a variant full-fit."""
     family, variant, transform = variant_base(alias)
     if family == "MASTER":
+        gate_arm = variant_requires_market_block(alias) or "mkt16"
+        target_mode = "resid3" if "resid3" in variant else "5d"
         request = {**tree_payload, **model_payload}
         request.update(
             oof_model_alias=alias,
             challenger_model=family,
             data_variant=variant,
             data_transform=transform,
-            target_mode="resid3" if variant == "resid3" else "5d",
-            gate_mode="mkt16",
+            target_mode=target_mode,
+            gate_mode=gate_arm,
         )
+        for key in ("train_start", "train_end", "test_start", "test_end", "window_id"):
+            request.pop(key, None)
+        return request
+    if family == "ModernNCA":
+        arm = variant_requires_market_block(alias)
+        request = {**tree_payload, **model_payload}
+        request.update(
+            oof_model_alias=alias,
+            challenger_model=family,
+            data_variant=variant,
+            data_transform=transform,
+        )
+        if arm:
+            request["variant_market_arm"] = arm
         for key in ("train_start", "train_end", "test_start", "test_end", "window_id"):
             request.pop(key, None)
         return request
@@ -227,7 +264,12 @@ def release_children(aliases, *, tree_payload: dict, model_payload) -> dict:
     out: dict[str, dict] = {}
     for alias in aliases:
         family, _variant, _transform = variant_base(alias)
-        fn = MASTER_FUNCTION if family == "MASTER" else RELEASE_FUNCTION
+        if family == "MASTER":
+            fn = MASTER_FUNCTION
+        elif family == "ModernNCA":
+            fn = MODERNNCA_FUNCTION
+        else:
+            fn = RELEASE_FUNCTION
         out[alias] = {"function": fn, "payload": release_request(tree_payload, alias, model_payload(alias))}
     return out
 
@@ -371,8 +413,14 @@ def expected_feature_names(alias: str) -> list[str]:
     family, _variant, transform = variant_base(alias)
     if family == "MASTER":
         raise ValueError(f"variant_challenger_non_tabular_family:{alias}")
+    if family == "ModernNCA":
+        from .modernnca_training import _resolve_incumbent_transforms
+        arm = variant_requires_market_block(alias)
+        _, _, _, steps = _resolve_incumbent_transforms(variant_market_arm=arm)
+    else:
+        steps = transform_steps(transform)
     names = list(FEATURES131)
-    for step in transform_steps(transform):
+    for step in steps:
         if step == "exclude_etf" or step == "daily_rank_gauss" or step.startswith("label_horizon:") or step == "label_resid3":
             continue
         if step.startswith("market_block:"):

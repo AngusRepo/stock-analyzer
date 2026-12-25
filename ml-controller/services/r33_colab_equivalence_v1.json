@@ -1,1 +1,20 @@
-{}
+{
+  "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628": {
+    "ALSTM": "E",
+    "ExtraTrees": "N",
+    "ExtraTrees_MKT0": "N",
+    "ExtraTrees_MKT16": "N",
+    "ExtraTrees_MKT18": "N",
+    "ExtraTrees_MKT9": "N",
+    "GNN": "D",
+    "LightGBM": "E",
+    "LightGBM_MKT0": "E",
+    "LightGBM_NOETF": "E",
+    "PatchTST": "E",
+    "TabM": "E",
+    "TabM_MKT9": "E",
+    "TimeXer": "E",
+    "evidence": "audits/r33-colab-shadow-a-20261219/REPORT.md",
+    "iTransformer": "E"
+  }
+}

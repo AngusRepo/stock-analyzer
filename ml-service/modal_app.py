@@ -932,9 +932,9 @@ def retrain_orchestrator(payload: dict) -> dict:
         from services.active8_release_training_contract import (
             RELEASE_ARTIFACT_LIFECYCLE_TARGETS,
             RELEASE_TRAIN_GROUPS,
+            release_model_payload_from_contract,
             validate_release_training_contract,
         )
-        from services.active8_release_model_profiles import release_model_payload
 
         verified_release_contract = validate_release_training_contract(release_training_contract)
         if str(verified_release_contract.get("run_date") or "") != str(run_date or ""):
@@ -949,10 +949,11 @@ def retrain_orchestrator(payload: dict) -> dict:
             "models": verified_release_contract["models"],
             "configuration_selection": verified_release_contract["configuration_selection"],
             "validation": verified_release_contract["validation"],
+            **({"deployment_epochs": verified_release_contract["deployment_epochs"]}
+               if "deployment_epochs" in verified_release_contract else {}),
         }
     def _release_model_payload(model_name):
-        return release_model_payload(model_name,
-            schema_version=verified_release_contract["model_profile_schema_version"])
+        return release_model_payload_from_contract(verified_release_contract, model_name)
 
     artifact_lifecycle_contracts = payload.get("artifact_lifecycle_contracts") or {}
     if artifact_lifecycle_targets:
@@ -1269,11 +1270,16 @@ def retrain_orchestrator(payload: dict) -> dict:
                     model_payload=_release_model_payload)
             except Exception as exc:  # noqa: BLE001 - each variant then has no receipt; completion fails closed.
                 variant_children = {alias: {"error": f"{type(exc).__name__}:{str(exc)[:300]}"} for alias in release_variants}
+            variant_functions = {
+                variant_release.RELEASE_FUNCTION: train_tree_variant_challenger_release,
+                variant_release.MODERNNCA_FUNCTION: train_modernnca_universal,
+                variant_release.MASTER_FUNCTION: train_master_universal,
+            }
             for alias, child in variant_children.items():
                 if child.get("error"):
                     market_challenger_results[alias] = {"model": alias, "error": child["error"]}
                     continue
-                fn_obj = train_master_universal if child.get("function") == "train_master_universal" else train_tree_variant_challenger_release
+                fn_obj = variant_functions[child["function"]]
                 market_challenger_handles[alias] = (
                     journal.spawn("challenger/" + alias, fn_obj.spawn, child["payload"])
                     if journal is not None else fn_obj.spawn(child["payload"]))
@@ -2255,7 +2261,7 @@ def _pipeline_runtime_expected_symbols(
     sequence_rows: list[dict],
 ) -> list[str]:
     """Resolve the canonical symbol owner for each runtime alpha family."""
-    if model_name in ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3"):
+    if model_name in ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"):
         return list(expected_symbols)
     return [
         str(row.get("symbol") or row.get("stock_id") or "").strip()
@@ -2538,19 +2544,19 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
             raise ValueError("pipeline_modal_alstm_pool_identity_mismatch")
         return alstm_batch_predict(payloads, signal_date=str(payload["run_date"]), entry=entry)
 
-    def _modernnca() -> dict:
-        if not _is_active("ModernNCA"):
-            return _skip("ModernNCA retired by model_pool")
+    def _modernnca(alias: str = "ModernNCA") -> dict:
+        if not _is_active(alias):
+            return _skip(f"{alias} retired by model_pool")
         from app.modernnca_training import modernnca_batch_predict
-        entry = (frozen_pool.get("models") or {}).get("ModernNCA") or {}
-        identity = _artifact_identity("ModernNCA")
+        entry = (frozen_pool.get("models") or {}).get(alias) or {}
+        identity = _artifact_identity(alias)
         if str(entry.get("version") or "") != str(identity.get("version") or ""):
-            raise ValueError("pipeline_modal_modernnca_pool_identity_mismatch")
+            raise ValueError(f"pipeline_modal_{alias.lower()}_pool_identity_mismatch")
         return _with_r33_prep(
             lambda: modernnca_batch_predict(
                 payloads,
                 signal_date=str(payload["run_date"]),
-                entry=entry,
+                entry={**entry, "model_name": alias},
             )
         )
 
@@ -2596,9 +2602,12 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "patchtst_universal_predict": (_patchtst, _is_active("PatchTST")),
         "itransformer_universal_predict": (_itransformer, _is_active("iTransformer")),
         "alstm_universal_predict": (_alstm, _is_active("ALSTM")),
-        "modernnca_universal_predict": (_modernnca, _is_active("ModernNCA")),
+        "modernnca_universal_predict": (lambda: _modernnca("ModernNCA"), _is_active("ModernNCA")),
+        "modernnca_mkt16o_universal_predict": (lambda: _modernnca("ModernNCA_MKT16O"), _is_active("ModernNCA_MKT16O")),
         "master_universal_predict": (lambda: _master("MASTER"), _is_active("MASTER")),
         "master_resid3_universal_predict": (lambda: _master("MASTER_RESID3"), _is_active("MASTER_RESID3")),
+        "master_mkt16o_universal_predict": (lambda: _master("MASTER_MKT16O"), _is_active("MASTER_MKT16O")),
+        "master_resid3_mkt16o_universal_predict": (lambda: _master("MASTER_RESID3_MKT16O"), _is_active("MASTER_RESID3_MKT16O")),
         "active8_sequence_shadow_predict": (_active8_sequence_shadows, False),
     }
     outputs: dict[str, object] = {}
@@ -2681,8 +2690,11 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "iTransformer": "itransformer_universal_predict",
         "ALSTM": "alstm_universal_predict",
         "ModernNCA": "modernnca_universal_predict",
+        "ModernNCA_MKT16O": "modernnca_mkt16o_universal_predict",
         "MASTER": "master_universal_predict",
         "MASTER_RESID3": "master_resid3_universal_predict",
+        "MASTER_MKT16O": "master_mkt16o_universal_predict",
+        "MASTER_RESID3_MKT16O": "master_resid3_mkt16o_universal_predict",
     }
     for model_name, output_key in runtime_output_keys.items():
         if not _is_active(model_name):
@@ -2740,8 +2752,11 @@ def _compute_pipeline_prediction_bundle(payload: dict) -> dict:
         "itransformer_raw": outputs.get("itransformer_universal_predict") or {"results": []},
         "alstm_raw": outputs.get("alstm_universal_predict") or {"results": []},
         "modernnca_raw": outputs.get("modernnca_universal_predict") or {"results": []},
+        "modernnca_mkt16o_raw": outputs.get("modernnca_mkt16o_universal_predict") or {"results": []},
         "master_raw": outputs.get("master_universal_predict") or {"results": []},
         "master_resid3_raw": outputs.get("master_resid3_universal_predict") or {"results": []},
+        "master_mkt16o_raw": outputs.get("master_mkt16o_universal_predict") or {"results": []},
+        "master_resid3_mkt16o_raw": outputs.get("master_resid3_mkt16o_universal_predict") or {"results": []},
         "active8_sequence_shadow_raw": outputs.get("active8_sequence_shadow_predict")
         or {
             "schema_version": "active8-sequence-shadow-bundle-v1",
@@ -4516,6 +4531,8 @@ def walk_forward_orchestrator(payload: dict) -> dict:
                 "test_samples": tracking.get("oos_samples"),
                 "oof_artifact": oof_artifact.get("path"),
                 "artifact_checksum": oof_artifact.get("payload_checksum"),
+                **({"metadata_path": str(partial["metadata_path"])}
+                   if str(partial.get("metadata_path") or "").strip() else {}),
                 **coverage,
             }
         from app.oof_forward_source_contract import assess_fold_forward_sources

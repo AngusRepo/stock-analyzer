@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
@@ -115,9 +116,36 @@ def _default_incumbent_transforms() -> tuple[str, str, bool, tuple[str, ...]]:
     return pool_name, market_arm, use_rg, steps
 
 
-def _save_artifact(*, bucket, bundle: dict[str, Any], version: str, metadata: dict[str, Any]) -> dict[str, Any]:
-    artifact_path = f"universal/{ARTIFACT_FOLDER}/{version}.pt"
-    metadata_path = f"universal/{ARTIFACT_FOLDER}/metadata_{version}.json"
+def _resolve_incumbent_transforms(
+    *,
+    variant_market_arm: str | None = None,
+) -> tuple[str, str, bool, tuple[str, ...]]:
+    """Resolve ModernNCA incumbent transforms from `family_feature_pools_v1.json` (unchanged),
+    optionally substituting the market block step with `variant_market_arm` (e.g. 'mkt16o')."""
+    pool_name, market_arm, use_rg, steps = _default_incumbent_transforms()
+    if variant_market_arm is not None:
+        override = str(variant_market_arm).strip()
+        if not override:
+            raise ValueError("modernnca_variant_market_arm_empty")
+        market_arm = override
+        new_steps: list[str] = []
+        replaced = False
+        for step in steps:
+            if step.startswith("market_block:"):
+                if override != "none":
+                    new_steps.append(f"market_block:{override}")
+                replaced = True
+            else:
+                new_steps.append(step)
+        if not replaced and override != "none":
+            new_steps.insert(0, f"market_block:{override}")
+        steps = tuple(new_steps)
+    return pool_name, market_arm, use_rg, steps
+
+
+def _save_artifact(*, bucket, folder: str = ARTIFACT_FOLDER, bundle: dict[str, Any], version: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    artifact_path = f"universal/{folder}/{version}.pt"
+    metadata_path = f"universal/{folder}/metadata_{version}.json"
     raw, checksum = fam.serialize_artifact(bundle, metadata=metadata)
     bucket.blob(artifact_path).upload_from_string(raw, content_type="application/octet-stream")
     full_meta = {**metadata, "checksum": checksum, "artifact_path": artifact_path, "metadata_path": metadata_path}
@@ -156,6 +184,22 @@ def train_modernnca_universal(
 
     payload = dict(payload or {})
     t0 = time.time()
+    alias = str(payload.get("oof_model_alias") or MODEL_NAME)
+    is_variant = alias != MODEL_NAME
+    variant_name = None
+    variant_transform_key = None
+    expected_variant_arm = None
+    if is_variant:
+        from .variant_challengers import ARTIFACT_SCHEMA as VAR_SCHEMA, variant_base, variant_requires_market_block
+        _base_family, variant_name, variant_transform_key = variant_base(alias)
+        if _base_family != MODEL_NAME:
+            raise ValueError(f"modernnca_alias_family_mismatch:{alias}")
+        expected_variant_arm = variant_requires_market_block(alias)
+        req_arm = payload.get("variant_market_arm")
+        if req_arm is not None and str(req_arm).strip() != expected_variant_arm:
+            raise ValueError(
+                f"modernnca_alias_config_mismatch:{alias}:arm={req_arm}:expected={expected_variant_arm}"
+            )
     full_fit = requested(payload)
     generation_mode = str(payload.get("generation_mode") or "native").strip().lower()
     explicit = all(payload.get(k) for k in ("train_start", "train_end", "test_start", "test_end"))
@@ -173,8 +217,10 @@ def train_modernnca_universal(
         def read_bytes(path: str) -> bytes:
             return bucket.blob(path).download_as_bytes()
 
+    folder = alias.lower() if is_variant else ARTIFACT_FOLDER
     gcs_prefix = str(payload.get("gcs_prefix") or (payload.get("data_slice") or {}).get("gcs_prefix") or "universal").strip().rstrip("/")
-    version = str(payload.get("output_model_version") or payload.get("version") or _version())
+    base_ver = str(payload.get("output_model_version") or payload.get("version") or _version())
+    version = f"{base_ver}-{alias.lower()}" if (is_variant and not full_fit and not base_ver.endswith(alias.lower())) else base_ver
     window_id = int(payload.get("window_id") or 0)
     cfg = {
         **fam.DEFAULT_CONFIG,
@@ -184,7 +230,8 @@ def train_modernnca_universal(
     device = _device(payload, research_device)
 
     rows, raw_feature_names, manifest, manifest_checksum = load_prep_matrix(read_bytes, gcs_prefix, payload.get("batch_count"))
-    pool_name, market_arm, use_rg, steps = _default_incumbent_transforms()
+    variant_market_arm = str(payload["variant_market_arm"]).strip() if payload.get("variant_market_arm") is not None else expected_variant_arm
+    pool_name, market_arm, use_rg, steps = _resolve_incumbent_transforms(variant_market_arm=variant_market_arm)
     if payload.get("pool_name"):
         pool_name = str(payload["pool_name"])
     if payload.get("market_arm") is not None:
@@ -212,6 +259,13 @@ def train_modernnca_universal(
 
     deployment_fit = None
     if full_fit:
+        is_release = (
+            payload.get("release_training_contract") is not None
+            or str(payload.get("candidate_type") or "").strip() == "oof_full_fit_release"
+            or payload.get("fold_early_stop_epochs") is not None
+        )
+        if is_release and "full_fit_epochs" in payload:
+            raise ValueError("modernnca_release_full_fit_epochs_forbidden")
         scope = row_mask(payload, dates, label_known_dates)
         fit_rows = np.flatnonzero(usable & scope)
         deployment_fit = validate_full_history(
@@ -268,7 +322,7 @@ def train_modernnca_universal(
         y_test = np.clip(rank[test_rows].astype(np.float32), 0.0, 1.0)
         fold_metrics = _date_fold_metrics(dates[test_rows], pred, y_test)
         model_cpcv = build_model_cpcv_evidence(
-            model=MODEL_NAME,
+            model=alias,
             fold_metrics=fold_metrics,
             policy=payload.get("model_cpcv_policy") or None,
             family="tabular_neural",
@@ -292,9 +346,27 @@ def train_modernnca_universal(
         stage_timings["predict_s"] = round(time.time() - t1, 3)
         sample_count = int(len(tr_rows))
 
+    variant_block = None
+    if is_variant:
+        variant_block = {
+            "schema_version": VAR_SCHEMA,
+            "alias": alias,
+            "base_model": MODEL_NAME,
+            "variant": variant_name,
+            "data_transform": variant_transform_key,
+            "receipt": {
+                "transform": variant_transform_key,
+                "steps": list(steps),
+                "variant_market_arm": market_arm,
+                "rows_in": int(len(rows["dates"])),
+                "rows_out": int(usable.sum()),
+                "feature_count": len(feature_names),
+                "feature_names": feature_names,
+            },
+        }
     training_params = {**cfg, "window_id": window_id, "device": str(device), "reproducibility": reproducibility}
     attestation = build_model_training_config_attestation(
-        MODEL_NAME,
+        alias,
         payload,
         {
             **training_params,
@@ -302,6 +374,7 @@ def train_modernnca_universal(
             "transform_config": tcfg,
             "validation_split": split_meta,
             "target_semantic_version": SEQUENCE_RETURN_SEMANTIC_VERSION,
+            **({"data_transform": variant_transform_key, "variant_market_arm": market_arm} if is_variant else {}),
         },
     )
     prep_lineage = (
@@ -316,11 +389,16 @@ def train_modernnca_universal(
         if bucket is not None
         else {"gcs_prefix": gcs_prefix, "local": True}
     )
+    source_sha = str(os.environ.get("STOCKVISION_SOURCE_SHA") or "").strip().lower()
+    valid_source_sha = len(source_sha) == 40 and all(c in "0123456789abcdef" for c in source_sha)
+    if save and not valid_source_sha:
+        raise RuntimeError("stockvision_source_sha_missing_or_invalid")
     metadata = attach_prep_lineage_aliases({
         "schema_version": "modernnca_formal_artifact_v1",
         "artifact_schema": fam.ARTIFACT_SCHEMA,
         "version": version,
-        "model_name": MODEL_NAME,
+        "model_name": alias,
+        **({"producer_source_sha": source_sha} if valid_source_sha else {}),
         "model_type": "learned_tabular_modernnca",
         "family": "tabular_neural",
         "input_contract_version": fam.INPUT_CONTRACT_VERSION,
@@ -357,14 +435,16 @@ def train_modernnca_universal(
             MODEL_NAME,
             feature_names,
             selection_evidence={"selection_method": "family_feature_pool_contract", "pool_name": pool_name},
+            variant_alias=alias if is_variant else None,
         ),
+        **({"variant_challenger": variant_block} if variant_block else {}),
         **({"model_training_config_attestation": attestation} if attestation else {}),
         "training_params": training_params,
     }, prep_lineage)
 
     result: dict[str, Any] = {
         "status": "ok",
-        "model": MODEL_NAME,
+        "model": alias,
         "version": version,
         "metrics": metrics,
         "model_cpcv": model_cpcv,
@@ -387,7 +467,7 @@ def train_modernnca_universal(
             },
         }
     t1 = time.time()
-    saved = _save_artifact(bucket=bucket, bundle=bundle, version=version, metadata=metadata)
+    saved = _save_artifact(bucket=bucket, folder=folder, bundle=bundle, version=version, metadata=metadata)
     oof_artifact = None
     if not full_fit:
         from .oof_lineage import save_oof_prediction_artifact
@@ -397,7 +477,7 @@ def train_modernnca_universal(
             gcs_prefix=gcs_prefix,
             cohort_id=str(payload.get("cohort_id") or ""),
             fold_id=str(payload.get("fold_id") or payload.get("window_id") or ""),
-            model_name=MODEL_NAME,
+            model_name=alias,
             artifact_version=version,
             raw_scores=pred,
             targets=target_returns[test_rows],
@@ -414,8 +494,9 @@ def train_modernnca_universal(
         "metadata_path": saved["metadata_path"],
         "checksum": saved["checksum"],
         "metadata": saved["metadata"],
+        **({"variant_challenger": variant_block["receipt"]} if variant_block else {}),
         "ic_tracking": {
-            MODEL_NAME: {
+            alias: {
                 "oos_ic": metrics.get("oos_ic"),
                 "oos_samples": int(len(test_rows)),
                 "passed": float(metrics.get("oos_ic") or 0.0) > 0.0,
@@ -491,6 +572,11 @@ def modernnca_batch_predict(
         bucket = _get_bucket()
     bundle = load_serving_artifact(bucket, entry)
     tcfg = bundle["transform_config"]
+    expected_alias = str(entry.get("model_name") or "").strip() if isinstance(entry, dict) else ""
+    if expected_alias == "ModernNCA_MKT16O" and str(tcfg.get("market_arm") or "") != "mkt16o":
+        raise ValueError(
+            f"modernnca_alias_config_mismatch:{expected_alias}:arm={tcfg.get('market_arm')}:expected=mkt16o"
+        )
     sig_day = str(signal_date)[:10]
     payload_symbols = [str(p.get("symbol") or p.get("stock_id") or "").strip() for p in payloads]
 

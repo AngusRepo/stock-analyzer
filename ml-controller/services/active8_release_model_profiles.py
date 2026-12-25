@@ -413,6 +413,11 @@ VARIANT_DATA_TRANSFORMS = {
     "chipfund": "market_block:mkt16+feature_pool:chipfund21+daily_rank_gauss",
     "h20": "label_horizon:20+market_block:mkt16+feature_pool:all131+daily_rank_gauss",
     "resid3": "label_resid3",
+    "notech_mkt16o": "market_block:mkt16o+feature_pool:notech38+daily_rank_gauss",
+    "chipfund_mkt16o": "market_block:mkt16o+feature_pool:chipfund21+daily_rank_gauss",
+    "h20_mkt16o": "label_horizon:20+market_block:mkt16o+feature_pool:all131+daily_rank_gauss",
+    "mkt16o": "market_block:mkt16o",
+    "resid3_mkt16o": "label_resid3+market_block:mkt16o",
 }
 # Feature counts for tabular data-variant challengers (a test pins this equal to
 # ml-service variant_challengers.expected_feature_names).
@@ -421,6 +426,9 @@ VARIANT_FEATURE_COUNTS = {
     "notech": 54,
     "chipfund": 37,
     "h20": 145,
+    "notech_mkt16o": 54,
+    "chipfund_mkt16o": 37,
+    "h20_mkt16o": 145,
 }
 VARIANT_ARTIFACT_SCHEMA = "variant-challenger-artifact-v1"
 
@@ -438,6 +446,10 @@ def _variant_metadata_blocker(model_name: str, metadata: dict[str, Any]) -> str 
     receipt = block.get("receipt") if isinstance(block.get("receipt"), dict) else {}
     if receipt.get("transform") != VARIANT_DATA_TRANSFORMS[variant] or not isinstance(receipt.get("rows_out"), int):
         return "receipt"
+    if family == "ModernNCA":
+        nca_err = modernnca_metadata_blocker(metadata, expected_model_name=model_name)
+        if nca_err:
+            return f"modernnca_{nca_err}"
     if family == "MASTER":
         master_err = master_metadata_blocker(metadata, expected_model_name=model_name)
         if master_err:
@@ -505,15 +517,17 @@ MASTER_ARTIFACT_SCHEMA = "torch_master_v1"
 MASTER_INPUT_CONTRACT = "master-panel28-t20-v1"
 
 
-def modernnca_metadata_blocker(metadata: dict[str, Any]) -> str | None:
-    """Structural check of a ModernNCA artifact's metadata (ml-service modernnca_training / D2)."""
+def modernnca_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: str = "ModernNCA") -> str | None:
+    """Structural check of a ModernNCA / ModernNCA_MKT16O artifact's metadata (ml-service modernnca_training / D2)."""
     metadata = metadata if isinstance(metadata, dict) else {}
-    if metadata.get("artifact_schema") != MODERNNCA_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != "ModernNCA":
+    if metadata.get("artifact_schema") != MODERNNCA_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != expected_model_name:
         return "artifact_schema"
     if metadata.get("input_contract_version") != MODERNNCA_INPUT_CONTRACT:
         return "input_contract"
     tcfg = metadata.get("transform_config") if isinstance(metadata.get("transform_config"), dict) else {}
     if not isinstance(tcfg.get("use_rg"), bool) or len(str(tcfg.get("pool_contract_sha256") or "")) != 64:
+        return "transform_config"
+    if expected_model_name == "ModernNCA_MKT16O" and str(tcfg.get("market_arm") or "") != "mkt16o":
         return "transform_config"
     if len(str(metadata.get("bank_sha256") or "")) != 64 or int(metadata.get("n_seeds") or 0) < 1:
         return "bank_binding"
@@ -521,7 +535,7 @@ def modernnca_metadata_blocker(metadata: dict[str, Any]) -> str | None:
 
 
 def master_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: str = "MASTER") -> str | None:
-    """Structural check of a MASTER / MASTER_RESID3 artifact's metadata (ml-service master_training / D3)."""
+    """Structural check of a MASTER / MASTER_RESID3 (P & O) artifact's metadata (ml-service master_training / D3)."""
     metadata = metadata if isinstance(metadata, dict) else {}
     if metadata.get("artifact_schema") != MASTER_ARTIFACT_SCHEMA or str(metadata.get("model_name") or "") != expected_model_name:
         return "artifact_schema"
@@ -530,11 +544,16 @@ def master_metadata_blocker(metadata: dict[str, Any], *, expected_model_name: st
     channels = metadata.get("channels")
     if not isinstance(channels, list) or len(channels) != 28 or int(metadata.get("seq_len") or 0) != 20:
         return "channel_contract"
-    expected_pair = {"MASTER": ("mkt16", "5d"), "MASTER_RESID3": ("mkt16", "resid3")}.get(expected_model_name)
+    expected_pair = {
+        "MASTER": ("mkt16", "5d"),
+        "MASTER_RESID3": ("mkt16", "resid3"),
+        "MASTER_MKT16O": ("mkt16o", "5d"),
+        "MASTER_RESID3_MKT16O": ("mkt16o", "resid3"),
+    }.get(expected_model_name)
     if expected_pair is not None:
         if (metadata.get("gate_mode"), metadata.get("target")) != expected_pair:
             return "config_contract"
-    elif metadata.get("gate_mode") not in ("mkt16", "none") or metadata.get("target") not in ("5d", "resid3"):
+    elif metadata.get("gate_mode") not in ("mkt16", "mkt16o", "none") or metadata.get("target") not in ("5d", "resid3"):
         return "config_contract"
     if int(metadata.get("n_seeds") or 0) < 1:
         return "seeds"
@@ -565,9 +584,19 @@ def challenger_profiles(*, execution_profile: str | None = None,
             profile["required_effective_config"].update(data_transform=transform)
             if family in {"LightGBM", "ExtraTrees"}:
                 profile["required_effective_config"]["feature_count"] = VARIANT_FEATURE_COUNTS[arm]
-            if family == "MASTER" and arm == "resid3":
-                profile["payload_config"].update(target_mode="resid3", gate_mode="mkt16")
-                profile["required_effective_config"].update(target="resid3", gate_mode="mkt16")
+            if family == "ModernNCA" and arm == "mkt16o":
+                profile["payload_config"].update(variant_market_arm="mkt16o")
+                profile["required_effective_config"].update(variant_market_arm="mkt16o")
+            if family == "MASTER":
+                _master_cfg = {
+                    "resid3": ("mkt16", "resid3"),
+                    "mkt16o": ("mkt16o", "5d"),
+                    "resid3_mkt16o": ("mkt16o", "resid3"),
+                }.get(arm)
+                if _master_cfg is not None:
+                    gm, tm = _master_cfg
+                    profile["payload_config"].update(target_mode=tm, gate_mode=gm)
+                    profile["required_effective_config"].update(target=tm, gate_mode=gm)
             out[alias] = profile
             continue
         profile["runtime"].update(challenger_base=family, market_conditioner_arm=arm)

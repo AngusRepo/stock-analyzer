@@ -54,13 +54,37 @@ def _run_guard(bucket: Bucket, *, oof_producer=None, full_fit_producer=None, equ
     ))
 
 
-def test_default_equivalence_table_file_is_empty_object_and_fails_closed(monkeypatch):
+SHADOW_A_LOCK_SHA256 = "a9057a1ab7976e93ae8e2b92e39b5ad3b7959c40d2f18074806d1e766c4d1628"
+SHADOW_A_EXPECTED_GRADES = {
+    "ALSTM": "E",
+    "ExtraTrees": "N",
+    "ExtraTrees_MKT0": "N",
+    "ExtraTrees_MKT16": "N",
+    "ExtraTrees_MKT18": "N",
+    "ExtraTrees_MKT9": "N",
+    "GNN": "D",
+    "LightGBM": "E",
+    "LightGBM_MKT0": "E",
+    "LightGBM_NOETF": "E",
+    "PatchTST": "E",
+    "TabM": "E",
+    "TabM_MKT9": "E",
+    "TimeXer": "E",
+    "iTransformer": "E",
+}
+
+
+def test_default_equivalence_table_populated_for_shadow_a_and_fails_closed_for_unknown_lock_and_gnn(monkeypatch):
     assert life.COLAB_EQUIVALENCE_TABLE_PATH.is_file()
     raw = json.loads(life.COLAB_EQUIVALENCE_TABLE_PATH.read_text(encoding="utf-8"))
-    assert raw == {}
+    assert SHADOW_A_LOCK_SHA256 in raw
     table, err = life.load_colab_equivalence_table()
-    assert table == {} and err is None
+    assert err is None and table is not None
+    entry = table[SHADOW_A_LOCK_SHA256]
+    assert entry["evidence"] == "audits/r33-colab-shadow-a-20261219/REPORT.md"
+    assert {k: v for k, v in entry.items() if k != "evidence"} == SHADOW_A_EXPECTED_GRADES
 
+    # Unknown lock_sha256 still fails closed.
     bucket = Bucket()
     bucket.store[RECEIPT_PATH] = json.dumps({"producer": "colab", "lock_sha256": LOCK_A}).encode()
     calls, _ = _patch_lifecycle(monkeypatch, selected=["LightGBM", "ExtraTrees"],
@@ -74,6 +98,40 @@ def test_default_equivalence_table_file_is_empty_object_and_fails_closed(monkeyp
     assert result["cross_env_guard"]["detail"] == "lock_sha256_not_in_table"
     assert calls["dispatch"] == []
     assert BUNDLE_PATH not in bucket.store
+
+    # GNN (grade D) in selected roster fails closed under the live Shadow-A lock.
+    bucket_gnn = Bucket()
+    bucket_gnn.store[RECEIPT_PATH] = json.dumps({"producer": "colab", "lock_sha256": SHADOW_A_LOCK_SHA256}).encode()
+    calls_gnn, _ = _patch_lifecycle(monkeypatch, selected=["LightGBM", "GNN"],
+                                    full_fit={"status": "completed", "retry_required": False,
+                                              "release_registry": _subset_registry(bucket_gnn, ("LightGBM", "GNN"))})
+    result_gnn = _run_guard(bucket_gnn)
+    assert result_gnn["status"] == "failed"
+    assert result_gnn["reason"] == "r33_cross_env_full_fit_blocked"
+    assert result_gnn["cross_env_guard"]["detail"] == "models_not_equivalent"
+    assert result_gnn["cross_env_guard"]["blocked_models"] == {"GNN": "grade_D"}
+    assert calls_gnn["dispatch"] == []
+
+    # Non-GNN E/N models are allowed under the live Shadow-A lock.
+    base_roster = ("ExtraTrees", "ALSTM", "LightGBM", "TabM")
+    bucket_ok = Bucket()
+    bucket_ok.store[RECEIPT_PATH] = json.dumps({"producer": "colab", "lock_sha256": SHADOW_A_LOCK_SHA256}).encode()
+    calls_ok, _ = _patch_lifecycle(monkeypatch, selected=list(base_roster),
+                                   full_fit={"status": "completed", "retry_required": False,
+                                             "release_registry": _subset_registry(bucket_ok, base_roster)})
+    result_ok = _run_guard(bucket_ok)
+    assert result_ok["status"] == "materialized"
+    assert result_ok["cross_env_guard"]["allowed"] is True
+    assert result_ok["cross_env_guard"]["lock_sha256"] == SHADOW_A_LOCK_SHA256
+    assert len(calls_ok["dispatch"]) == 1
+
+    # All 9 Dec prod-serving S models (including challengers) are E/N and allowed by the live table.
+    dec_s_all9 = (
+        "ExtraTrees", "ALSTM", "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9",
+        "ExtraTrees_MKT16", "TabM_MKT9", "ExtraTrees_MKT18", "LightGBM_NOETF",
+    )
+    for model_name in dec_s_all9:
+        assert entry[model_name] in ("E", "N")
 
 
 @pytest.mark.parametrize("receipt_payload", [
@@ -301,6 +359,7 @@ def test_full_fit_producer_forwarded_unconditionally_and_fails_closed_without_si
     async def strict_modal_dispatch(
         *, manifest, knowledge_cutoff_date, bucket, lifecycle_cadence, allow_new_dispatch,
         signal_date_max, candidate_only, pit_certification, release_models, selection_stamp,
+        deployment_epochs=None,
     ):
         return {"status": "completed", "retry_required": False, "release_registry": modal_registry}
 

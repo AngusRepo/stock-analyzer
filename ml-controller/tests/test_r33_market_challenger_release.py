@@ -23,10 +23,24 @@ CANDIDATES = roster.model_order(model_profiles(schema_version=R33_PROFILE), comp
 
 
 def _contract(models=None):
+    from services.r33_full_fit_epochs import applicable_aliases, median_full_fit_epochs
+    effective = list(CANDIDATES) if models is None else list(models)
+    aliases = applicable_aliases(effective)
+    vals = [3, 4, 4, 5, 6, 7, 9]
+    dep = ({
+        a: {
+            "fold_values": list(vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": median_full_fit_epochs(vals),
+        }
+        for a in aliases
+    } if aliases else None)
     return build_release_training_contract(
         run_date="2026-12-06", dataset_snapshot={"business_date": "2026-12-06", "snapshot_id": "s:2026-12-06"},
         producer_source_sha="0123456789abcdef0123456789abcdef01234567", model_profile_schema_version=R33_PROFILE,
-        **({} if models is None else {"models": models}))
+        **({} if models is None else {"models": models}),
+        **({} if dep is None else {"deployment_epochs": dep}))
 
 
 def _s(*names):
@@ -45,9 +59,17 @@ def test_the_aliases_are_the_explicit_allow_list():
         "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
         "LightGBM_H20": ("LightGBM", "h20"),
         "MASTER_RESID3": ("MASTER", "resid3"),
+        "LightGBM_NOTECH_MKT16O": ("LightGBM", "notech_mkt16o"),
+        "LightGBM_CHIPFUND_MKT16O": ("LightGBM", "chipfund_mkt16o"),
+        "LightGBM_H20_MKT16O": ("LightGBM", "h20_mkt16o"),
+        "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
+        "MASTER_MKT16O": ("MASTER", "mkt16o"),
+        "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
     }
     assert ALIASES == (*market, *roster.R33_VARIANT_CHALLENGER_BASE) and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
-    assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {"LightGBM", "ExtraTrees", "TabM", "MASTER"}
+    assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {
+        "LightGBM", "ExtraTrees", "TabM", "ModernNCA", "MASTER",
+    }
     assert {roster.R33_CHALLENGER_BASE[a][1] for a in market} == set(MARKET_CONDITIONER_ARM_FEATURE_COUNTS)
     retired = set(roster.R33_RETIRED_CHALLENGER_SLOTS.values())
     assert retired == {"LightGBM_MKT" + arm for arm in ("9", "16", "18")} | {"TabM_MKT" + arm for arm in ("0", "16", "18")}

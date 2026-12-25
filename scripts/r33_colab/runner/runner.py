@@ -43,6 +43,7 @@ from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mappi
 from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
 from scripts.r33_colab.shim.run_job import (
     TREE_BASE_FAMILIES,
+    extract_full_fit_release_models,
     has_alpha_model_roster,
     load_alpha_model_roster,
 )
@@ -583,6 +584,7 @@ class RunnerConfig:
     gcs_bucket_name: str | None = None
     producer_runtime: str = DEFAULT_PRODUCER_RUNTIME
     allowed_outbox_prefixes: tuple[str, ...] | None = None
+    release_models: tuple[str, ...] | None = None
     extra_secrets_to_redact: tuple[str, ...] = ()
     vm_entrypoint: tuple[str, ...] | None = None
     env_probe_command: tuple[str, ...] | None = None
@@ -666,7 +668,7 @@ class RunnerConfig:
 
     @property
     def resolved_allowed_outbox_prefixes(self) -> tuple[str, ...]:
-        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2, `board#803`)."""
+        """Resolve allowed outbox prefixes: explicit override or C2-aligned default (`board#781` Issue 2, `board#803`, `board#702`)."""
         if self.allowed_outbox_prefixes is not None:
             return tuple(self.allowed_outbox_prefixes)
         roster_repo = self.repo_root if has_alpha_model_roster(self.repo_root) else None
@@ -675,6 +677,7 @@ class RunnerConfig:
             cohort_id=self.cohort_id,
             prep_prefix=self.prep_prefix,
             window_ids=self.window_ids,
+            release_models=self.release_models if self.run_mode == "full_fit" else None,
             repo_root=roster_repo,
         )
 
@@ -2362,6 +2365,19 @@ class R33ColabRunner:
             for w in (bound_request_payload.get("windows") or ())
             if isinstance(w, Mapping) and "window_id" in w
         )
+        effective_release_models: tuple[str, ...] | None = None
+        if self.config.run_mode == "full_fit":
+            req_release_models = extract_full_fit_release_models(bound_request_payload)
+            cfg_release_models = (
+                tuple(str(m or "").strip() for m in self.config.release_models)
+                if self.config.release_models is not None
+                else None
+            )
+            if req_release_models and cfg_release_models and cfg_release_models != req_release_models:
+                raise StagingVerificationError(
+                    f"stage_release_models_config_mismatch:config={list(cfg_release_models)}:request={list(req_release_models)}"
+                )
+            effective_release_models = req_release_models or (cfg_release_models or ())
 
         if self.config.allowed_outbox_prefixes is not None:
             validated: list[str] = []
@@ -2382,6 +2398,7 @@ class R33ColabRunner:
                 cohort_id=self.config.cohort_id,
                 prep_prefix=req_prep_prefix,
                 window_ids=req_window_ids,
+                release_models=effective_release_models,
                 repo_root=roster_repo,
             )
 

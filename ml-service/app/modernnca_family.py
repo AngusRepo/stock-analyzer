@@ -85,8 +85,15 @@ def median_full_fit_epochs(fold_early_stop_epochs: Sequence[int]) -> int:
     Uses Python's round-half-to-even (`round()`) when the median of an even-length sequence lands
     on `.5` (e.g. `4.5 -> 4`); for odd-length fold counts such as 7 folds, the median is exact.
     """
-    vals = [int(v) for v in fold_early_stop_epochs]
-    if not vals or any(v < 1 for v in vals):
+    vals: list[int] = []
+    for v in fold_early_stop_epochs:
+        if isinstance(v, bool) or not isinstance(v, (int, np.integer)):
+            raise ValueError("modernnca_full_fit_epochs_invalid")
+        iv = int(v)
+        if iv < 1:
+            raise ValueError("modernnca_full_fit_epochs_invalid")
+        vals.append(iv)
+    if not vals:
         raise ValueError("modernnca_full_fit_epochs_invalid")
     return max(1, int(round(float(np.median(vals)))))
 
@@ -97,11 +104,18 @@ def _resolve_full_fit_epochs(
     fold_early_stop_epochs: Sequence[int] | None,
     cfg: dict[str, Any],
 ) -> int:
+    has_explicit_epochs = full_fit_epochs is not None or cfg.get("full_fit_epochs") is not None
+    if has_explicit_epochs and fold_early_stop_epochs is not None:
+        raise ValueError("modernnca_full_fit_epochs_conflict")
     if full_fit_epochs is not None:
+        if isinstance(full_fit_epochs, bool):
+            raise ValueError("modernnca_full_fit_epochs_invalid")
         epochs = int(full_fit_epochs)
     elif fold_early_stop_epochs is not None:
         epochs = median_full_fit_epochs(fold_early_stop_epochs)
     elif cfg.get("full_fit_epochs") is not None:
+        if isinstance(cfg["full_fit_epochs"], bool):
+            raise ValueError("modernnca_full_fit_epochs_invalid")
         epochs = int(cfg["full_fit_epochs"])
     else:
         raise ValueError("modernnca_full_fit_epochs_missing")

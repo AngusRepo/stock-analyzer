@@ -19,7 +19,7 @@ import { databaseForDataDomain } from './dataDomainRegistry'
 import { loadPendingBuySnapshot } from './pendingBuyStore'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import { swingExecutionAuthorization } from './paperSwingExecution'
-import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,type IntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks,batchGetIntradayOHLC,isCallAuctionDiagnosticText,type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs,executionBookSourceFromLotType,type ExecutionBookSource } from './executionBookTiming'
 import { resolveAuthoritativeBuyExecutionSnapshot } from './authoritativeExecutionSnapshot'
 import { matchPaperOrderAgainstAuthoritativeDepth } from './paperOrderBookMatcher'
@@ -280,8 +280,7 @@ export async function loadIntradayRotationForbiddenBuys(
 }
 
 function isSimtradeDiagOrText(value: unknown): boolean {
-  if (typeof value !== 'string' || !value) return false
-  return /simtrade_active|simtrade_only/i.test(value)
+  return isCallAuctionDiagnosticText(value)
 }
 
 function optionalPositiveEnvNum(raw: unknown, fallback: number): number {

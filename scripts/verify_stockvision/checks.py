@@ -1,4 +1,4 @@
-"""Eight read-only production verification checks and D4 report formatters (#630)."""
+"""Nine read-only production verification checks and D4 report formatters (#630, #206)."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -44,6 +44,14 @@ _D1_WRITE_KEYWORD_RE = re.compile(
 )
 _FAILED_CONCLUSIONS = frozenset({"failure", "cancelled", "timed_out", "action_required"})
 _IN_PROGRESS_STATUSES = frozenset({"in_progress", "queued", "waiting", "pending", "requested"})
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+ENSEMBLE_PIPELINE_QUERY_NAME = "ops_pipeline_execution_status"
+ENSEMBLE_PREDICTIONS_QUERY_NAME = "learning_predictions_model_counts"
+ENSEMBLE_ERROR_CODES = (
+    "formal_layer3_active8_ensemble_unavailable",
+    "formal_layer3_active8_ensemble_failed",
+    "formal_layer3_active8_ensemble_incomplete",
+)
 
 
 class ModalUnavailableError(ReadUnavailableError):
@@ -65,6 +73,7 @@ ALL_CHECKS = (
     "kv",
     "scheduler",
     "cd",
+    "ensemble_coverage",
 )
 
 
@@ -74,6 +83,7 @@ class D1Query:
     db: str
     sql: str
     expected_explain: str = ""
+    check: str = "d1"
 
 
 @dataclass(frozen=True)
@@ -273,6 +283,7 @@ def load_d1_queries(path: Path = D1_QUERIES_PATH) -> list[D1Query]:
                 db=meta["db"],
                 sql=sql,
                 expected_explain=meta.get("expected_explain", ""),
+                check=meta.get("check", "d1"),
             ))
         meta.clear()
         sql_lines.clear()
@@ -284,7 +295,7 @@ def load_d1_queries(path: Path = D1_QUERIES_PATH) -> list[D1Query]:
                 flush()
             continue
         if stripped.startswith("--"):
-            match = re.match(r"^--\s*(name|db|expected_explain)\s*:\s*(.+)$", stripped)
+            match = re.match(r"^--\s*(name|db|check|expected_explain)\s*:\s*(.+)$", stripped)
             if match:
                 if match.group(1) == "name" and sql_lines:
                     flush()
@@ -989,7 +1000,7 @@ def check_d1(
                 expected="SEARCH-only queries",
                 evidence="已證實",
             )
-    queries = load_d1_queries(queries_path)
+    queries = [q for q in load_d1_queries(queries_path) if q.check == "d1"]
     scan_hits: list[str] = []
     ok_summaries: list[str] = []
     unavailable_errors: list[str] = []
@@ -1753,6 +1764,368 @@ def check_cd(
         expected="Deploy/Verify success",
         evidence="已證實",
         meta=meta or None,
+    )
+
+
+def _normalize_tw_time(now_tw: datetime | None) -> datetime:
+    if now_tw is None:
+        return datetime.now(TW_TZ)
+    if now_tw.tzinfo is None:
+        return now_tw.replace(tzinfo=TW_TZ)
+    return now_tw.astimezone(TW_TZ)
+
+
+def _render_d1_query_sql(sql: str, target_date: date, name: str) -> str:
+    iso = target_date.isoformat()
+    if not _ISO_DATE_RE.fullmatch(iso):
+        raise ValueError(f"invalid target_date for D1 query ({name}): {iso!r}")
+    if "{{target_date}}" not in sql:
+        raise ValueError(f"missing {{{{target_date}}}} placeholder in D1 query ({name})")
+    rendered = sql.replace("{{target_date}}", iso)
+    _assert_readonly_d1_sql(rendered, name)
+    return rendered
+
+
+def _resolve_previous_trading_day(
+    reference_date: date,
+    *,
+    repo_root: Path = REPO_ROOT,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+    max_lookback: int = 21,
+) -> tuple[date, str]:
+    """Return the most recent trading day strictly before reference_date using resolve_is_trading_day."""
+    cand = reference_date - timedelta(days=1)
+    for _ in range(max_lookback):
+        is_td, note = resolve_is_trading_day(
+            cand, repo_root=repo_root, runner=runner, env=env, cached=cached,
+        )
+        if is_td:
+            return cand, note
+        cand -= timedelta(days=1)
+    fallback = reference_date - timedelta(days=1)
+    while fallback.weekday() >= 5:
+        fallback -= timedelta(days=1)
+    return fallback, "lookback_exhausted"
+
+
+def _format_base_models_summary(base_counts: Mapping[str, int]) -> str:
+    if not base_counts:
+        return "0"
+    vals = list(base_counts.values())
+    lo, hi = min(vals), max(vals)
+    if lo == hi:
+        return f"{len(base_counts)}({lo})"
+    return f"{len(base_counts)}({lo}..{hi})"
+
+
+def check_ensemble_coverage(
+    *,
+    repo_root: Path = REPO_ROOT,
+    queries_path: Path = D1_QUERIES_PATH,
+    now_tw: datetime | None = None,
+    is_trading_day: bool | None = None,
+    target_date: date | None = None,
+    runner=subprocess.run,
+    env: Mapping[str, str] | None = None,
+    cached: dict[str, Any] | None = None,
+) -> CheckResult:
+    """Check #9 (#206): Verify latest completed trading day's pipeline_execution status and ensemble prediction coverage."""
+    expected_str = "pipeline=success & ensemble=base_models>0"
+    current_tw = _normalize_tw_time(now_tw)
+    hm = (current_tw.hour, current_tw.minute)
+    today = current_tw.date()
+    cache = cached if cached is not None else {}
+
+    # 1a. Never read learning D1 during TW 01:00–07:00 maintenance/retention window (every day).
+    if (1, 0) <= hm < (7, 0):
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="skipped",
+            observed=f"skipped(window) at {current_tw.strftime('%H:%M')} TW (learning_d1_0100_0700)",
+            expected=expected_str,
+            evidence="已證實",
+        )
+
+    # 1b. Skip trading-day evening chain window (>= 21:45 TW on a trading day).
+    if hm >= (21, 45):
+        if is_trading_day is None:
+            today_is_trading, td_note = resolve_is_trading_day(
+                today, repo_root=repo_root, runner=runner, env=env, cached=cache,
+            )
+        else:
+            today_is_trading, td_note = is_trading_day, ""
+        if today_is_trading:
+            suffix = f" ({td_note})" if td_note == "holiday_read_failed_assumed_trading_day" else ""
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="skipped",
+                observed=f"skipped(window) at {current_tw.strftime('%H:%M')} TW{suffix}",
+                expected=expected_str,
+                evidence="已證實",
+            )
+
+    # 1c. Skip overnight/premarket window (< 07:35 TW when yesterday was a trading day).
+    if hm < (7, 35):
+        yesterday = today - timedelta(days=1)
+        yest_is_trading, yest_note = resolve_is_trading_day(
+            yesterday, repo_root=repo_root, runner=runner, env=env, cached=cache,
+        )
+        if yest_is_trading:
+            suffix = f" ({yest_note})" if yest_note == "holiday_read_failed_assumed_trading_day" else ""
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="skipped",
+                observed=f"skipped(window) at {current_tw.strftime('%H:%M')} TW{suffix}",
+                expected=expected_str,
+                evidence="已證實",
+            )
+
+    # 2. Resolve target date (most recent trading day whose evening selection should have completed).
+    if target_date is not None:
+        resolved_date, resolved_note = target_date, "explicit"
+    else:
+        resolved_date, resolved_note = _resolve_previous_trading_day(
+            today, repo_root=repo_root, runner=runner, env=env, cached=cache,
+        )
+    iso = resolved_date.isoformat()
+
+    # 3. Load and render the two pre-approved EXPLAIN-gated D1 queries.
+    eq_map = {q.name: q for q in load_d1_queries(queries_path) if q.check == "ensemble_coverage"}
+    missing_q = [n for n in (ENSEMBLE_PIPELINE_QUERY_NAME, ENSEMBLE_PREDICTIONS_QUERY_NAME) if n not in eq_map]
+    if missing_q:
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="unavailable",
+            observed=f"date={iso} missing_queries={','.join(missing_q)}",
+            expected=expected_str,
+            evidence="—",
+        )
+    q_ops = eq_map[ENSEMBLE_PIPELINE_QUERY_NAME]
+    q_pred = eq_map[ENSEMBLE_PREDICTIONS_QUERY_NAME]
+    ops_sql = _render_d1_query_sql(q_ops.sql, resolved_date, q_ops.name)
+    pred_sql = _render_d1_query_sql(q_pred.sql, resolved_date, q_pred.name)
+
+    def _exec_explained_d1(q: D1Query, rendered_sql: str) -> tuple[str, list[dict[str, Any]] | None, str]:
+        try:
+            plan_rows = _run_d1_wrangler_json(
+                repo_root, q.db, f"EXPLAIN QUERY PLAN {rendered_sql}", runner=runner, env=env,
+            )
+            if not plan_rows or _explain_has_scan(plan_rows):
+                return "scan", None, q.name
+            rows = _run_d1_wrangler_json(repo_root, q.db, rendered_sql, runner=runner, env=env)
+            return "ok", rows, ""
+        except Exception as exc:
+            return "unavailable", None, f"{q.name}:{redact(str(exc), env=env)}"
+
+    ops_state, ops_rows, ops_err = _exec_explained_d1(q_ops, ops_sql)
+    pred_state, pred_rows, pred_err = _exec_explained_d1(q_pred, pred_sql)
+
+    scan_hits = [name for st, name in ((ops_state, q_ops.name), (pred_state, q_pred.name)) if st == "scan"]
+    if scan_hits:
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL(scan)",
+            observed=f"date={iso} SCAN detected (not executed): {','.join(scan_hits)}",
+            expected=expected_str,
+            evidence="已證實",
+            meta={"target_date": iso, "scan_hits": scan_hits},
+        )
+
+    ops_ok = ops_state == "ok"
+    pred_ok = pred_state == "ok"
+
+    ops_row = ops_rows[0] if (ops_ok and ops_rows) else None
+    stage_status = str((ops_row or {}).get("status") or "").strip().lower() if ops_ok else ""
+    raw_last_error = str((ops_row or {}).get("last_error") or "") if ops_ok else ""
+    matched_error_codes = [code for code in ENSEMBLE_ERROR_CODES if code in raw_last_error]
+
+    model_counts: dict[str, int] = {}
+    ensemble_count: int | None = None
+    base_counts: dict[str, int] = {}
+    if pred_ok:
+        for row in pred_rows or ():
+            name = str(row.get("model_name") or "").strip()
+            if not name:
+                continue
+            raw_cnt = row.get("row_count")
+            if raw_cnt is None:
+                raw_cnt = row.get("cnt") if row.get("cnt") is not None else row.get("COUNT(*)")
+            cnt = int(raw_cnt or 0)
+            model_counts[name] = model_counts.get(name, 0) + cnt
+        ensemble_count = model_counts.get("ensemble", 0)
+        base_counts = {k: v for k, v in model_counts.items() if k != "ensemble"}
+        counts_str = f"ensemble={ensemble_count} base_models={_format_base_models_summary(base_counts)}"
+    else:
+        counts_str = "predictions=unavailable"
+
+    # 4a. Confirmed ensemble error code in ops last_error (never print stock symbol).
+    if ops_ok and matched_error_codes:
+        code_str = ",".join(matched_error_codes)
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=redact(f"date={iso} pipeline={stage_status or 'unknown'} {counts_str} error={code_str}", env=env),
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": stage_status,
+                "error_codes": matched_error_codes,
+                "ensemble_count": ensemble_count,
+                "base_model_count": len(base_counts),
+            },
+        )
+
+    # 4b. pipeline_execution failed for another reason -> FAIL with 「其他原因」, NOT ensemble missing.
+    if ops_ok and stage_status == "error":
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=redact(f"date={iso} pipeline=error(其他原因) {counts_str}", env=env),
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": "error",
+                "reason": "other_error",
+                "ensemble_count": ensemble_count,
+                "base_model_count": len(base_counts),
+            },
+        )
+
+    # 4c. Either D1 database unreadable -> unavailable (never PASS).
+    if not ops_ok or not pred_ok:
+        unavail_parts = [e for e in (ops_err, pred_err) if e]
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="unavailable",
+            observed=redact(f"date={iso} {'; '.join(unavail_parts)}", env=env),
+            expected=expected_str,
+            evidence="—",
+            meta={"target_date": iso, "unavailable": unavail_parts},
+        )
+
+    # 4d. Missing or non-success pipeline_execution row.
+    if ops_row is None:
+        if resolved_note == "holiday_read_failed_assumed_trading_day" and not model_counts:
+            return CheckResult(
+                index=9,
+                key="ensemble_coverage",
+                label="ensemble coverage",
+                status="unavailable",
+                observed=f"date={iso} pipeline=missing {counts_str} (holiday_read_failed_assumed_trading_day)",
+                expected=expected_str,
+                evidence="—",
+                meta={"target_date": iso},
+            )
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=f"date={iso} pipeline=missing(其他原因) {counts_str}",
+            expected=expected_str,
+            evidence="已證實",
+            meta={"target_date": iso, "pipeline_status": "missing", "reason": "other_error"},
+        )
+
+    if stage_status != "success":
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=redact(f"date={iso} pipeline={stage_status or 'unknown'}(其他原因) {counts_str}", env=env),
+            expected=expected_str,
+            evidence="已證實",
+            meta={"target_date": iso, "pipeline_status": stage_status, "reason": "other_error"},
+        )
+
+    # 4e. pipeline_execution == success: verify ensemble > 0 and equals every base model count.
+    assert ensemble_count is not None
+    if ensemble_count <= 0:
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=f"date={iso} pipeline=success {counts_str} error=ensemble_missing",
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": "success",
+                "ensemble_count": ensemble_count,
+                "base_model_count": len(base_counts),
+            },
+        )
+
+    if not base_counts:
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=f"date={iso} pipeline=success {counts_str} error=base_models_missing",
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": "success",
+                "ensemble_count": ensemble_count,
+                "base_model_count": 0,
+            },
+        )
+
+    if any(cnt != ensemble_count for cnt in base_counts.values()):
+        return CheckResult(
+            index=9,
+            key="ensemble_coverage",
+            label="ensemble coverage",
+            status="FAIL",
+            observed=f"date={iso} pipeline=success {counts_str} error=ensemble_count_mismatch",
+            expected=expected_str,
+            evidence="已證實",
+            meta={
+                "target_date": iso,
+                "pipeline_status": "success",
+                "ensemble_count": ensemble_count,
+                "base_model_count": len(base_counts),
+            },
+        )
+
+    return CheckResult(
+        index=9,
+        key="ensemble_coverage",
+        label="ensemble coverage",
+        status="PASS",
+        observed=f"date={iso} pipeline=success {counts_str}",
+        expected=expected_str,
+        evidence="已證實",
+        meta={
+            "target_date": iso,
+            "pipeline_status": "success",
+            "ensemble_count": ensemble_count,
+            "base_model_count": len(base_counts),
+        },
     )
 
 

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { humanSource } from '@/lib/humanLabels'
+import { formatSectorLabel } from '@/lib/sectorLabel'
 import { explainExecutionEvent, parseExecutionEvent } from '@/lib/executionEvent'
 import { stocksApi } from '@/lib/api'
 import { describeAllocatorDecision } from '@/lib/pendingBuyAllocatorUi'
@@ -477,6 +478,12 @@ const DIRECT_ALPHA_VOTE_MODEL_NAMES = [
   'LightGBM_CHIPFUND',
   'LightGBM_H20',
   'MASTER_RESID3',
+  'LightGBM_NOTECH_MKT16O',
+  'LightGBM_CHIPFUND_MKT16O',
+  'LightGBM_H20_MKT16O',
+  'ModernNCA_MKT16O',
+  'MASTER_MKT16O',
+  'MASTER_RESID3_MKT16O',
 ] as const
 const ROSTER_NOT_PROVIDED = '未提供'
 
@@ -3298,6 +3305,7 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
   const sig = SIGNAL_CONFIG[recommendationSignalKey(rec)] ?? SIGNAL_CONFIG.HOLD
   const SigIcon = sig.icon
   const watchPoints = normalizeWatchPoints(rec.watch_points)
+  const sectorLabel = formatSectorLabel(rec.sector)
   const alphaContext = alphaContextFromRec(rec, watchPoints)
   const displayReason = translateRecommendationReason(rec.reason)
   const mlVoteSummary = mlVoteSummaryFromRec(rec)
@@ -3372,8 +3380,8 @@ export function RecommendationCardClean({ rec, rank, selected = false, onSelect 
           <div className="flex flex-wrap items-center gap-2">
             <span className="sv-num text-base font-bold text-slate-50">{rec.symbol}</span>
             <span className="truncate text-sm font-semibold text-slate-300">{rec.name}</span>
-            {rec.sector && (
-              <Badge variant="outline" className="shrink-0 border-sky-300/18 bg-sky-400/[0.08] px-2 py-0.5 text-xs text-sky-200">{rec.sector}</Badge>
+            {sectorLabel && (
+              <Badge variant="outline" className="shrink-0 border-sky-300/18 bg-sky-400/[0.08] px-2 py-0.5 text-xs text-sky-200">{sectorLabel}</Badge>
             )}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-3">

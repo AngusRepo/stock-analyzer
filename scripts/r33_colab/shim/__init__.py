@@ -8,6 +8,7 @@ from .bucket_guard import (
 )
 from .exceptions import (
     ColabStageMissingError,
+    FullFitArtifactSaveError,
     FunctionCancelledError,
     FunctionTimeoutError,
     OutboundNetworkBlockedError,
@@ -82,6 +83,7 @@ __all__ = [
     "DEFAULT_PRODUCER_RUNTIME",
     "DEFAULT_RAM_BUDGET_MB",
     "DETERMINISTIC_ML_ENV",
+    "FullFitArtifactSaveError",
     "FunctionCancelledError",
     "FunctionResourceSpec",
     "FunctionStats",

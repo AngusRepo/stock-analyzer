@@ -368,6 +368,11 @@ function p1CutoffLabel(data: AccountRiskStateResponse): string {
   return data.cutoff_mode === 'intraday_before_open' ? '截至昨收' : '截至收盤'
 }
 
+function readTooltipRect(el: HTMLElement): TooltipState['rect'] {
+  const r = el.getBoundingClientRect()
+  return { left: r.left, top: r.top, bottom: r.bottom, width: r.width }
+}
+
 export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse }) {
   const { overall, p1, p5, p8, p9, cooldowns_state: cooldownsState, stop_day_freeze: stopDayFreeze } = data
   const rootRef = useRef<HTMLElement | null>(null)
@@ -375,14 +380,14 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
   const tips = buildAccountRiskTooltips(data)
 
   const handleInteract = useCallback((id: string, text: string, el: HTMLElement) => {
+    const rect = readTooltipRect(el)
     setTooltip((prev) => {
       if (prev && prev.id === id && prev.pinned) return null
-      const r = el.getBoundingClientRect()
       return {
         id,
         text,
         pinned: true,
-        rect: { left: r.left, top: r.top, bottom: r.bottom, width: r.width },
+        rect,
       }
     })
   }, [])
@@ -394,14 +399,12 @@ export function AccountRiskPanelBody({ data }: { data: AccountRiskStateResponse 
     'aria-expanded': tooltip?.id === id,
     onMouseEnter: (e: MouseEvent<HTMLElement>) => {
       if (!canUseFinePointerHover()) return
+      const rect = readTooltipRect(e.currentTarget)
       setTooltip((prev) => (prev?.pinned ? prev : {
         id,
         text,
         pinned: false,
-        rect: (() => {
-          const r = e.currentTarget.getBoundingClientRect()
-          return { left: r.left, top: r.top, bottom: r.bottom, width: r.width }
-        })(),
+        rect,
       }))
     },
     onMouseLeave: () => {

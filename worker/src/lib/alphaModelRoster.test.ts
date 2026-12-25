@@ -24,10 +24,20 @@ test('vote and diagnostic denominator stays eight with TimeXer and stale DLinear
 })
 
 
-test('adaptive normalization preserves the published TimeXer roster', () => {
-  const result=normalizeAdaptiveParams({meta_layer:{alpha_vote_models:TIMEXER_ALPHA_MODELS}})
-  assert.deepEqual(result.meta_layer?.formal_layer3_slots,TIMEXER_ALPHA_MODELS)
-  assert.throws(()=>normalizeAdaptiveParams({meta_layer:{alpha_vote_models:[...TIMEXER_ALPHA_MODELS,'DLinear']}}))
+test('adaptive normalization drops legacy meta_layer roster echo fields without throwing and preserves ml_confidence_hook', () => {
+  const legacy = normalizeAdaptiveParams({
+    ml_confidence_hook: { active_models: [...TIMEXER_ALPHA_MODELS], model_quality_30d: 0.62 },
+    meta_layer: { alpha_vote_models: TIMEXER_ALPHA_MODELS, formal_layer3_slots: TIMEXER_ALPHA_MODELS },
+  } as any)
+  assert.equal('alpha_vote_models' in legacy.meta_layer, false)
+  assert.equal('formal_layer3_slots' in legacy.meta_layer, false)
+  assert.deepEqual((legacy.ml_confidence_hook as any)?.active_models, TIMEXER_ALPHA_MODELS)
+  // Even a stale/invalid legacy roster echo in KV must be silently discarded rather than failing reads.
+  const staleEcho = normalizeAdaptiveParams({
+    meta_layer: { alpha_vote_models: [...TIMEXER_ALPHA_MODELS, 'DLinear'], formal_layer3_slots: ['Unknown'] },
+  } as any)
+  assert.equal('alpha_vote_models' in staleEcho.meta_layer, false)
+  assert.equal('formal_layer3_slots' in staleEcho.meta_layer, false)
 })
 test('an R33 roster is any non-empty TimeXer-slot-ordered subset without DLinear (Q3: no minimum)', async () => {
   const core4=['LightGBM','ExtraTrees','TabM','GNN']
@@ -51,6 +61,8 @@ test('N13: an R33 roster may hold servable market-conditioner challengers after 
     'LightGBM_MKT0', 'ExtraTrees_MKT0', 'ExtraTrees_MKT9', 'ExtraTrees_MKT16',
     'TabM_MKT9', 'ExtraTrees_MKT18', 'ExtraTrees_MKT16O', 'ExtraTrees_MKT18O', 'LightGBM_NOETF',
     'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
+    'LightGBM_NOTECH_MKT16O', 'LightGBM_CHIPFUND_MKT16O', 'LightGBM_H20_MKT16O',
+    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O',
   ])
   // Retired (no longer trained or served) and the former OOF-only mkt18 slots: never an R33 roster name.
   for (const retired of ['LightGBM_MKT9','LightGBM_MKT16','TabM_MKT0','TabM_MKT16','LightGBM_MKT18','TabM_MKT18']) {
@@ -91,11 +103,19 @@ test('ALSTM (Wei 2026-12-06): an R33 family slotted after the TimeXer families a
   assert.equal(result?.total,5);assert.equal(result?.reported,5)
 })
 
-test('ModernNCA, MASTER and mode (b) variant slots follow R33 slot order (Card #713-D4)', async () => {
-  const roster = ['LightGBM', 'ALSTM', 'ModernNCA', 'MASTER', 'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3']
+test('ModernNCA, MASTER and mode (b) variant slots follow R33 slot order (Card #713-D4 & #887 PR-2b)', async () => {
+  const roster = [
+    'LightGBM', 'ALSTM', 'ModernNCA', 'MASTER',
+    'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
+    'LightGBM_NOTECH_MKT16O', 'LightGBM_CHIPFUND_MKT16O', 'LightGBM_H20_MKT16O',
+    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O',
+  ]
   assert.equal(isR33AlphaModelOrder(roster), true)
   assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
-  for (const bad of [['MASTER', 'ModernNCA'], ['ModernNCA', 'ALSTM'], ['MASTER_RESID3', 'LightGBM_H20'], ['LightGBM_NOTECH', 'MASTER']]) {
+  for (const bad of [
+    ['MASTER', 'ModernNCA'], ['ModernNCA', 'ALSTM'], ['MASTER_RESID3', 'LightGBM_H20'], ['LightGBM_NOTECH', 'MASTER'],
+    ['MASTER_RESID3_MKT16O', 'MASTER_MKT16O'], ['ModernNCA_MKT16O', 'LightGBM_H20_MKT16O'],
+  ]) {
     assert.equal(isR33AlphaModelOrder(bad), false)
     assert.throws(() => validateAlphaModelOrder(bad))
   }

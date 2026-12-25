@@ -110,9 +110,19 @@ test('no-entry day: recommendation rows veto it, and the evening root closes wit
     // The daily Active-8 owner dispatches no closure job on a no-entry day (it could only end plan-pending).
     const previousFetch = globalThis.fetch
     const dispatched: string[] = []
-    globalThis.fetch = async (input) => { dispatched.push(String(input)); throw new Error('must not dispatch') }
+    const testContextId = 'a'.repeat(64)
+    globalThis.fetch = async (input) => {
+      if (String(input).endsWith('/l4_distribution/opb-arm-replay/context')) {
+        return Response.json({ status: 'ok', context_identity: testContextId })
+      }
+      dispatched.push(String(input))
+      throw new Error('must not dispatch')
+    }
     try {
-      const kv = { get: async (key: string) => key.startsWith('opb:arm-replay:independent:') ? '{"status":"success"}' : null }
+      const kv = {
+        get: async (key: string) => key.startsWith('opb:arm-replay:independent:')
+          ? JSON.stringify({ status: 'success', context_identity: testContextId }) : null,
+      }
       const active8Env = { ...env, KV: kv, ML_CONTROLLER_URL: 'https://controller.invalid' } as unknown as Bindings
       const summary = await runActive8OofLifecycle(active8Env, DAY, 'daily')
       assert.match(summary, /^active8_oof_lifecycle status=skipped reason=l1_no_new_entries signal_date=2026-12-04 l1_empty_reason=bear_scope_zero_match job_dispatched=false/)

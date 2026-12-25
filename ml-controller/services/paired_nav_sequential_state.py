@@ -273,3 +273,105 @@ class DailyAssessmentReservations:
             'new_reservations': len(self.pending), 'registered_pairs': len(self.nominations),
             'unregistered_pairs': sorted(self.unregistered), 'policy_checksum': POLICY_CHECKSUM,
             'promotion_allowed': False, 'statistical_validity_attested': False}
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL = (
+    "SELECT tablename AS name "
+    "FROM pg_catalog.pg_tables "
+    "WHERE schemaname = 'learning' AND tablename IN ($1, $2)"
+)
+
+PAIRED_NAV_SEQ_SCHEMA_COLUMNS_PG_SQL = (
+    "SELECT column_name AS name "
+    "FROM information_schema.columns "
+    "WHERE table_schema = 'learning' AND table_name = $1 AND column_name <> 'legacy_rowid' "
+    "ORDER BY ordinal_position ASC"
+)
+
+PAIRED_NAV_SEQ_SCHEMA_UNIQUE_INDEXES_PG_SQL = (
+    'SELECT i.relname AS name, CASE WHEN ix.indisunique THEN 1 ELSE 0 END AS "unique" '
+    'FROM pg_catalog.pg_class t '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace '
+    'JOIN pg_catalog.pg_index ix ON ix.indrelid = t.oid '
+    'JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid '
+    "WHERE n.nspname = 'learning' AND t.relname = $1 AND i.relname NOT LIKE '%_legacy_rowid%' "
+    'ORDER BY i.relname ASC'
+)
+
+PAIRED_NAV_SEQ_SCHEMA_INDEX_COLUMNS_PG_SQL = (
+    'SELECT a.attname AS name '
+    'FROM pg_catalog.pg_class i '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = i.relnamespace '
+    'JOIN pg_catalog.pg_index ix ON ix.indexrelid = i.oid '
+    'JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE '
+    'JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid AND a.attnum = k.attnum '
+    "WHERE n.nspname = 'learning' AND i.relname = $1 "
+    'ORDER BY k.ord ASC'
+)
+
+PAIRED_NAV_SEQ_SCHEMA_TRIGGERS_PG_SQL = (
+    "SELECT tg.tgname AS name, "
+    "pg_catalog.pg_get_triggerdef(tg.oid) || E'\\n' || pg_catalog.pg_get_functiondef(tg.tgfoid) AS sql "
+    'FROM pg_catalog.pg_trigger tg '
+    'JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid '
+    'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace '
+    "WHERE NOT tg.tgisinternal AND n.nspname = 'learning' AND c.relname = $1 "
+    'ORDER BY tg.tgname ASC'
+)
+
+PAIRED_NAV_SEQ_NOMINATION_BY_KEY_PG_SQL = (
+    'SELECT pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum '
+    'FROM learning.paired_nav_nominations_v1 '
+    'WHERE pair_id = $1 OR hypothesis_checksum = $2'
+)
+
+PAIRED_NAV_SEQ_JOURNAL_EXISTS_PG_SQL = (
+    'SELECT session_date FROM learning.paired_nav_daily_journal_v1 '
+    'WHERE pair_id = $1 LIMIT 1'
+)
+
+PAIRED_NAV_SEQ_MAX_FAMILY_ORDINAL_PG_SQL = (
+    'SELECT COALESCE(MAX(family_ordinal), 0) AS n '
+    'FROM learning.paired_nav_nominations_v1 WHERE family_id = $1'
+)
+
+PAIRED_NAV_SEQ_INSERT_NOMINATION_PG_SQL = (
+    'INSERT INTO learning.paired_nav_nominations_v1 '
+    '(pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum) '
+    'SELECT $1, $2, $3, $4, $5, $6, $7, $8 '
+    'WHERE COALESCE((SELECT MAX(family_ordinal) FROM learning.paired_nav_nominations_v1 WHERE family_id = $9), 0) = $10 '
+    'AND NOT EXISTS (SELECT 1 FROM learning.paired_nav_nominations_v1 WHERE pair_id = $11 OR hypothesis_checksum = $12) '
+    'ON CONFLICT DO NOTHING'
+)
+
+PAIRED_NAV_SEQ_LIST_NOMINATIONS_PAGE_PG_SQL = (
+    'SELECT pair_id, hypothesis_checksum, family_id, family_ordinal, '
+    'signal_date, allocation_snapshot_id, payload_json, payload_checksum '
+    'FROM learning.paired_nav_nominations_v1 '
+    'WHERE pair_id > $1 ORDER BY pair_id ASC LIMIT 100'
+)
+
+PAIRED_NAV_SEQ_LIST_RESERVATIONS_PAGE_PG_SQL = (
+    'SELECT pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum '
+    'FROM learning.paired_nav_assessment_reservations_v1 '
+    'WHERE pair_id > $1 OR (pair_id = $2 AND session_date > $3) '
+    'ORDER BY pair_id ASC, session_date ASC LIMIT 100'
+)
+
+PAIRED_NAV_SEQ_INSERT_RESERVATION_PG_SQL = (
+    'INSERT INTO learning.paired_nav_assessment_reservations_v1 '
+    '(pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum) '
+    'SELECT $1, $2, $3, $4, $5, $6 '
+    "WHERE COALESCE((SELECT payload_checksum FROM learning.paired_nav_assessment_reservations_v1 "
+    "WHERE pair_id = $7 ORDER BY look_ordinal DESC LIMIT 1), '') = $8 "
+    'ON CONFLICT DO NOTHING'
+)
+
+PAIRED_NAV_SEQ_RESERVATION_BY_KEY_PG_SQL = (
+    'SELECT pair_id, session_date, look_ordinal, journal_checksum, payload_json, payload_checksum '
+    'FROM learning.paired_nav_assessment_reservations_v1 '
+    'WHERE pair_id = $1 AND session_date = $2'
+)

@@ -214,3 +214,108 @@ export async function adoptNavStrategyRoute(db: D1Database, env: Bindings, paylo
     throw new Error('strategy_route_nav_publication_incomplete')
   return publication(db, env, payload, false)
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+export const STRATEGY_ROUTE_NAV_HEAD_PG_SQL = `
+  SELECT h.singleton_id, h.run_id, h.artifact_version, h.candidate_route_version, h.route_floor, h.promoted_at,
+         r.status, r.gate_json
+    FROM learning.strategy_route_calibration_head_v1 h
+    JOIN learning.strategy_route_calibration_runs_v1 r ON r.run_id = h.run_id
+   WHERE h.singleton_id = 1
+     AND h.artifact_version = r.artifact_version
+     AND h.candidate_route_version = r.candidate_route_version
+     AND h.route_floor IS NOT DISTINCT FROM r.route_floor
+`
+
+export const STRATEGY_ROUTE_NAV_ACTIVE_REGISTRY_PG_SQL = `
+  SELECT strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
+         owner_type, promotion_status, supported_regimes_json, thesis, thresholds_json,
+         candidate_policy_json, risk_notes_json, source_refs_json, created_by, created_at, updated_at
+    FROM learning.strategy_spec_registry
+   WHERE status <> 'retired'
+   ORDER BY strategy_id ASC, version ASC
+`
+
+export const STRATEGY_ROUTE_NAV_FORMAL_BASELINE_PG_SQL = `
+  SELECT artifact_id, cohort_id, payload_checksum, base_artifact_set_checksum
+    FROM learning.active8_ensemble_pointer_v1
+   WHERE singleton_id = 1
+`
+
+export const STRATEGY_ROUTE_NAV_RAW_HEAD_RUN_ID_PG_SQL = `
+  SELECT run_id
+    FROM learning.strategy_route_calibration_head_v1
+   WHERE singleton_id = 1
+`
+
+export const STRATEGY_ROUTE_NAV_GUARD_REGISTRY_COUNT_PG_SQL = `
+  SELECT CASE WHEN (SELECT COUNT(*) FROM learning.strategy_spec_registry WHERE status <> 'retired') = $1::BIGINT
+    THEN 1 ELSE CAST(('strategy_route_nav_registry_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ROUTE_NAV_REGISTRY_ROW_GUARD_COLUMNS = [
+  'strategy_id',
+  'version',
+  'name',
+  'status',
+  'owner',
+  'alpha_bucket',
+  'family_id',
+  'variant_id',
+  'owner_type',
+  'promotion_status',
+  'supported_regimes_json',
+  'thesis',
+  'thresholds_json',
+  'candidate_policy_json',
+  'risk_notes_json',
+  'source_refs_json',
+  'created_by',
+  'created_at',
+  'updated_at',
+] as const
+
+export function buildStrategyRouteNavGuardRegistryRowPgSql(keys: readonly string[]): string {
+  const allowed = new Set<string>(STRATEGY_ROUTE_NAV_REGISTRY_ROW_GUARD_COLUMNS)
+  if (!keys.length || keys.some((k) => !allowed.has(k))) {
+    throw new Error('strategy_route_nav_invalid_registry_guard_columns')
+  }
+  const predicates = keys.map((key, idx) => `${key} IS NOT DISTINCT FROM $${idx + 1}::TEXT`).join(' AND ')
+  return `SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.strategy_spec_registry WHERE ${predicates}) THEN 1 ELSE CAST(('strategy_route_nav_registry_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END`
+}
+
+export const STRATEGY_ROUTE_NAV_GUARD_HEAD_PG_SQL = `
+  SELECT CASE WHEN
+    ($1::TEXT IS NULL AND NOT EXISTS(SELECT 1 FROM learning.strategy_route_calibration_head_v1 WHERE singleton_id = 1))
+    OR EXISTS(
+      SELECT 1 FROM learning.strategy_route_calibration_head_v1 h
+      JOIN learning.strategy_route_calibration_runs_v1 r ON r.run_id = h.run_id
+      WHERE h.singleton_id = 1
+        AND h.run_id = $2::TEXT
+        AND h.artifact_version = $3::TEXT
+        AND h.candidate_route_version = $4::TEXT
+        AND h.route_floor IS NOT DISTINCT FROM $5::DOUBLE PRECISION
+        AND h.promoted_at = $6::TEXT
+        AND r.gate_json = $7::TEXT
+        AND r.status = 'promoted'
+    )
+    THEN 1 ELSE CAST(('strategy_route_nav_head_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ROUTE_NAV_INSERT_RUN_PG_SQL = `
+  INSERT INTO learning.strategy_route_calibration_runs_v1
+    (run_id, artifact_version, as_of_date, status, candidate_route_version, route_floor, sample_count, date_count, gate_json)
+  VALUES ($1, $2, $3, 'promoted', $4, NULL, $5, $6, $7)
+`
+
+export const STRATEGY_ROUTE_NAV_UPSERT_HEAD_PG_SQL = `
+  INSERT INTO learning.strategy_route_calibration_head_v1
+    (singleton_id, run_id, artifact_version, candidate_route_version, route_floor, promoted_at)
+  VALUES (1, $1, $2, $3, NULL, $4)
+  ON CONFLICT (singleton_id) DO UPDATE SET
+    run_id = EXCLUDED.run_id,
+    artifact_version = EXCLUDED.artifact_version,
+    candidate_route_version = EXCLUDED.candidate_route_version,
+    route_floor = NULL,
+    promoted_at = EXCLUDED.promoted_at
+`

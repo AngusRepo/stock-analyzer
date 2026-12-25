@@ -127,3 +127,37 @@ def verified_ev_projection(*, query, publication, original, current, now):
         if _source(query, owner) != source:
             _fail('source_changed_during_read')
     return result
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+EV_NAV_TRANSITION_POINTER_PG_SQL = (
+    'SELECT model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, '
+    'promoted_at, promotion_reason, promotion_evidence_json, updated_at '
+    'FROM learning.model_champion_pointers WHERE model_name = $1'
+)
+
+EV_NAV_TRANSITION_REGISTRY_PG_SQL = (
+    'SELECT artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, '
+    'training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, '
+    'final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, '
+    'offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, '
+    'live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at '
+    'FROM learning.model_artifact_registry WHERE artifact_id = $1'
+)
+
+EV_NAV_TRANSITION_PAYLOAD_PG_SQL = (
+    'SELECT artifact_id, model_name, model_version, serving_mode, artifact_json, payload_checksum, '
+    'source_artifact_path, source_artifact_checksum, source_cohort_id, created_at, updated_at '
+    'FROM learning.expected_return_artifact_payloads WHERE artifact_id = $1'
+)
+
+EV_NAV_TRANSITION_OWNER_STATE_PG_SQL = (
+    'SELECT owner, owner_state, champion_artifact_id, reason_code, contract_manifest_version, updated_at '
+    'FROM learning.expected_return_owner_state_v2 WHERE owner = $1'
+)
+
+EV_NAV_TRANSITION_OPEN_HISTORY_PG_SQL = (
+    'SELECT event_id, model_name, version, artifact_id, effective_at, retired_at, '
+    'source, evidence_grade, evidence_json, created_at '
+    'FROM learning.model_champion_history WHERE model_name = $1 AND retired_at IS NULL'
+)

@@ -629,3 +629,163 @@ export async function loadPromotedStrategyRouteCalibration(
   if (!row?.run_id || row.candidate_route_version !== STRATEGY_ROUTE_CHALLENGER_VERSION || floor == null) return null
   return { runId: row.run_id, routeVersion: row.candidate_route_version, routeFloor: floor }
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+export const STRATEGY_ROUTE_CURRENT_COVERAGE_PG_SQL = `
+  SELECT COUNT(*) AS reference_rows,
+         SUM(CASE WHEN r.strategy_challenger_affinity_version = $1 THEN 1 ELSE 0 END) AS threshold_affinity_rows,
+         SUM(CASE WHEN COALESCE(
+                   e.route_score,
+                   CASE WHEN r.strategy_challenger_route_version = $2
+                        THEN r.strategy_challenger_route_score END
+                 ) IS NOT NULL THEN 1 ELSE 0 END) AS challenger_route_rows,
+         SUM(CASE WHEN COALESCE(e.incumbent_route_score, r.strategy_router_score) IS NOT NULL
+                   AND r.strategy_router_version IS NOT NULL THEN 1 ELSE 0 END) AS incumbent_route_rows
+    FROM learning.selection_reference_snapshots_v1 r
+    LEFT JOIN learning.strategy_route_versioned_evidence_v1 e
+      ON e.signal_date = r.signal_date
+     AND e.symbol = r.symbol
+     AND e.producer_run_id = r.producer_run_id
+     AND e.route_version = $3
+   WHERE r.signal_date = $4
+     AND r.hard_gate_passed = 1
+     AND EXISTS (
+       SELECT 1
+         FROM jsonb_each_text($5::jsonb) AS h(key, value)
+        WHERE h.key = r.signal_date
+          AND h.value = r.producer_run_id
+     )
+`
+
+export const STRATEGY_ROUTE_OBSERVATIONS_PAGE_PG_SQL = `
+  WITH candidate_routes AS (
+    SELECT r.signal_date, r.symbol, r.producer_run_id,
+           r.strategy_challenger_route_score AS route_score,
+           r.strategy_router_score AS incumbent_route_score
+      FROM learning.selection_reference_snapshots_v1 r
+     WHERE r.strategy_challenger_route_version = $1
+       AND r.strategy_challenger_route_score IS NOT NULL
+       AND r.signal_date = $2
+       AND r.producer_run_id = $3
+    UNION ALL
+    SELECT e.signal_date, e.symbol, e.producer_run_id,
+           e.route_score, e.incumbent_route_score
+      FROM learning.strategy_route_versioned_evidence_v1 e
+     WHERE e.route_version = $4
+       AND e.signal_date = $5
+       AND e.producer_run_id = $6
+       AND NOT EXISTS (
+         SELECT 1
+           FROM learning.selection_reference_snapshots_v1 r
+          WHERE r.signal_date = e.signal_date
+            AND r.symbol = e.symbol
+            AND r.producer_run_id = e.producer_run_id
+            AND r.strategy_challenger_route_version = $7
+            AND r.strategy_challenger_route_score IS NOT NULL
+       )
+  )
+  SELECT c.signal_date, c.symbol, c.route_score, c.incumbent_route_score,
+         l.absolute_return_net, l.residual_return_net
+    FROM candidate_routes c
+    JOIN learning.canonical_selection_labels_v4 l
+      ON l.signal_date = c.signal_date
+     AND l.symbol = c.symbol
+     AND l.producer_run_id = c.producer_run_id
+   WHERE l.label_schema_version = 'canonical-strategy-selection-label-v4'
+     AND l.outcome_known_date <= $8
+     AND c.symbol > $9
+   ORDER BY c.symbol ASC
+   LIMIT $10
+`
+
+export const STRATEGY_ROUTE_HEAD_META_PG_SQL = `
+  SELECT run_id, artifact_version
+    FROM learning.strategy_route_calibration_head_v1
+   WHERE singleton_id = 1
+`
+
+export const STRATEGY_ROUTE_UPSERT_RUN_PG_SQL = `
+  INSERT INTO learning.strategy_route_calibration_runs_v1 (
+    run_id, artifact_version, as_of_date, status, candidate_route_version, route_floor,
+    sample_count, date_count, train_start_date, train_end_date, oos_start_date, oos_end_date,
+    top_bucket_net_return, top_bucket_net_return_lcb90, absolute_spread, absolute_spread_lcb90,
+    residual_spread, residual_spread_lcb90, incumbent_sample_count, paired_sample_count,
+    paired_date_count, challenger_incumbent_delta, challenger_incumbent_delta_lcb90,
+    brier_score, climatology_brier_score, log_loss, gate_json
+  ) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+    $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27
+  )
+  ON CONFLICT (run_id) DO UPDATE SET
+    status = EXCLUDED.status,
+    route_floor = EXCLUDED.route_floor,
+    sample_count = EXCLUDED.sample_count,
+    date_count = EXCLUDED.date_count,
+    top_bucket_net_return = EXCLUDED.top_bucket_net_return,
+    top_bucket_net_return_lcb90 = EXCLUDED.top_bucket_net_return_lcb90,
+    absolute_spread = EXCLUDED.absolute_spread,
+    absolute_spread_lcb90 = EXCLUDED.absolute_spread_lcb90,
+    residual_spread = EXCLUDED.residual_spread,
+    residual_spread_lcb90 = EXCLUDED.residual_spread_lcb90,
+    incumbent_sample_count = EXCLUDED.incumbent_sample_count,
+    paired_sample_count = EXCLUDED.paired_sample_count,
+    paired_date_count = EXCLUDED.paired_date_count,
+    challenger_incumbent_delta = EXCLUDED.challenger_incumbent_delta,
+    challenger_incumbent_delta_lcb90 = EXCLUDED.challenger_incumbent_delta_lcb90,
+    brier_score = EXCLUDED.brier_score,
+    climatology_brier_score = EXCLUDED.climatology_brier_score,
+    log_loss = EXCLUDED.log_loss,
+    gate_json = EXCLUDED.gate_json
+  WHERE learning.strategy_route_calibration_runs_v1.status <> 'promoted'
+`
+
+export const STRATEGY_ROUTE_GUARD_NOT_NAV_OWNER_PG_SQL = `
+  SELECT CASE WHEN NOT EXISTS(
+    SELECT 1 FROM learning.strategy_route_calibration_head_v1
+     WHERE singleton_id = 1
+       AND artifact_version = $1::TEXT
+  ) THEN 1 ELSE CAST(('strategy_route_nav_owner_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ROUTE_UPSERT_HEAD_FROM_RUN_PG_SQL = `
+  INSERT INTO learning.strategy_route_calibration_head_v1 (
+    singleton_id, run_id, artifact_version, candidate_route_version, route_floor
+  )
+  SELECT 1, run_id, artifact_version, candidate_route_version, route_floor
+    FROM learning.strategy_route_calibration_runs_v1
+   WHERE run_id = $1
+     AND status = 'promoted'
+  ON CONFLICT (singleton_id) DO UPDATE SET
+    run_id = EXCLUDED.run_id,
+    artifact_version = EXCLUDED.artifact_version,
+    candidate_route_version = EXCLUDED.candidate_route_version,
+    route_floor = EXCLUDED.route_floor,
+    promoted_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE learning.strategy_route_calibration_head_v1.run_id IS DISTINCT FROM EXCLUDED.run_id
+     OR learning.strategy_route_calibration_head_v1.artifact_version IS DISTINCT FROM EXCLUDED.artifact_version
+     OR learning.strategy_route_calibration_head_v1.candidate_route_version IS DISTINCT FROM EXCLUDED.candidate_route_version
+     OR learning.strategy_route_calibration_head_v1.route_floor IS DISTINCT FROM EXCLUDED.route_floor
+`
+
+export const STRATEGY_ROUTE_RUN_STATUS_GATE_PG_SQL = `
+  SELECT status, gate_json
+    FROM learning.strategy_route_calibration_runs_v1
+   WHERE run_id = $1
+`
+
+export const STRATEGY_ROUTE_RUN_STATUS_PG_SQL = `
+  SELECT status
+    FROM learning.strategy_route_calibration_runs_v1
+   WHERE run_id = $1
+`
+
+export const STRATEGY_ROUTE_LOAD_PROMOTED_PG_SQL = `
+  SELECT h.run_id, h.candidate_route_version, h.route_floor, h.artifact_version, r.status, r.gate_json
+    FROM learning.strategy_route_calibration_head_v1 h
+    JOIN learning.strategy_route_calibration_runs_v1 r ON r.run_id = h.run_id
+   WHERE h.singleton_id = 1
+     AND r.status = 'promoted'
+     AND h.artifact_version = r.artifact_version
+     AND h.candidate_route_version = r.candidate_route_version
+     AND h.route_floor IS NOT DISTINCT FROM r.route_floor
+`

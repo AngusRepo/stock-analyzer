@@ -183,6 +183,115 @@ export const LATEST_METRIC_V1_ROWS_SQL = `
    ORDER BY strategy_id, strategy_version, metric_name
 `
 
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+export const OUTCOME_HORIZON_COUNT_PG_SQL = `
+  SELECT COUNT(*) AS outcome_rows
+    FROM learning.canonical_selection_outcomes_v1
+   WHERE horizon_days = $1
+`
+
+export const OUTCOME_HORIZON_PRESENCE_PROBE_PG_SQL = `
+  SELECT 1 AS present
+    FROM learning.canonical_selection_outcomes_v1
+   WHERE horizon_days = $1
+   LIMIT 1
+`
+
+export const LATEST_METRIC_V2_RUN_PG_SQL = `
+  SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
+         to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') AS created_at_norm
+    FROM learning.strategy_evidence_metric_snapshot_runs_v2 s
+   WHERE s.outcome_as_of_date = (
+     SELECT MAX(r.outcome_as_of_date)
+       FROM learning.strategy_evidence_metric_snapshot_runs_v2 r
+   )
+     AND s.definition_version = $1
+     AND s.source_mode = 'authority_bridge'
+     AND s.status = 'ready'
+     AND EXISTS (
+       SELECT 1
+         FROM learning.strategy_evidence_metric_snapshot_rows_v2 m
+        WHERE m.snapshot_run_id = s.snapshot_run_id
+          AND sv_compat.json_extract(m.row_json, '$.definition_version') = $2
+     )
+`
+
+export const LATEST_METRIC_V2_MAX_DATE_PG_SQL = `
+  SELECT MAX(s.outcome_as_of_date) AS outcome_as_of_date
+    FROM learning.strategy_evidence_metric_snapshot_runs_v2 s
+`
+
+export const LATEST_METRIC_V2_PREV_DATE_PG_SQL = `
+  SELECT MAX(s.outcome_as_of_date) AS outcome_as_of_date
+    FROM learning.strategy_evidence_metric_snapshot_runs_v2 s
+   WHERE s.outcome_as_of_date < $1
+`
+
+export const LATEST_METRIC_V2_RUNS_FOR_DATE_PG_SQL = `
+  SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
+         to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') AS created_at_norm
+    FROM learning.strategy_evidence_metric_snapshot_runs_v2 s
+   WHERE s.outcome_as_of_date = $1
+     AND s.definition_version = $2
+     AND s.source_mode = 'authority_bridge'
+     AND s.status = 'ready'
+     AND EXISTS (
+       SELECT 1
+         FROM learning.strategy_evidence_metric_snapshot_rows_v2 m
+        WHERE m.snapshot_run_id = s.snapshot_run_id
+          AND sv_compat.json_extract(m.row_json, '$.definition_version') = $3
+     )
+`
+
+export const LATEST_METRIC_V2_ROWS_PG_SQL = `
+  SELECT sv_compat.json_extract(m.row_json, '$.strategy_id') AS strategy_id,
+         sv_compat.json_extract(m.row_json, '$.strategy_version') AS strategy_version,
+         sv_compat.json_extract(m.row_json, '$.primary_horizon_days')::BIGINT AS primary_horizon_days,
+         sv_compat.json_extract(m.row_json, '$.metric_name') AS metric_name,
+         sv_compat.json_extract(m.row_json, '$.metric_value')::DOUBLE PRECISION AS metric_value,
+         sv_compat.json_extract(m.row_json, '$.metric_status') AS metric_status,
+         sv_compat.json_extract(m.row_json, '$.sample_count')::BIGINT AS sample_count,
+         sv_compat.json_extract(m.row_json, '$.mature_dates')::BIGINT AS mature_dates,
+         sv_compat.json_extract(m.row_json, '$.outcome_as_of_date') AS outcome_as_of_date,
+         sv_compat.json_extract(m.row_json, '$.definition_version') AS definition_version,
+         sv_compat.json_extract(m.row_json, '$.evidence_json') AS evidence_json
+    FROM learning.strategy_evidence_metric_snapshot_rows_v2 m
+   WHERE m.snapshot_run_id = $1
+     AND sv_compat.json_extract(m.row_json, '$.definition_version') = $2
+   ORDER BY strategy_id ASC NULLS FIRST, strategy_version ASC NULLS FIRST, metric_name ASC NULLS FIRST
+`
+
+export const LATEST_METRIC_V1_RUNS_SINCE_PG_SQL = `
+  SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
+         to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') AS created_at_norm
+    FROM learning.strategy_evidence_metric_snapshot_runs_v1 s
+   WHERE s.outcome_as_of_date >= $1
+     AND s.definition_version = $2
+     AND s.source_mode = 'authority_bridge'
+     AND s.status = 'ready'
+   ORDER BY s.outcome_as_of_date DESC, to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') DESC NULLS LAST, s.snapshot_run_id DESC
+`
+
+export const LATEST_METRIC_V1_RUNS_ALL_PG_SQL = `
+  SELECT s.snapshot_run_id, s.outcome_as_of_date, s.created_at,
+         to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') AS created_at_norm
+    FROM learning.strategy_evidence_metric_snapshot_runs_v1 s
+   WHERE s.definition_version = $1
+     AND s.source_mode = 'authority_bridge'
+     AND s.status = 'ready'
+   ORDER BY s.outcome_as_of_date DESC, to_char(date_trunc('second', to_timestamp(round((sv_compat.julianday(s.created_at) - 2440587.5) * 86400.0 * 1000.0) / 1000.0) AT TIME ZONE 'UTC'), 'YYYY-MM-DD HH24:MI:SS') DESC NULLS LAST, s.snapshot_run_id DESC
+`
+
+export const LATEST_METRIC_V1_ROWS_PG_SQL = `
+  SELECT strategy_id, strategy_version, primary_horizon_days, metric_name, metric_value,
+         metric_status, sample_count, mature_dates, outcome_as_of_date, definition_version,
+         evidence_json
+    FROM learning.strategy_evidence_metrics_v1
+   WHERE outcome_as_of_date = $1
+     AND definition_version = $2
+   ORDER BY strategy_id ASC, strategy_version ASC, metric_name ASC
+`
+
 type SnapshotRunCandidate = {
   snapshot_run_id: string
   outcome_as_of_date: string

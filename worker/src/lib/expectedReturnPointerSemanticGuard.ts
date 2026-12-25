@@ -820,3 +820,200 @@ export function changedExpectedReturnSemanticTables(
   return (Object.keys(before.componentDigests) as Array<keyof typeof before.componentDigests>)
     .filter((table) => before.componentDigests[table] !== after.componentDigests[table])
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+function buildExpectedReturnHistoryIntervalPagePgSql(withCursor: boolean): string {
+  const cursorPredicate = withCursor
+    ? `AND (
+             h.effective_at > $2
+             OR (h.effective_at = $3 AND h.event_id > $4)
+           )`
+    : ''
+  const candLimit = withCursor ? '$5' : '$2'
+  const pageLimit = withCursor ? '$6' : '$3'
+  const hasMoreLimit = withCursor ? '$7' : '$4'
+  return `
+    WITH candidate AS (
+      SELECT h.model_name, h.event_id, h.version, h.artifact_id,
+             h.effective_at, h.retired_at, h.source, h.evidence_grade, h.evidence_json,
+             (
+               SELECT next_h.effective_at
+                 FROM learning.model_champion_history next_h
+                WHERE next_h.model_name = h.model_name
+                  AND (
+                    next_h.effective_at > h.effective_at
+                    OR (next_h.effective_at = h.effective_at AND next_h.event_id > h.event_id)
+                  )
+                ORDER BY next_h.effective_at ASC, next_h.event_id ASC
+                LIMIT 1
+             ) AS next_effective,
+             r.artifact_id AS registry_artifact_id,
+             r.model_name AS registry_model_name,
+             r.version AS registry_version,
+             r.artifact_path AS registry_artifact_path,
+             r.checksum AS registry_checksum,
+             p.artifact_id AS payload_artifact_id,
+             p.payload_checksum AS payload_checksum,
+             p.artifact_json AS payload_artifact_json,
+             CASE
+               WHEN sv_compat.json_valid(h.evidence_json) IS TRUE THEN h.evidence_json
+               ELSE '{}'
+             END AS safe_evidence_json,
+             CASE
+               WHEN sv_compat.json_valid(p.artifact_json) IS TRUE THEN p.artifact_json
+               ELSE '{}'
+             END AS safe_payload_artifact_json
+        FROM learning.model_champion_history h
+        LEFT JOIN learning.model_artifact_registry r ON r.artifact_id = h.artifact_id
+        LEFT JOIN learning.expected_return_artifact_payloads p ON p.artifact_id = h.artifact_id
+       WHERE h.model_name = $1
+         ${cursorPredicate}
+       ORDER BY h.effective_at ASC, h.event_id ASC
+       LIMIT ${candLimit}
+    ), page AS (
+      SELECT model_name, event_id, version, artifact_id, effective_at, retired_at,
+             source, evidence_grade, evidence_json, next_effective,
+             registry_artifact_id, registry_model_name, registry_version,
+             registry_artifact_path, registry_checksum,
+             payload_artifact_id, payload_checksum, payload_artifact_json,
+             safe_evidence_json, safe_payload_artifact_json
+        FROM candidate
+       ORDER BY effective_at ASC, event_id ASC
+       LIMIT ${pageLimit}
+    ), page_meta AS (
+      SELECT effective_at AS last_effective_at, event_id AS last_event_id
+        FROM page
+       ORDER BY effective_at DESC, event_id DESC
+       LIMIT 1
+    )
+    SELECT COUNT(*) AS total_rows,
+           SUM(CASE WHEN event_id IS NULL THEN 1 ELSE 0 END) AS null_event_id_rows,
+           SUM(CASE WHEN retired_at IS NULL THEN 1 ELSE 0 END) AS open_rows,
+           SUM(CASE
+             WHEN sv_compat.julianday(effective_at) IS NULL THEN 1
+             WHEN next_effective IS NOT NULL AND (
+               sv_compat.julianday(next_effective) IS NULL
+               OR sv_compat.julianday(next_effective) <= sv_compat.julianday(effective_at)
+               OR retired_at IS NULL
+               OR sv_compat.julianday(retired_at) <> sv_compat.julianday(next_effective)
+             ) THEN 1
+             WHEN next_effective IS NULL AND retired_at IS NOT NULL THEN 1
+             ELSE 0
+           END) AS invalid_intervals,
+           SUM(CASE WHEN registry_artifact_id IS NULL THEN 1 ELSE 0 END)
+             AS unresolved_registry_rows,
+           SUM(CASE WHEN payload_artifact_id IS NULL THEN 1 ELSE 0 END)
+             AS unresolved_payload_rows,
+           SUM(CASE
+             WHEN registry_artifact_id IS NOT NULL
+              AND (registry_model_name <> model_name OR registry_version <> version)
+             THEN 1 ELSE 0 END) AS identity_mismatch_rows,
+           SUM(CASE
+             WHEN source <> 'model_champion_history'
+               OR evidence_grade <> 'exact'
+               OR evidence_json IS NULL
+               OR sv_compat.json_valid(evidence_json) IS NOT TRUE
+               OR payload_artifact_json IS NULL
+               OR sv_compat.json_valid(payload_artifact_json) IS NOT TRUE
+               OR sv_compat.json_type(safe_evidence_json) <> 'object'
+               OR TRIM(COALESCE(sv_compat.json_extract(safe_evidence_json, '$.schema_version'), '')) = ''
+               OR (
+                 (safe_evidence_json::jsonb -> 'owner') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.owner') <> model_name
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'version') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.version') <> version
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'model_version') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.model_version') <> version
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'artifact_path') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.artifact_path') <> registry_artifact_path
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'artifact_checksum') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.artifact_checksum') <> registry_checksum
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'payload_checksum') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.payload_checksum') <> payload_checksum
+               )
+               OR (
+                 (safe_evidence_json::jsonb -> 'artifact_contract_version') IS NOT NULL
+                 AND sv_compat.json_extract(safe_evidence_json, '$.artifact_contract_version')
+                   <> sv_compat.json_extract(safe_payload_artifact_json, '$.artifact_contract_version')
+               )
+             THEN 1 ELSE 0 END) AS invalid_evidence_rows,
+           CASE WHEN (SELECT COUNT(*) FROM candidate) > ${hasMoreLimit} THEN 1 ELSE 0 END
+             AS page_has_more,
+           (SELECT last_effective_at FROM page_meta) AS page_last_effective_at,
+           (SELECT last_event_id FROM page_meta) AS page_last_event_id
+      FROM page
+  `
+}
+
+export const EXPECTED_RETURN_HISTORY_INTERVAL_FIRST_PAGE_PG_SQL = buildExpectedReturnHistoryIntervalPagePgSql(false)
+export const EXPECTED_RETURN_HISTORY_INTERVAL_NEXT_PAGE_PG_SQL = buildExpectedReturnHistoryIntervalPagePgSql(true)
+
+export const EXPECTED_RETURN_POINTERS_PG_SQL = `
+  SELECT model_name, champion_version, champion_artifact_id,
+         rollback_version, rollback_artifact_id, promoted_at,
+         promotion_reason, promotion_evidence_json
+    FROM learning.model_champion_pointers
+   WHERE model_name IN ($1, $2)
+   ORDER BY model_name ASC
+`
+
+export function buildExpectedReturnRegistryByIdsPgSql(count: number): string {
+  if (!Number.isInteger(count) || count < 1 || count > 25) {
+    throw new Error('expected_return_registry_id_count_invalid')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `
+    SELECT artifact_id, model_name, version, state, artifact_path, training_run_id,
+           feature_policy_version, checksum, offline_evidence_json
+      FROM learning.model_artifact_registry
+     WHERE artifact_id IN (${placeholders})
+     ORDER BY artifact_id ASC
+     LIMIT 25
+  `
+}
+
+export function buildExpectedReturnPayloadsByIdsPgSql(count: number): string {
+  if (!Number.isInteger(count) || count < 1 || count > 25) {
+    throw new Error('expected_return_payload_id_count_invalid')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `
+    SELECT artifact_id, model_name, model_version, serving_mode, artifact_json,
+           payload_checksum, source_artifact_path, source_artifact_checksum, source_cohort_id
+      FROM learning.expected_return_artifact_payloads
+     WHERE artifact_id IN (${placeholders})
+     ORDER BY artifact_id ASC
+     LIMIT 25
+  `
+}
+
+export function buildExpectedReturnHistoryByReferencesPgSql(openFlags: readonly boolean[]): string {
+  if (!openFlags.length || openFlags.length > 25) {
+    throw new Error('expected_return_history_reference_count_invalid')
+  }
+  const clauses = openFlags.map((isOpen, idx) => {
+    const base = idx * 3
+    return `(
+      model_name = $${base + 1} AND version = $${base + 2} AND artifact_id = $${base + 3}
+      AND retired_at IS ${isOpen ? '' : 'NOT '}NULL
+    )`
+  }).join(' OR ')
+  return `
+    SELECT event_id, model_name, version, artifact_id, effective_at, retired_at,
+           source, evidence_grade, evidence_json
+      FROM learning.model_champion_history
+     WHERE ${clauses}
+     ORDER BY model_name ASC, effective_at ASC, event_id ASC
+     LIMIT 25
+  `
+}

@@ -134,3 +134,47 @@ export async function atomicNavSupersessionPath(db: D1Database, from: string, cu
   }
   throw new Error('strategy_atomic_nav_registry_change_unexplained')
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+export const STRATEGY_ATOMIC_NAV_AUTHORITY_PG_SQL = `
+  SELECT owner
+    FROM learning.strategy_replacement_authority_v1
+   WHERE singleton_id = 1
+`
+
+export const STRATEGY_ATOMIC_NAV_FIRST_ADOPTION_PG_SQL = `
+  SELECT artifact_checksum, artifact_id, decision_checksum, policy_checksum,
+         knowledge_cutoff_date, receipt_json, receipt_checksum, created_at
+    FROM learning.strategy_atomic_nav_adoptions_v1
+   LIMIT 1
+`
+
+export const STRATEGY_ATOMIC_NAV_LEGACY_PROMOTION_GUARD_PG_SQL = `
+  SELECT CASE WHEN NOT EXISTS(
+    SELECT 1 FROM learning.strategy_replacement_authority_v1
+     WHERE singleton_id = 1
+       AND owner = 'original_paired_daily_nav'
+  ) THEN CAST(('strategy_replacement_nav_authority_missing' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER)
+    ELSE CAST(('strategy_replacement_nav_owns_registry' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ATOMIC_NAV_POLICY_BY_CHECKSUM_PG_SQL = `
+  SELECT policy_id, knowledge_cutoff_date, version, status, strategy_weights_json,
+         quarantined_strategy_ids_json, candidate_ready_strategy_ids_json,
+         base_weight_source, base_weight_run_id, evidence_json, canonical_payload,
+         checksum, created_at
+    FROM learning.strategy_production_policy_history_v1
+   WHERE policy_id = $1
+     AND checksum = $2
+   LIMIT 2
+`
+
+export const STRATEGY_ATOMIC_NAV_SUPERSESSION_PAGE_PG_SQL = `
+  SELECT artifact_checksum, artifact_id, decision_checksum, policy_checksum,
+         knowledge_cutoff_date, receipt_json, receipt_checksum, created_at
+    FROM learning.strategy_atomic_nav_adoptions_v1
+   WHERE sv_compat.json_extract(receipt_json, '$.before_registry_checksum') = $1
+     AND artifact_checksum > $2
+   ORDER BY artifact_checksum ASC
+   LIMIT 50
+`

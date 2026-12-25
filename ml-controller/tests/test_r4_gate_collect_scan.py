@@ -253,12 +253,16 @@ def test_card_949_pending_buys_and_same_evening_stages_explain_index_only_zero_s
         ), pb_plan
         assert not any("SCAN" in line for line in pb_plan), pb_plan
 
-        # 2. ops_chain_stage_state_v1 same-evening stages: PRIMARY KEY lookup, zero SCAN.
+        # 2. ops_chain_stage_state_v1 same-evening stages (10 required + pipeline & recommendation):
+        #    single PRIMARY KEY lookup, zero SCAN.
         _assert_shadow_read_only_sql(collect.SAME_EVENING_STAGES_SQL)
+        assert "pipeline" in collect.SAME_EVENING_QUERY_STAGES
+        assert "recommendation" in collect.SAME_EVENING_QUERY_STAGES
+        assert len(collect.SAME_EVENING_QUERY_STAGES) == 12
         stages_params = [
             "2026-12-24",
             *collect.SAME_EVENING_CHAIN_IDS,
-            *collect.SAME_EVENING_REQUIRED_STAGES,
+            *collect.SAME_EVENING_QUERY_STAGES,
         ]
         stages_plan = _explain(ops, collect.SAME_EVENING_STAGES_SQL, stages_params)
         assert any(

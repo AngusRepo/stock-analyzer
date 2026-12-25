@@ -80,9 +80,15 @@ EVENING_CHAIN_ROOT_SQL = (
     "AND business_date=? AND ticket_kind='physical_root' "
     "ORDER BY updated_at DESC, ticket_id DESC LIMIT 1"
 )
-# Card #949 (832-G2b): same-evening required stages for as_of when root is neither success nor error.
-# Excludes pipeline and recommendation (those finish ~07:30 the next trading day).
-# daily-snapshot lives in intraday_guard; the other 9 live in daily_readiness.
+# Card #949 (832-G2b + CR r1 F1): same-evening stage inspection on as_of.
+# Only in-progress root statuses inspect stages; error/blocked/skipped/missing/unknown root -> 1 (basis='root').
+# daily-snapshot lives in intraday_guard; the other 9 required stages + pipeline/recommendation live in daily_readiness.
+EVENING_CHAIN_ROOT_IN_PROGRESS_STATUSES: tuple[str, ...] = (
+    "accepted",
+    "queued",
+    "running",
+    "triggered",
+)
 SAME_EVENING_CHAIN_IDS: tuple[str, ...] = ("daily_readiness", "intraday_guard")
 SAME_EVENING_REQUIRED_STAGES: tuple[str, ...] = (
     "market-close-refresh",
@@ -96,11 +102,26 @@ SAME_EVENING_REQUIRED_STAGES: tuple[str, ...] = (
     "allocator-ev-readiness",
     "ml-predict",
 )
+# Next-morning stages (~07:30 NTD): pending/running/success/missing on as_of evening is OK,
+# but terminal failure on as_of evening must fail closed (1).
+SAME_EVENING_FAILURE_WATCH_STAGES: tuple[str, ...] = (
+    "pipeline",
+    "recommendation",
+)
+SAME_EVENING_TERMINAL_FAILURE_STATUSES: tuple[str, ...] = (
+    "error",
+    "blocked",
+    "skipped",
+)
+SAME_EVENING_QUERY_STAGES: tuple[str, ...] = (
+    *SAME_EVENING_REQUIRED_STAGES,
+    *SAME_EVENING_FAILURE_WATCH_STAGES,
+)
 SAME_EVENING_STAGES_SQL = (
     "SELECT stage_id, status FROM ops_chain_stage_state_v1 "
     "WHERE business_date=? "
     f"AND chain_id IN ({','.join('?' for _ in SAME_EVENING_CHAIN_IDS)}) "
-    f"AND stage_id IN ({','.join('?' for _ in SAME_EVENING_REQUIRED_STAGES)})"
+    f"AND stage_id IN ({','.join('?' for _ in SAME_EVENING_QUERY_STAGES)})"
 )
 
 
@@ -539,16 +560,28 @@ class Collector:
         tickets = self.q("ops", f"{TICKET_SCOPE_VIOLATIONS_SQL_PREFIX}{like})", params)
         return int(stages[0]["n"]) + int(tickets[0]["n"])
 
-    def _same_evening_stages_status(self, day: str) -> tuple[int, dict[str, str]]:
-        """Check all 10 SAME_EVENING_REQUIRED_STAGES in ops_chain_stage_state_v1; fail closed on missing/error/read failure."""
+    def _same_evening_stages_status(
+        self, day: str
+    ) -> tuple[int, dict[str, str], dict[str, str], list[str]]:
+        """Check all 10 required stages + 2 failure-watch stages (pipeline, recommendation) in one PK query.
+
+        Required stages must all be 'success' (missing/read failure/any non-'success' -> 1).
+        Failure-watch stages fail closed (1) if already in ('error', 'blocked', 'skipped');
+        'pending', 'running', 'success', or absent stays 0.
+        """
         try:
             rows = self.q(
                 "ops",
                 SAME_EVENING_STAGES_SQL,
-                [day, *SAME_EVENING_CHAIN_IDS, *SAME_EVENING_REQUIRED_STAGES],
+                [day, *SAME_EVENING_CHAIN_IDS, *SAME_EVENING_QUERY_STAGES],
             )
         except Exception:  # noqa: BLE001
-            return 1, {stage: "unreadable" for stage in SAME_EVENING_REQUIRED_STAGES}
+            return (
+                1,
+                {stage: "unreadable" for stage in SAME_EVENING_REQUIRED_STAGES},
+                {stage: "unreadable" for stage in SAME_EVENING_FAILURE_WATCH_STAGES},
+                ["stages:unreadable"],
+            )
         observed: dict[str, list[str]] = {}
         for row in rows:
             stage_id = row.get("stage_id")
@@ -556,38 +589,84 @@ class Collector:
                 status = row.get("status")
                 observed.setdefault(stage_id, []).append(str(status) if status is not None else "missing")
         stages: dict[str, str] = {}
+        next_morning_stages: dict[str, str] = {}
+        blockers: list[str] = []
         incomplete = 0
         for stage in SAME_EVENING_REQUIRED_STAGES:
             statuses = observed.get(stage)
             if not statuses:
                 stages[stage] = "missing"
+                blockers.append(f"stage:{stage}:missing")
                 incomplete = 1
             elif all(s == "success" for s in statuses):
                 stages[stage] = "success"
             else:
-                stages[stage] = next(s for s in statuses if s != "success")
+                bad = next(s for s in statuses if s != "success")
+                stages[stage] = bad
+                blockers.append(f"stage:{stage}:{bad}")
                 incomplete = 1
-        return incomplete, stages
+        for stage in SAME_EVENING_FAILURE_WATCH_STAGES:
+            statuses = observed.get(stage)
+            if not statuses:
+                next_morning_stages[stage] = "missing"
+                continue
+            bad = next((s for s in statuses if s in SAME_EVENING_TERMINAL_FAILURE_STATUSES), None)
+            if bad is not None:
+                next_morning_stages[stage] = bad
+                blockers.append(f"stage:{stage}:{bad}")
+                incomplete = 1
+            else:
+                next_morning_stages[stage] = statuses[0]
+        return incomplete, stages, next_morning_stages, blockers
 
     def evening_chain_incomplete(self, day: str, *, as_of: str | None = None) -> int:
         """Check evening-chain completion for day.
 
         Non-as_of days require the latest evening-chain physical_root ticket to be 'success'.
-        On as_of: root='error' is always 1 (stages are not consulted); root='success' is 0;
-        otherwise all 10 SAME_EVENING_REQUIRED_STAGES in ops_chain_stage_state_v1 must be 'success'.
+        On as_of:
+          - root == 'success' -> 0 (basis='root', stages not consulted).
+          - root in {'accepted', 'queued', 'running', 'triggered'} -> inspect ops_chain_stage_state_v1
+            (all 10 required stages must be 'success'; pipeline/recommendation must not be error/blocked/skipped).
+          - root in {'error', 'blocked', 'skipped'}, missing (None), or any unrecognized status -> 1
+            (basis='root', stages not consulted).
         """
         rows = self.q("ops", EVENING_CHAIN_ROOT_SQL, [day])
         root_status = rows[0]["status"] if rows else None
         if day != as_of:
             return 0 if root_status == "success" else 1
-        if root_status == "error":
-            self._evening_chain_basis = {"day": day, "basis": "root", "stages": None}
-            return 1
         if root_status == "success":
-            self._evening_chain_basis = {"day": day, "basis": "root", "stages": None}
+            self._evening_chain_basis = {
+                "day": day,
+                "basis": "root",
+                "root_status": "success",
+                "incomplete": 0,
+                "blockers": [],
+                "stages": None,
+                "next_morning_stages": None,
+            }
             return 0
-        incomplete, stages = self._same_evening_stages_status(day)
-        self._evening_chain_basis = {"day": day, "basis": "same_evening_stages", "stages": stages}
+        if root_status not in EVENING_CHAIN_ROOT_IN_PROGRESS_STATUSES:
+            blocker = "root:missing" if root_status is None else f"root:{root_status}"
+            self._evening_chain_basis = {
+                "day": day,
+                "basis": "root",
+                "root_status": root_status,
+                "incomplete": 1,
+                "blockers": [blocker],
+                "stages": None,
+                "next_morning_stages": None,
+            }
+            return 1
+        incomplete, stages, next_morning_stages, blockers = self._same_evening_stages_status(day)
+        self._evening_chain_basis = {
+            "day": day,
+            "basis": "same_evening_stages",
+            "root_status": root_status,
+            "incomplete": incomplete,
+            "blockers": blockers,
+            "stages": stages,
+            "next_morning_stages": next_morning_stages,
+        }
         return incomplete
 
     def paper_days(

@@ -21,7 +21,15 @@ from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissio
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
-from services.live_config import buy_cash_required, load_live_config, load_trading_fees
+from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_buy_caps,
+    check_trial_window,
+    is_trial_enabled,
+    load_trial_authorization,
+    trial_approval_scope,
+)
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
@@ -153,6 +161,7 @@ def _submit(
     fees_loader: Callable[[], Mapping[str, Any] | None] | None = None,
     snapshot_revalidator: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     now: datetime | Callable[[], datetime] | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
     # Legacy input is retained only to return an explicit fail-closed reason.
     intent: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -223,17 +232,37 @@ def _submit(
         live_config=live_config,
         fees=fees,
         now=current_now(),
+        trial_authorization_loader=trial_authorization_loader,
     )
     if packet_errors:
         return _blocked(packet, packet_errors, env_status=env_status)
+    # Valid here: validate_execution_packet already refused any config error.
+    validated_live_config, _ = live_limits(live_config, values)
+    trial_mode = validated_live_config["mode"] == "paper" and is_trial_enabled(values)
 
     execution_gateway = gateway
-    try:
-        execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
-    except LiveSubmissionBlocked as exc:
-        return _blocked(packet, str(exc), env_status=env_status)
     symbol = str(packet_intent.get("symbol") or "")
     side = str(packet_intent.get("side") or "").lower()
+    try:
+        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
+            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
+                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
+            else:
+                execution_gateway.assert_live_submission_allowed(side=side)
+        else:
+            execution_gateway.assert_live_submission_allowed()
+    except LiveSubmissionBlocked as exc:
+        if unreadable_control_reason(str(exc)) is not None and not _accepts_kwarg(
+            execution_gateway.assert_live_submission_allowed, "trading_date"
+        ):
+            notify_control_unreadable_blocked(
+                reason=str(exc),
+                side=side,
+                trading_date=trade_date,
+                now=current_now(),
+                env=values,
+            )
+        return _blocked(packet, str(exc), env_status=env_status)
     price = limit_price(packet_intent)
     broker_truth = packet.get("broker_truth") if isinstance(packet.get("broker_truth"), Mapping) else {}
     exchange = str(broker_truth.get("exchange") or "")
@@ -262,6 +291,35 @@ def _submit(
         return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
 
     with _SUBMIT_LOCK:
+        if trial_mode:
+            # SPEC 附錄：試單 Rule 3: re-check authorization and all 3 caps right before reserve/submit;
+            # reject without shrinking and fail closed on any read failure.
+            try:
+                trial_auth, trial_sha = load_trial_authorization(values, loader=trial_authorization_loader)
+            except TrialAuthorizationError as exc:
+                return _blocked(packet, exc.reason, env_status=env_status)
+            window_err = check_trial_window(trial_auth, now=current_now(), side=side)
+            if window_err:
+                return _blocked(packet, window_err, env_status=env_status)
+            if side == "buy":
+                key_str = str(packet.get("idempotency_key") or "")
+                try:
+                    cumulative_buy = float(repo.scope_buy_notional(trial_approval_scope(trial_sha), exclude_key=key_str))
+                    open_buy_syms = list(repo.open_buy_symbols(str(packet.get("trade_date") or ""), exclude_key=key_str))
+                except Exception:
+                    return _blocked(packet, "trial_cumulative_buy_unreadable", env_status=env_status)
+                raw_held = actual_broker_truth.get("held_symbols")
+                if not isinstance(raw_held, (list, tuple, set)) or any(not isinstance(item, str) for item in raw_held):
+                    return _blocked(packet, "trial_held_symbols_unavailable", env_status=env_status)
+                cap_err = check_trial_buy_caps(
+                    trial_auth,
+                    symbol=symbol,
+                    order_notional_twd=int(packet_intent.get("requestedShares") or 0) * price,
+                    cumulative_buy_twd=cumulative_buy,
+                    held_symbols=set(raw_held) | set(open_buy_syms),
+                )
+                if cap_err:
+                    return _blocked(packet, cap_err, env_status=env_status)
         if side == "sell":
             exclude_key = str(packet.get("idempotency_key") or "")
             requested_shares = int(packet_intent.get("requestedShares") or 0)

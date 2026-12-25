@@ -43,6 +43,18 @@ except ModuleNotFoundError:  # allow pure domain tests without HTTP deps
 
 logger = logging.getLogger(__name__)
 
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_window,
+    is_sha256_hex,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    parse_aware_timestamp,
+    trial_approval_scope,
+)
+
+
 GENESIS_SHA256 = "0" * 64
 POLICY = "stop_new_live_orders_preserve_broker_lifecycle_v1"
 COLUMNS = (
@@ -569,6 +581,7 @@ class D1SubmissionControl:
         alert_sender: Callable[[dict[str, Any]], Any] | None = None,
         submit_timeout_seconds: float | None = None,
         read_timeout: float | None = None,
+        trial_authorization_loader: Callable[[], Any] | None = None,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
@@ -595,6 +608,7 @@ class D1SubmissionControl:
             self._alerter = alerter
         else:
             self._alerter = _DEFAULT_ALERTER
+        self._trial_authorization_loader = trial_authorization_loader
 
     # ---- reads -------------------------------------------------------------
     def _chain(
@@ -636,10 +650,14 @@ class D1SubmissionControl:
         }
 
     def _resume_invalid_reason(self, row: Mapping[str, Any]) -> str | None:
-        """None when the resume row still authorizes Live; otherwise why it does not."""
+        """None when the formal resume row still authorizes Live; otherwise why it does not."""
+        if is_trial_enabled(self._env):
+            return "live_formal_resume_blocked_while_trial_enabled"
         approval = self._approval()
         if not all(approval.values()):
             return "live_approval_env_missing"
+        if is_trial_scope(approval["approval_scope"]):
+            return "live_approval_env_invalid"
         if not _SHA256.fullmatch(approval["gate_receipt_sha256"]):
             return "live_approval_env_invalid"
         if any(row.get(key) != value for key, value in approval.items()):
@@ -648,6 +666,57 @@ class D1SubmissionControl:
         if expires is None or self._now() >= expires:
             return "live_approval_expired"
         return None
+
+    @staticmethod
+    def _revoked_trial_hashes(rows: list[dict[str, Any]]) -> set[str]:
+        """Trial authorization hashes used in any resume row that was later paused."""
+        revoked: set[str] = set()
+        seen_since_pause: set[str] = set()
+        for row in rows:
+            if row["action"] == "pause":
+                revoked.update(seen_since_pause)
+                seen_since_pause.clear()
+            elif row["action"] == "resume" and is_trial_scope(row.get("approval_scope")):
+                sha = str(row.get("gate_receipt_sha256") or "").strip().lower()
+                if sha:
+                    seen_since_pause.add(sha)
+        return revoked
+
+    def _trial_revoked_by_pause(
+        self,
+        auth: Mapping[str, Any],
+        auth_sha: str,
+        rows: list[dict[str, Any]],
+    ) -> bool:
+        """SPEC 附錄：試單 Rule 5: once paused, reopening requires a new authorization approved after the pause."""
+        pauses = [row["created_at"] for row in rows if row["action"] == "pause"]
+        if not pauses:
+            return True
+        last_pause = _parse_time(pauses[-1])
+        approved_at = parse_aware_timestamp(auth.get("wei_approved_at"))
+        if last_pause is None or approved_at is None or approved_at <= last_pause:
+            return True
+        return auth_sha in self._revoked_trial_hashes(rows)
+
+    def _trial_resume_state(self, row: Mapping[str, Any], rows: list[dict[str, Any]]) -> tuple[str | None, str | None]:
+        """Return (invalid_reason, trial_phase) for a trial resume row."""
+        if not is_trial_enabled(self._env):
+            return "live_trial_disabled", None
+        try:
+            auth, auth_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+        except TrialAuthorizationError as exc:
+            return exc.reason, None
+        expected_scope = trial_approval_scope(auth_sha)
+        if row.get("approval_scope") != expected_scope or row.get("gate_receipt_sha256") != auth_sha:
+            return "trial_authorization_changed_since_resume", None
+        if self._trial_revoked_by_pause(auth, auth_sha, rows):
+            return "live_trial_authorization_revoked_by_pause", None
+        window_buy = check_trial_window(auth, now=self._now(), side="buy")
+        if window_buy == "trial_authorization_not_started":
+            return "trial_authorization_not_started", None
+        if window_buy == "trial_authorization_expired":
+            return None, "expired_sell_only"
+        return None, "active"
 
     def state(
         self,
@@ -686,15 +755,39 @@ class D1SubmissionControl:
         # A resume that no longer authorizes Live reads as paused, but it is not a
         # durable pause: restoring the env would reopen Live, so the UI keeps the
         # one-click pause available until a pause row is written.
+        if is_trial_scope(latest.get("approval_scope")):
+            invalid, trial_phase = self._trial_resume_state(latest, rows)
+            if invalid:
+                return {**base, "status": PAUSED, "reason": invalid, "durable_pause": False}
+            return {
+                **base,
+                "status": OPEN,
+                "reason": "trial_authorization_expired" if trial_phase == "expired_sell_only" else None,
+                "durable_pause": False,
+                "authorization_kind": "trial",
+                "trial_phase": trial_phase,
+            }
         invalid = self._resume_invalid_reason(latest)
         if invalid:
             return {**base, "status": PAUSED, "reason": invalid, "durable_pause": False}
-        return {**base, "status": OPEN, "reason": None, "durable_pause": False}
+        return {**base, "status": OPEN, "reason": None, "durable_pause": False, "authorization_kind": "formal"}
 
-    def closed_reason(self) -> str | None:
-        """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""
+    def closed_reason_for_side(self, side: str | None = None) -> str | None:
+        """None only when a new Live order of `side` may be submitted (strict 1-attempt, 1-2s cap).
+
+        During trial wind-down (after end_date, never paused), sells remain allowed
+        while buys and callers without side='sell' fail closed.
+        """
         state = self.state(fast_fail=True)
-        return None if state["status"] == OPEN else f"live_submission_paused:{state['reason']}"
+        if state["status"] != OPEN:
+            return f"live_submission_paused:{state['reason']}"
+        if state.get("trial_phase") == "expired_sell_only" and str(side or "").lower() != "sell":
+            return "live_submission_paused:trial_authorization_expired"
+        return None
+
+    def closed_reason(self, *, side: str | None = None) -> str | None:
+        """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""
+        return self.closed_reason_for_side(side)
 
     def notify_blocked_if_unreadable(
         self,
@@ -774,17 +867,21 @@ class D1SubmissionControl:
     def resume(self, *, request_id: str, actor: str, reason: str, approval_scope: str,
                approval_expires_at: str, gate_receipt_sha256: str) -> dict[str, Any]:
         request_id, actor, reason = _text(request_id, 128), _text(actor, 160), _text(reason, 500)
+        if is_trial_enabled(self._env):
+            raise SubmissionControlConflict("live_resume_blocked_while_trial_enabled")
         requested = {
             "approval_scope": str(approval_scope or "").strip(),
             "approval_expires_at": str(approval_expires_at or "").strip(),
             "gate_receipt_sha256": str(gate_receipt_sha256 or "").strip().lower(),
         }
+        if is_trial_scope(requested["approval_scope"]):
+            raise SubmissionControlConflict("live_resume_trial_scope_not_allowed_for_formal")
         if not _SHA256.fullmatch(requested["gate_receipt_sha256"]):
             raise SubmissionControlConflict("live_resume_gate_receipt_invalid")
         approval = self._approval()
         if not all(approval.values()):
             raise SubmissionControlConflict("live_approval_env_missing")
-        if not _SHA256.fullmatch(approval["gate_receipt_sha256"]):
+        if is_trial_scope(approval["approval_scope"]) or not _SHA256.fullmatch(approval["gate_receipt_sha256"]):
             raise SubmissionControlConflict("live_approval_env_invalid")
         if requested != approval:
             raise SubmissionControlConflict("live_resume_approval_mismatch")
@@ -798,6 +895,58 @@ class D1SubmissionControl:
                 raise SubmissionControlConflict("live_submission_not_paused")
             self._append(rows, {"action": "resume", "request_id": request_id, "actor": actor,
                                 "reason": reason, **requested})
+            row = self._replay(self._chain(), request_id, "resume")
+            if row is None:
+                raise RuntimeError("live_resume_not_persisted")
+        return {**self.state(), "resume_receipt": self._receipt(row)}
+
+    def resume_trial(
+        self,
+        *,
+        request_id: str,
+        actor: str,
+        reason: str,
+        trial_authorization_sha256: str,
+    ) -> dict[str, Any]:
+        """Open trial submission using the separate Trial Authorization (never formal receipt).
+
+        SPEC 附錄：試單 Rule 5: once one-click pause has been triggered, reopening requires a
+        brand-new Trial Authorization approved strictly after the pause timestamp and never
+        previously revoked by a pause.
+        """
+        request_id, actor, reason = _text(request_id, 128), _text(actor, 160), _text(reason, 500)
+        if not is_trial_enabled(self._env):
+            raise SubmissionControlConflict("live_trial_disabled")
+        requested_sha = str(trial_authorization_sha256 or "").strip().lower()
+        if not is_sha256_hex(requested_sha):
+            raise SubmissionControlConflict("live_trial_resume_authorization_invalid")
+        try:
+            auth, auth_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+        except TrialAuthorizationError as exc:
+            raise SubmissionControlConflict(exc.reason) from None
+        if requested_sha != auth_sha:
+            raise SubmissionControlConflict("live_trial_resume_authorization_mismatch")
+        if check_trial_window(auth, now=self._now(), side="buy") == "trial_authorization_expired":
+            raise SubmissionControlConflict("trial_authorization_expired")
+        rows = self._chain()
+        row = self._replay(rows, request_id, "resume")
+        if row is None:
+            if rows[-1]["action"] != "pause":
+                raise SubmissionControlConflict("live_submission_not_paused")
+            if self._trial_revoked_by_pause(auth, auth_sha, rows):
+                raise SubmissionControlConflict("live_trial_authorization_revoked_by_pause")
+            self._append(
+                rows,
+                {
+                    "action": "resume",
+                    "request_id": request_id,
+                    "actor": actor,
+                    "reason": reason,
+                    "approval_scope": trial_approval_scope(auth_sha),
+                    "approval_expires_at": f"{auth['end_date']}T23:59:59+08:00",
+                    "gate_receipt_sha256": auth_sha,
+                },
+            )
             row = self._replay(self._chain(), request_id, "resume")
             if row is None:
                 raise RuntimeError("live_resume_not_persisted")

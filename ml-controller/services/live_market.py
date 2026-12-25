@@ -29,6 +29,13 @@ from services.execution_gateway_live_relay import _config, _headers
 from services.execution_gateway_shadow_relay import fetch_google_identity_token
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.live_config import LiveConfigInvalid, in_continuous_session, live_limits
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_window,
+    is_trial_enabled,
+    load_trial_authorization,
+    trial_approval_scope,
+)
 
 TW = ZoneInfo("Asia/Taipei")
 BOOK_SOURCE = "shioaji_proxy_orderbook"
@@ -61,7 +68,8 @@ class GatewayLiveMarket:
                  env: Mapping[str, str] | None = None,
                  post_fn: Callable[..., Any] = httpx.post,
                  identity_token_provider: Callable[[str], str] | None = None,
-                 now: Callable[[], datetime] | None = None) -> None:
+                 now: Callable[[], datetime] | None = None,
+                 trial_authorization_loader: Callable[[], Any] | None = None) -> None:
         self._env = env if env is not None else os.environ
         try:
             self._config, self._freshness = live_limits(live_config, self._env)
@@ -74,6 +82,7 @@ class GatewayLiveMarket:
         self._post = post_fn
         self._identity = identity_token_provider or fetch_google_identity_token
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._trial_authorization_loader = trial_authorization_loader
         self.marks_error: str | None = None  # why the last account() read has no marks at all
 
     # --- private execution gateway (read routes only) ---
@@ -171,11 +180,37 @@ class GatewayLiveMarket:
             raise LiveMarketUnavailable("kill_switch_active_or_unknown")
         if not in_continuous_session(self._config, self._now().astimezone(TW)):
             raise LiveMarketUnavailable("market_session_closed")
-        scope = str(self._env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         secret = str(self._env.get("LIVE_EXECUTION_HMAC_SECRET") or "")
-        if not scope or not secret:
+        if not secret:
             raise LiveMarketUnavailable("live_packet_config_incomplete")
         quote_limits = self._require_quote_max_age_ms()
+        trial_enabled = is_trial_enabled(self._env)
+        if self._config["mode"] == "live":
+            if trial_enabled:
+                raise LiveMarketUnavailable("live_trial_conflicts_with_formal_mode")
+            scope = str(self._env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+            if not scope:
+                raise LiveMarketUnavailable("live_packet_config_incomplete")
+            approval: dict[str, Any] = {"approved_by": "Wei", "scope": scope}
+        else:
+            if not trial_enabled:
+                raise LiveMarketUnavailable("live_config_mode_not_live")
+            try:
+                trial_auth, trial_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+            except TrialAuthorizationError as exc:
+                raise LiveMarketUnavailable(exc.reason) from None
+            window_err = check_trial_window(
+                trial_auth, now=self._now().astimezone(timezone.utc), side=str(intent.get("side") or "")
+            )
+            if window_err:
+                raise LiveMarketUnavailable(window_err)
+            approval = {
+                "approved_by": "Wei",
+                "kind": "trial",
+                "scope": trial_approval_scope(trial_sha),
+                "trial_authorization_sha256": trial_sha,
+                "release_sha": trial_auth["release_sha"],
+            }
         # Latency optimization (Card #162 11:42 TW): complete Hub + broker-truth reads BEFORE
         # stamping packet generated_at / expires_at so network I/O does not burn the 5s TTL.
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,
@@ -194,7 +229,7 @@ class GatewayLiveMarket:
             "schema_version": SCHEMA_VERSION, "idempotency_key": idempotency_key, "trade_date": trade_date,
             "generated_at": generated.isoformat(),
             "expires_at": (generated + timedelta(seconds=self._freshness["max_packet_age_seconds"])).isoformat(),
-            "approval": {"approved_by": "Wei", "scope": scope},
+            "approval": approval,
             "controls": {"risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True,
                          "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True},
             "execution_quote_max_age_ms": quote_limits,

@@ -40,6 +40,13 @@ from services.live_config import (
 )
 from services.live_ledger import account_holdings, account_nav, pending_settlement_total
 from services.live_paper_reader import PaperDenominatorNotReady
+from services.live_trial import (
+    TrialAuthorizationError,
+    check_trial_buy_caps,
+    check_trial_window,
+    is_trial_enabled,
+    load_trial_authorization,
+)
 
 SCHEMA_VERSION = "live-intake-conversion-v1"
 TW = ZoneInfo("Asia/Taipei")
@@ -439,6 +446,7 @@ class IntakeRepository(Protocol):
     def sent_rows(self, sent_on: str) -> list[dict[str, Any]]: ...
     def first_trade_date(self) -> str | None: ...
     def symbol_rows(self, symbol: str) -> list[dict[str, Any]]: ...
+    def buy_rows_since(self, start_date: str) -> list[dict[str, Any]]: ...
     def raise_alert(self, alert: str, day: str, reason: str) -> bool: ...
     def clear_alert(self, alert: str) -> None: ...
 
@@ -570,6 +578,13 @@ class D1IntakeRepository:
     ) -> int:
         """System-owned sellable shares from live execution ledger on the execution D1."""
         return int(self.system_position_ledger(symbol, exclude_key=exclude_key, today=today, now=now)["sellable_shares"])
+
+    def buy_rows_since(self, start_date: str) -> list[dict[str, Any]]:
+        """Relayed or in-flight buy rows since start_date (for trial cumulative buy cap)."""
+        return [dict(r) for r in self._query(
+            f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 "
+            "WHERE side='buy' AND status IN ('RELAYED','UNKNOWN') AND COALESCE(sent_on, trade_date)>=? "
+            "ORDER BY created_at, paper_order_ref", [start_date], 5.0)]
 
 
 class LiveMarket(Protocol):
@@ -776,6 +791,8 @@ def run_live_intake(
     system_position_ledger: Callable[..., Mapping[str, Any]] | None = None,
     all_system_position_ledgers: Callable[..., Mapping[str, Mapping[str, Any]]] | None = None,
     notify_control_unreadable: Callable[[str, int, int, str], Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """One pull pass over every committed Paper order (full history, for Paper holdings).
 
@@ -809,9 +826,17 @@ def run_live_intake(
         repository.clear_alert(LIVE_CONFIG_ALERT)
     except Exception as exc:
         _LOG.warning("live_intake_alert_state_unavailable:%s", type(exc).__name__)
-    if live_config["mode"] != "live":
+    trial_enabled = is_trial_enabled(env)
+    trial_mode = False
+    if live_config["mode"] == "live":
+        if trial_enabled:
+            return {**summary, "status": "blocked", "reason": "live_trial_conflicts_with_formal_mode"}
+    elif live_config["mode"] == "paper":
+        if not trial_enabled:
+            return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
+        trial_mode = True
+    else:
         return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
-
     def read_control() -> dict[str, Any]:
         try:
             return dict(submission_state())
@@ -1090,6 +1115,14 @@ def run_live_intake(
             known_sell_leg_keys=_sell_leg_keys_map(symbol_hint, symbol_ledger),
         )
 
+    def _control_admits_mode(state: Mapping[str, Any]) -> bool:
+        if state.get("status") != "live_submission_open":
+            return False
+        kind = state.get("authorization_kind")
+        if trial_mode:
+            return kind == "trial"
+        return kind != "trial"
+
     control = read_control()
     account = _Account(market, today, reserved, before_broker_read=_capture_pre_broker_ledgers)
 
@@ -1103,7 +1136,16 @@ def run_live_intake(
     # Check prior-day unreconciled legs & overfilled legs once per pass (CR r3 F1/F2).
     check_ledger_health_without_broker()
 
-    open_ = control.get("status") == "live_submission_open"
+    if trial_mode:
+        try:
+            initial_trial_auth, _ = load_trial_authorization(env or {}, loader=trial_authorization_loader)
+        except TrialAuthorizationError as exc:
+            return {**summary, "status": "blocked", "reason": exc.reason}
+        pre_start_err = check_trial_window(initial_trial_auth, now=now, side="sell")
+        if pre_start_err:
+            return {**summary, "status": "blocked", "reason": pre_start_err}
+
+    open_ = _control_admits_mode(control)
     in_session = trading_day_confirmed and in_continuous_session(live_config, now_tw)
     can_release = in_session and now_tw.strftime("%H:%M") >= live_config["session"]["deferred_sell_release"]
     after_close = now_tw > session_close_at(live_config, now_tw)
@@ -1135,9 +1177,13 @@ def run_live_intake(
         if paused is None:
             record_unreadable_block(row, fresh.get("reason"))
             return "live_submission_control_incomplete"
-        if fresh.get("status") != "live_submission_open":
+        if not _control_admits_mode(fresh):
+            if fresh.get("status") == "live_submission_open":
+                return "live_trial_formal_authorization_mismatch"
             record_unreadable_block(row, fresh.get("reason"))
             return str(fresh.get("reason") or "live_submission_not_open")
+        if trial_mode and fresh.get("trial_phase") == "expired_sell_only" and row["side"] != "sell":
+            return "trial_authorization_expired"
         moment = read_clock().astimezone(TW)
         if moment.date().isoformat() != today or not in_continuous_session(live_config, moment):
             return "outside_continuous_session_at_send"
@@ -1149,7 +1195,8 @@ def run_live_intake(
            "read_symbol_ledger": read_symbol_ledger, "pre_broker_ledgers": pre_broker_ledgers,
            "ensure_alignment_checked": ensure_alignment_checked,
            "alignment_state": alignment_state, "record_unreadable_block": record_unreadable_block,
-           "paper_orders": paper_orders, "emit": emit}
+           "paper_orders": paper_orders, "emit": emit, "trial_mode": trial_mode, "env": env or {},
+           "trial_authorization_loader": trial_authorization_loader}
 
     if open_ and can_release and control.get("last_pause_at") is not None:
         _liquidation_topups(
@@ -2311,6 +2358,60 @@ def explicit_block_before_reservation(result: Mapping[str, Any]) -> bool:
             and "execution_reservation_failed" not in reasons)
 
 
+def _trial_pre_send_error(
+    row: Mapping[str, Any],
+    *,
+    shares: int,
+    price: float,
+    today: str,
+    account: _Account,
+    repository: IntakeRepository,
+    env: Mapping[str, str],
+    trial_authorization_loader: Callable[[], Any] | None,
+    now: datetime,
+) -> str | None:
+    """SPEC 附錄：試單 Rules 2–4: re-read authorization & all 3 buy caps before every order.
+
+    Rejects without shrinking; fails closed on any read error; sells bypass buy caps and
+    remain allowed after end_date.
+    """
+    try:
+        trial_auth, _ = load_trial_authorization(env, loader=trial_authorization_loader)
+    except TrialAuthorizationError as exc:
+        return exc.reason
+    side = str(row["side"])
+    window_err = check_trial_window(trial_auth, now=now, side=side)
+    if window_err:
+        return window_err
+    if side != "buy":
+        return None
+    ref = str(row["paper_order_ref"])
+    try:
+        prior_buys = repository.buy_rows_since(trial_auth["start_date"])
+        cumulative_buy = 0.0
+        for prior in prior_buys:
+            if str(prior["paper_order_ref"]) == ref:
+                continue
+            prior_shares, prior_price = _row_order(prior)
+            cumulative_buy += prior_shares * prior_price
+        held_symbols = {sym for sym, qty in account.held.items() if qty > 0}
+        for sent in repository.sent_rows(today):
+            if sent["side"] == "buy" and sent["status"] in {"RELAYED", "UNKNOWN"} and str(sent["paper_order_ref"]) != ref:
+                held_symbols.add(str(sent["symbol"]))
+        for pend in repository.pending():
+            if pend["side"] == "buy" and pend["status"] == "UNKNOWN" and str(pend["paper_order_ref"]) != ref:
+                held_symbols.add(str(pend["symbol"]))
+    except Exception:
+        return "trial_cumulative_buy_unreadable"
+    return check_trial_buy_caps(
+        trial_auth,
+        symbol=str(row["symbol"]),
+        order_notional_twd=shares * price,
+        cumulative_buy_twd=cumulative_buy,
+        held_symbols=held_symbols,
+    )
+
+
 def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepository,
           relay: Callable[[Mapping[str, Any], str], Mapping[str, Any]], today: str, account: _Account,
           summary: dict[str, Any], hold_reason: Callable[[Mapping[str, Any]], str | None],
@@ -2324,7 +2425,10 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
           alignment_state: Mapping[str, Any],
           record_unreadable_block: Callable[[Mapping[str, Any], Any], None],
           paper_orders: list[Mapping[str, Any]],
-          emit: Callable[[str, Mapping[str, Any]], None]) -> None:
+          emit: Callable[[str, Mapping[str, Any]], None],
+          trial_mode: bool = False,
+          env: Mapping[str, str] | None = None,
+          trial_authorization_loader: Callable[[], Any] | None = None) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
     converted = shares = int(row["live_shares"])
@@ -2466,6 +2570,23 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                     today, row, shares, "deferred_quote_unavailable",
                 )
         return _hold(ref, summary, "deferred_quote_unavailable")
+
+    if trial_mode:
+        trial_err = _trial_pre_send_error(
+            row,
+            shares=shares,
+            price=price,
+            today=today,
+            account=account,
+            repository=repository,
+            env=env or {},
+            trial_authorization_loader=trial_authorization_loader,
+            now=read_clock(),
+        )
+        if trial_err is not None:
+            if row["side"] == "buy":
+                return _block(repository, row, summary, reason=trial_err)
+            return _hold(ref, summary, trial_err)
 
     # Latency optimization (Card #162 11:42 TW): check submission control & session BEFORE signing
     # the 5s packet so a slow control read never burns post-sign packet TTL!

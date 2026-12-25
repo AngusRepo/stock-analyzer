@@ -504,7 +504,10 @@ class PersistentFinlabExecutionGateway:
         trading_date: str | None = None,
     ) -> None:
         try:
-            reason = self.submission_control.closed_reason()
+            if side is not None and hasattr(self.submission_control, "closed_reason_for_side"):
+                reason = self.submission_control.closed_reason_for_side(side)
+            else:
+                reason = self.submission_control.closed_reason()
         except Exception as exc:
             self._notify_unreadable_block(
                 "live_submission_control_unavailable",
@@ -583,10 +586,15 @@ class PersistentFinlabExecutionGateway:
             cash = float(self._account.get_cash())
             positions = list(api.list_positions(api.stock_account, unit=sj.Unit.Share) or [])
             position_shares = 0
+            held_totals: dict[str, int] = {}
             for position in positions:
                 code = str(_field(position, "code", "") or _field(position, "stock_id", ""))
+                qty = int(float(_field(position, "quantity", 0) or 0))
+                if code:
+                    held_totals[code] = held_totals.get(code, 0) + qty
                 if code == symbol:
-                    position_shares += int(float(_field(position, "quantity", 0) or 0))
+                    position_shares += qty
+            held_symbols = sorted(code for code, qty in held_totals.items() if qty > 0)
             actual_account_id = str(_field(api.stock_account, "account_id", "") or "")
             expected_account_id = str(self.env.get("SHIOAJI_ACCOUNT_ID") or "")
             return {
@@ -594,6 +602,7 @@ class PersistentFinlabExecutionGateway:
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "available_cash": cash,
                 "position_shares": position_shares,
+                "held_symbols": held_symbols,
                 "account_match": bool(actual_account_id and expected_account_id and actual_account_id == expected_account_id),
             }
 

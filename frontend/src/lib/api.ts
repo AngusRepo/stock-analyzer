@@ -569,43 +569,6 @@ export type ObservabilityEventReport = {
   }>
 }
 
-export type ObservabilityIncident = {
-  id: string
-  severity: ObservabilitySeverity
-  status: 'open' | 'watch' | 'resolved'
-  domain: ObservabilityDomain
-  owner: string
-  title: string
-  root_cause: string
-  impact: string
-  first_seen?: string
-  last_seen?: string
-  affected_symbols: string[]
-  run_ids: string[]
-  next_action: string
-  source_event_ids: string[]
-  evidence: Record<string, unknown>
-}
-
-export type ObservabilityDrilldownReport = {
-  success: true
-  version: 'obs-drilldown-v1'
-  generated_at: string
-  date: string
-  overall: ObservabilitySeverity
-  incidents: ObservabilityIncident[]
-  domain_summary: Array<{
-    domain: ObservabilityDomain
-    owner: string
-    open_count: number
-    worst_severity: ObservabilitySeverity
-  }>
-  operator_questions: Array<{
-    question: string
-    answer_path: string
-  }>
-}
-
 export type StorageCapacitySnapshot = {
   success: true
   schema_version: 'storage-capacity-snapshot-v2'
@@ -650,36 +613,7 @@ export const storageApi = {
   capacity: () => get<StorageCapacitySnapshot>('/admin/storage/capacity'),
 }
 
-export type ShadowEvidenceClock = {
-  mechanism: 'shadow_a' | 'rfs_allocator' | 'execution_parity'
-  label: string
-  governance: 'comparison_only' | 'manual_only'
-  auto_promote: false
-  status: string
-  latest_evidence_date: string | null
-  sample_count: number | null
-  distinct_dates: number
-  supported_regimes: string[]
-  coverage: number | null
-  incumbent_delta: number | null
-  confidence_bound: number | null
-  blockers: string[]
-  artifact_or_packet_checksum: string | null
-  details: Record<string, unknown>
-}
-
-export type ShadowEvidenceClockReport = {
-  success: true
-  mode: 'read_only'
-  schema_version: 'shadow-evidence-clocks-v1'
-  generated_at: string
-  clocks_are_independent: true
-  production_effect: false
-  clocks: ShadowEvidenceClock[]
-}
-
 export const observabilityApi = {
-  evidenceClocks: () => get<ShadowEvidenceClockReport>('/admin/observability/evidence-clocks'),
   events: (opts?: { date?: string; live?: boolean; reuseRecent?: boolean }) => {
     const params = new URLSearchParams()
     if (opts?.date) params.set('date', opts.date)
@@ -688,101 +622,8 @@ export const observabilityApi = {
     const query = params.toString()
     return get<ObservabilityEventReport>(`/admin/observability/events${query ? `?${query}` : ''}`)
   },
-  drilldown: (opts?: { date?: string; live?: boolean }) => {
-    const params = new URLSearchParams()
-    if (opts?.date) params.set('date', opts.date)
-    if (opts?.live) params.set('live', '1')
-    const query = params.toString()
-    return get<ObservabilityDrilldownReport>(`/admin/observability/drilldown${query ? `?${query}` : ''}`)
-  },
   reviewGaPromotion: (body: { action: 'request' | 'approve' | 'reject'; level?: 'L3' | 'L4'; reason?: string }) =>
     post<any>('/admin/ga-promotion/review', body),
-}
-
-export type OpsRunbookReport = {
-  success: true
-  version: 'ops-runbook-v1'
-  mode: 'read_only'
-  rollback_playbook: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  resource_cleanup: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  disaster_drill: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  release_gate: string[]
-}
-
-export type OpsResourceAuditReport = {
-  success: true
-  version: 'ops-resource-audit-v1'
-  mode: 'read_only'
-  generated_at: string
-  items: Array<{
-    id: string
-    owner: string
-    status: 'ok' | 'warn' | 'manual_required'
-    summary: string
-    metrics: Record<string, unknown>
-    mutation_allowed: false
-    next_action: string
-  }>
-}
-
-export type DataDomainCutoverReadinessReport = {
-  success: true
-  schema_version: 'data-domain-cutover-readiness-v2'
-  strict_enable_allowed: boolean
-  active_domains: string[]
-  strict_requested: boolean
-  routing_contract_gates: Record<string, boolean>
-  projection_contract_gates: Record<string, boolean>
-  domains: Array<{
-    domain: string
-    data_ready: boolean
-    cutover_ready: boolean
-    blockers: string[]
-    data_blockers: string[]
-    contract_blockers: string[]
-    owned_tables: number
-    completed_tables: number
-    parity_tables: number
-    incomplete_tables: string[]
-    parity_blocked_tables: string[]
-    unresolved_route_tables: string[]
-    pending_projection_events: number
-    projection_error_events: number
-    cutover_status: string
-    aggregate_parity_checked_at: string | null
-    required_parity_not_before: string | null
-    routing_contract_ready: boolean
-    projection_contract_ready: boolean
-    cutover_probe_checked_at: string | null
-    cutover_probe_epoch: number | null
-    current_writer_epoch: number | null
-    current_writer_state: string | null
-  }>
-}
-
-export const opsApi = {
-  runbook: () => get<OpsRunbookReport>('/admin/ops/runbook'),
-  resourceAudit: () => get<OpsResourceAuditReport>('/admin/ops/resource-audit'),
-  cutoverReadiness: (domain = 'learning') =>
-    get<DataDomainCutoverReadinessReport>(`/admin/data-domains/cutover-readiness?domain=${encodeURIComponent(domain)}`),
 }
 
 export type StrategySpecStatus = 'candidate' | 'active' | 'retired'

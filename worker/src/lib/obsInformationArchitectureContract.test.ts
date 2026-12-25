@@ -29,7 +29,7 @@ assert(!obs.includes('Reliability Map'), 'OBS must not render the low-signal rel
 assert(!obs.includes('computeDataQualityScore'), 'top readiness must remain scheduler-only and must not revive the retired DQ score')
 assert(!obs.includes('setActiveTab'), 'OBS must not expose fake content tabs')
 
-assert(obs.includes('ExecutionChainPanel'), 'OBS must render the callback-driven execution chain')
+assert(obs.includes('StandaloneJobRegistry') && obs.includes('MAPPED_JOB_IDS') && !obs.includes('<ExecutionChainPanel'), 'slimmed OBS must keep scheduler governance while execution chain DAG lives in Grafana ①② (#813)')
 assert(!obs.includes('<ReadinessFlowMap'), 'OBS must not render the old readiness step-card grid')
 assert(!obs.includes('<SchedulerReadinessGroupBoard'), 'OBS must not render the old scheduler card wall')
 assert(!obs.includes('<SchedulerShortcutDeck'), 'OBS Source Gates must not duplicate scheduler scope cards')
@@ -105,12 +105,12 @@ assert(
 assert(!executionChainCss.includes('max-height: 96px') && !executionChainCss.includes('.obs-chain__error-disclosure'), 'errors must not return to the removed scroll box or the <details> toggle')
 assert(executionChainCss.includes('prefers-reduced-motion'), 'OBS animation must respect reduced-motion accessibility')
 
-assert(obs.includes('aria-labelledby="source-gates-title"') && obs.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'the full Source Gates matrix must stay on OBS')
-// HC-O1 (12/07)：Storage 移到 KPI 下獨立載入，Source Gates 進折疊帶，原本 4:6 並排不存在；每列四張閘門卡不變。
-assert(obs.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && obs.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Storage loads on its own query and Source Gates keep four cards per row')
-assert(obs.includes('truncate text-sm font-semibold text-[#f2ead8]">Source Gates'), 'Source Gates must remain on the homepage StockIntelli typography baseline')
+// #813 (12/25 Claude SA)：精簡 /obs，保留部署前檢查、R2/GCS 容量、GA 核准、排程治理與專頁入口；Grafana ①–④ 對應區塊移除。
+assert(!obs.includes('<DataQualityCompactMatrix') && !obs.includes('EvidenceClockPanel'), 'Grafana-covered Source Gates and Evidence Clocks stay removed from OBS (#813)')
+assert(obs.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && !obs.includes('report?.d1.capacities'), 'Storage loads on its own query and keeps R2/GCS while D1 lives in Grafana ③ (#813)')
+assert(obs.includes('deployGateApi.predeploy') && obs.includes('reviewGaPromotion'), 'OBS must keep predeploy checks and GA promotion approval (#813)')
 assert(!obs.includes('SourceGateSummary'), 'OBS must not restore the replacement Source Gates summary card')
-assert(obs.includes('Data Quality'), 'OBS must keep compact Data Quality evidence')
+assert(obs.includes('Data Quality'), 'OBS must keep Data Quality drilldown entry')
 assert(!obs.includes('Model Health Snapshot'), 'OBS must not duplicate Model Pool health')
 assert(!obs.includes('Cost / Resource'), 'OBS must not render low-signal resource blocks')
 assert(obs.includes('/scheduler') && obs.includes('/data-quality'), 'OBS must keep specialist route deep links')

@@ -287,7 +287,7 @@ function scopeStageIds(scope: ChainScope): string[] {
   ]
 }
 
-const MAPPED_JOB_IDS = new Set(SCOPES.flatMap(scopeStageIds))
+export const MAPPED_JOB_IDS = new Set(SCOPES.flatMap(scopeStageIds))
 
 function duplicateScopeJobIds(scopes: ChainScope[]): string[] {
   const owners = new Map<string, string[]>()

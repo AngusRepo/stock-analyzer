@@ -14,6 +14,7 @@ const standalonePath = path.join(root, 'src', 'components', 'observability', 'St
 const standaloneCssPath = path.join(root, 'src', 'components', 'observability', 'StandaloneJobRegistry.css')
 const attemptStatePath = path.join(root, 'src', 'components', 'observability', 'executionChainAttemptState.ts')
 const removedChartPath = path.join(root, 'src', 'components', 'charts', 'ObservabilityEventTimeline.tsx')
+const removedCutoverPath = path.join(root, 'src', 'components', 'observability', 'LearningCutoverPanel.tsx')
 
 const page = fs.readFileSync(pagePath, 'utf8').replace(/\r\n/g, '\n')
 const chain = fs.readFileSync(chainPath, 'utf8').replace(/\r\n/g, '\n')
@@ -24,20 +25,20 @@ const standaloneCss = fs.readFileSync(standaloneCssPath, 'utf8').replace(/\r\n/g
 const attemptState = fs.readFileSync(attemptStatePath, 'utf8').replace(/\r\n/g, '\n')
 
 assert(!fs.existsSync(removedChartPath), 'OBS severity timeline chart should remain removed')
+assert(!fs.existsSync(removedCutoverPath), 'dead LearningCutoverPanel should remain removed (#813)')
 assert(!page.includes('ObservabilityEventTimeline'), 'ObservabilityPage should not render the removed severity timeline')
-assert(page.includes('AdaptiveMetaPanel'), 'ObservabilityPage should keep adaptive/GA evidence')
-assert(page.includes("event.domain === 'ml_threshold_policy'"), 'OBS adaptive/meta panel must consume ml_threshold_policy events')
+assert(page.includes('GaPromotionPanel') && page.includes('reviewGaPromotion'), 'ObservabilityPage must keep GA promotion review intact (#813 / Wei 12/23 #814)')
+assert(!page.includes('LinUCB Risk Guard') && !page.includes('Threshold Policy') && !page.includes("event.domain === 'ml_threshold_policy'"), 'retired Threshold and LinUCB dead sub-blocks must stay removed from OBS (#813)')
 assert(page.includes('Operational Drilldown'), 'ObservabilityPage should keep actionable operations evidence')
 assert(page.includes('Loading OBS evidence'), 'OBS should keep its loading transition')
 // 11/28 Wei：不得整頁等最慢的 API；各區塊只等自己的 query。
 assert(!page.includes('initialLoading'), 'OBS must not gate the whole page on every query')
 assert(!/absolute inset-0 z-20/.test(page), 'OBS must not cover the page with a loading mask')
-assert(page.includes('scheduler.isLoading ? ('), 'execution chain waits only for scheduler')
-assert(page.includes('observability.isLoading ? ('), 'adaptive evidence waits only for model events')
+assert(page.includes('scheduler.isLoading ? ('), 'scheduler governance waits only for scheduler')
+assert(page.includes('observability.isLoading ? ('), 'GA promotion waits only for model events')
 
-assert(fs.existsSync(chainPath) && fs.existsSync(chainCssPath), 'OBS execution chain component and isolated CSS should exist')
-assert(page.includes('ExecutionChainPanel'), 'OBS should render the formal execution chain')
-assert(page.includes('<ExecutionChainPanel'), 'OBS should mount the execution chain in the readiness deck')
+assert(fs.existsSync(chainPath) && fs.existsSync(chainCssPath), 'OBS execution chain component and isolated CSS should remain as DAG authority')
+assert(!page.includes('<ExecutionChainPanel') && page.includes('<StandaloneJobRegistry') && page.includes('MAPPED_JOB_IDS'), 'slimmed OBS renders StandaloneJobRegistry directly while execution chain DAG lives in Grafana ①② (#813)')
 assert(!page.includes('<ReadinessFlowMap'), 'OBS should no longer render the old step-card readiness map')
 assert(!page.includes('<SchedulerReadinessGroupBoard'), 'OBS should no longer render the scheduler card wall')
 assert(!page.includes('<SchedulerShortcutDeck'), 'Source Gates should not duplicate scheduler scope cards')
@@ -140,28 +141,17 @@ assert(!chainCss.includes('max-height: 96px') && !chainCss.includes('.obs-chain_
 assert(chainCss.includes('@media (prefers-reduced-motion: reduce)'), 'chain animations must respect reduced-motion preference')
 
 assert(page.includes('const schedulerApiError = errorMessage(scheduler.error)'), 'Scheduler API error must remain first-class')
-assert(
-  page.includes('const readinessScore = Math.round(schedulerScore)') &&
-    !page.includes('computeDataQualityScore') &&
-    !page.includes('dataQualityScore * 0.48') &&
-    !page.includes('>DQ {formatStatus'),
-  'top readiness must represent scheduler execution only and must not revive retired DQ gating',
-)
-assert(page.includes('const dqChecks = dataQuality.data?.checks ?? []'), 'DQ evidence must remain available for operational drilldown')
-assert(page.includes('aria-labelledby="source-gates-title"') && page.includes('<DataQualityCompactMatrix gates={gates} compact />'), 'the full Source Gates matrix must stay on OBS')
-// HC-O1 (12/07)：Storage 移到 KPI 下獨立載入，Source Gates 進折疊帶，原本 4:6 並排不存在；每列四張閘門卡不變。
-assert(page.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && page.includes("compact ? 'grid grid-cols-2 gap-2 lg:grid-cols-4'"), 'Storage loads on its own query and Source Gates keep four cards per row')
-assert(page.includes('truncate text-sm font-semibold text-[#f2ead8]">Source Gates'), 'Source Gates must remain on the homepage StockIntelli typography baseline')
+assert(!page.includes('computeDataQualityScore') && !page.includes('dataQualityScore * 0.48') && !page.includes('>DQ {formatStatus'), 'OBS must not revive retired DQ gating')
+// #813 (12/25 Claude SA)：已有 Grafana 對應的區塊（流程鏈 DAG、資料就緒 Source Gates、證據時鐘、D1 容量、7d/24h 排程成功率）自 /obs 移除；
+// 保留：部署前檢查、R2／GCS 容量、GA 核准、排程治理（StandaloneJobRegistry）與 /scheduler、/data-quality 入口。
+assert(!page.includes('DataQualityCompactMatrix') && !page.includes('EvidenceClockPanel') && !page.includes('ReadinessGauge'), 'Grafana-covered Source Gates, Evidence Clocks and ReadinessGauge stay removed from /obs (#813)')
+assert(page.includes('<StorageCapacityPanel report={capacity.data} loading={capacity.isLoading}') && !page.includes('report?.d1.capacities'), 'StorageCapacityPanel keeps R2/GCS while D1 utilization lives in Grafana ③ (#813)')
 // 9a2001cb moved Execution Chain from hardcoded hex colors to the shared homepage theme tokens.
 assert(/\.obs-chain__header \{[^}]*background: var\(--sv-bg-2\);/.test(chainCss) && chainCss.includes('.obs-chain__heading h3 { margin: 0; color: var(--foreground); font-size: 1rem; font-weight: 600; }') && !chainCss.includes('#171714') && !chainCss.includes('#f2ead8'), 'Execution Chain must use the homepage surface/foreground theme tokens')
 assert(!page.includes('SourceGateSummary'), 'Source Gates must not collapse back into the replacement summary card')
 assert(page.includes('/scheduler') && page.includes('/data-quality'), 'OBS must keep specialist drilldown links')
 assert(!page.includes('text-[10px]') && !page.includes('text-[11px]'), 'OBS page should avoid tiny operational text')
-assert(
-  page.includes('xl:grid-cols-[minmax(0,0.78fr)_minmax(0,1.22fr)]') &&
-    page.includes('xl:grid-rows-[auto_minmax(0,1fr)]'),
-  'Adaptive / Meta Evidence layout should remain intact',
-)
+assert(page.includes('<ApprovalReviewPanel') && page.includes('title="GA Promotion"'), 'GA Promotion approval panel must stay intact on OBS (#813)')
 
 assert(chain.includes('buildAttemptAwareJobMap') && chain.includes('inferOrchestratorStage'), 'active historical replay must derive its current stage from parent orchestration evidence')
 assert(attemptState.includes("lastStatus: 'waiting'") && attemptState.includes('Previous-attempt terminal state is suppressed'), 'active replay must suppress stale downstream terminal states from an older attempt')
@@ -174,15 +164,13 @@ assert(
     && attemptState.includes('Current stage confirmed by its direct scheduler head.'),
   'direct stage running evidence must outrank a lagging parent orchestration hint',
 )
-// HC-O1 (12/07)：異常置頂 KPI＋儲存容量獨立載入＋三條折疊帶＋Grafana ①–④。
+// #813 (12/25 Claude SA)：精簡 /obs — 部署前檢查＋R2/GCS 容量獨立載入＋兩條折疊帶（GA 核准、排程治理）＋Grafana ①–④。
 assert(!page.includes('scheduler.isLoading || dataQuality.isLoading') && !page.includes('OperationalReadinessDeck'), 'storage capacity must not wait for scheduler or data quality')
-assert(page.includes('dataQuality.isLoading ? <SectionLoading sources="data quality" />'), 'Source Gates wait only for data quality')
 assert(page.includes("const GRAFANA_BASE = 'https://narrowpeacock3250.grafana.net'") && ['sv-today', 'sv-health', 'sv-resources', 'sv-model'].every((slug) => page.includes(`slug: '${slug}'`)) && page.includes('target="_blank"') && page.includes('rel="noreferrer"'), 'header links to Grafana dashboards 1-4 in a new tab')
-assert((page.match(/<ObsFold\b/g) ?? []).length === 3 && page.indexOf('<StorageCapacityPanel') < page.indexOf('<ObsFold'), 'storage sits above the three folds')
-for (const kpi of ['當前阻擋', '就緒階段', '7 日排程成功率', '資料品質']) {
-  assert(page.includes(`label="${kpi}`), `KPI row must show ${kpi}`)
-}
-assert(page.includes('Meta learner research cards are owned by Strategy Lab / Model Pool. OBS only shows operational evidence: Active-8 signal policy, LinUCB ledger, and GA promotion health.'), 'the meta learner ownership note stays visible in the adaptive panel')
+assert((page.match(/<ObsFold\b/g) ?? []).length === 2 && page.indexOf('<StorageCapacityPanel') < page.indexOf('<ObsFold'), 'storage sits above the two retained folds (GA promotion and scheduler governance)')
+assert(page.includes('label="當前阻擋（部署閘門）"') && page.includes('deployGateApi.predeploy'), 'predeploy gate card stays on slimmed /obs')
+assert(!page.includes('label="就緒階段"') && !page.includes('label="7 日排程成功率"') && !page.includes('label="資料品質（檢查通過率）"'), 'Grafana-covered KPI cards stay removed from slimmed /obs')
+assert(page.includes('OBS retains GA promotion approval here; retired Threshold / LinUCB panels were removed.'), 'GA panel notes ownership and removal of retired blocks')
 assert(!page.includes('EXECUTION_REALISM_STATES') && !page.includes('CriticalSchedulerErrors'), 'dead OBS blocks stay removed')
 // 結構檢查：儲存容量卡不在任何 scheduler／data quality 載入條件裡。
 // 從 <AppShell> 到儲存容量 section 的 JSX 大括號必須平衡（深度 0 = 不在任何 {cond ? ... : ...} 或 {cond && ...} 裡），

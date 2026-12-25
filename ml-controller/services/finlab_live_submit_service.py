@@ -17,16 +17,24 @@ from services.broker_execution_contract import (
     validate_execution_packet,
 )
 from services.broker_execution_repository import BrokerExecutionRepository, D1BrokerExecutionRepository
+from services.execution_submission_control import (
+    _accepts_kwarg,
+    notify_control_unreadable_blocked,
+    notify_trial_degraded_sell,
+    unreadable_control_reason,
+)
 from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissionBlocked, PersistentFinlabExecutionGateway
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
 from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
 from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_buy_caps,
     check_trial_window,
     is_trial_enabled,
+    is_trial_scope,
     load_trial_authorization,
     trial_approval_scope,
 )
@@ -148,6 +156,48 @@ def run_finlab_live_submit(**kwargs: Any) -> dict[str, Any]:
     return result
 
 
+def _read_control_state(execution_gateway: Any) -> Mapping[str, Any] | None:
+    control = getattr(execution_gateway, "submission_control", None)
+    binding_fn = getattr(control, "active_trial_binding", None)
+    if callable(binding_fn):
+        try:
+            raw = binding_fn(fast_fail=True) if _accepts_kwarg(binding_fn, "fast_fail") else binding_fn()
+            return raw if isinstance(raw, Mapping) else None
+        except Exception:
+            return None
+    state_fn = getattr(control, "state", None)
+    if not callable(state_fn):
+        return None
+    try:
+        raw = state_fn(fast_fail=True) if _accepts_kwarg(state_fn, "fast_fail") else state_fn()
+    except Exception:
+        return None
+    return raw if isinstance(raw, Mapping) else None
+
+
+def _emit_trial_degraded_alert(
+    execution_gateway: Any,
+    *,
+    reason: str,
+    side: str,
+    trading_date: str,
+    now: datetime,
+    env: Mapping[str, str],
+) -> None:
+    control = getattr(execution_gateway, "submission_control", None)
+    notifier = getattr(control, "notify_trial_degraded_sell", None)
+    if callable(notifier):
+        notifier(reason, side=side, trading_date=trading_date)
+    else:
+        notify_trial_degraded_sell(
+            reason=reason,
+            side=side,
+            trading_date=trading_date,
+            now=now,
+            env=env,
+        )
+
+
 def _submit(
     *,
     packet: Mapping[str, Any] | None = None,
@@ -223,6 +273,11 @@ def _submit(
     except Exception as exc:
         return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
 
+    pre_control_state: Mapping[str, Any] | None = None
+    trial_enabled_now = is_trial_enabled(values)
+    if trial_enabled_now and side == "sell":
+        pre_control_state = _read_control_state(gateway)
+
     packet_errors = validate_execution_packet(
         packet,
         signature=signature,
@@ -233,12 +288,14 @@ def _submit(
         fees=fees,
         now=current_now(),
         trial_authorization_loader=trial_authorization_loader,
+        service="gateway",
+        degraded_sell_control=pre_control_state,
     )
     if packet_errors:
         return _blocked(packet, packet_errors, env_status=env_status)
     # Valid here: validate_execution_packet already refused any config error.
     validated_live_config, _ = live_limits(live_config, values)
-    trial_mode = validated_live_config["mode"] == "paper" and is_trial_enabled(values)
+    trial_mode = validated_live_config["mode"] == "paper" and trial_enabled_now
 
     execution_gateway = gateway
     symbol = str(packet_intent.get("symbol") or "")
@@ -290,36 +347,103 @@ def _submit(
     except Exception as exc:
         return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
 
+    trial_degraded_alert: str | None = None
     with _SUBMIT_LOCK:
         if trial_mode:
-            # SPEC 附錄：試單 Rule 3: re-check authorization and all 3 caps right before reserve/submit;
-            # reject without shrinking and fail closed on any read failure.
+            # SPEC 附錄：試單 Rule 3 & Wei 12/25 AQ: re-check authorization and all 3 caps right
+            # before reserve/submit; reject without shrinking. When control is readable & unpaused
+            # active trial resume, release SHA mismatch / unreadable auth blocks buys (0 buys)
+            # while allowing sells/stop-losses + emitting an alert.
+            lock_now = current_now()
+            approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
             try:
-                trial_auth, trial_sha = load_trial_authorization(values, loader=trial_authorization_loader)
-            except TrialAuthorizationError as exc:
-                return _blocked(packet, exc.reason, env_status=env_status)
-            window_err = check_trial_window(trial_auth, now=current_now(), side=side)
-            if window_err:
-                return _blocked(packet, window_err, env_status=env_status)
-            if side == "buy":
-                key_str = str(packet.get("idempotency_key") or "")
-                try:
-                    cumulative_buy = float(repo.scope_buy_notional(trial_approval_scope(trial_sha), exclude_key=key_str))
-                    open_buy_syms = list(repo.open_buy_symbols(str(packet.get("trade_date") or ""), exclude_key=key_str))
-                except Exception:
-                    return _blocked(packet, "trial_cumulative_buy_unreadable", env_status=env_status)
-                raw_held = actual_broker_truth.get("held_symbols")
-                if not isinstance(raw_held, (list, tuple, set)) or any(not isinstance(item, str) for item in raw_held):
-                    return _blocked(packet, "trial_held_symbols_unavailable", env_status=env_status)
-                cap_err = check_trial_buy_caps(
-                    trial_auth,
-                    symbol=symbol,
-                    order_notional_twd=int(packet_intent.get("requestedShares") or 0) * price,
-                    cumulative_buy_twd=cumulative_buy,
-                    held_symbols=set(raw_held) | set(open_buy_syms),
+                trial_auth, trial_sha = load_trial_authorization(
+                    values,
+                    loader=trial_authorization_loader,
+                    service="gateway",
+                    now=lock_now,
                 )
-                if cap_err:
-                    return _blocked(packet, cap_err, env_status=env_status)
+            except TrialAuthorizationError as exc:
+                degraded_sell_ok = False
+                if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                    try:
+                        if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "side"):
+                            if _accepts_kwarg(execution_gateway.assert_live_submission_allowed, "trading_date"):
+                                execution_gateway.assert_live_submission_allowed(side=side, trading_date=trade_date)
+                            else:
+                                execution_gateway.assert_live_submission_allowed(side=side)
+                        else:
+                            execution_gateway.assert_live_submission_allowed()
+                    except LiveSubmissionBlocked as blocked_exc:
+                        return _blocked(packet, str(blocked_exc), env_status=env_status)
+                    lock_control = _read_control_state(execution_gateway)
+                    if (
+                        isinstance(lock_control, Mapping)
+                        and lock_control.get("status") == "live_submission_open"
+                        and lock_control.get("authorization_kind") == "trial"
+                        and lock_control.get("trial_phase") == "degraded_sell_only"
+                        and is_trial_scope(approval.get("scope"))
+                        and str(approval.get("scope") or "").strip() == str(lock_control.get("trial_approval_scope") or "").strip()
+                        and str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                        == str(lock_control.get("trial_authorization_sha256") or "").strip().lower()
+                    ):
+                        degraded_sell_ok = True
+                        trial_degraded_alert = exc.reason
+                        _emit_trial_degraded_alert(
+                            execution_gateway,
+                            reason=exc.reason,
+                            side=side,
+                            trading_date=trade_date,
+                            now=lock_now,
+                            env=values,
+                        )
+                if not degraded_sell_ok:
+                    return _blocked(packet, exc.reason, env_status=env_status)
+            else:
+                window_err = check_trial_window(trial_auth, now=lock_now, side=side)
+                if window_err:
+                    return _blocked(packet, window_err, env_status=env_status)
+                if side == "sell":
+                    pkt_degraded = str(approval.get("degraded_sell_only_reason") or "").strip()
+                    if pkt_degraded in DEGRADED_SELL_ONLY_REASONS:
+                        trial_degraded_alert = pkt_degraded
+                        _emit_trial_degraded_alert(
+                            execution_gateway,
+                            reason=pkt_degraded,
+                            side=side,
+                            trading_date=trade_date,
+                            now=lock_now,
+                            env=values,
+                        )
+                if side == "buy":
+                    key_str = str(packet.get("idempotency_key") or "")
+                    try:
+                        scope_str = trial_approval_scope(trial_sha)
+                        if _accepts_kwarg(repo.scope_buy_notional, "start_date"):
+                            cumulative_buy = float(
+                                repo.scope_buy_notional(
+                                    scope_str,
+                                    exclude_key=key_str,
+                                    start_date=str(trial_auth["start_date"]),
+                                )
+                            )
+                        else:
+                            cumulative_buy = float(repo.scope_buy_notional(scope_str, exclude_key=key_str))
+                        open_buy_syms = list(repo.open_buy_symbols(str(packet.get("trade_date") or ""), exclude_key=key_str))
+                    except Exception:
+                        return _blocked(packet, "trial_cumulative_buy_unreadable", env_status=env_status)
+                    raw_held = actual_broker_truth.get("held_symbols")
+                    if not isinstance(raw_held, (list, tuple, set)) or any(not isinstance(item, str) for item in raw_held):
+                        return _blocked(packet, "trial_held_symbols_unavailable", env_status=env_status)
+                    cap_err = check_trial_buy_caps(
+                        trial_auth,
+                        symbol=symbol,
+                        order_notional_twd=int(packet_intent.get("requestedShares") or 0) * price,
+                        cumulative_buy_twd=cumulative_buy,
+                        held_symbols=set(raw_held) | set(open_buy_syms),
+                    )
+                    if cap_err:
+                        return _blocked(packet, cap_err, env_status=env_status)
         if side == "sell":
             exclude_key = str(packet.get("idempotency_key") or "")
             requested_shares = int(packet_intent.get("requestedShares") or 0)
@@ -532,7 +656,7 @@ def _submit(
                 }
 
         latencies = [float(item["sign_to_submit_ms"]) for item in submitted if item.get("sign_to_submit_ms") is not None]
-        return {
+        response: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "status": "submitted",
             "reason": "broker_orders_acknowledged",
@@ -548,3 +672,6 @@ def _submit(
             "env_status": env_status,
             "gateway_health": execution_gateway.health(),
         }
+        if trial_degraded_alert is not None:
+            response["trial_degraded_alert"] = trial_degraded_alert
+        return response

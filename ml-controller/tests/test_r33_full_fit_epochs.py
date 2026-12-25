@@ -663,3 +663,135 @@ def test_lifecycle_pre_seal_blocks_unsealed_on_missing_epoch_and_verifies_reentr
             cadence="monthly", calendar={"mature_max_date": "2026-10-23"}, dry_run=False, poll_only=False,
             bucket=bucket_ok, client=Recorder(), ops_query=lambda *a: [], learning_client=learning_ok,
         ))
+
+
+# ── 6. S1: register_candidates NaN normalization + tamper rejection ─────────────────────────────
+
+
+def test_register_candidates_normalizes_nan_in_gcs_metadata_and_still_rejects_mismatch():
+    from services.model_artifact_registry import _json_dumps
+    from services.r33_monthly_lifecycle import register_candidates
+    from test_r33_monthly_lifecycle import Bucket
+
+    manifest, store = _manifest_and_store(aliases=["ModernNCA"])
+    dep = ff_epochs.resolve_fold_early_stop_epochs(manifest, ["ModernNCA"], lambda p: store[p])
+
+    # GCS full-fit metadata blob contains NaN / Inf (raw Python json.dumps allows NaN),
+    # while model_artifact_registry._json_dumps converts non-finite floats -> null in offline_evidence_json.
+    disk_meta = {
+        "model_name": "ModernNCA",
+        "metrics": {"oos_ic": 0.045, "spearman_std": float("nan"), "nested": [1.0, float("inf")]},
+        "deployment_fit": {"performed": True, "epochs": 5},
+        "fit_report": {
+            "mode": "full_fit",
+            "full_fit_epochs": 5,
+            "fold_early_stop_epochs": list(FOLD_VALUES_SPEC),
+        },
+    }
+    meta_path = "universal/modernnca/full_fit_meta.json"
+    bucket = Bucket({meta_path: json.dumps(disk_meta, allow_nan=True).encode("utf-8")})
+    row = {
+        "artifact_id": "ModernNCA:v892",
+        "model_name": "ModernNCA",
+        "version": "v892",
+        "candidate_type": "oof_full_fit_release",
+        "state": "offline_passed",
+        "artifact_path": "universal/modernnca/full_fit.pt",
+        "metadata_path": meta_path,
+        "checksum": "c" * 64,
+        "training_run_id": "run-892-nan",
+        "offline_evidence_json": _json_dumps({"registration": {"metadata": disk_meta}}),
+    }
+
+    upserted: list[dict] = []
+    res = register_candidates(
+        [row],
+        release_models=["ModernNCA"],
+        expected_run_id="run-892-nan",
+        upsert=upserted.append,
+        deployment_epochs=dep,
+        bucket=bucket,
+    )
+    assert res["status"] == "r33_candidates_registered"
+    assert len(upserted) == 1
+
+    # Tampering a real value in GCS metadata MUST still raise r33_candidate_metadata_mismatch
+    tampered_disk = copy.deepcopy(disk_meta)
+    tampered_disk["metrics"]["oos_ic"] = 0.099
+    bucket.store[meta_path] = json.dumps(tampered_disk, allow_nan=True).encode("utf-8")
+    with pytest.raises(RuntimeError, match="r33_candidate_metadata_mismatch:ModernNCA"):
+        register_candidates(
+            [row],
+            release_models=["ModernNCA"],
+            expected_run_id="run-892-nan",
+            upsert=upserted.append,
+            deployment_epochs=dep,
+            bucket=bucket,
+        )
+
+
+# ── 7. S2: dispatch_oof_full_fit_training fails closed on deployment_epochs dispatch mismatch ───
+
+
+def test_dispatch_oof_full_fit_training_rejects_mismatched_and_unexpected_deployment_epochs(monkeypatch):
+    from routers import retrain_trigger as rt
+    from routers import walk_forward as wf
+    from test_r33_monthly_lifecycle import Bucket
+
+    manifest, store = _manifest_and_store(aliases=["ModernNCA", "MASTER"])
+    bucket = Bucket({p: json.dumps(doc).encode("utf-8") for p, doc in store.items()})
+    dep = ff_epochs.resolve_fold_early_stop_epochs(
+        manifest, ["LightGBM", "ModernNCA", "MASTER"], ff_epochs.bucket_json_reader(bucket)
+    )
+
+    trigger_calls: list[object] = []
+
+    async def forbidden_trigger(req, request=None):
+        trigger_calls.append(req)
+        raise AssertionError("trigger_universal_retrain must not be called on deployment_epochs mismatch")
+
+    monkeypatch.setattr(rt, "trigger_universal_retrain", forbidden_trigger)
+
+    plan_nn = {
+        "status": "ready",
+        "release_models": ["LightGBM", "ModernNCA", "MASTER"],
+        "model_profile_schema_version": R33_PROFILE,
+        "promotion_eligible_models": ["LightGBM", "ModernNCA", "MASTER"],
+        "tree_models": [],
+        "feature_consensus": {},
+        "train_model_groups": ["tree"],
+        "artifact_lifecycle_targets": [],
+        "promotion_evidence": {},
+    }
+    monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan_nn)
+
+    tampered = copy.deepcopy(dep)
+    tampered["ModernNCA"]["epochs"] = dep["ModernNCA"]["epochs"] + 1
+    with pytest.raises(ValueError, match="r33_full_fit_epochs_dispatch_mismatch"):
+        asyncio.run(wf.dispatch_oof_full_fit_training(
+            manifest=manifest,
+            knowledge_cutoff_date="2026-10-30",
+            bucket=bucket,
+            lifecycle_cadence="monthly",
+            allow_new_dispatch=True,
+            candidate_only=True,
+            release_models=["LightGBM", "ModernNCA", "MASTER"],
+            deployment_epochs=tampered,
+        ))
+    assert trigger_calls == []
+
+    # Non-NN roster receiving non-empty deployment_epochs -> r33_full_fit_epochs_unexpected
+    plan_non_nn = {**plan_nn, "release_models": ["LightGBM"], "promotion_eligible_models": ["LightGBM"]}
+    monkeypatch.setattr(wf, "build_oof_full_fit_dispatch_plan", lambda _m, **_kw: plan_non_nn)
+    with pytest.raises(ValueError, match="r33_full_fit_epochs_unexpected"):
+        asyncio.run(wf.dispatch_oof_full_fit_training(
+            manifest=manifest,
+            knowledge_cutoff_date="2026-10-30",
+            bucket=bucket,
+            lifecycle_cadence="monthly",
+            allow_new_dispatch=True,
+            candidate_only=True,
+            release_models=["LightGBM"],
+            deployment_epochs=dep,
+        ))
+    assert trigger_calls == []

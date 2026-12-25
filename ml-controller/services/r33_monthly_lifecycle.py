@@ -418,11 +418,12 @@ def register_candidates(rows: list[dict], *, release_models, expected_run_id: st
                 raise RuntimeError(f"r33_candidate_deployment_epochs_missing:{name}")
             meta = reg.get("metadata") if isinstance(reg.get("metadata"), dict) else None
             if bucket is not None and row.get("metadata_path"):
+                from services.model_artifact_registry import _json_safe as _registry_json_safe
                 blob = bucket.blob(str(row["metadata_path"]))
                 if not blob.exists():
                     raise RuntimeError(f"r33_candidate_metadata_missing:{name}")
                 disk_meta = json.loads(blob.download_as_text())
-                if meta is not None and meta != disk_meta:
+                if meta is not None and _registry_json_safe(meta) != _registry_json_safe(disk_meta):
                     raise RuntimeError(f"r33_candidate_metadata_mismatch:{name}")
                 meta = disk_meta
             if not isinstance(meta, dict):

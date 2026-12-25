@@ -38,12 +38,27 @@ pg_errors: Any = None
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_pg_ddl as bpd  # noqa: E402
 import pg_catalog_diff as pcd  # noqa: E402
+import schema_logical as sl  # noqa: E402
 import sqlite_expr_to_pg as sep  # noqa: E402
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
 LOGICAL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/logical_repo")
 DDL_DIR = Path("/Volumes/FireCuda/CloudCode/.claude-scratch/cloudsql-s1/ddl")
 
 assert_safe_local_test_dsn = pcd.assert_safe_local_test_dsn
+
+
+def _load_domain_logicals() -> dict[str, dict[str, Any]]:
+    """Load 7-domain logical schemas from explicit env override or live current repo HEAD."""
+    logical_dir_env = os.environ.get("CLOUDSQL_LOGICAL_DIR", "").strip()
+    if logical_dir_env:
+        base = Path(logical_dir_env)
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in bpd.EXPECTED_DOMAINS}
+    scratch_env = os.environ.get("CLOUDSQL_SCRATCH_DIR", "").strip()
+    if scratch_env:
+        base = Path(scratch_env) / "logical_repo"
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in bpd.EXPECTED_DOMAINS}
+    return {dom: sl.extract_logical_from_repo(dom, rev="HEAD", repo_root=REPO_ROOT) for dom in bpd.EXPECTED_DOMAINS}
 
 
 def _require_dsn() -> str:
@@ -86,10 +101,7 @@ class TestPgDdlLive(unittest.TestCase):
         psycopg = _psycopg
         pg_errors = _pg_errors
         cls.excl = bpd.load_exclusions()
-        cls.logicals = {
-            dom: json.loads((LOGICAL_DIR / f"{dom}.json").read_text(encoding="utf-8"))
-            for dom in bpd.EXPECTED_DOMAINS
-        }
+        cls.logicals = _load_domain_logicals()
         # Fresh clean apply of all 7 domains (learning first!) after F4 local-test DSN guard
         assert_safe_local_test_dsn(cls.dsn)
         with psycopg.connect(cls.dsn, autocommit=True) as conn:
@@ -121,7 +133,9 @@ class TestPgDdlLive(unittest.TestCase):
                 for vname in cat["views"]:
                     conn.execute(f'SELECT * FROM "{dom}"."{vname}" LIMIT 0').fetchall()
                     total_views += 1
-        self.assertEqual(total_views, 4)
+        expected_views = sum(len(self.logicals[d].get("views") or []) for d in bpd.EXPECTED_DOMAINS)
+        self.assertGreater(expected_views, 0)
+        self.assertEqual(total_views, expected_views)
 
     def test_2_every_pk_unique_and_partial_unique_raises_23505_across_all_7_domains(self) -> None:
         """Auto-generated duplicate insert test for EVERY PK, non-partial UNIQUE, AND all 4 partial UNIQUEs."""
@@ -336,23 +350,57 @@ class TestPgDdlLive(unittest.TestCase):
             self.assertEqual(ctx.exception.sqlstate, "23514")
             conn.execute("ROLLBACK TO SAVEPOINT sp_json")
 
-            # B. GLOB CHECK on ops.s12_structure_batch_runs
+            # B. GLOB CHECK on active ops.artifact_expected_digests_v1 (generation GLOB '[0-9]*')
+            #    plus case-sensitive GLOB CHECK on learning.ga_optimizer_shadow_candidates_v1 (sha256:* vs SHA256:*)
             conn.execute("SAVEPOINT sp_glob")
             conn.execute(
                 """
-                INSERT INTO ops.s12_structure_batch_runs (run_id, trade_date, source, status, artifact_checksum)
-                VALUES ('r1', '2026-12-10', 'evening_chain', 'pending', 'sha256:0123abcd')
-                """
+                INSERT INTO ops.artifact_expected_digests_v1
+                  (artifact_path, generation, sha256, artifact_kind, source_ref, registered_by)
+                VALUES ('models/test-artifact.bin', '1700000001', %s, 'model', 'test', 'test_pg_ddl_live')
+                """,
+                ("a" * 64,),
             )
             with self.assertRaises(pg_errors.CheckViolation) as ctx:
                 conn.execute(
                     """
-                    INSERT INTO ops.s12_structure_batch_runs (run_id, trade_date, source, status, artifact_checksum)
-                    VALUES ('r2', '2026-12-10', 'evening_chain', 'pending', 'SHA256:0123abcd')
-                    """
+                    INSERT INTO ops.artifact_expected_digests_v1
+                      (artifact_path, generation, sha256, artifact_kind, source_ref, registered_by)
+                    VALUES ('models/test-artifact.bin', 'abc123', %s, 'model', 'test', 'test_pg_ddl_live')
+                    """,
+                    ("a" * 64,),
                 )
             self.assertEqual(ctx.exception.sqlstate, "23514")
             conn.execute("ROLLBACK TO SAVEPOINT sp_glob")
+
+            conn.execute("SAVEPOINT sp_glob_case")
+            chk71_ok = "sha256:" + ("0" * 64)
+            chk71_bad_case = "SHA256:" + ("0" * 64)
+            conn.execute(
+                """
+                INSERT INTO learning.ga_optimizer_shadow_candidates_v1
+                  (shadow_id, candidate_registry_id, ga_candidate_id, status,
+                   candidate_config_json, candidate_config_checksum,
+                   baseline_config_json, baseline_config_checksum,
+                   evaluator_version, enrolled_business_date, source_run_id)
+                VALUES ('sh1', 'reg1', 'ga1', 'QUEUED', '{}', %s, '{}', %s, 'v1', '2026-12-10', 'run1')
+                """,
+                (chk71_ok, chk71_ok),
+            )
+            with self.assertRaises(pg_errors.CheckViolation) as ctx:
+                conn.execute(
+                    """
+                    INSERT INTO learning.ga_optimizer_shadow_candidates_v1
+                      (shadow_id, candidate_registry_id, ga_candidate_id, status,
+                       candidate_config_json, candidate_config_checksum,
+                       baseline_config_json, baseline_config_checksum,
+                       evaluator_version, enrolled_business_date, source_run_id)
+                    VALUES ('sh2', 'reg2', 'ga2', 'QUEUED', '{}', %s, '{}', %s, 'v1', '2026-12-10', 'run2')
+                    """,
+                    (chk71_bad_case, chk71_ok),
+                )
+            self.assertEqual(ctx.exception.sqlstate, "23514")
+            conn.execute("ROLLBACK TO SAVEPOINT sp_glob_case")
 
             # C. julianday date CHECK on learning.paired_nav_cold_objects_v1
             conn.execute("SAVEPOINT sp_jday")

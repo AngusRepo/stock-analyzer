@@ -235,8 +235,8 @@ def test_node_load_inputs_capture_failure_and_audit_exception_never_alter_screen
     assert not any("dropped symbols without stock_id" in rec.message for rec in caplog.records)
 
 
-def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_status(monkeypatch):
-    """Design §5.2: ml-predict summary carries seed_dropped_no_stock_id=N; subtask status unchanged."""
+def test_emit_subtask_callbacks_seed_drop_red_light_contract(monkeypatch):
+    """board#95 (Wei 12/25 AQ): 0 dropped -> ml-predict stays success; >=1 dropped -> ml-predict error with count & symbols."""
     payloads = []
 
     async def fake_callback(payload, client=None):
@@ -256,7 +256,96 @@ def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_statu
         "recommendation_seed_rows": 2,
     }
 
-    # Case 1: balanced audit with 2 dropped symbols -> status stays success, summary includes seed_dropped_no_stock_id=2.
+    # Case 0: 0 dropped symbols (balanced) -> ml-predict stays success (no red light, no error field).
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-test",
+            {
+                "metrics": {
+                    **base_metrics,
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "balanced",
+                        "dropped_no_stock_id_count": 0,
+                        "dropped_no_stock_id_symbols": [],
+                    },
+                }
+            },
+            "success",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+    ml_zero_drop = [p for p in payloads if p["task"] == "ml-predict"][0]
+    rec_zero_drop = [p for p in payloads if p["task"] == "recommendation"][0]
+    assert ml_zero_drop["status"] == "success"
+    assert "error" not in ml_zero_drop
+    assert "seed_dropped_no_stock_id=0" in ml_zero_drop["summary"]
+    assert "seed_drop_audit=" not in ml_zero_drop["summary"]
+    assert rec_zero_drop["status"] == "success"
+
+    # Case 0b: 0 dropped symbols with non-balanced audit -> stays success, still appends seed_drop_audit=<status>.
+    payloads.clear()
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-test",
+            {
+                "metrics": {
+                    **base_metrics,
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "unbalanced",
+                        "dropped_no_stock_id_count": 0,
+                        "dropped_no_stock_id_symbols": [],
+                    },
+                }
+            },
+            "success",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+    ml_zero_unbal = [p for p in payloads if p["task"] == "ml-predict"][0]
+    assert ml_zero_unbal["status"] == "success"
+    assert "error" not in ml_zero_unbal
+    assert "seed_dropped_no_stock_id=0" in ml_zero_unbal["summary"]
+    assert "seed_drop_audit=unbalanced" in ml_zero_unbal["summary"]
+
+    # Case 1 (boundary >= 1): 1 dropped symbol -> ml-predict lights red with count=1 and exact symbol; recommendation stays success.
+    payloads.clear()
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-test",
+            {
+                "metrics": {
+                    **base_metrics,
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "balanced",
+                        "dropped_no_stock_id_count": 1,
+                        "dropped_no_stock_id_symbols": ["7777"],
+                    },
+                }
+            },
+            "success",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+    ml_one_drop = [p for p in payloads if p["task"] == "ml-predict"][0]
+    rec_one_drop = [p for p in payloads if p["task"] == "recommendation"][0]
+    assert ml_one_drop["status"] == "error"
+    assert "1 檔" in ml_one_drop["error"]
+    assert "7777" in ml_one_drop["error"]
+    assert "seed_dropped_no_stock_id=1" in ml_one_drop["summary"]
+    assert "seed_drop_audit=" not in ml_one_drop["summary"]
+    assert rec_one_drop["status"] == "success"
+
+    # Case 2: 2 dropped symbols -> ml-predict lights red with count=2 and both symbols; recommendation stays success.
+    payloads.clear()
     asyncio.run(
         pipeline_router._emit_subtask_callbacks(
             "pipeline-v2-test",
@@ -277,12 +366,16 @@ def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_statu
             run_date=RUN_DATE,
         )
     )
-    ml_balanced = [p for p in payloads if p["task"] == "ml-predict"][0]
-    assert ml_balanced["status"] == "success"
-    assert "seed_dropped_no_stock_id=2" in ml_balanced["summary"]
-    assert "seed_drop_audit=" not in ml_balanced["summary"]
+    ml_two_drop = [p for p in payloads if p["task"] == "ml-predict"][0]
+    rec_two_drop = [p for p in payloads if p["task"] == "recommendation"][0]
+    assert ml_two_drop["status"] == "error"
+    assert "2 檔" in ml_two_drop["error"]
+    assert "7777" in ml_two_drop["error"] and "7778" in ml_two_drop["error"]
+    assert "seed_dropped_no_stock_id=2" in ml_two_drop["summary"]
+    assert "seed_drop_audit=" not in ml_two_drop["summary"]
+    assert rec_two_drop["status"] == "success"
 
-    # Case 2: non-balanced audit -> also appends seed_drop_audit=<status>, status still unchanged.
+    # Case 3: non-balanced audit with 1 dropped symbol & omitted symbol list -> still lights red cleanly.
     payloads.clear()
     asyncio.run(
         pipeline_router._emit_subtask_callbacks(
@@ -304,11 +397,12 @@ def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_statu
         )
     )
     ml_unbal = [p for p in payloads if p["task"] == "ml-predict"][0]
-    assert ml_unbal["status"] == "success"
+    assert ml_unbal["status"] == "error"
+    assert "1 檔" in ml_unbal["error"]
     assert "seed_dropped_no_stock_id=1" in ml_unbal["summary"]
     assert "seed_drop_audit=unbalanced" in ml_unbal["summary"]
 
-    # Case 3: no-prediction branch (prediction_symbols=0) also appends seed_dropped_no_stock_id + status suffix.
+    # Case 4: no-prediction branch (prediction_symbols=0) also appends seed_dropped_no_stock_id + status suffix.
     payloads.clear()
     asyncio.run(
         pipeline_router._emit_subtask_callbacks(
@@ -333,6 +427,100 @@ def test_emit_subtask_callbacks_appends_seed_drop_summary_without_changing_statu
     )
     ml_zero = [p for p in payloads if p["task"] == "ml-predict"][0]
     assert ml_zero["summary"] == "run_id=pipeline-v2-test predictions=0 seed_dropped_no_stock_id=0 seed_drop_audit=unavailable"
+    assert ml_zero["error"] == "ml-predict: no output"
+
+
+def test_seed_drop_red_light_keeps_pipeline_running_and_candidate_list_identical(monkeypatch):
+    """board#95 (Wei 12/25 AQ): red light fires only on ml-predict; parent pipeline & candidate list stay symbol-for-symbol identical."""
+    import pipeline_job_main
+    from services import allocator_contract_guard, pipeline_progress
+
+    ops_seed_rows, daily_rows, stock_rows = _fixture_inputs()
+    baseline_merged = merge_svc.merge_screener_seed_domains(
+        ops_seed_rows=ops_seed_rows,
+        daily_rows=daily_rows,
+        stock_rows=stock_rows,
+        run_date=RUN_DATE,
+    )
+    packet = merge_svc.capture_screener_seed_context(
+        run_date=RUN_DATE,
+        ops_seed_rows=ops_seed_rows,
+        daily_rows=daily_rows,
+        stock_rows=stock_rows,
+        merged_rows=baseline_merged,
+        read_started_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+    loaded = asyncio.run(
+        pipeline_v2.node_load_inputs({
+            "run_date": RUN_DATE,
+            "screener_run_id": RUN_ID,
+            "pipeline_screener_seed_context": deepcopy(packet),
+        })
+    )
+    # Candidate list is symbol-for-symbol identical to the raw merge output.
+    assert [row["symbol"] for row in loaded["screener_recs"]] == [row["symbol"] for row in baseline_merged]
+    assert [row["symbol"] for row in loaded["active_stocks"]] == list(dict.fromkeys(row["symbol"] for row in baseline_merged))
+    assert loaded["screener_recs"] == baseline_merged
+
+    # End-to-end callback fan-out via pipeline_job_main._run():
+    # pipeline=success (exit 0), recommendation=success, ml-predict=error with exact dropped count & symbols.
+    payloads: list[dict] = []
+
+    async def fake_callback_worker(payload, client=None):
+        payloads.append(payload)
+
+    async def fake_report(*args, **kwargs):
+        return None
+
+    async def fake_run_pipeline_v2(**_kw):
+        n_syms = len(loaded["active_stocks"])
+        return {
+            "status": "completed",
+            "errors": [],
+            "metrics": {
+                "predictions_written": n_syms * 8,
+                "prediction_symbols": n_syms,
+                "prediction_seed_symbols": n_syms,
+                "prediction_symbol_closure_passed": True,
+                "prediction_output_models": 8,
+                "incomplete_active_model_symbols": 0,
+                "recommendations_updated": len(loaded["screener_recs"]),
+                "sell_marked_non_buy": 0,
+                "recommendation_seed_rows": len(loaded["screener_recs"]),
+                "screener_seed_drop_audit": loaded["screener_seed_drop_audit"],
+            },
+        }
+
+    for key in (
+        "PIPELINE_PREMARKET_RESUME_MODE",
+        "PIPELINE_MODAL_CONTINUATION_MODE",
+        "PIPELINE_SNAPSHOT_RECOVERY_MODE",
+        "PIPELINE_INPUT_CONTINUATION_MODE",
+        "PIPELINE_SAVED_L2_RESUME_MODE",
+        "PIPELINE_SAVED_PRE_L2_RESUME_MODE",
+        "PIPELINE_MODAL_PREDICTION_CALLBACK_ENABLED",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PIPELINE_RUN_DATE", RUN_DATE)
+    monkeypatch.setenv("PIPELINE_PARENT_RUN_ID", "pipeline-v2-card95")
+    monkeypatch.setattr(pipeline_job_main, "_callback_worker", fake_callback_worker)
+    monkeypatch.setattr(pipeline_router, "_callback_worker", fake_callback_worker)
+    monkeypatch.setattr(allocator_contract_guard, "assert_allocator_contract_run_date", lambda *a, **k: None)
+    monkeypatch.setattr(pipeline_progress, "report", fake_report)
+    monkeypatch.setattr(pipeline_v2, "run_pipeline_v2", fake_run_pipeline_v2)
+
+    exit_code = asyncio.run(pipeline_job_main._run())
+    assert exit_code == 0
+
+    by_task = {p["task"]: p for p in payloads}
+    assert by_task["pipeline"]["status"] == "success"
+    assert by_task["recommendation"]["status"] == "success"
+    assert by_task["ml-predict"]["status"] == "error"
+    assert "2 檔" in by_task["ml-predict"]["error"]
+    assert "7777" in by_task["ml-predict"]["error"]
+    assert "7778" in by_task["ml-predict"]["error"]
+    assert "seed_dropped_no_stock_id=2" in by_task["ml-predict"]["summary"]
 
 
 def test_all_dropped_logs_before_error_and_l1_no_new_entries_propagates_audit(monkeypatch, caplog):
@@ -429,3 +617,90 @@ def test_node_write_d1_propagates_screener_seed_drop_audit_in_metrics(monkeypatc
 
     result = asyncio.run(pipeline_v2.node_write_d1(state))
     assert result["metrics"]["screener_seed_drop_audit"] == expected_audit
+
+
+def test_emit_subtask_callbacks_no_new_entries_drops_one_lights_ml_predict_red(monkeypatch):
+    """CR r1 F2: entry_decision=no_new_entries + 1 dropped -> ml-predict error with count & symbol; recommendation success."""
+    payloads: list[dict] = []
+
+    async def fake_callback(payload, client=None):
+        payloads.append(payload)
+
+    monkeypatch.setattr(pipeline_router, "_callback_worker", fake_callback)
+
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-no-entry-drop",
+            {
+                "metrics": {
+                    "entry_decision": "no_new_entries",
+                    "l1_no_new_entries": {
+                        "l1_empty_reason": "bear_scope_zero_match",
+                        "regime_family": "bear",
+                        "screener_run_id": RUN_ID,
+                    },
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "balanced",
+                        "dropped_no_stock_id_count": 1,
+                        "dropped_no_stock_id_symbols": ["7777"],
+                    },
+                }
+            },
+            "success",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+
+    by_task = {p["task"]: p for p in payloads}
+    assert by_task["ml-predict"]["status"] == "error"
+    assert "1 檔" in by_task["ml-predict"]["error"]
+    assert "7777" in by_task["ml-predict"]["error"]
+    assert "entry_decision=no_new_entries" in by_task["ml-predict"]["summary"]
+    assert by_task["recommendation"]["status"] == "success"
+    assert "error" not in by_task["recommendation"]
+
+
+def test_emit_subtask_callbacks_no_new_entries_zero_drops_keeps_both_success(monkeypatch):
+    """CR r1 F2: entry_decision=no_new_entries + 0 dropped -> both ml-predict and recommendation stay success."""
+    payloads: list[dict] = []
+
+    async def fake_callback(payload, client=None):
+        payloads.append(payload)
+
+    monkeypatch.setattr(pipeline_router, "_callback_worker", fake_callback)
+
+    asyncio.run(
+        pipeline_router._emit_subtask_callbacks(
+            "pipeline-v2-no-entry-clean",
+            {
+                "metrics": {
+                    "entry_decision": "no_new_entries",
+                    "l1_no_new_entries": {
+                        "l1_empty_reason": "bear_scope_zero_match",
+                        "regime_family": "bear",
+                        "screener_run_id": RUN_ID,
+                    },
+                    "screener_seed_drop_audit": {
+                        "schema_version": audit_svc.SCHEMA,
+                        "status": "balanced",
+                        "dropped_no_stock_id_count": 0,
+                        "dropped_no_stock_id_symbols": [],
+                    },
+                }
+            },
+            "success",
+            None,
+            1000,
+            run_date=RUN_DATE,
+        )
+    )
+
+    by_task = {p["task"]: p for p in payloads}
+    assert by_task["ml-predict"]["status"] == "success"
+    assert "error" not in by_task["ml-predict"]
+    assert "entry_decision=no_new_entries" in by_task["ml-predict"]["summary"]
+    assert by_task["recommendation"]["status"] == "success"
+    assert "error" not in by_task["recommendation"]

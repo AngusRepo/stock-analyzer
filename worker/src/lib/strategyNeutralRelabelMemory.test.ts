@@ -22,8 +22,10 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import type { Bindings } from '../types'
 import {
   buildRelabelSignalWhitelist,
@@ -1055,8 +1057,9 @@ test('6. Synthetic 40MB chunked payload (35MB post_overlay) & 25MB JSONL restore
       console.log('SYNTH_100MB_OK', { totalMB: (totalBytes / 1048576).toFixed(1), heapMB: heapMB.toFixed(1) });
     })();
   `
-  const workerDir = new URL('../..', import.meta.url).pathname
-  const out = execFileSync('npx', ['tsx', '-e', script], {
+  // Windows: `.pathname` keeps a leading slash and `npx` is `npx.cmd`; run the tsx CLI with node.
+  const workerDir = fileURLToPath(new URL('../..', import.meta.url))
+  const out = execFileSync(process.execPath, [createRequire(import.meta.url).resolve('tsx/cli'), '-e', script], {
     cwd: workerDir,
     env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=100' },
     encoding: 'utf8',

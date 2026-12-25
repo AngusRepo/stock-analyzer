@@ -309,8 +309,9 @@ def test_live_mode_execute_writes_once_verifies_eventual_readback_and_merged_inv
     after_file = Path(report['candidate_file'])
     assert before_file.read_text(encoding='utf-8') == SAMPLE_TRADING_CONFIG_RAW
     assert after_file.read_text(encoding='utf-8') == kv_store['trading:config']
-    assert stat.S_IMODE(os.stat(before_file).st_mode) == 0o600
-    assert stat.S_IMODE(os.stat(after_file).st_mode) == 0o600
+    if sys.platform != 'win32':
+        assert stat.S_IMODE(os.stat(before_file).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(after_file).st_mode) == 0o600
 
     # Running a second time against the already-seeded KV MUST fail closed with zero additional PUTs
     with pytest.raises(RuntimeError, match='^strategy_governance_already_exists$'):
@@ -408,7 +409,8 @@ def test_offline_cli_dry_run_default_and_execute_writes_0600_without_leaking_val
     )
     assert exe.returncode == 0, exe.stderr
     assert dst.exists()
-    assert stat.S_IMODE(os.stat(dst).st_mode) == 0o600
+    if sys.platform != 'win32':
+        assert stat.S_IMODE(os.stat(dst).st_mode) == 0o600
     assert '秘密值_DO_NOT_PRINT_987654' not in exe.stdout
     exe_report = json.loads(exe.stdout)
     assert exe_report['mode'] == 'execute'

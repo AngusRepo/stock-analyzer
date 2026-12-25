@@ -1055,9 +1055,11 @@
       "table": "external_evidence_items",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
       ],
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1078,9 +1080,11 @@
       "table": "theme_signals",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
       ],
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1102,9 +1106,11 @@
       "table": "stock_theme_features",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
       ],
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -1126,9 +1132,11 @@
       "table": "source_quality_metrics",
       "context": "T1",
       "runtimes": [
+        "controller",
         "ml_service"
       ],
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest"
       ],
       "writes_domain_db": true,
@@ -4291,16 +4299,21 @@
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
       "tables": [
+        "external_evidence_items",
         "sector_flow",
         "sector_flow_pit_generations_v1",
         "sector_flow_stocks",
         "sector_taxonomy_membership_snapshots_v1",
-        "sector_taxonomy_snapshot_runs_v1"
+        "sector_taxonomy_snapshot_runs_v1",
+        "source_quality_metrics",
+        "stock_theme_features",
+        "theme_signals"
       ]
     },
     "controller:pipeline-v2": {

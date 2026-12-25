@@ -140,7 +140,10 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
         self.assertEqual(cmd["unique_writer"], "controller_proxy")
         self.assertEqual(cmd["d1_execution_path"], "controller_proxy;modal_direct_rest(fallback)")
 
-        # Path A + Path B: source_quality_metrics & external_evidence_items hit BOTH controller_proxy and modal_direct_rest.
+        # Path A + Path B + CR r2 F1(a) controller_direct_rest:
+        # source_quality_metrics & external_evidence_items are written by controller_proxy (FinLab),
+        # controller_direct_rest (ml-controller/routers/external_evidence.py -> tools/materialize_external_evidence_once.py),
+        # and modal_direct_rest (Modal external_evidence + FinLab fallback).
         multi_keys = {
             (r["domain"], r["table"])
             for r in self.live_summary["multi_writer_tables_for_claude_sa"]
@@ -151,9 +154,32 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             self.assertEqual(row["unique_writer"], "CONFLICT_NEEDS_SA_DECISION")
             self.assertEqual(
                 row["d1_execution_path"],
-                "controller_proxy;modal_direct_rest;modal_direct_rest(fallback)",
+                "controller_direct_rest;controller_proxy;modal_direct_rest;modal_direct_rest(fallback)",
             )
+            self.assertIn("controller", row["writer_runtimes"].split(";"))
+            self.assertIn("ml_service", row["writer_runtimes"].split(";"))
             self.assertIn(("market", tbl), multi_keys)
+
+        # CR r2 F1(a): stock_theme_features & theme_signals also execute via controller_direct_rest
+        # alongside modal_direct_rest, node_runner, and worker_binding.
+        for tbl in ("stock_theme_features", "theme_signals"):
+            row = market_by_tbl[tbl]
+            self.assertEqual(row["writer_owner_status"], "multi_writer_needs_sa_decision")
+            self.assertEqual(row["unique_writer"], "CONFLICT_NEEDS_SA_DECISION")
+            self.assertEqual(
+                row["d1_execution_path"],
+                "controller_direct_rest;modal_direct_rest;node_runner;worker_binding",
+            )
+            self.assertEqual(row["writer_runtimes"], "controller;ml_service;node_runner;worker")
+            self.assertIn(("market", tbl), multi_keys)
+
+        # CR r2 F1(a): controller:service process_table_lists in market_writer_inventory.json MUST include
+        # all 4 external-evidence tables and tag controller_direct_rest.
+        market_inv = json.loads((REPO_ROOT / "scripts/cloudsql/market_writer_inventory.json").read_text(encoding="utf-8"))
+        ctrl_svc = market_inv["process_table_lists"]["controller:service"]
+        for tbl in ("external_evidence_items", "source_quality_metrics", "stock_theme_features", "theme_signals"):
+            self.assertIn(tbl, ctrl_svc["tables"], f"controller:service missing {tbl} in market_writer_inventory.json")
+        self.assertIn("controller_direct_rest", ctrl_svc["d1_execution_path"])
 
         # Path C: strategy mining tables execute strictly via Worker strategyMiningGateway (`worker_gateway`).
         for tbl in (
@@ -374,6 +400,107 @@ class TestX2OwnerMatrixAudit(unittest.TestCase):
             mat.write_text(mat_orig, encoding="utf-8")
 
             self.assertTrue(sdw.verify_dynamic_table_lists_match_source(syn)["ok"])
+
+    def test_9_f1_controller_direct_rest_scanner_and_mutation_fail(self) -> None:
+        """CR r2 F1(a)+(b): verify all controller direct-REST D1 writers are tagged `controller_direct_rest`,
+        and any new ml-controller/ direct `/d1/database/` DML writer missing the tag fails RED."""
+        cdr_res = sdw.verify_controller_direct_rest_classification(REPO_ROOT, closures=self.closures)
+        self.assertTrue(cdr_res["ok"], f"Live controller_direct_rest check failed: {cdr_res['errors']}")
+        expected_direct_files = {
+            "ml-controller/services/cost_tracker.py",
+            "ml-controller/services/modal_app_inventory.py",
+            "ml-controller/services/monte_carlo_service.py",
+            "ml-controller/services/pbo_service.py",
+            "ml-controller/services/backtest_service.py",
+            "tools/materialize_external_evidence_once.py",
+        }
+        self.assertEqual(set(cdr_res["direct_rest_writer_files"]), expected_direct_files)
+
+        # Verify every one of the 5 F1(b) files + F1(a) materialize_external_evidence_once.py carries
+        # `controller_direct_rest` in its committed domain inventory JSON.
+        inv_expectations = {
+            "ops": {
+                "ml-controller/services/cost_tracker.py": ["controller_direct_rest"],
+                "ml-controller/services/modal_app_inventory.py": ["controller_direct_rest"],
+            },
+            "research": {
+                "ml-controller/services/monte_carlo_service.py": ["controller_direct_rest"],
+                "ml-controller/services/pbo_service.py": ["controller_direct_rest"],
+                "ml-controller/services/backtest_service.py": ["controller_direct_rest"],
+            },
+            "market": {
+                "tools/materialize_external_evidence_once.py": ["controller_direct_rest", "modal_direct_rest"],
+            },
+        }
+        for dom, file_paths_map in inv_expectations.items():
+            inv = json.loads(
+                (REPO_ROOT / "scripts/cloudsql" / sdw.DOMAIN_BINDING_META[dom]["inventory_file"]).read_text(encoding="utf-8")
+            )
+            for rel, expected_paths in file_paths_map.items():
+                entries = [r for r in inv["static_writers"] + inv["dynamic_writers"] if r["file"] == rel]
+                self.assertTrue(entries, f"Expected writer entries for {rel} in {dom}_writer_inventory.json")
+                for e in entries:
+                    self.assertEqual(e["d1_execution_path"], expected_paths, f"{dom}:{rel} path mismatch")
+                    self.assertIn("controller", e["runtimes"], f"{dom}:{rel} missing controller runtime")
+
+        # Verify owner_matrix CSVs carry `controller_direct_rest` on all 11 F1(a)+(b) tables.
+        expected_om_tables = {
+            "ops": ("cost_events", "compute_profile_events", "system_logs"),
+            "research": ("monte_carlo_results", "pbo_results", "pbo_attempt_receipts", "backtest_results"),
+            "market": ("external_evidence_items", "source_quality_metrics", "stock_theme_features", "theme_signals"),
+        }
+        for dom, tbls in expected_om_tables.items():
+            by_tbl = {r["table"]: r for r in self.live_matrices[dom]}
+            for tbl in tbls:
+                paths = by_tbl[tbl]["d1_execution_path"].split(";")
+                self.assertIn(
+                    "controller_direct_rest",
+                    paths,
+                    f"owner_matrix_{dom}.csv missing controller_direct_rest on {dom}.{tbl}: {paths}",
+                )
+
+        # Synthetic mutation 1: rogue ml-controller/services/rogue_direct_d1.py with `/d1/database/` + DML -> RED.
+        with tempfile.TemporaryDirectory() as td:
+            syn = Path(td)
+            (syn / "ml-controller" / "services").mkdir(parents=True)
+            (syn / "ml-controller" / "services" / "rogue_direct_d1.py").write_text(
+                'def write_rogue(acc, db_id):\n'
+                '    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/d1/database/{db_id}/query"\n'
+                '    sql = "INSERT INTO cost_events (id) VALUES (?)"\n'
+                '    return url, sql\n',
+                encoding="utf-8",
+            )
+            res_rogue = sdw.verify_controller_direct_rest_classification(syn)
+            self.assertFalse(res_rogue["ok"], "Rogue ml-controller direct /d1/database/ DML writer MUST fail RED")
+            self.assertIn("rogue_direct_d1.py", "\n".join(res_rogue["errors"]))
+
+            # Synthetic mutation 2: read-only ml-controller file with `/d1/database/` but NO DML stays GREEN.
+            (syn / "ml-controller" / "services" / "rogue_direct_d1.py").write_text(
+                'def read_only(acc, db_id):\n'
+                '    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/d1/database/{db_id}/query"\n'
+                '    sql = "SELECT id FROM cost_events LIMIT 1"\n'
+                '    return url, sql\n',
+                encoding="utf-8",
+            )
+            res_ro = sdw.verify_controller_direct_rest_classification(syn)
+            self.assertTrue(res_ro["ok"], f"Read-only direct D1 file should not trigger F1 error: {res_ro['errors']}")
+
+            # Synthetic check 3: a CONTROLLER_DIRECT_REST_FILES file that ALSO calls shared d1_client writes
+            # gets BOTH `controller_client` and `controller_direct_rest`.
+            (syn / "ml-controller" / "services" / "cost_tracker.py").write_text(
+                'from services.d1_domain_client import client_for_domain\n'
+                'def mixed(acc, db_id):\n'
+                '    url = f"https://api.cloudflare.com/client/v4/accounts/{acc}/d1/database/{db_id}/query"\n'
+                '    client_for_domain("ops").execute("INSERT INTO cost_events (id) VALUES (?)")\n'
+                '    return url\n',
+                encoding="utf-8",
+            )
+            mixed_paths = sdw._classify_d1_execution_paths_for_file(
+                "ml-controller/services/cost_tracker.py",
+                {},
+                repo_root=syn,
+            )
+            self.assertEqual(mixed_paths, ["controller_client", "controller_direct_rest"])
 
 
 if __name__ == "__main__":

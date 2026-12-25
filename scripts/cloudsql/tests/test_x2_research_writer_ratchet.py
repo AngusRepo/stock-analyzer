@@ -53,7 +53,9 @@ class TestX2ResearchWriterRatchet(unittest.TestCase):
             set(live_inv["written_domain_tables"]) | set(live_inv["unwritten_domain_tables"]),
             self.schema_info["tables"],
         )
-        om_res = sdw.check_owner_matrix_ratchet(REPO_ROOT, DOMAIN, closures=self.closures)
+        om_res = sdw.check_owner_matrix_ratchet(
+            REPO_ROOT, DOMAIN, closures=self.closures, live_inventory=live_inv
+        )
         self.assertTrue(om_res["ok"], f"{DOMAIN} owner matrix ratchet failed: {om_res['errors']}")
 
     def test_2_mutation_deleting_registered_writer_or_tampering_closures_fails(self) -> None:

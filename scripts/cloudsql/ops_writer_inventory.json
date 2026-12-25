@@ -587,7 +587,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -608,7 +608,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -629,7 +629,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -772,7 +772,7 @@
         "controller"
       ],
       "d1_execution_path": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "writes_domain_db": true,
       "non_domain_reason": null,
@@ -9698,7 +9698,8 @@
       "entrypoint": "ml-controller/main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C1",
       "runtime_domain_writes_possible": true,
@@ -9723,7 +9724,8 @@
       "entrypoint": "ml-controller/pipeline_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9744,7 +9746,8 @@
       "entrypoint": "ml-controller/verify_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9765,7 +9768,8 @@
       "entrypoint": "ml-controller/oof_materialize_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9786,7 +9790,8 @@
       "entrypoint": "ml-controller/scripts/l4_distribution_refresh_job.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9807,7 +9812,8 @@
       "entrypoint": "ml-controller/dataset_snapshot_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9828,7 +9834,8 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9851,7 +9858,8 @@
       "entrypoint": "ml-controller/optuna_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9874,7 +9882,8 @@
       "entrypoint": "ml-controller/screener_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,
@@ -9921,7 +9930,8 @@
       "entrypoint": "ml-controller/s12_structure_job_main.py",
       "runtime": "controller",
       "d1_execution_path": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "context": "C2",
       "runtime_domain_writes_possible": true,

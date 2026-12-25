@@ -2,7 +2,7 @@
   "schema_version": "stockvision-cloudsql-x2-split-owner-audit-v1",
   "spec_ref": "output/cloudsql-stage2-3-plan-799-20261221/SPEC.md",
   "card_ref": "AngusRepo/stockvision-board#945",
-  "policy": "Wei 12/20 split-owner rule & CR r1 F1: every table lists its exact d1_execution_path (worker_binding, controller_client, controller_proxy, modal_direct_rest, modal_direct_rest(fallback), worker_gateway, node_runner, tools_only). Multi-writer status is determined by primary d1_execution_path (>=2 -> CONFLICT_NEEDS_SA_DECISION for Claude SA, never auto-picked); Stage 2 read source is single-source per domain via db:routing:v1:<domain> (split_read_allowed=false).",
+  "policy": "Wei 12/20 split-owner rule & CR r1/r2 F1: every table lists its exact d1_execution_path (worker_binding, controller_client, controller_direct_rest, controller_proxy, modal_direct_rest, modal_direct_rest(fallback), worker_gateway, node_runner, tools_only). Multi-writer status is determined by primary d1_execution_path (>=2 -> CONFLICT_NEEDS_SA_DECISION for Claude SA, never auto-picked); Stage 2 read source is single-source per domain via db:routing:v1:<domain> (split_read_allowed=false).",
   "monitoring_worker_read_only_verification": {
     "is_read_only": true,
     "covered_bindings": [
@@ -56,10 +56,10 @@
       "multi_writer_pattern_counts": {
         "business(controller_client)+retention_only(worker_binding)": 2,
         "business(controller_proxy)+retention_only(worker_binding)": 5,
-        "cross_path:controller_proxy+modal_direct_rest": 2,
+        "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest": 2,
+        "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding": 2,
         "cross_path:controller_proxy+node_runner+worker_binding": 3,
         "cross_path:controller_proxy+worker_binding": 1,
-        "cross_path:modal_direct_rest+node_runner+worker_binding": 2,
         "shared_ts_worker_and_node_runner": 15
       },
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_market.csv"
@@ -72,9 +72,10 @@
       "unwritten_tables": 8,
       "multi_writer_pattern_counts": {
         "business(worker_binding)+retention_only(node_runner)": 1,
-        "cross_path:controller_client+controller_proxy+node_runner+worker_binding": 1,
+        "cross_path:controller_client+controller_direct_rest+controller_proxy+node_runner+worker_binding": 1,
         "cross_path:controller_client+node_runner+worker_binding": 3,
-        "cross_path:controller_client+worker_binding": 5,
+        "cross_path:controller_client+worker_binding": 3,
+        "cross_path:controller_direct_rest+worker_binding": 2,
         "cross_path:controller_proxy+node_runner+worker_binding": 1,
         "shared_ts_worker_and_node_runner": 17
       },
@@ -110,7 +111,8 @@
       "trigger_only_tables": 0,
       "unwritten_tables": 23,
       "multi_writer_pattern_counts": {
-        "business(controller_client)+retention_only(worker_binding)": 4
+        "business(controller_direct_rest)+retention_only(worker_binding)": 2,
+        "cross_path:controller_client+controller_direct_rest+worker_binding": 2
       },
       "owner_matrix_csv": "scripts/cloudsql/owner_matrix_research.csv"
     },
@@ -2178,15 +2180,18 @@
       "domain": "market",
       "table": "external_evidence_items",
       "d1_execution_path": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest",
         "modal_direct_rest(fallback)"
       ],
       "primary_d1_execution_paths": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest"
       ],
       "business_d1_execution_paths": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest"
       ],
@@ -2197,10 +2202,11 @@
       ],
       "writer_processes": [
         "controller:finlab_d1_proxy",
+        "controller:service",
         "modal:external_evidence",
         "modal:finlab_backfill"
       ],
-      "multi_writer_pattern": "cross_path:controller_proxy+modal_direct_rest",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest",
       "writer_files": [
         "tools/finlab_v4_remote_backfill.py",
         "tools/materialize_external_evidence_once.py"
@@ -2648,15 +2654,18 @@
       "domain": "market",
       "table": "source_quality_metrics",
       "d1_execution_path": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest",
         "modal_direct_rest(fallback)"
       ],
       "primary_d1_execution_paths": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest"
       ],
       "business_d1_execution_paths": [
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest"
       ],
@@ -2667,10 +2676,11 @@
       ],
       "writer_processes": [
         "controller:finlab_d1_proxy",
+        "controller:service",
         "modal:external_evidence",
         "modal:finlab_backfill"
       ],
-      "multi_writer_pattern": "cross_path:controller_proxy+modal_direct_rest",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest",
       "writer_files": [
         "ml-controller/services/finlab_canonical_materializer.py",
         "tools/finlab_macro_context_snapshot.py",
@@ -2723,32 +2733,37 @@
       "domain": "market",
       "table": "stock_theme_features",
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "retention_only_d1_execution_paths": [],
       "writer_runtimes": [
+        "controller",
         "ml_service",
         "node_runner",
         "worker"
       ],
       "writer_processes": [
+        "controller:service",
         "modal:external_evidence",
         "node:screener",
         "worker"
       ],
-      "multi_writer_pattern": "cross_path:modal_direct_rest+node_runner+worker_binding",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding",
       "writer_files": [
         "tools/materialize_external_evidence_once.py",
         "worker/src/lib/retentionExactRows.ts",
@@ -2789,32 +2804,37 @@
       "domain": "market",
       "table": "theme_signals",
       "d1_execution_path": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
+        "controller_direct_rest",
         "modal_direct_rest",
         "node_runner",
         "worker_binding"
       ],
       "retention_only_d1_execution_paths": [],
       "writer_runtimes": [
+        "controller",
         "ml_service",
         "node_runner",
         "worker"
       ],
       "writer_processes": [
+        "controller:service",
         "modal:external_evidence",
         "node:screener",
         "worker"
       ],
-      "multi_writer_pattern": "cross_path:modal_direct_rest+node_runner+worker_binding",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding",
       "writer_files": [
         "tools/materialize_external_evidence_once.py",
         "worker/src/lib/retentionExactRows.ts",
@@ -3017,15 +3037,15 @@
       "domain": "ops",
       "table": "compute_profile_events",
       "d1_execution_path": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "retention_only_d1_execution_paths": [],
@@ -3046,7 +3066,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+worker_binding",
       "writer_files": [
         "ml-controller/services/cost_tracker.py",
         "worker/src/lib/computeProfileEvents.ts"
@@ -3056,15 +3076,15 @@
       "domain": "ops",
       "table": "cost_events",
       "d1_execution_path": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "retention_only_d1_execution_paths": [],
@@ -3085,7 +3105,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "multi_writer_pattern": "cross_path:controller_direct_rest+worker_binding",
       "writer_files": [
         "ml-controller/services/cost_tracker.py",
         "worker/src/routes/adminWriteRoutes.ts"
@@ -3780,6 +3800,7 @@
       "table": "system_logs",
       "d1_execution_path": [
         "controller_client",
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest(fallback)",
         "node_runner",
@@ -3787,12 +3808,14 @@
       ],
       "primary_d1_execution_paths": [
         "controller_client",
+        "controller_direct_rest",
         "controller_proxy",
         "node_runner",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
         "controller_client",
+        "controller_direct_rest",
         "controller_proxy",
         "node_runner",
         "worker_binding"
@@ -3820,7 +3843,7 @@
         "node:screener",
         "worker"
       ],
-      "multi_writer_pattern": "cross_path:controller_client+controller_proxy+node_runner+worker_binding",
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+controller_proxy+node_runner+worker_binding",
       "writer_files": [
         "ml-controller/services/finlab_canonical_materializer.py",
         "ml-controller/services/modal_app_inventory.py",
@@ -4054,14 +4077,17 @@
       "table": "backtest_results",
       "d1_execution_path": [
         "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
         "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "retention_only_d1_execution_paths": [
         "worker_binding"
@@ -4076,7 +4102,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+worker_binding",
       "writer_files": [
         "ml-controller/services/backtest_result_store.py",
         "ml-controller/services/backtest_service.py",
@@ -4087,15 +4113,15 @@
       "domain": "research",
       "table": "monte_carlo_results",
       "d1_execution_path": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "retention_only_d1_execution_paths": [
         "worker_binding"
@@ -4110,7 +4136,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "multi_writer_pattern": "business(controller_direct_rest)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/monte_carlo_service.py",
         "worker/src/lib/retentionExactRows.ts"
@@ -4120,15 +4146,15 @@
       "domain": "research",
       "table": "pbo_attempt_receipts",
       "d1_execution_path": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
-        "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client"
+        "controller_direct_rest"
       ],
       "retention_only_d1_execution_paths": [
         "worker_binding"
@@ -4143,7 +4169,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "multi_writer_pattern": "business(controller_direct_rest)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/pbo_service.py",
         "worker/src/lib/retentionExactRows.ts"
@@ -4154,14 +4180,17 @@
       "table": "pbo_results",
       "d1_execution_path": [
         "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "primary_d1_execution_paths": [
         "controller_client",
+        "controller_direct_rest",
         "worker_binding"
       ],
       "business_d1_execution_paths": [
-        "controller_client"
+        "controller_client",
+        "controller_direct_rest"
       ],
       "retention_only_d1_execution_paths": [
         "worker_binding"
@@ -4176,7 +4205,7 @@
         "controller:weekly-backtest-research",
         "worker"
       ],
-      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+worker_binding",
       "writer_files": [
         "ml-controller/services/pbo_audit_store.py",
         "ml-controller/services/pbo_service.py",

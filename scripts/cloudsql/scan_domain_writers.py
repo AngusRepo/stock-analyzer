@@ -138,11 +138,12 @@ DOMAIN_BINDING_META: dict[str, dict[str, str]] = {
     },
 }
 
-# Allowed D1 execution path enum (CR r1 F1): where SQL is actually sent to Cloudflare D1.
+# Allowed D1 execution path enum (CR r1 F1 + CR r2 F1): where SQL is actually sent to Cloudflare D1.
 ALLOWED_D1_EXECUTION_PATHS: frozenset[str] = frozenset(
     {
         "worker_binding",
         "controller_client",
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest",
         "modal_direct_rest(fallback)",
@@ -158,6 +159,7 @@ PRIMARY_D1_EXECUTION_PATHS: frozenset[str] = frozenset(
     {
         "worker_binding",
         "controller_client",
+        "controller_direct_rest",
         "controller_proxy",
         "modal_direct_rest",
         "worker_gateway",
@@ -197,12 +199,27 @@ FINLAB_CONTROLLER_PROXY_FILES: frozenset[str] = frozenset(
     }
 )
 
-# Path B: Modal executes `tools/materialize_external_evidence_once.py` (`ml-service/modal_app.py:5682`),
-# which calls Cloudflare D1 REST directly via `urllib.request.urlopen` (`:88-90`) without controller proxy
-# or shared `d1_client.py`.
-MODAL_DIRECT_REST_FILES: frozenset[str] = frozenset(
+# Path B (CR r2 F1(a)): `tools/materialize_external_evidence_once.py` POSTs directly to Cloudflare
+# D1 REST via `urllib.request.urlopen` (`:88-90`) without controller proxy or shared `d1_client.py`.
+# It is executed in TWO production runtimes:
+#   1. Daily primary schedule in controller: `ml-controller/routers/external_evidence.py:88`
+#      dynamically loads it via `importlib.import_module` (`controller_direct_rest`; `Dockerfile:89`).
+#   2. Modal backfill follow-up: `ml-service/modal_app.py:5682` (`modal_direct_rest`).
+EXTERNAL_EVIDENCE_DIRECT_REST_FILES: frozenset[str] = frozenset(
     {
         "tools/materialize_external_evidence_once.py",
+    }
+)
+
+# CR r2 F1(b): controller services that build their own `/d1/database/<id>/query` HTTP client
+# instead of going through shared `services/d1_client.py` / `services/d1_domain_client.py`.
+CONTROLLER_DIRECT_REST_FILES: frozenset[str] = frozenset(
+    {
+        "ml-controller/services/backtest_service.py",
+        "ml-controller/services/cost_tracker.py",
+        "ml-controller/services/modal_app_inventory.py",
+        "ml-controller/services/monte_carlo_service.py",
+        "ml-controller/services/pbo_service.py",
     }
 )
 
@@ -1361,11 +1378,18 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         proc_name: _compute_py_closure_with_relative(repo_root, entry, edges_cache=py_edges_cache)
         for proc_name, entry in slw.CONTROLLER_PROCESS_ENTRYPOINTS.items()
     }
-    # Modal job bridges split into their 3 distinct D1 execution paths (CR r1 F1):
+    # CR r2 F1(a): `ml-controller/routers/external_evidence.py:88` dynamically loads
+    # `tools.materialize_external_evidence_once` via importlib inside `controller:service`
+    # (`Dockerfile:89` copies it into the controller image).
+    for rel in sorted(EXTERNAL_EVIDENCE_DIRECT_REST_FILES):
+        if (repo_root / rel).is_file() and "controller:service" in ctrl_closures:
+            ctrl_closures["controller:service"].add(rel)
+
+    # Modal job bridges split into their 3 distinct D1 execution paths (CR r1 F1 + CR r2 F1):
     # - Path A (`modal:finlab_backfill`): SQL built on Modal, sent to controller `/finlab/backfill/d1/*`
     #   (`controller_proxy`), with `modal_direct_rest(fallback)` when controller URL is unset.
-    # - Path B (`modal:external_evidence`): Modal calls `tools/materialize_external_evidence_once.py`,
-    #   which POSTs directly to Cloudflare D1 REST via `urllib` (`modal_direct_rest`).
+    # - Path B (`modal:external_evidence` + `controller:service`): `tools/materialize_external_evidence_once.py`
+    #   POSTs directly to Cloudflare D1 REST via `urllib` (`controller_direct_rest` + `modal_direct_rest`).
     # - Path C (`modal:strategy_mining`): invokes `ml-controller/strategy_mining_job_main.py` with
     #   `STRATEGY_MINING_D1_WORKER_ONLY="1"` -> Worker `strategyMiningGateway.ts` (`worker_gateway`),
     #   which strictly whitelists only the 6 strategy-mining tables (never monte_carlo/pbo).
@@ -1373,7 +1397,7 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
         rel for rel in sorted(FINLAB_CONTROLLER_PROXY_FILES) if (repo_root / rel).is_file()
     }
     modal_ext_ev_cl = {
-        rel for rel in sorted(MODAL_DIRECT_REST_FILES) if (repo_root / rel).is_file()
+        rel for rel in sorted(EXTERNAL_EVIDENCE_DIRECT_REST_FILES) if (repo_root / rel).is_file()
     }
     modal_mining_cl = {
         rel for rel in sorted(WORKER_GATEWAY_FILES) if (repo_root / rel).is_file()
@@ -1391,17 +1415,59 @@ def compute_runtime_closures(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def _classify_d1_execution_paths_for_file(rel: str, closures: dict[str, Any]) -> list[str]:
-    """Return sorted exact D1 execution path(s) for writes in `rel` (CR r1 F1)."""
+def _py_file_uses_shared_d1_client_writes(repo_root: Path | None, rel: str) -> bool:
+    """Return True if a Python file invokes shared `d1_client`/`d1_domain_client` write calls (AST, ignoring comments)."""
+    if repo_root is None:
+        return False
+    fp = repo_root / rel
+    if not fp.is_file():
+        return False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(fp.read_text(encoding="utf-8-sig", errors="replace"), filename=str(fp))
+    except SyntaxError:
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            if isinstance(fn, ast.Name) and fn.id in {"client_for_domain", "DomainD1Client", "client_proxy_for_domain"}:
+                return True
+            if isinstance(fn, ast.Attribute) and fn.attr in {
+                "execute",
+                "batch_execute",
+                "atomic_batch_execute",
+                "_raw_batch_execute",
+                "_post",
+            }:
+                if isinstance(fn.value, ast.Name) and fn.value.id in {"d1_client", "d1_domain_client"}:
+                    return True
+    return False
+
+
+def _classify_d1_execution_paths_for_file(
+    rel: str,
+    closures: dict[str, Any],
+    *,
+    repo_root: Path | None = None,
+) -> list[str]:
+    """Return sorted exact D1 execution path(s) for writes in `rel` (CR r1 F1 + CR r2 F1)."""
     # Path A: FinLab backfill -> controller `/finlab/backfill/d1/*` proxy + direct REST fallback.
     if rel in FINLAB_CONTROLLER_PROXY_FILES:
         return ["controller_proxy", "modal_direct_rest(fallback)"]
-    # Path B: Modal external evidence -> direct urllib REST to Cloudflare D1.
-    if rel in MODAL_DIRECT_REST_FILES:
-        return ["modal_direct_rest"]
+    # Path B: External evidence -> invoked by BOTH controller `/external-evidence/materialize`
+    # (daily primary via importlib, `controller_direct_rest`) and Modal (`modal_direct_rest`).
+    if rel in EXTERNAL_EVIDENCE_DIRECT_REST_FILES:
+        return ["controller_direct_rest", "modal_direct_rest"]
     # Path C: Strategy mining -> Worker `strategyMiningGateway.ts` (enforced on both Modal and Cloud Run).
     if rel in WORKER_GATEWAY_FILES:
         return ["worker_gateway"]
+    # CR r2 F1(b): controller services with their own direct `/d1/database/` HTTP client.
+    if rel in CONTROLLER_DIRECT_REST_FILES:
+        res = ["controller_direct_rest"]
+        if _py_file_uses_shared_d1_client_writes(repo_root, rel):
+            res.append("controller_client")
+        return sorted(res)
 
     paths: set[str] = set()
     if rel in closures.get("worker", set()):
@@ -1443,11 +1509,15 @@ def _classify_runtimes_for_file(rel: str, closures: dict[str, Any]) -> list[str]
     if rel in FINLAB_CONTROLLER_PROXY_FILES:
         # Initiated on Modal, executed by controller `/finlab/backfill/d1/*` (fallback: Modal direct REST).
         return ["controller", "ml_service"]
-    if rel in MODAL_DIRECT_REST_FILES:
-        return ["ml_service"]
+    if rel in EXTERNAL_EVIDENCE_DIRECT_REST_FILES:
+        # Daily primary executed in controller (`/external-evidence/materialize` via importlib);
+        # secondary caller in Modal (`_write_external_evidence_to_d1`).
+        return ["controller", "ml_service"]
     if rel in WORKER_GATEWAY_FILES:
         # Initiated on Modal / Cloud Run alternate job, executed by Worker strategyMiningGateway.ts.
         return ["controller", "ml_service", "worker"]
+    if rel in CONTROLLER_DIRECT_REST_FILES:
+        return ["controller"]
 
     runtimes: set[str] = set()
     if rel in closures.get("worker", set()):
@@ -1621,7 +1691,11 @@ def scan_domain_writers(
                         snippet = slw._extract_statement_snippet(txt, m.start(), m.end())
                         dyn_feats = slw._detect_sql_features(verb, snippet)
                         runtimes = _classify_runtimes_for_file(rel, eff_closures) if include_closures else []
-                        exec_paths = _classify_d1_execution_paths_for_file(rel, eff_closures) if include_closures else []
+                        exec_paths = (
+                            _classify_d1_execution_paths_for_file(rel, eff_closures, repo_root=repo_root)
+                            if include_closures
+                            else []
+                        )
                         key = (rel, verb, expr)
                         res = _resolve_dynamic_entry_for_domain(key, domain, domain_tables, shadow_backfill_tables)
                         if res is None and rel.startswith("ml-controller/pg_mirror/"):
@@ -1703,7 +1777,11 @@ def scan_domain_writers(
                     ret_reason = RETENTION_STATIC_SITES_EXTENDED.get((domain, rel, verb, tl))
                     is_retention = ret_reason is not None
                     runtimes = _classify_runtimes_for_file(rel, eff_closures) if include_closures else []
-                    exec_paths = _classify_d1_execution_paths_for_file(rel, eff_closures) if include_closures else []
+                    exec_paths = (
+                        _classify_d1_execution_paths_for_file(rel, eff_closures, repo_root=repo_root)
+                        if include_closures
+                        else []
+                    )
 
                     static_writers.append(
                         {
@@ -1821,16 +1899,26 @@ def scan_domain_writers(
                 proc_exec_path = ["worker_gateway"]
             else:
                 py_cl = ctrl_closures.get(proc_name, set())
-                py_tables = sorted({t for f in py_cl for t in file_to_domain_tables.get(f, set())})
+                py_writer_files = {f for f in py_cl if file_to_domain_tables.get(f)}
+                py_tables = sorted({t for f in py_writer_files for t in file_to_domain_tables[f]})
                 if proc_name == "controller:service" and domain == "ops":
-                    pg_mirror_ops = {
-                        t
-                        for f, ts in file_to_domain_tables.items()
-                        if f.startswith("ml-controller/pg_mirror/")
-                        for t in ts
+                    pg_mirror_files = {
+                        f for f, ts in file_to_domain_tables.items()
+                        if f.startswith("ml-controller/pg_mirror/") and ts
                     }
-                    py_tables = sorted(set(py_tables) | pg_mirror_ops)
-                proc_exec_path = ["controller_client"]
+                    py_writer_files |= pg_mirror_files
+                    py_tables = sorted(
+                        set(py_tables) | {t for f in pg_mirror_files for t in file_to_domain_tables[f]}
+                    )
+                if py_writer_files:
+                    derived_paths: set[str] = set()
+                    for wf in py_writer_files:
+                        for ep in _classify_d1_execution_paths_for_file(wf, eff_closures, repo_root=repo_root):
+                            if ep in {"controller_client", "controller_direct_rest"}:
+                                derived_paths.add(ep)
+                    proc_exec_path = sorted(derived_paths) if derived_paths else ["controller_client"]
+                else:
+                    proc_exec_path = ["controller_client"]
             entry_rec: dict[str, Any] = {
                 "entrypoint": entry,
                 "runtime": "controller",
@@ -2327,6 +2415,10 @@ def check_domain_inventory_ratchet(
     src_check = verify_dynamic_table_lists_match_source(repo_root, domain=domain)
     errors.extend(src_check["errors"])
 
+    # 5b. CR r2 F1: verify every direct `/d1/database/` writer in ml-controller/ is tagged `controller_direct_rest`.
+    cdr_check = verify_controller_direct_rest_classification(repo_root, closures=closures)
+    errors.extend(cdr_check["errors"])
+
     # 6. Forbidden .exec() / .dump() check on this domain's D1 binding.
     exec_dump = scan_forbidden_domain_d1_methods(repo_root, domain)
     for v in exec_dump:
@@ -2344,6 +2436,86 @@ def check_domain_inventory_ratchet(
         "registered_dynamic_count": len(committed.get("dynamic_writers", [])),
         "forbidden_exec_dump_count": len(exec_dump),
         "live_inventory": live,
+    }
+
+
+def verify_controller_direct_rest_classification(
+    repo_root: Path,
+    *,
+    closures: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """CR r2 F1 #4: scan `ml-controller/` (and dynamically imported `tools.*` modules) for any
+    file that BOTH writes SQL DML AND builds a `/d1/database/` URL directly, and fail closed
+    if it is not classified with `controller_direct_rest`."""
+    ctrl_dir = repo_root / "ml-controller"
+    if not ctrl_dir.is_dir():
+        return {"ok": True, "direct_rest_writer_files": [], "errors": []}
+
+    eff_closures = closures if closures is not None else {}
+    candidate_rels: set[str] = set()
+    importlib_tools_re = re.compile(r"importlib\.import_module\(\s*['\"](tools\.[A-Za-z0-9_.]+)['\"]\s*\)")
+
+    for base, dirnames, files in os.walk(ctrl_dir):
+        dirnames[:] = sorted(dn for dn in dirnames if dn not in slw.WALK_SKIP_DIRS)
+        for fname in sorted(files):
+            if not fname.endswith(".py"):
+                continue
+            p = Path(base) / fname
+            rel = p.relative_to(repo_root).as_posix()
+            if slw.SKIP_PATH_RE.search(rel) or rel.startswith("ml-controller/scripts/"):
+                continue
+            if rel == "ml-controller/services/d1_client.py":
+                continue
+            candidate_rels.add(rel)
+            raw_txt = p.read_text(encoding="utf-8-sig", errors="replace")
+            for m in importlib_tools_re.finditer(raw_txt):
+                mod_path = repo_root.joinpath(*m.group(1).split(".")).with_suffix(".py")
+                if mod_path.is_file():
+                    candidate_rels.add(mod_path.relative_to(repo_root).as_posix())
+
+    direct_rest_writers: list[str] = []
+    errors: list[str] = []
+
+    for rel in sorted(candidate_rels):
+        fp = repo_root / rel
+        raw = fp.read_text(encoding="utf-8-sig", errors="replace")
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(raw, filename=str(fp))
+        except SyntaxError:
+            continue
+        non_doc_strings = [s for _ln, s in slw._ast_non_docstring_strings(tree)]
+        has_direct_url = any("/d1/database/" in s for s in non_doc_strings)
+        if not has_direct_url:
+            continue
+        has_dml = False
+        for s in non_doc_strings:
+            for m in slw.STATIC_OR_DYNAMIC_SQL_RE.finditer(s):
+                verb = re.sub(r"\s+", " ", m.group(1).upper())
+                if verb.startswith("UPDATE"):
+                    seg = s[m.end():m.end() + 180]
+                    if not re.search(r"\bSET\b", seg, re.I):
+                        continue
+                has_dml = True
+                break
+            if has_dml:
+                break
+        if not has_dml:
+            continue
+
+        direct_rest_writers.append(rel)
+        paths = _classify_d1_execution_paths_for_file(rel, eff_closures, repo_root=repo_root)
+        if "controller_direct_rest" not in paths:
+            errors.append(
+                f"CR r2 F1 violation: `{rel}` writes SQL DML and builds `/d1/database/` URL directly "
+                f"but is missing `controller_direct_rest` in d1_execution_path (got {paths})"
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "direct_rest_writer_files": direct_rest_writers,
+        "errors": errors,
     }
 
 
@@ -2441,22 +2613,24 @@ def build_owner_matrices_and_audit(
     *,
     closures: dict[str, Any] | None = None,
     inventories: dict[str, dict[str, Any]] | None = None,
+    domains: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[dict[str, list[dict[str, str]]], dict[str, Any]]:
     """Build per-domain `owner_matrix_<domain>.csv` rows and unified split-owner audit summary.
 
-    CR r1 F1: determines unique writer vs multi-writer strictly from `d1_execution_path`
+    CR r1 F1 + CR r2 F1: determines unique writer vs multi-writer strictly from `d1_execution_path`
     (primary production D1 execution paths). NEVER arbitrarily picks a winner when a table
     has >=2 primary execution paths (`CONFLICT_NEEDS_SA_DECISION` for Claude SA).
     """
+    target_domains = tuple(domains) if domains is not None else ALL_DOMAINS
     eff_closures = closures if closures is not None else compute_runtime_closures(repo_root)
-    schema_infos = {dom: load_domain_schema_info(repo_root, dom) for dom in ALL_DOMAINS}
+    schema_infos = {dom: load_domain_schema_info(repo_root, dom) for dom in target_domains}
     domain_tables_map = {dom: info["tables"] for dom, info in schema_infos.items()}
     shadow_bf = _parse_shadow_backfill_tables_by_domain(repo_root, domain_tables_map)
     excluded_pairs = _load_s1_excluded_tables(repo_root)
     readers_map = scan_all_domain_readers(repo_root, domain_tables_map, eff_closures)
 
     invs: dict[str, dict[str, Any]] = dict(inventories or {})
-    for dom in ALL_DOMAINS:
+    for dom in target_domains:
         if dom not in invs:
             invs[dom] = scan_domain_writers(
                 repo_root,
@@ -2471,7 +2645,7 @@ def build_owner_matrices_and_audit(
     all_multi_writer_tables: list[dict[str, Any]] = []
     mon_ro = _verify_monitoring_worker_read_only(repo_root)
 
-    for dom in ALL_DOMAINS:
+    for dom in target_domains:
         inv = invs[dom]
         tbls = sorted(domain_tables_map[dom])
         trigger_writers = schema_infos[dom]["trigger_writers_by_table"]
@@ -2492,7 +2666,7 @@ def build_owner_matrices_and_audit(
             if is_retired:
                 table_non_prod_writers[table_name].add(f"retired_migration_helper:{rel}")
                 return
-            epaths = _classify_d1_execution_paths_for_file(rel, eff_closures)
+            epaths = _classify_d1_execution_paths_for_file(rel, eff_closures, repo_root=repo_root)
             prim = {p for p in epaths if p in PRIMARY_D1_EXECUTION_PATHS}
             if prim:
                 table_exec_paths[table_name].update(epaths)
@@ -2556,7 +2730,7 @@ def build_owner_matrices_and_audit(
             for p in table_primary_paths[t]:
                 if p == "worker_binding" and "worker" not in table_processes[t]:
                     table_processes[t].add("worker")
-                elif p == "controller_client" and not any(
+                elif p in {"controller_client", "controller_direct_rest"} and not any(
                     pr.startswith("controller:") and pr != "controller:strategy-mining-research"
                     for pr in table_processes[t]
                 ):
@@ -2677,8 +2851,8 @@ def build_owner_matrices_and_audit(
         "spec_ref": X2_SPEC_REF,
         "card_ref": "AngusRepo/stockvision-board#945",
         "policy": (
-            "Wei 12/20 split-owner rule & CR r1 F1: every table lists its exact d1_execution_path "
-            "(worker_binding, controller_client, controller_proxy, modal_direct_rest, "
+            "Wei 12/20 split-owner rule & CR r1/r2 F1: every table lists its exact d1_execution_path "
+            "(worker_binding, controller_client, controller_direct_rest, controller_proxy, modal_direct_rest, "
             "modal_direct_rest(fallback), worker_gateway, node_runner, tools_only). Multi-writer status "
             "is determined by primary d1_execution_path (>=2 -> CONFLICT_NEEDS_SA_DECISION for Claude SA, "
             "never auto-picked); Stage 2 read source is single-source per domain via db:routing:v1:<domain> "
@@ -2686,7 +2860,7 @@ def build_owner_matrices_and_audit(
         ),
         "monitoring_worker_read_only_verification": mon_ro,
         "totals": {
-            "domains": len(ALL_DOMAINS),
+            "domains": len(target_domains),
             "total_tables": sum(d["total_tables"] for d in summary_domains.values()),
             "single_writer_tables": sum(d["single_writer_tables"] for d in summary_domains.values()),
             "multi_writer_tables": sum(d["multi_writer_tables"] for d in summary_domains.values()),
@@ -2715,6 +2889,7 @@ def check_owner_matrix_ratchet(
     csv_path: Path | None = None,
     live_rows: list[dict[str, str]] | None = None,
     closures: dict[str, Any] | None = None,
+    live_inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify committed `owner_matrix_<domain>.csv` against live recomputed owner matrix & invariants."""
     if domain not in DOMAIN_BINDING_META:
@@ -2724,7 +2899,13 @@ def check_owner_matrix_ratchet(
         return {"ok": False, "domain": domain, "errors": [f"Missing owner matrix CSV: {cpath}"]}
 
     if live_rows is None:
-        matrices, _ = build_owner_matrices_and_audit(repo_root, closures=closures)
+        invs = {domain: live_inventory} if live_inventory is not None else None
+        matrices, _ = build_owner_matrices_and_audit(
+            repo_root,
+            closures=closures,
+            inventories=invs,
+            domains=(domain,),
+        )
         live_rows = matrices[domain]
 
     errors: list[str] = []
@@ -2919,6 +3100,9 @@ def main(argv: list[str] | None = None) -> int:
         src_res = verify_dynamic_table_lists_match_source(repo_root)
         all_errors.extend(src_res["errors"])
 
+        cdr_res = verify_controller_direct_rest_classification(repo_root, closures=closures)
+        all_errors.extend(cdr_res["errors"])
+
         matrices, _ = build_owner_matrices_and_audit(
             repo_root,
             closures=closures,
@@ -2943,7 +3127,8 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print(
             f"OK: X-2 ratchets passed for domains={','.join(domains)} "
-            f"(unresolved=0, source_checks={','.join(src_res['checks_run'])}, monitoring_read_only=True)"
+            f"(unresolved=0, source_checks={','.join(src_res['checks_run'])}, "
+            f"direct_rest_writers={len(cdr_res['direct_rest_writer_files'])}, monitoring_read_only=True)"
         )
     return 0
 

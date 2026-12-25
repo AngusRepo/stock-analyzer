@@ -66,12 +66,11 @@ function priorError(prior: any): boolean {
   if (!prior.arms || typeof prior.arms !== 'object' || Array.isArray(prior.arms)) return true
   for (const [digestKey, entry] of Object.entries<any>(prior.arms)) {
     if (!HEX64.test(digestKey) || !entry || typeof entry !== 'object' || Array.isArray(entry)) return true
-    const entryKeys = Object.keys(entry)
-    if (!['mean', 'standard_error', 'sessions'].every(k => k in entry)) return true
-    if (entryKeys.some(k => !['mean', 'standard_error', 'sessions', 'residual_std'].includes(k))) return true
+    const entryKeys = Object.keys(entry).sort().join(',')
+    if (entryKeys !== 'mean,residual_std,sessions,standard_error') return true
     if (!num(entry.mean) || !num(entry.standard_error) || entry.standard_error <= 0
-      || !int(entry.sessions, 1, 100_000)) return true
-    if ('residual_std' in entry && (!num(entry.residual_std) || entry.residual_std <= 0)) return true
+      || !int(entry.sessions, 1, 100_000)
+      || !num(entry.residual_std) || entry.residual_std <= 0) return true
   }
   return false
 }

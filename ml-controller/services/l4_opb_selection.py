@@ -329,19 +329,17 @@ def validate_prior(prior):
     for arm_digest, entry in arms.items():
         if not isinstance(arm_digest, str) or _HEX64.fullmatch(arm_digest) is None or not isinstance(entry, dict):
             raise ValueError('l4_distribution_opb_v3_prior_invalid')
-        if not {'mean', 'standard_error', 'sessions'} <= set(entry) or set(entry) - {'mean', 'standard_error', 'sessions', 'residual_std'}:
+        if set(entry) != {'mean', 'standard_error', 'sessions', 'residual_std'}:
             raise ValueError('l4_distribution_opb_v3_prior_invalid')
         mean = entry['mean']
         se = entry['standard_error']
         sessions = entry['sessions']
+        rs = entry['residual_std']
         if (isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean)
                 or isinstance(se, bool) or not isinstance(se, (int, float)) or not math.isfinite(se) or se <= 0
-                or type(sessions) is not int or sessions < 1):
+                or type(sessions) is not int or sessions < 1
+                or isinstance(rs, bool) or not isinstance(rs, (int, float)) or not math.isfinite(rs) or rs <= 0):
             raise ValueError('l4_distribution_opb_v3_prior_invalid')
-        if 'residual_std' in entry:
-            rs = entry['residual_std']
-            if isinstance(rs, bool) or not isinstance(rs, (int, float)) or not math.isfinite(rs) or rs <= 0:
-                raise ValueError('l4_distribution_opb_v3_prior_invalid')
     return prior
 
 
@@ -861,13 +859,14 @@ def prior_s0_unit(merged, *, live_residual_std, live_shares, overlap_sessions, e
 
 
 def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k, sessions=0):
-    """SPEC §15 F1 / §16 F1: disqualify a prior-matched arm when live_mean + k * live_se < 0.
+    """SPEC §15 F1 / §16 F1 / §17: disqualify a prior-matched arm when live_mean + k * live_se < 0.
 
-    `live_se` MUST be the §14 overlap-floored live SE computed on the guard's 60-day
-    same-context series (live + admitted warm-start rows, without excluding
-    `known_date <= evidence_through`, SPEC §16).
+    `live_se` MUST be computed by `_compute_guard_live_inputs` using the arm's required prior
+    `residual_std` multiplied by the overlap autocorrelation factor `f = overlap_se_factor(shares,
+    overlap_sessions)` on the guard's 60-day same-context series (live + admitted warm-start rows,
+    without excluding `known_date <= evidence_through`, SPEC §16 + §17).
     Not applied when there is insufficient evidence in that guard window
-    (`live_used` is False, i.e. f >= 1 or insufficient sessions).
+    (`live_used` is False, i.e. f >= 1 or insufficient effective sessions).
     `guard_k` comes strictly from `opb.prior['live_bleed_guard_k']` (no runtime default).
     """
     k_val = float(guard_k)
@@ -901,24 +900,34 @@ def evaluate_live_bleed_guard(live_mean, live_se, *, live_used, guard_k, session
     }
 
 
-def _compute_guard_live_inputs(deltas, market, *, window, half_life, lag, overlap_sessions):
-    """Compute `(live_mean, live_se, live_used, sessions)` for the SPEC §15/§16 live-bleed guard.
+def _compute_guard_live_inputs(deltas, market, *, window, half_life, lag, overlap_sessions, prior_residual_std):
+    """Compute `(live_mean, live_se, live_used, sessions)` for the SPEC §15/§16/§17 live-bleed guard.
 
-    Uses the exact same window, market-neutral regression, and §14 `overlap_floored_live_se`
-    helper as posterior merge, evaluated on the guard series (same context, live + admitted
-    warm-start rows, without excluding `known_date <= evidence_through`).
+    SPEC §17: uses the exact same 60-day unexcluded same-context window (`live` + admitted
+    `cutover_warm_start` rows), same market-neutral regression intercept `live_mean`, same
+    effective-sessions gate (`effective > lag + REGRESSION_PARAMETERS`), and same overlap
+    autocorrelation factor `f = overlap_se_factor(shares, overlap_sessions)`, while taking
+    volatility from the arm's required prior `residual_std` (`live_se = prior_residual_std * f`).
+    Fails closed (`l4_distribution_opb_v3_prior_invalid`) if `prior_residual_std` is missing,
+    non-numeric, bool, non-finite, or <= 0.
     """
+    if (isinstance(prior_residual_std, bool)
+            or not isinstance(prior_residual_std, (int, float))
+            or not math.isfinite(prior_residual_std)
+            or float(prior_residual_std) <= 0.0):
+        raise ValueError('l4_distribution_opb_v3_prior_invalid')
+    prior_rs = float(prior_residual_std)
     stats = market_neutral_edge(deltas, market, window=window, half_life=half_life, lag=lag)
     sessions = int(stats['samples'])
     raw_mean = stats['mean']
-    raw_se = stats['standard_error']
-    if raw_mean is None or raw_se is None or not math.isfinite(raw_se) or raw_se <= 0.0:
-        return (float(raw_mean) if raw_mean is not None and math.isfinite(float(raw_mean)) else None), None, False, sessions
+    if raw_mean is None or not math.isfinite(float(raw_mean)):
+        return None, None, False, sessions
     recent = np.asarray(list(deltas)[-window:], float)
-    proxy_arr = np.asarray(list(market)[-window:], float)
     shares = _decay_shares(len(recent), half_life)
-    resid_std = _live_residual_std(recent, proxy_arr, shares)
-    eff_se = overlap_floored_live_se(float(raw_se), resid_std, shares, overlap_sessions)
+    factor = overlap_se_factor(shares, overlap_sessions)
+    if not math.isfinite(factor) or factor >= 1.0 or (1.0 - factor * factor) <= 0.0:
+        return float(raw_mean), None, False, sessions
+    eff_se = prior_rs * factor
     if not math.isfinite(eff_se) or eff_se <= 0.0:
         return float(raw_mean), None, False, sessions
     return float(raw_mean), float(eff_se), True, sessions
@@ -1490,6 +1499,7 @@ def _select_v3(config, arms, ledger, evidence, chosen, *, context, signal_date, 
             g_mean, g_se, g_used, g_sessions = _compute_guard_live_inputs(
                 g_deltas, g_market, window=window, half_life=half_life,
                 lag=guard_lag, overlap_sessions=guard_overlap,
+                prior_residual_std=prior_arm.get('residual_std'),
             )
             bleed_guard = evaluate_live_bleed_guard(
                 g_mean,

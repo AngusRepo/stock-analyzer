@@ -202,14 +202,14 @@ def estimate_arm_prior(
     se_val = overlap_floored_live_se(se_val, resid_std, shares, overlap_sessions)
     if not math.isfinite(se_val) or se_val <= 0:
         return None
-    entry: dict[str, Any] = {
+    if not math.isfinite(resid_std) or resid_std <= 0:
+        return None
+    return {
         'mean': float(alpha),
         'standard_error': se_val,
         'sessions': int(n),
+        'residual_std': float(resid_std),
     }
-    if math.isfinite(resid_std) and resid_std > 0:
-        entry['residual_std'] = float(resid_std)
-    return entry
 
 
 def series_from_ledger_rows(
@@ -561,19 +561,15 @@ def append_to_prior(
         new_se = max(float(est['standard_error']), old_se * math.sqrt(float(n0) / float(n1)))
         w0 = 1.0 / (old_se ** 2)
         w1 = 1.0 / (new_se ** 2)
+        rs0 = float(old['residual_std'])
+        rs1 = float(est['residual_std'])
+        combined_rs = float(math.sqrt((n0 * rs0 ** 2 + n1 * rs1 ** 2) / (n0 + n1)))
         combined: dict[str, Any] = {
             'mean': float((float(old['mean']) * w0 + float(est['mean']) * w1) / (w0 + w1)),
             'standard_error': float(1.0 / math.sqrt(w0 + w1)),
             'sessions': n0 + n1,
+            'residual_std': combined_rs,
         }
-        rs0 = old.get('residual_std')
-        rs1 = est.get('residual_std')
-        if rs0 is not None and rs1 is not None:
-            combined['residual_std'] = float(math.sqrt((n0 * float(rs0) ** 2 + n1 * float(rs1) ** 2) / (n0 + n1)))
-        elif rs1 is not None:
-            combined['residual_std'] = float(rs1)
-        elif rs0 is not None:
-            combined['residual_std'] = float(rs0)
         merged_arms[arm_digest] = combined
 
     if short_arms:

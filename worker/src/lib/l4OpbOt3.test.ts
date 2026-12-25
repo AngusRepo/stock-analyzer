@@ -125,7 +125,7 @@ test('l4OpbV3Error validates prior (with required evidence_through and arm_refer
       allocator_note: 'ten-year-2018-2026',
       equivalent_sessions: 250,
       live_bleed_guard_k: 2.5,
-      arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019 } },
+      arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019, residual_std: 0.002 } },
     },
     score_weighting_calibrations: { family_equal: sampleHingeCal('family_equal') },
     arms: [
@@ -172,10 +172,20 @@ test('l4OpbV3Error validates prior (with required evidence_through and arm_refer
   assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, evidence_through: '2026-02-30' } })), 'prior')
   assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, evidence_through: 'not-a-date' } })), 'prior')
 
+  // Missing or invalid residual_std (SPEC §17 #5) rejected (fail-closed, zero default).
+  assert.equal(l4OpbV3Error(baseOpb({
+    prior: { ...(valid as any).prior, arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019 } } },
+  })), 'prior')
+  for (const badRs of [null, undefined, true, false, 0, -0.002, Number.NaN, Number.POSITIVE_INFINITY, '0.002']) {
+    assert.equal(l4OpbV3Error(baseOpb({
+      prior: { ...(valid as any).prior, arms: { [HEX('d')]: { mean: 0.002, standard_error: 0.0003, sessions: 2019, residual_std: badRs } } },
+    })), 'prior')
+  }
+
   // Corrupted prior schema / non-positive SE / invalid equivalent_sessions rejected.
   assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, schema: 'bad-v0' } })), 'prior')
   assert.equal(l4OpbV3Error(baseOpb({
-    prior: { ...(valid as any).prior, arms: { [HEX('d')]: { mean: 0.002, standard_error: 0, sessions: 100 } } },
+    prior: { ...(valid as any).prior, arms: { [HEX('d')]: { mean: 0.002, standard_error: 0, sessions: 100, residual_std: 0.002 } } },
   })), 'prior')
   assert.equal(l4OpbV3Error(baseOpb({ prior: { ...(valid as any).prior, equivalent_sessions: 0 } })), 'prior')
 

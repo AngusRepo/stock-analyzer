@@ -409,18 +409,24 @@ def _verify_prior_evidence_bytes(prior, prior_evidence_bytes):
     pr_arms = prior['arms']
     if not isinstance(ev_arms, dict) or set(ev_arms) != set(pr_arms):
         raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+    required_arm_keys = {'mean', 'standard_error', 'sessions', 'residual_std'}
     for arm_digest, pr_entry in pr_arms.items():
         ev_entry = ev_arms[arm_digest]
-        if not isinstance(ev_entry, dict) or set(ev_entry) != set(pr_entry):
+        if (not isinstance(pr_entry, dict) or set(pr_entry) != required_arm_keys
+                or not isinstance(ev_entry, dict) or set(ev_entry) != required_arm_keys):
             raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
         if type(ev_entry.get('sessions')) is not int or ev_entry['sessions'] != pr_entry['sessions']:
             raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
         for fkey in ('mean', 'standard_error', 'residual_std'):
-            if fkey in pr_entry:
-                ev_val = ev_entry.get(fkey)
-                if (isinstance(ev_val, bool) or not isinstance(ev_val, (int, float))
-                        or not math.isfinite(ev_val) or float(ev_val) != float(pr_entry[fkey])):
-                    raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
+            ev_val = ev_entry.get(fkey)
+            pr_val = pr_entry.get(fkey)
+            if (isinstance(ev_val, bool) or not isinstance(ev_val, (int, float))
+                    or not math.isfinite(ev_val)
+                    or isinstance(pr_val, bool) or not isinstance(pr_val, (int, float))
+                    or not math.isfinite(pr_val)
+                    or (fkey in ('standard_error', 'residual_std') and (float(ev_val) <= 0.0 or float(pr_val) <= 0.0))
+                    or float(ev_val) != float(pr_val)):
+                raise ValueError('l4_policy_opb_prior_evidence_content_mismatch:arms')
     return actual_sha
 
 

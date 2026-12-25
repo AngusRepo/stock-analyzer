@@ -791,7 +791,10 @@ def test_train_master_universal_fold_and_release_full_fit_attestation_e2e(monkey
     from app import variant_challengers as vc
     from app.formal_feature_contract import FEATURES131, R33_PROFILE
     from services import active8_release_model_profiles as prof
-    from services.active8_release_training_contract import build_release_training_contract
+    from services.active8_release_training_contract import (
+        build_release_training_contract,
+        release_model_payload_from_contract,
+    )
     from tests.test_market_conditioner_extra import sessions
     from tests.test_market_conditioner_release import _blocks
 
@@ -872,12 +875,23 @@ def test_train_master_universal_fold_and_release_full_fit_attestation_e2e(monkey
         "snapshot_id": "snap-20261219",
         "prep_manifest_checksum": man["manifest_checksum"],
     }
+    fold_vals = [1, 1, 1, 1, 1, 1, 1]
+    dep_epochs = {
+        alias: {
+            "fold_values": list(fold_vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": 1,
+        }
+        for alias in ("ModernNCA", "MASTER", "MASTER_RESID3")
+    }
     contract = build_release_training_contract(
         run_date="2026-12-19",
         dataset_snapshot=snapshot,
         producer_source_sha="b" * 40,
         model_profile_schema_version=R33_PROFILE,
         models=["LightGBM", "ModernNCA", "MASTER", "MASTER_RESID3"],
+        deployment_epochs=dep_epochs,
     )
     monkeypatch.setattr(trp, "configure_training_reproducibility", lambda seed: {**prof._CUDA_REPRODUCIBILITY, "seed": seed})
     orig_attest = tp.build_model_training_config_attestation
@@ -886,12 +900,12 @@ def test_train_master_universal_fold_and_release_full_fit_attestation_e2e(monkey
         return orig_attest(name, payload, {**cfg, "device": "cuda"}, *a, **kw)
 
     monkeypatch.setattr(tp, "build_model_training_config_attestation", _attest_cuda_on_cpu)
-    # Keep release training fast on CPU without altering contract-pinned fields (use 1 epoch / 1 seed via family train_full)
+    # Keep release training fast on CPU without altering contract-pinned fields (1 seed only; epochs come formally from contract)
     orig_train_full = mt.fam.train_full
 
     def _fast_train_full(*a, **kw):
         cfg = {**(kw.get("config") or {}), "n_seeds": 1}
-        kw = {**kw, "config": cfg, "full_fit_epochs": 1}
+        kw = {**kw, "config": cfg}
         return orig_train_full(*a, **kw)
 
     monkeypatch.setattr(mt.fam, "train_full", _fast_train_full)
@@ -902,27 +916,37 @@ def test_train_master_universal_fold_and_release_full_fit_attestation_e2e(monkey
         "gcs_prefix": prefix,
         "device": "cpu",
         "generation_mode": "oof_full_fit_release",
+        "candidate_type": "oof_full_fit_release",
         "as_of_date": "2030-01-02",
-        "full_fit_epochs": 1,
         "market_conditioner_blocks": blocks,
     }
 
-    m5_payload = {**base_rel, **contract["model_profiles"]["MASTER"]["payload_config"]}
+    m5_model_payload = release_model_payload_from_contract(contract, "MASTER")
+    assert "full_fit_epochs" not in m5_model_payload
+    assert m5_model_payload["fold_early_stop_epochs"] == fold_vals
+    m5_payload = {**base_rel, **m5_model_payload}
     m5_out = mt.train_master_universal(m5_payload, read_bytes=rb, save=False, research_device="cpu")
     assert m5_out["status"] == "ok"
     m5_meta = m5_out["metadata"]
+    assert m5_meta["deployment_fit"]["epochs"] == 1
+    assert m5_meta["fit_report"]["fold_early_stop_epochs"] == fold_vals
     assert m5_meta.get("model_training_config_attestation") is not None
     assert m5_meta["model_training_config_attestation"]["model_name"] == "MASTER"
     assert prof.master_metadata_blocker(m5_meta, expected_model_name="MASTER") is None
 
+    mr3_model_payload = release_model_payload_from_contract(contract, "MASTER_RESID3")
+    assert "full_fit_epochs" not in mr3_model_payload
+    assert mr3_model_payload["fold_early_stop_epochs"] == fold_vals
     mr3_payload = vc.release_request(
         base_rel,
         "MASTER_RESID3",
-        contract["challenger_profiles"]["MASTER_RESID3"]["payload_config"],
+        mr3_model_payload,
     )
     mr3_out = mt.train_master_universal(mr3_payload, read_bytes=rb, save=False, research_device="cpu")
     assert mr3_out["status"] == "ok"
     mr3_meta = mr3_out["metadata"]
+    assert mr3_meta["deployment_fit"]["epochs"] == 1
+    assert mr3_meta["fit_report"]["fold_early_stop_epochs"] == fold_vals
     assert mr3_meta.get("model_training_config_attestation") is not None
     assert mr3_meta["model_training_config_attestation"]["model_name"] == "MASTER_RESID3"
     assert mr3_meta["model_training_config_attestation"]["effective_config"]["data_transform"] == "label_resid3"

@@ -1217,7 +1217,8 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     merge_outputs = deepcopy({key: modal_prediction_bundle.get(key) for key in (
         "predict_batch_v2_results", "gnn_graphsage_raw", "dlinear_raw",
         "timexer_raw", "patchtst_raw", "itransformer_raw", "alstm_raw",
-        "modernnca_raw", "master_raw", "master_resid3_raw", "active8_sequence_shadow_raw")})
+        "modernnca_raw", "modernnca_mkt16o_raw", "master_raw", "master_resid3_raw",
+        "master_mkt16o_raw", "master_resid3_mkt16o_raw", "active8_sequence_shadow_raw")})
     results = merge_outputs.get("predict_batch_v2_results") or []
     gnn_raw = merge_outputs.get("gnn_graphsage_raw") or {"results": []}
     dlinear_raw = merge_outputs.get("dlinear_raw") or {"results": []}
@@ -1226,8 +1227,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     itransformer_raw = merge_outputs.get("itransformer_raw") or {"results": []}
     alstm_raw = merge_outputs.get("alstm_raw") or {"results": []}
     modernnca_raw = merge_outputs.get("modernnca_raw") or {"results": []}
+    modernnca_mkt16o_raw = merge_outputs.get("modernnca_mkt16o_raw") or {"results": []}
     master_raw = merge_outputs.get("master_raw") or {"results": []}
     master_resid3_raw = merge_outputs.get("master_resid3_raw") or {"results": []}
+    master_mkt16o_raw = merge_outputs.get("master_mkt16o_raw") or {"results": []}
+    master_resid3_mkt16o_raw = merge_outputs.get("master_resid3_mkt16o_raw") or {"results": []}
     active8_sequence_shadow_raw = (
         merge_outputs.get("active8_sequence_shadow_raw")
         if isinstance(merge_outputs.get("active8_sequence_shadow_raw"), dict)
@@ -1243,8 +1247,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         ("itransformer_universal_predict", itransformer_raw),
         ("alstm_universal_predict", alstm_raw),
         ("modernnca_universal_predict", modernnca_raw),
+        ("modernnca_mkt16o_universal_predict", modernnca_mkt16o_raw),
         ("master_universal_predict", master_raw),
         ("master_resid3_universal_predict", master_resid3_raw),
+        ("master_mkt16o_universal_predict", master_mkt16o_raw),
+        ("master_resid3_mkt16o_universal_predict", master_resid3_mkt16o_raw),
     ):
         stage_timings.setdefault(stage_name, {
             "wall_sec": 0.0,
@@ -1456,6 +1463,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
         for row in _drain_ts_result(modernnca_raw, "ModernNCA", payloads).values()
         if row.get("rank_score") is not None
     }
+    modernnca_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(modernnca_mkt16o_raw, "ModernNCA_MKT16O", payloads).values()
+        if row.get("rank_score") is not None
+    }
     master_map = {
         str(row["symbol"]): row
         for row in _drain_ts_result(master_raw, "MASTER", payloads).values()
@@ -1464,6 +1476,16 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     master_resid3_map = {
         str(row["symbol"]): row
         for row in _drain_ts_result(master_resid3_raw, "MASTER_RESID3", payloads).values()
+        if row.get("rank_score") is not None
+    }
+    master_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(master_mkt16o_raw, "MASTER_MKT16O", payloads).values()
+        if row.get("rank_score") is not None
+    }
+    master_resid3_mkt16o_map = {
+        str(row["symbol"]): row
+        for row in _drain_ts_result(master_resid3_mkt16o_raw, "MASTER_RESID3_MKT16O", payloads).values()
         if row.get("rank_score") is not None
     }
     # Guard against feature batch total failure
@@ -1489,8 +1511,11 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
             rank_scores["ALSTM"] = float(alstm_map[sym]["rank_score"])
         for _fam_key, _row_field, _fam_map in (
             ("ModernNCA", "modernnca", modernnca_map),
+            ("ModernNCA_MKT16O", "modernnca_mkt16o", modernnca_mkt16o_map),
             ("MASTER", "master", master_map),
             ("MASTER_RESID3", "master_resid3", master_resid3_map),
+            ("MASTER_MKT16O", "master_mkt16o", master_mkt16o_map),
+            ("MASTER_RESID3_MKT16O", "master_resid3_mkt16o", master_resid3_mkt16o_map),
         ):
             if sym in _fam_map:
                 row[_row_field] = _fam_map[sym]
@@ -1524,7 +1549,7 @@ async def node_ml_predict(state: PipelineStateV2, *, research_only: bool = False
     # the name keeps a skeleton row so its GNN and sequence scores still count.
     # The served object's roster, not this checkout's training constant.
     r33_feature_models = tuple(m for m in ((r33_served_ensemble or {}).get("model_order") or ()) if r33_day_outage_to_coverage
-                               and m not in ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3") and m not in SUPPORTED_SEQUENCE_MODELS)
+                               and m not in ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O") and m not in SUPPORTED_SEQUENCE_MODELS)
     feature_schemas = {str(r.get("feature_version") or "").split(":", 1)[0] for r in feature_by_symbol.values()} - {""}
     r33_feature_schema = next(iter(feature_schemas)) if len(feature_schemas) == 1 else None
     for payload in payloads:
@@ -5394,11 +5419,14 @@ def _validate_pipeline_modal_feature_bundle_before_writes(
         "iTransformer": "itransformer_raw",
         "ALSTM": "alstm_raw",
         "ModernNCA": "modernnca_raw",
+        "ModernNCA_MKT16O": "modernnca_mkt16o_raw",
         "MASTER": "master_raw",
         "MASTER_RESID3": "master_resid3_raw",
+        "MASTER_MKT16O": "master_mkt16o_raw",
+        "MASTER_RESID3_MKT16O": "master_resid3_mkt16o_raw",
     }
     # Full-universe runtime families: every payload symbol, no sequence-membership contract.
-    universe_runtime_models = ("GNN", "ALSTM", "ModernNCA", "MASTER", "MASTER_RESID3")
+    universe_runtime_models = ("GNN", "ALSTM", "ModernNCA", "ModernNCA_MKT16O", "MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O")
     required_runtime_models = [
         model_name
         for model_name in runtime_model_bundle_keys

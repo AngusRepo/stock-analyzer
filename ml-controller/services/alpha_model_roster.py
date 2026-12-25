@@ -60,6 +60,12 @@ R33_VARIANT_CHALLENGER_BASE = {
     "LightGBM_CHIPFUND": ("LightGBM", "chipfund"),
     "LightGBM_H20": ("LightGBM", "h20"),
     "MASTER_RESID3": ("MASTER", "resid3"),
+    "LightGBM_NOTECH_MKT16O": ("LightGBM", "notech_mkt16o"),
+    "LightGBM_CHIPFUND_MKT16O": ("LightGBM", "chipfund_mkt16o"),
+    "LightGBM_H20_MKT16O": ("LightGBM", "h20_mkt16o"),
+    "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
+    "MASTER_MKT16O": ("MASTER", "mkt16o"),
+    "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
 }
 R33_CHALLENGER_BASE.update(R33_VARIANT_CHALLENGER_BASE)
 R33_CHALLENGER_MODELS = tuple(R33_CHALLENGER_BASE)
@@ -72,6 +78,12 @@ R33_CHALLENGER_SLOTS = {
     "lgbm_noetf": "LightGBM_NOETF",
     "lgbm_notech": "LightGBM_NOTECH", "lgbm_chipfund": "LightGBM_CHIPFUND",
     "lgbm_h20": "LightGBM_H20", "master_resid3": "MASTER_RESID3",
+    "lgbm_notech_mkt16o": "LightGBM_NOTECH_MKT16O",
+    "lgbm_chipfund_mkt16o": "LightGBM_CHIPFUND_MKT16O",
+    "lgbm_h20_mkt16o": "LightGBM_H20_MKT16O",
+    "modernnca_mkt16o": "ModernNCA_MKT16O",
+    "master_mkt16o": "MASTER_MKT16O",
+    "master_resid3_mkt16o": "MASTER_RESID3_MKT16O",
 }
 # Retired slots (Wei 2026-12-06: no longer trained, candidates, released or served). A cohort trained before
 # (2026-12) still holds their fold OOF in challenger_metrics and names them in its sealed selection receipt;

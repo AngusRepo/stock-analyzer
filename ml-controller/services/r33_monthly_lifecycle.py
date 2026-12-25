@@ -245,8 +245,18 @@ def _block_precheck_problem(receipt, *, snapshot: dict, through: str, aliases, b
     return None
 
 
-MASTER_PRECHECK_ALIASES: tuple[str, ...] = ("MASTER", "MASTER_RESID3")
+MASTER_PRECHECK_ALIASES: tuple[str, ...] = (
+    "MASTER",
+    "MASTER_RESID3",
+    "MASTER_MKT16O",
+    "MASTER_RESID3_MKT16O",
+)
 MKT16_COVERAGE_EARLY_REPORT_SCHEMA = "r33-mkt16-coverage-early-report-v1"
+
+
+def _transform_step_set(transform: str) -> frozenset[str]:
+    """Split a '+'-joined variant transform spec into exact step tokens (never substring match)."""
+    return frozenset(step.strip() for step in str(transform or "").split("+") if step.strip())
 
 
 def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[str, str]:
@@ -254,10 +264,11 @@ def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[s
 
     - Wei 2026-11-29 rule: base families (including MASTER) are NEVER refused by block precheck
       (a missing mkt16 block fails closed at release full-fit rather than silently dropping MASTER).
-    - Wei 2026-12-20 AQ2: MASTER_RESID3 is checked directly by N13 over the full prep range
-      [signal_date_min, signal_date_max], NOT proxied by ExtraTrees_MKT16's shorter [start, through] range.
-    - Tree mkt16 data variants (LightGBM_NOTECH/CHIPFUND/H20, whose transforms declare `market_block:mkt16`)
-      inherit ExtraTrees_MKT16's [start, through] refusal; LightGBM_NOETF has no market block.
+    - Wei 2026-12-20 AQ2 & #747 PR-2b: MASTER_RESID3, MASTER_MKT16O, and MASTER_RESID3_MKT16O are
+      checked directly by N13 over the full prep range [signal_date_min, signal_date_max].
+    - Data variants whose transform declares exact step `market_block:mkt16` inherit
+      `ExtraTrees_MKT16`'s refusal; variants declaring exact step `market_block:mkt16o` inherit
+      `ExtraTrees_MKT16O`'s refusal (exact token match: `mkt16o` NEVER matches `mkt16`).
     """
     from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
     from services.alpha_model_roster import R33_MODELS, R33_VARIANT_CHALLENGER_BASE
@@ -268,21 +279,27 @@ def _effective_block_precheck_refusals(results: dict[str, str | None]) -> dict[s
         for alias, reason in (results or {}).items()
         if reason is not None and alias not in base_families
     }
-    mkt16_tree_failure = refusals.get("ExtraTrees_MKT16")
-    if mkt16_tree_failure is not None:
-        for alias, (_family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
-            transform = VARIANT_DATA_TRANSFORMS.get(variant, "")
-            if "market_block:mkt16" in transform:
-                refusals.setdefault(alias, mkt16_tree_failure)
+    for proxy_alias, required_step in (
+        ("ExtraTrees_MKT16", "market_block:mkt16"),
+        ("ExtraTrees_MKT16O", "market_block:mkt16o"),
+    ):
+        arm_failure = refusals.get(proxy_alias)
+        if arm_failure is not None:
+            for alias, (_family, variant) in R33_VARIANT_CHALLENGER_BASE.items():
+                steps = _transform_step_set(VARIANT_DATA_TRANSFORMS.get(variant, ""))
+                if required_step in steps:
+                    refusals.setdefault(alias, arm_failure)
     return refusals
 
 
 def _build_master_mkt16_early_report(manifest: dict, *, through: str, results: dict[str, str | None]) -> dict:
-    """Summarize MASTER / MASTER_RESID3 full-prep mkt16 coverage status from an N13 precheck receipt."""
+    """Summarize MASTER / MASTER_RESID3 (P & O) full-prep coverage status from an N13 precheck receipt."""
     prep = manifest.get("prep_manifest") if isinstance(manifest.get("prep_manifest"), dict) else {}
     snapshot = release_prep_snapshot(manifest)
     master_reason = results.get("MASTER")
     master_resid3_reason = results.get("MASTER_RESID3")
+    master_mkt16o_reason = results.get("MASTER_MKT16O")
+    master_resid3_mkt16o_reason = results.get("MASTER_RESID3_MKT16O")
     return {
         "schema_version": MKT16_COVERAGE_EARLY_REPORT_SCHEMA,
         "prep_manifest_checksum": snapshot["manifest_checksum"] or None,
@@ -292,6 +309,9 @@ def _build_master_mkt16_early_report(manifest: dict, *, through: str, results: d
         "master_would_fail_closed": master_reason is not None,
         "master_reason": master_reason,
         "master_resid3_reason": master_resid3_reason,
+        "master_o_would_fail_closed": master_mkt16o_reason is not None,
+        "master_mkt16o_reason": master_mkt16o_reason,
+        "master_resid3_mkt16o_reason": master_resid3_mkt16o_reason,
     }
 
 
@@ -362,11 +382,14 @@ async def challenger_block_precheck(manifest: dict, *, through: str, bucket_name
 
 
 def register_candidates(rows: list[dict], *, release_models, expected_run_id: str, upsert=None,
-                        selection_stamp: dict | None = None) -> dict:
+                        selection_stamp: dict | None = None,
+                        deployment_epochs: dict[str, dict] | None = None,
+                        bucket=None) -> dict:
     """Mark every roster model's full-fit row as a candidate awaiting Wei; no pointer is written.
     selection_stamp (r33_roster_selection.selection_stamp): the sealed S these rows were trained for."""
     if upsert is None:
         from services.model_artifact_registry import upsert_artifact_record as upsert
+    from services.r33_full_fit_epochs import applicable_aliases
     sources = _select_sources(rows, release_models)
     errors = [
         name for name in release_models
@@ -377,6 +400,43 @@ def register_candidates(rows: list[dict], *, release_models, expected_run_id: st
     ]
     if errors:
         raise RuntimeError("r33_candidate_sources_invalid:" + ",".join(errors))
+    epoch_targets = applicable_aliases(release_models)
+    if deployment_epochs is not None or epoch_targets:
+        for name in epoch_targets:
+            row = sources[name]
+            offline_raw = row.get("offline_evidence_json")
+            offline = json.loads(offline_raw) if isinstance(offline_raw, str) and offline_raw.strip() else (
+                offline_raw if isinstance(offline_raw, dict) else {}
+            )
+            reg = offline.get("registration") if isinstance(offline.get("registration"), dict) else {}
+            contract_stage = reg.get("release_training_contract") if isinstance(reg.get("release_training_contract"), dict) else {}
+            expected_map = deployment_epochs if deployment_epochs is not None else contract_stage.get("deployment_epochs")
+            if expected_map is None:
+                continue
+            expected_entry = expected_map.get(name) if isinstance(expected_map, dict) else None
+            if not isinstance(expected_entry, dict) or not isinstance(expected_entry.get("epochs"), int) or isinstance(expected_entry.get("epochs"), bool):
+                raise RuntimeError(f"r33_candidate_deployment_epochs_missing:{name}")
+            meta = reg.get("metadata") if isinstance(reg.get("metadata"), dict) else None
+            if bucket is not None and row.get("metadata_path"):
+                blob = bucket.blob(str(row["metadata_path"]))
+                if not blob.exists():
+                    raise RuntimeError(f"r33_candidate_metadata_missing:{name}")
+                disk_meta = json.loads(blob.download_as_text())
+                if meta is not None and meta != disk_meta:
+                    raise RuntimeError(f"r33_candidate_metadata_mismatch:{name}")
+                meta = disk_meta
+            if not isinstance(meta, dict):
+                raise RuntimeError(f"r33_candidate_deployment_epochs_metadata_missing:{name}")
+            dep_fit = meta.get("deployment_fit") if isinstance(meta.get("deployment_fit"), dict) else {}
+            dep_ep = dep_fit.get("epochs")
+            if not isinstance(dep_ep, int) or isinstance(dep_ep, bool) or dep_ep != expected_entry["epochs"]:
+                raise RuntimeError(
+                    f"r33_candidate_deployment_epochs_mismatch:{name}:"
+                    f"expected={expected_entry['epochs']}:actual={dep_ep}"
+                )
+            fit_rep = meta.get("fit_report") if isinstance(meta.get("fit_report"), dict) else {}
+            if "fold_values" in expected_entry and fit_rep.get("fold_early_stop_epochs") != expected_entry["fold_values"]:
+                raise RuntimeError(f"r33_candidate_fold_epochs_mismatch:{name}")
     artifacts = {}
     for name in release_models:
         row = {**sources[name], "promotion_decision": PROMOTION_DECISION, "approval_state": "required"}
@@ -1077,7 +1137,9 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                                manifest=manifest, oof=data["oof"], attestations=data["attestations"],
                                pool_receipt=data["pool_receipt"], gate_cost=gate_cost,
                                challenger_rows_read=data["challenger_rows"][0], challenger_rows_dropped=data["challenger_rows"][1]))
-            from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS
+            from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS, _oof_training_min_folds
+            from services import r33_full_fit_epochs
+            from services.formal_feature_contract import R33_PROFILE
             gaps = r33_roster_selection.release_evidence_gaps(manifest=manifest, models=receipt["selected"],
                                                               min_folds=OOF_PROMOTION_MIN_FOLDS)
             if gaps:
@@ -1088,6 +1150,27 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                             _canonical(receipt).encode("utf-8")).hexdigest(), "inputs": receipt["inputs"]},
                         "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_release_evidence_missing"},
                         "training_dispatched": False}
+            if receipt.get("status") == "selected" and receipt.get("selected"):
+                epoch_min_folds = max(
+                    int(OOF_PROMOTION_MIN_FOLDS),
+                    int(_oof_training_min_folds(str(manifest.get("model_profile_schema_version") or R33_PROFILE))),
+                )
+                try:
+                    pre_seal_epochs = r33_full_fit_epochs.resolve_fold_early_stop_epochs(
+                        manifest=manifest,
+                        models=receipt["selected"],
+                        read_json=r33_full_fit_epochs.bucket_json_reader(bucket),
+                        min_folds=epoch_min_folds,
+                    )
+                except r33_full_fit_epochs.FullFitEpochsError as exc:
+                    return {**base, "status": "failed", "reason": "r33_full_fit_epochs_missing",
+                            "full_fit_epochs_gaps": exc.gaps,
+                            "unsealed_selection": {"selected": receipt["selected"], "receipt_sha256": hashlib.sha256(
+                                _canonical(receipt).encode("utf-8")).hexdigest(), "inputs": receipt["inputs"]},
+                            "full_fit_dispatch": {"status": "not_dispatched", "reason": "r33_full_fit_epochs_missing"},
+                            "training_dispatched": False}
+                if pre_seal_epochs:
+                    receipt["deployment_epochs"] = pre_seal_epochs
             state["selection"], state["selection_checksum"] = _write_once(selection_blob, receipt)
 
         selection = state["selection"]
@@ -1109,6 +1192,27 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
                     "training_dispatched": False}
         # The roster the checks, full-fit dispatch, registration and calibration below run on: the sealed S.
         roster = tuple(selection["selected"])
+        from routers.walk_forward import OOF_PROMOTION_MIN_FOLDS as _EPOCH_MIN_FOLDS, _oof_training_min_folds as _epoch_train_min
+        from services import r33_full_fit_epochs as _ff_epochs
+        from services.formal_feature_contract import R33_PROFILE as _EPOCH_R33_PROFILE
+        if _ff_epochs.applicable_aliases(roster):
+            reentry_min_folds = max(
+                int(_EPOCH_MIN_FOLDS),
+                int(_epoch_train_min(str(manifest.get("model_profile_schema_version") or _EPOCH_R33_PROFILE))),
+            )
+            recomputed_epochs = _ff_epochs.resolve_fold_early_stop_epochs(
+                manifest=manifest,
+                models=roster,
+                read_json=_ff_epochs.bucket_json_reader(bucket),
+                min_folds=reentry_min_folds,
+            )
+            if selection.get("deployment_epochs") != recomputed_epochs:
+                raise ValueError("r33_full_fit_epochs_reentry_mismatch")
+            deployment_epochs = recomputed_epochs
+        else:
+            if selection.get("deployment_epochs") is not None:
+                raise ValueError("r33_full_fit_epochs_reentry_mismatch")
+            deployment_epochs = {}
 
         checks_blob = bucket.blob(prefix + "/oof_checks.json")
         # The receipt must sit next to this capture and cover every prep the cohort trained on:
@@ -1211,6 +1315,7 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
 
         state.update(
             roster=roster,
+            deployment_epochs=deployment_epochs,
             pit=pit,
             pit_certification=pit_certification,
             checks=checks,
@@ -1238,6 +1343,8 @@ async def run_r33_monthly_lifecycle(*, manifest_path: str, cohort_id: str, as_of
         "release_models": state["roster"],
         "selection_stamp": state["selection_stamp"],
     }
+    if state.get("deployment_epochs"):
+        dispatch_kwargs["deployment_epochs"] = state["deployment_epochs"]
     # Single source of truth: guard["full_fit_producer"] (stored in state["full_fit_producer"]).
     # Legacy modal cohorts keep the pre-C4 dispatch kwargs untouched; non-modal full-fit producers
     # are forwarded unconditionally so an incompatible downstream fails closed with TypeError.

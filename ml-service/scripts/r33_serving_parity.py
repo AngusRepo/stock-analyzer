@@ -352,8 +352,11 @@ def load_manifest(manifest: str | None) -> dict:
 _SEVEN = ["LightGBM", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
 _EIGHT = ["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN", "TimeXer", "PatchTST", "iTransformer"]
 # R33_SLOT_ORDER: the TimeXer slots, ALSTM, then the allow-listed challengers (Wei 2026-12-06).
-_SLOTS = [*_EIGHT, "ALSTM", "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16", "TabM_MKT9",
-          "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O", "LightGBM_NOETF"]
+_SLOTS = [*_EIGHT, "ALSTM", "ModernNCA", "MASTER", "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9",
+          "ExtraTrees_MKT16", "TabM_MKT9", "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O",
+          "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
+          "LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O",
+          "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]
 BY_DESIGN_ROSTERS = {"seven_families": _SEVEN, "sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
                      "challenger": ["LightGBM", "ExtraTrees", "LightGBM_MKT0", "ExtraTrees_MKT16"]}
 _CHALLENGER_COMPLETE = "error:alpha_roster_challenger_requires_r33_roster"

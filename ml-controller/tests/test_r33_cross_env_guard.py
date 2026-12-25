@@ -301,6 +301,7 @@ def test_full_fit_producer_forwarded_unconditionally_and_fails_closed_without_si
     async def strict_modal_dispatch(
         *, manifest, knowledge_cutoff_date, bucket, lifecycle_cadence, allow_new_dispatch,
         signal_date_max, candidate_only, pit_certification, release_models, selection_stamp,
+        deployment_epochs=None,
     ):
         return {"status": "completed", "retry_required": False, "release_registry": modal_registry}
 

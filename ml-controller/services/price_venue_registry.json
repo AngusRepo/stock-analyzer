@@ -201,6 +201,138 @@
           }
         }
       ]
+    },
+    {
+      "effective_from": "2026-12-30",
+      "source_receipt": "FinLab security_categories + company_basic_info + price:收盤價, verified 2026-12-24 (Card #938, finlab-listing-evidence-v1)",
+      "entries": [
+        {
+          "symbol": "4565",
+          "market": "OTC",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "4565",
+            "security_categories_market": "otc",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上櫃日期",
+            "listing_date": "2026-12-18",
+            "sha256": "ebd3dc17ef7efca14585082015bdb776be9882d099f5251a47914fddcbf24582"
+          }
+        },
+        {
+          "symbol": "7801",
+          "market": "OTC",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7801",
+            "security_categories_market": "otc",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上櫃日期",
+            "listing_date": "2026-12-18",
+            "sha256": "d9edbf757907774b3ec4f9c4bc25dae2d7d577094054814f9c159eac53f0a665"
+          }
+        },
+        {
+          "symbol": "7843",
+          "market": "TWSE",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7843",
+            "security_categories_market": "sii",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上市日期",
+            "listing_date": "2026-12-18",
+            "sha256": "8a283a5fbbee064162efbf14018cfb40089cc3d95c13864fe0faf5b8eecb365b"
+          }
+        },
+        {
+          "symbol": "7861",
+          "market": "TWSE",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7861",
+            "security_categories_market": "sii",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上市日期",
+            "listing_date": "2026-12-18",
+            "sha256": "d03075704e7f9834ef1148b09f2bcc2e365a2398520675fcf038b88c03d69786"
+          }
+        },
+        {
+          "symbol": "7869",
+          "market": "OTC",
+          "listed_from": "2026-11-26",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7869",
+            "security_categories_market": "otc",
+            "first_price_date": "2026-11-26",
+            "listing_date_field": "上櫃日期",
+            "listing_date": "2026-11-26",
+            "sha256": "4e7f243ade4c98917f6b8e791020d1ef0f105b0124045f5c096ece1b0e13fcc1"
+          }
+        },
+        {
+          "symbol": "7872",
+          "market": "OTC",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7872",
+            "security_categories_market": "otc",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上櫃日期",
+            "listing_date": "2026-12-18",
+            "sha256": "420d06e62a955fb1a5114890b9faee7835ef13d16e50b4f7a651c39d7dc2aadb"
+          }
+        },
+        {
+          "symbol": "7889",
+          "market": "OTC",
+          "listed_from": "2026-12-01",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7889",
+            "security_categories_market": "otc",
+            "first_price_date": "2026-12-01",
+            "listing_date_field": "上櫃日期",
+            "listing_date": "2026-12-01",
+            "sha256": "953b9cdd7b7f6f99c3a4dca0dca539350cec15941eb540d451811fac6b92d38f"
+          }
+        },
+        {
+          "symbol": "7901",
+          "market": "TWSE",
+          "listed_from": "2026-12-18",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "7901",
+            "security_categories_market": "sii",
+            "first_price_date": "2026-12-18",
+            "listing_date_field": "上市日期",
+            "listing_date": "2026-12-18",
+            "sha256": "9eb100fee73864abc295641ec21e6ec3289b3119be4fb29a962c0613ea91ca28"
+          }
+        },
+        {
+          "symbol": "8058",
+          "market": "TWSE",
+          "listed_from": "2026-12-17",
+          "evidence": {
+            "schema": "finlab-listing-evidence-v1",
+            "symbol": "8058",
+            "security_categories_market": "sii",
+            "first_price_date": "2026-12-17",
+            "listing_date_field": "上市日期",
+            "listing_date": "2026-12-17",
+            "sha256": "df8bbd9abc28d3030288f2800544be029925a39e8fecbe266f32bb3c220b4544"
+          }
+        }
+      ]
     }
   ]
 }

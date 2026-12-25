@@ -1858,6 +1858,15 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
       }
       if (status === 'ready') {
         const hasProjection = /\bprojection\s+canonical_symbols=/.test(raw)
+        const rotcDriftRaw = p.map.get('rotc_listed_drift')
+        const rotcDriftNum = n(rotcDriftRaw)
+        const rotcDriftZh = rotcDriftRaw === 'error'
+          ? '興櫃轉板週檢異常'
+          : rotcDriftNum && Number(rotcDriftNum) > 0
+            ? `偵測 ${rotcDriftNum} 檔興櫃疑已轉上市櫃`
+            : rotcDriftRaw === '0'
+              ? '興櫃轉板週檢無漏'
+              : undefined
         return join(
           '產業分類已更新',
           clause(
@@ -1865,6 +1874,7 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
             canonical && !isTrue(canonical) && '非正式資料',
             hasProjection && `更新 ${n(p.map.get('updated')) ?? 0} 檔`,
             hasProjection && `清除 ${n(p.map.get('cleared')) ?? 0} 檔`,
+            rotcDriftZh,
           ),
         )
       }

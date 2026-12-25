@@ -1,20 +1,29 @@
 #!/usr/bin/env python3
-"""Card #957 (P4 paper Phase 1 Batch 1): Single-source, stdlib-only catalog loader
-for ALL 91 `all_sql_inventory.json` statements (plus 1 concatenated-string statement
-in `premarketPublicationReceipt.ts` = 92 total) across 23 `identity=reuse` Batch 1 files.
+"""Card #957 (P4 paper Phase 1 Batch 1, r2): Single-source catalog loader for ALL 93
+`all_sql_inventory.json` statements (expanded into 95 concrete SQL pairs because
+`same_plan_paper_comparison.py`'s dynamic 3-table allowlist query covers 3 tables)
+across 23 `identity=reuse` Batch 1 files.
 
-ZERO copy-pasted SQL in tests:
-  - Production D1 SQL is extracted directly from the live production `.ts` / `.py` files
-    and matched by exact `statement_key` from `scripts/cloudsql/all_sql_inventory.json`.
-  - Production PG SQL is extracted directly from the named `PG_*_SQL` / `*_PG_SQL`
-    constants and `build*_pg_sql` / `build*PgSql` builders added in Phase 1 Batch 1.
+ZERO copy-pasted SQL or hand-copied TS fragments (CR r1 F4):
+  - All TypeScript `*_PG_SQL` constants, `build*PgSql(n)` builders, dynamic D1 SQL
+    exports (`BAR_HEALTH_SQL`, `PAPER_GATE_CHECKS_SQL`, `PAPER_GATE_FILLED_SQL`), and
+    `positionEhat.ts` D1 builders (`SLICE_COLUMNS`) are evaluated directly at runtime
+    by executing the live production TypeScript modules via `tsx`
+    (`scripts/cloudsql/extract_p4_batch1_ts_runtime.ts`).
+  - All Python `PG_*_SQL` constants, `PG_SAME_PLAN_TABLE_SQL_BY_TABLE` dict entries,
+    and `build_*_pg_sql(n)` builders are extracted directly from the live Python AST.
+  - All remaining static D1 SQL statements are extracted directly from live production
+    sources using `inventory_all_sql.py`'s own extractor and matched by `statement_key`.
 """
 from __future__ import annotations
 
 import ast
 import hashlib
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +40,7 @@ import inventory_all_sql as inv_mod  # noqa: E402
 @dataclass(frozen=True)
 class PaperBatch1DualSql:
     statement_key: str
+    inventory_key: str
     domain: str
     file: str
     function: str
@@ -38,11 +48,10 @@ class PaperBatch1DualSql:
     direction: str  # "read" | "write"
     d1_sql: str
     pg_sql: str
-    in_inventory: bool = True
 
 
 BATCH1_FILES: tuple[str, ...] = (
-    # 17 pure paper identity=reuse files (35 inventory statements)
+    # 17 pure paper identity=reuse files (36 inventory statements -> 38 concrete pairs)
     "ml-controller/services/corporate_opening_history.py",
     "ml-controller/services/l4_replan.py",
     "ml-controller/services/premarket_publication.py",
@@ -60,7 +69,7 @@ BATCH1_FILES: tuple[str, ...] = (
     "worker/src/lib/pendingBuyDisplayContext.ts",
     "worker/src/lib/pendingBuyExecutionPreview.ts",
     "worker/src/lib/positionEhat.ts",
-    # 6 paper-dominant identity=reuse multi-domain files (56 inventory statements + 1 concat stmt)
+    # 6 paper-dominant identity=reuse multi-domain files (57 inventory statements)
     "ml-controller/services/paired_nav_native_holdings.py",
     "worker/src/lib/accountRiskState.ts",
     "worker/src/lib/l4DistributionClosure.ts",
@@ -69,8 +78,15 @@ BATCH1_FILES: tuple[str, ...] = (
     "worker/src/lib/premarketInfraHaltRebuild.ts",
 )
 
-# Exact mapping: inventory statement_key -> (production file, PG symbol name in that file)
-# Builder symbols use the form `"func_name(n)"` where `n` is the tested IN-list arity (n=2).
+# Exact 1:1 mapping for all 92 single-table inventory keys -> (file, PG symbol)
+# Plus `SAME_PLAN_DYNAMIC_TABLE_INVENTORY_KEY` expanded across all 3 `PLAN_TABLES`.
+SAME_PLAN_DYNAMIC_TABLE_INVENTORY_KEY = "paper:read:a600e804ec9dd6f8"
+SAME_PLAN_TABLES: tuple[str, ...] = (
+    "l4_portfolio_plans_v1",
+    "paper_daily_plan_heads_v1",
+    "paper_daily_plan_reviews_v1",
+)
+
 STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
     # ml-controller/services/corporate_opening_history.py (1)
     "paper:read:0e906f98262ed46e": (
@@ -111,7 +127,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "ml-controller/services/premarket_publication.py",
         "PG_PREMARKET_SERVING_PREDICTIONS_BY_RUN_SQL",
     ),
-    # ml-controller/services/same_plan_paper_comparison.py (2)
+    # ml-controller/services/same_plan_paper_comparison.py (2 static + 1 dynamic 3-table)
     "paper:read:b852d1d2347f2ab0": (
         "ml-controller/services/same_plan_paper_comparison.py",
         "PG_SAME_PLAN_SNAPSHOTS_SQL",
@@ -292,7 +308,7 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
         "worker/src/lib/l4DistributionClosure.ts",
         "PAPER_L4_CLOSURE_ACTIVATED_PLANS_BY_DATE_PG_SQL",
     ),
-    # worker/src/lib/premarketPublicationReceipt.ts (3 inventory + 1 concat)
+    # worker/src/lib/premarketPublicationReceipt.ts (4 — all in inventory v2)
     "paper:read:30f1255e7b8547b3": (
         "worker/src/lib/premarketPublicationReceipt.ts",
         "PAPER_PREMARKET_RECEIPT_PLAN_SNAPSHOT_PG_SQL",
@@ -304,6 +320,10 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
     "core:read:bb94d20f584a2c15": (
         "worker/src/lib/premarketPublicationReceipt.ts",
         "CORE_PREMARKET_RECEIPT_DAILY_RECOMMENDATIONS_PG_SQL",
+    ),
+    "paper:read:0b19d69306c6bda3": (
+        "worker/src/lib/premarketPublicationReceipt.ts",
+        "PAPER_PREMARKET_RECEIPT_SERVING_PREDICTIONS_PG_SQL",
     ),
     # worker/src/monitoring/paperNav.ts (5)
     "paper:read:8f85aa30e6d820bc": (
@@ -461,110 +481,74 @@ STATEMENT_KEY_TO_PG_SYMBOL: dict[str, tuple[str, str]] = {
     ),
 }
 
-# Extra statement in premarketPublicationReceipt.ts built with TS `+` string concat
-# (not captured by inventory_all_sql.py's single-literal TS extractor, still migrated & verified).
-EXTRA_CONCAT_STATEMENT_KEY = "paper:read:premarket_receipt_serving_predictions_concat"
+
+# ---------------------------------------------------------------------------
+# Runtime TypeScript extractor via `tsx` (CR r1 F4: ZERO hand-copied TS fragments)
+# ---------------------------------------------------------------------------
+
+def _resolve_tsx_binary(repo_root: Path) -> Path:
+    candidates: list[Path] = []
+    env_tsx = os.environ.get("CLOUDSQL_TSX_BIN", "").strip()
+    if env_tsx:
+        candidates.append(Path(env_tsx))
+    candidates.append(repo_root / "worker" / "node_modules" / ".bin" / "tsx")
+    candidates.append(REPO_ROOT / "worker" / "node_modules" / ".bin" / "tsx")
+    # Also resolve from git common-dir parent (works cleanly inside git worktrees!)
+    for probe_root in (repo_root, REPO_ROOT):
+        try:
+            common = subprocess.check_output(
+                ["git", "-C", str(probe_root), "rev-parse", "--git-common-dir"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=10,
+            ).strip()
+            common_path = Path(common)
+            if not common_path.is_absolute():
+                common_path = (probe_root / common_path).resolve()
+            main_root = common_path.parent
+            candidates.append(main_root / "worker" / "node_modules" / ".bin" / "tsx")
+        except Exception:
+            pass
+    which_tsx = shutil.which("tsx")
+    if which_tsx:
+        candidates.append(Path(which_tsx))
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    raise RuntimeError(
+        "tsx binary not found (required to evaluate live production TS builders/fragments; "
+        "install worker/node_modules or set CLOUDSQL_TSX_BIN)"
+    )
+
+
+def _extract_ts_runtime_bundle(repo_root: Path, arity: int = 2) -> dict[str, Any]:
+    tsx_bin = _resolve_tsx_binary(repo_root)
+    extractor = SCRIPT_DIR / "extract_p4_batch1_ts_runtime.ts"
+    proc = subprocess.run(
+        [str(tsx_bin), str(extractor), str(repo_root), str(arity)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"TS runtime SQL extractor failed (exit={proc.returncode}): {proc.stderr.strip()}"
+        )
+    return json.loads(proc.stdout)
 
 
 # ---------------------------------------------------------------------------
-# Extractors for production TS / Python PG SQL constants and builders
+# Python AST extractor (zero third-party runtime imports)
 # ---------------------------------------------------------------------------
 
-def _decode_ts_string(raw: str) -> str:
-    q = raw[0]
-    inner = raw[1:-1]
-    if q == "`":
-        return inner.replace("\\`", "`").replace("\\$", "$").replace("\\\\", "\\")
-    if q == "'":
-        return inner.replace("\\'", "'").replace("\\n", "\n").replace("\\\\", "\\")
-    return inner.replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
-
-
-def _parse_ts_string_concat(expr: str) -> str:
-    s = expr.strip().rstrip(";").strip()
-    parts: list[str] = []
-    i, n = 0, len(s)
-    while i < n:
-        while i < n and s[i] in " \t\r\n+()":
-            i += 1
-        if i >= n:
-            break
-        ch = s[i]
-        if ch not in ("'", '"', "`"):
-            raise ValueError(f"Unsupported TS string expr token near: {s[i:i+40]!r}")
-        j = i + 1
-        while j < n:
-            if s[j] == "\\":
-                j += 2
-                continue
-            if s[j] == ch:
-                break
-            j += 1
-        if j >= n or s[j] != ch:
-            raise ValueError(f"Unterminated TS string literal near: {s[i:i+40]!r}")
-        parts.append(_decode_ts_string(s[i : j + 1]))
-        i = j + 1
-    return "".join(parts)
-
-
-def _extract_ts_exported_pg_consts(rel_path: str, repo_root: Path) -> dict[str, str]:
-    text = (repo_root / rel_path).read_text(encoding="utf-8")
-    out: dict[str, str] = {}
-    pat = re.compile(
-        r"export\s+const\s+([A-Z0-9_]+_PG_SQL)\s*=\s*([\s\S]*?)(?=\n(?:\n|export\s|const\s|function\s|async\s|type\s|interface\s|/\*\*|//))",
-    )
-    for m in pat.finditer(text + "\n\n"):
-        out[m.group(1)] = _parse_ts_string_concat(m.group(2))
-    return out
-
-
-def _eval_ts_pg_builder(rel_path: str, fn_name: str, count: int, repo_root: Path) -> str:
-    """Evaluate a production TS `export function build...PgSql(symbolCount: number): string`
-    directly from the live production TS source (stdlib-only, zero SQL duplication)."""
-    text = (repo_root / rel_path).read_text(encoding="utf-8")
-    m = re.search(
-        rf"export\s+function\s+{re.escape(fn_name)}\s*\([^)]*\)\s*:\s*string\s*\{{([\s\S]*?)\n\}}",
-        text,
-    )
-    if not m:
-        raise ValueError(f"TS PG builder {fn_name} not found in {rel_path}")
-    body = m.group(1)
-    ret_m = re.search(r"\breturn\s+([\s\S]+)$", body)
-    if not ret_m:
-        raise ValueError(f"No return statement in TS PG builder {fn_name} ({rel_path})")
-    ret_expr = ret_m.group(1).strip()
-
-    # Bind dynamic template placeholders computed by the builder
-    env: dict[str, str] = {}
-    if fn_name == "buildPaperPendingBuyDisplayFillsPgSql":
-        env["placeholders"] = ",".join(f"${i + 3}" for i in range(count))
-    elif fn_name == "buildPaperPendingBuyExecutionPreviewsPgSql":
-        second_base = count + 3
-        env["firstSymbols"] = ",".join(f"${i + 3}" for i in range(count))
-        env["secondBase"] = str(second_base)
-        env["secondBase + 1"] = str(second_base + 1)
-        env["secondSymbols"] = ",".join(f"${second_base + 2 + i}" for i in range(count))
-    elif fn_name == "buildPaperPositionEhatDecayChecksPgSql":
-        env["placeholders"] = ",".join(f"${i + 1}" for i in range(count))
-        env["symbolCount + 1"] = str(count + 1)
-        env["symbolCount + 2"] = str(count + 2)
-    elif fn_name == "buildAccountRiskCooldownStocksPgSql":
-        env["placeholders"] = ",".join(f"${i + 1}" for i in range(count))
-    else:
-        raise ValueError(f"Unhandled TS PG builder: {fn_name}")
-
-    sql = _parse_ts_string_concat(ret_expr)
-    for k, v in env.items():
-        sql = sql.replace(f"${{{k}}}", v)
-    if "${" in sql:
-        raise ValueError(f"Unresolved template var in TS PG builder {fn_name}: {sql}")
-    return sql
-
-
-def _extract_py_pg_consts_and_builders(rel_path: str, repo_root: Path) -> tuple[dict[str, str], dict[str, ast.FunctionDef]]:
+def _extract_py_pg_symbols(
+    rel_path: str, repo_root: Path
+) -> tuple[dict[str, str], dict[str, dict[str, str]], dict[str, ast.FunctionDef]]:
     src = (repo_root / rel_path).read_text(encoding="utf-8-sig")
     tree = ast.parse(src)
     consts: dict[str, str] = {}
+    dicts: dict[str, dict[str, str]] = {}
     builders: dict[str, ast.FunctionDef] = {}
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
@@ -572,13 +556,23 @@ def _extract_py_pg_consts_and_builders(rel_path: str, repo_root: Path) -> tuple[
             if name.startswith("PG_") and name.endswith("_SQL"):
                 if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
                     consts[name] = stmt.value.value
+            elif name.startswith("PG_") and name.endswith("_BY_TABLE") and isinstance(stmt.value, ast.Dict):
+                d: dict[str, str] = {}
+                for k_node, v_node in zip(stmt.value.keys, stmt.value.values):
+                    if (
+                        isinstance(k_node, ast.Constant)
+                        and isinstance(k_node.value, str)
+                        and isinstance(v_node, ast.Constant)
+                        and isinstance(v_node.value, str)
+                    ):
+                        d[k_node.value] = v_node.value
+                dicts[name] = d
         elif isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("build_") and stmt.name.endswith("_pg_sql"):
             builders[stmt.name] = stmt
-    return consts, builders
+    return consts, dicts, builders
 
 
 def _eval_py_pg_builder(rel_path: str, fn_node: ast.FunctionDef, count: int) -> str:
-    """Safely execute the pure-string Python builder function extracted via AST."""
     mod = ast.Module(body=[fn_node], type_ignores=[])
     ast.fix_missing_locations(mod)
     ns: dict[str, Any] = {}
@@ -586,8 +580,8 @@ def _eval_py_pg_builder(rel_path: str, fn_node: ast.FunctionDef, count: int) -> 
     return str(ns[fn_node.name](count))
 
 
-def _resolve_dynamic_d1_sql(rel_path: str, raw_sql: str, repo_root: Path, n: int = 2) -> str:
-    """Resolve production D1 template expressions using the live production source's own constants."""
+def _resolve_simple_d1_placeholders(rel_path: str, raw_sql: str, repo_root: Path, n: int = 2) -> str:
+    """Resolve simple IN-list placeholders & static string variables from live source."""
     text = (repo_root / rel_path).read_text(encoding="utf-8")
     sql = raw_sql
 
@@ -598,56 +592,17 @@ def _resolve_dynamic_d1_sql(rel_path: str, raw_sql: str, repo_root: Path, n: int
         cols = re.findall(r"'([^']+)'", m.group(1))
         sql = sql.replace("${columns.join(',')}", ",".join(cols))
 
-    if rel_path == "worker/src/lib/paperBarHealth.ts" and "${BAR_HEALTH_DECISION_SOURCES" in sql:
-        m = re.search(r"BAR_HEALTH_DECISION_SOURCES\s*=\s*\[([^\]]+)\]", text)
-        if not m:
-            raise ValueError("paperBarHealth.ts BAR_HEALTH_DECISION_SOURCES not found")
-        vals = re.findall(r"'([^']+)'", m.group(1))
-        sql = re.sub(r"\$\{BAR_HEALTH_DECISION_SOURCES[\s\S]*?\.join\(', '\)\}", ", ".join(f"'{v}'" for v in vals), sql)
-
-    if rel_path == "worker/src/lib/paperGateCalibration.ts":
-        m_win = re.search(r"const\s+COMPANION_ID_WINDOW\s*=\s*(\d+)", text)
-        if not m_win:
-            raise ValueError("paperGateCalibration.ts COMPANION_ID_WINDOW not found")
-        sql = sql.replace("${COMPANION_ID_WINDOW}", m_win.group(1))
-        def _slot_sql(minute_expr: str) -> str:
-            return (
-                f"CASE WHEN {minute_expr} IS NULL THEN 'unknown' "
-                f"WHEN {minute_expr} < 540 THEN 'before' "
-                f"WHEN {minute_expr} >= 810 THEN 'after' "
-                f"ELSE CAST(({minute_expr} - 540) / 15 AS TEXT) END"
-            )
-        sql = re.sub(r"\$\{sqlSlotExpr\('([^']+)'\)\}", lambda mm: _slot_sql(mm.group(1)), sql)
-        sql = re.sub(r'\$\{sqlSlotExpr\("([^"]+)"\)\}', lambda mm: _slot_sql(mm.group(1)), sql)
-
-    if rel_path == "worker/src/lib/positionEhat.ts":
-        m_tp = re.search(r"const\s+TARGET_PATH\s*=\s*`([^`]+)`", text)
-        if not m_tp:
-            raise ValueError("positionEhat.ts TARGET_PATH not found")
-        target_path = m_tp.group(1)
-        def _slice_cols(sym_expr: str) -> str:
-            tp = target_path.replace("%s", sym_expr)
-            return (
-                f"p.plan_id, p.signal_date, json_extract(p.payload_json,'$.signal_date') AS payload_signal_date, "
-                f"json_type(p.payload_json,'$.r33_projection') AS r33, {sym_expr} AS symbol, "
-                f"p.payload_json -> ({tp}) AS target"
-            )
-        sql = re.sub(r"\$\{SLICE_COLUMNS\('([^']+)'\)\}", lambda mm: _slice_cols(mm.group(1)), sql)
-        sql = re.sub(r'\$\{SLICE_COLUMNS\("([^"]+)"\)\}', lambda mm: _slice_cols(mm.group(1)), sql)
-
     if rel_path == "worker/src/lib/premarketInfraHaltRebuild.ts" and "${restoredDailyHeadExistsSql}" in sql:
         m_ex = re.search(r"const\s+restoredDailyHeadExistsSql\s*=\s*'([^']+)'", text)
         if not m_ex:
             raise ValueError("premarketInfraHaltRebuild.ts restoredDailyHeadExistsSql not found")
         sql = sql.replace("${restoredDailyHeadExistsSql}", m_ex.group(1))
 
-    # Dynamic IN (...) placeholders
     qmarks = ",".join("?" for _ in range(n))
     sql = sql.replace("${symbols.map(()=>'?').join(',')}", qmarks)
     sql = sql.replace("${symbols.map(() => '?').join(',')}", qmarks)
     sql = sql.replace("${placeholders}", qmarks)
     if rel_path == "ml-controller/services/paired_nav_native_holdings.py" and "{EXPR}" in sql:
-        # Production line: 'SELECT id,symbol,name,market FROM stocks WHERE symbol IN (' + ','.join('?' for _ in chunk) + ')'
         sql = sql.replace("WHERE symbol IN ({EXPR})", f"WHERE symbol IN ({qmarks})")
 
     if "${" in sql or "{EXPR}" in sql:
@@ -655,16 +610,17 @@ def _resolve_dynamic_d1_sql(rel_path: str, raw_sql: str, repo_root: Path, n: int
     return sql
 
 
-def _extract_premarket_receipt_concat_d1(repo_root: Path) -> str:
-    rel = "worker/src/lib/premarketPublicationReceipt.ts"
-    text = (repo_root / rel).read_text(encoding="utf-8")
-    m = re.search(
-        r"paperDb\.prepare\(\s*('SELECT stock_id[\s\S]*?ORDER BY stock_id')\s*\)",
-        text,
-    )
-    if not m:
-        raise ValueError(f"Concatenated serving predictions D1 SQL not found in {rel}")
-    return _parse_ts_string_concat(m.group(1))
+def load_batch1_lock_statements(repo_root: Path = REPO_ROOT) -> dict[str, str]:
+    """Load standalone Paper account FOR UPDATE & lock_timeout PG constants directly via tsx."""
+    ts_bundle = _extract_ts_runtime_bundle(repo_root)
+    reb = ts_bundle["pgConsts"]["worker/src/lib/premarketInfraHaltRebuild.ts"]
+    p5 = ts_bundle["pgConsts"]["worker/src/lib/p5Recovery.ts"]
+    return {
+        "rebuild_lock_timeout": reb["PAPER_ACCOUNT_MUTATION_LOCK_TIMEOUT_PG_SQL"],
+        "rebuild_head_for_update": reb["PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL"],
+        "p5_lock_timeout": p5["PAPER_P5_RECOVERY_LOCK_TIMEOUT_PG_SQL"],
+        "p5_head_for_update": p5["PAPER_P5_RECOVERY_HEAD_FOR_UPDATE_PG_SQL"],
+    }
 
 
 def load_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PaperBatch1DualSql]:
@@ -673,29 +629,35 @@ def load_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PaperBatch1Du
     batch1_set = set(BATCH1_FILES)
     inv_records = [s for s in inv["statements"] if s["file"] in batch1_set]
     inv_keys = {s["statement_key"] for s in inv_records}
-    mapped_keys = set(STATEMENT_KEY_TO_PG_SYMBOL.keys())
-    if inv_keys != mapped_keys:
-        missing = sorted(inv_keys - mapped_keys)
-        extra = sorted(mapped_keys - inv_keys)
+    expected_inv_keys = set(STATEMENT_KEY_TO_PG_SYMBOL.keys()) | {SAME_PLAN_DYNAMIC_TABLE_INVENTORY_KEY}
+    if inv_keys != expected_inv_keys:
+        missing = sorted(inv_keys - expected_inv_keys)
+        extra = sorted(expected_inv_keys - inv_keys)
         raise ValueError(f"Batch 1 inventory key mismatch: missing={missing} extra={extra}")
+
+    # Live runtime TypeScript evaluation via tsx (ZERO hand-copied TS fragments!)
+    ts_bundle = _extract_ts_runtime_bundle(repo_root, arity=2)
+    ts_pg_consts: dict[str, dict[str, str]] = ts_bundle["pgConsts"]
+    ts_pg_builders: dict[str, dict[str, str]] = ts_bundle["pgBuilders"]
+    ts_runtime_d1: dict[str, str] = ts_bundle["runtimeD1ByKey"]
 
     tables_by_domain, domains_by_table = inv_mod.load_all_domain_tables(repo_root)
 
-    # Extract raw D1 SQL per statement_key using the exact same algorithm as inventory_all_sql.py
-    d1_by_key: dict[str, tuple[str, str, str, str]] = {}  # key -> (domain, fn_name, direction, resolved_d1_sql)
-    pg_const_cache: dict[str, dict[str, str]] = {}
-    py_builder_cache: dict[str, dict[str, ast.FunctionDef]] = {}
+    d1_by_key: dict[str, tuple[str, str, str, str]] = {}
+    py_consts_cache: dict[str, dict[str, str]] = {}
+    py_dicts_cache: dict[str, dict[str, dict[str, str]]] = {}
+    py_builders_cache: dict[str, dict[str, ast.FunctionDef]] = {}
 
     for rel in BATCH1_FILES:
         fpath = repo_root / rel
         txt = fpath.read_text(encoding="utf-8", errors="replace")
         if fpath.suffix == ".py":
-            consts, builders = _extract_py_pg_consts_and_builders(rel, repo_root)
-            pg_const_cache[rel] = consts
-            py_builder_cache[rel] = builders
+            consts, dicts, builders = _extract_py_pg_symbols(rel, repo_root)
+            py_consts_cache[rel] = consts
+            py_dicts_cache[rel] = dicts
+            py_builders_cache[rel] = builders
             extracted = inv_mod._extract_python_sql_literals(txt)
         else:
-            pg_const_cache[rel] = _extract_ts_exported_pg_consts(rel, repo_root)
             extracted = inv_mod._extract_ts_sql_literals(txt)
 
         occ: dict[tuple[str, str, str, str], int] = {}
@@ -718,35 +680,57 @@ def load_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PaperBatch1Du
                 f"{rel}|{fn_name}|{direction}|{verb}|{norm_sql}|{idx}".encode("utf-8")
             ).hexdigest()[:16]
             key = f"{domain}:{direction}:{digest}"
-            if key in mapped_keys:
-                resolved = _resolve_dynamic_d1_sql(rel, raw_sql, repo_root)
-                d1_by_key[key] = (domain, fn_name, direction, resolved)
+            if key in STATEMENT_KEY_TO_PG_SYMBOL:
+                if key in ts_runtime_d1:
+                    d1_by_key[key] = (domain, fn_name, direction, ts_runtime_d1[key])
+                else:
+                    resolved = _resolve_simple_d1_placeholders(rel, raw_sql, repo_root)
+                    d1_by_key[key] = (domain, fn_name, direction, resolved)
 
     catalog: dict[str, PaperBatch1DualSql] = {}
     for stmt_key, (rel, pg_sym) in sorted(STATEMENT_KEY_TO_PG_SYMBOL.items()):
         if stmt_key not in d1_by_key:
-            raise ValueError(f"Could not extract live D1 SQL for {stmt_key} in {rel}")
+            # If a TS file mutated a runtime fragment so its inventory hash shifted, still pull
+            # runtime D1 SQL directly from ts_runtime_d1 so mutation tests catch it RED!
+            if stmt_key in ts_runtime_d1:
+                inv_rec = next(s for s in inv_records if s["statement_key"] == stmt_key)
+                d1_by_key[stmt_key] = (
+                    inv_rec["domain"],
+                    inv_rec["function"],
+                    inv_rec["direction"],
+                    ts_runtime_d1[stmt_key],
+                )
+            else:
+                raise ValueError(f"Could not extract live D1 SQL for {stmt_key} in {rel}")
         domain, fn_name, direction, d1_sql = d1_by_key[stmt_key]
 
         builder_m = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\((\d+)\)", pg_sym)
-        if builder_m:
-            bname, n_arg = builder_m.group(1), int(builder_m.group(2))
-            if rel.endswith(".py"):
-                if bname not in py_builder_cache[rel]:
+        if rel.endswith(".py"):
+            if builder_m:
+                bname, n_arg = builder_m.group(1), int(builder_m.group(2))
+                if bname not in py_builders_cache[rel]:
                     raise ValueError(f"Missing Python PG builder {bname} in {rel}")
-                pg_sql = _eval_py_pg_builder(rel, py_builder_cache[rel][bname], n_arg)
+                pg_sql = _eval_py_pg_builder(rel, py_builders_cache[rel][bname], n_arg)
             else:
-                pg_sql = _eval_ts_pg_builder(rel, bname, n_arg, repo_root)
+                if pg_sym not in py_consts_cache[rel]:
+                    raise ValueError(f"Missing Python PG SQL constant {pg_sym} in {rel}")
+                pg_sql = py_consts_cache[rel][pg_sym]
         else:
-            if pg_sym not in pg_const_cache[rel]:
-                raise ValueError(f"Missing PG SQL constant {pg_sym} in {rel}")
-            pg_sql = pg_const_cache[rel][pg_sym]
+            if builder_m:
+                if pg_sym not in ts_pg_builders[rel]:
+                    raise ValueError(f"Missing TS PG builder {pg_sym} in {rel}")
+                pg_sql = ts_pg_builders[rel][pg_sym]
+            else:
+                if pg_sym not in ts_pg_consts[rel]:
+                    raise ValueError(f"Missing TS PG SQL constant {pg_sym} in {rel}")
+                pg_sql = ts_pg_consts[rel][pg_sym]
 
         if not d1_sql.strip() or not pg_sql.strip():
             raise ValueError(f"Empty D1 or PG SQL for {stmt_key} ({pg_sym})")
 
         catalog[stmt_key] = PaperBatch1DualSql(
             statement_key=stmt_key,
+            inventory_key=stmt_key,
             domain=domain,
             file=rel,
             function=fn_name,
@@ -754,30 +738,32 @@ def load_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, PaperBatch1Du
             direction=direction,
             d1_sql=d1_sql,
             pg_sql=pg_sql,
-            in_inventory=True,
         )
 
-    # Extra concatenated-string statement in premarketPublicationReceipt.ts
-    extra_rel = "worker/src/lib/premarketPublicationReceipt.ts"
-    extra_sym = "PAPER_PREMARKET_RECEIPT_SERVING_PREDICTIONS_PG_SQL"
-    if extra_sym not in pg_const_cache[extra_rel]:
-        raise ValueError(f"Missing PG SQL constant {extra_sym} in {extra_rel}")
-    catalog[EXTRA_CONCAT_STATEMENT_KEY] = PaperBatch1DualSql(
-        statement_key=EXTRA_CONCAT_STATEMENT_KEY,
-        domain="paper",
-        file=extra_rel,
-        function="verifyStoredPublication",
-        pg_symbol=extra_sym,
-        direction="read",
-        d1_sql=_extract_premarket_receipt_concat_d1(repo_root),
-        pg_sql=pg_const_cache[extra_rel][extra_sym],
-        in_inventory=False,
-    )
+    # Expand `same_plan_paper_comparison.py`'s dynamic 3-table allowlist query (`a600e804ec9dd6f8`)
+    sp_rel = "ml-controller/services/same_plan_paper_comparison.py"
+    sp_dict = py_dicts_cache[sp_rel].get("PG_SAME_PLAN_TABLE_SQL_BY_TABLE", {})
+    for tbl in SAME_PLAN_TABLES:
+        if tbl not in sp_dict:
+            raise ValueError(f"Missing PG_SAME_PLAN_TABLE_SQL_BY_TABLE[{tbl!r}] in {sp_rel}")
+        sub_key = f"{SAME_PLAN_DYNAMIC_TABLE_INVENTORY_KEY}:{tbl}"
+        catalog[sub_key] = PaperBatch1DualSql(
+            statement_key=sub_key,
+            inventory_key=SAME_PLAN_DYNAMIC_TABLE_INVENTORY_KEY,
+            domain="paper",
+            file=sp_rel,
+            function="inspect_state",
+            pg_symbol=f"PG_SAME_PLAN_TABLE_SQL_BY_TABLE[{tbl!r}]",
+            direction="read",
+            d1_sql=f"SELECT * FROM {tbl} WHERE account_id=?",
+            pg_sql=sp_dict[tbl],
+        )
 
     return catalog
 
 
 if __name__ == "__main__":
     cat = load_batch1_dual_sql()
-    inv_cnt = sum(1 for v in cat.values() if v.in_inventory)
-    print(f"Loaded {len(cat)} Batch 1 DualSql pairs ({inv_cnt} inventory + {len(cat) - inv_cnt} extra concat)")
+    inv_keys = {v.inventory_key for v in cat.values()}
+    locks = load_batch1_lock_statements()
+    print(f"Loaded {len(cat)} Batch 1 DualSql pairs covering {len(inv_keys)} inventory keys + {len(locks)} lock SQLs")

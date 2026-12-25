@@ -10,8 +10,8 @@ export function buildPaperPendingBuyDisplayFillsPgSql(symbolCount: number): stri
   }
   const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 3}`).join(',')
   return (
-    'SELECT symbol, SUM(shares) AS shares, ' +
-    'SUM(price * shares) / SUM(shares) AS average_price, ' +
+    'SELECT symbol, SUM(shares)::bigint AS shares, ' +
+    'SUM(price * shares) / SUM(shares)::double precision AS average_price, ' +
     'MAX(created_at) AS last_fill_at, COUNT(*) AS order_count ' +
     "FROM paper.paper_orders WHERE account_id = 1 AND side = 'buy' " +
     `AND created_at >= $1 AND created_at < $2 AND symbol IN (${placeholders}) ` +

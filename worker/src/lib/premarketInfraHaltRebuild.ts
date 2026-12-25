@@ -23,6 +23,24 @@ export const PREMARKET_INFRA_REBUILD_AUDIT_CRON = 'premarket_infra_halt_rebuild'
 
 // Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
 // includes this file's single ops.system_logs audit write per multi-domain single-pass rule).
+//
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4, PR #903 CR r1 F1):
+// Under PG READ COMMITTED, multi-statement CAS checks across tables can interleave with
+// concurrent buy/exit/order writers and split l4_portfolio_head_v1 vs paper_daily_plan_heads_v1.
+// Every PG transaction in the following 4 writer families MUST execute
+// `PAPER_ACCOUNT_MUTATION_LOCK_TIMEOUT_PG_SQL` and `PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL`
+// as standalone first statements BEFORE any CAS UPDATE/INSERT/DELETE (NEVER folded into UPDATE):
+//   1. Plan swap & rollback writers (`premarketInfraHaltRebuild.ts`, `paperDailyPlan.ts`)
+//   2. Buy intent registration & recovery (`paperOrderIntent.ts` — wired in next batch)
+//   3. Exit intent reservation & updates (`paper_exit_intents` writers — next batch)
+//   4. Direct `paper_orders` & P5 recovery writers (`p5Recovery.ts`, `paperEntryTasks.ts`, `paperExitTasks.ts`)
+// Lock timeout is capped at 5s (timeout = write failure; trading path halts new buys & retries next cycle).
+// Multi-domain lock acquisition order: ops -> paper -> learning, ascending key within each domain.
+export const PAPER_ACCOUNT_MUTATION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
 export const PAPER_REBUILD_INSERT_PLAN_PG_SQL = `INSERT INTO paper.l4_portfolio_plans_v1
   (plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
   VALUES ($1, $2, $3, $4, 0, $5, $6)

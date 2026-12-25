@@ -32,6 +32,16 @@ export interface P5RecoveryRequest {
 const evidenceFields = ['request_id', 'incident_ref', 'repair_version', 'validation_ref', 'validation_sha256', 'approved_by'] as const
 
 // Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4): PG transactions executing
+// `PAPER_P5_RECOVERY_INSERT_REARM_CAS_PG_SQL` MUST first run `PAPER_P5_RECOVERY_LOCK_TIMEOUT_PG_SQL`
+// and `PAPER_P5_RECOVERY_HEAD_FOR_UPDATE_PG_SQL` as standalone first statements to serialize
+// against concurrent orders/rearms (Phase 2 wiring must also handle PG 23505 UniqueViolation on
+// `UNIQUE(account_id, cutoff_sell_id)` as a defense-in-depth safeguard).
+export const PAPER_P5_RECOVERY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_P5_RECOVERY_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
 export const PAPER_P5_RECOVERY_ANCHOR_PG_SQL = `SELECT
     COALESCE((SELECT MAX(id) FROM paper.paper_orders WHERE account_id = $1), 0) AS last_order_id,
     COALESCE((SELECT MAX(id) FROM paper.paper_orders WHERE account_id = $2 AND side = 'sell'), 0) AS cutoff_sell_id,

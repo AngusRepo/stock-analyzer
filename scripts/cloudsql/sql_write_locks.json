@@ -26,6 +26,48 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/p5Recovery.ts",
+      "sql_contains": "INSERT INTO paper_p5_rearms_v1",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Inspects MAX(id) on paper_orders and paper_p5_rearms_v1 before CAS insert; acquires shared Paper account head FOR UPDATE lock (5s lock_timeout) as standalone first statement."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "UPDATE l4_portfolio_head_v1 SET plan_id=? WHERE account_id=1 AND plan_id=? AND EXISTS(",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Dual-head premarket swap inspects l4_portfolio_plans_v1, paper_daily_plan_heads_v1, paper_order_intents, paper_exit_intents, paper_orders, paper_accounts, paper_positions, and paper_settlements; serialized with buy/exit/order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "UPDATE l4_portfolio_plans_v1 SET activated=",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Plan activation toggle gated on l4_portfolio_head_v1 or restored paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "INSERT INTO paper_daily_plan_reviews_v1(",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Daily plan review insert checks l4_portfolio_head_v1, paper_daily_plan_heads_v1, and paper_order_intents; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "UPDATE paper_daily_plan_heads_v1 SET checksum=?, plan_id=?",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Daily plan head forward swap and rollback CAS inspect l4_portfolio_head_v1, paper_daily_plan_reviews_v1, and paper_order_intents; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "UPDATE l4_replan_outbox_v1 SET status=",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Outbox completion/reopen checks paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
+    },
+    {
+      "file": "worker/src/lib/premarketInfraHaltRebuild.ts",
+      "sql_contains": "${restoredDailyHeadExistsSql}",
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     }
   ]
 }

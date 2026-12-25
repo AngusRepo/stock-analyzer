@@ -304,7 +304,7 @@ test('ingest: TPEx goes through the controller proxy when configured', async () 
 
 test('probe: HTTP status and counts for official sources only, never touches D1, preserves failure HTTP status', async () => {
   const { fetcher } = fakeFetch({
-    tpex: (url) => url.startsWith('https://controller.test')
+    tpex: (url) => new URL(url).origin === 'https://controller.test'
       ? Response.json(TPEX_ROWS) : new Response('forbidden', { status: 403 }),
   })
   const out = await probeTwNewsSources({ ML_CONTROLLER_URL: 'https://controller.test', ML_CONTROLLER_SECRET: 's' }, fetcher, FRI_EVENING)

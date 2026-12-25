@@ -38,7 +38,8 @@ import { applyScreenerTechnicalOverlay } from './screenerTechnicalOverlay'
 import { materializePostOverlayStrategySeed, dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity, buildScreenerL1MergeItem } from './screenerPostOverlaySeed'
 export { dedupeScreenerCandidatesBySymbol, assertCanonicalL15SeedIdentity } from './screenerPostOverlaySeed'
 import { applyScreenerNewsSentiment, applyScreenerBuzz, applyScreenerExternalRisk, applyScreenerForeignFlow, applyScreenerSelectionHistory, applyScreenerRecentSessionSafety,
-  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions } from './screenerPostRouteOverlays'
+  DELISTING_MONITOR_DEFAULT_MAX_SESSIONS, delistingMonitorWindowWeekdays, resolveDelistingMonitorMaxSessions,
+  type OverlayCandidate, type OverlayEvent } from './screenerPostRouteOverlays'
 import { readScreenerNewsSentiment, readScreenerForeignFlow } from './screenerOverlayReads'
 import { ADJUSTED_GAP_BAR_SOURCE, loadAdjustedGapBars, loadMarketDataFromD1, type CanonicalScreenerChip, type CanonicalScreenerPrice, type ScreenerChipFreshness } from './screenerMarketData'
 import { adjustedGapDown, volaCv90dFromCloses, type AdjustedGapBar } from './screenerPriceSignals'
@@ -3688,6 +3689,19 @@ function screenerInfrastructureFingerprint(error: unknown): string {
   return parts.join(':')
 }
 
+// Wei 2026-12-05 (board#32 / PR #454): TW news sentiment must not move the screener score (shadow-only).
+export const SCREENER_NEWS_SENTIMENT_SCORE_ENABLED = false
+
+export function applyFormalScreenerNewsSentiment(
+  scored: OverlayCandidate[],
+  overlayEligibleSymbols: Set<string>,
+  newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>,
+): OverlayEvent[] {
+  return applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg, {
+    enabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED,
+  })
+}
+
 export async function runBottomUpScreener(env: Bindings, runDate?: string | null, options: BottomUpScreenerRunOptions = {}): Promise<{
   hotSectors: SectorHeatScore[]
   candidates: ScreenerCandidate[]
@@ -4907,12 +4921,11 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           missing_identity_symbols: symbols.filter(symbol => !identities.has(symbol)) }
       })
       const newsAgg = newsRead.rows
-      // KV trading:config.screener.newsSentimentScoreEnabled; absent = off (Wei 12/5: TW news is shadow only).
-      const newsSentimentScoreEnabled = sc.newsSentimentScoreEnabled === true
-      const newsEvents = applyScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg, { enabled: newsSentimentScoreEnabled })
+      // Wei 2026-12-05 (board#32): TW news sentiment stays fixed off (shadow-only; no KV switch).
+      const newsEvents = applyFormalScreenerNewsSentiment(scored, overlayEligibleSymbols, newsAgg)
       for (const event of newsEvents) pushFunnelItem(funnelItems, event)
       const wouldDelta = newsEvents.reduce((sum, event) => sum + Number(event.evidence?.wouldApplyDelta ?? 0), 0)
-      debugLog.push(`[Step 4a] news sentiment enabled=${newsSentimentScoreEnabled} candidates=${newsEvents.length}`
+      debugLog.push(`[Step 4a] news sentiment enabled=${SCREENER_NEWS_SENTIMENT_SCORE_ENABLED} candidates=${newsEvents.length}`
         + ` would_apply_delta_sum=${wouldDelta.toFixed(1)}`
         + ` would_apply_nonzero=${newsEvents.filter(event => Number(event.evidence?.wouldApplyDelta ?? 0) !== 0).length}`)
     }
@@ -5700,7 +5713,7 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
           highFreqPenalty: Number((sc as any).highFreqPenalty ?? 6),
           newMoneyBonus: Number((sc as any).newMoneyBonus ?? 2),
           technicalRowsPerSymbol: 65, recentSessionsMaxExcluded: delistingMonitorMaxSessions,
-          newsSentimentScoreEnabled: sc.newsSentimentScoreEnabled === true },
+          newsSentimentScoreEnabled: SCREENER_NEWS_SENTIMENT_SCORE_ENABLED },
       }))
     }
     const l0DropReasonConservation = buildL0DropReasonConservation({

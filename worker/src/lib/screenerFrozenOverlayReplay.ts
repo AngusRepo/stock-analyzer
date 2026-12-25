@@ -95,7 +95,7 @@ export function replayFrozenPostRoute(input: {
       || history.some(row => typeof row.date !== 'string' || row.date > packet.signalDate
         || ![row.close, row.high, row.low, row.volume].every(Number.isFinite))) throw new Error('atomic_overlay_raw_value_invalid')
     const excluded = new Set<string>()
-    // Packets captured before the KV switch existed ran with the tilt applied.
+    // Packets captured before shadow-only mode ran with the tilt applied.
     applyScreenerNewsSentiment(scored, eligible, news, { enabled: policy.newsSentimentScoreEnabled !== false })
     applyScreenerBuzz(scored, eligible, {
       hotConcepts: new Set(theme.combinedBuzz.slice(0, 10).map((row: any) => row.concept)),

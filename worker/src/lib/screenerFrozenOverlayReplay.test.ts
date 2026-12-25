@@ -168,7 +168,7 @@ test('candidate recent-session safety can legitimately leave no picks; never top
   if (empty.status === 'replayed') assert.deepEqual(empty.finalSeed, [])
 })
 
-test('news sentiment KV switch: off keeps the score and records the shadow; the packet policy replays either way', async () => {
+test('news sentiment shadow mode: off keeps the score and records the shadow; the packet policy replays either way', async () => {
   const on = await fixture(true), off = await fixture(false)
   assert.deepEqual(on.finalSeed.map(row => [row.symbol, row.score]), [['1000', 45]])
   assert.deepEqual(off.finalSeed.map(row => [row.symbol, row.score]), [['1000', 48]], 'the -3 negative tilt is not applied when off')

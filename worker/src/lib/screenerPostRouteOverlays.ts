@@ -49,8 +49,8 @@ export function applyScoreV2NewsThemeAdjustment(
   return appliedRankingDelta
 }
 
-/** News sentiment tilt. `enabled` comes from KV trading:config.screener.newsSentimentScoreEnabled
- * (absent = off, Wei 12/5): when off the score is untouched and each candidate with a non-zero
+/** News sentiment tilt. Formal runtime screener fixes `enabled: false` (Wei 2026-12-05: TW news is
+ * shadow-only; no KV switch). When off the score is untouched and each candidate with a non-zero
  * requested tilt still gets a shadow event saying what the tilt would have done. */
 export function applyScreenerNewsSentiment(scored: OverlayCandidate[], overlayEligibleSymbols: Set<string>,
   newsAgg: Array<{ symbol: string; sentiment: string; cnt: number }>, options: { enabled: boolean }): OverlayEvent[] {

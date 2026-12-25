@@ -76,6 +76,24 @@ async function crawlYahooNews(symbol: string, stockId: number): Promise<CrawledN
   return results
 }
 
+function stripHtmlToPlainText(raw: string): string {
+  let out = ''
+  let inTag = false
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]
+    if (ch === '<') {
+      inTag = true
+      continue
+    }
+    if (ch === '>') {
+      inTag = false
+      continue
+    }
+    if (!inTag) out += ch
+  }
+  return out.trim()
+}
+
 // ─── Yahoo Finance RSS ───────────────────────────────────────────────────────
 /** Throws on transport / HTTP failure, so a caller can tell an outage from "no headlines". */
 export async function fetchYahooRSS(symbol: string, stockId: number): Promise<CrawledNews[]> {
@@ -106,7 +124,7 @@ export async function fetchYahooRSS(symbol: string, stockId: number): Promise<Cr
       source: 'Yahoo Finance RSS',
       publishedAt: new Date(pubDate).toISOString(),
       sentiment: sentiment.label,
-      summary: desc ? desc.replace(/<[^>]*>/g, '').replace(/[<>]/g, '').trim().slice(0, 200) : null,
+      summary: desc ? stripHtmlToPlainText(desc).slice(0, 200) : null,
     })
   }
   return results

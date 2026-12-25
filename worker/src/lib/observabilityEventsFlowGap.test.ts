@@ -34,7 +34,7 @@ test('U14: adaptive meta warns when computed_at is stale or missing', () => {
   const params = (computedAt?: string) => ({
     computed_at: computedAt,
     provenance: { source: 'risk-assess', fallback: false, regime: 'volatile' },
-    meta_layer: { alpha_vote_models: ['LightGBM'], state_space_overlays: ['KalmanFilter'] },
+    meta_layer: { state_space_overlays: ['KalmanFilter'] },
   })
   const stale = buildEventsFromAdaptiveMeta({ generatedAt, params: params('2026-10-07T08:02+08:00') })[0]
   assert.equal(stale.severity, 'warn')

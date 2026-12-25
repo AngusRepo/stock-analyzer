@@ -1262,6 +1262,14 @@ def _validate_row_image_entry(item: Mapping[str, Any]) -> tuple[bool, str | None
         return False, "invalid_payload"
     if op in ("insert", "update") and not columns:
         return False, "invalid_payload"
+    conflict_keys = item.get("conflict_keys")
+    if conflict_keys is not None:
+        if op != "insert":
+            return False, "invalid_payload"
+        if not isinstance(conflict_keys, list) or not conflict_keys or len(conflict_keys) > 32:
+            return False, "invalid_payload"
+        if not all(_is_safe_row_image_ident(c, allow_system_prefix=True) for c in conflict_keys) or len(set(conflict_keys)) != len(conflict_keys):
+            return False, "invalid_payload"
     rows = item.get("rows")
     if not isinstance(rows, list):
         return False, "invalid_payload"
@@ -1322,17 +1330,46 @@ def _collect_payload_tables(entries: Sequence[dict[str, Any]]) -> list[str]:
     return tables
 
 
+ROW_IMAGE_PG_SQL_BATCH_ROWS = 1000
+_PG_UNNEST_ARRAY_TYPES: dict[str, str] = {
+    "TEXT": "text[]",
+    "BIGINT": "bigint[]",
+    "INTEGER": "integer[]",
+    "DOUBLE PRECISION": "double precision[]",
+    "REAL": "double precision[]",
+    "BOOLEAN": "boolean[]",
+    "BYTEA": "bytea[]",
+}
+
+
+def _pg_unnest_array_type(pg_type: str) -> str:
+    return _PG_UNNEST_ARRAY_TYPES.get(str(pg_type).upper(), "text[]")
+
+
 @functools.lru_cache(maxsize=1)
-def _load_row_image_table_catalog() -> dict[str, tuple[tuple[str, ...], frozenset[str], dict[str, str]]]:
-    """Authoritative learning table -> `(pk_columns, allowed_columns, col_pg_types)` whitelist."""
+def _load_row_image_table_catalog() -> dict[
+    str,
+    tuple[tuple[str, ...], frozenset[str], dict[str, str], frozenset[tuple[str, ...]]],
+]:
+    """Authoritative learning table -> `(pk_columns, allowed_columns, col_pg_types, allowed_conflict_key_sets)`."""
     from pg_mirror.translate import default_learning_schema  # type: ignore[import-not-found]
 
     schema = default_learning_schema()
-    catalog: dict[str, tuple[tuple[str, ...], frozenset[str], dict[str, str]]] = {}
+    catalog: dict[
+        str,
+        tuple[tuple[str, ...], frozenset[str], dict[str, str], frozenset[tuple[str, ...]]],
+    ] = {}
     for tname, tschema in schema.tables.items():
         cols = tuple(c.name for c in tschema.columns)
         pg_types = {c.name: str(c.pg_type).upper() for c in tschema.columns}
-        catalog[tname.lower()] = (tuple(tschema.pk_columns), frozenset(cols), pg_types)
+        pk_cols = tuple(tschema.pk_columns)
+        conflict_sets: set[tuple[str, ...]] = set()
+        if pk_cols:
+            conflict_sets.add(pk_cols)
+        for uc in getattr(tschema, "unique_constraints", ()) or ():
+            if not getattr(uc, "is_partial", False) and getattr(uc, "columns", None):
+                conflict_sets.add(tuple(uc.columns))
+        catalog[tname.lower()] = (pk_cols, frozenset(cols), pg_types, frozenset(conflict_sets))
     return catalog
 
 
@@ -1340,9 +1377,48 @@ def _coerce_row_image_value(value: Any, pg_type: str) -> Any:
     norm = normalize_param(value)
     if norm is None:
         return None
-    if pg_type == "BIGINT" and isinstance(norm, float) and math.isfinite(norm) and norm.is_integer():
-        return int(norm)
+    t = str(pg_type).upper()
+    if t in ("BIGINT", "INTEGER"):
+        if isinstance(norm, bool):
+            return int(norm)
+        if isinstance(norm, int):
+            return norm
+        if isinstance(norm, float) and math.isfinite(norm) and norm.is_integer():
+            return int(norm)
+        if isinstance(norm, str):
+            try:
+                return int(norm)
+            except ValueError:
+                pass
+    elif t in ("DOUBLE PRECISION", "REAL"):
+        if isinstance(norm, bool):
+            return float(int(norm))
+        if isinstance(norm, (int, float)):
+            return float(norm)
+        if isinstance(norm, str):
+            try:
+                return float(norm)
+            except ValueError:
+                pass
+    elif t == "TEXT":
+        if not isinstance(norm, str):
+            return str(norm)
     return norm
+
+
+def _dedupe_rows_keep_last(
+    rows: Sequence[Mapping[str, Any]],
+    key_cols: tuple[str, ...],
+    pg_types: Mapping[str, str],
+) -> list[Mapping[str, Any]]:
+    """Keep the last row for each unique key so multi-row UNNEST SQL preserves last-write-wins semantics."""
+    last_idx: dict[tuple[Any, ...], int] = {}
+    keys: list[tuple[Any, ...]] = []
+    for idx, row in enumerate(rows):
+        k = tuple(_coerce_row_image_value(row[c], pg_types.get(c, "TEXT")) for c in key_cols)
+        keys.append(k)
+        last_idx[k] = idx
+    return [row for idx, row in enumerate(rows) if last_idx[keys[idx]] == idx]
 
 
 def _apply_row_image_entry(
@@ -1356,15 +1432,19 @@ def _apply_row_image_entry(
 ) -> tuple[int, int, int, int]:
     """Apply one `type='row_image'` entry directly to PG inside the active transaction.
 
-    Returns `(pg_changes, mismatch_delta, unsupported_delta, reconcile_enqueued_delta)`.
-    All table/column identifiers are validated against the authoritative learning schema
-    whitelist and every value is passed strictly via `%s` bind parameters (SPEC 12/25 #3–#5).
+    Uses multi-row `UNNEST` batched SQL (up to `ROW_IMAGE_PG_SQL_BATCH_ROWS` rows per round-trip,
+    CR r1 F3) so 21,000-row flushes complete in milliseconds even over Cloud Run <-> Cloud SQL RTT.
+    Supports optional non-PK UNIQUE `conflict_keys` on `op='insert'` (CR r1 F2).
     """
     op = str(entry["op"])
     table_raw = str(entry["table"]).strip()
     table_key = table_raw.lower()
     pk_cols = tuple(str(c) for c in entry["pk"])
     cols = tuple(str(c) for c in entry["columns"])
+    raw_conflict_keys = entry.get("conflict_keys")
+    conflict_keys: tuple[str, ...] | None = (
+        tuple(str(c) for c in raw_conflict_keys) if raw_conflict_keys is not None else None
+    )
     rows = entry["rows"]
     d1_meta = entry.get("d1_meta") or {}
     d1_entry_changes = d1_meta.get("changes")
@@ -1388,8 +1468,16 @@ def _apply_row_image_entry(
         )
         return 0, 0, 1, 1
 
-    schema_pks, allowed_cols, pg_types = meta
-    if not schema_pks or pk_cols != schema_pks or any(c not in allowed_cols for c in cols):
+    schema_pks, allowed_cols, pg_types, allowed_conflict_sets = meta
+    conflict_valid = (
+        conflict_keys is None
+        or (
+            op == "insert"
+            and conflict_keys in allowed_conflict_sets
+            and all(c in allowed_cols for c in conflict_keys)
+        )
+    )
+    if not schema_pks or pk_cols != schema_pks or any(c not in allowed_cols for c in cols) or not conflict_valid:
         logger.warning(
             "[pg_mirror] row_image_rejected flush_id=%s source=%s table=%s reason=schema_mismatch",
             flush_id,
@@ -1434,22 +1522,10 @@ def _apply_row_image_entry(
     reconcile_enqueued = 0
 
     if op == "insert":
-        insert_cols = tuple(dict.fromkeys([*pk_cols, *cols]))
-        non_pk_cols = tuple(c for c in insert_cols if c not in pk_set)
-        cols_sql = ", ".join(f'"{c}"' for c in insert_cols)
-        placeholders_sql = ", ".join(["%s"] * len(insert_cols))
-        pk_sql = ", ".join(f'"{k}"' for k in pk_cols)
-        if non_pk_cols:
-            set_sql = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in non_pk_cols)
-            stmt_sql = (
-                f"INSERT INTO {quoted_table} ({cols_sql}) VALUES ({placeholders_sql}) "
-                f"ON CONFLICT ({pk_sql}) DO UPDATE SET {set_sql}"
-            )
-        else:
-            stmt_sql = (
-                f"INSERT INTO {quoted_table} ({cols_sql}) VALUES ({placeholders_sql}) "
-                f"ON CONFLICT ({pk_sql}) DO NOTHING"
-            )
+        conflict_cols = conflict_keys or pk_cols
+        conflict_set = set(conflict_cols)
+        insert_cols = tuple(dict.fromkeys([*pk_cols, *conflict_cols, *cols]))
+        update_cols = tuple(c for c in insert_cols if c not in conflict_set)
         for row in rows:
             if any(c not in row for c in insert_cols):
                 logger.warning(
@@ -1467,8 +1543,35 @@ def _apply_row_image_entry(
                     (table_key, applied_at),
                 )
                 return pg_changes, 1, 1, reconcile_enqueued + 1
-            values = [_coerce_row_image_value(row[c], pg_types.get(c, "TEXT")) for c in insert_cols]
-            cur.execute(stmt_sql, values)
+        cols_sql = ", ".join(f'"{c}"' for c in insert_cols)
+        unnest_sql = ", ".join(
+            f"%s::{_pg_unnest_array_type(pg_types.get(c, 'TEXT'))}" for c in insert_cols
+        )
+        conflict_sql = ", ".join(f'"{k}"' for k in conflict_cols)
+        if update_cols:
+            set_sql = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in update_cols)
+            stmt_sql = (
+                f"INSERT INTO {quoted_table} ({cols_sql}) "
+                f"SELECT {cols_sql} FROM unnest({unnest_sql}) AS __v({cols_sql}) "
+                f"ON CONFLICT ({conflict_sql}) DO UPDATE SET {set_sql}"
+            )
+        else:
+            stmt_sql = (
+                f"INSERT INTO {quoted_table} ({cols_sql}) "
+                f"SELECT {cols_sql} FROM unnest({unnest_sql}) AS __v({cols_sql}) "
+                f"ON CONFLICT ({conflict_sql}) DO NOTHING"
+            )
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                conflict_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[c], pg_types.get(c, "TEXT")) for r in chunk]
+                for c in insert_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
             rc = cur.rowcount if isinstance(cur.rowcount, int) and cur.rowcount >= 0 else 0
             pg_changes += rc
     elif op == "update":
@@ -1489,10 +1592,6 @@ def _apply_row_image_entry(
                 (table_key, applied_at),
             )
             return 0, 0, 1, 1
-        set_sql = ", ".join(f'"{c}" = %s' for c in set_cols)
-        where_sql = " AND ".join(f'"{k}" = %s' for k in pk_cols)
-        stmt_sql = f"UPDATE {quoted_table} SET {set_sql} WHERE {where_sql}"
-        missing_pks: list[dict[str, Any]] = []
         for row in rows:
             if any(c not in row for c in (*set_cols, *pk_cols)):
                 logger.warning(
@@ -1510,14 +1609,46 @@ def _apply_row_image_entry(
                     (table_key, applied_at),
                 )
                 return pg_changes, 1, 1, reconcile_enqueued + 1
-            set_vals = [_coerce_row_image_value(row[c], pg_types.get(c, "TEXT")) for c in set_cols]
-            pk_vals = [_coerce_row_image_value(row[k], pg_types.get(k, "TEXT")) for k in pk_cols]
-            cur.execute(stmt_sql, set_vals + pk_vals)
-            rc = cur.rowcount if isinstance(cur.rowcount, int) and cur.rowcount >= 0 else 0
-            if rc > 0:
-                pg_changes += rc
-            else:
-                missing_pks.append({k: v for k, v in zip(pk_cols, pk_vals)})
+        pk_aliases = tuple(f"__pk_{i}" for i in range(len(pk_cols)))
+        set_aliases = tuple(f"__set_{i}" for i in range(len(set_cols)))
+        unnest_sql = ", ".join(
+            [f"%s::{_pg_unnest_array_type(pg_types.get(k, 'TEXT'))}" for k in pk_cols]
+            + [f"%s::{_pg_unnest_array_type(pg_types.get(c, 'TEXT'))}" for c in set_cols]
+        )
+        all_aliases_sql = ", ".join((*pk_aliases, *set_aliases))
+        set_sql = ", ".join(f'"{c}" = __in.{alias}' for c, alias in zip(set_cols, set_aliases))
+        where_sql = " AND ".join(f'__t."{k}" = __in.{alias}' for k, alias in zip(pk_cols, pk_aliases))
+        ret_sql = ", ".join(f'__t."{k}" AS {alias}' for k, alias in zip(pk_cols, pk_aliases))
+        sel_missing_sql = ", ".join(f"__in.{alias}" for alias in pk_aliases)
+        not_exists_sql = " AND ".join(f"__upd.{alias} = __in.{alias}" for alias in pk_aliases)
+        stmt_sql = (
+            f"WITH __in AS ("
+            f"SELECT {all_aliases_sql} FROM unnest({unnest_sql}) AS __v({all_aliases_sql})"
+            f"), __upd AS ("
+            f"UPDATE {quoted_table} AS __t SET {set_sql} FROM __in WHERE {where_sql} RETURNING {ret_sql}"
+            f") "
+            f"SELECT {sel_missing_sql} FROM __in "
+            f"WHERE NOT EXISTS (SELECT 1 FROM __upd WHERE {not_exists_sql})"
+        )
+        missing_pks: list[dict[str, Any]] = []
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                pk_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[k], pg_types.get(k, "TEXT")) for r in chunk]
+                for k in pk_cols
+            ] + [
+                [_coerce_row_image_value(r[c], pg_types.get(c, "TEXT")) for r in chunk]
+                for c in set_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
+            missing_rows = cur.fetchall()
+            pg_changes += max(0, len(chunk) - len(missing_rows))
+            for mrow in missing_rows:
+                missing_pks.append({k: v for k, v in zip(pk_cols, mrow)})
         if missing_pks:
             mismatch_delta = 1
             logger.warning(
@@ -1548,9 +1679,6 @@ def _apply_row_image_entry(
                 )
                 reconcile_enqueued += 1
     else:  # delete
-        where_sql = " AND ".join(f'"{k}" = %s' for k in pk_cols)
-        stmt_sql = f"DELETE FROM {quoted_table} WHERE {where_sql}"
-        missing_delete_pks: list[dict[str, Any]] = []
         for row in rows:
             if any(k not in row for k in pk_cols):
                 logger.warning(
@@ -1568,13 +1696,40 @@ def _apply_row_image_entry(
                     (table_key, applied_at),
                 )
                 return pg_changes, 1, 1, reconcile_enqueued + 1
-            pk_vals = [_coerce_row_image_value(row[k], pg_types.get(k, "TEXT")) for k in pk_cols]
-            cur.execute(stmt_sql, pk_vals)
-            rc = cur.rowcount if isinstance(cur.rowcount, int) and cur.rowcount >= 0 else 0
-            if rc > 0:
-                pg_changes += rc
-            else:
-                missing_delete_pks.append({k: v for k, v in zip(pk_cols, pk_vals)})
+        pk_aliases = tuple(f"__pk_{i}" for i in range(len(pk_cols)))
+        unnest_sql = ", ".join(
+            f"%s::{_pg_unnest_array_type(pg_types.get(k, 'TEXT'))}" for k in pk_cols
+        )
+        pk_aliases_sql = ", ".join(pk_aliases)
+        where_sql = " AND ".join(f'__t."{k}" = __in.{alias}' for k, alias in zip(pk_cols, pk_aliases))
+        ret_sql = ", ".join(f'__t."{k}" AS {alias}' for k, alias in zip(pk_cols, pk_aliases))
+        sel_missing_sql = ", ".join(f"__in.{alias}" for alias in pk_aliases)
+        not_exists_sql = " AND ".join(f"__del.{alias} = __in.{alias}" for alias in pk_aliases)
+        stmt_sql = (
+            f"WITH __in AS ("
+            f"SELECT {pk_aliases_sql} FROM unnest({unnest_sql}) AS __v({pk_aliases_sql})"
+            f"), __del AS ("
+            f"DELETE FROM {quoted_table} AS __t USING __in WHERE {where_sql} RETURNING {ret_sql}"
+            f") "
+            f"SELECT {sel_missing_sql} FROM __in "
+            f"WHERE NOT EXISTS (SELECT 1 FROM __del WHERE {not_exists_sql})"
+        )
+        missing_delete_pks: list[dict[str, Any]] = []
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                pk_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[k], pg_types.get(k, "TEXT")) for r in chunk]
+                for k in pk_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
+            missing_rows = cur.fetchall()
+            pg_changes += max(0, len(chunk) - len(missing_rows))
+            for mrow in missing_rows:
+                missing_delete_pks.append({k: v for k, v in zip(pk_cols, mrow)})
         if missing_delete_pks or (
             isinstance(d1_entry_changes, int)
             and not isinstance(d1_entry_changes, bool)

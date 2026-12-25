@@ -687,7 +687,7 @@ def build_returning_sql(sql: str, spec: RowImageSpec) -> str:
     if spec.op == "delete":
         ret_cols = spec.pk
     else:
-        ret_cols = tuple(dict.fromkeys([*spec.pk, *spec.columns]))
+        ret_cols = tuple(dict.fromkeys([*spec.pk, *(spec.conflict_keys or ()), *spec.columns]))
     quoted = ", ".join(f'"{c}"' for c in ret_cols)
     return f"{base} RETURNING {quoted}"
 
@@ -740,6 +740,7 @@ def _split_row_image_entries(
     Returns `(entries, oversized_tables)`. If a single row alone exceeds `max_batch_bytes`,
     it cannot fit in a single flush -> degrades cleanly to `oversized_tables` (`table_dirty`).
     """
+    ck_field = {"conflict_keys": list(spec.conflict_keys)} if spec.conflict_keys else {}
     if not rows:
         return (
             [
@@ -751,6 +752,7 @@ def _split_row_image_entries(
                     "table": spec.table,
                     "pk": list(spec.pk),
                     "columns": list(spec.columns),
+                    **ck_field,
                     "rows": [],
                     "d1_meta": {"changes": 0, "last_row_id": None},
                 }
@@ -772,6 +774,7 @@ def _split_row_image_entries(
                 "table": spec.table,
                 "pk": list(spec.pk),
                 "columns": list(spec.columns),
+                **ck_field,
                 "rows": [],
                 "d1_meta": {"changes": 0, "last_row_id": None},
             },
@@ -794,6 +797,7 @@ def _split_row_image_entries(
                 "table": spec.table,
                 "pk": list(spec.pk),
                 "columns": list(spec.columns),
+                **ck_field,
                 "rows": current_rows,
                 "d1_meta": {"changes": len(current_rows), "last_row_id": None},
             }
@@ -1327,6 +1331,8 @@ def install(
                 raise
             if _IN_HOOK.get():
                 return data
+            consume_prior = getattr(target_mod, "consume_last_post_prior_attempt_unknown", None)
+            had_prior_unknown = bool(consume_prior()) if callable(consume_prior) else False
             try:
                 if resolved_db != runtime.learning_db_id:
                     return data
@@ -1337,7 +1343,7 @@ def install(
                     row_image_spec=row_image_spec,
                     original_had_returning=orig_had_ret,
                 )
-                if not entries and not oversized:
+                if not entries and not oversized and not (had_prior_unknown and row_image_spec is not None):
                     return data
                 mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
@@ -1354,7 +1360,18 @@ def install(
                     ddl_tables = list(pg_apply.extract_table_hints(entries[0]["sql"]) or ("__ddl_learning__",))
                     _dispatch_mirror(runtime, [], ddl_tables)
                 else:
-                    _dispatch_mirror(runtime, entries, [], oversized_tables=oversized)
+                    if entries or oversized:
+                        _dispatch_mirror(runtime, entries, [], oversized_tables=oversized)
+                    if had_prior_unknown and row_image_spec is not None:
+                        # CR r1 F4: D1 internal retry succeeded after an earlier unknown-outcome
+                        # attempt (e.g. DELETE committed on attempt 1, retry returned 0 rows) ->
+                        # emit table_dirty(d1_commit_unknown) so catch-up reconciles the table.
+                        _record_d1_commit_unknown_marker(
+                            runtime,
+                            touched_tables=[row_image_spec.table],
+                            entry_count=1,
+                            exc=RuntimeError("d1_row_image_prior_attempt_unknown"),
+                        )
             except Exception as hook_exc:
                 logger.error(
                     "[pg_mirror] hook_post_mirror_failed source=%s error_type=%s",
@@ -1413,6 +1430,8 @@ def install(
                 raise
             if _IN_HOOK.get():
                 return data
+            consume_prior_raw = getattr(target_mod, "consume_last_post_prior_attempt_unknown", None)
+            had_prior_unknown_raw = bool(consume_prior_raw()) if callable(consume_prior_raw) else False
             try:
                 if resolved_db != runtime.learning_db_id:
                     return data
@@ -1422,7 +1441,7 @@ def install(
                     data,
                     rewritten_specs=rewritten_specs,
                 )
-                if not entries and not ddl_tables and not oversized:
+                if not entries and not ddl_tables and not oversized and not (had_prior_unknown_raw and rewritten_specs):
                     return data
                 mode, read_failed = pre_routing if pre_routing is not None else runtime.routing.current_mode()
                 if read_failed:
@@ -1430,7 +1449,16 @@ def install(
                     return data
                 if mode != DUAL_WRITE_MODE:
                     return data
-                _dispatch_mirror(runtime, entries, ddl_tables, oversized_tables=oversized)
+                if entries or ddl_tables or oversized:
+                    _dispatch_mirror(runtime, entries, ddl_tables, oversized_tables=oversized)
+                if had_prior_unknown_raw and rewritten_specs:
+                    ri_tables = list(dict.fromkeys(spec.table for spec, _ in rewritten_specs.values()))
+                    _record_d1_commit_unknown_marker(
+                        runtime,
+                        touched_tables=ri_tables,
+                        entry_count=len(rewritten_specs),
+                        exc=RuntimeError("d1_row_image_prior_attempt_unknown"),
+                    )
             except Exception as hook_exc:
                 logger.error(
                     "[pg_mirror] hook_post_raw_mirror_failed source=%s error_type=%s",

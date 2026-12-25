@@ -30,6 +30,13 @@ import {
   type LearningMirrorRowImageEntry,
 } from './learningMirrorRecorder'
 import { createSqliteD1 } from './sqliteTestHarness.testSupport'
+import { createLearningReadPacer, createPacedLearningD1 } from './learningReadPacing'
+import { postVerifyOwnerAckEvidence, scopedEnvironment as wrapPostVerifyScopedEnvironment } from './postVerifyTaskCheckpoint'
+import {
+  persistStrategyPolicyState,
+  strategyDecisionGridRepairUpsertSql,
+  type StrategyAdaptivePolicyState,
+} from './strategyLearning'
 import { MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC, matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
 import {
   CLOUDFLARE_API_RATE_LIMIT_POLICY,
@@ -4166,4 +4173,324 @@ test('Card #952: buildRowImageReturningSql rejects unsafe table/column identifie
     }),
     'DELETE FROM parameter_candidate_evidence WHERE id = ? RETURNING "id"',
   )
+})
+
+// ── 45. Card #952 CR r1 F1: Paced DB + Post-Verify Proxy + all 5 paced paths + unattached alert ──
+
+test('Card #952 CR r1 F1: row_image penetrates createPacedLearningD1 and postVerifyTaskCheckpoint while preserving pacing, lease, acks, and alerts on unattached wrappers', async () => {
+  const learningSchemaSql = fs.readFileSync(
+    path.resolve(process.cwd(), 'domain-schemas/learning.sql'),
+    'utf8',
+  )
+  const rawSqlite = new DatabaseSync(':memory:')
+  rawSqlite.exec(learningSchemaSql)
+  const baseD1 = createSqliteD1(rawSqlite)
+
+  // Seed rows needed by all 5 paced formal paths
+  rawSqlite.exec(`
+    INSERT INTO strategy_label_matrix_runs_v4
+      (producer_run_id, signal_date, status, reference_candidate_count, strategy_count, expected_cell_count, persisted_cell_count, strategy_registry_checksum, labeler_version, reference_contract_version, created_at, updated_at)
+    VALUES
+      ('run-f1', '2026-12-20', 'ready', 1, 1, 1, 1, 'chk-f1', 'v4', 'rc-v4', '2026-12-20 00:00:00', '2026-12-20 00:00:00');
+    INSERT INTO strategy_label_matrix_v4
+      (signal_date, symbol, producer_run_id, strategy_id, strategy_version, strategy_status, alpha_bucket, family_id, production_owner, strategy_hit, evaluable, weak_label, affinity, match_strength, threshold_margin, affinity_evidence_count, position_weight, challenger_affinity, challenger_affinity_version, overlap, labeler_version, strategy_registry_checksum, reference_contract_version, created_at)
+    VALUES
+      ('2026-12-20', '2330', 'run-f1', 's1', 'v1', 'active', 'momentum', 'fam-1', 0, 1, 1, 0.5, 0.5, 0.85, 0.1, 1, 0.1, 0, 'old', 0.0, 'v4', 'chk-f1', 'rc-v4', '2026-12-20 00:00:00');
+    INSERT INTO selection_reference_snapshots_v1
+      (signal_date, symbol, producer_run_id, stock_id, name, market_segment, sector, hard_gate_passed, hard_gate_reason, feature_available, strategy_labeled, strategy_selected, ml_selected, l4_selected, ev_owner_available, final_signal, selection_stage, allocation_selected, strategy_labeler_version, strategy_registry_checksum, feature_contract_version, created_at)
+    VALUES
+      ('2026-12-20', '2330', 'run-f1', 1, '台積電', 'TWSE', '電子', 1, 'ok', 1, 1, 1, 1, 1, 1, 'BUY', 'final', 1, 'v4', 'chk-f1', 'fc', '2026-12-20 00:00:00');
+    INSERT INTO strategy_decision_log
+      (decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, alpha_bucket, evaluable, evaluability_status, unavailable_reason, evaluation_contract_version, matched, match_score, reason_code, context_json, evidence_json, created_at)
+    VALUES
+      ('legacy-dec-id', '2026-12-20', '2330', '台積電', 's1', 'v1', 'active', 'momentum', 0, 'UNKNOWN_LEGACY', 'old', 'v1', 0, 0.0, 'old', '{}', '{}', '2026-12-20 00:00:00');
+  `)
+
+  // 1) Dual-write OFF + createPacedLearningD1 -> 0 RETURNING, byte-for-byte unchanged SQL
+  const offSeenSql: string[] = []
+  const offSpyD1 = new Proxy(baseD1, {
+    get(target, prop) {
+      if (prop === 'prepare') {
+        return (sql: string) => {
+          offSeenSql.push(sql)
+          return target.prepare(sql)
+        }
+      }
+      const v = Reflect.get(target, prop, target)
+      return typeof v === 'function' ? v.bind(target) : v
+    },
+  })
+  const offPacer = createLearningReadPacer({ stage: 'test-off', pagePauseMs: 0, log: () => {} })
+  const offPacedDb = createPacedLearningD1(offSpyD1, offPacer)
+  const policyState: StrategyAdaptivePolicyState = {
+    policy_id: 'strategy_adaptive_policy_v1',
+    version: 'v1',
+    status: 'active',
+    strategy_weights: { s1: 1.0 },
+    threshold_deltas: {},
+    lifecycle_recommendations: {},
+    evidence: {
+      version: 'v1',
+      date: '2026-12-20',
+      source: 'strategy_reward_ledger',
+      production_effect: true,
+      requires_approval_to_activate: false,
+      threshold_owner: 'versioned_strategy_spec',
+      pit_rule: 'knowledge_cutoff_lt_signal_date',
+      weight_semantics: 'relative_pending_buy_gate_share_not_capital_allocation',
+      selection_participation_semantics: 'all_non_retired_strategies_single_evaluation_stream',
+      eligible_strategy_count: 1,
+      missing_evidence: {},
+    },
+    updated_at: '2026-12-20T00:00:00Z',
+  }
+  await persistStrategyPolicyState(offPacedDb, policyState, { skipEnsure: true })
+  assert.ok(offSeenSql.length >= 2)
+  assert.ok(offSeenSql.every((s) => !/\bRETURNING\b/i.test(s)), 'dual-write OFF must emit zero RETURNING')
+
+  // 2) Dual-write ON + postVerifyTaskCheckpoint Proxy + createPacedLearningD1 -> ALL 5 paced formal paths!
+  const capturedPayloads: LearningMirrorFlushPayload[] = []
+  const unmirroredEvents: Array<{ method: string; tables: string[] }> = []
+  const warnLogs: string[] = []
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    logger: {
+      info: () => {},
+      warn: (msg) => { warnLogs.push(msg) },
+      error: () => {},
+    },
+    sink: {
+      async sendFlush(payload) {
+        capturedPayloads.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onUnmirroredContext(method, tables) {
+        unmirroredEvents.push({ method, tables: [...tables] })
+      },
+    },
+  })
+
+  try {
+    const mirrorDb = createLearningMirrorD1(baseD1, recorder)
+    let assertActiveCalls = 0
+    const scopedEnv = wrapPostVerifyScopedEnvironment(
+      { LEARNING_DB: mirrorDb } as unknown as Parameters<typeof wrapPostVerifyScopedEnvironment>[0],
+      async () => { assertActiveCalls += 1 },
+    )
+    const pacer = createLearningReadPacer({ stage: 'test-on-f1', pagePauseMs: 0, log: () => {} })
+    const pacedAndScopedDb = createPacedLearningD1(scopedEnv.LEARNING_DB, pacer)
+
+    // Path 1: real persistStrategyPolicyState (strategy_policy_state) via paced+scoped batch()
+    await persistStrategyPolicyState(
+      pacedAndScopedDb,
+      { ...policyState, version: 'v2-paced', evidence: { ...policyState.evidence, date: '2026-12-21' } },
+      { skipEnsure: true },
+    )
+
+    // Path 2: strategy_label_matrix_v4 projection UPDATE via paced+scoped batch()
+    await pacedAndScopedDb.batch([
+      markRowImageStatement(
+        pacedAndScopedDb.prepare(`
+          UPDATE strategy_label_matrix_v4
+             SET production_owner=?,
+                 challenger_affinity=CASE
+                   WHEN evaluable=1 AND strategy_hit=1
+                   THEN ROUND(MIN(100.0, MAX(0.0, COALESCE(match_strength, 0) * ?)), 3)
+                   ELSE 0
+                 END,
+                 challenger_affinity_version=?
+           WHERE signal_date=? AND producer_run_id=?
+             AND strategy_id=? AND strategy_version=?
+        `).bind(1, 100.0, 'chal-f1', '2026-12-20', 'run-f1', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_label_matrix_v4',
+          pk: ['signal_date', 'symbol', 'producer_run_id', 'strategy_id', 'strategy_version'],
+          columns: ['production_owner', 'challenger_affinity', 'challenger_affinity_version'],
+        },
+      ),
+    ])
+
+    // Path 3: strategy_label_matrix_runs_v4 summary refresh via paced+scoped .run()
+    await markRowImageStatement(
+      pacedAndScopedDb.prepare(matrixRunSummaryRefreshSql()).bind(...matrixRunSummaryRefreshBinds('run-f1', '2026-12-20')),
+      MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+    ).run()
+
+    // Path 4: strategy_decision_log PIT rebuild UPDATE via paced+scoped batch()
+    await pacedAndScopedDb.batch([
+      markRowImageStatement(
+        pacedAndScopedDb.prepare(`
+          UPDATE strategy_decision_log
+             SET evaluable=?, evaluability_status=?, unavailable_reason=?,
+                 evaluation_contract_version='strategy-evaluation-v2',
+                 matched=?, match_score=?, reason_code=?,
+                 evidence_json=json_patch(CASE WHEN json_valid(evidence_json) THEN evidence_json ELSE '{}' END, ?)
+           WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?
+        `).bind(1, 'EVALUABLE', null, 1, 0.9, 'strategy_spec_matched', '{"f1":true}', '2026-12-20', '2330', 's1', 'v1'),
+        {
+          op: 'update',
+          table: 'strategy_decision_log',
+          pk: ['decision_id'],
+          columns: [
+            'evaluable', 'evaluability_status', 'unavailable_reason',
+            'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+          ],
+        },
+      ),
+    ])
+
+    // Path 5: real strategyDecisionGridRepairUpsertSql (both in & between) via paced+scoped .run()
+    await markRowImageStatement(
+      pacedAndScopedDb.prepare(strategyDecisionGridRepairUpsertSql({ kind: 'in', count: 1 }))
+        .bind('2026-12-20', 'run-f1', '2330'),
+      {
+        op: 'insert',
+        table: 'strategy_decision_log',
+        pk: ['decision_id'],
+        conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
+        columns: [
+          'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
+          'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
+          'context_json', 'evidence_json', 'created_at', 'context_id', 'evidence_artifact_id',
+          'evaluable', 'unavailable_reason', 'evaluation_contract_version', 'evaluability_status',
+        ],
+      },
+    ).run()
+
+    // 3) Uninstrumented foreign wrapper strips INNER_STATEMENT while dual-write is ON -> MUST warn + mark unmirrored_context!
+    const foreignStmt = {
+      bind() { return this },
+      async run() { return { success: true, results: [], meta: { changes: 0 } } },
+    } as unknown as D1PreparedStatement
+    markRowImageStatement(foreignStmt, {
+      op: 'update',
+      table: 'strategy_policy_state',
+      pk: ['policy_id'],
+      columns: ['version'],
+    })
+
+    await recorder.finishInvocation()
+
+    // Verify pacing stayed intact!
+    assert.ok(pacer.stats().queries >= 5, `expected pacer queries >= 5, got ${pacer.stats().queries}`)
+    // Verify postVerifyTaskCheckpoint lease & acks stayed intact (NOT bypassed and NO null batch inputs)!
+    assert.ok(assertActiveCalls >= 5, `expected postVerify assertActive >= 5, got ${assertActiveCalls}`)
+    const ackEvidence = await postVerifyOwnerAckEvidence(scopedEnv)
+    assert.ok(
+      typeof ackEvidence.ack_count === 'number' && ackEvidence.ack_count >= 5,
+      `postVerify owner acks must be recorded for all paced/scoped writes, got ${JSON.stringify(ackEvidence)}`,
+    )
+    const ackOps = Array.isArray(ackEvidence.operations) ? ackEvidence.operations : []
+    assert.ok(ackOps.includes('d1:run') && ackOps.includes('d1:batch'), `expected d1:run and d1:batch acks, got ${JSON.stringify(ackOps)}`)
+    const ackOwners = Array.isArray(ackEvidence.owners) ? (ackEvidence.owners as Array<{ owner?: { successful?: boolean } }>) : []
+    assert.ok(ackOwners.length >= 2 && ackOwners.every((o) => o.owner?.successful === true), 'all postVerify d1 acks must be successful')
+
+    // Verify ALL 5 formal paced paths emitted row_image entries!
+    const rowImages = capturedPayloads
+      .flatMap((p) => p.entries)
+      .filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    const tablesSeen = rowImages.map((e) => `${e.op}:${e.table}`)
+    assert.ok(tablesSeen.includes('insert:strategy_policy_state'), `missing strategy_policy_state row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_label_matrix_v4'), `missing strategy_label_matrix_v4 row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_label_matrix_runs_v4'), `missing strategy_label_matrix_runs_v4 row_image in ${JSON.stringify(tablesSeen)}`)
+    assert.ok(tablesSeen.includes('update:strategy_decision_log'), `missing strategy_decision_log update row_image in ${JSON.stringify(tablesSeen)}`)
+    const gridRepairEntry = rowImages.find((e) => e.op === 'insert' && e.table === 'strategy_decision_log')
+    assert.ok(gridRepairEntry, 'missing strategy_decision_log grid-repair insert row_image')
+    assert.deepEqual(gridRepairEntry.conflict_keys, ['date', 'symbol', 'strategy_id', 'strategy_version'])
+    assert.equal(gridRepairEntry.rows.length, 1)
+
+    // Verify unattached marker fired S-F safe warning + unmirrored_context marker!
+    assert.ok(
+      warnLogs.some((w) => w.includes('row_image_marker_unattached') && w.includes('table=strategy_policy_state')),
+      `expected row_image_marker_unattached warning, got ${JSON.stringify(warnLogs)}`,
+    )
+    assert.ok(
+      unmirroredEvents.some((ev) => ev.method === 'row_image_marker_unattached:strategy_policy_state' && ev.tables.includes('strategy_policy_state')),
+      `expected unmirrored_context event for unattached marker, got ${JSON.stringify(unmirroredEvents)}`,
+    )
+  } finally {
+    await recorder.finishInvocation()
+    rawSqlite.close()
+  }
+})
+
+// ── 46. Card #952 CR r1 F4: Node RestD1Database retry succeeds after unknown attempt -> marks d1_commit_unknown ──
+
+test('Card #952 CR r1 F4: RestD1Database row_image DELETE retry succeeding with 0 rows after disconnect marks table_dirty(d1_commit_unknown)', async () => {
+  const originalFetch = globalThis.fetch
+  const d1UnknownCalls: string[][] = []
+  const flushedPayloads: LearningMirrorFlushPayload[] = []
+  let fetchAttempt = 0
+
+  const recorder = new LearningMirrorRecorder({
+    source: 'node:screener',
+    sink: {
+      async sendFlush(payload) {
+        flushedPayloads.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+      async onD1CommitUnknown(tables) {
+        d1UnknownCalls.push([...tables])
+      },
+    },
+  })
+
+  try {
+    globalThis.fetch = (async () => {
+      fetchAttempt += 1
+      if (fetchAttempt === 1) {
+        // Simulate attempt 1 committed DELETE on D1 then connection dropped before response arrived!
+        throw new TypeError('fetch failed')
+      }
+      // Attempt 2 retries the same DELETE -> row already gone -> returns 200 with 0 rows!
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: [{ success: true, results: [], meta: { changes: 0 } }],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const restDb = new RestD1Database({
+      accountId: 'acc-test',
+      databaseId: 'db-learning-test',
+      apiToken: 'tok-test',
+      maxRetries: 2,
+      rateLimitPolicy: null,
+    })
+    const mirrorDb = createLearningMirrorD1(restDb, recorder)
+
+    const res = await markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM canonical_selection_outcomes_v1 WHERE signal_date=?').bind('2026-12-20'),
+      {
+        op: 'delete',
+        table: 'canonical_selection_outcomes_v1',
+        pk: ['signal_date', 'symbol', 'producer_run_id', 'horizon_days', 'label_schema_version'],
+        columns: [],
+      },
+    ).run()
+
+    assert.equal(fetchAttempt, 2)
+    assert.equal(res.meta?.changes, 0)
+    assert.equal(d1UnknownCalls.length, 1, 'MUST emit d1_commit_unknown marker when retry succeeded after unknown attempt!')
+    assert.deepEqual(d1UnknownCalls[0], ['canonical_selection_outcomes_v1'])
+
+    // Control: clean 1st-attempt 0-row DELETE must NOT emit d1_commit_unknown!
+    fetchAttempt = 10
+    await markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM canonical_selection_outcomes_v1 WHERE signal_date=?').bind('2026-12-21'),
+      {
+        op: 'delete',
+        table: 'canonical_selection_outcomes_v1',
+        pk: ['signal_date', 'symbol', 'producer_run_id', 'horizon_days', 'label_schema_version'],
+        columns: [],
+      },
+    ).run()
+    assert.equal(d1UnknownCalls.length, 1, 'clean 0-row DELETE without unknown retry must NOT emit d1_commit_unknown')
+  } finally {
+    globalThis.fetch = originalFetch
+    await recorder.finishInvocation()
+  }
 })

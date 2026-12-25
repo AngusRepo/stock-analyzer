@@ -799,6 +799,8 @@ export interface RowImageMirrorSpec {
   readonly pk: readonly string[]
   /** For 'insert': all columns; for 'update': modified columns; for 'delete': []. */
   readonly columns: readonly string[]
+  /** Optional non-PK UNIQUE conflict key columns for 'insert' ON CONFLICT(...) DO UPDATE (CR r1 F2). */
+  readonly conflictKeys?: readonly string[]
 }
 
 export interface LearningMirrorD1Meta {
@@ -823,6 +825,7 @@ export interface LearningMirrorRowImageEntry {
   table: string
   pk: string[]
   columns: string[]
+  conflict_keys?: string[]
   rows: Record<string, unknown>[]
   d1_meta: LearningMirrorD1Meta
 }
@@ -2086,6 +2089,7 @@ export class LearningMirrorRecorder {
     const table = spec.table
     const pk = [...spec.pk]
     const columns = [...spec.columns]
+    const conflictKeys = spec.conflictKeys && spec.conflictKeys.length > 0 ? [...spec.conflictKeys] : undefined
     const matched = this.contextTableSet.size === 0 || this.contextTableSet.has(table)
 
     const pushChunk = (chunkRows: Record<string, unknown>[]): void => {
@@ -2097,6 +2101,7 @@ export class LearningMirrorRecorder {
         table,
         pk,
         columns,
+        ...(conflictKeys ? { conflict_keys: conflictKeys } : {}),
         rows: chunkRows,
         d1_meta: { changes: chunkRows.length, last_row_id: null },
       }
@@ -2268,6 +2273,23 @@ export class LearningMirrorRecorder {
     this.scheduleBackgroundWork(this.flushChain)
   }
 
+  /** CR r1 F1: emit S-F safe warning + unmirrored_context table_dirty if markRowImageStatement failed to attach while dual-write is active. */
+  recordRowImageMarkerUnattached(table: string, op: string): void {
+    this.logger.warn(
+      `[pg_mirror] row_image_marker_unattached source=${this.source} table=${table} op=${op}`,
+    )
+    if (!this.sink.onUnmirroredContext) return
+    const targetTables =
+      table && (this.contextTableSet.size === 0 || this.contextTableSet.has(table))
+        ? [table]
+        : [...this.contextTables]
+    const p = this.flushChain.then(() =>
+      this.sink.onUnmirroredContext!(`row_image_marker_unattached:${table}`, targetTables),
+    )
+    this.flushChain = p.catch(() => undefined)
+    this.scheduleBackgroundWork(this.flushChain)
+  }
+
   /**
    * Handle a failed D1 learning write per SPEC appendix `12/23 補「D1 結果不明」`.
    * Awaits writing `table_dirty (error_class='d1_commit_unknown')` before the caller
@@ -2391,6 +2413,7 @@ export class LearningMirrorRecorder {
   }
 
   async finishInvocation(): Promise<void> {
+    ACTIVE_DUAL_WRITE_RECORDERS.delete(this)
     this.invocationFinished = true
     await this.flush({ useBudgetMarker: false })
     await this.settleCoalescedMarkers()
@@ -2400,7 +2423,40 @@ export class LearningMirrorRecorder {
 
 // ── D1Database / D1DatabaseSession / D1PreparedStatement Proxy (SPEC §3.3, §10-2) ──
 
-const INNER_STATEMENT = Symbol('learningMirrorInnerStatement')
+export const LEARNING_MIRROR_INNER_STATEMENT_SYMBOL = Symbol.for('stockvision.learning_mirror.inner_statement')
+const INNER_STATEMENT = LEARNING_MIRROR_INNER_STATEMENT_SYMBOL
+const ACTIVE_DUAL_WRITE_RECORDERS = new Set<LearningMirrorRecorder>()
+const REST_D1_PRIOR_UNKNOWN_STATE = new WeakMap<object, { epoch: number }>()
+
+/**
+ * CR r1 F4 (node-runner RestD1Database): observe `postJsonWithOutcome`'s exact
+ * `priorAttemptUnknown` flag on a `RestD1Database` instance when dual-write is ON,
+ * without modifying `cloudflareRestBindings.ts` (preserving `identity=reuse`).
+ */
+function attachRestD1PriorUnknownObserver(db: unknown): void {
+  if (!db || typeof db !== 'object') return
+  if (REST_D1_PRIOR_UNKNOWN_STATE.has(db)) return
+  const candidate = db as {
+    baseUrl?: unknown
+    postJsonWithOutcome?: (url: string, body: Record<string, unknown>) => Promise<{ data?: unknown; priorAttemptUnknown?: boolean }>
+  }
+  if (typeof candidate.baseUrl !== 'string' || typeof candidate.postJsonWithOutcome !== 'function') return
+  const state = { epoch: 0 }
+  REST_D1_PRIOR_UNKNOWN_STATE.set(db, state)
+  const original = candidate.postJsonWithOutcome.bind(db)
+  candidate.postJsonWithOutcome = async (url: string, body: Record<string, unknown>) => {
+    const res = await original(url, body)
+    if (res && res.priorAttemptUnknown === true) {
+      state.epoch += 1
+    }
+    return res
+  }
+}
+
+function readRestD1PriorUnknownEpoch(db: unknown): number {
+  if (!db || typeof db !== 'object') return 0
+  return REST_D1_PRIOR_UNKNOWN_STATE.get(db)?.epoch ?? 0
+}
 
 const FORBIDDEN_ROW_IMAGE_PREFIXES = ['pg_', 'sqlite_', '_cf_'] as const
 
@@ -2444,11 +2500,31 @@ function validateRowImageSpec(spec: RowImageMirrorSpec): RowImageMirrorSpec {
   if ((spec.op === 'insert' || spec.op === 'update') && spec.columns.length === 0) {
     throw new Error(`row_image ${spec.op} spec requires non-empty columns`)
   }
+  let normalizedConflictKeys: string[] | undefined
+  if (spec.conflictKeys !== undefined) {
+    if (spec.op !== 'insert') {
+      throw new Error('row_image conflictKeys is only valid for op=insert')
+    }
+    if (!Array.isArray(spec.conflictKeys) || spec.conflictKeys.length === 0) {
+      throw new Error('row_image conflictKeys must be a non-empty array when provided')
+    }
+    const available = new Set([...spec.pk, ...spec.columns])
+    for (const col of spec.conflictKeys) {
+      if (!isSafeRowImageIdent(col, true)) {
+        throw new Error(`Unsafe row_image conflictKey identifier: ${String(col)}`)
+      }
+      if (!available.has(col)) {
+        throw new Error(`row_image conflictKey ${col} must be included in pk or columns`)
+      }
+    }
+    normalizedConflictKeys = [...spec.conflictKeys]
+  }
   return {
     op: spec.op,
     table: spec.table,
     pk: [...spec.pk],
     columns: [...spec.columns],
+    ...(normalizedConflictKeys ? { conflictKeys: normalizedConflictKeys } : {}),
   }
 }
 
@@ -2460,7 +2536,7 @@ export function buildRowImageReturningSql(sql: string, spec: RowImageMirrorSpec)
   const retCols =
     valid.op === 'delete'
       ? valid.pk
-      : Array.from(new Set([...valid.pk, ...valid.columns]))
+      : Array.from(new Set([...valid.pk, ...(valid.conflictKeys ?? []), ...valid.columns]))
   const quoted = retCols.map((c) => `"${c}"`).join(', ')
   return `${base} RETURNING ${quoted}`
 }
@@ -2523,8 +2599,15 @@ type MirrorWrappedStatement = D1PreparedStatement & {
 /**
  * Mark a prepared statement for same-time `RETURNING` row-image dual-write (SPEC 12/25).
  *
- * CRITICAL INVARIANT: when dual-write is OFF (`db` is not wrapped by `createLearningMirrorD1`),
- * this function returns `stmt` completely untouched — zero proxy, zero SQL modification.
+ * CRITICAL INVARIANT:
+ * - When dual-write is OFF (`db` is not wrapped by `createLearningMirrorD1`), this function
+ *   returns `stmt` completely untouched — zero proxy, zero SQL modification.
+ * - When dual-write is ON, mutates `inner.rowImageSpec` IN PLACE and returns the exact caller
+ *   `stmt` unchanged so outer wrappers (`createPacedLearningD1`, `postVerifyTaskCheckpoint` Proxy)
+ *   remain 100% intact (CR r1 F1).
+ * - If dual-write is active (`ACTIVE_DUAL_WRITE_RECORDERS.size > 0`) yet `INNER_STATEMENT` is
+ *   missing (e.g., an uninstrumented D1 wrapper stripped it), logs a safe warning and marks
+ *   `unmirrored_context` instead of silently dropping the marker.
  */
 export function markRowImageStatement<T extends D1PreparedStatement>(
   stmt: T,
@@ -2532,17 +2615,21 @@ export function markRowImageStatement<T extends D1PreparedStatement>(
 ): T {
   const inner = (stmt as unknown as MirrorWrappedStatement | null | undefined)?.[INNER_STATEMENT]
   if (!inner) {
+    if (ACTIVE_DUAL_WRITE_RECORDERS.size > 0) {
+      const safeTable = isSafeRowImageIdent(String(spec?.table ?? ''), false) ? String(spec.table) : 'unknown'
+      const safeOp = spec?.op === 'insert' || spec?.op === 'update' || spec?.op === 'delete' ? spec.op : 'unknown'
+      for (const active of ACTIVE_DUAL_WRITE_RECORDERS) {
+        try {
+          active.recordRowImageMarkerUnattached(safeTable, safeOp)
+        } catch {
+          // Never affect D1 behavior.
+        }
+      }
+    }
     return stmt
   }
-  const validated = validateRowImageSpec(spec)
-  return wrapPreparedStatement(
-    inner.statement,
-    inner.rawDb,
-    inner.sql,
-    [...inner.params],
-    inner.recorder,
-    validated,
-  ) as unknown as T
+  inner.rowImageSpec = validateRowImageSpec(spec)
+  return stmt
 }
 
 function extractD1Meta(result: unknown): LearningMirrorD1Meta {
@@ -2626,12 +2713,13 @@ function wrapPreparedStatement(
       if (prop === 'bind') {
         return (...values: unknown[]) => {
           const bound = target.bind(...values)
-          return wrapPreparedStatement(bound, rawDb, sql, [...values], recorder, rowImageSpec)
+          return wrapPreparedStatement(bound, rawDb, sql, [...values], recorder, state.rowImageSpec)
         }
       }
       if (prop === 'run') {
         return async <T = Record<string, unknown>>() => {
           const { execStmt, usedRowImageReturning, originalHadReturning } = buildExecutableStatement(state)
+          const priorEpochBefore = usedRowImageReturning ? readRestD1PriorUnknownEpoch(state.rawDb) : 0
           let result: D1Result<T>
           try {
             result = await execStmt.run<T>()
@@ -2643,6 +2731,8 @@ function wrapPreparedStatement(
           }
           if (sqlKind !== 'read') {
             const failure = isD1ResultFailure(result)
+            const restRetriedAfterUnknown =
+              usedRowImageReturning && readRestD1PriorUnknownEpoch(state.rawDb) > priorEpochBefore
             if (failure.failed) {
               await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else if (usedRowImageReturning && state.rowImageSpec) {
@@ -2651,6 +2741,14 @@ function wrapPreparedStatement(
                 recorder.recordSingleRowImage(state.rowImageSpec, rows)
               } catch {
                 // Mirror failure must never affect D1 return value.
+              }
+              if (failure.priorAttemptUnknown || restRetriedAfterUnknown) {
+                // CR r1 F4: an earlier retry attempt had unknown commit outcome (e.g. DELETE
+                // committed then disconnected, retry succeeded returning 0 rows) -> mark table_dirty.
+                await recorder.recordD1WriteError(
+                  [sql],
+                  Object.assign(new Error('d1_row_image_prior_attempt_unknown'), { d1PriorAttemptUnknown: true }),
+                )
               }
               return sanitizeReturningCallerResult(result, rows.length, originalHadReturning)
             } else {
@@ -2667,6 +2765,7 @@ function wrapPreparedStatement(
       if (prop === 'all') {
         return async <T = Record<string, unknown>>() => {
           const { execStmt, usedRowImageReturning, originalHadReturning } = buildExecutableStatement(state)
+          const priorEpochBefore = usedRowImageReturning ? readRestD1PriorUnknownEpoch(state.rawDb) : 0
           let result: D1Result<T>
           try {
             result = await execStmt.all<T>()
@@ -2678,6 +2777,8 @@ function wrapPreparedStatement(
           }
           if (sqlKind !== 'read') {
             const failure = isD1ResultFailure(result)
+            const restRetriedAfterUnknown =
+              usedRowImageReturning && readRestD1PriorUnknownEpoch(state.rawDb) > priorEpochBefore
             if (failure.failed) {
               await recorder.recordD1WriteError([sql], buildD1ResultFailureError(failure))
             } else if (usedRowImageReturning && state.rowImageSpec) {
@@ -2686,6 +2787,12 @@ function wrapPreparedStatement(
                 recorder.recordSingleRowImage(state.rowImageSpec, rows)
               } catch {
                 // Mirror failure must never affect D1 return value.
+              }
+              if (failure.priorAttemptUnknown || restRetriedAfterUnknown) {
+                await recorder.recordD1WriteError(
+                  [sql],
+                  Object.assign(new Error('d1_row_image_prior_attempt_unknown'), { d1PriorAttemptUnknown: true }),
+                )
               }
               return sanitizeReturningCallerResult(result, rows.length, originalHadReturning)
             } else {
@@ -2794,6 +2901,8 @@ async function wrapBatchCall(
     }
   }
 
+  const batchHasRowImage = execMeta.some((m) => m.usedRowImageReturning)
+  const priorEpochBefore = batchHasRowImage ? readRestD1PriorUnknownEpoch(target) : 0
   let results: D1Result<any>[]
   try {
     results = await target.batch(unwrapped)
@@ -2848,6 +2957,10 @@ async function wrapBatchCall(
           d1Meta: { changes: rows.length, last_row_id: null },
           rowImage: { spec: st.rowImageSpec, rows },
         })
+        if (failure.priorAttemptUnknown || (batchHasRowImage && readRestD1PriorUnknownEpoch(target) > priorEpochBefore)) {
+          // CR r1 F4: retry succeeded after an unknown-outcome attempt -> also mark table_dirty.
+          unknownFailedWriteSqls.push(st.sql)
+        }
         continue
       }
       batchItems.push({
@@ -2864,7 +2977,10 @@ async function wrapBatchCall(
   }
 
   if (unknownFailedWriteSqls.length > 0) {
-    await recorder.recordD1WriteError(unknownFailedWriteSqls, 'd1_batch_item_unknown_failure')
+    await recorder.recordD1WriteError(
+      unknownFailedWriteSqls,
+      Object.assign(new Error('d1_batch_item_unknown_failure'), { d1PriorAttemptUnknown: true }),
+    )
   }
 
   return callerResults
@@ -2960,6 +3076,9 @@ export function createLearningMirrorD1(
           logger: ctx?.logger,
           metrics: ctx?.metrics,
         })
+
+  ACTIVE_DUAL_WRITE_RECORDERS.add(recorder)
+  attachRestD1PriorUnknownObserver(db)
 
   return new Proxy(db, {
     get(target, prop) {

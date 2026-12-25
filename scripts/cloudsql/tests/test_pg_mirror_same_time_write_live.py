@@ -135,6 +135,7 @@ class TestCard952SameTimeWriteLivePg16(unittest.TestCase):
             "table": spec.table,
             "pk": list(spec.pk),
             "columns": list(spec.columns),
+            **({"conflict_keys": list(spec.conflict_keys)} if spec.conflict_keys else {}),
             "rows": rows,
             "d1_meta": {"changes": len(rows), "last_row_id": None},
         }
@@ -430,6 +431,19 @@ class TestCard952SameTimeWriteLivePg16(unittest.TestCase):
             [],
             "seed-s6-ref",
         )
+        # Dynamic #10 (CR r1 F2): REAL strategyDecisionGridRepairUpsertSql with
+        # ON CONFLICT(date, symbol, strategy_id, strategy_version) DO UPDATE SET decision_id=excluded.decision_id
+        # Seed a legacy row with a DIFFERENT decision_id first so PK-based upsert would have crashed with pg_23505!
+        self._seed_both(
+            "INSERT INTO strategy_decision_log "
+            "(decision_id, date, symbol, name, strategy_id, strategy_version, strategy_status, alpha_bucket, "
+            " evaluable, evaluability_status, unavailable_reason, evaluation_contract_version, matched, match_score, "
+            " reason_code, context_json, evidence_json, created_at, context_id, evidence_artifact_id) "
+            "VALUES ('legacy-old-dec-id', '2026-12-20', '2330', '台積電', 's1', 'v1', 'active', 'momentum', "
+            " 0, 'UNKNOWN_LEGACY', 'legacy', 'v1', 0, 0.0, 'legacy', '{}', '{}', '2026-12-19 00:00:00', NULL, NULL)",
+            [],
+            "seed-d10-legacy-row",
+        )
         all_dec_cols = (
             "decision_id", "date", "symbol", "name", "strategy_id", "strategy_version",
             "strategy_status", "alpha_bucket", "matched", "match_score", "reason_code",
@@ -452,10 +466,59 @@ class TestCard952SameTimeWriteLivePg16(unittest.TestCase):
             'strategy_spec_matched', json_object('來源', '回補'), json_object('初始', 1), '2026-12-20 00:00:00', NULL, NULL
           FROM strategy_label_matrix_v4 m
           JOIN selection_reference_snapshots_v1 r ON r.signal_date=m.signal_date AND r.symbol=m.symbol AND r.producer_run_id=m.producer_run_id
-          WHERE m.signal_date=? AND m.producer_run_id=?"""
-        spec10 = RowImageSpec(op="insert", table="strategy_decision_log", pk=("decision_id",), columns=all_dec_cols)
+          WHERE m.signal_date=? AND m.producer_run_id=?
+          ON CONFLICT(date, symbol, strategy_id, strategy_version) DO UPDATE SET
+            decision_id=excluded.decision_id,
+            name=excluded.name,
+            strategy_status=excluded.strategy_status,
+            alpha_bucket=excluded.alpha_bucket,
+            evaluable=excluded.evaluable,
+            evaluability_status=excluded.evaluability_status,
+            unavailable_reason=excluded.unavailable_reason,
+            evaluation_contract_version=excluded.evaluation_contract_version,
+            matched=excluded.matched,
+            match_score=excluded.match_score,
+            reason_code=excluded.reason_code,
+            context_json=excluded.context_json,
+            evidence_json=excluded.evidence_json,
+            created_at=excluded.created_at,
+            context_id=NULL,
+            evidence_artifact_id=NULL"""
+        spec10 = RowImageSpec(
+            op="insert",
+            table="strategy_decision_log",
+            pk=("decision_id",),
+            conflict_keys=("date", "symbol", "strategy_id", "strategy_version"),
+            columns=all_dec_cols,
+        )
         self._exec_returning_and_apply("d10-ins-1", sql10, ["2026-12-20", "run-m1"], spec10)
-        self._assert_table_exact_parity("strategy_decision_log", "decision_id")
+        d10_rows = self._assert_table_exact_parity("strategy_decision_log", "decision_id")
+        self.assertEqual(len(d10_rows), 1)
+        self.assertEqual(d10_rows[0]["decision_id"], "grid:run-m1:2330")
+        self.assertEqual(d10_rows[0]["matched"], 1)
+
+        # Negative F2 check: non-unique conflict_keys must be rejected fail-closed as schema mismatch!
+        bad_ck_res = pg_apply.apply_flush(
+            {
+                "flush_id": "d10-bad-conflict-key",
+                "source": "test:card952",
+                "entries": [
+                    {
+                        "seq": 1,
+                        "type": "row_image",
+                        "op": "insert",
+                        "table": "strategy_decision_log",
+                        "pk": ["decision_id"],
+                        "conflict_keys": ["symbol"],
+                        "columns": list(all_dec_cols),
+                        "rows": [],
+                    }
+                ],
+            },
+            conn_factory=self._new_pg_conn,
+            write_outbox_on_failure=False,
+        )
+        self.assertEqual(bad_ck_res.unsupported_count, 1)
 
         # Static #6: UPDATE with json_patch
         dec_upd_cols = (
@@ -652,6 +715,160 @@ class TestCard952SameTimeWriteLivePg16(unittest.TestCase):
             f"Parity MUST detect stale out-of-order overwrite on strategy_policy_state! got={layer_res}",
         )
         self.assertFalse(layer_res.metrics.get("checksum_match", True))
+
+    def test_09_f3_21000_row_matrix_batch_unnest_under_5s_with_simulated_rtt(self) -> None:
+        """CR r1 F3 + SPEC #7: 21,000-row strategy_label_matrix_v4 UPDATE via <=2 MiB row_image flushes
+        MUST finish well under 5.0s per flush even with 0.86ms simulated Cloud Run <-> Cloud SQL RTT!"""
+        import time
+        import tracemalloc
+
+        total_rows = 21_000
+        # Seed 21,000 rows into PG strategy_label_matrix_v4 in bulk using UNNEST
+        syms = [f"{1000 + (i % 1000):04d}" for i in range(total_rows)]
+        strats = [f"s{i // 1000:02d}" for i in range(total_rows)]
+        with self._new_pg_conn() as pconn, pconn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO "learning"."strategy_label_matrix_v4" (
+                  signal_date, symbol, producer_run_id, strategy_id, strategy_version,
+                  strategy_status, alpha_bucket, family_id, production_owner, strategy_hit,
+                  evaluable, weak_label, affinity, match_strength, threshold_margin,
+                  affinity_evidence_count, position_weight, challenger_affinity,
+                  challenger_affinity_version, overlap, labeler_version,
+                  strategy_registry_checksum, reference_contract_version, created_at
+                )
+                SELECT
+                  '2026-12-24', sym, 'run-bench-21k', strat, 'v1',
+                  'active', 'momentum', 'fam-1', 0, 1,
+                  1, 0.5, 0.5, 0.85, 0.1,
+                  1, 0.1, 0.0,
+                  'old-bench', 0.0, 'v4',
+                  'chk-bench', 'rc-v4', '2026-12-24 00:00:00'
+                FROM unnest(%s::text[], %s::text[]) AS v(sym, strat)
+                """,
+                (syms, strats),
+            )
+            pconn.commit()
+
+        spec = RowImageSpec(
+            op="update",
+            table="strategy_label_matrix_v4",
+            pk=("signal_date", "symbol", "producer_run_id", "strategy_id", "strategy_version"),
+            columns=("production_owner", "challenger_affinity", "challenger_affinity_version"),
+        )
+        update_rows = [
+            {
+                "signal_date": "2026-12-24",
+                "symbol": syms[i],
+                "producer_run_id": "run-bench-21k",
+                "strategy_id": strats[i],
+                "strategy_version": "v1",
+                "production_owner": 1,
+                "challenger_affinity": 85.0,
+                "challenger_affinity_version": "chal-bench-v2",
+            }
+            for i in range(total_rows)
+        ]
+
+        tracemalloc.start()
+        entries, oversized = pg_hook._split_row_image_entries(
+            spec=spec,
+            rows=update_rows,
+            seq_start=1,
+            group="g-bench",
+            max_batch_bytes=pg_apply.ROW_IMAGE_MAX_BATCH_BYTES,
+        )
+        self.assertEqual(oversized, [])
+        self.assertGreaterEqual(len(entries), 2)
+        total_json_bytes = sum(len(json.dumps(e, separators=(",", ":")).encode("utf-8")) for e in entries)
+
+        # 1) Measure direct local PG16 latency per <=2 MiB flush
+        direct_times_ms: list[float] = []
+        for idx, entry in enumerate(entries):
+            t0 = time.perf_counter()
+            res = pg_apply.apply_flush(
+                {"flush_id": f"bench-21k-direct-{idx}", "source": "bench:f3", "entries": [entry]},
+                conn_factory=self._new_pg_conn,
+                write_outbox_on_failure=False,
+            )
+            direct_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(res.status, "applied")
+            self.assertEqual(res.pg_changes, len(entry["rows"]))
+
+        # 2) Measure with 0.86ms simulated Cloud Run <-> Cloud SQL RTT per cur.execute()!
+        exec_count = 0
+
+        class _DelayedCursor:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def execute(self, *args: Any, **kwargs: Any) -> Any:
+                nonlocal exec_count
+                exec_count += 1
+                time.sleep(0.00086)  # 0.86ms simulated Cloud SQL RTT
+                return self._inner.execute(*args, **kwargs)
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __enter__(self) -> "_DelayedCursor":
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._inner.__exit__(*args)
+
+        class _DelayedConn:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def cursor(self, *args: Any, **kwargs: Any) -> _DelayedCursor:
+                return _DelayedCursor(self._inner.cursor(*args, **kwargs))
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __enter__(self) -> "_DelayedConn":
+                return self
+
+            def __exit__(self, *args: Any) -> Any:
+                return self._inner.__exit__(*args)
+
+        rtt_times_ms: list[float] = []
+        for idx, entry in enumerate(entries):
+            # Bump version so every row genuinely updates again
+            entry2 = {**entry, "rows": [{**r, "challenger_affinity_version": "chal-bench-v3"} for r in entry["rows"]]}
+            t0 = time.perf_counter()
+            res = pg_apply.apply_flush(
+                {"flush_id": f"bench-21k-rtt-{idx}", "source": "bench:f3", "entries": [entry2]},
+                conn_factory=lambda: _DelayedConn(self._new_pg_conn()),
+                write_outbox_on_failure=False,
+            )
+            rtt_times_ms.append((time.perf_counter() - t0) * 1000.0)
+            self.assertEqual(res.status, "applied")
+            self.assertEqual(res.pg_changes, len(entry["rows"]))
+
+        _, peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        with self._new_pg_conn() as pconn, pconn.cursor() as cur:
+            cur.execute(
+                'SELECT COUNT(*) FROM "learning"."strategy_label_matrix_v4" '
+                "WHERE producer_run_id = 'run-bench-21k' AND challenger_affinity_version = 'chal-bench-v3'"
+            )
+            updated_cnt = cur.fetchone()[0]
+        self.assertEqual(updated_cnt, total_rows)
+        # Every <=2 MiB flush MUST complete well below 5,000 ms even with 0.86ms RTT!
+        for idx, ms in enumerate(rtt_times_ms):
+            self.assertLess(ms, 2500.0, f"Flush #{idx} took {ms:.1f}ms with 0.86ms RTT (limit < 2500ms, HTTP timeout 5000ms)")
+        # Total SQL round-trips for 21,000 rows MUST be <= 60 (was 21,000+ before F3!)
+        self.assertLessEqual(exec_count, 60, f"Too many SQL round-trips for 21k rows: {exec_count}")
+        print(
+            f"\n[F3 BENCHMARK 21,000 rows] chunks={[len(e['rows']) for e in entries]} "
+            f"json_mb={total_json_bytes / (1024*1024):.2f} "
+            f"direct_ms={[round(x, 1) for x in direct_times_ms]} "
+            f"rtt_0.86ms_ms={[round(x, 1) for x in rtt_times_ms]} "
+            f"sql_roundtrips={exec_count} peak_mem_mb={peak_bytes / (1024*1024):.2f}"
+        )
 
 
 if __name__ == "__main__":

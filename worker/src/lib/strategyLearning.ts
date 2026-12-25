@@ -3175,6 +3175,7 @@ export async function repairHistoricalStrategyDecisionGrid(
           op: 'insert',
           table: 'strategy_decision_log',
           pk: ['decision_id'],
+          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
           columns: [
             'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
             'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',
@@ -3191,6 +3192,7 @@ export async function repairHistoricalStrategyDecisionGrid(
           op: 'insert',
           table: 'strategy_decision_log',
           pk: ['decision_id'],
+          conflictKeys: ['date', 'symbol', 'strategy_id', 'strategy_version'],
           columns: [
             'decision_id', 'date', 'symbol', 'name', 'strategy_id', 'strategy_version',
             'strategy_status', 'alpha_bucket', 'matched', 'match_score', 'reason_code',

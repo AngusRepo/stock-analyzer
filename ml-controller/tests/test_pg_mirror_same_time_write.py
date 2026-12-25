@@ -90,34 +90,106 @@ def test_ci_ratchet_passes_with_zero_unclassified() -> None:
     assert summary["static_untranslatable_formal_row_image"] == 7
     assert summary["dynamic_formal_row_image"] == 6
     assert summary["total_formal_row_image"] == 13
+    assert summary["verified_call_sites"] == 16
     assert summary["unclassified_total"] == 0
 
 
-def test_ci_ratchet_turns_red_when_any_of_13_row_image_markers_is_removed(
-    monkeypatch: pytest.MonkeyPatch,
+def test_ci_ratchet_turns_red_when_any_of_16_call_site_markers_is_actually_removed(
+    tmp_path: Path,
 ) -> None:
-    """SPEC 12/25 驗收 #3: removing ANY statement's row_image marker MUST turn CI RED."""
+    """SPEC 12/25 驗收 #3 / CR r1 F5: ACTUALLY remove each of the 16 call-site markers
+    one by one in a real temporary repo copy (ZERO monkeypatching!) and verify the real
+    `check_learning_same_time_write.run_check(tmp_root)` turns RED for ALL 16 / 16 sites!"""
+    import os
+    import re
+    import shutil
+
     doc = json.loads(same_time_check.DEFAULT_DISPOSITIONS_PATH.read_text(encoding="utf-8"))
-    targets: list[tuple[str, str]] = []
+    site_files: list[str] = []
     for entry in doc["static_untranslatable_formal_row_image"]:
-        targets.append((entry["marker_files"][0], entry["table"]))
+        for s in entry["marker_sites"]:
+            if s["file"] not in site_files:
+                site_files.append(s["file"])
     for entry in doc["dynamic_sql_dispositions"]:
         if entry["conclusion"] == "row_image":
-            targets.append((entry["marker_files"][0], entry["tables"][0]))
-    assert len(targets) == 13
+            for s in entry["marker_sites"]:
+                if s["file"] not in site_files:
+                    site_files.append(s["file"])
 
-    real_checker = same_time_check._has_row_image_marker_for_table
-    for broken_file, broken_table in targets:
-        def _patched_checker(repo_root: Path, rel_file: str, table: str, **kw: Any) -> bool:
-            if rel_file == broken_file and table == broken_table:
-                return False
-            return real_checker(repo_root, rel_file, table, **kw)
+    # Build a lightweight temp repo root sharing read-only dirs via symlinks except the
+    # mutable parent directories of our 10 marker source files.
+    tmp_root = tmp_path / "repo"
+    tmp_root.mkdir()
+    mutable_top_dirs = {Path(rel).parts[0] for rel in site_files}
+    for child in REPO_ROOT.iterdir():
+        if child.name == ".git":
+            continue
+        dst = tmp_root / child.name
+        if child.name not in mutable_top_dirs:
+            os.symlink(child, dst)
+        else:
+            dst.mkdir()
+            for sub in child.iterdir():
+                sub_dst = dst / sub.name
+                sub_rel_prefix = f"{child.name}/{sub.name}/"
+                if any(rel.startswith(sub_rel_prefix) for rel in site_files):
+                    sub_dst.mkdir()
+                    for sub2 in sub.iterdir():
+                        sub2_dst = sub_dst / sub2.name
+                        sub2_rel_prefix = f"{child.name}/{sub.name}/{sub2.name}/"
+                        if any(rel.startswith(sub2_rel_prefix) for rel in site_files):
+                            sub2_dst.mkdir()
+                            for leaf in sub2.iterdir():
+                                leaf_rel = f"{child.name}/{sub.name}/{sub2.name}/{leaf.name}"
+                                if leaf_rel in site_files:
+                                    shutil.copy2(leaf, sub2_dst / leaf.name)
+                                else:
+                                    os.symlink(leaf, sub2_dst / leaf.name)
+                        else:
+                            leaf_rel = f"{child.name}/{sub.name}/{sub2.name}"
+                            if leaf_rel in site_files:
+                                shutil.copy2(sub2, sub2_dst)
+                            else:
+                                os.symlink(sub2, sub2_dst)
+                else:
+                    os.symlink(sub, sub_dst)
 
-        monkeypatch.setattr(same_time_check, "_has_row_image_marker_for_table", _patched_checker)
-        report = same_time_check.run_check(REPO_ROOT)
-        assert report["ok"] is False, (
-            f"CI ratchet MUST turn RED when marker is removed from {broken_file} ({broken_table})"
-        )
+    # Confirm baseline temp repo passes 100%
+    base_report = same_time_check.run_check(tmp_root)
+    assert base_report["ok"] is True, f"Baseline temp repo should pass: {base_report['errors']}"
+    assert base_report["summary"]["verified_call_sites"] == 16
+
+    # Enumerate ALL 16 real call-site marker occurrences across the 10 files
+    call_occurrences: list[tuple[str, int, int, str]] = []
+    for rel in site_files:
+        text = (tmp_root / rel).read_text(encoding="utf-8")
+        token = "mark_row_image_sql(" if rel.endswith(".py") else "markRowImageStatement("
+        for m in re.finditer(re.escape(token), text):
+            line_start = text.rfind("\n", 0, m.start()) + 1
+            line_text = text[line_start : text.find("\n", m.start())]
+            if line_text.lstrip().startswith(("import ", "export function", "def ", "//", "#")):
+                continue
+            line_no = text.count("\n", 0, m.start()) + 1
+            call_occurrences.append((rel, m.start(), m.end(), f"{rel}:{line_no}"))
+
+    assert len(call_occurrences) == 16, (
+        f"Expected exactly 16 concrete call-site markers across 10 files, found {len(call_occurrences)}: "
+        f"{[x[3] for x in call_occurrences]}"
+    )
+
+    # Actually strip EACH of the 16 call-site markers one by one and verify run_check turns RED!
+    for rel, start, end, label in call_occurrences:
+        fp = tmp_root / rel
+        original = fp.read_text(encoding="utf-8")
+        try:
+            mutated = original[:start] + "/*marker_removed*/(" + original[end:]
+            fp.write_text(mutated, encoding="utf-8")
+            rep = same_time_check.run_check(tmp_root)
+            assert rep["ok"] is False, (
+                f"CR r1 F5 FAIL: removing marker at {label} MUST turn CI ratchet RED!"
+            )
+        finally:
+            fp.write_text(original, encoding="utf-8")
 
 
 def test_python_hook_dual_write_off_sends_byte_identical_sql_to_d1() -> None:
@@ -380,3 +452,163 @@ def test_row_image_payload_validation_and_2mib_split_and_catchup_window() -> Non
     assert pg_catchup._payload_is_window_safe(
         missing_date_payload, tables=("strategy_decision_log",), catalog=catalog, now_utc=now_utc
     ) is False
+
+    # 4. CR r1 F2: conflict_keys allowed on insert, rejected on update/delete or unsafe ident
+    ok_ck, err_ck = pg_apply._validate_flush_payload(
+        {
+            "flush_id": "f-ck-ok",
+            "source": "w",
+            "entries": [
+                {
+                    "type": "row_image",
+                    "op": "insert",
+                    "table": "strategy_decision_log",
+                    "pk": ["decision_id"],
+                    "conflict_keys": ["date", "symbol", "strategy_id", "strategy_version"],
+                    "columns": ["decision_id", "date", "symbol", "strategy_id", "strategy_version"],
+                    "rows": [],
+                }
+            ],
+        }
+    )
+    assert ok_ck is True and err_ck is None
+    bad_ck, _ = pg_apply._validate_flush_payload(
+        {
+            "flush_id": "f-ck-bad",
+            "source": "w",
+            "entries": [
+                {
+                    "type": "row_image",
+                    "op": "update",
+                    "table": "strategy_decision_log",
+                    "pk": ["decision_id"],
+                    "conflict_keys": ["date"],
+                    "columns": ["evaluable"],
+                    "rows": [],
+                }
+            ],
+        }
+    )
+    assert bad_ck is False
+
+
+def test_python_d1_client_retry_after_unknown_attempt_marks_table_dirty_for_row_image(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR r1 F4: when d1_client._post or _post_raw commits DELETE on attempt 1, loses the response,
+    and succeeds with 0 RETURNING rows on retry attempt 2, hook.py MUST still emit table_dirty(d1_commit_unknown)."""
+    import httpx
+    from services import d1_client
+    from services.row_image_sql import mark_row_image_sql
+
+    conn = _make_sqlite_learning_db()
+    conn.execute(
+        "INSERT INTO parameter_candidate_evidence (id, candidate_id, evidence_type, decision, evidence_json) "
+        "VALUES (501, 'cand-f4', 'candidate_specific_validation', 'PASS', '{\"validation_run_id\":\"vr-f4\"}')"
+    )
+    conn.execute(
+        "INSERT INTO l4_oof_predictions "
+        "(cohort_id, fold_id, prediction_date, symbol, market_segment, expected_return, "
+        " prediction_json, trained_until, model_version, eligible_for_efficacy) "
+        "VALUES ('coh-f4', 'f1', '2026-12-20', '2330', 'TWSE', 0.05, '{}', '2026-12-01', 'v1', 1)"
+    )
+    conn.commit()
+
+    unknown_markers: list[tuple[list[str], int]] = []
+    flushes: list[dict[str, Any]] = []
+
+    monkeypatch.setattr(d1_client, "CF_ACCOUNT_ID", "acc-test")
+    monkeypatch.setattr(d1_client, "CF_API_TOKEN", "tok-test")
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "learning-db-f4")
+    monkeypatch.setattr(d1_client, "_sleep_before_retry", lambda attempt: None)
+    monkeypatch.setattr(
+        pg_apply,
+        "apply_flush",
+        lambda payload, **kw: (flushes.append(payload), pg_apply.ApplyResult(status="applied", flush_id=payload["flush_id"]))[1],
+    )
+    monkeypatch.setattr(
+        pg_hook,
+        "_record_d1_commit_unknown_marker",
+        lambda runtime, *, touched_tables, entry_count, exc: unknown_markers.append((list(touched_tables), int(entry_count))),
+    )
+
+    attempt_counter = {"raw": 0, "query": 0}
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload)
+            self.content = self.text.encode("utf-8")
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    def _fake_httpx_post(url: str, headers: dict[str, str], json: dict[str, Any], timeout: float = 60.0) -> _FakeResp:
+        if url.endswith("/raw"):
+            attempt_counter["raw"] += 1
+            stmt = json["batch"][0]
+            cur = conn.execute(stmt["sql"], stmt.get("params") or [])
+            rows = cur.fetchall()
+            cols = [d[0] for d in cur.description] if cur.description else []
+            conn.commit()
+            if attempt_counter["raw"] == 1:
+                # Attempt 1 committed DELETE, then response was lost!
+                raise httpx.ReadTimeout("simulated disconnect after commit")
+            return _FakeResp({
+                "success": True,
+                "result": [{"success": True, "results": {"columns": cols, "rows": [list(r) for r in rows]}, "meta": {"changes": len(rows)}}],
+            })
+        attempt_counter["query"] += 1
+        cur = conn.execute(json["sql"], json.get("params") or [])
+        rows = cur.fetchall()
+        cols = [d[0] for d in cur.description] if cur.description else []
+        conn.commit()
+        if attempt_counter["query"] == 1:
+            raise httpx.ReadTimeout("simulated disconnect after commit")
+        return _FakeResp({
+            "success": True,
+            "result": [{"success": True, "results": [dict(zip(cols, r)) for r in rows], "meta": {"changes": len(rows)}}],
+        })
+
+    monkeypatch.setattr(d1_client.httpx, "post", _fake_httpx_post)
+
+    res = pg_hook.install(
+        source="controller:f4-test",
+        d1_module=d1_client,
+        routing_provider=lambda: {"mode": "dual_write_read_d1"},
+        env={"CF_D1_LEARNING_DB_ID": "learning-db-f4"},
+    )
+    assert res.installed is True
+    try:
+        # 1) _post_raw path (config_pool.py DELETE)
+        del_raw = mark_row_image_sql(
+            "DELETE FROM parameter_candidate_evidence WHERE candidate_id = ? AND json_extract(evidence_json, '$.validation_run_id') = ?",
+            op="delete",
+            table="parameter_candidate_evidence",
+            pk=("id",),
+        )
+        out_raw = d1_client._post_raw({"batch": [{"sql": del_raw, "params": ["cand-f4", "vr-f4"]}]}, database_id="learning-db-f4")
+        assert attempt_counter["raw"] == 2
+        assert out_raw["result"][0]["meta"]["changes"] == 0
+        assert unknown_markers[-1] == (["parameter_candidate_evidence"], 1)
+
+        # 2) _post path (oof_hot_archive.py DELETE)
+        del_q = mark_row_image_sql(
+            "DELETE FROM l4_oof_predictions WHERE rowid IN (SELECT rowid FROM l4_oof_predictions WHERE cohort_id = ? LIMIT ?)",
+            op="delete",
+            table="l4_oof_predictions",
+            pk=("cohort_id", "fold_id", "prediction_date", "symbol", "market_segment"),
+        )
+        out_q = d1_client._post({"sql": del_q, "params": ["coh-f4", 10]}, database_id="learning-db-f4")
+        assert attempt_counter["query"] == 2
+        assert out_q["result"][0]["meta"]["changes"] == 0
+        assert unknown_markers[-1] == (["l4_oof_predictions"], 1)
+
+        # 3) Control: clean 1st-attempt 0-row DELETE (no retry!) must NOT emit d1_commit_unknown
+        before_cnt = len(unknown_markers)
+        d1_client._post({"sql": del_q, "params": ["coh-f4", 10]}, database_id="learning-db-f4")
+        assert len(unknown_markers) == before_cnt
+    finally:
+        pg_hook.uninstall(d1_client)
+        conn.close()

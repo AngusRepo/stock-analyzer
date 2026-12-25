@@ -37,6 +37,7 @@ class RowImageSpec:
     table: str
     pk: tuple[str, ...]
     columns: tuple[str, ...] = ()
+    conflict_keys: tuple[str, ...] | None = None
 
 
 class RowImageSql(str):
@@ -57,6 +58,7 @@ def mark_row_image_sql(
     table: str,
     pk: Sequence[str],
     columns: Sequence[str] = (),
+    conflict_keys: Sequence[str] | None = None,
 ) -> RowImageSql:
     """Annotate a SQL string with its `row_image` dual-write spec (no-op when dual-write is OFF)."""
     op_norm = str(op).strip().lower()
@@ -75,7 +77,23 @@ def mark_row_image_sql(
         raise ValueError("row_image delete spec must not specify non-PK columns")
     if op_norm in ("insert", "update") and not col_tuple:
         raise ValueError(f"row_image {op_norm} spec must specify columns")
+    ck_tuple: tuple[str, ...] | None = None
+    if conflict_keys is not None:
+        if op_norm != "insert":
+            raise ValueError("row_image conflict_keys is only valid for op='insert'")
+        ck_tuple = tuple(str(c).strip() for c in conflict_keys)
+        if not ck_tuple or not all(is_safe_row_image_ident(c, allow_system_prefix=True) for c in ck_tuple):
+            raise ValueError(f"Unsafe row_image conflict_keys: {conflict_keys!r}")
+        available = set(pk_tuple) | set(col_tuple)
+        if any(c not in available for c in ck_tuple):
+            raise ValueError("row_image conflict_keys must be included in pk or columns")
     return RowImageSql(
         sql,
-        RowImageSpec(op=op_norm, table=table_norm, pk=pk_tuple, columns=col_tuple),
+        RowImageSpec(
+            op=op_norm,
+            table=table_norm,
+            pk=pk_tuple,
+            columns=col_tuple,
+            conflict_keys=ck_tuple,
+        ),
     )

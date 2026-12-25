@@ -59,7 +59,7 @@ function writes(sql: string): boolean {
   return !/^\s*(?:--[^\n]*\n\s*)*(SELECT\b|EXPLAIN\b)/i.test(sql)
 }
 
-function scopedEnvironment(env: Bindings, assertActive: () => Promise<void>): Bindings {
+export function scopedEnvironment(env: Bindings, assertActive: () => Promise<void>): Bindings {
   const cache = new WeakMap<object, object>()
   const statements = new WeakMap<object, object>()
   const statementInputs = new WeakMap<object, {sql:string;binds:unknown[]}>()

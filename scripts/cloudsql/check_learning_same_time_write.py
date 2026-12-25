@@ -111,6 +111,75 @@ def _has_row_image_marker_for_table(
     return False
 
 
+def _verify_marker_sites(
+    repo_root: Path,
+    marker_sites: list[dict[str, Any]],
+    errors: list[str],
+    ctx: str,
+) -> int:
+    """CR r1 F5: Verify EVERY concrete call site (all 16 across static + dynamic) individually.
+
+    Removing ANY ONE call-site marker (including duplicate callers in the same file such as
+    `selectionReferenceEvidence.ts:1387` vs `:1857` or `strategyLearning.ts:3170` vs `:3187`)
+    MUST fail this check.
+    """
+    verified_occurrences = 0
+    if not marker_sites:
+        errors.append(f"{ctx}: missing marker_sites declaration")
+        return 0
+    for site in marker_sites:
+        site_id = str(site.get("site_id") or "unknown")
+        rel_file = str(site.get("file") or "")
+        expected = int(site.get("expected_occurrences", 1))
+        p = repo_root / rel_file
+        if not p.is_file():
+            errors.append(f"{ctx} ({site_id}): file missing {rel_file}")
+            continue
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        lines = text.splitlines()
+        marker_token = "mark_row_image_sql(" if rel_file.endswith(".py") else "markRowImageStatement("
+
+        if "anchor_pattern" in site:
+            pat = re.compile(site["anchor_pattern"], re.MULTILINE)
+            matches = list(pat.finditer(text))
+            if len(matches) != expected:
+                errors.append(
+                    f"{ctx} ({site_id}): expected {expected} anchor match(es) in {rel_file}, found {len(matches)}"
+                )
+                continue
+            win_after = int(site.get("marker_window_after_anchor", 25))
+            for idx, m in enumerate(matches):
+                start_line = text.count("\n", 0, m.start())
+                scope = "\n".join(lines[start_line : min(len(lines), start_line + win_after + 1)])
+                if marker_token not in scope:
+                    errors.append(
+                        f"{ctx} ({site_id} #{idx + 1} at {rel_file}:{start_line + 1}): missing {marker_token} after anchor"
+                    )
+                else:
+                    verified_occurrences += 1
+        else:
+            pat = re.compile(site["call_pattern"], re.MULTILINE)
+            matches = list(pat.finditer(text))
+            if len(matches) != expected:
+                errors.append(
+                    f"{ctx} ({site_id}): expected {expected} call-site match(es) in {rel_file}, found {len(matches)}"
+                )
+                continue
+            for idx, m in enumerate(matches):
+                start_line = text.count("\n", 0, m.start())
+                # Look strictly within the 3 lines immediately preceding (and including) the matched line
+                # so a marker on a DIFFERENT statement elsewhere in the same file can NEVER mask a removed marker!
+                lo = max(0, start_line - 3)
+                prefix_scope = "\n".join(lines[lo : start_line + 1])
+                if marker_token not in prefix_scope:
+                    errors.append(
+                        f"{ctx} ({site_id} #{idx + 1} at {rel_file}:{start_line + 1}): NOT wrapped by {marker_token}"
+                    )
+                else:
+                    verified_occurrences += 1
+    return verified_occurrences
+
+
 def _verify_schema_spec(
     schema: Any,
     table: str,
@@ -119,6 +188,7 @@ def _verify_schema_spec(
     columns: list[str],
     errors: list[str],
     ctx: str,
+    conflict_keys: list[str] | None = None,
 ) -> None:
     ts = schema.tables.get(table)
     if ts is None:
@@ -138,6 +208,19 @@ def _verify_schema_spec(
         missing = sorted(allowed - set(columns) - set(pk))
         if missing:
             errors.append(f"{ctx}: insert row_image for {table} missing table columns {missing}")
+    if conflict_keys is not None:
+        if op != "insert":
+            errors.append(f"{ctx}: conflict_keys only allowed on insert")
+        else:
+            valid_sets = {tuple(ts.pk_columns)} | {
+                tuple(uc.columns)
+                for uc in getattr(ts, "unique_constraints", ()) or ()
+                if not getattr(uc, "is_partial", False) and getattr(uc, "columns", None)
+            }
+            if tuple(conflict_keys) not in valid_sets:
+                errors.append(
+                    f"{ctx}: conflict_keys {conflict_keys!r} not a non-partial UNIQUE/PK constraint on {table}"
+                )
 
 
 def run_check(
@@ -151,6 +234,8 @@ def run_check(
 
     static_row_image = doc.get("static_untranslatable_formal_row_image") or []
     dyn_entries = doc.get("dynamic_sql_dispositions") or []
+    drifted_entries = doc.get("inventory_static_drifted_conclusions") or []
+    verified_call_sites = 0
 
     # 1. Verify every static untranslatable formal-flow statement in live repo!
     cov = bcorp.measure_static_coverage(repo_root, schema)
@@ -166,12 +251,19 @@ def run_check(
             list(entry["columns"]),
             errors,
             f"static_row_image:{entry['id']}",
+            conflict_keys=list(entry["conflict_keys"]) if entry.get("conflict_keys") is not None else None,
         )
         for mf in entry["marker_files"]:
             if not _has_row_image_marker_for_table(repo_root, mf, entry["table"]):
                 errors.append(
                     f"Missing row_image marker in {mf} for formal-flow table {entry['table']} ({entry['id']})"
                 )
+        verified_call_sites += _verify_marker_sites(
+            repo_root,
+            list(entry.get("marker_sites") or []),
+            errors,
+            f"static_row_image:{entry['id']}",
+        )
 
     formal_overrides = [
         o for o in cov["overrides"] if o.get("disposition") != "dynamic_fragment_excluded"
@@ -269,12 +361,19 @@ def run_check(
                     cols,
                     errors,
                     f"dynamic_row_image:{rel}:{entry.get('line')}:{tbl}",
+                    conflict_keys=list(entry["conflict_keys"]) if entry.get("conflict_keys") is not None else None,
                 )
                 for mf in marker_files:
                     if not _has_row_image_marker_for_table(repo_root, mf, tbl):
                         errors.append(
                             f"Missing row_image marker in {mf} for dynamic formal-flow table {tbl} ({rel}:{entry.get('line')})"
                         )
+            verified_call_sites += _verify_marker_sites(
+                repo_root,
+                list(entry.get("marker_sites") or []),
+                errors,
+                f"dynamic_row_image:{rel}:{entry.get('line')}",
+            )
         elif conclusion == "one_off_tool":
             if not rel.startswith("tools/") and rel not in ALLOWED_NON_TOOLS_ONE_OFF:
                 errors.append(
@@ -321,7 +420,14 @@ def run_check(
             unclassified_dynamic_writers.append(f"{f}:{ln} ({verb} {tables})")
 
     # Verify EVERY item in `cov["unextracted_dynamic_fragments"]` (119) + `dynamic_fragment_excluded` (3)
-    # = 122 (superset of PR #880's 121) is accounted for!
+    # = 122+ (superset of PR #880's 121) has its own explicit conclusion (CR r1 S2)!
+    drifted_by_key: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    for de in drifted_entries:
+        if de.get("conclusion") != "direct_translate":
+            errors.append(f"Invalid drifted static conclusion for {de.get('file')}:{de.get('inventory_line')}")
+            continue
+        drifted_by_key[(de["file"], int(de["inventory_line"]), de["verb"].upper(), de["table"].lower())] = de
+
     unaccounted_inventory_fragments: list[str] = []
     inventory_unextracted = list(cov["unextracted_dynamic_fragments"]) + [
         o for o in cov["overrides"] if o.get("disposition") == "dynamic_fragment_excluded"
@@ -330,14 +436,15 @@ def run_check(
     dynamic_manifest_matched_count = 0
     for frag in inventory_unextracted:
         f = frag["file"]
+        ln = int(frag["line"])
         verb = frag["verb"].upper()
         tbl = frag["table"].lower()
         if (f, verb, tbl) in dyn_by_ftv or (f, verb, tbl) in static_ri_index:
             dynamic_manifest_matched_count += 1
-        elif (f, tbl) in ext_ok_by_file_table:
+        elif (f, ln, verb, tbl) in drifted_by_key and (f, tbl) in ext_ok_by_file_table:
             drifted_static_ok_count += 1
         else:
-            unaccounted_inventory_fragments.append(f"{f}:{frag['line']} ({verb} {tbl})")
+            unaccounted_inventory_fragments.append(f"{f}:{ln} ({verb} {tbl})")
 
     if unclassified_static_dynamic:
         errors.append(
@@ -362,6 +469,7 @@ def run_check(
             "static_untranslatable_formal_row_image": len(formal_overrides),
             "dynamic_formal_row_image": conclusions_count["row_image"],
             "total_formal_row_image": len(formal_overrides) + conclusions_count["row_image"],
+            "verified_call_sites": verified_call_sites,
             "dynamic_direct_translate": conclusions_count["direct_translate"],
             "dynamic_one_off_tool": conclusions_count["one_off_tool"],
             "live_truly_dynamic_static_writers": truly_dynamic_count,
@@ -393,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"(static_row_image={s['static_untranslatable_formal_row_image']}, "
                 f"dynamic_row_image={s['dynamic_formal_row_image']}, "
                 f"total_row_image={s['total_formal_row_image']}, "
+            f"verified_call_sites={s['verified_call_sites']}, "
                 f"dynamic_direct_translate={s['dynamic_direct_translate']}, "
                 f"one_off_tool={s['dynamic_one_off_tool']}, "
                 f"inventory_unextracted={s['inventory_unextracted_total']} "

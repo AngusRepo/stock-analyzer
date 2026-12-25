@@ -356,7 +356,7 @@ _SLOTS = [*_EIGHT, "ALSTM", "ModernNCA", "MASTER", "LightGBM_MKT0", "ExtraTrees_
           "ExtraTrees_MKT16", "TabM_MKT9", "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O",
           "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
           "LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O",
-          "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]
+          "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O", "LightGBM_NOETF_CRASH"]
 BY_DESIGN_ROSTERS = {"seven_families": _SEVEN, "sequence_subset": ["LightGBM", "TimeXer", "PatchTST"],
                      "challenger": ["LightGBM", "ExtraTrees", "LightGBM_MKT0", "ExtraTrees_MKT16"]}
 _CHALLENGER_COMPLETE = "error:alpha_roster_challenger_requires_r33_roster"

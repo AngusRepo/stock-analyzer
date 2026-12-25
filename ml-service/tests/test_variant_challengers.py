@@ -41,6 +41,7 @@ def test_roster_allow_list_adds_exactly_the_two_aliases():
         "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
         "MASTER_MKT16O": ("MASTER", "mkt16o"),
         "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
+        "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash"),
     }
     assert ALIAS not in R33_MARKET_CHALLENGER_MODELS and "ExtraTrees_MKT18" in R33_MARKET_CHALLENGER_MODELS
     for name in ("LightGBM_MKT18", "TabM_MKT18", "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "ExtraTrees_NOETF"):

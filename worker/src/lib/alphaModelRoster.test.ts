@@ -62,7 +62,7 @@ test('N13: an R33 roster may hold servable market-conditioner challengers after 
     'TabM_MKT9', 'ExtraTrees_MKT18', 'ExtraTrees_MKT16O', 'ExtraTrees_MKT18O', 'LightGBM_NOETF',
     'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
     'LightGBM_NOTECH_MKT16O', 'LightGBM_CHIPFUND_MKT16O', 'LightGBM_H20_MKT16O',
-    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O',
+    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O', 'LightGBM_NOETF_CRASH',
   ])
   // Retired (no longer trained or served) and the former OOF-only mkt18 slots: never an R33 roster name.
   for (const retired of ['LightGBM_MKT9','LightGBM_MKT16','TabM_MKT0','TabM_MKT16','LightGBM_MKT18','TabM_MKT18']) {
@@ -108,13 +108,14 @@ test('ModernNCA, MASTER and mode (b) variant slots follow R33 slot order (Card #
     'LightGBM', 'ALSTM', 'ModernNCA', 'MASTER',
     'LightGBM_NOTECH', 'LightGBM_CHIPFUND', 'LightGBM_H20', 'MASTER_RESID3',
     'LightGBM_NOTECH_MKT16O', 'LightGBM_CHIPFUND_MKT16O', 'LightGBM_H20_MKT16O',
-    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O',
+    'ModernNCA_MKT16O', 'MASTER_MKT16O', 'MASTER_RESID3_MKT16O', 'LightGBM_NOETF_CRASH',
   ]
   assert.equal(isR33AlphaModelOrder(roster), true)
   assert.deepEqual(await publishedAlphaModelOrder(db(roster)), roster)
   for (const bad of [
     ['MASTER', 'ModernNCA'], ['ModernNCA', 'ALSTM'], ['MASTER_RESID3', 'LightGBM_H20'], ['LightGBM_NOTECH', 'MASTER'],
     ['MASTER_RESID3_MKT16O', 'MASTER_MKT16O'], ['ModernNCA_MKT16O', 'LightGBM_H20_MKT16O'],
+    ['LightGBM_NOETF_CRASH', 'MASTER_RESID3_MKT16O'],
   ]) {
     assert.equal(isR33AlphaModelOrder(bad), false)
     assert.throws(() => validateAlphaModelOrder(bad))

@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 import numpy as np
 
@@ -125,19 +125,26 @@ def build_panel(fields: dict[str, np.ndarray]) -> np.ndarray:
     return panel
 
 
-def read_capture_wide(read_bytes: Callable[[str], bytes], capture: dict) -> tuple[np.ndarray, list[str], dict, dict]:
+def read_capture_wide(
+    read_bytes: Callable[[str], bytes],
+    capture: dict,
+    fields: Sequence[str] = CAPTURE_FIELDS,
+) -> tuple[np.ndarray, list[str], dict, dict]:
     """The prep's sealed price capture (prep manifest price_capture), checksum-verified per field.
 
     Returns (dates [n_day] str, symbols, fields {name: [n_day, n_sym] float64}, receipt)."""
     import polars as pl
 
+    selected_fields = tuple(fields)
+    if not selected_fields:
+        raise ValueError("alstm_price_capture_fields_empty")
     root = str(capture.get("capture_manifest_path") or "").rsplit("/", 1)[0]
     checksums = capture.get("checksums") or {}
-    if not root or any(len(str(checksums.get(name) or "")) != 64 for name in CAPTURE_FIELDS):
+    if not root or any(len(str(checksums.get(name) or "")) != 64 for name in selected_fields):
         raise ValueError("alstm_price_capture_binding_missing")
     dates = symbols = None
-    fields: dict[str, np.ndarray] = {}
-    for name in CAPTURE_FIELDS:
+    out_fields: dict[str, np.ndarray] = {}
+    for name in selected_fields:
         raw = read_bytes(f"{root}/{name}.parquet")
         if hashlib.sha256(raw).hexdigest() != checksums[name]:
             raise ValueError(f"alstm_price_capture_checksum_mismatch:{name}")
@@ -150,18 +157,18 @@ def read_capture_wide(read_bytes: Callable[[str], bytes], capture: dict) -> tupl
             dates, symbols = day, syms
         elif not (len(day) == len(dates) and (day == dates).all() and syms == symbols):
             raise ValueError(f"alstm_price_capture_axis_mismatch:{name}")
-        fields[name] = frame.select(syms).to_numpy().astype(np.float64)
+        out_fields[name] = frame.select(syms).to_numpy().astype(np.float64)
     if len(dates) < 2 or not (np.diff(dates.astype("datetime64[D]")).astype(int) > 0).all():
         raise ValueError("alstm_price_capture_dates_not_increasing")
     receipt = {
         "capture_id": capture.get("capture_id"),
         "capture_manifest_path": capture.get("capture_manifest_path"),
-        "checksums": {name: checksums[name] for name in CAPTURE_FIELDS},
+        "checksums": {name: checksums[name] for name in selected_fields},
         "sessions": int(len(dates)),
         "symbols": int(len(symbols)),
         "date_range": [str(dates[0]), str(dates[-1])],
     }
-    return dates, symbols, fields, receipt
+    return dates, symbols, out_fields, receipt
 
 
 def map_rows(panel_dates, panel_symbols, row_dates, row_symbols) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

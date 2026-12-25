@@ -223,6 +223,7 @@ def verify_oof_outbox(
         load_oof_prediction_rows,
         load_verified_oof_manifest,
     )
+    from services.active8_release_model_profiles import VARIANT_DATA_TRANSFORMS
     from services.alpha_model_roster import (
         R33_CHALLENGER_SLOTS,
         R33_RETIRED_CHALLENGER_SLOTS,
@@ -925,7 +926,12 @@ def verify_oof_outbox(
                     f"Duplicate (prediction_date, symbol) rows for challenger {ch_name} in {fold_id}",
                 )
             variant_info = R33_VARIANT_CHALLENGER_BASE.get(ch_name)
-            expected_ch_keys = non_etf_keys if (variant_info and variant_info[1] == "noetf") else reference_keys
+            variant_steps = (
+                tuple(s.strip() for s in str(VARIANT_DATA_TRANSFORMS.get(variant_info[1], "")).split("+") if s.strip())
+                if variant_info
+                else ()
+            )
+            expected_ch_keys = non_etf_keys if "exclude_etf" in variant_steps else reference_keys
             if keys != expected_ch_keys:
                 raise VerificationError(
                     "oof_insufficient_row_coverage",

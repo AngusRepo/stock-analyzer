@@ -63,7 +63,7 @@ def test_the_market_aliases_are_the_fold_slots_and_their_base_families():
     assert set(R33_CHALLENGER_MODELS) - set(R33_MARKET_CHALLENGER_MODELS) == {
         "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
         "LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O",
-        "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O",
+        "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O", "LightGBM_NOETF_CRASH",
     }
     for name in ("LightGBM", "TabM", "GNN", "LightGBM_MKT1", "lightgbm_mkt0", "LightGBM_MKT18", "TabM_MKT18",
                  "LightGBM_MKT9", "LightGBM_MKT16", "TabM_MKT0", "TabM_MKT16", "LightGBM_NOETF"):

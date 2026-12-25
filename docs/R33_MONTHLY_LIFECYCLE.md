@@ -10,12 +10,12 @@
 - **New-Family No-Go Switch（`R33_FAMILY_DISABLED`，board `#723` / Wei 12/20 AQ）**：
   - 僅接受 `ModernNCA`、`MASTER` 或兩者逗號分隔（空值為全開；無效 token 或空逗號項目會 HTTP 422 fail-closed）。
   - **只關本體語意（Wei 12/20 AQ；配對 6–8 一起停，不單獨訓 O）**：`R33_FAMILY_DISABLED` **只停用基礎家族本體**，不會自動排除變體（`ModernNCA_MKT16O`、`MASTER_RESID3`、`MASTER_MKT16O`、`MASTER_RESID3_MKT16O`）。若 12/28 拍板任一家族或兩者皆 no-go，**必須同時設定** `R33_OOF_CHALLENGER_MODELS` 扣掉對應變體（依 `R33_CHALLENGER_SLOTS` 推算，禁止單獨訓練對應 O 臂）：
-    - **`R33_FAMILY_DISABLED=ModernNCA`**（扣掉 `modernnca_mkt16o`，保留 18 個）：
-      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,master_resid3,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,master_mkt16o,master_resid3_mkt16o`
-    - **`R33_FAMILY_DISABLED=MASTER`**（扣掉 `master_resid3`、`master_mkt16o`、`master_resid3_mkt16o`，保留 16 個）：
-      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,modernnca_mkt16o`
-    - **`R33_FAMILY_DISABLED=ModernNCA,MASTER`**（兩者皆 no-go，扣掉以上 4 個，保留 15 個）：
-      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o`
+    - **`R33_FAMILY_DISABLED=ModernNCA`**（扣掉 `modernnca_mkt16o`，保留 19 個）：
+      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,master_resid3,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,master_mkt16o,master_resid3_mkt16o,lgbm_noetf_crash`
+    - **`R33_FAMILY_DISABLED=MASTER`**（扣掉 `master_resid3`、`master_mkt16o`、`master_resid3_mkt16o`，保留 17 個）：
+      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,modernnca_mkt16o,lgbm_noetf_crash`
+    - **`R33_FAMILY_DISABLED=ModernNCA,MASTER`**（兩者皆 no-go，扣掉以上 4 個，保留 16 個）：
+      `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,lgbm_noetf_crash`
   - **禁止在 cohort 執行中途切換 env**：`cohort_id` 每次非 continuation 呼叫都依當下 `R33_FAMILY_DISABLED` 重算 tag；中途修改會產生新的 `cohort_id` 並重新派訓。依 SPEC §8，僅允許於 1 月月訓 trigger 之前修改（進行中的 `continuation_only` 輪詢固定沿用 parent cohort，不受 env 影響）。
   - **`MASTER` `mkt16` 覆蓋率早報與 11/29 規則（Wei 12/20 AQ2）**：N13 precheck 會直接驗證 `MASTER` 與 `MASTER_RESID3` 的完整 prep 區間 `[signal_date_min, signal_date_max]`（不拿 `ExtraTrees_MKT16` 的 `[start, through]` 代理）。
     - **執行者與時點**：由 **M1-c** 在 **(1) 1 月 pre-monthly capture chain S4 封存 prep 之後、S6 月訓 trigger 之前**，以及 **(2) 12/30 C11 go／no-go** 執行；`--prep-prefix` 與 `--manifest-checksum` 帶入 S5 readiness（`check_prep_reuse`）實際綁定給本次月訓 trigger 使用的那份 sealed prep。

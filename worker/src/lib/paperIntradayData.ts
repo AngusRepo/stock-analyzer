@@ -123,6 +123,57 @@ export function orderbookDiagnosticFields(diagnostic: string): Record<string, st
   return fields
 }
 
+/** Proxy orderbook statuses representing a call-auction / stabilization trial match (no real executable book). */
+const CALL_AUCTION_ORDERBOOK_STATUSES = ['simtrade_active', 'simtrade_only'] as const
+const CALL_AUCTION_ORDERBOOK_STATUS_SET = new Set<string>(CALL_AUCTION_ORDERBOOK_STATUSES)
+
+/** Single source of truth for whether a proxy orderbook status is a call-auction / simtrade state. */
+export function isCallAuctionOrderbookStatus(status: string): boolean {
+  return CALL_AUCTION_ORDERBOOK_STATUS_SET.has(String(status ?? '').trim().toLowerCase())
+}
+
+/**
+ * True when a compact orderbook diagnostic (`symbol:status;...`) or serialized event `detail_json`
+ * carries a call-auction / simtrade status. Delegates strictly to `CALL_AUCTION_ORDERBOOK_STATUSES`
+ * and `isCallAuctionOrderbookStatus`.
+ */
+export function isCallAuctionDiagnosticText(value: unknown): boolean {
+  if (typeof value !== 'string' || !value) return false
+  if (isCallAuctionOrderbookStatus(value)) return true
+  if (isCallAuctionOrderbookStatus(orderbookDiagnosticFields(value).status)) return true
+  const trimmed = value.trimStart()
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown> | null
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (parsed.simtrade_active === true) return true
+        for (const field of [parsed.simtrade_status, parsed.status]) {
+          if (typeof field === 'string' && isCallAuctionOrderbookStatus(field)) return true
+        }
+        if (
+          typeof parsed.orderbook_diagnostic === 'string'
+          && isCallAuctionOrderbookStatus(orderbookDiagnosticFields(parsed.orderbook_diagnostic).status)
+        ) {
+          return true
+        }
+        for (const entry of Object.values(parsed)) {
+          if (typeof entry !== 'string') continue
+          if (isCallAuctionOrderbookStatus(entry) || isCallAuctionOrderbookStatus(orderbookDiagnosticFields(entry).status)) {
+            return true
+          }
+          const lowerEntry = entry.toLowerCase()
+          if (CALL_AUCTION_ORDERBOOK_STATUSES.some((s) => lowerEntry.includes(s))) return true
+        }
+        return false
+      }
+    } catch {
+      // fall through to substring check on non-JSON text
+    }
+  }
+  const lower = value.toLowerCase()
+  return CALL_AUCTION_ORDERBOOK_STATUSES.some((s) => lower.includes(s))
+}
+
 /** The proxy's tick-cache error (stale_tick / no_tick and its ages) for each symbol the monitoring read left unquoted. */
 function reportMonitoringMisses(symbols: string[], map: Map<string, IntradayOHLC>, json: any, env?: IntradayEnv): void {
   if (!env?.onMonitoringQuoteDiagnostic) return
@@ -248,8 +299,7 @@ function normalizeShioajiOrderbook(payload: any, transport?: Pick<ExecutionBookT
   const status = String(payload?.status ?? 'ok').trim().toLowerCase()
   if (
     status.startsWith('stale') ||
-    status === 'simtrade_active' ||
-    status === 'simtrade_only' ||
+    isCallAuctionOrderbookStatus(status) ||
     status === 'no_depth' ||
     status === 'empty_depth' ||
     status === 'waiting_callback' ||

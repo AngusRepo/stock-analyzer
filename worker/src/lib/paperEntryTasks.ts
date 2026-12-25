@@ -16,7 +16,7 @@ import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFe
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
 import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
-import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
+import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
 import { batchGetAtrByDomain, batchGetClosingPricesByDomain } from './paperMarketDomainData'
@@ -372,13 +372,13 @@ function pendingRunIdFromMeta(meta: Record<string, unknown> | undefined): number
 
 const RETRYABLE_SIGNAL_RECHECK_STATUSES = new Set(['waiting_callback', 'stale_depth'])
 
-/** board#249 Part C(a): true when proxy diagnostic reports a call-auction / stabilization trial match. */
-export function isSimtradeActiveDiagnostic(diagnostic: string | undefined): boolean {
+/** board#249 Part C(a) / board#822: true when proxy diagnostic reports a call-auction / stabilization trial match. */
+export function isCallAuctionDiagnostic(diagnostic: string | undefined): boolean {
   if (!diagnostic) return false
-  return orderbookDiagnosticFields(diagnostic).status === 'simtrade_active'
+  return isCallAuctionOrderbookStatus(orderbookDiagnosticFields(diagnostic).status)
 }
 
-/** board#249 Part C(b): true only for transient waiting_callback / stale_depth orderbook misses (never simtrade_active). */
+/** board#249 Part C(b): true only for transient waiting_callback / stale_depth orderbook misses (never call-auction statuses). */
 export function isRetryableOrderbookDiagnostic(diagnostic: string | undefined): boolean {
   if (!diagnostic) return false
   return RETRYABLE_SIGNAL_RECHECK_STATUSES.has(orderbookDiagnosticFields(diagnostic).status)
@@ -430,7 +430,7 @@ export interface SignalBoundaryRecheckResult {
 
 /**
  * board#249 Part C(b): bounded retry loop at the signal boundary minute for symbols whose
- * streaming orderbook returned waiting_callback or stale_depth. Never retries simtrade_active
+ * streaming orderbook returned waiting_callback or stale_depth. Never retries call-auction statuses
  * or terminal errors, and strictly enforces both maxRetries and maxWaitMs.
  */
 export async function recheckSignalBoundaryOrderbooks(input: {
@@ -835,32 +835,37 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   }
 
   const zeroPriceSymbols = pendingSymbols.filter((s) => !priceMap.has(s) || priceMap.get(s) === 0)
-  // board#249 Part C(a): simtrade_active (call auction / price stabilization) records defer/market_in_call_auction,
-  // never error, and never submits an order.
-  const simtradeSymbols = zeroPriceSymbols.filter((symbol) => isSimtradeActiveDiagnostic(quoteDiagnostics.get(symbol)))
+  // board#249 Part C(a) / board#822: call-auction statuses (simtrade_active / simtrade_only) record defer/market_in_call_auction,
+  // never error, and never submit an order.
+  const simtradeSymbols = zeroPriceSymbols.filter((symbol) => isCallAuctionDiagnostic(quoteDiagnostics.get(symbol)))
   const simtradeSymbolSet = new Set(simtradeSymbols)
   const errorPriceSymbols = zeroPriceSymbols.filter((symbol) => !simtradeSymbolSet.has(symbol))
   if (simtradeSymbols.length > 0) {
-    await Promise.all(simtradeSymbols.map((symbol) => recordPaperExecutionEvent(env, {
-      tradeDate: today,
-      symbol,
-      side: 'buy',
-      eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
-      status: 'defer',
-      reason: 'market_in_call_auction',
-      detail: {
-        stage: 'authoritative_market_data',
-        broker_quote_required: true,
-        contract_bypass_allowed: false,
-        simtrade_active: true,
-        orderbook_diagnostic: quoteDiagnostics.get(symbol) ?? 'simtrade_active',
-        stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
-        stream_recheck_retries: quoteStreamRecheckRetries,
-        stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
-      },
-      pendingRunId,
-      source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
-    })))
+    await Promise.all(simtradeSymbols.map((symbol) => {
+      const diag = quoteDiagnostics.get(symbol)
+      const simtradeStatus = orderbookDiagnosticFields(diag ?? '').status.trim().toLowerCase()
+      return recordPaperExecutionEvent(env, {
+        tradeDate: today,
+        symbol,
+        side: 'buy',
+        eventType: paperOr15Owner ? 'intraday_technical_decision' : 's12_intraday_structure',
+        status: 'defer',
+        reason: 'market_in_call_auction',
+        detail: {
+          stage: 'authoritative_market_data',
+          broker_quote_required: true,
+          contract_bypass_allowed: false,
+          simtrade_status: simtradeStatus,
+          ...(simtradeStatus === 'simtrade_active' ? { simtrade_active: true } : {}),
+          orderbook_diagnostic: diag ?? simtradeStatus,
+          stream_recheck_attempted: quoteStreamRecheckAttempted.has(symbol),
+          stream_recheck_retries: quoteStreamRecheckRetries,
+          stream_recheck_wait_ms: quoteStreamRecheckWaitMs,
+        },
+        pendingRunId,
+        source: paperOr15Owner ? 'or15_vwap_entry_v1' : 's12_intraday_structure',
+      })
+    }))
   }
   if (errorPriceSymbols.length > 0) {
     const errMsg = `Shioaji quote anomaly: ${errorPriceSymbols.join(',')}`
@@ -906,11 +911,22 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           reason: 'market_in_call_auction',
         })),
       )
+      const simtradeStatuses = [...new Set(
+        simtradeSymbols
+          .map((symbol) => orderbookDiagnosticFields(quoteDiagnostics.get(symbol) ?? '').status.trim().toLowerCase())
+          .filter(Boolean),
+      )]
+      const singleSimtradeStatus = simtradeStatuses.length === 1 ? simtradeStatuses[0] : 'mixed'
       await persistPendingBuyActiveState(
         env,
         today,
         callAuctionTransition.activeItems as PendingBuy[],
-        { stage: 'authoritative_market_data', reason: 'market_in_call_auction', simtrade_active: true },
+        {
+          stage: 'authoritative_market_data',
+          reason: 'market_in_call_auction',
+          simtrade_status: singleSimtradeStatus,
+          ...(singleSimtradeStatus === 'simtrade_active' ? { simtrade_active: true } : {}),
+        },
       )
       return holdingPoll
     }

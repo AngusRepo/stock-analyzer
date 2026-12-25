@@ -1918,16 +1918,24 @@ export function buildAdminWorkerDomainTaskMap(
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
       })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
-      c.executionCtx.waitUntil((async () => {
-        const { refreshCreditSpreadFree } = await import('./creditSpreadFree')
+      const creditFreePromise = (async () => {
+        const { refreshCreditSpreadFree, summarizeCreditFreeResult } = await import('./creditSpreadFree')
         const r = await refreshCreditSpreadFree(c.env)
-        if (r.oas !== 'ok' || r.proxy !== 'ok') console.warn('[credit-free] refresh:', r.reasons.join(','))
-      })().catch((e) => console.warn('[credit-free] refresh failed:', e)))
+        const summary = summarizeCreditFreeResult(r)
+        if (summary.oas !== 'ok' || summary.proxy !== 'ok') {
+          console.warn('[credit-free] refresh:', summary.reasons.join(','))
+        }
+        return summary
+      })().catch((e) => {
+        console.warn('[credit-free] refresh failed:', e)
+        return { oas: 'failed' as const, proxy: 'failed' as const, reasons: ['credit_free_unexpected_error'] }
+      })
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
-      await ensurePremarketEventChain(c.env,twToday())
-      return signal
+      await ensurePremarketEventChain(c.env, twToday())
+      const creditFree = await creditFreePromise
+      return signal ? { ...signal, credit_free: creditFree } : { credit_free: creditFree }
     },
     adapt: async () => {
       const { runAdaptiveUpdate } = await import('./adaptiveEngine')

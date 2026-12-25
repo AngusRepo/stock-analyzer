@@ -110,7 +110,8 @@
       "stockvision-modal-token-secret",
       "stockvision-shioaji-proxy-service-token",
       "stockvision-execution-gateway-service-token",
-      "stockvision-pg-mirror-hmac-key"
+      "stockvision-pg-mirror-hmac-key",
+      "stockvision-monitoring-controller-read-token"
     ],
     "pipeline": [
       "finlab-api-key",

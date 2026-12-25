@@ -805,6 +805,25 @@ def test_static_sql_tables_across_proxy_tools_match_domain_whitelist() -> None:
         }
 
         for node in sorted(ast.walk(tree), key=lambda item: getattr(item, "lineno", 0)):
+            # Skip PG-native SQL constants (`*_PG_SQL`) and builders (`*_pg_sql`): these target
+            # PostgreSQL directly (`<domain>.<table>`) and never pass through the D1 proxy, so
+            # they must NOT be added to `D1_PROXY_DOMAIN_TABLE_WHITELIST`.
+            func_name_pre = _enclosing_function(node, parent_map)
+            if func_name_pre.endswith("_pg_sql"):
+                continue
+            parent_node = parent_map.get(node)
+            if isinstance(parent_node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id.endswith("_PG_SQL")
+                for t in parent_node.targets
+            ):
+                continue
+            if (
+                isinstance(parent_node, ast.AnnAssign)
+                and isinstance(parent_node.target, ast.Name)
+                and parent_node.target.id.endswith("_PG_SQL")
+            ):
+                continue
+
             if isinstance(node, ast.JoinedStr):
                 preview = _render_fstring_preview(node)
                 if _SQL_ANY_PATTERN_RE.search(preview):

@@ -245,14 +245,34 @@ async def generate_weekly_audit() -> dict:
         }
 
         # ── MC + PBO latest ──
-        mc = await _d1_query(client, """
+        from services.pg_native_routing import DualSql, routed_async_query
+
+        _weekly_mc_sql = DualSql(
+            statement_id="research.weekly_audit.latest_mc",
+            d1_sql="""
             SELECT mdd_95th, go_live_verdict FROM monte_carlo_results
             ORDER BY run_date DESC LIMIT 1
-        """, domain=D1DataDomain.RESEARCH)
-        pbo = await _d1_query(client, """
+        """,
+            pg_sql="SELECT mdd_95th, go_live_verdict FROM research.monte_carlo_results ORDER BY run_date DESC LIMIT 1",
+        )
+        _weekly_pbo_sql = DualSql(
+            statement_id="research.weekly_audit.latest_pbo",
+            d1_sql="""
             SELECT pbo, go_live_verdict FROM pbo_results
             ORDER BY run_date DESC LIMIT 1
-        """, domain=D1DataDomain.RESEARCH)
+        """,
+            pg_sql="SELECT pbo, go_live_verdict FROM research.pbo_results ORDER BY run_date DESC LIMIT 1",
+        )
+        mc = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _weekly_mc_sql,
+        )
+        pbo = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _weekly_pbo_sql,
+        )
 
         point_in_time_checks = []
         for check_name, sql, params in NO_LOOKAHEAD_CHECKS:

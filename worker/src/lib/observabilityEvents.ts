@@ -1,5 +1,6 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { routedQueryFirst, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
 import { twToday } from './dateUtils'
 import { buildDataQualityReport, type DataQualityCheck } from './dataQualityMonitor'
 import { buildDeployGateReport } from './deployGate'
@@ -1107,18 +1108,34 @@ function extractValidationPacketFromBacktestRow(row: Record<string, unknown> | n
   return packet && typeof packet === 'object' ? packet as Record<string, unknown> : null
 }
 
-async function readLatestValidationPackets(env: Bindings): Promise<{
-  packets: Array<Record<string, unknown>>
-  error?: string
-}> {
-  try {
-    const row = await databaseForDataDomain(env, 'research').prepare(`
+export const OBSERVABILITY_LATEST_BACKTEST_SQL: DualSqlSpec = {
+  id: 'research.observability.latest_validation_packet',
+  d1Sql: `
       SELECT raw_results
         FROM backtest_results
        WHERE raw_results IS NOT NULL
        ORDER BY run_date DESC, created_at DESC
        LIMIT 1
-    `).first<Record<string, unknown>>()
+    `,
+  pgSql:
+    'SELECT raw_results FROM research.backtest_results ' +
+    'WHERE raw_results IS NOT NULL ORDER BY run_date DESC, created_at DESC LIMIT 1',
+}
+
+async function readLatestValidationPackets(
+  env: Bindings,
+  routing?: FlowRoutingContext,
+): Promise<{
+  packets: Array<Record<string, unknown>>
+  error?: string
+}> {
+  try {
+    const row = await routedQueryFirst<Record<string, unknown>>({
+      domain: 'research',
+      db: databaseForDataDomain(env, 'research'),
+      routing,
+      sql: OBSERVABILITY_LATEST_BACKTEST_SQL,
+    })
     const packet = extractValidationPacketFromBacktestRow(row)
     return { packets: packet ? [packet] : [] }
   } catch (error) {

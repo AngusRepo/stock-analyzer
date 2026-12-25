@@ -1,5 +1,27 @@
 import type { StrategyPortfolioMetrics } from './multiStrategyPleRouter'
 import type { StrategyEvidenceMode } from './strategySpec'
+import { routedQueryAll, type DualSqlSpec } from './pgNativeRouting'
+
+export const STRATEGY_PORTFOLIO_BACKTEST_SQL: DualSqlSpec = {
+  id: 'research.strategy_portfolio.backtest_overrides',
+  d1Sql: `
+        SELECT run_date, strategy, timerange, total_trades, win_rate,
+               sharpe, sortino, calmar, max_drawdown, cagr,
+               profit_factor, expectancy, raw_results, created_at
+          FROM backtest_results
+         WHERE total_trades > 0
+           AND run_date <= ?
+         ORDER BY run_date DESC, created_at DESC
+         LIMIT ?
+      `,
+  pgSql:
+    'SELECT run_date, strategy, timerange, total_trades, win_rate, ' +
+    'sharpe, sortino, calmar, max_drawdown, cagr, ' +
+    'profit_factor, expectancy, raw_results, created_at ' +
+    'FROM research.backtest_results ' +
+    'WHERE total_trades > 0 AND run_date <= $1 ' +
+    'ORDER BY run_date DESC, created_at DESC LIMIT $2',
+}
 
 export const STRATEGY_PORTFOLIO_METRICS_SOURCE_VERSION = 'strategy-portfolio-metrics-v2'
 
@@ -1001,17 +1023,12 @@ export async function loadStrategyPortfolioMetricOverrides(
 
   if (evidenceMode === 'live_current') {
     try {
-      const { results } = await db.prepare(`
-        SELECT run_date, strategy, timerange, total_trades, win_rate,
-               sharpe, sortino, calmar, max_drawdown, cagr,
-               profit_factor, expectancy, raw_results, created_at
-          FROM backtest_results
-         WHERE total_trades > 0
-           AND run_date <= ?
-         ORDER BY run_date DESC, created_at DESC
-         LIMIT ?
-      `).bind(asOfDate, backtestLimit).all<StrategyBacktestResultMetricRow>()
-      backtestRows = results ?? []
+      backtestRows = await routedQueryAll<StrategyBacktestResultMetricRow>({
+        domain: 'research',
+        db,
+        sql: STRATEGY_PORTFOLIO_BACKTEST_SQL,
+        params: [asOfDate, backtestLimit],
+      })
     } catch (error) {
       errors.push(error instanceof Error ? error.message : String(error))
     }

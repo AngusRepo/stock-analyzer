@@ -366,7 +366,23 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
 /**
  * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
  * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ *
+ * Concurrency contract (CR r1 F1 + SPEC「同時寫入的規則」#2–#4):
+ * Under PostgreSQL READ COMMITTED, `claimReceipt`'s `NOT EXISTS (... state IN ('running','uncertain')
+ * AND business_date = $12)` checks other rows with different `receipt_key` PKs, so two concurrent
+ * tasks on the same `business_date` would both see 0 uncommitted rows and both succeed without a
+ * per-date transaction lock. Every receipt-claiming/reclaiming/invalidating write in this module
+ * (`claimReceipt`, `reclaimExpiredReceipt`, `archiveInvalidatedReceipt`, `invalidateActiveReceipt`)
+ * MUST execute inside a single `BEGIN ... COMMIT` transaction whose standalone first statements are:
+ *   1. `POST_VERIFY_RECEIPT_LOCK_TIMEOUT_PG_SQL` (`SET LOCAL lock_timeout = '5000ms'`, SPEC #4)
+ *   2. `POST_VERIFY_RECEIPT_LOCK_PG_SQL` bound with `[businessDate]` (NEVER folded into INSERT/UPDATE!)
  */
+export const POST_VERIFY_RECEIPT_LOCK_NAMESPACE = 'ops:post_verify_receipt'
+export const POST_VERIFY_RECEIPT_LOCK_TIMEOUT_MS = 5_000
+export const POST_VERIFY_RECEIPT_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5000ms'"
+export const POST_VERIFY_RECEIPT_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))"
+
 export const POST_VERIFY_TASK_CHECKPOINT_PG_SQL = {
   assertAuthority: {
     statementKey: 'ops:read:5e3681ac59c1b51e',

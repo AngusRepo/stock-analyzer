@@ -77,10 +77,29 @@ export async function reconcileRetentionReleases(
 }
 
 /**
- * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants & builder.
  * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
  * Explicit column list on `run_artifacts` prevents A10 `legacy_rowid` column leakage.
+ * Also covers the file's `multi_domain` source-release read (`multi_domain:read:ffe4146265d50cba`)
+ * per Claude SA's 12/25 multi-domain file completion rule.
  */
+const VALID_SOURCE_RELEASE_DOMAINS = new Set([
+  'market', 'learning', 'execution', 'ops', 'research', 'paper', 'core',
+])
+
+export function buildReadSourceReleaseReceiptsPgSql(sourceDomain: string): string {
+  if (!VALID_SOURCE_RELEASE_DOMAINS.has(sourceDomain)) {
+    throw new Error('retention_source_release_domain_invalid')
+  }
+  return `SELECT artifact_id, checksum, dataset_id, row_count, released_at
+  FROM ${sourceDomain}.${sourceDomain}_retention_releases_v1
+ WHERE dataset_id = $1
+   AND released_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-5 seconds', 'YYYY-MM-DD HH24:MI:SS')
+   AND (released_at > $2 OR (released_at = $3 AND artifact_id > $4))
+ ORDER BY released_at ASC NULLS FIRST, artifact_id ASC
+ LIMIT $5`
+}
+
 export const RETENTION_RELEASE_RECONCILIATION_PG_SQL = {
   checkSavedRunItem: {
     statementKey: 'ops:read:a60cc52aad5cedde',

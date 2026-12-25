@@ -1,32 +1,34 @@
 #!/usr/bin/env python3
-"""Card #956 (P3 `ops` Phase 1 Batch 1): Offline CI coverage, structural/semantic SQL parity,
-Phase 1 non-wiring guard, and mutation guard (runs in CI WITHOUT PostgreSQL).
+"""Card #956 (P3 `ops` Phase 1 Batch 1, r2): Offline CI coverage, structural/semantic SQL parity,
+Phase 1 non-wiring guard, SPEC #5 lock-metadata guard, SPEC #7 live-verified SHA lockfile guard,
+F3 real TS builder guard, and mutation guards (runs in CI WITHOUT PostgreSQL).
 
 Catches offline (without live PG16):
   1. Missing inventory coverage: 100% of ALL `statement_key`s in `scripts/cloudsql/all_sql_inventory.json`
-     for the 12 Batch 1 files (120 keys -> 129 branch variants) MUST exist in
-     `load_all_ops_batch1_dual_sql()` AND in `test_p3_ops_batch1_parity_live.COVERED_CASE_KEYS`
-     (`unclassified = 0`).
-  2. Direct production-constant invocation: every `case_key` MUST be invoked in
-     `test_p3_ops_batch1_parity_live.py` via `_run_catalog_case(..., case_key)` (ZERO copy-paste SQL).
+     for the 12 Batch 1 files (121 unique keys: 120 `ops` + 1 `multi_domain`; 138 branch/arity
+     variants) MUST exist in `load_all_ops_batch1_dual_sql()` AND in
+     `test_p3_ops_batch1_parity_live.COVERED_CASE_KEYS` (`unclassified = 0`).
+  2. Direct production-constant / builder invocation: every `case_key` MUST be invoked in
+     `test_p3_ops_batch1_parity_live.py` (ZERO copy-paste SQL), and the 3 hardcoded 2-param
+     copies in `schedulerExecutionTickets.ts` MUST stay deleted (F3).
   3. Strict Phase 1 rule: ZERO live wiring to `pgNativeRouting` (`routedQuery*` / `routedExecute`)
      in any of the 12 Batch 1 files.
-  4. Structural & semantic guards on ALL 129 pairs:
-     - Placeholder count parity (`?` / max `?N` vs max `$N`)
-     - Explicit `ops.` schema qualification
-     - ZERO `SELECT *` / `alias.*` in PG SQL (prevents A10 `legacy_rowid` column leakage)
-     - `ON CONFLICT DO UPDATE SET col = EXCLUDED.col` column alignment
-     - `ORDER BY` direction parity + explicit `NULLS LAST` (DESC) / `NULLS FIRST` (ASC) on EVERY
-       nullable (and non-PK) `ORDER BY` expression
-     - `WHERE col = 'LITERAL'` predicate parity
-  5. Mutation guards: removing a constant, dropping `NULLS LAST`, dropping a `WHERE` status
-     predicate, mutating `EXCLUDED` column, or leaking `SELECT *` ALL fail RED!
+  4. SPEC concurrency rule #2/#3/#4/#5:
+     - `POST_VERIFY_RECEIPT_LOCK_PG_SQL` MUST be a standalone `pg_advisory_xact_lock(...)`
+       statement (never folded into INSERT/UPDATE) paired with `5000ms` lock_timeout.
+     - 0 Batch 1 writes in `all_sql_inventory.json` may have `requires_lock=True` with blank `lock`.
+  5. SPEC concurrency rule #7:
+     - Live-verified `(d1_sql, pg_sql)` SHA-256 lockfile `p3_ops_batch1_parity_sha_lock.json`
+       MUST match 100% of the live catalog + lock constants — mutating ANY PG SQL (e.g. changing
+       lease expiry `<` to `>`) without re-running live PG16 IMMEDIATELY fails RED in offline CI!
+  6. Structural & semantic guards + mutation guards on ALL 138 pairs.
 """
 from __future__ import annotations
 
 import json
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
@@ -43,10 +45,13 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TESTS_DIR)):
 from p3_ops_batch1_sql_catalog import (  # noqa: E402
     OPS_BATCH1_EXCLUDED_NEW_GRANT_FILES,
     OPS_BATCH1_FILES,
+    P3_OPS_BATCH1_SHA_LOCK_PATH,
     OpsBatch1DualSql,
     load_all_ops_batch1_dual_sql,
+    load_post_verify_receipt_lock_sql,
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
+from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
 import test_p3_ops_batch1_parity_live as live_mod  # noqa: E402
 
 _PG_PARAM_RE = re.compile(r"\$(\d+)")
@@ -164,7 +169,6 @@ def validate_ops_batch1_dual_sql_pair(spec: OpsBatch1DualSql, ops_schema: Any) -
                     for t in ref_tables
                     if bare_col in ops_schema.tables[t].columns_by_name
                 ]
-                # Enforce explicit NULLS LAST/FIRST on every nullable column AND every non-PK primary sort column
                 needs_nulls = (
                     (col_metas and any(not (c.not_null or c.pk_order > 0) for c in col_metas))
                     or (col_metas and all(c.pk_order == 0 for c in col_metas))
@@ -190,6 +194,7 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.catalog = load_all_ops_batch1_dual_sql(REPO_ROOT)
+        cls.lock_timeout_sql, cls.lock_advisory_sql = load_post_verify_receipt_lock_sql(REPO_ROOT)
         cls.ops_schema = load_domain_schema("ops", REPO_ROOT / "worker/domain-schemas/ops.sql")
         cls.inventory = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
 
@@ -203,8 +208,8 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
         cat_stmt_keys = {spec.statement_key for spec in self.catalog.values()}
         self.assertEqual(sorted(inv_keys - cat_stmt_keys), [], "Inventory statements missing from Batch 1 PG catalog")
         self.assertEqual(sorted(cat_stmt_keys - inv_keys), [], "Unknown statements in Batch 1 PG catalog")
-        self.assertEqual(len(inv_keys), 120)
-        self.assertEqual(len(self.catalog), 129)
+        self.assertEqual(len(inv_keys), 121)
+        self.assertEqual(len(self.catalog), 138)
 
         # Every catalog case_key MUST be declared & invoked in live parity suite
         self.assertEqual(sorted(set(self.catalog.keys()) - set(live_mod.COVERED_CASE_KEYS)), [])
@@ -213,18 +218,49 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
         for case_key in sorted(self.catalog.keys()):
             self.assertIn(f'"{case_key}"', live_src, f"Case {case_key} not invoked in live parity test")
 
-    def test_02_strict_phase1_zero_live_routing_wiring_and_excluded_new_grant_documented(self) -> None:
+    def test_02_strict_phase1_zero_live_routing_wiring_and_f3_no_hardcoded_duplicates(self) -> None:
         for rel in OPS_BATCH1_FILES:
             src = (REPO_ROOT / rel).read_text(encoding="utf-8")
             for forbidden in ("pgNativeRouting", "routedQuery", "routedExecute", "freezeFlowRouting"):
                 self.assertNotIn(forbidden, src, f"Phase 1 file {rel} MUST NOT wire {forbidden}")
+
+        # F3: hardcoded 2-param variants MUST be deleted from SCHEDULER_EXECUTION_TICKETS_PG_SQL
+        sched_src = (REPO_ROOT / "worker/src/lib/schedulerExecutionTickets.ts").read_text(encoding="utf-8")
+        pg_block = sched_src[sched_src.index("export const SCHEDULER_EXECUTION_TICKETS_PG_SQL"):]
+        for removed in ("updateTicket:", "updateTicketWithCanonicalGuard:", "loadByBusinessDates:", "loadLatestRootsByBusinessDates:"):
+            self.assertNotIn(removed, pg_block, f"F3: hardcoded 2-param copy {removed} must stay deleted")
+
         # Excluded native-identity files must remain untouched and explicitly documented
         self.assertEqual(
             set(OPS_BATCH1_EXCLUDED_NEW_GRANT_FILES.keys()),
             {"worker/src/lib/premarketEvidenceStage.ts", "worker/src/lib/artifactExpiry.ts"},
         )
 
-    def test_03_all_129_cases_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_03_f1_and_spec_rule_5_write_locks_complete_and_advisory_lock_standalone(self) -> None:
+        # Standalone lock statement rules (SPEC #2/#3/#4)
+        self.assertIn("pg_advisory_xact_lock", self.lock_advisory_sql)
+        self.assertIn("ops:post_verify_receipt:", self.lock_advisory_sql)
+        self.assertNotIn("INSERT", self.lock_advisory_sql.upper())
+        self.assertNotIn("UPDATE", self.lock_advisory_sql.upper())
+        self.assertIn("5000ms", self.lock_timeout_sql)
+        # Advisory lock MUST NOT be folded into claimReceipt SQL itself
+        claim_pg = self.catalog["ops:write:782b68d32cc549e7"].pg_sql
+        self.assertNotIn("pg_advisory_xact_lock", claim_pg)
+
+        # SPEC #5: 0 missing write locks across all Batch 1 files in all_sql_inventory.json
+        batch1_files = set(OPS_BATCH1_FILES)
+        missing_locks = [
+            f"{s['statement_key']} ({s['file']}::{s['function']})"
+            for s in self.inventory["statements"]
+            if s["file"] in batch1_files and s["direction"] == "write" and s.get("requires_lock") and not s.get("lock")
+        ]
+        self.assertEqual(missing_locks, [], f"SPEC #5 Batch 1 writes missing lock metadata: {missing_locks}")
+
+        # Verify claimReceipt specifically uses ops_post_verify_receipt_advisory_lock
+        claim_inv = next(s for s in self.inventory["statements"] if s["statement_key"] == "ops:write:782b68d32cc549e7")
+        self.assertEqual(claim_inv["lock"], "ops_post_verify_receipt_advisory_lock")
+
+    def test_04_all_138_cases_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for case_key, spec in sorted(self.catalog.items()):
             errs = validate_ops_batch1_dual_sql_pair(spec, self.ops_schema)
@@ -232,7 +268,27 @@ class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
                 all_errors[case_key] = errs
         self.assertEqual(all_errors, {}, f"Offline Batch 1 SQL parity violations: {all_errors}")
 
-    def test_04_mutation_guards_fail_red(self) -> None:
+    def test_05_spec_rule_7_sha_lockfile_matches_live_verified_catalog_and_catches_operator_flip(self) -> None:
+        pairs: dict[str, tuple[str, str]] = {
+            ck: (spec.d1_sql, spec.pg_sql) for ck, spec in self.catalog.items()
+        }
+        pairs["__lock__.post_verify_receipt_timeout"] = ("", self.lock_timeout_sql)
+        pairs["__lock__.post_verify_receipt_advisory"] = ("", self.lock_advisory_sql)
+
+        errs = verify_parity_sha_lockfile(P3_OPS_BATCH1_SHA_LOCK_PATH, pairs)
+        self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
+
+        # Mutation proof (CR r1 suggestion / SPEC #7): flipping lease expiry `<` -> `>` in PG SQL
+        # without re-running live PG16 MUST fail offline CI RED!
+        claim_key = "ops:write:5d2a8828e5640d9e"
+        d1_s, pg_s = pairs[claim_key]
+        self.assertIn("lease_expires_at < to_char", pg_s)
+        mutated_pairs = dict(pairs)
+        mutated_pairs[claim_key] = (d1_s, pg_s.replace("lease_expires_at < to_char", "lease_expires_at > to_char", 1))
+        mut_errs = verify_parity_sha_lockfile(P3_OPS_BATCH1_SHA_LOCK_PATH, mutated_pairs)
+        self.assertEqual(mut_errs, [f"sha_drift:{claim_key}"])
+
+    def test_06_mutation_guards_fail_red(self) -> None:
         # Mutation 1: dropping NULLS LAST on ORDER BY updated_at DESC
         root_spec = self.catalog["ops:read:8aeb1678238913f3"]
         mut_nulls = OpsBatch1DualSql(**{**root_spec.__dict__, "pg_sql": root_spec.pg_sql.replace("updated_at DESC NULLS LAST", "updated_at DESC")})

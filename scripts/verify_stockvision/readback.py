@@ -30,6 +30,7 @@ from scripts.verify_stockvision.checks import (  # noqa: E402
     check_cd,
     check_controller,
     check_d1,
+    check_ensemble_coverage,
     check_kv,
     check_modal,
     check_scheduler,
@@ -103,6 +104,10 @@ def run_readback(
         "cd": lambda: check_cd(
             expected_sha=expected_sha, repo_root=repo_root, endpoints=endpoints,
             runner=runner, http_get=http_get, modal_fn=modal_fn, env=env, cached=cached,
+        ),
+        "ensemble_coverage": lambda: check_ensemble_coverage(
+            repo_root=repo_root, now_tw=now_tw, is_trading_day=is_trading_day,
+            runner=runner, env=env, cached=cached,
         ),
     }
     for key in selected_checks:

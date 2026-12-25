@@ -84,6 +84,7 @@ import { validateOrder } from '../lib/validateOrder'
 import { loadAverageMarketVolumeBySymbols, loadPreviousMarketCloseBySymbols } from '../lib/stockIdentityMarketBridge'
 import { loadBarHealth } from '../lib/paperBarHealth'
 import { loadDrawdownCheck, type PoolMeanStore, type PoolOutcome } from '../lib/paperDrawdownCheck'
+import { freezeFlowRouting } from '../lib/pgNativeRouting'
 import { isAccountRiskStateCacheable, loadAccountRiskState } from '../lib/accountRiskState'
 import {
   computePortfolioRisk,
@@ -1459,6 +1460,7 @@ paper.get('/drawdown-check', async (c) => {
   c.header('Cache-Control', 'no-store')
   const today = twToday()
   try {
+    const researchRouting = await freezeFlowRouting(c.env, ['research'])
     const db = paperDomainDatabase(c.env)
     const [snap, { results: held }] = await Promise.all([
       loadLatestNavSnapshot(db, ACCOUNT_ID),
@@ -1476,7 +1478,7 @@ paper.get('/drawdown-check', async (c) => {
           research: databaseForDataDomain(c.env, 'research'),
           core: databaseForDataDomain(c.env, 'core'),
           learning: databaseForDataDomain(c.env, 'learning'),
-        }, { accountId: ACCOUNT_ID, today, heldSymbols, closed: closureMemo(c.env.KV), poolStore: poolMeanCacheStore(c), sharpeThreshold })
+        }, { accountId: ACCOUNT_ID, today, heldSymbols, closed: closureMemo(c.env.KV), poolStore: poolMeanCacheStore(c), sharpeThreshold, routing: researchRouting })
       },
       // A failed sub-read (own trades, backtest / Monte Carlo row, or trading config KV) is served once, not shared for 10 minutes.
       (value) => !tradingConfigFailed

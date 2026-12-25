@@ -3,15 +3,17 @@
 SPEC: output/cloudsql-pg-native-cutover-20261225/SPEC.md
 
 Invariants:
-  1. Single routing key per domain: `db:routing:v1:<domain>` (KV) or
-     `DB_ROUTING_V1_<DOMAIN>` (env) across all 7 domains.
+  1. Single routing source across Worker and Controller: Cloudflare KV key
+     `db:routing:v1:<domain>` across all 7 domains (read via `kv_client.get(..., strict=True)`).
+     No environment-variable routing fallback exists.
   2. D1 mode byte-identical: when engine == 'd1', the exact `d1_sql` string and
      `params` list are passed unmodified to D1.
-  3. Flow-start freeze (D2): `freeze_flow_routing()` reads config ONCE at flow
-     start into an immutable `FlowRoutingContext`; mid-flow config mutations never
+  3. Flow-start freeze (D2): `freeze_flow_routing()` reads KV ONCE at flow
+     start into an immutable `FlowRoutingContext`; mid-flow KV mutations never
      mix D1 and PG within one run.
-  4. Fail-closed on missing/unreadable/invalid config: never silently guesses or
-     falls back to D1 when routing resolution fails or PG transport is missing.
+  4. Fail-closed on missing/unreadable/invalid config or unfrozen flow context:
+     calling any routed helper without an active `FlowRoutingContext` raises
+     `DomainRoutingConfigError("routing_not_frozen", domain)`; never falls back to D1.
   5. Pluggable PG transport (`PgTransport` protocol + `PsycopgPgTransport` adapter
      using `psycopg.RawCursor` so `$1..$n` placeholders match TS/Hyperdrive 1:1).
   6. Single write owner: in PG mode, writes execute ONLY against PG (never D1).
@@ -20,11 +22,11 @@ Invariants:
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import datetime as _dt
 import json
-import os
 import re
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -99,7 +101,16 @@ class DualSql:
 
 
 class PgTransport(Protocol):
-    """Pluggable PostgreSQL transport interface (connection choice finalized after #678)."""
+    """Pluggable PostgreSQL transport interface (connection choice finalized after #678).
+
+    Type & transaction contract:
+      - `COUNT(*)` and PostgreSQL `BIGINT` (`int8`) columns decode to Python `int`
+        in `PsycopgPgTransport` (psycopg 3 returns native `int`).
+      - `batch_execute` executes all statements atomically inside one PostgreSQL
+        transaction (all-or-nothing rollback on mid-batch failure), whereas D1's
+        HTTP `batch_execute` executes statement-by-statement. Callers must not
+        depend on partial-commit behavior when migrating to PG.
+    """
 
     def query(
         self,
@@ -144,9 +155,11 @@ def routing_kv_key(domain: str) -> str:
     return f"{PG_NATIVE_ROUTING_KEY_PREFIX}{norm}"
 
 
-def routing_env_key(domain: str) -> str:
-    norm = _assert_valid_domain(domain)
-    return f"DB_ROUTING_V1_{norm.upper()}"
+def _default_kv_reader(key: str) -> str | None:
+    """Default fail-closed Cloudflare KV reader shared across Controller and Jobs."""
+    from services import kv_client
+
+    return kv_client.get(key, timeout=5.0, strict=True)
 
 
 def parse_domain_routing_raw(
@@ -186,30 +199,17 @@ def parse_domain_routing_raw(
     )
 
 
-def resolve_domain_routing_from_env(
-    domain: str,
-    env: Mapping[str, str] | None = None,
-) -> DomainRoutingDecision:
-    """Resolve routing config for `domain` from env (`DB_ROUTING_V1_<DOMAIN>`) fail-closed."""
-    norm = _assert_valid_domain(domain)
-    source = os.environ if env is None else env
-    key = routing_env_key(norm)
-    raw = source.get(key)
-    if raw is None or not str(raw).strip():
-        raise DomainRoutingConfigError("routing_config_missing", norm)
-    return parse_domain_routing_raw(norm, str(raw))
-
-
 def resolve_domain_routing_from_kv(
     domain: str,
-    kv_reader: Callable[[str], str | None],
+    kv_reader: Callable[[str], str | None] | None = None,
 ) -> DomainRoutingDecision:
-    """Resolve routing config for `domain` from a KV reader callable fail-closed."""
+    """Resolve routing config for `domain` from Cloudflare KV strictly fail-closed."""
     norm = _assert_valid_domain(domain)
-    if not callable(kv_reader):
+    reader = _default_kv_reader if kv_reader is None else kv_reader
+    if not callable(reader):
         raise DomainRoutingConfigError("routing_kv_reader_missing", norm)
     try:
-        raw = kv_reader(routing_kv_key(norm))
+        raw = reader(routing_kv_key(norm))
     except DomainRoutingConfigError:
         raise
     except Exception:
@@ -296,6 +296,8 @@ class FlowRoutingContext:
         transport = self._pg_transports.get(norm)
         if transport is None and self._pg_transport_resolver is not None:
             transport = self._pg_transport_resolver(norm)
+        if transport is None and _DEFAULT_PG_TRANSPORT_RESOLVER is not None:
+            transport = _DEFAULT_PG_TRANSPORT_RESOLVER(norm)
         if transport is None:
             raise PgTransportUnavailableError("pg_transport_not_configured", norm)
         return transport
@@ -305,25 +307,66 @@ def freeze_flow_routing(
     domains: Sequence[str],
     *,
     kv_reader: Callable[[str], str | None] | None = None,
-    env: Mapping[str, str] | None = None,
     pg_transports: Mapping[str, PgTransport] | None = None,
     pg_transport_resolver: Callable[[str], PgTransport | None] | None = None,
     flow_id: str | None = None,
 ) -> FlowRoutingContext:
-    """Freeze routing config ONCE at flow start for the requested domains (D2).
+    """Freeze routing config ONCE at flow start from Cloudflare KV (D2).
 
-    Reads either `kv_reader` (when provided) or `env` (`DB_ROUTING_V1_<DOMAIN>`).
-    Fails closed if any requested domain's config is missing, unreadable, or invalid.
+    Uses `kv_reader` when supplied (e.g. unit tests) or defaults to
+    `services.kv_client.get(key, strict=True)`. Fails closed if any requested
+    domain's config is missing, unreadable, or invalid.
     """
     decisions: dict[str, DomainRoutingDecision] = {}
     for raw_dom in domains:
         norm = _assert_valid_domain(raw_dom)
         if norm in decisions:
             continue
-        if kv_reader is not None:
-            decisions[norm] = resolve_domain_routing_from_kv(norm, kv_reader)
-        else:
-            decisions[norm] = resolve_domain_routing_from_env(norm, env)
+        decisions[norm] = resolve_domain_routing_from_kv(norm, kv_reader)
+    return FlowRoutingContext(
+        decisions,
+        flow_id=flow_id,
+        pg_transports=pg_transports,
+        pg_transport_resolver=pg_transport_resolver,
+    )
+
+
+async def freeze_flow_routing_async(
+    domains: Sequence[str],
+    *,
+    kv_reader: Callable[[str], str | None] | None = None,
+    pg_transports: Mapping[str, PgTransport] | None = None,
+    pg_transport_resolver: Callable[[str], PgTransport | None] | None = None,
+    flow_id: str | None = None,
+) -> FlowRoutingContext:
+    """Async counterpart to `freeze_flow_routing` that offloads KV HTTP reads."""
+    return await asyncio.to_thread(
+        freeze_flow_routing,
+        domains,
+        kv_reader=kv_reader,
+        pg_transports=pg_transports,
+        pg_transport_resolver=pg_transport_resolver,
+        flow_id=flow_id,
+    )
+
+
+def freeze_flow_routing_from_raw(
+    raw_by_domain: Mapping[str, str | None],
+    *,
+    pg_transports: Mapping[str, PgTransport] | None = None,
+    pg_transport_resolver: Callable[[str], PgTransport | None] | None = None,
+    flow_id: str | None = None,
+) -> FlowRoutingContext:
+    """Freeze routing decisions from raw KV JSON payloads forwarded by a KV-authorized dispatcher.
+
+    Used by least-privilege Modal jobs that lack Cloudflare API tokens: the dispatching
+    Cloud Run controller reads `db:routing:v1:<domain>` via `kv_client.get(..., strict=True)`
+    and forwards the raw KV JSON into the job payload, which is strictly parsed here.
+    """
+    decisions: dict[str, DomainRoutingDecision] = {}
+    for raw_dom, raw_val in raw_by_domain.items():
+        norm = _assert_valid_domain(raw_dom)
+        decisions[norm] = parse_domain_routing_raw(norm, raw_val)
     return FlowRoutingContext(
         decisions,
         flow_id=flow_id,
@@ -388,6 +431,22 @@ def flow_routing_scope(ctx: FlowRoutingContext) -> Iterator[FlowRoutingContext]:
         _FLOW_ROUTING_CTX.reset(token)
 
 
+def flow_routing_dependency(domains: Sequence[str]):
+    """Build a FastAPI dependency that freezes `domains` once per request into `flow_routing_scope`."""
+    frozen_domains = tuple(_assert_valid_domain(dom) for dom in domains)
+
+    async def _freeze_request_routing():
+        existing = _FLOW_ROUTING_CTX.get()
+        if existing is not None and all(dom in existing.domains for dom in frozen_domains):
+            yield existing
+            return
+        ctx = await freeze_flow_routing_async(frozen_domains)
+        with flow_routing_scope(ctx):
+            yield ctx
+
+    return _freeze_request_routing
+
+
 def _classify_pg_error_code(exc: BaseException) -> str:
     sqlstate = getattr(exc, "sqlstate", None)
     if isinstance(sqlstate, str) and _SQLSTATE_RE.match(sqlstate):
@@ -403,30 +462,18 @@ def _resolve_active_engine_and_transport(
 ) -> tuple[DbEngine, PgTransport | None]:
     norm = _assert_valid_domain(domain)
     ctx = routing if routing is not None else _FLOW_ROUTING_CTX.get()
-    if ctx is not None:
-        engine = ctx.get_engine(norm)
-        if engine == "d1":
-            return "d1", None
-        return "pg", ctx.get_pg_transport(norm)
+    if ctx is None:
+        raise DomainRoutingConfigError("routing_not_frozen", norm)
+    engine = ctx.get_engine(norm)
+    if engine == "d1":
+        return "d1", None
+    return "pg", ctx.get_pg_transport(norm)
 
-    strict_env = os.environ.get("DB_ROUTING_STRICT", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    env_key = routing_env_key(norm)
-    if strict_env or env_key in os.environ:
-        decision = resolve_domain_routing_from_env(norm)
-        if decision.engine == "d1":
-            return "d1", None
-        resolver = _DEFAULT_PG_TRANSPORT_RESOLVER
-        transport = resolver(norm) if resolver is not None else None
-        if transport is None:
-            raise PgTransportUnavailableError("pg_transport_not_configured", norm)
-        return "pg", transport
 
-    return "d1", None
+def _ensure_statement_id_error(exc: PgExecutionError, domain: str, statement_id: str) -> PgExecutionError:
+    if exc.statement_id or not statement_id:
+        return exc
+    return PgExecutionError(exc.code, domain, statement_id)
 
 
 def try_routed_pg_query(
@@ -441,7 +488,7 @@ def try_routed_pg_query(
 
     If routed to D1, returns `(False, [])` so callers with static-SQL AST contracts
     (e.g. Board #636 in `strategy_mining_job_main.py`) can execute their literal
-    `d1_client.query("SELECT ...", ...)` unchanged.
+    read query call unchanged.
     """
     norm = _assert_valid_domain(domain)
     engine, transport = _resolve_active_engine_and_transport(norm, routing)
@@ -453,7 +500,9 @@ def try_routed_pg_query(
     try:
         rows = transport.query(dual_sql.pg_sql, () if params is None else params, timeout=timeout)
         return True, rows
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, dual_sql.statement_id) from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, dual_sql.statement_id) from None
@@ -481,7 +530,9 @@ def routed_query(
     assert transport is not None
     try:
         return transport.query(dual_sql.pg_sql, () if params is None else params, timeout=timeout)
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, dual_sql.statement_id) from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, dual_sql.statement_id) from None
@@ -509,7 +560,9 @@ def routed_execute(
     assert transport is not None
     try:
         return transport.execute(dual_sql.pg_sql, () if params is None else params, timeout=timeout)
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, dual_sql.statement_id) from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, dual_sql.statement_id) from None
@@ -524,7 +577,11 @@ async def routed_async_query(
     routing: FlowRoutingContext | None = None,
     timeout: float = 60.0,
 ) -> list[dict[str, Any]]:
-    """Async counterpart to `routed_query` for FastAPI/LangGraph async services."""
+    """Async counterpart to `routed_query` for FastAPI/LangGraph async services.
+
+    Offloads synchronous PG transport I/O via `asyncio.to_thread` so the event loop
+    is never blocked.
+    """
     norm = _assert_valid_domain(domain)
     engine, transport = _resolve_active_engine_and_transport(norm, routing)
     if engine == "d1":
@@ -536,8 +593,15 @@ async def routed_async_query(
         raise PgTransportUnavailableError("pg_sql_missing", norm)
     assert transport is not None
     try:
-        return transport.query(dual_sql.pg_sql, () if params is None else params, timeout=timeout)
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+        return await asyncio.to_thread(
+            transport.query,
+            dual_sql.pg_sql,
+            () if params is None else params,
+            timeout=timeout,
+        )
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, dual_sql.statement_id) from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, dual_sql.statement_id) from None
@@ -552,7 +616,11 @@ async def routed_async_execute_bool(
     routing: FlowRoutingContext | None = None,
     timeout: float = 60.0,
 ) -> bool:
-    """Async counterpart for `_d1_exec(...) -> bool` callers with single write ownership."""
+    """Async counterpart for `_d1_exec(...) -> bool` callers with single write ownership.
+
+    Offloads synchronous PG transport I/O via `asyncio.to_thread` so the event loop
+    is never blocked.
+    """
     norm = _assert_valid_domain(domain)
     engine, transport = _resolve_active_engine_and_transport(norm, routing)
     if engine == "d1":
@@ -564,9 +632,16 @@ async def routed_async_execute_bool(
         raise PgTransportUnavailableError("pg_sql_missing", norm)
     assert transport is not None
     try:
-        res = transport.execute(dual_sql.pg_sql, () if params is None else params, timeout=timeout)
+        res = await asyncio.to_thread(
+            transport.execute,
+            dual_sql.pg_sql,
+            () if params is None else params,
+            timeout=timeout,
+        )
         return bool(res.get("success", True))
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, dual_sql.statement_id) from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, dual_sql.statement_id) from None
@@ -595,7 +670,9 @@ def routed_atomic_batch_execute(
     assert transport is not None
     try:
         return transport.atomic_batch_execute(pg_stmts, timeout=timeout)
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, "atomic_batch") from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, "atomic_batch") from None
@@ -609,7 +686,11 @@ def routed_batch_execute(
     routing: FlowRoutingContext | None = None,
     timeout: float = 30.0,
 ) -> dict[str, Any]:
-    """Execute a batch of statements on D1 or PG (single write owner)."""
+    """Execute a batch of statements on D1 or PG (single write owner).
+
+    Note: PG executes the batch inside one atomic transaction (all-or-nothing),
+    whereas D1's HTTP batch runs statement-by-statement.
+    """
     norm = _assert_valid_domain(domain)
     engine, transport = _resolve_active_engine_and_transport(norm, routing)
     if engine == "d1":
@@ -624,7 +705,9 @@ def routed_batch_execute(
     assert transport is not None
     try:
         return transport.batch_execute(pg_stmts, timeout=timeout)
-    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+    except PgExecutionError as exc:
+        raise _ensure_statement_id_error(exc, norm, "batch") from None
+    except (DomainRoutingConfigError, PgTransportUnavailableError):
         raise
     except Exception as exc:
         raise PgExecutionError(_classify_pg_error_code(exc), norm, "batch") from None
@@ -634,8 +717,8 @@ class PsycopgPgTransport:
     """Concrete pluggable PgTransport backed by psycopg 3 `RawCursor` (`$1..$n`).
 
     Supports either a borrowed connection (caller manages lifecycle, e.g. tests) or a
-    `connect_fn` factory (e.g. `pg_mirror.connect.connect`) that opens a fresh
-    connection per call. Never logs or leaks SQL, bound params, or connection strings.
+    `connect_fn` factory that opens a fresh connection per call. Never logs or leaks
+    SQL, bound params, or connection strings.
     """
 
     def __init__(
@@ -686,6 +769,7 @@ class PsycopgPgTransport:
         params: Sequence[Any] = (),
         *,
         timeout: float = 60.0,
+        statement_id: str = "",
     ) -> list[dict[str, Any]]:
         timeout_ms = max(1, int(timeout * 1000))
         with self._acquire_conn() as conn:
@@ -701,7 +785,7 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain) from None
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
 
     def execute(
         self,
@@ -709,6 +793,7 @@ class PsycopgPgTransport:
         params: Sequence[Any] = (),
         *,
         timeout: float = 60.0,
+        statement_id: str = "",
     ) -> dict[str, Any]:
         timeout_ms = max(1, int(timeout * 1000))
         with self._acquire_conn() as conn:
@@ -725,23 +810,25 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain) from None
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None
 
     def batch_execute(
         self,
         statements: Sequence[tuple[str, Sequence[Any]]],
         *,
         timeout: float = 30.0,
+        statement_id: str = "batch",
     ) -> dict[str, Any]:
         if not statements:
             return {"total": 0, "success_count": 0, "error_count": 0, "changes_total": 0}
-        return self.atomic_batch_execute(statements, timeout=timeout)
+        return self.atomic_batch_execute(statements, timeout=timeout, statement_id=statement_id)
 
     def atomic_batch_execute(
         self,
         statements: Sequence[tuple[str, Sequence[Any]]],
         *,
         timeout: float = 30.0,
+        statement_id: str = "atomic_batch",
     ) -> dict[str, Any]:
         if not statements:
             return {
@@ -774,4 +861,4 @@ class PsycopgPgTransport:
                     conn.rollback()
                 except Exception:
                     pass
-                raise PgExecutionError(_classify_pg_error_code(exc), self._domain) from None
+                raise PgExecutionError(_classify_pg_error_code(exc), self._domain, statement_id) from None

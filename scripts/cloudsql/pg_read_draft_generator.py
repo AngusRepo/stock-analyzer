@@ -213,6 +213,7 @@ class _ReadParser:
         self.referenced_tables: list[str] = []
         self.review_notes: list[str] = []
         self.cte_scopes: list[set[str]] = []
+        self.table_scopes: list[tuple[list[str], dict[str, str]]] = []  # (tables, alias->table)
 
     def _note(self, code: str) -> None:
         if code not in self.review_notes:
@@ -221,6 +222,99 @@ class _ReadParser:
     def _in_cte(self, name: str) -> bool:
         low = name.lower()
         return any(low in scope for scope in self.cte_scopes)
+
+    def _register_from_table(self, table_name: str, alias: str | None) -> None:
+        if not self.table_scopes:
+            return
+        tables, aliases = self.table_scopes[-1]
+        low = table_name.lower()
+        if low not in tables:
+            tables.append(low)
+        aliases[low] = low
+        if alias:
+            aliases[alias.lower()] = low
+
+    def _resolve_order_expr_not_null(self, expr_tokens: list[_Token]) -> bool | None:
+        """Determine whether an ORDER BY expression refers to a known NOT NULL column.
+
+        Returns:
+          - `True`: proven NOT NULL (or primary key) in domain schema.
+          - `False`: proven nullable in domain schema (MUST emit NULLS FIRST / NULLS LAST).
+          - `None`: cannot prove non-nullability (expression, alias, CTE, or ambiguous column).
+        """
+        if not expr_tokens:
+            return None
+        qual: str | None = None
+        col_name: str | None = None
+        if len(expr_tokens) == 1 and expr_tokens[0].kind in ("WORD", "QIDENT"):
+            col_name = expr_tokens[0].value.lower()
+        elif (
+            len(expr_tokens) == 3
+            and expr_tokens[0].kind in ("WORD", "QIDENT")
+            and expr_tokens[1].kind == "PUNC"
+            and expr_tokens[1].value == "."
+            and expr_tokens[2].kind in ("WORD", "QIDENT")
+        ):
+            qual = expr_tokens[0].value.lower()
+            col_name = expr_tokens[2].value.lower()
+        else:
+            return None
+
+        # Search innermost table scope first
+        for tables, aliases in reversed(self.table_scopes):
+            if qual is not None:
+                tbl_name = aliases.get(qual)
+                if tbl_name is None:
+                    continue
+                tschema = self.schema.tables.get(tbl_name)
+                if tschema is None:
+                    return None
+                cschema = tschema.columns_by_name.get(col_name)
+                if cschema is None:
+                    return None
+                return bool(cschema.not_null or cschema.pk_order > 0)
+            else:
+                matches = []
+                for tbl_name in tables:
+                    tschema = self.schema.tables.get(tbl_name)
+                    if tschema and col_name in tschema.columns_by_name:
+                        matches.append(tschema.columns_by_name[col_name])
+                if len(matches) == 1:
+                    cschema = matches[0]
+                    return bool(cschema.not_null or cschema.pk_order > 0)
+                if len(matches) > 1:
+                    if all(c.not_null or c.pk_order > 0 for c in matches):
+                        return True
+                    return False
+        return None
+
+    def _format_order_item(self, expr_sql: str, expr_tokens: list[_Token], dir_kw: str | None, nulls_kw: str | None) -> str:
+        """Render ORDER BY item preserving SQLite NULL ordering semantics in PostgreSQL.
+
+        SQLite orders NULLs first on ASC and last on DESC; PostgreSQL defaults to the opposite.
+        - Explicit NULLS FIRST/LAST is preserved verbatim.
+        - Proven NOT NULL columns omit redundant NULLS clause.
+        - Nullable columns automatically emit `ASC NULLS FIRST` or `DESC NULLS LAST`.
+        - Unknown expressions/aliases/CTE columns emit `ASC NULLS FIRST` / `DESC NULLS LAST`
+          and attach a `nullable_order_by_review` note.
+        """
+        if nulls_kw is not None:
+            dir_part = f" {dir_kw}" if dir_kw else ""
+            return f"{expr_sql}{dir_part} {nulls_kw}"
+
+        is_desc = dir_kw == "DESC"
+        not_null = self._resolve_order_expr_not_null(expr_tokens)
+        if not_null is True:
+            dir_part = f" {dir_kw}" if dir_kw else ""
+            return f"{expr_sql}{dir_part}"
+
+        effective_dir = "DESC" if is_desc else "ASC"
+        effective_nulls = "NULLS LAST" if is_desc else "NULLS FIRST"
+        if not_null is None:
+            self._note(f"nullable_order_by_review:{expr_sql}")
+        else:
+            self._note(f"nullable_order_by_nulls_added:{expr_sql}")
+        return f"{expr_sql} {effective_dir} {effective_nulls}"
 
     def peek(self, offset: int = 0) -> _Token:
         idx = self.pos + offset
@@ -339,41 +433,45 @@ class _ReadParser:
 
     def _parse_select_core(self) -> str:
         self.expect_word("SELECT")
-        parts = ["SELECT"]
-        if self.match_word("DISTINCT"):
-            parts.append("DISTINCT")
-        elif self.match_word("ALL"):
-            parts.append("ALL")
+        self.table_scopes.append(([], {}))
+        try:
+            parts = ["SELECT"]
+            if self.match_word("DISTINCT"):
+                parts.append("DISTINCT")
+            elif self.match_word("ALL"):
+                parts.append("ALL")
 
-        # Select list
-        items: list[str] = []
-        while True:
-            items.append(self._parse_select_item())
-            if not self.match_punc(","):
-                break
-        parts.append(", ".join(items))
-
-        if self.match_word("FROM"):
-            parts.append("FROM " + self._parse_from_clause())
-
-        if self.match_word("WHERE"):
-            parts.append("WHERE " + self._parse_expr())
-
-        if self.match_word("GROUP"):
-            self.expect_word("BY")
-            g_exprs: list[str] = []
+            # Select list
+            items: list[str] = []
             while True:
-                g_exprs.append(self._parse_expr())
+                items.append(self._parse_select_item())
                 if not self.match_punc(","):
                     break
-            parts.append("GROUP BY " + ", ".join(g_exprs))
-            if self.match_word("HAVING"):
-                parts.append("HAVING " + self._parse_expr())
+            parts.append(", ".join(items))
 
-        tail = self._parse_order_limit()
-        if tail:
-            parts.append(tail)
-        return " ".join(parts)
+            if self.match_word("FROM"):
+                parts.append("FROM " + self._parse_from_clause())
+
+            if self.match_word("WHERE"):
+                parts.append("WHERE " + self._parse_expr())
+
+            if self.match_word("GROUP"):
+                self.expect_word("BY")
+                g_exprs: list[str] = []
+                while True:
+                    g_exprs.append(self._parse_expr())
+                    if not self.match_punc(","):
+                        break
+                parts.append("GROUP BY " + ", ".join(g_exprs))
+                if self.match_word("HAVING"):
+                    parts.append("HAVING " + self._parse_expr())
+
+            tail = self._parse_order_limit()
+            if tail:
+                parts.append(tail)
+            return " ".join(parts)
+        finally:
+            self.table_scopes.pop()
 
     def _parse_select_item(self) -> str:
         if self.peek().kind == "OP" and self.peek().value == "*":
@@ -509,6 +607,12 @@ class _ReadParser:
             raise _ManualRewrite("not_indexed_manual_rewrite")
 
         alias = self._parse_optional_table_alias()
+        if not self._in_cte(low):
+            raw_alias = alias.strip()
+            if raw_alias.upper().startswith("AS "):
+                raw_alias = raw_alias[3:].strip()
+            raw_alias = raw_alias.strip('"')
+            self._register_from_table(low, raw_alias or None)
         # Check again after alias for INDEXED BY
         if self.peek().kind == "WORD" and self.peek().upper == "INDEXED":
             raise _ManualRewrite("indexed_by_manual_rewrite")
@@ -537,21 +641,23 @@ class _ReadParser:
             self.expect_word("BY")
             items: list[str] = []
             while True:
+                start_pos = self.pos
                 e = self._parse_expr()
-                dir_str = ""
+                expr_tokens = self.tokens[start_pos:self.pos]
+                dir_kw: str | None = None
                 if self.match_word("ASC"):
-                    dir_str = " ASC"
+                    dir_kw = "ASC"
                 elif self.match_word("DESC"):
-                    dir_str = " DESC"
-                nulls_str = ""
+                    dir_kw = "DESC"
+                nulls_kw: str | None = None
                 if self.match_word("NULLS"):
                     if self.match_word("FIRST"):
-                        nulls_str = " NULLS FIRST"
+                        nulls_kw = "NULLS FIRST"
                     elif self.match_word("LAST"):
-                        nulls_str = " NULLS LAST"
+                        nulls_kw = "NULLS LAST"
                     else:
                         raise _ManualRewrite("invalid_nulls_order")
-                items.append(f"{e}{dir_str}{nulls_str}")
+                items.append(self._format_order_item(e, expr_tokens, dir_kw, nulls_kw))
                 if not self.match_punc(","):
                     break
             parts.append("ORDER BY " + ", ".join(items))
@@ -908,13 +1014,23 @@ class _ReadParser:
             self.expect_word("BY")
             o_items: list[str] = []
             while True:
+                start_pos = self.pos
                 e = self._parse_expr()
-                d = ""
+                expr_tokens = self.tokens[start_pos:self.pos]
+                dir_kw: str | None = None
                 if self.match_word("ASC"):
-                    d = " ASC"
+                    dir_kw = "ASC"
                 elif self.match_word("DESC"):
-                    d = " DESC"
-                o_items.append(f"{e}{d}")
+                    dir_kw = "DESC"
+                nulls_kw: str | None = None
+                if self.match_word("NULLS"):
+                    if self.match_word("FIRST"):
+                        nulls_kw = "NULLS FIRST"
+                    elif self.match_word("LAST"):
+                        nulls_kw = "NULLS LAST"
+                    else:
+                        raise _ManualRewrite("invalid_nulls_order")
+                o_items.append(self._format_order_item(e, expr_tokens, dir_kw, nulls_kw))
                 if not self.match_punc(","):
                     break
             parts.append("ORDER BY " + ", ".join(o_items))

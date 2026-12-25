@@ -20,11 +20,16 @@ class TestP0AllSqlInventoryRatchet(unittest.TestCase):
     def test_committed_inventory_matches_live_and_has_zero_unclassified(self) -> None:
         inv_path = SCRIPT_DIR / "all_sql_inventory.json"
         res = inv_mod.check_inventory_ratchet(REPO_ROOT, inv_path)
-        self.assertTrue(res["ok"], f"all_sql_inventory ratchet failed: {res['errors']}")
+        self.assertTrue(
+            res["ok"],
+            f"all_sql_inventory ratchet failed: {res['errors']} — {res.get('hint', '')}",
+        )
         summary = res["live"]["summary"]
         self.assertEqual(summary["unclassified_count"], 0)
         self.assertGreater(summary["total_reads"], 2000)
         self.assertGreater(summary["total_writes"], 800)
+        self.assertEqual(summary["by_domain"]["execution"]["pg_native_pending"], 0)
+        self.assertEqual(summary["by_domain"]["research"]["pg_native_pending"], 0)
         # Ensure all 7 domains are represented
         for dom in ("learning", "market", "ops", "core", "paper", "research", "execution"):
             self.assertGreater(summary["by_domain"][dom]["total"], 0, f"Domain {dom} missing")
@@ -39,6 +44,7 @@ class TestP0AllSqlInventoryRatchet(unittest.TestCase):
             res = inv_mod.check_inventory_ratchet(REPO_ROOT, mut)
             self.assertFalse(res["ok"])
             self.assertTrue(any("added_statements" in e for e in res["errors"]))
+            self.assertIn("python3 scripts/cloudsql/inventory_all_sql.py --write", res["hint"])
 
     def test_inventory_records_are_line_number_independent(self) -> None:
         inv_path = SCRIPT_DIR / "all_sql_inventory.json"

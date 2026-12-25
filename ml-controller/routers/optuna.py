@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
-from fastapi import APIRouter, HTTPException, Body
+from fastapi import APIRouter, HTTPException, Body, Depends
 from pydantic import BaseModel, Field
 
 from services.cloud_run_jobs_client import CloudRunJobsClient, JobAlreadyRunningError
@@ -50,6 +50,7 @@ from services.ga_optimizer_service import (
 from services.kv_pusher import push_optuna_result
 from services.optuna_route_policy import OptunaRoutePolicy
 from services.optuna_script_contracts import get_optuna_script_contract
+from services.pg_native_routing import flow_routing_dependency
 from services.research_data_access import (
     ResearchDataMode,
     ResearchSnapshotNotReadyError,
@@ -63,7 +64,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/optuna", tags=["optuna"])
+router = APIRouter(
+    prefix="/optuna",
+    tags=["optuna"],
+    dependencies=[Depends(flow_routing_dependency(("research",)))],
+)
 OPTUNA_D1_READ_CHUNK_SIZE = 80
 OPTUNA_JOB_NAME = os.environ.get("OPTUNA_JOB_NAME", "optuna-research-sweep").strip() or "optuna-research-sweep"
 _optuna_jobs_client = CloudRunJobsClient(job_name=OPTUNA_JOB_NAME, require_source_alignment=True)

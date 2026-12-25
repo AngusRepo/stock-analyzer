@@ -25,6 +25,21 @@ PBO_AUDIT_UPSERT_PG_SQL = (
 )
 
 
+PBO_AUDIT_UPSERT_D1_SQL = """
+        INSERT OR REPLACE INTO pbo_results
+        (run_date, source, n_partitions, n_combinations, n_trades,
+         pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,
+         go_live_verdict, verdict_reason, raw_details)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+PBO_AUDIT_UPSERT_SQL = DualSql(
+    statement_id="research.pbo_audit.upsert",
+    d1_sql=PBO_AUDIT_UPSERT_D1_SQL,
+    pg_sql=PBO_AUDIT_UPSERT_PG_SQL,
+)
+
+
 def build_pbo_audit_insert(
     *,
     run_date: str,
@@ -38,13 +53,7 @@ def build_pbo_audit_insert(
         "selected_strategy_counts": audit.get("selected_strategy_counts") or {},
         "audit": audit,
     }
-    sql = """
-        INSERT OR REPLACE INTO pbo_results
-        (run_date, source, n_partitions, n_combinations, n_trades,
-         pbo, n_oos_negative, oos_mean_return, is_mean_return, degradation,
-         go_live_verdict, verdict_reason, raw_details)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """
+    sql = PBO_AUDIT_UPSERT_D1_SQL
     params = [
         run_date,
         source,
@@ -75,9 +84,9 @@ def persist_pbo_audit(
         "research",
         lambda ex_sql, ex_params=None: research_client.execute(ex_sql, params=ex_params),
         DualSql(
-            statement_id="research.pbo_audit.upsert",
+            statement_id=PBO_AUDIT_UPSERT_SQL.statement_id,
             d1_sql=sql,
-            pg_sql=PBO_AUDIT_UPSERT_PG_SQL,
+            pg_sql=PBO_AUDIT_UPSERT_SQL.pg_sql,
         ),
         params,
     )

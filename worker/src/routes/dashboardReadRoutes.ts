@@ -8,18 +8,22 @@ import { buildDashboardV4ChartPacket } from '../lib/dashboardV4Contract'
 import { readMarketRegimeState } from '../lib/marketRegimeState'
 import { readV41DataRuntimeStatus } from '../lib/v41DataRuntime'
 import { databaseForDataDomain, databaseForTable } from '../lib/dataDomainRegistry'
-import { routedQueryFirst, type DualSqlSpec } from '../lib/pgNativeRouting'
+import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+} from '../lib/pgNativeRouting'
 
 export const DASHBOARD_BACKTEST_LATEST_SQL: DualSqlSpec = {
   id: 'research.dashboard.backtest_latest',
   d1Sql: 'SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
-  pgSql: 'SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
 }
 
 export const DASHBOARD_MC_LATEST_SQL: DualSqlSpec = {
   id: 'research.dashboard.mc_latest',
   d1Sql: 'SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
-  pgSql: 'SELECT * FROM research.monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.monte_carlo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
 }
 
 export const DASHBOARD_PBO_ATTEMPT_SQL: DualSqlSpec = {
@@ -60,7 +64,7 @@ export const DASHBOARD_PBO_ATTEMPT_SQL: DualSqlSpec = {
     'p.verdict_reason AS numeric_verdict_reason ' +
     'FROM research.pbo_attempt_receipts a ' +
     'LEFT JOIN research.pbo_results p ON p.id = a.pbo_result_id ' +
-    'ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC LIMIT 1',
+    'ORDER BY a.run_date DESC, a.created_at DESC NULLS LAST, a.attempt_id DESC LIMIT 1',
 }
 
 export const DASHBOARD_PBO_LATEST_SQL: DualSqlSpec = {
@@ -75,7 +79,7 @@ export const DASHBOARD_PBO_LATEST_SQL: DualSqlSpec = {
     'SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo, ' +
     'n_oos_negative, oos_mean_return, is_mean_return, degradation, ' +
     'go_live_verdict, verdict_reason, created_at ' +
-    'FROM research.pbo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+    'FROM research.pbo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
 }
 import {
   ARCHIVED_STATUS_LABEL,
@@ -323,9 +327,11 @@ dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
+  const routing = await freezeFlowRouting(c.env, ['research'])
   const row = await routedQueryFirst({
     domain: 'research',
     db: databaseForDataDomain(c.env, 'research'),
+    routing,
     sql: DASHBOARD_BACKTEST_LATEST_SQL,
   })
   return c.json(row ?? null)
@@ -335,9 +341,11 @@ dashboardReadRoutes.get('/api/backtest/monte-carlo', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
+  const routing = await freezeFlowRouting(c.env, ['research'])
   const row = await routedQueryFirst({
     domain: 'research',
     db: databaseForDataDomain(c.env, 'research'),
+    routing,
     sql: DASHBOARD_MC_LATEST_SQL,
   })
   return c.json(row ?? null)
@@ -583,16 +591,19 @@ dashboardReadRoutes.get('/api/backtest/pbo', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
+  const routing = await freezeFlowRouting(c.env, ['research'])
   const db = databaseForDataDomain(c.env, 'research')
   const [attemptRow, latestNumericResult] = await Promise.all([
     routedQueryFirst<Record<string, any>>({
       domain: 'research',
       db,
+      routing,
       sql: DASHBOARD_PBO_ATTEMPT_SQL,
     }),
     routedQueryFirst<Record<string, any>>({
       domain: 'research',
       db,
+      routing,
       sql: DASHBOARD_PBO_LATEST_SQL,
     }),
   ])

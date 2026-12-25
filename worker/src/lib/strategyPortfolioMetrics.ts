@@ -1,6 +1,13 @@
 import type { StrategyPortfolioMetrics } from './multiStrategyPleRouter'
 import type { StrategyEvidenceMode } from './strategySpec'
-import { routedQueryAll, type DualSqlSpec } from './pgNativeRouting'
+import {
+  DomainRoutingConfigError,
+  PgExecutionError,
+  PgTransportUnavailableError,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 
 export const STRATEGY_PORTFOLIO_BACKTEST_SQL: DualSqlSpec = {
   id: 'research.strategy_portfolio.backtest_overrides',
@@ -20,7 +27,7 @@ export const STRATEGY_PORTFOLIO_BACKTEST_SQL: DualSqlSpec = {
     'profit_factor, expectancy, raw_results, created_at ' +
     'FROM research.backtest_results ' +
     'WHERE total_trades > 0 AND run_date <= $1 ' +
-    'ORDER BY run_date DESC, created_at DESC LIMIT $2',
+    'ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT $2',
 }
 
 export const STRATEGY_PORTFOLIO_METRICS_SOURCE_VERSION = 'strategy-portfolio-metrics-v2'
@@ -145,6 +152,7 @@ export interface LoadStrategyPortfolioMetricOptions {
   backtestLimit?: number
   knownStrategyIds?: string[]
   evidenceMode?: StrategyEvidenceMode
+  routing?: FlowRoutingContext
 }
 
 function cleanText(value: unknown): string {
@@ -1022,14 +1030,25 @@ export async function loadStrategyPortfolioMetricOverrides(
   }
 
   if (evidenceMode === 'live_current') {
+    if (!options.routing) {
+      throw new DomainRoutingConfigError('routing_not_frozen', 'research')
+    }
     try {
       backtestRows = await routedQueryAll<StrategyBacktestResultMetricRow>({
         domain: 'research',
         db,
+        routing: options.routing,
         sql: STRATEGY_PORTFOLIO_BACKTEST_SQL,
         params: [asOfDate, backtestLimit],
       })
     } catch (error) {
+      if (
+        error instanceof DomainRoutingConfigError ||
+        error instanceof PgTransportUnavailableError ||
+        error instanceof PgExecutionError
+      ) {
+        throw error
+      }
       errors.push(error instanceof Error ? error.message : String(error))
     }
   }

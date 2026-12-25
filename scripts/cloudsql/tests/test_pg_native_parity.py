@@ -163,6 +163,29 @@ class TestPgNativeParityRules(unittest.TestCase):
         self.assertIn("limit_price", serialized)
         self.assertIn("float_mismatch", serialized)
 
+    def test_f6_null_ordering_mismatch_fails_red(self) -> None:
+        # SQLite DESC puts NULL last; unfixed PG DESC puts NULL first -> must fail red
+        rep = compare_result_sets(
+            "null_order_desc",
+            ["id", "created_at"],
+            [(2, "2026-12-25 01:00:00"), (1, None)],
+            ["id", "created_at"],
+            [(1, None), (2, "2026-12-25 01:00:00")],
+            clock_columns=("created_at",),
+        )
+        self.assertFalse(rep.ok)
+        self.assertGreaterEqual(len(rep.diffs), 1)
+        # Matching NULLS LAST order passes green
+        rep_ok = compare_result_sets(
+            "null_order_desc_fixed",
+            ["id", "created_at"],
+            [(2, "2026-12-25 01:00:00"), (1, None)],
+            ["id", "created_at"],
+            [(2, "2026-12-25 01:00:00"), (1, None)],
+            clock_columns=("created_at",),
+        )
+        self.assertTrue(rep_ok.ok)
+
 
 if __name__ == "__main__":
     unittest.main()

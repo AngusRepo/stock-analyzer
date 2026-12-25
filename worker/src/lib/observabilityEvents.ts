@@ -1,6 +1,11 @@
 import type { Bindings } from '../types'
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { routedQueryFirst, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
+import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 import { twToday } from './dateUtils'
 import { buildDataQualityReport, type DataQualityCheck } from './dataQualityMonitor'
 import { buildDeployGateReport } from './deployGate'
@@ -1084,12 +1089,12 @@ export const OBSERVABILITY_LATEST_BACKTEST_SQL: DualSqlSpec = {
     `,
   pgSql:
     'SELECT raw_results FROM research.backtest_results ' +
-    'WHERE raw_results IS NOT NULL ORDER BY run_date DESC, created_at DESC LIMIT 1',
+    'WHERE raw_results IS NOT NULL ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
 }
 
 async function readLatestValidationPackets(
   env: Bindings,
-  routing?: FlowRoutingContext,
+  routing: FlowRoutingContext,
 ): Promise<{
   packets: Array<Record<string, unknown>>
   error?: string
@@ -1332,6 +1337,7 @@ export async function buildLiveObservabilityEventReport(env: Bindings, options: 
   // The report and its deploy gate share one scheduler read and one data-quality read.
   // A UI poll (reuseRecent) may take either from another request in the last 30s; live diagnostics never do.
   const reuse = options.reuseRecent === true && options.live !== true
+  const researchRoutingPromise = freezeFlowRouting(env, ['research'])
   const schedulerRead = obsRecentRead(`scheduler:${twToday()}`, () => getSchedulerStatus(env), { reuse })
   const dataQualityRead = obsRecentRead(`data_quality:${date}`, () => buildDataQualityReport(env, { date }), { reuse })
 
@@ -1360,7 +1366,9 @@ export async function buildLiveObservabilityEventReport(env: Bindings, options: 
         .then((payload) => ({ payload }))
         .catch((error: unknown) => ({ error: String(error) }))
       : Promise.resolve({ skipped: true }),
-    readLatestValidationPackets(env),
+    researchRoutingPromise
+      .then((routing) => readLatestValidationPackets(env, routing))
+      .catch((error: unknown) => ({ packets: [], error: String(error) })),
     import('./adaptiveConfig')
       .then(({ getAdaptiveParamsForRegime }) => getAdaptiveParamsForRegime(env.KV))
       .then((params) => ({ params: params as unknown as Record<string, unknown> }))

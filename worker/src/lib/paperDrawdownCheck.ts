@@ -31,7 +31,7 @@ export const BACKTEST_REFERENCE_DUAL_SQL: DualSqlSpec = {
   d1Sql: BACKTEST_REFERENCE_SQL,
   pgSql:
     'SELECT id, run_date, strategy, timerange, total_trades, max_drawdown ' +
-    'FROM research.backtest_results ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1',
+    'FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1',
 }
 
 export const MONTE_CARLO_REFERENCE_SQL = `
@@ -47,7 +47,7 @@ export const MONTE_CARLO_REFERENCE_DUAL_SQL: DualSqlSpec = {
   id: 'research.drawdown_check.monte_carlo_reference',
   d1Sql: MONTE_CARLO_REFERENCE_SQL,
   pgSql:
-    "WITH m AS (SELECT * FROM research.monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC, id DESC LIMIT 1) " +
+    "WITH m AS (SELECT * FROM research.monte_carlo_results WHERE source = 'paper' ORDER BY run_date DESC, created_at DESC NULLS LAST, id DESC LIMIT 1) " +
     'SELECT id, run_date, source, n_simulations, n_trades, mdd_95th, ' +
     "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.simulation_method') END AS simulation_method, " +
     "CASE WHEN sv_compat.json_valid(raw_distribution) THEN sv_compat.json_extract(raw_distribution, '$.return_semantics') END AS return_semantics, " +
@@ -455,7 +455,7 @@ export async function loadOwnTradeCalibration(dbs: DrawdownCheckDatabases, input
 
 export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { accountId: number; today: string;
   heldSymbols: Set<string>; closed: (date: string) => Promise<boolean>; poolStore?: PoolMeanStore;
-  sharpeThreshold?: number | null; routing?: FlowRoutingContext }): Promise<DrawdownCheckResponse> {
+  sharpeThreshold?: number | null; routing: FlowRoutingContext }): Promise<DrawdownCheckResponse> {
   const [snapshots, backtest, monteCarlo] = await Promise.all([
     dbs.paper.prepare(DRAWDOWN_SNAPSHOTS_SQL).bind(input.accountId).all<SnapshotRow>(),
     routedQueryFirst<BacktestReferenceRow>({

@@ -7,7 +7,14 @@
 import type { CircuitBreakerState } from './riskTypes'
 import type { OrderValidation } from './riskTypes'
 import { paperAccountId } from './paperExecutionScope'
-import { routedExecute, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
+import {
+  DomainRoutingConfigError,
+  PgExecutionError,
+  PgTransportUnavailableError,
+  routedExecute,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 
 export const RISK_AUDIT_INSERT_SQL: DualSqlSpec = {
   id: 'exec.risk_audit.insert',
@@ -64,7 +71,7 @@ function severityFromState(s: RiskAuditEntry['riskState']): string {
 export async function writeAuditEntry(
   db: D1Database,
   entry: RiskAuditEntry,
-  routing?: FlowRoutingContext,
+  routing: FlowRoutingContext,
 ): Promise<void> {
   try {
     const severity = severityFromState(entry.riskState)
@@ -92,6 +99,13 @@ export async function writeAuditEntry(
       ],
     })
   } catch (e: any) {
+    if (
+      e instanceof DomainRoutingConfigError ||
+      e instanceof PgTransportUnavailableError ||
+      e instanceof PgExecutionError
+    ) {
+      throw e
+    }
     console.warn(`[RiskAudit] insert failed (non-fatal): ${e?.message ?? e}`)
   }
 }
@@ -99,7 +113,7 @@ export async function writeAuditEntry(
 /** Cron target: purge rows older than 90 days. */
 export async function pruneOldAuditEntries(
   db: D1Database,
-  routing?: FlowRoutingContext,
+  routing: FlowRoutingContext,
 ): Promise<number> {
   try {
     const res = await routedExecute({
@@ -112,6 +126,13 @@ export async function pruneOldAuditEntries(
     console.log(`[RiskAudit] pruned ${changes} rows older than 90d`)
     return changes
   } catch (e: any) {
+    if (
+      e instanceof DomainRoutingConfigError ||
+      e instanceof PgTransportUnavailableError ||
+      e instanceof PgExecutionError
+    ) {
+      throw e
+    }
     console.warn(`[RiskAudit] prune failed: ${e?.message ?? e}`)
     return 0
   }

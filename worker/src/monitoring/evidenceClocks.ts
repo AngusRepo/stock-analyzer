@@ -2,7 +2,12 @@
  * main Worker's own (shadowAClockFromRows, summarizeRfs, executionParityClockFromRows).
  * Not served (they SCAN today, see the P3 report): RFS cohort totals and matured outcomes. */
 import { executionParityClockFromRows, shadowAClockFromRows, type EvidenceClock, type IntentRow } from '../lib/shadowEvidenceClocks'
-import { routedQueryAll, type DualSqlSpec, type FlowRoutingContext } from '../lib/pgNativeRouting'
+import {
+  freezeFlowRouting,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from '../lib/pgNativeRouting'
 import { summarizeRfs, type RfsSummary } from '../lib/rfsSparseClock'
 import { STRATEGY_ROUTE_CHALLENGER_VERSION } from '../lib/strategyRouteCalibration'
 import { addDays, type MonitoringEnv } from './env'
@@ -67,7 +72,7 @@ async function executionParityClock(
   paper: D1Database,
   execution: D1Database,
   nowMs: number,
-  routing?: FlowRoutingContext,
+  routing: FlowRoutingContext,
 ): Promise<EvidenceClock> {
   const since = addDays(new Date(nowMs).toISOString().slice(0, 10), -30)
   const [paperResult, realRows] = await Promise.all([
@@ -92,11 +97,20 @@ function unavailable(mechanism: EvidenceClock['mechanism'], label: string, gover
   }
 }
 
-export async function evidenceClocksReport(env: MonitoringEnv, nowMs: number) {
+export async function evidenceClocksReport(
+  env: MonitoringEnv,
+  nowMs: number,
+  flowRouting?: FlowRoutingContext,
+) {
+  const executionRoutingPromise = flowRouting
+    ? Promise.resolve(flowRouting)
+    : freezeFlowRouting(env, ['execution'])
   const clocks = await Promise.all([
     shadowAClock(env.LEARNING_DB).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
     rfsClock(env.LEARNING_DB, env.PAPER_DB).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
-    executionParityClock(env.PAPER_DB, env.EXECUTION_DB, nowMs).catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
+    executionRoutingPromise
+      .then((routing) => executionParityClock(env.PAPER_DB, env.EXECUTION_DB, nowMs, routing))
+      .catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
   ])
   return {
     schema_version: 'shadow-evidence-clocks-v1', production_effect: false,

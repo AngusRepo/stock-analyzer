@@ -1,8 +1,8 @@
 """Unit tests for Card #953 (P0) Python per-domain D1/PG switching framework."""
 from __future__ import annotations
 
+import asyncio
 import json
-import os
 import sys
 import unittest
 from pathlib import Path
@@ -18,15 +18,20 @@ from services.pg_native_routing import (  # noqa: E402
     DualSql,
     PgExecutionError,
     PgTransportUnavailableError,
+    PsycopgPgTransport,
     create_frozen_flow_routing,
     flow_routing_scope,
     freeze_flow_routing,
+    freeze_flow_routing_from_raw,
     parse_domain_routing_raw,
+    routed_async_execute_bool,
+    routed_async_query,
     routed_atomic_batch_execute,
+    routed_batch_execute,
     routed_execute,
     routed_query,
-    routing_env_key,
     routing_kv_key,
+    try_routed_pg_query,
 )
 
 
@@ -51,7 +56,12 @@ class _RecordingPgTransport:
         self.calls.append(("batch_execute", list(statements), None))
         if self.error is not None:
             raise self.error
-        return {"total": len(statements), "success_count": len(statements), "error_count": 0, "changes_total": len(statements)}
+        return {
+            "total": len(statements),
+            "success_count": len(statements),
+            "error_count": 0,
+            "changes_total": len(statements),
+        }
 
     def atomic_batch_execute(self, statements, *, timeout=30.0):
         self.calls.append(("atomic_batch_execute", list(statements), None))
@@ -69,7 +79,7 @@ class _RecordingPgTransport:
 class TestPgNativeRouting(unittest.TestCase):
     def test_routing_keys_and_invalid_domain_fail_closed(self) -> None:
         self.assertEqual(routing_kv_key("execution"), "db:routing:v1:execution")
-        self.assertEqual(routing_env_key("research"), "DB_ROUTING_V1_RESEARCH")
+        self.assertEqual(routing_kv_key("research"), "db:routing:v1:research")
         with self.assertRaises(DomainRoutingConfigError) as ctx:
             routing_kv_key("not_a_domain")
         self.assertEqual(ctx.exception.code, "routing_domain_invalid")
@@ -122,6 +132,27 @@ class TestPgNativeRouting(unittest.TestCase):
         with self.assertRaises(DomainRoutingConfigError) as err:
             ctx.get_engine("paper")
         self.assertEqual(err.exception.code, "routing_domain_not_frozen")
+
+    def test_default_kv_reader_uses_strict_kv_client_and_never_env(self) -> None:
+        from services import kv_client
+
+        seen: list[tuple[str, bool]] = []
+
+        def fake_kv_get(key: str, timeout: float = 30.0, *, strict: bool = False):
+            seen.append((key, strict))
+            return json.dumps({"mode": "d1_only"}) if key == "db:routing:v1:execution" else None
+
+        with mock.patch.object(kv_client, "get", side_effect=fake_kv_get):
+            ctx = freeze_flow_routing(["execution"])
+        self.assertEqual(ctx.get_engine("execution"), "d1")
+        self.assertEqual(seen, [("db:routing:v1:execution", True)])
+
+    def test_freeze_from_raw_for_modal_dispatch_fails_closed(self) -> None:
+        ctx = freeze_flow_routing_from_raw({"research": json.dumps({"mode": "d1_only"})})
+        self.assertEqual(ctx.get_engine("research"), "d1")
+        with self.assertRaises(DomainRoutingConfigError) as err:
+            freeze_flow_routing_from_raw({"research": None})
+        self.assertEqual(err.exception.code, "routing_config_missing")
 
     def test_d1_mode_is_byte_identical(self) -> None:
         d1_calls: list[tuple[str, Any]] = []
@@ -218,26 +249,179 @@ class TestPgNativeRouting(unittest.TestCase):
             self.assertNotIn(forbidden, msg)
         self.assertEqual(d1_calls, [])
 
-    def test_missing_pg_transport_or_strict_missing_env_fails_closed(self) -> None:
-        ctx = create_frozen_flow_routing({"execution": "pg"})
-        with flow_routing_scope(ctx):
-            with self.assertRaises(PgTransportUnavailableError) as err:
-                routed_query(
-                    "execution",
-                    lambda *a, **kw: [],
-                    DualSql(d1_sql="SELECT 1", pg_sql="SELECT 1"),
-                )
-            self.assertEqual(err.exception.code, "pg_transport_not_configured")
+    def test_f2_and_f4_all_routed_helpers_fail_closed_unfrozen_missing_transport_and_pg_error(self) -> None:
+        dual = DualSql(
+            statement_id="exec.f4.stmt",
+            d1_sql="SELECT 1",
+            pg_sql="SELECT 1",
+        )
+        raw_err = RuntimeError("pg_drop")
+        setattr(raw_err, "sqlstate", "08006")
 
-        with mock.patch.dict(os.environ, {"DB_ROUTING_STRICT": "true"}, clear=False):
-            os.environ.pop("DB_ROUTING_V1_EXECUTION", None)
-            with self.assertRaises(DomainRoutingConfigError) as err2:
-                routed_query(
-                    "execution",
-                    lambda *a, **kw: [],
-                    DualSql(d1_sql="SELECT 1", pg_sql="SELECT 1"),
+        def run_all_modes(ctx_or_none, expected_exc, expected_code):
+            d1_calls: list[str] = []
+
+            def d1_sync(*a, **kw):
+                d1_calls.append("sync")
+                return []
+
+            async def d1_async(*a, **kw):
+                d1_calls.append("async")
+                return []
+
+            def invoke():
+                with self.assertRaises(expected_exc) as e1:
+                    routed_query("execution", d1_sync, dual)
+                self.assertEqual(e1.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e2:
+                    routed_execute("execution", d1_sync, dual)
+                self.assertEqual(e2.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e3:
+                    routed_batch_execute("execution", d1_sync, [(dual, [])])
+                self.assertEqual(e3.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e4:
+                    routed_atomic_batch_execute("execution", d1_sync, [(dual, [])])
+                self.assertEqual(e4.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e5:
+                    try_routed_pg_query("execution", dual)
+                self.assertEqual(e5.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e6:
+                    asyncio.run(routed_async_query("execution", d1_async, dual))
+                self.assertEqual(e6.exception.code, expected_code)
+
+                with self.assertRaises(expected_exc) as e7:
+                    asyncio.run(routed_async_execute_bool("execution", d1_async, dual))
+                self.assertEqual(e7.exception.code, expected_code)
+
+                if expected_exc is PgExecutionError:
+                    self.assertEqual(e1.exception.statement_id, "exec.f4.stmt")
+                    self.assertEqual(e2.exception.statement_id, "exec.f4.stmt")
+                    self.assertEqual(e5.exception.statement_id, "exec.f4.stmt")
+                    self.assertEqual(e6.exception.statement_id, "exec.f4.stmt")
+                    self.assertEqual(e7.exception.statement_id, "exec.f4.stmt")
+
+            if ctx_or_none is None:
+                invoke()
+            else:
+                with flow_routing_scope(ctx_or_none):
+                    invoke()
+            self.assertEqual(d1_calls, [], f"D1 must never be touched for {expected_code}")
+
+        # 1. Missing flow context -> routing_not_frozen (never defaults to D1)
+        run_all_modes(None, DomainRoutingConfigError, "routing_not_frozen")
+
+        # 2. PG mode without configured transport -> pg_transport_not_configured
+        run_all_modes(
+            create_frozen_flow_routing({"execution": "pg"}),
+            PgTransportUnavailableError,
+            "pg_transport_not_configured",
+        )
+
+        # 3. PG mode with transport error -> PgExecutionError (with statement_id) and D1 calls = 0
+        run_all_modes(
+            create_frozen_flow_routing(
+                {"execution": "pg"},
+                pg_transports={"execution": _RecordingPgTransport(error=raw_err)},
+            ),
+            PgExecutionError,
+            "pg_08006",
+        )
+
+    def test_f2_repro_repository_unfrozen_fails_and_flow_scope_ignores_midflow_kv_flip(self) -> None:
+        from services.broker_execution_repository import D1BrokerExecutionRepository
+
+        d1_queries: list[str] = []
+
+        def fake_d1_query(sql, params=None, timeout=60.0):
+            d1_queries.append(sql)
+            return [{"n": 0}]
+
+        def fake_d1_exec(sql, params=None, timeout=60.0):
+            return {"success": True, "meta": {"changes": 0}}
+
+        repo = D1BrokerExecutionRepository(query_fn=fake_d1_query, execute_fn=fake_d1_exec)
+
+        # Unfrozen -> must raise routing_not_frozen:execution, D1 called 0 times
+        with self.assertRaises(DomainRoutingConfigError) as err:
+            repo.daily_side_order_count("2026-12-25", "buy")
+        self.assertEqual(err.exception.code, "routing_not_frozen")
+        self.assertEqual(d1_queries, [])
+
+        # Frozen once at flow start -> two calls on same repo never re-read KV or switch mid-flow
+        kv_state = {"db:routing:v1:execution": json.dumps({"mode": "d1_only"})}
+        kv_reads: list[str] = []
+
+        def reader(k: str) -> str | None:
+            kv_reads.append(k)
+            return kv_state.get(k)
+
+        ctx = freeze_flow_routing(["execution"], kv_reader=reader)
+        with flow_routing_scope(ctx):
+            self.assertEqual(repo.daily_side_order_count("2026-12-25", "buy"), 0)
+            kv_state["db:routing:v1:execution"] = json.dumps({"mode": "pg_native"})
+            self.assertEqual(repo.daily_side_order_count("2026-12-25", "sell"), 0)
+
+        self.assertEqual(kv_reads, ["db:routing:v1:execution"])
+        self.assertEqual(len(d1_queries), 2)
+
+    def test_s2_and_s4_psycopg_transport_mid_batch_rollback_and_statement_id(self) -> None:
+        executed: list[str] = []
+        state = {"committed": 0, "rolled_back": 0}
+
+        class _FakeCursor:
+            description = None
+            rowcount = 1
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute(self, sql, params=None):
+                executed.append(sql)
+                if "FAIL_SECOND" in sql:
+                    e = RuntimeError("unique violation")
+                    setattr(e, "sqlstate", "23505")
+                    raise e
+
+            def fetchall(self):
+                return []
+
+        class _FakeConn:
+            def commit(self):
+                state["committed"] += 1
+
+            def rollback(self):
+                state["rolled_back"] += 1
+
+        transport = PsycopgPgTransport(conn=_FakeConn(), domain="execution")
+        with mock.patch.object(PsycopgPgTransport, "_open_raw_cursor", return_value=_FakeCursor()):
+            # S4: query error carries statement_id
+            with self.assertRaises(PgExecutionError) as qerr:
+                transport.query("SELECT FAIL_SECOND", statement_id="exec.s4.query")
+            self.assertEqual(qerr.exception.statement_id, "exec.s4.query")
+            self.assertEqual(qerr.exception.code, "pg_23505")
+
+            # S2: mid-batch failure rolls back entire batch (never commits)
+            with self.assertRaises(PgExecutionError) as berr:
+                transport.batch_execute(
+                    [
+                        ("INSERT INTO execution.risk_audit_log VALUES ($1)", ("ok",)),
+                        ("INSERT INTO execution.risk_audit_log VALUES ('FAIL_SECOND')", ()),
+                    ],
+                    statement_id="exec.s2.batch",
                 )
-            self.assertEqual(err2.exception.code, "routing_config_missing")
+            self.assertEqual(berr.exception.statement_id, "exec.s2.batch")
+            self.assertEqual(berr.exception.code, "pg_23505")
+
+        self.assertEqual(state["committed"], 0)
+        self.assertEqual(state["rolled_back"], 2)
 
 
 if __name__ == "__main__":

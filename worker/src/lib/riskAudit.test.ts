@@ -3,7 +3,10 @@ import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import type { Bindings } from '../types'
 import { writeAuditEntry } from './riskAudit'
+import { createFrozenFlowRouting } from './pgNativeRouting'
 import { withPaperExecutionScope } from './paperExecutionScope'
+
+const EXECUTION_D1_ROUTING = createFrozenFlowRouting({ execution: 'd1' })
 
 function fixture() {
   const sqlite = new DatabaseSync(':memory:')
@@ -30,7 +33,7 @@ test('risk audit follows the same account as overlapping native execution scopes
     }, async () => {
       await new Promise(resolve => setTimeout(resolve, accountId === 2 ? 5 : 1))
       await writeAuditEntry(f.db, { triggerEvent: 'intraday_buy', symbol: '2330',
-        decision: 'deferred', riskState, configVersion: 'account-' + accountId })
+        decision: 'deferred', riskState, configVersion: 'account-' + accountId }, EXECUTION_D1_ROUTING)
     })))
     const rows = f.sqlite.prepare('SELECT account_id,config_version,risk_state_json FROM risk_audit_log ORDER BY account_id').all()
     assert.deepEqual(rows.map(row => row.account_id), [2, 7])
@@ -42,12 +45,12 @@ test('risk audit follows the same account as overlapping native execution scopes
 test('unscoped risk audit retains the existing Paper account', async () => {
   const f = fixture()
   try {
-    await writeAuditEntry(f.db, { triggerEvent: 'morning_setup', decision: 'deferred', riskState })
+    await writeAuditEntry(f.db, { triggerEvent: 'morning_setup', decision: 'deferred', riskState }, EXECUTION_D1_ROUTING)
     assert.equal(f.sqlite.prepare('SELECT account_id FROM risk_audit_log').get()!.account_id, 1)
   } finally { f.sqlite.close() }
 })
 
 test('audit storage failure remains non-fatal', async () => {
   const db = { prepare() { throw new Error('unavailable_audit_store') } } as unknown as D1Database
-  await assert.doesNotReject(writeAuditEntry(db, { triggerEvent: 'intraday_buy', decision: 'deferred', riskState }))
+  await assert.doesNotReject(writeAuditEntry(db, { triggerEvent: 'intraday_buy', decision: 'deferred', riskState }, EXECUTION_D1_ROUTING))
 })

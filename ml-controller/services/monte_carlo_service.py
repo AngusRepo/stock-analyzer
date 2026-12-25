@@ -544,6 +544,57 @@ def _run_monte_carlo(
     return result
 
 
+from services.pg_native_routing import (
+    DualSql,
+    routed_async_execute_bool,
+    routed_async_query,
+)
+
+MC_BACKTEST_BY_DATE_SQL = DualSql(
+    statement_id="research.mc.backtest_by_date",
+    d1_sql="""SELECT id, run_date, created_at, raw_results FROM backtest_results
+                   WHERE run_date = ?
+                     AND strategy = 'replay_mode_b'
+                   ORDER BY created_at DESC LIMIT 1""",
+    pg_sql=(
+        "SELECT id, run_date, created_at, raw_results FROM research.backtest_results "
+        "WHERE run_date = $1 AND strategy = 'replay_mode_b' "
+        "ORDER BY created_at DESC NULLS LAST LIMIT 1"
+    ),
+)
+
+MC_FIND_EXISTING_SQL = DualSql(
+    statement_id="research.mc.find_existing",
+    d1_sql="""SELECT id, raw_distribution
+                   FROM monte_carlo_results
+                   WHERE run_date = ? AND source = ?
+                   LIMIT 1""",
+    pg_sql=(
+        "SELECT id, raw_distribution FROM research.monte_carlo_results "
+        "WHERE run_date = $1 AND source = $2 LIMIT 1"
+    ),
+)
+
+MC_INSERT_IGNORE_SQL = DualSql(
+    statement_id="research.mc.insert_ignore",
+    d1_sql="""INSERT OR IGNORE INTO monte_carlo_results
+                       (run_date, source, n_simulations, n_trades,
+                        historical_mdd, mdd_median, mdd_mean, mdd_std,
+                        mdd_95th, mdd_99th, mdd_worst, mdd_best,
+                        go_live_verdict, verdict_reason, raw_distribution)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+    pg_sql=(
+        "INSERT INTO research.monte_carlo_results "
+        "(run_date, source, n_simulations, n_trades, "
+        "historical_mdd, mdd_median, mdd_mean, mdd_std, "
+        "mdd_95th, mdd_99th, mdd_worst, mdd_best, "
+        "go_live_verdict, verdict_reason, raw_distribution) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) "
+        "ON CONFLICT DO NOTHING"
+    ),
+)
+
+
 async def run_monte_carlo_mdd(
     n_simulations: int = DEFAULT_N_SIMULATIONS,
     source: str = "paper",
@@ -629,24 +680,10 @@ async def run_monte_carlo_mdd(
                     "error": "expected_run_date is required for backtest Monte Carlo evidence",
                     "status": "failed",
                 }
-            from services.pg_native_routing import DualSql, routed_async_query
-
-            _mc_bt_sql = DualSql(
-                statement_id="research.mc.backtest_by_date",
-                d1_sql="""SELECT id, run_date, created_at, raw_results FROM backtest_results
-                   WHERE run_date = ?
-                     AND strategy = 'replay_mode_b'
-                   ORDER BY created_at DESC LIMIT 1""",
-                pg_sql=(
-                    "SELECT id, run_date, created_at, raw_results FROM research.backtest_results "
-                    "WHERE run_date = $1 AND strategy = 'replay_mode_b' "
-                    "ORDER BY created_at DESC LIMIT 1"
-                ),
-            )
             row = await routed_async_query(
                 "research",
                 lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
-                _mc_bt_sql,
+                MC_BACKTEST_BY_DATE_SQL,
                 [expected_run_date],
             )
 
@@ -763,45 +800,10 @@ async def run_monte_carlo_mdd(
         success = True
         idempotent = False
         if persist:
-            from services.pg_native_routing import (
-                DualSql,
-                routed_async_execute_bool,
-                routed_async_query,
-            )
-
-            _mc_existing_sql = DualSql(
-                statement_id="research.mc.find_existing",
-                d1_sql="""SELECT id, raw_distribution
-                   FROM monte_carlo_results
-                   WHERE run_date = ? AND source = ?
-                   LIMIT 1""",
-                pg_sql=(
-                    "SELECT id, raw_distribution FROM research.monte_carlo_results "
-                    "WHERE run_date = $1 AND source = $2 LIMIT 1"
-                ),
-            )
-            _mc_insert_sql = DualSql(
-                statement_id="research.mc.insert_ignore",
-                d1_sql="""INSERT OR IGNORE INTO monte_carlo_results
-                       (run_date, source, n_simulations, n_trades,
-                        historical_mdd, mdd_median, mdd_mean, mdd_std,
-                        mdd_95th, mdd_99th, mdd_worst, mdd_best,
-                        go_live_verdict, verdict_reason, raw_distribution)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                pg_sql=(
-                    "INSERT INTO research.monte_carlo_results "
-                    "(run_date, source, n_simulations, n_trades, "
-                    "historical_mdd, mdd_median, mdd_mean, mdd_std, "
-                    "mdd_95th, mdd_99th, mdd_worst, mdd_best, "
-                    "go_live_verdict, verdict_reason, raw_distribution) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) "
-                    "ON CONFLICT DO NOTHING"
-                ),
-            )
             existing = await routed_async_query(
                 "research",
                 lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
-                _mc_existing_sql,
+                MC_FIND_EXISTING_SQL,
                 [evidence_run_date, source],
             )
             if existing:
@@ -818,7 +820,7 @@ async def run_monte_carlo_mdd(
                 success = await routed_async_execute_bool(
                     "research",
                     lambda sql, p=None: _d1_exec(client, sql, p, domain=D1DataDomain.RESEARCH),
-                    _mc_insert_sql,
+                    MC_INSERT_IGNORE_SQL,
                     [
                         evidence_run_date,
                         source,

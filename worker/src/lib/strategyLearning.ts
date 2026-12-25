@@ -2530,11 +2530,20 @@ export async function listStrategyRewardSourceRows(
     if (canonicalRunIds) {
       const candidates = Object.keys(canonicalRunIds)
         .filter((date) => (!options.startDate || date >= options.startDate) && (!options.endDate || date <= options.endDate))
-      const ready = candidates.length ? await pacer.runAuxQuery(() => db.prepare(`
-        SELECT DISTINCT producer_run_id FROM strategy_label_matrix_runs_v4
-         WHERE status='ready' AND producer_run_id IN (SELECT value FROM json_each(?))
-      `).bind(JSON.stringify(candidates.map((date) => canonicalRunIds[date]))).all<{ producer_run_id: string }>()) : { results: [] }
-      const readyRunIds = new Set((ready.results ?? []).map((row) => row.producer_run_id))
+      const candidateRunIds = [...new Set(candidates.map((date) => canonicalRunIds[date]))]
+      const readyRunIds = new Set<string>()
+      // Chunked IN (...) keeps binds <= 90 (below D1's 100-bind limit) and uses
+      // idx_strategy_label_matrix_runs_v4_payload without json_each VIRTUAL TABLE.
+      const readyChunkSize = 90
+      for (let offset = 0; offset < candidateRunIds.length; offset += readyChunkSize) {
+        const chunk = candidateRunIds.slice(offset, offset + readyChunkSize)
+        const placeholders = chunk.map(() => '?').join(',')
+        const ready = await pacer.runAuxQuery(() => db.prepare(`
+          SELECT DISTINCT producer_run_id FROM strategy_label_matrix_runs_v4
+           WHERE status='ready' AND producer_run_id IN (${placeholders})
+        `).bind(...chunk).all<{ producer_run_id: string }>())
+        for (const row of ready.results ?? []) readyRunIds.add(row.producer_run_id)
+      }
       signalDates = candidates.filter((date) => readyRunIds.has(canonicalRunIds[date])).sort()
     }
     const maxPasses = Math.max(1, options.maxDatePasses ?? STRATEGY_REWARD_SOURCE_MAX_DATE_PASSES)
@@ -2564,10 +2573,21 @@ export async function listStrategyRewardSourceRows(
         cursorDate, cursorStrategyId, cursorSymbol, cursorStrategyVersion,
       ]
       if (options.canonicalRunIds) {
-        clauses.push("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
-        binds.push(JSON.stringify(passDates
-          ? Object.fromEntries(passDates.map((date) => [date, options.canonicalRunIds![date]]))
-          : options.canonicalRunIds))
+        if (passDates?.length === 1) {
+          // F1 Option A: single-date pass binds m.producer_run_id=? and r.producer_run_id=?
+          // directly, eliminating per-row json_each(?) VIRTUAL TABLE scans.
+          const canonicalRunId = options.canonicalRunIds[passDates[0]]
+          clauses.push('m.producer_run_id = ?', 'r.producer_run_id = ?')
+          binds.push(canonicalRunId, canonicalRunId)
+        } else {
+          // Multi-date fallback (> maxDatePasses dates in one pass): retains json_each(?)
+          // so binds stay bounded and (signal_date, strategy_id, symbol, strategy_version)
+          // stays unique across same-day stale runs for the keyset cursor.
+          clauses.push("EXISTS (SELECT 1 FROM json_each(?) h WHERE h.key=m.signal_date AND h.value=m.producer_run_id)")
+          binds.push(JSON.stringify(passDates
+            ? Object.fromEntries(passDates.map((date) => [date, options.canonicalRunIds![date]]))
+            : options.canonicalRunIds))
+        }
       } else {
         clauses.push("EXISTS (SELECT 1 FROM canonical_run_heads h WHERE h.logical_run_key = 'screener:' || m.signal_date || ':TW:production:market_screener' AND h.run_id = m.producer_run_id)")
       }

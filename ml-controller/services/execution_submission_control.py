@@ -8,16 +8,39 @@ Append-only, hash-chained rows in execution D1 ``live_submission_control_v1``:
   Wei's go (env/Secret), and the approval must not have expired.
 Live is open only while the newest row is a still-valid resume. An empty,
 broken or unreadable chain, or any env/approval drift, reads as paused.
+
+CR r1 F2:
+- Order submission checks use 1 attempt and a strict 1.5s wall-clock cap (no
+  D1 overload retry storm), failing closed immediately on timeout or 429.
+- Admin UI reads, pause, and resume retain normal D1 retries.
+
+Wei 12/25 AQ (Card #160):
+- When an unreadable control record blocks orders, immediately emit a Discord
+  alert reporting blocked buy/sell counts (zero account numbers, zero amounts),
+  deduplicated once per 10 minutes per trading day per reason.
 """
 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import logging
+import os
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
+from zoneinfo import ZoneInfo
 
+try:
+    import httpx
+except ModuleNotFoundError:  # allow pure domain tests without HTTP deps
+    httpx = None
+
+
+logger = logging.getLogger(__name__)
 
 GENESIS_SHA256 = "0" * 64
 POLICY = "stop_new_live_orders_preserve_broker_lifecycle_v1"
@@ -31,6 +54,13 @@ PAUSED = "live_submission_paused"
 OPEN = "live_submission_open"
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
+DEFAULT_READ_TIMEOUT_SECONDS = 5.0
+SUBMIT_READ_TIMEOUT_SECONDS = 1.5  # F2: 1 attempt, 1-2s total cap on order submission path
+ALERT_DEDUPE_WINDOW_SECONDS = 600.0  # Wei 12/25 AQ: once per 10 minutes per trading day per reason
+ALERT_HTTP_TIMEOUT_SECONDS = 2.0
+UNREADABLE_CONTROL_PREFIX = "live_submission_control_"
+TW = ZoneInfo("Asia/Taipei")
+
 
 class SubmissionControlConflict(ValueError):
     """The command is not valid for the current control state or approval."""
@@ -41,6 +71,193 @@ def row_sha256(row: Mapping[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def unreadable_control_reason(closed_reason: str | None) -> str | None:
+    """Return the normalized unreadable-control reason code, or None for normal pause/approval states."""
+    if not closed_reason:
+        return None
+    text = str(closed_reason).strip()
+    if text.startswith(f"{PAUSED}:"):
+        text = text.split(":", 1)[1]
+    return text if text.startswith(UNREADABLE_CONTROL_PREFIX) else None
+
+
+def _counts_for_block(*, buy_count: int = 0, sell_count: int = 0, side: str | None = None) -> tuple[int, int]:
+    buys = max(0, int(buy_count))
+    sells = max(0, int(sell_count))
+    if buys == 0 and sells == 0 and side:
+        lowered = str(side).strip().lower()
+        if lowered == "buy":
+            buys = 1
+        elif lowered == "sell":
+            sells = 1
+    return buys, sells
+
+
+def build_unreadable_control_alert_payload(
+    *,
+    reason: str,
+    buy_count: int,
+    sell_count: int,
+    trading_date: str,
+    at: datetime,
+) -> dict[str, Any]:
+    """Build a Discord embed payload with buy/sell counts only (never account numbers or amounts)."""
+    tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    buys = max(0, int(buy_count))
+    sells = max(0, int(sell_count))
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "live_submission_control_unavailable"))[:120]
+    safe_day = re.sub(r"[^0-9-]", "", str(trading_date or ""))[:10] or at.astimezone(TW).date().isoformat()
+    description = "\n".join([
+        f"**原因：** `{safe_reason}`",
+        f"**交易日：** `{safe_day}`",
+        f"**擋下委託：** 買單 `{buys}` 筆、賣單 `{sells}` 筆",
+        f"**時間：** {tw_stamp}",
+        "控制紀錄無法讀取，依 Fail-Closed 規則買賣皆停（同交易日同原因 10 分鐘內不重複告警）。",
+    ])
+    return {
+        "embeds": [
+            {
+                "title": "⚠️ Live 委託控制紀錄讀取失敗 — 已停止買賣送單",
+                "description": description,
+                "color": 0xED4245,
+                "footer": {"text": "StockVision · Live Submission Control (R17)"},
+            }
+        ]
+    }
+
+
+def _send_discord_webhook(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> bool:
+    values = env if env is not None else os.environ
+    webhook_url = str(values.get("DISCORD_WEBHOOK_URL") or "").strip()
+    if not webhook_url or httpx is None:
+        return False
+    try:
+        resp = httpx.post(webhook_url, json=payload, timeout=ALERT_HTTP_TIMEOUT_SECONDS)
+        if 200 <= int(resp.status_code) < 300:
+            return True
+        logger.warning("[LiveSubmissionControl] Discord webhook returned HTTP %s", resp.status_code)
+        return False
+    except Exception as exc:
+        logger.warning("[LiveSubmissionControl] Discord alert send failed: %s", exc.__class__.__name__)
+        return False
+
+
+class SubmissionControlAlerter:
+    """Thread-safe 10-minute-per-trading-day-per-reason Discord alert deduper (Wei 12/25 AQ)."""
+
+    def __init__(
+        self,
+        *,
+        sender: Callable[[dict[str, Any]], Any] | None = None,
+        now: Callable[[], datetime] | None = None,
+        env: Mapping[str, str] | None = None,
+        dedupe_window_seconds: float = ALERT_DEDUPE_WINDOW_SECONDS,
+    ) -> None:
+        self._sender = sender
+        self._now = now or (lambda: datetime.now(timezone.utc))
+        self._env = env
+        self._dedupe_window_seconds = float(dedupe_window_seconds)
+        self._lock = threading.Lock()
+        self._last_sent: dict[tuple[str, str], datetime] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._last_sent.clear()
+
+    def notify_unreadable_blocked(
+        self,
+        *,
+        reason: str,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        side: str | None = None,
+        trading_date: str | None = None,
+        now: datetime | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> bool:
+        normalized_reason = unreadable_control_reason(reason)
+        if normalized_reason is None:
+            return False
+        buys, sells = _counts_for_block(buy_count=buy_count, sell_count=sell_count, side=side)
+        current = now if now is not None else self._now()
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        day = str(trading_date or "").strip() or current.astimezone(TW).date().isoformat()
+        dedupe_key = (day, normalized_reason)
+
+        with self._lock:
+            previous = self._last_sent.get(dedupe_key)
+            if previous is not None and (current - previous).total_seconds() < self._dedupe_window_seconds:
+                return False
+            # Reserve slot before network I/O so concurrent blocked legs do not double-fire.
+            self._last_sent[dedupe_key] = current
+
+        payload = build_unreadable_control_alert_payload(
+            reason=normalized_reason,
+            buy_count=buys,
+            sell_count=sells,
+            trading_date=day,
+            at=current,
+        )
+        try:
+            if self._sender is not None:
+                outcome = self._sender(payload)
+                sent = True if outcome is None else bool(outcome)
+            else:
+                sent = _send_discord_webhook(payload, env=env if env is not None else self._env)
+        except Exception as exc:
+            logger.warning("[LiveSubmissionControl] alert sender failed: %s", exc.__class__.__name__)
+            sent = False
+
+        if not sent:
+            with self._lock:
+                if self._last_sent.get(dedupe_key) == current:
+                    if previous is None:
+                        self._last_sent.pop(dedupe_key, None)
+                    else:
+                        self._last_sent[dedupe_key] = previous
+        return sent
+
+
+_DEFAULT_ALERTER = SubmissionControlAlerter()
+
+
+def notify_control_unreadable_blocked(
+    *,
+    reason: str | None,
+    buy_count: int = 0,
+    sell_count: int = 0,
+    side: str | None = None,
+    trading_date: str | None = None,
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+    alerter: SubmissionControlAlerter | None = None,
+) -> bool:
+    if not reason:
+        return False
+    target = alerter if alerter is not None else _DEFAULT_ALERTER
+    return target.notify_unreadable_blocked(
+        reason=reason,
+        buy_count=buy_count,
+        sell_count=sell_count,
+        side=side,
+        trading_date=trading_date,
+        now=now,
+        env=env,
+    )
+
+
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.kind == inspect.Parameter.VAR_KEYWORD or param.name == name
+        for param in params
+    )
 
 
 def _parse_time(value: Any) -> datetime | None:
@@ -69,6 +286,9 @@ class D1SubmissionControl:
         execute: Callable | None = None,
         env: Mapping[str, str] | None = None,
         now: Callable[[], datetime] | None = None,
+        alerter: SubmissionControlAlerter | None = None,
+        alert_sender: Callable[[dict[str, Any]], Any] | None = None,
+        submit_timeout_seconds: float = SUBMIT_READ_TIMEOUT_SECONDS,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
@@ -78,18 +298,38 @@ class D1SubmissionControl:
             client = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True)
             query, execute = client.query, client.execute
         if env is None:
-            import os
-
             env = os.environ
         self._query, self._execute, self._env = query, execute, env
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self._query_accepts_max_attempts = _accepts_kwarg(query, "max_attempts")
+        self._submit_timeout_seconds = max(0.1, min(float(submit_timeout_seconds), 2.0))
+        if alert_sender is not None:
+            self._alerter = SubmissionControlAlerter(sender=alert_sender, now=self._now, env=self._env)
+        elif alerter is not None:
+            self._alerter = alerter
+        else:
+            self._alerter = _DEFAULT_ALERTER
 
     # ---- reads -------------------------------------------------------------
-    def _chain(self) -> list[dict[str, Any]]:
-        rows = [dict(row) for row in self._query(
+    def _chain(
+        self,
+        *,
+        timeout: float = DEFAULT_READ_TIMEOUT_SECONDS,
+        max_attempts: int | None = None,
+    ) -> list[dict[str, Any]]:
+        sql = (
             "SELECT sequence,action,request_id,actor,reason,approval_scope,approval_expires_at,"
             "gate_receipt_sha256,created_at,previous_sha256,row_sha256 "
-            "FROM live_submission_control_v1 ORDER BY sequence", [], 5.0)]
+            "FROM live_submission_control_v1 ORDER BY sequence"
+        )
+        started = time.monotonic()
+        if max_attempts is not None and self._query_accepts_max_attempts:
+            raw_rows = self._query(sql, [], timeout, max_attempts=max_attempts)
+        else:
+            raw_rows = self._query(sql, [], timeout)
+        if max_attempts is not None and (time.monotonic() - started) > timeout:
+            raise TimeoutError("live_submission_control_timeout")
+        rows = [dict(row) for row in raw_rows]
         if not rows:
             raise RuntimeError("live_submission_control_empty")
         previous = GENESIS_SHA256
@@ -123,13 +363,20 @@ class D1SubmissionControl:
             return "live_approval_expired"
         return None
 
-    def state(self) -> dict[str, Any]:
-        """Fail-closed readback; never raises."""
+    def state(self, *, fast_fail: bool = False) -> dict[str, Any]:
+        """Fail-closed readback; never raises.
+
+        ``fast_fail=True`` (used on order submission paths) caps the read to 1
+        attempt and ``self._submit_timeout_seconds`` (1-2s) with zero retries.
+        """
         try:
-            rows = self._chain()
+            if fast_fail:
+                rows = self._chain(timeout=self._submit_timeout_seconds, max_attempts=1)
+            else:
+                rows = self._chain(timeout=DEFAULT_READ_TIMEOUT_SECONDS)
         except Exception as exc:
             text = str(exc)
-            reason = text if text.startswith("live_submission_control_") else "live_submission_control_unavailable"
+            reason = text if text.startswith(UNREADABLE_CONTROL_PREFIX) else "live_submission_control_unavailable"
             return {"status": PAUSED, "reason": reason, "receipt": None, "durable_pause": False, "policy": POLICY}
         latest = rows[-1]
         receipt = self._receipt(latest)
@@ -144,9 +391,31 @@ class D1SubmissionControl:
         return {"status": OPEN, "reason": None, "receipt": receipt, "durable_pause": False, "policy": POLICY}
 
     def closed_reason(self) -> str | None:
-        """None only when new Live orders may be submitted."""
-        state = self.state()
+        """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""
+        state = self.state(fast_fail=True)
         return None if state["status"] == OPEN else f"live_submission_paused:{state['reason']}"
+
+    def notify_blocked_if_unreadable(
+        self,
+        closed_reason: str | None,
+        *,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        side: str | None = None,
+        trading_date: str | None = None,
+    ) -> bool:
+        """Emit a deduplicated Discord alert when an unreadable control record blocked orders."""
+        if unreadable_control_reason(closed_reason) is None:
+            return False
+        return self._alerter.notify_unreadable_blocked(
+            reason=str(closed_reason),
+            buy_count=buy_count,
+            sell_count=sell_count,
+            side=side,
+            trading_date=trading_date,
+            now=self._now(),
+            env=self._env,
+        )
 
     # ---- writes ------------------------------------------------------------
     def _append(self, rows: list[dict[str, Any]], fields: dict[str, Any]) -> None:

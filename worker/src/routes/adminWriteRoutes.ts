@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { twToday } from '../lib/dateUtils'
-import { getBearerToken, verifyJWT, requireAdminJWT, requireAdminOrServiceToken, requireServiceToken } from '../lib/auth'
+import { getBearerToken, verifyActiveJWT, requireAdminJWT, requireAdminOrServiceToken, requireServiceToken } from '../lib/auth'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import {
   buildStrategyFormalMatureCompatibilitySql,
@@ -25,7 +25,8 @@ export const adminWriteRoutes = new Hono<{ Bindings: Bindings; Variables: Variab
 
 async function executionActor(c: { req: { header: (name: string) => string | undefined }; env: Bindings }): Promise<string> {
   const token = getBearerToken(c.req.header('Authorization'))
-  const payload = token ? await verifyJWT(token, c.env.JWT_SECRET) : null
+  const verified = token ? await verifyActiveJWT(token, c.env) : null
+  const payload = verified?.ok ? verified.payload : null
   return `admin:${String(payload?.sub ?? 'unknown').slice(0, 128)}`
 }
 

@@ -9,6 +9,8 @@ CREATE TABLE IF NOT EXISTS live_account_observations_v1 (
 );
 CREATE INDEX IF NOT EXISTS idx_live_account_observations_time
 ON live_account_observations_v1(account_scope, observed_at);
+CREATE INDEX IF NOT EXISTS idx_live_account_observations_observed_at
+ON live_account_observations_v1(observed_at);
 CREATE TRIGGER IF NOT EXISTS live_account_observations_no_update
 BEFORE UPDATE ON live_account_observations_v1 BEGIN SELECT RAISE(ABORT,'live_account_observation_immutable'); END;
 CREATE TRIGGER IF NOT EXISTS live_account_observations_no_delete

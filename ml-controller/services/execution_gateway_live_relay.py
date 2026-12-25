@@ -10,7 +10,11 @@ from urllib.parse import quote
 import httpx
 
 from services.broker_execution_contract import parse_time, signature_valid
-from services.execution_submission_control import D1SubmissionControl
+from services.execution_submission_control import (
+    D1SubmissionControl,
+    notify_control_unreadable_blocked,
+    unreadable_control_reason,
+)
 from services.execution_gateway_shadow_relay import _safe_gateway_url, _truthy, fetch_google_identity_token
 
 
@@ -59,12 +63,27 @@ def relay_execution_live_submit(
     if not scope or approval.get("scope") != scope or expiry is None or expiry <= datetime.now(timezone.utc):
         return {"status": "blocked", "reason": "live_trading_approval_unavailable"}
     # R17 controller lock: the durable pause/resume chain must read open.
+    control: Any | None = None
     try:
         control = submission_control if submission_control is not None else D1SubmissionControl(env=values)
         closed = control.closed_reason()
     except Exception:
         closed = "live_submission_control_unavailable"
     if closed is not None:
+        if unreadable_control_reason(str(closed)) is not None:
+            packet_intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+            side = str(packet_intent.get("side") or "").lower() or None
+            trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "").strip() or None
+            notifier = getattr(control, "notify_blocked_if_unreadable", None)
+            if callable(notifier):
+                notifier(str(closed), side=side, trading_date=trade_date)
+            else:
+                notify_control_unreadable_blocked(
+                    reason=str(closed),
+                    side=side,
+                    trading_date=trade_date,
+                    env=values,
+                )
         return {"status": "blocked", "reason": str(closed)}
     try:
         identity_token = (identity_token_provider or fetch_google_identity_token)(audience)

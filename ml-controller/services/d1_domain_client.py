@@ -139,6 +139,7 @@ class DomainD1Client:
         timeout: float = 60.0,
         *,
         hydrate: bool = True,
+        max_attempts: int | None = None,
     ) -> list[dict]:
         if self._uses_mining_gateway():
             return d1_client.query(sql, params, timeout=timeout)
@@ -192,23 +193,33 @@ class DomainD1Client:
         if self.domain == D1DataDomain.LEARNING and hydrate:
             # M2: compact predictions rows come back byte-identical to the original write.
             from services.predictions_run_contract import hydrate_rows
-            return hydrate_rows(self._query_raw(body, sql, timeout, observed_read, observation_active))
-        return self._query_raw(body, sql, timeout, observed_read, observation_active)
+            return hydrate_rows(self._query_raw(body, sql, timeout, observed_read, observation_active, max_attempts=max_attempts))
+        return self._query_raw(body, sql, timeout, observed_read, observation_active, max_attempts=max_attempts)
 
-    def _query_raw(self, body, sql, timeout, observed_read, observation_active) -> list[dict]:
+    def _query_raw(
+        self,
+        body,
+        sql,
+        timeout,
+        observed_read,
+        observation_active,
+        *,
+        max_attempts: int | None = None,
+    ) -> list[dict]:
+        capped = {"max_attempts": max_attempts} if max_attempts is not None else {}
         if not observation_active():
-            data = d1_client._post(body, timeout=timeout, database_id=self.database_id)
+            data = d1_client._post(body, timeout=timeout, database_id=self.database_id, **capped)
             results = data.get("result") or []
             return (results[0].get("results") or []) if results else []
         from copy import deepcopy
         request = deepcopy(body)
         database_id = self.database_id
         def fetch():
-            data = d1_client._post(request, timeout=timeout, database_id=database_id)
+            data = d1_client._post(request, timeout=timeout, database_id=database_id, **capped)
             results = data.get("result") or []
             return (results[0].get("results") or []) if results else []
         def batch_fetch(requests):
-            return d1_client.read_raw_batch(requests, database_id=database_id, timeout=timeout)
+            return d1_client.read_raw_batch(requests, database_id=database_id, timeout=timeout, **capped)
         return observed_read((database_id, json.dumps(request, sort_keys=True, allow_nan=False)),
                              sql, fetch, batch=((database_id, timeout), request, batch_fetch))
 

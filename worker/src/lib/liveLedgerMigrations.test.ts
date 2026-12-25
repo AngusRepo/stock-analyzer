@@ -84,9 +84,12 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
   throwsSql(db, 'DELETE FROM live_submission_control_v1 WHERE sequence=1', [], /immutable/)
 }
 
-// R18: account observations cannot be rewritten.
+// R18: account observations cannot be rewritten, and (observed_at) is indexed for intraday reads.
 {
   const db = migrated()
+  const idx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_live_account_observations_observed_at'").get() as { sql?: string } | undefined
+  assert.ok(idx?.sql && /ON\s+live_account_observations_v1\s*\(\s*observed_at\s*\)/i.test(idx.sql),
+    '0006 must create (observed_at) index on live_account_observations_v1')
   const insert = 'INSERT INTO live_account_observations_v1 (account_scope,request_id,observed_at,sha256,payload_json) VALUES (?,?,?,?,?)'
   throwsSql(db, insert, ['paper:1', 'q', 't', 's', '{}'], /CHECK/)
   db.prepare(insert).run('live:sinopac:x', 'q', 't', 's', '{}')
@@ -124,27 +127,33 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
 }
 
 // R21: the D-6 conversion is frozen once recorded; only processing status may advance.
+// writer is NOT NULL with no default and must be 'live_intake' (CR r1 F5).
 {
   const db = migrated()
   const ins = 'INSERT INTO live_intake_orders_v1 (paper_order_ref,trade_date,symbol,side,paper_shares,live_shares,'
+    + 'idempotency_key,conversion_json,conversion_sha256,status,status_reason,writer,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)'
+  const insNoWriter = 'INSERT INTO live_intake_orders_v1 (paper_order_ref,trade_date,symbol,side,paper_shares,live_shares,'
     + 'idempotency_key,conversion_json,conversion_sha256,status,status_reason,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)'
   const sha = 'c'.repeat(64)
-  db.prepare(ins).run('paper_orders:1', '2026-12-10', '2330', 'buy', 1000, 37, null, '{}', sha, 'RECEIVED', null, 't', 't')
+  throwsSql(db, insNoWriter, ['paper_orders:0', '2026-12-10', '2330', 'buy', 1000, 37, null, '{}', sha, 'RECEIVED', null, 't', 't'], /NOT NULL/)
+  throwsSql(db, ins, ['paper_orders:0b', '2026-12-10', '2330', 'buy', 1000, 37, null, '{}', sha, 'RECEIVED', null, 'other', 't', 't'], /CHECK/)
+  db.prepare(ins).run('paper_orders:1', '2026-12-10', '2330', 'buy', 1000, 37, null, '{}', sha, 'RECEIVED', null, 'live_intake', 't', 't')
   throwsSql(db, "UPDATE live_intake_orders_v1 SET live_shares=38", [], /immutable/)
   throwsSql(db, "UPDATE live_intake_orders_v1 SET conversion_json='{\"x\":1}'", [], /immutable/)
+  throwsSql(db, "UPDATE live_intake_orders_v1 SET writer='other'", [], /immutable|CHECK/)
   db.prepare("UPDATE live_intake_orders_v1 SET status='RELAYED', idempotency_key='live:k', updated_at='t2'").run()
   throwsSql(db, "UPDATE live_intake_orders_v1 SET status='UNKNOWN'", [], /immutable/)
   throwsSql(db, 'DELETE FROM live_intake_orders_v1', [], /immutable/)
-  throwsSql(db, ins, ['paper_orders:2', 'd', 's', 'hold', 1, 0, null, '{}', sha, 'RECEIVED', null, 't', 't'], /CHECK/)
-  throwsSql(db, ins, ['paper_orders:2', 'd', 's', 'buy', 1, -1, null, '{}', sha, 'RECEIVED', null, 't', 't'], /CHECK/)
+  throwsSql(db, ins, ['paper_orders:2', 'd', 's', 'hold', 1, 0, null, '{}', sha, 'RECEIVED', null, 'live_intake', 't', 't'], /CHECK/)
+  throwsSql(db, ins, ['paper_orders:2', 'd', 's', 'buy', 1, -1, null, '{}', sha, 'RECEIVED', null, 'live_intake', 't', 't'], /CHECK/)
   // UNKNOWN is reconcile-only: it never returns to a sendable status, except a sell the
   // gateway blocked before reserving (no broker order), which goes back to DEFERRED.
-  db.prepare(ins).run('paper_orders:3', '2026-12-10', '2330', 'buy', 1000, 37, 'live:u', '{}', sha, 'UNKNOWN', null, 't', 't')
+  db.prepare(ins).run('paper_orders:3', '2026-12-10', '2330', 'buy', 1000, 37, 'live:u', '{}', sha, 'UNKNOWN', null, 'live_intake', 't', 't')
   for (const back of ['RECEIVED', 'DEFERRED', 'SKIPPED']) {
     throwsSql(db, `UPDATE live_intake_orders_v1 SET status='${back}' WHERE paper_order_ref='paper_orders:3'`, [], /immutable/)
   }
   db.prepare("UPDATE live_intake_orders_v1 SET status='BLOCKED', status_reason='reconciled_no_broker_order' WHERE paper_order_ref='paper_orders:3'").run()
-  db.prepare(ins).run('paper_orders:4', '2026-12-10', '2330', 'sell', 1000, 37, 'live:s', '{}', sha, 'UNKNOWN', null, 't', 't')
+  db.prepare(ins).run('paper_orders:4', '2026-12-10', '2330', 'sell', 1000, 37, 'live:s', '{}', sha, 'UNKNOWN', null, 'live_intake', 't', 't')
   for (const back of ['RECEIVED', 'SKIPPED']) {
     throwsSql(db, `UPDATE live_intake_orders_v1 SET status='${back}' WHERE paper_order_ref='paper_orders:4'`, [], /immutable/)
   }
@@ -152,18 +161,22 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
 }
 
 // Alert state (Wei 10/30): one row per alert, day and reason; a repeat is ignored.
+// writer is NOT NULL with no default and must be 'live_intake' (CR r1 F5).
 {
   const db = migrated()
-  const up = 'INSERT INTO live_intake_alert_state_v1 (alert,alert_day,reason,token,updated_at) VALUES (?,?,?,?,?) '
+  const up = 'INSERT INTO live_intake_alert_state_v1 (alert,alert_day,reason,token,writer,updated_at) VALUES (?,?,?,?,?,?) '
     + 'ON CONFLICT(alert,alert_day,reason) DO NOTHING'
+  const upNoWriter = 'INSERT INTO live_intake_alert_state_v1 (alert,alert_day,reason,token,updated_at) VALUES (?,?,?,?,?)'
+  throwsSql(db, upNoWriter, ['nav', '2026-12-10', 'r0', 't0', 'x'], /NOT NULL/)
+  throwsSql(db, up, ['nav', '2026-12-10', 'r0', 't0', 'other', 'x'], /CHECK/)
   const token = (reason: string) => (db.prepare(
     'SELECT token FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?').get('nav', '2026-12-10', reason) as { token: string }).token
-  db.prepare(up).run('nav', '2026-12-10', 'r1', 't1', 'x')
-  db.prepare(up).run('nav', '2026-12-10', 'r1', 't2', 'x')
+  db.prepare(up).run('nav', '2026-12-10', 'r1', 't1', 'live_intake', 'x')
+  db.prepare(up).run('nav', '2026-12-10', 'r1', 't2', 'live_intake', 'x')
   assert.equal(token('r1'), 't1')
-  db.prepare(up).run('nav', '2026-12-10', 'r2', 't3', 'x')
+  db.prepare(up).run('nav', '2026-12-10', 'r2', 't3', 'live_intake', 'x')
   assert.equal(token('r2'), 't3')
-  throwsSql(db, up, ['nav', '2026-12', 'r', 't', 'x'], /CHECK/)
+  throwsSql(db, up, ['nav', '2026-12', 'r', 't', 'live_intake', 'x'], /CHECK/)
 }
 
 // The generated domain schema carries the same Live tables.

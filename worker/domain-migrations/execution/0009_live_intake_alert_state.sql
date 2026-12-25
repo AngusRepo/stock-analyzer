@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS live_intake_alert_state_v1 (
   alert_day TEXT NOT NULL CHECK(length(alert_day) = 10),
   reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 300),
   token TEXT NOT NULL CHECK(length(token) BETWEEN 1 AND 64),
+  writer TEXT NOT NULL CHECK(writer = 'live_intake'),
   updated_at TEXT NOT NULL,
   PRIMARY KEY (alert, alert_day, reason)
 );

@@ -1,45 +1,142 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost } from '@/lib/apiClient'
 import { useState } from 'react'
 
-type State = {
-  status: string; reason?: string | null; durable_pause?: boolean
+export type ExecutionSubmissionState = {
+  status: string
+  reason?: string | null
+  durable_pause?: boolean
   receipt?: { sha256?: string; action?: string } | null
 }
-const key = ['execution', 'submission-state']
+
+export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
+// F1: poll every 20s (within 15-30s) and refetch on window focus so stale "已停止" never hides an active resume.
+export const EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS = {
+  queryKey: EXECUTION_SUBMISSION_STATE_QUERY_KEY,
+  retry: false as const,
+  refetchInterval: 20_000,
+  refetchOnWindowFocus: true as const,
+}
+
+export function formatLastFetchedTw(updatedAtMs: number): string {
+  if (!Number.isFinite(updatedAtMs) || updatedAtMs <= 0) return '尚未讀取'
+  const formatted = new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    hour12: false,
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).format(new Date(updatedAtMs))
+  return `${formatted} TW`
+}
+
+export interface ExecutionPaperReturnBodyProps {
+  data: ExecutionSubmissionState | undefined
+  isError: boolean
+  dataUpdatedAt: number
+  isSubmitting: boolean
+  notice: string
+  onStop: () => void
+  onRefresh: () => void
+}
+
+export function ExecutionPaperReturnBody({
+  data,
+  isError,
+  dataUpdatedAt,
+  isSubmitting,
+  notice,
+  onStop,
+  onRefresh,
+}: ExecutionPaperReturnBodyProps) {
+  // F1: Never show "已停止" when reading status failed, even if cache retains stale data.
+  // Only a durable pause row from a non-error read counts as stopped.
+  const confirmed = !isError
+    && data?.status === 'live_submission_paused'
+    && data.durable_pause === true
+    && data.receipt?.action === 'pause'
+    && !!data.receipt.sha256
+  const lapsed = !isError
+    && data?.status === 'live_submission_paused'
+    && !confirmed
+    && data.receipt?.action === 'resume'
+  const statusLabel = isError
+    ? '讀取失敗（狀態待確認）'
+    : confirmed
+      ? '已停止'
+      : lapsed
+        ? '暫時關閉（核准失效，尚未寫入停止紀錄）'
+        : data?.status === 'live_submission_open'
+          ? '實盤送單中'
+          : '狀態待確認'
+
+  return (
+    <div className="mt-3 rounded-lg border border-amber-400/30 p-3 text-sm">
+      <p data-testid="execution-submission-status">Live 委託控制：{statusLabel}</p>
+      <p data-testid="execution-last-fetched" className="mt-1 text-xs text-muted-foreground">
+        最後讀取：{formatLastFetchedTw(dataUpdatedAt)}
+      </p>
+      <p className="mt-1 text-xs text-muted-foreground">退回 Paper 會保留既有 Live 掛單與持倉，持續對帳，由人工管理。</p>
+      <div className="mt-2 flex flex-wrap gap-3">
+        {/* F1: Stop button is ALWAYS clickable (disabled ONLY while submitting). */}
+        <button
+          type="button"
+          data-testid="execution-stop-button"
+          disabled={isSubmitting}
+          onClick={onStop}
+          className="rounded border border-amber-400/60 px-3 py-1.5 text-amber-200 disabled:opacity-50"
+        >
+          {isSubmitting ? '正在停止…' : '停止 Live 新委託，退回 Paper'}
+        </button>
+        <button
+          type="button"
+          data-testid="execution-refresh-button"
+          onClick={onRefresh}
+          className="text-xs underline"
+        >
+          重新讀取狀態
+        </button>
+      </div>
+      {notice && <p role="status" className="mt-2 text-xs">{notice}</p>}
+    </div>
+  )
+}
 
 export function ExecutionPaperReturn() {
   const cache = useQueryClient()
   const [notice, setNotice] = useState('')
-  const state = useQuery({ queryKey: key, queryFn: () => apiGet<State>('/admin/execution/submission-state'), retry: false })
-  // Only a durable pause row counts as stopped. A lapsed resume (approval env missing,
-  // changed or expired) is closed for now but would reopen if the env came back.
-  const confirmed = state.data?.status === 'live_submission_paused' && state.data.durable_pause === true
-    && state.data.receipt?.action === 'pause' && !!state.data.receipt.sha256
-  const lapsed = state.data?.status === 'live_submission_paused' && !confirmed && state.data.receipt?.action === 'resume'
+  const state = useQuery({
+    ...EXECUTION_SUBMISSION_STATE_QUERY_OPTIONS,
+    queryFn: async () => {
+      const { apiGet } = await import('@/lib/apiClient')
+      return apiGet<ExecutionSubmissionState>('/admin/execution/submission-state')
+    },
+  })
   const stop = useMutation({
-    mutationFn: () => apiPost<State>('/admin/execution/return-to-paper', { request_id: crypto.randomUUID() }),
+    mutationFn: async () => {
+      const { apiPost } = await import('@/lib/apiClient')
+      return apiPost<ExecutionSubmissionState>('/admin/execution/return-to-paper', { request_id: crypto.randomUUID() })
+    },
     retry: false,
     onSuccess: (result) => {
       if (result.status === 'live_submission_paused' && result.receipt?.action === 'pause' && result.receipt.sha256) {
-        cache.setQueryData(key, { ...result, durable_pause: true })
+        cache.setQueryData(EXECUTION_SUBMISSION_STATE_QUERY_KEY, { ...result, durable_pause: true })
         setNotice('已停止新 Live 買單與賣單；已送出的委託持續對帳。')
       } else setNotice('停止尚未確認，請重新讀取狀態。')
     },
     onError: () => setNotice('停止尚未確認，請重新讀取狀態。'),
   })
-  return <div className="mt-3 rounded-lg border border-amber-400/30 p-3 text-sm">
-    <p>Live 委託控制：{confirmed ? '已停止'
-      : lapsed ? '暫時關閉（核准失效，尚未寫入停止紀錄）'
-      : state.data?.status === 'live_submission_open' ? '實盤送單中' : '狀態待確認'}</p>
-    <p className="mt-1 text-xs text-muted-foreground">退回 Paper 會保留既有 Live 掛單與持倉，持續對帳，由人工管理。</p>
-    <div className="mt-2 flex flex-wrap gap-3">
-      <button type="button" disabled={stop.isPending || confirmed} onClick={() => stop.mutate()}
-        className="rounded border border-amber-400/60 px-3 py-1.5 text-amber-200 disabled:opacity-50">
-        {stop.isPending ? '正在停止…' : '停止 Live 新委託，退回 Paper'}
-      </button>
-      <button type="button" onClick={() => void state.refetch()} className="text-xs underline">重新讀取狀態</button>
-    </div>
-    {notice && <p role="status" className="mt-2 text-xs">{notice}</p>}
-  </div>
+
+  return (
+    <ExecutionPaperReturnBody
+      data={state.data}
+      isError={state.isError}
+      dataUpdatedAt={state.dataUpdatedAt}
+      isSubmitting={stop.isPending}
+      notice={notice}
+      onStop={() => stop.mutate()}
+      onRefresh={() => { void state.refetch() }}
+    />
+  )
 }

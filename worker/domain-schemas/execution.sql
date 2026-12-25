@@ -174,6 +174,9 @@ CREATE TABLE IF NOT EXISTS live_account_observations_v1 (
 CREATE INDEX IF NOT EXISTS idx_live_account_observations_time
 ON live_account_observations_v1(account_scope, observed_at);
 
+CREATE INDEX IF NOT EXISTS idx_live_account_observations_observed_at
+ON live_account_observations_v1(observed_at);
+
 CREATE TRIGGER IF NOT EXISTS live_account_observations_no_update
 BEFORE UPDATE ON live_account_observations_v1 BEGIN SELECT RAISE(ABORT,'live_account_observation_immutable'); END;
 
@@ -246,6 +249,7 @@ CREATE TABLE IF NOT EXISTS live_intake_orders_v1 (
   status TEXT NOT NULL CHECK(status IN ('RECEIVED','SKIPPED','BLOCKED','DEFERRED','RELAYED','UNKNOWN')),
   status_reason TEXT,
   sent_on TEXT,
+  writer TEXT NOT NULL CHECK(writer = 'live_intake'),
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -260,7 +264,7 @@ BEFORE UPDATE ON live_intake_orders_v1
 WHEN NEW.paper_order_ref != OLD.paper_order_ref OR NEW.trade_date != OLD.trade_date
   OR NEW.symbol != OLD.symbol OR NEW.side != OLD.side OR NEW.paper_shares != OLD.paper_shares
   OR NEW.live_shares != OLD.live_shares OR NEW.conversion_json != OLD.conversion_json
-  OR NEW.conversion_sha256 != OLD.conversion_sha256 OR NEW.created_at != OLD.created_at
+  OR NEW.conversion_sha256 != OLD.conversion_sha256 OR NEW.writer != OLD.writer OR NEW.created_at != OLD.created_at
   OR (OLD.idempotency_key IS NOT NULL AND (NEW.idempotency_key IS NULL OR NEW.idempotency_key != OLD.idempotency_key))
   OR OLD.status IN ('SKIPPED','BLOCKED','RELAYED')
   OR (OLD.status = 'UNKNOWN' AND NEW.status NOT IN ('UNKNOWN','RELAYED','BLOCKED')
@@ -272,6 +276,7 @@ CREATE TABLE IF NOT EXISTS live_intake_alert_state_v1 (
   alert_day TEXT NOT NULL CHECK(length(alert_day) = 10),
   reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 300),
   token TEXT NOT NULL CHECK(length(token) BETWEEN 1 AND 64),
+  writer TEXT NOT NULL CHECK(writer = 'live_intake'),
   updated_at TEXT NOT NULL,
   PRIMARY KEY (alert, alert_day, reason)
 );

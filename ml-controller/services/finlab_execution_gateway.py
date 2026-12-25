@@ -15,8 +15,13 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
+from services.broker_execution_contract import parse_time
 from services.broker_execution_repository import BrokerExecutionRepository
-from services.execution_submission_control import D1SubmissionControl
+from services.execution_submission_control import (
+    D1SubmissionControl,
+    notify_control_unreadable_blocked,
+    unreadable_control_reason,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -68,12 +73,14 @@ class PersistentFinlabExecutionGateway:
         env: Mapping[str, str] | None = None,
         account_factory: Callable[[], Any] | None = None,
         submission_control: Any | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         self.repository = repository
         self.env = env or os.environ
         self.account_factory = account_factory
         # R17: every leg re-reads the durable pause/resume chain under the broker lock.
         self.submission_control = submission_control if submission_control is not None else D1SubmissionControl(env=self.env)
+        self._now = now or (lambda: datetime.now(timezone.utc))
         self._account: Any | None = None
         self._lock = threading.RLock()
         self._started = False
@@ -306,12 +313,58 @@ class PersistentFinlabExecutionGateway:
             raise BrokerOrderRejected("broker_order_rejected")
         return str(_field(status, "id", "") or _field(_field(trade, "order", {}), "id", ""))
 
-    def assert_live_submission_allowed(self) -> None:
+    def _notify_unreadable_block(
+        self,
+        reason: str,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+    ) -> None:
+        if unreadable_control_reason(reason) is None:
+            return
+        notifier = getattr(self.submission_control, "notify_blocked_if_unreadable", None)
+        if callable(notifier):
+            notifier(reason, buy_count=buy_count, sell_count=sell_count, side=side, trading_date=trading_date)
+        else:
+            notify_control_unreadable_blocked(
+                reason=reason,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                side=side,
+                trading_date=trading_date,
+                now=self._now(),
+                env=self.env,
+            )
+
+    def assert_live_submission_allowed(
+        self,
+        *,
+        side: str | None = None,
+        buy_count: int = 0,
+        sell_count: int = 0,
+        trading_date: str | None = None,
+    ) -> None:
         try:
             reason = self.submission_control.closed_reason()
         except Exception as exc:
+            self._notify_unreadable_block(
+                "live_submission_control_unavailable",
+                side=side,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                trading_date=trading_date,
+            )
             raise LiveSubmissionBlocked("live_submission_control_unavailable") from exc
         if reason is not None:
+            self._notify_unreadable_block(
+                str(reason),
+                side=side,
+                buy_count=buy_count,
+                sell_count=sell_count,
+                trading_date=trading_date,
+            )
             raise LiveSubmissionBlocked(str(reason))
 
     def submit_leg(
@@ -324,11 +377,14 @@ class PersistentFinlabExecutionGateway:
         odd_lot: bool,
         exchange: str,
         client_tag: str,
+        expires_at: datetime | str | None = None,
+        now: datetime | Callable[[], datetime] | None = None,
+        trading_date: str | None = None,
     ) -> str:
         if not re.fullmatch(r"[A-Za-z0-9]{6}", client_tag):
             raise RuntimeError("broker_client_tag_invalid")
         with self._lock:
-            self.assert_live_submission_allowed()
+            self.assert_live_submission_allowed(side=side, trading_date=trading_date)
             slow_path = not self._started  # broker login has no time bound
             self.ensure_started()
             if self._trade_cache_degraded():
@@ -336,10 +392,16 @@ class PersistentFinlabExecutionGateway:
                 slow_path = True
             if slow_path:
                 # A pause acknowledged during login or reconciliation must still stop this leg.
-                self.assert_live_submission_allowed()
+                self.assert_live_submission_allowed(side=side, trading_date=trading_date)
             health = self.health()
             if not health["healthy"]:
                 raise RuntimeError(str(health["unhealthy_reason"] or "execution_gateway_unhealthy"))
+            # F2: Re-check order expiry AFTER reading control state (and login/reconcile) and BEFORE place_order.
+            if expires_at is not None:
+                deadline = parse_time(expires_at) if isinstance(expires_at, str) else expires_at
+                current_time = now() if callable(now) else (now if now is not None else self._now())
+                if deadline is None or current_time >= deadline:
+                    raise LiveSubmissionBlocked("execution_packet_expired_before_place_order")
             order_id = self._place_direct(
                 symbol=symbol,
                 side=side,

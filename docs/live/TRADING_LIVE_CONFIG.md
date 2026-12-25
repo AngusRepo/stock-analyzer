@@ -11,13 +11,14 @@
 | `mode` | `paper`／`live`。Worker 鎖讀它；gateway 實送路徑也要求 `live`，否則擋下（`live_config_mode_not_live`） | Worker、gateway |
 | `capital_source` | 只接受 `broker_nav_authoritative_marks`（3a：券商現金＋持股市值（權威報價）−未交割） | R21 換算 |
 | `session.timezone` | 只接受 `Asia/Taipei` | 全部 |
-| `session.continuous_open`／`continuous_close` | `HH:MM`，含兩端。取代原本寫死的 09:00–13:30。假日另由 packet 的 `trading_day_confirmed`（holiday KV）判斷 | contract、shadow |
+| `session.continuous_open`／`continuous_close` | `HH:MM`，含兩端，須在安全防呆範圍 `09:00`–`13:30` 之內（非預設值，超出或缺失一律拒絕）。假日另由 packet 的 `trading_day_confirmed`（holiday KV）判斷 | contract、shadow |
 | `session.deferred_sell_release` | `HH:MM`，必須在 `[open, close)` 之間。DEFERRED 賣單最早的重驗時間（3c） | R21 |
-| `freshness.max_packet_age_seconds`／`max_snapshot_age_ms`／`max_broker_truth_age_seconds` | 正整數。實際使用值 ＝ min(KV, env)。env `LIVE_EXECUTION_MAX_*` 只是絕對上限：沒設就用 KV；有設但不是正整數，一律擋下 | contract、shadow、hub 重驗 |
-| `pause.enabled` | 布林，預設 `false`（R_PLAN §3） | R21 |
-| `pause.daily_loss_pct`／`cumulative_drawdown_pct` | `null`，或 −1 到 0 之間（不含兩端）。`enabled=true` 時兩個都必須有值 | R21 |
+| `freshness.max_packet_age_seconds`／`max_broker_truth_age_seconds` | 正整數，安全防呆範圍皆為 `1`–`10` 秒（非預設值，超出或缺失一律拒絕）。實際使用值 ＝ min(KV, env)。env `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS`／`LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS` 只是絕對上限：沒設就用 KV；有設但不是正整數，一律擋下。報價時效不放這裡，單一 owner 為 `trading:config.position.executionQuoteMaxAgeMs`（Wei 12/22 決議，卡 #236） | contract、shadow |
+| `pause.enabled` | 布林，目前僅接受 `false`；設 `true` 一律拒絕（`live_config_pause_not_implemented`），待卡 #963 實作盤中停買檢查後才開放 | R21 |
+| `pause.daily_loss_pct`／`cumulative_drawdown_pct` | `null`，或 −1 到 0 之間（不含兩端） | R21 |
 
-- 不接受未知欄位，也不補預設值。KV 缺值或格式錯時，loader 回 `None`，validator 回 `live_config_unavailable`，一律不送單。
+- 不接受未知欄位，也不補預設值。KV 缺值或格式錯時，loader 回 `None`，validator 回 `live_config_unavailable`，買賣一律停止並發告警（同原因每天一次，下一輪讀到即恢復，Wei 12/25 AQ）。
+- 報價時效單一 owner：`trading:config.position.executionQuoteMaxAgeMs`（`book`、`l5Board`、`l5OddLot`、`signal`）。Live intake 與 Worker 皆由此讀取四個上限並簽進封包 `execution_quote_max_age_ms`，讀不到就不送單；gateway 環境變數 `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` 不得壓過封包簽入的上限。
 - 現金緩衝不在這裡。買進所需現金 ＝ 金額＋整股、零股兩條 leg 各自的 max(leg 金額 × `trading:config.fees.commission`, `fees.minCommission`)，不低於 Worker 的逐 leg 手續費，取代原本寫死的 `1.005`。fees 的 owner 是 `trading:config`；Python 端**沒有**預設值，缺了就擋下（`trading_fees_unavailable`）。
 
 ## 2. 給 parent：E-7 manifest 要加的內容（manifest 檔本身先不改）
@@ -41,4 +42,4 @@ cd ml-controller && python -c 'import json; from services.live_config import val
 ```
 1. Wei go 後，把種子值寫入 KV `trading:live_config`（`mode='paper'`、`pause.enabled=false`）。
 2. merge/deploy owner 把同一份值上傳 GCS，更新 manifest 的 digest。
-3. 唯讀確認 KV `trading:config` 有 `fees.commission` 和 `fees.minCommission`（見 R19 清單 §2）。
+3. 唯讀確認 KV `trading:config` 有 `fees.commission`、`fees.minCommission` 與 `position.executionQuoteMaxAgeMs`（見 R19 清單 §2）。

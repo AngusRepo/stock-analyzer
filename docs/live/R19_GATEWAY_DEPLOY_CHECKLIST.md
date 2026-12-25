@@ -32,12 +32,12 @@ controller 和 gateway 都會讀同一條 R17 鏈，所以兩邊都需要 execut
 - [ ] 下面這些 env 都是 0 或未設：
   - gateway：`FINLAB_LIVE_SUBMIT_ENABLED=0`、`LIVE_EXECUTION_SHADOW_BROKER_READ_ENABLED=0`；
   - controller：`EXECUTION_GATEWAY_LIVE_RELAY_ENABLED=0`。
-- [ ] execution D1 已套用 0005–0008（`live_submission_control_v1` 只有 1 筆 `initial_seed` pause）。
-  - 0005–0008 目前**還沒有**套用到任何 execution D1（含 staging）。
-  - 第一次套用時，表的定義就是 repo 裡的版本（含日期 GLOB、整數金額 CHECK）。
+- [ ] execution D1 已套用 0005–0009（`live_submission_control_v1` 只有 1 筆 `initial_seed` pause；`live_intake_orders_v1` 與 `live_intake_alert_state_v1` 含 `writer='live_intake'` 與 `(status)`/`(symbol)`/`(sent_on)` 索引）。
+  - 0005–0009 目前**還沒有**套用到任何 execution D1（含 staging）。
+  - 第一次套用時，表的定義就是 repo 裡的版本（含日期 GLOB、整數金額 CHECK、`writer` CHECK 與索引）。
   - 因為用的是 `CREATE TABLE IF NOT EXISTS`，如果先套了舊草稿，之後重套**不會**補上新的 CHECK。所以只能套 repo 現在的版本。
 
-## 2. 啟用前準備（12/1–12/8，每一項都要 go）
+## 2. 啟用前準備（試單前，每一項都要 go）
 
 - [ ] gateway 和 controller 都加上 `LIVE_GATE_RECEIPT_SHA256`、`LIVE_TRADING_APPROVAL_SCOPE`、`LIVE_TRADING_APPROVAL_EXPIRES_AT`，兩邊的值必須完全相同。
   - expiry 要短，而且必須是帶時區的 ISO 時間。
@@ -48,12 +48,13 @@ controller 和 gateway 都會讀同一條 R17 鏈，所以兩邊都需要 execut
     - `durable_pause=true`
     - `approval_values_present` 三項都是 true
     - `finlab_live_submit_enabled=false`
-- [ ] KV `trading:live_config` 已寫入，值和 `docs/live/trading_live_config_v1.seed.json` 相同（`mode='paper'`）。欄位說明見 `docs/live/TRADING_LIVE_CONFIG.md`。
-  - KV 缺這個 key 或格式錯時，gateway 會一律擋下（`live_config_unavailable`）。
-  - env `LIVE_EXECUTION_MAX_*` 只當上限用。要設的話必須是正整數，否則同樣會擋下。
-- [ ] 唯讀確認 KV `trading:config` 有 `fees.commission` 和 `fees.minCommission`。
-  - Worker 會用程式預設值補齊 fees，但 controller／gateway 不會，缺任何一個欄位，買單一律擋下（`trading_fees_unavailable`）。
-  - 確認時只看這兩個欄位，不要把整份 config 印出來。
+- [ ] KV `trading:live_config` 已寫入，值和 `docs/live/trading_live_config_v1.seed.json` 相同（`mode='paper'`、`pause.enabled=false`）。欄位說明見 `docs/live/TRADING_LIVE_CONFIG.md`。
+  - KV 缺這個 key 或格式錯時，gateway 會一律擋下（`live_config_unavailable`），intake 會停買賣並告警（同原因每天一次）。
+  - env `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS`／`LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS` 只當上限用（安全防呆範圍 1–10 秒）。要設的話必須是正整數，否則同樣會擋下。
+  - 報價時效單一 owner 是 `trading:config.position.executionQuoteMaxAgeMs`（Wei 12/22 統一為 `book=1500` ms）；`trading:live_config` 不設 `max_snapshot_age_ms`，且舊 env `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500` 不會壓過封包簽入的 1,500 ms。
+- [ ] 唯讀確認 KV `trading:config` 有 `fees.commission`、`fees.minCommission` 與 `position.executionQuoteMaxAgeMs`。
+  - Worker 會用程式預設值補齊，但 controller／gateway 不會，缺費率欄位買單一律擋下（`trading_fees_unavailable`），缺報價時效四個上限一律不送單（`execution_quote_max_age_unavailable`）。
+  - 確認時只看這幾個欄位，不要把整份 config 印出來。
   - 缺欄位時要先有 Wei go 才能寫入，寫入後再由 merge/deploy owner 更新 E-7 manifest。
 - [ ] （選用）`LIVE_EXECUTION_CONTROL_READ_TIMEOUT_SECONDS`：預設 1.0 秒，程式會限制在 0.25–2 秒之間。
   - 原因：每條 leg 讀 R17 鏈的時間，必須落在 relay 的 POST 預算（`EXECUTION_GATEWAY_LIVE_TIMEOUT_SECONDS`，3.5–4.5 秒）之內。
@@ -62,7 +63,7 @@ controller 和 gateway 都會讀同一條 R17 鏈，所以兩邊都需要 execut
   - 確認委託數 = 0，`submission-state` 前後變化是 paused → open → paused。
   - 收據 sha 放進 R4-gate evidence 的 `live_tests.T9`。
 
-## 3. 啟用（12/9 收盤後，plan §4.7；依序執行，每一步都要 go）
+## 3. 啟用（R4-gate 核准後，plan §4.7；依序執行，每一步都要 go）
 
 1. gateway：先把 min instances 改成 **1**（max 維持 1），等 `/health` 正常後，再設 `FINLAB_LIVE_SUBMIT_ENABLED=1`。
 2. controller：設 `EXECUTION_GATEWAY_LIVE_RELAY_ENABLED=1`。

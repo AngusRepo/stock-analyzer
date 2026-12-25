@@ -25,7 +25,7 @@ def _config(mode="live"):
     return {"schema_version": "live-config-v1", "mode": mode, "capital_source": "broker_nav_authoritative_marks",
             "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
                         "deferred_sell_release": "09:00"},
-            "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500, "max_broker_truth_age_seconds": 5},
+            "freshness": {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5},
             "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None}}
 
 
@@ -70,9 +70,10 @@ class FakeBroker:
         if self.fail_account:
             raise TimeoutError("broker")
         observed = _tw(business_date, "09:01").astimezone(UTC).isoformat()
-        observation = {"schema_version": "live-account-observation-v1", "account_scope": SCOPE, "sha256": "a" * 64,
-                       "observed_at": observed, "bank_balance": self.cash, "settlements": [],
-                       "positions": [{"symbol": s, "shares": n, "direction": "Buy"} for s, n in self.holdings.items()]}
+        payload = {"schema_version": "live-account-observation-v1", "account_scope": SCOPE,
+                   "observed_at": observed, "bank_balance": self.cash, "settlements": [],
+                   "positions": [{"symbol": s, "shares": n, "direction": "Buy"} for s, n in self.holdings.items()]}
+        observation = {**payload, "sha256": li._sha(payload)}
         marks = {s: {"price": self.mark_prices.get(s, 100.0), "date": business_date, "source": "hub"}
                  for s in self.holdings}
         return observation, marks
@@ -654,7 +655,9 @@ def test_unsettled_payables_are_not_spendable_cash():
     class Owing(FakeBroker):
         def account(self, business_date):
             observation, marks = super().account(business_date)
-            return {**observation, "settlements": [{"date": "2026-12-14", "net_amount": -60_000.0}]}, marks
+            payload = {k: v for k, v in observation.items() if k != "sha256"}
+            payload["settlements"] = [{"date": "2026-12-14", "net_amount": -60_000.0}]
+            return {**payload, "sha256": li._sha(payload)}, marks
 
     repo, _ = _repo()
     gw = Gateway(repo)
@@ -1066,8 +1069,10 @@ def test_an_uncertain_answer_never_defers_a_sent_exit(answer):
     assert status != "DEFERRED" and status in {"UNKNOWN", "RELAYED"}
     if not (isinstance(answer, dict) and answer.get("status") == "partial"):
         assert status == "UNKNOWN"  # reconcile only
-    _run(repo, FakeBroker(holdings={"2330": 600}), gw, orders, _tw(NEXT, "09:05"))
-    assert len(gw.calls) == 1  # never resent
+    # Without broker confirmation of absence (status unknown), next day MUST NOT resend.
+    _run(repo, FakeBroker(holdings={"2330": 600}), gw, orders, _tw(NEXT, "09:05"),
+         status=lambda key: {"status": "unknown", "reason": "execution_gateway_status_unavailable"})
+    assert len(gw.calls) == 1  # never resent without broker confirmation
 
 
 def test_only_the_explicit_pre_reservation_block_defers_an_exit():
@@ -1261,8 +1266,9 @@ def test_spendable_cash_counts_a_payable_due_today():
     class Due(FakeBroker):
         def account(self, business_date):
             observation, marks = super().account(business_date)
-            observation["settlements"] = [{"date": business_date, "net_amount": -60_000.0}]
-            return observation, marks
+            payload = {k: v for k, v in observation.items() if k != "sha256"}
+            payload["settlements"] = [{"date": business_date, "net_amount": -60_000.0}]
+            return {**payload, "sha256": li._sha(payload)}, marks
 
     repo, _ = _repo()
     gw = Gateway(repo)
@@ -1491,8 +1497,9 @@ def test_a_receivable_due_today_is_not_spent_and_nav_keeps_the_r18_rule():
     class Due(FakeBroker):
         def account(self, business_date):
             observation, marks = super().account(business_date)
-            observation["settlements"] = [{"date": business_date, "net_amount": 60_000.0}]
-            return observation, marks
+            payload = {k: v for k, v in observation.items() if k != "sha256"}
+            payload["settlements"] = [{"date": business_date, "net_amount": 60_000.0}]
+            return {**payload, "sha256": li._sha(payload)}, marks
 
     repo, _ = _repo()
     gw = Gateway(repo)
@@ -1662,7 +1669,8 @@ def test_no_top_up_while_the_flatten_is_unsettled():
     orders = _flatten_behind_a_partial_sell(repo, gw, broker, flatten_answer="unknown")
     assert repo.get("paper_orders:3")["status"] == "UNKNOWN"
     broker.holdings = {"2330": 500}
-    _run(repo, broker, gw, orders, _tw(NEXT, "09:05"))
+    _run(repo, broker, gw, orders, _tw(NEXT, "09:05"),
+         status=lambda key: {"status": "unknown", "reason": "status_read_failed"})
     assert repo.get(TOPUP) is None and len(_sells(gw)) == 2
 
 
@@ -1781,10 +1789,16 @@ def test_a_blocked_top_up_ends_the_top_ups_for_that_flatten():
     broker.holdings = {"2330": 500}
     gw.answer = "unknown"
     _run(repo, broker, gw, orders, _tw(NEXT, "09:05"))
-    gw.answer = "submitted"
-    _run(repo, broker, gw, orders, _tw("2026-12-14", "09:05"))  # expired, no broker order: BLOCKED
+    # Wei 12/25 AQ #1 allows ONE retry when expired + absent + shares held; if that retry also
+    # fails/expires (or is paused), the top-up ends and no new :topup:2026-12-15 is spawned.
+    _run(repo, broker, gw, orders, _tw("2026-12-14", "09:05"))  # queues + sends single retry (still unknown)
     assert repo.get(TOPUP)["status"] == "BLOCKED"
-    assert repo.get("paper_orders:3:topup:2026-12-14") is None and len(_sells(gw)) == 3
+    assert repo.get(f"{TOPUP}:retry")["status"] == "UNKNOWN"
+    gw.answer = "submitted"
+    _run(repo, broker, gw, orders, _tw("2026-12-15", "09:05"))  # single retry expired -> BLOCKED, no 2nd retry/topup
+    assert repo.get(f"{TOPUP}:retry")["status"] == "BLOCKED"
+    assert repo.get("paper_orders:3:topup:2026-12-14") is None
+    assert repo.get("paper_orders:3:topup:2026-12-15") is None and len(_sells(gw)) == 4
 
 
 @pytest.mark.parametrize("pause_at", [_tw(DAY, "00:00").isoformat(), _tw(DAY, "07:00").isoformat(), "not-a-time"])
@@ -2313,3 +2327,318 @@ def test_the_alert_state_upsert_reports_only_a_change():
     assert writes == ["DELETE"]  # a healthy pass with no alert writes nothing
     assert repo.raise_alert("a", "2026-12-11", "r2") is True
     assert repo.raise_alert("b", DAY, "x" * 400) is True  # a long reason is cut, not refused by the CHECK
+
+
+# --- CR r1 F1: legal TWSE/TPEx tick rounding using gateway tick function ---
+
+def test_f1_two_level_weighted_avg_buy_and_sell_round_to_legal_ticks_and_submit_through_gateway(tmp_path):
+    """CR r1 F1: buy 100.23 rounds UP to 100.5; sell 99.87 rounds DOWN to 99.8; raw price stays in
+    conversion_json; shares/cash/single-order cap use rounded price; both submit cleanly through gateway."""
+    from services.broker_execution_contract import sign_packet
+    from services.finlab_live_submit_service import run_finlab_live_submit
+    from test_finlab_live_submit_service import FakeGateway, MemoryRepository, _ready_env
+
+    # 1) Buy at 2-level weighted-avg 100.23 -> rounds UP to 100.5.
+    # Cap check: maxSingleOrderValue=10030 -> floor(10030 / 100.23)=100, floor(10030 / 100.5)=99!
+    conv_buy = _convert(
+        _order(1, "buy", 1000, 100.23),
+        risk_config={"order": {"maxSingleOrderValue": 10_030}},
+    )
+    assert conv_buy["status"] == "RECEIVED"
+    assert conv_buy["limit_price"] == 100.5
+    assert conv_buy["conversion"]["inputs"]["paper_price"] == 100.23
+    assert conv_buy["conversion"]["limit_price"] == 100.5
+    assert conv_buy["live_shares"] == 99  # capped using rounded 100.5, NOT raw 100.23
+
+    # Cash check: cash=10_045 -> at 100.23 (100 shares + 20 fee = 10_043 fits), at 100.5 (100*100.5+20=10_070 > 10_045 -> 99 shares)
+    conv_cash = _convert(_order(2, "buy", 1000, 100.23), live_available_cash=10_045.0)
+    assert conv_cash["live_shares"] == 99
+
+    # 2) Sell at 2-level weighted-avg 99.87 -> rounds DOWN to 99.8.
+    conv_sell = _convert(_order(3, "sell", 500, 99.87), paper_position_before=1000, live_position_shares=400)
+    assert conv_sell["status"] == "RECEIVED"
+    assert conv_sell["limit_price"] == 99.8
+    assert conv_sell["conversion"]["inputs"]["paper_price"] == 99.87
+    assert conv_sell["conversion"]["limit_price"] == 99.8
+    assert conv_sell["live_shares"] == 200
+
+    # 3) End-to-end intake -> real gateway run_finlab_live_submit for BOTH buy (100.23) and sell (99.87).
+    repo, conn = _repo()
+    now = _tw(DAY, "10:01")
+    env = _ready_env(tmp_path / "cert.pfx")
+    env["LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS"] = "500"
+    secret = env["LIVE_EXECUTION_HMAC_SECRET"]
+    gw_repo = MemoryRepository()
+
+    class LiveBroker(FakeBroker):
+        def signed_packet(self, intent, key, trade_date):
+            assert validate_stockvision_execution_intent(dict(intent)) is None
+            now_utc = now.astimezone(UTC)
+            lots = {leg["lotType"] for leg in intent["orderLegs"]}
+            snaps = {
+                lot: {
+                    "schema_version": "authoritative_execution_snapshot_v1",
+                    "lot_type": lot,
+                    "status": "ready",
+                    "age_ms": 100,
+                    "max_age_ms": 1500,
+                    "selected_source": "shioaji_proxy_orderbook",
+                    "bid": 99.9,
+                    "ask": 100.0,
+                }
+                for lot in lots
+            }
+            packet = {
+                "schema_version": "stockvision-live-execution-packet-v1",
+                "idempotency_key": key,
+                "trade_date": trade_date,
+                "generated_at": now_utc.isoformat(),
+                "expires_at": (now_utc + timedelta(seconds=5)).isoformat(),
+                "approval": {"approved_by": "Wei", "scope": env["LIVE_TRADING_APPROVAL_SCOPE"]},
+                "controls": {
+                    "risk_checks_passed": True,
+                    "kill_switch_active": False,
+                    "market_session_open": True,
+                    "trading_day_confirmed": True,
+                    "market_phase": "continuous",
+                    "broker_truth_ready": True,
+                },
+                "execution_quote_max_age_ms": {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "signal": 90_000},
+                "intent": dict(intent),
+                "execution_snapshots": snaps,
+                "broker_truth": {
+                    "status": "ready",
+                    "observed_at": now_utc.isoformat(),
+                    "exchange": "TSE",
+                    "reference_price": 100.0,
+                    "limit_up": 110.0,
+                    "limit_down": 90.0,
+                    "available_cash": 1_000_000.0,
+                    "position_shares": 600,
+                },
+            }
+            return packet, sign_packet(packet, secret)
+
+    class SubmittingGateway(FakeGateway):
+        def revalidate_broker_truth(self, *, symbol: str):
+            return {
+                "status": "ready",
+                "observed_at": now.astimezone(UTC).isoformat(),
+                "available_cash": 1_000_000.0,
+                "position_shares": 600,
+                "account_match": True,
+            }
+
+    real_gw = SubmittingGateway()
+    risk_full = {
+        "system": {"killSwitch": False},
+        "order": {"maxSingleOrderValue": 1_000_000, "maxDailyBuyOrders": 10, "maxDailySellOrders": 10,
+                  "maxPriceDeviationPct": 0.1},
+    }
+
+    def real_relay(packet, signature):
+        return run_finlab_live_submit(
+            packet=packet,
+            signature=signature,
+            allow_live_submit=True,
+            env=env,
+            repository=gw_repo,
+            gateway=real_gw,
+            risk_loader=lambda: risk_full,
+            live_config_loader=_config,
+            fees_loader=lambda: FEES,
+            snapshot_revalidator=lambda _: {"errors": [], "observations": {}},
+            now=now.astimezone(UTC),
+        )
+
+    orders = [
+        _order(1, "buy", 2000, 100.0, day="2026-12-09"),
+        _order(2, "buy", 400, 100.23, hhmm="10:00", symbol="2317"),
+        _order(3, "sell", 1000, 99.87, hhmm="10:00", symbol="2330"),
+    ]
+    out = li.run_live_intake(
+        paper_orders=orders, live_config=_config(), trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=LiveBroker(holdings={"2330": 600}), repository=repo,
+        relay=real_relay, status=lambda key: {"status": "error", "reason": "execution_gateway_status_http_404"},
+        fees=FEES, risk_config=RISK, paper_portfolio_value=lambda o: 2_000_000.0, now=now, clock=lambda: now,
+    )
+    assert sorted(out["relayed"]) == ["paper_orders:2", "paper_orders:3"]
+    assert repo.get("paper_orders:2")["status"] == "RELAYED"
+    assert repo.get("paper_orders:3")["status"] == "RELAYED"
+    assert json.loads(repo.get("paper_orders:2")["conversion_json"])["inputs"]["paper_price"] == 100.23
+    assert json.loads(repo.get("paper_orders:2")["conversion_json"])["limit_price"] == 100.5
+    assert json.loads(repo.get("paper_orders:3")["conversion_json"])["inputs"]["paper_price"] == 99.87
+    assert json.loads(repo.get("paper_orders:3")["conversion_json"])["limit_price"] == 99.8
+    assert [(c["side"], c["price"]) for c in real_gw.calls] == [("buy", 100.5), ("sell", 99.8)]
+    # F6: verify writer='live_intake' persisted on inserted rows
+    writers = {r[0] for r in conn.execute("SELECT writer FROM live_intake_orders_v1").fetchall()}
+    assert writers == {"live_intake"}
+
+
+# --- CR r1 F5 + Wei 12/25 AQ #1 & #2 ---
+
+def test_wei_aq1_sell_timeout_resubmits_once_next_day_only_when_all_three_conditions_hold():
+    """Wei 12/25 AQ #1: expired + broker confirmed absent + shares held -> 1 retry on next trading day + alert."""
+    for absent_lifecycle in (
+        {"status": "error", "reason": "execution_gateway_status_http_404"},
+        {"status": "ok", "legs": [{"status": "REJECTED"}]},
+        {"status": "ok", "legs": [{"status": "RESERVED"}]},
+    ):
+        repo, conn = _repo()
+        gw = Gateway(repo, answer=TimeoutError("relay timeout"))
+        broker = FakeBroker(holdings={"2330": 600})
+        orders = [_order(1, "buy", 2000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0)]
+        warned: list[tuple[str, dict]] = []
+
+        _run(repo, broker, gw, orders, _tw(DAY, "10:01"), warn=lambda e, d: warned.append((e, dict(d))))
+        assert repo.get("paper_orders:2")["status"] == "UNKNOWN" and len(gw.calls) == 1
+        assert warned == []
+
+        # Next trading day: original expired, broker confirms absent, shares still held -> 1 retry sent + alert!
+        gw.answer = "submitted"
+        out = _run(repo, broker, gw, orders, _tw(NEXT, "09:05"),
+                   status=lambda key: absent_lifecycle, warn=lambda e, d: warned.append((e, dict(d))))
+        assert repo.get("paper_orders:2")["status"] == "BLOCKED"
+        retry = repo.get("paper_orders:2:retry")
+        assert retry is not None and retry["status"] == "RELAYED"
+        assert len(gw.calls) == 2
+        assert gw.calls[1]["idempotency_key"] == "live-intake:paper_orders:2:retry"
+        assert any(e == li.SELL_RESUBMIT_ALERT and d["symbol"] == "2330" and d["shares"] == 300 for e, d in warned)
+        assert out["relayed"] == ["paper_orders:2:retry"]
+
+        # Subsequent passes never create a 2nd retry.
+        _run(repo, broker, gw, orders, _tw(NEXT, "09:10"), status=lambda key: absent_lifecycle)
+        assert len(gw.calls) == 2
+        alert_writers = {r[0] for r in conn.execute("SELECT writer FROM live_intake_alert_state_v1").fetchall()}
+        assert alert_writers == {"live_intake"}
+
+
+def test_wei_aq1_sell_timeout_never_resubmits_if_any_of_three_conditions_is_missing():
+    """Missing condition 1 (not expired), 2 (broker not confirmed absent), or 3 (no shares held) -> NO resubmit."""
+    orders = [_order(1, "buy", 2000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0)]
+
+    # Missing #1: NOT expired yet (10:02 < 14:00) -> stays UNKNOWN, no resend, no alert.
+    repo1, _ = _repo()
+    gw1 = Gateway(repo1, answer=TimeoutError("t"))
+    warned1: list[tuple[str, dict]] = []
+    _run(repo1, FakeBroker(holdings={"2330": 600}), gw1, orders, _tw(DAY, "10:01"))
+    gw1.answer = "submitted"
+    _run(repo1, FakeBroker(holdings={"2330": 600}), gw1, orders, _tw(DAY, "10:02"),
+         status=lambda key: {"status": "error", "reason": "execution_gateway_status_http_404"},
+         warn=lambda e, d: warned1.append((e, dict(d))))
+    assert repo1.get("paper_orders:2")["status"] == "UNKNOWN"
+    assert repo1.get("paper_orders:2:retry") is None and len(gw1.calls) == 1 and warned1 == []
+
+    # Missing #2a: broker status unreadable/unknown after expiry -> stays UNKNOWN, NO resend, F5 alert once/day!
+    repo2, _ = _repo()
+    gw2 = Gateway(repo2, answer=TimeoutError("t"))
+    warned2: list[tuple[str, dict]] = []
+    _run(repo2, FakeBroker(holdings={"2330": 600}), gw2, orders, _tw(DAY, "10:01"))
+    gw2.answer = "submitted"
+    for hhmm in ("09:05", "09:10"):
+        _run(repo2, FakeBroker(holdings={"2330": 600}), gw2, orders, _tw(NEXT, hhmm),
+             status=lambda key: {"status": "unknown", "reason": "execution_gateway_status_unavailable"},
+             warn=lambda e, d: warned2.append((e, dict(d))))
+    assert repo2.get("paper_orders:2")["status"] == "UNKNOWN"
+    assert repo2.get("paper_orders:2:retry") is None and len(gw2.calls) == 1
+    assert len(warned2) == 1 and warned2[0][0] == li.SELL_UNKNOWN_EXPIRED_ALERT
+    assert warned2[0][1]["symbol"] == "2330" and warned2[0][1]["shares"] == 300
+
+    # Missing #2b: broker actually has ACKNOWLEDGED leg -> RELAYED, NO resend!
+    repo2b, _ = _repo()
+    gw2b = Gateway(repo2b, answer=TimeoutError("t"))
+    _run(repo2b, FakeBroker(holdings={"2330": 600}), gw2b, orders, _tw(DAY, "10:01"))
+    gw2b.answer = "submitted"
+    _run(repo2b, FakeBroker(holdings={"2330": 600}), gw2b, orders, _tw(NEXT, "09:05"),
+         status=lambda key: {"status": "ok", "legs": [{"status": "ACKNOWLEDGED"}]})
+    assert repo2b.get("paper_orders:2")["status"] == "RELAYED"
+    assert repo2b.get("paper_orders:2:retry") is None and len(gw2b.calls) == 1
+
+    # Missing #3: shares no longer held (holdings=0) -> BLOCKED + F5 sell_blocked alert, NO resend!
+    repo3, _ = _repo()
+    gw3 = Gateway(repo3, answer=TimeoutError("t"))
+    warned3: list[tuple[str, dict]] = []
+    _run(repo3, FakeBroker(holdings={"2330": 600}), gw3, orders, _tw(DAY, "10:01"))
+    gw3.answer = "submitted"
+    _run(repo3, FakeBroker(holdings={"2330": 0}), gw3, orders, _tw(NEXT, "09:05"),
+         status=lambda key: {"status": "error", "reason": "execution_gateway_status_http_404"},
+         warn=lambda e, d: warned3.append((e, dict(d))))
+    assert repo3.get("paper_orders:2")["status"] == "BLOCKED"
+    assert repo3.get("paper_orders:2:retry") is None and len(gw3.calls) == 1
+    assert len(warned3) == 1 and warned3[0][0] == li.SELL_BLOCKED_ALERT
+    assert warned3[0][1]["symbol"] == "2330" and warned3[0][1]["shares"] == 300
+
+
+def test_f5_sell_blocked_alerts_once_per_day_and_human_pause_stays_silent():
+    """F5: non-pause sell BLOCKED emits alert with symbol/shares/reason; human pause does NOT emit."""
+    # Human pause on sell -> BLOCKED, zero warnings.
+    repo_p, _ = _repo()
+    warned_p: list[tuple[str, dict]] = []
+    orders = [_order(1, "buy", 2000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0)]
+    _run(repo_p, FakeBroker(holdings={"2330": 600}), Gateway(repo_p), orders, _tw(DAY, "10:01"),
+         control=PAUSED, warn=lambda e, d: warned_p.append((e, dict(d))))
+    assert repo_p.get("paper_orders:2")["status"] == "BLOCKED"
+    assert warned_p == []
+
+    # Non-pause sell BLOCKED (paper_position_inconsistent) -> emits live_intake_sell_blocked.
+    repo_b, _ = _repo()
+    warned_b: list[tuple[str, dict]] = []
+    bad_orders = [_order(1, "sell", 500, 100.0)]
+    _run(repo_b, FakeBroker(holdings={"2330": 600}), Gateway(repo_b), bad_orders, _tw(DAY, "10:01"),
+         warn=lambda e, d: warned_b.append((e, dict(d))))
+    assert repo_b.get("paper_orders:1")["status"] == "BLOCKED"
+    assert len(warned_b) == 1 and warned_b[0][0] == li.SELL_BLOCKED_ALERT
+    assert warned_b[0][1]["symbol"] == "2330" and warned_b[0][1]["shares"] == 500
+    assert warned_b[0][1]["reason"] == "paper_position_inconsistent"
+
+
+def test_wei_aq2_unreadable_live_config_stops_all_orders_alerts_once_per_day_and_recovers():
+    """Wei 12/25 AQ #2: unreadable/invalid trading:live_config stops buys & sells + alerts once/day/reason;
+    recovers on next readable pass and clears alert state."""
+    repo, _ = _repo()
+    gw = Gateway(repo)
+    broker = FakeBroker(holdings={"2330": 600})
+    orders = [_order(1, "buy", 2000, 100.0, day="2026-12-09"), _order(2, "sell", 1000, 100.0),
+              _order(3, "buy", 500, 100.0, symbol="2317")]
+    warned: list[tuple[str, dict]] = []
+
+    # Missing live_config: stops buy & sell, emits alert once.
+    out1 = li.run_live_intake(
+        paper_orders=orders, live_config=None, trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker, repository=repo, relay=gw.relay,
+        status=lambda key: {}, fees=FEES, risk_config=RISK, paper_portfolio_value=lambda o: 2_000_000.0,
+        now=_tw(DAY, "10:01"), clock=lambda: _tw(DAY, "10:01"), warn=lambda e, d: warned.append((e, dict(d))),
+    )
+    assert out1["status"] == "blocked" and out1["reason"] == "live_config_unavailable" and gw.calls == []
+    assert len(warned) == 1 and warned[0][0] == li.LIVE_CONFIG_ALERT
+
+    # Repeat same day same reason: still stopped, NO duplicate alert.
+    out2 = li.run_live_intake(
+        paper_orders=orders, live_config=None, trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker, repository=repo, relay=gw.relay,
+        status=lambda key: {}, fees=FEES, risk_config=RISK, paper_portfolio_value=lambda o: 2_000_000.0,
+        now=_tw(DAY, "10:02"), clock=lambda: _tw(DAY, "10:02"), warn=lambda e, d: warned.append((e, dict(d))),
+    )
+    assert out2["status"] == "blocked" and gw.calls == [] and len(warned) == 1
+
+    # Readable again on next pass -> resumes immediately and clears alert.
+    out3 = _run(repo, broker, gw, orders, _tw(DAY, "10:03"), warn=lambda e, d: warned.append((e, dict(d))))
+    assert out3["status"] == "ok" and len(gw.calls) == 2
+
+    # Fails again later same day -> alert fires again because recovery cleared it!
+    out4 = li.run_live_intake(
+        paper_orders=orders, live_config=None, trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker, repository=repo, relay=gw.relay,
+        status=lambda key: {}, fees=FEES, risk_config=RISK, paper_portfolio_value=lambda o: 2_000_000.0,
+        now=_tw(DAY, "10:04"), clock=lambda: _tw(DAY, "10:04"), warn=lambda e, d: warned.append((e, dict(d))),
+    )
+    assert out4["status"] == "blocked" and len(warned) == 2
+
+    # Invalid live_config (different reason) -> also stops and emits alert!
+    out5 = li.run_live_intake(
+        paper_orders=orders, live_config={**_config(), "mode": "bad"}, trading_day_confirmed=True,
+        submission_state=lambda: OPEN, market=broker, repository=repo, relay=gw.relay,
+        status=lambda key: {}, fees=FEES, risk_config=RISK, paper_portfolio_value=lambda o: 2_000_000.0,
+        now=_tw(DAY, "10:05"), clock=lambda: _tw(DAY, "10:05"), warn=lambda e, d: warned.append((e, dict(d))),
+    )
+    assert out5["status"] == "blocked" and out5["reason"] == "live_config_mode_invalid" and len(warned) == 3

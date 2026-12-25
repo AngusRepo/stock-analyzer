@@ -22,8 +22,14 @@ _HHMM = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]")
 _TOP = {"schema_version", "mode", "capital_source", "session", "freshness", "pause"}
 _SESSION = {"timezone", "continuous_open", "continuous_close", "deferred_sell_release"}
 _FRESHNESS = {"max_packet_age_seconds": "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS",
-              "max_snapshot_age_ms": "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS",
               "max_broker_truth_age_seconds": "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS"}
+# Hard safety guardrails only (never fallback defaults): out-of-range KV values fail closed.
+FRESHNESS_BOUNDS_SECONDS: dict[str, tuple[int, int]] = {
+    "max_packet_age_seconds": (1, 10),
+    "max_broker_truth_age_seconds": (1, 10),
+}
+SESSION_OPEN_MIN = time(9, 0)
+SESSION_CLOSE_MAX = time(13, 30)
 _PAUSE = {"enabled", "daily_loss_pct", "cumulative_drawdown_pct"}
 
 
@@ -76,18 +82,23 @@ def validate_live_config(value: Any) -> dict[str, Any]:
         raise LiveConfigInvalid("live_config_session_timezone_invalid")
     opens, closes = _clock(session["continuous_open"], "open"), _clock(session["continuous_close"], "close")
     release = _clock(session["deferred_sell_release"], "deferred_sell_release")
-    if not opens < closes or not opens <= release < closes:
+    if (opens < SESSION_OPEN_MIN or closes > SESSION_CLOSE_MAX
+            or not opens < closes or not opens <= release < closes):
         raise LiveConfigInvalid("live_config_session_window_invalid")
     freshness = _exact_keys(config["freshness"], set(_FRESHNESS), "freshness")
     for name in _FRESHNESS:
-        _positive_int(freshness[name], name)
+        value = _positive_int(freshness[name], name)
+        low, high = FRESHNESS_BOUNDS_SECONDS[name]
+        if not low <= value <= high:
+            raise LiveConfigInvalid(f"live_config_freshness_{name}_out_of_bounds")
     pause = _exact_keys(config["pause"], _PAUSE, "pause")
     if not isinstance(pause["enabled"], bool):
         raise LiveConfigInvalid("live_config_pause_enabled_invalid")
-    lines = [_loss_line(pause[name], name) for name in ("daily_loss_pct", "cumulative_drawdown_pct")]
-    if pause["enabled"] and None in lines:
-        # R_PLAN §3: the lines exist but stay off until Wei sets both values.
-        raise LiveConfigInvalid("live_config_pause_enabled_without_lines")
+    for name in ("daily_loss_pct", "cumulative_drawdown_pct"):
+        _loss_line(pause[name], name)
+    if pause["enabled"]:
+        # Card #963 has not implemented runtime buy-pause enforcement yet; fail closed.
+        raise LiveConfigInvalid("live_config_pause_not_implemented")
     return {key: (dict(config[key]) if isinstance(config[key], Mapping) else config[key]) for key in _TOP}
 
 
@@ -97,6 +108,9 @@ def effective_freshness(config: Mapping[str, Any], env: Mapping[str, str]) -> di
     out = {}
     for name, env_name in _FRESHNESS.items():
         value = _positive_int(config["freshness"][name], name)
+        low, high = FRESHNESS_BOUNDS_SECONDS[name]
+        if not low <= value <= high:
+            raise LiveConfigInvalid(f"live_config_freshness_{name}_out_of_bounds")
         raw = str(env.get(env_name) or "").strip()
         if not raw:
             out[name] = value

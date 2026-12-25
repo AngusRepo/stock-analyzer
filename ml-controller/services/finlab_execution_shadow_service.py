@@ -11,7 +11,7 @@ from services.broker_execution_repository import BrokerExecutionRepository, D1Br
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
-from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
+from services.live_config import buy_cash_required, load_live_config, load_trading_fees
 
 
 SCHEMA_VERSION = "finlab-execution-shadow-result-v1"
@@ -90,10 +90,9 @@ def run_finlab_execution_shadow(
     )
     if errors:
         return _result(packet, "blocked", errors, broker_login_used=False)
-    max_snapshot_age_ms = live_limits(live_config, values)[1]["max_snapshot_age_ms"]
     try:
         hub = snapshot_revalidator(packet) if snapshot_revalidator else revalidate_authoritative_snapshots(
-            packet, env=values, max_snapshot_age_ms=max_snapshot_age_ms)
+            packet, env=values)
     except Exception as exc:
         return _result(packet, "blocked", [f"authoritative_hub_revalidation_failed:{exc.__class__.__name__}"], broker_login_used=False)
     hub_errors = list(hub.get("errors") or [])

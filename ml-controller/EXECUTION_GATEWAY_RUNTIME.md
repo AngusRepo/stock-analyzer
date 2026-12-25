@@ -34,9 +34,14 @@ is enabled. With both features disabled, the service remains `min=0`.
 
 Quote freshness ceilings have a single owner: KV
 `trading:config.position.executionQuoteMaxAgeMs` (Wei 2026-12-22 AQ: unified at
-`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms). Worker resolves the
-configured limits and signs them into the execution/shadow packet under
-`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot" }`).
+`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms, `signal=90000` ms). Both
+Worker and Live intake (`GatewayLiveMarket`) read these 4 ceilings from
+`trading:config` and sign them into the execution/shadow packet under
+`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot", "signal" }`),
+failing closed if unreadable. `trading:live_config.freshness` does NOT carry
+`max_snapshot_age_ms`, and a legacy `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+(e.g. `500`) never overrides a packet's signed `execution_quote_max_age_ms` or
+per-snapshot `max_age_ms`.
 
 - The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
   `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 60000]` ms, with

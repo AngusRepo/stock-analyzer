@@ -14,11 +14,10 @@
 - 每筆委託拆成整股和零股兩條 leg，TSE 和 OTC 都支援。Paper 的 `validateOrder` 不改（H1c）。
 - 結果不明的委託只對帳、**絕不重送**：`live_intake_orders_v1` 的 UNKNOWN 只能轉成 RELAYED 或 BLOCKED。
   - 送出前先標成 UNKNOWN，標記帶一次性的 attempt 值，兩個重疊的 pass 不會都以為自己標到。
-  - 唯一例外（Wei 10/29 核准的 0008 窄例外）：賣單被明確標記為「reserve_intent 之前就擋下」，才轉回 DEFERRED，下一交易日重驗再送。買單照舊記 BLOCKED。
-    - 條件全部成立才算：`status` 剛好是 `blocked`；`blocked_before_reservation` 剛好是 `true`（gateway 的 reserve 前擋單和 relay 送出 POST 前的擋單才會帶；gateway 回覆前會再查一次這個 key 有沒有 intent，有、或查不到，就改成 `false`）；沒有 intent_id、沒有已送 leg、沒有券商委託編號；原因不是 idempotency conflict，也不是 reservation 寫入失敗。
-    - 其他任何情況都可能已經到券商，一律維持 UNKNOWN、只對帳：逾時、連線錯誤、5xx、非 200、partial、reserve 之後的 leg 擋單、旗標缺漏或不是 `true`、未知狀態。
-    - 轉回之前再讀一次控制狀態；標成 UNKNOWN 之後有 pause，就記 BLOCKED，不轉回 DEFERRED；控制狀態讀不到，就維持 UNKNOWN、只對帳。
-    - 已知殘留：reserve 之後才被暫時性原因擋下的 leg，對帳後會記 BLOCKED，這筆出場不會自動重送，由 Wei 手動處理。
+  - 賣單重送與告警（Wei 12/25 AQ，取代原 10/29 窄例外）：
+    - 賣單逾時或結果不明時維持 UNKNOWN；對帳時若三個條件同時成立——(1) 原封包已過期、(2) 券商確認查無此單（404 或所有 leg 僅 REJECTED／RESERVED）、(3) 帳戶手上仍有該檔持股——且期間無人工 pause，建立唯一一筆下一交易日重送列（`paper_orders:<id>:retry`，DEFERRED），下一交易日釋出重送時同步告警（`live_intake_sell_resubmitted`）；單筆最多重送一次。
+    - 任一條件不成立絕不重送：未過期或券商狀態不明維持 UNKNOWN（過期未決發 `live_intake_sell_unknown_expired` 告警）；無持股或重送後仍失敗記 BLOCKED 並發 `live_intake_sell_blocked` 告警（同筆同原因每天一次，人工 pause 不發）。
+    - 原 pre-reservation 明確擋單（`blocked_before_reservation=true`）之賣單維持轉 DEFERRED 下一交易日重驗；買單照舊記 BLOCKED。
 - 同一天已經承諾出去的現金和股數不會被重複使用：
   - 買單保留當天 RECEIVED 和當天送出（RELAYED、UNKNOWN）的現金；
   - 賣單保留 RECEIVED、DEFERRED、所有 UNKNOWN，以及當天送出的 RELAYED 股數；

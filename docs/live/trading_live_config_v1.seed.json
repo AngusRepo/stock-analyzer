@@ -10,7 +10,6 @@
   },
   "freshness": {
     "max_packet_age_seconds": 5,
-    "max_snapshot_age_ms": 500,
     "max_broker_truth_age_seconds": 5
   },
   "pause": {

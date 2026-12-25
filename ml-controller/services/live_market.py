@@ -20,7 +20,11 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from services.broker_execution_contract import SCHEMA_VERSION, sign_packet
+from services.broker_execution_contract import (
+    SCHEMA_VERSION,
+    extract_execution_quote_max_age_ms,
+    sign_packet,
+)
 from services.execution_gateway_live_relay import _config, _headers
 from services.execution_gateway_shadow_relay import fetch_google_identity_token
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
@@ -53,7 +57,8 @@ class GatewayLiveMarket:
     """One instance per intake pass; it carries that pass's trading-day and kill-switch inputs."""
 
     def __init__(self, *, live_config: Mapping[str, Any] | None, risk_config: Mapping[str, Any] | None,
-                 trading_day_confirmed: bool, env: Mapping[str, str] | None = None,
+                 trading_day_confirmed: bool, trading_config: Mapping[str, Any] | None = None,
+                 env: Mapping[str, str] | None = None,
                  post_fn: Callable[..., Any] = httpx.post,
                  identity_token_provider: Callable[[str], str] | None = None,
                  now: Callable[[], datetime] | None = None) -> None:
@@ -62,6 +67,7 @@ class GatewayLiveMarket:
             self._config, self._freshness = live_limits(live_config, self._env)
         except LiveConfigInvalid as exc:
             raise LiveMarketUnavailable(str(exc)) from None
+        self._quote_max_age_ms = extract_execution_quote_max_age_ms(trading_config)
         system = risk_config.get("system") if isinstance(risk_config, Mapping) else None
         self._kill_switch_off = isinstance(system, Mapping) and system.get("killSwitch") is False
         self._trading_day = trading_day_confirmed is True
@@ -124,9 +130,16 @@ class GatewayLiveMarket:
 
     # --- Market Data Hub ---
 
+    def _require_quote_max_age_ms(self) -> dict[str, int]:
+        if self._quote_max_age_ms is None:
+            raise LiveMarketUnavailable("execution_quote_max_age_unavailable")
+        return dict(self._quote_max_age_ms)
+
     def _books(self, intent: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-        checked = revalidate_authoritative_snapshots({"intent": dict(intent)}, env=self._env, post_fn=self._post,
-                                                     max_snapshot_age_ms=self._freshness["max_snapshot_age_ms"])
+        quote_limits = self._require_quote_max_age_ms()
+        checked = revalidate_authoritative_snapshots(
+            {"intent": dict(intent), "execution_quote_max_age_ms": quote_limits},
+            env=self._env, post_fn=self._post)
         if checked["errors"]:
             raise LiveMarketUnavailable(checked["errors"][0])
         return checked["observations"]
@@ -163,9 +176,10 @@ class GatewayLiveMarket:
         secret = str(self._env.get("LIVE_EXECUTION_HMAC_SECRET") or "")
         if not scope or not secret:
             raise LiveMarketUnavailable("live_packet_config_incomplete")
+        quote_limits = self._require_quote_max_age_ms()
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,
                            "status": "ready", "selected_source": BOOK_SOURCE,
-                           "max_age_ms": self._freshness["max_snapshot_age_ms"],
+                           "max_age_ms": quote_limits["book"],
                            **{k: book.get(k) for k in ("bid", "ask", "age_ms", "source_time", "received_at",
                                                        "confirmed_at", "session_epoch")}}
                      for lot, book in self._books(intent).items()}
@@ -179,6 +193,7 @@ class GatewayLiveMarket:
             "approval": {"approved_by": "Wei", "scope": scope},
             "controls": {"risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True,
                          "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True},
+            "execution_quote_max_age_ms": quote_limits,
             "intent": dict(intent), "execution_snapshots": snapshots,
             "broker_truth": {key: truth[key] for key in _TRUTH_KEYS},
         }

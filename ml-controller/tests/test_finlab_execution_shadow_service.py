@@ -63,14 +63,14 @@ def _risk() -> dict:
     }
 
 
-def _live_config(mode: str = "paper", *, max_snapshot_age_ms: int = 500) -> dict:
+def _live_config(mode: str = "paper") -> dict:
     return {
         "schema_version": "live-config-v1",
         "mode": mode,
         "capital_source": "broker_nav_authoritative_marks",
         "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
                     "deferred_sell_release": "09:00"},
-        "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": max_snapshot_age_ms, "max_broker_truth_age_seconds": 5},
+        "freshness": {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5},
         "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None},
     }
 
@@ -285,7 +285,7 @@ def test_1221_1216_four_odd_lot_static_book_replays_transition_from_blocked_to_p
             repository=ReadOnlyRepo(),  # type: ignore[arg-type]
             gateway=BrokerGateway(),
             risk_loader=_risk,
-            live_config_loader=lambda: _live_config(max_snapshot_age_ms=1500),
+            live_config_loader=lambda: _live_config(),
             fees_loader=_fees,
             snapshot_revalidator=lambda p: revalidate_authoritative_snapshots(
                 p, env=env, post_fn=lambda *a, **kw: HubResp(), now=replay_now
@@ -312,29 +312,69 @@ def test_shadow_session_and_freshness_come_from_live_config() -> None:
     result = _run(_packet(), live_config=lambda: config)  # NOW is 09:01 Taiwan time
     assert "runtime_market_session_closed" in result["blocked_reasons"]
     config = _live_config()
-    config["freshness"] = {**config["freshness"], "max_snapshot_age_ms": 50}
-    result = _run(_packet(), live_config=lambda: config)
-    assert any(r.startswith("execution_snapshot_stale:") for r in result["blocked_reasons"])
+    config["freshness"] = {**config["freshness"], "max_packet_age_seconds": 1}
+    old_pkt = _packet()
+    old_pkt["generated_at"] = (NOW - timedelta(seconds=3)).isoformat()
+    result = _run(old_pkt, live_config=lambda: config)
+    assert "execution_packet_stale_or_future" in result["blocked_reasons"]
 
 
-def test_shadow_hub_revalidation_gets_the_effective_snapshot_age(monkeypatch) -> None:
-    import services.finlab_execution_shadow_service as service
+def test_shadow_honors_signed_1500ms_quote_limit_even_when_env_has_500ms(monkeypatch) -> None:
+    """CR r1 F2: gateway prod env LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500 must NOT override signed 1500ms."""
+    from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 
-    seen: list[int] = []
-
-    def fake(packet, *, env=None, post_fn=None, max_snapshot_age_ms=None):
-        seen.append(max_snapshot_age_ms)
-        return {"errors": [], "observations": {}}
-
-    monkeypatch.setattr(service, "revalidate_authoritative_snapshots", fake)
     packet = _packet()
-    env = {**_env(), "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "450"}
+    packet["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "signal": 90_000}
+    for snap in packet["execution_snapshots"].values():
+        snap["age_ms"] = 900
+        snap["max_age_ms"] = 1500
+
+    class HubResp:
+        status_code = 200
+
+        def __init__(self, lot_type: str) -> None:
+            self._lot = lot_type
+
+        def json(self):
+            return {
+                "status": "ok",
+                "data": {
+                    "4953": {
+                        "lot_type": self._lot,
+                        "quote_age_ms": 900,
+                        "bid_prices": [142.5],
+                        "ask_prices": [143.0],
+                        "bid_volumes": [10],
+                        "ask_volumes": [10],
+                        "source_time": (NOW - timedelta(milliseconds=900)).isoformat(),
+                        "received_at": (NOW - timedelta(milliseconds=900)).isoformat(),
+                        "session_epoch": 1,
+                    }
+                },
+            }
+
+    env = {
+        **_env(),
+        "SHIOAJI_PROXY_URL": "https://hub.example.test",
+        "PROXY_SERVICE_TOKEN": "hub-token",
+        "LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": "5",
+        "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS": "5",
+        "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500",
+    }
     result = run_finlab_execution_shadow(
-        packet=packet, signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]), env=env,
-        repository=ReadOnlyRepo(), risk_loader=_risk, live_config_loader=_live_config,  # type: ignore[arg-type]
-        fees_loader=_fees, now=NOW,
+        packet=packet,
+        signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]),
+        env=env,
+        repository=ReadOnlyRepo(),  # type: ignore[arg-type]
+        risk_loader=_risk,
+        live_config_loader=_live_config,
+        fees_loader=_fees,
+        snapshot_revalidator=lambda p: revalidate_authoritative_snapshots(
+            p, env=env, post_fn=lambda url, headers, json, timeout: HubResp(json["lot_type"]), now=NOW
+        ),
+        now=NOW,
     )
-    assert result["status"] == "partial" and seen == [450]
+    assert result["status"] == "partial" and result["market_risk_snapshot_passed"] is True
 
 
 def _buy_packet() -> dict:

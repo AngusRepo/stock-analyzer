@@ -72,9 +72,41 @@ def run_live_intake_pass(
     if not env:  # the relay would fall back to os.environ: one pass reads one env or none
         return _early("blocked", "live_intake_env_missing")
     now = now or datetime.now(timezone.utc)
+    today = now.astimezone(TW).date().isoformat()
+    from services.live_config import LiveConfigInvalid, validate_live_config
+    from services.live_intake import D1IntakeRepository, LIVE_CONFIG_ALERT, _emit_once, _log_warning
+
+    def _alert_live_config(reason: str) -> dict[str, Any]:
+        out = _early("blocked", reason)
+
+        def emit(event: str, detail: Mapping[str, Any]) -> None:
+            out["warnings"].append({"event": event, **detail})
+            try:
+                (warn or _log_warning)(event, detail)
+            except Exception:
+                pass
+
+        alert_repo = repository
+        if alert_repo is None:
+            try:
+                alert_repo = D1IntakeRepository()
+            except Exception:
+                alert_repo = None
+        _emit_once(alert_repo, emit, LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, today, reason, {"day": today})
+        return out
+
     try:
-        live_config, trading_config, risk_config = (kv_json(key) for key in (
-            "trading:live_config", "trading:config", "trading:risk_config"))
+        live_config = kv_json("trading:live_config")
+    except Exception as exc:
+        return _alert_live_config(f"live_intake_kv_unavailable:{type(exc).__name__}")
+    try:
+        if live_config is None:
+            return _alert_live_config("live_config_unavailable")
+        validate_live_config(live_config)
+    except LiveConfigInvalid as exc:
+        return _alert_live_config(str(exc))
+    try:
+        trading_config, risk_config = (kv_json(key) for key in ("trading:config", "trading:risk_config"))
     except Exception as exc:
         return _early("blocked", f"live_intake_kv_unavailable:{type(exc).__name__}")
     fees = trading_config.get("fees") if isinstance(trading_config, Mapping) else None
@@ -82,13 +114,13 @@ def run_live_intake_pass(
 
     from services.execution_gateway_live_relay import relay_execution_live_submit, relay_execution_live_status
     from services.execution_submission_control import D1SubmissionControl, order_path_read_timeout
-    from services.live_intake import D1IntakeRepository
     from services.live_market import GatewayLiveMarket, LiveMarketUnavailable
     from services.live_paper_reader import D1PaperReader
 
     try:
         market = (market_factory or GatewayLiveMarket)(
-            live_config=live_config, risk_config=risk_config, trading_day_confirmed=trading_day, env=env)
+            live_config=live_config, trading_config=trading_config, risk_config=risk_config,
+            trading_day_confirmed=trading_day, env=env)
     except LiveMarketUnavailable as exc:
         return _early("blocked", str(exc))
     try:

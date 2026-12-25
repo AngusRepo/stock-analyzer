@@ -22,7 +22,7 @@ from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
 from services.adaptive import resolve_adaptive_params_for_regime
 from services.active_model_policy import daily_price_history_limit, daily_price_lookback_years
 from services.market_regime_state import resolve_market_regime_contract
-from services.market_segment_policy import is_explicitly_enabled, policy_for_segment
+from services.market_segment_policy import is_explicitly_enabled, normalize_segment, policy_for_segment
 from services.model_serving_resolver import load_d1_champion_pool
 
 CORE_D1_CLIENT = client_proxy_for_domain(D1DataDomain.CORE)
@@ -719,14 +719,7 @@ def _bulk_load_per_stock_misc(
 # ?????????????????????????????????????????????????????????????????????????????
 
 def _normalize_market(value: Any) -> str:
-    text = str(value or "").strip().upper()
-    if text in {"TWSE", "TSE", "LISTED"}:
-        return "LISTED"
-    if text in {"OTC", "TPEX"}:
-        return "OTC"
-    if text in {"EMERGING", "ESB"}:
-        return "EMERGING"
-    return "UNKNOWN"
+    return normalize_segment(value)
 
 
 def _watch_points_list(value: Any) -> list[str]:

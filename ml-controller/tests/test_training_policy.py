@@ -340,6 +340,8 @@ def test_training_policy_payload_is_not_in_checksum_or_attestation(monkeypatch):
     )
     from services.active8_release_model_profiles import model_profiles
     from services.active8_release_training_contract import build_release_training_contract
+    from services.r33_full_fit_epochs import applicable_aliases, median_full_fit_epochs
+    from services.alpha_model_roster import R33_MODELS
 
     sha = "b" * 40
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", sha)
@@ -355,11 +357,21 @@ def test_training_policy_payload_is_not_in_checksum_or_attestation(monkeypatch):
         "sequence": {"manifest_checksum": "4" * 64},
         "feature_semantic_version": semantic_for_profile(R33_PROFILE),
     }
+    fold_epochs = [3, 4, 4, 5, 6, 7, 9]
     contract = build_release_training_contract(
         run_date="2026-12-22",
         dataset_snapshot=dataset_snapshot,
         producer_source_sha=sha,
         model_profile_schema_version=R33_PROFILE,
+        deployment_epochs={
+            alias: {
+                "fold_values": list(fold_epochs),
+                "window_ids": list(range(7)),
+                "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+                "epochs": median_full_fit_epochs(fold_epochs),
+            }
+            for alias in applicable_aliases(list(R33_MODELS))
+        },
     )
     effective_config = deepcopy(model_profiles(schema_version=R33_PROFILE)["LightGBM"]["required_effective_config"])
 

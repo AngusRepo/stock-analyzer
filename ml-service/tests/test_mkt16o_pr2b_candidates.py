@@ -423,7 +423,7 @@ def test_real_fold_saves_artifacts_for_three_lightgbm_o_arms(
     assert f"universal/oof/c2b/w1/{alias.lower()}.npz" in bucket.values
 
     version = result["version"]
-    model_path = f"universal/frozen_models/{alias.lower()}/{version}.joblib"
+    model_path = f"universal/frozen_models/{alias.lower()}/{version}.txt"
     meta_path = f"universal/frozen_models/{alias.lower()}/metadata_{version}.json"
     assert model_path in bucket.values
     assert meta_path in bucket.values

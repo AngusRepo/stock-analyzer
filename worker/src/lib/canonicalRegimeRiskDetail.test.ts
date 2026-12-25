@@ -97,8 +97,8 @@ test('loadCanonicalRegimeRiskDetail: returns exact futures fields without world_
     await seedWorldIndexStaleRows(db)
     await seedFuturesRows(db, true)
 
-    const { spiedDb, executedSql } = spyPrepare(db)
-    const detail = await loadCanonicalRegimeRiskDetail(spiedDb)
+    const spy = spyPrepare(db)
+    const detail = await loadCanonicalRegimeRiskDetail(spy.spiedDb)
 
     assert.ok(detail !== null, 'expected non-null regime risk detail when futures rows exist')
     assert.equal('worldAdjCloseChangePct' in detail, false, 'worldAdjCloseChangePct must be removed')
@@ -185,9 +185,9 @@ test('loadCanonicalRegimeRiskDetail: returns exact futures fields without world_
       source: 'canonical_regime_context_daily.finlab',
     })
 
-    assert.equal(executedSql.length, 1, 'should execute only the single futures SQL query')
+    assert.equal(spy.executedSql.length, 1, 'should execute only the single futures SQL query')
     assert.equal(
-      executedSql.some((sql) => /world_index|world_adj_close/i.test(sql)),
+      spy.executedSql.some((sql) => /world_index|world_adj_close/i.test(sql)),
       false,
       'must not send any SQL referencing world_index',
     )
@@ -203,13 +203,13 @@ test('loadCanonicalRegimeRiskDetail: returns null when futures rows are absent e
     await db.exec(CREATE_REGIME_CONTEXT_TABLE)
     await seedWorldIndexStaleRows(db)
 
-    const { spiedDb, executedSql } = spyPrepare(db)
-    const detail = await loadCanonicalRegimeRiskDetail(spiedDb)
+    const spy = spyPrepare(db)
+    const detail = await loadCanonicalRegimeRiskDetail(spy.spiedDb)
 
     assert.equal(detail, null, 'must return null and never fall back to stale 2026-07-01 world_index date')
-    assert.equal(executedSql.length, 1)
+    assert.equal(spy.executedSql.length, 1)
     assert.equal(
-      executedSql.some((sql) => /world_index|world_adj_close/i.test(sql)),
+      spy.executedSql.some((sql) => /world_index|world_adj_close/i.test(sql)),
       false,
       'must not send any SQL referencing world_index',
     )
@@ -226,8 +226,8 @@ test('loadCanonicalRegimeRiskDetail: single futures date yields null previousDat
     await seedWorldIndexStaleRows(db)
     await seedFuturesRows(db, false)
 
-    const { spiedDb, executedSql } = spyPrepare(db)
-    const detail = await loadCanonicalRegimeRiskDetail(spiedDb)
+    const spy = spyPrepare(db)
+    const detail = await loadCanonicalRegimeRiskDetail(spy.spiedDb)
 
     assert.ok(detail !== null)
     assert.equal(detail.date, '2026-12-23')
@@ -238,7 +238,7 @@ test('loadCanonicalRegimeRiskDetail: single futures date yields null previousDat
     assert.equal(detail.futuresInstNetOiDeltaAmountK, null)
     assert.equal('worldAdjCloseChangePct' in detail, false)
     assert.equal('worldIndexCount' in detail, false)
-    assert.equal(executedSql.length, 1)
+    assert.equal(spy.executedSql.length, 1)
   } finally {
     await mf.dispose()
   }

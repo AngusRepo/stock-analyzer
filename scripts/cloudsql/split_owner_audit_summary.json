@@ -2107,6 +2107,7 @@
       "writer_processes": [
         "controller:finlab_d1_proxy",
         "modal:finlab_backfill",
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -2355,6 +2356,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -2384,6 +2386,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -3963,6 +3966,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -3994,6 +3998,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -4030,6 +4035,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],
@@ -4059,6 +4065,7 @@
         "worker"
       ],
       "writer_processes": [
+        "node:s12",
         "node:screener",
         "worker"
       ],

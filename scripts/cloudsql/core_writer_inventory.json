@@ -538,7 +538,7 @@
     },
     {
       "file": "worker/src/lib/finlabTaxonomy.ts",
-      "line": 144,
+      "line": 175,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -699,7 +699,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1329,
+      "line": 1375,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -722,7 +722,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1344,
+      "line": 1390,
       "verb": "DELETE FROM",
       "table": "daily_recommendations",
       "context": "W1+S",
@@ -747,7 +747,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3157,
+      "line": 3203,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -770,7 +770,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3170,
+      "line": 3216,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -793,7 +793,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3182,
+      "line": 3228,
       "verb": "INSERT INTO",
       "table": "stocks",
       "context": "W1+S",
@@ -819,7 +819,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5457,
+      "line": 5536,
       "verb": "UPDATE",
       "table": "stocks",
       "context": "W1+S",
@@ -1028,7 +1028,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2443,
+      "line": 2407,
       "verb": "INSERT INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1052,7 +1052,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2458,
+      "line": 2422,
       "verb": "INSERT OR IGNORE INTO",
       "table": "watchlist",
       "context": "W1",
@@ -1075,7 +1075,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2469,
+      "line": 2433,
       "verb": "DELETE FROM",
       "table": "watchlist",
       "context": "W1",
@@ -1098,7 +1098,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2497,
+      "line": 2461,
       "verb": "INSERT INTO",
       "table": "alert_rules",
       "context": "W1",
@@ -1121,7 +1121,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 2505,
+      "line": 2469,
       "verb": "UPDATE",
       "table": "alert_rules",
       "context": "W1",
@@ -1144,7 +1144,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3077,
+      "line": 3041,
       "verb": "INSERT INTO",
       "table": "chat_sessions",
       "context": "W1",
@@ -1165,7 +1165,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3105,
+      "line": 3069,
       "verb": "INSERT INTO",
       "table": "chat_messages",
       "context": "W1",
@@ -1189,7 +1189,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3108,
+      "line": 3072,
       "verb": "UPDATE",
       "table": "chat_sessions",
       "context": "W1",
@@ -1213,7 +1213,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3127,
+      "line": 3091,
       "verb": "DELETE FROM",
       "table": "chat_sessions",
       "context": "W1",
@@ -1236,7 +1236,7 @@
     },
     {
       "file": "worker/src/routes/other.ts",
-      "line": 3251,
+      "line": 3215,
       "verb": "UPDATE",
       "table": "alert_notifications",
       "context": "W1",
@@ -1623,7 +1623,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1629,
+      "line": 1812,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -1644,7 +1644,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1780,
+      "line": 1963,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1667,7 +1667,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1934,
+      "line": 2117,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1688,7 +1688,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1958,
+      "line": 2141,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1709,7 +1709,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2027,
+      "line": 2210,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1732,7 +1732,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2185,
+      "line": 2368,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -2008,7 +2008,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 566,
+      "line": 627,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",

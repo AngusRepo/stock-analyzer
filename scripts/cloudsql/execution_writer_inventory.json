@@ -772,7 +772,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1629,
+      "line": 1812,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -793,7 +793,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1780,
+      "line": 1963,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -816,7 +816,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1934,
+      "line": 2117,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -837,7 +837,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1958,
+      "line": 2141,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -858,7 +858,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2027,
+      "line": 2210,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -881,7 +881,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2185,
+      "line": 2368,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1155,7 +1155,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 566,
+      "line": 627,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",

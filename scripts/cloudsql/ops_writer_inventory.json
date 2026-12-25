@@ -397,7 +397,7 @@
     },
     {
       "file": "ml-controller/routers/retrain_trigger.py",
-      "line": 1227,
+      "line": 1231,
       "verb": "INSERT INTO",
       "table": "webhook_log",
       "context": "C1/C2",
@@ -420,7 +420,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 1982,
+      "line": 2005,
       "verb": "UPDATE",
       "table": "webhook_log",
       "context": "C1/C2",
@@ -443,7 +443,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5222,
+      "line": 5246,
       "verb": "INSERT INTO",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -464,7 +464,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5241,
+      "line": 5265,
       "verb": "UPDATE",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -487,7 +487,7 @@
     },
     {
       "file": "ml-controller/routers/walk_forward.py",
-      "line": 5268,
+      "line": 5292,
       "verb": "UPDATE",
       "table": "data_retention_runs",
       "context": "C1/C2",
@@ -4165,7 +4165,7 @@
     },
     {
       "file": "worker/src/lib/learningMirrorRecorder.ts",
-      "line": 1224,
+      "line": 1239,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pg_mirror_outbox_v1",
       "context": "W1+AST",
@@ -4190,7 +4190,7 @@
     },
     {
       "file": "worker/src/lib/learningMirrorRecorder.ts",
-      "line": 1244,
+      "line": 1259,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pg_mirror_outbox_parts_v1",
       "context": "W1+AST",
@@ -4215,7 +4215,7 @@
     },
     {
       "file": "worker/src/lib/learningMirrorRecorder.ts",
-      "line": 1254,
+      "line": 1269,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pg_mirror_outbox_parts_v1",
       "context": "W1+AST",
@@ -4240,7 +4240,7 @@
     },
     {
       "file": "worker/src/lib/learningMirrorRecorder.ts",
-      "line": 1323,
+      "line": 1341,
       "verb": "UPDATE",
       "table": "pg_mirror_outbox_v1",
       "context": "W1+AST",
@@ -4653,7 +4653,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1196,
+      "line": 1242,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4678,7 +4678,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1223,
+      "line": 1269,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1+S",
@@ -4701,7 +4701,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1257,
+      "line": 1303,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4726,7 +4726,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1281,
+      "line": 1327,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4751,7 +4751,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1289,
+      "line": 1335,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4776,7 +4776,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1314,
+      "line": 1360,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4826,7 +4826,7 @@
     },
     {
       "file": "worker/src/lib/observabilityEvents.ts",
-      "line": 1547,
+      "line": 1509,
       "verb": "INSERT INTO",
       "table": "observability_events",
       "context": "W1",
@@ -7569,7 +7569,7 @@
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "line": 1728,
+      "line": 1763,
       "verb": "INSERT INTO",
       "table": "observability_events",
       "context": "W1+AS",
@@ -8176,7 +8176,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1629,
+      "line": 1812,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -8197,7 +8197,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1780,
+      "line": 1963,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -8220,7 +8220,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1934,
+      "line": 2117,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -8241,7 +8241,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1958,
+      "line": 2141,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -8262,7 +8262,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2027,
+      "line": 2210,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -8285,7 +8285,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2185,
+      "line": 2368,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -8562,7 +8562,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 566,
+      "line": 627,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -10047,7 +10047,7 @@
       },
       {
         "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-        "line": 1728,
+        "line": 1763,
         "verb": "INSERT INTO",
         "table": "observability_events",
         "rowid_alias_pk": "id",

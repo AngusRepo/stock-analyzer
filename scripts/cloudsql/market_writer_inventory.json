@@ -13,9 +13,9 @@
   ],
   "table_count": 51,
   "summary": {
-    "static_writes_total": 108,
-    "static_writes_domain_db": 106,
-    "static_files_domain_db": 37,
+    "static_writes_total": 109,
+    "static_writes_domain_db": 107,
+    "static_files_domain_db": 38,
     "dynamic_writes_total": 58,
     "dynamic_writes_domain_db": 8,
     "dynamic_unresolved_count": 0,
@@ -26,7 +26,7 @@
   },
   "sql_feature_summary": {
     "glob_or_like": 5,
-    "insert_or_ignore": 8,
+    "insert_or_ignore": 9,
     "insert_or_replace": 3,
     "insert_select": 5,
     "json_funcs": 7,
@@ -1671,7 +1671,7 @@
       "line": 253,
       "verb": "INSERT OR IGNORE INTO",
       "table": "market_regime_state_history_v1",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -1696,7 +1696,7 @@
       "line": 257,
       "verb": "INSERT OR IGNORE INTO",
       "table": "market_regime_state_revisions_v1",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -1739,7 +1739,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3206,
+      "line": 3252,
       "verb": "INSERT INTO",
       "table": "sector_heat",
       "context": "W1+S",
@@ -1764,7 +1764,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5505,
+      "line": 5584,
       "verb": "INSERT OR IGNORE INTO",
       "table": "screener_selection_history",
       "context": "W1+S",
@@ -1814,7 +1814,7 @@
     },
     {
       "file": "worker/src/lib/news.ts",
-      "line": 195,
+      "line": 185,
       "verb": "INSERT OR IGNORE INTO",
       "table": "news",
       "context": "W1+P",
@@ -2056,10 +2056,10 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 333,
+      "line": 507,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -2081,10 +2081,10 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 342,
+      "line": 516,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -2106,10 +2106,10 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 352,
+      "line": 550,
       "verb": "INSERT INTO",
       "table": "canonical_trading_restrictions",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -2132,10 +2132,10 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 390,
+      "line": 581,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -2157,10 +2157,10 @@
     },
     {
       "file": "worker/src/lib/tradingRestrictions.ts",
-      "line": 403,
+      "line": 594,
       "verb": "UPDATE",
       "table": "canonical_trading_restrictions",
-      "context": "W1+PS",
+      "context": "W1+APST",
       "runtimes": [
         "node_runner",
         "worker"
@@ -2181,8 +2181,31 @@
       "omits_rowid_alias_pk": false
     },
     {
+      "file": "worker/src/lib/twNewsIngest.ts",
+      "line": 247,
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "news",
+      "context": "W1",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_or_ignore"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
       "file": "worker/src/lib/twseApi.ts",
-      "line": 833,
+      "line": 895,
       "verb": "INSERT INTO",
       "table": "chip_data",
       "context": "W1+PS",
@@ -2207,7 +2230,7 @@
     },
     {
       "file": "worker/src/lib/twseApi.ts",
-      "line": 869,
+      "line": 931,
       "verb": "INSERT INTO",
       "table": "canonical_chip_daily",
       "context": "W1+PS",
@@ -2232,7 +2255,7 @@
     },
     {
       "file": "worker/src/lib/twseApi.ts",
-      "line": 911,
+      "line": 973,
       "verb": "INSERT INTO",
       "table": "margin_data",
       "context": "W1+PS",
@@ -2257,7 +2280,7 @@
     },
     {
       "file": "worker/src/lib/twseApi.ts",
-      "line": 1263,
+      "line": 1352,
       "verb": "INSERT INTO",
       "table": "stock_prices",
       "context": "W1+PS",
@@ -2537,7 +2560,7 @@
     },
     {
       "file": "worker/src/lib/usLeading.ts",
-      "line": 241,
+      "line": 252,
       "verb": "INSERT INTO",
       "table": "us_market_signals",
       "context": "W1+P",
@@ -2927,7 +2950,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1629,
+      "line": 1812,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -2948,7 +2971,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1780,
+      "line": 1963,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -2971,7 +2994,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1934,
+      "line": 2117,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -2992,7 +3015,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1958,
+      "line": 2141,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -3013,7 +3036,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2027,
+      "line": 2210,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -3036,7 +3059,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2185,
+      "line": 2368,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -3327,7 +3350,7 @@
     },
     {
       "file": "ml-controller/services/r33_monthly_lifecycle.py",
-      "line": 566,
+      "line": 627,
       "verb": "INSERT INTO",
       "expr": "{SELECTION_TABLE}",
       "context": "C1/C2",
@@ -4251,8 +4274,11 @@
       "context": "W3",
       "runtime_domain_writes_possible": true,
       "tables": [
+        "canonical_trading_restrictions",
         "intraday_minute_bars",
         "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
         "market_trading_sessions"
       ]
     },
@@ -4265,7 +4291,10 @@
       "runtime_reason": "atomicPopulationJobMain.ts:19-45 binds only read-only OPS_DB with SELECT-only guard (throws atomic_population_read_only on any non-SELECT SQL)",
       "tables": [],
       "static_import_closure_tables": [
+        "canonical_trading_restrictions",
         "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
         "market_retention_releases_v1",
         "market_trading_sessions",
         "sector_leaders",
@@ -4483,8 +4512,11 @@
       ],
       "node_child_process": "node:s12",
       "node_child_tables": [
+        "canonical_trading_restrictions",
         "intraday_minute_bars",
         "market_breadth",
+        "market_regime_state_history_v1",
+        "market_regime_state_revisions_v1",
         "market_trading_sessions"
       ]
     },

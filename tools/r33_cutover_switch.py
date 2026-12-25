@@ -51,7 +51,11 @@ from urllib.parse import quote
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO / 'ml-controller'), str(REPO / 'tools' / 'release'), str(REPO / 'tools')]
-KV_ENDPOINT = 'https://api.cloudflare.com/client/v4/accounts/{account}/storage/kv/namespaces/{namespace}/values/'
+from services import r33_cutover_io as _cutover_io
+
+KV_ENDPOINT = _cutover_io.KV_ENDPOINT
+KV_READBACK_WINDOW_SECONDS = _cutover_io.KV_READBACK_WINDOW_SECONDS
+KV_READBACK_INTERVAL_SECONDS = _cutover_io.KV_READBACK_INTERVAL_SECONDS
 
 
 def _now():
@@ -65,56 +69,42 @@ def _save(path: Path, value, *, exclusive=False):
 
 
 def _kv_read(key):
-    from services import kv_client
-    return kv_client.get_json(key, default=None, strict=True)
+    return _cutover_io.kv_read(key)
 
 
 def _kv_write(key, value):
     """PUT (or DELETE for None) then read back; KV has no CAS, so callers re-read just before."""
-    from runtime_context import request
-    url = KV_ENDPOINT.format(account=os.environ['CF_ACCOUNT_ID'], namespace=os.environ['CF_KV_NAMESPACE_ID'])
-    result = request(url + quote(key, safe=''), method='DELETE' if value is None else 'PUT', body=value,
-                     headers={'Authorization': 'Bearer ' + os.environ['CF_API_TOKEN']})
-    if result['http_status'] != 200 or not result['body'].get('success'):
-        raise RuntimeError('kv_write_failed:' + key)
-    if not _kv_readback_eventually(key, value):
-        raise RuntimeError('kv_readback_failed:' + key)
-
-
-KV_READBACK_WINDOW_SECONDS = 90
-KV_READBACK_INTERVAL_SECONDS = 5
+    _cutover_io.kv_write(key, value, read=_kv_read)
 
 
 def _kv_readback_eventually(key, value, *, read=None, window=KV_READBACK_WINDOW_SECONDS,
                             interval=KV_READBACK_INTERVAL_SECONDS, clock=time.monotonic, sleep=time.sleep):
-    """True once the key reads back as `value`. The KV REST read is edge-cached for about a minute
-    after the last read and every write here follows a read of the same key, so the first readback
-    can return the old value (2026-12-07 kv-config: snapshot index); read again until `window` passed."""
-    read = read or _kv_read
-    deadline = clock() + window
-    while True:
-        if read(key) == value:
-            return True
-        if clock() >= deadline:
-            return False
-        sleep(interval)
+    """True once the key reads back as `value` (delegates to services.r33_cutover_io)."""
+    return _cutover_io.kv_readback_eventually(
+        key, value, read=read or _kv_read, window=window, interval=interval, clock=clock, sleep=sleep,
+    )
 
 
 def _snapshot_config(before, after, source):
-    """Same Worker snapshot index format as tools/activate_l4_policy.py, so the Worker can restore it."""
-    from activate_l4_policy import SNAPSHOT_HASH_JS
-    at = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-    old_hash, new_hash = subprocess.run(['node', '-e', SNAPSHOT_HASH_JS], input=json.dumps([before, after]),
-                                        capture_output=True, text=True, check=True).stdout.split()
-    snapshot_id = 'trading:config:snapshot:' + at + ':' + new_hash
-    meta = {'source': source, 'push_id': source, 'prev_hash': old_hash, 'new_hash': new_hash}
-    snapshot = {'config': after, 'meta': meta, 'pushed_at': at}
-    entries = _kv_read('trading:config:snapshot_index') or []
-    _kv_write(snapshot_id, snapshot)
-    _kv_write('trading:config:snapshot_index', [{'id': snapshot_id, 'pushed_at': at, 'source': source,
-        'push_id': source, 'hash': new_hash, 'prev_hash': old_hash,
-        'bytes': len(json.dumps(snapshot, ensure_ascii=False).encode('utf8'))}, *entries][:100])
-    return snapshot_id
+    """Same Worker snapshot index format (delegates to services.r33_cutover_io)."""
+    return _cutover_io.snapshot_config(before, after, source, kv_read_fn=_kv_read, kv_write_fn=_kv_write)
+
+
+def _require_auto_promotion_off():
+    """Single-writer guard (SPEC §5 P2, board#838 / F12): refuse manual prepare/activate/rollback when mode != off."""
+    try:
+        raw = _kv_read(_cutover_io.AUTO_PROMOTION_MODE_KEY)
+    except RuntimeError as exc:
+        if str(exc) == 'kv_read_json_invalid':
+            raw = _cutover_io.kv_read_raw(_cutover_io.AUTO_PROMOTION_MODE_KEY)
+        else:
+            raise
+    mode = _cutover_io.parse_auto_promotion_mode(raw)
+    if mode != 'off':
+        raise SystemExit(
+            f"r33_cutover_cli_locked_by_auto_promotion:{mode} "
+            "(set ml:r33:auto_promotion:mode to 'off' first)"
+        )
 
 
 def _learning():
@@ -300,6 +290,7 @@ def prepare(args):
     from runtime_context import load_environment
     release = load_environment()
     _require_deployed_checkout(release)
+    _require_auto_promotion_off()
     from services import r33_switch
     from services.active8_paper_admission import KEY, verify_active_approval
     from services.d1_domain_client import client_for_domain
@@ -439,16 +430,10 @@ def prepare(args):
                       'steps': list(r33_switch.STEPS)}))
 
 
-_URL_RE = re.compile(r'(?:https?|gs)://\S+', re.IGNORECASE)
-
-
 def _format_prob_failure(exc: Exception, *, bucket_name: str | None = None) -> str:
-    """Format a probability-table upload/readback error for receipt & stderr, redacting bucket/URL."""
-    detail = _URL_RE.sub('<redacted-url>', str(exc))
-    if isinstance(bucket_name, str) and len(bucket_name) >= 3:
-        detail = re.sub(rf'(?<![A-Za-z0-9_-]){re.escape(bucket_name)}(?![A-Za-z0-9_-])', '<redacted-bucket>', detail)
-    prefix = f'{type(exc).__name__}: ' if detail else type(exc).__name__
-    return f'failed:{(prefix + detail)[:200]}'
+    """Format a probability-table upload/readback error via shared ``r33_cutover_io`` owner."""
+    from services.r33_cutover_io import format_probability_table_failure
+    return format_probability_table_failure(exc, bucket_name=bucket_name)
 
 
 def _execute(step, packet, observed):
@@ -493,28 +478,17 @@ def _execute(step, packet, observed):
         if blob.download_as_bytes() != body:
             raise RuntimeError('stored_serving_table_differs')
         receipt = {'serving_table_path': path}
-        prob_entry = packet.get('probability_table')
-        if isinstance(prob_entry, dict) and 'payload' in prob_entry:
-            try:
-                from services.r33_probability_table import table_bytes as prob_table_bytes
-                prob_path = prob_entry['path']
-                prob_blob, prob_body = bucket.blob(prob_path), prob_table_bytes(prob_entry['payload'])
-                try:
-                    prob_blob.upload_from_string(prob_body, content_type='application/json', if_generation_match=0)
-                except PreconditionFailed:
-                    pass
-                if prob_blob.download_as_bytes() != prob_body:
-                    raise RuntimeError('stored_probability_table_differs')
-                receipt['probability_table_path'] = prob_path
-            except Exception as exc:  # noqa: BLE001 - diagnostic column must never stall r33-row cutover
-                reason = _format_prob_failure(exc, bucket_name=getattr(bucket, 'name', None))
-                receipt['probability_table'] = reason
-                print(f'warning: probability table upload failed ({reason}); continuing r33-row D1 INSERT',
-                      file=sys.stderr)
-        elif isinstance(prob_entry, dict) and prob_entry.get('error'):
-            receipt['probability_table'] = f"skipped:{prob_entry['error']}"
-        else:
-            receipt['probability_table'] = 'skipped:absent'
+        from services.r33_cutover_io import upload_probability_table_for_packet
+        prob_res = upload_probability_table_for_packet(bucket, packet)
+        if 'probability_table_path' in prob_res:
+            receipt['probability_table_path'] = prob_res['probability_table_path']
+        elif 'probability_table' in prob_res:
+            receipt['probability_table'] = prob_res['probability_table']
+            if prob_res.get('status') == 'failed':
+                print(
+                    f"warning: probability table upload failed ({prob_res['probability_table']}); continuing r33-row D1 INSERT",
+                    file=sys.stderr,
+                )
         row = packet['ensemble_row']
         columns = list(row)
         _learning().execute(
@@ -550,6 +524,7 @@ def activate(args, *, undo):
     _require_clean_checkout()
     from runtime_context import load_environment
     release = load_environment()
+    _require_auto_promotion_off()
     from services import r33_switch
     out = args.out.resolve()
     packet = json.loads((out / 'packet.json').read_text())

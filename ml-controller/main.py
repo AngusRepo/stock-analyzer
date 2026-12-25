@@ -139,6 +139,8 @@ app.include_router(allocator_ev_fusion.router, dependencies=[Depends(verify_toke
 app.include_router(opb_arm_prior.router, dependencies=[Depends(verify_token)])
 app.include_router(s12_structure.router, dependencies=[Depends(verify_token)])
 app.include_router(mops_openapi_archive.router, dependencies=[Depends(verify_token)])
+from routers import r33_auto_promotion
+app.include_router(r33_auto_promotion.router, dependencies=[Depends(verify_token)])
 # Read-only deploy consistency endpoint uses dedicated X-Monitoring-Read-Token
 # (fail-closed 503 when unconfigured, 401 on mismatch); isolated from X-Controller-Token.
 app.include_router(deploy_consistency.router)

@@ -389,6 +389,7 @@ def test_hook_contract_1_every_application_job_and_main_installs_hook() -> None:
         "screener-v2": ML_CONTROLLER_DIR / "screener_job_main.py",
         "s12-structure-batch": ML_CONTROLLER_DIR / "s12_structure_job_main.py",
         "strategy-mining-research": ML_CONTROLLER_DIR / "strategy_mining_job_main.py",
+        "r33-auto-promotion": ML_CONTROLLER_DIR / "r33_auto_promotion_job_main.py",
     }
     assert set(inv.APPLICATION_JOBS.keys()) == set(job_to_entrypoint.keys()), (
         f"Job entrypoint map drifted from APPLICATION_JOBS: "

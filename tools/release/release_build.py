@@ -585,6 +585,16 @@ def prepare(source: Path, admission: Path, out: Path, expected_live: str) -> dic
     error = archived.stderr.read()
     if archived.wait() != 0 or set(blobs) != selected:
         raise RuntimeError('committed_git_archive_incomplete:' + error.decode(errors='replace')[:200])
+    # SPEC §14-15 (board#838 F2): Bake deploy_units Worker-compatible SHA list into the image so
+    # Cloud Run (which has no .git directory) accepts live Workers whose Worker unit matches HEAD.
+    worker_prov_path = 'ml-controller/services/r33_worker_unit_provenance.json'
+    if worker_prov_path in blobs:
+        tools_dir = str(Path(__file__).resolve().parents[1])
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from deploy_units import build_worker_unit_provenance
+        worker_prov = build_worker_unit_provenance(commit, root=source)
+        blobs[worker_prov_path] = (json.dumps(worker_prov, sort_keys=True, indent=2) + '\n').encode('utf-8')
     context = out / 'context'
     context.mkdir(parents=True)
     for path, raw in sorted(blobs.items()):

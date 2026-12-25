@@ -1,5 +1,12 @@
-"""R33 Colab runner package (`#663-C3`, Card `#697`)."""
+"""R33 Colab runner package (`#663-C3`, Card `#697`, Card `#702`).
+
+F5 lazy-import guarantee: importing `scripts.r33_colab.runner` or running default `cli` mode
+never imports `public_api` / `public_api_watchdog` (or optional deps `filelock` / `requests`).
+Those symbols remain available on demand via PEP 562 module `__getattr__`.
+"""
 from __future__ import annotations
+
+from typing import Any
 
 from .cli import (
     add_sibling_runs_root_argument,
@@ -57,50 +64,6 @@ from .outbox_filter import (
     normalize_outbox_rel_path,
     should_include_outbox_path,
 )
-from .public_api import (
-    ColabPublicApiClient,
-    DEFAULT_COLAB_SESSIONS_PATH,
-    DEFAULT_PUBLIC_API_BASE,
-    DEFAULT_PUBLIC_API_MAX_RUNTIME_S,
-    DEFAULT_PUBLIC_API_SESSION_CU_CAP,
-    DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S,
-    DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS,
-    DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S,
-    DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S,
-    HARD_PUBLIC_API_MAX_RUNTIME_S,
-    HARD_PUBLIC_API_SESSION_CU_CAP,
-    PUBLIC_API_ACCELERATOR_L4,
-    PUBLIC_API_SHAPE_STANDARD,
-    PUBLIC_API_VARIANT_L4,
-    PublicApiAuthError,
-    PublicApiError,
-    PublicApiHttpError,
-    PublicApiRuntime,
-    PublicApiRuntimeGoneError,
-    QUOTA_PROJECT_ENV_VARS,
-    generate_runtime_id,
-    is_session_registered_in_cli_store,
-    load_colab_cli_oauth_token,
-    load_quota_project_id,
-    parse_expire_time_utc,
-    redact_public_api_secrets,
-    register_api_runtime_in_cli_store,
-    unregister_cli_store_session,
-    validate_runtime_id,
-)
-from .public_api_watchdog import (
-    WATCHDOG_SCHEMA_VERSION,
-    WATCHDOG_STATE_FILENAME,
-    arm_watchdog_state,
-    disarm_watchdog_state,
-    execute_force_delete_for_state,
-    install_launchd_plist,
-    load_watchdog_state,
-    reconcile_expired_watchdogs_under_runs_root,
-    run_watchdog_loop,
-    spawn_detached_watchdog,
-    uninstall_launchd_plist,
-)
 from .runner import (
     AlertEvent,
     AuthGrant,
@@ -116,6 +79,13 @@ from .runner import (
     DEFAULT_LIVENESS_RECHECK_INTERVAL_S,
     DEFAULT_LIVENESS_RECHECK_POLLS,
     DEFAULT_PRODUCER_RUNTIME,
+    DEFAULT_PUBLIC_API_BASE,
+    DEFAULT_PUBLIC_API_MAX_RUNTIME_S,
+    DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S,
+    DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS,
+    DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S,
+    DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S,
     DEFAULT_REQUIRED_CANDIDATES,
     DEFAULT_REQUIRED_CHALLENGERS,
     DEFAULT_REQUIRED_FAMILIES,
@@ -131,9 +101,12 @@ from .runner import (
     ExecutionReceiptVerificationError,
     FAMILY_MODEL_SLUGS,
     GcsHeartbeatWriter,
+    HARD_PUBLIC_API_MAX_RUNTIME_S,
+    HARD_PUBLIC_API_SESSION_CU_CAP,
     ImageIdMismatchError,
     OofResumePlan,
     PinnedVenvError,
+    QUOTA_PROJECT_ENV_VARS,
     R33ColabRunner,
     RUNNER_LOCK_FILENAME,
     RunResult,
@@ -193,6 +166,57 @@ from .transport import (
     sha256_file,
     shield_termination_signals,
 )
+
+_LAZY_PUBLIC_API_EXPORTS: frozenset[str] = frozenset({
+    "ColabPublicApiClient",
+    "DEFAULT_COLAB_SESSIONS_PATH",
+    "PUBLIC_API_ACCELERATOR_L4",
+    "PUBLIC_API_SHAPE_STANDARD",
+    "PUBLIC_API_VARIANT_L4",
+    "PublicApiAuthError",
+    "PublicApiError",
+    "PublicApiHttpError",
+    "PublicApiRuntime",
+    "PublicApiRuntimeGoneError",
+    "generate_runtime_id",
+    "is_session_registered_in_cli_store",
+    "load_colab_cli_oauth_token",
+    "load_quota_project_id",
+    "parse_expire_time_utc",
+    "redact_public_api_secrets",
+    "register_api_runtime_in_cli_store",
+    "unregister_cli_store_session",
+    "validate_runtime_id",
+})
+
+_LAZY_WATCHDOG_EXPORTS: frozenset[str] = frozenset({
+    "WATCHDOG_SCHEMA_VERSION",
+    "WATCHDOG_STATE_FILENAME",
+    "arm_watchdog_state",
+    "disarm_watchdog_state",
+    "execute_force_delete_for_state",
+    "install_launchd_plist",
+    "load_watchdog_state",
+    "perform_watchdog_readiness_probe",
+    "reconcile_expired_watchdogs_under_runs_root",
+    "run_watchdog_loop",
+    "spawn_detached_watchdog",
+    "uninstall_launchd_plist",
+    "wait_for_watchdog_ready",
+})
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_PUBLIC_API_EXPORTS:
+        from . import public_api as _pub
+
+        return getattr(_pub, name)
+    if name in _LAZY_WATCHDOG_EXPORTS:
+        from . import public_api_watchdog as _wd
+
+        return getattr(_wd, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "ALLOWED_GPU_TYPE",
@@ -347,6 +371,7 @@ __all__ = [
     "parse_colab_sessions_output",
     "parse_colab_usage_output",
     "parse_expire_time_utc",
+    "perform_watchdog_readiness_probe",
     "reconcile_expired_watchdogs_under_runs_root",
     "redact_public_api_secrets",
     "redact_structure",
@@ -372,5 +397,6 @@ __all__ = [
     "validate_pinned_venv_python",
     "validate_runtime_id",
     "verify_image_id_matches_lock",
+    "wait_for_watchdog_ready",
     "write_or_verify_run_json",
 ]

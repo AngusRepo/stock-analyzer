@@ -79,42 +79,6 @@ from .outbox_filter import (
     normalize_outbox_rel_path,
     should_include_outbox_path,
 )
-from .public_api import (
-    ColabPublicApiClient,
-    DEFAULT_COLAB_SESSIONS_PATH,
-    DEFAULT_PUBLIC_API_BASE,
-    DEFAULT_PUBLIC_API_MAX_RUNTIME_S,
-    DEFAULT_PUBLIC_API_SESSION_CU_CAP,
-    DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S,
-    DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS,
-    DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S,
-    DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S,
-    HARD_PUBLIC_API_MAX_RUNTIME_S,
-    HARD_PUBLIC_API_SESSION_CU_CAP,
-    PUBLIC_API_ACCELERATOR_L4,
-    PUBLIC_API_SHAPE_STANDARD,
-    PUBLIC_API_VARIANT_L4,
-    PublicApiAuthError,
-    PublicApiError,
-    PublicApiHttpError,
-    PublicApiRuntime,
-    PublicApiRuntimeGoneError,
-    QUOTA_PROJECT_ENV_VARS,
-    generate_runtime_id,
-    is_session_registered_in_cli_store,
-    parse_expire_time_utc,
-    redact_public_api_secrets,
-    register_api_runtime_in_cli_store,
-    unregister_cli_store_session,
-)
-from .public_api_watchdog import (
-    DEFAULT_WATCHDOG_POLL_INTERVAL_S,
-    WATCHDOG_STATE_FILENAME,
-    arm_watchdog_state,
-    disarm_watchdog_state,
-    reconcile_expired_watchdogs_under_runs_root,
-    spawn_detached_watchdog,
-)
 from .transport import (
     ALLOWED_GPU_TYPE,
     ColabSessionEntry,
@@ -134,6 +98,56 @@ from .transport import (
     sha256_file,
     shield_termination_signals,
 )
+
+# Card #702 stdlib-only Public API defaults (F5: zero top-level import of `requests`/`filelock`).
+DEFAULT_PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
+DEFAULT_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
+HARD_PUBLIC_API_MAX_RUNTIME_S = 3 * 3600
+DEFAULT_PUBLIC_API_SESSION_CU_CAP = 15.0
+HARD_PUBLIC_API_SESSION_CU_CAP = 15.0
+DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S = 10 * 60
+DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS = 3
+DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S = 90.0
+DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S = 20.0
+DEFAULT_PUBLIC_API_BOOT_SETTLE_WINDOW_S = 300.0
+DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S = 10.0
+DEFAULT_PUBLIC_API_WATCHDOG_POLL_INTERVAL_S = 15.0
+DEFAULT_PUBLIC_API_WATCHDOG_READY_TIMEOUT_S = 60.0
+DEFAULT_PUBLIC_API_WATCHDOG_READY_POLL_INTERVAL_S = 0.25
+DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRIES = 3
+DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRY_DELAY_S = 2.0
+QUOTA_PROJECT_ENV_VARS: tuple[str, ...] = (
+    "COLAB_PUBLIC_API_QUOTA_PROJECT",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+)
+
+
+def _load_public_api_module() -> Any:
+    """Lazy import `.public_api` ONLY when `boot_backend == 'public_api'` (CR r1 F5)."""
+    from . import public_api as _pub
+
+    return _pub
+
+
+def _load_watchdog_module() -> Any:
+    """Lazy import `.public_api_watchdog` ONLY when `boot_backend == 'public_api'` (CR r1 F5)."""
+    from . import public_api_watchdog as _wd
+
+    return _wd
+
+
+def _is_public_api_runtime_gone_exc(exc: BaseException) -> bool:
+    return type(exc).__name__ == "PublicApiRuntimeGoneError"
+
+
+def _is_explicit_public_api_4xx_rejection(exc: BaseException) -> bool:
+    """Return True ONLY on explicit HTTP 4xx server rejection EXCLUDING 409 ALREADY_EXISTS (CR r1 F2)."""
+    if type(exc).__name__ != "PublicApiHttpError":
+        return False
+    code = getattr(exc, "status_code", None)
+    return isinstance(code, int) and (400 <= code < 500) and (code != 409)
 
 # C4 External Heartbeat Contract (`ml-controller/services/external_producer.py`)
 EXTERNAL_HEARTBEAT_SCHEMA_VERSION = "r33-external-heartbeat-v1"
@@ -653,9 +667,16 @@ class RunnerConfig:
     public_api_warmup_retry_delay_s: float = DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S
     public_api_sessions_store_path: Path | None = None
     public_api_watchdog_enabled: bool = True
-    public_api_watchdog_poll_interval_s: float = DEFAULT_WATCHDOG_POLL_INTERVAL_S
+    public_api_watchdog_poll_interval_s: float = DEFAULT_PUBLIC_API_WATCHDOG_POLL_INTERVAL_S
+    public_api_watchdog_ready_timeout_s: float = DEFAULT_PUBLIC_API_WATCHDOG_READY_TIMEOUT_S
+    public_api_watchdog_ready_poll_interval_s: float = DEFAULT_PUBLIC_API_WATCHDOG_READY_POLL_INTERVAL_S
     public_api_watchdog_launchd: bool | None = None
     public_api_watchdog_launchd_dir: Path | None = None
+    public_api_watchdog_require_launchagent_ready: bool | None = None
+    public_api_boot_settle_window_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_WINDOW_S
+    public_api_boot_settle_interval_s: float = DEFAULT_PUBLIC_API_BOOT_SETTLE_INTERVAL_S
+    public_api_preflight_usage_retries: int = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRIES
+    public_api_preflight_usage_retry_delay_s: float = DEFAULT_PUBLIC_API_PREFLIGHT_USAGE_RETRY_DELAY_S
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -1980,7 +2001,7 @@ class R33ColabRunner:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
         now_fn: Callable[[], datetime] | None = None,
-        public_api_client: ColabPublicApiClient | None = None,
+        public_api_client: Any = None,
         watchdog_spawner: Callable[..., int] | None = None,
     ) -> None:
         self.config = config
@@ -1990,7 +2011,7 @@ class R33ColabRunner:
         self.monotonic_fn = monotonic_fn
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.on_alert = on_alert
-        self._public_api_client: ColabPublicApiClient | None = public_api_client
+        self._public_api_client: Any = public_api_client
         self._watchdog_spawner = watchdog_spawner
 
         # S7 + Card #702 SPEC §3.10: Redact GCS bucket names & GCP quota project IDs by default.
@@ -2061,9 +2082,10 @@ class R33ColabRunner:
                     dict.fromkeys((*getattr(self.heartbeat_writer, "extra_secrets", ()), *self._extra_secrets))
                 )
 
-    def _get_public_api_client(self) -> ColabPublicApiClient:
+    def _get_public_api_client(self) -> Any:
         if self._public_api_client is None:
-            self._public_api_client = ColabPublicApiClient(
+            pub = _load_public_api_module()
+            self._public_api_client = pub.ColabPublicApiClient(
                 api_base=self.config.public_api_base,
                 sleep_fn=self.sleep_fn,
                 monotonic_fn=self.monotonic_fn,
@@ -2072,7 +2094,9 @@ class R33ColabRunner:
         return self._public_api_client
 
     def _public_api_sessions_store_path(self) -> Path:
-        return Path(self.config.public_api_sessions_store_path or DEFAULT_COLAB_SESSIONS_PATH)
+        if self.config.public_api_sessions_store_path is not None:
+            return Path(self.config.public_api_sessions_store_path)
+        return Path.home() / ".config" / "colab-cli" / "sessions.json"
 
     def _public_api_token_remaining_minutes(self) -> float | None:
         if self._public_api_token_expires_at is None:
@@ -2118,13 +2142,14 @@ class R33ColabRunner:
 
     def _apply_public_api_runtime_registration(
         self,
-        runtime: PublicApiRuntime,
+        runtime: Any,
         *,
         session_name: str,
         preserve_kernel_state: bool = True,
     ) -> None:
+        pub = _load_public_api_module()
         self._register_runtime_secret(runtime.proxy_token, runtime.proxy_url)
-        register_api_runtime_in_cli_store(
+        pub.register_api_runtime_in_cli_store(
             runtime,
             session_name=session_name,
             sessions_store_path=self._public_api_sessions_store_path(),
@@ -2150,8 +2175,9 @@ class R33ColabRunner:
         if not runtime_id or not session_name:
             return False
 
+        pub = _load_public_api_module()
         store_path = self._public_api_sessions_store_path()
-        missing_local = not is_session_registered_in_cli_store(
+        missing_local = not pub.is_session_registered_in_cli_store(
             session_name,
             expected_endpoint=runtime_id,
             sessions_store_path=store_path,
@@ -2174,7 +2200,7 @@ class R33ColabRunner:
         client = self._get_public_api_client()
         try:
             rt = client.get_runtime(runtime_id, allow_404=False)
-        except PublicApiRuntimeGoneError:
+        except pub.PublicApiRuntimeGoneError:
             # SPEC §3.4: ONLY explicit 404 counts as VM disappeared.
             raise
         except Exception as exc:
@@ -2264,10 +2290,11 @@ class R33ColabRunner:
         runtime_id = self._public_api_runtime_id
         if not runtime_id or session_name != self._public_api_session_name:
             return False
+        pub = _load_public_api_module()
         client = self._get_public_api_client()
         try:
             rt = client.get_runtime(runtime_id, allow_404=False)
-        except PublicApiRuntimeGoneError:
+        except pub.PublicApiRuntimeGoneError:
             raise
         except Exception as exc:
             self._log(
@@ -3313,6 +3340,8 @@ class R33ColabRunner:
         """
         max_attempts = max(1, int(self.config.stop_max_attempts))
         backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
+        pub = _load_public_api_module()
+        wd = _load_watchdog_module()
         client = self._get_public_api_client()
         own_name = str(session_name or "").strip()
         clean_rt_id = str(runtime_id or "").strip()
@@ -3354,7 +3383,7 @@ class R33ColabRunner:
                     rt_alive = client.get_runtime(rt_short_id, allow_404=False)
                     if rt_alive is not None:
                         get_err = f"public_api_runtime_still_exists_after_delete:{rt_short_id}"
-                except PublicApiRuntimeGoneError:
+                except pub.PublicApiRuntimeGoneError:
                     get_is_404 = True
                 except Exception as g_exc:
                     get_err = _redact_secrets(
@@ -3414,7 +3443,7 @@ class R33ColabRunner:
                     # SPEC §3.7: ONLY remove local registration after ALL THREE checks pass!
                     if own_name:
                         try:
-                            unregister_cli_store_session(
+                            pub.unregister_cli_store_session(
                                 own_name,
                                 expected_endpoint=rt_short_id,
                                 sessions_store_path=self._public_api_sessions_store_path(),
@@ -3425,7 +3454,7 @@ class R33ColabRunner:
                             )
                     wd_path = watchdog_state_path or self._public_api_watchdog_state_path
                     if wd_path is not None:
-                        disarm_watchdog_state(
+                        wd.disarm_watchdog_state(
                             wd_path,
                             reason="verified_public_api_delete",
                             unload_with_launchctl=(
@@ -3986,10 +4015,11 @@ class R33ColabRunner:
             )
         )
         if resolved_pub_rt:
+            pub = _load_public_api_module()
             client = self._get_public_api_client()
             try:
                 rt = client.get_runtime(resolved_pub_rt, allow_404=False)
-            except PublicApiRuntimeGoneError:
+            except pub.PublicApiRuntimeGoneError:
                 usage_snap: ColabUsageSnapshot | None = None
                 try:
                     usage_snap = self.transport.query_usage()
@@ -4367,7 +4397,8 @@ class R33ColabRunner:
         )
         if self.config.boot_backend == "public_api":
             try:
-                reconcile_expired_watchdogs_under_runs_root(
+                wd = _load_watchdog_module()
+                wd.reconcile_expired_watchdogs_under_runs_root(
                     self.config.runs_root,
                     api_client=self._get_public_api_client(),
                     sleep_fn=self.sleep_fn,
@@ -4640,9 +4671,11 @@ class R33ColabRunner:
             session_name=session_name,
             path="pre_retry",
         )
+        pub = _load_public_api_module()
+        wd = _load_watchdog_module()
         client = self._get_public_api_client()
 
-        # Pre-flight: ensure 0 active Colab runtimes (SPEC §5.3 & Wei AQ: max 1 VM, never touch foreign).
+        # Pre-flight 1: ensure 0 active Colab runtimes (SPEC §5.3 & Wei AQ: max 1 VM, never touch foreign).
         existing_runtimes = client.list_runtimes()
         if existing_runtimes:
             existing_ids = [str(r.get("endpoint") or r.get("name") or "") for r in existing_runtimes]
@@ -4655,17 +4688,43 @@ class R33ColabRunner:
             )
             raise SessionCleanupError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
 
+        # Pre-flight 2 (CR r1 F6): `colab usage` MUST succeed within 3 retries with readable Active assignments == 0.
+        # Fail-closed BEFORE POST and BEFORE consuming grant!
+        usage_retries = max(1, int(self.config.public_api_preflight_usage_retries))
+        usage_retry_delay_s = max(0.0, float(self.config.public_api_preflight_usage_retry_delay_s))
         usage_baseline: ColabUsageSnapshot | None = None
-        try:
-            usage_baseline = self.transport.query_usage()
-        except Exception as exc:
-            self._log(f"public_api_initial_usage_query_skipped:{type(exc).__name__}:{exc}")
+        last_usage_err: str | None = None
+        for u_attempt in range(1, usage_retries + 1):
+            try:
+                cand_usage = self.transport.query_usage()
+                if cand_usage.active_assignments is None:
+                    last_usage_err = f"attempt={u_attempt}:active_assignments_missing"
+                else:
+                    usage_baseline = cand_usage
+                    last_usage_err = None
+                    break
+            except Exception as exc:
+                last_usage_err = _redact_secrets(
+                    f"attempt={u_attempt}:{type(exc).__name__}:{exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+            if u_attempt < usage_retries and usage_retry_delay_s > 0.0:
+                self.sleep_fn(usage_retry_delay_s)
 
-        if (
-            usage_baseline is not None
-            and usage_baseline.active_assignments is not None
-            and int(usage_baseline.active_assignments) != 0
-        ):
+        if usage_baseline is None or usage_baseline.active_assignments is None:
+            msg = (
+                f"public_api_preflight_usage_failed_after_{usage_retries}_attempts:"
+                f"{last_usage_err or 'usage_unreadable'}"
+            )
+            self._emit_alert(
+                code="public_api_preflight_usage_unreadable",
+                message=msg,
+                session_name=session_name,
+                details={"attempts": usage_retries, "error": last_usage_err},
+            )
+            raise RunnerError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+
+        if int(usage_baseline.active_assignments) != 0:
             msg = (
                 f"public_api_preflight_usage_active_assignments_nonzero:"
                 f"active={usage_baseline.active_assignments}"
@@ -4705,20 +4764,18 @@ class R33ColabRunner:
             check_sibling_locks=False,
         )
         attempt_sibling_prior_cu = float(attempt_budget.get("sibling_same_stage_cu") or 0.0)
-        usage_start_dict = (
-            {
-                "remaining_cu": usage_baseline.remaining_cu,
-                "used_cu": usage_baseline.used_cu,
-            }
-            if usage_baseline is not None
-            else None
-        )
+        usage_start_dict = {
+            "remaining_cu": usage_baseline.remaining_cu,
+            "used_cu": usage_baseline.used_cu,
+        }
 
-        # SPEC §3.1 & §3.8: Generate runtimeId & persist to session_state.json + arm 3h watchdog BEFORE POST!
-        runtime_id = generate_runtime_id(prefix="sv-r33")
+        # SPEC §3.1, §3.8 & CR r1 F4: Generate runtimeId, arm 3h watchdog, spawn detached watchdog
+        # (pinned to MODULE_REPO_ROOT, NOT config.repo_root), and wait up to 60s for readiness
+        # BEFORE consuming grant or sending POST!
+        runtime_id = pub.generate_runtime_id(prefix="sv-r33")
         runtime_name = f"runtimes/{runtime_id}"
         request_id = str(uuid.uuid4())
-        watchdog_state_path = arm_watchdog_state(
+        watchdog_state_path = wd.arm_watchdog_state(
             run_dir=self.config.run_dir,
             run_key=self.config.run_key,
             session_name=session_name,
@@ -4732,48 +4789,62 @@ class R33ColabRunner:
         self._public_api_boot_requested_mono = boot_requested_mono
         self._public_api_boot_requested_iso = boot_requested_iso
 
-        state["pending_session"] = {
-            "session_name": session_name,
-            "boot_backend": "public_api",
-            "runtime_id": runtime_id,
-            "runtime_name": runtime_name,
-            "endpoint": runtime_id,
-            "own_endpoints": [runtime_id],
-            "request_id": request_id,
-            "grant_id": auth_grant.grant_id,
-            "attempt": 1,
-            "started_at_iso": boot_requested_iso,
-            "boot_requested_at_iso": boot_requested_iso,
-            "session_month": attempt_month,
-            "prior_cumulative_cu": prior_run_cu,
-            "prior_month_cu": prior_month_cu,
-            "sibling_prior_cu": attempt_sibling_prior_cu,
-            "pre_sessions_snapshot": [],
-            "foreign_sessions_present": False,
-            "usage_start": usage_start_dict,
-            "watchdog_state_path": str(watchdog_state_path),
-            "max_runtime_s": int(self.config.public_api_max_runtime_s),
-            "session_cu_cap": float(self.config.public_api_session_cu_cap),
-        }
-        self._save_state(state)
-
         if self.config.public_api_watchdog_enabled:
             enable_launchd = (
                 bool(self.config.public_api_watchdog_launchd)
                 if self.config.public_api_watchdog_launchd is not None
                 else (sys.platform == "darwin")
             )
-            spawner = self._watchdog_spawner or spawn_detached_watchdog
-            watchdog_pid = spawner(
-                watchdog_state_path,
-                repo_root=self.config.repo_root,
-                poll_interval_s=float(self.config.public_api_watchdog_poll_interval_s),
-                enable_launchd=enable_launchd,
-                launchd_dir=self.config.public_api_watchdog_launchd_dir,
-                load_with_launchctl=(enable_launchd and sys.platform == "darwin" and self.config.public_api_watchdog_launchd_dir is None),
+            require_launchagent = (
+                bool(self.config.public_api_watchdog_require_launchagent_ready)
+                if self.config.public_api_watchdog_require_launchagent_ready is not None
+                else enable_launchd
             )
+            spawner = self._watchdog_spawner or wd.spawn_detached_watchdog
+            try:
+                watchdog_pid = spawner(
+                    watchdog_state_path,
+                    repo_root=None,
+                    poll_interval_s=float(self.config.public_api_watchdog_poll_interval_s),
+                    enable_launchd=enable_launchd,
+                    launchd_dir=self.config.public_api_watchdog_launchd_dir,
+                    load_with_launchctl=(
+                        enable_launchd
+                        and sys.platform == "darwin"
+                        and self.config.public_api_watchdog_launchd_dir is None
+                    ),
+                )
+                ready_doc = wd.wait_for_watchdog_ready(
+                    watchdog_state_path,
+                    require_launchagent=require_launchagent,
+                    timeout_s=float(self.config.public_api_watchdog_ready_timeout_s),
+                    poll_interval_s=float(self.config.public_api_watchdog_ready_poll_interval_s),
+                    monotonic_fn=self.monotonic_fn,
+                    sleep_fn=self.sleep_fn,
+                )
+            except Exception as wd_ready_exc:
+                # F4: Watchdog failed to start/probe -> disarm & abort BEFORE POST, DO NOT consume grant!
+                wd.disarm_watchdog_state(
+                    watchdog_state_path,
+                    reason="watchdog_startup_readiness_failed",
+                    unload_with_launchctl=(sys.platform == "darwin" and enable_launchd),
+                )
+                msg = _redact_secrets(
+                    f"public_api_watchdog_not_ready:{type(wd_ready_exc).__name__}:{wd_ready_exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+                self._emit_alert(
+                    code="public_api_watchdog_not_ready",
+                    message=msg,
+                    session_name=session_name,
+                    details={"runtime_id": runtime_id, "require_launchagent": require_launchagent},
+                )
+                raise RunnerError(msg) from wd_ready_exc
+
             self._log(
                 f"public_api_watchdog_armed:runtime_id={runtime_id}:pid={watchdog_pid}"
+                f":detached_ready_at={ready_doc.get('detached_ready_at')}"
+                f":launchagent_ready_at={ready_doc.get('launchagent_ready_at')}"
                 f":max_runtime_s={self.config.public_api_max_runtime_s}"
             )
             append_ledger_event(
@@ -4783,153 +4854,251 @@ class R33ColabRunner:
                     "runtime_id": runtime_id,
                     "session_name": session_name,
                     "watchdog_pid": watchdog_pid,
+                    "detached_ready_at": ready_doc.get("detached_ready_at"),
+                    "launchagent_ready_at": ready_doc.get("launchagent_ready_at"),
                     "boot_requested_at_utc": boot_requested_iso,
                     "max_runtime_s": int(self.config.public_api_max_runtime_s),
                 },
                 extra_secrets=self._extra_secrets,
             )
 
-        # Single-use grant (D5 + SPEC §5.4: at most 1 VM, no auto-retry).
-        grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
-
-        runtime: PublicApiRuntime | None = None
-        recovered_via_get = False
-        try:
-            runtime, recovered_via_get = client.create_runtime(
-                request_id=request_id,
-                runtime_id=runtime_id,
-                accelerator=PUBLIC_API_ACCELERATOR_L4,
-                variant=PUBLIC_API_VARIANT_L4,
-                shape=PUBLIC_API_SHAPE_STANDARD,
-            )
-        except BaseException as boot_exc:
-            # SPEC §3.1: On any error / timeout / disconnect, check GET with same runtime_id FIRST!
-            with shield_termination_signals():
-                try:
-                    existing_rt = client.get_runtime(runtime_id, allow_404=False)
-                except PublicApiRuntimeGoneError:
-                    # Confirmed 404: VM was NOT created -> disarm watchdog, clear pending, fail closed (no 2nd VM).
-                    disarm_watchdog_state(
-                        watchdog_state_path,
-                        reason="boot_failed_verified_404",
-                        unload_with_launchctl=(
-                            sys.platform == "darwin" and bool(self.config.public_api_watchdog_launchd)
-                        ),
-                    )
-                    state["pending_session"] = None
-                    self._save_state(state)
-                    append_ledger_event(
-                        self.config.run_dir,
-                        "public_api_boot_failed_verified_absent",
-                        {
-                            "runtime_id": runtime_id,
-                            "session_name": session_name,
-                            "error": f"{type(boot_exc).__name__}:{boot_exc}",
-                        },
-                        extra_secrets=self._extra_secrets,
-                    )
-                    raise
-                except Exception as get_exc:
-                    # Ambiguous: GET failed transiently -> KEEP pending_session & KEEP watchdog armed!
-                    self._record_unconfirmed_vm_and_raise(
-                        state=state,
-                        session_name=session_name,
-                        endpoints=[runtime_id],
-                        path="create_error",
-                        reason=(
-                            f"public_api_boot_uncertain_get_failed:{type(boot_exc).__name__}:{boot_exc}"
-                            f":get_error={type(get_exc).__name__}:{get_exc}"
-                        ),
-                        authorized_at=auth_grant.authorized_at,
-                        cause=boot_exc,
-                    )
-                if existing_rt is not None:
-                    if isinstance(boot_exc, KeyboardInterrupt):
-                        # User interrupted during boot, and VM materialized -> stop via API DELETE immediately!
-                        vstop = self._stop_and_verify_public_api_gone(
-                            session_name,
-                            runtime_id=existing_rt.endpoint,
-                            watchdog_state_path=watchdog_state_path,
-                        )
-                        if vstop.verified:
-                            state["pending_session"] = None
-                            self._save_state(state)
-                            raise SessionCreationInterruptedError(
-                                _redact_secrets(
-                                    f"public_api_boot_interrupted:{session_name}:stopped={existing_rt.endpoint}",
-                                    extra_secrets=self._extra_secrets,
-                                ),
-                                session_name=session_name,
-                                endpoint=existing_rt.endpoint,
-                                own_targets_stopped=[existing_rt.endpoint],
-                            ) from boot_exc
-                        self._record_unconfirmed_vm_and_raise(
-                            state=state,
-                            session_name=session_name,
-                            endpoints=[existing_rt.endpoint],
-                            path="create_interrupted",
-                            reason=f"public_api_boot_interrupted_stop_failed:{vstop.failure_reason}",
-                            authorized_at=auth_grant.authorized_at,
-                            cause=boot_exc,
-                        )
-                    runtime = existing_rt
-                    recovered_via_get = True
-
-        assert runtime is not None
-        self._public_api_runtime_id = runtime.endpoint
-        self._public_api_session_name = session_name
-        # SPEC §3.2: Register into sessions.json (0600) under runner's session_name!
-        self._apply_public_api_runtime_registration(
-            runtime,
-            session_name=session_name,
-            preserve_kernel_state=False,
-        )
-
-        if recovered_via_get:
-            self._log(
-                f"public_api_boot_recovered_via_get:runtime_id={runtime.endpoint}:session={session_name}"
-            )
-            append_ledger_event(
-                self.config.run_dir,
-                "public_api_boot_recovered_via_get",
-                {
-                    "runtime_id": runtime.endpoint,
-                    "session_name": session_name,
-                    "expire_time": runtime.expire_time,
-                },
-                extra_secrets=self._extra_secrets,
-            )
-
-        with shield_termination_signals():
-            state["pending_session"] = None
-            state["last_session_started_at"] = boot_requested_iso
-            state["active_session"] = {
+        # CR r1 Suggestion 1: Protect the entire boot phase (persist pending_session -> consume grant
+        # -> POST -> settle -> register -> persist active_session) against SIGTERM/SIGHUP/SIGINT!
+        with convert_termination_signals_to_keyboard_interrupt():
+            state["pending_session"] = {
                 "session_name": session_name,
                 "boot_backend": "public_api",
-                "runtime_id": runtime.endpoint,
-                "runtime_name": runtime.name,
-                "endpoint": runtime.endpoint,
-                "own_endpoints": [runtime.endpoint],
-                "token_expire_time": runtime.expire_time,
-                "remote_status_path": remote_status_path,
-                "remote_outbox_dir": remote_outbox_dir,
-                "remote_receipt_path": remote_receipt_path,
-                "authorized_at": auth_grant.authorized_at,
+                "runtime_id": runtime_id,
+                "runtime_name": runtime_name,
+                "endpoint": runtime_id,
+                "own_endpoints": [runtime_id],
+                "request_id": request_id,
+                "grant_id": auth_grant.grant_id,
+                "attempt": 1,
                 "started_at_iso": boot_requested_iso,
                 "boot_requested_at_iso": boot_requested_iso,
                 "session_month": attempt_month,
                 "prior_cumulative_cu": prior_run_cu,
                 "prior_month_cu": prior_month_cu,
                 "sibling_prior_cu": attempt_sibling_prior_cu,
-                "last_session_effective_cu": 0.0,
-                "foreign_sessions_present": False,
                 "pre_sessions_snapshot": [],
+                "foreign_sessions_present": False,
                 "usage_start": usage_start_dict,
                 "watchdog_state_path": str(watchdog_state_path),
                 "max_runtime_s": int(self.config.public_api_max_runtime_s),
                 "session_cu_cap": float(self.config.public_api_session_cu_cap),
             }
             self._save_state(state)
+
+            # Single-use grant (D5 + SPEC §5.4: at most 1 VM, no auto-retry).
+            grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+
+            runtime: Any = None
+            recovered_via_get = False
+            try:
+                runtime, recovered_via_get = client.create_runtime(
+                    request_id=request_id,
+                    runtime_id=runtime_id,
+                    accelerator=pub.PUBLIC_API_ACCELERATOR_L4,
+                    variant=pub.PUBLIC_API_VARIANT_L4,
+                    shape=pub.PUBLIC_API_SHAPE_STANDARD,
+                )
+            except BaseException as boot_exc:
+                # CR r1 F2 + Suggestion 2:
+                # 1. ONLY explicit server 4xx rejection (EXCLUDING 409) disarms watchdog immediately
+                #    and re-raises the EXACT original `boot_exc` (NEVER `PublicApiRuntimeGoneError`)!
+                # 2. Any uncertain outcome (timeout, disconnect, 5xx, 409, LRO timeout, signal interrupt)
+                #    polls `GET /v1beta/runtimes/{runtime_id}` every 10s for >= 5 minutes (`300s`):
+                #    - If VM materializes -> attach (or immediately DELETE + verify on interrupt).
+                #    - If GET fails (5xx/timeout/401) -> do NOT treat as 404, keep polling.
+                #    - If still not found / unverified after 5 min -> send one defensive DELETE,
+                #      KEEP `pending_session`, KEEP watchdog armed until 3h deadline, mark `unconfirmed_vm`!
+                with shield_termination_signals():
+                    if _is_explicit_public_api_4xx_rejection(boot_exc):
+                        wd.disarm_watchdog_state(
+                            watchdog_state_path,
+                            reason="boot_rejected_explicit_4xx",
+                            unload_with_launchctl=(
+                                sys.platform == "darwin" and bool(self.config.public_api_watchdog_launchd)
+                            ),
+                        )
+                        state["pending_session"] = None
+                        self._save_state(state)
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "public_api_boot_rejected_4xx",
+                            {
+                                "runtime_id": runtime_id,
+                                "session_name": session_name,
+                                "status_code": getattr(boot_exc, "status_code", None),
+                                "error": f"{type(boot_exc).__name__}:{boot_exc}",
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        raise boot_exc
+
+                    settle_window_s = max(0.0, float(self.config.public_api_boot_settle_window_s))
+                    settle_interval_s = max(0.0, float(self.config.public_api_boot_settle_interval_s))
+                    settle_start_mono = self.monotonic_fn()
+                    settle_polls = 0
+                    saw_get_error = False
+                    last_get_err: str | None = None
+                    found_rt: Any = None
+
+                    while True:
+                        settle_polls += 1
+                        try:
+                            cand_rt = client.get_runtime(runtime_id, allow_404=False)
+                            if cand_rt is not None:
+                                found_rt = cand_rt
+                                break
+                        except pub.PublicApiRuntimeGoneError:
+                            # 404 during settle window -> VM may still be materializing asynchronously; keep polling!
+                            pass
+                        except Exception as get_exc:
+                            # Non-404 error (5xx, timeout, 401): NEVER treat as 404!
+                            saw_get_error = True
+                            last_get_err = _redact_secrets(
+                                f"{type(get_exc).__name__}:{get_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+
+                        elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
+                        if elapsed_settle >= settle_window_s:
+                            break
+                        step_s = min(settle_interval_s, max(0.0, settle_window_s - elapsed_settle))
+                        if step_s > 0.0:
+                            self.sleep_fn(step_s)
+                        else:
+                            break
+
+                    if found_rt is not None:
+                        if isinstance(boot_exc, KeyboardInterrupt):
+                            vstop = self._stop_and_verify_public_api_gone(
+                                session_name,
+                                runtime_id=found_rt.endpoint,
+                                watchdog_state_path=watchdog_state_path,
+                            )
+                            if vstop.verified:
+                                state["pending_session"] = None
+                                self._save_state(state)
+                                raise SessionCreationInterruptedError(
+                                    _redact_secrets(
+                                        f"public_api_boot_interrupted:{session_name}:stopped={found_rt.endpoint}",
+                                        extra_secrets=self._extra_secrets,
+                                    ),
+                                    session_name=session_name,
+                                    endpoint=found_rt.endpoint,
+                                    own_targets_stopped=[found_rt.endpoint],
+                                ) from boot_exc
+                            self._record_unconfirmed_vm_and_raise(
+                                state=state,
+                                session_name=session_name,
+                                endpoints=[found_rt.endpoint],
+                                path="create_interrupted",
+                                reason=f"public_api_boot_interrupted_stop_failed:{vstop.failure_reason}",
+                                authorized_at=auth_grant.authorized_at,
+                                cause=boot_exc,
+                            )
+                        runtime = found_rt
+                        recovered_via_get = True
+                    else:
+                        # Full 5-min settle finished without attaching -> send ONE defensive DELETE,
+                        # KEEP pending_session & KEEP watchdog armed until 3h deadline, mark unconfirmed!
+                        defensive_del_err: str | None = None
+                        try:
+                            client.delete_runtime(runtime_id)
+                        except Exception as del_exc:
+                            defensive_del_err = _redact_secrets(
+                                f"{type(del_exc).__name__}:{del_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                        append_ledger_event(
+                            self.config.run_dir,
+                            "public_api_boot_uncertain_settle_exhausted",
+                            {
+                                "runtime_id": runtime_id,
+                                "session_name": session_name,
+                                "settle_window_s": settle_window_s,
+                                "settle_polls": settle_polls,
+                                "saw_get_error": saw_get_error,
+                                "last_get_error": last_get_err,
+                                "defensive_delete_error": defensive_del_err,
+                                "watchdog_kept_armed": True,
+                                "original_error": f"{type(boot_exc).__name__}:{boot_exc}",
+                            },
+                            extra_secrets=self._extra_secrets,
+                        )
+                        unconf_reason = (
+                            f"public_api_boot_uncertain_after_{int(settle_window_s)}s_settle"
+                            f":original={type(boot_exc).__name__}:{boot_exc}"
+                            + (f":get_error={last_get_err}" if last_get_err else ":get_status=404")
+                        )
+                        self._record_unconfirmed_vm_and_raise(
+                            state=state,
+                            session_name=session_name,
+                            endpoints=[runtime_id],
+                            path=("create_interrupted" if isinstance(boot_exc, KeyboardInterrupt) else "create_error"),
+                            reason=unconf_reason,
+                            authorized_at=auth_grant.authorized_at,
+                            cause=boot_exc,
+                        )
+
+            assert runtime is not None
+            self._public_api_runtime_id = runtime.endpoint
+            self._public_api_session_name = session_name
+            # SPEC §3.2: Register into sessions.json (0600) under runner's session_name!
+            self._apply_public_api_runtime_registration(
+                runtime,
+                session_name=session_name,
+                preserve_kernel_state=False,
+            )
+
+            if recovered_via_get:
+                self._log(
+                    f"public_api_boot_recovered_via_get:runtime_id={runtime.endpoint}:session={session_name}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "public_api_boot_recovered_via_get",
+                    {
+                        "runtime_id": runtime.endpoint,
+                        "session_name": session_name,
+                        "expire_time": runtime.expire_time,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+
+            with shield_termination_signals():
+                state["pending_session"] = None
+                state["last_session_started_at"] = boot_requested_iso
+                state["active_session"] = {
+                    "session_name": session_name,
+                    "boot_backend": "public_api",
+                    "runtime_id": runtime.endpoint,
+                    "runtime_name": runtime.name,
+                    "endpoint": runtime.endpoint,
+                    "own_endpoints": [runtime.endpoint],
+                    "token_expire_time": runtime.expire_time,
+                    "remote_status_path": remote_status_path,
+                    "remote_outbox_dir": remote_outbox_dir,
+                    "remote_receipt_path": remote_receipt_path,
+                    "authorized_at": auth_grant.authorized_at,
+                    "started_at_iso": boot_requested_iso,
+                    "boot_requested_at_iso": boot_requested_iso,
+                    "session_month": attempt_month,
+                    "prior_cumulative_cu": prior_run_cu,
+                    "prior_month_cu": prior_month_cu,
+                    "sibling_prior_cu": attempt_sibling_prior_cu,
+                    "last_session_effective_cu": 0.0,
+                    "foreign_sessions_present": False,
+                    "pre_sessions_snapshot": [],
+                    "usage_start": usage_start_dict,
+                    "watchdog_state_path": str(watchdog_state_path),
+                    "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                    "session_cu_cap": float(self.config.public_api_session_cu_cap),
+                }
+                self._save_state(state)
         return True, grant_id, usage_baseline, boot_requested_mono
 
     def _run_public_api_l4_warmup(self, session_name: str) -> str:
@@ -7326,7 +7495,9 @@ class R33ColabRunner:
                             force_refresh=False,
                             raise_on_transient=False,
                         )
-                    except PublicApiRuntimeGoneError:
+                    except Exception as poll_pub_exc:
+                        if not _is_public_api_runtime_gone_exc(poll_pub_exc):
+                            raise
                         # Explicit HTTP 404 -> VM disappeared.
                         alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
                         last_cu_check = cu_meter.evaluate(
@@ -7351,27 +7522,27 @@ class R33ColabRunner:
                 # 2. Poll VM status.json; on >= N consecutive failures check `colab sessions` (F3).
                 try:
                     remote_status = self._fetch_remote_status(session_name, remote_status_path)
-                except PublicApiRuntimeGoneError:
-                    alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
-                    last_cu_check = cu_meter.evaluate(
-                        wall_s=alive_wall_s,
-                        current_usage=current_usage,
-                    )
-                    final_status = "session_lost"
-                    final_detail = (
-                        f"vm_session_lost_mid_poll:{session_name}:source=public_api_get_404"
-                    )
-                    self._emit_alert(
-                        code="session_lost",
-                        message=final_detail,
-                        session_name=session_name,
-                        details={
-                            "error_source": "public_api_get_404",
-                            "runtime_id": self._public_api_runtime_id,
-                        },
-                    )
-                    break
                 except Exception as exc:
+                    if _is_public_api_runtime_gone_exc(exc):
+                        alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+                        last_cu_check = cu_meter.evaluate(
+                            wall_s=alive_wall_s,
+                            current_usage=current_usage,
+                        )
+                        final_status = "session_lost"
+                        final_detail = (
+                            f"vm_session_lost_mid_poll:{session_name}:source=public_api_get_404"
+                        )
+                        self._emit_alert(
+                            code="session_lost",
+                            message=final_detail,
+                            session_name=session_name,
+                            details={
+                                "error_source": "public_api_get_404",
+                                "runtime_id": self._public_api_runtime_id,
+                            },
+                        )
+                        break
                     consecutive_status_errors += 1
                     self._log(
                         f"poll_status_transient_error:streak={consecutive_status_errors}:{type(exc).__name__}:{exc}"
@@ -8526,9 +8697,10 @@ class R33ColabRunner:
             else None
         )
         if active_pub_rt:
+            pub = _load_public_api_module()
             self._public_api_runtime_id = active_pub_rt
             self._public_api_session_name = session_name
-            self._public_api_token_expires_at = parse_expire_time_utc(
+            self._public_api_token_expires_at = pub.parse_expire_time_utc(
                 str(active.get("token_expire_time") or "")
             )
             self._public_api_token_refresh_count = int(active.get("token_refresh_count") or 0)

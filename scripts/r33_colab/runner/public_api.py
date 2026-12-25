@@ -20,10 +20,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 import uuid
 
 import filelock
@@ -51,7 +52,14 @@ DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S = 20.0
 QUOTA_PROJECT_ENV_VARS: tuple[str, ...] = (
     "COLAB_PUBLIC_API_QUOTA_PROJECT",
     "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
 )
+DEFAULT_GCLOUD_BIN_CANDIDATES: tuple[str, ...] = (
+    "/opt/homebrew/bin/gcloud",
+    "/usr/local/bin/gcloud",
+)
+DEFAULT_CLOUDSDK_PYTHON = "/opt/homebrew/bin/python3.12"
 
 # Aligned with `colab_cli/auth.py:60-66` and `colab_cli/state.py:62,147`.
 KEYRING_SERVICE_NAME = "google-colab-cli"
@@ -257,15 +265,85 @@ def generate_runtime_id(prefix: str = "sv-r33") -> str:
 # ---------------------------------------------------------------------------
 
 
-def load_quota_project_id(env: Mapping[str, str] | None = None) -> str:
-    """Read GCP quota project ID exclusively from env vars (fail-closed if unset)."""
+def _resolve_gcloud_project_in_memory(
+    *,
+    env: Mapping[str, str] | None = None,
+    gcloud_candidates: Sequence[str] = DEFAULT_GCLOUD_BIN_CANDIDATES,
+    cloudsdk_python: str = DEFAULT_CLOUDSDK_PYTHON,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
+    """Resolve GCP project ID strictly in memory via absolute-path `gcloud config get-value project` (F3).
+
+    Used as runtime fallback when neither `COLAB_PUBLIC_API_QUOTA_PROJECT` nor
+    `GOOGLE_CLOUD_PROJECT` is set (e.g. inside macOS LaunchAgent where `~/.zshrc` is not sourced).
+    NEVER writes the project ID to disk, plist, or logs.
+    """
+    gcloud_bin: str | None = None
+    for cand in gcloud_candidates:
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            gcloud_bin = cand
+            break
+    if gcloud_bin is None:
+        gcloud_bin = shutil.which("gcloud")
+    if not gcloud_bin:
+        return None
+
+    child_env = dict(os.environ if env is None else env)
+    if (
+        not child_env.get("CLOUDSDK_PYTHON")
+        and cloudsdk_python
+        and os.path.isfile(cloudsdk_python)
+    ):
+        child_env["CLOUDSDK_PYTHON"] = cloudsdk_python
+
+    runner_fn = run_cmd or subprocess.run
+    try:
+        proc = runner_fn(
+            [gcloud_bin, "config", "get-value", "project"],
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+            env=child_env,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    val = str(proc.stdout or "").strip().splitlines()
+    if not val:
+        return None
+    project = val[-1].strip()
+    if not project or project.lower() in ("(unset)", "none", "null"):
+        return None
+    return project
+
+
+def load_quota_project_id(
+    env: Mapping[str, str] | None = None,
+    *,
+    allow_gcloud_fallback: bool = True,
+    gcloud_candidates: Sequence[str] = DEFAULT_GCLOUD_BIN_CANDIDATES,
+    cloudsdk_python: str = DEFAULT_CLOUDSDK_PYTHON,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str:
+    """Read GCP quota project ID from env vars, falling back to in-memory `gcloud` config (F3)."""
     source = os.environ if env is None else env
     for key in QUOTA_PROJECT_ENV_VARS:
         val = str(source.get(key) or "").strip()
         if val:
             return val
+    if allow_gcloud_fallback:
+        proj = _resolve_gcloud_project_in_memory(
+            env=source,
+            gcloud_candidates=gcloud_candidates,
+            cloudsdk_python=cloudsdk_python,
+            run_cmd=run_cmd,
+        )
+        if proj:
+            return proj
     raise PublicApiAuthError(
-        "missing_quota_project_env:set COLAB_PUBLIC_API_QUOTA_PROJECT or GOOGLE_CLOUD_QUOTA_PROJECT"
+        "missing_quota_project_env:set COLAB_PUBLIC_API_QUOTA_PROJECT or GOOGLE_CLOUD_PROJECT"
     )
 
 

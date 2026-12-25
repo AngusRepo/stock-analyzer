@@ -151,8 +151,13 @@ class FakePublicApiState:
         self.post_timeout_after_create: bool = False
         self.post_connection_error_after_create: bool = False
         self.post_fail_503_no_create: bool = False
+        self.post_fail_http_status: int | None = None
+        self.post_delayed_create_after_gets: int = 0  # F2: VM appears on Nth GET after POST timeout!
+        self._pending_delayed_runtime_id: str | None = None
+        self._delayed_get_counter: int = 0
         self.delete_ignore: bool = False
         self.get_error_queue: list[Exception | int] = []  # e.g. [500, requests.Timeout("..."), 404]
+        self.get_always_error: Exception | int | None = None
         self.usage_balance_cu: float = 2000.0
         self.usage_balance_static: bool = False
         self.usage_force_active_assignments: int | None = None
@@ -201,6 +206,19 @@ class FakePublicApiState:
             req_id = str(params["requestId"])
             spec = (json_body or {}).get("runtimeSpec") or {}
             self.post_calls.append({"runtimeId": rt_id, "requestId": req_id, "spec": dict(spec)})
+            if self.post_fail_http_status is not None:
+                code = int(self.post_fail_http_status)
+                resp.status_code = code
+                resp._content = json.dumps(
+                    {
+                        "error": {
+                            "code": code,
+                            "status": "RESOURCE_EXHAUSTED" if code == 429 else "ERROR",
+                            "message": f"Injected HTTP {code} for {CANARY_ACCOUNT_EMAIL}",
+                        }
+                    }
+                ).encode("utf-8")
+                return resp
             if self.post_fail_503_no_create:
                 resp.status_code = 503
                 resp._content = json.dumps(
@@ -213,6 +231,13 @@ class FakePublicApiState:
                     }
                 ).encode("utf-8")
                 return resp
+
+            if self.post_delayed_create_after_gets > 0:
+                self._pending_delayed_runtime_id = rt_id
+                self._delayed_get_counter = 0
+                raise requests.Timeout(
+                    f"Read timed out (delayed materialize) {CANARY_PROXY_URL}"
+                )
 
             rec = self._mint_runtime_record(rt_id)
             self.runtimes[rt_id] = rec
@@ -237,6 +262,20 @@ class FakePublicApiState:
         if method == "GET" and path.startswith("runtimes/"):
             rt_id = path.removeprefix("runtimes/")
             self.get_calls.append(rt_id)
+            if self.get_always_error is not None:
+                fault = self.get_always_error
+                if isinstance(fault, Exception):
+                    raise fault
+                resp.status_code = int(fault)
+                resp._content = json.dumps(
+                    {"error": {"code": int(fault), "status": "INTERNAL", "message": f"Always HTTP {fault}"}}
+                ).encode("utf-8")
+                return resp
+            if self._pending_delayed_runtime_id == rt_id:
+                self._delayed_get_counter += 1
+                if self._delayed_get_counter >= self.post_delayed_create_after_gets:
+                    self.runtimes[rt_id] = self._mint_runtime_record(rt_id)
+                    self._pending_delayed_runtime_id = None
             if self.get_error_queue:
                 fault = self.get_error_queue.pop(0)
                 if isinstance(fault, Exception):
@@ -1557,8 +1596,10 @@ def test_secret_redaction_and_env_only_quota_project(tmp_path: Path, monkeypatch
     """SPEC §3.10 & §4: GCP project strictly from env var; zero tokens/project/account/proxy URL in all files."""
     monkeypatch.delenv("COLAB_PUBLIC_API_QUOTA_PROJECT", raising=False)
     monkeypatch.delenv("GOOGLE_CLOUD_QUOTA_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GCLOUD_PROJECT", raising=False)
     with pytest.raises(PublicApiAuthError, match="missing_quota_project_env"):
-        load_quota_project_id()
+        load_quota_project_id(allow_gcloud_fallback=False)
 
     monkeypatch.setenv("COLAB_PUBLIC_API_QUOTA_PROJECT", CANARY_QUOTA_PROJECT)
     assert load_quota_project_id() == CANARY_QUOTA_PROJECT
@@ -1871,3 +1912,744 @@ def test_public_api_client_create_runtime_recovers_via_get_on_timeout_and_enforc
             runtime_id="sv-r33-bad2",
             shape="SHAPE_HIGHMEM",
         )
+
+
+# ---------------------------------------------------------------------------
+# 11. CR r1 Mandatory Fixes (F2, F3, F4, F5, F6) + 3 Mutation Gaps + Suggestions 1 & 2
+# ---------------------------------------------------------------------------
+
+
+def test_f2_post_timeout_vm_appears_20s_later_attaches_same_vm(tmp_path: Path) -> None:
+    """CR r1 F2: POST times out; GET returns 404 initially, then VM materializes at +20s -> attaches to same VM!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    # 1st GET inside create_runtime -> 404; settle poll 1 (t=0s) -> 404; settle poll 2 (t=10s) -> 404;
+    # settle poll 3 (t=20s) -> VM appears!
+    api_state.post_delayed_create_after_gets = 4
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    transport.status_poll_sequence = [
+        {"state": "completed", "completed_tasks": ["all"], "outbox_files": []}
+    ]
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f2-delayed")
+    assert res.status == "completed"
+    assert len(api_state.post_calls) == 1
+    assert clock.sleeps.count(10.0) >= 2
+    assert len(api_state.delete_calls) == 1
+    assert not api_state.runtimes
+
+
+def test_f2_post_timeout_404_for_entire_5min_sends_delete_keeps_pending_and_watchdog_armed(tmp_path: Path) -> None:
+    """CR r1 F2: POST times out & GET returns 404 for entire 5 min -> defensive DELETE, KEEP pending_session & watchdog armed, mark unconfirmed!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_delayed_create_after_gets = 9999  # Never appears during 5-min window
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f2-5min-404")
+
+    # Polled for full 300s (30 x 10s sleeps)
+    assert sum(s for s in clock.sleeps if s == 10.0) >= 300.0
+    # Sent one defensive DELETE for our runtime_id
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    # KEPT pending_session AND marked unconfirmed_vm!
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is not None
+    assert st_doc["pending_session"]["runtime_id"] == rt_id
+    assert st_doc["vm_verification_status"] == "unconfirmed"
+    assert st_doc["unconfirmed_vm"]["endpoints"] == [rt_id]
+    # KEPT watchdog ARMED until 3h deadline!
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    assert wd_doc["status"] == "armed"
+    # Preserved original Timeout as __cause__
+    assert isinstance(exc_info.value.__cause__, requests.Timeout)
+
+
+def test_f2_post_timeout_and_get_500_never_disarms_watchdog(tmp_path: Path) -> None:
+    """CR r1 F2 + Mutation Gap #2: POST times out AND GET returns HTTP 500 -> NEVER disarms watchdog!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_delayed_create_after_gets = 9999
+    api_state.get_always_error = 500
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f2-get500")
+
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    assert wd_doc["status"] == "armed"
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is not None
+    assert st_doc["vm_verification_status"] == "unconfirmed"
+
+
+@pytest.mark.parametrize("status_code", [400, 403, 429])
+def test_f2_explicit_4xx_rejection_disarms_cleanly_and_preserves_original_error(
+    tmp_path: Path, status_code: int
+) -> None:
+    """CR r1 F2 + Suggestion 2: Explicit 4xx (excl. 409) disarms watchdog immediately & raises original PublicApiHttpError (NOT GoneError)."""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_fail_http_status = status_code
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(PublicApiHttpError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-f2-http{status_code}")
+
+    assert exc_info.value.status_code == status_code
+    assert not isinstance(exc_info.value, PublicApiRuntimeGoneError)
+    assert clock.sleeps == []  # NO 5-min wait on explicit 4xx rejection!
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is True
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is None
+
+
+def test_f2_http_409_already_exists_is_not_disarmed_as_4xx_and_attaches_existing_vm(tmp_path: Path) -> None:
+    """CR r1 F2: HTTP 409 (ALREADY_EXISTS) is excluded from 4xx immediate-disarm and settles/attaches via GET!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    transport.status_poll_sequence = [
+        {"state": "completed", "completed_tasks": ["all"], "outbox_files": []}
+    ]
+    client = _make_api_client(api_state, clock)
+
+    def conflict_create(*, request_id: str, runtime_id: str, **kwargs: Any) -> Any:
+        api_state.post_calls.append({"runtimeId": runtime_id, "requestId": request_id})
+        api_state.runtimes[runtime_id] = api_state._mint_runtime_record(runtime_id)
+        raise PublicApiHttpError("ALREADY_EXISTS: runtime already created", status_code=409)
+
+    client.create_runtime = conflict_create  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=client,
+    )
+    res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f2-409")
+    assert res.status == "completed"
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+
+
+def test_f2_503_boot_error_preserves_original_error_not_gone_error(tmp_path: Path) -> None:
+    """CR r1 F2 + Suggestion 2: HTTP 503 (uncertain server error) settles 5 min and preserves original 503 as __cause__ (NOT GoneError)."""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_fail_503_no_create = True
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f2-503")
+    assert isinstance(exc_info.value.__cause__, PublicApiHttpError)
+    assert exc_info.value.__cause__.status_code == 503
+    assert "503" in str(exc_info.value)
+
+
+def test_f3_watchdog_real_subprocess_never_gives_up_on_401_then_deletes_on_recovery(tmp_path: Path) -> None:
+    """CR r1 F3: Real detached watchdog keeps retrying through 7x HTTP 401 (>5 retries) and succeeds once API recovers!"""
+    runtime_id = "sv-r33-wd40101"
+    state_lock = threading.Lock()
+    srv: dict[str, Any] = {
+        "alive": True,
+        "delete_attempts": 0,
+        "fail_401_remaining": 7,  # More than old limit of 5!
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            with state_lock:
+                if self.path == "/v1beta/runtimes":
+                    rts = (
+                        [
+                            {
+                                "name": f"runtimes/{runtime_id}",
+                                "connectionInfo": {
+                                    "endpoint": runtime_id,
+                                    "url": CANARY_PROXY_URL,
+                                    "token": CANARY_PROXY_TOKEN,
+                                    "expireTime": (datetime.now(timezone.utc) + timedelta(hours=1))
+                                    .isoformat()
+                                    .replace("+00:00", "Z"),
+                                },
+                                "runtimeSpec": {
+                                    "variant": PUBLIC_API_VARIANT_L4,
+                                    "accelerator": PUBLIC_API_ACCELERATOR_L4,
+                                    "shape": PUBLIC_API_SHAPE_STANDARD,
+                                },
+                            }
+                        ]
+                        if srv["alive"]
+                        else []
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"runtimes": rts}).encode("utf-8"))
+                    return
+                if self.path == f"/v1beta/runtimes/{runtime_id}":
+                    if srv["alive"]:
+                        self.send_response(200)
+                        body = json.dumps(
+                            {
+                                "name": f"runtimes/{runtime_id}",
+                                "connectionInfo": {
+                                    "endpoint": runtime_id,
+                                    "url": CANARY_PROXY_URL,
+                                    "token": CANARY_PROXY_TOKEN,
+                                    "expireTime": (datetime.now(timezone.utc) + timedelta(hours=1))
+                                    .isoformat()
+                                    .replace("+00:00", "Z"),
+                                },
+                                "runtimeSpec": {
+                                    "variant": PUBLIC_API_VARIANT_L4,
+                                    "accelerator": PUBLIC_API_ACCELERATOR_L4,
+                                    "shape": PUBLIC_API_SHAPE_STANDARD,
+                                },
+                            }
+                        ).encode("utf-8")
+                    else:
+                        self.send_response(404)
+                        body = json.dumps({"error": {"code": 404, "status": "NOT_FOUND"}}).encode("utf-8")
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_DELETE(self) -> None:
+            with state_lock:
+                srv["delete_attempts"] += 1
+                if srv["fail_401_remaining"] > 0:
+                    srv["fail_401_remaining"] -= 1
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        json.dumps({"error": {"code": 401, "status": "UNAUTHENTICATED", "message": "expired"}}).encode(
+                            "utf-8"
+                        )
+                    )
+                    return
+                srv["alive"] = False
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+    httpd = HTTPServer(("127.0.0.1", 0), Handler)
+    port = httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        from scripts.r33_colab.runner.public_api_watchdog import (
+            spawn_detached_watchdog,
+            wait_for_watchdog_ready,
+        )
+
+        run_dir = tmp_path / "runs" / "wd401"
+        sessions_store = tmp_path / "sessions.json"
+        fake_home = tmp_path / "home"
+        tok = fake_home / ".config" / "colab-cli" / "token.json"
+        tok.parent.mkdir(parents=True, exist_ok=True)
+        tok.write_text(
+            json.dumps(
+                {
+                    "token": CANARY_OAUTH_TOKEN,
+                    "refresh_token": "r",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_id": "c",
+                    "client_secret": "s",
+                    "expiry": (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }
+            ),
+            encoding="utf-8",
+        )
+        st_path = arm_watchdog_state(
+            run_dir=run_dir,
+            run_key="wd401",
+            session_name="sv-wd401",
+            runtime_id=runtime_id,
+            boot_requested_at_utc=datetime.now(timezone.utc),
+            max_runtime_s=0.4,
+            api_base=f"http://127.0.0.1:{port}",
+            sessions_store_path=sessions_store,
+        )
+        env = {
+            **os.environ,
+            "HOME": str(fake_home),
+            "COLAB_PUBLIC_API_QUOTA_PROJECT": CANARY_QUOTA_PROJECT,
+        }
+        wd_pid = spawn_detached_watchdog(
+            st_path,
+            python_executable=sys.executable,
+            poll_interval_s=0.05,
+            max_delete_backoff_s=0.05,
+            enable_launchd=False,
+            env=env,
+        )
+        # F4 + Mutation Gap #3: verify detached watchdog runs in its OWN OS session AND writes detached_ready_at!
+        assert os.getsid(wd_pid) != os.getsid(os.getpid())
+        ready_doc = wait_for_watchdog_ready(st_path, require_launchagent=False, timeout_s=10.0, poll_interval_s=0.05)
+        assert ready_doc.get("detached_ready_at")
+
+        # Wait up to 10s for 7x 401 retries + 8th success!
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            wd_doc = load_watchdog_state(st_path)
+            if wd_doc.get("status") == "triggered_deleted":
+                break
+            time.sleep(0.05)
+
+        wd_doc = load_watchdog_state(st_path)
+        assert wd_doc.get("status") == "triggered_deleted"
+        assert wd_doc.get("delete_verified") is True
+        with state_lock:
+            assert srv["delete_attempts"] == 8  # Survived all 7x 401 failures and succeeded on 8th!
+            assert srv["alive"] is False
+        assert _scan_dir_for_secrets(run_dir) == []
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_f3_watchdog_delete_200_but_get_still_200_keeps_retrying_and_notifies(tmp_path: Path) -> None:
+    """CR r1 F3 + Mutation Gap #1: DELETE returns 200 but GET keeps returning 200 -> watchdog keeps retrying & notifies at 5th failure!"""
+    from scripts.r33_colab.runner.public_api_watchdog import execute_force_delete_for_state
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.delete_ignore = True  # DELETE returns 200, but runtime stays alive so GET returns 200!
+    client = _make_api_client(api_state, clock)
+    rt, _ = client.create_runtime(request_id="req-m1", runtime_id="sv-r33-still200")
+    run_dir = tmp_path / "runs" / "still200"
+    sessions_store = tmp_path / "sessions.json"
+    register_api_runtime_in_cli_store(rt, session_name="sv-still200", sessions_store_path=sessions_store)
+    st_path = arm_watchdog_state(
+        run_dir=run_dir,
+        run_key="still200",
+        session_name="sv-still200",
+        runtime_id=rt.endpoint,
+        boot_requested_at_utc=clock.now() - timedelta(hours=4),
+        max_runtime_s=3 * 3600,
+        sessions_store_path=sessions_store,
+    )
+
+    notifications: list[tuple[str, str]] = []
+    # After 5 failed attempts where GET still returns 200, allow DELETE to actually remove runtime on attempt 6!
+    orig_del = client.delete_runtime
+
+    def flaky_delete(target: str) -> None:
+        if len(api_state.delete_calls) >= 5:
+            api_state.delete_ignore = False
+        orig_del(target)
+
+    client.delete_runtime = flaky_delete  # type: ignore[method-assign]
+    res = execute_force_delete_for_state(
+        st_path,
+        api_client=client,
+        max_attempts=None,  # Indefinite retry!
+        backoff_s=(0.0,),
+        max_backoff_s=0.0,
+        sleep_fn=clock.sleep,
+        now_fn=clock.now,
+        notify_fn=lambda title, msg: notifications.append((title, msg)),
+    )
+    assert res["verified"] is True
+    assert res["attempts"] == 6
+    assert len(notifications) == 1  # Fired notification on 5th consecutive failure!
+    assert not is_session_registered_in_cli_store("sv-still200", sessions_store_path=sessions_store)
+    assert _scan_dir_for_secrets(run_dir) == []
+
+
+def test_f3_gcloud_project_fallback_in_memory_and_zero_secrets_in_plist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r1 F3: Clean env (no env vars) resolves project via absolute-path gcloud strictly in memory; plist has zero shell rc & zero secrets."""
+    fake_gcloud = tmp_path / "bin" / "gcloud"
+    fake_gcloud.parent.mkdir(parents=True, exist_ok=True)
+    fake_gcloud.write_text("#!/bin/sh\necho unused\n", encoding="utf-8")
+    fake_gcloud.chmod(0o755)
+
+    seen_cmd: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmd.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout=f"{CANARY_QUOTA_PROJECT}\n", stderr="")
+
+    proj = load_quota_project_id(
+        env={},
+        allow_gcloud_fallback=True,
+        gcloud_candidates=(str(fake_gcloud),),
+        run_cmd=fake_run,
+    )
+    assert proj == CANARY_QUOTA_PROJECT
+    assert seen_cmd == [[str(fake_gcloud), "config", "get-value", "project"]]
+
+    # Verify LaunchAgent plist does NOT depend on zsh/zshrc and contains ZERO secrets
+    run_dir = tmp_path / "runs" / "plist-check"
+    st_path = arm_watchdog_state(
+        run_dir=run_dir,
+        run_key="plist-check",
+        session_name="sv-plist",
+        runtime_id="sv-r33-plist01",
+        boot_requested_at_utc=datetime.now(timezone.utc),
+    )
+    launchd_dir = tmp_path / "LaunchAgents"
+    _, plist_path = install_launchd_plist(
+        st_path,
+        run_key="plist-check",
+        runtime_id="sv-r33-plist01",
+        launchd_dir=launchd_dir,
+        load_with_launchctl=False,
+    )
+    plist_doc = plistlib.loads(plist_path.read_bytes())
+    assert plist_doc["ProgramArguments"][0] == sys.executable
+    assert "/bin/zsh" not in plist_doc["ProgramArguments"]
+    assert "WorkingDirectory" in plist_doc
+    assert "PYTHONPATH" in plist_doc["EnvironmentVariables"]
+    assert _scan_dir_for_secrets(launchd_dir) == []
+
+
+def test_f4_watchdog_startup_failure_aborts_before_post_without_consuming_grant(tmp_path: Path) -> None:
+    """CR r1 F4: Watchdog crashes / fails readiness probe -> runner aborts BEFORE POST, grant NOT consumed!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(
+        tmp_path, watchdog_enabled=True
+    )
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+
+    def crashing_spawner(state_path: Path, **kwargs: Any) -> int:
+        # Simulate watchdog failing its startup GET /v1beta/runtimes probe
+        doc = load_watchdog_state(state_path)
+        doc["detached_ready_error"] = "detached_probe_failed:PublicApiAuthError:missing_token"
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+        return 999999
+
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+        watchdog_spawner=crashing_spawner,
+    )
+    with pytest.raises(RunnerError, match="public_api_watchdog_not_ready"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-wd-fail")
+
+    assert api_state.post_calls == []  # ZERO POST sent!
+    assert grant.consumed is False  # Grant NOT consumed!
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is True
+
+
+def test_f4_launchagent_readiness_missing_aborts_before_post_without_consuming_grant(tmp_path: Path) -> None:
+    """CR r1 F4: Detached ready OK, but LaunchAgent fails to report launchagent_ready_at -> aborts BEFORE POST!"""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg_base, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(
+        tmp_path, watchdog_enabled=True
+    )
+    # Require LaunchAgent readiness with short test timeout
+    from dataclasses import replace
+
+    cfg = replace(
+        cfg_base,
+        public_api_watchdog_launchd=True,
+        public_api_watchdog_launchd_dir=tmp_path / "LaunchAgents",
+        public_api_watchdog_require_launchagent_ready=True,
+        public_api_watchdog_ready_timeout_s=2.0,
+        public_api_watchdog_ready_poll_interval_s=0.5,
+    )
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+
+    def detached_only_spawner(state_path: Path, **kwargs: Any) -> int:
+        # Verify runner passed repo_root=None (so real spawner uses MODULE_REPO_ROOT, NOT config.repo_root!)
+        assert kwargs.get("repo_root") is None
+        doc = load_watchdog_state(state_path)
+        doc["detached_ready_at"] = clock.now().isoformat()
+        # launchagent_ready_at intentionally left None!
+        state_path.write_text(json.dumps(doc), encoding="utf-8")
+        return os.getpid()
+
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+        watchdog_spawner=detached_only_spawner,
+    )
+    with pytest.raises(RunnerError, match="launchagent_ready_at"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-la-missing")
+
+    assert api_state.post_calls == []
+    assert grant.consumed is False
+
+
+def test_f5_cli_mode_imports_and_runs_without_filelock_or_requests(tmp_path: Path) -> None:
+    """CR r1 F5: Default `cli` mode works cleanly when `filelock` and `requests` are completely absent!"""
+    repo_root = Path(__file__).resolve().parents[4]
+    probe_code = f"""
+import importlib.abc, sys
+class _BlockOptionalDeps(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        root = fullname.split('.')[0]
+        if root in ('filelock', 'requests'):
+            raise ModuleNotFoundError(f"blocked_optional_dep:{{fullname}}")
+        return None
+sys.meta_path.insert(0, _BlockOptionalDeps())
+
+import scripts.r33_colab.runner as pkg
+from scripts.r33_colab.runner.cli import main as cli_main
+assert 'filelock' not in sys.modules
+assert 'requests' not in sys.modules
+rc = cli_main([
+    '--runs-root', {str(tmp_path / 'runs')!r},
+    '--run-key', 'cli-no-deps',
+    '--stage', 'shadow_a',
+    '--check-budget-only',
+])
+assert rc == 0, f"unexpected rc={{rc}}"
+assert 'filelock' not in sys.modules
+assert 'requests' not in sys.modules
+print("F5_BLOCKED_DEPS_CLI_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        cwd=str(repo_root),
+        env={**os.environ, "PYTHONPATH": str(repo_root)},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "F5_BLOCKED_DEPS_CLI_OK" in proc.stdout
+
+
+@pytest.mark.parametrize("fail_kind", ["exception_3x", "missing_active_assignments_3x"])
+def test_f6_preflight_usage_fails_3_times_aborts_before_post_without_consuming_grant(
+    tmp_path: Path, fail_kind: str
+) -> None:
+    """CR r1 F6: Pre-boot `colab usage` failing 3x (or missing Active assignments) aborts BEFORE POST & preserves grant."""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    usage_calls = {"n": 0}
+
+    def broken_usage() -> ColabUsageSnapshot:
+        usage_calls["n"] += 1
+        if fail_kind == "exception_3x":
+            raise TransportError("colab_usage_failed:timeout")
+        return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=None)
+
+    transport.query_usage = broken_usage  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(RunnerError, match="public_api_preflight_usage_failed_after_3_attempts"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f6-fail")
+
+    assert usage_calls["n"] == 3
+    assert api_state.post_calls == []
+    assert grant.consumed is False
+    assert any(a.code == "public_api_preflight_usage_unreadable" for a in runner.alerts)
+
+
+def test_f6_preflight_usage_transient_once_then_succeeds_on_attempt_2(tmp_path: Path) -> None:
+    """CR r1 F6: Transient `colab usage` failure on attempt 1 recovers on attempt 2 and completes."""
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    transport.status_poll_sequence = [
+        {"state": "completed", "completed_tasks": ["all"], "outbox_files": []}
+    ]
+    orig_usage = transport.query_usage
+    attempts = {"n": 0}
+
+    def flaky_usage() -> ColabUsageSnapshot:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TransportError("transient_usage_glitch")
+        return orig_usage()
+
+    transport.query_usage = flaky_usage  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    res = runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-f6-retry-ok")
+    assert res.status == "completed"
+    assert attempts["n"] >= 2
+
+
+def test_suggestion1_sigterm_during_boot_triggers_settle_and_delete_not_silent_exit(tmp_path: Path) -> None:
+    """CR r1 Suggestion 1: KeyboardInterrupt (from SIGTERM/SIGHUP trap) during POST settles, finds VM at +20s, and immediately DELETEs it!"""
+    from scripts.r33_colab.runner.transport import SessionCreationInterruptedError
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    client = _make_api_client(api_state, clock)
+
+    def interrupted_create(*, request_id: str, runtime_id: str, **kwargs: Any) -> Any:
+        # Simulate server asynchronously creating the VM at +20s while SIGTERM interrupted POST!
+        api_state.post_calls.append({"runtimeId": runtime_id, "requestId": request_id})
+        api_state._pending_delayed_runtime_id = runtime_id
+        api_state.post_delayed_create_after_gets = 3
+        api_state._delayed_get_counter = 0
+        raise KeyboardInterrupt("received_sigterm:15")
+
+    client.create_runtime = interrupted_create  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=client,
+    )
+    with pytest.raises(SessionCreationInterruptedError):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-sigterm-boot")
+
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is True
+    st_doc = json.loads((cfg.run_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert st_doc["pending_session"] is None

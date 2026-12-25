@@ -472,6 +472,7 @@ TS_PILOT_FILES: tuple[tuple[str, str], ...] = (
 PY_PILOT_FILES: tuple[tuple[str, str], ...] = (
     ("ml-controller/services/broker_execution_repository.py", "execution"),
     ("ml-controller/services/backtest_result_store.py", "research"),
+    ("ml-controller/services/backtest_service.py", "research"),
     ("ml-controller/services/monte_carlo_service.py", "research"),
     ("ml-controller/services/pbo_audit_store.py", "research"),
     ("ml-controller/services/pbo_service.py", "research"),

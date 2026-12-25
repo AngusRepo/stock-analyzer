@@ -18,6 +18,7 @@ GCP Scheduler monthly groc `first saturday of month 16:00` 會 call 這個路徑
 """
 from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 import logging
 import math
 import os
@@ -1422,7 +1423,12 @@ def execute_research_sweep(
             ordered_results[idx] = {**prior, "reused_in_run": True}
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"optuna-{req.cadence}") as executor:
         futures = {
-            executor.submit(_run_optuna_sweep_source, source, runner): idx
+            executor.submit(
+                contextvars.copy_context().run,
+                _run_optuna_sweep_source,
+                source,
+                runner,
+            ): idx
             for idx, (source, runner) in enumerate(sweep_plan)
             if ordered_results[idx] is None
         }

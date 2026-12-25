@@ -62,7 +62,44 @@ class TestPgReadDraftGenerator(unittest.TestCase):
         self.assertEqual(res.status, "ok", res.reason)
         assert res.pg_sql is not None
         self.assertIn("sv_compat.json_extract(intent_json, '$.symbol')", res.pg_sql)
-        self.assertIn("GREATEST(requested_shares, 1000)", res.pg_sql)
+        # CR r2 F4: scalar MAX(x, 0) must preserve SQLite NULL semantics via CASE WHEN ... IS NULL THEN NULL!
+        self.assertIn(
+            "(CASE WHEN (requested_shares) IS NULL OR (1000) IS NULL THEN NULL ELSE GREATEST(requested_shares, 1000) END)",
+            res.pg_sql,
+        )
+        self.assertIn("scalar_max_min_null_preserving_case", res.review_notes)
+
+    def test_f4_cast_integer_trunc_division_warning_and_left_join_nulls_last(self) -> None:
+        # 1. CAST(x AS INTEGER) must truncate toward zero via TRUNC (not PG round-half-away-from-zero)
+        res_cast = generate_read_pg_draft(
+            "SELECT CAST(sharpe AS INTEGER) AS s_int FROM backtest_results",
+            domain="research",
+        )
+        self.assertEqual(res_cast.status, "ok", res_cast.reason)
+        assert res_cast.pg_sql is not None
+        self.assertIn("CAST(TRUNC((sharpe)::numeric) AS BIGINT)", res_cast.pg_sql)
+        self.assertIn("cast_integer_trunc_toward_zero", res_cast.review_notes)
+
+        # 2. SUM(int_col)/COUNT(*) must emit review warnings (never silent clean ok!)
+        res_div = generate_read_pg_draft(
+            "SELECT SUM(total_trades) / COUNT(*) AS avg_trades FROM backtest_results",
+            domain="research",
+        )
+        self.assertEqual(res_div.status, "ok", res_div.reason)
+        self.assertIn("division_integer_vs_numeric_review", res_div.review_notes)
+        self.assertIn("aggregate_division_numeric_cast_review", res_div.review_notes)
+
+        # 3. LEFT JOIN b ... ORDER BY b.run_date DESC must emit NULLS LAST even when b.run_date is NOT NULL!
+        res_join = generate_read_pg_draft(
+            "SELECT a.id, b.run_date FROM backtest_results a "
+            "LEFT JOIN pbo_results b ON b.run_date = a.run_date "
+            "ORDER BY b.run_date DESC",
+            domain="research",
+        )
+        self.assertEqual(res_join.status, "ok", res_join.reason)
+        assert res_join.pg_sql is not None
+        self.assertIn("ORDER BY b.run_date DESC NULLS LAST", res_join.pg_sql)
+        self.assertIn("outer_join_nullable_order_by:b.run_date", res_join.review_notes)
 
     def test_untranslatable_constructs_flag_manual_pg_rewrite(self) -> None:
         cases = [

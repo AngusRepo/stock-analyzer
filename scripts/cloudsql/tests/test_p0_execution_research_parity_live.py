@@ -81,6 +81,7 @@ EXECUTION_STATEMENT_IDS: frozenset[str] = frozenset(
         "exec.lineage.events_count",
         "exec.lineage.intents_count",
         "exec.monitoring_clock.intents_since",
+        "exec.risk_audit.backfill_insert_idempotent",
         "exec.risk_audit.insert",
         "exec.risk_audit.prune_90d",
         "exec.shadow_clock.intents_30d",
@@ -89,6 +90,7 @@ EXECUTION_STATEMENT_IDS: frozenset[str] = frozenset(
 
 RESEARCH_STATEMENT_IDS: frozenset[str] = frozenset(
     {
+        "research.backtest_service.upsert_result",
         "research.backtest_store.find_existing",
         "research.backtest_store.insert_ignore",
         "research.dashboard.backtest_latest",
@@ -201,6 +203,7 @@ def _run_catalog_case(
     verify_pg_sql: str | None = None,
     verify_params: tuple[Any, ...] = (),
     ordered: bool = True,
+    allow_empty: bool = False,
     clock_columns: tuple[str, ...] = (),
     json_columns: tuple[str, ...] = (),
     boolean_columns: tuple[str, ...] = (),
@@ -219,6 +222,7 @@ def _run_catalog_case(
         verify_pg_sql=verify_pg_sql,
         verify_params=verify_params,
         ordered=ordered,
+        allow_empty=allow_empty,
         clock_columns=clock_columns,
         json_columns=json_columns,
         boolean_columns=boolean_columns,
@@ -265,6 +269,10 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "exec.intents.reserve",
             case_suffix=".idempotent",
             params=intent_params,
+            verify_d1_sql="SELECT * FROM broker_execution_intents ORDER BY intent_id",
+            verify_pg_sql=f"SELECT {_EXEC_INTENT_COLS} FROM execution.broker_execution_intents ORDER BY intent_id",
+            clock_columns=("created_at", "updated_at"),
+            json_columns=("intent_json", "packet_json"),
             redact_values=True,
         )
 
@@ -308,6 +316,8 @@ class TestExecutionDomainParityLive(unittest.TestCase):
         _run_catalog_case(
             self, self.runner, executed, "exec.legs.claim",
             params=("int-1", "0:board_lot"),
+            verify_d1_sql="SELECT * FROM broker_execution_legs ORDER BY leg_id",
+            verify_pg_sql=f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs ORDER BY leg_id",
             clock_columns=("created_at", "updated_at", "claimed_at", "acknowledged_at", "completed_at"),
             redact_values=True,
         )
@@ -315,6 +325,9 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "exec.legs.claim",
             case_suffix=".second_claim_blocked",
             params=("int-1", "0:board_lot"),
+            verify_d1_sql="SELECT * FROM broker_execution_legs ORDER BY leg_id",
+            verify_pg_sql=f"SELECT {_EXEC_LEG_COLS} FROM execution.broker_execution_legs ORDER BY leg_id",
+            allow_empty=True,
             clock_columns=("created_at", "updated_at", "claimed_at", "acknowledged_at", "completed_at"),
             redact_values=True,
         )
@@ -458,6 +471,29 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             json_columns=("risk_state_json",),
             redact_values=True,
         )
+        # F8 idempotent backfill insert (1st insert creates row; 2nd insert with same backfillId is a no-op -> exactly 1 row!)
+        bf_id = "backfill:v1:2026-12-25:eod_exit:1:2330:sell:executed:default"
+        bf_params = (
+            "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
+            0.15, 0.65, 0.55, '{"halt":false}', None, bf_id, bf_id,
+        )
+        _run_catalog_case(
+            self, self.runner, executed, "exec.risk_audit.backfill_insert_idempotent",
+            params=bf_params,
+            verify_d1_sql="SELECT trigger_event, account_id, symbol, side, decision, config_version FROM risk_audit_log WHERE config_version=? ORDER BY id",
+            verify_pg_sql="SELECT trigger_event, account_id, symbol, side, decision, config_version FROM execution.risk_audit_log WHERE config_version=$1 ORDER BY id",
+            verify_params=(bf_id,),
+            redact_values=True,
+        )
+        _run_catalog_case(
+            self, self.runner, executed, "exec.risk_audit.backfill_insert_idempotent",
+            case_suffix=".duplicate_noop",
+            params=bf_params,
+            verify_d1_sql="SELECT COUNT(*) AS cnt FROM risk_audit_log WHERE config_version=?",
+            verify_pg_sql="SELECT COUNT(*) AS cnt FROM execution.risk_audit_log WHERE config_version=$1",
+            verify_params=(bf_id,),
+            redact_values=True,
+        )
         _run_catalog_case(
             self, self.runner, executed, "exec.risk_audit.prune_90d",
             verify_d1_sql="SELECT COUNT(*) AS cnt FROM risk_audit_log",
@@ -593,6 +629,30 @@ class TestResearchDomainParityLive(unittest.TestCase):
             params=("2026-12-20", "replay_mode_b", "2024-01-01~2026-12-20"),
             json_columns=("raw_results",),
         )
+        # backtest_service.upsert_result (earlier run_date=2026-12-19 so 2026-12-20 stays latest!)
+        bt_svc_params = (
+            "2026-12-19", "fifo_7layer", "2023-01-01~2026-12-19", 35, 0.54,
+            1.25, 1.6, 1.8, -0.12, 0.18, 1.50, 0.010, json.dumps({"mode": "fifo", "rev": 1}),
+        )
+        _run_catalog_case(
+            self, self.runner, executed, "research.backtest_service.upsert_result",
+            params=bt_svc_params,
+            verify_d1_sql="SELECT run_date, strategy, timerange, total_trades, win_rate, sharpe, raw_results FROM backtest_results WHERE strategy='fifo_7layer' ORDER BY run_date",
+            verify_pg_sql="SELECT run_date, strategy, timerange, total_trades, win_rate, sharpe, raw_results FROM research.backtest_results WHERE strategy='fifo_7layer' ORDER BY run_date",
+            json_columns=("raw_results",),
+        )
+        bt_svc_update_params = (
+            "2026-12-19", "fifo_7layer", "2023-01-01~2026-12-19", 38, 0.56,
+            1.31, 1.7, 1.9, -0.11, 0.20, 1.55, 0.011, json.dumps({"mode": "fifo", "rev": 2}),
+        )
+        _run_catalog_case(
+            self, self.runner, executed, "research.backtest_service.upsert_result",
+            case_suffix=".conflict_update",
+            params=bt_svc_update_params,
+            verify_d1_sql="SELECT run_date, strategy, timerange, total_trades, win_rate, sharpe, raw_results FROM backtest_results WHERE strategy='fifo_7layer' ORDER BY run_date",
+            verify_pg_sql="SELECT run_date, strategy, timerange, total_trades, win_rate, sharpe, raw_results FROM research.backtest_results WHERE strategy='fifo_7layer' ORDER BY run_date",
+            json_columns=("raw_results",),
+        )
 
         # ── 2. monte_carlo_service (3) ──
         _run_catalog_case(
@@ -625,6 +685,8 @@ class TestResearchDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "research.mc.insert_ignore",
             case_suffix=".backtest",
             params=mc_params_bt,
+            verify_d1_sql="SELECT run_date, source, n_simulations, mdd_95th, go_live_verdict, raw_distribution FROM monte_carlo_results ORDER BY id",
+            verify_pg_sql="SELECT run_date, source, n_simulations, mdd_95th, go_live_verdict, raw_distribution FROM research.monte_carlo_results ORDER BY id",
             json_columns=("raw_distribution",),
         )
         _run_catalog_case(
@@ -871,6 +933,8 @@ class TestResearchDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "research.mining.upsert_run",
             case_suffix=".run_curr",
             params=("run-curr", "2026-12-20", "monthly", "pymoo_nsga3", "v1", 137, 20, 10, '{"k":2}', '{}'),
+            verify_d1_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM strategy_mining_runs ORDER BY run_id",
+            verify_pg_sql="SELECT run_id, run_date, status, config_json, telemetry_json FROM research.strategy_mining_runs ORDER BY run_id",
             json_columns=("config_json", "telemetry_json"),
         )
         _run_catalog_case(
@@ -952,11 +1016,13 @@ class TestResearchDomainParityLive(unittest.TestCase):
             self, self.runner, executed, "research.mining.stale_backtests_lookup",
             params=("cand-1", "cand-2", "run-curr"),
             ordered=False,
+            allow_empty=True,
         )
         _run_catalog_case(
             self, self.runner, executed, "research.mining.stale_packets_lookup",
             params=("cand-1", "cand-2", "run-curr"),
             ordered=False,
+            allow_empty=True,
         )
         _run_catalog_case(
             self, self.runner, executed, "research.mining.supersede_candidates",
@@ -1003,6 +1069,9 @@ class TestResearchDomainParityLive(unittest.TestCase):
                     d1_sql=seed_d1,
                     pg_sql=seed_pg,
                     params=row_params,
+                    verify_full_row_table="backtest_results",
+                    verify_full_row_order_by="id",
+                    json_columns=("raw_results",),
                 )
             )
             self.assertTrue(rep.ok, rep.to_dict())

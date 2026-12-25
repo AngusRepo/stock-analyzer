@@ -322,7 +322,7 @@ class TestPgNativeRouting(unittest.TestCase):
             "pg_transport_not_configured",
         )
 
-        # 3. PG mode with transport error -> PgExecutionError (with statement_id) and D1 calls = 0
+        # 3. PG mode with generic transport Exception -> PgExecutionError (with statement_id) and D1 calls = 0
         run_all_modes(
             create_frozen_flow_routing(
                 {"execution": "pg"},
@@ -330,6 +330,27 @@ class TestPgNativeRouting(unittest.TestCase):
             ),
             PgExecutionError,
             "pg_08006",
+        )
+
+        # 4. F5 (CR r2): PG mode with PgExecutionError directly (what PsycopgPgTransport actually raises!)
+        # Must fail closed on ALL routed_* helpers with D1 calls = 0 and attach statement_id.
+        pg_err_no_stmt = PgExecutionError("pg_08006", "execution", None)
+        run_all_modes(
+            create_frozen_flow_routing(
+                {"execution": "pg"},
+                pg_transports={"execution": _RecordingPgTransport(error=pg_err_no_stmt)},
+            ),
+            PgExecutionError,
+            "pg_08006",
+        )
+        pg_err_with_stmt = PgExecutionError("pg_57014", "execution", "exec.f4.stmt")
+        run_all_modes(
+            create_frozen_flow_routing(
+                {"execution": "pg"},
+                pg_transports={"execution": _RecordingPgTransport(error=pg_err_with_stmt)},
+            ),
+            PgExecutionError,
+            "pg_57014",
         )
 
     def test_f2_repro_repository_unfrozen_fails_and_flow_scope_ignores_midflow_kv_flip(self) -> None:
@@ -422,6 +443,145 @@ class TestPgNativeRouting(unittest.TestCase):
 
         self.assertEqual(state["committed"], 0)
         self.assertEqual(state["rolled_back"], 2)
+
+    def test_f2_gateway_background_threads_freeze_execution_routing_and_sell_succeeds(self) -> None:
+        """CR r2 F2 repro: gateway _event_loop + _reconcile_loop must freeze execution routing."""
+        import sqlite3
+        import time
+        from services import kv_client
+        from services.broker_execution_repository import D1BrokerExecutionRepository
+        from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+
+        repo_root = ML_CONTROLLER_DIR.parent
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        migration = (repo_root / "worker" / "migration_broker_execution_gateway_2026_07_13.sql").read_text(encoding="utf-8")
+        conn.executescript(migration)
+
+        def _query(sql, params=None, timeout=60.0):
+            return [dict(r) for r in conn.execute(sql, params or []).fetchall()]
+
+        def _execute(sql, params=None, timeout=60.0):
+            cur = conn.execute(sql, params or [])
+            rows = [dict(r) for r in cur.fetchall()] if cur.description else []
+            conn.commit()
+            return {"success": True, "results": rows, "meta": {"changes": cur.rowcount}}
+
+        repo = D1BrokerExecutionRepository(_query, _execute)
+
+        class _FakeApi:
+            stock_account = object()
+
+            def update_status(self, account, timeout=2000):
+                return None
+
+            def list_trades(self):
+                return []
+
+            def logout(self):
+                return None
+
+        class _FakeAccount:
+            def __init__(self):
+                self.api = _FakeApi()
+                self.on_fill_cb = None
+
+            def on_order_update(self, cb):
+                pass
+
+            def on_fill(self, cb):
+                self.on_fill_cb = cb
+
+            def on_connection(self, cb):
+                pass
+
+            def connect_realtime(self):
+                pass
+
+            def disconnect_realtime(self):
+                pass
+
+        fake_account = _FakeAccount()
+        placed_orders: list[dict[str, Any]] = []
+        gateway = PersistentFinlabExecutionGateway(
+            repo,
+            env={
+                "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+                "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+                "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+            },
+            account_factory=lambda: fake_account,
+        )
+        gateway._place_direct = lambda **kw: placed_orders.append(kw) or "ORD-SELL-001"  # type: ignore[method-assign]
+
+        def fake_kv_get(key: str, timeout: float = 30.0, *, strict: bool = False):
+            return json.dumps({"mode": "d1_only"}) if key == "db:routing:v1:execution" else None
+
+        try:
+            with mock.patch.object(kv_client, "get", side_effect=fake_kv_get):
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    gateway.ensure_started()
+                # Enqueue fill callback -> background thread freezes routing & persists event!
+                gateway._on_fill(
+                    type(
+                        "Fill",
+                        (),
+                        {
+                            "org_event": {
+                                "event_id": "fill-f2-001",
+                                "trade_id": "ord-f2-1",
+                                "exchange_seq": "seq-1",
+                                "order_lot": "Common",
+                                "quantity": 1,
+                                "price": 142.0,
+                                "ts": "2026-12-25T01:30:00Z",
+                            }
+                        },
+                    )()
+                )
+                gateway._events.join()
+                self.assertTrue(gateway.health()["healthy"], gateway.health())
+                self.assertIsNone(gateway.health()["unhealthy_reason"])
+                ev_count = conn.execute("SELECT COUNT(*) FROM broker_execution_events").fetchone()[0]
+                self.assertEqual(ev_count, 1)
+
+                # Subsequent sell order must succeed (not rejected by broker_event_persistence_failed)
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    oid = gateway.submit_leg(
+                        symbol="2330",
+                        side="sell",
+                        quantity=1,
+                        price=142.0,
+                        odd_lot=False,
+                        exchange="TSE",
+                        client_tag="SELL01",
+                    )
+                self.assertEqual(oid, "ORD-SELL-001")
+                self.assertEqual(len(placed_orders), 1)
+        finally:
+            gateway.close()
+            conn.close()
+
+    def test_f2_optuna_sweep_thread_inherits_frozen_research_context(self) -> None:
+        """CR r2 F2 repro: ThreadPoolExecutor in routers/optuna.py must propagate ContextVar."""
+        from concurrent.futures import ThreadPoolExecutor
+        import contextvars
+        from services.pg_native_routing import current_flow_routing
+
+        ctx = create_frozen_flow_routing({"research": "d1"})
+        seen: list[str | None] = []
+
+        def _worker() -> str:
+            c = current_flow_routing()
+            engine = c.get_engine("research") if c is not None else None
+            seen.append(engine)
+            return str(engine)
+
+        with flow_routing_scope(ctx):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(contextvars.copy_context().run, _worker)
+                self.assertEqual(fut.result(timeout=5.0), "d1")
+        self.assertEqual(seen, ["d1"])
 
 
 if __name__ == "__main__":

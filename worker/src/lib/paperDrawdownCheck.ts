@@ -455,21 +455,26 @@ export async function loadOwnTradeCalibration(dbs: DrawdownCheckDatabases, input
 
 export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { accountId: number; today: string;
   heldSymbols: Set<string>; closed: (date: string) => Promise<boolean>; poolStore?: PoolMeanStore;
-  sharpeThreshold?: number | null; routing: FlowRoutingContext }): Promise<DrawdownCheckResponse> {
+  sharpeThreshold?: number | null; routing: FlowRoutingContext | null }): Promise<DrawdownCheckResponse> {
+  const routingMissing = input.routing === null
   const [snapshots, backtest, monteCarlo] = await Promise.all([
     dbs.paper.prepare(DRAWDOWN_SNAPSHOTS_SQL).bind(input.accountId).all<SnapshotRow>(),
-    routedQueryFirst<BacktestReferenceRow>({
-      domain: 'research',
-      db: dbs.research as unknown as D1Database,
-      routing: input.routing,
-      sql: BACKTEST_REFERENCE_DUAL_SQL,
-    }).catch(() => undefined),
-    routedQueryFirst<MonteCarloReferenceRow>({
-      domain: 'research',
-      db: dbs.research as unknown as D1Database,
-      routing: input.routing,
-      sql: MONTE_CARLO_REFERENCE_DUAL_SQL,
-    }).catch(() => undefined),
+    routingMissing
+      ? Promise.resolve(undefined)
+      : routedQueryFirst<BacktestReferenceRow>({
+          domain: 'research',
+          db: dbs.research as unknown as D1Database,
+          routing: input.routing!,
+          sql: BACKTEST_REFERENCE_DUAL_SQL,
+        }).catch(() => undefined),
+    routingMissing
+      ? Promise.resolve(undefined)
+      : routedQueryFirst<MonteCarloReferenceRow>({
+          domain: 'research',
+          db: dbs.research as unknown as D1Database,
+          routing: input.routing!,
+          sql: MONTE_CARLO_REFERENCE_DUAL_SQL,
+        }).catch(() => undefined),
   ])
   let ownTrades: DrawdownCheckResponse['own_trades']
   try {
@@ -484,8 +489,12 @@ export async function loadDrawdownCheck(dbs: DrawdownCheckDatabases, input: { ac
     drawdown: drawdownFromSnapshots(snapshotRows),
     rolling_sharpe: rollingSharpeFromSnapshots(snapshotRows, input.sharpeThreshold),
     references: {
-      backtest_mdd: backtest === undefined ? { status: 'missing', key: 'backtest_mdd', reason: 'backtest_query_failed' } : backtestReference(backtest),
-      mc_p95: monteCarlo === undefined ? { status: 'missing', key: 'mc_p95', reason: 'monte_carlo_query_failed' } : monteCarloReference(monteCarlo),
+      backtest_mdd: backtest === undefined
+        ? { status: 'missing', key: 'backtest_mdd', reason: routingMissing ? 'research_routing_unavailable' : 'backtest_query_failed' }
+        : backtestReference(backtest),
+      mc_p95: monteCarlo === undefined
+        ? { status: 'missing', key: 'mc_p95', reason: routingMissing ? 'research_routing_unavailable' : 'monte_carlo_query_failed' }
+        : monteCarloReference(monteCarlo),
     },
     own_trades: ownTrades,
   }

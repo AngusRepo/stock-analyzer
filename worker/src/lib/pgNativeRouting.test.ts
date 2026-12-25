@@ -12,6 +12,7 @@ import {
   routedExecute,
   routedQueryAll,
   routedQueryFirst,
+  setDefaultPgExecutorResolver,
   type PgQueryExecutor,
 } from './pgNativeRouting'
 
@@ -398,4 +399,122 @@ test('F2 static CI guard: every production routedQuery*/routedExecute call passe
   }
   assert.ok(totalCalls >= 10, `expected at least 10 routed* calls across execution+research, found ${totalCalls}`)
   assert.deepEqual(violations, [], `routed* calls missing explicit routing: ${violations.join(', ')}`)
+})
+
+test('F1 (CR r2): native Paper sandbox pins to private D1 without reading KV even under strict KV_READ_POLICY or outer PG mode', async () => {
+  const { withPaperExecutionScope } = await import('./paperExecutionScope')
+
+  // Mirror production KV_READ_POLICY (paired_native_runtime.py:224): `db:` is intentionally unregistered.
+  const ALLOWED_PREFIXES = [
+    'market:', 'market_regime_state', 'ml:regime', 'holiday:', 'us:',
+    'intraday:price:', 'postclose:price:',
+    'paper:', 'intraday:warn:', 'intraday:rescore:', 'intraday:rescore-cooldown:',
+    'risk:', 'breeze2:', 'trading:', 'ml:config', 'ml:adaptive_params',
+  ]
+  const kvReads: string[] = []
+  const strictSandboxKv = {
+    async get(key: string) {
+      kvReads.push(key)
+      if (!ALLOWED_PREFIXES.some((prefix) => key === prefix || key.startsWith(prefix))) {
+        throw new Error(`native_paper_kv_owner_unregistered:${key}`)
+      }
+      return null
+    },
+  } as unknown as KVNamespace
+
+  const pgCalls: string[] = []
+  const pgExecutor: PgQueryExecutor = {
+    async query(sql) {
+      pgCalls.push(sql)
+      return { rows: [], rowCount: 0 }
+    },
+    async execute(sql) {
+      pgCalls.push(sql)
+      return { rowCount: 0 }
+    },
+  }
+
+  const d1Calls: string[] = []
+  const privateDb = {
+    prepare(sql: string) {
+      return {
+        bind(...params: unknown[]) {
+          return {
+            async all() {
+              d1Calls.push(sql)
+              return { results: [{ cnt: 1 }], meta: { changes: 0 } }
+            },
+            async first() {
+              d1Calls.push(sql)
+              return { cnt: 1 }
+            },
+            async run() {
+              d1Calls.push(sql)
+              return { meta: { changes: 1 } }
+            },
+          }
+        },
+        async all() {
+          d1Calls.push(sql)
+          return { results: [{ cnt: 1 }], meta: { changes: 0 } }
+        },
+        async first() {
+          d1Calls.push(sql)
+          return { cnt: 1 }
+        },
+        async run() {
+          d1Calls.push(sql)
+          return { meta: { changes: 1 } }
+        },
+      }
+    },
+  } as unknown as D1Database
+
+  // Even when outer process-wide PG resolver is configured AND outer KV says pg_native,
+  // sandbox MUST stay on its private D1 database and never touch KV `db:*` or PG transport.
+  setDefaultPgExecutorResolver(() => pgExecutor)
+  try {
+    const outerKv = new MemoryKV()
+    outerKv.store.set('db:routing:v1:execution', JSON.stringify({ mode: 'pg_native' }))
+    outerKv.store.set('db:routing:v1:research', JSON.stringify({ mode: 'pg_native' }))
+    const outerPgEnv = { KV: outerKv as unknown as KVNamespace }
+    const outerCtx = await freezeFlowRouting(outerPgEnv, ['execution', 'research'])
+    assert.equal(outerCtx.getEngine('execution'), 'pg')
+
+    const sandboxEnv = { KV: strictSandboxKv } as any
+    await withPaperExecutionScope(
+      {
+        environment: sandboxEnv,
+        accountId: 42,
+        nowMs: Date.UTC(2026, 11, 25, 2, 0, 0),
+        databases: { execution: privateDb, paper: privateDb, research: privateDb },
+        fetchFrozen: async () => new Response('{}'),
+      },
+      async () => {
+        // 1. Production KV_READ_POLICY sandbox (forbids `db:`): must succeed without reading KV
+        const ctx1 = await freezeFlowRouting(sandboxEnv, ['execution', 'research'])
+        assert.equal(ctx1.getEngine('execution'), 'd1')
+        assert.equal(ctx1.getEngine('research'), 'd1')
+        assert.equal(ctx1.getDecision('execution').releaseRef, 'native_paper_sandbox')
+        assert.deepEqual(kvReads, [])
+
+        // 2. Outer KV set to pg_native + explicit pgExecutors passed: sandbox STILL pins to private D1!
+        const ctx2 = await freezeFlowRouting(outerPgEnv, ['execution'], {
+          pgExecutors: { execution: pgExecutor },
+        })
+        assert.equal(ctx2.getEngine('execution'), 'd1')
+        const res = await routedQueryFirst<{ cnt: number }>({
+          domain: 'execution',
+          db: privateDb,
+          routing: ctx2,
+          sql: { id: 'exec.sandbox.test', d1Sql: 'SELECT 1 AS cnt', pgSql: 'SELECT 2 AS cnt' },
+        })
+        assert.equal(res?.cnt, 1)
+      },
+    )
+    assert.deepEqual(pgCalls, [])
+    assert.equal(d1Calls.length, 1)
+  } finally {
+    setDefaultPgExecutorResolver(null)
+  }
 })

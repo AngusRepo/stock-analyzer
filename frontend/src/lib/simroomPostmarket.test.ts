@@ -6,6 +6,8 @@ import { buildCompletedRow, buildSimRow, postOutcome, POST_OUTCOME_LABEL } from 
 
 const CLOSE_MS = Date.parse('2026-12-24T13:45:00+08:00')
 const BAR_1320_MS = Date.parse('2026-12-24T13:20:00+08:00')
+const BAR_1315_MS = Date.parse('2026-12-24T13:15:00+08:00')
+const BAR_1314_MS = Date.parse('2026-12-24T13:14:00+08:00')
 const BAR_1025_MS = Date.parse('2026-12-24T10:25:00+08:00')
 const INTRADAY_MS = Date.parse('2026-12-24T10:15:00+08:00')
 
@@ -231,6 +233,26 @@ test('Part B rule #5 + F1 + S1: 整天沒有出現 requires waiting+empty signal
   assert.ok(!morningOnly.postSummary!.includes('整天沒有出現'), `morning-only check must not say 整天: ${morningOnly.postSummary}`)
   assert.ok(morningOnly.postSummary!.startsWith('到 10:25 為止沒有出現進場訊號'), morningOnly.postSummary ?? '')
 
+  // S1 boundary: 13:14 uses 「到 13:14 為止」, 13:15 uses 「整天」.
+  const at1314 = buildCompletedRow({
+    ...base,
+    execution_preview: {
+      ...base.execution_preview,
+      daily_assessment: { ...base.execution_preview.daily_assessment, latest_bar_ms: BAR_1314_MS, checked_at: '2026-12-24 05:14:05' },
+    },
+  }, null, CLOSE_MS)
+  assert.ok(!at1314.postSummary!.includes('整天沒有出現'), `13:14 must not say 整天: ${at1314.postSummary}`)
+  assert.ok(at1314.postSummary!.startsWith('到 13:14 為止沒有出現進場訊號'), at1314.postSummary ?? '')
+
+  const at1315 = buildCompletedRow({
+    ...base,
+    execution_preview: {
+      ...base.execution_preview,
+      daily_assessment: { ...base.execution_preview.daily_assessment, latest_bar_ms: BAR_1315_MS, checked_at: '2026-12-24 05:15:05' },
+    },
+  }, null, CLOSE_MS)
+  assert.ok(at1315.postSummary!.startsWith('整天沒有出現進場訊號。13:15 時'), at1315.postSummary ?? '')
+
   // Even if status==='waiting', missing signals array must not claim 整天沒有出現.
   const unknownSignals = buildCompletedRow({
     ...base,
@@ -414,6 +436,58 @@ test('F4 reason mapping completeness, structure_max_buy numbers, odd-lot data_mi
   }, null, CLOSE_MS)
   assert.equal(unmapped.postSummary, '原因代碼沒有中文說明')
   assert.ok(unmapped.postReasonTitle!.includes('future_unmapped_gate_v9'), unmapped.postReasonTitle ?? '')
+
+  // F4 補 (a)+(b) + S2 rare intent codes: sanitized `-` and `;` watch_points + l4_in_plan_backfilled.
+  for (const code of ['limit_up_chase', 'risk_requote_exhausted', 'l4_in_plan_backfilled', 'duplicate', 'paper_order_intents_missing', 'daily_plan_no_original_remainder']) {
+    const label = humanEntryReason(code, '__MISSING__')
+    assert.notEqual(label, '__MISSING__', `missing Chinese translation for ${code}`)
+    assert.ok(!/[a-z]_[a-z]/.test(label), `leaked raw code for ${code}: ${label}`)
+  }
+  assert.equal(humanEntryReason('limit_up_chase-10.0%;limit=110', '__MISSING__'), '已達漲停，不追價')
+  assert.equal(humanEntryReason('risk_requote_exhausted-red', '__MISSING__'), '市場風險重報價次數已用盡，今日不買')
+
+  const base = make1224UnfilledFixture()[0]
+  const limitUpSkipped = buildCompletedRow({
+    ...base,
+    execution_status: 'skipped',
+    watch_points: ['execution:skipped:limit_up_chase-10.0%;limit=110'],
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(limitUpSkipped), 'blocked')
+  assert.equal(limitUpSkipped.postSummary, '已達漲停，不追價（漲停價 110）')
+
+  const requoteExhausted = buildCompletedRow({
+    ...base,
+    execution_status: 'skipped',
+    watch_points: ['execution:skipped:risk_requote_exhausted-red'],
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(requoteExhausted), 'blocked')
+  assert.equal(requoteExhausted.postSummary, '市場風險（紅燈）重報價已用盡，今日不買')
+
+  const backfilledWithReview = buildCompletedRow({
+    ...base,
+    execution_status: 'cancelled',
+    watch_points: ['execution:cancelled:l4_in_plan_backfilled:to=2330;weight=0.1;cutoff=11-30'],
+    planned_allocation: {
+      target_weight: 0,
+      target_value: 0,
+      original_target_weight: 0.1,
+      original_target_value: 100000,
+      review_reasons: ['in_plan_backfill_out:2330'],
+      locked: false,
+      finalized_at: '2026-12-24T00:40:00Z',
+    },
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(backfilledWithReview), 'blocked')
+  assert.equal(backfilledWithReview.postSummary, '當日風控覆核將目標改為 0%：逾時未觸發，額度改配給 2330')
+
+  const backfilledWithoutReview = buildCompletedRow({
+    ...base,
+    execution_status: 'cancelled',
+    watch_points: ['execution:cancelled:l4_in_plan_backfilled:to=2330;weight=0.1;cutoff=11-30'],
+    planned_allocation: null,
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(backfilledWithoutReview), 'blocked')
+  assert.equal(backfilledWithoutReview.postSummary, '逾時未觸發，額度改配給 2330')
 })
 
 test('Part B rule #4: at most 3 unpassed conditions in gate order; full text kept in postReasonTitle', () => {

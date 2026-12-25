@@ -167,6 +167,12 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   or15_fill_below_breakout_or_vwap: '可成交價低於突破價或均價',
   authoritative_lot_book_mismatch: '整股／零股委託簿與報價不一致',
   execution_shadow_guard_blocked: '執行保護閘門擋下，不進場',
+  limit_up_chase: '已達漲停，不追價',
+  risk_requote_exhausted: '市場風險重報價次數已用盡，今日不買',
+  l4_in_plan_backfilled: '盤中逾時未觸發，額度改配給備援標的',
+  duplicate: '重複買單意圖，略過',
+  paper_order_intents_missing: '缺少委託意圖紀錄，無法送單',
+  daily_plan_no_original_remainder: '原計畫無剩餘可買股數',
 }
 
 export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LABEL)
@@ -174,9 +180,10 @@ export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LA
 export function humanEntryReason(code: unknown, fallback: string): string {
   if (typeof code !== 'string' || !code.trim()) return fallback
   const core = stripReasonDecoration(code.trim())
-  // `stale_quote:95s`、`broker_quote_required:finlab` 這類「代碼:細節」只用冒號前的代碼對照。
-  const head = core.split(':')[0]
-  return knownOr15Reason(core) ?? ENTRY_REASON_LABEL[core] ?? ENTRY_REASON_LABEL[head] ?? fallback
+  // `stale_quote:95s`、`limit_up_chase-10.0%;limit=110`、`risk_requote_exhausted-red` 這類
+  // 「代碼:細節」或經 formatExecutionStatusEvent 轉成 `-`／`;` 的字串，切出主代碼再對照。
+  const head = core.split(/[:;-]/)[0]
+  return knownOr15Reason(core) ?? knownOr15Reason(head) ?? ENTRY_REASON_LABEL[core] ?? ENTRY_REASON_LABEL[head] ?? fallback
 }
 
 /** 將當日覆核原因碼（含對象與相關性等細節，如 `position_correlation_cap:2412:0.7033`）轉為中文句；舊紀錄照舊可讀。 */

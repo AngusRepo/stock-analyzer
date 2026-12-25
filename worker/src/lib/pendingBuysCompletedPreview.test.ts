@@ -6,6 +6,8 @@ import { paper } from '../routes/paper'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { formatExecutionStatusEvent } from './executionEvent'
+import { evaluatePreTradeExecution } from './preTradeExecutionPolicy'
 import { buildCompletedRow, postOutcome } from '../../../frontend/src/lib/simroomModel'
 
 const PAPER_SCHEMA = readFileSync('domain-schemas/paper.sql', 'utf8')
@@ -277,4 +279,98 @@ test('F1 Worker->Frontend E2E: real execution_blocked waiting-signal events writ
     Date.now = origNow
     f.close()
   }
+})
+
+test('F4 補 (a)+(b) Worker->Frontend E2E: real evaluatePreTradeExecution & formatExecutionStatusEvent produce Chinese postmarket reasons', () => {
+  const policy = {
+    maxQuoteAgeMs: 90_000,
+    maxRetries: 3,
+    requoteDiscount: 0.99,
+    requoteDeviationMax: 0.05,
+    requoteStopFallback: 0.92,
+    chaseLimitPct: 0.03,
+  } as any
+  const closeMs = Date.parse('2026-12-24T13:45:00+08:00')
+
+  // (a1) limit_up_chase produced by real evaluatePreTradeExecution -> formatExecutionStatusEvent (converts ':' to '-')
+  const limitUpDecision = evaluatePreTradeExecution({
+    symbol: '2330',
+    quoteSource: 'shioaji',
+    currentPrice: 110,
+    previousClose: 100,
+    entryPrice: 105,
+    originalEntry: 105,
+    retryCount: 0,
+    marketRiskLevel: 'green',
+    quoteAgeMs: 5_000,
+    policy,
+  })
+  assert.equal(limitUpDecision.action, 'SKIP')
+  const limitUpWp = formatExecutionStatusEvent('skipped', limitUpDecision.reason)
+  assert.equal(limitUpWp, 'execution:skipped:limit_up_chase-10.0%;limit=110')
+  const limitUpRow = buildCompletedRow({
+    symbol: '2330',
+    name: '台積電',
+    execution_status: 'skipped',
+    watch_points: [limitUpWp],
+  }, null, closeMs)
+  assert.equal(postOutcome(limitUpRow), 'blocked')
+  assert.equal(limitUpRow.postSummary, '已達漲停，不追價（漲停價 110）')
+
+  // (a2) risk_requote_exhausted produced by real evaluatePreTradeExecution -> formatExecutionStatusEvent
+  const requoteDecision = evaluatePreTradeExecution({
+    symbol: '2317',
+    quoteSource: 'shioaji',
+    currentPrice: 102,
+    previousClose: 100,
+    entryPrice: 101,
+    originalEntry: 101,
+    retryCount: 3,
+    marketRiskLevel: 'red',
+    quoteAgeMs: 5_000,
+    policy,
+  })
+  assert.equal(requoteDecision.action, 'SKIP')
+  const requoteWp = formatExecutionStatusEvent('skipped', requoteDecision.reason)
+  assert.equal(requoteWp, 'execution:skipped:risk_requote_exhausted-red')
+  const requoteRow = buildCompletedRow({
+    symbol: '2317',
+    name: '鴻海',
+    execution_status: 'skipped',
+    watch_points: [requoteWp],
+  }, null, closeMs)
+  assert.equal(postOutcome(requoteRow), 'blocked')
+  assert.equal(requoteRow.postSummary, '市場風險（紅燈）重報價已用盡，今日不買')
+
+  // (b) l4_in_plan_backfilled produced by real formatExecutionStatusEvent (matches paperEntryTasks.ts:1614)
+  const backfillWp = formatExecutionStatusEvent('cancelled', 'l4_in_plan_backfilled', 'to=2330;weight=0.1;cutoff=11:30')
+  assert.equal(backfillWp, 'execution:cancelled:l4_in_plan_backfilled:to=2330;weight=0.1;cutoff=11-30')
+
+  const backfillWithReview = buildCompletedRow({
+    symbol: '3045',
+    name: '台灣大',
+    execution_status: 'cancelled',
+    watch_points: [backfillWp],
+    planned_allocation: {
+      target_weight: 0,
+      target_value: 0,
+      original_target_weight: 0.1,
+      original_target_value: 100000,
+      review_reasons: ['in_plan_backfill_out:2330'],
+      locked: false,
+      finalized_at: '2026-12-24T00:40:00Z',
+    },
+  }, null, closeMs)
+  assert.equal(postOutcome(backfillWithReview), 'blocked')
+  assert.equal(backfillWithReview.postSummary, '當日風控覆核將目標改為 0%：逾時未觸發，額度改配給 2330')
+
+  const backfillNoReview = buildCompletedRow({
+    symbol: '3045',
+    name: '台灣大',
+    execution_status: 'cancelled',
+    watch_points: [backfillWp],
+    planned_allocation: null,
+  }, null, closeMs)
+  assert.equal(postOutcome(backfillNoReview), 'blocked')
+  assert.equal(backfillNoReview.postSummary, '逾時未觸發，額度改配給 2330')
 })

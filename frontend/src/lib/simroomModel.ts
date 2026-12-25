@@ -150,6 +150,8 @@ export const POST_BLOCKING_REASONS = new Set([
   'allocator_no_plan', 'allocator_full_requires_replacement', 'allocator_replace_requires_sell_first', 'allocator_budget_below_min',
   'wide_l5_spread', 'thin_top_ask', 'weak_l5_imbalance', 'l5_depth_incomplete',
   'authoritative_lot_book_mismatch', 'execution_shadow_guard_blocked',
+  'limit_up_chase', 'risk_requote_exhausted', 'l4_in_plan_backfilled',
+  'duplicate', 'paper_order_intents_missing', 'daily_plan_no_original_remainder',
 ])
 /** 盤後「資料不足」原因：分 K、報價或委託簿缺漏，沒辦法檢查完。 */
 export const DATA_MISSING_REASONS = new Set([
@@ -289,7 +291,8 @@ export const STALE_QUOTE_SEC = 90
 
 function reasonHead(code: unknown): string {
   if (typeof code !== 'string' || !code.trim()) return ''
-  return stripReasonDecoration(code.trim()).split(':')[0]
+  // formatExecutionStatusEvent 會將原因裡的 `:` 轉成 `-`（如 limit_up_chase-10.0%;limit=110、risk_requote_exhausted-red）。
+  return stripReasonDecoration(code.trim()).split(/[:;-]/)[0]
 }
 
 function fmtCompactPrice(value: unknown): string | null {
@@ -384,6 +387,27 @@ function formatBlockingSummary(
     }
     const r = resolveHumanEntryReason(rawReason)
     return { summary: r.text, title: r.title }
+  }
+  if (head === 'limit_up_chase') {
+    const limitVal = fmtCompactPrice(detailParam(rawReason, 'limit') ?? detailParam(detail, 'limit') ?? a?.limit_up)
+    const text = limitVal ? `已達漲停，不追價（漲停價 ${limitVal}）` : '已達漲停，不追價'
+    return { summary: text, title: text }
+  }
+  if (head === 'risk_requote_exhausted') {
+    const levelRaw = (stripReasonDecoration(rawReason).split(/[:;-]/)[1] ?? '').toLowerCase()
+    const levelZh: Record<string, string> = { green: '綠燈', yellow: '黃燈', orange: '橘燈', red: '紅燈', black: '黑燈' }
+    const label = levelZh[levelRaw]
+    const text = label ? `市場風險（${label}）重報價已用盡，今日不買` : '市場風險重報價次數已用盡，今日不買'
+    return { summary: text, title: text }
+  }
+  if (head === 'l4_in_plan_backfilled') {
+    if (reviewReasonText) {
+      const text = `${humanEntryReason('l4_target_zeroed_by_daily_review', '當日風控覆核將目標改為 0%')}：${reviewReasonText}`
+      return { summary: text, title: text }
+    }
+    const toSym = detailParam(detail, 'to') ?? detailParam(rawReason, 'to')
+    const text = toSym ? `逾時未觸發，額度改配給 ${toSym}` : humanEntryReason(rawReason, '盤中逾時未觸發，額度改配給備援標的')
+    return { summary: text, title: text }
   }
   if (head === 'swing_buy_at_limit') {
     const q = fmtCompactPrice(a?.quote_price)

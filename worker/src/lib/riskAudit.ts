@@ -19,6 +19,7 @@ import {
   PgExecutionError,
   PgTransportUnavailableError,
   routedExecute,
+  routedLockedExecute,
   type DualSqlSpec,
   type FlowRoutingContext,
 } from './pgNativeRouting'
@@ -26,6 +27,37 @@ import {
 export const RISK_AUDIT_BACKFILL_INDEX_KEY = 'risk:audit_pending_backfill:v1:index'
 export const RISK_AUDIT_BACKFILL_ITEM_PREFIX = 'risk:audit_pending_backfill:v1:'
 const RISK_AUDIT_BACKFILL_TTL_SECONDS = 7 * 86400
+
+// F6 (Card #953 CR r3): PG transaction concurrency lock statements executed before backfill INSERT.
+export const RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '5s'"
+export const RISK_AUDIT_BACKFILL_PG_LOCK_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))"
+
+// In-memory daily alert deduplication (KV-free so it works even during total KV outage
+// and never reads KV inside the native Paper sandbox).
+const _dailyAlertSentByKey = new Map<string, string>()
+
+export function resetDailyAlertDedupeForTests(): void {
+  _dailyAlertSentByKey.clear()
+}
+
+export async function sendDailyDedupedDiscordAlert(
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
+  dedupeKey: string,
+  message: string,
+): Promise<boolean> {
+  const twDay = new Date(paperExecutionDate().getTime() + 8 * 3600_000).toISOString().slice(0, 10)
+  if (_dailyAlertSentByKey.get(dedupeKey) === twDay) {
+    return false
+  }
+  if (_dailyAlertSentByKey.size >= 128) {
+    _dailyAlertSentByKey.clear()
+  }
+  _dailyAlertSentByKey.set(dedupeKey, twDay)
+  console.error(message)
+  await sendDiscordNotification(env?.DISCORD_WEBHOOK_URL, message).catch(() => {})
+  return true
+}
 
 export const RISK_AUDIT_INSERT_SQL: DualSqlSpec = {
   id: 'exec.risk_audit.insert',
@@ -43,26 +75,29 @@ export const RISK_AUDIT_INSERT_SQL: DualSqlSpec = {
 }
 
 /**
- * Idempotent backfill insert (Card #953 F8): uses `config_version = backfillId`
- * so repeated recovery drains never duplicate rows in either D1 or PostgreSQL.
+ * Idempotent backfill insert (Card #953 F4/F6/F8):
+ * - Preserves original event `timestamp` (`recordedAt`, UTC `YYYY-MM-DD HH:MM:SS`)
+ *   and original `config_version` (never overwritten by backfillId).
+ * - Deduplicates via `_backfill_id` stored inside `risk_state_json` (protected by
+ *   `RISK_AUDIT_BACKFILL_PG_LOCK_SQL` inside the same PG transaction).
  */
 export const RISK_AUDIT_BACKFILL_INSERT_SQL: DualSqlSpec = {
   id: 'exec.risk_audit.backfill_insert_idempotent',
   d1Sql: `INSERT INTO risk_audit_log
-        (trigger_event, account_id, symbol, side, decision, halt,
+        (timestamp, trigger_event, account_id, symbol, side, decision, halt,
          triggered_count, severity, max_position_pct, buy_conf_threshold,
          sell_conf_threshold, risk_state_json, order_validation_json, config_version)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE config_version = ?)`,
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE json_extract(risk_state_json, '$._backfill_id') = ?)`,
   pgSql:
     'INSERT INTO execution.risk_audit_log ' +
-    '(trigger_event, account_id, symbol, side, decision, halt, ' +
+    '(timestamp, trigger_event, account_id, symbol, side, decision, halt, ' +
     'triggered_count, severity, max_position_pct, buy_conf_threshold, ' +
     'sell_conf_threshold, risk_state_json, order_validation_json, config_version) ' +
-    'SELECT $1::text, $2::bigint, $3::text, $4::text, $5::text, $6::bigint, ' +
-    '$7::bigint, $8::text, $9::double precision, $10::double precision, ' +
-    '$11::double precision, $12::text, $13::text, $14::text ' +
-    'WHERE NOT EXISTS (SELECT 1 FROM execution.risk_audit_log WHERE config_version = $15::text)',
+    'SELECT $1::text, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::bigint, ' +
+    '$8::bigint, $9::text, $10::double precision, $11::double precision, ' +
+    '$12::double precision, $13::text, $14::text, $15::text ' +
+    "WHERE NOT EXISTS (SELECT 1 FROM execution.risk_audit_log WHERE (risk_state_json::jsonb ->> '_backfill_id') = $16::text)",
 }
 
 export const RISK_AUDIT_PRUNE_SQL: DualSqlSpec = {
@@ -99,6 +134,7 @@ export type RiskAuditWritePolicy = 'legacy' | 'halt_on_failure' | 'buffer_and_co
 
 export interface RiskAuditAlertEvent {
   readonly backfillId: string
+  readonly recordedAt: string
   readonly triggerEvent: RiskTriggerEvent
   readonly accountId: number
   readonly symbol: string | null
@@ -107,6 +143,12 @@ export interface RiskAuditAlertEvent {
   readonly severity: string
   readonly halt: boolean
   readonly triggeredCount: number
+  readonly triggeredLayers: readonly string[]
+  readonly haltReasons: readonly string[]
+  readonly maxPositionPct: number | null
+  readonly buyConfThreshold: number | null
+  readonly sellConfThreshold: number | null
+  readonly originalConfigVersion: string | null
   readonly failureCode: string
   readonly bufferStatus: 'buffered_kv' | 'buffer_failed'
 }
@@ -167,16 +209,35 @@ function classifyAuditFailureCode(error: unknown): string {
   return 'audit_store_write_failed'
 }
 
-function deterministicBackfillId(entry: RiskAuditEntry, accountId: number): string {
+function formatUtcSqlTimestamp(d: Date): string {
+  return d.toISOString().slice(0, 19).replace('T', ' ')
+}
+
+let _backfillIdSeq = 0
+
+function generateUniqueHexToken(): string {
+  _backfillIdSeq = (_backfillIdSeq + 1) % 0xffff
+  const seqHex = _backfillIdSeq.toString(16).padStart(4, '0')
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(6)
+    crypto.getRandomValues(bytes)
+    const randHex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${randHex}${seqHex}`
+  }
+  return `${Math.random().toString(16).slice(2, 14).padEnd(12, '0')}${seqHex}`
+}
+
+function uniqueBackfillId(entry: RiskAuditEntry, accountId: number, recordedAt: Date): string {
   if (entry.idempotencyKey && entry.idempotencyKey.trim()) {
     const clean = entry.idempotencyKey.trim().replace(/[^a-zA-Z0-9:_-]/g, '_').slice(0, 96)
     return `backfill:v1:${clean}`
   }
-  const day = paperExecutionDate().toISOString().slice(0, 10)
-  const sym = entry.symbol ?? 'all'
-  const side = entry.side ?? 'none'
-  const ver = entry.configVersion ?? 'default'
-  return `backfill:v1:${day}:${entry.triggerEvent}:${accountId}:${sym}:${side}:${entry.decision}:${ver}`
+  const stamp = recordedAt.toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)
+  return `backfill:v1:${stamp}:${entry.triggerEvent}:${accountId}:${generateUniqueHexToken()}`
+}
+
+function embedBackfillIdInRiskStateJson(riskState: RiskAuditEntry['riskState'], backfillId: string): string {
+  return JSON.stringify({ ...riskState, _backfill_id: backfillId })
 }
 
 async function bufferAuditRecordToKv(
@@ -218,12 +279,16 @@ async function bufferAuditRecordToKv(
 }
 
 function buildAuditAlertMessage(alert: RiskAuditAlertEvent): string {
+  const layers = alert.triggeredLayers.length > 0 ? alert.triggeredLayers.join(',') : 'none'
+  const reasons = alert.haltReasons.length > 0 ? alert.haltReasons.join(';') : 'none'
   return [
     `[RiskAudit/F8] Sell continued after audit/routing failure (${alert.failureCode})`,
     `backfill_id=${alert.backfillId}`,
+    `recorded_at=${alert.recordedAt}`,
     `buffer=${alert.bufferStatus}`,
     `trigger=${alert.triggerEvent} account=${alert.accountId} symbol=${alert.symbol ?? 'all'} side=${alert.side ?? 'none'}`,
-    `decision=${alert.decision} severity=${alert.severity} halt=${alert.halt ? 1 : 0} layers=${alert.triggeredCount}`,
+    `decision=${alert.decision} severity=${alert.severity} halt=${alert.halt ? 1 : 0} layers=${alert.triggeredCount}(${layers}) reasons=${reasons}`,
+    `thresholds=maxPos:${alert.maxPositionPct ?? 'null'},buyConf:${alert.buyConfThreshold ?? 'null'},sellConf:${alert.sellConfThreshold ?? 'null'} cfg_ver=${alert.originalConfigVersion ?? 'null'}`,
   ].join(' | ')
 }
 
@@ -239,7 +304,13 @@ export async function flushPendingRiskAuditBackfill(
   if (!kv || typeof kv.get !== 'function' || typeof kv.put !== 'function') {
     return { flushed: 0, remaining: 0 }
   }
-  const rawIdx = await kv.get(RISK_AUDIT_BACKFILL_INDEX_KEY, 'text').catch(() => null)
+  let rawIdx: string | null
+  try {
+    rawIdx = await kv.get(RISK_AUDIT_BACKFILL_INDEX_KEY, 'text')
+  } catch {
+    // Transient KV error reading index: leave index untouched and retry next cycle.
+    return { flushed: 0, remaining: 0 }
+  }
   if (!rawIdx) return { flushed: 0, remaining: 0 }
   let ids: string[] = []
   try {
@@ -254,21 +325,41 @@ export async function flushPendingRiskAuditBackfill(
   const remaining: string[] = []
   for (const backfillId of ids) {
     const itemKey = `${RISK_AUDIT_BACKFILL_ITEM_PREFIX}${backfillId}`
-    const rawItem = await kv.get(itemKey, 'text').catch(() => null)
-    if (!rawItem) continue
+    let rawItem: string | null
+    try {
+      rawItem = await kv.get(itemKey, 'text')
+    } catch {
+      // F4 (Card #953 CR r3): Transient KV read error MUST keep key in index for next retry!
+      remaining.push(backfillId)
+      continue
+    }
+    if (rawItem === null) continue
     let record: BufferedRiskAuditRecord
     try {
       record = JSON.parse(rawItem) as BufferedRiskAuditRecord
     } catch {
       continue
     }
+    let riskStateJsonForBackfill = record.riskStateJson
     try {
-      await routedExecute({
+      const parsedState = JSON.parse(record.riskStateJson)
+      if (parsedState && typeof parsedState === 'object' && !Array.isArray(parsedState) && parsedState._backfill_id !== record.backfillId) {
+        riskStateJsonForBackfill = JSON.stringify({ ...parsedState, _backfill_id: record.backfillId })
+      }
+    } catch {
+      // Keep stored JSON string if unparseable
+    }
+    try {
+      await routedLockedExecute({
         domain: 'execution',
         db,
         routing,
         sql: RISK_AUDIT_BACKFILL_INSERT_SQL,
+        pgLockTimeoutSql: RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL,
+        pgLockSql: RISK_AUDIT_BACKFILL_PG_LOCK_SQL,
+        pgLockParams: [record.backfillId],
         params: [
+          record.recordedAt,
           record.triggerEvent,
           record.accountId,
           record.symbol,
@@ -280,9 +371,9 @@ export async function flushPendingRiskAuditBackfill(
           record.maxPositionPct,
           record.buyConfThreshold,
           record.sellConfThreshold,
-          record.riskStateJson,
+          riskStateJsonForBackfill,
           record.orderValidationJson,
-          record.backfillId,
+          record.originalConfigVersion,
           record.backfillId,
         ],
       })
@@ -321,7 +412,10 @@ export async function writeAuditEntry(
 
   const handleExitResilientFailure = async (failureError: unknown): Promise<RiskAuditWriteResult> => {
     const failureCode = classifyAuditFailureCode(failureError)
-    const backfillId = deterministicBackfillId(entry, accountId)
+    const eventTime = paperExecutionDate()
+    const recordedAt = formatUtcSqlTimestamp(eventTime)
+    const backfillId = uniqueBackfillId(entry, accountId, eventTime)
+    const bufferedRiskStateJson = embedBackfillIdInRiskStateJson(entry.riskState, backfillId)
     const bufferedRecord: BufferedRiskAuditRecord = {
       backfillId,
       triggerEvent: entry.triggerEvent,
@@ -335,14 +429,15 @@ export async function writeAuditEntry(
       maxPositionPct: entry.riskState.maxPositionPct ?? null,
       buyConfThreshold: entry.riskState.buyConfThreshold ?? null,
       sellConfThreshold: entry.riskState.sellConfThreshold ?? null,
-      riskStateJson,
+      riskStateJson: bufferedRiskStateJson,
       orderValidationJson,
       originalConfigVersion: entry.configVersion ?? null,
-      recordedAt: paperExecutionDate().toISOString(),
+      recordedAt,
     }
     const buffered = await bufferAuditRecordToKv(options.env?.KV, bufferedRecord)
     const alert: RiskAuditAlertEvent = {
       backfillId,
+      recordedAt,
       triggerEvent: entry.triggerEvent,
       accountId,
       symbol: entry.symbol ?? null,
@@ -351,6 +446,12 @@ export async function writeAuditEntry(
       severity,
       halt: Boolean(entry.riskState.halt),
       triggeredCount,
+      triggeredLayers: [...(entry.riskState.triggeredLayers ?? [])],
+      haltReasons: [...(entry.riskState.haltReasons ?? [])],
+      maxPositionPct: entry.riskState.maxPositionPct ?? null,
+      buyConfThreshold: entry.riskState.buyConfThreshold ?? null,
+      sellConfThreshold: entry.riskState.sellConfThreshold ?? null,
+      originalConfigVersion: entry.configVersion ?? null,
       failureCode,
       bufferStatus: buffered ? 'buffered_kv' : 'buffer_failed',
     }

@@ -26,7 +26,7 @@
   },
   "sql_feature_summary": {
     "insert_select": 1,
-    "json_funcs": 1,
+    "json_funcs": 2,
     "multi_row_values": 1,
     "on_conflict": 4,
     "returning": 2,
@@ -436,7 +436,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 32,
+      "line": 64,
       "verb": "INSERT INTO",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -457,7 +457,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 51,
+      "line": 86,
       "verb": "INSERT INTO",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -472,7 +472,8 @@
       "is_retention": false,
       "retention_reason": null,
       "sql_features": [
-        "insert_select"
+        "insert_select",
+        "json_funcs"
       ],
       "insert_shape": "insert_select",
       "is_multi_row_insert": true,
@@ -480,7 +481,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 70,
+      "line": 105,
       "verb": "DELETE FROM",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -2086,7 +2087,7 @@
     "rowid_alias_multi_row_idless_sites": [
       {
         "file": "worker/src/lib/riskAudit.ts",
-        "line": 51,
+        "line": 86,
         "verb": "INSERT INTO",
         "table": "risk_audit_log",
         "rowid_alias_pk": "id",

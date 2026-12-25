@@ -302,7 +302,7 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
         self.assertEqual(sorted(covered_keys - catalog_keys), [], "Stale statement_keys in live parity suite")
         self.assertEqual(len(catalog_keys), 137)
         self.assertEqual(len(self.variants), 7)
-        self.assertEqual(len(self.locks), 10)
+        self.assertEqual(len(self.locks), 17)
 
         live_src = (TESTS_DIR / "test_p1_learning_batch1_parity_live.py").read_text(encoding="utf-8-sig")
         for sk in sorted(catalog_keys):
@@ -346,6 +346,39 @@ class TestP1LearningBatch1CoverageAndGuardsOffline(unittest.TestCase):
         self.assertIn(pub_sql.strip(), ret_ctx_sql)
         ret_src = (REPO_ROOT / "worker/src/lib/opbNavRetirement.ts").read_text(encoding="utf-8-sig")
         self.assertIn("OPB_NAV_RETIREMENT_SERVING_EV_FENCE_PG_SQL = OPB_NAV_SERVING_EV_FENCE_PG_SQL", ret_src)
+
+    def test_f6_unified_64bit_shared_locks_and_named_lock_timeout_constants(self) -> None:
+        """CR r2 F6 + Suggestions 1-2:
+        1. Strategy adoption, route adoption, and route calibration head writes MUST share the exact
+           same 64-bit `learning:nav_adoption` advisory lock.
+        2. OPB NAV publication, OPB NAV retirement, and model_artifact_registry single-model promotion
+           MUST share the exact same 64-bit `learning:model_champion_pointer:<model_name>` lock.
+        3. ALL Batch 1 advisory locks MUST use 64-bit `hashtextextended(..., 0)` (ZERO 32-bit `hashtext(`).
+        4. ALL 7 lock-bearing files MUST export a named `SET LOCAL lock_timeout = '5s'` constant.
+        """
+        norm = lambda s: " ".join(s.split())
+        nav_expected = "SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))"
+        for k in (
+            "lock:strategy_atomic_nav_adoption.policy",
+            "lock:strategy_route_nav_adoption.head",
+            "lock:strategy_route_calibration.head",
+        ):
+            self.assertEqual(norm(self.locks[k][1]), nav_expected, f"F6 nav lock mismatch for {k}")
+
+        ptr_expected = "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+        for k in (
+            "lock:opb_nav_publication.owner",
+            "lock:opb_nav_retirement.owner",
+            "lock:model_artifact_registry.model_promotion",
+        ):
+            self.assertEqual(norm(self.locks[k][1]), ptr_expected, f"F6 pointer lock mismatch for {k}")
+
+        for k, (src_file, sql) in self.locks.items():
+            if k.endswith(".timeout"):
+                self.assertEqual(norm(sql), "SET LOCAL lock_timeout = '5s'", f"Bad lock_timeout constant in {src_file}")
+            elif "pg_advisory_xact_lock" in sql:
+                self.assertIn("hashtextextended(", sql, f"Advisory lock {k} must use 64-bit hashtextextended")
+                self.assertNotIn("hashtext(", sql, f"Advisory lock {k} must not use 32-bit hashtext")
 
     def test_f1_atomic_row_guard_preserves_bigint_version_on_policy_history(self) -> None:
         pol_guard = self.variants["variant:strategy_atomic_nav.row_guard_policy_history"].pg_sql

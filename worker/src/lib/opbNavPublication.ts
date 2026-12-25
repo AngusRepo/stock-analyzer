@@ -398,13 +398,22 @@ export async function readOpbNavControlExecution(db: D1Database, receipt: OpbNav
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
 // Phase 2 wiring notes:
-// - Concurrency (SPEC 12/25): execute OPB_NAV_OWNER_LOCK_PG_SQL (with lock_timeout='5s') as the
-//   standalone first statement of the READ COMMITTED transaction before any guard/write; shared
-//   with opbNavRetirement.ts so publish & retire serialize on the same owner lock key.
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute OPB_NAV_LOCK_TIMEOUT_PG_SQL followed by
+//   OPB_NAV_OWNER_LOCK_PG_SQL (`learning:model_champion_pointer:<model_name>`, 64-bit
+//   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before any
+//   guard/write. Shared across opbNavPublication.ts, opbNavRetirement.ts, and
+//   ml-controller/services/model_artifact_registry.py so OPB NAV publish/retire and manual
+//   promotion/hotfix on the same `model_name` mutually serialize.
+// - Future batches: ANY future writer modifying `model_champion_pointers` (e.g.
+//   `worker/src/lib/expectedReturnServingRegistry.ts:512`) MUST acquire this exact same
+//   `learning:model_champion_pointer:<model_name>` lock (preceded by `SET LOCAL lock_timeout = '5s'`)
+//   as the first statement of its transaction.
 // - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"` instead of
 //   D1's `malformed JSON`; match guard aborts via `.includes('<reason>')`.
+export const OPB_NAV_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
 export const OPB_NAV_OWNER_LOCK_PG_SQL = `
-  SELECT pg_advisory_xact_lock(hashtext('learning:opb_nav_owner:' || $1::TEXT))
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))
 `
 
 export const OPB_NAV_PUB_LOCK_CANDIDATE_PG_SQL = `

@@ -1656,6 +1656,7 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
 
         def _run_atomic_2conn(first_actor: str, *, use_lock: bool) -> dict[str, str]:
             _setup_atomic_race_state()
+            lock_atom_timeout_sql = LOCKS["lock:strategy_atomic_nav_adoption.timeout"][1]
             first_ready = threading.Event()
             second_started = threading.Event()
             second_guard_done = threading.Event()
@@ -1665,12 +1666,12 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
                 c = psycopg.connect(self.dsn, autocommit=False)
                 try:
                     with psycopg.RawCursor(c) as cur:
-                        cur.execute("SET LOCAL lock_timeout = '5s'")
+                        cur.execute(lock_atom_timeout_sql)
                         if not is_first:
                             first_ready.wait(timeout=5.0)
                             second_started.set()
                         if use_lock:
-                            cur.execute(lock_atom_sql, ("race-pol",))
+                            cur.execute(lock_atom_sql)
                         cur.execute(guard_latest_sql, ("race-pol", "2026-12-25", _h64("a")))
                         if is_first:
                             first_ready.set()
@@ -1718,6 +1719,7 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
         self.assertEqual(res_atom_nolock, {"A": "committed", "B": "committed"}, f"Expected race without lock: {res_atom_nolock}")
 
         # ---- Race 3: paired_nav_sequential_state.py nominations (2 DIFFERENT pairs in same family!) ----
+        lock_nom_timeout_sql = LOCKS["lock:paired_nav_sequential_state.timeout"][1]
         lock_nom_sql = LOCKS["lock:paired_nav_sequential_state.nominations"][1]
         ins_nom_sql = CATALOG["learning:write:01d496080c307a7e"].pg_sql
 
@@ -1730,7 +1732,7 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
                 c = psycopg.connect(self.dsn, autocommit=False)
                 try:
                     with psycopg.RawCursor(c) as cur:
-                        cur.execute("SET LOCAL lock_timeout = '5s'")
+                        cur.execute(lock_nom_timeout_sql)
                         if not is_first:
                             first_ready.wait(timeout=5.0)
                             second_started.set()
@@ -1769,10 +1771,280 @@ class TestP1LearningBatch1ParityLive(unittest.TestCase):
             self.assertEqual(res[first], ("ok", 1), f"nomination winner failed: {res}")
             self.assertEqual(res[other], ("ok", 0), f"nomination loser must see MAX=1 and insert 0 cleanly: {res}")
 
+        # ---- Race 4 (CR r2 F6): Cross-flow 換策略 (strategyAtomicNavAdoption) vs 換路由 (strategyRouteNavAdoption) ----
+        # Strategy adoption checks route head (navRouteDependency) and writes strategy_spec_registry;
+        # Route adoption checks strategy_spec_registry and writes strategy_route_calibration_head_v1.
+        # Both MUST acquire the SAME shared `learning:nav_adoption` lock so 1st commits & 2nd aborts on guard!
+        lock_route_timeout_sql = LOCKS["lock:strategy_route_nav_adoption.timeout"][1]
+        lock_route_sql = LOCKS["lock:strategy_route_nav_adoption.head"][1]
+        lock_atom_timeout_sql = LOCKS["lock:strategy_atomic_nav_adoption.timeout"][1]
+        route_guard_head_sql = CATALOG["learning:read:b409dc64288d7c85"].pg_sql
+        route_insert_run_sql = CATALOG["learning:write:919ceaf938c42cb9"].pg_sql
+        route_upsert_head_sql = CATALOG["learning:write:feeaeda7b6ac6c2a"].pg_sql
+        # Build exact PG row guard for strategy_spec_registry checking (strategy_id, version, status, promotion_status)
+        route_reg_row_guard_sql = (
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.strategy_spec_registry "
+            "WHERE strategy_id IS NOT DISTINCT FROM $1::TEXT AND version IS NOT DISTINCT FROM $2::TEXT "
+            "AND status IS NOT DISTINCT FROM $3::TEXT AND promotion_status IS NOT DISTINCT FROM $4::TEXT) "
+            "THEN 1 ELSE CAST(('strategy_route_nav_registry_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END"
+        )
+        # PG translation of navRouteDependency.ts:7-12 head rowGuard (used by strategyAtomicNavAdoption.ts:106)
+        nav_route_dep_guard_sql = (
+            "SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.strategy_route_calibration_head_v1 "
+            "WHERE singleton_id = 1 AND run_id IS NOT DISTINCT FROM $1::TEXT "
+            "AND artifact_version IS NOT DISTINCT FROM $2::TEXT) "
+            "THEN 1 ELSE CAST(('nav_route_dependency_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END"
+        )
+
+        def _setup_cross_flow_race_state() -> None:
+            _setup_atomic_race_state()
+            with self.pg_conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE learning.strategy_route_calibration_head_v1 "
+                    "SET run_id = 'route-nav-run-2', artifact_version = 'strategy-route-nav-adoption-v1', "
+                    "candidate_route_version = 'route-v4', route_floor = NULL "
+                    "WHERE singleton_id = 1"
+                )
+                cur.execute("DELETE FROM learning.strategy_route_calibration_runs_v1 WHERE run_id LIKE 'route-f6-%'")
+                cur.execute(
+                    "INSERT INTO learning.strategy_route_calibration_runs_v1 "
+                    "(run_id,artifact_version,as_of_date,status,candidate_route_version,route_floor,sample_count,date_count,gate_json) "
+                    "VALUES ('route-f6-init','strategy-route-nav-adoption-v1','2026-12-20','promoted','route-v4',NULL,20,20,'{\"init\":1}')"
+                )
+                cur.execute(
+                    "INSERT INTO learning.strategy_route_calibration_head_v1 "
+                    "(singleton_id,run_id,artifact_version,candidate_route_version,route_floor,promoted_at) "
+                    "VALUES (1,'route-f6-init','strategy-route-nav-adoption-v1','route-v4',NULL,'2026-12-20T00:00:00.000Z') "
+                    "ON CONFLICT (singleton_id) DO UPDATE SET "
+                    "run_id=EXCLUDED.run_id,artifact_version=EXCLUDED.artifact_version,"
+                    "candidate_route_version=EXCLUDED.candidate_route_version,route_floor=NULL,promoted_at=EXCLUDED.promoted_at"
+                )
+            self.pg_conn.commit()
+
+        def _run_strategy_vs_route_2conn(
+            first_actor: str,
+            *,
+            strat_lock_sql: str,
+            route_lock_sql: str,
+            use_locks: bool = True,
+        ) -> dict[str, str]:
+            _setup_cross_flow_race_state()
+            first_ready = threading.Event()
+            second_started = threading.Event()
+            second_guard_done = threading.Event()
+            same_lock = use_locks and (" ".join(strat_lock_sql.split()) == " ".join(route_lock_sql.split()))
+            outcomes: dict[str, str] = {}
+
+            def strategy_worker(is_first: bool) -> None:
+                c = psycopg.connect(self.dsn, autocommit=False)
+                try:
+                    with psycopg.RawCursor(c) as cur:
+                        cur.execute(lock_atom_timeout_sql)
+                        if not is_first:
+                            first_ready.wait(timeout=5.0)
+                            second_started.set()
+                        if use_locks:
+                            cur.execute(strat_lock_sql)
+                        # Guard 1: route head must still be route-f6-init (navRouteDependency)
+                        cur.execute(nav_route_dep_guard_sql, ("route-f6-init", "strategy-route-nav-adoption-v1"))
+                        # Guard 2: latest policy must still be v1
+                        cur.execute(guard_latest_sql, ("race-pol", "2026-12-25", _h64("a")))
+                        if is_first:
+                            first_ready.set()
+                            second_started.wait(timeout=5.0)
+                            if not same_lock:
+                                second_guard_done.wait(timeout=5.0)
+                            else:
+                                time.sleep(0.08)
+                        else:
+                            if not same_lock:
+                                second_guard_done.set()
+                        cur.execute(promote_strat_sql, ("race_s_candA", "v1"))
+                        cur.execute(demote_strat_sql, ("race_s_inc", "v1"))
+                        cur.execute(
+                            "INSERT INTO learning.strategy_production_policy_history_v1 "
+                            "(policy_id,knowledge_cutoff_date,version,status,strategy_weights_json,"
+                            "quarantined_strategy_ids_json,candidate_ready_strategy_ids_json,"
+                            "base_weight_source,evidence_json,canonical_payload,checksum,created_at) "
+                            "VALUES ('race-pol','2026-12-25',2,'active','{}','[]','[]','nav','{}','{}',$1,'2026-12-25 00:00:00')",
+                            (_h64("b"),),
+                        )
+                    c.commit()
+                    outcomes["strategy"] = "committed"
+                except Exception as exc:
+                    c.rollback()
+                    outcomes["strategy"] = f"aborted:{type(exc).__name__}"
+                finally:
+                    c.close()
+
+            def route_worker(is_first: bool) -> None:
+                c = psycopg.connect(self.dsn, autocommit=False)
+                try:
+                    with psycopg.RawCursor(c) as cur:
+                        cur.execute(lock_route_timeout_sql)
+                        if not is_first:
+                            first_ready.wait(timeout=5.0)
+                            second_started.set()
+                        if use_locks:
+                            cur.execute(route_lock_sql)
+                        # Guard 1: strategy_spec_registry incumbent must still be active/production
+                        cur.execute(route_reg_row_guard_sql, ("race_s_inc", "v1", "active", "production"))
+                        # Guard 2: route head must still be route-f6-init
+                        cur.execute(
+                            route_guard_head_sql,
+                            (
+                                "route-f6-init", "route-f6-init", "strategy-route-nav-adoption-v1",
+                                "route-v4", None, "2026-12-20T00:00:00.000Z", "{\"init\":1}",
+                            ),
+                        )
+                        if is_first:
+                            first_ready.set()
+                            second_started.wait(timeout=5.0)
+                            if not same_lock:
+                                second_guard_done.wait(timeout=5.0)
+                            else:
+                                time.sleep(0.08)
+                        else:
+                            if not same_lock:
+                                second_guard_done.set()
+                        cur.execute(
+                            route_insert_run_sql,
+                            ("route-f6-next", "strategy-route-nav-adoption-v1", "2026-12-25", "route-v4", 25, 25, "{\"next\":1}"),
+                        )
+                        cur.execute(
+                            route_upsert_head_sql,
+                            ("route-f6-next", "strategy-route-nav-adoption-v1", "route-v4", "2026-12-25T00:00:00.000Z"),
+                        )
+                    c.commit()
+                    outcomes["route"] = "committed"
+                except Exception as exc:
+                    c.rollback()
+                    outcomes["route"] = f"aborted:{type(exc).__name__}"
+                finally:
+                    c.close()
+
+            t_s = threading.Thread(target=strategy_worker, args=(first_actor == "strategy",))
+            t_r = threading.Thread(target=route_worker, args=(first_actor == "route",))
+            t_s.start()
+            t_r.start()
+            t_s.join(timeout=10.0)
+            t_r.join(timeout=10.0)
+            return outcomes
+
+        # With production shared locks (`learning:nav_adoption`): BOTH orderings serialize cleanly (1 commits, 1 aborts)!
+        for first, second in (("strategy", "route"), ("route", "strategy")):
+            res = _run_strategy_vs_route_2conn(first, strat_lock_sql=lock_atom_sql, route_lock_sql=lock_route_sql)
+            self.assertEqual(res[first], "committed", f"F6 {first}->{second} winner failed: {res}")
+            self.assertTrue(res[second].startswith("aborted:"), f"F6 {first}->{second} loser MUST abort on guard: {res}")
+
+        # Negative F6 check: with separate lock keys, BOTH commit concurrently (unverified strategy+route combo!)
+        res_split_locks = _run_strategy_vs_route_2conn(
+            "strategy",
+            strat_lock_sql="SELECT pg_advisory_xact_lock(hashtextextended('learning:atomic_nav_adoption:race-pol', 0))",
+            route_lock_sql="SELECT pg_advisory_xact_lock(hashtextextended('learning:route_calibration_head:1', 0))",
+        )
+        self.assertEqual(
+            res_split_locks,
+            {"strategy": "committed", "route": "committed"},
+            f"Expected F6 split-lock race to let both commit: {res_split_locks}",
+        )
+
+        # ---- Race 5 (CR r2 F6): model_champion_pointers cross-writer (opbNavPublication vs model_artifact_registry hotfix) ----
+        lock_opb_timeout_sql = LOCKS["lock:opb_nav_publication.timeout"][1]
+        lock_mar_timeout_sql = LOCKS["lock:model_artifact_registry.timeout"][1]
+        lock_mar_ptr_sql = LOCKS["lock:model_artifact_registry.model_promotion"][1]
+        mar_archive_sql = CATALOG["learning:write:bfde682e0d0d2e49"].pg_sql
+        mar_upsert_ptr_sql = CATALOG["learning:write:0585e539ca473427"].pg_sql
+
+        def _run_opb_vs_hotfix_2conn(first_actor: str) -> dict[str, str]:
+            _setup_opb_race_state()
+            first_ready = threading.Event()
+            second_started = threading.Event()
+            outcomes: dict[str, str] = {}
+
+            def opb_pub_worker(is_first: bool) -> None:
+                c = psycopg.connect(self.dsn, autocommit=False)
+                try:
+                    with psycopg.RawCursor(c) as cur:
+                        cur.execute(lock_opb_timeout_sql)
+                        if not is_first:
+                            first_ready.wait(timeout=5.0)
+                            second_started.set()
+                        cur.execute(lock_opb_sql, ("opb_race_owner",))
+                        cur.execute(
+                            "SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.model_champion_pointers "
+                            "WHERE model_name = $1 AND champion_artifact_id = 'opb_race:v1') THEN 1 "
+                            "ELSE CAST(('opb_nav_pointer_raced' || substr(clock_timestamp()::TEXT,1,0)) AS INTEGER) END",
+                            ("opb_race_owner",),
+                        )
+                        if is_first:
+                            first_ready.set()
+                            second_started.wait(timeout=5.0)
+                            time.sleep(0.08)
+                        cur.execute(archive_sql, ("opb_race_owner", "opb_race:v2a"))
+                        cur.execute(promote_sql, ("opb-nav-pointer-adoption-v1", "opb_race:v2a"))
+                        cur.execute(upsert_ptr_sql, ("opb_race_owner", "v2a", "opb_race:v2a", "v1", "opb_race:v1", "opb-nav-pointer-adoption-v1", "{}"))
+                    c.commit()
+                    outcomes["opb_pub"] = "committed"
+                except Exception as exc:
+                    c.rollback()
+                    outcomes["opb_pub"] = f"aborted:{type(exc).__name__}"
+                finally:
+                    c.close()
+
+            def manual_hotfix_worker(is_first: bool) -> None:
+                c = psycopg.connect(self.dsn, autocommit=False)
+                try:
+                    with psycopg.RawCursor(c) as cur:
+                        cur.execute(lock_mar_timeout_sql)
+                        if not is_first:
+                            first_ready.wait(timeout=5.0)
+                            second_started.set()
+                        cur.execute(lock_mar_ptr_sql, ("opb_race_owner",))
+                        cur.execute(
+                            "SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.model_champion_pointers "
+                            "WHERE model_name = $1 AND champion_artifact_id = 'opb_race:v1') THEN 1 "
+                            "ELSE CAST(('manual_hotfix_pointer_raced' || substr(clock_timestamp()::TEXT,1,0)) AS INTEGER) END",
+                            ("opb_race_owner",),
+                        )
+                        if is_first:
+                            first_ready.set()
+                            second_started.wait(timeout=5.0)
+                            time.sleep(0.08)
+                        cur.execute(mar_archive_sql, ("opb_race_owner", "opb_race:v2b"))
+                        cur.execute(mar_upsert_ptr_sql, ("opb_race_owner", "v2b", "opb_race:v2b", "v1", "opb_race:v1", "manual_hotfix", "{}"))
+                    c.commit()
+                    outcomes["hotfix"] = "committed"
+                except Exception as exc:
+                    c.rollback()
+                    outcomes["hotfix"] = f"aborted:{type(exc).__name__}"
+                finally:
+                    c.close()
+
+            t_o = threading.Thread(target=opb_pub_worker, args=(first_actor == "opb_pub",))
+            t_h = threading.Thread(target=manual_hotfix_worker, args=(first_actor == "hotfix",))
+            t_o.start()
+            t_h.start()
+            t_o.join(timeout=10.0)
+            t_h.join(timeout=10.0)
+            return outcomes
+
+        for first, second in (("opb_pub", "hotfix"), ("hotfix", "opb_pub")):
+            res = _run_opb_vs_hotfix_2conn(first)
+            self.assertEqual(res[first], "committed", f"F6 pointer race {first}->{second} winner failed: {res}")
+            self.assertTrue(res[second].startswith("aborted:"), f"F6 pointer race {first}->{second} loser MUST abort: {res}")
+
         # Clean up mutable race fixtures from PG16 (nominations table is append-only/immutable)
         with self.pg_conn.cursor() as cur:
             cur.execute("DELETE FROM learning.model_champion_pointers WHERE model_name = 'opb_race_owner'")
             cur.execute("DELETE FROM learning.model_artifact_registry WHERE model_name = 'opb_race_owner'")
+            cur.execute(
+                "UPDATE learning.strategy_route_calibration_head_v1 "
+                "SET run_id = 'route-nav-run-2', artifact_version = 'strategy-route-nav-adoption-v1', "
+                "candidate_route_version = 'route-v4', route_floor = NULL "
+                "WHERE singleton_id = 1"
+            )
+            cur.execute("DELETE FROM learning.strategy_route_calibration_runs_v1 WHERE run_id LIKE 'route-f6-%'")
             cur.execute("DELETE FROM learning.strategy_production_policy_history_v1 WHERE policy_id = 'race-pol'")
             cur.execute("DELETE FROM learning.strategy_spec_registry WHERE strategy_id LIKE 'race_s%'")
         self.pg_conn.commit()

@@ -1170,10 +1170,15 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
 
 
 def load_batch1_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, str]]:
-    """Return `{lock_key: (source_file, pg_lock_sql)}` for all standalone SPEC concurrency locks."""
+    """Return `{lock_key: (source_file, pg_lock_sql)}` for all standalone SPEC concurrency locks
+    and named `SET LOCAL lock_timeout = '5s'` constants."""
     ts_exports = _load_ts_exports_all(repo_root)
     py_exports = {rel: _extract_py_pg_exports(rel, repo_root) for rel in BATCH1_PY_FILES}
     return {
+        "lock:opb_nav_publication.timeout": (
+            "worker/src/lib/opbNavPublication.ts",
+            ts_exports["worker/src/lib/opbNavPublication.ts"][0]["OPB_NAV_LOCK_TIMEOUT_PG_SQL"],
+        ),
         "lock:opb_nav_publication.owner": (
             "worker/src/lib/opbNavPublication.ts",
             ts_exports["worker/src/lib/opbNavPublication.ts"][0]["OPB_NAV_OWNER_LOCK_PG_SQL"],
@@ -1182,21 +1187,41 @@ def load_batch1_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, st
             "worker/src/lib/opbNavPublication.ts",
             ts_exports["worker/src/lib/opbNavPublication.ts"][0]["OPB_NAV_PUB_LOCK_CANDIDATE_PG_SQL"],
         ),
+        "lock:opb_nav_retirement.timeout": (
+            "worker/src/lib/opbNavRetirement.ts",
+            ts_exports["worker/src/lib/opbNavRetirement.ts"][0]["OPB_NAV_RETIREMENT_LOCK_TIMEOUT_PG_SQL"],
+        ),
         "lock:opb_nav_retirement.owner": (
             "worker/src/lib/opbNavRetirement.ts",
             ts_exports["worker/src/lib/opbNavRetirement.ts"][0]["OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL"],
+        ),
+        "lock:strategy_atomic_nav_adoption.timeout": (
+            "worker/src/lib/strategyAtomicNavAdoption.ts",
+            ts_exports["worker/src/lib/strategyAtomicNavAdoption.ts"][0]["STRATEGY_ATOMIC_NAV_LOCK_TIMEOUT_PG_SQL"],
         ),
         "lock:strategy_atomic_nav_adoption.policy": (
             "worker/src/lib/strategyAtomicNavAdoption.ts",
             ts_exports["worker/src/lib/strategyAtomicNavAdoption.ts"][0]["STRATEGY_ATOMIC_NAV_LOCK_PG_SQL"],
         ),
+        "lock:strategy_route_nav_adoption.timeout": (
+            "worker/src/lib/strategyRouteNavAdoption.ts",
+            ts_exports["worker/src/lib/strategyRouteNavAdoption.ts"][0]["STRATEGY_ROUTE_NAV_LOCK_TIMEOUT_PG_SQL"],
+        ),
         "lock:strategy_route_nav_adoption.head": (
             "worker/src/lib/strategyRouteNavAdoption.ts",
             ts_exports["worker/src/lib/strategyRouteNavAdoption.ts"][0]["STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL"],
         ),
+        "lock:strategy_route_calibration.timeout": (
+            "worker/src/lib/strategyRouteCalibration.ts",
+            ts_exports["worker/src/lib/strategyRouteCalibration.ts"][0]["STRATEGY_ROUTE_CALIBRATION_LOCK_TIMEOUT_PG_SQL"],
+        ),
         "lock:strategy_route_calibration.head": (
             "worker/src/lib/strategyRouteCalibration.ts",
             ts_exports["worker/src/lib/strategyRouteCalibration.ts"][0]["STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL"],
+        ),
+        "lock:paired_nav_sequential_state.timeout": (
+            "ml-controller/services/paired_nav_sequential_state.py",
+            py_exports["ml-controller/services/paired_nav_sequential_state.py"][0]["PAIRED_NAV_SEQ_LOCK_TIMEOUT_PG_SQL"],
         ),
         "lock:paired_nav_sequential_state.nominations": (
             "ml-controller/services/paired_nav_sequential_state.py",
@@ -1205,6 +1230,10 @@ def load_batch1_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, st
         "lock:paired_nav_sequential_state.assessment_pair": (
             "ml-controller/services/paired_nav_sequential_state.py",
             py_exports["ml-controller/services/paired_nav_sequential_state.py"][0]["PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL"],
+        ),
+        "lock:model_artifact_registry.timeout": (
+            "ml-controller/services/model_artifact_registry.py",
+            py_exports["ml-controller/services/model_artifact_registry.py"][0]["MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL"],
         ),
         "lock:model_artifact_registry.model_promotion": (
             "ml-controller/services/model_artifact_registry.py",

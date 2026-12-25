@@ -5,7 +5,6 @@ import {
   readOpbNavCommitReceipt,
   readOpbComparisonSource,
   verifyOpbPriorSource,
-  OPB_NAV_OWNER_LOCK_PG_SQL,
   OPB_NAV_SERVING_EV_FENCE_PG_SQL,
   type OpbNavIdentity,
 } from './opbNavPublication'
@@ -272,12 +271,22 @@ export async function reconcileOpbNavPublication(db: D1Database, kv: KVNamespace
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
 // Phase 2 wiring notes:
-// - Concurrency (SPEC 12/25): execute OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL (shared advisory lock
-//   key with opbNavPublication.ts, lock_timeout='5s') as the standalone first statement in the
-//   READ COMMITTED transaction before any guard/write.
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute OPB_NAV_RETIREMENT_LOCK_TIMEOUT_PG_SQL followed by
+//   OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL (`learning:model_champion_pointer:<model_name>`, 64-bit
+//   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before any
+//   guard/write. Shared with opbNavPublication.ts and ml-controller/services/model_artifact_registry.py
+//   (verified equal in offline CI).
+// - Future batches: ANY future writer modifying `model_champion_pointers` (e.g.
+//   `worker/src/lib/expectedReturnServingRegistry.ts:512`) MUST acquire this exact same
+//   `learning:model_champion_pointer:<model_name>` lock (preceded by `SET LOCAL lock_timeout = '5s'`)
+//   as the first statement of its transaction.
 // - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
 //   `.includes('<reason>')`.
-export const OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL = OPB_NAV_OWNER_LOCK_PG_SQL
+export const OPB_NAV_RETIREMENT_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
+export const OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))
+`
 
 // F4: Real Cloudflare D1 / Miniflare emits nested JSON arrays `[[[...]],[[...]]]` for
 // `SELECT json_array((SELECT json_group_array(json_array(...))), ...)` (no double-encoded string).

@@ -14,8 +14,8 @@
 | `session.continuous_open`／`continuous_close` | `HH:MM`，含兩端，須在安全防呆範圍 `09:00`–`13:30` 之內（非預設值，超出或缺失一律拒絕）。假日另由 packet 的 `trading_day_confirmed`（holiday KV）判斷 | contract、shadow |
 | `session.deferred_sell_release` | `HH:MM`，必須在 `[open, close)` 之間。DEFERRED 賣單最早的重驗時間（3c） | R21 |
 | `freshness.max_packet_age_seconds`／`max_broker_truth_age_seconds` | 正整數，安全防呆範圍皆為 `1`–`10` 秒（非預設值，超出或缺失一律拒絕）。實際使用值 ＝ min(KV, env)。env `LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS`／`LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS` 只是絕對上限：沒設就用 KV；有設但不是正整數，一律擋下。報價時效不放這裡，單一 owner 為 `trading:config.position.executionQuoteMaxAgeMs`（Wei 12/22 決議，卡 #236） | contract、shadow |
-| `pause.enabled` | 布林，目前僅接受 `false`；設 `true` 一律拒絕（`live_config_pause_not_implemented`），待卡 #963 實作盤中停買檢查後才開放 | R21 |
-| `pause.daily_loss_pct`／`cumulative_drawdown_pct` | `null`，或 −1 到 0 之間（不含兩端） | R21 |
+| `pause.enabled` | 布林（種子值 `false`）。卡 #963 已實作實盤買單送出前停買檢查（與卡 #926 試單授權同位置），設 `true` 時須至少填寫 `daily_loss_pct` 或 `cumulative_drawdown_pct` 之一（皆為 `null` 一律拒絕 `live_config_pause_thresholds_missing`）；到線或前一個交易日快照缺失／過期／SHA 驗證失敗／讀不到時只擋買單，賣單與停損照常，並於首頁與 `/bot` 顯示原因碼 | R21、gateway、intake |
+| `pause.daily_loss_pct`／`cumulative_drawdown_pct` | `null`，或 −1 到 0 之間（不含兩端）；不設程式預設門檻，正式數值待 Wei 檢視紙上淨值重播後決定 | R21、gateway、intake |
 
 - 不接受未知欄位，也不補預設值。KV 缺值或格式錯時，loader 回 `None`，validator 回 `live_config_unavailable`，買賣一律停止並發告警（同原因每天一次，下一輪讀到即恢復，Wei 12/25 AQ）。
 - 報價時效單一 owner：`trading:config.position.executionQuoteMaxAgeMs`（`book`、`l5Board`、`l5OddLot`、`signal`）。Live intake 與 Worker 皆由此讀取四個上限並簽進封包 `execution_quote_max_age_ms`，讀不到就不送單；gateway 環境變數 `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` 不得壓過封包簽入的上限。

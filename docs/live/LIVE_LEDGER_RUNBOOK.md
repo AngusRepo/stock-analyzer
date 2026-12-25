@@ -36,6 +36,24 @@ snapshot 寫入時會檢查下面幾件事，任何一件不成立就不寫入�
 
 出現上面任何一個錯誤時，不要重送，也不要手動改 D1。請回報 parent。
 
-## 5. 目前狀態
-- migration 0005–0008 還**沒有**套用到任何 execution D1。
-- 記錄出入金的操作入口和每日 snapshot 的排程，隨 Live-2 交付。上線之前，本規定只是預先登記。
+## 5. 每日排程、對帳告警、出入金 CLI 與 PG 並發鎖（Card #963 W1–W5）
+- **每日淨值排程（W1）**：GCP Scheduler `live-daily-snapshot`（`infra/gcp-scheduler-jobs.json`，交易日 TW `14:00–21:00` 每 30 分鐘觸發，預設 **PAUSED**，待 M1-c 上線並獲 Wei go 後開啟）。
+  - 觸發入口：`POST /api/admin/trigger/live-daily-snapshot` → controller `POST /finlab/execution/live-daily-snapshot`（`ml-controller/services/live_ledger_runner.py`）。
+  - 時間由 `trading:live_config.session.continuous_close` 推算，不寫死；`now` 或 `observed_at` 早於收盤一律拒絕（`live_ledger_observation_before_session_close`）。
+  - 實盤尚未啟用（`mode='paper'` 且未開試單，或尚無任何實盤委託與歷史 snapshot）時回 `not_started`，不寫、不告警。試單期間自第一筆試單委託日起即開始記錄。
+  - 同日重跑：既有紀錄驗證通過且內容相同則冪等不重寫；內容不同回報 `live_snapshot_conflict`，絕不覆蓋。
+  - 失敗重試至 TW `21:00`：仍失敗時發送 Discord 告警，列明缺報價標的代號或失敗檢查碼（不含帳號或餘額）。
+- **出入金 CLI（W2）**：`tools/live/live_cash_flow.py`（預設 dry-run 只印檢查結果，加 `--apply` 才寫入；執行者 M1-c，每筆須 Wei go）。
+  ```sh
+  # Dry-run 檢查（不寫入）
+  python3 tools/live/live_cash_flow.py \
+    --flow-id dep-20270115-01 --account-scope live:sinopac:<64-hex> \
+    --flow-date 2027-01-15 --kind deposit --amount 100000 \
+    --source wei_manual --evidence-sha256 <64-hex>
+  # 確認無誤並獲 Wei go 後加 --apply 寫入（已關帳日期一律拒絕 live_cash_flow_date_already_closed）
+  ```
+- **現金對帳告警（W3）**：每次關帳前比對今日券商現金與 `昨日現金 + 今日成交淨額 + (昨日未交割 - 今日未交割) + 已記錄出入金`。
+  - 容許差額僅涵蓋台股整數手續費與交易稅捨入（公式來源：`worker/src/lib/paperTradeMath.ts` `tw-equity-per-leg-floor-v1` 與證交稅無條件捨去；0 筆成交日容許差額嚴格為 `0` 元）。超過即**不關帳**並發 Discord 告警（`live_ledger_cash_reconciliation_mismatch`）。
+  - 股利入帳、除權息日分開列原因（`live_ledger_cash_reconciliation_dividend_event`／`live_ledger_cash_reconciliation_ex_rights_event`／`live_ledger_corporate_action_*`），不併入出入金，也不靜默放過。
+- **PG 同時寫入鎖（W5）**：PG 路徑（`PgLiveLedger`）在 `READ COMMITTED` transaction 第一步即設定 `SET LOCAL lock_timeout = '5s'` 並呼叫 `SELECT pg_advisory_xact_lock(key(account_scope))`，確保寫淨值與記出入金完全序列化（清冊見 `scripts/cloudsql/execution_live_ledger_sql_inventory.json`）。
+- migration 0005–0009 尚未套用到 prod execution D1；上線後由 M1-c 依序套用並驗證首日讀回。

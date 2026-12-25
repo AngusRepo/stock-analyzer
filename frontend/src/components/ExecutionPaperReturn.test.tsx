@@ -106,6 +106,32 @@ test('F1: stop button is disabled ONLY while submitting', () => {
   assert.ok(html.includes('正在停止…'), 'must show submitting text while pending')
 })
 
+test('Card #963 W4: surfaces drawdown buy-pause reason code inline when buy_paused is true', () => {
+  const html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_open',
+        durable_pause: false,
+        drawdown_pause: {
+          enabled: true,
+          buy_paused: true,
+          reason: 'live_pause_daily_loss_breached',
+          latest_business_date: '2026-12-15',
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(html.includes('data-testid="execution-drawdown-pause-status"'), 'must show drawdown buy-pause line')
+  assert.ok(html.includes('live_pause_daily_loss_breached'), 'must show exact reason code')
+  assert.ok(html.includes('賣單與停損照常'), 'must clarify sells and stop-losses remain active')
+})
+
 test('F1: read failure NEVER displays 已停止 even when cache still holds stale paused data', () => {
   const htmlWithStaleCache = renderToStaticMarkup(
     <ExecutionPaperReturnBody

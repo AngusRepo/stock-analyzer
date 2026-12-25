@@ -40,6 +40,16 @@ export type TrialConfirmationSnapshot = {
   summary: TrialAuthorizationSummary
 }
 
+export type ExecutionDrawdownPauseState = {
+  enabled?: boolean
+  buy_paused?: boolean
+  reason?: string | null
+  latest_business_date?: string | null
+  expected_previous_trading_date?: string | null
+  daily_return?: number | null
+  drawdown?: number | null
+}
+
 export type ExecutionSubmissionState = {
   status: string
   reason?: string | null
@@ -49,6 +59,7 @@ export type ExecutionSubmissionState = {
   receipt?: { sha256?: string; action?: string } | null
   resume_receipt?: { sha256?: string; action?: string } | null
   trial_authorization?: TrialAuthorizationUiState | null
+  drawdown_pause?: ExecutionDrawdownPauseState | null
 }
 
 export const EXECUTION_SUBMISSION_STATE_QUERY_KEY = ['execution', 'submission-state'] as const
@@ -241,6 +252,11 @@ export function ExecutionPaperReturnBody({
   return (
     <div className="mt-3 rounded-lg border border-amber-400/30 p-3 text-sm">
       <p data-testid="execution-submission-status">Live 委託控制：{statusLabel}</p>
+      {!isError && data?.drawdown_pause?.buy_paused === true && (
+        <p data-testid="execution-drawdown-pause-status" className="mt-1 text-xs font-medium text-rose-300">
+          實盤回撤停買：已暫停新買單（原因碼：{data.drawdown_pause.reason ?? 'live_pause_buy_blocked'}；賣單與停損照常）
+        </p>
+      )}
       <p data-testid="execution-last-fetched" className="mt-1 text-xs text-muted-foreground">
         最後讀取：{formatLastFetchedTw(dataUpdatedAt)}
       </p>

@@ -106,6 +106,12 @@ adminWriteRoutes.get('/api/admin/execution/trial-broker-check', async (c) => {
   return c.json(await executionSubmissionControl(c.env, { kind: 'trial-broker-check' }))
 })
 
+adminWriteRoutes.get('/api/admin/execution/live-ledger-status', async (c) => {
+  const authError = await requireAdminJWT(c)
+  if (authError) return authError
+  return c.json(await executionSubmissionControl(c.env, { kind: 'ledger_status' }))
+})
+
 adminWriteRoutes.post('/api/admin/pit-residual/funnel-enrichment/recover', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError

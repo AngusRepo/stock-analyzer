@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Card #963 W5: Live PostgreSQL 16 2-connection concurrency test for Live NAV snapshot vs Cash Flow.
+
+Per output/cloudsql-pg-native-cutover-20261225/SPEC.md & output/live-ledger-pause-133-20261225/SPEC.md:
+- Reads `CLOUDSQL_TEST_PG_DSN` from environment; FAILS CLOSED (never skips) if unset!
+- Uses PG default READ COMMITTED isolation.
+- Proves BOTH orderings with two real concurrent PostgreSQL connections:
+  1. Order A (snapshot acquires lock first, cashflow waits): snapshot commits -> cashflow sees
+     closed day and FAILS with `live_cash_flow_date_already_closed`.
+  2. Order B (cashflow acquires lock first, snapshot waits): cashflow commits -> snapshot built
+     with stale net_external_flow=0 sees new cashflow and FAILS with `live_snapshot_flow_changed`.
+  3. Lock timeout: when Conn 1 holds the advisory lock past `lock_timeout`, Conn 2 fails closed
+     with `TimeoutError("live_ledger_lock_timeout")`.
+  4. Different `account_scope`s do not block each other.
+  5. Mutation kill: removing `pg_advisory_xact_lock` lets BOTH Conn 1 and Conn 2 succeed in
+     READ COMMITTED while mutually missing each other's row (proving the lock is load-bearing).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+import threading
+import unittest
+from pathlib import Path
+from typing import Any
+
+import psycopg
+
+try:
+    import pytest  # type: ignore
+
+    _live_pg = pytest.mark.live_pg
+except ImportError:  # pragma: no cover
+    def _live_pg(obj):  # type: ignore
+        return obj
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
+if str(ML_CONTROLLER_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_CONTROLLER_DIR))
+
+from services.live_ledger import (  # noqa: E402
+    PgLiveLedger,
+    build_daily_snapshot,
+    live_ledger_advisory_lock_key,
+)
+
+SCOPE_A = "live:sinopac:" + "1" * 64
+SCOPE_B = "live:sinopac:" + "2" * 64
+EVIDENCE = "e" * 64
+SESSION = {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30", "deferred_sell_release": "09:05"}
+TEST_SCHEMA = "test_card963_live_ledger_w5"
+
+
+def _require_dsn() -> str:
+    dsn = os.environ.get("CLOUDSQL_TEST_PG_DSN", "").strip()
+    if not dsn:
+        raise AssertionError("CLOUDSQL_TEST_PG_DSN must be set for live PG16 W5 concurrency tests (fail-closed, never skip)")
+    return dsn
+
+
+def _seal(payload: dict[str, Any]) -> dict[str, Any]:
+    body = {k: v for k, v in payload.items() if k != "sha256"}
+    digest = hashlib.sha256(
+        json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    return {**body, "sha256": digest}
+
+
+def _snapshot(scope: str, day: str, cash: float, net_flow: float = 0.0, previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    obs = _seal({
+        "schema_version": "live-account-observation-v1",
+        "account_scope": scope,
+        "request_id": f"req-{day}",
+        "observed_at": f"{day}T14:00:00+08:00",
+        "bank_balance": cash,
+        "positions": [],
+        "settlements": [],
+    })
+    return build_daily_snapshot(
+        observation=obs,
+        business_date=day,
+        marks={},
+        net_external_flow=net_flow,
+        previous=previous,
+        session_close=SESSION,
+    )
+
+
+@_live_pg
+class TestLiveLedgerPgConcurrencyLive(unittest.TestCase):
+    dsn: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dsn = _require_dsn()
+        with psycopg.connect(cls.dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'DROP SCHEMA IF EXISTS "{TEST_SCHEMA}" CASCADE')
+                cur.execute(f'CREATE SCHEMA "{TEST_SCHEMA}"')
+                cur.execute(
+                    f"""
+                    CREATE TABLE "{TEST_SCHEMA}".live_cash_flows_v1 (
+                      flow_id TEXT PRIMARY KEY,
+                      account_scope TEXT NOT NULL,
+                      flow_date TEXT NOT NULL,
+                      kind TEXT NOT NULL,
+                      amount DOUBLE PRECISION NOT NULL,
+                      source TEXT NOT NULL,
+                      evidence_sha256 TEXT NOT NULL,
+                      recorded_at TEXT NOT NULL
+                    );
+                    CREATE TABLE "{TEST_SCHEMA}".live_daily_snapshots_v1 (
+                      account_scope TEXT NOT NULL,
+                      business_date TEXT NOT NULL,
+                      observation_sha256 TEXT NOT NULL,
+                      cash DOUBLE PRECISION NOT NULL,
+                      unsettled_net DOUBLE PRECISION NOT NULL,
+                      positions_value DOUBLE PRECISION NOT NULL,
+                      nav DOUBLE PRECISION NOT NULL,
+                      net_external_flow DOUBLE PRECISION NOT NULL,
+                      return_index DOUBLE PRECISION NOT NULL,
+                      peak_return_index DOUBLE PRECISION NOT NULL,
+                      drawdown DOUBLE PRECISION NOT NULL,
+                      marks_json TEXT NOT NULL,
+                      payload_sha256 TEXT NOT NULL,
+                      created_at TEXT NOT NULL,
+                      PRIMARY KEY (account_scope, business_date)
+                    );
+                    """
+                )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if getattr(cls, "dsn", ""):
+            with psycopg.connect(cls.dsn, autocommit=True) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(f'DROP SCHEMA IF EXISTS "{TEST_SCHEMA}" CASCADE')
+
+    def setUp(self) -> None:
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            with conn.cursor() as cur:
+                cur.execute(f'TRUNCATE "{TEST_SCHEMA}".live_cash_flows_v1, "{TEST_SCHEMA}".live_daily_snapshots_v1')
+
+    def _connect(self):
+        return psycopg.connect(self.dsn)
+
+    def test_order_a_snapshot_first_blocks_concurrent_cashflow(self) -> None:
+        snap_locked = threading.Event()
+        release_snap = threading.Event()
+        flow_outcome: dict[str, Any] = {}
+
+        def hook_snap(_op: str) -> None:
+            snap_locked.set()
+            release_snap.wait(timeout=4.0)
+
+        ledger_snap = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, after_lock_hook=hook_snap)
+        ledger_flow = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        snap = _snapshot(SCOPE_A, "2026-12-14", 100_000.0, net_flow=0.0)
+
+        def run_snap() -> None:
+            ledger_snap.append_snapshot(snap)
+
+        def run_flow() -> None:
+            try:
+                ledger_flow.record_cash_flow(
+                    flow_id="cf-order-a",
+                    account_scope=SCOPE_A,
+                    flow_date="2026-12-14",
+                    kind="deposit",
+                    amount=50_000.0,
+                    source="wei_manual",
+                    evidence_sha256=EVIDENCE,
+                )
+                flow_outcome["ok"] = True
+            except Exception as exc:
+                flow_outcome["error"] = exc
+
+        t1 = threading.Thread(target=run_snap)
+        t2 = threading.Thread(target=run_flow)
+        t1.start()
+        self.assertTrue(snap_locked.wait(timeout=3.0), "snapshot tx must acquire advisory lock")
+        t2.start()
+        # Give t2 a brief moment to block on pg_advisory_xact_lock, then commit t1.
+        threading.Event().wait(0.15)
+        self.assertNotIn("ok", flow_outcome)
+        self.assertNotIn("error", flow_outcome)
+        release_snap.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertIn("error", flow_outcome)
+        self.assertEqual(str(flow_outcome["error"]), "live_cash_flow_date_already_closed")
+        self.assertIsNotNone(ledger_flow.snapshot_for_date(SCOPE_A, "2026-12-14"))
+        self.assertEqual(ledger_flow.net_flow(SCOPE_A, "2026-12-14", after=None), 0.0)
+
+    def test_order_b_cashflow_first_blocks_concurrent_stale_snapshot(self) -> None:
+        flow_locked = threading.Event()
+        release_flow = threading.Event()
+        snap_outcome: dict[str, Any] = {}
+
+        def hook_flow(_op: str) -> None:
+            flow_locked.set()
+            release_flow.wait(timeout=4.0)
+
+        ledger_flow = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, after_lock_hook=hook_flow)
+        ledger_snap = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        # Snapshot was computed BEFORE cashflow landed (net_external_flow=0.0).
+        snap = _snapshot(SCOPE_A, "2026-12-14", 100_000.0, net_flow=0.0)
+
+        def run_flow() -> None:
+            ledger_flow.record_cash_flow(
+                flow_id="cf-order-b",
+                account_scope=SCOPE_A,
+                flow_date="2026-12-14",
+                kind="deposit",
+                amount=50_000.0,
+                source="wei_manual",
+                evidence_sha256=EVIDENCE,
+            )
+
+        def run_snap() -> None:
+            try:
+                ledger_snap.append_snapshot(snap)
+                snap_outcome["ok"] = True
+            except Exception as exc:
+                snap_outcome["error"] = exc
+
+        t1 = threading.Thread(target=run_flow)
+        t2 = threading.Thread(target=run_snap)
+        t1.start()
+        self.assertTrue(flow_locked.wait(timeout=3.0), "cashflow tx must acquire advisory lock")
+        t2.start()
+        threading.Event().wait(0.15)
+        self.assertNotIn("ok", snap_outcome)
+        self.assertNotIn("error", snap_outcome)
+        release_flow.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+        self.assertIn("error", snap_outcome)
+        self.assertEqual(str(snap_outcome["error"]), "live_snapshot_flow_changed")
+        self.assertIsNone(ledger_snap.snapshot_for_date(SCOPE_A, "2026-12-14"))
+        self.assertEqual(ledger_flow.net_flow(SCOPE_A, "2026-12-14", after=None), 50_000.0)
+
+    def test_lock_timeout_fails_closed_and_distinct_scopes_do_not_block(self) -> None:
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock() -> None:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT pg_advisory_xact_lock(%s)", (live_ledger_advisory_lock_key(SCOPE_A),))
+                    held.set()
+                    release.wait(timeout=5.0)
+                    conn.rollback()
+
+        holder = threading.Thread(target=hold_lock)
+        holder.start()
+        self.assertTrue(held.wait(timeout=3.0))
+        try:
+            # Same scope times out cleanly within 200ms.
+            fast_timeout = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, lock_timeout="200ms")
+            with self.assertRaisesRegex(TimeoutError, "live_ledger_lock_timeout"):
+                fast_timeout.record_cash_flow(
+                    flow_id="cf-timeout",
+                    account_scope=SCOPE_A,
+                    flow_date="2026-12-14",
+                    kind="deposit",
+                    amount=10_000.0,
+                    source="wei_manual",
+                    evidence_sha256=EVIDENCE,
+                )
+            # Different scope (SCOPE_B) proceeds immediately without blocking!
+            other = PgLiveLedger(connect=self._connect, schema=TEST_SCHEMA, lock_timeout="500ms")
+            saved = other.record_cash_flow(
+                flow_id="cf-other-scope",
+                account_scope=SCOPE_B,
+                flow_date="2026-12-14",
+                kind="deposit",
+                amount=10_000.0,
+                source="wei_manual",
+                evidence_sha256=EVIDENCE,
+            )
+            self.assertEqual(saved["account_scope"], SCOPE_B)
+        finally:
+            release.set()
+            holder.join(timeout=5.0)
+
+    def test_mutation_kill_removing_advisory_lock_causes_read_committed_write_skew(self) -> None:
+        """Proves W5 lock is load-bearing: without pg_advisory_xact_lock, both writes succeed and miss each other!"""
+        snap = _snapshot(SCOPE_A, "2026-12-14", 100_000.0, net_flow=0.0)
+        both_inserted = threading.Barrier(2, timeout=5.0)
+        outcomes: list[str] = []
+
+        class UnlockedPgLiveLedger(PgLiveLedger):
+            def _acquire_xact_lock(self, cur: Any, account_scope: str, op: str) -> int:
+                # MUTATION: intentionally skip pg_advisory_xact_lock to reproduce READ COMMITTED write skew!
+                return 0
+
+        # Execute raw unlocked interleaved transactions to show BOTH succeed when the lock is removed.
+        def tx_flow() -> None:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f'INSERT INTO "{TEST_SCHEMA}".live_cash_flows_v1 '
+                        f"(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
+                        f"SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
+                        f'SELECT 1 FROM "{TEST_SCHEMA}".live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s)',
+                        ("cf-skew", SCOPE_A, "2026-12-14", "deposit", 50_000.0, "wei_manual", EVIDENCE, "2026-12-14T14:00:00+08:00", SCOPE_A, "2026-12-14"),
+                    )
+                    both_inserted.wait()
+                    conn.commit()
+                    outcomes.append("flow_committed")
+
+        def tx_snap() -> None:
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f'INSERT INTO "{TEST_SCHEMA}".live_daily_snapshots_v1 '
+                        f"(account_scope,business_date,observation_sha256,cash,unsettled_net,positions_value,nav,"
+                        f"net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,created_at) "
+                        f"SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s "
+                        f'WHERE (SELECT COALESCE(SUM(amount),0) FROM "{TEST_SCHEMA}".live_cash_flows_v1 '
+                        f"WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s)=%s",
+                        (
+                            snap["account_scope"], snap["business_date"], snap["observation_sha256"],
+                            snap["cash"], snap["unsettled_net"], snap["positions_value"], snap["nav"],
+                            snap["net_external_flow"], snap["return_index"], snap["peak_return_index"],
+                            snap["drawdown"], "{}", snap["payload_sha256"], "2026-12-14T14:00:01+08:00",
+                            SCOPE_A, "2026-12-14", "", 0.0,
+                        ),
+                    )
+                    both_inserted.wait()
+                    conn.commit()
+                    outcomes.append("snap_committed")
+
+        t1 = threading.Thread(target=tx_flow)
+        t2 = threading.Thread(target=tx_snap)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        # Without the lock, BOTH succeed while snapshot still recorded net_external_flow=0 despite 50,000 flow!
+        self.assertEqual(sorted(outcomes), ["flow_committed", "snap_committed"])
+        ledger_check = UnlockedPgLiveLedger(connect=self._connect, schema=TEST_SCHEMA)
+        saved_snap = ledger_check.snapshot_for_date(SCOPE_A, "2026-12-14")
+        self.assertIsNotNone(saved_snap)
+        self.assertEqual(saved_snap["net_external_flow"], 0.0)
+        self.assertEqual(ledger_check.net_flow(SCOPE_A, "2026-12-14", after=None), 50_000.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,12 +8,11 @@ import { visiblePendingBuys, positionL4View } from '@/lib/paperDecisionUi'
  */
 import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Link, useLocation, useSearch } from 'wouter'
+import { useLocation, useSearch } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
-import { paperApi, marketApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
+import { paperApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
-import { Badge } from '@/components/ui/badge'
-import { Bot, Shield, ShieldCheck, ShieldAlert, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
+import { Bot, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
 import { DeferredRender } from '@/components/DeferredRender'
@@ -30,7 +29,6 @@ import { formatCanonicalTradeLifecycleBadge, formatPositionRiskPlan } from '@/li
 import { formatTwDateTimeShort } from '@/lib/twTime'
 import { positionEhatView } from '@/lib/positionEhatView'
 import { positionHaltedView } from '@/lib/positionHaltedView'
-import { marketRiskShield, tradingMarketRisk } from '@/lib/marketRiskLevel'
 import { activePaperTrajectorySymbols, paperOrdersFromPayload, paperPendingBuysFromPayload, paperPositionsFromPayload } from '@/lib/paperPayload'
 import { benchmarkReturnSince, sortedSnapshots } from '@/lib/paperPerformanceSeries'
 import { formatDrawdownPct, thresholdTone, type ThresholdTone } from '@/lib/backtestCardView'
@@ -42,10 +40,8 @@ import { buildCompletedRow, buildSimRow, defaultView, isClosedDay, marketTrend, 
 import { DataState } from '@/components/ui/data-state'
 import { StatusBadge, StatusIcon, StatusText } from '@/components/ui/status'
 import { priceToneClass, type StatusTone } from '@/lib/colorTokens'
-import { gateCalibrationView } from '@/lib/gateCalibrationView'
-import { GateIntradayChart } from '@/components/charts/GateIntradayChart'
 import { formatDate, formatDateShort, formatNumber, formatPrice, formatSignedPct, formatSignedTwd, formatTime } from '@/lib/format'
-import { humanEntryReason, humanExitReason, humanOrderReason } from '@/lib/orderReason'
+import { humanExitReason, humanOrderReason } from '@/lib/orderReason'
 import { listRefreshState } from '@/lib/listRefreshState'
 import { barHealthBySymbol } from '@/lib/barHealthView'
 
@@ -490,7 +486,16 @@ function SignalTable({ onSelectSymbol, quotesQuery }: { onSelectSymbol?: (s: str
       return buildSimRow(b, selectSimQuote(live, b.market_price, displayNow, dailyReference), displayNow)
     })
     const seen = new Set(live.map((row) => row.symbol))
-    return [...live, ...completed.filter((row: any) => !seen.has(row.symbol)).map(buildCompletedRow)]
+    const previewErr = pbData?.execution_preview_error === true
+    return [
+      ...live,
+      ...completed.filter((row: any) => !seen.has(row.symbol)).map((b: any) => {
+        const dailyReference = b.execution_preview?.daily_assessment ?? b.execution_preview?.last_or15_assessment ?? b.execution_preview?.or15
+        const liveQ = liveQuotes?.prices?.[b.symbol]
+        const item = previewErr ? { ...b, execution_preview_error: true } : b
+        return buildCompletedRow(item, selectSimQuote(liveQ, b.market_price, displayNow, dailyReference), displayNow)
+      }),
+    ]
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pbData, liveQuotes, displayNow])
   const quoteAges = rows.map((row) => row.quoteAgeSec).filter((age): age is number => age != null)
@@ -521,7 +526,7 @@ function SignalTable({ onSelectSymbol, quotesQuery }: { onSelectSymbol?: (s: str
       view={view}
       onViewChange={(next) => setManualView(next === defaultView(sessionPhase(clock.minutes)) ? null : next)}
       quoteAgeSec={view === 'intraday' ? quoteAgeSec : null}
-      trend={marketTrend(allPendingBuys)}
+      trend={marketTrend([...allPendingBuys, ...completed])}
       onOpenChart={onSelectSymbol}
       quoteError={quotesError && view === 'intraday'}
       status={<>
@@ -1248,127 +1253,7 @@ function TradeHistory({ onQuickView }: { onQuickView?: (ctx: StockQuickDrawerCon
   )
 }
 
-// ─── Bot Status（Live Scheduler Runs）────────────────────────────────────────
-
-function BotStatusPanel() {
-  const { data: risk, isError: riskError, refetch: refetchRisk } = useQuery({
-    queryKey: ['market', 'risk', 'runtime'],
-    queryFn: marketApi.riskRuntime,
-    staleTime: 5 * 60_000,
-  })
-
-  // The level Paper buys/halts use (GET /market/risk/runtime runtimeRisk); the UI applies no score cuts.
-  const trading = tradingMarketRisk(risk)
-  const ShieldIcon = { alert: ShieldAlert, check: ShieldCheck, neutral: Shield }[marketRiskShield(trading)]
-
-  return (
-    <div className="divide-y divide-border">
-      {/* 市場風險 */}
-      <div className="flex items-center justify-between px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          <ShieldIcon className={`w-4 h-4 ${trading.style.color}`} />
-          <span className="text-sm text-foreground/80">市場風險</span>
-        </div>
-        {riskError && !risk ? (
-          <span className="inline-flex items-center gap-2 text-xs text-fail">
-            <StatusIcon tone="fail" /> 讀取失敗
-            <button type="button" className="rounded border border-border px-2 py-0.5 text-muted-foreground hover:text-foreground" onClick={() => { void refetchRisk() }}>重試</button>
-          </span>
-        ) : <div className="text-right">
-          {trading.score == null
-            ? <span className="text-muted-foreground text-xs">—</span>
-            : <><span className={`sv-num font-semibold ${trading.style.color}`}>{Math.round(trading.score)}</span>
-              <span className="text-muted-foreground text-xs ml-1">/ 100</span></>}
-          <Badge className={`ml-2 text-xs ${trading.style.bg} ${trading.style.color} ${trading.style.border}`}>{trading.label}</Badge>
-        </div>}
-      </div>
-
-      <GateCalibrationPanel />
-      {/* 排程執行細節集中在排程節奏頁。 */}
-      <p className="px-4 py-1.5 text-xs text-muted-foreground">排程紀錄在 <Link href="/scheduler" className="text-primary hover:underline">排程節奏</Link></p>
-    </div>
-  )
-}
-
 // ─── Performance Chart（Benchmark overlay + Period selector）────────────────
-
-// 成交＝ok、等待＝warn（與模擬交易室「等待中」同色）、擋單＝fail、略過＝中性灰（已結束、非錯誤）。
-const GATE_BUCKET_COLOR: Record<string, string> = { filled: 'var(--ok)', deferred: 'var(--warn)', blocked: 'var(--fail)', skipped: 'var(--muted-foreground)' }
-
-function GateCalibrationPanel() {
-  const { data, isLoading, isError, refetch } = useQuery({
-    queryKey: ['paper', 'gate-calibration', 7],
-    queryFn: () => paperApi.gateCalibration(7),
-    staleTime: 60_000,
-    refetchInterval: () => (isTWMarketOpen() ? 60_000 : false),
-    refetchIntervalInBackground: false,
-  })
-
-  const view = gateCalibrationView(data, 7)
-  const rows: any[] = Array.isArray(data?.rows) ? data.rows : []
-  const topRows = rows.slice(0, 5)
-  const maxCount = Math.max(1, ...topRows.map((row) => Number(row.count ?? 0)))
-
-  const GATE_STATUS_PREFIX: Record<string, string> = { deferred: '等待：', blocked: '擋單：', skipped: '略過：', cancelled: '取消：' }
-  function describeGate(row: any): string {
-    if ((row.outcome ?? row.status) === 'filled') return '已成交'
-    return `${GATE_STATUS_PREFIX[row.outcome ?? row.status] ?? ''}${humanEntryReason(row.reason, '其他原因')}`
-  }
-
-  return (
-    <div className="px-4 py-2.5">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-        <div className="text-[13px] font-medium text-foreground">進場卡控</div>
-        {!isLoading && !isError && <div className="sv-num text-xs text-muted-foreground" title="分母＝統計窗內每檔每次進場檢查一筆＋模擬買進成交；成交＋等待＋擋單＋略過＝分母">
-          {view.windowLabel ?? `近 ${view.days} 天`} · 分母 {formatNumber(view.total)} 次
-        </div>}
-      </div>
-
-      {isLoading ? (
-        <DataState kind="loading" className="px-0" />
-      ) : isError ? (
-        <DataState kind="error" title="進場卡控讀取失敗" onRetry={() => { void refetch() }} className="px-0" />
-      ) : view.total === 0 ? (
-        <DataState kind="empty" title={`近 ${view.days} 天沒有進場檢查紀錄`} className="px-0" />
-      ) : (
-        <>
-          {view.consistent ? (
-            <>
-              <div className="mt-2 flex h-2.5 overflow-hidden rounded-sm bg-muted" role="img" aria-label={view.buckets.map((b) => `${b.label} ${b.value}`).join('、')}>
-                {view.buckets.map((bucket) => (
-                  <div key={bucket.key} style={{ width: `${(bucket.value ?? 0) / view.total * 100}%`, background: GATE_BUCKET_COLOR[bucket.key] }} title={`${bucket.label} ${bucket.value}`} />
-                ))}
-              </div>
-                <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 sv-num text-xs">
-                  {view.buckets.map((bucket) => (
-                    <span key={bucket.key} className="inline-flex items-center gap-1 text-muted-foreground">
-                      <i className="inline-block h-2 w-2 rounded-sm" style={{ background: GATE_BUCKET_COLOR[bucket.key] }} />
-                      {bucket.label} <b className="text-foreground">{formatNumber(bucket.value)}</b>
-                      <span>{formatNumber((bucket.value ?? 0) / view.total * 100, 0)}%</span>
-                    </span>
-                  ))}
-                </div>
-            </>
-          ) : (
-            <div className="mt-2 flex items-center gap-1.5 text-xs text-warn" title="Worker 回傳的成交／等待／略過加總不等於總數（舊版統計字彙對不上），不顯示誤導的 0">
-              <StatusIcon tone="warn" /> 口徑不一致：分項加總 ≠ {formatNumber(view.total)}，分項暫不顯示
-            </div>
-          )}
-          <GateIntradayChart data={data} />
-          <div className="mt-2 space-y-1">
-            {topRows.map((row, idx) => (
-              <div key={`${row.status}-${row.reason}-${idx}`} className="grid grid-cols-[minmax(0,1fr)_64px_40px] items-center gap-2 text-xs">
-                <span className="break-words text-muted-foreground">{describeGate(row)}</span>
-                <span className="h-1.5 overflow-hidden rounded-full bg-muted"><span className="block h-full bg-slate-400/70" style={{ width: `${Number(row.count ?? 0) / maxCount * 100}%` }} /></span>
-                <span className="text-right sv-num text-foreground">{formatNumber(Number(row.count ?? 0))}</span>
-              </div>
-            ))}
-          </div>
-        </>
-      )}
-    </div>
-  )
-}
 
 function PerformanceChart() {
   const { data, isLoading, error, refetch } = useQuery({
@@ -1689,7 +1574,7 @@ export default function BotDashboard() {
                   : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
             >
-              今日交易與持倉<span className="hidden sm:inline text-muted-foreground">（SimRoom・帳戶・持倉・成交・卡控）</span>
+              今日交易與持倉<span className="hidden sm:inline text-muted-foreground">（SimRoom・帳戶・持倉・成交・風險）</span>
             </button>
             <button
               type="button"
@@ -1702,7 +1587,7 @@ export default function BotDashboard() {
                   : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
             >
-              績效與覆盤<span className="hidden sm:inline text-muted-foreground">（績效・回撤・風險・分佈・換倉・回測）</span>
+              績效與覆盤<span className="hidden sm:inline text-muted-foreground">（績效・回撤・分佈・換倉・回測）</span>
             </button>
           </div>
         </div>
@@ -1725,7 +1610,7 @@ export default function BotDashboard() {
             {/* Row 2.5：全寬帳戶風控防線（Card #812 方案 A：P1 / P5 / P8 / P9 / 出場冷卻 / 停損當日凍結）。 */}
             <AccountRiskPanel />
 
-            {/* Row 3：均衡雙欄：左欄 持倉 → 成交明細；右欄 市場風險與進場卡控 → 強弱軌跡。 */}
+            {/* Row 3：均衡雙欄：左欄 持倉 → 成交明細；右欄 組合風險 → 強弱軌跡。 */}
             <div className="grid grid-cols-1 items-start gap-3 xl:grid-cols-12 xl:items-stretch">
               <div className="flex min-w-0 flex-col gap-3 xl:col-span-8">
                 <BotSection title="持倉" kicker={holdingCount > 0 ? `${holdingCount} 檔 · 市值、價格尺與 L4 判斷` : '0 檔'}>
@@ -1740,8 +1625,8 @@ export default function BotDashboard() {
               </div>
 
               <div className="min-w-0 space-y-3 xl:col-span-4">
-                <BotSection title="市場風險與進場卡控" kicker="今日市場風險 · 近 7 天進場檢查">
-                  <BotStatusPanel />
+                <BotSection title="組合風險" kicker="上限來自風控設定">
+                  <PortfolioRiskPanel />
                 </BotSection>
                 <TrajectorySection />
               </div>
@@ -1767,19 +1652,12 @@ export default function BotDashboard() {
               </DeferredRender>
             </div>
 
-            {/* Tab 2 Row 2：組合風險＋已實現損益分佈直方圖 */}
-            <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-              <DeferredRender minHeight={300}>
-                <BotSection title="組合風險" kicker="上限來自風控設定">
-                  <PortfolioRiskPanel />
-                </BotSection>
-              </DeferredRender>
-              <DeferredRender minHeight={260}>
-                <BotSection title="已實現損益分佈" kicker="已平倉賣單報酬分佈直方圖">
-                  <RealizedPnlHistogramCard />
-                </BotSection>
-              </DeferredRender>
-            </div>
+            {/* Tab 2 Row 2：已實現損益分佈直方圖（組合風險移至首頁右欄後撐滿整列） */}
+            <DeferredRender minHeight={260}>
+              <BotSection title="已實現損益分佈" kicker="已平倉賣單報酬分佈直方圖">
+                <RealizedPnlHistogramCard />
+              </BotSection>
+            </DeferredRender>
 
             {/* Tab 2 Row 3：L4 換倉追蹤（左）＋回測與調整參數（右）；無換倉追蹤時右側自動撐滿 */}
             <div className="flex flex-col gap-3 xl:flex-row xl:items-start">

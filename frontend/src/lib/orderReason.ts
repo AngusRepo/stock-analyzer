@@ -1,7 +1,7 @@
 import { knownOr15Reason } from './pendingBuyTradePreview'
 
 /**
- * 交易紀錄的備註（paper_orders.note）與進場卡控原因 → 一句中文；原始字串只放 title，不上畫面。
+ * 交易紀錄的備註（paper_orders.note）與待買／盤後未買原因 → 一句中文；原始字串只放 title，不上畫面。
  * 出場與進場分兩張表：同一個字（例如 target）在兩邊意思不同，混用會把 L4 目標鎖定翻成「停利出場」。
  */
 export type OrderReasonView = { text: string; raw: string }
@@ -60,7 +60,7 @@ export function humanExitReason(code: unknown, fallback: string): string {
   return fallback
 }
 
-// 進場卡控（gate calibration）／待買列的原因：先用盤中進場說明（knownOr15Reason），再用這張表。
+// 待買列／盤後未買原因：先用盤中進場說明（knownOr15Reason），再用這張表。
 const ENTRY_REASON_LABEL: Record<string, string> = {
   l4_target_locked: 'L4 目標鎖定，不再加碼',
   l4_target_met_or_cash_reserved: '已達 L4 目標或保留現金',
@@ -136,6 +136,45 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   normalize_failed: '五檔報價格式異常',
   // 自動換股：替代標的沒有券商報價或掛價不可成交。
   auto_swap_replacement_not_executable: '換股標的目前無法成交',
+  // 盤後未買與進場檢查補充原因碼（不露出英文代碼）。
+  swing_beta_unavailable: '缺個股 β 值，無法計算相對強度',
+  swing_entry_config_invalid: '進場設定值異常，暫停檢查',
+  swing_invalid_time: '交易時間異常，無法檢查',
+  swing_saved_signal: '已保存突破訊號，等待送單檢查',
+  rod_cancelled: '收盤前取消未成交委託',
+  cash_limit: '可用現金不足',
+  allocator_no_plan: '資金配置沒有可用方案',
+  allocator_full_requires_replacement: '持倉已滿，需要先替換',
+  allocator_replace_requires_sell_first: '替換買入需要先賣出',
+  allocator_budget_below_min: '配置金額低於最低交易金額',
+  missing_executable_l1: '缺少可成交一檔報價',
+  market_risk_halt: '市場風險停新買',
+  account_risk_halt: '帳戶風控停新買',
+  p1_mdd_halt: '回撤達上限，帳戶風控停新買',
+  p5_stop_cooldown: '停損冷卻中，暫停新買',
+  stop_day_freeze: '當日停損凍結，暫停新買',
+  cooldown_active: '出場冷卻中，暫停新買',
+  deadline_not_second_waiting: '未進入二次突破等待狀態',
+  deadline_window_not_open: '截止補進時窗尚未開始',
+  deadline_window_closed: '截止補進時窗已結束',
+  deadline_ineligible_status: '不符合截止補進條件',
+  risk_kill_switch_active: '系統總開關已啟動，暫停新倉',
+  l4_original_entry_price_or_deadline: '超出 L4 原授權價格或進場期限',
+  paper_order_risk_adjustment_below_lot: '風控調降後股數低於最低交易單位',
+  or15_limit_above_structure_max_buy: '委託價超過結構追價上限',
+  or15_depth_fill_above_structure_max_buy: '委託簿可成交價超過結構追價上限',
+  or15_depth_fill_below_structural_stop: '委託簿可成交價低於結構停損',
+  or15_fill_below_structural_stop: '可成交價低於結構停損',
+  or15_insufficient_net_reward_risk: '淨風報比不足，不進場',
+  or15_fill_below_breakout_or_vwap: '可成交價低於突破價或均價',
+  authoritative_lot_book_mismatch: '整股／零股委託簿與報價不一致',
+  execution_shadow_guard_blocked: '執行保護閘門擋下，不進場',
+  limit_up_chase: '已達漲停，不追價',
+  risk_requote_exhausted: '市場風險重報價次數已用盡，今日不買',
+  l4_in_plan_backfilled: '盤中逾時未觸發，額度改配給備援標的',
+  duplicate: '重複買單意圖，略過',
+  paper_order_intents_missing: '缺少委託意圖紀錄，無法送單',
+  daily_plan_no_original_remainder: '原計畫無剩餘可買股數',
 }
 
 export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LABEL)
@@ -143,9 +182,10 @@ export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LA
 export function humanEntryReason(code: unknown, fallback: string): string {
   if (typeof code !== 'string' || !code.trim()) return fallback
   const core = stripReasonDecoration(code.trim())
-  // `stale_quote:95s`、`broker_quote_required:finlab` 這類「代碼:細節」只用冒號前的代碼對照。
-  const head = core.split(':')[0]
-  return knownOr15Reason(core) ?? ENTRY_REASON_LABEL[core] ?? ENTRY_REASON_LABEL[head] ?? fallback
+  // `stale_quote:95s`、`limit_up_chase-10.0%;limit=110`、`risk_requote_exhausted-red` 這類
+  // 「代碼:細節」或經 formatExecutionStatusEvent 轉成 `-`／`;` 的字串，切出主代碼再對照。
+  const head = core.split(/[:;-]/)[0]
+  return knownOr15Reason(core) ?? knownOr15Reason(head) ?? ENTRY_REASON_LABEL[core] ?? ENTRY_REASON_LABEL[head] ?? fallback
 }
 
 /** 將當日覆核原因碼（含對象與相關性等細節，如 `position_correlation_cap:2412:0.7033`）轉為中文句；舊紀錄照舊可讀。 */

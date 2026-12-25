@@ -49,13 +49,15 @@ test('every level including black has a style; stored legacy vocabulary maps lik
 
 test('pages show the API level without frontend score cuts or fabricated fallbacks', () => {
   const bot = read('../pages/BotDashboard.tsx')
+  const portfolioRisk = read('../components/PortfolioRiskPanel.tsx')
   const home = read('../pages/MarketHomePage.tsx')
   const trades = read('../components/TradePerformancePanel.tsx')
-  assert.ok(bot.includes('tradingMarketRisk(risk)'))
+  assert.ok(portfolioRisk.includes('tradingMarketRisk(risk)'))
   assert.ok(!/riskScore\s*>\s*(70|40)/.test(bot), 'BotDashboard must not cut scores into levels')
+  assert.ok(!/riskScore\s*>\s*(70|40)/.test(portfolioRisk), 'PortfolioRiskPanel must not cut scores into levels')
   assert.ok(!bot.includes("?? 'medium'") && !bot.includes('riskScore ?? 50') && !bot.includes('market_risk_score ?? 50'))
   assert.ok(!home.includes("raw.includes('red')"), 'MarketHomePage must not map market risk levels itself')
-  assert.ok(bot.includes('marketApi.riskRuntime'), 'the trading level comes from the admin-only runtime route')
+  assert.ok(portfolioRisk.includes('marketApi.riskRuntime'), 'the trading level comes from the admin-only runtime route')
   assert.ok(trades.includes('marketRiskLevelStyle(h.market_risk_level)'))
 })
 
@@ -66,8 +68,8 @@ test('shield icon: unknown or awaiting is neutral, never the safe check', () => 
   assert.equal(marketRiskShield(tradingMarketRisk({ runtimeRisk: { status: 'blocked', level: 'black', haltNewBuys: true } })), 'alert')
   assert.equal(marketRiskShield(tradingMarketRisk({ runtimeRisk: { status: 'ready', level: 'red', haltNewBuys: false } })), 'alert')
   assert.equal(marketRiskShield(tradingMarketRisk({ runtimeRisk: { status: 'ready', level: 'yellow', haltNewBuys: false } })), 'check')
-  const bot = read('../pages/BotDashboard.tsx')
-  assert.ok(bot.includes('[marketRiskShield(trading)]') && bot.includes('neutral: Shield'))
+  const portfolioRisk = read('../components/PortfolioRiskPanel.tsx')
+  assert.ok(portfolioRisk.includes('[marketRiskShield(trading)]') && portfolioRisk.includes('neutral: Shield'))
 })
 
 test('marketRiskLevelLabel maps current levels (case/whitespace insensitive) to Chinese labels', () => {

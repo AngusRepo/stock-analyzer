@@ -13,7 +13,7 @@ const evDotPlot = readFileSync(new URL('../components/pipeline/EvCalibrationDotP
 
 test('HC-F3b: BotDashboard provides a single top 2-tab switcher (trading vs review) aligned left with full-width Account and flat terminal framing', () => {
   assert.ok(botPage.includes('今日交易與持倉') && botPage.includes('績效與覆盤'), 'must render 2 top-level tabs')
-  assert.ok(botPage.includes('SimRoom・帳戶・持倉・成交・卡控') && botPage.includes('績效・回撤・風險・分佈・換倉・回測'), 'tabs must summarize contained sections')
+  assert.ok(botPage.includes('SimRoom・帳戶・持倉・成交・風險') && botPage.includes('績效・回撤・分佈・換倉・回測'), 'tabs must summarize contained sections')
   assert.ok(botPage.includes("role=\"tablist\" aria-label=\"模擬交易室檢視\"") && botPage.includes('bg-[#161922]'), 'must expose accessible flat terminal pill tablist')
   assert.ok(botPage.includes('rounded-[10px] border border-[var(--border-subtle)] bg-[var(--bg-1)]'), 'BotSection must match flat terminal card styling')
   assert.ok(

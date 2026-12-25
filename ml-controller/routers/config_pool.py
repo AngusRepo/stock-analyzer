@@ -31,7 +31,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Any, Optional
 
 import anyio
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from services.alpha_evidence_runner import run_alpha_candidate_evidence, run_parameter_candidate_evidence
@@ -41,13 +41,18 @@ from services.alpha_quality_policy import resolve_alpha_quality_inputs
 from services.config_pool_policy import DEFAULT_CONFIG_POOL_POLICY, ConfigPoolPolicy
 from services.d1_domain_client import D1DataDomain, client_proxy_for_domain
 from services.market_structure_validation import load_market_structure_rows, validate_market_structure
+from services.pg_native_routing import flow_routing_dependency
 from services.promotion_service import evaluate_alpha_policy_evidence_gate
 from services.worker_config_client import WorkerConfigClientError, worker_fetch
 
 LEARNING_D1_CLIENT = client_proxy_for_domain(D1DataDomain.LEARNING)
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/config_pool", tags=["config_pool"])
+router = APIRouter(
+    prefix="/config_pool",
+    tags=["config_pool"],
+    dependencies=[Depends(flow_routing_dependency(("research",)))],
+)
 PARAMETER_VALIDATION_JOB_NAME = os.environ.get("OPTUNA_JOB_NAME", "optuna-research-sweep").strip() or "optuna-research-sweep"
 
 

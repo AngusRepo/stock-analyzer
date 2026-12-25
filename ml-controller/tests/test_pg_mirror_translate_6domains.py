@@ -191,15 +191,15 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
 
     def test_6domain_whitelists_exclusions_and_cross_domain_isolation(self) -> None:
         self.assertEqual(SUPPORTED_DOMAINS, ("learning", "market", "ops", "core", "paper", "research", "execution"))
-        expected_counts = {
-            "market": 51,
-            "ops": 64,
-            "core": 14,  # 15 tables in core.sql minus excluded stock_analysis_reports
-            "paper": 41,
-            "research": 38,
-            "execution": 6,
-        }
-        for dom, exp_cnt in expected_counts.items():
+        excl_data = json.loads((REPO_ROOT / "scripts" / "cloudsql" / "s1_exclusions.json").read_text(encoding="utf-8"))
+        excl_by_domain: dict[str, set[str]] = {}
+        for entry in excl_data.get("excluded_tables", []):
+            if isinstance(entry, dict) and entry.get("domain") and entry.get("table"):
+                excl_by_domain.setdefault(str(entry["domain"]), set()).add(str(entry["table"]).lower())
+        for dom in EXTENDED_DOMAINS:
+            inv_path = REPO_ROOT / "scripts" / "cloudsql" / f"{dom}_writer_inventory.json"
+            inv = json.loads(inv_path.read_text(encoding="utf-8"))
+            exp_cnt = int(inv["table_count"]) - len(excl_by_domain.get(dom, set()))
             cat = self.schemas[dom]
             self.assertEqual(cat.domain, dom)
             self.assertEqual(len(cat.tables), exp_cnt, f"Unexpected table count for {dom}")

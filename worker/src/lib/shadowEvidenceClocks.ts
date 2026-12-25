@@ -1,5 +1,10 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
-import { routedQueryAll, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
+import {
+  freezeFlowRouting,
+  routedQueryAll,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 import { rfsSparseClock } from './rfsSparseClock'
 import type { Bindings } from '../types'
 import {
@@ -271,7 +276,7 @@ export const EXECUTION_PARITY_CLOCK_INTENTS_SQL: DualSqlSpec = {
 
 export type IntentRow = { trade_date: string; symbol: string; side: string; status: string }
 
-async function executionParityClock(env: Bindings, routing?: FlowRoutingContext): Promise<EvidenceClock> {
+async function executionParityClock(env: Bindings, routing: FlowRoutingContext): Promise<EvidenceClock> {
   const paperDb = databaseForDataDomain(env, 'paper')
   const executionDb = databaseForDataDomain(env, 'execution')
   const [paperResult, realRows] = await Promise.all([
@@ -314,11 +319,19 @@ export function executionParityClockFromRows(paper: IntentRow[], real: IntentRow
   }
 }
 
-export async function buildShadowEvidenceClockReport(env: Bindings): Promise<EvidenceClockReport> {
+export async function buildShadowEvidenceClockReport(
+  env: Bindings,
+  flowRouting?: FlowRoutingContext,
+): Promise<EvidenceClockReport> {
+  const executionRoutingPromise = flowRouting
+    ? Promise.resolve(flowRouting)
+    : freezeFlowRouting(env, ['execution'])
   const results = await Promise.all([
     shadowAClock(env).catch((error) => unavailable('shadow_a', 'Shadow A route comparison', 'comparison_only', error)),
     rfsSparseClock(env).catch((error) => unavailable('rfs_allocator', 'RFS allocator comparison', 'comparison_only', error)),
-    executionParityClock(env).catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
+    executionRoutingPromise
+      .then((routing) => executionParityClock(env, routing))
+      .catch((error) => unavailable('execution_parity', 'Execution parity', 'manual_only', error)),
   ])
   return {
     success: true,

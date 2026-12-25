@@ -949,8 +949,12 @@ export function buildAdminWorkerDomainTaskMap(
     },
     'daily-snapshot': () => deps.runDailySnapshot(requestedRunDate()),
     'daily-execution-paper-lineage': async () => {
-      const { ensureDailyExecutionPaperClosureArtifacts } = await import('./dailyExecutionPaperLineage')
-      const result = await ensureDailyExecutionPaperClosureArtifacts(c.env, requestedRunDate() || twToday())
+      const [{ ensureDailyExecutionPaperClosureArtifacts }, { freezeFlowRouting }] = await Promise.all([
+        import('./dailyExecutionPaperLineage'),
+        import('./pgNativeRouting'),
+      ])
+      const executionRouting = await freezeFlowRouting(c.env, ['execution'])
+      const result = await ensureDailyExecutionPaperClosureArtifacts(c.env, requestedRunDate() || twToday(), executionRouting)
       return `daily_execution_paper_lineage ${JSON.stringify(result)}`
     },
     warmup: () => deps.runMorningWarmup(),

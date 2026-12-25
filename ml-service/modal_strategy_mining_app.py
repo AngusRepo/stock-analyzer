@@ -155,7 +155,12 @@ def strategy_mining_research(payload: dict) -> dict:
 
         setup_modal_container_env()
         job = importlib.import_module("strategy_mining_job_main")
-        exit_code = int(job.main())
+        raw_routing = payload.get("research_routing_raw")
+        exit_code = int(
+            job.main(
+                research_routing_raw=str(raw_routing) if raw_routing is not None else None
+            )
+        )
         resolved_run_id = os.environ.get("STRATEGY_MINING_RUN_ID", env_updates["STRATEGY_MINING_RUN_ID"])
         canary_summary = job.get_last_canary_summary() if canary else None
     status = "completed" if exit_code == 0 else "error"

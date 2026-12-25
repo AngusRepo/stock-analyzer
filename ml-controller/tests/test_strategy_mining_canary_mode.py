@@ -1804,3 +1804,15 @@ def test_runtime_proxy_query_guard_enforces_select_only_in_canary_and_preserves_
     rows = proxy.query("PRAGMA table_info(strategy_mining_runs)", ["p"], timeout=7.5)
     assert rows == [{"ok": 1}]
     assert gateway_calls == [(("PRAGMA table_info(strategy_mining_runs)", ["p"]), {"timeout": 7.5})]
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

@@ -4,7 +4,12 @@ import { writeEvidenceArtifact, type EvidenceArtifactManifest } from './artifact
 import {
   activeDataDomains, databaseForDataDomain, MULTI_D1_STRICT_ROUTING_READY,
 } from './dataDomainRegistry'
-import { routedQueryFirst, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
+import {
+  freezeFlowRouting,
+  routedQueryFirst,
+  type DualSqlSpec,
+  type FlowRoutingContext,
+} from './pgNativeRouting'
 
 export const DAILY_EXECUTION_PAPER_LINEAGE_SCHEMA_VERSION = 'daily-execution-paper-lineage-v1'
 
@@ -32,10 +37,10 @@ type CountResult = { count: number | string | null }
 async function countExecutionRows(
   db: D1Database | undefined,
   sql: DualSqlSpec,
-  routing: FlowRoutingContext | undefined,
+  routing: FlowRoutingContext,
   ...binds: unknown[]
 ): Promise<number | null> {
-  if (!db && (!routing || routing.getEngine('execution') !== 'pg')) return null
+  if (!db && routing.getEngine('execution') !== 'pg') return null
   try {
     const row = await routedQueryFirst<CountResult>({
       domain: 'execution',
@@ -83,6 +88,7 @@ export async function writeDailyExecutionPaperClosureArtifacts(
   businessDate: string,
   flowRouting?: FlowRoutingContext,
 ): Promise<DailyExecutionPaperClosureResult> {
+  const executionRouting = flowRouting ?? await freezeFlowRouting(env, ['execution'])
   const activeDomains = [...activeDataDomains(env)].sort()
   const canonicalPaperDb = databaseForDataDomain(env, 'paper')
   const [
@@ -92,8 +98,8 @@ export async function writeDailyExecutionPaperClosureArtifacts(
     splitPaperEvents,
     snapshot,
   ] = await Promise.all([
-    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_INTENTS_COUNT_SQL, flowRouting, businessDate),
-    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_EVENTS_COUNT_SQL, flowRouting, businessDate, businessDate),
+    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_INTENTS_COUNT_SQL, executionRouting, businessDate),
+    countExecutionRows(env.EXECUTION_DB, EXECUTION_LINEAGE_EVENTS_COUNT_SQL, executionRouting, businessDate, businessDate),
     countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_orders WHERE date(created_at)=date(?)', businessDate),
     countRows(env.PAPER_DB, 'SELECT COUNT(*) count FROM paper_execution_events WHERE trade_date=?', businessDate),
     paperSnapshot(canonicalPaperDb, businessDate),
@@ -164,7 +170,9 @@ export async function writeDailyExecutionPaperClosureArtifacts(
 export async function ensureDailyExecutionPaperClosureArtifacts(
   env: Bindings,
   businessDate: string,
+  flowRouting?: FlowRoutingContext,
 ): Promise<{ status: 'reused' | 'written'; business_date: string; execution_ready: boolean; paper_ready: boolean }> {
+  const executionRouting = flowRouting ?? await freezeFlowRouting(env, ['execution'])
   const canonicalPaperDb = databaseForDataDomain(env, 'paper')
   const snapshot = await canonicalPaperDb.prepare(`
     SELECT COUNT(*) count FROM paper_daily_snapshots WHERE date=? AND account_id=?
@@ -193,6 +201,6 @@ export async function ensureDailyExecutionPaperClosureArtifacts(
     return { status: 'reused', business_date: businessDate, execution_ready: true, paper_ready: true }
   }
 
-  await writeDailyExecutionPaperClosureArtifacts(env, businessDate)
+  await writeDailyExecutionPaperClosureArtifacts(env, businessDate, executionRouting)
   return { status: 'written', business_date: businessDate, execution_ready: true, paper_ready: true }
 }

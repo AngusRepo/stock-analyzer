@@ -491,6 +491,13 @@ export async function checkCircuitBreakersForDomains(
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  const executionRouting = await freezeFlowRouting(env, ['execution'])
   const cfg = await getTradingConfig(env.KV)
   const pendingDate = getTwDate()
   const expiredStale = await expireRecentPendingBuys(env, pendingDate).catch((error) => {
@@ -511,11 +518,19 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
 
   {
     const { writeAuditEntry } = await import('./riskAudit')
-    writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
       triggerEvent: 'morning_setup',
       decision: cb.halt ? 'halt' : 'executed',
       riskState: cb,
-    }).catch(() => {})
+    }, executionRouting).catch((err) => {
+      if (
+        err instanceof DomainRoutingConfigError ||
+        err instanceof PgTransportUnavailableError ||
+        err instanceof PgExecutionError
+      ) {
+        throw err
+      }
+    })
   }
 
   if (cb.halt) {

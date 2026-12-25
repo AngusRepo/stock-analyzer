@@ -89,6 +89,51 @@ class TestPgReadDraftGenerator(unittest.TestCase):
         self.assertEqual(res.status, "ok")
         self.assertIn("like_case_sensitivity_review", res.review_notes)
 
+    def test_f6_nullable_order_by_emits_sqlite_matching_nulls_clause(self) -> None:
+        # Exact F6 repro: nullable claimed_at with ASC (implicit) -> NULLS FIRST (matches SQLite)
+        res_asc = generate_read_pg_draft(
+            "SELECT leg_id FROM broker_execution_legs ORDER BY claimed_at",
+            domain="execution",
+        )
+        self.assertEqual(res_asc.status, "ok", res_asc.reason)
+        self.assertEqual(
+            res_asc.pg_sql,
+            "SELECT leg_id FROM execution.broker_execution_legs ORDER BY claimed_at ASC NULLS FIRST",
+        )
+        self.assertIn("nullable_order_by_nulls_added:claimed_at", res_asc.review_notes)
+
+        # Nullable created_at with DESC -> NULLS LAST (matches SQLite); NOT NULL run_date omits NULLS clause
+        res_desc = generate_read_pg_draft(
+            "SELECT id FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1",
+            domain="research",
+        )
+        self.assertEqual(res_desc.status, "ok", res_desc.reason)
+        self.assertEqual(
+            res_desc.pg_sql,
+            "SELECT id FROM research.backtest_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1",
+        )
+
+        # Unknown expression nullability -> emits NULLS LAST + review note
+        res_expr = generate_read_pg_draft(
+            "SELECT id FROM backtest_results ORDER BY COALESCE(sharpe, 0) DESC",
+            domain="research",
+        )
+        self.assertEqual(res_expr.status, "ok", res_expr.reason)
+        assert res_expr.pg_sql is not None
+        self.assertIn("DESC NULLS LAST", res_expr.pg_sql)
+        self.assertTrue(any(n.startswith("nullable_order_by_review:") for n in res_expr.review_notes))
+
+        # Explicit NULLS LAST / NULLS FIRST is preserved verbatim
+        res_explicit = generate_read_pg_draft(
+            "SELECT leg_id FROM broker_execution_legs ORDER BY claimed_at DESC NULLS FIRST",
+            domain="execution",
+        )
+        self.assertEqual(res_explicit.status, "ok", res_explicit.reason)
+        self.assertEqual(
+            res_explicit.pg_sql,
+            "SELECT leg_id FROM execution.broker_execution_legs ORDER BY claimed_at DESC NULLS FIRST",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

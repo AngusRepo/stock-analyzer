@@ -492,11 +492,26 @@ def collect_domain_static_dml_statements(
     matched_count = 0
     for key_fvt, sw_group in sorted(sw_by_fvt.items()):
         rel, nv, tbl = key_fvt
-        ext_count = len(ext_by_fvt.get(key_fvt, ()))
-        matched_here = min(len(sw_group), ext_count)
+        ext_group = ext_by_fvt.get(key_fvt, [])
+        # PR #880 S1: Pair by exact source line number FIRST so mixed static+dynamic files
+        # attribute the exact dynamic function name, then fall back to occurrence-order
+        # matching for any line-shifted entries (preserving line-number independence).
+        ext_line_counts = Counter(int(e.get("line", 0)) for e in ext_group)
+        remaining_sw: list[dict[str, Any]] = []
+        matched_exact = 0
+        for sw in sw_group:
+            ln = int(sw.get("line", 0))
+            if ext_line_counts.get(ln, 0) > 0:
+                ext_line_counts[ln] -= 1
+                matched_exact += 1
+            else:
+                remaining_sw.append(sw)
+        remaining_ext = max(0, len(ext_group) - matched_exact)
+        fallback_consumed = min(len(remaining_sw), remaining_ext)
+        matched_here = matched_exact + fallback_consumed
         matched_count += matched_here
         path = repo_root / rel
-        for occ_idx, sw in enumerate(sw_group[matched_here:], start=matched_here):
+        for occ_idx, sw in enumerate(remaining_sw[fallback_consumed:], start=matched_here):
             ln = int(sw.get("line", 0))
             func_name = _find_enclosing_function(path, ln, py_span_cache, file_lines_cache)
             # Detect non-SQL Python regex filter literals without depending on exact line match

@@ -1,0 +1,31 @@
+{
+  "schema_version": "stockvision-cloudsql-write-locks-v1",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "description": "Explicit concurrency lock decisions for writes that inspect other rows/tables (EXISTS, NOT EXISTS, SUM, COUNT, subqueries, select-then-write). Each entry specifies either a PG lock name or 'single_row' with rationale.",
+  "rules": [
+    {
+      "file": "worker/src/lib/riskAudit.ts",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE config_version = ?)",
+      "lock": "pg_advisory_xact_lock('risk_audit_backfill:' || config_version)",
+      "rationale": "F8 idempotent backfill checks config_version existence before insert; serialized per backfillId advisory lock in PG transaction."
+    },
+    {
+      "file": "ml-controller/services/research_trial_ledger.py",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
+      "lock": "single_row",
+      "rationale": "Only inspects the exact same PRIMARY KEY receipt_id being inserted; PG PRIMARY KEY uniqueness + BEFORE INSERT immutability trigger on receipt_id prevent duplicate writes."
+    },
+    {
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "sql_contains": "filled_shares=MAX(filled_shares,?)",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MAX(filled_shares, ?) on single row WHERE leg_id = ?; does not inspect other rows."
+    },
+    {
+      "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
+      "lock": "single_row",
+      "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    }
+  ]
+}

@@ -20,6 +20,15 @@ if str(CONTROLLER) not in sys.path:
     sys.path.insert(0, str(CONTROLLER))
 
 
+@pytest.fixture(autouse=True)
+def _freeze_research_routing_d1():
+    from services.pg_native_routing import flow_routing_scope, freeze_flow_routing
+
+    ctx = freeze_flow_routing(["research"], kv_reader=lambda _k: '{"mode":"d1_only"}')
+    with flow_routing_scope(ctx):
+        yield
+
+
 def _load(path: Path, name: str):
     if name in sys.modules:
         return sys.modules[name]

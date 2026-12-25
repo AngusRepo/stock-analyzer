@@ -22,7 +22,7 @@ assert(
 )
 
 assert(
-  router.includes('@router.post("/historical-weekly-replay")') &&
+  /@router\.post\(\s*"\/historical-weekly-replay"[\s\S]*?\)/.test(router) &&
     weeklyService.includes('"evidence_scope": "comparison_only"') &&
     weeklyService.includes('"production_effect": False') &&
     weeklyService.includes('"persisted": False') &&

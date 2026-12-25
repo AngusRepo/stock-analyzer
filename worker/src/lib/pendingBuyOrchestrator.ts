@@ -522,14 +522,9 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
       triggerEvent: 'morning_setup',
       decision: cb.halt ? 'halt' : 'executed',
       riskState: cb,
-    }, executionRouting).catch((err) => {
-      if (
-        err instanceof DomainRoutingConfigError ||
-        err instanceof PgTransportUnavailableError ||
-        err instanceof PgExecutionError
-      ) {
-        throw err
-      }
+    }, executionRouting, {
+      policy: 'halt_on_failure',
+      env,
     })
   }
 

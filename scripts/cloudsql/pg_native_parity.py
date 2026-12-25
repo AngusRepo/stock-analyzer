@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import datetime as dt
 import decimal
+import hashlib
 import json
 import math
 import re
@@ -52,9 +53,13 @@ PARITY_RULES: dict[str, str] = {
     "schema": "Exact column count and exact ordered column names.",
     "row_count": "Exact row count parity; any extra or missing row fails.",
     "null_and_types": (
-        "Strict NULL (None != '' != 0 != False); int vs str fails; PG Decimal matches "
-        "SQLite int iff fractional part is 0, else compared via floats rule; PG bool vs "
-        "SQLite 0/1 fails unless column is declared in boolean_columns."
+        "Strict NULL (None != '' != 0 != False); strict type parity: PG Decimal vs SQLite "
+        "int/float FAILS (forces explicit ::bigint / ::double precision in PG SQL); int vs float "
+        "FAILS; int vs str FAILS; PG bool vs SQLite 0/1 FAILS unless column is in boolean_columns."
+    ),
+    "empty_and_write_verify": (
+        "Zero-row results on both sides FAIL unless allow_empty=True is explicitly declared; "
+        "every write case MUST provide verify_d1_sql/verify_pg_sql or verify_full_row_table."
     ),
     "floats": (
         "Exact IEEE-754 equality (a == b) by default; NaN == NaN only; +/-Inf exact sign; "
@@ -143,13 +148,51 @@ class ParityCase:
     verify_d1_sql: str | None = None
     verify_pg_sql: str | None = None
     verify_params: tuple[Any, ...] = ()
+    verify_full_row_table: str | None = None
+    verify_full_row_order_by: str | None = None
     ordered: bool = True
+    order_by_columns: tuple[str, ...] = ()
+    allow_empty: bool = False
     clock_columns: tuple[str, ...] = ()
     json_columns: tuple[str, ...] = ()
     boolean_columns: tuple[str, ...] = ()
     aggregate_float_columns: tuple[str, ...] = ()
     redact_values: bool = False
     check_rowcount: bool = True
+
+
+def compute_dual_sql_sha(d1_sql: str, pg_sql: str) -> str:
+    """Deterministic SHA-256 over a `(d1_sql, pg_sql)` pair (SPEC concurrency rule #7)."""
+    payload = json.dumps({"d1_sql": d1_sql, "pg_sql": pg_sql}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def write_parity_sha_lockfile(lock_path: Path, entries: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """Write live-verified statement_id -> SHA-256 lockfile for offline CI verification."""
+    digests = {sid: compute_dual_sql_sha(d1, pg) for sid, (d1, pg) in sorted(entries.items())}
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text(json.dumps({"schema_version": 1, "statements": digests}, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return digests
+
+
+def verify_parity_sha_lockfile(lock_path: Path, entries: dict[str, tuple[str, str]]) -> list[str]:
+    """Return list of mismatches between live-verified SHA lockfile and current SQL pairs."""
+    if not lock_path.exists():
+        return [f"lockfile_missing:{lock_path}"]
+    raw = json.loads(lock_path.read_text(encoding="utf-8"))
+    expected = raw.get("statements") if isinstance(raw, dict) else None
+    if not isinstance(expected, dict):
+        return ["lockfile_invalid_shape"]
+    actual = {sid: compute_dual_sql_sha(d1, pg) for sid, (d1, pg) in sorted(entries.items())}
+    errors: list[str] = []
+    for sid in sorted(set(expected) - set(actual)):
+        errors.append(f"stale_lock_entry:{sid}")
+    for sid in sorted(set(actual) - set(expected)):
+        errors.append(f"unverified_statement:{sid}")
+    for sid in sorted(set(actual) & set(expected)):
+        if actual[sid] != expected[sid]:
+            errors.append(f"sha_drift:{sid}")
+    return errors
 
 
 def should_redact_sql(sql: str) -> bool:
@@ -215,14 +258,6 @@ def _parse_utc_clock_value(val: Any) -> tuple[str | None, dt.datetime | None]:
 def _normalize_pg_scalar(val: Any) -> Any:
     if isinstance(val, memoryview):
         return bytes(val)
-    if isinstance(val, decimal.Decimal):
-        if val.is_nan():
-            return float("nan")
-        if val.is_infinite():
-            return float("inf") if val > 0 else float("-inf")
-        if val == val.to_integral_value():
-            return int(val)
-        return float(val)
     return val
 
 
@@ -234,6 +269,11 @@ def _canonical_sort_key(row: Sequence[Any]) -> tuple[tuple[int, Any], ...]:
             key.append((0, ""))
         elif isinstance(v, bool):
             key.append((1, int(v)))
+        elif isinstance(v, decimal.Decimal):
+            if v.is_nan():
+                key.append((2, (1, 0.0)))
+            else:
+                key.append((2, (0, float(v))))
         elif isinstance(v, (int, float)):
             if isinstance(v, float) and math.isnan(v):
                 key.append((2, (1, 0.0)))
@@ -331,8 +371,33 @@ def _compare_cells(
             return ("date_value_mismatch", detail)
         return None
 
-    # Rule 4: numeric / float parity
+    # Rule 3b (CR r2 F4): Strict Decimal parity — PG `numeric` (`Decimal`) vs SQLite int/float
+    # MUST FAIL so callers cast explicitly (`::bigint` or `::double precision`) instead of leaking
+    # unserializable Decimal values into runtime JSON/code.
+    if isinstance(sv, decimal.Decimal) or isinstance(pv, decimal.Decimal):
+        if isinstance(sv, decimal.Decimal) and isinstance(pv, decimal.Decimal):
+            if sv.is_nan() and pv.is_nan():
+                return None
+            if sv != pv:
+                detail = "decimal_mismatch" if redact else f"sqlite={sv!r} pg={pv!r}"
+                return ("decimal_mismatch", detail)
+            return None
+        detail = (
+            f"decimal_type_mismatch:{type(sv).__name__}_vs_{type(pv).__name__}"
+            if redact
+            else f"type(sqlite)={type(sv).__name__}({sv!r}) type(pg)={type(pv).__name__}({pv!r})"
+        )
+        return ("decimal_type_mismatch", detail)
+
+    # Rule 4 (CR r2 F4): strict numeric type parity (int vs float FAILS!)
     if isinstance(sv, (int, float)) and isinstance(pv, (int, float)):
+        if type(sv) is not type(pv):
+            detail = (
+                f"numeric_type_mismatch:{type(sv).__name__}_vs_{type(pv).__name__}"
+                if redact
+                else f"type(sqlite)={type(sv).__name__}({sv!r}) type(pg)={type(pv).__name__}({pv!r})"
+            )
+            return ("numeric_type_mismatch", detail)
         if isinstance(sv, int) and isinstance(pv, int):
             if sv != pv:
                 detail = "int_mismatch" if redact else f"sqlite={sv!r} pg={pv!r}"
@@ -376,6 +441,8 @@ def compare_result_sets(
     pg_rows: Sequence[Sequence[Any]],
     *,
     ordered: bool = True,
+    order_by_columns: Sequence[str] = (),
+    allow_empty: bool = False,
     clock_columns: Sequence[str] = (),
     json_columns: Sequence[str] = (),
     boolean_columns: Sequence[str] = (),
@@ -430,10 +497,42 @@ def compare_result_sets(
 
     s_list = [tuple(r) for r in sqlite_rows]
     p_list = [tuple(r) for r in pg_rows]
+
+    # CR r2 F4: Both sides empty MUST fail unless the case explicitly declares allow_empty=True
+    if len(s_list) == 0 and len(p_list) == 0 and not allow_empty:
+        diffs.append(
+            ParityDiff(
+                diff_code="empty_result_set_not_allowed",
+                row_index=None,
+                column=None,
+                detail="both sqlite and pg returned 0 rows (set allow_empty=True if intentional)",
+            )
+        )
+        return ParityReport(
+            case_id=case_id,
+            ok=False,
+            sqlite_row_count=0,
+            pg_row_count=0,
+            columns=s_cols,
+            diffs=tuple(diffs),
+            warnings=tuple(warnings),
+            redacted=redact_values,
+        )
+
     if not ordered:
         warnings.append("unordered_comparison_no_order_by")
         s_list.sort(key=_canonical_sort_key)
         p_list.sort(key=_canonical_sort_key)
+    elif len(s_list) >= 2 and order_by_columns:
+        # Suggestion 2 (CR r2): warn when consecutive rows tie on declared ORDER BY sort keys
+        col_indices = [s_cols.index(c) for c in order_by_columns if c in s_cols]
+        if col_indices:
+            for idx in range(len(s_list) - 1):
+                k1 = tuple(s_list[idx][i] for i in col_indices)
+                k2 = tuple(s_list[idx + 1][i] for i in col_indices)
+                if k1 == k2:
+                    warnings.append(f"ordered_tie_on_sort_key:{','.join(order_by_columns)}")
+                    break
 
     clock_set = set(clock_columns)
     json_set = set(json_columns)
@@ -574,6 +673,8 @@ class DualDbParityRunner:
                 p_cols,
                 p_rows,
                 ordered=case.ordered,
+                order_by_columns=case.order_by_columns,
+                allow_empty=case.allow_empty,
                 clock_columns=case.clock_columns,
                 json_columns=case.json_columns,
                 boolean_columns=case.boolean_columns,
@@ -581,7 +682,7 @@ class DualDbParityRunner:
                 redact_values=redact,
             )
 
-        # Write case: check direct RETURNING rows (if present), rowcount, AND verification query
+        # Write case: check direct RETURNING rows (if present), rowcount, AND mandatory verify SQL
         extra_diffs: list[ParityDiff] = []
         if case.check_rowcount and s_rc != p_rc:
             extra_diffs.append(
@@ -601,6 +702,8 @@ class DualDbParityRunner:
                 p_cols,
                 p_rows,
                 ordered=case.ordered,
+                order_by_columns=case.order_by_columns,
+                allow_empty=case.allow_empty,
                 clock_columns=case.clock_columns,
                 json_columns=case.json_columns,
                 boolean_columns=case.boolean_columns,
@@ -609,40 +712,58 @@ class DualDbParityRunner:
             )
             extra_diffs.extend(ret_rep.diffs)
 
-        if case.verify_d1_sql and case.verify_pg_sql:
-            vs_cols, vs_rows, _ = self._run_sqlite(case.verify_d1_sql, case.verify_params)
-            vp_cols, vp_rows, _ = self._run_pg(case.verify_pg_sql, case.verify_params)
-            v_rep = compare_result_sets(
-                case.case_id,
-                vs_cols,
-                vs_rows,
-                vp_cols,
-                vp_rows,
-                ordered=case.ordered,
-                clock_columns=case.clock_columns,
-                json_columns=case.json_columns,
-                boolean_columns=case.boolean_columns,
-                aggregate_float_columns=case.aggregate_float_columns,
-                redact_values=redact,
+        verify_d1 = case.verify_d1_sql
+        verify_pg = case.verify_pg_sql
+        if not (verify_d1 and verify_pg) and case.verify_full_row_table:
+            tbl = case.verify_full_row_table
+            order_clause = f" ORDER BY {case.verify_full_row_order_by}" if case.verify_full_row_order_by else ""
+            verify_d1 = f"SELECT * FROM {tbl}{order_clause}"
+            verify_pg = f"SELECT * FROM {case.domain}.{tbl}{order_clause}"
+
+        if not (verify_d1 and verify_pg):
+            extra_diffs.append(
+                ParityDiff(
+                    diff_code="write_missing_verify_sql",
+                    row_index=None,
+                    column=None,
+                    detail="write parity case must supply verify_d1_sql/verify_pg_sql or verify_full_row_table",
+                )
             )
-            all_diffs = tuple(extra_diffs) + v_rep.diffs
             return ParityReport(
                 case_id=case.case_id,
-                ok=len(all_diffs) == 0,
-                sqlite_row_count=v_rep.sqlite_row_count,
-                pg_row_count=v_rep.pg_row_count,
-                columns=v_rep.columns,
-                diffs=all_diffs,
-                warnings=v_rep.warnings,
+                ok=False,
+                sqlite_row_count=s_rc,
+                pg_row_count=p_rc,
+                columns=tuple(s_cols),
+                diffs=tuple(extra_diffs),
                 redacted=redact,
             )
 
+        vs_cols, vs_rows, _ = self._run_sqlite(verify_d1, case.verify_params)
+        vp_cols, vp_rows, _ = self._run_pg(verify_pg, case.verify_params)
+        v_rep = compare_result_sets(
+            case.case_id,
+            vs_cols,
+            vs_rows,
+            vp_cols,
+            vp_rows,
+            ordered=case.ordered,
+            order_by_columns=case.order_by_columns,
+            allow_empty=case.allow_empty,
+            clock_columns=case.clock_columns,
+            json_columns=case.json_columns,
+            boolean_columns=case.boolean_columns,
+            aggregate_float_columns=case.aggregate_float_columns,
+            redact_values=redact,
+        )
+        all_diffs = tuple(extra_diffs) + v_rep.diffs
         return ParityReport(
             case_id=case.case_id,
-            ok=len(extra_diffs) == 0,
-            sqlite_row_count=s_rc,
-            pg_row_count=p_rc,
-            columns=tuple(s_cols),
-            diffs=tuple(extra_diffs),
+            ok=len(all_diffs) == 0,
+            sqlite_row_count=v_rep.sqlite_row_count,
+            pg_row_count=v_rep.pg_row_count,
+            columns=v_rep.columns,
+            diffs=all_diffs,
+            warnings=v_rep.warnings,
             redacted=redact,
         )

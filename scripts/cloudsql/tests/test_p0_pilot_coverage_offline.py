@@ -39,6 +39,7 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TESTS_DIR)):
 
 from p0_pilot_sql_catalog import PilotDualSql, load_all_pilot_dual_sql  # noqa: E402
 from pg_mirror.translate import load_domain_schema  # noqa: E402
+from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
 import test_p0_execution_research_parity_live as live_mod  # noqa: E402
 
 
@@ -185,7 +186,7 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
         extra = sorted(covered_ids - catalog_ids)
         self.assertEqual(missing, [], f"Pilot statements missing from live parity suite: {missing}")
         self.assertEqual(extra, [], f"Stale statement_ids in live parity suite: {extra}")
-        self.assertEqual(len(catalog_ids), 87)
+        self.assertEqual(len(catalog_ids), 89)
 
         # Verify every single statement_id is referenced in a `_run_catalog_case` call in the live test source
         live_src = (TESTS_DIR / "test_p0_execution_research_parity_live.py").read_text(encoding="utf-8")
@@ -275,6 +276,94 @@ class TestP0PilotCoverageAndGuardsOffline(unittest.TestCase):
                 ),
                 f"Entrypoint {rel} does not freeze or validate flow routing!",
             )
+
+    def test_f2_threaded_callers_propagate_or_freeze_routing_context(self) -> None:
+        """CR r2 F2 static guard: any routed Python module spawning Thread()/.submit()
+        must either propagate contextvars (copy_context) or explicitly call
+        freeze_flow_routing inside every spawned thread target function!
+        """
+        import ast
+
+        routed_markers = (
+            "pg_native_routing",
+            "routed_query",
+            "routed_execute",
+            "routed_batch_execute",
+            "broker_execution_repository",
+            "research_trial_ledger",
+            "pbo_service",
+            "pbo_audit_store",
+            "monte_carlo_service",
+            "promotion_service",
+            "backtest_result_store",
+        )
+        violations: list[str] = []
+        checked_spawns = 0
+
+        for py_path in sorted(ML_CONTROLLER_DIR.rglob("*.py")):
+            if "tests" in py_path.parts or "__pycache__" in py_path.parts:
+                continue
+            src = py_path.read_text(encoding="utf-8-sig")
+            if not any(m in src for m in routed_markers):
+                continue
+            tree = ast.parse(src, filename=str(py_path))
+            # Index function/method bodies by name so we can verify Thread(target=self._foo)
+            func_nodes: dict[str, list[ast.AST]] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    func_nodes.setdefault(node.name, []).append(node)
+
+            rel = py_path.relative_to(REPO_ROOT).as_posix()
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                func = node.func
+                is_thread = (
+                    (isinstance(func, ast.Name) and func.id == "Thread")
+                    or (isinstance(func, ast.Attribute) and func.attr == "Thread")
+                )
+                is_submit = isinstance(func, ast.Attribute) and func.attr == "submit"
+                if not (is_thread or is_submit):
+                    continue
+
+                checked_spawns += 1
+                call_src = ast.get_source_segment(src, node) or ""
+                if "copy_context" in call_src:
+                    continue
+
+                # Check target function body for explicit freeze_flow_routing
+                target_name: str | None = None
+                if is_thread:
+                    for kw in node.keywords:
+                        if kw.arg == "target":
+                            if isinstance(kw.value, ast.Attribute):
+                                target_name = kw.value.attr
+                            elif isinstance(kw.value, ast.Name):
+                                target_name = kw.value.id
+                elif is_submit and node.args:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Attribute):
+                        target_name = arg0.attr
+                    elif isinstance(arg0, ast.Name):
+                        target_name = arg0.id
+
+                target_bodies = func_nodes.get(target_name or "", [])
+                has_freeze_in_target = any(
+                    "freeze_flow_routing" in (ast.get_source_segment(src, fn) or "")
+                    for fn in target_bodies
+                )
+                if not has_freeze_in_target:
+                    violations.append(f"{rel}:{node.lineno} (target={target_name})")
+
+        self.assertGreaterEqual(checked_spawns, 3, "Expected >=3 thread spawns in routed modules (gateway + optuna)")
+        self.assertEqual(violations, [], f"Thread spawns missing routing context propagation/freeze: {violations}")
+
+    def test_spec_concurrency_rule_7_sha_lockfile_matches_live_verified_catalog(self) -> None:
+        """SPEC concurrency rule #7: offline CI verifies every live-tested (d1_sql, pg_sql) SHA-256."""
+        lock_path = CLOUDSQL_DIR / "p0_pilot_parity_sha_lock.json"
+        pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in self.catalog.items()}
+        errs = verify_parity_sha_lockfile(lock_path, pairs)
+        self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
 
 
 if __name__ == "__main__":

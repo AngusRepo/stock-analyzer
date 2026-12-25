@@ -808,22 +808,44 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
   }
 }
 
-export async function runEODExit(env: Bindings): Promise<void> {
+export async function runEODExit(
+  env: Bindings,
+  options?: { onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void },
+): Promise<void> {
   console.log('[EODExit] Starting...')
   const { freezeFlowRouting } = await import('./pgNativeRouting')
-  const executionRouting = await freezeFlowRouting(env, ['execution'])
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
+  let executionRoutingError: unknown = null
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
+    // block EOD exit or de-risk sells as long as holdings, prices, and sell-order state are readable.
+    executionRoutingError = err
+  }
   const cfg = await getTradingConfig(env.KV)
 
-  const { results: exitPositions } = await paperDomainDatabase(env).prepare(
-    `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
-            initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
-            tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
-            (SELECT note FROM paper_orders po
-              WHERE po.account_id=paper_positions.account_id
-                AND po.symbol=paper_positions.symbol AND po.side='buy'
-              ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-     FROM paper_positions WHERE account_id=? AND shares>0`,
-  ).bind(paperAccountId()).all<any>()
+  let exitPositions: any[] | null = null
+  try {
+    const res = await paperDomainDatabase(env).prepare(
+      `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
+              initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
+              tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
+              (SELECT note FROM paper_orders po
+                WHERE po.account_id=paper_positions.account_id
+                  AND po.symbol=paper_positions.symbol AND po.side='buy'
+                ORDER BY po.id DESC LIMIT 1) AS entry_order_note
+       FROM paper_positions WHERE account_id=? AND shares>0`,
+    ).bind(paperAccountId()).all<any>()
+    exitPositions = res.results ?? []
+  } catch (err) {
+    // F8 precondition: unreadable holdings/sell-order state -> HALT, retry next cycle, immediate alert!
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[EODExit/F8] HALTED: holdings or sell-order state unreadable (cannot verify duplicate sell safety); retrying next cycle.',
+    ).catch(() => {})
+    throw err
+  }
 
   if (!exitPositions || exitPositions.length === 0) {
     console.log('[EODExit] no open positions')
@@ -831,11 +853,27 @@ export async function runEODExit(env: Bindings): Promise<void> {
   }
 
   const exitSymbols = exitPositions.map((p: any) => p.symbol)
-  const exitQuoteMap = await batchGetIntradayOHLC(exitSymbols, {
-    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-    requireBrokerQuote: true,
-  })
+  let exitQuoteMap: Map<string, IntradayOHLC>
+  try {
+    exitQuoteMap = await batchGetIntradayOHLC(exitSymbols, {
+      SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+      PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+      requireBrokerQuote: true,
+    })
+  } catch (err) {
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[EODExit/F8] HALTED: market prices unreadable for open positions; retrying next cycle.',
+    ).catch(() => {})
+    throw err
+  }
+  if (exitQuoteMap.size === 0) {
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[EODExit/F8] HALTED: zero broker quotes readable for open positions; no sell orders sent.',
+    ).catch(() => {})
+    return
+  }
   const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
@@ -900,7 +938,12 @@ export async function runEODExit(env: Bindings): Promise<void> {
           ? 'adjusted'
           : cb.halt ? 'halt' : 'executed',
       riskState: cb,
-    }, executionRouting)
+    }, executionRouting, {
+      policy: 'buffer_and_continue',
+      env,
+      routingError: executionRoutingError,
+      onAlert: options?.onAuditAlert,
+    })
   }
 
   const sellRecMap = new Map<string, any>()
@@ -1172,21 +1215,47 @@ export type IntradayStopLossPollResult = {
 export async function pollIntradayStopLoss(
   env: Bindings,
   portfolioRisk?: CircuitBreakerState,
-  flowRouting?: import('./pgNativeRouting').FlowRoutingContext,
+  flowRouting?: import('./pgNativeRouting').FlowRoutingContext | null,
+  options?: {
+    routingError?: unknown
+    onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void
+  },
 ): Promise<IntradayStopLossPollResult> {
-  const executionRouting = flowRouting ?? await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['execution'])
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = flowRouting ?? null
+  let executionRoutingError: unknown = options?.routingError ?? null
+  if (flowRouting === undefined) {
+    try {
+      executionRouting = await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['execution'])
+    } catch (err) {
+      // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
+      // block stop-loss or intraday de-risk sells when holdings, prices, and sell-order state are readable.
+      executionRouting = null
+      executionRoutingError = err
+    }
+  }
   const cfg = await getTradingConfig(env.KV)
   let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  const { results: positions } = await paperDomainDatabase(env).prepare(
-    `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
-            initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
-            tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
-            (SELECT note FROM paper_orders po
-              WHERE po.account_id=paper_positions.account_id
-                AND po.symbol=paper_positions.symbol AND po.side='buy'
-              ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-     FROM paper_positions WHERE account_id=? AND shares>0`,
-  ).bind(paperAccountId()).all<any>()
+  let positions: any[] | null = null
+  try {
+    const res = await paperDomainDatabase(env).prepare(
+      `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
+              initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
+              tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
+              (SELECT note FROM paper_orders po
+                WHERE po.account_id=paper_positions.account_id
+                  AND po.symbol=paper_positions.symbol AND po.side='buy'
+                ORDER BY po.id DESC LIMIT 1) AS entry_order_note
+       FROM paper_positions WHERE account_id=? AND shares>0`,
+    ).bind(paperAccountId()).all<any>()
+    positions = res.results ?? []
+  } catch (err) {
+    // F8 precondition: unreadable holdings or sell-order state -> HALT, retry next cycle, immediate alert!
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[IntradayStopLoss/F8] HALTED: holdings or sell-order state unreadable (cannot verify duplicate sell safety); retrying next cycle.',
+    ).catch(() => {})
+    throw err
+  }
 
   if (!positions || positions.length === 0) {
     return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
@@ -1221,10 +1290,20 @@ export async function pollIntradayStopLoss(
     boardLot: executionQuoteAges.l5Board,
     oddLot: executionQuoteAges.l5OddLot,
   }
-  const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
-    batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
-    batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),
-  ])
+  let boardLotQuoteMap: Map<string, IntradayOHLC>
+  let oddLotQuoteMap: Map<string, IntradayOHLC>
+  try {
+    ;[boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
+      batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
+      batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),
+    ])
+  } catch (err) {
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[IntradayStopLoss/F8] HALTED: broker prices unreadable for held positions; retrying next cycle.',
+    ).catch(() => {})
+    throw err
+  }
   const quoteMap = new Map<string, IntradayOHLC>()
   for (const pos of positions) {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
@@ -1274,6 +1353,10 @@ export async function pollIntradayStopLoss(
   const atrMap = await batchGetAtrByDomain(env, symbols)
   if (quoteMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[IntradayStopLoss/F8] HALTED: zero broker quotes readable for held positions; retrying next cycle.',
+    ).catch(() => {})
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 
@@ -1355,7 +1438,12 @@ export async function pollIntradayStopLoss(
         decision: intradayDeRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
         side: 'sell',
         riskState: effectivePortfolioRisk,
-      }, executionRouting)
+      }, executionRouting, {
+        policy: 'buffer_and_continue',
+        env,
+        routingError: executionRoutingError,
+        onAlert: options?.onAuditAlert,
+      })
     }
   }
   const intradayDeRiskSymbols = new Set(Object.keys(intradayDeRiskPlan?.reductions ?? {}))

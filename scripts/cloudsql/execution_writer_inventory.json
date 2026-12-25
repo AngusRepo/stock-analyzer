@@ -13,8 +13,8 @@
   ],
   "table_count": 6,
   "summary": {
-    "static_writes_total": 19,
-    "static_writes_domain_db": 19,
+    "static_writes_total": 20,
+    "static_writes_domain_db": 20,
     "static_files_domain_db": 3,
     "dynamic_writes_total": 58,
     "dynamic_writes_domain_db": 4,
@@ -22,9 +22,10 @@
     "written_domain_tables_count": 6,
     "unwritten_domain_tables_count": 0,
     "retention_write_sites_count": 2,
-    "multi_row_idless_rowid_alias_count": 0
+    "multi_row_idless_rowid_alias_count": 1
   },
   "sql_feature_summary": {
+    "insert_select": 1,
     "json_funcs": 1,
     "multi_row_values": 1,
     "on_conflict": 4,
@@ -46,7 +47,7 @@
   "static_writers": [
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 109,
+      "line": 33,
       "verb": "INSERT INTO",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -69,7 +70,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 147,
+      "line": 73,
       "verb": "INSERT INTO",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -92,7 +93,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 177,
+      "line": 91,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -116,7 +117,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 188,
+      "line": 108,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -139,7 +140,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 220,
+      "line": 138,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -163,7 +164,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 253,
+      "line": 152,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -186,7 +187,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 267,
+      "line": 167,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -209,7 +210,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 283,
+      "line": 179,
       "verb": "UPDATE",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -232,7 +233,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 291,
+      "line": 184,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -255,7 +256,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 302,
+      "line": 199,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -278,7 +279,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 326,
+      "line": 221,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -301,7 +302,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 337,
+      "line": 237,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -435,7 +436,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 48,
+      "line": 32,
       "verb": "INSERT INTO",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -456,7 +457,30 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 78,
+      "line": 51,
+      "verb": "INSERT INTO",
+      "table": "risk_audit_log",
+      "context": "W1+P",
+      "runtimes": [
+        "worker"
+      ],
+      "d1_execution_path": [
+        "worker_binding"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "insert_select"
+      ],
+      "insert_shape": "insert_select",
+      "is_multi_row_insert": true,
+      "omits_rowid_alias_pk": true
+    },
+    {
+      "file": "worker/src/lib/riskAudit.ts",
+      "line": 70,
       "verb": "DELETE FROM",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -772,7 +796,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1629,
+      "line": 1812,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -793,7 +817,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1780,
+      "line": 1963,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -816,7 +840,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1934,
+      "line": 2117,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -837,7 +861,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1958,
+      "line": 2141,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -858,7 +882,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2027,
+      "line": 2210,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -881,7 +905,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2185,
+      "line": 2368,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -902,7 +926,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -1178,7 +1202,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 134,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",
@@ -2059,7 +2083,16 @@
     "rowid_alias_tables": {
       "risk_audit_log": "id"
     },
-    "rowid_alias_multi_row_idless_sites": [],
+    "rowid_alias_multi_row_idless_sites": [
+      {
+        "file": "worker/src/lib/riskAudit.ts",
+        "line": 51,
+        "verb": "INSERT INTO",
+        "table": "risk_audit_log",
+        "rowid_alias_pk": "id",
+        "insert_shape": "insert_select"
+      }
+    ],
     "non_rowid_alias_multi_row_sites_count": 0,
     "non_rowid_alias_multi_row_tables": []
   }

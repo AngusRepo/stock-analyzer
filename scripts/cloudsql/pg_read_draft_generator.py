@@ -213,7 +213,8 @@ class _ReadParser:
         self.referenced_tables: list[str] = []
         self.review_notes: list[str] = []
         self.cte_scopes: list[set[str]] = []
-        self.table_scopes: list[tuple[list[str], dict[str, str]]] = []  # (tables, alias->table)
+        # Each scope: (tables, alias->table, outer_nullable_aliases_or_tables)
+        self.table_scopes: list[tuple[list[str], dict[str, str], set[str]]] = []
 
     def _note(self, code: str) -> None:
         if code not in self.review_notes:
@@ -223,27 +224,41 @@ class _ReadParser:
         low = name.lower()
         return any(low in scope for scope in self.cte_scopes)
 
-    def _register_from_table(self, table_name: str, alias: str | None) -> None:
+    def _register_from_table(self, table_name: str, alias: str | None, *, outer_nullable: bool = False) -> None:
         if not self.table_scopes:
             return
-        tables, aliases = self.table_scopes[-1]
+        tables, aliases, outer_nulls = self.table_scopes[-1]
         low = table_name.lower()
         if low not in tables:
             tables.append(low)
         aliases[low] = low
         if alias:
             aliases[alias.lower()] = low
+        if outer_nullable:
+            outer_nulls.add(low)
+            if alias:
+                outer_nulls.add(alias.lower())
 
-    def _resolve_order_expr_not_null(self, expr_tokens: list[_Token]) -> bool | None:
+    def _mark_existing_scope_outer_nullable(self) -> None:
+        if not self.table_scopes:
+            return
+        tables, aliases, outer_nulls = self.table_scopes[-1]
+        for t in tables:
+            outer_nulls.add(t)
+        for a in aliases:
+            outer_nulls.add(a)
+
+    def _resolve_order_expr_not_null(self, expr_tokens: list[_Token]) -> tuple[bool | None, bool]:
         """Determine whether an ORDER BY expression refers to a known NOT NULL column.
 
-        Returns:
-          - `True`: proven NOT NULL (or primary key) in domain schema.
-          - `False`: proven nullable in domain schema (MUST emit NULLS FIRST / NULLS LAST).
-          - `None`: cannot prove non-nullability (expression, alias, CTE, or ambiguous column).
+        Returns `(not_null, from_outer_join)`:
+          - `(True, False)`: proven NOT NULL (or primary key) in a non-outer-joined table.
+          - `(False, True)`: column comes from a LEFT/RIGHT/FULL OUTER JOIN nullable side!
+          - `(False, False)`: proven nullable in domain schema.
+          - `(None, False)`: cannot prove non-nullability (expression, alias, CTE, or ambiguous).
         """
         if not expr_tokens:
-            return None
+            return None, False
         qual: str | None = None
         col_name: str | None = None
         if len(expr_tokens) == 1 and expr_tokens[0].kind in ("WORD", "QIDENT"):
@@ -258,43 +273,52 @@ class _ReadParser:
             qual = expr_tokens[0].value.lower()
             col_name = expr_tokens[2].value.lower()
         else:
-            return None
+            return None, False
 
         # Search innermost table scope first
-        for tables, aliases in reversed(self.table_scopes):
+        for tables, aliases, outer_nulls in reversed(self.table_scopes):
             if qual is not None:
+                if qual in outer_nulls:
+                    return False, True
                 tbl_name = aliases.get(qual)
                 if tbl_name is None:
                     continue
+                if tbl_name in outer_nulls:
+                    return False, True
                 tschema = self.schema.tables.get(tbl_name)
                 if tschema is None:
-                    return None
+                    return None, False
                 cschema = tschema.columns_by_name.get(col_name)
                 if cschema is None:
-                    return None
-                return bool(cschema.not_null or cschema.pk_order > 0)
+                    return None, False
+                return bool(cschema.not_null or cschema.pk_order > 0), False
             else:
                 matches = []
+                any_outer = False
                 for tbl_name in tables:
                     tschema = self.schema.tables.get(tbl_name)
                     if tschema and col_name in tschema.columns_by_name:
                         matches.append(tschema.columns_by_name[col_name])
+                        if tbl_name in outer_nulls:
+                            any_outer = True
+                if any_outer:
+                    return False, True
                 if len(matches) == 1:
                     cschema = matches[0]
-                    return bool(cschema.not_null or cschema.pk_order > 0)
+                    return bool(cschema.not_null or cschema.pk_order > 0), False
                 if len(matches) > 1:
                     if all(c.not_null or c.pk_order > 0 for c in matches):
-                        return True
-                    return False
-        return None
+                        return True, False
+                    return False, False
+        return None, False
 
     def _format_order_item(self, expr_sql: str, expr_tokens: list[_Token], dir_kw: str | None, nulls_kw: str | None) -> str:
         """Render ORDER BY item preserving SQLite NULL ordering semantics in PostgreSQL.
 
         SQLite orders NULLs first on ASC and last on DESC; PostgreSQL defaults to the opposite.
         - Explicit NULLS FIRST/LAST is preserved verbatim.
-        - Proven NOT NULL columns omit redundant NULLS clause.
-        - Nullable columns automatically emit `ASC NULLS FIRST` or `DESC NULLS LAST`.
+        - Proven NOT NULL columns (not on nullable outer-join side) omit redundant NULLS clause.
+        - Nullable / outer-joined columns automatically emit `ASC NULLS FIRST` or `DESC NULLS LAST`.
         - Unknown expressions/aliases/CTE columns emit `ASC NULLS FIRST` / `DESC NULLS LAST`
           and attach a `nullable_order_by_review` note.
         """
@@ -303,14 +327,16 @@ class _ReadParser:
             return f"{expr_sql}{dir_part} {nulls_kw}"
 
         is_desc = dir_kw == "DESC"
-        not_null = self._resolve_order_expr_not_null(expr_tokens)
+        not_null, from_outer_join = self._resolve_order_expr_not_null(expr_tokens)
         if not_null is True:
             dir_part = f" {dir_kw}" if dir_kw else ""
             return f"{expr_sql}{dir_part}"
 
         effective_dir = "DESC" if is_desc else "ASC"
         effective_nulls = "NULLS LAST" if is_desc else "NULLS FIRST"
-        if not_null is None:
+        if from_outer_join:
+            self._note(f"outer_join_nullable_order_by:{expr_sql}")
+        elif not_null is None:
             self._note(f"nullable_order_by_review:{expr_sql}")
         else:
             self._note(f"nullable_order_by_nulls_added:{expr_sql}")
@@ -433,7 +459,7 @@ class _ReadParser:
 
     def _parse_select_core(self) -> str:
         self.expect_word("SELECT")
-        self.table_scopes.append(([], {}))
+        self.table_scopes.append(([], {}, set()))
         try:
             parts = ["SELECT"]
             if self.match_word("DISTINCT"):
@@ -509,15 +535,18 @@ class _ReadParser:
         return expr_sql
 
     def _parse_from_clause(self) -> str:
-        parts = [self._parse_table_or_subquery()]
+        parts = [self._parse_table_or_subquery(outer_nullable=False)]
         while True:
             if self.match_punc(","):
-                parts.append(", " + self._parse_table_or_subquery())
+                parts.append(", " + self._parse_table_or_subquery(outer_nullable=False))
                 continue
             join_kw = self._try_parse_join_op()
             if join_kw is None:
                 break
-            rhs = self._parse_table_or_subquery()
+            rhs_outer_nullable = join_kw.startswith("LEFT") or join_kw.startswith("FULL")
+            if join_kw.startswith("RIGHT") or join_kw.startswith("FULL"):
+                self._mark_existing_scope_outer_nullable()
+            rhs = self._parse_table_or_subquery(outer_nullable=rhs_outer_nullable)
             constraint = ""
             if self.match_word("ON"):
                 constraint = " ON " + self._parse_expr()
@@ -562,7 +591,7 @@ class _ReadParser:
             raise _ManualRewrite("natural_join_manual_rewrite")
         return None
 
-    def _parse_table_or_subquery(self) -> str:
+    def _parse_table_or_subquery(self, *, outer_nullable: bool = False) -> str:
         if self.match_punc("("):
             if self.peek().kind == "WORD" and self.peek().upper == "WITH":
                 sub = self._parse_with_select()
@@ -570,6 +599,11 @@ class _ReadParser:
                 sub = self._parse_compound_select()
             self.expect_punc(")")
             alias = self._parse_optional_table_alias()
+            if outer_nullable and alias.strip() and self.table_scopes:
+                raw_a = alias.strip()
+                if raw_a.upper().startswith("AS "):
+                    raw_a = raw_a[3:].strip()
+                self.table_scopes[-1][2].add(raw_a.strip('"').lower())
             return f"({sub}){alias}"
 
         tbl_tok = self.advance()
@@ -607,12 +641,16 @@ class _ReadParser:
             raise _ManualRewrite("not_indexed_manual_rewrite")
 
         alias = self._parse_optional_table_alias()
+        raw_alias = alias.strip()
+        if raw_alias.upper().startswith("AS "):
+            raw_alias = raw_alias[3:].strip()
+        raw_alias = raw_alias.strip('"')
         if not self._in_cte(low):
-            raw_alias = alias.strip()
-            if raw_alias.upper().startswith("AS "):
-                raw_alias = raw_alias[3:].strip()
-            raw_alias = raw_alias.strip('"')
-            self._register_from_table(low, raw_alias or None)
+            self._register_from_table(low, raw_alias or None, outer_nullable=outer_nullable)
+        elif outer_nullable and self.table_scopes:
+            self.table_scopes[-1][2].add(low)
+            if raw_alias:
+                self.table_scopes[-1][2].add(raw_alias.lower())
         # Check again after alias for INDEXED BY
         if self.peek().kind == "WORD" and self.peek().upper == "INDEXED":
             raise _ManualRewrite("indexed_by_manual_rewrite")
@@ -808,6 +846,11 @@ class _ReadParser:
         while self.peek().kind == "OP" and self.peek().value in ("*", "/", "%"):
             op = self.advance().value
             rhs = self._parse_unary()
+            if op == "/":
+                # CR r2 F4: SQLite integer division truncates; PG SUM(bigint)/COUNT(*) returns numeric!
+                self._note("division_integer_vs_numeric_review")
+                if re.search(r"\b(?:SUM|COUNT|AVG)\s*\(", f"{left} {rhs}", re.IGNORECASE):
+                    self._note("aggregate_division_numeric_cast_review")
             left = f"{left} {op} {rhs}"
         return left
 
@@ -945,6 +988,11 @@ class _ReadParser:
         if pg_type is None:
             raise _ManualRewrite(f"unsupported_cast_type:{raw_type.lower() or 'empty'}")
         self.expect_punc(")")
+        # CR r2 F4: SQLite CAST(x AS INTEGER) truncates toward zero (1.9 -> 1, -1.9 -> -1),
+        # whereas PG CAST(float AS BIGINT) rounds half away from zero (1.9 -> 2, -1.9 -> -2)!
+        if pg_type in ("BIGINT", "INTEGER", "SMALLINT"):
+            self._note("cast_integer_trunc_toward_zero")
+            return f"CAST(TRUNC(({inner})::numeric) AS {pg_type})"
         return f"CAST({inner} AS {pg_type})"
 
     def _parse_function_call(self) -> str:
@@ -1071,10 +1119,16 @@ class _ReadParser:
             return f"STRPOS({arg_sqls[0]}, {arg_sqls[1]})"
 
         if fn == "max" and len(args) >= 2 and not distinct:
-            return f"GREATEST({', '.join(arg_sqls)})"
+            # CR r2 F4: SQLite scalar MAX(a, b, ...) returns NULL if ANY arg is NULL,
+            # whereas PG GREATEST(a, b, ...) ignores NULLs! Emit NULL-preserving CASE.
+            null_checks = " OR ".join(f"({a}) IS NULL" for a in arg_sqls)
+            self._note("scalar_max_min_null_preserving_case")
+            return f"(CASE WHEN {null_checks} THEN NULL ELSE GREATEST({', '.join(arg_sqls)}) END)"
 
         if fn == "min" and len(args) >= 2 and not distinct:
-            return f"LEAST({', '.join(arg_sqls)})"
+            null_checks = " OR ".join(f"({a}) IS NULL" for a in arg_sqls)
+            self._note("scalar_max_min_null_preserving_case")
+            return f"(CASE WHEN {null_checks} THEN NULL ELSE LEAST({', '.join(arg_sqls)}) END)"
 
         if fn == "total":
             if len(args) != 1:

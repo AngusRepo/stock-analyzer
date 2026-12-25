@@ -53,6 +53,58 @@ class TestP0AllSqlInventoryRatchet(unittest.TestCase):
             self.assertNotIn("line", rec)
             self.assertNotIn("lineno", rec)
 
+    def test_f3_previously_missed_files_fail_closed_parsing_unclassified_and_locks(self) -> None:
+        inv_path = SCRIPT_DIR / "all_sql_inventory.json"
+        data = json.loads(inv_path.read_text(encoding="utf-8"))
+        by_file: dict[str, list[dict]] = {}
+        for st in data["statements"]:
+            by_file.setdefault(st["file"], []).append(st)
+
+        # 1. All 5 previously-missed files MUST be present with expected minimum counts!
+        self.assertGreaterEqual(len(by_file.get("worker/src/routes/auth.ts", [])), 10)
+        self.assertGreaterEqual(len(by_file.get("worker/src/lib/pttBuzz.ts", [])), 2)
+        self.assertGreaterEqual(len(by_file.get("ml-controller/services/finlab_canonical_materializer.py", [])), 10)
+        self.assertGreaterEqual(len(by_file.get("tools/screener_l05_receipt_backfill.ts", [])), 10)
+        # Array-joined SQL collapses the 3-line INSERT..SELECT..WHERE NOT EXISTS fragment into 1 complete statement (8 total)
+        self.assertGreaterEqual(len(by_file.get("tools/screener_funnel_universe_backfill.ts", [])), 8)
+
+        # 2. Fail-closed parsing: SyntaxError in Python and unterminated string/regex in TS MUST raise!
+        with self.assertRaises(RuntimeError):
+            inv_mod._extract_python_sql_literals("def broken(:\n  pass\n", "broken.py")
+        with self.assertRaises(RuntimeError):
+            inv_mod._extract_ts_sql_literals("const x = 'unterminated", "broken.ts")
+        with self.assertRaises(RuntimeError):
+            inv_mod._extract_ts_sql_literals("const r = /unterminated\n", "broken_re.ts")
+
+        # 3. F3 Supplement: unknown/dynamic table SQL MUST classify as `unclassified` (NEVER silent non_domain!)
+        tbd, dbt = inv_mod.load_all_domain_tables(REPO_ROOT)
+        dom, _, _, _ = inv_mod._extract_tables_and_domains(
+            "worker/src/lib/unknownNewFile.ts",
+            "SELECT * FROM ${unknownDynamicTable} WHERE id = ?",
+            tbd,
+            dbt,
+        )
+        self.assertEqual(dom, "unclassified")
+
+        # 4. Catalog-driven pg_native_status: an unmigrated execution SQL must NOT match catalog!
+        exact_pairs, by_cat_file = inv_mod._build_verified_catalog_matcher(REPO_ROOT)
+        self.assertFalse(
+            inv_mod._is_in_verified_catalog(
+                "worker/src/lib/riskAudit.ts",
+                "SELECT * FROM risk_audit_log WHERE symbol = ?",
+                exact_pairs,
+                by_cat_file,
+            )
+        )
+
+        # 5. SPEC concurrency rule #5: every write statement has `requires_lock` & `lock`;
+        # every migrated execution/research write has a non-empty lock value.
+        for st in data["statements"]:
+            self.assertIn("lock", st)
+            self.assertIn("requires_lock", st)
+            if st["direction"] == "write" and st["pg_native_status"] == "migrated_verified":
+                self.assertTrue(bool(st["lock"]), f"Migrated write missing lock: {st['statement_key']}")
+
 
 if __name__ == "__main__":
     unittest.main()

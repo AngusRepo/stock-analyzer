@@ -3,6 +3,22 @@ import { readL4ExecutionPlan, dailyPlanOwner } from './paperDailyPlanRuntime'
 import { planIdFromWatchPoints, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { paperDomainDatabase } from './paperDomainDatabase'
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL builder (not wired into live flow).
+export function buildPaperPendingBuyDisplayFillsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 3}`).join(',')
+  return (
+    'SELECT symbol, SUM(shares) AS shares, ' +
+    'SUM(price * shares) / SUM(shares) AS average_price, ' +
+    'MAX(created_at) AS last_fill_at, COUNT(*) AS order_count ' +
+    "FROM paper.paper_orders WHERE account_id = 1 AND side = 'buy' " +
+    `AND created_at >= $1 AND created_at < $2 AND symbol IN (${placeholders}) ` +
+    'GROUP BY symbol'
+  )
+}
+
 /** Display the signed plan, never invoke optimization or grant execution authority. */
 export function projectPendingPlan(plan: L4PortfolioPlan | null, symbol: string, points: unknown, date: string) {
   if (!plan?.execution_review || plan.execution_review.tradeDate !== date) return null

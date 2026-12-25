@@ -4,6 +4,18 @@ import json
 from google.api_core.exceptions import NotFound
 from services import premarket_pipeline as owner
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+PG_PREMARKET_ALLOCATION_MANIFEST_BY_ID_SQL = (
+    "SELECT snapshot_id, signal_date, source_run_id, snapshot_kind "
+    "FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1"
+)
+PG_PREMARKET_SERVING_PREDICTIONS_BY_RUN_SQL = (
+    "SELECT stock_id, entry_price, stop_loss, target1, target2, forecast_data "
+    "FROM paper.premarket_serving_predictions_v1 "
+    "WHERE prediction_date = $1 AND producer_run_id = $2 "
+    "ORDER BY stock_id ASC"
+)
+
 def read(day, run_id, *, client=None):
     b = owner.bucket(client)
     try:

@@ -42,6 +42,12 @@ except ImportError:
 
 # ── Data Loading ─────────────────────────────────────────────────────────────
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+PG_OPTUNA_SLTP_ORDERS_SQL = (
+    "SELECT symbol, side, price, shares, total_cost, confidence, signal, note, created_at "
+    "FROM paper.paper_orders ORDER BY created_at ASC NULLS FIRST LIMIT 1000"
+)
+
 def load_orders(csv_path: str) -> pl.DataFrame:
     """Load paper_orders from CSV."""
     return (

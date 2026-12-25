@@ -135,6 +135,10 @@ export async function runPreMarketWarmup(env: Bindings, phase: 'all' | 'setup' |
   return hasDrift ? `ERROR: control-plane drift ${summary}` : summary
 }
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_CRON_INTRADAY_BUY_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS cnt FROM paper.paper_orders WHERE created_at >= $1 AND side = 'buy'"
+
 async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twTodayStr: string) {
   ctx.waitUntil((async () => {
     const started = Date.now()

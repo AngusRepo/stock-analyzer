@@ -133,6 +133,62 @@ export function buildPendingBuyExecutionPreviews(rows: ExecutionPreviewRow[], en
   return previews
 }
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL builder (not wired into live flow).
+export function buildPaperPendingBuyExecutionPreviewsPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const firstSymbols = Array.from({ length: symbolCount }, (_, i) => `$${i + 3}`).join(',')
+  const secondBase = symbolCount + 3
+  const secondSymbols = Array.from({ length: symbolCount }, (_, i) => `$${secondBase + 2 + i}`).join(',')
+  return `
+    WITH candidate_events AS (
+      SELECT symbol, status, reason, detail_json, created_at, id,
+             CASE
+               WHEN event_type = 'intraday_technical_decision' AND source IN ('or15_vwap_entry_v1','or15-5m-orl8-20-v1') THEN 'or15'
+               ELSE 'allocator'
+             END AS kind
+        FROM paper.paper_execution_events
+       WHERE account_id = CAST($1 AS BIGINT) AND trade_date = $2
+         AND symbol IN (${firstSymbols})
+         AND (
+           (event_type = 'intraday_technical_decision' AND source IN ('or15_vwap_entry_v1','or15-5m-orl8-20-v1'))
+           OR (event_type = 'pending_buy' AND source = 'intraday_check' AND status LIKE 'allocator_%')
+         )
+      UNION ALL
+      SELECT symbol, status, reason, detail_json, created_at, id, 'blocker' AS kind
+        FROM paper.paper_execution_events
+       WHERE account_id = CAST($${secondBase} AS BIGINT) AND trade_date = $${secondBase + 1}
+         AND symbol IN (${secondSymbols})
+         AND ((event_type = 'paper_order' AND status = 'blocked')
+           OR (event_type = 'pending_buy' AND source = 'intraday_check'
+             AND status IN ('allocator_skip','quote_unavailable','execution_blocked')
+             AND reason NOT IN ('swing_waiting_next_bar','swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified')
+             AND reason NOT LIKE 'swing_waiting_%'))
+    ), classified AS (
+      SELECT *,
+        CASE WHEN kind = 'or15' AND sv_compat.json_valid(detail_json)
+          AND jsonb_typeof(detail_json::jsonb #> '{signal,conditions,plan}') = 'boolean'
+          THEN 1 ELSE 0 END AS has_assessment,
+        CASE WHEN kind = 'or15' AND sv_compat.json_valid(detail_json)
+          AND jsonb_typeof(detail_json::jsonb #> '{signal,conditions,opening_limit}') = 'boolean'
+          THEN 1 ELSE 0 END AS has_daily
+        FROM candidate_events
+    ), ranked AS (
+      SELECT *,
+        ROW_NUMBER() OVER (PARTITION BY symbol, kind ORDER BY id DESC) AS rn,
+        ROW_NUMBER() OVER (PARTITION BY symbol, kind, has_assessment ORDER BY id DESC) AS assessment_rn,
+        ROW_NUMBER() OVER (PARTITION BY symbol, kind, has_daily ORDER BY id DESC) AS daily_rn
+        FROM classified
+    )
+    SELECT symbol, kind, status, reason, detail_json, created_at
+      FROM ranked
+     WHERE (rn = 1 AND (kind IN ('or15','blocker') OR created_at >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-5 minutes', 'YYYY-MM-DD HH24:MI:SS')))
+        OR (kind = 'or15' AND has_assessment = 1 AND assessment_rn = 1)
+        OR (kind = 'or15' AND has_daily = 1 AND daily_rn = 1)
+     ORDER BY id ASC`
+}
+
 export async function loadPendingBuyExecutionPreviews(
   env: Bindings,
   tradeDate: string,

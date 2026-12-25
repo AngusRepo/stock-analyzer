@@ -23,6 +23,7 @@ from services.execution_submission_control import (
     ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
     AsyncSubmissionControlAlertDispatcher,
     D1SubmissionControl,
+    _accepts_kwarg,
     notify_control_unreadable_blocked,
     order_path_read_timeout,
     unreadable_control_reason,
@@ -111,7 +112,7 @@ class PersistentFinlabExecutionGateway:
         self.account_factory = account_factory
         # R17: every leg re-reads the durable pause/resume chain under the broker lock.
         self.submission_control = submission_control if submission_control is not None else D1SubmissionControl(
-            env=self.env, read_timeout=order_path_read_timeout(self.env))
+            env=self.env, read_timeout=order_path_read_timeout(self.env), service="gateway")
         self._now = now or clock or (lambda: datetime.now(timezone.utc))
         self._account: Any | None = None
         self._clock = clock or self._now
@@ -505,7 +506,11 @@ class PersistentFinlabExecutionGateway:
     ) -> None:
         try:
             if side is not None and hasattr(self.submission_control, "closed_reason_for_side"):
-                reason = self.submission_control.closed_reason_for_side(side)
+                fn = self.submission_control.closed_reason_for_side
+                if _accepts_kwarg(fn, "trading_date"):
+                    reason = fn(side, trading_date=trading_date)
+                else:
+                    reason = fn(side)
             else:
                 reason = self.submission_control.closed_reason()
         except Exception as exc:

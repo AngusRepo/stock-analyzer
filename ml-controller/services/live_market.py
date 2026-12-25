@@ -30,9 +30,12 @@ from services.execution_gateway_shadow_relay import fetch_google_identity_token
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.live_config import LiveConfigInvalid, in_continuous_session, live_limits
 from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
     check_trial_window,
+    is_sha256_hex,
     is_trial_enabled,
+    is_trial_scope,
     load_trial_authorization,
     trial_approval_scope,
 )
@@ -69,7 +72,8 @@ class GatewayLiveMarket:
                  post_fn: Callable[..., Any] = httpx.post,
                  identity_token_provider: Callable[[str], str] | None = None,
                  now: Callable[[], datetime] | None = None,
-                 trial_authorization_loader: Callable[[], Any] | None = None) -> None:
+                 trial_authorization_loader: Callable[[], Any] | None = None,
+                 submission_state: Callable[[], Mapping[str, Any]] | None = None) -> None:
         self._env = env if env is not None else os.environ
         try:
             self._config, self._freshness = live_limits(live_config, self._env)
@@ -83,6 +87,7 @@ class GatewayLiveMarket:
         self._identity = identity_token_provider or fetch_google_identity_token
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._trial_authorization_loader = trial_authorization_loader
+        self._submission_state = submission_state
         self.marks_error: str | None = None  # why the last account() read has no marks at all
 
     # --- private execution gateway (read routes only) ---
@@ -195,22 +200,57 @@ class GatewayLiveMarket:
         else:
             if not trial_enabled:
                 raise LiveMarketUnavailable("live_config_mode_not_live")
+            side = str(intent.get("side") or "").lower()
+            now_pre = self._now().astimezone(timezone.utc)
             try:
-                trial_auth, trial_sha = load_trial_authorization(self._env, loader=self._trial_authorization_loader)
+                trial_auth, trial_sha = load_trial_authorization(
+                    self._env,
+                    loader=self._trial_authorization_loader,
+                    service="controller",
+                    now=now_pre,
+                )
             except TrialAuthorizationError as exc:
-                raise LiveMarketUnavailable(exc.reason) from None
-            window_err = check_trial_window(
-                trial_auth, now=self._now().astimezone(timezone.utc), side=str(intent.get("side") or "")
-            )
-            if window_err:
-                raise LiveMarketUnavailable(window_err)
-            approval = {
-                "approved_by": "Wei",
-                "kind": "trial",
-                "scope": trial_approval_scope(trial_sha),
-                "trial_authorization_sha256": trial_sha,
-                "release_sha": trial_auth["release_sha"],
-            }
+                if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS and self._submission_state is not None:
+                    try:
+                        ctrl_state = dict(self._submission_state())
+                    except Exception:
+                        ctrl_state = {}
+                    active_scope = str(ctrl_state.get("trial_approval_scope") or "").strip()
+                    active_sha = str(ctrl_state.get("trial_authorization_sha256") or "").strip().lower()
+                    if (
+                        ctrl_state.get("status") == "live_submission_open"
+                        and ctrl_state.get("authorization_kind") == "trial"
+                        and ctrl_state.get("trial_phase") == "degraded_sell_only"
+                        and is_trial_scope(active_scope)
+                        and is_sha256_hex(active_sha)
+                        and active_scope == trial_approval_scope(active_sha)
+                    ):
+                        approval = {
+                            "approved_by": "Wei",
+                            "kind": "trial",
+                            "scope": active_scope,
+                            "trial_authorization_sha256": active_sha,
+                            "degraded_sell_only_reason": exc.reason,
+                        }
+                        if exc.auth is not None:
+                            approval["controller_release_sha"] = exc.auth["controller_release_sha"]
+                            approval["gateway_release_sha"] = exc.auth["gateway_release_sha"]
+                    else:
+                        raise LiveMarketUnavailable(exc.reason) from None
+                else:
+                    raise LiveMarketUnavailable(exc.reason) from None
+            else:
+                window_err = check_trial_window(trial_auth, now=now_pre, side=side)
+                if window_err:
+                    raise LiveMarketUnavailable(window_err)
+                approval = {
+                    "approved_by": "Wei",
+                    "kind": "trial",
+                    "scope": trial_approval_scope(trial_sha),
+                    "trial_authorization_sha256": trial_sha,
+                    "controller_release_sha": trial_auth["controller_release_sha"],
+                    "gateway_release_sha": trial_auth["gateway_release_sha"],
+                }
         # Latency optimization (Card #162 11:42 TW): complete Hub + broker-truth reads BEFORE
         # stamping packet generated_at / expires_at so network I/O does not burn the 5s TTL.
         snapshots = {lot: {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": lot,

@@ -8,19 +8,28 @@ completes, without modifying the 20-day gate rules or frozen policy v2.
 Core invariants:
 1. Default OFF: LIVE_TRIAL_ENABLED must be explicitly truthy.
 2. Separate authorization from formal LIVE_GATE_RECEIPT_SHA256; neither can substitute
-   for the other. During trial, KV trading:live_config.mode remains 'paper' so formal
-   R4 gate G7 (mode == 'paper') never conflicts.
-3. Strict fail-closed validation of all 8 required fields (start_date, end_date,
-   max_single_order_twd, max_cumulative_buy_twd, max_concurrent_symbols, release_sha,
-   wei_approval_text, wei_approved_at) plus schema_version. No defaults for any field.
-4. Runtime release SHA (STOCKVISION_SOURCE_SHA) must match auth.release_sha.
+   for the other (even when LIVE_TRIAL_ENABLED is OFF). During trial, KV
+   trading:live_config.mode remains 'paper' so formal R4 gate G7 (mode == 'paper') never
+   conflicts.
+3. Strict fail-closed validation of all required fields (start_date, end_date,
+   max_single_order_twd, max_cumulative_buy_twd, max_concurrent_symbols,
+   controller_release_sha, gateway_release_sha, wei_approval_text, wei_approved_at) plus
+   schema_version. No defaults for any field; placeholder text starting with '<' and
+   future wei_approved_at timestamps are rejected.
+4. Runtime release SHA (STOCKVISION_SOURCE_SHA) must match the caller service's own field
+   (controller_release_sha on controller, gateway_release_sha on gateway), while both
+   services compute the identical authorization hash.
 5. Every order is re-checked before submission; any cap exceeded is rejected without
-   shrinking; any read failure rejects.
+   shrinking; any read failure rejects buys.
 6. After end_date or once the cumulative buy cap is reached, only sells are allowed;
    sells and stop-losses are never subject to the buy caps.
-7. One-click return-to-paper (R17 pause) always has highest priority over both buys
+7. Wei 12/25 AQ: when the control record is readable, its latest row is an active unpaused
+   trial resume, and either runtime release SHA mismatches or the trial authorization is
+   unreadable/missing, buys stop (0 buys) while sells/stop-losses still proceed with an
+   alert. When paused or when the control record is unreadable, both buys and sells stop.
+8. One-click return-to-paper (R17 pause) always has highest priority over both buys
    and sells; reopening after a pause requires a brand-new trial authorization approved
-   after the pause.
+   after the pause (and not in the future).
 """
 
 from __future__ import annotations
@@ -39,6 +48,7 @@ AUTH_ENV_KEY = "LIVE_TRIAL_AUTHORIZATION_JSON"
 SOURCE_SHA_ENV_KEY = "STOCKVISION_SOURCE_SHA"
 FORMAL_RECEIPT_ENV_KEY = "LIVE_GATE_RECEIPT_SHA256"
 TRIAL_SCOPE_PREFIX = "trial-authorization-v1:"
+VALID_SERVICE_ROLES = frozenset({"controller", "gateway"})
 
 REQUIRED_KEYS = frozenset({
     "schema_version",
@@ -47,9 +57,18 @@ REQUIRED_KEYS = frozenset({
     "max_single_order_twd",
     "max_cumulative_buy_twd",
     "max_concurrent_symbols",
-    "release_sha",
+    "controller_release_sha",
+    "gateway_release_sha",
     "wei_approval_text",
     "wei_approved_at",
+})
+
+# Wei 12/25 AQ: when control record is readable & unpaused active trial resume,
+# these errors stop buys (0 buys) while allowing sells/stop-losses + emitting alert.
+DEGRADED_SELL_ONLY_REASONS = frozenset({
+    "trial_release_sha_mismatch",
+    "trial_authorization_read_failed",
+    "trial_authorization_missing",
 })
 
 TW = ZoneInfo("Asia/Taipei")
@@ -62,9 +81,17 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 class TrialAuthorizationError(ValueError):
     """Fail-closed error carrying a stable machine-readable rejection reason."""
 
-    def __init__(self, reason: str) -> None:
+    def __init__(
+        self,
+        reason: str,
+        *,
+        auth: dict[str, Any] | None = None,
+        auth_sha: str | None = None,
+    ) -> None:
         super().__init__(reason)
         self.reason = reason
+        self.auth = auth
+        self.auth_sha = auth_sha
 
 
 def is_trial_enabled(env: Mapping[str, str] | None) -> bool:
@@ -81,6 +108,18 @@ def is_trial_scope(scope: Any) -> bool:
 
 def trial_approval_scope(auth_sha256: str) -> str:
     return f"{TRIAL_SCOPE_PREFIX}{auth_sha256}"
+
+
+def trial_service_role(env: Mapping[str, str] | None, *, service: str | None = None) -> str:
+    """Resolve which release SHA field this process checks ('controller' or 'gateway')."""
+    if service is not None:
+        normalized = str(service).strip().lower()
+        if normalized not in VALID_SERVICE_ROLES:
+            raise TrialAuthorizationError("trial_service_role_invalid")
+        return normalized
+    if isinstance(env, Mapping) and str(env.get("EXECUTION_GATEWAY_SERVICE_ROLE") or "").strip() == "dedicated_execution_gateway":
+        return "gateway"
+    return "controller"
 
 
 def canonical_trial_json(auth: Mapping[str, Any]) -> str:
@@ -111,6 +150,17 @@ def parse_aware_timestamp(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def check_trial_approved_at(auth: Mapping[str, Any], *, now: datetime) -> str | None:
+    """F2: wei_approved_at must be timezone-aware and must not lie in the future."""
+    approved_at = parse_aware_timestamp(auth.get("wei_approved_at"))
+    if approved_at is None:
+        return "trial_authorization_wei_approved_at_invalid"
+    current = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    if approved_at > current.astimezone(timezone.utc):
+        return "trial_authorization_wei_approved_at_future"
+    return None
+
+
 def _parse_date(value: Any, field: str) -> date:
     if not isinstance(value, str) or not _DATE_RE.fullmatch(value):
         raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
@@ -128,6 +178,12 @@ def _positive_amount(value: Any, field: str) -> float:
 
 def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
+    return value
+
+
+def _git_sha(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not _GIT_SHA_RE.fullmatch(value):
         raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
     return value
 
@@ -151,12 +207,14 @@ def validate_trial_authorization(value: Any) -> dict[str, Any]:
     max_cumulative = _positive_amount(value["max_cumulative_buy_twd"], "max_cumulative_buy_twd")
     max_symbols = _positive_int(value["max_concurrent_symbols"], "max_concurrent_symbols")
 
-    release_sha = value["release_sha"]
-    if not isinstance(release_sha, str) or not _GIT_SHA_RE.fullmatch(release_sha):
-        raise TrialAuthorizationError("trial_authorization_release_sha_invalid")
+    controller_sha = _git_sha(value["controller_release_sha"], "controller_release_sha")
+    gateway_sha = _git_sha(value["gateway_release_sha"], "gateway_release_sha")
 
     approval_text = value["wei_approval_text"]
-    if not isinstance(approval_text, str) or not approval_text.strip():
+    if not isinstance(approval_text, str):
+        raise TrialAuthorizationError("trial_authorization_wei_approval_text_invalid")
+    stripped_text = approval_text.strip()
+    if not stripped_text or stripped_text.startswith("<"):
         raise TrialAuthorizationError("trial_authorization_wei_approval_text_invalid")
 
     approved_at_raw = value["wei_approved_at"]
@@ -170,21 +228,18 @@ def validate_trial_authorization(value: Any) -> dict[str, Any]:
         "max_single_order_twd": max_single,
         "max_cumulative_buy_twd": max_cumulative,
         "max_concurrent_symbols": max_symbols,
-        "release_sha": release_sha,
-        "wei_approval_text": approval_text.strip(),
+        "controller_release_sha": controller_sha,
+        "gateway_release_sha": gateway_sha,
+        "wei_approval_text": stripped_text,
         "wei_approved_at": approved_at_raw.strip(),
     }
 
 
-def load_trial_authorization(
+def _read_raw_authorization(
     env: Mapping[str, str] | None,
     *,
     loader: Callable[[], Any] | None = None,
-) -> tuple[dict[str, Any], str]:
-    """Read, validate, check runtime release SHA and mutual exclusion against formal receipt.
-
-    Always re-reads from the loader/env; never caches across orders.
-    """
+) -> Any:
     if not isinstance(env, Mapping):
         raise TrialAuthorizationError("trial_authorization_read_failed")
 
@@ -202,28 +257,65 @@ def load_trial_authorization(
             if not text:
                 raise TrialAuthorizationError("trial_authorization_missing")
             try:
-                raw = json.loads(text)
+                return json.loads(text)
             except Exception:
                 raise TrialAuthorizationError("trial_authorization_read_failed") from None
-    else:
-        raw_env = env.get(AUTH_ENV_KEY)
-        if raw_env is None or not str(raw_env).strip():
-            raise TrialAuthorizationError("trial_authorization_missing")
-        try:
-            raw = json.loads(str(raw_env))
-        except Exception:
-            raise TrialAuthorizationError("trial_authorization_read_failed") from None
+        return raw
 
+    raw_env = env.get(AUTH_ENV_KEY)
+    if raw_env is None or not str(raw_env).strip():
+        raise TrialAuthorizationError("trial_authorization_missing")
+    try:
+        return json.loads(str(raw_env))
+    except Exception:
+        raise TrialAuthorizationError("trial_authorization_read_failed") from None
+
+
+def try_trial_authorization_sha256(
+    env: Mapping[str, str] | None,
+    *,
+    loader: Callable[[], Any] | None = None,
+) -> str | None:
+    """Return the trial authorization hash if a valid JSON is present (even when trial is OFF).
+
+    Used by F4 to reject reusing a trial authorization hash as formal LIVE_GATE_RECEIPT_SHA256.
+    """
+    try:
+        raw = _read_raw_authorization(env, loader=loader)
+        return trial_authorization_sha256(raw)
+    except TrialAuthorizationError:
+        return None
+
+
+def load_trial_authorization(
+    env: Mapping[str, str] | None,
+    *,
+    loader: Callable[[], Any] | None = None,
+    service: str | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Read, validate, check approval time, formal-receipt exclusion and service release SHA.
+
+    Always re-reads from the loader/env; never caches across orders.
+    """
+    raw = _read_raw_authorization(env, loader=loader)
     auth = validate_trial_authorization(raw)
+    current = (now or datetime.now(timezone.utc))
+    approved_err = check_trial_approved_at(auth, now=current)
+    if approved_err:
+        raise TrialAuthorizationError(approved_err)
+
     auth_sha = trial_authorization_sha256(auth)
 
-    runtime_sha = str(env.get(SOURCE_SHA_ENV_KEY) or "").strip()
-    if not _GIT_SHA_RE.fullmatch(runtime_sha) or runtime_sha != auth["release_sha"]:
-        raise TrialAuthorizationError("trial_release_sha_mismatch")
-
-    formal_receipt = str(env.get(FORMAL_RECEIPT_ENV_KEY) or "").strip().lower()
+    formal_receipt = str((env or {}).get(FORMAL_RECEIPT_ENV_KEY) or "").strip().lower()
     if formal_receipt and formal_receipt == auth_sha:
         raise TrialAuthorizationError("trial_authorization_conflicts_with_formal_receipt")
+
+    role = trial_service_role(env, service=service)
+    expected_sha = auth[f"{role}_release_sha"]
+    runtime_sha = str((env or {}).get(SOURCE_SHA_ENV_KEY) or "").strip()
+    if not _GIT_SHA_RE.fullmatch(runtime_sha) or runtime_sha != expected_sha:
+        raise TrialAuthorizationError("trial_release_sha_mismatch", auth=auth, auth_sha=auth_sha)
 
     return auth, auth_sha
 

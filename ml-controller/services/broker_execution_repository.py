@@ -123,7 +123,7 @@ class BrokerExecutionRepository(Protocol):
     def system_sellable_shares(
         self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
     ) -> int: ...
-    def scope_buy_notional(self, approval_scope: str, *, exclude_key: str = "") -> float: ...
+    def scope_buy_notional(self, approval_scope: str, *, exclude_key: str = "", start_date: str | None = None) -> float: ...
     def open_buy_symbols(self, trade_date: str, *, exclude_key: str = "") -> list[str]: ...
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]: ...
     def list_legs(self, intent_id: str) -> list[dict[str, Any]]: ...
@@ -418,24 +418,60 @@ class D1BrokerExecutionRepository:
             legs.extend(ledgers[sym]["unreconciled_prior_day_legs"])
         return legs
 
-    def scope_buy_notional(self, approval_scope: str, *, exclude_key: str = "") -> float:
-        """Cumulative buy notional already reserved/submitted under one trial authorization scope."""
+    def scope_buy_notional(
+        self,
+        approval_scope: str,
+        *,
+        exclude_key: str = "",
+        start_date: str | None = None,
+    ) -> float:
+        """Cumulative buy notional under one trial authorization scope (F3).
+
+        Excludes only orders with no broker_order_id and 0 filled_shares (never reached
+        the broker). Broker-submitted / cancel-failed / partially-filled / CANCELLED /
+        UNKNOWN orders are always counted at full requested notional.
+        """
+        date_clause = " AND i.trade_date >= ?" if start_date else ""
+        params: list[Any] = [approval_scope, exclude_key]
+        if start_date:
+            params.append(start_date)
         rows = self._query(
-            """SELECT COALESCE(SUM(requested_shares * limit_price), 0) AS total
-               FROM broker_execution_intents
-               WHERE approval_scope=? AND side='buy' AND idempotency_key!=?
-                 AND status NOT IN ('BLOCKED','REJECTED')""",
-            [approval_scope, exclude_key],
+            f"""SELECT COALESCE(SUM(i.requested_shares * i.limit_price), 0) AS total
+               FROM broker_execution_intents i
+               WHERE i.approval_scope=? AND i.side='buy' AND i.idempotency_key!=?{date_clause}
+                 AND (
+                   i.status NOT IN ('BLOCKED','REJECTED')
+                   OR EXISTS (
+                     SELECT 1 FROM broker_execution_legs l
+                     WHERE l.intent_id = i.intent_id
+                       AND (
+                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
+                         OR COALESCE(l.filled_shares, 0) > 0
+                       )
+                   )
+                 )""",
+            params,
             5.0,
         )
         return float((rows[0] if rows else {}).get("total") or 0.0)
 
     def open_buy_symbols(self, trade_date: str, *, exclude_key: str = "") -> list[str]:
-        """Symbols with non-rejected buy intents today that may not yet appear in broker positions."""
+        """Symbols with buy intents today that may hold or have reached the broker (F3)."""
         rows = self._query(
-            """SELECT DISTINCT symbol FROM broker_execution_intents
-               WHERE trade_date=? AND side='buy' AND idempotency_key!=?
-                 AND status NOT IN ('BLOCKED','REJECTED')""",
+            """SELECT DISTINCT i.symbol
+               FROM broker_execution_intents i
+               WHERE i.trade_date=? AND i.side='buy' AND i.idempotency_key!=?
+                 AND (
+                   i.status NOT IN ('BLOCKED','REJECTED')
+                   OR EXISTS (
+                     SELECT 1 FROM broker_execution_legs l
+                     WHERE l.intent_id = i.intent_id
+                       AND (
+                         (l.broker_order_id IS NOT NULL AND TRIM(l.broker_order_id) != '')
+                         OR COALESCE(l.filled_shares, 0) > 0
+                       )
+                   )
+                 )""",
             [trade_date, exclude_key],
             5.0,
         )

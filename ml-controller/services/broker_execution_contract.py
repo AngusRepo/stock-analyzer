@@ -130,6 +130,37 @@ def _extract_aliased_int(raw: Mapping[str, Any], primary: str, alias: str) -> tu
     return primary_val if has_primary else alias_val, True
 
 
+def extract_execution_quote_max_age_ms(trading_config: Mapping[str, Any] | None) -> dict[str, int] | None:
+    """Read and validate the 4 quote-freshness ceilings from trading:config.position.executionQuoteMaxAgeMs.
+
+    Single owner shared with Worker (board#236 / Wei 2026-12-22 AQ). No Python fallback default:
+    missing or out-of-bounds values return None so callers fail closed.
+    """
+    position = trading_config.get("position") if isinstance(trading_config, Mapping) else None
+    raw = position.get("executionQuoteMaxAgeMs") if isinstance(position, Mapping) else None
+    if not isinstance(raw, Mapping) or set(raw.keys()) != {"book", "l5Board", "l5OddLot", "signal"}:
+        return None
+    book = _strict_int(raw.get("book"))
+    l5_board = _strict_int(raw.get("l5Board"))
+    l5_odd_lot = _strict_int(raw.get("l5OddLot"))
+    signal = _strict_int(raw.get("signal"))
+    if (
+        not _in_bound("book", book)
+        or not _in_bound("l5_board", l5_board)
+        or not _in_bound("l5_odd_lot", l5_odd_lot)
+        or not _in_bound("signal", signal)
+        or book > l5_board  # type: ignore[operator]
+        or book > l5_odd_lot  # type: ignore[operator]
+    ):
+        return None
+    return {
+        "book": book,  # type: ignore[dict-item]
+        "l5_board": l5_board,  # type: ignore[dict-item]
+        "l5_odd_lot": l5_odd_lot,  # type: ignore[dict-item]
+        "signal": signal,  # type: ignore[dict-item]
+    }
+
+
 def resolve_execution_quote_max_age_ms(
     packet: Mapping[str, Any],
     *,
@@ -355,7 +386,7 @@ def _limits(live_config: Mapping[str, Any] | None, env: Mapping[str, str], error
         return live_limits(live_config, env)
     except LiveConfigInvalid as exc:
         errors.append(str(exc))
-        return None, {"max_packet_age_seconds": 0, "max_snapshot_age_ms": 0, "max_broker_truth_age_seconds": 0}
+        return None, {"max_packet_age_seconds": 0, "max_broker_truth_age_seconds": 0}
 
 
 def validate_execution_packet(
@@ -478,16 +509,11 @@ def validate_execution_packet(
     quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
     errors.extend(limit_errors)
     packet_book_limit = quote_limits["book"] if quote_limits is not None else None
-    effective_snapshot_age = (
-        min(packet_book_limit, freshness["max_snapshot_age_ms"])
-        if (packet_book_limit is not None and config is not None)
-        else packet_book_limit
-    )
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=effective_snapshot_age,
+            max_snapshot_age_ms=packet_book_limit,
             expected_snapshot_max_age_ms=packet_book_limit,
             enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )
@@ -585,16 +611,11 @@ def validate_execution_shadow_packet(
     quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=env)
     errors.extend(limit_errors)
     packet_book_limit = quote_limits["book"] if quote_limits is not None else None
-    effective_snapshot_age = (
-        min(packet_book_limit, freshness["max_snapshot_age_ms"])
-        if (packet_book_limit is not None and config is not None)
-        else packet_book_limit
-    )
     errors.extend(
         _snapshot_errors(
             packet,
             intent,
-            max_snapshot_age_ms=effective_snapshot_age,
+            max_snapshot_age_ms=packet_book_limit,
             expected_snapshot_max_age_ms=packet_book_limit,
             enforce_snapshot_max_age_match="execution_quote_max_age_ms" in packet,
         )

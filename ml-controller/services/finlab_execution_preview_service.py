@@ -7,6 +7,8 @@ when a live-submit flag or broker order id appears.
 
 from __future__ import annotations
 
+import math
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Callable
 
 from services.finlab_execution_adapter import (
@@ -39,6 +41,25 @@ def _is_tw_tick_price(price: float) -> bool:
     scaled_price = round(price * 100)
     scaled_tick = max(1, round(tick * 100))
     return scaled_price % scaled_tick == 0
+
+
+def round_tw_tick_price(price: float, *, side: str) -> float:
+    """Round a positive price to a legal TWSE/TPEx tick using the gateway tick table.
+
+    Buy rounds UP (more marketable limit); sell rounds DOWN (more marketable limit).
+    """
+    side_lower = str(side or "").strip().lower()
+    if side_lower not in {"buy", "sell"}:
+        raise ValueError("tw_tick_side_invalid")
+    if isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0:
+        raise ValueError("tw_tick_price_invalid")
+    decimal_price = Decimal(str(float(price)))
+    tick = Decimal(str(_tw_tick_size(float(decimal_price))))
+    rounding = ROUND_CEILING if side_lower == "buy" else ROUND_FLOOR
+    rounded = float((decimal_price / tick).to_integral_value(rounding=rounding) * tick)
+    if rounded <= 0 or not _is_tw_tick_price(rounded):
+        raise ValueError("tw_tick_price_invalid")
+    return rounded
 
 
 def _validate_order_legs(intent: dict[str, Any], requested_shares: int) -> str | None:

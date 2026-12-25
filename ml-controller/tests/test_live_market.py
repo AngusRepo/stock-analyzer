@@ -28,6 +28,10 @@ RISK = {"system": {"killSwitch": False},
 NOW = _tw("2026-12-10", "10:00").astimezone(timezone.utc)
 TRUTH = {"status": "ready", "observed_at": NOW.isoformat(), "exchange": "TSE", "reference_price": 100.0,
          "limit_up": 110.0, "limit_down": 90.0, "available_cash": 500_000.0, "position_shares": 2000}
+TRADING_CONFIG = {
+    "fees": FEES,
+    "position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}},
+}
 
 
 def _observation(positions, request_id):
@@ -49,19 +53,21 @@ class Http:
 
 
 def _market(http, **kw):
-    return lm.GatewayLiveMarket(live_config=kw.pop("config", _config()), risk_config=kw.pop("risk", RISK),
+    return lm.GatewayLiveMarket(live_config=kw.pop("config", _config()),
+                                trading_config=kw.pop("trading_config", TRADING_CONFIG),
+                                risk_config=kw.pop("risk", RISK),
                                 trading_day_confirmed=kw.pop("day", True), env=kw.pop("env", ENV), post_fn=http,
                                 identity_token_provider=lambda audience: "iam", now=lambda: NOW)
 
 
-def _books(monkeypatch, errors=(), bid=99.5, ask=100.0, odd_bid=None):
+def _books(monkeypatch, errors=(), bid=99.5, ask=100.0, odd_bid=None, age_ms=100):
     seen = []
 
-    def fake(packet, *, env, post_fn, max_snapshot_age_ms):
-        seen.append(max_snapshot_age_ms)
+    def fake(packet, *, env, post_fn):
+        seen.append(packet.get("execution_quote_max_age_ms"))
         lots = [leg["lotType"] for leg in packet["intent"]["orderLegs"]]
         bad = [e for e in errors if e.endswith(tuple(lots))]
-        return {"errors": bad, "observations": {lot: {"lot_type": lot, "age_ms": 100, "ask": ask,
+        return {"errors": bad, "observations": {lot: {"lot_type": lot, "age_ms": age_ms, "ask": ask,
                 "bid": odd_bid if lot == "odd_lot" and odd_bid is not None else bid,
                 "source_time": NOW.isoformat(), "received_at": NOW.isoformat(), "confirmed_at": None,
                 "session_epoch": 7} for lot in lots}}
@@ -85,7 +91,8 @@ def test_the_packet_carries_the_brokers_exchange_and_the_intent_symbol(monkeypat
 def test_no_packet_outside_the_continuous_session(monkeypatch, at):
     _books(monkeypatch)
     http = Http({"/v1/broker-truth": lambda body: (200, dict(TRUTH))})
-    market = lm.GatewayLiveMarket(live_config=_config(), risk_config=RISK, trading_day_confirmed=True, env=ENV,
+    market = lm.GatewayLiveMarket(live_config=_config(), trading_config=TRADING_CONFIG, risk_config=RISK,
+                                  trading_day_confirmed=True, env=ENV,
                                   post_fn=http, identity_token_provider=lambda a: "iam",
                                   now=lambda: _tw("2026-12-10", at).astimezone(timezone.utc))
     with pytest.raises(lm.LiveMarketUnavailable, match="market_session_closed"):
@@ -94,18 +101,38 @@ def test_no_packet_outside_the_continuous_session(monkeypatch, at):
 
 
 def test_a_signed_packet_passes_the_gateway_contract(monkeypatch):
-    seen = _books(monkeypatch)
+    seen = _books(monkeypatch, age_ms=900)
     http = Http({"/v1/broker-truth": lambda body: (200, dict(TRUTH))})
-    packet, signature = _market(http).signed_packet(_intent(), "live-intake:paper_orders:9", "2026-12-10")
-    assert validate_execution_packet(packet, signature=signature, env=ENV, risk_config=RISK, daily_side_order_count=0,
-                                     live_config=_config(), fees=FEES, now=NOW) == []
-    assert seen == [500]  # the KV freshness bound reaches the Hub check
+    prod_env = {**ENV, "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"}
+    packet, signature = _market(http, env=prod_env).signed_packet(_intent(), "live-intake:paper_orders:9", "2026-12-10")
+    assert validate_execution_packet(packet, signature=signature, env=prod_env, risk_config=RISK,
+                                     daily_side_order_count=0, live_config=_config(), fees=FEES, now=NOW) == []
+    expected_limits = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "signal": 90_000}
+    assert seen == [expected_limits]  # single-owner trading:config limits reach the Hub check
+    assert packet["execution_quote_max_age_ms"] == expected_limits
+    assert all(snap["max_age_ms"] == 1500 for snap in packet["execution_snapshots"].values())
     assert packet["expires_at"] == "2026-12-10T02:00:05+00:00"  # generated + max_packet_age_seconds
     assert set(packet["execution_snapshots"]) == {"board_lot", "odd_lot"}
     url, headers, body = http.calls[0]
     assert url == "https://gateway.example.test/v1/broker-truth" and body == {"symbol": "2330"}
     assert headers["Authorization"] == "Bearer svc" and headers["X-Serverless-Authorization"] == "Bearer iam"
     assert SECRET not in json.dumps(packet)
+
+
+@pytest.mark.parametrize("bad_trading_config", [
+    None,
+    {},
+    {"fees": FEES},
+    {"position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000}}},
+    {"position": {"executionQuoteMaxAgeMs": {"book": 5000, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}}},
+])
+def test_unreadable_quote_max_age_in_trading_config_blocks_packet_signing(monkeypatch, bad_trading_config):
+    _books(monkeypatch)
+    http = Http({"/v1/broker-truth": lambda body: (200, dict(TRUTH))})
+    market = _market(http, trading_config=bad_trading_config)
+    with pytest.raises(lm.LiveMarketUnavailable, match="execution_quote_max_age_unavailable"):
+        market.signed_packet(_intent(), "live-intake:paper_orders:9", "2026-12-10")
+    assert http.calls == []
 
 
 @pytest.mark.parametrize("change,reason", [

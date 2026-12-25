@@ -79,7 +79,7 @@ def _live_config(mode: str = "live") -> dict:
         "capital_source": "broker_nav_authoritative_marks",
         "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
                     "deferred_sell_release": "09:00"},
-        "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500, "max_broker_truth_age_seconds": 5},
+        "freshness": {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5},
         "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None},
     }
 
@@ -576,6 +576,10 @@ def test_the_broker_cash_recheck_at_submit_uses_the_same_fee_rule(tmp_path: Path
     ({**_live_config(), "extra": 1}, "live_config_root_keys_invalid"),
     ({**_live_config(), "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500}},
      "live_config_freshness_keys_invalid"),
+    ({**_live_config(), "freshness": {"max_packet_age_seconds": 86400, "max_broker_truth_age_seconds": 5}},
+     "live_config_freshness_max_packet_age_seconds_out_of_bounds"),
+    ({**_live_config(), "pause": {"enabled": True, "daily_loss_pct": -0.01, "cumulative_drawdown_pct": -0.02}},
+     "live_config_pause_not_implemented"),
 ])
 def test_live_submit_requires_a_valid_live_config_in_live_mode(tmp_path: Path, config, reason) -> None:
     gateway = FakeGateway()
@@ -624,28 +628,62 @@ def test_the_env_freshness_value_is_only_an_upper_bound(tmp_path: Path, cap, blo
         assert blocked_reason in result["blocked_reasons"]
 
 
-def test_the_hub_revalidation_gets_the_effective_snapshot_age(tmp_path: Path, monkeypatch) -> None:
-    import services.finlab_live_submit_service as service
+def test_live_submit_honors_signed_1500ms_quote_limit_even_when_env_has_500ms(tmp_path: Path) -> None:
+    """CR r1 F2: gateway prod env LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500 must NOT override signed 1500ms."""
+    from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 
-    seen: list[int] = []
-
-    def fake(packet, *, env=None, post_fn=None, max_snapshot_age_ms=None):
-        seen.append(max_snapshot_age_ms)
-        return {"errors": [], "observations": {}}
-
-    monkeypatch.setattr(service, "revalidate_authoritative_snapshots", fake)
-    config = _live_config()
-    config["freshness"] = {**config["freshness"], "max_snapshot_age_ms": 400}
     env = _ready_env(tmp_path / "cert.pfx")
-    env["LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS"] = "300"
+    env["SHIOAJI_PROXY_URL"] = "https://hub.example.test"
+    env["PROXY_SERVICE_TOKEN"] = "hub-token"
+    env["LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS"] = "5"
+    env["LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS"] = "5"
+    env["LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS"] = "500"
     packet = _packet()
+    packet["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000, "signal": 90_000}
+    for snap in packet["execution_snapshots"].values():
+        snap["age_ms"] = 900
+        snap["max_age_ms"] = 1500
+
+    class HubResp:
+        status_code = 200
+
+        def __init__(self, lot_type: str) -> None:
+            self._lot = lot_type
+
+        def json(self):
+            return {
+                "status": "ok",
+                "data": {
+                    "4953": {
+                        "lot_type": self._lot,
+                        "quote_age_ms": 900,
+                        "bid_prices": [142.5],
+                        "ask_prices": [143.0],
+                        "bid_volumes": [10],
+                        "ask_volumes": [10],
+                        "source_time": (TEST_NOW - timedelta(milliseconds=900)).isoformat(),
+                        "received_at": (TEST_NOW - timedelta(milliseconds=900)).isoformat(),
+                        "session_epoch": 1,
+                    }
+                },
+            }
+
     result = run_finlab_live_submit(
-        packet=packet, signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]), allow_live_submit=True,
-        env=env, repository=MemoryRepository(), gateway=FakeGateway(),  # type: ignore[arg-type]
-        risk_loader=lambda: _risk(), live_config_loader=lambda: config, fees_loader=_fees, now=TEST_NOW,
+        packet=packet,
+        signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]),
+        allow_live_submit=True,
+        env=env,
+        repository=MemoryRepository(),
+        gateway=FakeGateway(),  # type: ignore[arg-type]
+        risk_loader=lambda: _risk(),
+        live_config_loader=_live_config,
+        fees_loader=_fees,
+        snapshot_revalidator=lambda p: revalidate_authoritative_snapshots(
+            p, env=env, post_fn=lambda url, headers, json, timeout: HubResp(json["lot_type"]), now=TEST_NOW
+        ),
+        now=TEST_NOW,
     )
     assert result["status"] == "submitted"
-    assert seen and set(seen) == {300}  # once before the legs and once per leg
 
 
 def test_a_live_config_loader_error_blocks_before_the_broker(tmp_path: Path) -> None:

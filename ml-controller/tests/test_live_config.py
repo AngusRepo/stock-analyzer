@@ -50,17 +50,24 @@ def _with(path, value):
     (("session",), [], "live_config_session_not_object"),
     (("session", "timezone"), "UTC", "live_config_session_timezone_invalid"),
     (("session", "continuous_open"), "9:00", "live_config_session_open_invalid"),
+    (("session", "continuous_open"), "08:59", "live_config_session_window_invalid"),
+    (("session", "continuous_open"), "00:00", "live_config_session_window_invalid"),
     (("session", "continuous_close"), "24:00", "live_config_session_close_invalid"),
+    (("session", "continuous_close"), "13:31", "live_config_session_window_invalid"),
+    (("session", "continuous_close"), "23:59", "live_config_session_window_invalid"),
     (("session", "continuous_close"), "09:00", "live_config_session_window_invalid"),
     (("session", "deferred_sell_release"), "08:59", "live_config_session_window_invalid"),
     (("session", "deferred_sell_release"), "13:30", "live_config_session_window_invalid"),
     (("session", "lunch"), "12:00", "live_config_session_keys_invalid"),
     (("freshness", "max_packet_age_seconds"), 0, "live_config_freshness_max_packet_age_seconds_invalid"),
-    (("freshness", "max_snapshot_age_ms"), True, "live_config_freshness_max_snapshot_age_ms_invalid"),
+    (("freshness", "max_packet_age_seconds"), 11, "live_config_freshness_max_packet_age_seconds_out_of_bounds"),
+    (("freshness", "max_packet_age_seconds"), 86400, "live_config_freshness_max_packet_age_seconds_out_of_bounds"),
+    (("freshness", "max_snapshot_age_ms"), 500, "live_config_freshness_keys_invalid"),
     (("freshness", "max_broker_truth_age_seconds"), 5.0, "live_config_freshness_max_broker_truth_age_seconds_invalid"),
+    (("freshness", "max_broker_truth_age_seconds"), 11, "live_config_freshness_max_broker_truth_age_seconds_out_of_bounds"),
     (("freshness", "max_broker_truth_age_seconds"), KeyError, "live_config_freshness_keys_invalid"),
     (("pause", "enabled"), "false", "live_config_pause_enabled_invalid"),
-    (("pause", "enabled"), True, "live_config_pause_enabled_without_lines"),
+    (("pause", "enabled"), True, "live_config_pause_not_implemented"),
     (("pause", "daily_loss_pct"), 0.03, "live_config_pause_daily_loss_pct_invalid"),
     (("pause", "daily_loss_pct"), 0, "live_config_pause_daily_loss_pct_invalid"),
     (("pause", "cumulative_drawdown_pct"), -1, "live_config_pause_cumulative_drawdown_pct_invalid"),
@@ -71,12 +78,17 @@ def test_every_malformed_field_is_rejected_without_defaults(path, value, reason)
         lc.validate_live_config(_with(path, value))
 
 
-def test_pause_lines_need_both_values_to_enable():
-    config = _with(("pause",), {"enabled": True, "daily_loss_pct": -0.03, "cumulative_drawdown_pct": None})
-    with pytest.raises(lc.LiveConfigInvalid, match="live_config_pause_enabled_without_lines"):
-        lc.validate_live_config(config)
-    config["pause"]["cumulative_drawdown_pct"] = -0.1
-    assert lc.validate_live_config(config)["pause"]["enabled"] is True
+def test_pause_enabled_is_unconditionally_rejected_until_card_963():
+    for daily, cumulative in ((None, None), (-0.03, None), (-0.01, -0.02)):
+        config = _with(("pause",), {"enabled": True, "daily_loss_pct": daily, "cumulative_drawdown_pct": cumulative})
+        with pytest.raises(lc.LiveConfigInvalid, match="^live_config_pause_not_implemented$"):
+            lc.validate_live_config(config)
+    # Valid safety boundary values (1..10s, 09:00..13:30) pass when pause is off.
+    at_bounds = _with(("freshness",), {"max_packet_age_seconds": 10, "max_broker_truth_age_seconds": 1})
+    assert lc.validate_live_config(at_bounds)["freshness"] == {
+        "max_packet_age_seconds": 10,
+        "max_broker_truth_age_seconds": 1,
+    }
 
 
 def test_non_mapping_and_missing_configs_are_rejected():
@@ -86,11 +98,10 @@ def test_non_mapping_and_missing_configs_are_rejected():
 
 
 @pytest.mark.parametrize("env,expected", [
-    ({}, {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500, "max_broker_truth_age_seconds": 5}),
-    ({"LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "300"}, {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 300,
-                                                     "max_broker_truth_age_seconds": 5}),
+    ({}, {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5}),
+    ({"LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"}, {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 5}),
     ({"LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": "60", "LIVE_EXECUTION_MAX_BROKER_TRUTH_AGE_SECONDS": " 3 "},
-     {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500, "max_broker_truth_age_seconds": 3}),
+     {"max_packet_age_seconds": 5, "max_broker_truth_age_seconds": 3}),
 ])
 def test_env_values_only_tighten_the_kv_freshness(env, expected):
     assert lc.live_limits(SEED, env)[1] == expected
@@ -98,8 +109,8 @@ def test_env_values_only_tighten_the_kv_freshness(env, expected):
 
 @pytest.mark.parametrize("raw", ["abc", "0", "-5", "1.5"])
 def test_a_set_but_unreadable_env_cap_is_an_error(raw):
-    with pytest.raises(lc.LiveConfigInvalid, match="live_config_env_cap_invalid:LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS"):
-        lc.live_limits(SEED, {"LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": raw})
+    with pytest.raises(lc.LiveConfigInvalid, match="live_config_env_cap_invalid:LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS"):
+        lc.live_limits(SEED, {"LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS": raw})
 
 
 @pytest.mark.parametrize("when,inside", [
@@ -204,9 +215,14 @@ _ALLOWED = {
     "services/finlab_execution_shadow_service.py": {3.0: "KV read timeout (seconds)"},
     "services/live_config.py": {
         2: "HH:MM slicing", 3: "HH:MM slicing", 3.0: "KV read timeout (seconds)", 5: "weekday() < 5 is Mon-Fri",
+        9: "TWSE continuous session open guardrail hour (09:00, never default)",
+        10: "packet / broker_truth max-age guardrail ceiling seconds (1-10s, never default)",
+        13: "TWSE continuous session close guardrail hour (13:30, never default)",
+        30: "TWSE continuous session close guardrail minute (13:30, never default)",
         1000: "TW board lot size (shares per lot)",
     },
     "services/live_intake.py": {
+        100: "alert key length (execution 0009 CHECK)",
         1000: "TW board lot size (shares per lot)", 5.0: "D1 request timeout (seconds)",
         200: "gateway reason length kept in status_reason",
         300: "alert reason length (execution 0009 CHECK)",

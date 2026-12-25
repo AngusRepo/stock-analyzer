@@ -36,11 +36,16 @@ Quote freshness ceilings have a single owner: KV
 `trading:config.position.executionQuoteMaxAgeMs` (defaults: `book=1500` ms,
 `l5Board=3000` ms, `l5OddLot=600000` ms, `signal=90000` ms,
 `oddLotConnectionAlive=60000` ms, `oddLotStaleBoardPriceMaxTicks=5` ticks).
-Worker resolves the configured limits and signs them into the execution/shadow
-packet under `execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot",
+Both Worker and Live intake (`GatewayLiveMarket`) read these ceilings from
+`trading:config` and sign them into the execution/shadow packet under
+`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot",
 "odd_lot_connection_alive", "odd_lot_stale_board_price_max_ticks" }`; 4-key
 packets omitting the optional odd-lot fields default `odd_lot_connection_alive`
-to `60000` ms and `odd_lot_stale_board_price_max_ticks` to `5` ticks).
+to `60000` ms and `odd_lot_stale_board_price_max_ticks` to `5` ticks), failing
+closed if unreadable. `trading:live_config.freshness` does NOT carry
+`max_snapshot_age_ms`, and a legacy `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+(e.g. `500`) never overrides a packet's signed `execution_quote_max_age_ms` or
+per-snapshot `max_age_ms`.
 
 - The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
   `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 1800000]` ms,

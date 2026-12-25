@@ -11,7 +11,15 @@ from test_live_intake import DAY, FEES, OPEN, PAUSED, RISK, FakeBroker, Gateway,
 
 ENV = {"EXECUTION_GATEWAY_URL": "https://gateway.example.test"}
 EMPTY = {key: [] for key in runner.SUMMARY_LISTS}
-KV = {"trading:live_config": _config(), "trading:config": {"fees": FEES, "other": 1}, "trading:risk_config": RISK}
+KV = {
+    "trading:live_config": _config(),
+    "trading:config": {
+        "fees": FEES,
+        "position": {"executionQuoteMaxAgeMs": {"book": 1500, "l5Board": 3000, "l5OddLot": 10_000, "signal": 90_000}},
+        "other": 1,
+    },
+    "trading:risk_config": RISK,
+}
 
 
 class Reader:
@@ -177,9 +185,19 @@ def test_a_missing_sizing_owner_holds_buys_until_the_close(key, value, reason):
 def test_an_unreadable_kv_blocks_the_pass():
     def kv(key):
         raise RuntimeError("kv_read_http_failed:500")
+    repo, _ = _repo()
+    warned = []
     out = runner.run_live_intake_pass(allow_live_submit=True, now=_tw(DAY, "10:01"), env=ENV, kv_json=kv,
+                                      repository=repo, warn=lambda e, d: warned.append((e, d)),
                                       market_factory=lambda **k: pytest.fail("no market without KV"))
-    assert out == {**EMPTY, "status": "blocked", "reason": "live_intake_kv_unavailable:RuntimeError"}
+    assert out["status"] == "blocked" and out["reason"] == "live_intake_kv_unavailable:RuntimeError"
+    assert len(warned) == 1 and warned[0][0] == "live_intake_live_config_unavailable"
+    assert len(out["warnings"]) == 1
+    # Same day same reason dedupes to 1 alert; next readable pass recovers.
+    out2 = runner.run_live_intake_pass(allow_live_submit=True, now=_tw(DAY, "10:02"), env=ENV, kv_json=kv,
+                                       repository=repo, warn=lambda e, d: warned.append((e, d)),
+                                       market_factory=lambda **k: pytest.fail("no market without KV"))
+    assert out2["status"] == "blocked" and len(warned) == 1 and out2["warnings"] == []
 
 
 @pytest.mark.parametrize("day,holiday,expected", [

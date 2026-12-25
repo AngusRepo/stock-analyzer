@@ -20,7 +20,7 @@ from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissio
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
-from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
+from services.live_config import buy_cash_required, load_live_config, load_trading_fees
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
@@ -176,8 +176,6 @@ def _submit(
     )
     if packet_errors:
         return _blocked(packet, packet_errors, env_status=env_status)
-    # Valid here: validate_execution_packet already refused any config error.
-    max_snapshot_age_ms = live_limits(live_config, values)[1]["max_snapshot_age_ms"]
 
     execution_gateway = gateway
     try:
@@ -195,7 +193,7 @@ def _submit(
         hub_revalidation = (
             snapshot_revalidator(packet)
             if snapshot_revalidator is not None
-            else revalidate_authoritative_snapshots(packet, env=values, max_snapshot_age_ms=max_snapshot_age_ms)
+            else revalidate_authoritative_snapshots(packet, env=values)
         )
         hub_errors = list(hub_revalidation.get("errors") or [])
         if hub_errors:
@@ -274,8 +272,7 @@ def _submit(
                     leg_check = (
                         snapshot_revalidator(leg_packet)
                         if snapshot_revalidator is not None
-                        else revalidate_authoritative_snapshots(
-                            leg_packet, env=values, max_snapshot_age_ms=max_snapshot_age_ms)
+                        else revalidate_authoritative_snapshots(leg_packet, env=values)
                     )
                     leg_errors = list(leg_check.get("errors") or [])
                 except Exception as exc:

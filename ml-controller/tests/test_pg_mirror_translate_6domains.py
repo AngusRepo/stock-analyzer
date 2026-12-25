@@ -424,10 +424,12 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
 
         self.assertEqual(domains_seen, set(EXTENDED_DOMAINS))
 
-    def test_6domain_x2_inventory_static_coverage_and_report_freshness(self) -> None:
+    def test_6domain_x2_inventory_static_coverage_and_conclusions(self) -> None:
+        """CR r2 F1 + 12/25 Wei/SA update: validate live conclusions & counts across all 6 domains
+        without byte-diffing the human-reference report file (preventing unrelated PR line-shift breaks)."""
         cov = builder_6d.measure_all_6domain_static_coverage(REPO_ROOT)
         valid_override_dispositions = {
-            "row_image",
+            "manual_pg_rewrite",
             "exclude_self_referential_outbox",
             "one_off_tool",
             "retire_dead_sql",
@@ -438,7 +440,7 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
             "exclude_self_referential_outbox",
         }
 
-        # 12/25 SA SPEC amendment: every sentence MUST have an explicit conclusion (0 unclassified, 0 catchup_only)
+        # Every sentence MUST have an explicit conclusion (0 unclassified, 0 catchup_only, 0 row_image)
         for dom in EXTENDED_DOMAINS:
             c = cov[dom]
             self.assertEqual(c["source"], "x2_inventory")
@@ -449,23 +451,23 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
                 f"[{dom}] X-2 static_writers accounting mismatch",
             )
             for ov in c["overrides"]:
-                self.assertNotEqual(ov["disposition"], "catchup_only", f"[{dom}] catchup_only forbidden by 12/25 SPEC: {ov}")
+                self.assertNotIn(ov["disposition"], ("catchup_only", "row_image"), f"[{dom}] stale disposition: {ov}")
                 self.assertIn(ov["disposition"], valid_override_dispositions, f"[{dom}] invalid disposition: {ov}")
-                for key in ("file", "line", "verb", "table", "reason", "rationale"):
+                for key in ("file", "function", "verb", "table", "reason", "rationale"):
                     self.assertTrue(ov.get(key), f"[{dom}] override missing {key}: {ov}")
             for un in c["unextracted_dynamic_fragments"]:
-                self.assertNotEqual(un["disposition"], "catchup_only", f"[{dom}] dynamic template must not be catchup_only: {un}")
+                self.assertNotIn(un["disposition"], ("catchup_only", "row_image"), f"[{dom}] stale unextracted disposition: {un}")
                 self.assertIn(un["disposition"], valid_unextracted_dispositions, f"[{dom}] invalid unextracted disposition: {un}")
+                for key in ("file", "function", "verb", "table", "reason"):
+                    self.assertTrue(un.get(key), f"[{dom}] unextracted missing {key}: {un}")
 
-        # Report file must stay 100% in sync with live coverage
-        fresh_report = builder_6d.render_6domain_translation_report(cov, self.corpus_6d)
+        # Report file exists and generator renders cleanly with zero hardcoded `:line` rows and zero stale labels
         self.assertTrue(REPORT_6DOMAIN_PATH.is_file(), "Missing x3_6domain_translation_report.md")
-        self.assertEqual(
-            REPORT_6DOMAIN_PATH.read_text(encoding="utf-8"),
-            fresh_report,
-            "x3_6domain_translation_report.md is stale; regenerate via build_pg_mirror_6domain_corpus.py --write-report",
-        )
-        self.assertNotIn("catchup_only", fresh_report.replace("0 `catchup_only`", "").replace("`catchup_only`", ""))
+        fresh_report = builder_6d.render_6domain_translation_report(cov, self.corpus_6d)
+        self.assertIn("manual_pg_rewrite", fresh_report)
+        self.assertIn("not_measured", fresh_report)
+        self.assertNotIn("| File:Line |", fresh_report)
+        self.assertIn("| File | Function |", fresh_report)
 
         # Fail-closed checks for missing or mismatched inventory
         with tempfile.TemporaryDirectory() as td:
@@ -480,6 +482,86 @@ class TestPgMirrorTranslate6DomainsOffline(unittest.TestCase):
                 builder_6d.measure_domain_static_coverage(
                     REPO_ROOT, "market", self.schemas["market"], inventory_path=bad_inv
                 )
+
+    def test_f1_line_shift_1_10_and_50_lines_does_not_affect_counts_or_conclusions(self) -> None:
+        """CR r2 F1 regression test: inserting 1, 10, or 50 comment lines at the top of real
+        source files (`localMaintenance.ts`, `screenerSeedQuality.ts`, `finlab_canonical_materializer.py`)
+        WITHOUT updating X-2 inventory line numbers MUST NOT change any count, classification, or test result.
+        Conversely, genuinely removing a real SQL statement MUST change the counts."""
+        test_targets = [
+            ("core", "worker/src/lib/localMaintenance.ts", "// line shift test\n"),
+            ("core", "worker/src/lib/screenerSeedQuality.ts", "// line shift test\n"),
+            ("ops", "worker/src/lib/localMaintenance.ts", "// line shift test\n"),
+            ("market", "ml-controller/services/finlab_canonical_materializer.py", "# line shift test\n"),
+        ]
+        for dom, rel_file, comment_line in test_targets:
+            full_inv = json.loads((CLOUDSQL_SCRIPTS_DIR / f"{dom}_writer_inventory.json").read_text(encoding="utf-8"))
+            sub_sw = [
+                r for r in full_inv["static_writers"]
+                if r.get("writes_domain_db") is True and r.get("file") == rel_file
+            ]
+            self.assertGreater(len(sub_sw), 0, f"Expected static_writers in {dom} for {rel_file}")
+            orig_src = (REPO_ROOT / rel_file).read_text(encoding="utf-8-sig")
+
+            def _snapshot(cov_dict: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "total_static_statements": cov_dict["total_static_statements"],
+                    "translatable_count": cov_dict["translatable_count"],
+                    "unsupported_count": cov_dict["unsupported_count"],
+                    "inventory_extracted_count": cov_dict["inventory_extracted_count"],
+                    "inventory_unextracted_dynamic_count": cov_dict["inventory_unextracted_dynamic_count"],
+                    "overrides": [
+                        (o["file"], o["table"], o["verb"], o["reason"], o["disposition"])
+                        for o in cov_dict["overrides"]
+                    ],
+                    "unextracted": [
+                        (u["file"], u["table"], u["verb"], u["reason"], u["disposition"])
+                        for u in cov_dict["unextracted_dynamic_fragments"]
+                    ],
+                }
+
+            with tempfile.TemporaryDirectory() as td:
+                tmp_repo = Path(td)
+                inv_file = tmp_repo / "scripts" / "cloudsql" / f"{dom}_writer_inventory.json"
+                inv_file.parent.mkdir(parents=True, exist_ok=True)
+                inv_file.write_text(
+                    json.dumps(
+                        {
+                            "schema_version": full_inv["schema_version"],
+                            "domain": dom,
+                            "static_writers": sub_sw,
+                            "dynamic_writers": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                src_dst = tmp_repo / rel_file
+                src_dst.parent.mkdir(parents=True, exist_ok=True)
+
+                src_dst.write_text(orig_src, encoding="utf-8")
+                base_snap = _snapshot(
+                    builder_6d.measure_domain_static_coverage(tmp_repo, dom, self.schemas[dom])
+                )
+
+                for shift in (1, 10, 50):
+                    src_dst.write_text((comment_line * shift) + orig_src, encoding="utf-8")
+                    shifted_snap = _snapshot(
+                        builder_6d.measure_domain_static_coverage(tmp_repo, dom, self.schemas[dom])
+                    )
+                    self.assertEqual(
+                        shifted_snap,
+                        base_snap,
+                        f"[{dom}:{rel_file}] +{shift} comment lines caused drift!\nbase={base_snap}\ngot={shifted_snap}",
+                    )
+
+                # Negative check: genuinely removing all SQL writes in the file MUST change extracted/unextracted counts
+                src_dst.write_text(comment_line + "export const empty = true\n" if rel_file.endswith(".ts") else "# empty\n", encoding="utf-8")
+                mutated_snap = _snapshot(
+                    builder_6d.measure_domain_static_coverage(tmp_repo, dom, self.schemas[dom])
+                )
+                self.assertNotEqual(mutated_snap, base_snap, f"[{dom}:{rel_file}] removing real SQL must change counts")
+                self.assertEqual(mutated_snap["total_static_statements"], 0)
+                self.assertEqual(mutated_snap["inventory_unextracted_dynamic_count"], len(sub_sw))
 
     def test_6domain_injection_and_cross_domain_suite_100_percent_unsupported(self) -> None:
         inj_cases = [c for c in self.corpus_6d["cases"] if c["category"] == "injection_reject"]

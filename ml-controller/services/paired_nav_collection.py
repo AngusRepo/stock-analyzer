@@ -6,11 +6,14 @@ Allocation replay is useful evidence but never claims execution parity/NAV.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 from services.paired_nav_journal import Query, Writer, digest, encode, freeze_snapshot, read_snapshot
+
+logger = logging.getLogger(__name__)
 
 
 def shadow_failure(stage: str, exc: Exception) -> dict[str, Any]:
@@ -348,19 +351,36 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
                 extra['native_execution_environment'] = environment
         selection=(recommendation_context or {}).get('l3_candidate_selection') or {}
         if any(c.get('strategy_bundle') is not None for c in selection.get('candidates',[])):
-            from services.paired_nav_strategy_bundle import capture_strategy_context
             if previous is not None:
                 keys=('strategy_bundle_account','strategy_bundle_native_holdings','strategy_bundle_risk_context')
-                if any(key not in previous for key in keys):
+                previous_context = previous.get('strategy_bundle_context')
+                if all(key in previous for key in keys) and previous_context is None:
+                    extra.update({key:previous[key] for key in keys})
+                elif (not any(key in previous for key in keys)
+                        and isinstance(previous_context, dict)
+                        and previous_context.get('status') == 'failed'
+                        and previous_context.get('stage') == 'strategy_bundle_context'):
+                    extra['strategy_bundle_context'] = previous_context
+                else:
                     raise ValueError('paired_nav_strategy_original_account_missing')
-                extra.update({key:previous[key] for key in keys})
             else:
+                from services.paired_nav_strategy_bundle import capture_strategy_context
                 from services.l4_opb_selection import allocator_return_history_lookback
-                extra.update(capture_strategy_context(selection=selection,recommendation_context=recommendation_context,
-                    signal_date=signal_date,query=query,writer=writer,
-                    formal_risk_context=allocator_history_context, capture_source=risk_capture_source,
-                    lookback=allocator_return_history_lookback(trading_config.get('l4Distribution')),
-                    outbox_client=outbox_client))
+                try:
+                    extra.update(capture_strategy_context(selection=selection,recommendation_context=recommendation_context,
+                        signal_date=signal_date,query=query,writer=writer,
+                        formal_risk_context=allocator_history_context, capture_source=risk_capture_source,
+                        lookback=allocator_return_history_lookback(trading_config.get('l4Distribution')),
+                        outbox_client=outbox_client))
+                except Exception as exc:
+                    strategy_failure = shadow_failure('strategy_bundle_context', exc)
+                    extra['strategy_bundle_context'] = strategy_failure
+                    logger.warning(
+                        'paired_nav_strategy_bundle_context_failed stage=%s reason=%s error_type=%s',
+                        strategy_failure['stage'],
+                        strategy_failure['reason'],
+                        strategy_failure['error_type'],
+                    )
         learning_defer_events: list[dict[str, Any]] = []
         receipt = freeze_snapshot(signal_date=signal_date, source_run_id=source_run_id,
             snapshot_kind='allocation_context', query=query, writer=writer,

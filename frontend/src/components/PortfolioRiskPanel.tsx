@@ -65,6 +65,12 @@ export function PortfolioRiskPanel() {
             {mrHeader.lightLabel != null && trading.status === 'blocked' && (
               <span className="text-xs text-fail">· {trading.label}</span>
             )}
+            {mrHeader.staleError && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-warn">
+                <span>· 更新失敗</span>
+                <button type="button" className="rounded border border-border px-1.5 py-0.5 text-muted-foreground hover:text-foreground" onClick={() => { void refetchRisk() }}>重試</button>
+              </span>
+            )}
           </div>
         )}
       </div>

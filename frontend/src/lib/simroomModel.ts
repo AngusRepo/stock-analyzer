@@ -121,15 +121,27 @@ export const UNTRIGGERED_REASONS = new Set([
   ...TERMINAL_UNTRIGGERED_REASONS,
   ...WAITING_SIGNAL_REASONS,
 ])
-/** 盤後「規則擋下」原因：進場結構／價格否決、風控、配置器、L4 限制。 */
+/**
+ * 盤中當日終局的規則擋下原因（維持與 main 完全一致，不讓可重試原因在盤中誤變「今日不進場」）。
+ */
 export const BLOCKING_REASONS = new Set([
   'swing_atr_day_veto', 'swing_opening_range_at_limit', 'swing_buy_at_limit', 'swing_chase_limit',
   'swing_plan_not_authorized', 'swing_existing_position_or_daily_fill', 'daily_plan_existing_position',
   'l4_target_zeroed_by_daily_review',
-  'or15_limit_above_selection_max_buy', 'or15_depth_fill_above_selection_max_buy', 'or15_market_risk_guard',
+])
+/** 盤後「規則擋下」原因（僅供盤後分類使用，不影響盤中「等待／接近」狀態）。 */
+export const POST_BLOCKING_REASONS = new Set([
+  ...BLOCKING_REASONS,
+  'or15_limit_above_selection_max_buy', 'or15_depth_fill_above_selection_max_buy',
+  'or15_limit_above_structure_max_buy', 'or15_depth_fill_above_structure_max_buy',
+  'or15_depth_fill_below_structural_stop', 'or15_fill_below_structural_stop',
+  'or15_insufficient_net_reward_risk', 'or15_fill_below_breakout_or_vwap',
+  'or15_market_risk_guard',
   'l4_hard_risk_veto', 'l4_target_locked', 'l4_target_met_or_cash_reserved', 'l4_target_capped', 'l4_sparse_weight',
+  'l4_original_entry_price_or_deadline',
   'position_sector_cap', 'position_correlation_cap', 'position_correlation_waiting_exit',
-  'paper_order_risk_blocked', 'restricted_execution_gate', 'max_daily_buy_orders_reached',
+  'paper_order_risk_blocked', 'paper_order_risk_adjustment_below_lot',
+  'restricted_execution_gate', 'max_daily_buy_orders_reached', 'risk_kill_switch_active',
   'portfolio_risk_halt', 'holding_risk_evidence_unavailable',
   'p8_daily_loss', 'p8_fail_closed', 'p9_intraday_drawdown_halt', 'p9_state_unavailable',
   'intraday_nav_marks_missing', 'regime_gate_closed', 'execution_hard_risk_veto', 'in_plan_backfill_out',
@@ -137,8 +149,9 @@ export const BLOCKING_REASONS = new Set([
   'p1_mdd_halt', 'p5_stop_cooldown', 'stop_day_freeze', 'cooldown_active',
   'allocator_no_plan', 'allocator_full_requires_replacement', 'allocator_replace_requires_sell_first', 'allocator_budget_below_min',
   'wide_l5_spread', 'thin_top_ask', 'weak_l5_imbalance', 'l5_depth_incomplete',
+  'authoritative_lot_book_mismatch', 'execution_shadow_guard_blocked',
 ])
-/** 盤後「資料不足」原因：分 K 或報價缺漏，沒辦法檢查完。 */
+/** 盤後「資料不足」原因：分 K、報價或委託簿缺漏，沒辦法檢查完。 */
 export const DATA_MISSING_REASONS = new Set([
   'swing_minutes_missing', 'swing_opening_range_unverified', 'swing_fresh_execution_quote_missing',
   'swing_benchmark_previous_close_missing', 'swing_benchmark_reference_inconsistent', 'swing_benchmark_timestamp_missing',
@@ -148,6 +161,7 @@ export const DATA_MISSING_REASONS = new Set([
   'or15_opening_bars_missing', 'or15_minute_bars_stale', 'or15_latest_bar_gap', 'or15_market_data_unavailable',
   'quote_unavailable', 'stale_quote', 'authoritative_market_data_unavailable',
   'execution_book_unavailable', 'execution_book_stale_or_incomplete',
+  'l4_odd_lot_book_not_ready', 'l4_board_lot_book_not_ready',
   'missing_l5_quote', 'stale_l5_quote', 'missing_executable_l1',
   'broker_quote_required', 'untrusted_quote_source', 'non_shioaji_source', 'normalize_failed',
 ])
@@ -291,16 +305,36 @@ function fmtCompactPct(value: unknown): string | null {
   return pct > 0 ? `+${pct}%` : `${pct}%`
 }
 
-function assessmentClockHHMM(a: PendingBuyExecutionPreview['or15'] | null | undefined): string | null {
+const UNKNOWN_REASON_SENTINEL = '__UNMAPPED_ENTRY_REASON__'
+
+function resolveHumanEntryReason(rawReason: string): { text: string; title: string; unmapped: boolean } {
+  const translated = humanEntryReason(rawReason, UNKNOWN_REASON_SENTINEL)
+  if (translated !== UNKNOWN_REASON_SENTINEL) {
+    return { text: translated, title: translated, unmapped: false }
+  }
+  const clean = stripReasonDecoration(rawReason) || rawReason.trim()
+  return {
+    text: '原因代碼沒有中文說明',
+    title: clean ? `原因代碼沒有中文說明（${clean}）` : '原因代碼沒有中文說明',
+    unmapped: true,
+  }
+}
+
+function assessmentClockInfo(a: PendingBuyExecutionPreview['or15'] | null | undefined): { hhmm: string; minutes: number } | null {
   if (!a) return null
   const raw = a.latest_bar_ms ?? a.assessed_at_ms ?? a.checked_at
   const ms = typeof raw === 'number' ? raw : eventMs(raw)
   if (!Number.isFinite(ms)) return null
   const d = new Date(ms + 8 * 3600_000)
-  return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
+  const h = d.getUTCHours()
+  const m = d.getUTCMinutes()
+  return {
+    hhmm: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`,
+    minutes: h * 60 + m,
+  }
 }
 
-/** 僅在 ATR 狀態為 waiting 且 signals 陣列明確為空時，才能說「整天沒有出現進場訊號」。 */
+/** 僅在 ATR 狀態為 waiting 且 signals 陣列明確為空時，才能判定尚未出現過進場訊號。 */
 function isNoSignalAllDay(a: PendingBuyExecutionPreview['or15'] | null | undefined): boolean {
   const atr = a?.atr_once
   return Boolean(atr && atr.status === 'waiting' && Array.isArray(atr.signals) && atr.signals.length === 0)
@@ -312,13 +346,19 @@ function detailParam(detail: string | null | undefined, key: string): string | n
   return m?.[1]?.trim() || null
 }
 
-function latestWatchExecutionReason(watchPoints: unknown): string {
+function latestWatchExecutionEntry(watchPoints: unknown): { status: string; reason: string; detail: string | null } | null {
   const points = Array.isArray(watchPoints) ? watchPoints : []
   for (let i = points.length - 1; i >= 0; i -= 1) {
     const parts = String(points[i] ?? '').split(':')
-    if (parts[0] === 'execution' && parts[2]) return parts[2].trim()
+    if (parts[0] === 'execution' && parts[1] && parts[2]) {
+      return {
+        status: parts[1].trim().toLowerCase(),
+        reason: parts[2].trim(),
+        detail: parts.length > 3 ? parts.slice(3).join(':').trim() || null : null,
+      }
+    }
   }
-  return ''
+  return null
 }
 
 function formatBlockingSummary(
@@ -327,57 +367,83 @@ function formatBlockingSummary(
   a: PendingBuyExecutionPreview['or15'] | null | undefined,
   allocator: PendingBuyExecutionPreview['allocator'] | null | undefined,
   reviewReasonText: string | null,
-): string {
+): { summary: string; title: string } {
   const head = reasonHead(rawReason)
-  if (head === 'swing_chase_limit' || head === 'or15_limit_above_selection_max_buy' || head === 'or15_depth_fill_above_selection_max_buy') {
+  if (
+    head === 'swing_chase_limit'
+    || head === 'or15_limit_above_selection_max_buy'
+    || head === 'or15_depth_fill_above_selection_max_buy'
+    || head === 'or15_limit_above_structure_max_buy'
+    || head === 'or15_depth_fill_above_structure_max_buy'
+  ) {
     const q = fmtCompactPrice(a?.quote_price)
     const cap = fmtCompactPrice(a?.max_buy_price)
-    if (q && cap) return `超過追價上限：現價 ${q}，上限 ${cap}`
-    return humanEntryReason(rawReason, '超過追價上限')
+    if (q && cap) {
+      const text = `超過追價上限：現價 ${q}，上限 ${cap}`
+      return { summary: text, title: text }
+    }
+    const r = resolveHumanEntryReason(rawReason)
+    return { summary: r.text, title: r.title }
   }
   if (head === 'swing_buy_at_limit') {
     const q = fmtCompactPrice(a?.quote_price)
     const lu = fmtCompactPrice(a?.limit_up)
-    if (q && lu) return `可成交價已達漲停：現價 ${q}，漲停 ${lu}`
-    return humanEntryReason(rawReason, '可成交價已達漲停')
+    if (q && lu) {
+      const text = `可成交價已達漲停：現價 ${q}，漲停 ${lu}`
+      return { summary: text, title: text }
+    }
+    const r = resolveHumanEntryReason(rawReason)
+    return { summary: r.text, title: r.title }
   }
   if (head === 'swing_opening_range_at_limit') {
     const orh = fmtCompactPrice(a?.or_high)
     const lu = fmtCompactPrice(a?.limit_up)
-    if (orh && lu) return `開盤區間高點已達漲停：觸發價 ${orh}，漲停 ${lu}`
-    return humanEntryReason(rawReason, '開盤區間高點已達漲停')
+    if (orh && lu) {
+      const text = `開盤區間高點已達漲停：觸發價 ${orh}，漲停 ${lu}`
+      return { summary: text, title: text }
+    }
+    const r = resolveHumanEntryReason(rawReason)
+    return { summary: r.text, title: r.title }
   }
   if (head === 'swing_atr_day_veto') {
     const atr = a?.atr_once
     const d = typeof atr?.delta === 'number' && Number.isFinite(atr.delta) ? Number(atr.delta.toFixed(2)).toString() : null
     const t = typeof atr?.threshold === 'number' && Number.isFinite(atr.threshold) ? Number(atr.threshold.toFixed(2)).toString() : null
-    if (d && t) return `首次動能不足：動能 ${d}，門檻 ${t}`
-    return humanEntryReason(rawReason, '首次進場訊號動能未通過')
+    if (d && t) {
+      const text = `首次動能不足：動能 ${d}，門檻 ${t}`
+      return { summary: text, title: text }
+    }
+    const r = resolveHumanEntryReason(rawReason)
+    return { summary: r.text, title: r.title }
   }
   if (head === 'l4_target_zeroed_by_daily_review') {
     const base = humanEntryReason(rawReason, '當日風控覆核將目標改為 0%')
-    return reviewReasonText ? `${base}：${reviewReasonText}` : base
+    const text = reviewReasonText ? `${base}：${reviewReasonText}` : base
+    return { summary: text, title: text }
   }
   if (head === 'position_sector_cap') {
     const sector = detailParam(detail, 'sector')
     const holdings = detailParam(detail, 'holdings')
     const cap = detailParam(detail, 'cap')
     const base = humanEntryReason(rawReason, '同產業持股已達上限')
-    if (sector && holdings && cap) return `${base}（${sector} ${holdings}/${cap}）`
-    if (sector) return `${base}（${sector}）`
-    return base
+    const text = sector && holdings && cap ? `${base}（${sector} ${holdings}/${cap}）` : sector ? `${base}（${sector}）` : base
+    return { summary: text, title: text }
   }
   if (head === 'l4_hard_risk_veto') {
     const l5FromDetail = (detailParam(detail, 'l5_reasons') ?? '').split('|').filter(Boolean)
     const l5Reasons = l5FromDetail.length ? l5FromDetail : (allocator?.l5_reasons ?? [])
     const base = humanEntryReason(rawReason, '進場風控或五檔品質未通過')
     if (l5Reasons.length) {
-      const translated = l5Reasons.map((r) => humanEntryReason(r, '五檔品質未通過'))
-      return `${base}：${translated.join('、')}`
+      const resolved = l5Reasons.map((r) => resolveHumanEntryReason(r))
+      return {
+        summary: `${base}：${resolved.map((x) => x.text).join('、')}`,
+        title: `${base}：${resolved.map((x) => x.title).join('、')}`,
+      }
     }
-    return base
+    return { summary: base, title: base }
   }
-  return humanEntryReason(rawReason, '進場規則擋下')
+  const resolved = resolveHumanEntryReason(rawReason)
+  return { summary: resolved.text, title: resolved.title }
 }
 
 function collectFailedConditionClauses(
@@ -458,36 +524,69 @@ function buildPostmarketDiagnosis(input: {
   if (previewError) return { outcome: 'data_missing', summary: '原因讀取失敗', title: '原因讀取失敗' }
   if (status === 'trig') return { outcome: 'trig', summary: null, title: null }
 
+  // F3：skipped／expired／rejected，以及非 rod_cancelled 的 cancelled，先看 watch_points 最後一筆真正的結束原因；
+  // rod_cancelled 才是收盤前統一取消，需要往下看最後一次檢查。
+  const wpEntry = latestWatchExecutionEntry(watchPoints)
+  const wpReason = wpEntry?.reason ?? ''
+  const wpHead = reasonHead(wpReason)
+  const useTerminalWatchReason = Boolean(wpReason) && (
+    exec === 'skipped'
+    || exec === 'expired'
+    || exec === 'rejected'
+    || (exec === 'cancelled' && wpHead !== 'rod_cancelled')
+  )
+  if (useTerminalWatchReason && wpHead && wpHead !== 'rod_cancelled') {
+    if (DATA_MISSING_REASONS.has(wpHead)) {
+      const r = resolveHumanEntryReason(wpReason)
+      return {
+        outcome: 'data_missing',
+        summary: `資料不足，沒有檢查完：${r.text}`,
+        title: `資料不足，沒有檢查完：${r.title}`,
+      }
+    }
+    if (!UNTRIGGERED_REASONS.has(wpHead)) {
+      const formatted = formatBlockingSummary(wpReason, wpEntry?.detail, finalAssessment, preview?.allocator, reviewReasonText)
+      return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
+    }
+  }
+
+  // F1：Worker 每輪未觸發也會寫 execution_blocked（例如 swing_atr_waiting_first_signal、swing_second_breakout_waiting）；
+  // 屬於 UNTRIGGERED_REASONS 的 last_blocker 不是規則擋下，改往下看最後一次完整檢查。
   const blocker = preview?.last_blocker ?? null
   const blockerHead = reasonHead(blocker?.reason)
+  const blockerIsUntriggered = Boolean(blockerHead && UNTRIGGERED_REASONS.has(blockerHead))
   const blockerMs = eventMs(blocker?.checked_at)
   const assessMs = eventMs(finalAssessment?.checked_at)
   const blockerNotOlder = !finalAssessment || !Number.isFinite(assessMs) || !Number.isFinite(blockerMs) || blockerMs >= assessMs
-  const blockerWins = Boolean(blocker?.reason) && (
+  const blockerWins = Boolean(blocker?.reason) && !blockerIsUntriggered && (
     blockedAfterSignal
     || blockerNotOlder
     || (!DATA_MISSING_REASONS.has(blockerHead) && (conditions.plan === false || finalAssessment?.action === 'pass' || exec === 'skipped' || exec === 'rejected'))
   )
   if (blockerWins && blocker?.reason) {
     if (!blockedAfterSignal && DATA_MISSING_REASONS.has(blockerHead)) {
-      const text = `資料不足，沒有檢查完：${humanEntryReason(blocker.reason, '行情或分 K 資料缺漏')}`
-      return { outcome: 'data_missing', summary: text, title: text }
+      const r = resolveHumanEntryReason(blocker.reason)
+      return {
+        outcome: 'data_missing',
+        summary: `資料不足，沒有檢查完：${r.text}`,
+        title: `資料不足，沒有檢查完：${r.title}`,
+      }
     }
-    const text = formatBlockingSummary(blocker.reason, blocker.detail, finalAssessment, preview?.allocator, reviewReasonText)
-    return { outcome: 'blocked', summary: text, title: text }
+    const formatted = formatBlockingSummary(blocker.reason, blocker.detail, finalAssessment, preview?.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
   }
 
   if (finalAssessment) {
     const rawReason = String(finalAssessment.reason ?? '').trim()
     const head = reasonHead(rawReason)
-    const hardRuleBlocked = BLOCKING_REASONS.has(head)
+    const hardRuleBlocked = POST_BLOCKING_REASONS.has(head)
       || lock
       || atrVeto
       || conditions.plan === false
       || conditions.opening_limit === false
       || conditions.position === false
     if (hardRuleBlocked) {
-      const effReason = BLOCKING_REASONS.has(head)
+      const effReason = POST_BLOCKING_REASONS.has(head)
         ? rawReason
         : (lock || conditions.opening_limit === false)
           ? 'swing_opening_range_at_limit'
@@ -496,16 +595,20 @@ function buildPostmarketDiagnosis(input: {
             : conditions.plan === false
               ? (reviewReasonText ? 'l4_target_zeroed_by_daily_review' : 'swing_plan_not_authorized')
               : 'swing_existing_position_or_daily_fill'
-      const text = formatBlockingSummary(effReason, null, finalAssessment, preview?.allocator, reviewReasonText)
-      return { outcome: 'blocked', summary: text, title: text }
+      const formatted = formatBlockingSummary(effReason, null, finalAssessment, preview?.allocator, reviewReasonText)
+      return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
     }
 
     if (DATA_MISSING_REASONS.has(head) || conditions.bars === false || (conditions.quote === false && !UNTRIGGERED_REASONS.has(head))) {
-      const detail = rawReason
-        ? humanEntryReason(rawReason, '行情或分 K 資料缺漏')
-        : conditions.bars === false
-          ? '分 K 棒不完整'
-          : '缺少最新報價'
+      if (rawReason) {
+        const r = resolveHumanEntryReason(rawReason)
+        return {
+          outcome: 'data_missing',
+          summary: `資料不足，沒有檢查完：${r.text}`,
+          title: `資料不足，沒有檢查完：${r.title}`,
+        }
+      }
+      const detail = conditions.bars === false ? '分 K 棒不完整' : '缺少最新報價'
       const text = `資料不足，沒有檢查完：${detail}`
       return { outcome: 'data_missing', summary: text, title: text }
     }
@@ -513,24 +616,45 @@ function buildPostmarketDiagnosis(input: {
     if (finalAssessment.action === 'pass' && preview?.allocator?.action === 'skip' && preview.allocator.reason) {
       const allocHead = reasonHead(preview.allocator.reason)
       if (DATA_MISSING_REASONS.has(allocHead)) {
-        const text = `資料不足，沒有檢查完：${humanEntryReason(preview.allocator.reason, '行情或五檔資料缺漏')}`
-        return { outcome: 'data_missing', summary: text, title: text }
+        const r = resolveHumanEntryReason(preview.allocator.reason)
+        return {
+          outcome: 'data_missing',
+          summary: `資料不足，沒有檢查完：${r.text}`,
+          title: `資料不足，沒有檢查完：${r.title}`,
+        }
       }
-      const text = formatBlockingSummary(preview.allocator.reason, null, finalAssessment, preview.allocator, reviewReasonText)
-      return { outcome: 'blocked', summary: text, title: text }
+      const formatted = formatBlockingSummary(preview.allocator.reason, null, finalAssessment, preview.allocator, reviewReasonText)
+      return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
+    }
+
+    // F4：若最終檢查理由不在未觸發清單、也不在已知規則／資料不足清單且未對應到中文，視為未對照代碼而非誤歸未觸發。
+    if (head && !UNTRIGGERED_REASONS.has(head) && finalAssessment.action !== 'pass') {
+      const r = resolveHumanEntryReason(rawReason)
+      if (r.unmapped) return { outcome: 'blocked', summary: r.text, title: r.title }
     }
 
     const allClauses = collectFailedConditionClauses(conditions, finalAssessment, reviewReasonText)
     const shownClauses = allClauses.slice(0, 3)
-    const hhmm = assessmentClockHHMM(finalAssessment)
+    const clockInfo = assessmentClockInfo(finalAssessment)
+    const hhmm = clockInfo?.hhmm ?? null
     const allDay = isNoSignalAllDay(finalAssessment)
+    // S1：最後一根在 13:15（含）以後才寫「整天」，更早停住則寫「到 HH:MM 為止沒有出現進場訊號」。
+    const fullSessionChecked = clockInfo != null && clockInfo.minutes >= 13 * 60 + 15
     const formatClauses = (list: string[]) => {
       if (allDay) {
-        if (!list.length) return '整天沒有出現進場訊號'
-        if (hhmm) return `整天沒有出現進場訊號。${hhmm} 時${/^\d/.test(list[0]) ? ' ' : '，'}${list.join('；')}`
-        return `整天沒有出現進場訊號。${list.join('；')}`
+        const lead = fullSessionChecked
+          ? '整天沒有出現進場訊號'
+          : hhmm
+            ? `到 ${hhmm} 為止沒有出現進場訊號`
+            : '最後一次檢查時未出現進場訊號'
+        if (!list.length) return lead
+        if (hhmm) return `${lead}。${hhmm} 時${/^\d/.test(list[0]) ? ' ' : '，'}${list.join('；')}`
+        return `${lead}。${list.join('；')}`
       }
-      if (!list.length) return `最後一次檢查時：${humanEntryReason(rawReason, '未觸發進場訊號')}`
+      if (!list.length) {
+        const r = rawReason ? resolveHumanEntryReason(rawReason) : { text: '未觸發進場訊號', title: '未觸發進場訊號', unmapped: false }
+        return `最後一次檢查時：${r.text}`
+      }
       if (hhmm) return `最後一次檢查時（${hhmm}）${list.join('；')}`
       return `最後一次檢查時：${list.join('；')}`
     }
@@ -544,26 +668,36 @@ function buildPostmarketDiagnosis(input: {
   if (preview?.allocator?.action === 'skip' && preview.allocator.reason) {
     const allocHead = reasonHead(preview.allocator.reason)
     if (DATA_MISSING_REASONS.has(allocHead)) {
-      const text = `資料不足，沒有檢查完：${humanEntryReason(preview.allocator.reason, '行情或五檔資料缺漏')}`
-      return { outcome: 'data_missing', summary: text, title: text }
+      const r = resolveHumanEntryReason(preview.allocator.reason)
+      return {
+        outcome: 'data_missing',
+        summary: `資料不足，沒有檢查完：${r.text}`,
+        title: `資料不足，沒有檢查完：${r.title}`,
+      }
     }
-    const text = formatBlockingSummary(preview.allocator.reason, null, null, preview.allocator, reviewReasonText)
-    return { outcome: 'blocked', summary: text, title: text }
+    const formatted = formatBlockingSummary(preview.allocator.reason, null, null, preview.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
   }
 
-  const wpReason = latestWatchExecutionReason(watchPoints)
-  const wpHead = reasonHead(wpReason)
-  if (wpHead && BLOCKING_REASONS.has(wpHead)) {
-    const text = formatBlockingSummary(wpReason, null, null, preview?.allocator, reviewReasonText)
-    return { outcome: 'blocked', summary: text, title: text }
+  if (wpHead && POST_BLOCKING_REASONS.has(wpHead)) {
+    const formatted = formatBlockingSummary(wpReason, wpEntry?.detail, null, preview?.allocator, reviewReasonText)
+    return { outcome: 'blocked', summary: formatted.summary, title: formatted.title }
   }
   if (wpHead && DATA_MISSING_REASONS.has(wpHead)) {
-    const text = `資料不足，沒有檢查完：${humanEntryReason(wpReason, '行情或分 K 資料缺漏')}`
-    return { outcome: 'data_missing', summary: text, title: text }
+    const r = resolveHumanEntryReason(wpReason)
+    return {
+      outcome: 'data_missing',
+      summary: `資料不足，沒有檢查完：${r.text}`,
+      title: `資料不足，沒有檢查完：${r.title}`,
+    }
   }
   if (wpHead && UNTRIGGERED_REASONS.has(wpHead)) {
-    const text = `最後一次檢查時：${humanEntryReason(wpReason, '未觸發進場訊號')}`
-    return { outcome: 'untriggered', summary: text, title: text }
+    const r = resolveHumanEntryReason(wpReason)
+    return {
+      outcome: 'untriggered',
+      summary: `最後一次檢查時：${r.text}`,
+      title: `最後一次檢查時：${r.title}`,
+    }
   }
 
   if (exec === 'expired') return { outcome: 'untriggered', summary: '未觸發，送單期限已過', title: '未觸發，送單期限已過' }
@@ -601,7 +735,9 @@ export function buildSimRow(
       reasons: plan.review_reasons,
     })
     : null
-  conditions.plan = plan ? plan.target_weight > 0 && !plan.locked : (typeof conditions.plan === 'boolean' ? conditions.plan : null)
+  conditions.plan = plan
+    ? plan.target_weight > 0 && !plan.locked
+    : (options.useFinalAssessment && typeof conditions.plan === 'boolean' ? conditions.plan : null)
   const fills = item?.today_fills
   const exec = String(item?.execution_status ?? '').toLowerCase()
   // Worker paperEntryTasks：L4 partially_filled 的剩餘股數每輪重跑進場檢查（keep 時續等，否則才 cancel／expire）。

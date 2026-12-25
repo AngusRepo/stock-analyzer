@@ -182,20 +182,32 @@ test('Card #948 Part A: marketRiskHeaderView preserves lamp + score and fails cl
   const failed = marketRiskHeaderView(undefined, { isError: true, isLoading: false })
   assert.deepEqual(failed, { state: 'error', label: '讀取失敗' })
 
+  const staleFailed = marketRiskHeaderView({
+    runtimeRisk: { status: 'ready', level: 'green', score: 72.4, date: '2026-12-24', haltNewBuys: false, blockers: [] },
+  }, { isError: true, isLoading: false })
+  assert.equal(staleFailed.state, 'ready')
+  if (staleFailed.state === 'ready') {
+    assert.equal(staleFailed.staleError, true)
+  }
+
   const loading = marketRiskHeaderView(undefined, { isError: false, isLoading: true })
   assert.deepEqual(loading, { state: 'loading', label: '載入中' })
 })
 
-test('Card #948 Part A contract: PortfolioRiskPanel is single-column on Tab 1 right rail, gate-calibration removed, Tab 2 histogram full width', () => {
+test('Card #948 Part A + F5 contract: PortfolioRiskPanel is single-column on Tab 1 right rail, gate-calibration removed, AccountRiskPanel updated, Tab 2 histogram full width', () => {
   const panel = readFileSync(new URL('../components/PortfolioRiskPanel.tsx', import.meta.url), 'utf8')
   const bot = readFileSync(new URL('../pages/BotDashboard.tsx', import.meta.url), 'utf8')
   const api = readFileSync(new URL('./api.ts', import.meta.url), 'utf8')
+  const accountRisk = readFileSync(new URL('../components/AccountRiskPanel.tsx', import.meta.url), 'utf8')
 
   assert.ok(panel.includes('marketApi.riskRuntime'), 'PortfolioRiskPanel reads marketApi.riskRuntime')
   assert.ok(panel.includes('tradingMarketRisk(risk)'), 'PortfolioRiskPanel uses tradingMarketRisk without re-cutting scores')
   assert.ok(panel.includes('讀取失敗') && panel.includes('refetchRisk'), 'market risk header fails closed with retry button')
+  assert.ok(panel.includes('更新失敗'), 'market risk header surfaces stale refetch failure')
   assert.ok(panel.includes('grid grid-cols-1 gap-y-3') && !panel.includes('md:grid-cols-2'), '5 bullet rows stack in single column for 4/12 right rail')
   assert.ok(!panel.includes('truncate'), 'PortfolioRiskPanel must not truncate text on narrow screens')
+
+  assert.ok(accountRisk.includes('另見「組合風險」') && !accountRisk.includes('市場風險與進場卡控'), 'AccountRiskPanel line 187 points to 組合風險 (SPEC #7)')
 
   assert.ok(!bot.includes('BotStatusPanel') && !bot.includes('GateCalibrationPanel') && !bot.includes('GateIntradayChart'), 'gate-calibration UI removed from BotDashboard')
   assert.ok(!bot.includes('gate-calibration') && !api.includes('/paper/gate-calibration'), 'gate-calibration client query removed')

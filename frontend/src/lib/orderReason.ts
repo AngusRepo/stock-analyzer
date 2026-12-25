@@ -156,6 +156,17 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   deadline_window_not_open: '截止補進時窗尚未開始',
   deadline_window_closed: '截止補進時窗已結束',
   deadline_ineligible_status: '不符合截止補進條件',
+  risk_kill_switch_active: '系統總開關已啟動，暫停新倉',
+  l4_original_entry_price_or_deadline: '超出 L4 原授權價格或進場期限',
+  paper_order_risk_adjustment_below_lot: '風控調降後股數低於最低交易單位',
+  or15_limit_above_structure_max_buy: '委託價超過結構追價上限',
+  or15_depth_fill_above_structure_max_buy: '委託簿可成交價超過結構追價上限',
+  or15_depth_fill_below_structural_stop: '委託簿可成交價低於結構停損',
+  or15_fill_below_structural_stop: '可成交價低於結構停損',
+  or15_insufficient_net_reward_risk: '淨風報比不足，不進場',
+  or15_fill_below_breakout_or_vwap: '可成交價低於突破價或均價',
+  authoritative_lot_book_mismatch: '整股／零股委託簿與報價不一致',
+  execution_shadow_guard_blocked: '執行保護閘門擋下，不進場',
 }
 
 export const ENTRY_REASON_CODES: readonly string[] = Object.keys(ENTRY_REASON_LABEL)

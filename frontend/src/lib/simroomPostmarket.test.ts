@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { humanEntryReason } from './orderReason'
 import { buildCompletedRow, buildSimRow, postOutcome, POST_OUTCOME_LABEL } from './simroomModel'
 
 const CLOSE_MS = Date.parse('2026-12-24T13:45:00+08:00')
 const BAR_1320_MS = Date.parse('2026-12-24T13:20:00+08:00')
+const BAR_1025_MS = Date.parse('2026-12-24T10:25:00+08:00')
+const INTRADAY_MS = Date.parse('2026-12-24T10:15:00+08:00')
 
 // 12/24 正式結構固定測試資料（僅含代號、原因、價格與比例；不含任何金額、股數、NAV）。
+// F1：包含真實 Worker 每輪寫入、時間晚於 daily_assessment 的 execution_blocked last_blocker。
 function make1224UnfilledFixture() {
   const baseAtr = {
     policy: 'atr5-sma-second-breakout-s-v2',
@@ -73,7 +77,11 @@ function make1224UnfilledFixture() {
           bar_error: null,
         },
         allocator: null,
-        last_blocker: null,
+        last_blocker: {
+          reason: 'swing_atr_waiting_first_signal',
+          detail: 'intraday_check_defer',
+          checked_at: '2026-12-24 05:20:06',
+        },
       },
     },
     {
@@ -108,7 +116,11 @@ function make1224UnfilledFixture() {
         },
         or15: null,
         allocator: null,
-        last_blocker: null,
+        last_blocker: {
+          reason: 'swing_atr_waiting_first_signal',
+          detail: null,
+          checked_at: '2026-12-24 05:20:07',
+        },
       },
     },
     {
@@ -143,13 +155,17 @@ function make1224UnfilledFixture() {
         },
         or15: null,
         allocator: null,
-        last_blocker: null,
+        last_blocker: {
+          reason: 'swing_atr_waiting_first_signal',
+          detail: null,
+          checked_at: '2026-12-24 05:20:08',
+        },
       },
     },
   ]
 }
 
-test('Part B 12/24 3-stock fixture: all 3 cancelled-at-close stocks classify as 未觸發 with gate squares, ladder prices, and 3045 numbers', () => {
+test('Part B + F1 12/24 3-stock fixture: all 3 cancelled-at-close stocks (even with newer waiting last_blocker) classify as 未觸發 with gate squares, ladder prices, and 3045 numbers', () => {
   const rows = make1224UnfilledFixture().map((it) => buildCompletedRow(it, null, CLOSE_MS))
   assert.equal(rows.length, 3)
   for (const row of rows) {
@@ -174,12 +190,13 @@ test('Part B 12/24 3-stock fixture: all 3 cancelled-at-close stocks classify as 
   assert.ok(r2820.postSummary!.includes('輸 0050 的 +2.41%'))
 })
 
-test('Part B rule #5: 整天沒有出現 is ONLY allowed when atr_once.status===waiting AND signals is empty', () => {
+test('Part B rule #5 + F1 + S1: 整天沒有出現 requires waiting+empty signals+>=13:15; weak_waiting (even with last_blocker) and morning stop use truthful phrasing', () => {
   const base = make1224UnfilledFixture()[0]
   const weakWaiting = buildCompletedRow({
     ...base,
     execution_preview: {
       ...base.execution_preview,
+      last_blocker: { reason: 'swing_second_breakout_waiting', detail: null, checked_at: '2026-12-24 05:20:09' },
       daily_assessment: {
         ...base.execution_preview.daily_assessment,
         reason: 'swing_second_breakout_waiting',
@@ -198,6 +215,22 @@ test('Part B rule #5: 整天沒有出現 is ONLY allowed when atr_once.status===
   assert.ok(!weakWaiting.postSummary!.includes('整天沒有出現'), `weak_waiting must not say 整天沒有出現: ${weakWaiting.postSummary}`)
   assert.ok(weakWaiting.postSummary!.startsWith('最後一次檢查時（13:20）'), weakWaiting.postSummary ?? '')
 
+  // S1: last check stopped in the morning (10:25 < 13:15) -> must say 「到 10:25 為止」, never 「整天」.
+  const morningOnly = buildCompletedRow({
+    ...base,
+    execution_preview: {
+      ...base.execution_preview,
+      daily_assessment: {
+        ...base.execution_preview.daily_assessment,
+        latest_bar_ms: BAR_1025_MS,
+        checked_at: '2026-12-24 02:25:05',
+      },
+    },
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(morningOnly), 'untriggered')
+  assert.ok(!morningOnly.postSummary!.includes('整天沒有出現'), `morning-only check must not say 整天: ${morningOnly.postSummary}`)
+  assert.ok(morningOnly.postSummary!.startsWith('到 10:25 為止沒有出現進場訊號'), morningOnly.postSummary ?? '')
+
   // Even if status==='waiting', missing signals array must not claim 整天沒有出現.
   const unknownSignals = buildCompletedRow({
     ...base,
@@ -214,12 +247,182 @@ test('Part B rule #5: 整天沒有出現 is ONLY allowed when atr_once.status===
   assert.ok(unknownSignals.postSummary!.startsWith('最後一次檢查時'))
 })
 
+test('F2 intraday parity with main: retryable reasons stay near/wait (never stop) and missing planned_allocation keeps plan=na during intraday', () => {
+  const quote = { price: 1005, as_of: new Date(INTRADAY_MS - 5_000).toISOString(), reference_price: 1000 }
+  const retryableReasons = [
+    'l4_hard_risk_veto',
+    'position_sector_cap',
+    'position_correlation_cap',
+    'position_correlation_waiting_exit',
+    'wide_l5_spread',
+    'thin_top_ask',
+    'weak_l5_imbalance',
+    'l5_depth_incomplete',
+    'intraday_nav_marks_missing',
+    'portfolio_risk_halt',
+    'holding_risk_evidence_unavailable',
+    'l4_target_met_or_cash_reserved',
+    'p8_daily_loss',
+    'p9_intraday_drawdown_halt',
+    'risk_kill_switch_active',
+    'paper_order_risk_blocked',
+    'cash_limit',
+    'execution_shadow_guard_blocked',
+    'or15_limit_above_structure_max_buy',
+    'or15_depth_fill_above_structure_max_buy',
+  ]
+  for (const reason of retryableReasons) {
+    const row = buildSimRow({
+      symbol: '2330',
+      name: '台積電',
+      execution_status: 'checked_waiting',
+      ml_entry_price: 1000,
+      planned_allocation: { target_weight: 0.1, locked: false, finalized_at: '2026-12-24T00:40:00Z' },
+      execution_preview: {
+        or15: {
+          action: 'defer',
+          reason,
+          or_high: 1010,
+          or_low: 990,
+          vwap: 1002,
+          max_buy_price: 1020,
+          limit_up: 1100,
+          previous_close: 1000,
+          checked_at: '2026-12-24 02:14:00',
+          conditions: { plan: true, ma60: true, opening_limit: true, atr_once: true, bars: true, or_touch: false },
+        },
+      },
+    }, quote, INTRADAY_MS)
+    assert.equal(row.status, 'near', `intraday retryable reason ${reason} must stay near, not stop`)
+  }
+
+  // Missing planned_allocation during intraday: plan gate must stay na (尚未檢查), never ok.
+  const noPlanIntraday = buildSimRow({
+    symbol: '2330',
+    name: '台積電',
+    execution_status: 'pending',
+    ml_entry_price: 1000,
+    planned_allocation: null,
+    execution_preview: {
+      or15: {
+        action: 'defer',
+        reason: 'swing_waiting_or_touch',
+        or_high: 1010,
+        checked_at: '2026-12-24 02:14:00',
+        conditions: { plan: true, opening_limit: true, or_touch: false },
+      },
+    },
+  }, quote, INTRADAY_MS)
+  assert.equal(noPlanIntraday.conditions.find((c) => c.key === 'plan')?.tone, 'na')
+})
+
+test('F3 terminal watch_points priority: skipped/rejected/non-rod_cancelled use actual termination reason even when daily_assessment was waiting', () => {
+  const base = make1224UnfilledFixture()[0]
+  const restrictedSkipped = buildCompletedRow({
+    ...base,
+    execution_status: 'skipped',
+    watch_points: ['execution:skipped:restricted_execution_gate:delisting_or_execution_block'],
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(restrictedSkipped), 'blocked')
+  assert.equal(restrictedSkipped.postSummary, '官方交易限制（處置、下市等），不進場')
+
+  const killSwitchCancelled = buildCompletedRow({
+    ...base,
+    execution_status: 'cancelled',
+    watch_points: ['execution:cancelled:risk_kill_switch_active'],
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(killSwitchCancelled), 'blocked')
+  assert.equal(killSwitchCancelled.postSummary, '系統總開關已啟動，暫停新倉')
+
+  const oddLotSkipped = buildCompletedRow({
+    ...base,
+    execution_status: 'skipped',
+    watch_points: ['execution:skipped:l4_odd_lot_book_not_ready'],
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(oddLotSkipped), 'data_missing')
+  assert.equal(oddLotSkipped.postSummary, '資料不足，沒有檢查完：零股委託簿未就緒')
+})
+
+test('F4 reason mapping completeness, structure_max_buy numbers, odd-lot data_missing, and unmapped code handling', () => {
+  const requiredF4Codes = [
+    'risk_kill_switch_active',
+    'l4_original_entry_price_or_deadline',
+    'paper_order_risk_adjustment_below_lot',
+    'or15_limit_above_structure_max_buy',
+    'or15_depth_fill_above_structure_max_buy',
+    'or15_depth_fill_below_structural_stop',
+    'or15_fill_below_structural_stop',
+    'or15_insufficient_net_reward_risk',
+    'or15_fill_below_breakout_or_vwap',
+    'authoritative_lot_book_mismatch',
+    'execution_shadow_guard_blocked',
+  ]
+  for (const code of requiredF4Codes) {
+    const label = humanEntryReason(code, '__MISSING__')
+    assert.notEqual(label, '__MISSING__', `missing Chinese translation for ${code}`)
+    assert.ok(!/[a-z]_[a-z]/.test(label), `leaked raw code for ${code}: ${label}`)
+  }
+
+  // *_structure_max_buy shows actual price + chase cap when numbers exist.
+  for (const code of ['or15_limit_above_structure_max_buy', 'or15_depth_fill_above_structure_max_buy']) {
+    const row = buildCompletedRow({
+      symbol: '2330',
+      name: '台積電',
+      execution_status: 'cancelled',
+      execution_preview: {
+        daily_assessment: {
+          action: 'defer',
+          reason: code,
+          quote_price: 129,
+          max_buy_price: 128.5,
+          or_high: 126.5,
+          checked_at: '2026-12-24 03:10:00',
+          conditions: { plan: true, opening_limit: true, chase: false },
+        },
+        allocator: null,
+        last_blocker: null,
+      },
+    }, null, CLOSE_MS)
+    assert.equal(postOutcome(row), 'blocked')
+    assert.equal(row.postSummary, '超過追價上限：現價 129，上限 128.5')
+  }
+
+  // l4_odd_lot_book_not_ready in last_blocker classifies as data_missing (not blocked).
+  const oddLotBlocker = buildCompletedRow({
+    symbol: '2330',
+    name: '台積電',
+    execution_status: 'cancelled',
+    execution_preview: {
+      daily_assessment: { action: 'defer', reason: 'swing_atr_waiting_first_signal', checked_at: '2026-12-24 03:00:00', conditions: { plan: true, opening_limit: true } },
+      last_blocker: { reason: 'l4_odd_lot_book_not_ready', detail: null, checked_at: '2026-12-24 03:05:00' },
+      allocator: null,
+    },
+  }, null, CLOSE_MS)
+  assert.equal(postOutcome(oddLotBlocker), 'data_missing')
+  assert.equal(oddLotBlocker.postSummary, '資料不足，沒有檢查完：零股委託簿未就緒')
+
+  // Unmapped future code: shows explicit missing-translation copy on screen, raw code in title only.
+  const unmapped = buildCompletedRow({
+    symbol: '2330',
+    name: '台積電',
+    execution_status: 'cancelled',
+    execution_preview: {
+      daily_assessment: { action: 'defer', reason: 'future_unmapped_gate_v9', checked_at: '2026-12-24 03:00:00', conditions: { plan: true, opening_limit: true } },
+      last_blocker: { reason: 'future_unmapped_gate_v9', detail: null, checked_at: '2026-12-24 03:05:00' },
+      allocator: null,
+    },
+  }, null, CLOSE_MS)
+  assert.equal(unmapped.postSummary, '原因代碼沒有中文說明')
+  assert.ok(unmapped.postReasonTitle!.includes('future_unmapped_gate_v9'), unmapped.postReasonTitle ?? '')
+})
+
 test('Part B rule #4: at most 3 unpassed conditions in gate order; full text kept in postReasonTitle', () => {
   const base = make1224UnfilledFixture()[0]
   const fourFailed = buildCompletedRow({
     ...base,
     execution_preview: {
       ...base.execution_preview,
+      last_blocker: null,
       daily_assessment: {
         ...base.execution_preview.daily_assessment,
         reason: 'swing_second_breakout_waiting',
@@ -258,7 +461,6 @@ test('Part B rule #4: at most 3 unpassed conditions in gate order; full text kep
 test('Part B all 5 PostOutcome categories: blocked (chase / account halt / allocator), data_missing, previewError, filled, trig', () => {
   assert.deepEqual(Object.keys(POST_OUTCOME_LABEL).sort(), ['blocked', 'data_missing', 'filled', 'trig', 'untriggered'])
 
-  // 1) blocked: chase limit with actual value + threshold
   const chaseBlocked = buildCompletedRow({
     symbol: '2330',
     name: '台積電',
@@ -280,7 +482,6 @@ test('Part B all 5 PostOutcome categories: blocked (chase / account halt / alloc
   assert.equal(postOutcome(chaseBlocked), 'blocked')
   assert.equal(chaseBlocked.postSummary, '超過追價上限：現價 129，上限 128.5')
 
-  // 2) blocked: last_blocker (risk halt / allocator / sector cap)
   const riskHalted = buildCompletedRow({
     symbol: '2317',
     name: '鴻海',
@@ -307,7 +508,6 @@ test('Part B all 5 PostOutcome categories: blocked (chase / account halt / alloc
   assert.equal(postOutcome(cashReserved), 'blocked')
   assert.equal(cashReserved.postSummary, '已達 L4 目標或保留現金')
 
-  // 3) data_missing: missing quote / missing minute bars
   const missingQuote = buildCompletedRow({
     symbol: '2881',
     name: '富邦金',
@@ -327,7 +527,6 @@ test('Part B all 5 PostOutcome categories: blocked (chase / account halt / alloc
   assert.match(missingQuote.postSummary ?? '', /^資料不足，沒有檢查完：/)
   assert.ok(!/[a-z]_[a-z]/.test(missingQuote.postSummary ?? ''))
 
-  // 4) preview query failed: fail-closed「原因讀取失敗」, never「委託已取消」
   const previewErr = buildCompletedRow({
     symbol: '3045',
     name: '台灣大',
@@ -339,7 +538,6 @@ test('Part B all 5 PostOutcome categories: blocked (chase / account halt / alloc
   assert.equal(previewErr.postSummary, '原因讀取失敗')
   assert.equal(previewErr.blockerText, '原因讀取失敗')
 
-  // 5) filled: unchanged
   const filled = buildCompletedRow({
     symbol: '2308',
     name: '台達電',
@@ -349,7 +547,6 @@ test('Part B all 5 PostOutcome categories: blocked (chase / account halt / alloc
   assert.equal(postOutcome(filled), 'filled')
   assert.equal(filled.postSummary, null)
 
-  // 6) trig: submitted / triggered live row
   const trig = buildSimRow({
     symbol: '2382',
     name: '廣達',

@@ -167,7 +167,7 @@ export async function loadPendingBuyExecutionPreviews(
          AND ((event_type='paper_order' AND status='blocked')
            OR (event_type='pending_buy' AND source='intraday_check'
              AND status IN ('allocator_skip','quote_unavailable','execution_blocked')
-             AND reason NOT IN ('swing_waiting_next_bar','swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified')
+             AND reason NOT IN ('swing_waiting_next_bar','swing_entry_window_not_open','swing_entry_window_closed','swing_opening_range_unverified','swing_atr_waiting_first_signal','swing_second_breakout_waiting')
              AND reason NOT LIKE 'swing_waiting_%'))
     ), classified AS (
       SELECT *, CASE WHEN kind = 'or15' AND CASE WHEN json_valid(detail_json)

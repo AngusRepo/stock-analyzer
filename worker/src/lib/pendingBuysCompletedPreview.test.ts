@@ -5,6 +5,8 @@ import { test } from 'node:test'
 import { paper } from '../routes/paper'
 import { l4NativeFixture } from './l4NativeFixture.testSupport'
 import { withPaperExecutionScope } from './paperExecutionScope'
+import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { buildCompletedRow, postOutcome } from '../../../frontend/src/lib/simroomModel'
 
 const PAPER_SCHEMA = readFileSync('domain-schemas/paper.sql', 'utf8')
 
@@ -202,4 +204,77 @@ test('Part B EXPLAIN: combined union preview SQL uses trade_date index with 0 SC
   const searches = plan.filter((d) => /SEARCH paper_execution_events USING INDEX idx_paper_execution_events_date \(trade_date=\?/.test(d))
   assert.equal(searches.length, 2, plan.join(' | '))
   db.close()
+})
+
+test('F1 Worker->Frontend E2E: real execution_blocked waiting-signal events written by paperEntryTasks never turn into 規則擋下', async () => {
+  const f = l4NativeFixture()
+  const tradeDate = '2026-12-24'
+  const origNow = Date.now
+  Date.now = () => Date.parse('2026-12-24T14:00:00+08:00')
+  try {
+    f.env.STOCKVISION_AUTH_TOKEN = 'fixture-only'
+    f.env.PAPER_INTRADAY_ENTRY_OWNER = 'or15-5m-orl8-20-v1'
+    seedPendingBuyRun(f.sqls.paper, tradeDate)
+    seedExecutionEvents(f.sqls.paper, tradeDate)
+
+    // Replicate exact Worker paperEntryTasks writes: execution_blocked with waiting-signal reason 1s after intraday_technical_decision.
+    await withPaperExecutionScope(f.ports, async () => {
+      await recordPaperExecutionEvent(f.env, {
+        tradeDate,
+        symbol: '3045',
+        side: 'buy',
+        eventType: 'pending_buy',
+        status: 'execution_blocked',
+        reason: 'swing_atr_waiting_first_signal',
+        detail: { stage: 'intraday_check' },
+        pendingRunId: 101,
+        source: 'intraday_check',
+      })
+      await recordPaperExecutionEvent(f.env, {
+        tradeDate,
+        symbol: '2820',
+        side: 'buy',
+        eventType: 'pending_buy',
+        status: 'execution_blocked',
+        reason: 'swing_second_breakout_waiting',
+        detail: { stage: 'intraday_check' },
+        pendingRunId: 101,
+        source: 'intraday_check',
+      })
+    })
+    // Also verify a genuine earlier blocker on 2633 is NOT clobbered by a later waiting-signal execution_blocked event.
+    f.sqls.paper.prepare(`INSERT INTO paper_execution_events
+      (account_id, trade_date, symbol, event_type, status, reason, detail_json, source, created_at)
+      VALUES (1, ?, '2633', 'paper_order', 'blocked', 'p8_daily_loss', '{}', 'p8_daily_nav', '2026-12-24 02:10:00')`).run(tradeDate)
+    f.sqls.paper.prepare(`INSERT INTO paper_execution_events
+      (account_id, trade_date, symbol, event_type, status, reason, detail_json, source, created_at)
+      VALUES (1, ?, '2633', 'pending_buy', 'execution_blocked', 'swing_atr_waiting_first_signal', '{}', 'intraday_check', '2026-12-24 05:20:09')`).run(tradeDate)
+
+    const res = await withPaperExecutionScope(f.ports, async () => await paper.request('/pending-buys', { headers: { Authorization: 'Bearer fixture-only' } }, f.env))
+    assert.equal(res.result.status, 200)
+    const body = await res.result.json() as any
+
+    const c3045 = body.completedBuys.find((x: any) => x.symbol === '3045')
+    assert.equal(c3045.execution_preview.last_blocker ?? null, null, 'SQL must filter swing_atr_waiting_first_signal out of last_blocker')
+    const row3045 = buildCompletedRow(c3045, null, Date.parse('2026-12-24T13:45:00+08:00'))
+    assert.equal(postOutcome(row3045), 'untriggered')
+    assert.equal(
+      row3045.postSummary,
+      '整天沒有出現進場訊號。13:20 時 125.5，未到觸發價 126.5；低於均價 125.72；漲幅 0%，輸 0050 的 +2.41%',
+    )
+
+    const c2820 = body.completedBuys.find((x: any) => x.symbol === '2820')
+    assert.equal(c2820.execution_preview.last_blocker ?? null, null, 'SQL must filter swing_second_breakout_waiting out of last_blocker')
+    const row2820 = buildCompletedRow(c2820, null, Date.parse('2026-12-24T13:45:00+08:00'))
+    assert.equal(postOutcome(row2820), 'untriggered')
+
+    const c2633 = body.completedBuys.find((x: any) => x.symbol === '2633')
+    assert.equal(c2633.execution_preview.last_blocker?.reason, 'p8_daily_loss', 'genuine earlier blocker must survive later waiting-signal event')
+    const row2633 = buildCompletedRow(c2633, null, Date.parse('2026-12-24T13:45:00+08:00'))
+    assert.equal(postOutcome(row2633), 'blocked')
+    assert.equal(row2633.postSummary, '當日虧損達上限，暫停新倉')
+  } finally {
+    Date.now = origNow
+    f.close()
+  }
 })

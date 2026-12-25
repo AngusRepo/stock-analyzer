@@ -44,11 +44,13 @@ export type MarketRiskHeaderView =
       lightLabel: string | null
       scoreText: string | null
       summaryText: string
+      staleError: boolean
     }
 
 /**
  * 組合風險標題列的市場風險燈號＋分數（資料一律走 marketApi.riskRuntime ＋ tradingMarketRisk，不另算一套）。
- * fail-closed：讀取失敗時明確回 state='error'，絕不顯示成正常或拿其他欄位充數。
+ * fail-closed：讀取失敗且無舊資料時明確回 state='error'，絕不顯示成正常或拿其他欄位充數；
+ * 已有舊資料但背景重抓失敗時標記 staleError=true，提醒使用者更新失敗並提供重試。
  */
 export function marketRiskHeaderView(
   riskPayload: unknown,
@@ -71,7 +73,7 @@ export function marketRiskHeaderView(
       : lightLabel
         ? `市場風險 ${lightLabel}`
         : `市場風險 ${trading.label}`
-  return { state: 'ready', trading, shield, lightLabel, scoreText, summaryText }
+  return { state: 'ready', trading, shield, lightLabel, scoreText, summaryText, staleError: Boolean(options.isError && riskPayload) }
 }
 
 /** 組合風險面板標頭：{收盤日} 收盤價 · NAV $x（{快照日} 快照）；快照落後時附琥珀色「快照落後」與 tooltip 說明。 */

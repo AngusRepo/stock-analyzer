@@ -316,3 +316,210 @@ def test_default_control_requires_execution_domain_without_legacy_fallback():
     control = D1SubmissionControl(env={})
     assert control._query.__self__.domain.value == "execution"
     assert control._query.__self__.require_specific is True
+
+
+def test_f2_d1_429_fails_closed_single_attempt_without_retry_storm(monkeypatch):
+    """CR r1 F2: submission path tries ONCE with <=2s timeout; D1 429 blocks fast with 0 orders sent."""
+    from services import d1_client
+
+    monkeypatch.setenv("CF_D1_EXECUTION_DB_ID", "exec-db-id")
+    monkeypatch.setattr(d1_client, "CF_API_TOKEN", "tok")
+    monkeypatch.setattr(d1_client, "CF_ACCOUNT_ID", "acct")
+    monkeypatch.setattr(d1_client, "CF_D1_DB_ID", "legacy")
+    monkeypatch.setattr(d1_client, "pooled_http_client", lambda module=None: None)
+    monkeypatch.setattr(d1_client.time, "sleep", lambda _: (_ for _ in ()).throw(AssertionError("must not sleep/retry")))
+
+    attempts: list[float] = []
+
+    class FakeResp:
+        status_code = 429
+        text = '{"errors":[{"code":7429,"message":"D1 DB is overloaded"}]}'
+        headers: dict[str, str] = {}
+        content = b"{}"
+
+    class FakeHttpx:
+        RequestError = Exception
+
+        @staticmethod
+        def post(url, headers, json, timeout):
+            attempts.append(timeout)
+            return FakeResp()
+
+    monkeypatch.setattr(d1_client, "httpx", FakeHttpx)
+
+    alerts: list[dict] = []
+    control = D1SubmissionControl(env=_approval_env(), alert_sender=alerts.append)
+    gateway = PersistentFinlabExecutionGateway(Repository(), env=_env(), submission_control=control)
+    placed: list[dict] = []
+    gateway._place_direct = lambda **kwargs: placed.append(kwargs) or "should-not-place"
+
+    with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
+        _submit(gateway, "buy")
+
+    assert placed == [], "0 orders must be placed when D1 returns 429"
+    assert len(attempts) == 1, f"submission path must make exactly 1 attempt (got {len(attempts)})"
+    assert 1.0 <= attempts[0] <= 2.0, f"submission path timeout must be 1-2s (got {attempts[0]})"
+    assert len(alerts) == 1, "unreadable control record blocking order must emit 1 Discord alert"
+
+
+def test_f2_ui_read_retains_retries_while_submit_caps_at_one():
+    """CR r1 F2: admin UI state() keeps default retries; closed_reason() caps max_attempts=1."""
+    seen: list[tuple[float, int | None]] = []
+
+    def query(sql, params, timeout, *, max_attempts=None):
+        seen.append((timeout, max_attempts))
+        raise RuntimeError("d1 busy")
+
+    control = D1SubmissionControl(query=query, execute=lambda *a, **k: {}, env=_approval_env())
+    control.state()
+    control.closed_reason()
+    assert seen[0] == (5.0, None)
+    assert seen[1][1] == 1 and 1.0 <= seen[1][0] <= 2.0
+
+
+def test_f2_order_expiring_during_control_read_blocks_before_place_order():
+    """CR r1 F2: re-check order expiry AFTER reading control state and BEFORE place_order -> 0 orders sent."""
+    clock = {"now": NOW}
+    expires_at = NOW + timedelta(seconds=2)
+
+    class SlowOpenControl:
+        def closed_reason(self):
+            # Simulate control read taking 3 seconds, crossing expires_at.
+            clock["now"] = clock["now"] + timedelta(seconds=3)
+            return None
+
+    gateway = PersistentFinlabExecutionGateway(
+        Repository(),
+        env=_env(),
+        submission_control=SlowOpenControl(),
+        now=lambda: clock["now"],
+    )
+    gateway._started, gateway._connected = True, True
+    placed: list[dict] = []
+    gateway._place_direct = lambda **kwargs: placed.append(kwargs) or "order-stale"
+    gateway.health = lambda: {"healthy": True, "unhealthy_reason": None}
+    gateway._trade_cache_degraded = lambda: False
+
+    with pytest.raises(LiveSubmissionBlocked, match="execution_packet_expired_before_place_order"):
+        gateway.submit_leg(
+            symbol="4953",
+            side="buy",
+            quantity=209,
+            price=142,
+            odd_lot=True,
+            exchange="TSE",
+            client_tag="ABC123",
+            expires_at=expires_at,
+        )
+    assert placed == [], "0 orders must be sent when packet expires during control read"
+
+
+def test_wei_aq_unreadable_control_emits_discord_alert_no_account_or_amount_and_dedupes_10m():
+    """Wei 12/25 AQ (Card #160): unreadable control -> 0 orders sent, 1 alert with buy/sell counts,
+    zero account numbers or amounts, deduped once per 10 minutes per trading day per reason."""
+    alerts: list[dict] = []
+    clock = {"now": datetime(2026, 12, 25, 1, 10, tzinfo=timezone.utc)}  # 09:10 TW
+
+    def failing_query(sql, params, timeout, *, max_attempts=None):
+        raise RuntimeError("d1 connection refused")
+
+    env = {
+        **_approval_env(),
+        "SHIOAJI_ACCOUNT_ID": "SECRET-ACCT-99887766",
+    }
+    control = D1SubmissionControl(
+        query=failing_query,
+        execute=lambda *a, **k: {},
+        env=env,
+        now=lambda: clock["now"],
+        alert_sender=alerts.append,
+    )
+    gateway = PersistentFinlabExecutionGateway(
+        Repository(),
+        env={**_env(), "SHIOAJI_ACCOUNT_ID": "SECRET-ACCT-99887766"},
+        submission_control=control,
+        now=lambda: clock["now"],
+    )
+    placed: list[dict] = []
+    gateway._place_direct = lambda **kwargs: placed.append(kwargs) or "never"
+
+    # 1) First unreadable block on a buy order -> 0 orders sent, 1 alert emitted.
+    with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
+        gateway.submit_leg(
+            symbol="2330",
+            side="buy",
+            quantity=209,
+            price=142.5,
+            odd_lot=True,
+            exchange="TSE",
+            client_tag="ABC123",
+            trading_date="2026-12-25",
+        )
+    assert placed == []
+    assert len(alerts) == 1
+    first_desc = alerts[0]["embeds"][0]["description"]
+    assert "買單 `1` 筆" in first_desc and "賣單 `0` 筆" in first_desc
+    assert "2026-12-25" in first_desc
+    assert "live_submission_control_unavailable" in first_desc
+    # Must NEVER contain account numbers, amounts, prices, or dollar figures.
+    serialized = repr(alerts[0])
+    for forbidden in ("SECRET-ACCT-99887766", "live:sinopac:", "142.5", "209", "29782", "$", "2330"):
+        assert forbidden not in serialized, f"alert must not leak {forbidden!r}"
+
+    # 2) Repeat within 10 minutes (same trading day, same reason) -> still 0 orders, NO 2nd alert.
+    clock["now"] = clock["now"] + timedelta(minutes=9, seconds=59)
+    with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
+        gateway.submit_leg(
+            symbol="2330",
+            side="sell",
+            quantity=100,
+            price=142.5,
+            odd_lot=True,
+            exchange="TSE",
+            client_tag="DEF456",
+            trading_date="2026-12-25",
+        )
+    assert placed == []
+    assert len(alerts) == 1, "same trading day + same reason within 10 minutes must dedupe"
+
+    # 3) Different reason within 10 minutes on same trading day -> emits a new alert (with batch counts).
+    assert control.notify_blocked_if_unreadable(
+        "live_submission_paused:live_submission_control_timeout",
+        buy_count=3,
+        sell_count=2,
+        trading_date="2026-12-25",
+    ) is True
+    assert len(alerts) == 2
+    assert "買單 `3` 筆" in alerts[1]["embeds"][0]["description"]
+    assert "賣單 `2` 筆" in alerts[1]["embeds"][0]["description"]
+
+    # 4) After 10 minutes (>= 600s) for original reason -> emits again.
+    clock["now"] = clock["now"] + timedelta(seconds=1)  # total 10m00s since alert #1
+    with pytest.raises(LiveSubmissionBlocked, match="live_submission_control_unavailable"):
+        gateway.submit_leg(
+            symbol="2330",
+            side="sell",
+            quantity=100,
+            price=142.5,
+            odd_lot=True,
+            exchange="TSE",
+            client_tag="GHI789",
+            trading_date="2026-12-25",
+        )
+    assert len(alerts) == 3
+    assert "買單 `0` 筆" in alerts[2]["embeds"][0]["description"]
+    assert "賣單 `1` 筆" in alerts[2]["embeds"][0]["description"]
+
+    # 5) Next trading day even 1 minute later -> emits again.
+    clock["now"] = clock["now"] + timedelta(minutes=1)
+    assert control.notify_blocked_if_unreadable(
+        "live_submission_paused:live_submission_control_unavailable",
+        buy_count=1,
+        sell_count=1,
+        trading_date="2026-12-26",
+    ) is True
+    assert len(alerts) == 4
+
+    # 6) Normal durable pause does NOT trigger an unreadable-control alert.
+    assert control.notify_blocked_if_unreadable("live_submission_paused:paused", buy_count=1, sell_count=0) is False
+    assert len(alerts) == 4

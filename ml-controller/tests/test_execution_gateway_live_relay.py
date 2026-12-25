@@ -151,3 +151,34 @@ def test_paused_or_unreadable_submission_control_blocks_before_iam() -> None:
             submission_control=control,
         )
         assert result == {"status": "blocked", "reason": reason}
+
+
+def test_relay_unreadable_control_blocks_and_emits_discord_alert() -> None:
+    from services.execution_submission_control import D1SubmissionControl
+
+    alerts: list[dict] = []
+    control = D1SubmissionControl(
+        query=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("d1 timeout")),
+        execute=lambda *a, **k: {},
+        env=_env(),
+        alert_sender=alerts.append,
+    )
+    packet = {
+        **_packet(),
+        "trade_date": "2026-12-25",
+        "intent": {"side": "buy", "symbol": "2330", "requestedShares": 100},
+    }
+    env = _env()
+    result = relay_execution_live_submit(
+        packet=packet,
+        signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]),
+        allow_live_submit=True,
+        env=env,
+        identity_token_provider=lambda _: (_ for _ in ()).throw(AssertionError("IAM called")),
+        post_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("gateway called")),
+        submission_control=control,
+    )
+    assert result == {"status": "blocked", "reason": "live_submission_paused:live_submission_control_unavailable"}
+    assert len(alerts) == 1
+    assert "買單 `1` 筆" in alerts[0]["embeds"][0]["description"]
+    assert "賣單 `0` 筆" in alerts[0]["embeds"][0]["description"]

@@ -28,10 +28,44 @@ from zoneinfo import ZoneInfo
 SCHEMA_VERSION = "live-daily-snapshot-v1"
 TW = ZoneInfo("Asia/Taipei")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9]))?")
 
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _observation_canonical(value: Any) -> str:
+    """Match live_account_snapshot._canonical byte-for-byte for sha256 verification."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def verify_observation_sha256(observation: Mapping[str, Any]) -> str:
+    """Recompute and verify observation sha256 over every field except sha256 (CR r1 F3)."""
+    digest = str(observation.get("sha256") or "")
+    if not _SHA256.fullmatch(digest):
+        raise ValueError("live_ledger_observation_unverified")
+    body = {key: value for key, value in observation.items() if key != "sha256"}
+    expected = hashlib.sha256(_observation_canonical(body).encode("utf-8")).hexdigest()
+    if digest != expected:
+        raise ValueError("live_ledger_observation_integrity_failed")
+    return digest
+
+
+def _parse_session_close(session_close: str | Mapping[str, Any]) -> tuple[int, int, int]:
+    """Parse caller-supplied market close time from trading:live_config.session (never hardcoded)."""
+    if isinstance(session_close, Mapping):
+        if session_close.get("timezone") != "Asia/Taipei":
+            raise ValueError("live_ledger_session_close_invalid")
+        raw = session_close.get("continuous_close")
+    else:
+        raw = session_close
+    if not isinstance(raw, str):
+        raise ValueError("live_ledger_session_close_invalid")
+    match = _HHMM.fullmatch(raw.strip())
+    if not match:
+        raise ValueError("live_ledger_session_close_invalid")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3) or 0)
 
 
 def _finite(value: Any, name: str) -> float:
@@ -77,17 +111,31 @@ def pending_settlement_total(observation: Mapping[str, Any], business_date: str,
                or (include_business_date and settled == day))
 
 
-def _verified_positions(observation: Mapping[str, Any], business_date: str) -> list[tuple[str, int]]:
-    """The long positions of a verified Live observation taken on business_date (Taiwan time)."""
+def _verified_positions(
+    observation: Mapping[str, Any],
+    business_date: str,
+    *,
+    session_close: str | Mapping[str, Any] | None = None,
+) -> list[tuple[str, int]]:
+    """The long positions of a verified Live observation taken on business_date (Taiwan time).
+
+    When ``session_close`` (from ``trading:live_config.session``) is supplied,
+    also enforces that ``observed_at`` is at or after market close (CR r1 F3).
+    """
     _scope(observation.get("account_scope"))
     if observation.get("schema_version") != "live-account-observation-v1":
         raise ValueError("live_ledger_observation_schema_invalid")
-    if not _SHA256.fullmatch(str(observation.get("sha256") or "")):
-        raise ValueError("live_ledger_observation_unverified")
+    verify_observation_sha256(observation)
     _iso_day(business_date, "business_date")
     observed = datetime.fromisoformat(str(observation.get("observed_at")))
     if observed.tzinfo is None or observed.astimezone(TW).date().isoformat() != business_date:
         raise ValueError("live_ledger_observation_not_on_business_date")
+    if session_close is not None:
+        hh, mm, ss = _parse_session_close(session_close)
+        day = date.fromisoformat(business_date)
+        close_at = datetime(day.year, day.month, day.day, hh, mm, ss, tzinfo=TW)
+        if observed.astimezone(TW) < close_at:
+            raise ValueError("live_ledger_observation_before_session_close")
     positions = []
     for position in observation.get("positions") or []:
         shares = int(position.get("shares") or 0)
@@ -111,8 +159,13 @@ def account_holdings(observation: Mapping[str, Any], business_date: str) -> dict
             "unsettled": pending_settlement_total(observation, business_date), "holdings": holdings}
 
 
-def account_nav(observation: Mapping[str, Any], business_date: str,
-                marks: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+def account_nav(
+    observation: Mapping[str, Any],
+    business_date: str,
+    marks: Mapping[str, Mapping[str, Any]],
+    *,
+    session_close: str | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Live NAV (Wei 3a): bank balance + holdings at dated authoritative marks + net unsettled.
 
     Shared by the daily snapshot (R18) and the Live intake ratio (R21); the
@@ -121,7 +174,7 @@ def account_nav(observation: Mapping[str, Any], business_date: str,
     used_marks: dict[str, dict[str, Any]] = {}
     holdings: dict[str, int] = {}
     positions_value = 0.0
-    for symbol, shares in _verified_positions(observation, business_date):
+    for symbol, shares in _verified_positions(observation, business_date, session_close=session_close):
         mark = marks.get(symbol)
         if not isinstance(mark, Mapping) or str(mark.get("date")) != business_date or not str(mark.get("source") or ""):
             raise ValueError(f"live_ledger_mark_missing:{symbol}")
@@ -147,14 +200,14 @@ def build_daily_snapshot(
     marks: Mapping[str, Mapping[str, Any]],
     net_external_flow: float,
     previous: Mapping[str, Any] | None,
+    session_close: str | Mapping[str, Any],
 ) -> dict[str, Any]:
     scope = _scope(observation.get("account_scope"))
     if observation.get("schema_version") != "live-account-observation-v1":
         raise ValueError("live_ledger_observation_schema_invalid")
-    observation_sha = str(observation.get("sha256") or "")
-    if not _SHA256.fullmatch(observation_sha):
-        raise ValueError("live_ledger_observation_unverified")
-    valuation = account_nav(observation, business_date, marks)
+    observation_sha = verify_observation_sha256(observation)
+    _parse_session_close(session_close)
+    valuation = account_nav(observation, business_date, marks, session_close=session_close)
     cash, unsettled = valuation["cash"], valuation["unsettled"]
     positions_value, used_marks, nav = valuation["positions_value"], valuation["marks"], valuation["nav"]
     flow = _finite(net_external_flow, "flow")

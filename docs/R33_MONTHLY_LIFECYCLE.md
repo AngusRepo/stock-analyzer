@@ -7,8 +7,8 @@
 - **Worker (`worker/wrangler.toml`)**：`R33_MONTHLY_PROFILE = "1"` 必須寫在 `[vars]`（Worker deploy 無 `keep_vars`）。
 - **Scheduler (`infra/gcp-scheduler-jobs.json`)**：`active8-oof-weekly` 維持 `"desiredState": "PAUSED"`。
 - **Challenger kill switch**：停用所有 challenger 必須在 controller 設 `R33_OOF_CHALLENGERS_DISABLED=1`（把 `R33_OOF_CHALLENGER_MODELS` 設成空字串**不會**停用，會 fallback 回預設 slots）。
-- **New-Family No-Go Switch（`R33_FAMILY_DISABLED`，board `#723` / Wei 12/20 AQ）**：
-  - 僅接受 `ModernNCA`、`MASTER` 或兩者逗號分隔（空值為全開；無效 token 或空逗號項目會 HTTP 422 fail-closed）。
+- **Family Disable Switch（`R33_FAMILY_DISABLED`，board `#723` / `#865` TY-11 / Wei 12/20 & 12/21 AQ）**：
+  - 接受全部 10 個 `R33_MODELS` 基礎家族的任意子集（逗號分隔，空值為全開；只能減成員，**至少須保留 `R33_MIN_ACTIVE_FAMILIES = 1` 個活躍家族**，清空全部家族、未知／大小寫不符／退役／challenger 名稱或空逗號項目一律 HTTP 422 fail-closed）。被排除的基礎家族不進 `manifest.model_set` 與 RW 族群（`m = 30 − k`）。
   - **只關本體語意（Wei 12/20 AQ；配對 6–8 一起停，不單獨訓 O）**：`R33_FAMILY_DISABLED` **只停用基礎家族本體**，不會自動排除變體（`ModernNCA_MKT16O`、`MASTER_RESID3`、`MASTER_MKT16O`、`MASTER_RESID3_MKT16O`）。若 12/28 拍板任一家族或兩者皆 no-go，**必須同時設定** `R33_OOF_CHALLENGER_MODELS` 扣掉對應變體（依 `R33_CHALLENGER_SLOTS` 推算，禁止單獨訓練對應 O 臂）：
     - **`R33_FAMILY_DISABLED=ModernNCA`**（扣掉 `modernnca_mkt16o`，保留 19 個）：
       `lgbm_mkt0,et_mkt0,et_mkt9,et_mkt16,tabm_mkt9,et_mkt18,et_mkt16o,et_mkt18o,lgbm_noetf,lgbm_notech,lgbm_chipfund,lgbm_h20,master_resid3,lgbm_notech_mkt16o,lgbm_chipfund_mkt16o,lgbm_h20_mkt16o,master_mkt16o,master_resid3_mkt16o,lgbm_noetf_crash`

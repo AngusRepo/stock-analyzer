@@ -129,6 +129,25 @@ def is_r33_roster(names) -> bool:
         return False
 
 
+def validate_r33_training_model_set(names) -> tuple[str, ...]:
+    """A valid R33 cohort training model_set: non-empty, no repeats, strictly in R33_MODELS
+    slot order, and every member in R33_MODELS (base families only; never challengers,
+    XGBoost, or DLinear). Supports R33_FAMILY_DISABLED over any proper subset of R33_MODELS
+    while preserving at least one active family (Card #865 / TY-11)."""
+    order = tuple(names) if isinstance(names, (list, tuple)) else ()
+    if not order or order != tuple(name for name in R33_MODELS if name in order):
+        raise ValueError("alpha_roster_r33_training_model_set_invalid")
+    return order
+
+
+def is_r33_training_model_set(names) -> bool:
+    try:
+        validate_r33_training_model_set(names)
+        return True
+    except ValueError:
+        return False
+
+
 def model_order(names, *, complete=False) -> tuple[str, ...]:
     """Slot order of a model set; `complete` requires an exact eight-model set or a cohort training
     model_set (R33_COHORT_MODEL_SETS). A set holding a challenger iterates in R33_SLOT_ORDER and is

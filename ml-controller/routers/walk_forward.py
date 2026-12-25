@@ -768,31 +768,47 @@ def build_oof_full_fit_dispatch_plan(manifest: dict[str, Any], *, release_models
         if isinstance(aggregate.get("per_model_promotion_evidence"), dict)
         else {}
     )
-    from services.alpha_model_roster import model_order
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_BASE,
+        is_r33_training_model_set,
+        model_order,
+    )
     from services.active8_release_model_profiles import (
         MODEL_PROFILE_SCHEMA_VERSION, challenger_profiles, model_profiles)
     profile_schema = manifest.get("model_profile_schema_version") or MODEL_PROFILE_SCHEMA_VERSION
     from services.active8_release_training_contract import release_challenger_models, release_roster
     profiles = model_profiles(schema_version=profile_schema)
-    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_FAMILY_ADDITIONS
-    cohort_tuple = tuple(manifest.get("model_set") or ())
+    cohort_raw = manifest.get("model_set")
+    cohort_tuple = tuple(cohort_raw) if isinstance(cohort_raw, (list, tuple)) else ()
     cohort_set = set(cohort_tuple)
-    # Any valid prior or R33_FAMILY_DISABLED subset cohort in R33_COHORT_MODEL_SETS (7, 8, 9, or 10 families)
-    # full-fits from its own profiles (the current profiles narrowed to cohort_set).
-    prior_roster = (
-        bool(cohort_set)
-        and cohort_tuple in R33_COHORT_MODEL_SETS
-        and cohort_set < set(profiles)
-        and (set(profiles) - cohort_set) <= set(R33_FAMILY_ADDITIONS)
-    )
-    if prior_roster:
-        profiles = {name: profile for name, profile in profiles.items() if name in cohort_set}
     challenger_pool = challenger_profiles(schema_version=profile_schema)
-    candidate_models = set(model_order(profiles,complete=True))
-    if manifest.get("model_set") and set(manifest["model_set"]) != candidate_models:
-        raise ValueError("oof_full_fit_roster_profile_mismatch")
-    release_order = release_roster(profiles, None if release_models is None else list(release_models),
-                                   challengers=challenger_pool)
+    if profile_schema == R33_PROFILE:
+        # Any valid non-empty R33_MODELS subset cohort (historical 7/8/core4 or R33_FAMILY_DISABLED
+        # over any proper subset of R33_MODELS, Card #865 / TY-11) full-fits only families present
+        # in its own cohort model_set plus eligible challengers.
+        if "model_set" in manifest and cohort_raw is not None:
+            if not is_r33_training_model_set(cohort_raw) or not cohort_set <= set(profiles):
+                raise ValueError("oof_full_fit_roster_profile_mismatch")
+            prior_roster = cohort_set < set(profiles)
+            candidate_order = cohort_tuple
+        else:
+            prior_roster = False
+            candidate_order = model_order(profiles, complete=True)
+        candidate_models = set(candidate_order)
+        if release_models is None:
+            release_order = candidate_order
+        else:
+            release_order = release_roster(profiles, list(release_models), challengers=challenger_pool)
+            selected_families = {name for name in release_order if name not in R33_CHALLENGER_BASE}
+            if not selected_families <= candidate_models:
+                raise ValueError("release_training_roster_not_a_candidate_subset")
+    else:
+        prior_roster = False
+        candidate_models = set(model_order(profiles, complete=True))
+        if manifest.get("model_set") and cohort_set != candidate_models:
+            raise ValueError("oof_full_fit_roster_profile_mismatch")
+        release_order = release_roster(profiles, None if release_models is None else list(release_models),
+                                       challengers=challenger_pool)
     expected_models = set(release_order)
     challenger_models = list(release_challenger_models(release_order))
     deselected_models = sorted(candidate_models - expected_models)
@@ -3296,15 +3312,21 @@ def _oof_test_sessions(profile: str) -> int:
     return R33_OOF_TEST_SESSIONS if profile == R33_PROFILE else OOF_TEST_SESSIONS
 
 
-R33_DISABLEABLE_FAMILIES = frozenset({"ModernNCA", "MASTER"})
+from services.alpha_model_roster import R33_MODELS as _R33_ROSTER_MODELS
+
+R33_DISABLEABLE_FAMILIES = frozenset(_R33_ROSTER_MODELS)
+R33_MIN_ACTIVE_FAMILIES = 1
 
 
 def _r33_disabled_families() -> tuple[str, ...]:
-    """Parse R33_FAMILY_DISABLED env (Card #713-D4F / SPEC §3.7).
+    """Parse R33_FAMILY_DISABLED env (Card #713-D4F / Card #865 TY-11).
 
-    Accepts only a subset of {ModernNCA, MASTER}. Any other token or empty comma token raises
-    ValueError('r33_family_disable_invalid:...').
+    Accepts any comma-separated subset of R33_MODELS (all 10 base families; subtract-only).
+    Unknown tokens, retired/challenger names, case mismatches, or empty comma tokens fail closed
+    with ValueError('r33_family_disable_invalid:...').
     """
+    from services.alpha_model_roster import R33_MODELS
+
     raw = os.environ.get("R33_FAMILY_DISABLED", "")
     if not raw.strip():
         return ()
@@ -3315,16 +3337,26 @@ def _r33_disabled_families() -> tuple[str, ...]:
     if invalid:
         raise ValueError("r33_family_disable_invalid:" + ",".join(invalid))
     disabled = set(parts)
-    return tuple(name for name in ("ModernNCA", "MASTER") if name in disabled)
+    return tuple(name for name in R33_MODELS if name in disabled)
 
 
 def _r33_active_training_model_set() -> tuple[str, ...]:
-    """Effective R33 training model_set = R33_MODELS minus R33_FAMILY_DISABLED."""
-    from services.alpha_model_roster import R33_COHORT_MODEL_SETS, R33_MODELS
+    """Effective R33 training model_set = R33_MODELS minus R33_FAMILY_DISABLED.
+
+    Subtract-only: preserves canonical R33_MODELS slot order and requires at least
+    R33_MIN_ACTIVE_FAMILIES (1) remaining family; disabling all families fails closed.
+    """
+    from services.alpha_model_roster import R33_MODELS, is_r33_training_model_set
+
     disabled = set(_r33_disabled_families())
     model_set = tuple(name for name in R33_MODELS if name not in disabled)
-    if model_set not in R33_COHORT_MODEL_SETS:
-        raise ValueError("r33_family_disable_invalid:model_set_not_in_cohort_sets")
+    if len(model_set) < R33_MIN_ACTIVE_FAMILIES:
+        raise ValueError(
+            f"r33_family_disable_invalid:min_active_families_not_met:"
+            f"remaining={len(model_set)}:min={R33_MIN_ACTIVE_FAMILIES}"
+        )
+    if not is_r33_training_model_set(model_set):
+        raise ValueError("r33_family_disable_invalid:model_set_invalid")
     return model_set
 
 
@@ -3982,6 +4014,8 @@ def _oof_forward_parent_contract(
         require_object(artifact.get("metadata_path"), f"exact_tree_source_metadata_missing:{model_name}")
 
     for model_name in ("TabM", "GNN"):
+        if model_name not in roster:
+            continue
         result = latest.get(f"{model_name}_result")
         result = result if isinstance(result, dict) else {}
         if result.get("status") != "ok":

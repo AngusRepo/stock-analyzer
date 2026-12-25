@@ -83,6 +83,7 @@ def _patch(monkeypatch, *, plan=None, pending=None, inventory="inventory_ready",
         return {"status": inventory, "issues": [] if inventory == "inventory_ready" else [{"code": "x"}]}
 
     monkeypatch.setattr(capture_inventory, "inspect_capture_inventory", inspect_inventory)
+    monkeypatch.delenv("R33_FAMILY_DISABLED", raising=False)
     monkeypatch.delenv("R33_OOF_CHALLENGER_MODELS", raising=False)
     monkeypatch.delenv("R33_OOF_CHALLENGERS_DISABLED", raising=False)
     return calls
@@ -111,6 +112,8 @@ def test_ready_verdict_uses_dry_run_owners_and_never_writes(monkeypatch):
     assert checks["pit_certification"]["status"] == "pass"
     from services.alpha_model_roster import R33_MODELS
     assert checks["profile_roster"]["model_count"] == len(R33_MODELS) == 10  # eight families + ModernNCA + MASTER (#713-D4)
+    assert checks["profile_roster"]["disabled_families"] == []
+    assert checks["profile_roster"]["active_training_model_count"] == len(R33_MODELS) == 10
     assert checks["sequence_selection"]["required_price_sessions"] == 1532
     assert checks["prep_plan"]["source_prep"] == "build" and checks["prep_plan"]["adjusted_prep"] == "reuse_latest"
     assert checks["l2_pool"]["required_sessions"] == 21 * 7 and checks["l2_pool"]["missing_dates"] == []
@@ -178,3 +181,29 @@ def test_uncertified_or_unreadable_pit_receipt_blocks(monkeypatch):
 
 def test_readiness_route_is_registered():
     assert any(getattr(route, "path", "") == "/walk_forward/oof/r33-readiness" for route in walk_forward.router.routes)
+
+
+def test_profile_roster_reports_disabled_families_and_blocks_invalid_env(monkeypatch):
+    from services.alpha_model_roster import R33_MODELS
+
+    _patch(monkeypatch)
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "TabM,GNN")
+    report = _run()
+    roster = _by_name(report)["profile_roster"]
+    assert report["verdict"] == "ready"
+    assert roster["status"] == "pass"
+    assert roster["model_count"] == len(R33_MODELS) == 10
+    assert roster["disabled_families"] == ["TabM", "GNN"]
+    assert roster["active_training_models"] == [m for m in R33_MODELS if m not in ("TabM", "GNN")]
+    assert roster["active_training_model_count"] == len(R33_MODELS) - 2
+
+    # Invalid token or disabling all 10 families fails profile_roster and blocks readiness
+    for bad_env in ("XGBoost", ",".join(R33_MODELS)):
+        monkeypatch.setenv("R33_FAMILY_DISABLED", bad_env)
+        bad_report = _run()
+        bad_roster = _by_name(bad_report)["profile_roster"]
+        assert bad_report["verdict"] == "not_ready"
+        assert "profile_roster" in bad_report["blocking_checks"]
+        assert bad_roster["status"] == "fail"
+        assert "r33_family_disable_invalid" in bad_roster["reason"]
+        assert bad_roster["disabled_families_raw"] == bad_env

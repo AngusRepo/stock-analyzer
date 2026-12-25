@@ -21,17 +21,39 @@ def _check(name: str, status: str, **evidence: Any) -> dict[str, Any]:
 
 
 def check_profile_roster() -> dict[str, Any]:
-    from routers.walk_forward import R33_OOF_TEST_SESSIONS, _oof_test_sessions, _oof_training_min_folds
+    from routers.walk_forward import (
+        R33_OOF_TEST_SESSIONS,
+        _oof_test_sessions,
+        _oof_training_min_folds,
+        _r33_active_training_model_set,
+        _r33_disabled_families,
+    )
     from services.active8_release_model_profiles import model_profiles
     from services.alpha_model_roster import R33_MODELS, model_order
     from services.formal_feature_contract import PROFILES131, R33_PROFILE
 
     order = list(model_order(model_profiles(schema_version=R33_PROFILE), complete=True))
+    disable_error: str | None = None
+    try:
+        disabled = list(_r33_disabled_families())
+        active_training = list(_r33_active_training_model_set())
+    except ValueError as exc:
+        disabled = []
+        active_training = []
+        disable_error = str(exc)
     ok = (order == list(R33_MODELS) and len(order) == len(R33_MODELS) and R33_PROFILE in PROFILES131
-          and _oof_test_sessions(R33_PROFILE) == R33_OOF_TEST_SESSIONS)
+          and _oof_test_sessions(R33_PROFILE) == R33_OOF_TEST_SESSIONS and disable_error is None)
+    extra: dict[str, Any] = {
+        "disabled_families": disabled,
+        "active_training_models": active_training,
+        "active_training_model_count": len(active_training),
+    }
+    if disable_error is not None:
+        extra["reason"] = disable_error
+        extra["disabled_families_raw"] = os.environ.get("R33_FAMILY_DISABLED", "")
     return _check("profile_roster", "pass" if ok else "fail", profile=R33_PROFILE, models=order,
                   model_count=len(order), test_sessions=_oof_test_sessions(R33_PROFILE),
-                  min_folds=_oof_training_min_folds(R33_PROFILE))
+                  min_folds=_oof_training_min_folds(R33_PROFILE), **extra)
 
 
 def check_sequence_selection(

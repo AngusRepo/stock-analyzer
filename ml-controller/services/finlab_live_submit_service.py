@@ -20,6 +20,7 @@ from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissio
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
+from services.live_config import buy_cash_required, live_limits, load_live_config, load_trading_fees
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
@@ -53,7 +54,10 @@ def _blocked(
     reasons: str | list[str],
     *,
     env_status: dict[str, Any] | None = None,
+    before_reservation: bool = True,
 ) -> dict[str, Any]:
+    """A block before any intent was reserved. Only those set blocked_before_reservation=True,
+    the one answer that lets the Live intake treat the order as never sent (Wei 10/29)."""
     blocked_reasons = [reasons] if isinstance(reasons, str) else sorted(set(reasons))
     intent = packet.get("intent") if isinstance(packet, Mapping) and isinstance(packet.get("intent"), Mapping) else {}
     return {
@@ -68,6 +72,7 @@ def _blocked(
         "can_submit_real_order": False,
         "live_submit_enabled": False,
         "env_status": env_status,
+        "blocked_before_reservation": before_reservation,
     }
 
 
@@ -86,7 +91,25 @@ def _leg_map(intent: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def run_finlab_live_submit(
+def run_finlab_live_submit(**kwargs: Any) -> dict[str, Any]:
+    """Gateway submit. A block marked blocked_before_reservation keeps that mark only while no
+    intent exists for the packet's key: a replayed key may already have legs at the broker.
+    If that cannot be read (or no repository was given), the mark is dropped and the Live
+    intake only reconciles."""
+    result = _submit(**kwargs)
+    if result.get("blocked_before_reservation") is True:
+        packet, repo = kwargs.get("packet"), kwargs.get("repository")
+        key = str(packet.get("idempotency_key") or "") if isinstance(packet, Mapping) else ""
+        try:
+            exists = repo is None or (bool(key) and repo.find_intent(key) is not None)
+        except Exception:
+            exists = True
+        if exists:
+            result["blocked_before_reservation"] = False
+    return result
+
+
+def _submit(
     *,
     packet: Mapping[str, Any] | None = None,
     signature: str | None = None,
@@ -95,6 +118,8 @@ def run_finlab_live_submit(
     repository: BrokerExecutionRepository | None = None,
     gateway: PersistentFinlabExecutionGateway | None = None,
     risk_loader: Callable[[], Mapping[str, Any] | None] | None = None,
+    live_config_loader: Callable[[], Mapping[str, Any] | None] | None = None,
+    fees_loader: Callable[[], Mapping[str, Any] | None] | None = None,
     snapshot_revalidator: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     now: datetime | Callable[[], datetime] | None = None,
     # Legacy input is retained only to return an explicit fail-closed reason.
@@ -134,6 +159,8 @@ def run_finlab_live_submit(
         if existing is not None:
             daily_count = max(0, daily_count - 1)
         risk_config = (risk_loader or _default_risk_loader)()
+        live_config = (live_config_loader or load_live_config)()
+        fees = (fees_loader or load_trading_fees)()
     except Exception as exc:
         return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
 
@@ -143,10 +170,14 @@ def run_finlab_live_submit(
         env=values,
         risk_config=risk_config,
         daily_side_order_count=daily_count,
+        live_config=live_config,
+        fees=fees,
         now=current_now(),
     )
     if packet_errors:
         return _blocked(packet, packet_errors, env_status=env_status)
+    # Valid here: validate_execution_packet already refused any config error.
+    max_snapshot_age_ms = live_limits(live_config, values)[1]["max_snapshot_age_ms"]
 
     execution_gateway = gateway
     try:
@@ -164,7 +195,7 @@ def run_finlab_live_submit(
         hub_revalidation = (
             snapshot_revalidator(packet)
             if snapshot_revalidator is not None
-            else revalidate_authoritative_snapshots(packet, env=values)
+            else revalidate_authoritative_snapshots(packet, env=values, max_snapshot_age_ms=max_snapshot_age_ms)
         )
         hub_errors = list(hub_revalidation.get("errors") or [])
         if hub_errors:
@@ -173,22 +204,36 @@ def run_finlab_live_submit(
         broker_errors: list[str] = []
         if actual_broker_truth.get("account_match") is not True:
             broker_errors.append("broker_account_mismatch")
-        if side == "buy" and float(actual_broker_truth.get("available_cash") or 0) < int(packet_intent.get("requestedShares") or 0) * price * 1.005:
+        required_cash = buy_cash_required(int(packet_intent.get("requestedShares") or 0), price, fees)
+        if side == "buy" and (required_cash is None
+                              or float(actual_broker_truth.get("available_cash") or 0) < required_cash):
             broker_errors.append("broker_cash_insufficient_at_submit")
-        if side == "sell" and int(actual_broker_truth.get("position_shares") or 0) < int(packet_intent.get("requestedShares") or 0):
-            broker_errors.append("broker_position_insufficient_at_submit")
         if broker_errors:
             return _blocked(packet, broker_errors, env_status=env_status)
     except Exception as exc:
         return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
 
     with _SUBMIT_LOCK:
+        if side == "sell":
+            # Under the submit lock, so two concurrent sells cannot both count the same
+            # shares: other sell legs still open today hold theirs (the position does not show them).
+            try:
+                open_sells = repo.open_sell_shares(str(packet.get("trade_date") or ""), symbol,
+                                                   exclude_key=str(packet.get("idempotency_key") or ""))
+            except Exception as exc:
+                return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
+                                env_status=env_status)
+            if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) \
+                    < int(packet_intent.get("requestedShares") or 0):
+                return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
-            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status)
+            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status,
+                            before_reservation=False)  # the reservation write may have landed
         if reservation.get("status") == "conflict":
-            return _blocked(packet, "execution_idempotency_conflict", env_status=env_status)
+            return _blocked(packet, "execution_idempotency_conflict", env_status=env_status,
+                            before_reservation=False)  # this key already has an intent
 
         intent_id = str(reservation.get("intent_id") or "")
         source_legs = _leg_map(packet_intent)
@@ -229,7 +274,8 @@ def run_finlab_live_submit(
                     leg_check = (
                         snapshot_revalidator(leg_packet)
                         if snapshot_revalidator is not None
-                        else revalidate_authoritative_snapshots(leg_packet, env=values)
+                        else revalidate_authoritative_snapshots(
+                            leg_packet, env=values, max_snapshot_age_ms=max_snapshot_age_ms)
                     )
                     leg_errors = list(leg_check.get("errors") or [])
                 except Exception as exc:

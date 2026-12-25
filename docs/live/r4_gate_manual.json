@@ -1,0 +1,12 @@
+{
+  "slice_a_identity": {
+    "first_paper_day": "2026-12-08",
+    "identity": {
+      "grant_key": "ml:active8:paper_runtime_approval:v1:opbv3-20261207",
+      "execution_owner_version": "native-paper-v1:4872a30d9d4b9f078070bbc41aa54c27b13bc6d3c99ea4101c45077694bcfef2",
+      "l3_identity": "77e604d3fb000e529b6d37ed18fbcc5c8d72df75fc93fc3f9077a8c57ddc390e",
+      "allocator_identity": "16f87423337e1a31c672f200c939845562d3d1c56c726d3324d5207e683357f6"
+    },
+    "evidence_ref": "Wei 2026-12-21 AQ: slice_a from 12/08 per design section 8 (board#199). l3_identity = canonical sha256 of payload.l3_identity and allocator_identity = policy_identity of the single activated paper-db l4_portfolio_plans_v1 plan for signal_date 2026-12-07 (output/r4-gate-decision-identity-continuity-20261210/evidence/activated_plans_identity.json, re-read 2026-12-21). grant_key and execution_owner_version = runtime_admission and execution_owner_version of ml-controller/services/native_execution_behavior_release.json at 7e552defe95c9dddcc295102929aecf16418093e, unchanged through 9e4dd946ba7caac2f409e9c1ca30d56427ce8d13, which deploy-controller run 47793801864 rolled out and verified at 2026-12-07 18:37 TW; the next controller rollout (80a7120b) finished 2026-12-08 16:40 TW, after the 12/08 Paper session."
+  }
+}

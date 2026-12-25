@@ -408,3 +408,34 @@ def test_odd_lot_stale_board_price_deviation_and_connection_dead_and_hub_param_f
     # Explicit odd_lot_connection_alive=False fails closed even when heartbeat is 200ms!
     dead = revalidate_authoritative_snapshots(_packet("sell"), env=_env(), post_fn=make_post(142.5, conn_alive=False), now=NOW)
     assert "authoritative_hub_odd_lot_connection_dead:odd_lot" in dead["errors"]
+
+
+def test_revalidation_invalid_explicit_max_snapshot_age_fails_closed() -> None:
+    calls: list[str] = []
+
+    def post(url, headers, json, timeout):
+        calls.append(json["lot_type"])
+        return Response(json["lot_type"])
+
+    for limit in (0, -1, True, 500.0, "500"):
+        result = revalidate_authoritative_snapshots(
+            _packet(), env=_env(), post_fn=post, max_snapshot_age_ms=limit, now=NOW  # type: ignore[arg-type]
+        )
+        assert result["errors"] == ["authoritative_hub_snapshot_age_limit_unavailable"]
+    assert calls == []
+
+
+def test_explicit_max_snapshot_age_tightens_and_works_for_headerless_probe() -> None:
+    def post(url, headers, json, timeout):
+        return Response(json["lot_type"], age_ms=300, source_age_ms=0, received_age_ms=0)
+
+    # Tightens below packet's signed 1500ms book ceiling.
+    assert revalidate_authoritative_snapshots(_packet(), env=_env(), post_fn=post, max_snapshot_age_ms=300, now=NOW)["errors"] == []
+    stale = revalidate_authoritative_snapshots(_packet(), env=_env(), post_fn=post, max_snapshot_age_ms=299, now=NOW)
+    assert stale["errors"] == ["authoritative_hub_book_stale:board_lot", "authoritative_hub_book_stale:odd_lot"]
+
+    # Headerless probe (GatewayLiveMarket._books) accepts explicit validated live_config ceiling.
+    probe = _packet("buy", include_quote_max_age=False)
+    assert revalidate_authoritative_snapshots(probe, env=_env(), post_fn=post, max_snapshot_age_ms=300, now=NOW)["errors"] == []
+    probe_stale = revalidate_authoritative_snapshots(probe, env=_env(), post_fn=post, max_snapshot_age_ms=299, now=NOW)
+    assert probe_stale["errors"] == ["authoritative_hub_book_stale:board_lot", "authoritative_hub_book_stale:odd_lot"]

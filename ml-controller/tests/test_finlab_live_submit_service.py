@@ -72,6 +72,22 @@ def _risk(kill_switch: bool = False) -> dict:
     }
 
 
+def _live_config(mode: str = "live") -> dict:
+    return {
+        "schema_version": "live-config-v1",
+        "mode": mode,
+        "capital_source": "broker_nav_authoritative_marks",
+        "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
+                    "deferred_sell_release": "09:00"},
+        "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500, "max_broker_truth_age_seconds": 5},
+        "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None},
+    }
+
+
+def _fees() -> dict:
+    return {"commission": 0.001425, "tax": 0.003, "dayTradeTax": 0.0015, "minCommission": 20}
+
+
 def _packet(intent: dict | None = None, **overrides: object) -> dict:
     now = TEST_NOW
     value = {
@@ -144,6 +160,13 @@ class MemoryRepository:
     def daily_side_order_count(self, trade_date: str, side: str) -> int:
         return len([row for row in self.intents.values() if row["trade_date"] == trade_date and row["side"] == side])
 
+    def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int:
+        open_states = {"RESERVED", "SUBMITTING", "ACKNOWLEDGED", "PARTIALLY_FILLED", "UNKNOWN"}
+        return sum(int(leg["requested_shares"]) for key, row in self.intents.items()
+                   if key != exclude_key and row["trade_date"] == trade_date and row["side"] == "sell"
+                   and row["symbol"] == symbol
+                   for leg in self.legs[row["intent_id"]] if leg["status"] in open_states)
+
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]:
         key = str(packet["idempotency_key"])
         digest = packet_hash(packet)
@@ -159,6 +182,7 @@ class MemoryRepository:
             "packet_hash": digest,
             "trade_date": packet["trade_date"],
             "side": intent["side"],
+            "symbol": intent["symbol"],
             "status": "RESERVED",
         }
         self.intents[key] = row
@@ -247,6 +271,8 @@ def _run(tmp_path: Path, repo: MemoryRepository, gateway: FakeGateway, packet: d
         repository=repo,
         gateway=gateway,  # type: ignore[arg-type]
         risk_loader=lambda: _risk(),
+        live_config_loader=kwargs.pop("live_config_loader", _live_config),
+        fees_loader=kwargs.pop("fees_loader", _fees),
         snapshot_revalidator=kwargs.pop("snapshot_revalidator", lambda _: {"errors": [], "observations": {}}),
         now=TEST_NOW,
         **kwargs,
@@ -280,6 +306,8 @@ def test_invalid_signature_blocks_before_reservation(tmp_path: Path) -> None:
         repository=repo,
         gateway=FakeGateway(),  # type: ignore[arg-type]
         risk_loader=lambda: _risk(),
+        live_config_loader=_live_config,
+        fees_loader=_fees,
         now=TEST_NOW,
     )
     assert result["status"] == "blocked"
@@ -388,6 +416,8 @@ def test_runtime_kill_switch_blocks_even_when_signed_packet_says_false(tmp_path:
         repository=MemoryRepository(),
         gateway=FakeGateway(),  # type: ignore[arg-type]
         risk_loader=lambda: _risk(kill_switch=True),
+        live_config_loader=_live_config,
+        fees_loader=_fees,
         now=TEST_NOW,
     )
     assert result["status"] == "blocked"
@@ -407,6 +437,8 @@ def test_general_ml_controller_role_cannot_submit(tmp_path: Path) -> None:
         repository=MemoryRepository(),
         gateway=gateway,  # type: ignore[arg-type]
         risk_loader=lambda: _risk(),
+        live_config_loader=_live_config,
+        fees_loader=_fees,
         snapshot_revalidator=lambda _: {"errors": [], "observations": {}},
         now=TEST_NOW,
     )
@@ -479,6 +511,8 @@ def test_e2e_expiry_during_gateway_control_read_blocks_before_place_order(tmp_pa
         repository=repo,
         gateway=gateway,
         risk_loader=lambda: _risk(),
+        live_config_loader=_live_config,
+        fees_loader=_fees,
         snapshot_revalidator=lambda _: {"errors": [], "observations": {}},
         now=lambda: clock["now"],
     )
@@ -486,3 +520,264 @@ def test_e2e_expiry_during_gateway_control_read_blocks_before_place_order(tmp_pa
     assert result["reason"] == "execution_packet_expired_before_place_order"
     assert placed == [], "0 orders must reach broker when packet expires during gateway control read"
     assert control_reads["count"] == 2
+
+
+# --- trading:live_config / trading:config.fees (plan §4.5, D-5) ---
+
+def _small_buy_packet(cash: float) -> dict:
+    intent = _intent(side="buy", limitPrice=143, minPrice=143, maxPrice=143, requestedShares=10,
+                     orderLegs=[{"lotType": "odd_lot", "shares": 10, "finlabQuantity": 10, "oddLot": True}])
+    packet = _packet(intent, idempotency_key="paper-to-live-test-4953-buy-001")
+    packet["broker_truth"]["available_cash"] = cash
+    return packet
+
+
+@pytest.mark.parametrize("fees", [
+    None,
+    {"tax": 0.003, "minCommission": 20},  # commission missing
+    {"commission": 0.001425, "tax": 0.003},  # minCommission missing
+    {"commission": -0.001, "minCommission": 20},
+    {"commission": True, "minCommission": 20},
+    {"commission": float("nan"), "minCommission": 20},
+])
+def test_a_buy_without_readable_fees_never_reaches_the_broker(tmp_path: Path, fees) -> None:
+    gateway = FakeGateway()
+    repo = MemoryRepository()
+    result = _run(tmp_path, repo, gateway, _small_buy_packet(2_000_000), fees_loader=lambda: fees)
+    assert result["status"] == "blocked"
+    assert "trading_fees_unavailable" in result["blocked_reasons"]
+    assert gateway.calls == [] and repo.intents == {}
+
+
+def test_the_buy_cash_buffer_includes_the_minimum_commission(tmp_path: Path) -> None:
+    # 10 x 143 = 1430; commission max(1430 x 0.001425, 20) = 20, so 1450 is needed.
+    # The old 1.005 buffer (1437.15) would have let 1440 through.
+    gateway = FakeGateway()
+    result = _run(tmp_path, MemoryRepository(), gateway, _small_buy_packet(1440))
+    assert "broker_cash_insufficient" in result["blocked_reasons"] and gateway.calls == []
+    gateway = FakeGateway()
+    assert _run(tmp_path, MemoryRepository(), gateway, _small_buy_packet(1450))["status"] == "submitted"
+    assert len(gateway.calls) == 1
+
+
+def test_the_broker_cash_recheck_at_submit_uses_the_same_fee_rule(tmp_path: Path) -> None:
+    class ShortCashGateway(FakeGateway):
+        def revalidate_broker_truth(self, *, symbol: str):
+            return {**super().revalidate_broker_truth(symbol=symbol), "available_cash": 1449}
+
+    gateway = ShortCashGateway()
+    result = _run(tmp_path, MemoryRepository(), gateway, _small_buy_packet(1450))
+    assert result["blocked_reasons"] == ["broker_cash_insufficient_at_submit"] and gateway.calls == []
+
+
+@pytest.mark.parametrize("config,reason", [
+    (None, "live_config_unavailable"),
+    ({**_live_config(), "mode": "paper"}, "live_config_mode_not_live"),
+    ({**_live_config(), "extra": 1}, "live_config_root_keys_invalid"),
+    ({**_live_config(), "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 500}},
+     "live_config_freshness_keys_invalid"),
+])
+def test_live_submit_requires_a_valid_live_config_in_live_mode(tmp_path: Path, config, reason) -> None:
+    gateway = FakeGateway()
+    result = _run(tmp_path, MemoryRepository(), gateway, _packet(), live_config_loader=lambda: config)
+    assert result["status"] == "blocked" and reason in result["blocked_reasons"]
+    assert gateway.calls == []
+
+
+def test_the_session_window_comes_from_live_config(tmp_path: Path) -> None:
+    config = _live_config()
+    config["session"] = {**config["session"], "continuous_open": "09:05", "deferred_sell_release": "09:05"}
+    gateway = FakeGateway()  # TEST_NOW is 09:01 Taiwan time
+    result = _run(tmp_path, MemoryRepository(), gateway, _packet(), live_config_loader=lambda: config)
+    assert "runtime_market_session_closed" in result["blocked_reasons"] and gateway.calls == []
+
+
+def test_freshness_comes_from_live_config_and_env_only_tightens_it(tmp_path: Path) -> None:
+    packet = _packet(generated_at=(TEST_NOW - timedelta(seconds=3)).isoformat())
+    loose = _run(tmp_path, MemoryRepository(), FakeGateway(), packet)
+    assert loose["status"] == "submitted"
+    config = _live_config()
+    config["freshness"] = {**config["freshness"], "max_packet_age_seconds": 2}
+    tight = _run(tmp_path, MemoryRepository(), FakeGateway(), packet, live_config_loader=lambda: config)
+    assert "execution_packet_stale_or_future" in tight["blocked_reasons"]
+
+
+@pytest.mark.parametrize("cap,blocked_reason", [
+    ("2", "execution_packet_stale_or_future"),  # env cap tighter than KV wins
+    ("60", None),  # a looser env cap never widens KV
+    ("abc", "live_config_env_cap_invalid:LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS"),
+    ("0", "live_config_env_cap_invalid:LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS"),
+])
+def test_the_env_freshness_value_is_only_an_upper_bound(tmp_path: Path, cap, blocked_reason) -> None:
+    env = _ready_env(tmp_path / "cert.pfx")
+    env["LIVE_EXECUTION_MAX_PACKET_AGE_SECONDS"] = cap
+    packet = _packet(generated_at=(TEST_NOW - timedelta(seconds=3)).isoformat())
+    result = run_finlab_live_submit(
+        packet=packet, signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]), allow_live_submit=True,
+        env=env, repository=MemoryRepository(), gateway=FakeGateway(),  # type: ignore[arg-type]
+        risk_loader=lambda: _risk(), live_config_loader=_live_config, fees_loader=_fees,
+        snapshot_revalidator=lambda _: {"errors": [], "observations": {}}, now=TEST_NOW,
+    )
+    if blocked_reason is None:
+        assert result["status"] == "submitted"
+    else:
+        assert blocked_reason in result["blocked_reasons"]
+
+
+def test_the_hub_revalidation_gets_the_effective_snapshot_age(tmp_path: Path, monkeypatch) -> None:
+    import services.finlab_live_submit_service as service
+
+    seen: list[int] = []
+
+    def fake(packet, *, env=None, post_fn=None, max_snapshot_age_ms=None):
+        seen.append(max_snapshot_age_ms)
+        return {"errors": [], "observations": {}}
+
+    monkeypatch.setattr(service, "revalidate_authoritative_snapshots", fake)
+    config = _live_config()
+    config["freshness"] = {**config["freshness"], "max_snapshot_age_ms": 400}
+    env = _ready_env(tmp_path / "cert.pfx")
+    env["LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS"] = "300"
+    packet = _packet()
+    result = run_finlab_live_submit(
+        packet=packet, signature=sign_packet(packet, env["LIVE_EXECUTION_HMAC_SECRET"]), allow_live_submit=True,
+        env=env, repository=MemoryRepository(), gateway=FakeGateway(),  # type: ignore[arg-type]
+        risk_loader=lambda: _risk(), live_config_loader=lambda: config, fees_loader=_fees, now=TEST_NOW,
+    )
+    assert result["status"] == "submitted"
+    assert seen and set(seen) == {300}  # once before the legs and once per leg
+
+
+def test_a_live_config_loader_error_blocks_before_the_broker(tmp_path: Path) -> None:
+    def broken():
+        raise TimeoutError("kv")
+
+    gateway = FakeGateway()
+    result = _run(tmp_path, MemoryRepository(), gateway, _packet(), live_config_loader=broken)
+    assert result["reason"] == "execution_control_plane_unavailable:TimeoutError" and gateway.calls == []
+
+
+class _Position(FakeGateway):
+    def __init__(self, shares: int) -> None:
+        super().__init__()
+        self.shares = shares
+
+    def revalidate_broker_truth(self, *, symbol: str):
+        return {**super().revalidate_broker_truth(symbol=symbol), "position_shares": self.shares}
+
+
+def test_a_sell_above_the_broker_position_never_reaches_the_broker(tmp_path: Path) -> None:
+    assert _run(tmp_path, MemoryRepository(), _Position(3209), _packet())["status"] == "submitted"
+    gateway = _Position(3208)
+    result = _run(tmp_path, MemoryRepository(), gateway, _packet())
+    assert result["blocked_reasons"] == ["broker_position_insufficient_at_submit"] and gateway.calls == []
+
+
+@pytest.mark.parametrize("leg_status,blocked", [("ACKNOWLEDGED", True), ("UNKNOWN", True), ("RESERVED", True),
+                                                ("FILLED", False), ("REJECTED", False), ("CANCELLED", False)])
+def test_other_open_sells_today_hold_their_shares(tmp_path: Path, leg_status: str, blocked: bool) -> None:
+    repo = MemoryRepository()
+    earlier = _packet(idempotency_key="live-intake:paper_orders:earlier")
+    repo.reserve_intent(earlier)
+    for leg in repo.legs["intent-1"]:
+        leg["status"] = leg_status
+    gateway = _Position(5000)  # 3209 already in an earlier sell; 1791 left for this one
+    result = _run(tmp_path, repo, gateway, _packet())
+    assert (result.get("blocked_reasons") == ["broker_position_insufficient_at_submit"]) is blocked
+    assert (gateway.calls == []) is blocked
+
+
+def test_a_replay_of_the_same_key_does_not_count_its_own_legs(tmp_path: Path) -> None:
+    repo, gateway = MemoryRepository(), _Position(3209)
+    packet = _packet()
+    assert _run(tmp_path, repo, gateway, packet)["status"] == "submitted"
+    assert _run(tmp_path, repo, gateway, packet)["status"] == "idempotent_replay"
+
+
+def test_a_packet_without_an_explicit_kill_switch_false_is_blocked(tmp_path: Path) -> None:
+    packet = _packet()
+    del packet["controls"]["kill_switch_active"]
+    assert "kill_switch_active_or_unknown" in _run(tmp_path, MemoryRepository(), FakeGateway(), packet)["blocked_reasons"]
+
+
+def test_pre_reservation_blocks_are_marked_only_while_the_key_has_no_intent(tmp_path: Path) -> None:
+    """Wei 10/29: blocked_before_reservation=True tells the Live intake no broker order exists."""
+    stale = {"snapshot_revalidator": lambda _: {"errors": ["hub_stale"], "observations": {}}}
+    hub = _run(tmp_path, MemoryRepository(), FakeGateway(), _packet(), **stale)
+    assert hub["status"] == "blocked" and hub["blocked_before_reservation"] is True
+
+    def boom(_):
+        raise TimeoutError("hub")
+
+    failed = _run(tmp_path, MemoryRepository(), FakeGateway(), _packet(), snapshot_revalidator=boom)
+    assert failed["reason"].startswith("pre_submit_revalidation_failed") and failed["blocked_before_reservation"] is True
+    signature = run_finlab_live_submit(packet=_packet(), signature="bad", allow_live_submit=True,
+                                       env=_ready_env(tmp_path / "cert.pfx"), repository=MemoryRepository(),
+                                       gateway=FakeGateway())  # type: ignore[arg-type]
+    assert signature["blocked_before_reservation"] is True
+
+    repo = MemoryRepository()
+    first = _run(tmp_path, repo, FakeGateway(), _packet())
+    assert first["status"] == "submitted"
+    again = _run(tmp_path, repo, FakeGateway(), _packet(), **stale)  # the key already reached the broker
+    assert again["status"] == "blocked" and again["blocked_before_reservation"] is False
+
+    class Unreadable(MemoryRepository):
+        calls = 0
+
+        def find_intent(self, key: str):
+            self.calls += 1
+            if self.calls > 1:  # readable for the submit path, not for the confirmation
+                raise TimeoutError("d1")
+            return None
+
+    unreadable = _run(tmp_path, Unreadable(), FakeGateway(), _packet(), **stale)
+    assert unreadable["status"] == "blocked" and unreadable["blocked_before_reservation"] is False
+    disabled = run_finlab_live_submit(packet=_packet(), allow_live_submit=True, env={"FINLAB_LIVE_SUBMIT_ENABLED": "0"})
+    assert disabled["blocked_before_reservation"] is False  # no repository to confirm with
+
+
+def test_post_reservation_answers_never_carry_the_pre_reservation_mark(tmp_path: Path) -> None:
+    repo = MemoryRepository()
+    reserved = _run(tmp_path, repo, FakeGateway(), _packet())
+    assert reserved.get("blocked_before_reservation") is not True
+    conflict = _run(tmp_path, repo, FakeGateway(), _packet(intent=_intent(requestedShares=7)))
+    assert conflict.get("blocked_before_reservation") is not True
+
+
+def test_the_open_sell_check_runs_under_the_submit_lock(tmp_path: Path, monkeypatch) -> None:
+    """Two concurrent sells cannot both pass the position check before either reserves."""
+    import services.finlab_live_submit_service as service
+
+    held = []
+
+    class Lock:
+        def __enter__(self):
+            held.append(True)
+
+        def __exit__(self, *exc):
+            held.pop()
+
+    class Repo(MemoryRepository):
+        seen: list[bool] = []
+
+        def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int:
+            self.seen.append(bool(held))
+            return super().open_sell_shares(trade_date, symbol, exclude_key=exclude_key)
+
+        def reserve_intent(self, packet):
+            assert held  # reservation also happens under the same lock
+            return super().reserve_intent(packet)
+
+    monkeypatch.setattr(service, "_SUBMIT_LOCK", Lock())
+    repo = Repo()
+    assert _run(tmp_path, repo, _Position(5000), _packet())["status"] == "submitted"
+    assert repo.seen == [True]
+
+    class Broken(MemoryRepository):
+        def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int:
+            raise TimeoutError("d1")
+
+    gateway = _Position(5000)
+    result = _run(tmp_path, Broken(), gateway, _packet())
+    assert result["reason"].startswith("pre_submit_revalidation_failed") and gateway.calls == []

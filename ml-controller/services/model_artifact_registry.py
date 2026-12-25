@@ -3804,3 +3804,392 @@ def run_active8_ensemble_bundle_promotion_controller(
             'serving_activation_verified': False} if paper_adoption else {}),
         **({'paper_ranking_override': paper_ranking_override} if paper_ranking_override else {}),
     }
+
+
+# Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+# Phase 2 wiring notes:
+# - Concurrency (SPEC 12/25 + CR r2 F6): execute MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL followed by
+#   MODEL_PROMOTION_OWNER_LOCK_PG_SQL (`learning:model_champion_pointer:<model_name>`, 64-bit
+#   hashtextextended; shared with worker/src/lib/opbNavPublication.ts & opbNavRetirement.ts) for
+#   single-model promotion/hotfix, or ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL for atomic bundle
+#   promotion, as the standalone first lock of the READ COMMITTED transaction before guards/writes.
+# - Future batches: ANY future writer modifying `model_champion_pointers` (e.g.
+#   `worker/src/lib/expectedReturnServingRegistry.ts:512`) MUST acquire this exact same
+#   `learning:model_champion_pointer:<model_name>` lock (preceded by `SET LOCAL lock_timeout = '5s'`)
+#   as the first statement of its transaction.
+MODEL_PROMOTION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+MODEL_PROMOTION_OWNER_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))"
+)
+
+ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))"
+)
+
+_PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+_MODEL_ARTIFACT_REGISTRY_COLS = (
+    "artifact_id, model_name, version, candidate_type, state, artifact_path, metadata_path, "
+    "training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, "
+    "final_compared_to, feature_policy_version, checksum, source_run_date, is_monthly, "
+    "offline_gate_status, offline_gate_decision, offline_gate_failed_gates, offline_evidence_json, "
+    "live_gate_status, live_evidence_json, promotion_decision, approval_state, created_at, updated_at"
+)
+
+_MODEL_CHAMPION_POINTER_COLS = (
+    "model_name, champion_version, champion_artifact_id, rollback_version, rollback_artifact_id, "
+    "promoted_at, promotion_reason, promotion_evidence_json, updated_at"
+)
+
+_ACTIVE8_ENSEMBLE_ARTIFACT_COLS = (
+    "artifact_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version, payload_json, "
+    "payload_checksum, base_artifact_set_checksum, validation_decision, validation_json, "
+    "archive_uri, state, production_effect, created_at, updated_at"
+)
+
+_MODEL_ARTIFACT_UPSERT_HEAD_PG_SQL = f"""
+    INSERT INTO learning.model_artifact_registry (
+      artifact_id, model_name, version, candidate_type, state,
+      artifact_path, metadata_path, training_run_id, training_manifest_path,
+      trained_from_snapshot, evaluation_baseline_version, final_compared_to,
+      feature_policy_version, checksum, source_run_date, is_monthly,
+      offline_gate_status, offline_gate_decision, offline_gate_failed_gates,
+      offline_evidence_json, live_gate_status, live_evidence_json,
+      promotion_decision, approval_state, created_at, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
+      $17, $18, $19, $20, $21, $22, $23, $24,
+      COALESCE($25::TEXT, {_PG_NOW_UTC_EXPR}),
+      {_PG_NOW_UTC_EXPR}
+    )
+"""
+
+MODEL_ARTIFACT_UPSERT_IMMUTABLE_PG_SQL = (
+    _MODEL_ARTIFACT_UPSERT_HEAD_PG_SQL
+    + "\n    ON CONFLICT (artifact_id) DO NOTHING\n"
+)
+
+MODEL_ARTIFACT_UPSERT_MUTABLE_PG_SQL = (
+    _MODEL_ARTIFACT_UPSERT_HEAD_PG_SQL
+    + f"""
+    ON CONFLICT (artifact_id) DO UPDATE SET
+      model_name = EXCLUDED.model_name,
+      version = EXCLUDED.version,
+      candidate_type = EXCLUDED.candidate_type,
+      state = EXCLUDED.state,
+      artifact_path = EXCLUDED.artifact_path,
+      metadata_path = EXCLUDED.metadata_path,
+      training_run_id = EXCLUDED.training_run_id,
+      training_manifest_path = EXCLUDED.training_manifest_path,
+      trained_from_snapshot = EXCLUDED.trained_from_snapshot,
+      evaluation_baseline_version = EXCLUDED.evaluation_baseline_version,
+      final_compared_to = EXCLUDED.final_compared_to,
+      feature_policy_version = EXCLUDED.feature_policy_version,
+      checksum = EXCLUDED.checksum,
+      source_run_date = EXCLUDED.source_run_date,
+      is_monthly = EXCLUDED.is_monthly,
+      offline_gate_status = EXCLUDED.offline_gate_status,
+      offline_gate_decision = EXCLUDED.offline_gate_decision,
+      offline_gate_failed_gates = EXCLUDED.offline_gate_failed_gates,
+      offline_evidence_json = EXCLUDED.offline_evidence_json,
+      live_gate_status = EXCLUDED.live_gate_status,
+      live_evidence_json = EXCLUDED.live_evidence_json,
+      promotion_decision = EXCLUDED.promotion_decision,
+      approval_state = EXCLUDED.approval_state,
+      updated_at = {_PG_NOW_UTC_EXPR}
+"""
+)
+
+MODEL_ARTIFACT_IMMUTABLE_READBACK_PG_SQL = (
+    "SELECT artifact_id, model_name, version, candidate_type, artifact_path, metadata_path, "
+    "training_run_id, training_manifest_path, trained_from_snapshot, evaluation_baseline_version, "
+    "feature_policy_version, checksum, source_run_date, is_monthly, offline_gate_status, "
+    "offline_gate_decision, offline_gate_failed_gates, offline_evidence_json "
+    "FROM learning.model_artifact_registry WHERE artifact_id = $1 LIMIT 2"
+)
+
+
+def build_list_artifact_registry_pg_sql(
+    *,
+    has_model_name: bool = False,
+    has_state: bool = False,
+    has_candidate_type: bool = False,
+) -> str:
+    clauses: list[str] = []
+    idx = 1
+    if has_model_name:
+        clauses.append(f"model_name = ${idx}")
+        idx += 1
+    if has_state:
+        clauses.append(f"state = ${idx}")
+        idx += 1
+    if has_candidate_type:
+        clauses.append(f"candidate_type = ${idx}")
+        idx += 1
+    where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+    return (
+        f"SELECT {_MODEL_ARTIFACT_REGISTRY_COLS} "
+        f"FROM learning.model_artifact_registry {where_sql}"
+        f"ORDER BY updated_at DESC, created_at DESC LIMIT ${idx}"
+    )
+
+
+def build_list_artifacts_by_ids_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError("list_artifacts_by_ids_empty")
+    slots = ", ".join(f"${i}" for i in range(1, count + 1))
+    return (
+        f"SELECT {_MODEL_ARTIFACT_REGISTRY_COLS} "
+        f"FROM learning.model_artifact_registry "
+        f"WHERE artifact_id IN ({slots}) "
+        "ORDER BY updated_at DESC, created_at DESC"
+    )
+
+
+MODEL_CHAMPION_POINTERS_LIST_ALL_PG_SQL = (
+    f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
+    "FROM learning.model_champion_pointers "
+    "ORDER BY updated_at DESC"
+)
+
+MODEL_CHAMPION_POINTERS_LIST_BY_MODEL_PG_SQL = (
+    f"SELECT {_MODEL_CHAMPION_POINTER_COLS} "
+    "FROM learning.model_champion_pointers "
+    "WHERE model_name = $1 "
+    "ORDER BY updated_at DESC"
+)
+
+MODEL_ARTIFACT_UPDATE_PROMOTION_PG_SQL = f"""
+    UPDATE learning.model_artifact_registry
+       SET state = $1,
+           final_compared_to = $2,
+           promotion_decision = $3,
+           approval_state = $4,
+           live_evidence_json = $5,
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE artifact_id = $6
+"""
+
+MODEL_ARTIFACT_ARCHIVE_PRIOR_CHAMPION_PG_SQL = f"""
+    UPDATE learning.model_artifact_registry
+       SET state = 'archived',
+           promotion_decision = 'replaced_by_new_champion',
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE model_name = $1
+       AND state = 'production'
+       AND artifact_id <> $2
+"""
+
+MODEL_CHAMPION_POINTER_UPSERT_PG_SQL = f"""
+    INSERT INTO learning.model_champion_pointers (
+      model_name, champion_version, champion_artifact_id, rollback_version,
+      rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR}
+    )
+    ON CONFLICT (model_name) DO UPDATE SET
+      champion_version = EXCLUDED.champion_version,
+      champion_artifact_id = EXCLUDED.champion_artifact_id,
+      rollback_version = EXCLUDED.rollback_version,
+      rollback_artifact_id = EXCLUDED.rollback_artifact_id,
+      promoted_at = {_PG_NOW_UTC_EXPR},
+      promotion_reason = EXCLUDED.promotion_reason,
+      promotion_evidence_json = EXCLUDED.promotion_evidence_json,
+      updated_at = {_PG_NOW_UTC_EXPR}
+"""
+
+MODEL_CHAMPION_HISTORY_RETIRE_PG_SQL = """
+    UPDATE learning.model_champion_history
+       SET retired_at = $1
+     WHERE model_name = $2
+       AND retired_at IS NULL
+"""
+
+MODEL_CHAMPION_HISTORY_INSERT_IGNORE_PG_SQL = """
+    INSERT INTO learning.model_champion_history (
+      event_id, model_name, version, artifact_id, effective_at,
+      retired_at, source, evidence_grade, evidence_json
+    ) VALUES ($1, $2, $3, $4, $5, NULL, 'model_champion_history', 'exact', $6)
+    ON CONFLICT (model_name, version, effective_at) DO NOTHING
+"""
+
+ACTIVE8_ENSEMBLE_ARTIFACTS_BY_RUN_PG_SQL = (
+    f"SELECT {_ACTIVE8_ENSEMBLE_ARTIFACT_COLS} "
+    "FROM learning.active8_ensemble_artifacts_v1 "
+    "WHERE training_run_id = $1 "
+    "ORDER BY updated_at DESC"
+)
+
+ACTIVE8_ENSEMBLE_ARTIFACTS_RECENT_PG_SQL = (
+    f"SELECT {_ACTIVE8_ENSEMBLE_ARTIFACT_COLS} "
+    "FROM learning.active8_ensemble_artifacts_v1 "
+    "ORDER BY updated_at DESC LIMIT 100"
+)
+
+ACTIVE8_ENSEMBLE_LATEST_VALIDATION_ATTEMPT_PG_SQL = """
+    SELECT attempt_id, cohort_id, training_run_id, knowledge_cutoff_date, schema_version,
+           source_manifest_checksum, observation_artifact_set_checksum, validation_decision,
+           validation_json, receipt_json, receipt_checksum, production_effect, created_at
+      FROM learning.active8_ensemble_validation_attempts_v1
+     ORDER BY knowledge_cutoff_date DESC, created_at DESC, attempt_id DESC
+     LIMIT 2
+"""
+
+ACTIVE8_ENSEMBLE_SERVING_BUNDLE_PG_SQL = """
+    SELECT p.artifact_id, p.cohort_id, p.payload_checksum, p.base_artifact_set_checksum,
+           p.promoted_at, p.promotion_evidence_json,
+           a.training_run_id, a.state, a.production_effect, a.validation_decision, a.payload_json
+      FROM learning.active8_ensemble_pointer_v1 AS p
+      JOIN learning.active8_ensemble_artifacts_v1 AS a ON a.artifact_id = p.artifact_id
+     WHERE p.singleton_id = 1
+     LIMIT 2
+"""
+
+ACTIVE8_ENSEMBLE_ARTIFACT_BY_IDENTITY_PG_SQL = (
+    f"SELECT {_ACTIVE8_ENSEMBLE_ARTIFACT_COLS} "
+    "FROM learning.active8_ensemble_artifacts_v1 "
+    "WHERE artifact_id = $1 AND payload_checksum = $2 AND training_run_id = $3"
+)
+
+ACTIVE8_BUNDLE_UPSERT_POINTER_ANCHOR_PG_SQL = f"""
+    INSERT INTO learning.model_champion_pointers (
+      model_name, champion_version, champion_artifact_id, rollback_version,
+      rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6, $7, {_PG_NOW_UTC_EXPR}
+    )
+    ON CONFLICT (model_name) DO UPDATE SET
+      champion_version = EXCLUDED.champion_version,
+      champion_artifact_id = EXCLUDED.champion_artifact_id,
+      rollback_version = EXCLUDED.rollback_version,
+      rollback_artifact_id = EXCLUDED.rollback_artifact_id,
+      promoted_at = {_PG_NOW_UTC_EXPR},
+      promotion_reason = EXCLUDED.promotion_reason,
+      promotion_evidence_json = EXCLUDED.promotion_evidence_json,
+      updated_at = {_PG_NOW_UTC_EXPR}
+"""
+
+ACTIVE8_BUNDLE_UPSERT_POINTER_REF_PG_SQL = f"""
+    INSERT INTO learning.model_champion_pointers (
+      model_name, champion_version, champion_artifact_id, rollback_version,
+      rollback_artifact_id, promoted_at, promotion_reason, promotion_evidence_json, updated_at
+    ) VALUES (
+      $1, $2, $3, $4, $5, {_PG_NOW_UTC_EXPR}, $6,
+      (SELECT promotion_evidence_json FROM learning.model_champion_pointers WHERE model_name = $7),
+      {_PG_NOW_UTC_EXPR}
+    )
+    ON CONFLICT (model_name) DO UPDATE SET
+      champion_version = EXCLUDED.champion_version,
+      champion_artifact_id = EXCLUDED.champion_artifact_id,
+      rollback_version = EXCLUDED.rollback_version,
+      rollback_artifact_id = EXCLUDED.rollback_artifact_id,
+      promoted_at = {_PG_NOW_UTC_EXPR},
+      promotion_reason = EXCLUDED.promotion_reason,
+      promotion_evidence_json = EXCLUDED.promotion_evidence_json,
+      updated_at = {_PG_NOW_UTC_EXPR}
+"""
+
+ACTIVE8_BUNDLE_INSERT_HISTORY_REF_PG_SQL = """
+    INSERT INTO learning.model_champion_history (
+      event_id, model_name, version, artifact_id, effective_at,
+      retired_at, source, evidence_grade, evidence_json
+    ) VALUES (
+      $1, $2, $3, $4, $5, NULL, 'model_champion_history', 'exact',
+      (SELECT promotion_evidence_json FROM learning.model_champion_pointers WHERE model_name = $6)
+    )
+"""
+
+ACTIVE8_BUNDLE_ARCHIVE_BASE_ARTIFACT_PG_SQL = f"""
+    UPDATE learning.model_artifact_registry
+       SET state = 'archived',
+           promotion_decision = 'replaced_by_active8_bundle',
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE model_name = $1
+       AND state = 'production'
+       AND artifact_id <> $2
+"""
+
+ACTIVE8_BUNDLE_PROMOTE_BASE_ARTIFACT_PG_SQL = f"""
+    UPDATE learning.model_artifact_registry
+       SET state = 'production',
+           promotion_decision = 'active8_bundle_promoted',
+           approval_state = 'not_required',
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE artifact_id = $1
+       AND training_run_id = $2
+"""
+
+ACTIVE8_BUNDLE_RETIRE_HISTORY_PG_SQL = """
+    UPDATE learning.model_champion_history
+       SET retired_at = $1
+     WHERE model_name = $2
+       AND retired_at IS NULL
+"""
+
+ACTIVE8_BUNDLE_UPSERT_ENSEMBLE_POINTER_REF_PG_SQL = f"""
+    INSERT INTO learning.active8_ensemble_pointer_v1 (
+      singleton_id, artifact_id, cohort_id, payload_checksum,
+      base_artifact_set_checksum, promoted_at, promotion_reason, promotion_evidence_json
+    ) VALUES (
+      1, $1, $2, $3, $4, {_PG_NOW_UTC_EXPR}, $5,
+      (SELECT promotion_evidence_json FROM learning.model_champion_pointers WHERE model_name = $6)
+    )
+    ON CONFLICT (singleton_id) DO UPDATE SET
+      artifact_id = EXCLUDED.artifact_id,
+      cohort_id = EXCLUDED.cohort_id,
+      payload_checksum = EXCLUDED.payload_checksum,
+      base_artifact_set_checksum = EXCLUDED.base_artifact_set_checksum,
+      promoted_at = {_PG_NOW_UTC_EXPR},
+      promotion_reason = EXCLUDED.promotion_reason,
+      promotion_evidence_json = EXCLUDED.promotion_evidence_json
+"""
+
+ACTIVE8_BUNDLE_ARCHIVE_PRIOR_ENSEMBLE_PG_SQL = f"""
+    UPDATE learning.active8_ensemble_artifacts_v1
+       SET state = 'archived',
+           production_effect = 0,
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE state = 'production'
+       AND artifact_id <> $1
+"""
+
+ACTIVE8_BUNDLE_PROMOTE_ENSEMBLE_PG_SQL = f"""
+    UPDATE learning.active8_ensemble_artifacts_v1
+       SET state = 'production',
+           production_effect = 1,
+           updated_at = {_PG_NOW_UTC_EXPR}
+     WHERE artifact_id = $1
+       AND training_run_id = $2
+       AND state IN ('candidate', 'production')
+"""
+
+
+def build_active8_bundle_base_readback_pg_sql(count: int) -> str:
+    if count < 1:
+        raise ValueError("active8_bundle_base_readback_empty")
+    slots = ", ".join(f"${i}" for i in range(2, count + 2))
+    return f"""
+        SELECT p.model_name, p.champion_artifact_id, p.champion_version,
+               p.promotion_evidence_json, r.training_run_id, r.state, r.version, r.checksum,
+               (SELECT COUNT(*) FROM learning.model_champion_history AS h
+                 WHERE h.model_name = p.model_name AND h.retired_at IS NULL) AS active_history_count,
+               (SELECT COUNT(*) FROM learning.model_champion_history AS h
+                 WHERE h.model_name = p.model_name AND h.retired_at IS NULL
+                   AND h.artifact_id = p.champion_artifact_id AND h.version = p.champion_version
+                   AND h.evidence_json = p.promotion_evidence_json AND h.effective_at = $1
+                   AND h.evidence_grade = 'exact' AND h.source = 'model_champion_history') AS exact_history_count
+          FROM learning.model_champion_pointers AS p
+          JOIN learning.model_artifact_registry AS r ON r.artifact_id = p.champion_artifact_id
+         WHERE p.model_name IN ({slots})
+    """
+
+
+ACTIVE8_BUNDLE_ENSEMBLE_READBACK_PG_SQL = """
+    SELECT p.artifact_id, p.payload_checksum, p.base_artifact_set_checksum,
+           p.cohort_id, p.promotion_evidence_json,
+           a.training_run_id, a.state, a.production_effect, a.payload_json, a.validation_decision
+      FROM learning.active8_ensemble_pointer_v1 AS p
+      JOIN learning.active8_ensemble_artifacts_v1 AS a ON a.artifact_id = p.artifact_id
+     WHERE p.singleton_id = 1
+"""

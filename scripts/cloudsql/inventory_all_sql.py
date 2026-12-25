@@ -550,11 +550,16 @@ def _normalize_sql_whitespace(sql: str) -> str:
 
 
 def _is_pg_native_sql(sql: str) -> bool:
-    """Return True if SQL already uses PG-native schema qualification (`<domain>.<table>`) or `$1`."""
+    """Return True if SQL already uses PG-native schema qualification (`<domain>.<table>`), `$1`,
+    PG system catalogs (`pg_catalog.` / `information_schema.`), or PG-only lock clauses."""
     if re.search(r"\$\d+", sql):
         return True
     dom_alt = "|".join(SUPPORTED_DOMAINS)
-    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:{dom_alt})\.(?:[a-z_][a-z0-9_]*|\{{[^}}]+\}})", sql, re.IGNORECASE):
+    if re.search(rf"\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:{dom_alt})\.(?:[a-z_][a-z0-9_]*|\$?\{{[^}}]+\}})", sql, re.IGNORECASE):
+        return True
+    if re.search(r"\b(?:pg_catalog|information_schema)\.", sql, re.IGNORECASE):
+        return True
+    if re.search(r"\bpg_advisory_xact_lock\s*\(|\bFOR\s+UPDATE\b", sql, re.IGNORECASE):
         return True
     return False
 

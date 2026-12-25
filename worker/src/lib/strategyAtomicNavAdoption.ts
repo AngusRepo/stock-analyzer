@@ -140,3 +140,178 @@ export async function adoptNavAtomicStrategy(db: D1Database, env: Bindings, requ
   await prepared.verifyCommitted()
   return publication(db, payload, false)
 }
+
+// Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute STRATEGY_ATOMIC_NAV_LOCK_TIMEOUT_PG_SQL followed by
+//   STRATEGY_ATOMIC_NAV_LOCK_PG_SQL (`learning:nav_adoption`, 64-bit hashtextextended) as the
+//   standalone first lock of the READ COMMITTED transaction before all registry/route/policy guards
+//   and writes. Shared with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts because
+//   strategy adoption checks route head while route adoption checks strategy_spec_registry.
+// - Future batches: ANY future writer modifying `strategy_spec_registry` or
+//   `strategy_route_calibration_head_v1` MUST acquire this exact same `learning:nav_adoption` lock
+//   (preceded by `SET LOCAL lock_timeout = '5s'`) as the first statement of its transaction.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
+//   `.includes('<reason>')`.
+export const STRATEGY_ATOMIC_NAV_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
+export const STRATEGY_ATOMIC_NAV_LOCK_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))
+`
+
+export const STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES = {
+  strategy_spec_registry: {
+    strategy_id: 'TEXT',
+    version: 'TEXT',
+    name: 'TEXT',
+    status: 'TEXT',
+    owner: 'TEXT',
+    alpha_bucket: 'TEXT',
+    family_id: 'TEXT',
+    variant_id: 'TEXT',
+    owner_type: 'TEXT',
+    promotion_status: 'TEXT',
+    supported_regimes_json: 'TEXT',
+    thesis: 'TEXT',
+    thresholds_json: 'TEXT',
+    candidate_policy_json: 'TEXT',
+    risk_notes_json: 'TEXT',
+    source_refs_json: 'TEXT',
+    created_by: 'TEXT',
+    created_at: 'TEXT',
+    updated_at: 'TEXT',
+  },
+  strategy_production_policy_history_v1: {
+    policy_id: 'TEXT',
+    knowledge_cutoff_date: 'TEXT',
+    version: 'BIGINT',
+    status: 'TEXT',
+    strategy_weights_json: 'TEXT',
+    quarantined_strategy_ids_json: 'TEXT',
+    candidate_ready_strategy_ids_json: 'TEXT',
+    base_weight_source: 'TEXT',
+    base_weight_run_id: 'TEXT',
+    evidence_json: 'TEXT',
+    canonical_payload: 'TEXT',
+    checksum: 'TEXT',
+    created_at: 'TEXT',
+  },
+} as const
+
+export type StrategyAtomicNavGuardTable = keyof typeof STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES
+
+export function buildStrategyAtomicNavRowGuardPgSql(
+  table: StrategyAtomicNavGuardTable,
+  keys: readonly string[],
+): string {
+  const columnTypes = STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES[table] as Record<string, string> | undefined
+  if (!columnTypes || !keys.length || keys.some((k) => !Object.hasOwn(columnTypes, k))) {
+    throw new Error('strategy_atomic_nav_invalid_row_guard_spec')
+  }
+  const predicates = keys
+    .map((key, idx) => `${key} IS NOT DISTINCT FROM $${idx + 1}::${columnTypes[key]}`)
+    .join(' AND ')
+  return `SELECT CASE WHEN EXISTS(SELECT 1 FROM learning.${table} WHERE ${predicates}) THEN 1 ELSE CAST(('strategy_atomic_nav_source_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END`
+}
+
+export const STRATEGY_ATOMIC_NAV_GUARD_LATEST_POLICY_PG_SQL = `
+  SELECT CASE WHEN (
+    SELECT checksum
+      FROM learning.strategy_production_policy_history_v1
+     WHERE policy_id = $1::TEXT
+       AND status = 'active'
+       AND knowledge_cutoff_date <= $2::TEXT
+     ORDER BY knowledge_cutoff_date DESC, created_at DESC, checksum DESC
+     LIMIT 1
+  ) = $3::TEXT
+    THEN 1 ELSE CAST(('strategy_atomic_nav_latest_policy_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ATOMIC_NAV_GUARD_NEW_POLICY_CURRENT_PG_SQL = `
+  SELECT CASE WHEN (
+    SELECT checksum
+      FROM learning.strategy_production_policy_history_v1
+     WHERE policy_id = $1::TEXT
+       AND status = 'active'
+       AND knowledge_cutoff_date <= $2::TEXT
+     ORDER BY knowledge_cutoff_date DESC, created_at DESC, checksum DESC
+     LIMIT 1
+  ) = $3::TEXT
+    THEN 1 ELSE CAST(('strategy_atomic_nav_new_policy_not_current' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ATOMIC_NAV_ACTIVE_REGISTRY_PG_SQL = `
+  SELECT strategy_id, version, name, status, owner, alpha_bucket, family_id, variant_id,
+         owner_type, promotion_status, supported_regimes_json, thesis, thresholds_json,
+         candidate_policy_json, risk_notes_json, source_refs_json, created_by, created_at, updated_at
+    FROM learning.strategy_spec_registry
+   WHERE status <> 'retired'
+   ORDER BY strategy_id ASC, version ASC
+`
+
+export const STRATEGY_ATOMIC_NAV_LATEST_POLICY_PG_SQL = `
+  SELECT policy_id, knowledge_cutoff_date, version, status, strategy_weights_json,
+         quarantined_strategy_ids_json, candidate_ready_strategy_ids_json,
+         base_weight_source, base_weight_run_id, evidence_json, canonical_payload,
+         checksum, created_at
+    FROM learning.strategy_production_policy_history_v1
+   WHERE policy_id = $1
+     AND status = 'active'
+     AND knowledge_cutoff_date <= $2
+   ORDER BY knowledge_cutoff_date DESC, created_at DESC, checksum DESC
+   LIMIT 1
+`
+
+export const STRATEGY_ATOMIC_NAV_RECEIPT_BY_CHECKSUM_PG_SQL = `
+  SELECT artifact_checksum, artifact_id, decision_checksum, policy_checksum,
+         knowledge_cutoff_date, receipt_json, receipt_checksum, created_at
+    FROM learning.strategy_atomic_nav_adoptions_v1
+   WHERE artifact_checksum = $1
+`
+
+export const STRATEGY_ATOMIC_NAV_GUARD_REGISTRY_COUNT_PG_SQL = `
+  SELECT CASE WHEN (SELECT COUNT(*) FROM learning.strategy_spec_registry WHERE status <> 'retired') = $1::BIGINT
+    THEN 1 ELSE CAST(('strategy_atomic_nav_registry_count_changed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ATOMIC_NAV_PROMOTE_CANDIDATE_PG_SQL = `
+  UPDATE learning.strategy_spec_registry
+     SET status = 'active',
+         promotion_status = 'production',
+         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE strategy_id = $1
+     AND version = $2
+     AND status = 'candidate'
+     AND promotion_status = 'candidate'
+     AND owner_type = 'strategy'
+`
+
+export const STRATEGY_ATOMIC_NAV_DEMOTE_INCUMBENT_PG_SQL = `
+  UPDATE learning.strategy_spec_registry
+     SET status = 'candidate',
+         promotion_status = 'candidate',
+         updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   WHERE strategy_id = $1
+     AND version = $2
+     AND status = 'active'
+     AND promotion_status = 'production'
+     AND owner_type = 'strategy'
+`
+
+export const STRATEGY_ATOMIC_NAV_GUARD_ROLES_COMMITTED_PG_SQL = `
+  SELECT CASE WHEN EXISTS(
+    SELECT 1 FROM learning.strategy_spec_registry
+     WHERE strategy_id = $1::TEXT AND version = $2::TEXT AND status = 'active' AND promotion_status = 'production'
+  ) AND EXISTS(
+    SELECT 1 FROM learning.strategy_spec_registry
+     WHERE strategy_id = $3::TEXT AND version = $4::TEXT AND status = 'candidate' AND promotion_status = 'candidate'
+  ) AND (SELECT COUNT(*) FROM learning.strategy_spec_registry WHERE status = 'active') = $5::BIGINT
+  THEN 1 ELSE CAST(('strategy_atomic_nav_roles_not_committed' || substr(clock_timestamp()::TEXT, 1, 0)) AS INTEGER) END
+`
+
+export const STRATEGY_ATOMIC_NAV_INSERT_ADOPTION_PG_SQL = `
+  INSERT INTO learning.strategy_atomic_nav_adoptions_v1
+    (artifact_checksum, artifact_id, decision_checksum, policy_checksum,
+     knowledge_cutoff_date, receipt_json, receipt_checksum)
+  VALUES ($1, $2, $3, $4, $5, $6, $7)
+`

@@ -39,7 +39,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 1113,
         "writes_requiring_lock": 54,
-        "writes_missing_lock": 54
+        "writes_missing_lock": 51
       },
       "market": {
         "total": 560,
@@ -11419,8 +11419,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch writes anchor/ref model_champion_pointers under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:0b9ff0f56cc1baad",
@@ -11441,8 +11441,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch promotes base artifact under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:54090af3fdac9685",
@@ -11463,8 +11463,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch archives prior base artifacts, promotes bundle, and updates pointers/history under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:5f467f0b80836f2c",
@@ -11485,8 +11485,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch upserts singleton ensemble pointer referencing base pointer evidence under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:7e4dfdda25cd6a55",
@@ -11507,8 +11507,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch archives prior ensemble and promotes new ensemble under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:8b730ded3149c9ab",
@@ -11529,8 +11529,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch archives prior ensemble and promotes new ensemble under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:9c212ce2c0699e7f",
@@ -11551,8 +11551,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch retires open champion history under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:c8a68c7aa6fdf4c5",
@@ -11573,8 +11573,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:active8_bundle_promotion', 0))",
+      "lock_rationale": "Active8 atomic bundle promotion batch appends model_champion_history referencing anchor pointer evidence under 64-bit bundle advisory lock."
     },
     {
       "statement_key": "learning:write:0585e539ca473427",
@@ -11639,8 +11639,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: single-model promotion/hotfix controller serializes archive/promote/pointer/history transition per model_name via unified 64-bit model_champion_pointer advisory lock shared with opbNavPublication.ts and opbNavRetirement.ts."
     },
     {
       "statement_key": "learning:write:ccb86a21b416f0d0",
@@ -14640,8 +14640,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_assessment_pair:' || $1::text, 0))",
+      "lock_rationale": "Inspects latest payload_checksum ORDER BY look_ordinal DESC LIMIT 1 for pair_id before inserting next look; serialized per pair_id via 64-bit advisory lock (first reservation row does not yet exist)."
     },
     {
       "statement_key": "learning:read:0c53f23baed1076a",
@@ -14750,8 +14750,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:paired_nav_nominations', 0))",
+      "lock_rationale": "Inspects MAX(family_ordinal) and NOT EXISTS(pair_id OR hypothesis_checksum) across nominations table before inserting; serialized via 64-bit global nomination advisory lock (row may not yet exist)."
     },
     {
       "statement_key": "learning:read:375b3e3aa8fa0be7",
@@ -20267,8 +20267,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch retires prior open history and appends exact receipt under unified 64-bit model_champion_pointer advisory lock."
     },
     {
       "statement_key": "learning:write:bf0bf29f1775e13d",
@@ -20289,8 +20289,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch checks EV fence + candidate row before archiving prior production & promoting candidate; serialized with opbNavRetirement.ts and model_artifact_registry.py via unified 64-bit model_champion_pointer advisory lock plus FOR UPDATE on candidate."
     },
     {
       "statement_key": "learning:write:cf66edf648382413",
@@ -20311,8 +20311,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch upserts model_champion_pointers (which may not exist on first adoption) under unified 64-bit model_champion_pointer advisory lock shared with opbNavRetirement.ts and model_artifact_registry.py."
     },
     {
       "statement_key": "learning:write:d4556e994e6deaea",
@@ -20333,8 +20333,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch checks EV fence + candidate row before archiving prior production & promoting candidate; serialized with opbNavRetirement.ts and model_artifact_registry.py via unified 64-bit model_champion_pointer advisory lock plus FOR UPDATE on candidate."
     },
     {
       "statement_key": "learning:write:f879a6f9e6da6102",
@@ -20355,8 +20355,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV publication guard+write batch retires prior open history and appends exact receipt under unified 64-bit model_champion_pointer advisory lock."
     },
     {
       "statement_key": "learning:read:cd5020e4f2385a2f",
@@ -20734,8 +20734,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch checks ancestor history + EV context before closing & inserting history under unified 64-bit model_champion_pointer advisory lock."
     },
     {
       "statement_key": "learning:write:2a940e9780cd0681",
@@ -20756,8 +20756,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch demotes production artifact under unified 64-bit model_champion_pointer advisory lock."
     },
     {
       "statement_key": "learning:write:33189a147677baf6",
@@ -20778,8 +20778,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch checks ancestor history + EV context before closing & inserting history under unified 64-bit model_champion_pointer advisory lock."
     },
     {
       "statement_key": "learning:write:9ae6af3b1875933c",
@@ -20800,8 +20800,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:model_champion_pointer:' || $1::text, 0))",
+      "lock_rationale": "F6 unified pointer lock: OPB NAV retirement guard+write batch deletes active pointer under unified 64-bit model_champion_pointer advisory lock shared with opbNavPublication.ts and model_artifact_registry.py."
     },
     {
       "statement_key": "learning:read:291fa5d8c0d13cc4",
@@ -25614,8 +25614,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: atomic strategy NAV adoption guard+write batch inserts adoption receipt after verifying committed roles and new latest policy; serialized with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:write:a282395bfd5e9b35",
@@ -25636,8 +25636,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: atomic strategy NAV adoption guard+write batch checks route head dependency, registry count, row snapshots, and latest policy before swapping candidate/incumbent roles; serialized with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:write:d4bc219441e1552b",
@@ -25658,8 +25658,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: atomic strategy NAV adoption guard+write batch checks route head dependency, registry count, row snapshots, and latest policy before swapping candidate/incumbent roles; serialized with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:read:baed01eaf7b6a6db",
@@ -29345,8 +29345,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: promotes singleton route head from strategy_route_calibration_runs_v1 after checking NOT EXISTS(NAV owner); serialized with strategyRouteNavAdoption.ts and strategyAtomicNavAdoption.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:read:5722f0e3574d2087",
@@ -29456,8 +29456,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: guard+write NAV route adoption batch inspects strategy_spec_registry & route head before inserting promoted run; serialized with strategyAtomicNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:write:feeaeda7b6ac6c2a",
@@ -29478,8 +29478,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))",
+      "lock_rationale": "F6 shared lock: guard+write NAV route adoption batch updates singleton route head after registry/head guards; serialized with strategyAtomicNavAdoption.ts and strategyRouteCalibration.ts via shared 64-bit learning:nav_adoption advisory lock."
     },
     {
       "statement_key": "learning:read:842cc4dcafbdabbb",

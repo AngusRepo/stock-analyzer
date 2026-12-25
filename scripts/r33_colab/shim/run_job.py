@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .bucket_guard import resolve_staged_prep_bucket
-from .exceptions import SchedulerConfigError
+from .exceptions import FullFitArtifactSaveError, SchedulerConfigError
 from .runtime import DEFAULT_PRODUCER_RUNTIME, ShimRuntime, ShimRuntimeConfig
 from .scheduler import DEFAULT_GPU_TOKENS, DEFAULT_RAM_BUDGET_MB, normalize_mem_map
 
@@ -37,10 +37,51 @@ FORBIDDEN_WRITABLE_PREFIXES: tuple[str, ...] = (
     "universal/registry/",
     "market_regime/",
 )
+# Valid model artifact suffixes across legacy v1 (`.joblib`/`.pt`) and `#715` zero-pickle formats.
+FULL_FIT_MODEL_ARTIFACT_SUFFIXES: frozenset[str] = frozenset({
+    ".txt",
+    ".npz",
+    ".pt",
+    ".zip",
+    ".safetensors",
+    ".joblib",
+    ".cbm",
+    ".ubj",
+    ".onnx",
+})
 
 
 def _model_name_to_slug(name: str) -> str:
     return str(name or "").strip().lower().replace("-", "_")
+
+
+def _validate_writable_slug(raw_slug: str) -> str:
+    clean_slug = _model_name_to_slug(raw_slug)
+    if (
+        not clean_slug
+        or clean_slug in FORBIDDEN_WRITABLE_SLUGS
+        or "/" in clean_slug
+        or "\\" in clean_slug
+        or ".." in clean_slug
+    ):
+        raise ValueError(f"forbidden_model_slug:{clean_slug}")
+    return clean_slug
+
+
+def extract_full_fit_release_models(request_payload: Mapping[str, Any] | None) -> tuple[str, ...]:
+    """Extract ordered target `release_models` from a full-fit request payload (single source of truth).
+
+    Mirrors `full_fit_verifier.py` (`release_training_contract.models`). Returns an empty tuple
+    when absent/empty so callers fail closed (never silently opening the entire roster).
+    """
+    if not isinstance(request_payload, Mapping):
+        return ()
+    raw_contract = request_payload.get("release_training_contract")
+    if isinstance(raw_contract, Mapping):
+        raw_models = raw_contract.get("models")
+        if isinstance(raw_models, (list, tuple)):
+            return tuple(dict.fromkeys(str(m or "").strip() for m in raw_models))
+    return ()
 
 
 def _find_alpha_model_roster_path(repo_root: Path | None = None) -> Path | None:
@@ -241,31 +282,29 @@ def default_writable_prefixes(
     prep_prefix: str = "universal",
     window_ids: Sequence[int] = (),
     model_slugs: Sequence[str] = (),
+    release_models: Sequence[str] | None = None,
     repo_root: Path | None = None,
     roster: Any | None = None,
 ) -> tuple[str, ...]:
     """Single-source-of-truth writable GCS prefix whitelist shared by C2 shim and C3 runner.
 
-    Allows `<prep_prefix>/<slug>/` for all model families and additionally allows
-    `universal/<slug>/` ONLY for verified non-tree model families derived from
-    `alpha_model_roster.py` (`NON_TREE_UNIVERSAL_SLUGS`), while strictly forbidding
-    `universal/serving/`, `universal/registry/`, and `market_regime/`.
+    - `run_mode="oof"` (unchanged): allows `<prep_prefix>/<slug>/` for all roster model families
+      and `universal/<slug>/` ONLY for verified non-tree model families derived from
+      `alpha_model_roster.py` (`NON_TREE_UNIVERSAL_SLUGS`).
+    - `run_mode="full_fit"` (`board#702`): scopes `universal/<slug>/` (and `<prep_prefix>/<slug>/`)
+      strictly to THIS run's target `release_models` (matching `full_fit_verifier.py`). Fails
+      closed with ZERO `universal/<slug>/` prefixes when `release_models` is empty or missing
+      (never silently falls back to opening the entire roster).
+    - Always strictly forbids `universal/serving/`, `universal/registry/`, and `market_regime/`.
     """
+    if run_mode not in {"oof", "full_fit"}:
+        raise ValueError(f"unsupported_run_mode:{run_mode!r}")
+
     clean_prep = str(prep_prefix or "universal").strip().strip("/")
     if not clean_prep:
         clean_prep = "universal"
     if _is_forbidden_prep_prefix(clean_prep):
         raise ValueError("forbidden_prep_prefix")
-
-    if roster is not None or repo_root is not None:
-        base_default_slugs, base_non_tree_slugs = derive_model_slugs_from_roster(
-            roster=roster,
-            repo_root=repo_root,
-        )
-    else:
-        base_default_slugs = DEFAULT_MODEL_SLUGS
-        base_non_tree_slugs = NON_TREE_UNIVERSAL_SLUGS
-    non_tree_slug_set = frozenset(base_non_tree_slugs)
 
     prefixes: list[str] = [
         f"walk_forward/oof_cohorts/{cohort_id}/",
@@ -282,22 +321,43 @@ def default_writable_prefixes(
     for wid in wids:
         prefixes.append(f"walk_forward/w{int(wid)}/")
 
-    for slug in (*base_default_slugs, *model_slugs):
-        clean_slug = str(slug or "").strip().lower().replace("-", "_")
-        if not clean_slug:
-            continue
-        if (
-            clean_slug in FORBIDDEN_WRITABLE_SLUGS
-            or "/" in clean_slug
-            or "\\" in clean_slug
-            or ".." in clean_slug
-        ):
-            raise ValueError(f"forbidden_model_slug:{clean_slug}")
-        prefixes.append(f"{clean_prep}/{clean_slug}/")
-        if clean_slug in non_tree_slug_set:
-            prefixes.append(f"universal/{clean_slug}/")
+    if run_mode == "oof":
+        if roster is not None or repo_root is not None:
+            base_default_slugs, base_non_tree_slugs = derive_model_slugs_from_roster(
+                roster=roster,
+                repo_root=repo_root,
+            )
+        else:
+            base_default_slugs = DEFAULT_MODEL_SLUGS
+            base_non_tree_slugs = NON_TREE_UNIVERSAL_SLUGS
+        non_tree_slug_set = frozenset(base_non_tree_slugs)
 
-    if run_mode == "full_fit":
+        for slug in (*base_default_slugs, *model_slugs):
+            clean_slug = str(slug or "").strip().lower().replace("-", "_")
+            if not clean_slug:
+                continue
+            _validate_writable_slug(clean_slug)
+            prefixes.append(f"{clean_prep}/{clean_slug}/")
+            if clean_slug in non_tree_slug_set:
+                prefixes.append(f"universal/{clean_slug}/")
+    else:
+        if isinstance(release_models, (str, bytes)):
+            raise ValueError("release_models_must_be_sequence")
+        for slug in model_slugs:
+            raw_extra = str(slug or "").strip()
+            if not raw_extra:
+                continue
+            clean_extra = _validate_writable_slug(raw_extra)
+            if clean_prep != "universal":
+                prefixes.append(f"{clean_prep}/{clean_extra}/")
+
+        if release_models is not None:
+            for model_name in release_models:
+                clean_slug = _validate_writable_slug(str(model_name or ""))
+                if clean_prep != "universal":
+                    prefixes.append(f"{clean_prep}/{clean_slug}/")
+                prefixes.append(f"universal/{clean_slug}/")
+
         prefixes.append(f"{clean_prep}/models/")
         prefixes.append(f"{clean_prep}/model_pool.json")
 
@@ -350,6 +410,171 @@ def _resolve_request_path(staged_dir: Path, run_mode: str, cohort_id: str) -> Pa
     raise FileNotFoundError(f"r33_request_json_missing:mode={run_mode}:cohort={cohort_id}")
 
 
+def _is_full_fit_metadata_file(rel_path: str) -> bool:
+    name = Path(rel_path).name.lower()
+    return (
+        name == "metadata.json"
+        or name.endswith(".metadata.json")
+        or (name.startswith("metadata_") and name.endswith(".json"))
+    )
+
+
+def _is_full_fit_model_artifact_file(rel_path: str) -> bool:
+    if _is_full_fit_metadata_file(rel_path):
+        return False
+    suffix = Path(rel_path).suffix.lower()
+    return suffix in FULL_FIT_MODEL_ARTIFACT_SUFFIXES or suffix == ".json"
+
+
+def _collect_full_fit_declared_registrations(
+    orchestrator_result: Mapping[str, Any] | None,
+) -> dict[str, Mapping[str, Any]]:
+    if not isinstance(orchestrator_result, Mapping):
+        return {}
+    sources: list[Mapping[str, Any]] = []
+    for container in (orchestrator_result, orchestrator_result.get("durable_followup_payload")):
+        if not isinstance(container, Mapping):
+            continue
+        stages = container.get("stages")
+        if not isinstance(stages, Mapping):
+            continue
+        lc = stages.get("artifact_lifecycle")
+        if isinstance(lc, Mapping) and isinstance(lc.get("results"), Mapping):
+            sources.append(lc["results"])
+        train_st = stages.get("train")
+        if isinstance(train_st, Mapping) and isinstance(train_st.get("artifact_registrations"), Mapping):
+            sources.append(train_st["artifact_registrations"])
+    combined: dict[str, Mapping[str, Any]] = {}
+    for src in sources:
+        for model_name, entry in src.items():
+            if isinstance(entry, Mapping):
+                combined[str(model_name)] = entry
+    return combined
+
+
+def _verify_full_fit_outputs(
+    *,
+    release_models: Sequence[str],
+    prep_prefix: str,
+    outbox_dir: Path,
+    outbox_files: Mapping[str, str],
+    blocked_writes: Sequence[str],
+    orchestrator_result: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Fail-closed verification that every scheduled full-fit model saved valid artifacts to outbox."""
+    issues: list[str] = []
+    clean_prep = str(prep_prefix or "universal").strip().strip("/") or "universal"
+    resolved_outbox = Path(outbox_dir).resolve()
+
+    if blocked_writes:
+        issues.append(f"blocked_gcs_writes={list(blocked_writes)}")
+
+    status_errors: list[str] = []
+    if isinstance(orchestrator_result, Mapping):
+        if orchestrator_result.get("error"):
+            status_errors.append(f"orchestrator_error:{orchestrator_result.get('error')}")
+        durable = orchestrator_result.get("durable_followup_payload")
+        if isinstance(durable, Mapping):
+            durable_status = str(durable.get("status") or "").strip().lower()
+            if durable_status and durable_status not in {"completed", "ok", "success"}:
+                err_detail = str(durable.get("error") or "").strip()
+                status_errors.append(
+                    f"durable_status={durable_status}" + (f"({err_detail})" if err_detail else "")
+                )
+        stages = orchestrator_result.get("stages")
+        if isinstance(stages, Mapping):
+            train_st = stages.get("train")
+            if isinstance(train_st, Mapping):
+                train_status = str(train_st.get("status") or "").strip().lower()
+                if train_status and train_status not in {"ok", "completed", "success"}:
+                    err_detail = str(train_st.get("error") or "").strip()
+                    status_errors.append(
+                        f"train_stage={train_status}" + (f"({err_detail})" if err_detail else "")
+                    )
+            for stage_name in ("artifact_lifecycle", "release_model_completion"):
+                st_obj = stages.get(stage_name)
+                if isinstance(st_obj, Mapping):
+                    st_val = str(st_obj.get("status") or "").strip().lower()
+                    if st_val in {"error", "failed"}:
+                        err_detail = str(st_obj.get("error") or "").strip()
+                        status_errors.append(
+                            f"{stage_name}={st_val}" + (f"({err_detail})" if err_detail else "")
+                        )
+    if status_errors:
+        issues.append(f"orchestrator_failures={status_errors}")
+
+    registrations = _collect_full_fit_declared_registrations(orchestrator_result)
+    missing_models: dict[str, list[str]] = {}
+    outbox_paths = sorted(outbox_files.keys())
+
+    def _non_empty_file_exists(rel: str) -> bool:
+        if rel not in outbox_files:
+            return False
+        fp = (resolved_outbox / rel).resolve()
+        try:
+            fp.relative_to(resolved_outbox)
+        except ValueError:
+            return False
+        return fp.is_file() and fp.stat().st_size > 0
+
+    def _valid_json_object_file(rel: str) -> bool:
+        if not _non_empty_file_exists(rel):
+            return False
+        try:
+            parsed = json.loads((resolved_outbox / rel).read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        return isinstance(parsed, dict)
+
+    for model_name in release_models:
+        slug = _model_name_to_slug(model_name)
+        model_problems: list[str] = []
+        reg = registrations.get(model_name)
+
+        declared_art = str((reg or {}).get("artifact_path") or (reg or {}).get("gcs_path") or "").strip().lstrip("/")
+        declared_meta = str((reg or {}).get("metadata_path") or "").strip().lstrip("/")
+
+        if declared_art and not _non_empty_file_exists(declared_art):
+            model_problems.append(f"declared_artifact_missing:{declared_art}")
+        if declared_meta and not _valid_json_object_file(declared_meta):
+            model_problems.append(f"declared_metadata_missing_or_invalid:{declared_meta}")
+
+        search_prefixes = [f"universal/{slug}/"]
+        if clean_prep != "universal":
+            search_prefixes.append(f"{clean_prep}/{slug}/")
+        model_files = [
+            rel for rel in outbox_paths if any(rel.startswith(pfx) for pfx in search_prefixes)
+        ]
+
+        has_artifact = (bool(declared_art) and _non_empty_file_exists(declared_art)) or any(
+            _is_full_fit_model_artifact_file(rel) and _non_empty_file_exists(rel)
+            for rel in model_files
+        )
+        has_metadata = (bool(declared_meta) and _valid_json_object_file(declared_meta)) or any(
+            _is_full_fit_metadata_file(rel) and _valid_json_object_file(rel)
+            for rel in model_files
+        )
+
+        if not has_artifact:
+            model_problems.append("missing_model_artifact")
+        if not has_metadata:
+            model_problems.append("missing_metadata_json")
+
+        if model_problems:
+            missing_models[str(model_name)] = model_problems
+
+    if missing_models:
+        issues.append(f"missing_models={missing_models}")
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "missing_models": missing_models,
+        "blocked_writes": list(blocked_writes),
+        "status_errors": status_errors,
+    }
+
+
 def run_shim_job(
     *,
     run_mode: str,
@@ -385,11 +610,18 @@ def run_shim_job(
         for w in (request_payload.get("windows") or ())
         if isinstance(w, Mapping) and "window_id" in w
     ]
+    req_release_models: tuple[str, ...] | None = None
+    if run_mode == "full_fit":
+        req_release_models = extract_full_fit_release_models(request_payload)
+        if not req_release_models:
+            raise ValueError("full_fit_release_models_missing")
+
     writable_prefixes = default_writable_prefixes(
         run_mode=run_mode,
         cohort_id=cohort_id,
         prep_prefix=prep_prefix,
         window_ids=req_window_ids,
+        release_models=req_release_models,
         repo_root=Path(repo_root),
     )
     bucket_name, bucket_source = resolve_staged_prep_bucket(Path(staged_dir), prep_prefix)
@@ -399,6 +631,18 @@ def run_shim_job(
         if rss_log_path is not None
         else (Path(receipt_output).parent / "task_peak_rss.jsonl" if receipt_output is not None else None)
     )
+
+    runtime_ref: dict[str, ShimRuntime | None] = {"rt": None}
+
+    def _full_fit_blocked_write_preflight() -> None:
+        active_rt = runtime_ref["rt"]
+        if active_rt is None or active_rt.gcs_store is None:
+            return
+        blocked = active_rt.gcs_store.blocked_writes()
+        if blocked:
+            raise FullFitArtifactSaveError(
+                f"full_fit_aborted_due_to_blocked_gcs_writes:{','.join(blocked)}"
+            )
 
     cfg = ShimRuntimeConfig(
         producer_sha=producer_sha,
@@ -419,9 +663,11 @@ def run_shim_job(
         enable_net_guard=True,
         check_default_vm_credential_paths=check_default_vm_credential_paths,
         rss_log_path=effective_rss_log_path,
+        task_preflight_check=_full_fit_blocked_write_preflight if run_mode == "full_fit" else None,
     )
 
     with ShimRuntime(cfg) as rt:
+        runtime_ref["rt"] = rt
         sys.modules.pop("modal_app", None)
         modal_app = importlib.import_module("modal_app")
         payload = dict(request_payload)
@@ -431,6 +677,33 @@ def run_shim_job(
             # External mode never passes followup_webhook_url (and net_guard blocks outbound HTTP too).
             payload.pop("followup_webhook_url", None)
             orchestrator_result = modal_app.retrain_orchestrator.local(payload)
+
+            outbox_files = rt.gcs_store.list_outbox_files() if rt.gcs_store is not None else {}
+            blocked_writes = rt.gcs_store.blocked_writes() if rt.gcs_store is not None else []
+            verification = _verify_full_fit_outputs(
+                release_models=req_release_models or (),
+                prep_prefix=prep_prefix,
+                outbox_dir=Path(outbox_dir),
+                outbox_files=outbox_files,
+                blocked_writes=blocked_writes,
+                orchestrator_result=orchestrator_result if isinstance(orchestrator_result, Mapping) else None,
+            )
+            if not verification["ok"]:
+                error_msg = "full_fit_artifact_verification_failed:" + "; ".join(verification["issues"])
+                if receipt_output is not None:
+                    rt.write_execution_receipt(
+                        receipt_output,
+                        run_mode=run_mode,
+                        cohort_id=cohort_id,
+                        run_key=run_key or None,
+                        run_id=str(payload.get("run_id") or "") or None,
+                        extra={
+                            "full_fit_verification": verification,
+                            "full_fit_verification_error": error_msg,
+                        },
+                    )
+                raise FullFitArtifactSaveError(error_msg)
+
             durable = orchestrator_result.get("durable_followup_payload")
             cutoff = str(payload.get("knowledge_cutoff_date") or payload.get("run_date") or "").strip()[:10]
             run_id = str(payload.get("run_id") or "").strip()

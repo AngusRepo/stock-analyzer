@@ -43,22 +43,15 @@ export async function readScreenerCoreBeforeWrite(db: D1Database, runDate: strin
 }
 
 // PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
-
-export const SCREENER_CORE_BEFORE_SCHEMA_PG_SQL =
-  "SELECT 'CREATE TABLE core.daily_recommendations (' || " +
-  "string_agg(a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) || ')' AS sql " +
-  'FROM pg_catalog.pg_class c ' +
-  'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
-  'JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid ' +
-  "WHERE n.nspname = 'core' AND c.relname = 'daily_recommendations' " +
-  "AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped " +
-  'GROUP BY c.oid'
-
-export const SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL =
-  'SELECT last_value AS seq ' +
-  'FROM pg_catalog.pg_sequences ' +
-  "WHERE schemaname || '.' || sequencename = replace(pg_catalog.pg_get_serial_sequence('core.daily_recommendations', 'id'), '\"', '') " +
-  'AND last_value IS NOT NULL'
+//
+// NOTE (Card #955 CR r1 F2 — `design_change_required`, deferred to Card #955 Batch 2):
+// The two `system_meta` reads above (`sqlite_master` table DDL and `sqlite_sequence`
+// autoincrement seq for `daily_recommendations`) are consumed by
+// `ml-controller/services/screener_core_replay.py` to rebuild an in-memory SQLite table
+// and replay writes. PG catalog output lacks SQLite PK/UNIQUE/DEFAULT syntax and PG
+// sequences advance on ON CONFLICT updates, so those 2 statements are NOT migrated to PG
+// SQL here; Card #955 Batch 2 will redesign `screener_core_replay.py` to load fixed
+// SQLite DDL from `worker/domain-schemas/core.sql` and compare replay state without `id`.
 
 export function buildScreenerCoreBeforeStocksPgSql(symbolCount: number): string {
   const count = Math.max(0, Math.floor(Number(symbolCount) || 0))

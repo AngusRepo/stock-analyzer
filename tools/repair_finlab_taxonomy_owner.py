@@ -499,6 +499,12 @@ if __name__ == "__main__":
 
 # PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
 
+# SPEC concurrency rule #2/#4: serialized transaction lock for EXISTS / NOT EXISTS
+# taxonomy dedupe & orphan cleanup statements under PG READ COMMITTED.
+REPAIR_TAXONOMY_LOCK_KEY = "market:finlab_taxonomy_owner:repair"
+REPAIR_TAXONOMY_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+REPAIR_TAXONOMY_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
+
 OWNER_AUDIT_CANONICAL_PG_SQL = (
     "SELECT tag_type, source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols, "
     "MAX(as_of_date) AS latest_as_of_date "

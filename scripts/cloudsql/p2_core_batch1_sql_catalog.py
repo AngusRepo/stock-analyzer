@@ -12,6 +12,12 @@ Extracts directly from the live production source files:
   3. Every untouched D1 SQL literal directly from the same production files via
      `inventory_all_sql`'s deterministic extractors, keyed by `statement_key` from
      `scripts/cloudsql/all_sql_inventory.json`.
+
+F2 (`design_change_required`):
+  The 2 SQLite system-table reads in `worker/src/lib/screenerSeedPersistence.ts`
+  (`sqlite_master` table DDL & `sqlite_sequence` autoincrement seq) are explicitly tracked
+  in `DESIGN_CHANGE_REQUIRED_STATEMENTS` (owned by Card #955 Batch 2 /
+  `screener_core_replay.py` redesign) and are NOT counted as parity-verified.
 """
 from __future__ import annotations
 
@@ -52,28 +58,45 @@ EXCLUDED_NEW_GRANT_FILES: tuple[str, ...] = (
     "worker/src/lib/marketRiskRuntime.ts",
 )
 
+# CR r1 F2: SQLite system-table queries that require replay redesign rather than 1:1 PG SQL
+# translation. Explicitly excluded from parity-verified counts and live SHA lockfile.
+DESIGN_CHANGE_REQUIRED_STATEMENTS: dict[str, dict[str, str]] = {
+    "system_meta:read:afeeaf876fb8b6f8": {
+        "file": "worker/src/lib/screenerSeedPersistence.ts",
+        "function": "readScreenerCoreBeforeWrite",
+        "status": "design_change_required",
+        "owner_card": "Card #955 Batch 2",
+        "reason": (
+            "Reads SQLite `sqlite_master` DDL for `ml-controller/services/screener_core_replay.py` "
+            "in-memory SQLite table reconstruction; PG catalog DDL lacks SQLite PK/UNIQUE/DEFAULT "
+            "clauses. Redesign in Card #955 Batch 2 to load fixed SQLite DDL from "
+            "`worker/domain-schemas/core.sql`."
+        ),
+    },
+    "system_meta:read:c09f27bbd268167c": {
+        "file": "worker/src/lib/screenerSeedPersistence.ts",
+        "function": "readScreenerCoreBeforeWrite",
+        "status": "design_change_required",
+        "owner_card": "Card #955 Batch 2",
+        "reason": (
+            "Reads SQLite `sqlite_sequence` autoincrement counter for `screener_core_replay.py`; "
+            "PG identity sequences advance on ON CONFLICT updates unlike SQLite. Redesign in "
+            "Card #955 Batch 2 so replay verification compares business columns without surrogate `id`."
+        ),
+    },
+}
+
 
 @dataclass(frozen=True)
 class Batch1SqlPair:
     statement_id: str
-    inventory_key: str | None  # exact `statement_key` in all_sql_inventory.json (None only for non-inventory helper)
-    domain: str  # "core" | "market" | "system_meta"
+    inventory_key: str  # exact `statement_key` in all_sql_inventory.json
+    domain: str  # "core" | "market"
     file: str
     pg_symbol: str
     direction: str  # "read" | "write"
     d1_sql: str
     pg_sql: str
-
-
-def _infer_direction(sql: str) -> str:
-    s = sql.strip().upper()
-    if s.startswith("WITH"):
-        if re.search(r"\)\s*(?:INSERT|UPDATE|DELETE|REPLACE)\b", s):
-            return "write"
-        return "read"
-    if s.startswith("SELECT"):
-        return "read"
-    return "write"
 
 
 # ---------------------------------------------------------------------------
@@ -182,14 +205,12 @@ def _eval_ts_placeholders_builder(
     """Evaluate a TS `build*PgSql(count)` function's return expression directly from source."""
     text = (repo_root / rel_path).read_text(encoding="utf-8")
     body = _extract_ts_function_body(text, fn_name)
-    # Detect placeholder offset (`idx + 1` or `idx + 2`) directly from the production builder
     m_off = re.search(r"idx\s*\+\s*(\d+)", body)
     if not m_off:
         raise ValueError(f"Could not detect PG placeholder offset in {rel_path}:{fn_name}")
     offset = int(m_off.group(1))
     pg_placeholders = ",".join(f"${idx + offset}" for idx in range(count))
 
-    # Find the final `return ...` expression
     returns = list(re.finditer(r"\breturn\s+([\s\S]*?)(?=\n\s*\}|\Z)", body))
     if not returns:
         raise ValueError(f"No return statement found in {rel_path}:{fn_name}")
@@ -221,11 +242,11 @@ def _extract_ts_fundamental_d1_branches(
 # Stdlib-only Python AST constant & pure builder extractor (no module import!)
 # ---------------------------------------------------------------------------
 
-def _extract_py_pg_symbols(
+def extract_py_pg_symbols(
     rel_path: str,
     repo_root: Path = REPO_ROOT,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Extract module-level `*_PG_SQL` constants and pure `build_*_pg_sql` functions via AST."""
+    """Extract module-level `*_PG_SQL` / `*_LOCK_KEY` constants and pure `build_*_pg_sql` functions via AST."""
     src_path = repo_root / rel_path
     src = src_path.read_text(encoding="utf-8-sig")
     tree = ast.parse(src, filename=str(src_path))
@@ -241,7 +262,7 @@ def _extract_py_pg_symbols(
                 val = ast.literal_eval(node.value)
             except Exception:
                 continue
-            if isinstance(val, str) and name.endswith("_PG_SQL"):
+            if isinstance(val, str) and (name.endswith("_PG_SQL") or name.endswith("_LOCK_KEY")):
                 str_consts[name] = val
                 helper_env[name] = val
             elif isinstance(val, (str, int, float, tuple, list, frozenset, set)):
@@ -268,11 +289,11 @@ def _extract_inventory_d1_map(
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, tuple[str, str, str]]:
     """Return `{statement_key: (domain, direction, raw_d1_sql)}` directly from production source."""
-    txt = (repo_root / rel_path).read_text(encoding="utf-8")
+    txt = (repo_root / rel_path).read_text(encoding="utf-8-sig")
     extracted = (
-        inv._extract_python_sql_literals(txt)
+        inv._extract_python_sql_literals(txt, rel_path=rel_path)
         if rel_path.endswith(".py")
-        else inv._extract_ts_sql_literals(txt)
+        else inv._extract_ts_sql_literals(txt, rel_path=rel_path)
     )
     occ: Counter[tuple[str, str, str, str]] = Counter()
     out: dict[str, tuple[str, str, str]] = {}
@@ -304,7 +325,7 @@ def _extract_inventory_d1_map(
 # ---------------------------------------------------------------------------
 
 def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1SqlPair]:
-    """Load ALL Batch 1 `(d1_sql, pg_sql)` pairs directly from production source files."""
+    """Load ALL verified Batch 1 `(d1_sql, pg_sql)` pairs directly from production source files."""
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
     d1_by_file: dict[str, dict[str, tuple[str, str, str]]] = {
         f: _extract_inventory_d1_map(f, tables_by_domain, domains_by_table, repo_root=repo_root)
@@ -359,7 +380,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 2. ml-controller/services/training_stock_roster.py (1 inventory stmt)
     f = "ml-controller/services/training_stock_roster.py"
-    _, py_b = _extract_py_pg_symbols(f, repo_root=repo_root)
+    _, py_b = extract_py_pg_symbols(f, repo_root=repo_root)
     dom, direction, d1_tmpl = d1_by_file[f]["core:read:3649c40f656b4de5"]
     entries.append(
         Batch1SqlPair(
@@ -376,7 +397,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 3. tools/finlab_canonical_apply_d1.py (1 inventory stmt)
     f = "tools/finlab_canonical_apply_d1.py"
-    _, py_b = _extract_py_pg_symbols(f, repo_root=repo_root)
+    _, py_b = extract_py_pg_symbols(f, repo_root=repo_root)
     dom, direction, d1_tmpl = d1_by_file[f]["core:read:99ae6c45f9a47604"]
     entries.append(
         Batch1SqlPair(
@@ -393,7 +414,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 4. tools/repair_finlab_taxonomy_owner.py (23 inventory stmts)
     f = "tools/repair_finlab_taxonomy_owner.py"
-    py_c, _ = _extract_py_pg_symbols(f, repo_root=repo_root)
+    py_c, _ = extract_py_pg_symbols(f, repo_root=repo_root)
     repair_map = [
         ("market.repair_taxonomy.owner_audit_canonical", "market:read:f2003cb97a32bcc2", "OWNER_AUDIT_CANONICAL_PG_SQL"),
         ("market.repair_taxonomy.owner_audit_legacy_tags", "market:read:69fab1b61024fb90", "OWNER_AUDIT_LEGACY_STOCK_TAGS_PG_SQL"),
@@ -422,9 +443,9 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
     for stmt_id, inv_key, pg_sym in repair_map:
         add_static(stmt_id, inv_key, f, py_c, pg_sym)
 
-    # 5. tools/materialize_external_evidence_once.py (11 inventory stmts + 2 count_generated_rows helpers)
+    # 5. tools/materialize_external_evidence_once.py (12 inventory stmts -> 13 catalog pairs)
     f = "tools/materialize_external_evidence_once.py"
-    py_c, py_b = _extract_py_pg_symbols(f, repo_root=repo_root)
+    py_c, py_b = extract_py_pg_symbols(f, repo_root=repo_root)
     add_static("core.ext_evidence.resolve_run_dates", "core:read:907727b01d698f03", f, py_c, "RESOLVE_RUN_DATES_LATEST_PG_SQL")
     add_static("core.ext_evidence.main_recommendations", "core:read:421d985c50f8fa3e", f, py_c, "MAIN_RECOMMENDATIONS_BY_DATE_PG_SQL")
     add_static("market.ext_evidence.upsert_quality", "market:write:558c81dd0201d5ac", f, py_c, "UPSERT_QUALITY_PG_SQL")
@@ -450,7 +471,6 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
             )
         )
 
-    # Multi-row VALUES builders (`row_count=2`) — instantiate directly from untouched production D1 template
     ext_cols = (
         "source_id, source_kind, title, published_at, source_url, symbols_json, themes_json, "
         "allowed_use, decision_effect, source_quality_score, entity_linking_confidence, "
@@ -501,11 +521,8 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
         )
     )
 
-    # Dynamic `{table}` helper in `count_generated_rows` (extracted directly from AST)
-    mat_src = (repo_root / f).read_text(encoding="utf-8")
-    count_gen_d1 = next(
-        sql for fn, sql in inv._extract_python_sql_literals(mat_src) if fn == "count_generated_rows"
-    )
+    # Dynamic `{table}` helper in `count_generated_rows` (inventory key `market:read:146efa9e29a022bf`)
+    dom, direction, count_gen_d1 = d1_by_file[f]["market:read:146efa9e29a022bf"]
     for tbl, stmt_id, bname in (
         ("theme_signals", "market.ext_evidence.count_generated_theme_signals", "build_count_generated_theme_signals_pg_sql"),
         ("stock_theme_features", "market.ext_evidence.count_generated_stock_theme_features", "build_count_generated_stock_theme_features_pg_sql"),
@@ -513,11 +530,11 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
         entries.append(
             Batch1SqlPair(
                 statement_id=stmt_id,
-                inventory_key=None,
-                domain="market",
+                inventory_key="market:read:146efa9e29a022bf",
+                domain=dom,
                 file=f,
                 pg_symbol=f"{bname}(2)",
-                direction="read",
+                direction=direction,
                 d1_sql=count_gen_d1.replace("{table}", tbl).replace("{EXPR}", "?, ?"),
                 pg_sql=py_b[bname](2),
             )
@@ -543,7 +560,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 7. ml-controller/services/hmm_market_inputs.py (6 inventory stmts)
     f = "ml-controller/services/hmm_market_inputs.py"
-    py_c, _ = _extract_py_pg_symbols(f, repo_root=repo_root)
+    py_c, _ = extract_py_pg_symbols(f, repo_root=repo_root)
     hmm_map = [
         ("core.hmm_inputs.latest_date", "core:read:960c86f09320c377", "LATEST_HMM_INPUT_DATE_PG_SQL"),
         ("market.hmm_inputs.index_prices", "market:read:27ff323c1b81d3e0", "LOAD_HMM_INDEX_PRICES_PG_SQL"),
@@ -636,7 +653,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 10. tools/canonical_adj_repair.py (5 inventory stmts)
     f = "tools/canonical_adj_repair.py"
-    py_c, py_b = _extract_py_pg_symbols(f, repo_root=repo_root)
+    py_c, py_b = extract_py_pg_symbols(f, repo_root=repo_root)
     add_static("market.adj_repair.update_canonical", "market:write:468a330857f60047", f, py_c, "REPAIR_UPDATE_CANONICAL_MARKET_DAILY_PG_SQL")
     add_static("market.adj_repair.update_legacy_prices", "market:write:0bf8f9e4fec2e289", f, py_c, "REPAIR_UPDATE_LEGACY_STOCK_PRICES_PG_SQL")
     add_static("market.adj_repair.load_canonical", "market:read:722bb29e3c9f36b2", f, py_c, "REPAIR_LOAD_CANONICAL_MARKET_DAILY_PG_SQL")
@@ -657,7 +674,7 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
     # 11. ml-controller/services/domain_stock_read_models.py (4 inventory stmts -> 6 branches)
     f = "ml-controller/services/domain_stock_read_models.py"
-    py_c, py_b = _extract_py_pg_symbols(f, repo_root=repo_root)
+    py_c, py_b = extract_py_pg_symbols(f, repo_root=repo_root)
     dom, direction, d1_ident = d1_by_file[f]["core:read:ac49c679249b29f0"]
     entries.append(
         Batch1SqlPair(
@@ -723,11 +740,8 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
         )
     )
 
-    # 12. worker/src/lib/screenerSeedPersistence.ts (4 inventory stmts)
+    # 12. worker/src/lib/screenerSeedPersistence.ts (2 verified core reads + 2 design_change_required system_meta reads)
     f = "worker/src/lib/screenerSeedPersistence.ts"
-    ts_c = _extract_ts_pg_constants(f, repo_root=repo_root)
-    add_static("system_meta.screener_before.table_schema", "system_meta:read:afeeaf876fb8b6f8", f, ts_c, "SCREENER_CORE_BEFORE_SCHEMA_PG_SQL")
-    add_static("system_meta.screener_before.sequence", "system_meta:read:c09f27bbd268167c", f, ts_c, "SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL")
     dom, direction, d1_stocks = d1_by_file[f]["core:read:3e2a234690ce6939"]
     entries.append(
         Batch1SqlPair(
@@ -765,5 +779,9 @@ def load_all_batch1_sql_pairs(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Sq
 
 if __name__ == "__main__":
     cat = load_all_batch1_sql_pairs(REPO_ROOT)
-    inv_keys = {v.inventory_key for v in cat.values() if v.inventory_key}
-    print(f"Loaded {len(cat)} Batch 1 SQL pairs covering {len(inv_keys)} inventory statement_keys across {len(BATCH1_FILES)} files.")
+    inv_keys = {v.inventory_key for v in cat.values()}
+    print(
+        f"Loaded {len(cat)} verified Batch 1 SQL pairs covering {len(inv_keys)} inventory statement_keys "
+        f"(+{len(DESIGN_CHANGE_REQUIRED_STATEMENTS)} design_change_required = "
+        f"{len(inv_keys) + len(DESIGN_CHANGE_REQUIRED_STATEMENTS)} total) across {len(BATCH1_FILES)} files."
+    )

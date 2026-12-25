@@ -1033,11 +1033,21 @@ RESOLVE_RUN_DATES_LATEST_PG_SQL = (
     "AND score_components LIKE '%score_v2%'"
 )
 
+# Deterministic tie-breakers `, score DESC, id ASC` match SQLite's `idx_rec_date_rank_score`
+# index order (CR r1 F3) because `daily_recommendations` has UNIQUE(date, stock_id), not UNIQUE(date, rank).
 MAIN_RECOMMENDATIONS_BY_DATE_PG_SQL = (
     "SELECT symbol, name, market_segment, score "
     "FROM core.daily_recommendations "
-    "WHERE date = $1 ORDER BY rank ASC LIMIT 80"
+    "WHERE date = $1 ORDER BY rank ASC, score DESC, id ASC LIMIT 80"
 )
+
+# SPEC concurrency rule #2/#4: `market.external_evidence_items` has no UNIQUE(source_id, source_url, published_at);
+# Phase 2 callers MUST run `SET LOCAL lock_timeout = '5s'` + `UPSERT_EXTERNAL_LOCK_PG_SQL` as the
+# first statement in the transaction before `build_upsert_external_pg_sql(...)` to prevent concurrent
+# NOT EXISTS duplicate inserts under PG READ COMMITTED.
+UPSERT_EXTERNAL_LOCK_KEY = "market:external_evidence_items:upsert"
+UPSERT_EXTERNAL_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+UPSERT_EXTERNAL_LOCK_PG_SQL = "SELECT pg_advisory_xact_lock(hashtext($1::text))"
 
 
 def build_tags_query_pg_sql(symbol_count: int) -> str:

@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
-"""Card #955 (P2 `market+core` Phase 1 Batch 1): Offline CI coverage, SQL semantic parity,
-Phase 1 non-wiring guard, and mutation guard tests (runs in CI WITHOUT PostgreSQL).
+"""Card #955 (P2 `market+core` Phase 1 Batch 1, r2): Offline CI coverage, SQL semantic parity,
+SPEC concurrency lock & SHA-256 lockfile enforcement, Phase 1 non-wiring guard, and mutation
+guard tests (runs in CI WITHOUT PostgreSQL).
 
 Catches offline (without needing live PG16):
-  1. 100% inventory coverage: EVERY `statement_key` in `scripts/cloudsql/all_sql_inventory.json`
-     belonging to the 12 Batch 1 files MUST map to a catalog entry (80/80, missing = 0).
-  2. 100% live parity suite coverage: EVERY catalog `statement_id` MUST appear in
-     `test_p2_core_batch1_parity_live.COVERED_STATEMENT_IDS` and be invoked in the live test.
-  3. Zero copy-pasted production SQL in `test_p2_core_batch1_parity_live.py`.
-  4. Structural & semantic SQL parity across all 86 Batch 1 pairs:
+  1. 100% inventory accounting: EVERY `statement_key` in `scripts/cloudsql/all_sql_inventory.json`
+     belonging to the 12 Batch 1 files is EITHER in the verified parity catalog (79/79) OR
+     explicitly tracked in `DESIGN_CHANGE_REQUIRED_STATEMENTS` (2 `system_meta` reads in
+     `screenerSeedPersistence.ts` — CR r1 F2, total 81/81, missing = 0, overlap = 0).
+  2. 100% live parity suite coverage: EVERY verified catalog `statement_id` (84/84) MUST appear
+     in `test_p2_core_batch1_parity_live.COVERED_STATEMENT_IDS` and be invoked in the live test.
+  3. SPEC concurrency rule #7 (SHA-256 lockfile): `p2_core_batch1_parity_sha_lock.json` MUST
+     match every `(d1_sql, pg_sql)` pair in the catalog; mutating ANY PG SQL or D1 SQL without
+     re-running live PG16 parity FAILS RED!
+  4. SPEC concurrency rule #5 (`lock` column): EVERY write statement in `all_sql_inventory.json`
+     belonging to the 12 Batch 1 files MUST have a non-empty `lock` and `lock_rationale` (0 blank).
+  5. Structural & semantic SQL parity across all 84 verified Batch 1 pairs:
      - Placeholder count parity (`?` vs max `$N`).
-     - Schema qualification (`core.` / `market.` or `pg_catalog.` for `system_meta`).
-     - `ON CONFLICT DO UPDATE` `EXCLUDED.<col>` self-alignment (catches wrong-column copy bugs).
-     - `ORDER BY` column & direction parity + mandatory `NULLS LAST` (DESC) / `NULLS FIRST` (ASC)
-       on nullable columns AND `sv_compat.sqlite_date(...)` expressions.
+     - Schema qualification (`core.` / `market.`).
+     - `ON CONFLICT DO UPDATE` `EXCLUDED.<col>` self-alignment.
+     - `ORDER BY` prefix column & direction parity (allowing deterministic trailing tie-breakers
+       such as `, stock_id ASC` / `, score DESC, id ASC`) + mandatory `NULLS LAST` (DESC) /
+       `NULLS FIRST` (ASC) on nullable columns AND `sv_compat.sqlite_date(...)` expressions.
      - `WHERE col = 'LITERAL'` predicate parity.
-  5. Mutation guards: verifies breaking EXCLUDED alignment, flipping ORDER BY direction,
-     dropping `NULLS FIRST` on nullable `stock_tags.tag_type`, dropping a WHERE literal, or
-     removing a production constant FAILS RED!
-  6. Phase 1 non-wiring guard: Batch 1 files MUST NOT wire into `pgNativeRouting` /
-     `pg_native_routing`, and `pgNativeRouting.ts` / `pg_native_routing.py` MUST remain untouched.
+     - Zero SQLite `rowid` leakage in PG SQL.
+  6. Mutation guards (including SHA lockfile drift mutation!).
+  7. Phase 1 non-wiring guard: Batch 1 files MUST NOT wire into `pgNativeRouting` /
+     `pg_native_routing`.
 """
 from __future__ import annotations
 
@@ -41,11 +48,15 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TESTS_DIR)):
 
 from p2_core_batch1_sql_catalog import (  # noqa: E402
     BATCH1_FILES,
+    DESIGN_CHANGE_REQUIRED_STATEMENTS,
     Batch1SqlPair,
     load_all_batch1_sql_pairs,
 )
 from pg_mirror.translate import load_domain_schema  # noqa: E402
+from pg_native_parity import verify_parity_sha_lockfile  # noqa: E402
 import test_p2_core_batch1_parity_live as live_mod  # noqa: E402
+
+SHA_LOCK_PATH = CLOUDSQL_DIR / "p2_core_batch1_parity_sha_lock.json"
 
 _PG_PARAM_RE = re.compile(r"\$(\d+)")
 _SINGLE_QUOTED_STR_RE = re.compile(r"'((?:''|[^'])*)'")
@@ -120,11 +131,6 @@ def validate_batch1_sql_pair(spec: Batch1SqlPair, schemas: dict[str, Any]) -> li
         errors.append(f"placeholder_count_mismatch: d1={d1_n} vs pg_max=${pg_n}")
 
     # 2. Schema qualification in PG SQL
-    if dom == "system_meta":
-        if "pg_catalog." not in pg_sql.lower():
-            errors.append("missing_schema_qualification: expected 'pg_catalog.' for system_meta")
-        return errors
-
     if f"{dom}." not in pg_sql.lower():
         errors.append(f"missing_schema_qualification: expected '{dom}.' in pg_sql")
 
@@ -134,22 +140,23 @@ def validate_batch1_sql_pair(spec: Batch1SqlPair, schemas: dict[str, Any]) -> li
         if lhs != rhs:
             errors.append(f"on_conflict_excluded_column_mismatch: {lhs} = EXCLUDED.{rhs}")
 
-    # 4. ORDER BY column & direction parity + NULLS LAST/FIRST on nullable columns
+    # 4. ORDER BY prefix column & direction parity (allowing deterministic trailing tie-breakers)
+    #    + mandatory NULLS LAST/FIRST on every nullable column in pg_order
     schema = schemas[dom]
     d1_order = _parse_order_items(d1_sql)
     pg_order = _parse_order_items(pg_sql)
-    if len(d1_order) != len(pg_order):
+    if len(pg_order) < len(d1_order):
         errors.append(f"order_by_arity_mismatch: d1={d1_order} vs pg={pg_order}")
     else:
+        for (d_col, d_dir, _), (p_col, p_dir, _) in zip(d1_order, pg_order):
+            if d_col != p_col or d_dir != p_dir:
+                errors.append(f"order_by_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
         ref_tables = [
             tbl
             for tbl in schema.tables
             if re.search(rf"\b{re.escape(dom)}\.{re.escape(tbl)}\b", pg_sql, re.IGNORECASE)
         ]
-        for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_order, pg_order):
-            if d_col != p_col or d_dir != p_dir:
-                errors.append(f"order_by_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
-                continue
+        for p_col, p_dir, p_nulls in pg_order:
             bare_col = p_col.split(".")[-1]
             col_metas = [
                 schema.tables[t].columns_by_name[bare_col]
@@ -163,7 +170,7 @@ def validate_batch1_sql_pair(spec: Batch1SqlPair, schemas: dict[str, Any]) -> li
                         f"nullable_order_by_missing_nulls_clause: {p_col} {p_dir} expected {expected_nulls}, got {p_nulls}"
                     )
 
-    # Also check window-function `ORDER BY sv_compat.sqlite_date(...) DESC` requires `NULLS LAST`
+    # Window-function `ORDER BY sv_compat.sqlite_date(...) DESC` requires `NULLS LAST`
     for wm in re.finditer(r"sv_compat\.sqlite_date\([^)]+\)\s+(DESC|ASC)(?:\s+NULLS\s+(FIRST|LAST))?", pg_sql, re.IGNORECASE):
         wdir = wm.group(1).upper()
         wnulls = f"NULLS {wm.group(2).upper()}" if wm.group(2) else None
@@ -194,19 +201,26 @@ class TestP2CoreBatch1CoverageAndGuardsOffline(unittest.TestCase):
             "market": load_domain_schema("market", REPO_ROOT / "worker/domain-schemas/market.sql"),
         }
         inv_data = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
-        cls.inventory_batch1_keys = {
-            row["statement_key"]
-            for row in inv_data["statements"]
-            if row["file"] in BATCH1_FILES
-        }
+        cls.inventory_batch1_rows = [
+            row for row in inv_data["statements"] if row["file"] in BATCH1_FILES
+        ]
+        cls.inventory_batch1_keys = {row["statement_key"] for row in cls.inventory_batch1_rows}
 
-    def test_100_percent_inventory_statement_keys_covered(self) -> None:
-        catalog_inv_keys = {spec.inventory_key for spec in self.catalog.values() if spec.inventory_key is not None}
-        missing = sorted(self.inventory_batch1_keys - catalog_inv_keys)
-        extra = sorted(catalog_inv_keys - self.inventory_batch1_keys)
-        self.assertEqual(missing, [], f"Inventory statement_keys missing from Batch 1 catalog: {missing}")
-        self.assertEqual(extra, [], f"Stale inventory statement_keys in Batch 1 catalog: {extra}")
-        self.assertEqual(len(self.inventory_batch1_keys), 80)
+    def test_100_percent_inventory_statement_keys_accounted_with_f2_design_change(self) -> None:
+        verified_inv_keys = {spec.inventory_key for spec in self.catalog.values()}
+        design_change_keys = set(DESIGN_CHANGE_REQUIRED_STATEMENTS.keys())
+
+        # F2: design_change_required statements MUST NOT be counted as parity-verified
+        self.assertEqual(sorted(verified_inv_keys & design_change_keys), [])
+        self.assertEqual(len(design_change_keys), 2)
+        self.assertEqual(len(verified_inv_keys), 79)
+
+        accounted = verified_inv_keys | design_change_keys
+        missing = sorted(self.inventory_batch1_keys - accounted)
+        extra = sorted(accounted - self.inventory_batch1_keys)
+        self.assertEqual(missing, [], f"Inventory statement_keys missing from Batch 1 accounting: {missing}")
+        self.assertEqual(extra, [], f"Stale inventory statement_keys in Batch 1 accounting: {extra}")
+        self.assertEqual(len(self.inventory_batch1_keys), 81)
 
     def test_100_percent_catalog_coverage_in_live_parity_suite(self) -> None:
         catalog_ids = set(self.catalog.keys())
@@ -215,13 +229,34 @@ class TestP2CoreBatch1CoverageAndGuardsOffline(unittest.TestCase):
         extra = sorted(covered_ids - catalog_ids)
         self.assertEqual(missing, [], f"Batch 1 statements missing from live parity suite: {missing}")
         self.assertEqual(extra, [], f"Stale statement_ids in live parity suite: {extra}")
-        self.assertEqual(len(catalog_ids), 86)
+        self.assertEqual(len(catalog_ids), 84)
 
         live_src = (TESTS_DIR / "test_p2_core_batch1_parity_live.py").read_text(encoding="utf-8")
         for stmt_id in sorted(catalog_ids):
             self.assertIn(f'"{stmt_id}"', live_src, f"Statement {stmt_id} not invoked in live parity test")
 
-    def test_all_86_pairs_pass_offline_structural_and_semantic_guards(self) -> None:
+    def test_spec_concurrency_rule_5_zero_blank_locks_on_batch1_writes(self) -> None:
+        writes = [row for row in self.inventory_batch1_rows if row["direction"] == "write"]
+        self.assertEqual(len(writes), 28)
+        blank_locks = [row["statement_key"] for row in writes if not (row.get("lock") or "").strip()]
+        blank_rationales = [row["statement_key"] for row in writes if not (row.get("lock_rationale") or "").strip()]
+        self.assertEqual(blank_locks, [], f"Batch 1 writes missing SPEC rule #5 `lock`: {blank_locks}")
+        self.assertEqual(blank_rationales, [], f"Batch 1 writes missing `lock_rationale`: {blank_rationales}")
+
+    def test_spec_concurrency_rule_7_sha_lockfile_matches_and_catches_drift(self) -> None:
+        pairs = {sid: (spec.d1_sql, spec.pg_sql) for sid, spec in self.catalog.items()}
+        errs = verify_parity_sha_lockfile(SHA_LOCK_PATH, pairs)
+        self.assertEqual(errs, [], f"Live parity SHA lockfile drift: {errs}")
+
+        # Mutation proof (CR r1 Suggestion 1): mutating PG SQL (`<=` -> `<`) without re-running live FAILS RED!
+        mutated_pairs = dict(pairs)
+        d1_s, pg_s = mutated_pairs["market.hmm_inputs.trading_sessions"]
+        self.assertIn("session_date <=", pg_s)
+        mutated_pairs["market.hmm_inputs.trading_sessions"] = (d1_s, pg_s.replace("session_date <=", "session_date <", 1))
+        mut_errs = verify_parity_sha_lockfile(SHA_LOCK_PATH, mutated_pairs)
+        self.assertEqual(mut_errs, ["sha_drift:market.hmm_inputs.trading_sessions"])
+
+    def test_all_84_pairs_pass_offline_structural_and_semantic_guards(self) -> None:
         all_errors: dict[str, list[str]] = {}
         for stmt_id, spec in sorted(self.catalog.items()):
             errs = validate_batch1_sql_pair(spec, self.schemas)

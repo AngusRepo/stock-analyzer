@@ -159,9 +159,11 @@ def build_market_price_rows_pg_sql(fields: Iterable[str] = ("date", "close")) ->
     )
 
 
+# Deterministic tie-breaker `, stock_id ASC` matches SQLite B-tree tie order (CR r1 F3)
+# so `routers/optuna.py` top-N selection remains reproducible when stocks share identical row counts.
 LOAD_TOP_ACTIVE_STOCK_COUNTS_PG_SQL = (
     "SELECT stock_id, COUNT(*) AS cnt FROM market.stock_prices "
-    "GROUP BY stock_id HAVING COUNT(*) >= $1 ORDER BY cnt DESC"
+    "GROUP BY stock_id HAVING COUNT(*) >= $1 ORDER BY cnt DESC, stock_id ASC"
 )
 
 LOAD_STOCK_PRICES_BY_STOCK_ID_PG_SQL = (

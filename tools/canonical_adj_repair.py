@@ -201,6 +201,9 @@ if __name__ == "__main__":
 
 # PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
 
+# Note (CR r1 Suggestion 2): `jsonb_set(...)::text` normalizes JSON key order and whitespace
+# compared to SQLite `json_set(...)`, while preserving semantic JSON content; no consumer
+# hashes the raw `lineage_json` text of `canonical_market_daily`.
 REPAIR_UPDATE_CANONICAL_MARKET_DAILY_PG_SQL = (
     "UPDATE market.canonical_market_daily "
     "SET adj_open = $1, adj_high = $2, adj_low = $3, adj_close = $4, "

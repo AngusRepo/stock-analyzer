@@ -228,6 +228,10 @@ class FinLabLiveResumeRequest(FinLabPaperReturnRequest):
     gate_receipt_sha256: str = Field(min_length=64, max_length=64)
 
 
+class FinLabLiveTrialResumeRequest(FinLabPaperReturnRequest):
+    trial_authorization_sha256: str = Field(min_length=64, max_length=64)
+
+
 class FinLabLiveSubmitRequest(BaseModel):
     packet: dict[str, Any] = Field(default_factory=dict)
     # Retained only so legacy callers receive an explicit fail-closed response.
@@ -1208,6 +1212,32 @@ def resume_live(body: Any) -> dict:
                               approval_scope=req.approval_scope,
                               approval_expires_at=req.approval_expires_at,
                               gate_receipt_sha256=req.gate_receipt_sha256)
+    except SubmissionControlConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except Exception:
+        return {**control.state(), "resume_confirmed": False}
+
+
+@router.post("/execution/resume-trial")
+async def resume_trial_live_route(request: Request) -> dict:
+    """Card #926 (832-TR) trial resume. Parsed outside FastAPI so 422 never echoes authorization values."""
+    return await run_in_threadpool(resume_trial_live, await request.body())
+
+
+def resume_trial_live(body: Any) -> dict:
+    """Open trial submission using the separate Trial Authorization (never formal R4 receipt)."""
+    try:
+        req = FinLabLiveTrialResumeRequest.model_validate(json.loads(body) if isinstance(body, (bytes, str)) else body)
+    except ValueError:
+        raise HTTPException(422, "live_trial_resume_request_invalid") from None
+    control = D1SubmissionControl()
+    try:
+        return control.resume_trial(
+            request_id=req.request_id,
+            actor=req.actor,
+            reason=req.reason,
+            trial_authorization_sha256=req.trial_authorization_sha256,
+        )
     except SubmissionControlConflict as exc:
         raise HTTPException(409, str(exc)) from exc
     except Exception:

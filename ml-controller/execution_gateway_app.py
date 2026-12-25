@@ -159,6 +159,8 @@ def submission_state(authorization: str | None = Header(default=None)) -> dict[s
         "last_pause_at": state.get("last_pause_at"),
         "receipt": None if receipt is None else {key: receipt.get(key) for key in ("sequence", "action", "sha256")},
         "finlab_live_submit_enabled": flag("FINLAB_LIVE_SUBMIT_ENABLED"),
+        "live_trial_enabled": flag("LIVE_TRIAL_ENABLED"),
+        "trial_authorization_present": bool(str(os.environ.get("LIVE_TRIAL_AUTHORIZATION_JSON") or "").strip()),
         "approval_values_present": {
             name: bool(str(os.environ.get(name) or "").strip())
             for name in ("LIVE_TRADING_APPROVAL_SCOPE", "LIVE_TRADING_APPROVAL_EXPIRES_AT", "LIVE_GATE_RECEIPT_SHA256")

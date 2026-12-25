@@ -1787,35 +1787,6 @@ const MORE_FORMATTERS: Record<string, Formatter> = {
     )
   },
 
-  'legacy-learning-deletion-readiness': (p) => {
-    const r = jsonTail<Record<string, any>>(p.raw, /^legacy_learning_deletion_readiness /)
-    if (!r || typeof r.technical_ready_for_explicit_approval !== 'boolean') return undefined
-    const blockers: string[] = Array.isArray(r.blockers) ? r.blockers.map(String) : []
-    const parity = r.evidence?.parity
-    const pending = r.evidence?.legacy_hot_final_archive?.pending_datasets
-    const drift: string[] = Array.isArray(r.evidence?.post_cutover_target_drift) ? r.evidence.post_cutover_target_drift.map(String) : []
-    const fences = drift.filter((d) => /^control_table_revision_fence:/.test(d)).length
-    const named = blockers.map((b) => (b === 'legacy_hot_r2_v1_final_archive_not_cycle_complete' ? '舊熱資料 R2 最終封存尚未完成' : undefined))
-    return join(
-      `舊學習庫刪除就緒檢查（${r.as_of_date ?? '日期未知'}，唯讀）：${r.technical_ready_for_explicit_approval ? '技術上已可送審' : '技術上尚未就緒'}`,
-      clause(
-        r.delete_authorized ? '已授權刪除' : '未授權刪除',
-        r.automatic_delete ? '會自動刪除' : '不會自動刪除',
-        r.requires_explicit_wei_approval && '需 Wei 明確核准',
-      ),
-      blockers.length > 0 && `阻擋 ${blockers.length} 項${named.every(Boolean) ? `（${named.join('、')}）` : ''}`,
-      clause(
-        r.earliest_clear_date && `最早可清日 ${r.earliest_clear_date}`,
-        parity && `最近一次全表比對 ${n(parity.matched_tables)}/${n(parity.checked_tables)} 張一致`,
-        Array.isArray(pending) && pending.length > 0 && `最終封存待處理 ${pending.length} 個資料集`,
-      ),
-      drift.length > 0 && clause(
-        `切換後目標端有 ${drift.length} 項漂移`,
-        fences > 0 && `其中 ${fences} 張控制表版本落後`,
-      ),
-    )
-  },
-
   'storage-integrity-audit': (p) => {
     const ok = /^storage_integrity_audit checked=(\d+) verified=(\d+)$/.exec(p.raw)
     if (ok) return `儲存完整性稽核${ok[1] === ok[2] ? '通過' : '未全數通過'}：檢查 ${n(ok[1])} 件、驗證 ${n(ok[2])} 件`

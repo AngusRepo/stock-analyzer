@@ -489,6 +489,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
     ) -> None:
         repo, sha = _make_mini_git_repo(tmp_path)
         prep_prefix = "shadow_a_prep"
+        target_models = ("TabM", "ALSTM", "TimeXer", "TimesFM")
         base_cfg, base_items = _make_config_and_inputs(
             tmp_path,
             repo=repo,
@@ -498,6 +499,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
             request_payload_override={
                 "prep_gcs_prefix": prep_prefix,
                 "gcs_prefix": prep_prefix,
+                "release_training_contract": {"models": list(target_models)},
             },
         )
         stage_items = [
@@ -514,6 +516,7 @@ class TestRunnerDefaultOutboxAllowlistIntegration:
                 **base_cfg.__dict__,
                 "prep_prefix": prep_prefix,
                 "allowed_outbox_prefixes": None,
+                "release_models": target_models,
             }
         )
         assert "universal/tabm/" in cfg.resolved_allowed_outbox_prefixes

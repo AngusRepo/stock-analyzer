@@ -194,7 +194,14 @@ assert(monthlyStrategyMining?.query === 'sync=1&persist=1', 'monthly strategy mi
 
 const active8Monthly = manifest.jobs.find((j: any) => j.id === 'active8-oof-monthly')
 assert(active8Monthly?.timeZone === 'Asia/Taipei', 'Active-8 monthly release should use TW wall-clock time')
-assert(active8Monthly?.task === 'active8-oof-monthly' && active8Monthly?.query === 'sync=1', 'Active-8 monthly release must own the canonical synchronous lifecycle')
+const active8MonthlyParams = new URLSearchParams(String(active8Monthly?.query ?? ''))
+assert(
+  active8Monthly?.task === 'active8-oof-monthly'
+    && active8MonthlyParams.get('sync') === '1'
+    && active8MonthlyParams.get('oof_producer') === 'colab',
+  'Active-8 monthly release must own the canonical synchronous lifecycle and pin oof_producer=colab',
+)
+assert(active8Monthly?.desiredState === 'PAUSED', 'Active-8 monthly release must remain PAUSED (board#626)')
 assert(active8Monthly?.legacyIds?.includes('monthly-retrain'), 'Active-8 monthly release must explicitly replace the retired universal retrain scheduler')
 const monthlyOptuna = manifest.jobs.find((j: any) => j.id === 'monthly-optuna')
 assert(monthlyOptuna?.timeZone === 'Asia/Taipei', 'monthly optuna should use TW wall-clock time to match the monthly strategy/retrain sequence')

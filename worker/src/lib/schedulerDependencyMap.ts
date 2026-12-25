@@ -120,15 +120,8 @@ export const SCHEDULER_DEPENDENCY_MAP: Record<string, SchedulerDependencySpec> =
   'learning-retention-readiness': {
     task: 'learning-retention-readiness', owner: 'gcp_scheduler', consolidationClass: 'keep_scheduler',
     currentFunction: 'Inspects Learning and Ops authorities for hot/cold retention readiness without deletion.',
-    upstream: ['learning-db', 'ops-db'], downstream: ['retention-archive-only', 'legacy-learning-deletion-readiness'], requiredBeforeDisable: [], operatorRisk: 'medium',
+    upstream: ['learning-db', 'ops-db'], downstream: ['retention-archive-only'], requiredBeforeDisable: [], operatorRisk: 'medium',
     recommendation: 'Keep as the read-only authority before retention or rollback decisions.',
-  },
-  'legacy-learning-deletion-readiness': {
-    task: 'legacy-learning-deletion-readiness', owner: 'gcp_scheduler', consolidationClass: 'manual_maintenance_candidate',
-    currentFunction: 'Audits legacy DB and Learning DB rollback, parity and Time Travel prerequisites without exposing DELETE.',
-    replacementOwner: 'manual legacy Learning deletion readiness runbook',
-    upstream: ['learning-retention-readiness', 'data-domain-shadow-backfill-next'], downstream: ['storage-health-check'], requiredBeforeDisable: ['rollback, parity, and Time Travel receipts must remain ready'], operatorRisk: 'high',
-    recommendation: 'Keep read-only; any legacy deletion still requires explicit approval.',
   },
   'storage-capacity-report': {
     task: 'storage-capacity-report', owner: 'gcp_scheduler', consolidationClass: 'keep_scheduler',
@@ -651,7 +644,6 @@ export const SCHEDULER_SUGGESTION_ZH: Record<string, string> = {
   'orphan-reachability-gc': '保留，排在 reconcile 之後；是否刪除一律以可達性判定為準。',
   'storage-health-check': '保留，作為儲存寫入方的正式准入關卡；交易路徑不受限。',
   'learning-retention-readiness': '保留，作為清理或回滾前的唯讀判定依據。',
-  'legacy-learning-deletion-readiness': '手動維護候選，依舊 Learning 刪除就緒手冊處理。維持唯讀，任何刪除仍需明確核准。',
   'storage-capacity-report': '保留，負責每日容量與預測報告。',
   'screener-v2-watchdog': '下游證據，由選股 callback 復原機制負責。保留為復原看門狗，顯示在主流程鏈之外。',
   'strategy-learning-watchdog': '下游證據，由 strategy-learning 持久佇列與收尾檢查點負責。保留在盤後看門狗排程內，直到佇列在 DLQ 用盡後能自行續跑。',

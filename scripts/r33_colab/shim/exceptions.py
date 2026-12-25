@@ -47,3 +47,7 @@ class FunctionCancelledError(ShimError):
 
 class RemoteExecutionError(ShimError):
     """Raised when a remote-shimmed function fails with an unpicklable or remote error."""
+
+
+class FullFitArtifactSaveError(ShimError):
+    """Raised fail-closed when full-fit model artifact save fails, is blocked, or is missing from outbox."""

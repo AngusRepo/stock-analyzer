@@ -128,6 +128,27 @@ async def _d1_exec(
     return bool(result.get("success"))
 
 
+from services.pg_native_routing import DualSql, routed_async_query
+
+WEEKLY_AUDIT_LATEST_MC_SQL = DualSql(
+    statement_id="research.weekly_audit.latest_mc",
+    d1_sql="""
+            SELECT mdd_95th, go_live_verdict FROM monte_carlo_results
+            ORDER BY run_date DESC LIMIT 1
+        """,
+    pg_sql="SELECT mdd_95th, go_live_verdict FROM research.monte_carlo_results ORDER BY run_date DESC LIMIT 1",
+)
+
+WEEKLY_AUDIT_LATEST_PBO_SQL = DualSql(
+    statement_id="research.weekly_audit.latest_pbo",
+    d1_sql="""
+            SELECT pbo, go_live_verdict FROM pbo_results
+            ORDER BY run_date DESC LIMIT 1
+        """,
+    pg_sql="SELECT pbo, go_live_verdict FROM research.pbo_results ORDER BY run_date DESC LIMIT 1",
+)
+
+
 async def generate_weekly_audit() -> dict:
     """
     Generate weekly AI audit report from L1/L2/L3 data.
@@ -245,33 +266,15 @@ async def generate_weekly_audit() -> dict:
         }
 
         # ── MC + PBO latest ──
-        from services.pg_native_routing import DualSql, routed_async_query
-
-        _weekly_mc_sql = DualSql(
-            statement_id="research.weekly_audit.latest_mc",
-            d1_sql="""
-            SELECT mdd_95th, go_live_verdict FROM monte_carlo_results
-            ORDER BY run_date DESC LIMIT 1
-        """,
-            pg_sql="SELECT mdd_95th, go_live_verdict FROM research.monte_carlo_results ORDER BY run_date DESC LIMIT 1",
-        )
-        _weekly_pbo_sql = DualSql(
-            statement_id="research.weekly_audit.latest_pbo",
-            d1_sql="""
-            SELECT pbo, go_live_verdict FROM pbo_results
-            ORDER BY run_date DESC LIMIT 1
-        """,
-            pg_sql="SELECT pbo, go_live_verdict FROM research.pbo_results ORDER BY run_date DESC LIMIT 1",
-        )
         mc = await routed_async_query(
             "research",
             lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
-            _weekly_mc_sql,
+            WEEKLY_AUDIT_LATEST_MC_SQL,
         )
         pbo = await routed_async_query(
             "research",
             lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
-            _weekly_pbo_sql,
+            WEEKLY_AUDIT_LATEST_PBO_SQL,
         )
 
         point_in_time_checks = []

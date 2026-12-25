@@ -716,7 +716,7 @@ def test_services_and_all_modal_mounted_files_never_import_pg_mirror_unguarded(
     monkeypatch.setattr(strategy_mining_job_main, "_run_strategy_mining", lambda: 0)
     monkeypatch.setitem(sys.modules, "pg_mirror", None)
     monkeypatch.setitem(sys.modules, "pg_mirror.hook", None)
-    assert strategy_mining_job_main.main() == 0
+    assert strategy_mining_job_main.main(research_routing_raw='{"mode":"d1_only"}') == 0
 
     # Caller-side Modal unmirrored marker helper writes table_dirty when tables exist & dual-write active.
     modal_outbox: list[dict[str, Any]] = []

@@ -574,3 +574,15 @@ async def test_weekly_audit_completion_preserves_report_for_worker_notification(
     assert await optuna_job_main._run() == 0
     assert calls[0]['metadata']['audit_report'] == 'archived report'
     assert calls[0]['metadata']['audit_report_date'] == '2026-10-02'
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

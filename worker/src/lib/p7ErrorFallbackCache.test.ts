@@ -464,11 +464,12 @@ test('1.2 risk_audit_log riskState persists [P7] p7_fallback_cache marker on bot
             f.env.KV,
             deps,
           )
+          const { createFrozenFlowRouting } = await import('./pgNativeRouting')
           await writeAuditEntry(f.env.PAPER_DB, {
             triggerEvent: 'morning_setup',
             decision: aggregated.halt ? 'halt' : 'executed',
             riskState: aggregated,
-          })
+          }, createFrozenFlowRouting({ execution: 'd1' }))
           return aggregated
         })
       ).result!

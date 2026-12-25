@@ -22,7 +22,16 @@ except ImportError:
     sys.modules.setdefault("google.cloud.run_v2", run_v2_stub)
 
 import optuna_job_main  # noqa: E402
-from services import runtime_phase_metrics  # noqa: E402
+from services import pg_native_routing, runtime_phase_metrics  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _stub_research_routing_kv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        pg_native_routing,
+        "_default_kv_reader",
+        lambda key: '{"mode":"d1_only"}' if key == "db:routing:v1:research" else None,
+    )
 
 DESIGN_D12_REQUIRED_FIELDS = {
     "job",

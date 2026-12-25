@@ -60,6 +60,15 @@ export interface PgStatementSpec {
  * Pluggable PostgreSQL execution transport.
  * Concrete adapters (Hyperdrive, Cloud Run proxy, local PG16 harness) implement
  * this interface so no SQL call site depends on transport wiring (Card #678).
+ *
+ * Type & transaction contract:
+ * - `COUNT(*)` and PostgreSQL `BIGINT` (`int8`) columns may arrive as either
+ *   `number` or decimal `string` depending on driver configuration (`int8` ->
+ *   `string` to preserve 64-bit precision). Call sites MUST coerce explicitly
+ *   via `Number(row?.count ?? 0)`.
+ * - `batch()` executes atomically inside a single PostgreSQL transaction
+ *   (all-or-nothing rollback on mid-batch failure), unlike non-atomic D1
+ *   statement sequences.
  */
 export interface PgQueryExecutor {
   query<T = Record<string, unknown>>(
@@ -76,6 +85,16 @@ export interface PgQueryExecutor {
 
 export type PgExecutorResolver = (domain: DataDomain) => PgQueryExecutor | null | undefined
 
+let _defaultPgExecutorResolver: PgExecutorResolver | null = null
+
+/**
+ * Register a process-level PG executor factory (swappable once Card #678
+ * finalizes the transport). Passing `null` clears it (fail-closed).
+ */
+export function setDefaultPgExecutorResolver(resolver: PgExecutorResolver | null): void {
+  _defaultPgExecutorResolver = resolver
+}
+
 export interface DualSqlSpec {
   readonly id?: string
   readonly d1Sql: string
@@ -84,7 +103,7 @@ export interface DualSqlSpec {
 
 export interface FlowRoutingContext {
   readonly flowId: string
-  readonly frozenAt: string
+  readonly frozenAt: string | null
   readonly domains: Readonly<Partial<Record<DataDomain, DomainRoutingDecision>>>
   getEngine(domain: DataDomain): DbEngine
   getDecision(domain: DataDomain): DomainRoutingDecision
@@ -99,6 +118,7 @@ export type DomainRoutingErrorCode =
   | 'routing_config_invalid_json'
   | 'routing_config_invalid_shape'
   | 'routing_config_invalid_mode'
+  | 'routing_not_frozen'
   | 'routing_domain_not_frozen'
   | 'routing_not_in_pg_mode'
 
@@ -233,9 +253,12 @@ export async function resolveDomainRouting(
 
 export interface FreezeFlowRoutingOptions {
   flowId?: string
+  frozenAt?: string | null
   pgExecutors?: Partial<Record<DataDomain, PgQueryExecutor>>
   pgExecutorResolver?: PgExecutorResolver
 }
+
+let _flowSequence = 0
 
 function buildFrozenContext(
   decisions: Partial<Record<DataDomain, DomainRoutingDecision>>,
@@ -246,8 +269,8 @@ function buildFrozenContext(
     ...(options.pgExecutors ?? {}),
   }
   const resolver = options.pgExecutorResolver
-  const flowId = options.flowId ?? `flow-${Date.now()}`
-  const frozenAt = new Date().toISOString()
+  const flowId = options.flowId ?? `flow-${++_flowSequence}`
+  const frozenAt = options.frozenAt ?? null
 
   const ctx: FlowRoutingContext = {
     flowId,
@@ -269,7 +292,10 @@ function buildFrozenContext(
       if (decision.engine !== 'pg') {
         throw new DomainRoutingConfigError('routing_not_in_pg_mode', domain)
       }
-      const executor = executorSnapshot[domain] ?? resolver?.(domain) ?? null
+      const executor = executorSnapshot[domain]
+        ?? resolver?.(domain)
+        ?? _defaultPgExecutorResolver?.(domain)
+        ?? null
       if (!executor) {
         throw new PgTransportUnavailableError('pg_transport_not_configured', domain)
       }
@@ -336,13 +362,13 @@ export function createFrozenFlowRouting(
 
 function resolveEngineForCall(
   domain: DataDomain,
-  routing?: FlowRoutingContext | null,
+  routing: FlowRoutingContext | null | undefined,
 ): DbEngine {
   assertValidDomain(domain)
-  if (routing != null) {
-    return routing.getEngine(domain)
+  if (routing == null) {
+    throw new DomainRoutingConfigError('routing_not_frozen', domain)
   }
-  return 'd1'
+  return routing.getEngine(domain)
 }
 
 function classifyPgErrorCode(err: unknown): string {
@@ -375,7 +401,7 @@ function prepareD1(
 export async function routedQueryAll<T = Record<string, unknown>>(args: {
   domain: DataDomain
   db: D1Database
-  routing?: FlowRoutingContext | null
+  routing: FlowRoutingContext
   sql: DualSqlSpec
   params?: readonly unknown[]
 }): Promise<T[]> {
@@ -389,7 +415,7 @@ export async function routedQueryAll<T = Record<string, unknown>>(args: {
   if (!args.sql.pgSql || !args.sql.pgSql.trim()) {
     throw new PgTransportUnavailableError('pg_sql_missing', args.domain)
   }
-  const pg = args.routing!.getPgExecutor(args.domain)
+  const pg = args.routing.getPgExecutor(args.domain)
   try {
     const res = await pg.query<T>(args.sql.pgSql, params)
     return res.rows ?? []
@@ -409,7 +435,7 @@ export async function routedQueryAll<T = Record<string, unknown>>(args: {
 export async function routedQueryFirst<T = Record<string, unknown>>(args: {
   domain: DataDomain
   db: D1Database
-  routing?: FlowRoutingContext | null
+  routing: FlowRoutingContext
   sql: DualSqlSpec
   params?: readonly unknown[]
 }): Promise<T | null> {
@@ -422,7 +448,7 @@ export async function routedQueryFirst<T = Record<string, unknown>>(args: {
   if (!args.sql.pgSql || !args.sql.pgSql.trim()) {
     throw new PgTransportUnavailableError('pg_sql_missing', args.domain)
   }
-  const pg = args.routing!.getPgExecutor(args.domain)
+  const pg = args.routing.getPgExecutor(args.domain)
   try {
     const res = await pg.query<T>(args.sql.pgSql, params)
     return res.rows[0] ?? null
@@ -442,7 +468,7 @@ export async function routedQueryFirst<T = Record<string, unknown>>(args: {
 export async function routedExecute(args: {
   domain: DataDomain
   db: D1Database
-  routing?: FlowRoutingContext | null
+  routing: FlowRoutingContext
   sql: DualSqlSpec
   params?: readonly unknown[]
 }): Promise<{ readonly changes: number; readonly rows?: Record<string, unknown>[] }> {
@@ -456,7 +482,7 @@ export async function routedExecute(args: {
   if (!args.sql.pgSql || !args.sql.pgSql.trim()) {
     throw new PgTransportUnavailableError('pg_sql_missing', args.domain)
   }
-  const pg = args.routing!.getPgExecutor(args.domain)
+  const pg = args.routing.getPgExecutor(args.domain)
   try {
     const res = await pg.execute(args.sql.pgSql, params)
     return { changes: Number(res.rowCount ?? 0), rows: res.rows }

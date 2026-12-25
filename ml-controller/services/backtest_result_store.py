@@ -22,7 +22,21 @@ REPLAY_BACKTEST_INSERT_PG_SQL = (
     "ON CONFLICT DO NOTHING"
 )
 
-_REPLAY_BACKTEST_LOOKUP_SQL = DualSql(
+REPLAY_BACKTEST_INSERT_D1_SQL = """
+        INSERT OR IGNORE INTO backtest_results
+        (run_date, strategy, timerange, total_trades, win_rate,
+         sharpe, sortino, calmar, max_drawdown, cagr,
+         profit_factor, expectancy, raw_results)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+REPLAY_BACKTEST_INSERT_SQL = DualSql(
+    statement_id="research.backtest_store.insert_ignore",
+    d1_sql=REPLAY_BACKTEST_INSERT_D1_SQL,
+    pg_sql=REPLAY_BACKTEST_INSERT_PG_SQL,
+)
+
+REPLAY_BACKTEST_LOOKUP_SQL = DualSql(
     statement_id="research.backtest_store.find_existing",
     d1_sql="""
         SELECT id, raw_results
@@ -35,6 +49,7 @@ _REPLAY_BACKTEST_LOOKUP_SQL = DualSql(
         "WHERE run_date = $1 AND strategy = $2 AND timerange = $3 LIMIT 1"
     ),
 )
+_REPLAY_BACKTEST_LOOKUP_SQL = REPLAY_BACKTEST_LOOKUP_SQL
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -115,13 +130,7 @@ def build_replay_backtest_insert(
         max_utf8_bytes=BACKTEST_EVIDENCE_MAX_UTF8_BYTES,
         preserve_exact_keys=tuple(exact_keys),
     )
-    sql = """
-        INSERT OR IGNORE INTO backtest_results
-        (run_date, strategy, timerange, total_trades, win_rate,
-         sharpe, sortino, calmar, max_drawdown, cagr,
-         profit_factor, expectancy, raw_results)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """
+    sql = REPLAY_BACKTEST_INSERT_D1_SQL
     params = [
         run_date,
         strategy or f"replay_mode_{mode.lower()}",
@@ -184,9 +193,9 @@ def persist_replay_backtest(
         "research",
         lambda ex_sql, ex_params=None: research_client.execute(ex_sql, params=ex_params, timeout=60.0),
         DualSql(
-            statement_id="research.backtest_store.insert_ignore",
+            statement_id=REPLAY_BACKTEST_INSERT_SQL.statement_id,
             d1_sql=sql,
-            pg_sql=REPLAY_BACKTEST_INSERT_PG_SQL,
+            pg_sql=REPLAY_BACKTEST_INSERT_SQL.pg_sql,
         ),
         params,
         timeout=60.0,

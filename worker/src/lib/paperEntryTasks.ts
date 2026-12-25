@@ -499,6 +499,13 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const isMarketOpen = isTwIntradayTradingMinute()
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  const executionRouting = await freezeFlowRouting(env, ['execution'])
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
@@ -509,8 +516,15 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // for this minute (never swallow global lease_lost or paper_execution_scope errors).
   let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
   try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb)
+    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting)
   } catch (error) {
+    if (
+      error instanceof DomainRoutingConfigError ||
+      error instanceof PgTransportUnavailableError ||
+      error instanceof PgExecutionError
+    ) {
+      throw error
+    }
     const msg = error instanceof Error ? error.message : String(error)
     if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
     console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
@@ -636,7 +650,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       decision: cb.halt ? 'halt' : 'executed',
       side: 'buy',
       riskState: cb,
-    })
+    }, executionRouting)
   }
   // board#249 Part B/C: resolve per-field swing entry constants & recheck limits without failing getTradingConfig.
   const swingEntryResolution = resolveSwingEntryConfig(cfg)

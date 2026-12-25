@@ -59,3 +59,15 @@ def test_local_capture_without_binding_has_no_production_writer(monkeypatch):
     study=Study()
     recorded_optimize(study,lambda _:0,n_trials=3)
     assert study.user_attrs=={}
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

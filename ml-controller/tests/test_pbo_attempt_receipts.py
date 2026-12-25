@@ -102,3 +102,15 @@ async def test_insufficient_pbo_persists_attempt_without_numeric_result(monkeypa
     assert persisted["status"] == "insufficient_evidence"
     assert persisted["pbo_result_id"] is None
     assert len(executed_sql) == 1
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

@@ -838,6 +838,8 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
 
 export async function runEODExit(env: Bindings): Promise<void> {
   console.log('[EODExit] Starting...')
+  const { freezeFlowRouting } = await import('./pgNativeRouting')
+  const executionRouting = await freezeFlowRouting(env, ['execution'])
   const cfg = await getTradingConfig(env.KV)
 
   const { results: exitPositions } = await paperDomainDatabase(env).prepare(
@@ -972,7 +974,7 @@ export async function runEODExit(env: Bindings): Promise<void> {
           ? 'adjusted'
           : cb.halt ? 'halt' : 'executed',
       riskState: cb,
-    })
+    }, executionRouting)
   }
 
   const sellRecMap = new Map<string, any>()
@@ -1255,7 +1257,9 @@ export type IntradayStopLossPollResult = {
 export async function pollIntradayStopLoss(
   env: Bindings,
   portfolioRisk?: CircuitBreakerState,
+  flowRouting?: import('./pgNativeRouting').FlowRoutingContext,
 ): Promise<IntradayStopLossPollResult> {
+  const executionRouting = flowRouting ?? await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['execution'])
   const cfg = await getTradingConfig(env.KV)
   let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(env, cfg, env.KV)
   const { results: positions } = await paperDomainDatabase(env).prepare(
@@ -1494,7 +1498,7 @@ export async function pollIntradayStopLoss(
         decision: intradayDeRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
         side: 'sell',
         riskState: effectivePortfolioRisk,
-      })
+      }, executionRouting)
     }
   }
   const intradayDeRiskSymbols = new Set(Object.keys(intradayDeRiskPlan?.reductions ?? {}))

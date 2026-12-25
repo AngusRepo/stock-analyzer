@@ -6,17 +6,26 @@ POST /audit/shap   → Trigger SHAP feature importance audit (Modal GPU)
 """
 import logging
 from typing import Optional
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from graphs.weekly_audit_graph import generate_weekly_audit
 from services.modal_client import shap_audit
+from services.pg_native_routing import (
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    current_flow_routing,
+    flow_routing_dependency,
+    flow_routing_scope,
+    freeze_flow_routing_async,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/audit", tags=["audit"])
 
 
-@router.post("/weekly")
+@router.post("/weekly", dependencies=[Depends(flow_routing_dependency(("research",)))])
 async def trigger_weekly_audit():
     """
     P2#16: Generate weekly AI audit report.
@@ -24,7 +33,14 @@ async def trigger_weekly_audit():
     """
     logger.info("[Audit] Generating weekly report...")
     try:
-        return await generate_weekly_audit()
+        ctx = current_flow_routing()
+        if ctx is not None and "research" in ctx.domains:
+            return await generate_weekly_audit()
+        frozen = await freeze_flow_routing_async(["research"])
+        with flow_routing_scope(frozen):
+            return await generate_weekly_audit()
+    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+        raise
     except Exception as e:
         logger.exception("[Audit] Failed")
         return {"status": "error", "error": str(e)}

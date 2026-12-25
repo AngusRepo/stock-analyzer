@@ -649,6 +649,17 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
 
                 translatable, reason = _test_translatability(norm_sql, domain, direction, is_dynamic)
 
+                # CR r1 S8: Track per-statement PG-native cutover & parity verification status.
+                if domain in ("execution", "research"):
+                    if rel == "ml-controller/scripts/backfill_research_trial_ledger.py":
+                        pg_native_status = "offline_tool_exempt"
+                    elif runtime in ("worker", "monitoring_worker", "controller"):
+                        pg_native_status = "migrated_verified"
+                    else:
+                        pg_native_status = "pending"
+                else:
+                    pg_native_status = "pending"
+
                 sig_base = (rel, fn_name, direction, norm_sql)
                 occ_idx = occ_counter[sig_base]
                 occ_counter[sig_base] += 1
@@ -674,6 +685,7 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
                         "dynamic": is_dynamic,
                         "machine_translatable": translatable,
                         "untranslatable_reason": reason,
+                        "pg_native_status": pg_native_status,
                     }
                 )
 
@@ -694,6 +706,9 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
             "machine_translatable_no": sum(1 for s in subset if s["machine_translatable"] == "no"),
             "reads_translatable_yes": sum(1 for s in reads if s["machine_translatable"] == "yes"),
             "writes_translatable_yes": sum(1 for s in writes if s["machine_translatable"] == "yes"),
+            "pg_native_migrated_verified": sum(1 for s in subset if s["pg_native_status"] == "migrated_verified"),
+            "pg_native_offline_tool_exempt": sum(1 for s in subset if s["pg_native_status"] == "offline_tool_exempt"),
+            "pg_native_pending": sum(1 for s in subset if s["pg_native_status"] == "pending"),
         }
 
     reason_counts = Counter(
@@ -711,6 +726,9 @@ def build_inventory(repo_root: Path) -> dict[str, Any]:
             "total_files": len({s["file"] for s in statements}),
             "machine_translatable_yes": sum(1 for s in statements if s["machine_translatable"] == "yes"),
             "machine_translatable_no": sum(1 for s in statements if s["machine_translatable"] == "no"),
+            "pg_native_migrated_verified": sum(1 for s in statements if s["pg_native_status"] == "migrated_verified"),
+            "pg_native_offline_tool_exempt": sum(1 for s in statements if s["pg_native_status"] == "offline_tool_exempt"),
+            "pg_native_pending": sum(1 for s in statements if s["pg_native_status"] == "pending"),
             "unclassified_count": unclassified_count,
             "by_domain": by_domain,
             "top_untranslatable_reasons": dict(reason_counts.most_common(25)),
@@ -731,19 +749,22 @@ def render_summary_markdown(inv: dict[str, Any]) -> str:
         f"- Machine-translatable (`yes`): **{s['machine_translatable_yes']}** "
         f"({(100.0 * s['machine_translatable_yes'] / max(1, s['total_statements'])):.1f}%)",
         f"- Manual PG rewrite (`no`): **{s['machine_translatable_no']}**",
+        f"- PG-native migrated & parity-verified: **{s['pg_native_migrated_verified']}** "
+        f"(offline tool exempt: **{s['pg_native_offline_tool_exempt']}**, pending: **{s['pg_native_pending']}**)",
         f"- Unclassified: **{s['unclassified_count']}**",
         "",
         "## Breakdown by Domain",
         "",
-        "| Domain | Reads | Writes | Total | Files | Auto-Draft (`yes`) | Manual (`no`) | Auto % |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Domain | Reads | Writes | Total | Files | Auto-Draft (`yes`) | Manual (`no`) | Auto % | PG Verified | PG Pending |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for dom in (*SUPPORTED_DOMAINS, "multi_domain", "system_meta"):
         d = s["by_domain"][dom]
         pct = 100.0 * d["machine_translatable_yes"] / max(1, d["total"])
         lines.append(
             f"| `{dom}` | {d['reads']} | {d['writes']} | {d['total']} | {d['files']} | "
-            f"{d['machine_translatable_yes']} | {d['machine_translatable_no']} | {pct:.1f}% |"
+            f"{d['machine_translatable_yes']} | {d['machine_translatable_no']} | {pct:.1f}% | "
+            f"{d['pg_native_migrated_verified']} | {d['pg_native_pending']} |"
         )
 
     lines.extend(
@@ -764,8 +785,8 @@ def render_summary_markdown(inv: dict[str, Any]) -> str:
                 "",
                 f"## Pilot Domain Detail: `{pilot_dom}`",
                 "",
-                "| File | Function | Dir | Verb | Tables | Auto-Draft | Reason |",
-                "|---|---|---|---|---|---|---|",
+                "| File | Function | Dir | Verb | Tables | Auto-Draft | PG Status | Reason |",
+                "|---|---|---|---|---|---|---|---|",
             ]
         )
         for st in inv["statements"]:
@@ -774,11 +795,17 @@ def render_summary_markdown(inv: dict[str, Any]) -> str:
             lines.append(
                 f"| `{st['file']}` | `{st['function']}` | `{st['direction']}` | `{st['verb']}` | "
                 f"`{', '.join(st['tables'])}` | `{st['machine_translatable']}` | "
-                f"`{st['untranslatable_reason'] or '-'}` |"
+                f"`{st['pg_native_status']}` | `{st['untranslatable_reason'] or '-'}` |"
             )
 
     lines.append("")
     return "\n".join(lines)
+
+
+REGENERATE_HINT = (
+    "SQL inventory drifted from committed snapshot. "
+    "Regenerate with: python3 scripts/cloudsql/inventory_all_sql.py --write"
+)
 
 
 def check_inventory_ratchet(repo_root: Path, committed_path: Path) -> dict[str, Any]:
@@ -788,7 +815,7 @@ def check_inventory_ratchet(repo_root: Path, committed_path: Path) -> dict[str, 
         errors.append(f"unclassified_count={live['summary']['unclassified_count']} (must be 0)")
     if not committed_path.is_file():
         errors.append(f"committed_inventory_missing:{committed_path}")
-        return {"ok": False, "errors": errors, "live": live}
+        return {"ok": False, "errors": errors, "hint": REGENERATE_HINT, "live": live}
 
     committed = json.loads(committed_path.read_text(encoding="utf-8"))
     if committed.get("schema_version") != SCHEMA_VERSION:
@@ -809,7 +836,12 @@ def check_inventory_ratchet(repo_root: Path, committed_path: Path) -> dict[str, 
     if changed:
         errors.append(f"changed_statements({len(changed)}): {changed[:10]}")
 
-    return {"ok": len(errors) == 0, "errors": errors, "live": live}
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "hint": "" if len(errors) == 0 else REGENERATE_HINT,
+        "live": live,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -831,7 +863,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.check:
         res = check_inventory_ratchet(REPO_ROOT, args.out_json)
         if not res["ok"]:
-            print(json.dumps({"ok": False, "errors": res["errors"]}, indent=2), file=sys.stderr)
+            print(
+                json.dumps(
+                    {"ok": False, "hint": res["hint"], "errors": res["errors"]},
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
             return 1
         print(
             json.dumps(

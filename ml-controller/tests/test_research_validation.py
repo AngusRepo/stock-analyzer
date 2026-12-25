@@ -190,3 +190,15 @@ def test_production_bundle_unread_answer_names_its_exception(monkeypatch, caplog
         assert len(logged) == 1 and 'error_type=' + type(error).__name__ in logged[0].getMessage()
         # No traceback: it would carry Worker / D1 response fragments.
         assert logged[0].exc_info is None and 'free text' not in logged[0].getMessage()
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

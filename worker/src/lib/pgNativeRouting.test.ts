@@ -258,3 +258,144 @@ test('pgNativeRouting supports pluggable pgExecutorResolver for post-#678 transp
   assert.deepEqual(seenDomains, ['research'])
   assert.equal(d1.calls.length, 0)
 })
+
+test('F4: routedQueryAll, routedQueryFirst, and routedExecute all fail closed on PG error or missing transport with D1 calls = 0', async () => {
+  const spec = {
+    id: 'exec.f4.guard',
+    d1Sql: 'INSERT INTO risk_audit_log (trigger_event) VALUES (?)',
+    pgSql: 'INSERT INTO execution.risk_audit_log (trigger_event) VALUES ($1)',
+  }
+
+  for (const op of ['all', 'first', 'execute'] as const) {
+    // 1. Missing routing context (runtime guard against untyped callers)
+    const d1Unfrozen = makeRecordingD1()
+    await assert.rejects(
+      () => {
+        const args = { domain: 'execution' as const, db: d1Unfrozen.db, routing: undefined as any, sql: spec, params: ['x'] }
+        return op === 'all' ? routedQueryAll(args) : op === 'first' ? routedQueryFirst(args) : routedExecute(args)
+      },
+      (err: unknown) => err instanceof DomainRoutingConfigError && err.code === 'routing_not_frozen',
+    )
+    assert.equal(d1Unfrozen.calls.length, 0, `${op}: unfrozen must never touch D1`)
+
+    // 2. PG mode without transport
+    const d1NoTr = makeRecordingD1()
+    const ctxNoTr = createFrozenFlowRouting({ execution: 'pg' })
+    await assert.rejects(
+      () => {
+        const args = { domain: 'execution' as const, db: d1NoTr.db, routing: ctxNoTr, sql: spec, params: ['x'] }
+        return op === 'all' ? routedQueryAll(args) : op === 'first' ? routedQueryFirst(args) : routedExecute(args)
+      },
+      (err: unknown) => err instanceof PgTransportUnavailableError && err.code === 'pg_transport_not_configured',
+    )
+    assert.equal(d1NoTr.calls.length, 0, `${op}: missing PG transport must never touch D1`)
+
+    // 3. PG transport error
+    const d1Err = makeRecordingD1()
+    const failingPg = makeRecordingPg({ throwErr: Object.assign(new Error('pg_conn_drop'), { code: '08006' }) })
+    const ctxErr = createFrozenFlowRouting({ execution: 'pg' }, { pgExecutors: { execution: failingPg.executor } })
+    await assert.rejects(
+      () => {
+        const args = { domain: 'execution' as const, db: d1Err.db, routing: ctxErr, sql: spec, params: ['x'] }
+        return op === 'all' ? routedQueryAll(args) : op === 'first' ? routedQueryFirst(args) : routedExecute(args)
+      },
+      (err: unknown) =>
+        err instanceof PgExecutionError &&
+        err.code === 'pg_08006' &&
+        err.statementId === 'exec.f4.guard',
+    )
+    assert.equal(d1Err.calls.length, 0, `${op}: PG error must never fall back to D1`)
+  }
+})
+
+test('F2 repro: KV db:routing:v1:execution=pg_native switches writeAuditEntry off D1 and fails closed without transport', async () => {
+  const { writeAuditEntry } = await import('./riskAudit')
+  const kv = new MemoryKV()
+  kv.store.set('db:routing:v1:execution', JSON.stringify({ mode: 'pg_native' }))
+
+  const d1 = makeRecordingD1()
+  const routingNoPg = await freezeFlowRouting({ KV: kv as unknown as KVNamespace }, ['execution'])
+  assert.equal(kv.getCount, 1)
+
+  const entry = {
+    triggerEvent: 'intraday_buy' as const,
+    decision: 'executed' as const,
+    side: 'buy' as const,
+    riskState: { halt: false, maxPositionPct: 0.12, buyConfThreshold: 0.6, sellConfThreshold: 0.4 },
+  }
+
+  await assert.rejects(
+    () => writeAuditEntry(d1.db, entry, routingNoPg),
+    (err: unknown) => err instanceof PgTransportUnavailableError && err.code === 'pg_transport_not_configured',
+  )
+  assert.equal(d1.calls.length, 0, 'D1 must be called 0 times when KV is pg_native')
+
+  const pg = makeRecordingPg()
+  const routingWithPg = await freezeFlowRouting(
+    { KV: kv as unknown as KVNamespace },
+    ['execution'],
+    { pgExecutors: { execution: pg.executor } },
+  )
+  await writeAuditEntry(d1.db, entry, routingWithPg)
+  assert.equal(pg.calls.length, 1)
+  assert.equal(pg.calls[0].op, 'execute')
+  assert.equal(d1.calls.length, 0)
+})
+
+test('S6: countExecutionRows fails closed on PG missing-table error (42P01) instead of returning null', async () => {
+  const { writeDailyExecutionPaperClosureArtifacts } = await import('./dailyExecutionPaperLineage')
+  const d1 = makeRecordingD1()
+  const missingTablePg = makeRecordingPg({
+    throwErr: Object.assign(new Error('relation "execution.broker_execution_intents" does not exist'), { code: '42P01' }),
+  })
+  const pgRouting = createFrozenFlowRouting({ execution: 'pg' }, { pgExecutors: { execution: missingTablePg.executor } })
+
+  await assert.rejects(
+    () =>
+      writeDailyExecutionPaperClosureArtifacts(
+        {
+          DB: d1.db,
+          EXECUTION_DB: d1.db,
+          PAPER_DB: d1.db,
+        } as any,
+        '2026-12-25',
+        pgRouting,
+      ),
+    (err: unknown) => err instanceof PgExecutionError && err.code === 'pg_42P01',
+  )
+})
+
+test('F2 static CI guard: every production routedQuery*/routedExecute call passes explicit routing', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const srcRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+
+  function walkTs(dir: string): string[] {
+    const out: string[] = []
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        out.push(...walkTs(full))
+      } else if (entry.name.endsWith('.ts') && !entry.name.endsWith('.test.ts') && entry.name !== 'pgNativeRouting.ts') {
+        out.push(full)
+      }
+    }
+    return out
+  }
+
+  const callRe = /\b(routedQueryAll|routedQueryFirst|routedExecute)(?:<[^>]*>)?\s*\(\s*\{([\s\S]*?)\}\s*\)/g
+  const violations: string[] = []
+  let totalCalls = 0
+  for (const file of walkTs(srcRoot)) {
+    const text = fs.readFileSync(file, 'utf8')
+    for (const match of text.matchAll(callRe)) {
+      totalCalls += 1
+      const body = match[2]
+      if (!/\brouting\b/.test(body)) {
+        violations.push(`${path.relative(srcRoot, file)}:${match[1]}`)
+      }
+    }
+  }
+  assert.ok(totalCalls >= 10, `expected at least 10 routed* calls across execution+research, found ${totalCalls}`)
+  assert.deepEqual(violations, [], `routed* calls missing explicit routing: ${violations.join(', ')}`)
+})

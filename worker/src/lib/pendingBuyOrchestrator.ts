@@ -491,6 +491,13 @@ export async function checkCircuitBreakersForDomains(
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  const executionRouting = await freezeFlowRouting(env, ['execution'])
   const cfg = await getTradingConfig(env.KV)
   const pendingDate = getTwDate()
   // Card #208 (r1 F1 / SPEC Appendix #1 & #2): refresh official TWSE/TPEX halt + TPEX disposition feeds
@@ -517,11 +524,19 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
 
   {
     const { writeAuditEntry } = await import('./riskAudit')
-    writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
       triggerEvent: 'morning_setup',
       decision: cb.halt ? 'halt' : 'executed',
       riskState: cb,
-    }).catch(() => {})
+    }, executionRouting).catch((err) => {
+      if (
+        err instanceof DomainRoutingConfigError ||
+        err instanceof PgTransportUnavailableError ||
+        err instanceof PgExecutionError
+      ) {
+        throw err
+      }
+    })
   }
 
   if (cb.halt) {

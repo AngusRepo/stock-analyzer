@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import marshal
 import math
+import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal
@@ -119,11 +122,42 @@ def _parts(query: Query, snapshot_id: str, count: int) -> str:
     return ''.join(r['payload_text'] for r in rows)
 
 
+# Parse memo keyed by the sha256 of the exact text just read and verified: a
+# pure function of that text, never a read or verdict cache. Every call still
+# reads and hashes all parts; a hit only replaces json.loads with an
+# independent marshal copy (same types, values and key order). Bounded bytes.
+_PARSED_BYTES = 32 * 1024 * 1024
+_PARSED_ENTRY_BYTES = 8 * 1024 * 1024
+_parsed: OrderedDict[str, bytes] = OrderedDict()
+_parsed_bytes = 0
+_parsed_lock = threading.Lock()
+
+
 def _hot_payload(query, manifest):
     raw = _parts(query, manifest['snapshot_id'], manifest['part_count'])
-    if hashlib.sha256(raw.encode('utf-8')).hexdigest() != manifest['payload_checksum']:
+    checksum = hashlib.sha256(raw.encode('utf-8')).hexdigest()
+    if checksum != manifest['payload_checksum']:
         raise RuntimeError('paired_nav_snapshot_checksum_mismatch')
-    return json.loads(raw)
+    with _parsed_lock:
+        packed = _parsed.get(checksum)
+        if packed is not None:
+            _parsed.move_to_end(checksum)
+    if packed is not None:
+        return marshal.loads(packed)
+    value = json.loads(raw)
+    try:
+        packed = marshal.dumps(value)
+    except ValueError:  # Too deep to marshal: keep the uncached parse.
+        return value
+    if len(packed) <= _PARSED_ENTRY_BYTES:
+        global _parsed_bytes
+        with _parsed_lock:
+            old = _parsed.pop(checksum, None)
+            _parsed_bytes += len(packed) - (len(old) if old is not None else 0)
+            _parsed[checksum] = packed
+            while _parsed_bytes > _PARSED_BYTES:
+                _parsed_bytes -= len(_parsed.popitem(last=False)[1])
+    return value
 
 
 def read_snapshot(query: Query, snapshot_id: str) -> dict[str, Any]:

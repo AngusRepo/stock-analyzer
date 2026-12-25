@@ -158,3 +158,26 @@ def test_native_pipeline_tuple_excludes_retired_debate_and_news_llm_modules():
     assert not any('debate' in name for name in members), [n for n in members if 'debate' in n]
     assert 'llm_debate_client.py' not in members
     assert 'workers_ai_debate_budget.py' not in members
+
+
+def test_certificate_reuse_is_keyed_by_exact_text_and_never_caches_invalid(monkeypatch):
+    import pytest
+    from services import native_execution_equivalence as module
+    real=Path(module.__file__).with_name('native_execution_equivalence.json').read_text(encoding='utf-8')
+    c=json.loads(real)
+    identity='native-paper-v1:'+digest(c['runtime_components'][0])
+    policy='native-paper-v1:'+digest(c['policy_components'])
+    text={'value':real}
+    class Source:
+        def __init__(self,*_): pass
+        def with_name(self,_): return self
+        def read_text(self,encoding=None): return text['value']
+    monkeypatch.setattr(module,'Path',Source)
+    assert policy_execution_owner(identity)==policy
+    text['value']=json.dumps({**c,'scope':'changed'})
+    for _ in range(2):
+        with pytest.raises(ValueError,match='certificate_invalid'):policy_execution_owner(identity)
+    text['value']=json.dumps({**c,'runtime_components':[]})
+    assert policy_execution_owner(identity)==identity
+    text['value']=real
+    assert policy_execution_owner(identity)==policy

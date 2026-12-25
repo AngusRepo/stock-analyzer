@@ -128,6 +128,9 @@ async def run_daily_ev_adoption(*, candidates, business_date):
         result['requested_artifacts'] = {owner: p['artifact_id'] for owner, p in requested.items()}
         if not requested:
             return result if unhandled else {**result, 'status': 'no_adoption_due'}
+        if L3_OWNER in requested:
+            stage = 'ensemble_publication'
+            raise ValueError('nav_ensemble_daily_adoption_retired')
         ev_requested = {owner: p for owner, p in requested.items() if owner in EV_OWNERS}
         if ev_requested:
             stage = 'pointer_and_projection'
@@ -180,20 +183,7 @@ async def run_daily_ev_adoption(*, candidates, business_date):
                 result['opb'] = opb_adoption_receipt(payload, response)
                 if not result['opb']['complete']:
                     return {**result, 'stage': stage, 'reason': 'nav_opb_adoption_incomplete'}
-        if L3_OWNER in requested:
-            stage = 'ensemble_publication'
-            result['ensemble'] = await adopt_daily_ensemble(requested[L3_OWNER], business_date)
-            if result['ensemble'].get('status') == 'waiting':
-                if any(item['owner'] == L3_OWNER and item['registry_state'] == 'production'
-                       and item['payload']['artifact_id'] == requested[L3_OWNER]['artifact_id'] for item in candidates):
-                    raise ValueError('nav_ensemble_published_candidate_cannot_be_observation_wait')
-                comparison = result['ensemble']['comparison']
-                result['waiting'].append({'owner': L3_OWNER, 'artifact_id': requested[L3_OWNER]['artifact_id'],
-                    'state': comparison['state'], 'reason': comparison['reason'],
-                    'observation_checksum': comparison['observation_checksum']})
-            elif not result['ensemble']['complete']:
-                return {**result, 'stage': stage, 'reason': 'nav_ensemble_adoption_incomplete'}
-        if routes and (ev_requested or OPB_OWNER in requested or L3_OWNER in requested):
+        if routes and (ev_requested or OPB_OWNER in requested):
             # Earlier owners can change the ML/config baseline after initial
             # eligibility. Re-read the original Route owner before selecting it.
             stage = 'route_post_dependency_reconciliation'
@@ -219,7 +209,7 @@ async def run_daily_ev_adoption(*, candidates, business_date):
             result['route'] = route_adoption_receipt(payload, response)
             if not result['route']['complete']:
                 return {**result, 'stage': stage, 'reason': 'nav_route_adoption_incomplete'}
-        if atomic and (ev_requested or any(owner in requested for owner in (OPB_OWNER, L3_OWNER, ROUTE_OWNER))):
+        if atomic and (ev_requested or any(owner in requested for owner in (OPB_OWNER, ROUTE_OWNER))):
             # ANY upstream publication can invalidate the original Atomic
             # comparator, even when no Route is ready. Read the existing owner
             # once after all upstream operations; preserve the historical NAV.
@@ -250,6 +240,8 @@ async def run_daily_ev_adoption(*, candidates, business_date):
                 return {**result, 'stage': stage, 'reason': 'nav_atomic_adoption_incomplete'}
         return result if unhandled else {**result, 'status': 'completed'}
     except Exception as exc:
+        if isinstance(exc, ValueError) and str(exc) == 'nav_ensemble_daily_adoption_retired':
+            raise
         return {**result, 'stage': stage, 'reason': 'nav_daily_adoption_incomplete',
                 'error_type': type(exc).__name__}
 
@@ -470,66 +462,6 @@ def route_adoption_receipt(payload, response):
     return {**response, 'complete': complete, 'serving_activation_verified': executed if complete else False}
 
 
-async def adopt_daily_ensemble(payload, business_date):
-    """Use the original API/transaction and verify its actual serving readers.
-
-    This receipt closes publication only. It does not assert a model has run,
-    create another evidence owner, or re-spend the original NAV review.
-    """
-    import json
-    from routers import model_pool
-    from services import model_artifact_registry as registry
-    from services.active8_nav_adoption import load_committed_nav_serving_grant
-    from services.active8_nav_inference import capture_frozen_nav_inference
-    from services.model_serving_resolver import load_d1_champion_pool
-    from services.ensemble_v2 import validate_active8_ensemble_candidate, ensemble_artifact_id
-    from services.paired_nav_journal import digest
-
-    if payload['evaluation_business_date'] != business_date:
-        raise ValueError('nav_ensemble_adoption_date_mismatch')
-    validate_active8_ensemble_candidate(payload['artifact'])
-    if (ensemble_artifact_id(payload['artifact']) != payload['artifact_id']
-            or payload['artifact']['payload_checksum'] != payload['artifact_checksum']):
-        raise ValueError('nav_ensemble_adoption_requested_identity_mismatch')
-    request = model_pool.Active8BundlePromotionControllerRequest(
-        training_run_id=payload['training_run_id'], ensemble_artifact_id=payload['artifact_id'],
-        ensemble_payload_checksum=payload['artifact_checksum'], evaluation_business_date=business_date,
-        confirm=True, reason='daily_paired_nav_ensemble')
-    response = await model_pool.artifact_registry_active8_bundle_promotion_controller(request)
-    comparison = candidate_comparison_wait(payload, response, business_date=business_date, owner=L3_OWNER)
-    if comparison is not None:
-        return {**response, 'complete': False, 'serving_activation_verified': False}
-    if (response.get('can_promote') is not True or response.get('readback_verified') is not True
-            or response.get('ensemble_artifact_id') != payload['artifact_id']):
-        return {'complete': False, 'status': 'incomplete', 'publication': response}
-    grant = load_committed_nav_serving_grant(query=registry.d1_client.query)
-    if grant is None or json.loads(grant.payload_json) != payload['artifact']:
-        raise ValueError('nav_ensemble_adoption_committed_identity_mismatch')
-    artifact = json.loads(grant.payload_json)
-    pool = load_d1_champion_pool(required_models=tuple(artifact['selected_models']), sidecar_models=())
-    capture_frozen_nav_inference(grant, artifact=artifact, pool_models=pool['models'])
-    # A successful transaction or a readable artifact is not actual inference.
-    # The original live grant already validates and normalizes D1's native UTC
-    # timestamp. Recovery must not reinterpret it as an external proof timestamp.
-    recovered = response.get('recovered_existing_commit') is True
-    inference = {'status': 'awaiting_next_inference', 'executed': False,
-        'observation_scope': 'publication_only', 'published_at': grant.published_at,
-        'reason': 'publication_precedes_next_inference'}
-    if recovered:
-        from services.active8_nav_execution import observe_published_execution
-        from services.recommendation_service import _predictions_query
-        inference = {**observe_published_execution(query=_predictions_query, grant=grant, business_date=business_date),
-            'published_at': grant.published_at}
-    return {'complete': True, 'status': 'completed', 'completion_scope': 'publication',
-        'owner': L3_OWNER, 'artifact_id': payload['artifact_id'],
-        'artifact_checksum': payload['artifact_checksum'], 'pointer_committed': True,
-        'serving_readers_verified': True, 'serving_activation_verified': inference.get('executed') is True,
-        'publication_receipt_checksum': digest(json.loads(grant.receipt_json)),
-        'recovered_existing_commit': recovered,
-        # No records means not observed, not proof that inference never ran.
-        'inference': inference}
-
-
 def opb_comparison_wait(payload, response, *, business_date):
     return candidate_comparison_wait(payload, response, business_date=business_date, owner=OPB_OWNER)
 
@@ -537,12 +469,12 @@ def opb_comparison_wait(payload, response, *, business_date):
 def candidate_comparison_wait(payload, response, *, business_date, owner):
     """Read-only original owner observation, NEVER a publication/control PASS."""
     from services.paired_nav_journal import digest
+    if owner not in {OPB_OWNER, *EV_OWNERS}:
+        raise ValueError('nav_comparison_owner_invalid')
     if not isinstance(response, dict) or response.get('status') != 'waiting':
         return None
-    if owner not in {OPB_OWNER, L3_OWNER, *EV_OWNERS}:
-        raise ValueError('nav_comparison_owner_invalid')
     is_ev = owner in EV_OWNERS
-    error_owner = 'ev' if is_ev else 'opb' if owner == OPB_OWNER else 'ensemble'
+    error_owner = 'ev' if is_ev else 'opb'
     value = response.get('comparison')
     nav = payload['prospective_validation']['nav_validation']
     if not isinstance(value, dict):
@@ -551,14 +483,11 @@ def candidate_comparison_wait(payload, response, *, business_date, owner):
     def sealed(text):
         return isinstance(text, str) and len(text) == 64 and all(c in '0123456789abcdef' for c in text)
     changes = value.get('changed_fields')
-    is_opb = owner == OPB_OWNER
     false_flags = ('pointer_committed', 'already_committed', *(
         ('promoted',) if is_ev else
-        ('success', 'config_projection_verified', 'control_activation_verified') if is_opb
-        else ('can_promote', 'readback_verified')))
+        ('success', 'config_projection_verified', 'control_activation_verified')))
     allowed = {'trading_config', 'risk_config', 'formal_ml'} | (
-        ({'l4_dependency'} if owner == 'allocator_ev_fusion' else set()) if is_ev else {'serving_ev'} if is_opb
-        else {'allocator_source_identity', 'l3_inference_source_identity', 'native_execution_policy'})
+        ({'l4_dependency'} if owner == 'allocator_ev_fusion' else set()) if is_ev else {'serving_ev'})
     dependency_only = owner == 'allocator_ev_fusion' and changes == ['l4_dependency']
     if (response.get('owner') != owner or response.get('artifact_id') != payload['artifact_id']
             or response.get('artifact_checksum') != payload['artifact_checksum']
@@ -575,8 +504,7 @@ def candidate_comparison_wait(payload, response, *, business_date, owner):
             or digest(body) != value['observation_checksum']
             or value.get('state') != ('awaiting_dependency' if dependency_only else 'baseline_changed')
             or value.get('reason') != ('exact_l4_dependency_not_serving' if dependency_only else 'awaiting_next_frozen_comparison')
-            or value.get('source') != ('original_nav_proof_and_current_ml_ev_config' if is_opb or is_ev
-                else 'original_nav_proof_and_current_ml_execution_config')
+            or value.get('source') != 'original_nav_proof_and_current_ml_ev_config'
             or value.get('read_only') is not True or value.get('promotion_allowed') is not False
             or type(value.get('nav_maturity_credit')) is not int or value['nav_maturity_credit'] != 0
             or not isinstance(changes, list) or not changes or any(not isinstance(k, str) for k in changes)

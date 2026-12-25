@@ -212,18 +212,13 @@ def _assert_original_atomic_publication(root, fixture, monkeypatch):
     assert callback['adoption']['waiting'] == deferred['waiting']
     # Original Worker source checks above feed the real daily selector/callback.
     # Upstream publication transports remain fixtures, not a joint ROI claim.
-    from services import paired_nav_daily_adoption as adoption
     from test_nav_daily_adoption import entry, acknowledged, publication_response
     from test_nav_adoption_closure import registration_summary
-    for owner, marker in [('ensemble', 'ML'), ('l4_alpha_ev', 'TRADING'), ('opb_arm_prior', 'TRADING')]:
+    for owner, marker in [('l4_alpha_ev', 'TRADING'), ('opb_arm_prior', 'TRADING')]:
         changed, = [json.loads(line.split('=', 1)[1])
             for line in (line.removeprefix('# ') for line in worker.stdout.splitlines())
             if line.startswith('NAV_ATOMIC_POST_DEPENDENCY_' + marker + '=')]
         changed_upstream, events = False, []
-        async def ensemble_transport(payload, day):
-            nonlocal changed_upstream
-            changed_upstream = True
-            return {'complete': True, 'pointer_committed': True, 'owner': 'ensemble', 'completion_scope': 'publication'}
         async def upstream_transport(path, **kw):
             nonlocal changed_upstream
             events.append(path)
@@ -239,9 +234,8 @@ def _assert_original_atomic_publication(root, fixture, monkeypatch):
                 return {'success': True, 'result': registration_summary()}
             raise AssertionError('no stale Atomic publication or Route surrogate')
         with monkeypatch.context() as patch:
-            patch.setattr(adoption, 'adopt_daily_ensemble', ensemble_transport)
             patch.setattr(worker_config_client, 'worker_fetch', upstream_transport)
-            upstream = entry(owner=owner, state='candidate' if owner == 'ensemble' else 'shadowing', token='e')
+            upstream = entry(owner=owner, state='shadowing', token='e')
             actual = asyncio.run(run_daily_ev_adoption(candidates=[upstream, *candidates], business_date=days[-1]))
             assert actual['status'] == 'completed', actual
             assert actual['atomic_post_dependency_reconciliation'] == changed

@@ -401,6 +401,11 @@ NON_DOMAIN_SQL_ALLOWLIST: list[dict[str, str]] = [
         "rationale": "Constant SELECT 1 probe used to read D1 meta.size_after without touching any domain table.",
     },
     {
+        "file": "worker/src/lib/riskAudit.ts",
+        "sql_contains": "SELECT pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+        "rationale": "PG transaction-scoped advisory lock utility statement executed before F8 backfill INSERT; touches no domain table.",
+    },
+    {
         "file": "worker/src/lib/storageAdmissionControl.ts",
         "sql_contains": "SELECT 1 AS storage_admission_probe",
         "rationale": "Constant SELECT 1 probe used to inspect D1 storage size_after metadata.",

@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import test, { mock } from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import type { Bindings } from '../types'
 import {
   flushPendingRiskAuditBackfill,
+  resetDailyAlertDedupeForTests,
+  RISK_AUDIT_BACKFILL_INDEX_KEY,
+  RISK_AUDIT_BACKFILL_PG_LOCK_SQL,
+  RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL,
   writeAuditEntry,
   type RiskAuditAlertEvent,
 } from './riskAudit'
@@ -12,12 +18,21 @@ import {
   DomainRoutingConfigError,
   PgExecutionError,
   PgTransportUnavailableError,
+  setDefaultPgExecutorResolver,
   type PgQueryExecutor,
 } from './pgNativeRouting'
 import { withPaperExecutionScope } from './paperExecutionScope'
-import { pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import { ExitPreconditionUnreadableError, pollIntradayStopLoss, runEODExit } from './paperExitTasks'
+import { runIntradayCheck } from './paperEntryTasks'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
+import { replacePendingBuyState } from './pendingBuyStore'
 import { buildChampionTradingConfig } from './tradingConfig'
+import { l4NativeFixture } from './l4NativeFixture.testSupport'
+import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
+import { buildMarketRegimeState } from './marketRegimeState'
+import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
+import { fixtureStoredRiskV2 } from './riskProtocol.testSupport'
+import { canonicalRiskJson } from './riskPacketCodec'
 
 const EXECUTION_D1_ROUTING = createFrozenFlowRouting({ execution: 'd1' })
 
@@ -44,6 +59,7 @@ function fixture() {
   const sqlite = new DatabaseSync(':memory:')
   sqlite.exec(`CREATE TABLE risk_audit_log(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    timestamp TEXT NOT NULL DEFAULT (datetime('now')),
     trigger_event TEXT,account_id INTEGER,symbol TEXT,side TEXT,decision TEXT,halt INTEGER,
     triggered_count INTEGER,severity TEXT,max_position_pct REAL,buy_conf_threshold REAL,
     sell_conf_threshold REAL,risk_state_json TEXT,order_validation_json TEXT,config_version TEXT)`)
@@ -291,6 +307,738 @@ test('F8 (Wei 12/25 AQ): when buffer KV write ALSO fails, sell still proceeds an
   assert.equal(alerts[0].triggerEvent, 'eod_exit')
   assert.equal(alerts[0].symbol, '2330')
   assert.equal(alerts[0].failureCode, 'pg_transport_not_configured')
+  // Suggestion 2: recovery metadata includes event timestamp, risk state, and thresholds
+  assert.ok(alerts[0].recordedAt.length >= 19)
+  assert.equal(alerts[0].maxPositionPct, riskState.maxPositionPct)
+  assert.equal(alerts[0].buyConfThreshold, riskState.buyConfThreshold)
+  assert.equal(alerts[0].sellConfThreshold, riskState.sellConfThreshold)
+})
+
+test('F4 (CR r3): 3 same-day production failures without idempotencyKey backfill 3 rows with original recordedAt & config_version, survive transient KV read error, and PG acquires advisory lock in one tx', async () => {
+  const f = fixture()
+  try {
+    const store = new Map<string, string>()
+    let failNextItemGet = false
+    const kv = {
+      async get(key: string, type?: string) {
+        if (failNextItemGet && key.startsWith('risk:audit_pending_backfill:v1:') && key !== RISK_AUDIT_BACKFILL_INDEX_KEY) {
+          failNextItemGet = false
+          throw new Error('transient_kv_read_503')
+        }
+        const val = store.get(key)
+        if (val == null) return null
+        return type === 'json' ? JSON.parse(val) : val
+      },
+      async put(key: string, value: string) {
+        store.set(key, value)
+      },
+      async delete(key: string) {
+        store.delete(key)
+      },
+    } as unknown as KVNamespace
+
+    const failingDb = {
+      prepare() {
+        throw new Error('d1_down_during_sell')
+      },
+    } as unknown as D1Database
+
+    // 1. Trigger 3 failures on the SAME day at 3 distinct event times using exact production caller params (NO idempotencyKey!)
+    const eventTimes = [
+      '2026-12-25T01:15:10Z',
+      '2026-12-25T03:30:20Z',
+      '2026-12-25T05:20:30Z',
+    ]
+    const expectedSqlTimestamps = [
+      '2026-12-25 01:15:10',
+      '2026-12-25 03:30:20',
+      '2026-12-25 05:20:30',
+    ]
+    for (const iso of eventTimes) {
+      mock.timers.enable({ apis: ['Date'], now: Date.parse(iso) })
+      try {
+        const res = await writeAuditEntry(
+          failingDb,
+          {
+            triggerEvent: 'intraday_exit',
+            side: 'sell',
+            decision: 'adjusted',
+            riskState,
+            configVersion: 'cfg-prod-v42',
+          },
+          EXECUTION_D1_ROUTING,
+          { policy: 'buffer_and_continue', env: { KV: kv } },
+        )
+        assert.equal(res.status, 'buffered_kv')
+      } finally {
+        mock.timers.reset()
+      }
+    }
+
+    // 2. Inject a transient KV read failure on the 1st backfill attempt at a LATER recovery time!
+    mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-25T09:00:00Z') })
+    try {
+      failNextItemGet = true
+      const firstAttempt = await flushPendingRiskAuditBackfill({ KV: kv }, f.db, EXECUTION_D1_ROUTING)
+      assert.equal(firstAttempt.flushed, 2, '2 readable items flushed; 1 transient KV read error kept in index')
+      assert.equal(firstAttempt.remaining, 1, 'Transient KV read error MUST keep key in index (not drop!)')
+
+      // 3. Second attempt recovers the 3rd item!
+      const secondAttempt = await flushPendingRiskAuditBackfill({ KV: kv }, f.db, EXECUTION_D1_ROUTING)
+      assert.equal(secondAttempt.flushed, 1)
+      assert.equal(secondAttempt.remaining, 0)
+
+      // 4. Running flush again is idempotent (0 new rows, still 3 total)
+      const thirdAttempt = await flushPendingRiskAuditBackfill({ KV: kv }, f.db, EXECUTION_D1_ROUTING)
+      assert.equal(thirdAttempt.flushed, 0)
+      assert.equal(thirdAttempt.remaining, 0)
+    } finally {
+      mock.timers.reset()
+    }
+
+    const rows = f.sqlite
+      .prepare('SELECT timestamp, config_version, risk_state_json FROM risk_audit_log ORDER BY timestamp')
+      .all() as Array<{ timestamp: string; config_version: string; risk_state_json: string }>
+    assert.equal(rows.length, 3, 'All 3 same-day failures must be backfilled without ID collision')
+    assert.deepEqual(
+      rows.map((r) => r.timestamp),
+      expectedSqlTimestamps,
+      'Backfill must preserve original recordedAt timestamps, NOT recovery time!',
+    )
+    assert.ok(
+      rows.every((r) => r.config_version === 'cfg-prod-v42'),
+      'Backfill must preserve original config_version (never clobber with backfillId)!',
+    )
+    assert.ok(
+      rows.every((r) => typeof JSON.parse(r.risk_state_json)._backfill_id === 'string'),
+      '_backfill_id must be embedded in risk_state_json',
+    )
+
+    // 5. F6 PG mode check: flushPendingRiskAuditBackfill executes SET LOCAL lock_timeout + pg_advisory_xact_lock + INSERT inside ONE transaction!
+    const pgTxCalls: string[] = []
+    const pgExecutorWithTx: PgQueryExecutor = {
+      async query<T = Record<string, unknown>>(sql: string) {
+        pgTxCalls.push(`query:${sql}`)
+        return { rows: [{ pg_advisory_xact_lock: '' } as unknown as T], rowCount: 1 }
+      },
+      async execute(sql) {
+        pgTxCalls.push(`execute:${sql}`)
+        return { rowCount: 1 }
+      },
+      async transaction(fn) {
+        pgTxCalls.push('BEGIN')
+        const out = await fn(pgExecutorWithTx)
+        pgTxCalls.push('COMMIT')
+        return out
+      },
+    }
+    await writeAuditEntry(
+      failingDb,
+      { triggerEvent: 'eod_exit', side: 'sell', decision: 'executed', riskState, configVersion: 'cfg-pg-v1' },
+      null,
+      { policy: 'buffer_and_continue', env: { KV: kv } },
+    )
+    const pgRouting = createFrozenFlowRouting({ execution: 'pg' }, { pgExecutors: { execution: pgExecutorWithTx } })
+    const pgFlush = await flushPendingRiskAuditBackfill({ KV: kv }, f.db, pgRouting)
+    assert.equal(pgFlush.flushed, 1)
+    assert.equal(pgTxCalls[0], 'BEGIN')
+    assert.equal(pgTxCalls[1], `execute:${RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL}`)
+    assert.equal(pgTxCalls[2], `query:${RISK_AUDIT_BACKFILL_PG_LOCK_SQL}`)
+    assert.ok(pgTxCalls[3].startsWith('execute:INSERT INTO execution.risk_audit_log'))
+    assert.equal(pgTxCalls[4], 'COMMIT')
+
+    // 6. PG transport without transaction/batch MUST fail closed (keeps item in KV index)
+    await writeAuditEntry(
+      failingDb,
+      { triggerEvent: 'eod_exit', side: 'sell', decision: 'executed', riskState },
+      null,
+      { policy: 'buffer_and_continue', env: { KV: kv } },
+    )
+    const noTxPg: PgQueryExecutor = {
+      async query() { return { rows: [], rowCount: 0 } },
+      async execute() { return { rowCount: 1 } },
+    }
+    const noTxFlush = await flushPendingRiskAuditBackfill(
+      { KV: kv },
+      f.db,
+      createFrozenFlowRouting({ execution: 'pg' }, { pgExecutors: { execution: noTxPg } }),
+    )
+    assert.equal(noTxFlush.flushed, 0)
+    assert.equal(noTxFlush.remaining, 1)
+  } finally {
+    f.sqlite.close()
+  }
+})
+
+/**
+ * Helper building a real SQLite-backed Worker trading fixture (UNSCOPED production path,
+ * NOT sandbox) for F2, F3, F6 Part 2, Supplement, and Suggestions 1-4 E2E flow tests.
+ */
+function buildRealFlowFixture(opts?: {
+  nowIso?: string
+  routingMode?: 'd1_only' | 'missing' | 'kv_error' | 'pg_unreachable' | 'audit_d1_fail' | 'audit_d1_transient_once'
+  quoteMode?: 'stop_loss_and_buy' | 'tp2_exit_and_buy' | 'derisk_only_above_stop' | 'zero_quotes'
+  deRiskRed?: boolean
+  includePendingBuy?: boolean
+  failHoldingsReadOnce?: boolean
+  tradingConfigMissing?: boolean
+}) {
+  const f = l4NativeFixture()
+  // Add runtime tables used in unscoped production flows (artifact_deletion_claims_v1 + active8_ensemble_pointer_v1)
+  f.sqls.ops.exec(fs.readFileSync(new URL('../../domain-migrations/ops/0020_artifact_deletion_claims.sql', import.meta.url), 'utf8'))
+  f.sqls.learning.exec(`CREATE TABLE IF NOT EXISTS active8_ensemble_pointer_v1 (
+    singleton_id INTEGER PRIMARY KEY, artifact_id TEXT, cohort_id TEXT, promoted_at TEXT, updated_at TEXT
+  )`)
+  f.kvs.set('ml:adaptive_params', JSON.stringify(DEFAULT_ADAPTIVE_PARAMS))
+  const nowIso = opts?.nowIso ?? '2026-09-14T02:00:00Z' // 10:00 TW (continuous session)
+  f.ports.nowMs = Date.parse(nowIso)
+
+  // Seed stocks, previous trading day close, risk_config, regime state, risk quality & market_risk
+  f.sqls.core.exec(`INSERT INTO stocks(id, symbol, name, market) VALUES (1, '2330', 'TSMC', 'TWSE'), (2, '2317', 'HonHai', 'TWSE')`)
+  const score = opts?.deRiskRed ? 82 : 10
+  const level = opts?.deRiskRed ? 'red' : 'green'
+  f.sqls.core.exec(`
+    INSERT INTO market_risk(date, vix, twii_close, twii_vol20, twii_bias, foreign_consecutive_sell, foreign_net_5d, margin_ratio, adl_trend, bull_alignment_pct, risk_score, risk_level)
+    VALUES
+      ('2026-09-10', 14, 30000, 10, 0, 1, 100, 3, 'flat', 50, ${score}, '${level}'),
+      ('2026-09-11', 14, 30000, 10, 0, 1, 100, 3, 'flat', 50, ${score}, '${level}')
+  `)
+  f.sqls.market.exec(`
+    INSERT INTO market_breadth(date, advance_ratio, bull_alignment_pct) VALUES ('2026-09-11', 0.6, 60);
+    INSERT INTO market_regime_factor_packets(date, schema_version, score, level, factor_json, contribution_json, source_json, freshness_json, missing_reason_json, lineage_json, generated_at)
+    VALUES ('2026-09-11', 'market-regime-factor-packet-v1', ${score}, '${level}', '[]', '{}', '{}', '{}', '{}', '{}', '2026-09-11T14:00:00Z');
+    INSERT INTO stock_prices(stock_id, date, open, high, low, close, volume) VALUES
+      (1, '2026-09-11', 100, 101, 99, 100, 50000000),
+      (2, '2026-09-11', 50, 51, 49, 50, 50000000);
+  `)
+  f.sqls.paper.exec(`
+    INSERT INTO paper_daily_snapshots(account_id, date, cash, positions_value, total_value, pnl, pnl_pct)
+    VALUES (1, '2026-09-11', 1000000, 100000, 1100000, 100000, 0.1)
+  `)
+  f.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+  const regimeState = buildMarketRegimeState({
+    label: 'bull_market',
+    runDate: '2026-09-11',
+    computedAt: '2026-09-11T14:00:00Z',
+  })
+  f.kvs.set('market_regime_state', JSON.stringify(regimeState))
+  f.seedRiskQuality('2026-09-11', score)
+  const qRow = f.sqls.core.prepare("SELECT checksum FROM market_risk_quality_v1 WHERE date='2026-09-11'").get() as any
+  const stressV2 = fixtureStoredRiskV2('2026-09-11', score, level)
+  const stressJson = canonicalRiskJson(stressV2)
+  const stressChecksum = createHash('sha256').update(stressJson).digest('hex')
+  f.sqls.core.prepare(`
+    INSERT OR REPLACE INTO market_risk_stress_v2(date, schema_version, status, score, calibrated_score, level, quality_checksum, json, checksum, updated_at)
+    VALUES ('2026-09-11', 'market-risk-stress-v2', 'complete', ?, ?, ?, ?, ?, ?, '2026-09-11T14:00:00Z')
+  `).run(stressV2.score, stressV2.calibrated_score, stressV2.level, qRow.checksum, stressJson, stressChecksum)
+
+  // Seed 1 held position ('2330', 2000 shares when deRiskRed so trimming 1 board lot = 1000 shares cleanly!)
+  const heldShares = opts?.deRiskRed ? 2000 : 1000
+  const tp1Hit = opts?.quoteMode === 'tp2_exit_and_buy' ? 1 : 0
+  const tp2Price = opts?.quoteMode === 'tp2_exit_and_buy' ? 105 : 120
+  f.sqls.paper.exec(`
+    INSERT INTO paper_positions(
+      account_id, symbol, name, shares, avg_cost, entry_price, entry_date,
+      initial_stop, trailing_stop, highest_since_entry, stop_multiplier, tp1_price, tp2_price, tp1_hit, original_shares
+    ) VALUES (
+      1, '2330', 'TSMC', ${heldShares}, 100, 100, '2026-09-10',
+      93, 93, 100, 2.0, 103, ${tp2Price}, ${tp1Hit}, ${heldShares}
+    )
+  `)
+  // Keep cash modest when testing de-risk so holding exposure (~95%) exceeds red target (20%) by >1 board lot!
+  if (opts?.deRiskRed) {
+    f.sqls.paper.exec(`UPDATE paper_accounts SET cash=10000, initial_cash=200000 WHERE id=1`)
+  }
+
+  // Configure routing / failure mode
+  const routingMode = opts?.routingMode ?? 'd1_only'
+  if (routingMode === 'missing') {
+    f.kvs.delete('db:routing:v1:execution')
+  } else if (routingMode === 'pg_unreachable') {
+    f.kvs.set('db:routing:v1:execution', JSON.stringify({ mode: 'pg_native' }))
+  } else {
+    f.kvs.set('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
+  }
+
+  if (opts?.tradingConfigMissing) {
+    f.kvs.delete('trading:config')
+  }
+
+  if (routingMode === 'kv_error') {
+    const origGet = f.env.KV.get.bind(f.env.KV)
+    f.env.KV.get = async (k: string, type?: string) => {
+      if (k === 'db:routing:v1:execution') throw new Error('kv_routing_read_503')
+      return origGet(k, type)
+    }
+  }
+
+  let execD1Touched = 0
+  if (routingMode === 'audit_d1_fail' || routingMode === 'audit_d1_transient_once') {
+    let remainingAuditFails = routingMode === 'audit_d1_transient_once' ? 1 : Number.POSITIVE_INFINITY
+    const origPrepare = f.env.EXECUTION_DB.prepare.bind(f.env.EXECUTION_DB)
+    f.env.EXECUTION_DB = {
+      ...f.env.EXECUTION_DB,
+      prepare(sql: string) {
+        if (/risk_audit_log/i.test(sql) && remainingAuditFails > 0) {
+          remainingAuditFails -= 1
+          execD1Touched += 1
+          return {
+            bind() {
+              return {
+                async run() { throw new Error('D1_ERROR: database is locked (SQLITE_BUSY)') },
+                async all() { throw new Error('D1_ERROR: database is locked (SQLITE_BUSY)') },
+                async first() { throw new Error('D1_ERROR: database is locked (SQLITE_BUSY)') },
+              }
+            },
+          }
+        }
+        return origPrepare(sql)
+      },
+    }
+  } else if (routingMode === 'missing' || routingMode === 'kv_error' || routingMode === 'pg_unreachable') {
+    f.env.EXECUTION_DB = {
+      prepare() {
+        execD1Touched += 1
+        throw new Error('sentinel_must_never_touch_old_d1_in_routing_or_pg_failure')
+      },
+    }
+  }
+
+  if (opts?.failHoldingsReadOnce) {
+    let remainingFails = 1
+    const origPaperPrepare = f.env.PAPER_DB.prepare.bind(f.env.PAPER_DB)
+    f.env.PAPER_DB = {
+      ...f.env.PAPER_DB,
+      prepare(sql: string) {
+        if (/entry_order_note[\s\S]*FROM\s+paper_positions\b/i.test(sql) && remainingFails > 0) {
+          remainingFails -= 1
+          return {
+            bind() {
+              return {
+                async all() { throw new Error('paper_positions_transient_read_error') },
+                async first() { throw new Error('paper_positions_transient_read_error') },
+              }
+            },
+          }
+        }
+        return origPaperPrepare(sql)
+      },
+    }
+  }
+
+  f.env.SHIOAJI_PROXY_URL = 'https://shioaji-fixture.invalid'
+  f.env.DISCORD_WEBHOOK_URL = 'https://discord-fixture.invalid/webhook'
+  const discordMessages: string[] = []
+
+  const origFetch = globalThis.fetch
+  const quoteMode = opts?.quoteMode ?? 'stop_loss_and_buy'
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.startsWith('https://discord-fixture.invalid')) {
+      try {
+        const body = JSON.parse(String(init?.body ?? '{}'))
+        if (typeof body.content === 'string') discordMessages.push(body.content)
+      } catch { /* ignore */ }
+      return new Response(null, { status: 204 })
+    }
+    if (quoteMode === 'zero_quotes') {
+      return Response.json({ status: 'ok', quotes: {} })
+    }
+    const time = new Date(Date.now()).toISOString()
+    const makeQuote = (symbol: string, px: number) => ({
+      symbol,
+      status: 'ok',
+      source: 'shioaji',
+      source_time: time,
+      received_at: time,
+      confirmed_at: time,
+      quote_time: time,
+      quote_age_ms: 0,
+      source_age_ms: 0,
+      lot_type: 'board_lot',
+      volume_unit: 'lots',
+      last: px,
+      price: px,
+      open: px,
+      high: px + 0.5,
+      low: px - 0.5,
+      reference_price: symbol === '2330' ? 100 : 50,
+      total_volume: 100000,
+      bid: px,
+      ask: px,
+      bid_prices: [px, px - 0.1, px - 0.2, px - 0.3, px - 0.4],
+      ask_prices: [px, px + 0.1, px + 0.2, px + 0.3, px + 0.4],
+      bid_volume: 50,
+      ask_volume: 50,
+      bid_volumes: [50, 50, 50, 50, 50],
+      ask_volumes: [50, 50, 50, 50, 50],
+    })
+    // Support batch quotes, orderbook, snapshot, and trend endpoints on Shioaji proxy
+    const px2330 = quoteMode === 'derisk_only_above_stop' ? 98.0 : quoteMode === 'tp2_exit_and_buy' ? 106.0 : 91.5
+    const quotesMap = {
+      '2330': makeQuote('2330', px2330), // 91.5 triggers stop-loss; 98.0 triggers de-risk; 106.0 triggers TP2 exit without stop-day freeze!
+      '2317': makeQuote('2317', 50.0), // triggers pending buy (ml_entry_price=50.0)
+    }
+    if (url.includes('/snapshot/')) {
+      const sym = url.split('/snapshot/')[1]?.split('?')[0] ?? '2317'
+      const px = sym === '2330' ? px2330 : 50.0
+      return Response.json({
+        status: 'ok',
+        data: {
+          symbol: sym,
+          open: px,
+          high: px + 0.5,
+          low: px - 0.3,
+          close: px,
+          total_volume: 15000,
+          buy_price: px,
+          sell_price: px,
+        },
+      })
+    }
+    if (url.includes('/trend/')) {
+      return Response.json({
+        status: 'ok',
+        trend: 'up',
+        direction: 'up',
+        price_change_pct: 0.005,
+        slope: 0.01,
+        ticks: 20,
+        data: { trend: 'up', direction: 'up', price_change_pct: 0.005, slope: 0.01, ticks: 20 },
+      })
+    }
+    if (url.includes('/quotes') || url.includes('/orderbook')) {
+      return Response.json({ status: 'ok', quotes: quotesMap, orderbooks: quotesMap, data: quotesMap })
+    }
+    return Response.json({ status: 'ok', quotes: quotesMap })
+  }) as typeof fetch
+
+  if (routingMode === 'pg_unreachable') {
+    setDefaultPgExecutorResolver(() => ({
+      async query() { throw new PgExecutionError('pg_08006', 'execution', 'exec.risk_audit.insert') },
+      async execute() { throw new PgExecutionError('pg_08006', 'execution', 'exec.risk_audit.insert') },
+    }))
+  }
+
+  const orderCounts = () => {
+    const sells = Number(
+      (f.sqls.paper.prepare("SELECT COUNT(*) AS cnt FROM paper_orders WHERE side='sell'").get() as any)?.cnt ?? 0,
+    )
+    const buys = Number(
+      (f.sqls.paper.prepare("SELECT COUNT(*) AS cnt FROM paper_orders WHERE side='buy'").get() as any)?.cnt ?? 0,
+    )
+    return { sells, buys }
+  }
+
+  const cleanup = () => {
+    setDefaultPgExecutorResolver(null)
+    globalThis.fetch = origFetch
+    mock.timers.reset()
+    f.close()
+  }
+
+  const enableClock = () => {
+    mock.timers.enable({ apis: ['Date'], now: Date.parse(nowIso) })
+  }
+
+  return { f, discordMessages, orderCounts, execD1Touched: () => execD1Touched, enableClock, cleanup }
+}
+
+test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD exit, and runIntradayCheck under all failure modes', async () => {
+  const failureModes: Array<'audit_d1_fail' | 'missing' | 'kv_error' | 'pg_unreachable'> = [
+    'audit_d1_fail',
+    'missing',
+    'kv_error',
+    'pg_unreachable',
+  ]
+
+  // 1. EOD exit x all 4 failure modes -> REAL sell=1, alert emitted, D1 untouched on routing/PG failure!
+  for (const mode of failureModes) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T05:20:00Z', // 13:20 TW continuous session
+      routingMode: mode,
+    })
+    fx.enableClock()
+    try {
+      const alerts: RiskAuditAlertEvent[] = []
+      await runEODExit(fx.f.env, { onAuditAlert: (a) => alerts.push(a) })
+      assert.equal(fx.orderCounts().sells, 1, `runEODExit/${mode}: MUST execute 1 real sell order`)
+      assert.equal(alerts.length, 1, `runEODExit/${mode}: MUST emit audit alert`)
+      if (mode !== 'audit_d1_fail') {
+        assert.equal(fx.execD1Touched(), 0, `runEODExit/${mode}: MUST NEVER touch old D1`)
+      }
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. Intraday stop-loss AND pure de-risk/trim x all 4 failure modes -> REAL sell=1, alert emitted on de-risk audit!
+  for (const mode of failureModes) {
+    for (const deRiskRed of [false, true]) {
+      resetDailyAlertDedupeForTests()
+      const fx = buildRealFlowFixture({
+        nowIso: '2026-09-14T02:00:00Z', // 10:00 TW
+        routingMode: mode,
+        quoteMode: deRiskRed ? 'derisk_only_above_stop' : 'stop_loss_and_buy',
+        deRiskRed,
+      })
+      fx.enableClock()
+      try {
+        const alerts: RiskAuditAlertEvent[] = []
+        const explicitRisk = deRiskRed
+          ? {
+              halt: false,
+              maxPositionPct: 0.12,
+              buyConfThreshold: 0.6,
+              sellConfThreshold: 0.4,
+              deRiskExistingPositions: true,
+              targetExposurePct: 0.2,
+              marketRiskLevel: 'red' as const,
+            }
+          : undefined
+        await pollIntradayStopLoss(fx.f.env, explicitRisk, undefined, { onAuditAlert: (a) => alerts.push(a) })
+        assert.equal(
+          fx.orderCounts().sells,
+          1,
+          `pollIntradayStopLoss(deRisk=${deRiskRed})/${mode}: MUST execute 1 real sell order`,
+        )
+        if (deRiskRed) {
+          assert.equal(alerts.length, 1, `pollIntradayStopLoss(deRisk=true)/${mode}: MUST emit audit alert`)
+        }
+        if (mode !== 'audit_d1_fail') {
+          assert.equal(fx.execD1Touched(), 0, `pollIntradayStopLoss/${mode}: MUST NEVER touch old D1`)
+        }
+      } finally {
+        fx.cleanup()
+      }
+    }
+  }
+
+  // 2b. Suggestion 3: setupMorningPendingBuys retries transient D1 SQLITE_BUSY on audit write (does not halt all day!)
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T00:30:00Z', // 08:30 TW
+      routingMode: 'audit_d1_transient_once',
+    })
+    fx.enableClock()
+    try {
+      await setupMorningPendingBuys(fx.f.env)
+      const auditRows = fx.f.sqls.execution
+        .prepare("SELECT COUNT(*) AS cnt FROM risk_audit_log WHERE trigger_event='morning_setup'")
+        .get() as any
+      assert.equal(Number(auditRows?.cnt ?? 0), 1, 'Suggestion 3: transient D1 busy must retry and write morning_setup audit')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 3. runIntradayCheck: normal d1_only vs routing missing/kv_error -> healthy baseline (sell=1, buy=1) vs halted (sell=1, buy=0 + Discord alert)!
+  for (const mode of ['d1_only', 'missing', 'kv_error'] as const) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z', // 10:00 TW
+      routingMode: mode,
+      quoteMode: 'tp2_exit_and_buy',
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+
+      if (mode === 'd1_only') {
+        await runIntradayCheck(fx.f.env)
+        const counts = fx.orderCounts()
+        assert.equal(counts.sells, 1, 'runIntradayCheck/d1_only baseline: stop-loss sell MUST execute (sell=1)')
+        assert.equal(counts.buys, 1, 'runIntradayCheck/d1_only baseline: healthy pending buy MUST execute (buy=1)')
+      } else {
+        await assert.rejects(
+          runIntradayCheck(fx.f.env),
+          (err: unknown) => err instanceof DomainRoutingConfigError,
+          `runIntradayCheck/${mode}: MUST halt buys with DomainRoutingConfigError`,
+        )
+        const counts = fx.orderCounts()
+        assert.equal(counts.sells, 1, `runIntradayCheck/${mode}: stop-loss sell MUST still execute (sell=1)`)
+        assert.equal(counts.buys, 0, `runIntradayCheck/${mode}: new buy MUST be halted (buy=0)`)
+        assert.ok(
+          fx.discordMessages.some((m) => m.includes('New buys HALTED')),
+          `runIntradayCheck/${mode}: Suggestion 1 daily-deduped buy-halt alert must fire`,
+        )
+      }
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('F2 (CR r3): zero-quote runEODExit emits alert, sends 0 sells, and throws paper_eod_quote_coverage_incomplete', async () => {
+  resetDailyAlertDedupeForTests()
+  const fx = buildRealFlowFixture({
+    nowIso: '2026-09-14T05:20:00Z',
+    routingMode: 'd1_only',
+    quoteMode: 'zero_quotes',
+  })
+  fx.enableClock()
+  try {
+    await assert.rejects(
+      runEODExit(fx.f.env),
+      /paper_eod_quote_coverage_incomplete:2330/,
+      'Zero-quote EOD MUST throw paper_eod_quote_coverage_incomplete (matching main)',
+    )
+    assert.equal(fx.orderCounts().sells, 0)
+    assert.ok(fx.discordMessages.some((m) => m.includes('[EODExit/F8] HALTED: zero broker quotes')))
+  } finally {
+    fx.cleanup()
+  }
+})
+
+test('F3 (CR r3): single holdings-read failure in pollIntradayStopLoss halts runIntradayCheck immediately (sell=0, buy=0)', async () => {
+  resetDailyAlertDedupeForTests()
+  const fx = buildRealFlowFixture({
+    nowIso: '2026-09-14T02:00:00Z',
+    routingMode: 'd1_only',
+    failHoldingsReadOnce: true,
+  })
+  fx.enableClock()
+  try {
+    await replacePendingBuyState(fx.f.env, {
+      tradeDate: '2026-09-14',
+      status: 'ready',
+      sourceRecoDate: '2026-09-11',
+      pendingBuys: [
+        {
+          symbol: '2317',
+          name: 'HonHai',
+          signal: 'BUY',
+          confidence: 0.85,
+          ml_entry_price: 50,
+          ml_stop_loss: 46,
+          ml_target1: 55,
+          ml_target2: 60,
+          reason: 'fixture_buy',
+          watch_points: [],
+          debate_verdict: 'APPROVE',
+          risk_pct: 0.015,
+          kelly_pct: null,
+        },
+      ],
+    })
+
+    await assert.rejects(
+      runIntradayCheck(fx.f.env),
+      (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'holdings_unreadable',
+      'F3: runIntradayCheck MUST rethrow ExitPreconditionUnreadableError instead of swallowing into board#802 catch!',
+    )
+    assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+  } finally {
+    fx.cleanup()
+  }
+})
+
+test('Supplement + Suggestions 1 & 4: trading:config alert, daily-deduped zero-quote alert, and 13:25 cancel pending buys before routing throw', async () => {
+  // 1. Card #953 Supplement: trading:config unreadable emits daily-deduped Discord alert
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      routingMode: 'd1_only',
+      tradingConfigMissing: true,
+    })
+    fx.enableClock()
+    try {
+      await assert.rejects(runIntradayCheck(fx.f.env), /trading:config missing/)
+      await assert.rejects(runIntradayCheck(fx.f.env), /trading:config missing/)
+      const cfgAlerts = fx.discordMessages.filter((m) => m.includes('trading:config unreadable'))
+      assert.equal(cfgAlerts.length, 1, 'trading:config unreadable alert must fire and dedupe daily')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. Suggestion 1: pollIntradayStopLoss zero-quote alert is daily-deduped (not once per minute)
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      routingMode: 'd1_only',
+      quoteMode: 'zero_quotes',
+    })
+    fx.enableClock()
+    try {
+      await pollIntradayStopLoss(fx.f.env)
+      await pollIntradayStopLoss(fx.f.env)
+      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: zero broker quotes'))
+      assert.equal(zeroAlerts.length, 1, 'pollIntradayStopLoss zero-quote alert must dedupe daily')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 3. Suggestion 4: 13:25 cancel unfilled pending buys runs BEFORE throwing unreadable execution routing error
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T05:25:00Z', // 13:25 TW
+      routingMode: 'missing',
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) => err instanceof DomainRoutingConfigError,
+      )
+      const cancelledRows = fx.f.sqls.paper
+        .prepare("SELECT symbol, status, reason FROM paper_execution_events WHERE symbol='2317' AND status='cancelled' AND reason='rod_cancelled'")
+        .all()
+      assert.equal(cancelledRows.length, 1, 'Suggestion 4: 13:25 unfilled pending buy MUST still be cancelled before routing error throws')
+    } finally {
+      fx.cleanup()
+    }
+  }
 })
 
 test('F8 (Wei 12/25 AQ): unreadable holdings/sell-order state halts stop-loss and EOD exit (zero sells) while missing execution routing halts morning buys', async () => {

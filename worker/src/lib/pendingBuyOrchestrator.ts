@@ -497,8 +497,30 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     PgTransportUnavailableError,
     freezeFlowRouting,
   } = await import('./pgNativeRouting')
-  const executionRouting = await freezeFlowRouting(env, ['execution'])
-  const cfg = await getTradingConfig(env.KV)
+  const { sendDailyDedupedDiscordAlert, writeAuditEntry } = await import('./riskAudit')
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    const reasonCode = err instanceof DomainRoutingConfigError ? err.code : 'routing_unavailable'
+    await sendDailyDedupedDiscordAlert(
+      env,
+      `routing_unreadable_buy_halt:morning:${reasonCode}`,
+      `[MorningSetup/F8] Morning buy setup HALTED because execution routing config is unreadable (${reasonCode}).`,
+    )
+    throw err
+  }
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:morning_setup',
+      '[TradingConfig/Alert] trading:config unreadable in setupMorningPendingBuys: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
   const pendingDate = getTwDate()
   // Card #208 (r1 F1 / SPEC Appendix #1 & #2): refresh official TWSE/TPEX halt + TPEX disposition feeds
   // before circuit-breaker early returns, morning L4 account context capture, or empty buyRecs returns,
@@ -523,15 +545,21 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   )
 
   {
-    const { writeAuditEntry } = await import('./riskAudit')
-    await writeAuditEntry(databaseForDataDomain(env, 'execution'), {
-      triggerEvent: 'morning_setup',
-      decision: cb.halt ? 'halt' : 'executed',
-      riskState: cb,
-    }, executionRouting, {
-      policy: 'halt_on_failure',
-      env,
-    })
+    const writeMorningAudit = () =>
+      writeAuditEntry(databaseForDataDomain(env, 'execution'), {
+        triggerEvent: 'morning_setup',
+        decision: cb.halt ? 'halt' : 'executed',
+        riskState: cb,
+      }, executionRouting, {
+        policy: 'halt_on_failure',
+        env,
+      })
+    // Suggestion 3: retry transient D1 errors on D1 mode so brief D1 busyness doesn't halt buys all day.
+    if (executionRouting.getEngine('execution') === 'd1') {
+      await withD1Retry('morning_setup_risk_audit', writeMorningAudit)
+    } else {
+      await writeMorningAudit()
+    }
   }
 
   if (cb.halt) {

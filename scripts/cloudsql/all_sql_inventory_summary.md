@@ -81,9 +81,9 @@
 | `ml-controller/services/broker_execution_repository.py` | `<module>` | `write` | `UPDATE` | `broker_execution_events` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 | `worker/src/lib/dailyExecutionPaperLineage.ts` | `<module>` | `read` | `SELECT` | `broker_execution_events` | `yes` | `migrated_verified` | `-` | `-` |
-| `worker/src/lib/riskAudit.ts` | `paths` | `write` | `INSERT INTO` | `risk_audit_log` | `no` | `migrated_verified` | `pg_advisory_xact_lock('risk_audit_backfill:' || config_version)` | `insert_select_missing_identity` |
-| `worker/src/lib/riskAudit.ts` | `paths` | `write` | `DELETE FROM` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
-| `worker/src/lib/riskAudit.ts` | `paths` | `write` | `INSERT INTO` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
+| `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `INSERT INTO` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
+| `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `DELETE FROM` | `risk_audit_log` | `yes` | `migrated_verified` | `single_row` | `-` |
+| `worker/src/lib/riskAudit.ts` | `sendDailyDedupedDiscordAlert` | `write` | `INSERT INTO` | `risk_audit_log` | `no` | `migrated_verified` | `pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))` | `insert_select_missing_identity` |
 | `worker/src/lib/shadowEvidenceClocks.ts` | `rfsClock` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 | `worker/src/monitoring/evidenceClocks.ts` | `rfsClock` | `read` | `SELECT` | `broker_execution_intents` | `yes` | `migrated_verified` | `-` | `-` |
 

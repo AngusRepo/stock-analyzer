@@ -127,6 +127,7 @@ export type PgTransportErrorCode =
   | 'pg_transport_not_configured'
   | 'pg_sql_missing'
   | 'pg_batch_not_supported'
+  | 'pg_transaction_not_supported'
 
 export class DomainRoutingConfigError extends Error {
   readonly code: DomainRoutingErrorCode
@@ -508,6 +509,61 @@ export async function routedExecute(args: {
   try {
     const res = await pg.execute(args.sql.pgSql, params)
     return { changes: Number(res.rowCount ?? 0), rows: res.rows }
+  } catch (err) {
+    if (err instanceof DomainRoutingConfigError || err instanceof PgTransportUnavailableError || err instanceof PgExecutionError) {
+      throw err
+    }
+    throw new PgExecutionError(classifyPgErrorCode(err), args.domain, args.sql.id ?? null)
+  }
+}
+
+/**
+ * Execute a concurrency-protected write statement:
+ * - D1 mode: single-threaded SQLite executes `sql.d1Sql` byte-for-byte unchanged.
+ * - PG mode: runs `pgLockTimeoutSql` + `pgLockSql` + `sql.pgSql` inside ONE
+ *   PostgreSQL transaction (`pg.transaction` or atomic `pg.batch`), failing closed
+ *   if the transport supports neither (never runs an unlocked write).
+ */
+export async function routedLockedExecute(args: {
+  domain: DataDomain
+  db: D1Database
+  routing: FlowRoutingContext
+  sql: DualSqlSpec
+  params?: readonly unknown[]
+  pgLockTimeoutSql: string
+  pgLockSql: string
+  pgLockParams: readonly unknown[]
+}): Promise<{ readonly changes: number; readonly rows?: Record<string, unknown>[] }> {
+  const params = args.params ?? []
+  const engine = resolveEngineForCall(args.domain, args.routing)
+  if (engine === 'd1') {
+    const res = await prepareD1(args.db, args.sql.d1Sql, params).run()
+    return { changes: Number(res.meta?.changes ?? 0) }
+  }
+
+  if (!args.sql.pgSql || !args.sql.pgSql.trim()) {
+    throw new PgTransportUnavailableError('pg_sql_missing', args.domain)
+  }
+  const pg = args.routing.getPgExecutor(args.domain)
+  try {
+    if (typeof pg.transaction === 'function') {
+      return await pg.transaction(async (tx) => {
+        await tx.execute(args.pgLockTimeoutSql, [])
+        await tx.query(args.pgLockSql, args.pgLockParams)
+        const res = await tx.execute(args.sql.pgSql, params)
+        return { changes: Number(res.rowCount ?? 0), rows: res.rows }
+      })
+    }
+    if (typeof pg.batch === 'function') {
+      const results = await pg.batch([
+        { sql: args.pgLockTimeoutSql, params: [] },
+        { sql: args.pgLockSql, params: args.pgLockParams },
+        { sql: args.sql.pgSql, params },
+      ])
+      const last = results[results.length - 1]
+      return { changes: Number(last?.rowCount ?? 0), rows: last?.rows }
+    }
+    throw new PgTransportUnavailableError('pg_transaction_not_supported', args.domain)
   } catch (err) {
     if (err instanceof DomainRoutingConfigError || err instanceof PgTransportUnavailableError || err instanceof PgExecutionError) {
       throw err

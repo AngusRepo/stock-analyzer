@@ -1,0 +1,4309 @@
+{
+  "schema_version": "stockvision-cloudsql-x2-split-owner-audit-v1",
+  "spec_ref": "output/cloudsql-stage2-3-plan-799-20261221/SPEC.md",
+  "card_ref": "AngusRepo/stockvision-board#945",
+  "policy": "Wei 12/20 split-owner rule & CR r1/r2 F1: every table lists its exact d1_execution_path (worker_binding, controller_client, controller_direct_rest, controller_proxy, modal_direct_rest, modal_direct_rest(fallback), worker_gateway, node_runner, tools_only). Multi-writer status is determined by primary d1_execution_path (>=2 -> CONFLICT_NEEDS_SA_DECISION for Claude SA, never auto-picked); Stage 2 read source is single-source per domain via db:routing:v1:<domain> (split_read_allowed=false).",
+  "monitoring_worker_read_only_verification": {
+    "is_read_only": true,
+    "covered_bindings": [
+      "DB",
+      "CORE_DB",
+      "MARKET_DB",
+      "LEARNING_DB",
+      "OPS_DB",
+      "EXECUTION_DB",
+      "PAPER_DB",
+      "RESEARCH_DB"
+    ],
+    "missing_bindings": [],
+    "wraps_all_in_readOnlyD1": true,
+    "forbids_exec_dump": true,
+    "evidence": [
+      "worker/src/monitoring/env.ts:50-59 (D1_BINDINGS wraps all 7 domain D1 bindings + legacy DB in readOnlyD1)",
+      "worker/src/monitoring/readOnlyD1.ts:66-133 (assertReadOnlySql enforces SELECT/WITH/EXPLAIN only; exec/dump throw ReadOnlyViolation)"
+    ]
+  },
+  "totals": {
+    "domains": 7,
+    "total_tables": 360,
+    "single_writer_tables": 183,
+    "multi_writer_tables": 125,
+    "trigger_only_tables": 1,
+    "unwritten_tables": 51
+  },
+  "domains": {
+    "learning": {
+      "total_tables": 145,
+      "single_writer_tables": 76,
+      "multi_writer_tables": 54,
+      "trigger_only_tables": 1,
+      "unwritten_tables": 14,
+      "multi_writer_pattern_counts": {
+        "business(controller_client)+retention_only(worker_binding)": 2,
+        "business(worker_binding)+retention_only(node_runner)": 1,
+        "cross_path:controller_client+node_runner+worker_binding": 1,
+        "cross_path:controller_client+worker_binding": 8,
+        "shared_ts_worker_and_node_runner": 42
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_learning.csv"
+    },
+    "market": {
+      "total_tables": 51,
+      "single_writer_tables": 19,
+      "multi_writer_tables": 30,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 2,
+      "multi_writer_pattern_counts": {
+        "business(controller_client)+retention_only(worker_binding)": 2,
+        "business(controller_proxy)+retention_only(worker_binding)": 5,
+        "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest": 2,
+        "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding": 2,
+        "cross_path:controller_proxy+node_runner+worker_binding": 3,
+        "cross_path:controller_proxy+worker_binding": 1,
+        "shared_ts_worker_and_node_runner": 15
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_market.csv"
+    },
+    "ops": {
+      "total_tables": 64,
+      "single_writer_tables": 28,
+      "multi_writer_tables": 28,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 8,
+      "multi_writer_pattern_counts": {
+        "business(worker_binding)+retention_only(node_runner)": 1,
+        "cross_path:controller_client+controller_direct_rest+controller_proxy+node_runner+worker_binding": 1,
+        "cross_path:controller_client+node_runner+worker_binding": 3,
+        "cross_path:controller_client+worker_binding": 3,
+        "cross_path:controller_direct_rest+worker_binding": 2,
+        "cross_path:controller_proxy+node_runner+worker_binding": 1,
+        "shared_ts_worker_and_node_runner": 17
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_ops.csv"
+    },
+    "core": {
+      "total_tables": 15,
+      "single_writer_tables": 11,
+      "multi_writer_tables": 2,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 2,
+      "multi_writer_pattern_counts": {
+        "cross_path:controller_client+node_runner+worker_binding": 1,
+        "cross_path:controller_proxy+node_runner+worker_binding": 1
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_core.csv"
+    },
+    "paper": {
+      "total_tables": 41,
+      "single_writer_tables": 35,
+      "multi_writer_tables": 4,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 2,
+      "multi_writer_pattern_counts": {
+        "shared_ts_worker_and_node_runner": 4
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_paper.csv"
+    },
+    "research": {
+      "total_tables": 38,
+      "single_writer_tables": 11,
+      "multi_writer_tables": 4,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 23,
+      "multi_writer_pattern_counts": {
+        "business(controller_direct_rest)+retention_only(worker_binding)": 2,
+        "cross_path:controller_client+controller_direct_rest+worker_binding": 2
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_research.csv"
+    },
+    "execution": {
+      "total_tables": 6,
+      "single_writer_tables": 3,
+      "multi_writer_tables": 3,
+      "trigger_only_tables": 0,
+      "unwritten_tables": 0,
+      "multi_writer_pattern_counts": {
+        "business(controller_client)+retention_only(worker_binding)": 3
+      },
+      "owner_matrix_csv": "scripts/cloudsql/owner_matrix_execution.csv"
+    }
+  },
+  "multi_writer_tables_for_claude_sa": [
+    {
+      "domain": "learning",
+      "table": "canonical_selection_label_rejections_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/canonicalSelectionLabels.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "canonical_selection_label_runs_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/canonicalSelectionLabels.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "canonical_selection_labels_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/canonicalSelectionLabels.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "dataset_snapshots",
+      "d1_execution_path": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/dataset_snapshots.py",
+        "worker/src/lib/datasetSnapshots.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "ga_optimizer_shadow_candidates_v1",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/ga_production_shadow_service.py",
+        "worker/src/lib/gaProductionShadow.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "learning_retention_releases_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [
+        "node_runner"
+      ],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(worker_binding)+retention_only(node_runner)",
+      "writer_files": [
+        "worker/src/lib/learningReleasedDateFloor.ts",
+        "worker/src/lib/retentionColdRestamp.ts",
+        "worker/src/lib/retentionSourceRelease.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "model_artifact_registry",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/expected_return_candidate_forward_evaluator.py",
+        "ml-controller/services/model_artifact_registry.py",
+        "worker/src/lib/expectedReturnServingRegistry.ts",
+        "worker/src/lib/opbNavPublication.ts",
+        "worker/src/lib/opbNavRetirement.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "model_champion_history",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/model_artifact_registry.py",
+        "worker/src/lib/expectedReturnServingRegistry.ts",
+        "worker/src/lib/opbNavPublication.ts",
+        "worker/src/lib/opbNavRetirement.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "model_champion_pointers",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/model_artifact_registry.py",
+        "worker/src/lib/expectedReturnServingRegistry.ts",
+        "worker/src/lib/opbNavPublication.ts",
+        "worker/src/lib/opbNavRetirement.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "parameter_candidate_events",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/routers/config_pool.py",
+        "worker/src/lib/parameterCandidateRegistry.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "parameter_candidate_evidence",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/routers/config_pool.py",
+        "worker/src/lib/parameterCandidateRegistry.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "parameter_candidate_registry",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/routers/config_pool.py",
+        "worker/src/lib/gaProductionShadow.ts",
+        "worker/src/lib/parameterCandidateRegistry.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "persona_opinions",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/persona_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "pit_factor_shadow_daily_v1",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/pit_residual_shadow_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "predictions",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/_predictions_schema.py",
+        "ml-controller/services/learning_write_outbox.py",
+        "ml-controller/services/recommendation_service.py",
+        "ml-controller/services/verify_service.py",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/routes/other.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "price_horizon_label_rejections_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "price_horizon_label_rejections_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "price_horizon_labels_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "price_horizon_labels_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "s12_structure_snapshots",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/s12StructureSnapshots.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "s12_tw_calibration_artifacts",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/s12TwEquityCalibration.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "s12_tw_calibration_runs",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/s12TwEquityCalibration.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "selection_evidence_staging_runs_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/selectionReferenceEvidence.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "selection_reference_snapshots_staging_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/selectionReferenceEvidence.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "selection_reference_snapshots_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/selectionReferenceEvidence.ts",
+        "worker/src/lib/selectionReferenceRepair.ts",
+        "worker/src/lib/strategyLearning.ts",
+        "worker/src/lib/strategyLearningCutoverContinuity.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_adaptive_policy_history_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_candidate_contexts",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/legacyStrategyEvidenceMigration.ts",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_decision_log",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/auditJsonArchive.ts",
+        "worker/src/lib/legacyStrategyEvidenceMigration.ts",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/strategyLearning.ts",
+        "worker/src/lib/strategyNeutralRelabel.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_metric_snapshot_rows_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMetricSnapshots.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_metric_snapshot_runs_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMetricSnapshots.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_metrics_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyEvidenceMetrics.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_owner_calibration_artifacts_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyEvidenceOwnerCalibration.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_owner_calibration_head_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyEvidenceOwnerCalibration.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_owner_calibration_runs_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyEvidenceOwnerCalibration.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_evidence_rebuild_runs_v5",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts",
+        "worker/src/lib/strategyNeutralRelabel.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_label_matrix_runs_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/selectionReferenceEvidence.ts",
+        "worker/src/lib/strategyLabelMatrixRunSummary.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_label_matrix_staging_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/selectionReferenceEvidence.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_label_matrix_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/selectionReferenceEvidence.ts",
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_learning_daily_stats",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_learning_head",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_marginal_edge_dates_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_marginal_edge_head_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_marginal_edge_runs_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_marginal_edge_v4",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_policy_state",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_production_policy_history_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyProductionPolicyStore.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_redundancy_artifacts_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketScreener.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_replacement_cutover_guards_v5",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_replacement_decisions_v5",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_reward_ledger",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyLearning.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_route_backfill_eligibility_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyRouteBackfillEligibility.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_route_calibration_head_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyRouteCalibration.ts",
+        "worker/src/lib/strategyRouteNavAdoption.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_route_calibration_runs_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyRouteCalibration.ts",
+        "worker/src/lib/strategyRouteNavAdoption.ts"
+      ]
+    },
+    {
+      "domain": "learning",
+      "table": "strategy_spec_registry",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/strategyAtomicNavAdoption.ts",
+        "worker/src/lib/strategyLearning.ts",
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_broker_rank_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_proxy)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_chip_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/twseApi.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_fundamental_features",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_proxy)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_futures_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_proxy)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_institutional_amount_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_proxy)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_market_summary_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+worker_binding",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "worker/src/lib/officialMarketSummaryRefresh.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_regime_context_daily",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_proxy)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "tools/finlab_macro_context_snapshot.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "canonical_trading_restrictions",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "tools/finlab_v4_remote_backfill.py",
+        "worker/src/lib/tradingRestrictions.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "chip_data",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/twseApi.ts",
+        "worker/src/lib/updateOrchestrator.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "concept_buzz",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/pttBuzz.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "external_evidence_items",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest",
+        "modal_direct_rest(fallback)"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "controller:service",
+        "modal:external_evidence",
+        "modal:finlab_backfill"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest",
+      "writer_files": [
+        "tools/finlab_v4_remote_backfill.py",
+        "tools/materialize_external_evidence_once.py"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "intraday_minute_bars",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/localMaintenance.ts",
+        "worker/src/lib/s12RuntimeBars.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "margin_data",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/twseApi.ts",
+        "worker/src/lib/updateOrchestrator.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_breadth",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketRiskMaterialization.ts",
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/updateOrchestrator.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_regime_factor_packets",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketRegimeFactorPacket.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_regime_state_history_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketRegimeState.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_regime_state_revisions_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketRegimeState.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_retention_releases_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [],
+      "retention_only_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/learningReleasedDateFloor.ts",
+        "worker/src/lib/retentionSourceRelease.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "market_trading_sessions",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/indicatorSessionPrerequisite.ts",
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "screener_momentum_snapshots",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/momentumZone.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "screener_selection_history",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketScreener.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "sector_flow",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/sector_flow_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "sector_flow_stocks",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/sector_flow_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "sector_heat",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/marketScreener.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "sector_leaders",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/sectorCorrelation.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "source_quality_metrics",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest",
+        "modal_direct_rest(fallback)"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "controller:service",
+        "modal:external_evidence",
+        "modal:finlab_backfill"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+controller_proxy+modal_direct_rest",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "tools/finlab_macro_context_snapshot.py",
+        "tools/finlab_v4_remote_backfill.py",
+        "tools/materialize_external_evidence_once.py"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "stock_prices",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "tools/finlab_v4_remote_backfill.py",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/twseApi.ts",
+        "worker/src/lib/updateOrchestrator.ts",
+        "worker/src/routes/stocks.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "stock_theme_features",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:service",
+        "modal:external_evidence",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding",
+      "writer_files": [
+        "tools/materialize_external_evidence_once.py",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/v41DataRuntime.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "technical_indicators",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/technicalIndicators.ts"
+      ]
+    },
+    {
+      "domain": "market",
+      "table": "theme_signals",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "modal_direct_rest",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:service",
+        "modal:external_evidence",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+modal_direct_rest+node_runner+worker_binding",
+      "writer_files": [
+        "tools/materialize_external_evidence_once.py",
+        "worker/src/lib/retentionExactRows.ts",
+        "worker/src/lib/v41DataRuntime.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "artifact_cleanup_dlq",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [],
+      "retention_only_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/artifactLifecycle.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "artifact_d1_scrub_queue",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [
+        "node_runner"
+      ],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(worker_binding)+retention_only(node_runner)",
+      "writer_files": [
+        "worker/src/lib/artifactLifecycle.ts",
+        "worker/src/lib/legacyEvidenceMigration.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "artifact_deletion_claims_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/artifactExpiry.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "artifact_hard_references",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/allocatorEvFeatureArchive.ts",
+        "worker/src/lib/artifactLifecycle.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "canonical_adjusted_rebase_repairs_v1",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "tools/finlab_v4_remote_backfill.py",
+        "worker/src/lib/priceHorizonProjection.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "canonical_run_heads",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/artifactLifecycle.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "compute_profile_events",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+worker_binding",
+      "writer_files": [
+        "ml-controller/services/cost_tracker.py",
+        "worker/src/lib/computeProfileEvents.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "cost_events",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_direct_rest+worker_binding",
+      "writer_files": [
+        "ml-controller/services/cost_tracker.py",
+        "worker/src/routes/adminWriteRoutes.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "data_retention_run_items",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/oof_storage_archive.py",
+        "worker/src/lib/localMaintenance.ts",
+        "worker/src/lib/retentionColdRestamp.ts",
+        "worker/src/lib/retentionEveningChainGuard.ts",
+        "worker/src/lib/retentionReleaseReconciliation.ts",
+        "worker/src/lib/retentionRunLedger.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "data_retention_runs",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/routers/walk_forward.py",
+        "ml-controller/services/oof_storage_archive.py",
+        "worker/src/lib/localMaintenance.ts",
+        "worker/src/lib/retentionColdRestamp.ts",
+        "worker/src/lib/retentionEveningChainGuard.ts",
+        "worker/src/lib/retentionReleaseReconciliation.ts",
+        "worker/src/lib/retentionRunLedger.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "maintenance_task_leases",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+worker_binding",
+      "writer_files": [
+        "ml-controller/services/l4_replan_lease.py",
+        "worker/src/lib/maintenanceLease.ts",
+        "worker/src/lib/maintenanceLeaseYield.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "observability_events",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/chipInstitutionalReconcile.ts",
+        "worker/src/lib/observabilityEvents.ts",
+        "worker/src/lib/strategyMarginalEdgeV4.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "ops_chain_stage_state_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/opsChainStageState.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "ops_chain_stage_transitions_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/opsChainStageState.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "pg_mirror_outbox_parts_v1",
+      "d1_execution_path": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/pg_mirror/apply.py",
+        "ml-controller/pg_mirror/outbox.py",
+        "worker/src/lib/learningMirrorRecorder.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "pg_mirror_outbox_v1",
+      "d1_execution_path": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/pg_mirror/apply.py",
+        "ml-controller/pg_mirror/outbox.py",
+        "worker/src/lib/learningMirrorRecorder.ts",
+        "worker/src/lib/pgMirrorTriggerTasks.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "pipeline_runs",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/artifactLifecycle.ts",
+        "worker/src/lib/marketScreener.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "pipeline_stage_runs",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/finlabCompletionOutbox.ts",
+        "worker/src/lib/finlabStageProgress.ts",
+        "worker/src/lib/l1NoNewEntriesDay.ts",
+        "worker/src/lib/pipelineBatchProgress.ts",
+        "worker/src/lib/pipelineL3SealAcceptance.ts",
+        "worker/src/lib/pipelineProgress.ts",
+        "worker/src/lib/pipelineStageLease.ts",
+        "worker/src/lib/postScreenerContinuation.ts",
+        "worker/src/lib/premarketEventChain.ts",
+        "worker/src/lib/premarketEvidenceStage.ts",
+        "worker/src/lib/screenerRecoveryWatchdog.ts",
+        "worker/src/lib/strategyLearningRunState.ts",
+        "worker/src/lib/updateOrchestrator.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "price_horizon_projection_runs",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "price_horizon_projection_status",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "price_horizon_projection_status_v2",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/priceHorizonProjection.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "run_artifacts",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/allocatorEvFeatureArchive.ts",
+        "worker/src/lib/artifactExpiry.ts",
+        "worker/src/lib/artifactLifecycle.ts",
+        "worker/src/lib/retentionColdRestamp.ts",
+        "worker/src/lib/retentionOrphanArchives.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "scheduler_execution_tickets_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/active8PremarketWait.ts",
+        "worker/src/lib/localMaintenance.ts",
+        "worker/src/lib/maintenanceBacklogDrain.ts",
+        "worker/src/lib/pipelineL3SealAcceptance.ts",
+        "worker/src/lib/premarketReadinessTickets.ts",
+        "worker/src/lib/schedulerExecutionTickets.ts",
+        "worker/src/lib/updateOrchestrator.ts",
+        "worker/src/routes/adminControlRoutes.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "scheduler_locks",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/durableSchedulerTask.ts",
+        "worker/src/lib/indicatorFinalizeLease.ts",
+        "worker/src/lib/indicatorQueueDispatch.ts",
+        "worker/src/lib/indicatorQueueRecovery.ts",
+        "worker/src/lib/indicatorShardLedger.ts",
+        "worker/src/lib/intradayExecutionLease.ts",
+        "worker/src/lib/optunaQueue.ts",
+        "worker/src/lib/s12ResearchLease.ts",
+        "worker/src/lib/updateOrchestrator.ts",
+        "worker/src/lib/weeklyResearchRunFence.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "screener_funnel_items",
+      "d1_execution_path": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/recommendation_service.py",
+        "worker/src/lib/artifactLifecycle.ts",
+        "worker/src/lib/auditJsonArchive.ts",
+        "worker/src/lib/marketScreener.ts",
+        "worker/src/lib/pitResidualFunnelEnrichment.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "screener_funnel_runs",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/artifactLifecycle.ts",
+        "worker/src/lib/marketScreener.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "storage_capacity_daily",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:s12",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/storageCapacityTelemetry.ts"
+      ]
+    },
+    {
+      "domain": "ops",
+      "table": "system_logs",
+      "d1_execution_path": [
+        "controller_client",
+        "controller_direct_rest",
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest",
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest",
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:finlab_d1_proxy",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "modal:finlab_backfill",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "ml-controller/services/modal_app_inventory.py",
+        "ml-controller/services/pipeline_prediction_recovery.py",
+        "ml-controller/services/r33_serving_inputs.py",
+        "tools/finlab_v4_remote_backfill.py",
+        "worker/src/lib/l4PortfolioPlan.ts",
+        "worker/src/lib/notify.ts",
+        "worker/src/lib/premarketInfraHaltRebuild.ts"
+      ]
+    },
+    {
+      "domain": "core",
+      "table": "daily_recommendations",
+      "d1_execution_path": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:active8-oof-materialize",
+        "controller:dataset-snapshot-export",
+        "controller:l4-distribution-refresh",
+        "controller:optuna-research-sweep",
+        "controller:pipeline-v2",
+        "controller:s12-structure-batch",
+        "controller:screener-v2",
+        "controller:service",
+        "controller:verify-v2",
+        "controller:weekly-backtest-research",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/recommendation_service.py",
+        "worker/src/lib/auditJsonArchive.ts",
+        "worker/src/lib/marketScreener.ts",
+        "worker/src/lib/screenerSeedQuality.ts"
+      ]
+    },
+    {
+      "domain": "core",
+      "table": "stocks",
+      "d1_execution_path": [
+        "controller_proxy",
+        "modal_direct_rest(fallback)",
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_proxy",
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "controller",
+        "ml_service",
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:finlab_d1_proxy",
+        "modal:finlab_backfill",
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_proxy+node_runner+worker_binding",
+      "writer_files": [
+        "ml-controller/services/finlab_canonical_materializer.py",
+        "tools/finlab_v4_remote_backfill.py",
+        "worker/src/lib/finlabTaxonomy.ts",
+        "worker/src/lib/marketScreener.ts",
+        "worker/src/routes/stocks.ts"
+      ]
+    },
+    {
+      "domain": "paper",
+      "table": "exit_shadow_log",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/paperMarketData.ts",
+        "worker/src/lib/paperSwingRuntime.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "paper",
+      "table": "paper_execution_events",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/auditJsonArchive.ts",
+        "worker/src/lib/l4EntryContinuation.ts",
+        "worker/src/lib/paperCorporateActions.ts",
+        "worker/src/lib/paperCorporateOpeningBasis.ts",
+        "worker/src/lib/paperExecutionEvents.ts",
+        "worker/src/lib/paperExitTasks.ts",
+        "worker/src/lib/paperWorkerTasks.ts",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "paper",
+      "table": "paper_or_range_v1",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/paperOrRangeState.ts"
+      ]
+    },
+    {
+      "domain": "paper",
+      "table": "paper_settlements",
+      "d1_execution_path": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "node_runner",
+        "worker_binding"
+      ],
+      "retention_only_d1_execution_paths": [],
+      "writer_runtimes": [
+        "node_runner",
+        "worker"
+      ],
+      "writer_processes": [
+        "node:screener",
+        "worker"
+      ],
+      "multi_writer_pattern": "shared_ts_worker_and_node_runner",
+      "writer_files": [
+        "worker/src/lib/paperEntryTasks.ts",
+        "worker/src/lib/paperMarketData.ts",
+        "worker/src/lib/paperOrderIntent.ts",
+        "worker/src/lib/paperSellTransaction.ts",
+        "worker/src/lib/paperSettlementTasks.ts",
+        "worker/src/routes/paper.ts"
+      ]
+    },
+    {
+      "domain": "research",
+      "table": "backtest_results",
+      "d1_execution_path": [
+        "controller_client",
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+worker_binding",
+      "writer_files": [
+        "ml-controller/services/backtest_result_store.py",
+        "ml-controller/services/backtest_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "research",
+      "table": "monte_carlo_results",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_direct_rest)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/monte_carlo_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "research",
+      "table": "pbo_attempt_receipts",
+      "d1_execution_path": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_direct_rest)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/pbo_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "research",
+      "table": "pbo_results",
+      "d1_execution_path": [
+        "controller_client",
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client",
+        "controller_direct_rest"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:optuna-research-sweep",
+        "controller:service",
+        "controller:weekly-backtest-research",
+        "worker"
+      ],
+      "multi_writer_pattern": "cross_path:controller_client+controller_direct_rest+worker_binding",
+      "writer_files": [
+        "ml-controller/services/pbo_audit_store.py",
+        "ml-controller/services/pbo_service.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "execution",
+      "table": "broker_execution_events",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:service",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/broker_execution_repository.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "execution",
+      "table": "broker_execution_intents",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:service",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/broker_execution_repository.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    },
+    {
+      "domain": "execution",
+      "table": "broker_execution_legs",
+      "d1_execution_path": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "primary_d1_execution_paths": [
+        "controller_client",
+        "worker_binding"
+      ],
+      "business_d1_execution_paths": [
+        "controller_client"
+      ],
+      "retention_only_d1_execution_paths": [
+        "worker_binding"
+      ],
+      "writer_runtimes": [
+        "controller",
+        "worker"
+      ],
+      "writer_processes": [
+        "controller:service",
+        "worker"
+      ],
+      "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
+      "writer_files": [
+        "ml-controller/services/broker_execution_repository.py",
+        "worker/src/lib/retentionExactRows.ts"
+      ]
+    }
+  ]
+}

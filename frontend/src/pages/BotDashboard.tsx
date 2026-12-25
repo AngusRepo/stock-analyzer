@@ -12,6 +12,7 @@ import { useLocation, useSearch } from 'wouter'
 import { nextFillPageSize, pageKeepingFirstRow, TRADE_HISTORY_MIN_PAGE_SIZE, tradeHistoryMinFillHeight } from '@/lib/tradeHistoryFill'
 import { paperApi, backtestApi, adaptiveApi, recommendationsApi } from '@/lib/api'
 import { useAuth } from '@/_core/hooks/useAuth'
+import { ExecutionPaperReturn } from '@/components/ExecutionPaperReturn'
 import { Bot, ArrowUpRight, ArrowDownRight, ChevronDown, ChevronRight } from 'lucide-react'
 import { StockFactorTrajectoryPanel } from '@/components/PitFactorTrajectoryPanel'
 import AppShell from '@/components/AppShell'
@@ -1473,7 +1474,7 @@ function AdaptiveParamsCard() {
 // ─── 模擬交易主頁 ─────────────────────────────────────────────────────────
 
 export default function BotDashboard() {
-  const { isAuthenticated, login } = useAuth()
+  const { isAuthenticated, login, user } = useAuth()
 
   // ⚠ All hooks BEFORE conditional return（React rules of hooks — M15 教訓）
   const [drawerContext, setDrawerContext] = useState<StockQuickDrawerContext | null>(null)
@@ -1591,6 +1592,8 @@ export default function BotDashboard() {
             </button>
           </div>
         </div>
+
+        {user?.role === 'admin' && <ExecutionPaperReturn />}
 
         {activeTab === 'trading' ? (
           <>

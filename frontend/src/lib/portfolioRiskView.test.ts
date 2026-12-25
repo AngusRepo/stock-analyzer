@@ -134,3 +134,23 @@ test('T9: navHeaderText flags snapshot_stale as warm with 快照落後 and stays
   assert.equal(unknown.staleNote, null)
   assert.ok(!unknown.text.includes('快照落後'))
 })
+
+test('sector: ETF English codes display in Chinese while unknown codes and Chinese sectors stay unchanged', () => {
+  const etfMetric = {
+    ...m('sector'),
+    detail: { ...m('sector').detail, sector: 'domestic_etf', symbols: ['0050', '0056'] },
+  }
+  assert.equal(bulletView(etfMetric, risk).detail, '國內 ETF：0050、0056；進場關卡同產業 ≤ 2 檔（目前 1）')
+
+  const leveragedMetric = {
+    ...m('sector'),
+    detail: { ...m('sector').detail, sector: 'leveraged_etf', symbols: ['00631L'] },
+  }
+  assert.equal(bulletView(leveragedMetric, risk).detail, '槓桿／反向 ETF：00631L；進場關卡同產業 ≤ 2 檔（目前 1）')
+
+  const unknownMetric = {
+    ...m('sector'),
+    detail: { ...m('sector').detail, sector: 'commodity_etf', symbols: ['00999'] },
+  }
+  assert.equal(bulletView(unknownMetric, risk).detail, 'commodity_etf：00999；進場關卡同產業 ≤ 2 檔（目前 1）')
+})

@@ -16,7 +16,7 @@
     "static_writes_total": 22,
     "static_writes_domain_db": 22,
     "static_files_domain_db": 7,
-    "dynamic_writes_total": 58,
+    "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 6,
     "dynamic_unresolved_count": 0,
     "written_domain_tables_count": 37,
@@ -602,7 +602,376 @@
   "dynamic_writers": [
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1348,
+      "line": 1463,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1489,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1508,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1539,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1554,
+      "verb": "INSERT INTO",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1560,
+      "verb": "INSERT INTO",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1588,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1605,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1628,
+      "verb": "UPDATE",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1664,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1674,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1692,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1712,
+      "verb": "DELETE FROM",
+      "expr": "{quoted_table}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "returning",
+        "scalar_max_min_ifnull"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1750,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1760,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1777,
+      "verb": "INSERT INTO",
+      "expr": "{MIRROR_SCHEMA}",
+      "context": "OTHER",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": false,
+      "resolved_domain_tables": [],
+      "resolution_category": "pg_mirror_pg_side_sql",
+      "is_retention": false,
+      "is_retired_migration_helper": false,
+      "retention_reason": null,
+      "sql_features": [
+        "multi_row_values"
+      ],
+      "evidence": "ml-controller/pg_mirror/ PG-side mirror SQL (targets PostgreSQL, not D1)"
+    },
+    {
+      "file": "ml-controller/pg_mirror/apply.py",
+      "line": 1870,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -627,7 +996,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1435,
+      "line": 1979,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -650,7 +1019,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1462,
+      "line": 2006,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -673,7 +1042,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1498,
+      "line": 2042,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -696,7 +1065,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/apply.py",
-      "line": 1515,
+      "line": 2059,
       "verb": "INSERT INTO",
       "expr": "{MIRROR_SCHEMA}",
       "context": "OTHER",
@@ -719,7 +1088,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/catchup.py",
-      "line": 671,
+      "line": 679,
       "verb": "INSERT INTO",
       "expr": "{safe_schema}",
       "context": "OTHER",
@@ -742,7 +1111,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/catchup.py",
-      "line": 677,
+      "line": 685,
       "verb": "INSERT INTO",
       "expr": "{safe_schema}",
       "context": "OTHER",
@@ -765,7 +1134,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/catchup.py",
-      "line": 704,
+      "line": 712,
       "verb": "DELETE FROM",
       "expr": "{safe_schema}",
       "context": "OTHER",
@@ -786,7 +1155,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/catchup.py",
-      "line": 789,
+      "line": 797,
       "verb": "INSERT INTO",
       "expr": "{safe_schema}",
       "context": "OTHER",
@@ -807,7 +1176,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/catchup.py",
-      "line": 891,
+      "line": 899,
       "verb": "UPDATE",
       "expr": "{safe_schema}",
       "context": "OTHER",
@@ -849,7 +1218,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/parity.py",
-      "line": 3356,
+      "line": 3460,
       "verb": "INSERT INTO",
       "expr": "{tbl}",
       "context": "OTHER",
@@ -872,7 +1241,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/parity.py",
-      "line": 3437,
+      "line": 3541,
       "verb": "INSERT INTO",
       "expr": "{tbl}",
       "context": "OTHER",
@@ -893,7 +1262,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1812,
+      "line": 1814,
       "verb": "DELETE FROM",
       "expr": "{qual_tbl}",
       "context": "OTHER",
@@ -914,7 +1283,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 1963,
+      "line": 1965,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -937,7 +1306,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2117,
+      "line": 2119,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -958,7 +1327,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2141,
+      "line": 2143,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -979,7 +1348,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2210,
+      "line": 2212,
       "verb": "INSERT INTO",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1002,7 +1371,7 @@
     },
     {
       "file": "ml-controller/pg_mirror/translate.py",
-      "line": 2368,
+      "line": 2370,
       "verb": "DELETE FROM",
       "expr": "{self.target_schema}",
       "context": "OTHER",
@@ -1098,7 +1467,7 @@
     },
     {
       "file": "ml-controller/services/oof_hot_archive.py",
-      "line": 286,
+      "line": 313,
       "verb": "DELETE FROM",
       "expr": "{table}",
       "context": "C1/C2",
@@ -1481,7 +1850,7 @@
     },
     {
       "file": "worker/src/lib/artifactLifecycle.ts",
-      "line": 599,
+      "line": 598,
       "verb": "UPDATE",
       "expr": "${row.target_table}",
       "context": "W1+APST",
@@ -1504,7 +1873,7 @@
     },
     {
       "file": "worker/src/lib/auditJsonArchive.ts",
-      "line": 784,
+      "line": 785,
       "verb": "UPDATE",
       "expr": "${target.table}",
       "context": "W1",
@@ -1973,7 +2342,7 @@
     },
     {
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 86,
+      "line": 93,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "context": "W1",
@@ -2014,7 +2383,7 @@
     {
       "kind": "dynamic",
       "file": "worker/src/lib/retentionSourceRelease.ts",
-      "line": 86,
+      "line": 93,
       "verb": "INSERT INTO",
       "expr": "${table}",
       "tables": [

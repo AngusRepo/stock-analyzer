@@ -266,7 +266,7 @@ elif args[:3] == ["scheduler", "jobs", "delete"]:
 
     env = {
         **os.environ,
-        "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
         "FAKE_STATE": str(state_file),
         "FAKE_LOG": str(log_file),
     }

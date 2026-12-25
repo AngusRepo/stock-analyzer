@@ -427,7 +427,7 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
     fake_gcloud.chmod(fake_gcloud.stat().st_mode | stat.S_IXUSR)
 
     env = dict(os.environ)
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_POLICY_JSON"] = str(policy_file)
     env["FAKE_GCLOUD_LOG"] = str(log_file)
     env["NO_COLOR"] = "1"

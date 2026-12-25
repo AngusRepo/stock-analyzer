@@ -750,8 +750,9 @@ def test_spool_permissions_checkpoint_exclusion_truncation_and_cleanup(tmp_path:
     )
     try:
         assert not pg_apply._is_under_dir(spool_dir, str(checkpoint_dir))
-        assert stat.S_IMODE(spool_dir.stat().st_mode) == 0o700
-        assert stat.S_IMODE(spool_path.stat().st_mode) == 0o600
+        if sys.platform != "win32":
+            assert stat.S_IMODE(spool_dir.stat().st_mode) == 0o700
+            assert stat.S_IMODE(spool_path.stat().st_mode) == 0o600
 
         # Write: inflight marker + 1 valid flush + 1 truncated trailing JSON line
         valid_flush = {
@@ -830,8 +831,9 @@ def test_screener_and_s12_parent_strip_pg_env_and_cleanup_on_node_failure(
         spool = Path(env["PG_MIRROR_SPOOL"])
         seen_spools.append(spool)
         assert spool.is_file()
-        assert stat.S_IMODE(spool.stat().st_mode) == 0o600
-        assert stat.S_IMODE(spool.parent.stat().st_mode) == 0o700
+        if sys.platform != "win32":
+            assert stat.S_IMODE(spool.stat().st_mode) == 0o600
+            assert stat.S_IMODE(spool.parent.stat().st_mode) == 0o700
         # Simulate node crash after writing nothing (still must clean up!)
         return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="simulated crash")
 

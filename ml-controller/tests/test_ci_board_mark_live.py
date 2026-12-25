@@ -393,7 +393,7 @@ def test_move_step_uses_verified_pages_step_output_without_re_curling(tmp_path):
     script = tmp_path / "move.sh"
     script.write_text(steps["Move board cards to Live"]["run"], encoding="utf-8")
     env = {
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "GITHUB_SHA": sha,
         "GITHUB_RUN_ID": "48252871101",
         "WORKER": "false",
@@ -451,7 +451,7 @@ fi
     script = tmp_path / "move.sh"
     script.write_text(steps["Move board cards to Live"]["run"], encoding="utf-8")
     env = {
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "GITHUB_SHA": new_sha,
         "GITHUB_RUN_ID": "48252871101",
         "WORKER": "false",
@@ -513,7 +513,7 @@ def test_move_step_logs_warning_and_omits_pages_when_all_retries_stale(tmp_path)
     script = tmp_path / "move.sh"
     script.write_text(steps["Move board cards to Live"]["run"], encoding="utf-8")
     env = {
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "GITHUB_SHA": new_sha,
         "GITHUB_RUN_ID": "48252871101",
         "WORKER": "false",
@@ -547,7 +547,7 @@ def test_move_step_skips_pages_without_retry_or_warning_when_main_moved(tmp_path
     script = tmp_path / "move.sh"
     script.write_text(steps["Move board cards to Live"]["run"], encoding="utf-8")
     env = {
-        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
         "GITHUB_SHA": sha,
         "GITHUB_RUN_ID": "48252871101",
         "WORKER": "true",

@@ -6,6 +6,33 @@ from datetime import datetime,timezone,timedelta
 from services.l4_distribution import digest
 from services.l4_distribution_runtime import run
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+PG_L4_REPLAN_REQUEST_BY_ID_SQL = (
+    "SELECT request_id, source_plan_id, result_plan_id, request_json, created_at "
+    "FROM paper.l4_replan_requests_v1 WHERE request_id = $1"
+)
+PG_L4_REPLAN_ACTIVATED_PLAN_BY_ID_SQL = (
+    "SELECT plan_id, account_id, signal_date, policy_identity, activated, "
+    "allocation_snapshot_id, payload_json, created_at "
+    "FROM paper.l4_portfolio_plans_v1 "
+    "WHERE plan_id = $1 AND account_id = 1 AND activated = 1"
+)
+PG_L4_REPLAN_HEAD_PLAN_SQL = (
+    "SELECT p.plan_id, p.account_id, p.signal_date, p.policy_identity, p.activated, "
+    "p.allocation_snapshot_id, p.payload_json, p.created_at "
+    "FROM paper.l4_portfolio_head_v1 h "
+    "JOIN paper.l4_portfolio_plans_v1 p ON h.plan_id = p.plan_id "
+    "WHERE h.account_id = 1"
+)
+PG_L4_REPLAN_INSERT_REQUEST_SQL = (
+    "INSERT INTO paper.l4_replan_requests_v1 (request_id, source_plan_id, request_json) "
+    "VALUES ($1, $2, $3) ON CONFLICT (request_id) DO NOTHING"
+)
+PG_L4_REPLAN_UPDATE_RESULT_PLAN_SQL = (
+    "UPDATE paper.l4_replan_requests_v1 SET result_plan_id = $1 "
+    "WHERE request_id = $2 AND result_plan_id IS NULL"
+)
+
 
 def replan(*, plan_id, veto_symbols, reason, paper, learning, account_reader, publisher, leases, weight_caps=None,
            inherit_source_forbidden_buys=True, publish=True):

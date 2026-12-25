@@ -101,6 +101,67 @@ export const PAPER_GATE_FILLED_SQL = `
      AND datetime(created_at) >= ? AND datetime(created_at) < ?
    GROUP BY slot`
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+export const PAPER_GATE_CHECKS_PG_SQL = `
+  WITH checks AS (
+    SELECT CASE
+             WHEN p.status IN ('cancelled', 'allocator_skip', 'skipped') THEN 'skipped'
+             WHEN p.status = 'quote_unavailable' THEN 'blocked'
+             WHEN EXISTS (
+               SELECT 1 FROM paper.paper_execution_events b
+                WHERE b.id > p.id AND b.id <= p.id + 5
+                  AND b.event_type = 'pending_buy' AND b.status = 'execution_blocked'
+                  AND b.symbol IS NOT DISTINCT FROM p.symbol
+                  AND b.reason IS NOT DISTINCT FROM p.reason
+                  AND b.account_id = p.account_id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM paper.paper_execution_events m
+                     WHERE m.id > p.id AND m.id < b.id
+                       AND m.event_type = 'pending_buy'
+                       AND m.symbol IS NOT DISTINCT FROM p.symbol
+                       AND m.account_id = p.account_id
+                  )
+             ) THEN 'blocked'
+             ELSE 'deferred'
+           END AS outcome,
+           p.status, p.reason, p.source, p.created_at,
+           CAST(substr(sv_compat.sqlite_datetime(p.created_at, '+8 hours'), 12, 2) AS INTEGER) * 60
+             + CAST(substr(sv_compat.sqlite_datetime(p.created_at, '+8 hours'), 15, 2) AS INTEGER) AS tw_minute
+      FROM paper.paper_execution_events p
+     WHERE p.trade_date >= $1 AND p.trade_date <= $2
+       AND p.event_type = 'pending_buy'
+       AND p.status IN ('checked_waiting', 'quote_unavailable', 'cancelled', 'allocator_skip', 'skipped')
+       AND p.account_id = $3
+  )
+  SELECT outcome, status, reason, source,
+         CASE WHEN tw_minute IS NULL THEN 'unknown'
+              WHEN tw_minute < 540 THEN 'before'
+              WHEN tw_minute >= 810 THEN 'after'
+              ELSE CAST((tw_minute - 540) / 15 AS TEXT) END AS slot,
+         COUNT(*) AS count, MAX(created_at) AS last_seen
+    FROM checks
+   GROUP BY outcome, status, reason, source, slot
+   ORDER BY count DESC, last_seen DESC NULLS LAST`
+
+export const PAPER_GATE_FILLED_PG_SQL = `
+  WITH filled_orders AS (
+    SELECT CAST(substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 12, 2) AS INTEGER) * 60
+             + CAST(substr(sv_compat.sqlite_datetime(created_at, '+8 hours'), 15, 2) AS INTEGER) AS tw_minute
+      FROM paper.paper_orders
+     WHERE account_id = $1 AND side = 'buy'
+       AND created_at >= $2 AND created_at < $3
+       AND source = 'auto_ml'
+       AND sv_compat.sqlite_datetime(created_at) >= $4
+       AND sv_compat.sqlite_datetime(created_at) < $5
+  )
+  SELECT CASE WHEN tw_minute IS NULL THEN 'unknown'
+              WHEN tw_minute < 540 THEN 'before'
+              WHEN tw_minute >= 810 THEN 'after'
+              ELSE CAST((tw_minute - 540) / 15 AS TEXT) END AS slot,
+         COUNT(*) AS filled
+    FROM filled_orders
+   GROUP BY slot`
+
 function shiftDate(date: string, days: number): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10)
 }

@@ -243,6 +243,16 @@ def parse_swing_entry_change_arg(item):
     return key, {'from': frm, 'to': to}
 
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+PG_ACTIVATE_L4_SEALED_PLAN_IDS_SQL = (
+    "SELECT plan_id FROM paper.l4_portfolio_plans_v1 WHERE account_id = 1 ORDER BY plan_id ASC"
+)
+PG_ACTIVATE_L4_SEALED_PLAN_PAYLOAD_SQL = (
+    "SELECT plan_id, payload_json FROM paper.l4_portfolio_plans_v1 "
+    "WHERE account_id = 1 AND plan_id = $1"
+)
+
+
 def sealed_plans(paper):
     # One plan per request: all payloads together (~128 MB on 2026-11-02) exceed a D1 response.
     ids = paper.query('SELECT plan_id FROM l4_portfolio_plans_v1 WHERE account_id=1 ORDER BY plan_id')

@@ -3,6 +3,10 @@ import { databaseForTable } from './dataDomainRegistry'
 import { ensurePaperCorporateSource } from './paperCorporateSource'
 import { setupMorningPendingBuys } from './pendingBuyOrchestrator'
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constant (not wired into live flow).
+export const PAPER_MORNING_RECOVERY_LATEST_PENDING_RUN_STATUS_PG_SQL =
+  "SELECT status FROM paper.pending_buy_runs WHERE trade_date = $1 AND status <> 'superseded' ORDER BY id DESC LIMIT 1"
+
 /** The preopen retry shares the original settlement/setup owners. An empty or
  * halted run is a valid decision, not permission to replace that decision. */
 export async function recoverPaperMorningSetup(

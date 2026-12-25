@@ -8,6 +8,27 @@ from services.paired_nav_collection import shadow_failure
 from services.paired_nav_journal import digest, materialize_staged_receipts
 from services.paired_nav_lifecycle import registered_pairs
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
+# includes this file's single core.stocks lookup per multi-domain single-pass rule).
+PG_NATIVE_HOLDINGS_POSITIONS_SQL = (
+    "SELECT symbol, shares FROM paper.paper_positions "
+    "WHERE account_id = $1 AND shares > 0 ORDER BY symbol ASC"
+)
+PG_NATIVE_HOLDINGS_RECEIVABLES_SQL = (
+    "SELECT action_id, symbol, shares_due FROM paper.paper_corporate_entitlements_v1 "
+    "WHERE account_id = $1 AND settled = 0 AND shares_due > 0 ORDER BY action_id ASC"
+)
+PG_NATIVE_HOLDINGS_ACCOUNT_EXISTS_SQL = (
+    "SELECT id FROM paper.paper_accounts WHERE id = $1"
+)
+
+
+def build_native_holdings_stocks_by_symbols_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return f"SELECT id, symbol, name, market FROM core.stocks WHERE symbol IN ({placeholders})"
+
 
 def _account_rows(query, account_id):
     positions = query('SELECT symbol,shares FROM paper_positions WHERE account_id=? AND shares>0 ORDER BY symbol', [account_id])

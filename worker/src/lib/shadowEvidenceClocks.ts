@@ -1,4 +1,5 @@
 import { databaseForDataDomain } from './dataDomainRegistry'
+import { routedQueryAll, type DualSqlSpec, type FlowRoutingContext } from './pgNativeRouting'
 import { rfsSparseClock } from './rfsSparseClock'
 import type { Bindings } from '../types'
 import {
@@ -256,20 +257,35 @@ export async function rfsClock(env: Bindings): Promise<EvidenceClock> {
   }
 }
 
+export const EXECUTION_PARITY_CLOCK_INTENTS_SQL: DualSqlSpec = {
+  id: 'exec.shadow_clock.intents_30d',
+  d1Sql: `SELECT trade_date, symbol, lower(side) AS side, status
+      FROM broker_execution_intents WHERE trade_date >= date('now', '-30 days')
+      ORDER BY trade_date DESC, symbol`,
+  pgSql:
+    "SELECT trade_date, symbol, LOWER(side) AS side, status " +
+    "FROM execution.broker_execution_intents " +
+    "WHERE trade_date >= to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-30 days', 'YYYY-MM-DD') " +
+    "ORDER BY trade_date DESC, symbol",
+}
+
 export type IntentRow = { trade_date: string; symbol: string; side: string; status: string }
 
-async function executionParityClock(env: Bindings): Promise<EvidenceClock> {
+async function executionParityClock(env: Bindings, routing?: FlowRoutingContext): Promise<EvidenceClock> {
   const paperDb = databaseForDataDomain(env, 'paper')
   const executionDb = databaseForDataDomain(env, 'execution')
-  const [paperResult, realResult] = await Promise.all([
+  const [paperResult, realRows] = await Promise.all([
     paperDb.prepare(`SELECT trade_date, symbol, lower(side) AS side, status
       FROM paper_order_intents WHERE trade_date >= date('now', '-30 days')
       ORDER BY trade_date DESC, symbol`).all<IntentRow>(),
-    executionDb.prepare(`SELECT trade_date, symbol, lower(side) AS side, status
-      FROM broker_execution_intents WHERE trade_date >= date('now', '-30 days')
-      ORDER BY trade_date DESC, symbol`).all<IntentRow>(),
+    routedQueryAll<IntentRow>({
+      domain: 'execution',
+      db: executionDb,
+      routing,
+      sql: EXECUTION_PARITY_CLOCK_INTENTS_SQL,
+    }),
   ])
-  return executionParityClockFromRows(paperResult.results ?? [], realResult.results ?? [])
+  return executionParityClockFromRows(paperResult.results ?? [], realRows)
 }
 
 /** Execution parity clock from the last 30 days of paper and broker intents (shared with the monitoring Worker). */

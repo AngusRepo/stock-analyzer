@@ -153,33 +153,59 @@ def normalize_latest_pbo_row(row: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def load_latest_gate_inputs(source: str = "backtest", pbo_source: str | None = None) -> dict[str, Any]:
+    from services.pg_native_routing import DualSql, routed_query
+
     resolved_pbo_source = pbo_source or source
-    backtest_row = _first(query(
-        """
+    backtest_row = _first(routed_query(
+        "research",
+        query,
+        DualSql(
+            statement_id="research.promotion.latest_backtest",
+            d1_sql="""
         SELECT *
         FROM backtest_results
         ORDER BY run_date DESC, created_at DESC
         LIMIT 1
-        """
+        """,
+            pg_sql="SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1",
+        ),
     ))
-    monte_carlo_row = _first(query(
-        """
+    monte_carlo_row = _first(routed_query(
+        "research",
+        query,
+        DualSql(
+            statement_id="research.promotion.latest_mc",
+            d1_sql="""
         SELECT *
         FROM monte_carlo_results
         WHERE source = ?
         ORDER BY run_date DESC, created_at DESC
         LIMIT 1
         """,
+            pg_sql=(
+                "SELECT * FROM research.monte_carlo_results "
+                "WHERE source = $1 ORDER BY run_date DESC, created_at DESC LIMIT 1"
+            ),
+        ),
         [source],
     ))
-    pbo_row = _first(query(
-        """
+    pbo_row = _first(routed_query(
+        "research",
+        query,
+        DualSql(
+            statement_id="research.promotion.latest_pbo",
+            d1_sql="""
         SELECT *
         FROM pbo_results
         WHERE source = ?
         ORDER BY run_date DESC, created_at DESC
         LIMIT 1
         """,
+            pg_sql=(
+                "SELECT * FROM research.pbo_results "
+                "WHERE source = $1 ORDER BY run_date DESC, created_at DESC LIMIT 1"
+            ),
+        ),
         [resolved_pbo_source],
     ))
 

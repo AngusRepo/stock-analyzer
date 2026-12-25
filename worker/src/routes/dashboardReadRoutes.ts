@@ -8,6 +8,75 @@ import { buildDashboardV4ChartPacket } from '../lib/dashboardV4Contract'
 import { readMarketRegimeState } from '../lib/marketRegimeState'
 import { readV41DataRuntimeStatus } from '../lib/v41DataRuntime'
 import { databaseForDataDomain, databaseForTable } from '../lib/dataDomainRegistry'
+import { routedQueryFirst, type DualSqlSpec } from '../lib/pgNativeRouting'
+
+export const DASHBOARD_BACKTEST_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.backtest_latest',
+  d1Sql: 'SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+}
+
+export const DASHBOARD_MC_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.mc_latest',
+  d1Sql: 'SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+  pgSql: 'SELECT * FROM research.monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+}
+
+export const DASHBOARD_PBO_ATTEMPT_SQL: DualSqlSpec = {
+  id: 'research.dashboard.pbo_latest_attempt',
+  d1Sql: `
+      SELECT
+        a.attempt_id,
+        a.run_date,
+        a.source,
+        a.status,
+        a.n_partitions,
+        a.observed_trades,
+        a.required_trades,
+        a.source_provenance_json,
+        a.pbo_result_id,
+        a.production_effect,
+        a.created_at,
+        p.pbo AS numeric_pbo,
+        p.n_combinations AS numeric_n_combinations,
+        p.n_oos_negative AS numeric_n_oos_negative,
+        p.oos_mean_return AS numeric_oos_mean_return,
+        p.is_mean_return AS numeric_is_mean_return,
+        p.degradation AS numeric_degradation,
+        p.go_live_verdict AS numeric_go_live_verdict,
+        p.verdict_reason AS numeric_verdict_reason
+      FROM pbo_attempt_receipts a
+      LEFT JOIN pbo_results p ON p.id = a.pbo_result_id
+      ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC
+      LIMIT 1
+    `,
+  pgSql:
+    'SELECT a.attempt_id, a.run_date, a.source, a.status, a.n_partitions, ' +
+    'a.observed_trades, a.required_trades, a.source_provenance_json, a.pbo_result_id, ' +
+    'a.production_effect, a.created_at, p.pbo AS numeric_pbo, ' +
+    'p.n_combinations AS numeric_n_combinations, p.n_oos_negative AS numeric_n_oos_negative, ' +
+    'p.oos_mean_return AS numeric_oos_mean_return, p.is_mean_return AS numeric_is_mean_return, ' +
+    'p.degradation AS numeric_degradation, p.go_live_verdict AS numeric_go_live_verdict, ' +
+    'p.verdict_reason AS numeric_verdict_reason ' +
+    'FROM research.pbo_attempt_receipts a ' +
+    'LEFT JOIN research.pbo_results p ON p.id = a.pbo_result_id ' +
+    'ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC LIMIT 1',
+}
+
+export const DASHBOARD_PBO_LATEST_SQL: DualSqlSpec = {
+  id: 'research.dashboard.pbo_latest_result',
+  d1Sql: `SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo,
+              n_oos_negative, oos_mean_return, is_mean_return, degradation,
+              go_live_verdict, verdict_reason, created_at
+         FROM pbo_results
+        ORDER BY run_date DESC, created_at DESC
+        LIMIT 1`,
+  pgSql:
+    'SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo, ' +
+    'n_oos_negative, oos_mean_return, is_mean_return, degradation, ' +
+    'go_live_verdict, verdict_reason, created_at ' +
+    'FROM research.pbo_results ORDER BY run_date DESC, created_at DESC LIMIT 1',
+}
 import {
   ARCHIVED_STATUS_LABEL,
   loadDrainedDatasetArchiveStatus,
@@ -254,9 +323,11 @@ dashboardReadRoutes.get('/api/backtest/latest', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const row = await databaseForDataDomain(c.env, 'research').prepare(
-    'SELECT * FROM backtest_results ORDER BY run_date DESC, created_at DESC LIMIT 1'
-  ).first()
+  const row = await routedQueryFirst({
+    domain: 'research',
+    db: databaseForDataDomain(c.env, 'research'),
+    sql: DASHBOARD_BACKTEST_LATEST_SQL,
+  })
   return c.json(row ?? null)
 })
 
@@ -264,9 +335,11 @@ dashboardReadRoutes.get('/api/backtest/monte-carlo', async (c) => {
   const authError = await requireAdminOrServiceToken(c)
   if (authError) return authError
 
-  const row = await databaseForDataDomain(c.env, 'research').prepare(
-    'SELECT * FROM monte_carlo_results ORDER BY run_date DESC, created_at DESC LIMIT 1'
-  ).first()
+  const row = await routedQueryFirst({
+    domain: 'research',
+    db: databaseForDataDomain(c.env, 'research'),
+    sql: DASHBOARD_MC_LATEST_SQL,
+  })
   return c.json(row ?? null)
 })
 
@@ -512,40 +585,16 @@ dashboardReadRoutes.get('/api/backtest/pbo', async (c) => {
 
   const db = databaseForDataDomain(c.env, 'research')
   const [attemptRow, latestNumericResult] = await Promise.all([
-    db.prepare(`
-      SELECT
-        a.attempt_id,
-        a.run_date,
-        a.source,
-        a.status,
-        a.n_partitions,
-        a.observed_trades,
-        a.required_trades,
-        a.source_provenance_json,
-        a.pbo_result_id,
-        a.production_effect,
-        a.created_at,
-        p.pbo AS numeric_pbo,
-        p.n_combinations AS numeric_n_combinations,
-        p.n_oos_negative AS numeric_n_oos_negative,
-        p.oos_mean_return AS numeric_oos_mean_return,
-        p.is_mean_return AS numeric_is_mean_return,
-        p.degradation AS numeric_degradation,
-        p.go_live_verdict AS numeric_go_live_verdict,
-        p.verdict_reason AS numeric_verdict_reason
-      FROM pbo_attempt_receipts a
-      LEFT JOIN pbo_results p ON p.id = a.pbo_result_id
-      ORDER BY a.run_date DESC, a.created_at DESC, a.attempt_id DESC
-      LIMIT 1
-    `).first<Record<string, any>>(),
-    db.prepare(
-      `SELECT id, run_date, source, n_partitions, n_combinations, n_trades, pbo,
-              n_oos_negative, oos_mean_return, is_mean_return, degradation,
-              go_live_verdict, verdict_reason, created_at
-         FROM pbo_results
-        ORDER BY run_date DESC, created_at DESC
-        LIMIT 1`
-    ).first<Record<string, any>>(),
+    routedQueryFirst<Record<string, any>>({
+      domain: 'research',
+      db,
+      sql: DASHBOARD_PBO_ATTEMPT_SQL,
+    }),
+    routedQueryFirst<Record<string, any>>({
+      domain: 'research',
+      db,
+      sql: DASHBOARD_PBO_LATEST_SQL,
+    }),
   ])
 
   let latestAttempt: Record<string, any> | null = null

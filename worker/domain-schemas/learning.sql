@@ -3554,6 +3554,7 @@ CREATE TABLE IF NOT EXISTS l4_opb_arm_replay_runs_v1 (
   missing_price_dates_json TEXT NOT NULL,
   finished_at TEXT NOT NULL,
   warm_start_json TEXT NOT NULL DEFAULT '{}',
+  context_identity TEXT NOT NULL DEFAULT '',
   PRIMARY KEY(business_date, execution_id)
 );
 
@@ -3674,6 +3675,9 @@ CREATE TABLE IF NOT EXISTS signal_strength_bucket_daily_v1 (
 
 CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_v2_signal_date
   ON l4_opb_arm_replay_v2(signal_date, context_identity);
+
+CREATE INDEX IF NOT EXISTS idx_l4_opb_arm_replay_runs_v1_context_finished
+  ON l4_opb_arm_replay_runs_v1(business_date, context_identity, finished_at);
 
 CREATE TRIGGER IF NOT EXISTS trg_model_artifact_registry_revision_insert
       AFTER INSERT ON "model_artifact_registry"

@@ -309,15 +309,20 @@ def test_r33_monthly_lifecycle_mkt16_precheck_propagation_and_c6_guard(monkeypat
     })
     assert tail_refusals == {"MASTER_RESID3": tail_reason}
 
-    # 2c. Pre-trigger master_mkt16_coverage_early_report surfaces MASTER full-prep tail gap upfront
+    # 2c. Pre-trigger master_mkt16_coverage_early_report surfaces MASTER full-prep tail gap upfront (P + O)
     async def _fake_precheck(payload):
-        assert payload["aliases"] == ["MASTER", "MASTER_RESID3"]
+        assert payload["aliases"] == ["MASTER", "MASTER_RESID3", "MASTER_MKT16O", "MASTER_RESID3_MKT16O"]
         return {
             "schema_version": life.BLOCK_PRECHECK_SCHEMA,
             "through": payload["through"],
             "prep_manifest_checksum": payload["dataset_snapshot"]["manifest_checksum"],
             "gcs_bucket": "b",
-            "results": {"MASTER": tail_reason, "MASTER_RESID3": tail_reason},
+            "results": {
+                "MASTER": tail_reason,
+                "MASTER_RESID3": tail_reason,
+                "MASTER_MKT16O": None,
+                "MASTER_RESID3_MKT16O": None,
+            },
         }
 
     monkeypatch.setattr(life, "BLOCK_PRECHECK_CALL", _fake_precheck)
@@ -404,19 +409,62 @@ def test_wei_1220_aq1_master_disable_only_disables_base_family_and_challenger_en
     assert "MASTER_RESID3" in plan_a["challenger_models"]
     assert "MASTER_RESID3" in plan_a["release_models"]
 
-    # (b) R33_FAMILY_DISABLED=MASTER + R33_OOF_CHALLENGER_MODELS excluding master_resid3 -> absent from all 3
-    active_slots = [slot for slot in R33_CHALLENGER_SLOTS if slot not in R33_RETIRED_CHALLENGER_SLOTS]
-    non_master_slots = [slot for slot in active_slots if slot != "master_resid3"]
-    assert len(non_master_slots) == len(active_slots) - 1 and "master_resid3" not in non_master_slots
-    assert {"et_mkt16o", "et_mkt18o"} <= set(non_master_slots)
-    # Fail-closed runbook drift guard (PR #755 r2 F2): docs/R33_MONTHLY_LIFECYCLE.md explicit list must match roster.
+    # (b) R33_FAMILY_DISABLED + R33_OOF_CHALLENGER_MODELS excluding no-go family variants:
+    # Fail-closed runbook drift guard (PR #755 r2 F2 + PR #807 r1 F2):
+    # docs/R33_MONTHLY_LIFECYCLE.md must carry all 3 explicit no-go slot lists
+    # (ModernNCA, MASTER, ModernNCA+MASTER), and EVERY list must match the live roster derivation.
+    from services.alpha_model_roster import R33_CHALLENGER_BASE
     import re
     from pathlib import Path
+
+    active_slots = [slot for slot in R33_CHALLENGER_SLOTS if slot not in R33_RETIRED_CHALLENGER_SLOTS]
     runbook_text = (Path(__file__).resolve().parents[2] / "docs" / "R33_MONTHLY_LIFECYCLE.md").read_text(encoding="utf-8")
-    m_runbook = re.search(r"`(lgbm_mkt0,[a-z0-9_,]+)`", runbook_text)
-    assert m_runbook is not None, "runbook explicit R33_OOF_CHALLENGER_MODELS slot list missing"
-    runbook_slots = m_runbook.group(1).split(",")
-    assert set(runbook_slots) == set(non_master_slots) and runbook_slots == non_master_slots
+
+    no_go_cases = [
+        ("ModernNCA", {"ModernNCA"}, {"modernnca_mkt16o"}),
+        ("MASTER", {"MASTER"}, {"master_resid3", "master_mkt16o", "master_resid3_mkt16o"}),
+        ("ModernNCA,MASTER", {"ModernNCA", "MASTER"}, {"modernnca_mkt16o", "master_resid3", "master_mkt16o", "master_resid3_mkt16o"}),
+    ]
+    parsed_runbook_lists: dict[str, list[str]] = {}
+    for env_val, disabled_families, expected_dropped in no_go_cases:
+        expected_kept = [
+            slot for slot in active_slots
+            if R33_CHALLENGER_BASE[R33_CHALLENGER_SLOTS[slot]][0] not in disabled_families
+        ]
+        actual_dropped = set(active_slots) - set(expected_kept)
+        assert actual_dropped == expected_dropped, (env_val, actual_dropped, expected_dropped)
+        pattern = re.compile(
+            rf"`R33_FAMILY_DISABLED={re.escape(env_val)}`[^\n]*\n\s*`(lgbm_mkt0,[a-z0-9_,]+)`"
+        )
+        m_case = pattern.search(runbook_text)
+        assert m_case is not None, f"runbook explicit R33_OOF_CHALLENGER_MODELS list missing for R33_FAMILY_DISABLED={env_val}"
+        runbook_slots = m_case.group(1).split(",")
+        assert set(runbook_slots) == set(expected_kept) and runbook_slots == expected_kept, (
+            env_val, runbook_slots, expected_kept
+        )
+        assert not (set(runbook_slots) & expected_dropped), (env_val, set(runbook_slots) & expected_dropped)
+        parsed_runbook_lists[env_val] = runbook_slots
+
+    # Ensure there are exactly 3 slot lists in the runbook (no stale 4th list left behind)
+    assert len(re.findall(r"`(lgbm_mkt0,[a-z0-9_,]+)`", runbook_text)) == 3
+
+    # Verify ModernNCA no-go also removes modernnca_mkt16o via _r33_challenger_models()
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA")
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(parsed_runbook_lists["ModernNCA"]))
+    assert "ModernNCA" not in wf._r33_active_training_model_set()
+    assert "modernnca_mkt16o" not in wf._r33_challenger_models()
+
+    # Verify both-disabled removes all 4 NN challenger slots via _r33_challenger_models()
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA,MASTER")
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(parsed_runbook_lists["ModernNCA,MASTER"]))
+    both_active = wf._r33_active_training_model_set()
+    assert "ModernNCA" not in both_active and "MASTER" not in both_active
+    both_slots = wf._r33_challenger_models()
+    assert not (set(both_slots) & {"modernnca_mkt16o", "master_resid3", "master_mkt16o", "master_resid3_mkt16o"})
+
+    non_master_slots = parsed_runbook_lists["MASTER"]
+    assert {"et_mkt16o", "et_mkt18o", "lgbm_notech_mkt16o", "lgbm_chipfund_mkt16o", "lgbm_h20_mkt16o", "modernnca_mkt16o"} <= set(non_master_slots)
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "MASTER")
     monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", ",".join(non_master_slots))
 
     # 1. Fold challenger request explicitly excludes master_resid3

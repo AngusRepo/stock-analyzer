@@ -48,6 +48,7 @@ export const DROP_REASON_LABELS: Record<string, string> = {
   price_out_of_range: '股價不在範圍',
   insufficient_price_history: '價格歷史不足',
   hard_trading_restriction_block: '交易限制（處置／全額交割）',
+  disposition_precursor_block: '處置前兆（連續注意）',
   etf_excluded: 'ETF 排除',
   zero_volume: '零成交量',
   l05_liquidity_observations_insufficient: '流動性觀測不足',

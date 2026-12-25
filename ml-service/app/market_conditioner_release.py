@@ -34,10 +34,22 @@ TREE_RELEASE_FUNCTION = "train_tree_market_challenger_release"
 TABM_RELEASE_FUNCTION = "train_tabm_market_challenger_release"
 RELEASE_FUNCTIONS = {"LightGBM": TREE_RELEASE_FUNCTION, "ExtraTrees": TREE_RELEASE_FUNCTION,
                      "TabM": TABM_RELEASE_FUNCTION}
-# Wei 2026-12-20 AQ2: MASTER and MASTER_RESID3 condition on the full prep [signal_date_min, signal_date_max]
-# (master_training.py extracts mkt16 before row_mask, matching TabM). N13 precheck evaluates both directly
-# over the full prep range instead of proxying ExtraTrees_MKT16's shorter [start, through] range.
-MASTER_PRECHECK_ALIASES: tuple[str, ...] = ("MASTER", "MASTER_RESID3")
+# Wei 2026-12-20 AQ2 & #747 PR-2b: MASTER and its P/O variants condition on the full prep
+# [signal_date_min, signal_date_max] (master_training.py extracts the market gate before row_mask,
+# matching TabM). N13 precheck evaluates all four directly over the full prep range instead of
+# proxying ExtraTrees_MKT16/MKT16O's shorter [start, through] range.
+MASTER_PRECHECK_ALIASES: tuple[str, ...] = (
+    "MASTER",
+    "MASTER_RESID3",
+    "MASTER_MKT16O",
+    "MASTER_RESID3_MKT16O",
+)
+_MASTER_PRECHECK_ARMS: dict[str, str] = {
+    "MASTER": "mkt16",
+    "MASTER_RESID3": "mkt16",
+    "MASTER_MKT16O": "mkt16o",
+    "MASTER_RESID3_MKT16O": "mkt16o",
+}
 MKT16_EARLY_REPORT_SCHEMA = "r33-mkt16-coverage-early-report-v1"
 # The captures a sealed prep binds and the block builders read (canonical_adjusted_prep manifest,
 # oof_forward_prep_v2 immutable receipt).
@@ -45,9 +57,9 @@ CAPTURE_KEYS = ("price_capture", "institutional_capture", "global_capture")
 
 
 def _precheck_family_and_arm(alias: str) -> tuple[str, str]:
-    """(base family, arm) for N13 block precheck (includes MASTER / MASTER_RESID3 full-prep mkt16)."""
-    if alias in MASTER_PRECHECK_ALIASES:
-        return "MASTER", "mkt16"
+    """(base family, arm) for N13 block precheck (includes MASTER / MASTER_RESID3 P & O full-prep)."""
+    if alias in _MASTER_PRECHECK_ARMS:
+        return "MASTER", _MASTER_PRECHECK_ARMS[alias]
     return challenger_base(alias)
 
 
@@ -471,7 +483,8 @@ def build_mkt16_coverage_early_report(blocks, prep_manifest: dict, *, sessions) 
     precheck = precheck_from_blocks(blocks, prep, through=end, sessions=sessions, aliases=list(MASTER_PRECHECK_ALIASES))
     session_list = [str(day)[:10] for day in sessions] if isinstance(sessions, (list, tuple)) else []
     block_details: dict[str, dict] = {}
-    for name in sorted(arm_blocks("mkt16")):
+    early_blocks = sorted(set(arm_blocks("mkt16")) | set(arm_blocks("mkt16o")))
+    for name in early_blocks:
         blk = (blocks or {}).get(name) if isinstance(blocks, dict) else None
         reason = None
         covered = 0
@@ -498,6 +511,8 @@ def build_mkt16_coverage_early_report(blocks, prep_manifest: dict, *, sessions) 
         }
     master_reason = precheck.get("MASTER")
     master_resid3_reason = precheck.get("MASTER_RESID3")
+    master_mkt16o_reason = precheck.get("MASTER_MKT16O")
+    master_resid3_mkt16o_reason = precheck.get("MASTER_RESID3_MKT16O")
     return {
         "schema_version": MKT16_EARLY_REPORT_SCHEMA,
         "prep_manifest_checksum": str(prep.get("manifest_checksum") or "") or None,
@@ -507,6 +522,9 @@ def build_mkt16_coverage_early_report(blocks, prep_manifest: dict, *, sessions) 
         "master_would_fail_closed": master_reason is not None,
         "master_reason": master_reason,
         "master_resid3_reason": master_resid3_reason,
+        "master_o_would_fail_closed": master_mkt16o_reason is not None,
+        "master_mkt16o_reason": master_mkt16o_reason,
+        "master_resid3_mkt16o_reason": master_resid3_mkt16o_reason,
         "blocks": block_details,
     }
 

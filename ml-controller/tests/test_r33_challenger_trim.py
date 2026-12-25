@@ -33,6 +33,8 @@ def test_the_trimmed_aliases_are_never_trained_candidates_or_servable():
         "LightGBM_MKT0", "ExtraTrees_MKT0", "ExtraTrees_MKT9", "ExtraTrees_MKT16",
         "TabM_MKT9", "ExtraTrees_MKT18", "ExtraTrees_MKT16O", "ExtraTrees_MKT18O", "LightGBM_NOETF",
         "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "MASTER_RESID3",
+        "LightGBM_NOTECH_MKT16O", "LightGBM_CHIPFUND_MKT16O", "LightGBM_H20_MKT16O",
+        "ModernNCA_MKT16O", "MASTER_MKT16O", "MASTER_RESID3_MKT16O",
     )
     from services.active8_release_model_profiles import challenger_profiles
     from services.formal_feature_contract import R33_PROFILE

@@ -22,6 +22,7 @@ JOB_MODE = 'opb_arm_replay'
 # daily-cadence executions, so a replay execution never stands in for the day's OOF job.
 JOB_CADENCE = 'opb_arm_replay'
 JOB_DATE_ENV = 'OOF_MATERIALIZE_OPB_REPLAY_DATE'
+JOB_CONTEXT_ENV = 'OOF_MATERIALIZE_OPB_REPLAY_CONTEXT'
 # Executions started per business date (not per night), claimed one at a time under a GCS
 # generation match before each RunJob (active8_daily_dispatch_guard.dispatch_replay_guarded,
 # keyed by business date; seeded from the provider's execution list). Engineering bound, not
@@ -83,6 +84,30 @@ RUN_COLUMNS = ('business_date', 'execution_id', 'schema_version', 'status', 'com
 def _policy_is_v3(config):
     from services.l4_opb_arm_replay import is_v3
     return is_v3(config.get('l4Distribution'))
+
+
+def current_context_identity(config) -> str:
+    """Live OPB v3 context_identity (64-hex); single source of truth via l4_opb_selection."""
+    from services.l4_opb_selection import context_identity
+    live = (config or {}).get('l4Distribution')
+    if not isinstance(live, dict):
+        raise ValueError('opb_replay_policy_missing')
+    artifact = live.get('artifact')
+    l3 = artifact.get('l3_identity') if isinstance(artifact, dict) else None
+    if not l3:
+        raise ValueError('opb_replay_l3_identity_missing')
+    return context_identity(live, l3)
+
+
+def resolve_replay_context(*, config=None, deadline=None):
+    """Read-only lookup of the active OPB v3 fingerprint for Worker marker binding."""
+    import time
+    deadline = time.monotonic() + CONFIG_DEADLINE_SECONDS if deadline is None else deadline
+    if config is None:
+        config = _load_config_within(min(CONFIG_DEADLINE_SECONDS, deadline - time.monotonic()))
+    if not _policy_is_v3(config):
+        return {'status': 'skipped', 'reason': 'policy_not_v3', 'context_identity': None}
+    return {'status': 'ok', 'context_identity': current_context_identity(config)}
 
 
 def _load_config(timeout=10.0):
@@ -248,6 +273,10 @@ def dispatch_independent_replay(business_date, *, jobs=None, config=None, bucket
             return failed('config_load', exc)
     if not _policy_is_v3(config):
         return {'status': 'skipped', 'business_date': business_date, 'reason': 'policy_not_v3'}
+    try:
+        context_id = current_context_identity(config)
+    except Exception as exc:
+        return failed('context_identity', exc)
     from services.active8_daily_dispatch_guard import dispatch_replay_guarded
     try:
         if jobs is None:
@@ -264,7 +293,8 @@ def dispatch_independent_replay(business_date, *, jobs=None, config=None, bucket
                        'active_execution': active.execution_id if active is not None else None}
         except Exception:
             running = {'job_running': None, 'active_execution': None}
-        return {'status': 'skipped', 'business_date': business_date, 'reason': 'outside_window', **running}
+        return {'status': 'skipped', 'business_date': business_date, 'reason': 'outside_window',
+                'context_identity': context_id, **running}
     try:
         if bucket is None:
             from services.walk_forward_retrain import _get_bucket       # the daily fence's bucket
@@ -273,17 +303,22 @@ def dispatch_independent_replay(business_date, *, jobs=None, config=None, bucket
         # nothing is started. Not alongside another execution of this job either: a
         # running OOF job books the same ledger (insert-or-verify).
         status, detail = dispatch_replay_guarded(
-            jobs, bucket, day=business_date, max_executions=MAX_EXECUTIONS_PER_BUSINESS_DATE, deadline=deadline,
+            jobs, bucket, day=business_date, context_identity=context_id,
+            max_executions=MAX_EXECUTIONS_PER_BUSINESS_DATE, deadline=deadline,
             env_overrides={'OOF_MATERIALIZE_MODE': JOB_MODE, 'OOF_MATERIALIZE_CADENCE': JOB_CADENCE,
-                           JOB_DATE_ENV: business_date, 'OOF_MATERIALIZE_RUN_ID': f'opb-arm-replay:{business_date}'})
+                           JOB_DATE_ENV: business_date, JOB_CONTEXT_ENV: context_id,
+                           'OOF_MATERIALIZE_RUN_ID': f'opb-arm-replay:{business_date}:{context_id[:8]}'})
     except Exception as exc:
         return failed('execution_dispatch', exc)
     if status == 'capped':
-        return {'status': 'capped', 'business_date': business_date, 'executions': detail}
+        return {'status': 'capped', 'business_date': business_date, 'executions': detail,
+                'context_identity': context_id}
     if status == 'busy':
         return {'status': 'busy', 'business_date': business_date,
-                'active_execution': detail.execution_id if detail is not None else None}
-    return {'status': 'spawned', 'business_date': business_date, 'execution_id': detail.execution_id}
+                'active_execution': detail.execution_id if detail is not None else None,
+                'context_identity': context_id}
+    return {'status': 'spawned', 'business_date': business_date, 'execution_id': detail.execution_id,
+            'context_identity': context_id}
 
 
 def independent_replay(business_date, *, execution_id, config=None, clients=None, now=None, warm=None):
@@ -312,25 +347,31 @@ def independent_replay(business_date, *, execution_id, config=None, clients=None
         # behaviour). The receipt is complete, so the Worker stops for the business date.
         result = {'status': 'skipped', 'reason': 'policy_not_v3', 'progress': 0}
         write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
-                          result=result, now=now)
-        return {**result, 'business_date': business_date, 'owner': 'independent_dispatch'}
+                          result=result, now=now, context_identity='')
+        return {**result, 'business_date': business_date, 'context_identity': '', 'owner': 'independent_dispatch'}
+    try:
+        context_id = current_context_identity(config)
+    except Exception:
+        context_id = ''
     result = attach_daily_replay(config, book_through(business_date), clients=clients)
-    # P2-5: the business date's first execution may be followed once more when it made no
-    # progress only because of transient errors (D1 transport, timeouts).
-    result['first_execution'] = _prior_executions(clients['learning'], business_date) == 0
+    # P2-5: the business date's first execution (per fingerprint) may be followed once more
+    # when it made no progress only because of transient errors (D1 transport, timeouts).
+    result['first_execution'] = _prior_executions(clients['learning'], business_date, context_identity=context_id) == 0
     if 'dates' not in result or not warm_start_enabled(config):
         # The live replay's setup failed, or no warm start: one receipt, as before.
         write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
-                          result=result, now=now)
-        return {**result, 'business_date': business_date, 'owner': 'independent_dispatch'}
+                          result=result, now=now, context_identity=context_id)
+        return {**result, 'business_date': business_date, 'context_identity': context_id, 'owner': 'independent_dispatch'}
     write_run_receipt(clients['learning'], business_date=business_date, execution_id=execution_id,
-                      result=result, warm={'status': 'running'}, now=now)
+                      result=result, warm={'status': 'running'}, now=now, context_identity=context_id)
     out = _run_warm_start(config, business_date, clients=clients, started=started, warm=warm)
     # Strictly after the live receipt (the Worker reads the newest finished_at).
     later = None if now is None else now + timedelta(seconds=time.monotonic() - started, microseconds=1)
     write_run_receipt(clients['learning'], business_date=business_date,
-                      execution_id=f'{execution_id}{WARM_RECEIPT_SUFFIX}', result=result, warm=out, now=later)
-    return {**result, 'warm_start': out, 'business_date': business_date, 'owner': 'independent_dispatch'}
+                      execution_id=f'{execution_id}{WARM_RECEIPT_SUFFIX}', result=result, warm=out, now=later,
+                      context_identity=context_id)
+    return {**result, 'warm_start': out, 'business_date': business_date, 'context_identity': context_id,
+            'owner': 'independent_dispatch'}
 
 
 # The second receipt row of an execution that ran the warm start (same live fields plus the
@@ -379,12 +420,24 @@ def warm_complete(warm, live_progress=0):
     return not (int(warm.get('progress') or 0) or int(live_progress or 0))
 
 
-def _prior_executions(learning, business_date):
+def _prior_executions(learning, business_date, context_identity=None):
     try:
-        rows = learning.query('SELECT COUNT(*) AS n FROM l4_opb_arm_replay_runs_v1 WHERE business_date=?',
-                              [business_date])
+        if context_identity:
+            rows = learning.query(
+                'SELECT COUNT(*) AS n FROM l4_opb_arm_replay_runs_v1 WHERE business_date=? AND context_identity=?',
+                [business_date, context_identity])
+        else:
+            rows = learning.query('SELECT COUNT(*) AS n FROM l4_opb_arm_replay_runs_v1 WHERE business_date=?',
+                                  [business_date])
         return int(rows[0]['n']) if rows else 0
-    except Exception:
+    except Exception as exc:
+        if context_identity and 'context_identity' in str(exc):
+            try:
+                rows = learning.query('SELECT COUNT(*) AS n FROM l4_opb_arm_replay_runs_v1 WHERE business_date=?',
+                                      [business_date])
+                return int(rows[0]['n']) if rows else 0
+            except Exception:
+                return 1
         return 1            # unknown: no extra retry, the business date ends on zero progress
 
 
@@ -407,11 +460,12 @@ def run_complete(result):
     return not (result.get('first_execution') and int(result.get('transient_failures') or 0))
 
 
-def write_run_receipt(learning, *, business_date, execution_id, result, warm=None, now=None):
-    """One immutable row per receipt; the Worker reads the newest for the date.
+def write_run_receipt(learning, *, business_date, execution_id, result, warm=None, now=None, context_identity=None):
+    """One immutable row per receipt; the Worker reads the newest for (business_date, context_identity).
 
     The date columns are the live replay's only; the warm start's go to warm_start_json
-    (learning 0077). A row with a warm start is complete only when both are."""
+    (learning 0077) and the OPB fingerprint to context_identity (learning 0088). A row with
+    a warm start is complete only when both are."""
     status = result.get('status') if result.get('status') in ('ok', 'failed', 'skipped') else 'failed'
     complete = run_complete(result) and warm_complete(warm, result.get('progress'))
     warm_body = {} if warm is None else {k: warm[k] for k in WARM_RECEIPT_FIELDS if k in warm}
@@ -422,21 +476,36 @@ def write_run_receipt(learning, *, business_date, execution_id, result, warm=Non
               'rejected_dates_json': json.dumps(sorted(result.get('rejected_dates') or [])),
               'missing_price_dates_json': json.dumps(sorted(result.get('missing_price_dates') or [])),
               'finished_at': (now or datetime.now(timezone.utc)).isoformat(),
-              'warm_start_json': json.dumps(warm_body, sort_keys=True, separators=(',', ':'), default=str)}
+              'warm_start_json': json.dumps(warm_body, sort_keys=True, separators=(',', ':'), default=str),
+              'context_identity': str(context_identity or '')}
 
     def insert(columns):
         marks = ','.join('?' for _ in columns)
         learning.batch_execute([(f'INSERT INTO l4_opb_arm_replay_runs_v1({",".join(columns)}) VALUES({marks}) '
                                  'ON CONFLICT(business_date,execution_id) DO NOTHING', [record[c] for c in columns])])
     try:
-        insert(RUN_COLUMNS + ('warm_start_json',))
+        insert(RUN_COLUMNS + ('warm_start_json', 'context_identity'))
     except Exception as exc:
-        # Deploy order guard: a controller ahead of learning migration 0077 still writes the
-        # live receipt (the Worker reads every column it knows); only the warm field is lost.
-        if 'warm_start_json' not in str(exc):
+        # Deploy order guard: a controller ahead of learning migration 0088 or 0077 still
+        # writes the receipt with the columns the DB has; older readers continue working.
+        err = str(exc)
+        if 'context_identity' in err:
+            import logging
+            logging.getLogger(__name__).error('[L4 OPB replay] receipt without context_identity (migration 0088 '
+                                              'not applied): %s', err[:200])
+            try:
+                insert(RUN_COLUMNS + ('warm_start_json',))
+            except Exception as inner:
+                if 'warm_start_json' not in str(inner):
+                    raise
+                logging.getLogger(__name__).error('[L4 OPB replay] receipt without warm_start_json (migration 0077 '
+                                                  'not applied): %s', str(inner)[:200])
+                insert(RUN_COLUMNS)
+        elif 'warm_start_json' in err:
+            import logging
+            logging.getLogger(__name__).error('[L4 OPB replay] receipt without warm_start_json (migration 0077 '
+                                              'not applied): %s', err[:200])
+            insert(RUN_COLUMNS)
+        else:
             raise
-        import logging
-        logging.getLogger(__name__).error('[L4 OPB replay] receipt without warm_start_json (migration 0077 '
-                                          'not applied): %s', str(exc)[:200])
-        insert(RUN_COLUMNS)
     return record

@@ -1,6 +1,6 @@
 {
   "schema_version": "cloudsql-s0-3-trigger-error-contract-v2",
-  "git_rev": "c7b79b67",
+  "git_rev": "d1e77e7e",
   "summary": {
     "domains": [
       "learning",
@@ -11,12 +11,12 @@
       "execution",
       "research"
     ],
-    "total_triggers": 167,
-    "total_trigger_tables": 67,
-    "distinct_error_messages": 48,
-    "domain_message_pairs": 55,
+    "total_triggers": 160,
+    "total_trigger_tables": 64,
+    "distinct_error_messages": 44,
+    "domain_message_pairs": 51,
     "messages_with_code_match_sites": 12,
-    "messages_with_runtime_error_matchers": 1,
+    "messages_with_runtime_error_matchers": 2,
     "sqlite_master_audit_sites_for_stage1_rewrite": 13,
     "global_sqlite_constraint_match_sites": 1
   },
@@ -36,7 +36,7 @@
   "global_constraint_match_sites": [
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 452,
+      "line": 461,
       "surface": "worker",
       "match_kind": "regex",
       "pattern": "SQLITE_CONSTRAINT|constraint failed",
@@ -101,8 +101,20 @@
       ],
       "code_match_sites": [
         {
+          "file": "ml-controller/routers/finlab.py",
+          "line": 36,
+          "surface": "controller",
+          "match_kind": "substring",
+          "pattern": "stocks_listing_capture_conflict",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "is_runtime_error_matcher": true,
+          "stage1_rewrite": null,
+          "snippet": "\"sqlite_master\",  # read-only trigger check (stocks_listing_capture_conflict)"
+        },
+        {
           "file": "tools/finlab_v4_remote_backfill.py",
-          "line": 4488,
+          "line": 5075,
           "surface": "controller",
           "match_kind": "substring",
           "pattern": "stocks_listing_capture_conflict",
@@ -114,7 +126,7 @@
         },
         {
           "file": "tools/finlab_v4_remote_backfill.py",
-          "line": 4494,
+          "line": 5081,
           "surface": "controller",
           "match_kind": "substring",
           "pattern": "stocks_listing_capture_conflict",
@@ -1294,114 +1306,6 @@
     },
     {
       "domain": "learning",
-      "message": "s12_calibration_frozen_identity",
-      "pg_sqlstate": "P0001",
-      "source_triggers": [
-        {
-          "table": "s12_calibration_work_v1",
-          "trigger_name": "s12_calibration_work_identity_v1",
-          "timing": "BEFORE",
-          "event": "UPDATE",
-          "update_of": [],
-          "has_when": true
-        },
-        {
-          "table": "s12_calibration_work_v1",
-          "trigger_name": "s12_calibration_work_no_replace_v1",
-          "timing": "BEFORE",
-          "event": "INSERT",
-          "update_of": [],
-          "has_when": true
-        }
-      ],
-      "code_match_sites": [],
-      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_identity: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
-      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
-      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 's12_calibration_frozen_identity: SQLITE_CONSTRAINT'}]",
-      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: s12_calibration_frozen_identity: SQLITE_CONSTRAINT",
-      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
-    },
-    {
-      "domain": "learning",
-      "message": "s12_calibration_frozen_lifecycle",
-      "pg_sqlstate": "P0001",
-      "source_triggers": [
-        {
-          "table": "s12_calibration_work_lifecycle_v1",
-          "trigger_name": "s12_calibration_work_lifecycle_immutable_v1",
-          "timing": "BEFORE",
-          "event": "UPDATE",
-          "update_of": [],
-          "has_when": false
-        },
-        {
-          "table": "s12_calibration_work_lifecycle_v1",
-          "trigger_name": "s12_calibration_work_lifecycle_no_replace_v1",
-          "timing": "BEFORE",
-          "event": "INSERT",
-          "update_of": [],
-          "has_when": true
-        }
-      ],
-      "code_match_sites": [],
-      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_lifecycle: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
-      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
-      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 's12_calibration_frozen_lifecycle: SQLITE_CONSTRAINT'}]",
-      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: s12_calibration_frozen_lifecycle: SQLITE_CONSTRAINT",
-      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
-    },
-    {
-      "domain": "learning",
-      "message": "s12_calibration_frozen_row",
-      "pg_sqlstate": "P0001",
-      "source_triggers": [
-        {
-          "table": "s12_calibration_work_rows_v1",
-          "trigger_name": "s12_calibration_work_rows_immutable_v1",
-          "timing": "BEFORE",
-          "event": "UPDATE",
-          "update_of": [],
-          "has_when": false
-        },
-        {
-          "table": "s12_calibration_work_rows_v1",
-          "trigger_name": "s12_calibration_work_rows_no_replace_v1",
-          "timing": "BEFORE",
-          "event": "INSERT",
-          "update_of": [],
-          "has_when": true
-        }
-      ],
-      "code_match_sites": [],
-      "d1_worker_actual_format": "D1_ERROR: s12_calibration_frozen_row: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
-      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
-      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 's12_calibration_frozen_row: SQLITE_CONSTRAINT'}]",
-      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: s12_calibration_frozen_row: SQLITE_CONSTRAINT",
-      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
-    },
-    {
-      "domain": "learning",
-      "message": "s12_calibration_work_receipt_required",
-      "pg_sqlstate": "P0001",
-      "source_triggers": [
-        {
-          "table": "s12_calibration_work_v1",
-          "trigger_name": "s12_calibration_work_no_delete_v1",
-          "timing": "BEFORE",
-          "event": "DELETE",
-          "update_of": [],
-          "has_when": false
-        }
-      ],
-      "code_match_sites": [],
-      "d1_worker_actual_format": "D1_ERROR: s12_calibration_work_receipt_required: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",
-      "d1_worker_format_evidence": "【已證實-local miniflare/wrangler】miniflare 4.x & wrangler d1 execute --local v4.100.0 emit `D1_ERROR: <msg>: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)`; remote D1 Worker binding tagged 【待證實】.",
-      "d1_rest_controller_format": "D1 request unsuccessful: [{'code': 7500, 'message': 's12_calibration_work_receipt_required: SQLITE_CONSTRAINT'}]",
-      "d1_rest_controller_alt_http_4xx_format": "D1 request failed: HTTP 400: s12_calibration_work_receipt_required: SQLITE_CONSTRAINT",
-      "d1_rest_controller_format_evidence": "【待證實】ml-controller/services/d1_client.py:271 formats `data.get('errors', data)` via Python repr (`D1 request unsuccessful: [{'code': 7500, 'message': '<msg>: SQLITE_CONSTRAINT'}]`); HTTP 4xx path at d1_client.py:263 emits `D1 request failed: HTTP 400: ...`. Exact remote D1 REST trigger payload requires live Stage 1 remote probe."
-    },
-    {
-      "domain": "learning",
       "message": "strategy_atomic_nav_immutable_receipt",
       "pg_sqlstate": "P0001",
       "source_triggers": [
@@ -1889,7 +1793,7 @@
         },
         {
           "file": "worker/src/lib/marketScreener.ts",
-          "line": 456,
+          "line": 465,
           "surface": "worker",
           "match_kind": "regex",
           "pattern": "artifact_r2_binding_missing|artifact_delete_in_progress_or_done",
@@ -1898,6 +1802,18 @@
           "is_runtime_error_matcher": true,
           "stage1_rewrite": null,
           "snippet": "[/artifact_r2_binding_missing|artifact_delete_in_progress_or_done/, 'evidence_artifact_unavailable'],"
+        },
+        {
+          "file": "worker/src/lib/retentionColdRestamp.ts",
+          "line": 309,
+          "surface": "worker",
+          "match_kind": "substring",
+          "pattern": "artifact_delete_in_progress_or_done",
+          "flags": "",
+          "purpose": "schema_or_error_constant",
+          "is_runtime_error_matcher": true,
+          "stage1_rewrite": null,
+          "snippet": "if (claim) fail('artifact_delete_in_progress_or_done')"
         }
       ],
       "d1_worker_actual_format": "D1_ERROR: artifact_delete_in_progress_or_done: SQLITE_CONSTRAINT (extended: SQLITE_CONSTRAINT_TRIGGER)",

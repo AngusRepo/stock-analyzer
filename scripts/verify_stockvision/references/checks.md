@@ -14,7 +14,7 @@
 
 ---
 
-## 2. 八項檢查明細（D2）
+## 2. 九項檢查明細（D2、#206）
 
 | # | Key | 檢查項目 | 重用工具／端點 | 預期值 | 失敗代表什麼與處理方式 |
 |---:|---|---|---|---|---|
@@ -26,6 +26,7 @@
 | 6 | `kv` | KV 與 config drift | 監控 Worker `GET /v1/kv-drift`（**不讀** `trading:config`／`trading:risk_config` 值、**永不讀** `kv-config:digest-key`）＋ `holiday:<today>/<next_trading_day>` ＋ live controller SHA `native_execution_behavior_release.json` `runtime_admission` 帶後綴 key（如 `ml:active8:paper_runtime_approval:v1:repin-...`）僅取存在性與版本欄位 | `kv-drift=clean` 且 live `runtime_admission` grant 存在 | `DRIFT` 代表 live KV 與 manifest 不一致；live grant 缺失判 `FAIL`（即使舊 base key 存在仍 `FAIL`）；缺 live SHA 或 `MONITORING_READ_TOKEN` 時標 `unavailable` |
 | 7 | `scheduler` | Scheduler IaC drift | `scripts/scheduler_iac_drift_readback.py --live-gcloud`（另卡交付） | JSON 合法且 `orphans`、`missing`、`retired_still_live`、`parity_drift` 四欄齊全（接受 list 或 dict，依 `#575` 格式 `parity_drift: {}`）且 `len()==0` | 工具尚未上線或缺少 gcloud 憑證（exit 2）標 `unavailable`；非 JSON、缺欄或任一欄位非空一律 fail-closed 判 `FAIL` |
 | 8 | `cd` | CD run 實跑驗證 | `git ls-remote origin refs/heads/main` ＋ `gh run list/view --repo AngusRepo/stock-analyzer --json url,jobs` ＋ `git show <live_sha>:ml-controller/services/native_execution_behavior_release.json` | 檢查每個單位對應其 `live SHA` 的最新 `status=completed` CD run（`--checks cd` 單獨執行亦會自動讀回 live SHA，讀不到標 `unavailable`），Deploy／Verify 成功且無任何 step failure 或 `Verify Pages skipped` | 列出任何 `failure` 步驟名稱；controller `new-grant` 手動 rollout 維持 `FAIL` 並明示「沒有 CD 部署紀錄（live 由手動 new-grant rollout 部署）」與 live SHA、`release_id`（取自 `runtime_admission` 後綴）及選填 receipt `attempt`；進行中 run 標 `unavailable` |
+| 9 | `ensemble_coverage` | 每檔整體預測覆蓋率（#206） | `references/d1-queries.sql`（`ops_pipeline_execution_status`、`learning_predictions_model_counts`，皆先 `EXPLAIN QUERY PLAN` 禁 `SCAN`）＋ `resolve_is_trading_day`／holiday KV | 最近一個應已跑完晚上選股的交易日：`pipeline_execution` 為 `success`，`ensemble` 筆數 > 0 且等於每一個 base model 筆數（不寫死模型名單與數量）；交易日 `21:45–隔日 07:35 TW` 與每日 `01:00–07:00 TW`（learning D1 維護窗）自動 `skipped(window)` | `last_error` 含 `formal_layer3_active8_ensemble_unavailable`／`_failed`／`_incomplete`、缺 `ensemble`、或筆數與任一 base model 不符皆 `FAIL`（observed 僅印日期、筆數、模型數、錯誤代碼，不印股號）；`pipeline_execution` 因其他原因 error 判 `FAIL` 並註明「其他原因」（不算 ensemble 缺列）；D1 讀不到標 `unavailable`；出現 `SCAN` 判 `FAIL(scan)` 且不執行 |
 
 ---
 

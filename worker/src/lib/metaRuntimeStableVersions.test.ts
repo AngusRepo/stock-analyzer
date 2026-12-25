@@ -3,7 +3,7 @@ import fs from 'node:fs'
 
 const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'))
 
-assert.equal(pkg.dependencies?.hono, '4.13.16', 'Hono should be pinned to reviewed stable version')
+assert.equal(pkg.dependencies?.hono, '4.13.26', 'Hono should be pinned to reviewed stable version')
 assert.equal(pkg.devDependencies?.wrangler, '4.100.0', 'Wrangler should be pinned to reviewed stable version')
 assert.equal(pkg.devDependencies?.miniflare, '4.20260611.0', 'Miniflare should be pinned to reviewed stable version')
 assert.equal(pkg.devDependencies?.esbuild, '0.27.3', 'esbuild should be pinned to keep native bundle identity stable')

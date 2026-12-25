@@ -18,14 +18,20 @@ import { assessSecondBreakout, authorizeSecondWaitingDeadline, SECOND_BREAKOUT_P
 import { openingRangeFromBars } from './paperOrRangeState'
 import { createSwingEntryAssessor } from './paperSwingAssessment'
 import {
+  isCallAuctionDiagnostic,
   isEligibleBackfillCandidate,
   isEligibleBackfillDonor,
   isRetryableOrderbookDiagnostic,
-  isSimtradeActiveDiagnostic,
   recheckSignalBoundaryOrderbooks,
   runIntradayCheck,
 } from './paperEntryTasks'
-import type { IntradayOHLC } from './paperIntradayData'
+import {
+  batchGetExecutionOrderbooks,
+  isCallAuctionDiagnosticText,
+  isCallAuctionOrderbookStatus,
+  type IntradayOHLC,
+} from './paperIntradayData'
+import { checkL4RotationGate } from './l4RotationGate'
 import { l4NativeFixture, useV2PrivatePolicy } from './l4NativeFixture.testSupport'
 import { RISK_CONFIG_FIXTURE } from './riskConfig.testSupport'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
@@ -620,9 +626,10 @@ test('Part B-5: createSwingEntryAssessor fails closed on invalid swingEntry conf
 })
 
 test('Part C(a): simtrade_active records defer/market_in_call_auction instead of error and never submits an order', async () => {
-  assert.equal(isSimtradeActiveDiagnostic('8932:simtrade_active;lot_type=board_lot;message=Latest_BidAsk_callback_is_simtrade'), true)
-  assert.equal(isSimtradeActiveDiagnostic('8932:waiting_callback;lot_type=board_lot'), false)
-  assert.equal(isSimtradeActiveDiagnostic('8932:stale_depth;lot_type=board_lot'), false)
+  assert.equal(isCallAuctionDiagnostic('8932:simtrade_active;lot_type=board_lot;message=Latest_BidAsk_callback_is_simtrade'), true)
+  assert.equal(isCallAuctionDiagnostic('8932:simtrade_only;lot_type=board_lot;message=Only_simtrade_BidAsk_callbacks_have_arrived_in_this_session'), true)
+  assert.equal(isCallAuctionDiagnostic('8932:waiting_callback;lot_type=board_lot'), false)
+  assert.equal(isCallAuctionDiagnostic('8932:stale_depth;lot_type=board_lot'), false)
 
   // Case 1: ALL pending symbols in simtrade_active -> no throw, no intraday-error KV, defer/market_in_call_auction, 0 orders
   const fAll = await setupIntradayHarness({
@@ -640,7 +647,11 @@ test('Part C(a): simtrade_active records defer/market_in_call_auction instead of
   await withPaperExecutionScope(fAll.ports, () => runIntradayCheck(fAll.env))
   assert.equal(fAll.kvs.get(`scheduler:run:intraday-error:${DAY}`), undefined, 'simtrade_active must not record intraday-error KV')
   const allEvents = fAll.sqls.paper.prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='8932'").all() as any[]
-  assert.ok(allEvents.some((e) => e.status === 'defer' && e.reason === 'market_in_call_auction'), `expected defer/market_in_call_auction, got ${JSON.stringify(allEvents)}`)
+  const simActiveEvt = allEvents.find((e) => e.status === 'defer' && e.reason === 'market_in_call_auction')
+  assert.ok(simActiveEvt, `expected defer/market_in_call_auction, got ${JSON.stringify(allEvents)}`)
+  const simActiveDetail = JSON.parse(simActiveEvt.detail_json)
+  assert.equal(simActiveDetail.simtrade_status, 'simtrade_active')
+  assert.equal(simActiveDetail.simtrade_active, true, 'existing simtrade_active events must keep detail.simtrade_active===true')
   assert.ok(!allEvents.some((e) => e.status === 'error'), 'simtrade_active must never record status=error')
   assert.equal((fAll.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_orders').get() as any).n, 0)
 
@@ -1590,5 +1601,269 @@ test('Part B-8 (Arm ① CR r2 mutation killers R3-R10, R17, R18 + §3-2/§3-3/§
     const snap = await withPaperExecutionScope(fPersist.ports, () => loadPendingBuySnapshot(fPersist.env, DAY, { allowFallbackRecent: false }))
     const activeSyms = snap.result.pendingBuys.map((b) => b.symbol)
     assert.deepEqual(activeSyms, ['2317'], 'R18: promoted weak_waiting backup 2317 must persist in active pendingBuys (donor 2330 removed)')
+  }
+})
+
+test('board#822: unified call-auction status helper covers simtrade_only + simtrade_active across orderbook, entry replay, mixed stale_depth, and l4RotationGate', async () => {
+  // §5-1 Unit: single source of truth isCallAuctionOrderbookStatus
+  assert.equal(isCallAuctionOrderbookStatus('simtrade_only'), true)
+  assert.equal(isCallAuctionOrderbookStatus('simtrade_active'), true)
+  assert.equal(isCallAuctionOrderbookStatus(' SIMTRADE_ONLY '), true)
+  assert.equal(isCallAuctionOrderbookStatus('Simtrade_Active'), true)
+  for (const nonCallAuction of [
+    'empty_depth',
+    'error',
+    'no_depth',
+    'proxy_disconnected',
+    'stale_depth',
+    'waiting_callback',
+    'watch_capacity_exceeded',
+    'ok',
+    '',
+  ]) {
+    assert.equal(isCallAuctionOrderbookStatus(nonCallAuction), false, `status ${nonCallAuction} must not be classified as call-auction`)
+  }
+  assert.equal(isRetryableOrderbookDiagnostic('8932:simtrade_only;lot_type=board_lot'), false)
+  assert.equal(
+    isCallAuctionDiagnosticText('8932:simtrade_only;lot_type=board_lot;message=Only_simtrade_BidAsk_callbacks_have_arrived_in_this_session'),
+    true,
+  )
+  assert.equal(
+    isCallAuctionDiagnosticText(JSON.stringify({ simtrade_status: 'simtrade_only', orderbook_diagnostic: '8932:simtrade_only;lot_type=board_lot' })),
+    true,
+  )
+  assert.equal(isCallAuctionDiagnosticText(JSON.stringify({ simtrade_active: true })), true)
+  assert.equal(isCallAuctionDiagnosticText(JSON.stringify({ simtrade_active: false })), false)
+  assert.equal(isCallAuctionDiagnosticText(JSON.stringify({ orderbook_diagnostic: '3045:stale_depth;lot_type=board_lot' })), false)
+  assert.equal(isCallAuctionDiagnosticText(null), false)
+
+  // normalizeShioajiOrderbook rejects both simtrade_only and simtrade_active via shared helper
+  {
+    const fNorm = l4NativeFixture()
+    fNorm.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    fNorm.ports.fetchFrozen = async () => new Response(JSON.stringify({
+      status: 'ok',
+      data: {
+        '8932': { status: 'simtrade_only', symbol: '8932', bid: 30.5, ask: 31.0, last: 30.8, lot_type: 'board_lot' },
+        '2330': { status: 'simtrade_active', symbol: '2330', bid: 100.0, ask: 100.5, last: 100.0, lot_type: 'board_lot' },
+      },
+      errors: {},
+    }), { status: 200 })
+    const books = await withPaperExecutionScope(fNorm.ports, () => batchGetExecutionOrderbooks(['8932', '2330'], fNorm.env))
+    assert.equal(books.result.size, 0, 'simtrade_only and simtrade_active orderbooks must normalize to null')
+    fNorm.close()
+  }
+
+  // §5-2 Replay: 12/21 8932 at 09:00 and 09:01 with structured simtrade_only diagnostic fixture
+  const { firstSignalOffsetMinutes: _omitDerivedOffset, ...validKvSwingEntry } = SWING_ENTRY_CONFIG_DEFAULTS
+  const replayTicks = [
+    { clock: '09:00:19', heartbeatAge: 86, events: 45, lastEvent: `${DAY}T09:00:15.854268+08:00` },
+    { clock: '09:01:22', heartbeatAge: 28, events: 58, lastEvent: `${DAY}T09:01:21.057852+08:00` },
+  ]
+  for (const tick of replayTicks) {
+    const fReplay = await setupIntradayHarness({
+      symbols: ['8932'],
+      clock: tick.clock,
+      swingEntry: validKvSwingEntry,
+      orderbooksHandler: () => new Response(JSON.stringify({
+        detail: {
+          status: 'empty',
+          errors: {
+            '8932': {
+              status: 'simtrade_only',
+              symbol: '8932',
+              lot_type: 'board_lot',
+              confirmation_mode: 'unconfirmed',
+              bidask_subscribed: true,
+              message: 'Only simtrade BidAsk callbacks have arrived in this session',
+              stream_heartbeat_age_ms: tick.heartbeatAge,
+              max_quote_age_ms: 1500,
+              refresh_wait_seconds: 2,
+              bid_levels: 0,
+              ask_levels: 0,
+              bidask_event_count: tick.events,
+              last_bidask_event_at: tick.lastEvent,
+            },
+          },
+        },
+      }), { status: 503 }),
+    })
+    ;(fReplay.env as any).DISCORD_WEBHOOK_URL = 'https://discord.invalid/webhook'
+    const run = await withPaperExecutionScope(fReplay.ports, () => runIntradayCheck(fReplay.env))
+    assert.equal(
+      fReplay.kvs.get(`scheduler:run:intraday-error:${DAY}`),
+      undefined,
+      `${tick.clock}: simtrade_only must not write intraday-error KV`,
+    )
+    assert.equal(
+      run.notifications.filter((n) => n.channel === 'discord').length,
+      0,
+      `${tick.clock}: simtrade_only must not emit Discord error notifications`,
+    )
+    const events8932 = fReplay.sqls.paper
+      .prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='8932' AND event_type='intraday_technical_decision'")
+      .all() as Array<{ status: string; reason: string; detail_json: string }>
+    const callAuctionEvents = events8932.filter((e) => e.reason === 'market_in_call_auction')
+    assert.equal(callAuctionEvents.length, 1, `${tick.clock}: expected 1 market_in_call_auction event, got ${JSON.stringify(events8932)}`)
+    assert.equal(callAuctionEvents[0].status, 'defer')
+    const detail = JSON.parse(callAuctionEvents[0].detail_json)
+    assert.equal(detail.simtrade_status, 'simtrade_only')
+    assert.equal('simtrade_active' in detail, false, 'simtrade_only event detail must NOT set simtrade_active')
+    assert.ok(
+      String(detail.orderbook_diagnostic).startsWith('8932:simtrade_only;lot_type=board_lot;'),
+      `unexpected diagnostic: ${detail.orderbook_diagnostic}`,
+    )
+    const errorCount = (fReplay.sqls.paper.prepare("SELECT COUNT(*) AS n FROM paper_execution_events WHERE status='error'").get() as any).n
+    assert.equal(errorCount, 0, `${tick.clock}: 0 status=error events expected`)
+    assert.equal((fReplay.sqls.paper.prepare('SELECT COUNT(*) AS n FROM paper_orders').get() as any).n, 0)
+    const snapAfter = (await withPaperExecutionScope(fReplay.ports, () => loadPendingBuySnapshot(fReplay.env, DAY, { allowFallbackRecent: false }))).result
+    assert.equal(snapAfter.pendingBuys[0]?.execution_status, 'checked_waiting')
+    assert.ok(
+      (snapAfter.pendingBuys[0]?.watch_points ?? []).some((wp) => wp.includes('market_in_call_auction')),
+      `expected market_in_call_auction in watch_points, got ${JSON.stringify(snapAfter.pendingBuys[0]?.watch_points)}`,
+    )
+    const kvMetaRaw = fReplay.kvs.get(`paper:pending_buys_meta:${DAY}`)
+    assert.ok(kvMetaRaw, `${tick.clock}: paper:pending_buys_meta must be written on call-auction checked_waiting transition`)
+    const kvMeta = JSON.parse(kvMetaRaw)
+    assert.equal(kvMeta.reason, 'market_in_call_auction')
+    assert.equal(kvMeta.simtrade_status, 'simtrade_only')
+    assert.equal('simtrade_active' in kvMeta, false)
+    fReplay.close()
+  }
+
+  // §5-3 Mixed case: same tick 8932=simtrade_only + 3045=stale_depth + 2330=valid quote
+  {
+    const fMixed = await setupIntradayHarness({
+      symbols: ['8932', '3045', '2330'],
+      clock: '09:05:05',
+      swingEntry: validKvSwingEntry,
+      orderbooksHandler: () => new Response(JSON.stringify({
+        status: 'partial',
+        data: {
+          '2330': {
+            status: 'ok', symbol: '2330', lot_type: 'board_lot',
+            bid_prices: [101.5, 101.0, 100.5, 100.0, 99.5], bid_volumes: [50, 50, 50, 50, 50],
+            ask_prices: [102.0, 102.5, 103.0, 103.5, 104.0], ask_volumes: [50, 50, 50, 50, 50],
+            last: 102.0, reference_price: 100, quote_age_ms: 100,
+            source_time: `${DAY}T09:05:02+08:00`, confirmed_at: `${DAY}T09:05:02+08:00`,
+          },
+        },
+        errors: {
+          '8932': { status: 'simtrade_only', symbol: '8932', lot_type: 'board_lot' },
+          '3045': { status: 'stale_depth', symbol: '3045', lot_type: 'board_lot', quote_age_ms: 9500 },
+        },
+      }), { status: 200 }),
+    })
+    ;(fMixed.env as any).DISCORD_WEBHOOK_URL = 'https://discord.invalid/webhook'
+    const run = await withPaperExecutionScope(fMixed.ports, () => runIntradayCheck(fMixed.env))
+    const e8932 = fMixed.sqls.paper
+      .prepare("SELECT status, reason, detail_json FROM paper_execution_events WHERE symbol='8932'")
+      .all() as Array<{ status: string; reason: string; detail_json: string }>
+    const e3045 = fMixed.sqls.paper
+      .prepare("SELECT status, reason FROM paper_execution_events WHERE symbol='3045'")
+      .all() as Array<{ status: string; reason: string }>
+    const defer8932 = e8932.find((e) => e.status === 'defer' && e.reason === 'market_in_call_auction')
+    assert.ok(defer8932, `8932 must defer with market_in_call_auction, got ${JSON.stringify(e8932)}`)
+    const d8932 = JSON.parse(defer8932.detail_json)
+    assert.equal(d8932.simtrade_status, 'simtrade_only')
+    assert.equal('simtrade_active' in d8932, false)
+    assert.ok(!e8932.some((e) => e.status === 'error'), '8932 simtrade_only must not record error')
+    assert.ok(e3045.some((e) => e.status === 'error' && e.reason === 'or15_market_data_unavailable'), '3045 stale_depth must keep error behavior')
+    const errKv = JSON.parse(fMixed.kvs.get(`scheduler:run:intraday-error:${DAY}`)!)
+    assert.deepEqual(errKv.symbols, ['3045'])
+    const discordMsgs = run.notifications.filter((n) => n.channel === 'discord').map((n) => n.message)
+    assert.ok(discordMsgs.some((m) => m.includes('3045') && !m.includes('8932')), `unexpected discord msgs: ${JSON.stringify(discordMsgs)}`)
+    fMixed.close()
+  }
+
+  // 12/22 amendment: l4RotationGate delegates isSimtradeDiagOrText to shared call-auction helper (simtrade_only live 503 + detail_json)
+  for (const mode of ['live_503', 'event_detail_json'] as const) {
+    const fRot = l4NativeFixture()
+    fRot.ports.nowMs = at('09:22:10')
+    fRot.env.SHIOAJI_PROXY_URL = 'https://fixture.invalid'
+    fRot.env.PAPER_INTRADAY_ENTRY_OWNER = SWING_POLICY_VERSION
+    fRot.kvs.set('trading:risk_config', JSON.stringify(RISK_CONFIG_FIXTURE))
+    const planId = '9'.repeat(64)
+    const plan: any = {
+      schema_version: 'l4-portfolio-plan-v1',
+      owner: 'l4_distribution',
+      account_id: 1,
+      signal_date: PREV,
+      plan_id: planId,
+      parent_plan_id: null,
+      model_checksum: 'b'.repeat(64),
+      policy_identity: 'c'.repeat(64),
+      nav_at_decision: 1_000_000,
+      weights: { '1216': 0, '8932': 0.1 },
+      targets: {
+        '1216': { weight: 0, current_weight: 0.05, locked: false, expected_return_gross: 0.01 },
+        '8932': { weight: 0.1, current_weight: 0, locked: false, expected_return_gross: 0.02 },
+      },
+      constraints: { exposure_cap: 0.68, name_cap: 0.15, min_weight: 0.03, max_positions: 5 },
+      proof: { within_tolerance: true, preselection: false, absolute_objective_gap: 0, tolerance: 1e-8, evaluated_candidate_count: 2 },
+      opb: { enabled: false, status: 'fixed_policy', arm_id: 'base' },
+      sealed_execution: {
+        schema_version: 'l4-sealed-execution-v1',
+        rotation_mode: 'selected_ready_or_filled',
+        expiry: 'retain_until_next_seal',
+        exit_rules: {
+          '1216': {
+            mode: 'selected_ready_or_filled',
+            reason: 'positive_incumbent_conditional_rotation',
+            expiry: 'retain_until_next_seal',
+            release: 'proportional_v1',
+            credits: [{ symbol: '8932', credit_start: 0, credit_end: 30_000 }],
+          },
+        },
+      },
+      execution_review: {
+        schema: 'paper-daily-review-v1',
+        tradeDate: DAY,
+        planId,
+        contextHash: 'e'.repeat(64),
+        finalizedAtMs: at('08:30:00'),
+        weights: { '1216': 0, '8932': 0.1 },
+        reasons: { '1216': [], '8932': [] },
+        revision: 0,
+        previousHash: null,
+        checksum: 'd'.repeat(64),
+      },
+    }
+    await withPaperExecutionScope(fRot.ports, () => replacePendingBuyState(fRot.env, {
+      tradeDate: DAY,
+      sourceRecoDate: PREV,
+      status: 'ready',
+      pendingBuys: [{
+        symbol: '8932', name: '8932', signal: 'BUY', confidence: 0.7, ml_entry_price: 100,
+        ml_stop_loss: null, ml_target1: null, ml_target2: null, reason: 'fixture',
+        watch_points: ['l4_plan:' + planId], debate_verdict: 'APPROVE', risk_pct: 0.01, kelly_pct: null,
+      }],
+    }))
+    if (mode === 'event_detail_json') {
+      fRot.sqls.paper.prepare(
+        `INSERT INTO paper_execution_events(account_id,trade_date,symbol,side,event_type,status,reason,detail_json,source,created_at)
+         VALUES(1,?,'8932','buy','intraday_technical_decision','error','or15_market_data_unavailable',?,'or15_vwap_entry_v1',?)`,
+      ).run(
+        DAY,
+        JSON.stringify({ orderbook_diagnostic: '8932:simtrade_only;lot_type=board_lot;confirmation_mode=unconfirmed' }),
+        new Date(at('09:21:00')).toISOString().replace('T', ' ').slice(0, 19),
+      )
+    }
+    fRot.ports.fetchFrozen = async () => new Response(JSON.stringify({
+      detail: { status: 'empty', errors: { '8932': { status: 'simtrade_only', symbol: '8932', lot_type: 'board_lot' } } },
+    }), { status: 503 })
+    const gate = (await withPaperExecutionScope(fRot.ports, () => checkL4RotationGate(fRot.env, {
+      plan,
+      symbol: '1216',
+      reduceShares: 391,
+      positions: [{ symbol: '1216', shares: 391, entry_date: PREV }],
+      prices: new Map([['1216', 76.9], ['8932', 100]]),
+      nav: 1_000_000,
+      cfg: fRot.cfg,
+      risk: { halt: false, maxPositionPct: 0.25, buyConfThreshold: 0.6, sellConfThreshold: 0.65, targetExposurePct: 0.68 } as any,
+    }))).result
+    assert.equal(gate.satisfied, false, `l4RotationGate (${mode}) must block readiness on simtrade_only`)
+    assert.equal(gate.evidence!['8932'].skip_stage, 'simtrade_or_call_auction', `l4RotationGate (${mode}) must classify simtrade_only as simtrade_or_call_auction`)
+    fRot.close()
   }
 })

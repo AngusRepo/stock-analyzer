@@ -245,6 +245,9 @@ def test_controller_variant_feature_counts_match_ml_service_and_release_attestat
         "notech": 54,
         "chipfund": 37,
         "h20": 145,
+        "notech_mkt16o": 54,
+        "chipfund_mkt16o": 37,
+        "h20_mkt16o": 145,
     }
 
     profiles = challenger_profiles(schema_version=R33_PROFILE)
@@ -381,7 +384,10 @@ def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_mast
     `ml-service/tests/test_r33_d4_wiring.py::test_train_master_universal_fold_and_release_full_fit_attestation_e2e`."""
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "ml-service"))
     monkeypatch.setenv("STOCKVISION_SOURCE_SHA", "b" * 40)
-    from services.active8_release_training_contract import build_release_training_contract
+    from services.active8_release_training_contract import (
+        build_release_training_contract,
+        release_model_payload_from_contract,
+    )
     from app import master_family, modernnca_family, variant_challengers
     from app.training_policy import build_model_training_config_attestation
 
@@ -390,22 +396,35 @@ def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_mast
         "snapshot_id": "snap-20261219",
         "prep_manifest_checksum": "a" * 64,
     }
+    fold_vals = [3, 4, 4, 5, 6, 7, 9]
+    dep_epochs = {
+        alias: {
+            "fold_values": list(fold_vals),
+            "window_ids": list(range(7)),
+            "metadata_sha256": [f"{i:064x}" for i in range(1, 8)],
+            "epochs": 5,
+        }
+        for alias in ("ModernNCA", "MASTER", "MASTER_RESID3")
+    }
     contract = build_release_training_contract(
         run_date="2026-12-19",
         dataset_snapshot=snapshot,
         producer_source_sha="b" * 40,
         model_profile_schema_version=R33_PROFILE,
         models=["LightGBM", "ModernNCA", "MASTER", "MASTER_RESID3"],
+        deployment_epochs=dep_epochs,
     )
     repro = {**profiles_owner._CUDA_REPRODUCIBILITY, "seed": 42}
     target_sem = profiles_owner.TARGET_SEMANTIC
 
-    # 1. ModernNCA release full-fit attestation
-    nca_profile = contract["model_profiles"]["ModernNCA"]
+    # 1. ModernNCA release full-fit attestation (payload assembled formally from contract)
+    nca_model_payload = release_model_payload_from_contract(contract, "ModernNCA")
+    assert nca_model_payload["fold_early_stop_epochs"] == fold_vals
+    assert "full_fit_epochs" not in nca_model_payload
     nca_payload = {
         "release_training_contract": contract,
         "dataset_snapshot": snapshot,
-        **nca_profile["payload_config"],
+        **nca_model_payload,
     }
     nca_cfg = {
         **modernnca_family.DEFAULT_CONFIG,
@@ -428,11 +447,13 @@ def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_mast
     assert nca_att["model_name"] == "ModernNCA"
 
     # 2. MASTER release full-fit attestation (c_in single canonical key, use_bf16=False)
-    m_profile = contract["model_profiles"]["MASTER"]
+    m_model_payload = release_model_payload_from_contract(contract, "MASTER")
+    assert m_model_payload["fold_early_stop_epochs"] == fold_vals
+    assert "full_fit_epochs" not in m_model_payload
     m_payload = {
         "release_training_contract": contract,
         "dataset_snapshot": snapshot,
-        **m_profile["payload_config"],
+        **m_model_payload,
     }
     m_cfg = {
         **master_family.DEFAULT_CONFIG,
@@ -463,10 +484,13 @@ def test_release_training_contract_and_ml_service_attestation_e2e_modernnca_mast
     assert mr3_profile["payload_config"]["target_mode"] == "resid3"
     assert mr3_profile["required_effective_config"]["target"] == "resid3"
     assert mr3_profile["required_effective_config"]["data_transform"] == "label_resid3"
+    mr3_model_payload = release_model_payload_from_contract(contract, "MASTER_RESID3")
+    assert mr3_model_payload["fold_early_stop_epochs"] == fold_vals
+    assert "full_fit_epochs" not in mr3_model_payload
     mr3_payload = variant_challengers.release_request(
         {"release_training_contract": contract, "dataset_snapshot": snapshot},
         "MASTER_RESID3",
-        mr3_profile["payload_config"],
+        mr3_model_payload,
     )
     mr3_cfg = {
         **master_family.DEFAULT_CONFIG,

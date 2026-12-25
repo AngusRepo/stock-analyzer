@@ -536,6 +536,14 @@ test('T8: cross-language parity between Python _opb_attention and Worker opbRepl
       py: { status: 'ok', rejected_dates: ['2026-12-01'], warm_start: { status: 'ok', rejected_dates: ['2026-09-24'] } },
       ts: { rejected: ['2026-12-01'], warm: { status: 'ok', rejected: ['2026-09-24'] } },
     },
+    {
+      py: { status: 'ok', business_date: '2026-12-18', context_identity: '1a2b3c4d' + '0'.repeat(56), deferred_dates: ['2026-11-01', '2026-11-02'] },
+      ts: { businessDate: '2026-12-18', contextIdentity: '1a2b3c4d' + '0'.repeat(56), deferred: ['2026-11-01', '2026-11-02'] },
+    },
+    {
+      py: { status: 'ok', business_date: '2026-12-18', deferred_dates: ['2026-11-01'] },
+      ts: { businessDate: '2026-12-18', deferred: ['2026-11-01'] },
+    },
   ]
   const pyScript = `
 import json, sys

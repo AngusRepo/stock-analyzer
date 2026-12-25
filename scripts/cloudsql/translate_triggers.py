@@ -4,7 +4,7 @@
 Translates all triggers from S0-1 logical schema JSONs (`logical_repo/<domain>.json`) into
 PostgreSQL 16 PL/pgSQL functions + `CREATE TRIGGER` statements written to
 `<scratch_dir>/ddl/<domain>/40_triggers.sql`
-(plus a 167-row traceability table at `triggers_mapping.md` and deterministic contract
+(plus a per-trigger traceability table at `triggers_mapping.md` and deterministic contract
 generator for committed `scripts/cloudsql/trigger_error_contract.json`).
 
 Key PostgreSQL 16 fidelity rules enforced:

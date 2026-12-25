@@ -104,6 +104,7 @@ test('an L4 pool that differs from L3 qualified is still flagged as a population
 
 test('reason codes are shown in Chinese, unknown codes stay visible', () => {
   assert.equal(dropReasonLabel('HOLD'), '觀望（HOLD）')
+  assert.equal(dropReasonLabel('disposition_precursor_block'), '處置前兆（連續注意）')
   assert.equal(dropReasonLabel('new_code'), '其他：new_code')
 })
 

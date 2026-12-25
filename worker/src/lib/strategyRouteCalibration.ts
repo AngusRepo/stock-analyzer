@@ -632,12 +632,18 @@ export async function loadPromotedStrategyRouteCalibration(
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
 // Phase 2 wiring notes:
-// - Concurrency (SPEC 12/25): execute STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL (shared advisory
-//   lock key `'learning:route_calibration_head:1'` with strategyRouteNavAdoption.ts, lock_timeout='5s')
-//   as the standalone first statement in the READ COMMITTED promotion transaction.
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute STRATEGY_ROUTE_CALIBRATION_LOCK_TIMEOUT_PG_SQL
+//   followed by STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL (`learning:nav_adoption`, 64-bit
+//   hashtextextended) as the standalone first lock of the READ COMMITTED promotion transaction.
+//   Shared with strategyAtomicNavAdoption.ts and strategyRouteNavAdoption.ts.
+// - Future batches: ANY future writer modifying `strategy_spec_registry` or
+//   `strategy_route_calibration_head_v1` MUST acquire this exact same `learning:nav_adoption` lock
+//   (preceded by `SET LOCAL lock_timeout = '5s'`) as the first statement of its transaction.
 // - Node `pg` driver returns COUNT(*)/SUM(...) int8 as strings; existing `Number(...)` coercions handle it.
+export const STRATEGY_ROUTE_CALIBRATION_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
 export const STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL = `
-  SELECT pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))
 `
 
 export const STRATEGY_ROUTE_CURRENT_COVERAGE_PG_SQL = `

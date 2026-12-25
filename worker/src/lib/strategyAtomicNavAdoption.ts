@@ -143,13 +143,20 @@ export async function adoptNavAtomicStrategy(db: D1Database, env: Bindings, requ
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
 // Phase 2 wiring notes:
-// - Concurrency (SPEC 12/25): execute STRATEGY_ATOMIC_NAV_LOCK_PG_SQL (keyed by policy_id,
-//   lock_timeout='5s') as the standalone first statement in the READ COMMITTED transaction before
-//   all registry/policy guards and writes.
+// - Concurrency (SPEC 12/25 + CR r2 F6): execute STRATEGY_ATOMIC_NAV_LOCK_TIMEOUT_PG_SQL followed by
+//   STRATEGY_ATOMIC_NAV_LOCK_PG_SQL (`learning:nav_adoption`, 64-bit hashtextextended) as the
+//   standalone first lock of the READ COMMITTED transaction before all registry/route/policy guards
+//   and writes. Shared with strategyRouteNavAdoption.ts and strategyRouteCalibration.ts because
+//   strategy adoption checks route head while route adoption checks strategy_spec_registry.
+// - Future batches: ANY future writer modifying `strategy_spec_registry` or
+//   `strategy_route_calibration_head_v1` MUST acquire this exact same `learning:nav_adoption` lock
+//   (preceded by `SET LOCAL lock_timeout = '5s'`) as the first statement of its transaction.
 // - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
 //   `.includes('<reason>')`.
+export const STRATEGY_ATOMIC_NAV_LOCK_TIMEOUT_PG_SQL = `SET LOCAL lock_timeout = '5s'`
+
 export const STRATEGY_ATOMIC_NAV_LOCK_PG_SQL = `
-  SELECT pg_advisory_xact_lock(hashtext('learning:atomic_nav_adoption:' || $1::TEXT))
+  SELECT pg_advisory_xact_lock(hashtextextended('learning:nav_adoption', 0))
 `
 
 export const STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES = {

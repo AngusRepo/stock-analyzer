@@ -313,16 +313,19 @@ class DailyAssessmentReservations:
 
 # Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
 # Phase 2 wiring notes:
-# - Concurrency (SPEC 12/25): execute PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL /
-#   PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL (lock_timeout='5s') as the standalone first
-#   statement in the READ COMMITTED transaction before INSERT...SELECT...WHERE writes.
+# - Concurrency (SPEC 12/25 + CR r2 F6): execute PAIRED_NAV_SEQ_LOCK_TIMEOUT_PG_SQL followed by
+#   PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL / PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL (64-bit
+#   hashtextextended) as the standalone first lock of the READ COMMITTED transaction before
+#   INSERT...SELECT...WHERE writes.
 # - F3: Call `validate_assessment_schema(pg_query, engine='pg')` on PG; D1 default path unchanged.
+PAIRED_NAV_SEQ_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
 PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL = (
-    "SELECT pg_advisory_xact_lock(hashtext('learning:paired_nav_nominations'))"
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_nominations', 0))"
 )
 
 PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL = (
-    "SELECT pg_advisory_xact_lock(hashtext('learning:paired_nav_assessment_pair:' || $1::TEXT))"
+    "SELECT pg_advisory_xact_lock(hashtextextended('learning:paired_nav_assessment_pair:' || $1::text, 0))"
 )
 
 PAIRED_NAV_SEQ_SCHEMA_TABLES_PG_SQL = (

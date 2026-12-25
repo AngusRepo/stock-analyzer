@@ -797,6 +797,380 @@ def check_miniflare_sync_proxy(root: Path, scoped_files: list[str]) -> list[str]
     return findings
 
 
+# ── P9 Windows test portability guard (Card #960; prevents #653/#712/#833/#960 regressions) ──
+
+TS_POSIX_MODE_RE = re.compile(
+    r"(?:\b(?:statSync|lstatSync|fstatSync|stat|lstat|fstat)\s*\([^)\n]*\)\s*\.mode\b|\.mode\s*&\s*0o[0-7]{3,4}\b)"
+)
+TS_WIN32_GUARD_RE = re.compile(r"\bwin32\b")
+TS_WIN32_EARLY_EXIT_RE = re.compile(
+    r"\bif\s*\([^)\n]*['\"]win32['\"][^)\n]*\)\s*(?:\{\s*)?(?:return\b|continue\b|[A-Za-z_$][\w$]*\.skip\s*\()"
+)
+TS_ENV_PATH_KEY_RE = re.compile(r"\b(?:PYTHONPATH|NODE_PATH|PATH)\s*[:=]")
+TS_JOIN_COLON_RE = re.compile(r"\.join\s*\(\s*['\"]:['\"]\s*\)")
+TS_COLON_CONCAT_RE = re.compile(r"\+\s*['\"]:['\"]\s*\+")
+TS_TEMPLATE_COLON_RE = re.compile(r"\}\s*:\s*\$\{")
+TS_IMPORT_META_PATHNAME_RE = re.compile(
+    r"\bnew\s+URL\s*\([^)\n]*\bimport\.meta\.url\b[^)\n]*\)\s*\.pathname\b"
+)
+TS_DIRECT_OS_PATH_SLASH_RE = re.compile(
+    r"\b(?:path\.(?:relative|join|resolve)|os\.tmpdir|fs\.mkdtempSync)\s*\([^)\n]*\)\s*"
+    r"(?:\.(?:split|includes|startsWith|endsWith)\s*\(\s*['\"][^'\"]*/[^'\"]*['\"]\s*\)"
+    r"|\s*(?:===|!==|==|!=)\s*['\"][^'\"]*/[^'\"]*['\"])"
+)
+TS_ASSERT_OS_PATH_SLASH_RE = re.compile(
+    r"\bassert(?:\.(?:equal|strictEqual|deepEqual|deepStrictEqual|match))?\s*\(\s*"
+    r"path\.(?:relative|join|resolve)\s*\([^)\n]*\)\s*,\s*['\"][^'\"]*/[^'\"]*['\"]"
+)
+TS_POSIX_NORMALIZE_RE = re.compile(r"(?:\.replace(?:All)?\s*\(|\.split\s*\(\s*path\.sep\s*\))")
+
+
+def _is_p9_windows_ts_target(rel: str) -> bool:
+    if rel.startswith("worker/src/") and (rel.endswith(".test.ts") or rel.endswith(".testSupport.ts")):
+        return True
+    if rel.startswith("tools/") and (rel.endswith(".test.ts") or rel.endswith(".testSupport.ts")):
+        return True
+    if rel.startswith("frontend/src/") and (rel.endswith(".test.ts") or rel.endswith(".test.tsx")):
+        return True
+    return False
+
+
+def _is_p9_windows_py_target(rel: str) -> bool:
+    return rel.startswith("ml-controller/tests/test_") and rel.endswith(".py")
+
+
+def _mask_ts_string_braces(code: str) -> str:
+    """Replace `{` and `}` inside quoted string literals with spaces so brace walking stays exact."""
+    out = list(code)
+    n = len(code)
+    i = 0
+    while i < n:
+        ch = code[i]
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            while i < n and code[i] != "\n":
+                if code[i] == "\\":
+                    i += 2
+                    continue
+                if code[i] == quote:
+                    i += 1
+                    break
+                if code[i] in ("{", "}"):
+                    out[i] = " "
+                i += 1
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _strip_nested_braces(segment: str) -> str:
+    """Keep only top-level (depth 0) text in `segment`, masking inner `{...}` bodies."""
+    out: list[str] = []
+    depth = 0
+    for ch in segment:
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        else:
+            out.append(" ")
+    return "".join(out)
+
+
+def _ts_is_windows_guarded(code: str, pos: int, masked: str | None = None) -> bool:
+    """Return True if `pos` in comment-stripped TS code is guarded by a `win32` platform check."""
+    src = masked if masked is not None else _mask_ts_string_braces(code)
+    # Inline ternary / logical guard on the same line before pos
+    line_start = src.rfind("\n", 0, pos) + 1
+    same_line_prefix = src[line_start:pos]
+    if TS_WIN32_GUARD_RE.search(same_line_prefix) and ("&&" in same_line_prefix or "?" in same_line_prefix):
+        return True
+
+    # Walk backwards tracking brace depth to inspect enclosing block headers and same-level early returns.
+    depth = 0
+    i = pos - 1
+    while i >= 0:
+        ch = src[i]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                header_start = max(0, i - 240)
+                header = src[header_start:i]
+                for sep in (";", "}", "{"):
+                    sep_idx = header.rfind(sep)
+                    if sep_idx != -1:
+                        header = header[sep_idx + 1:]
+                if TS_WIN32_GUARD_RE.search(header):
+                    return True
+                # Only match early-return/skip guards at THIS block's top level (not inside nested helpers).
+                top_level_prefix = _strip_nested_braces(src[i + 1:pos])
+                if TS_WIN32_EARLY_EXIT_RE.search(top_level_prefix):
+                    return True
+            else:
+                depth -= 1
+        i -= 1
+    return False
+
+
+def _extract_ts_rhs(code: str, start: int) -> str:
+    """Extract a TS property/assignment RHS expression starting at `start` up to its delimiter."""
+    n = len(code)
+    i = start
+    paren = bracket = brace = 0
+    while i < n:
+        ch = code[i]
+        if ch in ("'", '"', "`"):
+            quote = ch
+            i += 1
+            while i < n:
+                if code[i] == "\\":
+                    i += 2
+                    continue
+                if code[i] == quote:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                break
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket == 0:
+                break
+            bracket -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if brace == 0:
+                break
+            brace -= 1
+        elif paren == 0 and bracket == 0 and brace == 0 and ch in (",", ";"):
+            break
+        i += 1
+    return code[start:i]
+
+
+def _py_expr_has_win_guard(node: ast.AST) -> bool:
+    """Return True if a Python AST expression checks Windows platform (sys.platform / os.name / win32 / nt)."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value in ("win32", "nt", "Windows"):
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "platform":
+            if isinstance(sub.value, ast.Name) and sub.value.id == "sys":
+                return True
+        if isinstance(sub, ast.Attribute) and sub.attr == "name":
+            if isinstance(sub.value, ast.Name) and sub.value.id == "os":
+                return True
+    return False
+
+
+def _py_stmt_is_win_early_exit(stmt: ast.stmt) -> bool:
+    if not isinstance(stmt, ast.If) or not _py_expr_has_win_guard(stmt.test):
+        return False
+    for sub in stmt.body:
+        if isinstance(sub, (ast.Return, ast.Continue)):
+            return True
+        if isinstance(sub, ast.Expr) and isinstance(sub.value, ast.Call):
+            func = sub.value.func
+            if isinstance(func, ast.Attribute) and func.attr == "skip":
+                return True
+    return False
+
+
+def _py_has_module_win_skip(tree: ast.Module) -> bool:
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "pytestmark" and _py_expr_has_win_guard(stmt.value):
+                    return True
+    return False
+
+
+def _py_node_has_posix_mode_check(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Attribute) and sub.attr in ("st_mode", "S_IMODE"):
+            return True
+        if isinstance(sub, ast.Name) and sub.id == "S_IMODE":
+            return True
+    return False
+
+
+def _py_expr_uses_hardcoded_colon_pathsep(node: ast.AST) -> bool:
+    """Return True if a Python PYTHONPATH/PATH value joins paths with literal ':' instead of os.pathsep."""
+    if isinstance(node, ast.JoinedStr):
+        has_expr = any(isinstance(v, ast.FormattedValue) for v in node.values)
+        if not has_expr:
+            return False
+        for idx, part in enumerate(node.values):
+            if isinstance(part, ast.Constant) and isinstance(part.value, str) and ":" in part.value:
+                # Ignore URL schemes like http:// or https://
+                if "://" in part.value:
+                    continue
+                if idx > 0 and idx < len(node.values) - 1:
+                    return True
+                if idx > 0 and part.value.startswith(":"):
+                    return True
+                if idx < len(node.values) - 1 and part.value.endswith(":"):
+                    return True
+                if part.value.strip() == ":":
+                    return True
+        return False
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join":
+        if isinstance(node.func.value, ast.Constant) and node.func.value.value == ":":
+            return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        for side in (node.left, node.right):
+            if isinstance(side, ast.Constant) and side.value == ":":
+                return True
+            if _py_expr_uses_hardcoded_colon_pathsep(side):
+                return True
+    if isinstance(node, ast.IfExp):
+        return (
+            _py_expr_uses_hardcoded_colon_pathsep(node.body)
+            or _py_expr_uses_hardcoded_colon_pathsep(node.orelse)
+        )
+    return False
+
+
+def _scan_py_windows_portability(rel: str, text: str) -> list[str]:
+    try:
+        tree = ast.parse(text, filename=rel)
+    except SyntaxError:
+        return []
+
+    if _py_has_module_win_skip(tree):
+        return []
+
+    hit_tags: set[str] = set()
+
+    def _visit_body(stmts: list[ast.stmt], guarded: bool) -> None:
+        local_guarded = guarded
+        for stmt in stmts:
+            if _py_stmt_is_win_early_exit(stmt):
+                local_guarded = True
+                continue
+            _visit_stmt(stmt, local_guarded)
+
+    def _visit_expr_for_env_colon(expr: ast.AST, guarded: bool) -> None:
+        if guarded:
+            return
+        for sub in ast.walk(expr):
+            if isinstance(sub, ast.Dict):
+                for k, v in zip(sub.keys, sub.values):
+                    if isinstance(k, ast.Constant) and k.value in ("PYTHONPATH", "PATH") and v is not None:
+                        if _py_expr_uses_hardcoded_colon_pathsep(v):
+                            hit_tags.add("hardcoded ':' delimiter in PYTHONPATH/PATH; use os.pathsep")
+
+    def _visit_stmt(stmt: ast.stmt, guarded: bool) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_guarded = guarded or any(_py_expr_has_win_guard(dec) for dec in stmt.decorator_list)
+            _visit_body(stmt.body, fn_guarded)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            cls_guarded = guarded or any(_py_expr_has_win_guard(dec) for dec in stmt.decorator_list)
+            _visit_body(stmt.body, cls_guarded)
+            return
+        if isinstance(stmt, ast.If):
+            branch_guarded = guarded or _py_expr_has_win_guard(stmt.test)
+            _visit_body(stmt.body, branch_guarded)
+            _visit_body(stmt.orelse, branch_guarded)
+            return
+        if isinstance(stmt, ast.Assert):
+            if not guarded and _py_node_has_posix_mode_check(stmt):
+                hit_tags.add("unguarded POSIX st_mode/S_IMODE assertion; guard with sys.platform != 'win32'")
+            return
+        if isinstance(stmt, ast.Assign):
+            if not guarded:
+                for tgt in stmt.targets:
+                    if (
+                        isinstance(tgt, ast.Subscript)
+                        and isinstance(tgt.slice, ast.Constant)
+                        and tgt.slice.value in ("PYTHONPATH", "PATH")
+                        and _py_expr_uses_hardcoded_colon_pathsep(stmt.value)
+                    ):
+                        hit_tags.add("hardcoded ':' delimiter in PYTHONPATH/PATH; use os.pathsep")
+            _visit_expr_for_env_colon(stmt.value, guarded)
+            return
+        for field in ("body", "orelse", "finalbody"):
+            sub_body = getattr(stmt, field, None)
+            if isinstance(sub_body, list):
+                _visit_body(sub_body, guarded)
+        if isinstance(stmt, ast.Try):
+            for handler in stmt.handlers:
+                _visit_body(handler.body, guarded)
+        for child in ast.iter_child_nodes(stmt):
+            if isinstance(child, ast.expr):
+                _visit_expr_for_env_colon(child, guarded)
+
+    _visit_body(tree.body, False)
+    return [f"p9-win-portability: {rel} {tag}" for tag in sorted(hit_tags)]
+
+
+def check_p9_windows_test_portability(root: Path, scoped_files: list[str]) -> list[str]:
+    """Catch Windows-breaking POSIX assumptions in P9-scoped TS/Python tests before merge (Card #960)."""
+    findings: list[str] = []
+
+    for rel in scoped_files:
+        if _is_p9_windows_ts_target(rel):
+            code = _strip_ts_comments(_read_text(root / rel))
+            masked = _mask_ts_string_braces(code)
+            hit_tags: set[str] = set()
+
+            for m in TS_POSIX_MODE_RE.finditer(code):
+                if not _ts_is_windows_guarded(code, m.start(), masked):
+                    hit_tags.add("unguarded POSIX file mode check; guard with process.platform !== 'win32'")
+                    break
+
+            for m in TS_ENV_PATH_KEY_RE.finditer(code):
+                if _ts_is_windows_guarded(code, m.start(), masked):
+                    continue
+                rhs = _extract_ts_rhs(code, m.end())
+                if "path.delimiter" in rhs:
+                    continue
+                if (
+                    TS_JOIN_COLON_RE.search(rhs)
+                    or TS_COLON_CONCAT_RE.search(rhs)
+                    or (TS_TEMPLATE_COLON_RE.search(rhs) and "://" not in rhs)
+                ):
+                    hit_tags.add("hardcoded ':' delimiter in PYTHONPATH/PATH; use path.delimiter")
+                    break
+
+            for m in TS_IMPORT_META_PATHNAME_RE.finditer(code):
+                if not _ts_is_windows_guarded(code, m.start(), masked):
+                    hit_tags.add("uses new URL(..., import.meta.url).pathname; use fileURLToPath(...)")
+                    break
+
+            for pat in (TS_DIRECT_OS_PATH_SLASH_RE, TS_ASSERT_OS_PATH_SLASH_RE):
+                for m in pat.finditer(code):
+                    if _ts_is_windows_guarded(code, m.start(), masked):
+                        continue
+                    line_start = code.rfind("\n", 0, m.start()) + 1
+                    line_end = code.find("\n", m.end())
+                    line = code[line_start : len(code) if line_end == -1 else line_end]
+                    if not TS_POSIX_NORMALIZE_RE.search(line):
+                        hit_tags.add("hardcoded '/' separator on OS path; normalize with .replace(/\\\\/g, '/') or path.sep")
+                        break
+
+            for tag in sorted(hit_tags):
+                findings.append(f"p9-win-portability: {rel} {tag}")
+        elif _is_p9_windows_py_target(rel):
+            findings.extend(_scan_py_windows_portability(rel, _read_text(root / rel)))
+
+    return findings
+
+
 def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list[str], int]:
     all_files = list_repo_files(root)
     diff_mode = base_ref is not None
@@ -810,6 +1184,7 @@ def run_checks_with_stats(root: Path, base_ref: str | None = None) -> tuple[list
     findings.extend(check_kv_and_deploy_guards(root, scoped_files))
     findings.extend(check_modal_adhoc_scripts(root, scoped_files, diff_mode=diff_mode))
     findings.extend(check_miniflare_sync_proxy(root, scoped_files))
+    findings.extend(check_p9_windows_test_portability(root, scoped_files))
     return sorted(set(findings)), len(scoped_files)
 
 

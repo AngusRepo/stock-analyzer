@@ -1054,6 +1054,17 @@ test('outbox write failure writes KV pg_mirror:lost:* and S1 pending-estimate fa
 
 // ── 8. Node-runner spool: inflight BEFORE first D1 write, 0600, 256 MiB, S4 ──
 
+function assertSpoolPosixMode0600(
+  filePath: string,
+  opts?: { platform?: NodeJS.Platform; readMode?: (p: string) => number },
+): boolean {
+  const platform = opts?.platform ?? process.platform
+  if (platform === 'win32') return false
+  const readMode = opts?.readMode ?? ((p: string) => fs.statSync(p).mode & 0o777)
+  assert.equal(readMode(filePath), 0o600)
+  return true
+}
+
 test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 256 MiB cap, and deduplicates disabled marker (S4)', async () => {
   assert.equal(NODE_SPOOL_MAX_BYTES, 256 * 1024 * 1024)
 
@@ -1091,8 +1102,9 @@ test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 2
     assert.ok(inflightIdx >= 0, 'inflight marker must be written to ops D1')
     assert.ok(firstWriteIdx > inflightIdx, `inflight marker (${inflightIdx}) must precede first learning D1 write (${firstWriteIdx})`)
 
-    const mode = fs.statSync(spoolPath).mode & 0o777
-    assert.equal(mode, 0o600)
+    if (process.platform !== 'win32') {
+      assertSpoolPosixMode0600(spoolPath)
+    }
     const lines = fs.readFileSync(spoolPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.equal(lines.length, 2)
     assert.equal(lines[0].event, 'inflight')
@@ -1166,6 +1178,26 @@ test('node-runner spool writes inflight BEFORE first D1 write, enforces 0600 & 2
     assert.equal(disabledRows.length, 1, 'S4: spool-disabled table_dirty marker must be written at most once per run')
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('spool 0600 mode guard skips only on win32 and strictly enforces 0600 on POSIX', () => {
+  assert.equal(assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'win32', readMode: () => 0o666 }), false)
+  assert.equal(assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'linux', readMode: () => 0o600 }), true)
+  assert.throws(
+    () => assertSpoolPosixMode0600('/unused/spool.jsonl', { platform: 'linux', readMode: () => 0o666 }),
+    /438.*384|0o600|AssertionError/,
+  )
+  if (process.platform !== 'win32') {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 's12-spool-mode-guard-'))
+    try {
+      const looseFile = path.join(tmpDir, 'loose.jsonl')
+      fs.writeFileSync(looseFile, 'x\n', { mode: 0o644 })
+      fs.chmodSync(looseFile, 0o644)
+      assert.throws(() => assertSpoolPosixMode0600(looseFile))
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   }
 })
 

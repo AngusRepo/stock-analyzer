@@ -128,3 +128,48 @@ def load_top_active_stocks_with_prices(
         if len(rows) >= min_rows:
             out.append({"id": stock_id, "symbol": identity["symbol"], "cnt": count, "rows": rows})
     return out
+
+
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+_ALLOWED_MARKET_PRICE_FIELDS = ("date", "open", "high", "low", "close", "volume")
+
+LOAD_CORE_STOCK_IDENTITIES_ALL_PG_SQL = (
+    "SELECT id, symbol, sector, market, delisted_date FROM core.stocks"
+)
+
+LOAD_CORE_STOCK_IDENTITIES_TRADABLE_PG_SQL = (
+    "SELECT id, symbol, sector, market, delisted_date "
+    "FROM core.stocks WHERE delisted_date IS NULL"
+)
+
+
+def build_market_price_rows_pg_sql(fields: Iterable[str] = ("date", "close")) -> str:
+    allowed = set(_ALLOWED_MARKET_PRICE_FIELDS)
+    field_tuple = tuple(fields)
+    if "adj_close" in field_tuple:
+        raise ValueError("market_price_adj_close_retired: read canonical_market_daily adj_close")
+    selected = [field for field in field_tuple if field in allowed]
+    if not selected:
+        raise ValueError("market_price_fields_missing")
+    read_fields = list(dict.fromkeys([*selected, "date"]))
+    return (
+        f"SELECT stock_id, {', '.join(read_fields)} FROM market.stock_prices "
+        "WHERE date BETWEEN $1 AND $2 ORDER BY stock_id ASC, date ASC"
+    )
+
+
+LOAD_TOP_ACTIVE_STOCK_COUNTS_PG_SQL = (
+    "SELECT stock_id, COUNT(*) AS cnt FROM market.stock_prices "
+    "GROUP BY stock_id HAVING COUNT(*) >= $1 ORDER BY cnt DESC"
+)
+
+LOAD_STOCK_PRICES_BY_STOCK_ID_PG_SQL = (
+    "SELECT date, open, high, low, close, volume FROM market.stock_prices "
+    "WHERE stock_id = $1 ORDER BY date ASC"
+)
+
+LOAD_STOCK_PRICES_BY_STOCK_ID_LIMITED_PG_SQL = (
+    "SELECT date, open, high, low, close, volume FROM market.stock_prices "
+    "WHERE stock_id = $1 ORDER BY date ASC LIMIT $2"
+)

@@ -495,3 +495,198 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+OWNER_AUDIT_CANONICAL_PG_SQL = (
+    "SELECT tag_type, source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols, "
+    "MAX(as_of_date) AS latest_as_of_date "
+    "FROM market.finlab_taxonomy_tags "
+    "WHERE (tag_type = 'industry' AND source = 'finlab.security_categories') "
+    "OR (tag_type IN ('industry_theme', 'subindustry') "
+    "AND source = 'finlab.security_industry_themes') "
+    "GROUP BY tag_type, source "
+    "ORDER BY tag_type ASC"
+)
+
+OWNER_AUDIT_LEGACY_STOCK_TAGS_PG_SQL = (
+    "SELECT tag_type, source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols "
+    "FROM market.stock_tags "
+    "GROUP BY tag_type, source "
+    "ORDER BY tag_type ASC NULLS FIRST, source ASC NULLS FIRST"
+)
+
+OWNER_AUDIT_UNEXPECTED_FINLAB_PG_SQL = (
+    "SELECT tag_type, source, COUNT(*) AS rows, COUNT(DISTINCT symbol) AS symbols "
+    "FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "AND NOT ("
+    "(tag_type = 'industry' AND source = 'finlab.security_categories') "
+    "OR (tag_type IN ('industry_theme', 'subindustry') "
+    "AND source = 'finlab.security_industry_themes')"
+    ") "
+    "GROUP BY tag_type, source "
+    "ORDER BY tag_type ASC, source ASC"
+)
+
+OWNER_AUDIT_LEGACY_PROFILES_PG_SQL = (
+    "SELECT COUNT(*) AS rows FROM market.stock_profiles "
+    "WHERE sector IS NOT NULL AND TRIM(sector) <> ''"
+)
+
+SNAPSHOT_REPAIRS_RUNS_PG_SQL = (
+    "SELECT snapshot_date, tag_type, snapshot_id, membership_checksum, "
+    "expected_row_count, persisted_row_count, status "
+    "FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "ORDER BY snapshot_date ASC, tag_type ASC"
+)
+
+SNAPSHOT_REPAIRS_MEMBERSHIP_ROWS_PG_SQL = (
+    "SELECT tag, symbol, source, source_as_of_date "
+    "FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 "
+    "ORDER BY tag ASC, symbol ASC"
+)
+
+APPLY_SNAPSHOT_DELETE_WRONG_SOURCE_PG_SQL = (
+    "DELETE FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE snapshot_date = $1 AND tag_type = $2 AND source <> $3"
+)
+
+APPLY_SNAPSHOT_DEDUPE_INDUSTRY_PG_SQL = (
+    "DELETE FROM market.sector_taxonomy_membership_snapshots_v1 AS victim "
+    "WHERE victim.snapshot_date = $1 AND victim.tag_type = 'industry' AND victim.source = $2 "
+    "AND EXISTS ("
+    "SELECT 1 FROM market.sector_taxonomy_membership_snapshots_v1 AS better "
+    "WHERE better.snapshot_date = victim.snapshot_date "
+    "AND better.tag_type = victim.tag_type AND better.source = victim.source "
+    "AND better.symbol = victim.symbol "
+    "AND (sv_compat.sqlite_date(better.source_as_of_date) > sv_compat.sqlite_date(victim.source_as_of_date) "
+    "OR (sv_compat.sqlite_date(better.source_as_of_date) = sv_compat.sqlite_date(victim.source_as_of_date) "
+    "AND better.tag < victim.tag)))"
+)
+
+APPLY_SNAPSHOT_UPDATE_MEMBERSHIP_PG_SQL = (
+    "UPDATE market.sector_taxonomy_membership_snapshots_v1 "
+    "SET snapshot_id = $1, membership_checksum = $2 "
+    "WHERE snapshot_date = $3 AND tag_type = $4 AND source = $5"
+)
+
+APPLY_SNAPSHOT_UPDATE_RUN_PG_SQL = (
+    "UPDATE market.sector_taxonomy_snapshot_runs_v1 "
+    "SET snapshot_id = $1, membership_checksum = $2, expected_row_count = $3, "
+    "persisted_row_count = $4, status = 'ready', error_code = NULL, "
+    "completed_at = COALESCE(completed_at, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')), "
+    "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE snapshot_date = $5 AND tag_type = $6"
+)
+
+SYNC_CORE_PRIMARY_INDUSTRIES_PG_SQL = (
+    "SELECT symbol, tag "
+    "FROM ("
+    "SELECT symbol, tag, "
+    "ROW_NUMBER() OVER ("
+    "PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC"
+    ") AS rn "
+    "FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type = 'industry' AND source = 'finlab.security_categories'"
+    ") AS ranked "
+    "WHERE rn = 1 "
+    "ORDER BY symbol ASC"
+)
+
+SYNC_CORE_STOCKS_LIST_PG_SQL = (
+    "SELECT symbol, sector FROM core.stocks ORDER BY symbol ASC"
+)
+
+SYNC_CORE_STOCKS_UPDATE_SECTOR_PG_SQL = (
+    "UPDATE core.stocks "
+    "SET sector = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+    "WHERE symbol = $2"
+)
+
+REBUILD_SECTOR_FLOW_PRUNE_UNBACKED_PG_SQL = (
+    "DELETE FROM market.sector_flow "
+    "WHERE classification IN ('industry', 'industry_theme', 'subindustry') "
+    "AND NOT EXISTS ("
+    "SELECT 1 FROM market.sector_taxonomy_snapshot_runs_v1 AS runs "
+    "WHERE runs.snapshot_date = market.sector_flow.date "
+    "AND runs.tag_type = market.sector_flow.classification "
+    "AND runs.status = 'ready'"
+    ")"
+)
+
+CLEANUP_DELETE_STOCK_TAGS_PG_SQL = "DELETE FROM market.stock_tags"
+
+CLEANUP_DELETE_CONCEPT_SNAPSHOTS_PG_SQL = (
+    "DELETE FROM market.sector_taxonomy_membership_snapshots_v1 WHERE tag_type = 'concept'"
+)
+
+CLEANUP_DELETE_CONCEPT_RUNS_PG_SQL = (
+    "DELETE FROM market.sector_taxonomy_snapshot_runs_v1 WHERE tag_type = 'concept'"
+)
+
+CLEANUP_DELETE_UNEXPECTED_FINLAB_PG_SQL = (
+    "DELETE FROM market.finlab_taxonomy_tags "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "AND NOT ("
+    "(tag_type = 'industry' AND source = 'finlab.security_categories') "
+    "OR (tag_type IN ('industry_theme', 'subindustry') "
+    "AND source = 'finlab.security_industry_themes')"
+    ")"
+)
+
+CLEANUP_CLEAR_STOCK_PROFILE_SECTOR_PG_SQL = (
+    "UPDATE market.stock_profiles SET sector = NULL "
+    "WHERE sector IS NOT NULL AND TRIM(sector) <> ''"
+)
+
+CLEANUP_DELETE_LEGACY_THEME_SECTOR_FLOW_PG_SQL = (
+    "DELETE FROM market.sector_flow WHERE classification = 'theme'"
+)
+
+CLEANUP_DELETE_ORPHAN_SECTOR_FLOW_STOCKS_PG_SQL = (
+    "DELETE FROM market.sector_flow_stocks "
+    "WHERE NOT EXISTS ("
+    "SELECT 1 FROM market.sector_taxonomy_snapshot_runs_v1 AS runs "
+    "WHERE runs.snapshot_date = market.sector_flow_stocks.date "
+    "AND runs.tag_type = 'industry_theme' "
+    "AND runs.status = 'ready'"
+    ")"
+)
+
+POST_CUTOVER_AUDIT_PG_SQL = (
+    "SELECT "
+    "(SELECT COUNT(*) FROM market.stock_tags) AS stock_tags, "
+    "(SELECT COUNT(*) FROM market.sector_taxonomy_membership_snapshots_v1 "
+    "WHERE tag_type = 'concept') AS concept_membership_snapshots, "
+    "(SELECT COUNT(*) FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE tag_type = 'concept') AS concept_snapshot_runs, "
+    "(SELECT COUNT(*) FROM market.sector_flow WHERE classification = 'theme') AS legacy_theme_sector_flow, "
+    "(SELECT COUNT(*) FROM market.sector_flow_stocks AS details "
+    "WHERE NOT EXISTS ("
+    "SELECT 1 FROM market.sector_taxonomy_snapshot_runs_v1 AS runs "
+    "WHERE runs.snapshot_date = details.date "
+    "AND runs.tag_type = 'industry_theme' "
+    "AND runs.status = 'ready'"
+    ")) AS orphan_sector_flow_stocks, "
+    "(SELECT COUNT(*) FROM market.sector_taxonomy_snapshot_runs_v1 "
+    "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') "
+    "AND status <> 'ready') AS non_ready_formal_runs"
+)
+
+MAIN_DEDUPE_FINLAB_INDUSTRY_PG_SQL = (
+    "DELETE FROM market.finlab_taxonomy_tags AS victim "
+    "WHERE victim.tag_type = 'industry' "
+    "AND victim.source = 'finlab.security_categories' "
+    "AND EXISTS ("
+    "SELECT 1 FROM market.finlab_taxonomy_tags AS better "
+    "WHERE better.symbol = victim.symbol "
+    "AND better.tag_type = victim.tag_type "
+    "AND better.source = victim.source "
+    "AND (sv_compat.sqlite_date(better.as_of_date) > sv_compat.sqlite_date(victim.as_of_date) "
+    "OR (sv_compat.sqlite_date(better.as_of_date) = sv_compat.sqlite_date(victim.as_of_date) "
+    "AND better.tag < victim.tag)))"
+)

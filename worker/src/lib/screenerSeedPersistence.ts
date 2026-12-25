@@ -41,3 +41,46 @@ export async function readScreenerCoreBeforeWrite(db: D1Database, runDate: strin
     stock_rows: stockRows, daily_rows: dailyRows,
     knowledge_scope: 'observed_before_seed_write_not_historical_asof' as const }
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+export const SCREENER_CORE_BEFORE_SCHEMA_PG_SQL =
+  "SELECT 'CREATE TABLE core.daily_recommendations (' || " +
+  "string_agg(a.attname || ' ' || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) || ')' AS sql " +
+  'FROM pg_catalog.pg_class c ' +
+  'JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace ' +
+  'JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid ' +
+  "WHERE n.nspname = 'core' AND c.relname = 'daily_recommendations' " +
+  "AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped " +
+  'GROUP BY c.oid'
+
+export const SCREENER_CORE_BEFORE_SEQUENCE_PG_SQL =
+  'SELECT last_value AS seq ' +
+  'FROM pg_catalog.pg_sequences ' +
+  "WHERE schemaname || '.' || sequencename = replace(pg_catalog.pg_get_serial_sequence('core.daily_recommendations', 'id'), '\"', '') " +
+  'AND last_value IS NOT NULL'
+
+export function buildScreenerCoreBeforeStocksPgSql(symbolCount: number): string {
+  const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
+  if (count <= 0) {
+    throw new Error('buildScreenerCoreBeforeStocksPgSql requires positive symbolCount')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(',')
+  return `SELECT id, symbol, name, sector, market FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
+export function buildScreenerCoreBeforeDailyRecsPgSql(symbolCount: number): string {
+  const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
+  if (count <= 0) {
+    throw new Error('buildScreenerCoreBeforeDailyRecsPgSql requires positive symbolCount')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 2}`).join(',')
+  return (
+    'SELECT id, date, stock_id, symbol, name, sector, industry, rank, score, signal, ' +
+    'confidence, reason, watch_points, has_buy_signal, current_price, foreign_net_5d, ' +
+    'trust_net_5d, rsi14, macd_hist, sector_rank, chip_score, tech_score, momentum_score, ' +
+    'ml_score, market_segment, recommendation_lane, eligible_for_ml, eligible_for_pending_buy, ' +
+    'alpha_context, alpha_allocation, ml_vote_summary, score_components, created_at ' +
+    `FROM core.daily_recommendations WHERE date = $1 AND symbol IN (${placeholders})`
+  )
+}

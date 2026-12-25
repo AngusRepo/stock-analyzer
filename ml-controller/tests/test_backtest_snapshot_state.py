@@ -68,9 +68,9 @@ def test_replay_entries_read_no_market_risk_level_or_score(monkeypatch, kv_posit
     result=engine.replay_period(dataset=dataset,start_date=dataset.start_date,end_date=dataset.end_date,params=params,mode='B')
     assert result.mode=='B'
     assert len(captured)==1
-    assert not {'risk_score','regime_family','buy_conf_threshold'} & set(captured[0])
-    # Paper's P4 still triggers on bull alignment and the opt-in medium scale keys on the level.
-    assert captured[0]['risk_level']=='green' and captured[0]['bull_align_pct']==.7
+    assert not {'risk_score','regime_family','buy_conf_threshold','bull_align_pct'} & set(captured[0])
+    # bullAlignmentThreshold is retired (Card #939); only the opt-in medium scale still keys on risk_level.
+    assert captured[0]['risk_level']=='green'
     del dataset.replay_frames['signals']
     with pytest.raises(ValueError,match='frozen_components_missing'):
         engine.replay_period(dataset=dataset,start_date=dataset.start_date,end_date=dataset.end_date,params=params,mode='B')

@@ -85,9 +85,14 @@ test('P5 database window reads all partial proceeds of each recently closed posi
 })
 
 test('one market owner preserves old P3/P4 minima and hard halts without multiplication',async()=>{
-  for(const level of ['green','orange','red','black']) {
+  const greenHealthyBreadth:any={status:'ready',level:'green',targetExposureCap:.95,deRiskExistingPositions:false,reasons:['test'],
+    blockers:[],breadthLevel:null,advanceRatio:.6,bullAlignmentRatio:.1}
+  const [ga,gb,gmerged]=await Promise.all([checkP3MarketRisk(greenHealthyBreadth,DEFAULT_TRADING_CONFIG,deps),
+    checkP4Breadth(greenHealthyBreadth,DEFAULT_TRADING_CONFIG,deps),checkCanonicalMarketRestriction(greenHealthyBreadth,DEFAULT_TRADING_CONFIG,deps)])
+  assert.equal(ga,null);assert.equal(gb,null);assert.equal(gmerged,null)
+  for(const [level,breadthLevel] of [['green','orange'],['orange','orange'],['red','red'],['black','black']] as const) {
     const context:any={status:'ready',level,targetExposureCap:.45,deRiskExistingPositions:true,reasons:['test'],
-      blockers:[],breadthLevel:level==='green'?null:level,advanceRatio:.1,bullAlignmentRatio:.1}
+      blockers:[],breadthLevel,advanceRatio:.1,bullAlignmentRatio:.1}
     const [a,b,merged]=await Promise.all([checkP3MarketRisk(context,DEFAULT_TRADING_CONFIG,deps),
       checkP4Breadth(context,DEFAULT_TRADING_CONFIG,deps),checkCanonicalMarketRestriction(context,DEFAULT_TRADING_CONFIG,deps)])
     assert.equal(merged?.maxPositionPct,Math.min(a?.maxPositionPct ?? .08,b?.maxPositionPct ?? .08))

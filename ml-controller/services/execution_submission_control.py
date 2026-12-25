@@ -538,6 +538,18 @@ def _parse_time(value: Any) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
+def order_path_read_timeout(env: Mapping[str, str]) -> float:
+    """Bound for the per-leg chain read on the order path, inside the relay POST budget.
+
+    A slow or failed read is a closed lock, never a late open one.
+    """
+    try:
+        value = float(env.get("LIVE_EXECUTION_CONTROL_READ_TIMEOUT_SECONDS") or 1.0)
+    except ValueError:
+        value = 1.0
+    return max(0.25, min(value, 2.0))
+
+
 def _text(value: Any, limit: int) -> str:
     text = str(value or "").strip()
     if not text or len(text) > limit:
@@ -555,7 +567,8 @@ class D1SubmissionControl:
         now: Callable[[], datetime] | None = None,
         alerter: SubmissionControlAlerter | None = None,
         alert_sender: Callable[[dict[str, Any]], Any] | None = None,
-        submit_timeout_seconds: float = SUBMIT_READ_TIMEOUT_SECONDS,
+        submit_timeout_seconds: float | None = None,
+        read_timeout: float | None = None,
     ):
         if (query is None) != (execute is None):
             raise ValueError("both_submission_control_transports_required")
@@ -569,7 +582,13 @@ class D1SubmissionControl:
         self._query, self._execute, self._env = query, execute, env
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._query_accepts_max_attempts = _accepts_kwarg(query, "max_attempts")
-        self._submit_timeout_seconds = max(0.1, min(float(submit_timeout_seconds), 2.0))
+        self._read_timeout = float(read_timeout) if read_timeout is not None else DEFAULT_READ_TIMEOUT_SECONDS
+        if submit_timeout_seconds is not None:
+            self._submit_timeout_seconds = max(0.1, min(float(submit_timeout_seconds), 2.0))
+        elif read_timeout is not None:
+            self._submit_timeout_seconds = max(0.25, min(float(read_timeout), 2.0))
+        else:
+            self._submit_timeout_seconds = SUBMIT_READ_TIMEOUT_SECONDS
         if alert_sender is not None:
             self._alerter = SubmissionControlAlerter(sender=alert_sender, now=self._now, env=self._env)
         elif alerter is not None:
@@ -650,7 +669,7 @@ class D1SubmissionControl:
                 effective_attempts = 1 if max_attempts is None else int(max_attempts)
                 rows = self._chain(timeout=effective_timeout, max_attempts=effective_attempts)
             else:
-                effective_timeout = DEFAULT_READ_TIMEOUT_SECONDS if timeout is None else float(timeout)
+                effective_timeout = self._read_timeout if timeout is None else float(timeout)
                 rows = self._chain(timeout=effective_timeout, max_attempts=max_attempts)
         except Exception as exc:
             text = str(exc)
@@ -658,15 +677,19 @@ class D1SubmissionControl:
             return {"status": PAUSED, "reason": reason, "receipt": None, "durable_pause": False, "policy": POLICY}
         latest = rows[-1]
         receipt = self._receipt(latest)
+        # D-7: an order that became sendable before the latest pause is never sent, even
+        # after a resume, so readers need when that pause was written.
+        pauses = [row["created_at"] for row in rows if row["action"] == "pause"]
+        base = {"receipt": receipt, "policy": POLICY, "last_pause_at": pauses[-1] if pauses else None}
         if latest["action"] == "pause":
-            return {"status": PAUSED, "reason": "paused", "receipt": receipt, "durable_pause": True, "policy": POLICY}
+            return {**base, "status": PAUSED, "reason": "paused", "durable_pause": True}
         # A resume that no longer authorizes Live reads as paused, but it is not a
         # durable pause: restoring the env would reopen Live, so the UI keeps the
         # one-click pause available until a pause row is written.
         invalid = self._resume_invalid_reason(latest)
         if invalid:
-            return {"status": PAUSED, "reason": invalid, "receipt": receipt, "durable_pause": False, "policy": POLICY}
-        return {"status": OPEN, "reason": None, "receipt": receipt, "durable_pause": False, "policy": POLICY}
+            return {**base, "status": PAUSED, "reason": invalid, "durable_pause": False}
+        return {**base, "status": OPEN, "reason": None, "durable_pause": False}
 
     def closed_reason(self) -> str | None:
         """None only when new Live orders may be submitted (strict 1-attempt, 1-2s cap)."""

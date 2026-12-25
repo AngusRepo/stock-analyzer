@@ -42,6 +42,14 @@ class AccountObservationRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
 
 
+class BrokerTruthRequest(BaseModel):
+    symbol: str = Field(min_length=4, max_length=6)
+
+
+class MarksRequest(BaseModel):
+    symbols: list[str] = Field(min_length=1, max_length=50)
+
+
 def _verify_service_token(authorization: str | None) -> None:
     if SERVICE_ROLE != "dedicated_execution_gateway":
         raise HTTPException(503, "dedicated execution gateway role not configured")
@@ -111,13 +119,41 @@ def validate_shadow(
     )
 
 
+@app.get("/v1/control/submission-state")
+def submission_state(authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """R19 deploy check: the gateway's own read of the R17 chain. Never logs in to the broker."""
+    _verify_service_token(authorization)
+    state = gateway.submission_control.state()  # never raises; unreadable reads paused
+    flag = lambda name: str(os.environ.get(name) or "").lower() in {"1", "true", "yes", "enabled"}  # noqa: E731
+    receipt = state.get("receipt") if isinstance(state.get("receipt"), dict) else None
+    return {
+        # Only the chain position; approval scope, expiry and gate receipt values stay out.
+        "status": state.get("status"), "reason": state.get("reason"),
+        "durable_pause": state.get("durable_pause"), "policy": state.get("policy"),
+        "last_pause_at": state.get("last_pause_at"),
+        "receipt": None if receipt is None else {key: receipt.get(key) for key in ("sequence", "action", "sha256")},
+        "finlab_live_submit_enabled": flag("FINLAB_LIVE_SUBMIT_ENABLED"),
+        "approval_values_present": {
+            name: bool(str(os.environ.get(name) or "").strip())
+            for name in ("LIVE_TRADING_APPROVAL_SCOPE", "LIVE_TRADING_APPROVAL_EXPIRES_AT", "LIVE_GATE_RECEIPT_SHA256")
+        },
+    }
+
+
+INTENT_STATUS_FIELDS = ("intent_id", "idempotency_key", "trade_date", "symbol", "side", "status",
+                        "requested_shares", "limit_price", "blocked_reason", "created_at", "updated_at")
+
+
 @app.get("/v1/intents/{idempotency_key}")
 def intent_status(idempotency_key: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _verify_service_token(authorization)
     lifecycle = repository.intent_lifecycle(idempotency_key)
     if lifecycle is None:
         raise HTTPException(404, "execution intent not found")
-    return {"status": "ok", **lifecycle}
+    intent = lifecycle.get("intent") if isinstance(lifecycle.get("intent"), dict) else {}
+    # Lifecycle only: the approval scope and the stored packet (with its approval) stay out.
+    return {"status": "ok", "intent": {key: intent.get(key) for key in INTENT_STATUS_FIELDS},
+            "legs": lifecycle.get("legs"), "execution_outcome": lifecycle.get("execution_outcome")}
 
 
 @app.post("/v1/account/observations")
@@ -130,3 +166,27 @@ def capture_account_observation(req: AccountObservationRequest,
         raise HTTPException(422, "live account source rejected") from exc
     except Exception as exc:
         raise HTTPException(503, "live account observation unavailable") from exc
+
+
+@app.post("/v1/broker-truth")
+def read_broker_truth(req: BrokerTruthRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Read-only contract band, exchange, cash and position for one Live packet (never places an order)."""
+    _verify_service_token(authorization)
+    try:
+        return gateway.broker_truth(symbol=req.symbol)
+    except ValueError as exc:
+        raise HTTPException(422, "broker truth rejected") from exc
+    except Exception as exc:
+        raise HTTPException(503, "broker truth unavailable") from exc
+
+
+@app.post("/v1/marks")
+def read_marks(req: MarksRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+    """Read-only exchange snapshots for valuing Live holdings (never places an order)."""
+    _verify_service_token(authorization)
+    try:
+        return gateway.marks(symbols=req.symbols)
+    except ValueError as exc:
+        raise HTTPException(422, "marks rejected") from exc
+    except Exception as exc:
+        raise HTTPException(503, "marks unavailable") from exc

@@ -66,9 +66,20 @@ def revalidate_authoritative_snapshots(
     *,
     env: Mapping[str, str] | None = None,
     post_fn: PostFn | None = None,
+    max_snapshot_age_ms: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    """Revalidate authoritative Market Data Hub books.
+
+    Accepts signed `execution_quote_max_age_ms` / per-snapshot `max_age_ms` (board#236)
+    and/or an explicit `max_snapshot_age_ms` ceiling from validated `trading:live_config`
+    freshness (board#211). When both are present, the stricter book ceiling applies.
+    """
     values = env if env is not None else os.environ
+    if max_snapshot_age_ms is not None and (
+        isinstance(max_snapshot_age_ms, bool) or not isinstance(max_snapshot_age_ms, int) or max_snapshot_age_ms <= 0
+    ):
+        return {"errors": ["authoritative_hub_snapshot_age_limit_unavailable"], "observations": {}}
     base_url = str(values.get("SHIOAJI_PROXY_URL") or "").strip().rstrip("/")
     token = str(values.get("PROXY_SERVICE_TOKEN") or "").strip()
     if not base_url or not token:
@@ -79,9 +90,14 @@ def revalidate_authoritative_snapshots(
         post_fn = httpx.post
 
     quote_limits, limit_errors = resolve_execution_quote_max_age_ms(packet, env=values)
-    if quote_limits is None or quote_limits.get("book") is None:
+    if quote_limits is not None and quote_limits.get("book") is not None:
+        book_limit = int(quote_limits["book"])
+        max_age_ms = min(book_limit, max_snapshot_age_ms) if max_snapshot_age_ms is not None else book_limit
+    elif max_snapshot_age_ms is not None and limit_errors == ["execution_quote_max_age_unavailable"]:
+        max_age_ms = max_snapshot_age_ms
+        quote_limits = {"book": max_age_ms, "l5_board": None, "l5_odd_lot": None}
+    else:
         return {"errors": sorted(set(limit_errors or ["execution_quote_max_age_unavailable"])), "observations": {}}
-    max_age_ms = int(quote_limits["book"])
 
     intent = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
     symbol = str(intent.get("symbol") or "").strip()

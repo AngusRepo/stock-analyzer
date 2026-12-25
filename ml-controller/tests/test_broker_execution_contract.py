@@ -166,36 +166,51 @@ def test_shadow_packet_accepts_both_with_and_without_signed_quote_max_age_at_150
             pkt["execution_quote_max_age_ms"] = {"book": 1500, "l5_board": 3000, "l5_odd_lot": 10_000}
         return pkt
 
+    live_cfg = {
+        "schema_version": "live-config-v1",
+        "mode": "paper",
+        "capital_source": "broker_nav_authoritative_marks",
+        "session": {"timezone": "Asia/Taipei", "continuous_open": "09:00", "continuous_close": "13:30",
+                    "deferred_sell_release": "09:00"},
+        "freshness": {"max_packet_age_seconds": 5, "max_snapshot_age_ms": 1500, "max_broker_truth_age_seconds": 5},
+        "pause": {"enabled": False, "daily_loss_pct": None, "cumulative_drawdown_pct": None},
+    }
+
     # 1. With signed header (PR-B): 900ms passes (<= 1500), 1501ms blocks.
     pkt_prb = build_packet(with_header=True, age_ms=900)
     assert validate_execution_shadow_packet(
         pkt_prb, signature=sign_packet(pkt_prb, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     ) == []
     pkt_stale = build_packet(with_header=True, age_ms=1501)
     assert "execution_snapshot_stale:odd_lot" in validate_execution_shadow_packet(
         pkt_stale, signature=sign_packet(pkt_stale, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )
 
-    # 2. Without signed header (pre-PR-B): uses signed snapshot max_age_ms=1500 even if env has 500.
+    # 2. Without signed header (pre-PR-B): uses signed snapshot max_age_ms=1500 when env cap is unset;
+    #    setting LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS=500 acts as a stricter #211 env ceiling and blocks 900ms.
     pkt_pre = build_packet(with_header=False, age_ms=900, snap_max_age=1500)
     assert validate_execution_shadow_packet(
         pkt_pre, signature=sign_packet(pkt_pre, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env={**env, "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"},
-        risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     ) == []
+    assert "execution_snapshot_stale:odd_lot" in validate_execution_shadow_packet(
+        pkt_pre, signature=sign_packet(pkt_pre, env["LIVE_EXECUTION_HMAC_SECRET"]),
+        env={**env, "LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS": "500"},
+        risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
+    )
 
     # 3. Without signed header, without snapshot max_age_ms, without env -> fail closed!
     pkt_none = build_packet(with_header=False, age_ms=100, snap_max_age=None)
     assert "execution_quote_max_age_unavailable" in validate_execution_shadow_packet(
         pkt_none, signature=sign_packet(pkt_none, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )
 
     # 4. Header vs snapshot max_age_ms mismatch fails closed.
     pkt_mismatch = build_packet(with_header=True, age_ms=100, snap_max_age=2000)
     assert "execution_snapshot_max_age_mismatch:odd_lot" in validate_execution_shadow_packet(
         pkt_mismatch, signature=sign_packet(pkt_mismatch, env["LIVE_EXECUTION_HMAC_SECRET"]),
-        env=env, risk_config=risk, daily_side_order_count=0, now=now,
+        env=env, risk_config=risk, daily_side_order_count=0, live_config=live_cfg, now=now,
     )

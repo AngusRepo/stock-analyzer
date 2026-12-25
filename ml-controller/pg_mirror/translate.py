@@ -1452,6 +1452,8 @@ class _Parser:
         self._json_each_seq = 0
         self._in_receipt_changes_guard: bool = False
         self._last_select_proj_types: list[str | None] = []
+        self._last_select_proj_contains_sum: list[bool] = []
+        self._last_select_proj_has_untyped_param: list[bool] = []
 
     def _peek(self, offset: int = 0) -> _Token:
         idx = self.pos + offset
@@ -2442,6 +2444,8 @@ class _Parser:
         self.pos = proj_start
         proj_rendered: list[str] = []
         proj_types: list[str | None] = []
+        proj_contains_sum: list[bool] = []
+        proj_has_untyped_param: list[bool] = []
         for idx, (s_idx, e_idx) in enumerate(proj_slices):
             self.pos = s_idx
             target_t = target_col_types[idx] if target_col_types is not None else None
@@ -2451,6 +2455,8 @@ class _Parser:
                 self._advance()
                 proj_rendered.append("*")
                 proj_types.append(None)
+                proj_contains_sum.append(False)
+                proj_has_untyped_param.append(False)
             else:
                 expr = self._parse_expr(select_scope, expected_type=target_t, in_select=True)
                 alias = self._parse_optional_select_alias()
@@ -2463,6 +2469,8 @@ class _Parser:
                 )
                 proj_rendered.append(f"{rendered_expr} AS {alias}" if alias else rendered_expr)
                 proj_types.append(target_t if target_t is not None else expr.pg_type)
+                proj_contains_sum.append(expr.contains_sum)
+                proj_has_untyped_param.append(expr.has_untyped_param or expr.is_param)
             if idx < len(proj_slices) - 1:
                 self._expect_punc(",")
 
@@ -2531,6 +2539,8 @@ class _Parser:
             raise _UnsupportedSQL("compound_select_unsupported")
 
         self._last_select_proj_types = proj_types
+        self._last_select_proj_contains_sum = proj_contains_sum
+        self._last_select_proj_has_untyped_param = proj_has_untyped_param
         return f"SELECT {distinct_sql}{', '.join(proj_rendered)}{from_sql}{where_sql}{group_sql}{having_sql}{order_sql}{limit_sql}"
 
     def _prescan_from_into_scope(self, select_scope: _Scope) -> None:
@@ -3113,6 +3123,8 @@ class _Parser:
             if left.is_param or left.pg_type == "BOOLEAN":
                 lsql = _cast_expr_sql(left, "TEXT", self.params)
             elif left.pg_type == "BIGINT":
+                if left.has_untyped_param:
+                    raise _UnsupportedSQL("untyped_param_arithmetic_to_text_unsupported", table=self.primary_table)
                 lsql = f"({left.sql})::text"
             elif left.pg_type == "TEXT" or left.is_null_literal:
                 lsql = left.sql
@@ -3121,6 +3133,8 @@ class _Parser:
             if right.is_param or right.pg_type == "BOOLEAN":
                 rsql = _cast_expr_sql(right, "TEXT", self.params)
             elif right.pg_type == "BIGINT":
+                if right.has_untyped_param:
+                    raise _UnsupportedSQL("untyped_param_arithmetic_to_text_unsupported", table=self.primary_table)
                 rsql = f"({right.sql})::text"
             elif right.pg_type == "TEXT" or right.is_null_literal:
                 rsql = right.sql
@@ -3160,7 +3174,22 @@ class _Parser:
                     if len(self._last_select_proj_types) == 1 and self._last_select_proj_types[0] is not None
                     else expected_type
                 )
-                return _Expr(sql=f"({sub_sql})", pg_type=sub_type)
+                sub_contains_sum = (
+                    self._last_select_proj_contains_sum[0]
+                    if len(self._last_select_proj_contains_sum) == 1
+                    else False
+                )
+                sub_has_untyped_param = (
+                    self._last_select_proj_has_untyped_param[0]
+                    if len(self._last_select_proj_has_untyped_param) == 1
+                    else False
+                )
+                return _Expr(
+                    sql=f"({sub_sql})",
+                    pg_type=sub_type,
+                    contains_sum=sub_contains_sum,
+                    has_untyped_param=sub_has_untyped_param,
+                )
             inner = self._parse_expr(scope, expected_type=expected_type, in_select=in_select)
             self._expect_punc(")")
             return _Expr(
@@ -3346,6 +3375,7 @@ class _Parser:
         result_type: str | None = expected_type
         branch_types: set[str] = set()
         contains_sum = False
+        has_untyped_param = False
         when_count = 0
         while self._match_kw("WHEN"):
             when_count += 1
@@ -3359,6 +3389,8 @@ class _Parser:
             then_expr = self._parse_expr(scope, expected_type=expected_type, in_select=in_select)
             if then_expr.contains_sum:
                 contains_sum = True
+            if then_expr.has_untyped_param or then_expr.is_param:
+                has_untyped_param = True
             if not then_expr.is_null_literal and then_expr.pg_type is not None:
                 branch_types.add(then_expr.pg_type)
             then_sql = (
@@ -3376,6 +3408,8 @@ class _Parser:
             else_expr = self._parse_expr(scope, expected_type=else_hint, in_select=in_select)
             if else_expr.contains_sum:
                 contains_sum = True
+            if else_expr.has_untyped_param or else_expr.is_param:
+                has_untyped_param = True
             if not else_expr.is_null_literal and else_expr.pg_type is not None:
                 branch_types.add(else_expr.pg_type)
             else_sql = (
@@ -3393,7 +3427,12 @@ class _Parser:
                 raise _UnsupportedSQL("mixed_case_branch_types", table=self.primary_table)
         self._expect_kw("END")
         parts.append("END")
-        return _Expr(sql=" ".join(parts), pg_type=result_type, contains_sum=contains_sum)
+        return _Expr(
+            sql=" ".join(parts),
+            pg_type=result_type,
+            contains_sum=contains_sum,
+            has_untyped_param=has_untyped_param,
+        )
 
     def _parse_cast(self, scope: _Scope, *, in_select: bool) -> _Expr:
         self._expect_kw("CAST")
@@ -3444,6 +3483,8 @@ class _Parser:
         if pg_target == "DOUBLE PRECISION" and inner.pg_type == "BIGINT":
             return _Expr(sql=f"CAST({inner.sql} AS DOUBLE PRECISION)", pg_type="DOUBLE PRECISION", contains_sum=inner.contains_sum)
         if pg_target == "TEXT" and inner.pg_type == "BIGINT":
+            if inner.has_untyped_param:
+                raise _UnsupportedSQL("untyped_param_arithmetic_to_text_unsupported", table=self.primary_table)
             return _Expr(sql=f"CAST({inner.sql} AS TEXT)", pg_type="TEXT")
         if pg_target == "TEXT" and inner.pg_type == "BOOLEAN":
             return _Expr(sql=_cast_expr_sql(inner, "TEXT", self.params), pg_type="TEXT")
@@ -3540,6 +3581,7 @@ class _Parser:
                 sql=f"COALESCE({', '.join(rendered_args)})",
                 pg_type=inferred,
                 contains_sum=any(a.contains_sum for a in args),
+                has_untyped_param=any(a.has_untyped_param or a.is_param for a in args),
             )
 
         if fn == "nullif":
@@ -3552,6 +3594,12 @@ class _Parser:
                 sql=f"NULLIF({a0}, {a1})",
                 pg_type=inferred,
                 contains_sum=args[0].contains_sum or args[1].contains_sum,
+                has_untyped_param=(
+                    args[0].has_untyped_param
+                    or args[0].is_param
+                    or args[1].has_untyped_param
+                    or args[1].is_param
+                ),
             )
 
         if fn in ("max", "min", "greatest", "least"):
@@ -3559,7 +3607,12 @@ class _Parser:
                 if not in_select:
                     raise _UnsupportedSQL("aggregate_outside_select")
                 dist = "DISTINCT " if distinct_arg else ""
-                return _Expr(sql=f"{fn.upper()}({dist}{args[0].sql})", pg_type=args[0].pg_type)
+                return _Expr(
+                    sql=f"{fn.upper()}({dist}{args[0].sql})",
+                    pg_type=args[0].pg_type,
+                    contains_sum=args[0].contains_sum,
+                    has_untyped_param=args[0].has_untyped_param or args[0].is_param,
+                )
             if len(args) < 2 or distinct_arg:
                 raise _UnsupportedSQL("invalid_function_arity")
             pg_fn = "GREATEST" if fn in ("max", "greatest") else "LEAST"
@@ -3591,6 +3644,8 @@ class _Parser:
             ]
             # SQLite scalar MAX(a,b)/MIN(a,b) propagates NULL (returns NULL if ANY arg is NULL),
             # whereas PG GREATEST/LEAST ignores NULL. Guard nullable args to preserve exact parity.
+            any_sum = any(a.contains_sum for a in args)
+            any_untyped_param = any(a.has_untyped_param or a.is_param for a in args)
             if fn in ("max", "min"):
                 if any(a.is_null_literal for a in args):
                     return _Expr(sql="NULL", pg_type=inferred, is_null_literal=True)
@@ -3603,13 +3658,25 @@ class _Parser:
                     return _Expr(
                         sql=f"(CASE WHEN ({' OR '.join(null_checks)}) THEN NULL ELSE {pg_fn}({', '.join(rendered_args)}) END)",
                         pg_type=inferred,
+                        contains_sum=any_sum,
+                        has_untyped_param=any_untyped_param,
                     )
-            return _Expr(sql=f"{pg_fn}({', '.join(rendered_args)})", pg_type=inferred)
+            return _Expr(
+                sql=f"{pg_fn}({', '.join(rendered_args)})",
+                pg_type=inferred,
+                contains_sum=any_sum,
+                has_untyped_param=any_untyped_param,
+            )
 
         if fn == "abs":
             if len(args) != 1 or distinct_arg:
                 raise _UnsupportedSQL("invalid_function_arity")
-            return _Expr(sql=f"ABS({args[0].sql})", pg_type=args[0].pg_type or "DOUBLE PRECISION")
+            return _Expr(
+                sql=f"ABS({args[0].sql})",
+                pg_type=args[0].pg_type or "DOUBLE PRECISION",
+                contains_sum=args[0].contains_sum,
+                has_untyped_param=args[0].has_untyped_param or args[0].is_param,
+            )
 
         if fn == "instr":
             if len(args) != 2 or distinct_arg:

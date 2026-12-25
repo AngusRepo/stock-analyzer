@@ -4279,6 +4279,212 @@ class TestCrR11FixesF1EarlyDiffFlushF2Ledger503AndS1Upsert(unittest.TestCase):
             d1_conn.close()
             pg_raw.close()
 
+    def test_card904_s1_strategy_label_matrix_v4_missing_5_rows_daily_parity_catchup_reconciled_acceptance_true(
+        self,
+    ) -> None:
+        """Card #904 Item 1 (PR #750 S3 + PR #748 S1):
+        `strategy_label_matrix_v4` (off-window-mutable large table) missing 5 rows inside daily window:
+          1) Daily parity detects diff and enqueues `reconcile_queue_v1` with bounded date-range `key_json`.
+          2) Catch-up reconciles the in-window date range, restores all 5 rows, and marks `reconciled`
+             (NOT `needs_weekend_reload`).
+          3) Subsequent daily parity sees 0 diffs, `reload_pending=None`, and `acceptance=True`!
+        """
+        from pg_mirror import catchup as pg_catchup
+        from pg_mirror.outbox import InMemoryOutboxStore
+
+        ddl_sql = LEARNING_SCHEMA_SQL_PATH.read_text(encoding="utf-8")
+        d1_conn = sqlite3.connect(":memory:")
+        pg_raw = sqlite3.connect(":memory:")
+        try:
+            _create_mirror_tables(pg_raw)
+            d1_conn.executescript(ddl_sql)
+            pg_raw.executescript(ddl_sql)
+
+            # Seed >200 rows in the 3-day daily window (`2026-12-20`..`2026-12-22`) so L2 is a partial sample
+            # (mirroring real prod where L2 samples 200 rows out of tens of thousands).
+            rows = []
+            for idx in range(1, 241):
+                sig_date = f"2026-12-{20 + (idx % 3):02d}"
+                rows.append((
+                    sig_date,
+                    f"{2300 + idx}",
+                    "run-prod-1",
+                    "strat-a",
+                    "v4",
+                    "active",
+                    "momentum",
+                    "fam-1",
+                    1,
+                    1,
+                    1,
+                    0.5 + (idx % 10) * 0.01,
+                    0.75,
+                    0.1,
+                    0.0,
+                    "v4.1",
+                    "chk-1",
+                    "ref-1",
+                    "2026-12-22 05:00:00",
+                ))
+            insert_sql = (
+                "INSERT INTO strategy_label_matrix_v4 "
+                "(signal_date, symbol, producer_run_id, strategy_id, strategy_version, "
+                "strategy_status, alpha_bucket, family_id, production_owner, strategy_hit, evaluable, "
+                "weak_label, affinity, position_weight, overlap, labeler_version, "
+                "strategy_registry_checksum, reference_contract_version, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            )
+            d1_conn.executemany(insert_sql, rows)
+            d1_conn.commit()
+            # PG is missing 5 rows from inside the daily window!
+            pg_raw.executemany(insert_sql, rows[:-5])
+            pg_raw.commit()
+
+            ov = parity.load_keyrange_overrides(required=True)
+            sm = parity.load_small_tables_allowlist(required=True)
+            specs = parity.discover_table_specs_from_sqlite(
+                d1_conn, overrides=ov, small_tables_allowlist=sm, tables=["strategy_label_matrix_v4"]
+            )
+            self.assertEqual(len(specs), 1)
+            shim = _PgShimConnection(pg_raw)
+            d1_reader = pg_d1_reader.SqliteLearningD1Reader(d1_conn)
+
+            # 1) Daily parity on 2026-12-22 detects 5 missing rows and enqueues date-range key_json
+            now_day1 = datetime(2026, 12, 22, 14, 0, 0, tzinfo=timezone.utc)
+            rep1 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=d1_reader,
+                pg_conn=shim,
+                mode="daily",
+                run_id="card904-slm-day1",
+                run_date="2026-12-22",
+                now_utc=now_day1,
+                sample_size=20,
+            )
+            self.assertEqual(rep1.status, "diff")
+            self.assertFalse(rep1.acceptance)
+
+            qrows = pg_raw.execute(
+                "SELECT id, table_name, key_json, reason, state FROM reconcile_queue_v1 ORDER BY id"
+            ).fetchall()
+            date_range_rows = [
+                (r[0], json.loads(r[2]))
+                for r in qrows
+                if r[1] == "strategy_label_matrix_v4"
+                and r[2] is not None
+                and isinstance(json.loads(r[2]), dict)
+                and "diff_min_date" in json.loads(r[2])
+            ]
+            self.assertGreaterEqual(
+                len(date_range_rows),
+                1,
+                f"Expected daily parity to enqueue date-range key_json; got qrows={qrows}",
+            )
+            dr_key = date_range_rows[0][1]
+            self.assertEqual(dr_key["date_col"], "signal_date")
+            self.assertEqual(dr_key["source"], "parity_daily")
+            self.assertLessEqual(dr_key["diff_min_date"], "2026-12-20")
+            self.assertGreaterEqual(dr_key["diff_max_date"], "2026-12-22")
+
+            # 2) Run catch-up -> repairs all 5 missing rows and marks queue item `reconciled`!
+            cat = pg_catchup.load_table_catalog()
+            store = InMemoryOutboxStore()
+            # Ensure shim maps `sv_mirror` and `learning` cleanly for catchup
+            class _CatchupShimCursor:
+                def __init__(self, inner: sqlite3.Cursor) -> None:
+                    self._inner = inner
+
+                @property
+                def rowcount(self) -> int:
+                    return self._inner.rowcount
+
+                @property
+                def description(self) -> Any:
+                    return self._inner.description
+
+                def execute(self, sql: str, params: Any = None) -> None:
+                    norm = (
+                        sql.replace('"learning".', "")
+                        .replace('"sv_mirror".', "")
+                        .replace("%s", "?")
+                    )
+                    # SQLite ON CONFLICT DO UPDATE WHERE supports `IS NOT` instead of `IS DISTINCT FROM`
+                    norm = norm.replace(" IS DISTINCT FROM ", " IS NOT ")
+                    if params is None:
+                        self._inner.execute(norm)
+                    else:
+                        self._inner.execute(norm, tuple(params))
+
+                def fetchall(self) -> list[Any]:
+                    return self._inner.fetchall()
+
+                def fetchone(self) -> Any:
+                    return self._inner.fetchone()
+
+                def __enter__(self) -> "_CatchupShimCursor":
+                    return self
+
+                def __exit__(self, *args: Any) -> None:
+                    self._inner.close()
+
+            class _CatchupShimConn:
+                def __init__(self, raw: sqlite3.Connection) -> None:
+                    self.conn = raw
+
+                def cursor(self) -> _CatchupShimCursor:
+                    return _CatchupShimCursor(self.conn.cursor())
+
+                def commit(self) -> None:
+                    self.conn.commit()
+
+                def rollback(self) -> None:
+                    self.conn.rollback()
+
+            catchup_res = pg_catchup.run_catchup(
+                outbox_store=store,
+                apply_fn=lambda p: {"status": "applied"},
+                hmac_keys=[b"k" * 32],
+                pg_conn=_CatchupShimConn(pg_raw),
+                learning_reader=d1_reader,
+                table_catalog=cat,
+                now_utc=datetime(2026, 12, 22, 14, 15, 0, tzinfo=timezone.utc),
+                skip_advisory_lock=True,
+                read_holiday=lambda _d: None,
+                read_routing_kv=lambda _k: '{"mode":"dual_write_read_d1"}',
+                read_reload_lease=lambda _k: None,
+            )
+            self.assertEqual(catchup_res.weekend_reload_required_tables, [])
+            self.assertEqual(
+                pg_raw.execute("SELECT COUNT(*) FROM strategy_label_matrix_v4").fetchone()[0],
+                240,
+            )
+            states = [
+                r[0]
+                for r in pg_raw.execute(
+                    "SELECT state FROM reconcile_queue_v1 WHERE table_name = 'strategy_label_matrix_v4'"
+                ).fetchall()
+            ]
+            self.assertTrue(states and all(s == "reconciled" for s in states), f"Unexpected queue states: {states}")
+
+            # 3) Next daily parity -> 0 diffs, reload_pending=None, acceptance=True!
+            rep2 = parity.run_parity(
+                table_specs=specs,
+                d1_reader=d1_reader,
+                pg_conn=shim,
+                mode="daily",
+                run_id="card904-slm-day2",
+                run_date="2026-12-23",
+                now_utc=datetime(2026, 12, 23, 21, 0, 0, tzinfo=timezone.utc),
+                sample_size=20,
+            )
+            self.assertEqual(rep2.status, "ok")
+            self.assertEqual(rep2.diff_count, 0)
+            self.assertIsNone(rep2.reload_pending)
+            self.assertTrue(rep2.acceptance)
+        finally:
+            d1_conn.close()
+            pg_raw.close()
+
 
 if __name__ == "__main__":
     unittest.main()

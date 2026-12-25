@@ -24,21 +24,24 @@ from __future__ import annotations
 import ast
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, NoReturn, Sequence
+import uuid
 
 from scripts.r33_colab.shim.bucket_guard import verify_staged_manifests_single_source_bucket
 from scripts.r33_colab.shim.run_job import (
@@ -74,6 +77,42 @@ from .outbox_filter import (
     derive_allowed_outbox_prefixes_from_shim,
     normalize_outbox_rel_path,
     should_include_outbox_path,
+)
+from .public_api import (
+    ColabPublicApiClient,
+    DEFAULT_COLAB_SESSIONS_PATH,
+    DEFAULT_PUBLIC_API_BASE,
+    DEFAULT_PUBLIC_API_MAX_RUNTIME_S,
+    DEFAULT_PUBLIC_API_SESSION_CU_CAP,
+    DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S,
+    DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS,
+    DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S,
+    DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S,
+    HARD_PUBLIC_API_MAX_RUNTIME_S,
+    HARD_PUBLIC_API_SESSION_CU_CAP,
+    PUBLIC_API_ACCELERATOR_L4,
+    PUBLIC_API_SHAPE_STANDARD,
+    PUBLIC_API_VARIANT_L4,
+    PublicApiAuthError,
+    PublicApiError,
+    PublicApiHttpError,
+    PublicApiRuntime,
+    PublicApiRuntimeGoneError,
+    QUOTA_PROJECT_ENV_VARS,
+    generate_runtime_id,
+    is_session_registered_in_cli_store,
+    parse_expire_time_utc,
+    redact_public_api_secrets,
+    register_api_runtime_in_cli_store,
+    unregister_cli_store_session,
+)
+from .public_api_watchdog import (
+    DEFAULT_WATCHDOG_POLL_INTERVAL_S,
+    WATCHDOG_STATE_FILENAME,
+    arm_watchdog_state,
+    disarm_watchdog_state,
+    reconcile_expired_watchdogs_under_runs_root,
+    spawn_detached_watchdog,
 )
 from .transport import (
     ALLOWED_GPU_TYPE,
@@ -602,6 +641,19 @@ class RunnerConfig:
     create_uncertain_settle_interval_s: float = float(DEFAULT_CREATE_UNCERTAIN_SETTLE_INTERVAL_S)
     liveness_recheck_polls: int = DEFAULT_LIVENESS_RECHECK_POLLS
     liveness_recheck_interval_s: float = float(DEFAULT_LIVENESS_RECHECK_INTERVAL_S)
+    boot_backend: Literal["cli", "public_api"] = "cli"
+    public_api_base: str = DEFAULT_PUBLIC_API_BASE
+    public_api_max_runtime_s: int = DEFAULT_PUBLIC_API_MAX_RUNTIME_S
+    public_api_session_cu_cap: float = DEFAULT_PUBLIC_API_SESSION_CU_CAP
+    public_api_token_refresh_margin_s: float = float(DEFAULT_PUBLIC_API_TOKEN_REFRESH_MARGIN_S)
+    public_api_warmup_max_attempts: int = DEFAULT_PUBLIC_API_WARMUP_MAX_ATTEMPTS
+    public_api_warmup_timeout_s: float = DEFAULT_PUBLIC_API_WARMUP_TIMEOUT_S
+    public_api_warmup_retry_delay_s: float = DEFAULT_PUBLIC_API_WARMUP_RETRY_DELAY_S
+    public_api_sessions_store_path: Path | None = None
+    public_api_watchdog_enabled: bool = True
+    public_api_watchdog_poll_interval_s: float = DEFAULT_WATCHDOG_POLL_INTERVAL_S
+    public_api_watchdog_launchd: bool | None = None
+    public_api_watchdog_launchd_dir: Path | None = None
 
     def __post_init__(self) -> None:
         raw_siblings = self.sibling_runs_roots
@@ -609,6 +661,28 @@ class RunnerConfig:
             raise ValueError("sibling_runs_roots_must_be_sequence")
         normalized = tuple(Path(p) for p in (raw_siblings or ()))
         object.__setattr__(self, "sibling_runs_roots", normalized)
+        if self.boot_backend not in ("cli", "public_api"):
+            raise ValueError(f"invalid_boot_backend:{self.boot_backend!r}:expected_cli_or_public_api")
+        if self.boot_backend == "public_api":
+            if int(self.public_api_max_runtime_s) <= 0 or int(self.public_api_max_runtime_s) > HARD_PUBLIC_API_MAX_RUNTIME_S:
+                raise ValueError(
+                    f"invalid_public_api_max_runtime_s:{self.public_api_max_runtime_s!r}"
+                    f":must_be_in_(0,{HARD_PUBLIC_API_MAX_RUNTIME_S}]"
+                )
+            cap = float(self.public_api_session_cu_cap)
+            if not math.isfinite(cap) or cap <= 0.0 or cap > HARD_PUBLIC_API_SESSION_CU_CAP:
+                raise ValueError(
+                    f"invalid_public_api_session_cu_cap:{self.public_api_session_cu_cap!r}"
+                    f":must_be_in_(0,{HARD_PUBLIC_API_SESSION_CU_CAP}]"
+                )
+            if not math.isfinite(float(self.public_api_token_refresh_margin_s)) or float(self.public_api_token_refresh_margin_s) <= 0.0:
+                raise ValueError(
+                    f"invalid_public_api_token_refresh_margin_s:{self.public_api_token_refresh_margin_s!r}"
+                )
+            if int(self.public_api_warmup_max_attempts) < 1:
+                raise ValueError(
+                    f"invalid_public_api_warmup_max_attempts:{self.public_api_warmup_max_attempts!r}"
+                )
 
     @property
     def run_dir(self) -> Path:
@@ -1440,6 +1514,13 @@ def _render_stage_unpack_script(
         "    _assemble_and_verify('/content/modal_lock.txt', os.path.join(ROOT, 'work', 'modal_lock.txt'), [], VENV_LOCK_SHA)\n"
         "if STAGE_LIST_SHA:\n"
         "    _assemble_and_verify('/content/stage_list.json', os.path.join(ROOT, 'work', 'stage_list.json'), [], STAGE_LIST_SHA)\n"
+        "done_marker = os.path.join(ROOT, 'work', 'stage_unpack_done.json')\n"
+        "done_tmp = done_marker + '.tmp'\n"
+        "with open(done_tmp, 'w', encoding='utf-8') as dfh:\n"
+        "    json.dump({'ok': True, 'code_tar_sha256': CODE_SHA, 'shim_tar_sha256': SHIM_SHA, 'inputs_tar_sha256': INPUTS_SHA, 'shim_files': shim_files, 'resume_files': resume_count}, dfh, sort_keys=True)\n"
+        "    dfh.flush()\n"
+        "    os.fsync(dfh.fileno())\n"
+        "os.replace(done_tmp, done_marker)\n"
         "print(json.dumps({'ok': True, 'shim_files': shim_files, 'resume_files': resume_count}))\n"
         "sys.exit(0)\n"
     )
@@ -1608,6 +1689,21 @@ def _render_detached_launcher_script(
         "'''\n"
         "with open(supervisor_path, 'w', encoding='utf-8') as fh:\n"
         "    fh.write(supervisor_code)\n"
+        "launch_lock_path = os.path.join(work_dir, 'launch_lock.json')\n"
+        "try:\n"
+        "    _lfd = os.open(launch_lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
+        "except FileExistsError:\n"
+        "    print(json.dumps({'ok': True, 'already_launched': True, 'run_key': RUN_KEY, 'status_path': os.path.join(work_dir, 'status.json')}), flush=True)\n"
+        "    sys.exit(0)\n"
+        "try:\n"
+        "    with os.fdopen(_lfd, 'w', encoding='utf-8') as lfh:\n"
+        "        json.dump({'run_key': RUN_KEY, 'cohort_id': COHORT_ID, 'run_mode': RUN_MODE, 'launched_at_epoch': time.time()}, lfh, sort_keys=True)\n"
+        "        lfh.flush()\n"
+        "        os.fsync(lfh.fileno())\n"
+        "except Exception:\n"
+        "    try: os.remove(launch_lock_path)\n"
+        "    except OSError: pass\n"
+        "    raise\n"
         "print(json.dumps({'heartbeat': True, 'run_id': RUN_KEY, 'phase': 'start', 'elapsed_s': 0.0}), flush=True)\n"
         "with open(os.path.join(work_dir, 'supervisor.log'), 'w', encoding='utf-8') as s_out:\n"
         "    sup = subprocess.Popen(\n"
@@ -1881,6 +1977,8 @@ class R33ColabRunner:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
         now_fn: Callable[[], datetime] | None = None,
+        public_api_client: ColabPublicApiClient | None = None,
+        watchdog_spawner: Callable[..., int] | None = None,
     ) -> None:
         self.config = config
         self.transport = transport
@@ -1889,17 +1987,24 @@ class R33ColabRunner:
         self.monotonic_fn = monotonic_fn
         self.now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self.on_alert = on_alert
+        self._public_api_client: ColabPublicApiClient | None = public_api_client
+        self._watchdog_spawner = watchdog_spawner
 
-        # S7: Redact Mac-side GCS bucket names by default across logs, alerts, state, ledger, and transport.
+        # S7 + Card #702 SPEC §3.10: Redact GCS bucket names & GCP quota project IDs by default.
         secret_candidates: list[str] = list(config.extra_secrets_to_redact)
         for cand in (
             config.gcs_bucket_name,
             getattr(gcs_bucket, "name", None),
             os.environ.get("GCS_BUCKET_NAME"),
+            *(os.environ.get(k) for k in QUOTA_PROJECT_ENV_VARS),
         ):
             cleaned = str(cand or "").strip()
             if cleaned and cleaned not in secret_candidates:
                 secret_candidates.append(cleaned)
+        if public_api_client is not None:
+            for sec in public_api_client.get_secrets_best_effort():
+                if sec and sec not in secret_candidates:
+                    secret_candidates.append(sec)
         self._extra_secrets: tuple[str, ...] = tuple(secret_candidates)
 
         merged_transport_secrets = tuple(
@@ -1917,6 +2022,292 @@ class R33ColabRunner:
         self._frozen_prep_prefix: str | None = None
         self._frozen_allowed_outbox_prefixes: tuple[str, ...] | None = None
         self._frozen_allowed_outbox_prefixes_sha256: str | None = None
+
+        # Card #702 Public API runtime session tracking (strictly in memory for secrets).
+        self._public_api_runtime_id: str | None = None
+        self._public_api_session_name: str | None = None
+        self._public_api_token_expires_at: datetime | None = None
+        self._public_api_token_refresh_count: int = 0
+        self._public_api_exec_hangs: list[dict[str, Any]] = []
+        self._public_api_watchdog_state_path: Path | None = None
+        self._public_api_boot_requested_mono: float | None = None
+        self._public_api_boot_requested_iso: str | None = None
+        self._public_api_in_hook: bool = False
+
+        if self.config.boot_backend == "public_api":
+            self.transport.use_public_api = True
+            self.transport.before_cli_hook = self._public_api_before_cli_hook
+            self.transport.on_session_not_found_hook = self._public_api_on_session_not_found_hook
+
+    def _register_runtime_secret(self, *secrets: str | None) -> None:
+        """Dynamically add transient runtime secrets (proxy token/URL/OAuth/project) to redaction sets."""
+        cur = list(self._extra_secrets)
+        changed = False
+        for raw in secrets:
+            cleaned = str(raw or "").strip()
+            if cleaned and cleaned not in cur:
+                cur.append(cleaned)
+                changed = True
+        if changed:
+            self._extra_secrets = tuple(cur)
+            self.transport.extra_secrets_to_redact = tuple(
+                dict.fromkeys((*self.transport.extra_secrets_to_redact, *self._extra_secrets))
+            )
+            if hasattr(self.heartbeat_writer, "extra_secrets"):
+                self.heartbeat_writer.extra_secrets = tuple(
+                    dict.fromkeys((*getattr(self.heartbeat_writer, "extra_secrets", ()), *self._extra_secrets))
+                )
+
+    def _get_public_api_client(self) -> ColabPublicApiClient:
+        if self._public_api_client is None:
+            self._public_api_client = ColabPublicApiClient(
+                api_base=self.config.public_api_base,
+                sleep_fn=self.sleep_fn,
+                monotonic_fn=self.monotonic_fn,
+            )
+        self._register_runtime_secret(*self._public_api_client.get_secrets_best_effort())
+        return self._public_api_client
+
+    def _public_api_sessions_store_path(self) -> Path:
+        return Path(self.config.public_api_sessions_store_path or DEFAULT_COLAB_SESSIONS_PATH)
+
+    def _public_api_token_remaining_minutes(self) -> float | None:
+        if self._public_api_token_expires_at is None:
+            return None
+        now_utc = self.now_fn().astimezone(timezone.utc)
+        rem_s = (self._public_api_token_expires_at - now_utc).total_seconds()
+        return round(rem_s / 60.0, 2)
+
+    def _record_public_api_exec_hang(
+        self,
+        *,
+        step: str,
+        hang_duration_s: float,
+        recovered_without_resend: bool = False,
+        detail: str = "",
+    ) -> dict[str, Any]:
+        """Record SPEC §3.6 exec hang telemetry (step, duration, token remaining minutes)."""
+        entry = {
+            "ts_utc": self.now_fn().astimezone(timezone.utc).isoformat(),
+            "step": str(step),
+            "hang_duration_s": round(max(0.0, float(hang_duration_s)), 3),
+            "token_remaining_minutes": self._public_api_token_remaining_minutes(),
+            "recovered_without_resend": bool(recovered_without_resend),
+            "detail": _redact_secrets(detail, extra_secrets=self._extra_secrets)[:300],
+        }
+        self._public_api_exec_hangs.append(entry)
+        self._log(
+            f"public_api_exec_hang:step={entry['step']}:duration_s={entry['hang_duration_s']}"
+            f":token_remaining_min={entry['token_remaining_minutes']}"
+            f":recovered={entry['recovered_without_resend']}"
+        )
+        append_ledger_event(
+            self.config.run_dir,
+            "public_api_exec_hang",
+            {
+                "runtime_id": self._public_api_runtime_id,
+                "session_name": self._public_api_session_name,
+                **entry,
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        return entry
+
+    def _apply_public_api_runtime_registration(
+        self,
+        runtime: PublicApiRuntime,
+        *,
+        session_name: str,
+        preserve_kernel_state: bool = True,
+    ) -> None:
+        self._register_runtime_secret(runtime.proxy_token, runtime.proxy_url)
+        register_api_runtime_in_cli_store(
+            runtime,
+            session_name=session_name,
+            sessions_store_path=self._public_api_sessions_store_path(),
+            preserve_kernel_state=preserve_kernel_state,
+        )
+        self._public_api_token_expires_at = runtime.expire_datetime_utc()
+
+    def _ensure_public_api_registration_and_token(
+        self,
+        op: str,
+        *,
+        force_refresh: bool = False,
+        raise_on_transient: bool = False,
+    ) -> bool:
+        """Enforce SPEC §3.4 (missing registration recovery) & §3.5 (T-10m proactive token refresh).
+
+        Returns True if a GET refresh/re-registration succeeded, False if no action was needed
+        or a transient non-404 error occurred (when `raise_on_transient=False`).
+        Raises `PublicApiRuntimeGoneError` ONLY when `GET /v1beta/runtimes/{id}` explicitly returns 404.
+        """
+        runtime_id = self._public_api_runtime_id
+        session_name = self._public_api_session_name
+        if not runtime_id or not session_name:
+            return False
+
+        store_path = self._public_api_sessions_store_path()
+        missing_local = not is_session_registered_in_cli_store(
+            session_name,
+            expected_endpoint=runtime_id,
+            sessions_store_path=store_path,
+        )
+        now_utc = self.now_fn().astimezone(timezone.utc)
+        margin = timedelta(seconds=float(self.config.public_api_token_refresh_margin_s))
+        needs_token_refresh = (
+            force_refresh
+            or self._public_api_token_expires_at is None
+            or (self._public_api_token_expires_at - now_utc) <= margin
+        )
+        if not missing_local and not needs_token_refresh:
+            return False
+
+        prev_expire_iso = (
+            self._public_api_token_expires_at.isoformat()
+            if self._public_api_token_expires_at is not None
+            else None
+        )
+        client = self._get_public_api_client()
+        try:
+            rt = client.get_runtime(runtime_id, allow_404=False)
+        except PublicApiRuntimeGoneError:
+            # SPEC §3.4: ONLY explicit 404 counts as VM disappeared.
+            raise
+        except Exception as exc:
+            # SPEC §3.4: non-404 error (500, timeout, network) is transient — NEVER mark as gone!
+            self._log(
+                f"public_api_get_transient_error:op={op}:missing_local={missing_local}"
+                f":{type(exc).__name__}:{exc}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_get_transient_error",
+                {
+                    "op": op,
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "missing_local": missing_local,
+                    "error": f"{type(exc).__name__}:{exc}",
+                },
+                extra_secrets=self._extra_secrets,
+            )
+            if raise_on_transient:
+                raise
+            return False
+
+        assert rt is not None
+        self._apply_public_api_runtime_registration(
+            rt,
+            session_name=session_name,
+            preserve_kernel_state=(not missing_local),
+        )
+        refreshed_at_iso = self.now_fn().astimezone(timezone.utc).isoformat()
+        if missing_local:
+            self._log(
+                f"public_api_session_reregistered:op={op}:runtime_id={runtime_id}"
+                f":new_expire_time={rt.expire_time}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_session_reregistered",
+                {
+                    "op": op,
+                    "reason": "missing_local_registration",
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "reregistered_at_utc": refreshed_at_iso,
+                    "new_expire_time": rt.expire_time,
+                },
+                extra_secrets=self._extra_secrets,
+            )
+        else:
+            self._public_api_token_refresh_count += 1
+            self._log(
+                f"public_api_token_refreshed:op={op}:count={self._public_api_token_refresh_count}"
+                f":new_expire_time={rt.expire_time}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_token_refreshed",
+                {
+                    "op": op,
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "refreshed_at_utc": refreshed_at_iso,
+                    "previous_expire_time": prev_expire_iso,
+                    "new_expire_time": rt.expire_time,
+                    "refresh_count": self._public_api_token_refresh_count,
+                },
+                extra_secrets=self._extra_secrets,
+            )
+        return True
+
+    def _public_api_before_cli_hook(self, op: str) -> None:
+        if self._public_api_in_hook or not self._public_api_runtime_id:
+            return
+        self._public_api_in_hook = True
+        try:
+            self._ensure_public_api_registration_and_token(
+                op,
+                force_refresh=False,
+                raise_on_transient=False,
+            )
+        finally:
+            self._public_api_in_hook = False
+
+    def _public_api_on_session_not_found_hook(self, op: str, session_name: str) -> bool:
+        """SPEC §3.4: On CLI 'session not found', check GET; re-register & retry if alive, 404 -> gone."""
+        runtime_id = self._public_api_runtime_id
+        if not runtime_id or session_name != self._public_api_session_name:
+            return False
+        client = self._get_public_api_client()
+        try:
+            rt = client.get_runtime(runtime_id, allow_404=False)
+        except PublicApiRuntimeGoneError:
+            raise
+        except Exception as exc:
+            self._log(
+                f"public_api_reregister_transient_error:op={op}:{type(exc).__name__}:{exc}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_reregister_transient_error",
+                {
+                    "op": op,
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "error": f"{type(exc).__name__}:{exc}",
+                },
+                extra_secrets=self._extra_secrets,
+            )
+            return False
+
+        assert rt is not None
+        self._apply_public_api_runtime_registration(
+            rt,
+            session_name=session_name,
+            preserve_kernel_state=False,
+        )
+        rereg_at = self.now_fn().astimezone(timezone.utc).isoformat()
+        self._log(
+            f"public_api_session_reregistered_on_not_found:op={op}:runtime_id={runtime_id}"
+            f":new_expire_time={rt.expire_time}"
+        )
+        append_ledger_event(
+            self.config.run_dir,
+            "public_api_session_reregistered",
+            {
+                "op": op,
+                "reason": "cli_session_not_found",
+                "runtime_id": runtime_id,
+                "session_name": session_name,
+                "reregistered_at_utc": rereg_at,
+                "new_expire_time": rt.expire_time,
+            },
+            extra_secrets=self._extra_secrets,
+        )
+        return True
 
     def _log(self, msg: str) -> str:
         clean = _redact_secrets(msg, extra_secrets=self._extra_secrets)
@@ -2888,6 +3279,217 @@ class R33ColabRunner:
             session_name=session_name,
         )
 
+    def _stop_and_verify_public_api_gone(
+        self,
+        session_name: str,
+        *,
+        runtime_id: str,
+        watchdog_state_path: Path | None = None,
+    ) -> VerifiedStopResult:
+        """SPEC §3.7: Stop Public API VM via `DELETE`, then verify ALL THREE conditions before unregistering:
+
+        1. `GET /v1beta/runtimes/{runtime_id}` returns explicit HTTP 404 (`PublicApiRuntimeGoneError`).
+        2. `GET /v1beta/runtimes` (API list) does NOT contain `runtime_id`.
+        3. `colab usage` returns readable `Active assignments == 0`.
+        Retries with backoff and emits an alert if ANY condition fails (NEVER reports success,
+        NEVER removes local `sessions.json` entry, NEVER disarms watchdog unless all 3 pass!).
+        """
+        max_attempts = max(1, int(self.config.stop_max_attempts))
+        backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
+        client = self._get_public_api_client()
+        own_name = str(session_name or "").strip()
+        clean_rt_id = str(runtime_id or "").strip()
+        rt_full_name = f"runtimes/{clean_rt_id}" if clean_rt_id and not clean_rt_id.startswith("runtimes/") else clean_rt_id
+        rt_short_id = rt_full_name.removeprefix("runtimes/")
+
+        stopped_targets: list[str] = []
+        stop_errors: dict[str, str] = {}
+        last_usage: ColabUsageSnapshot | None = None
+        last_aa: int | None = None
+        last_get_404 = False
+        last_list_absent = False
+        last_usage_zero = False
+        last_own_alive: tuple[str, ...] = ()
+        last_reason: str | None = None
+
+        with shield_termination_signals():
+            for attempt in range(1, max_attempts + 1):
+                delete_ok = False
+                try:
+                    client.delete_runtime(rt_short_id)
+                    delete_ok = True
+                    if rt_short_id not in stopped_targets:
+                        stopped_targets.append(rt_short_id)
+                    stop_errors.pop(rt_short_id, None)
+                except Exception as del_exc:
+                    err_s = _redact_secrets(
+                        f"public_api_delete_failed:{type(del_exc).__name__}:{del_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+                    stop_errors[rt_short_id] = err_s
+                    last_reason = err_s
+                    self._log(f"public_api_delete_attempt_failed:attempt={attempt}:{err_s}")
+
+                # Verification 1: GET /v1beta/runtimes/{id} MUST return explicit 404.
+                get_is_404 = False
+                get_err: str | None = None
+                try:
+                    rt_alive = client.get_runtime(rt_short_id, allow_404=False)
+                    if rt_alive is not None:
+                        get_err = f"public_api_runtime_still_exists_after_delete:{rt_short_id}"
+                except PublicApiRuntimeGoneError:
+                    get_is_404 = True
+                except Exception as g_exc:
+                    get_err = _redact_secrets(
+                        f"public_api_get_verify_failed:{type(g_exc).__name__}:{g_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+
+                # Verification 2: GET /v1beta/runtimes (API list) MUST NOT contain our runtime.
+                list_ok = False
+                list_absent = False
+                list_err: str | None = None
+                try:
+                    live_runtimes = client.list_runtimes()
+                    list_ok = True
+                    still_listed = any(
+                        str(r.get("endpoint") or "").strip() == rt_short_id
+                        or str(r.get("name") or "").strip() == rt_full_name
+                        for r in live_runtimes
+                    )
+                    list_absent = not still_listed
+                    if still_listed:
+                        list_err = f"public_api_runtime_still_in_list:{rt_short_id}"
+                except Exception as l_exc:
+                    list_err = _redact_secrets(
+                        f"public_api_list_verify_failed:{type(l_exc).__name__}:{l_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+
+                # Verification 3: `colab usage` Active assignments MUST be 0.
+                usage_ok = False
+                usage_zero = False
+                usage_err: str | None = None
+                try:
+                    usage_snap = self.transport.query_usage()
+                    last_usage = usage_snap
+                    last_aa = usage_snap.active_assignments
+                    if last_aa is not None:
+                        usage_ok = True
+                        if int(last_aa) == 0:
+                            usage_zero = True
+                        else:
+                            usage_err = f"usage_active_assignments_nonzero:{last_aa}"
+                    else:
+                        usage_err = "usage_active_assignments_missing"
+                except Exception as u_exc:
+                    usage_err = _redact_secrets(
+                        f"public_api_usage_verify_failed:{type(u_exc).__name__}:{u_exc}",
+                        extra_secrets=self._extra_secrets,
+                    )
+
+                last_get_404 = get_is_404
+                last_list_absent = list_ok and list_absent
+                last_usage_zero = usage_ok and usage_zero
+                last_own_alive = (rt_short_id,) if (not get_is_404 or (list_ok and not list_absent)) else ()
+
+                if delete_ok and get_is_404 and list_ok and list_absent and usage_ok and usage_zero:
+                    # SPEC §3.7: ONLY remove local registration after ALL THREE checks pass!
+                    if own_name:
+                        try:
+                            unregister_cli_store_session(
+                                own_name,
+                                expected_endpoint=rt_short_id,
+                                sessions_store_path=self._public_api_sessions_store_path(),
+                            )
+                        except Exception as unreg_exc:
+                            self._log(
+                                f"public_api_unregister_warning:{own_name}:{type(unreg_exc).__name__}:{unreg_exc}"
+                            )
+                    wd_path = watchdog_state_path or self._public_api_watchdog_state_path
+                    if wd_path is not None:
+                        disarm_watchdog_state(
+                            wd_path,
+                            reason="verified_public_api_delete",
+                            unload_with_launchctl=(
+                                sys.platform == "darwin"
+                                and bool(self.config.public_api_watchdog_launchd)
+                            ),
+                        )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "public_api_runtime_deleted_verified",
+                        {
+                            "runtime_id": rt_short_id,
+                            "session_name": own_name,
+                            "attempts": attempt,
+                            "get_404": True,
+                            "api_list_absent": True,
+                            "usage_active_assignments": 0,
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return VerifiedStopResult(
+                        verified=True,
+                        own_targets_stopped=tuple(stopped_targets),
+                        own_still_alive=(),
+                        foreign_sessions=(),
+                        unconfirmed_unnamed=(),
+                        usage=last_usage,
+                        active_assignments=0,
+                        sessions_ok=True,
+                        usage_ok=True,
+                        stop_errors={},
+                        failure_reason=None,
+                        attempts=attempt,
+                    )
+
+                step_reasons = [r for r in (get_err, list_err, usage_err) if r]
+                if not delete_ok and rt_short_id in stop_errors:
+                    step_reasons.insert(0, stop_errors[rt_short_id])
+                last_reason = ";".join(step_reasons) or "public_api_delete_verification_failed"
+                self._log(
+                    f"public_api_delete_verify_incomplete:attempt={attempt}/{max_attempts}:{last_reason}"
+                )
+                if attempt < max_attempts:
+                    delay = float(backoff_sched[min(attempt - 1, len(backoff_sched) - 1)])
+                    if delay > 0.0:
+                        self.sleep_fn(delay)
+
+        failure_reason = last_reason or "public_api_delete_verification_failed"
+        self._emit_alert(
+            code="public_api_delete_verification_failed",
+            message=(
+                f"public_api_vm_not_confirmed_deleted:{rt_short_id}"
+                f":get_404={last_get_404}:list_absent={last_list_absent}"
+                f":usage_zero={last_usage_zero}:reason={failure_reason}"
+            ),
+            session_name=own_name,
+            details={
+                "runtime_id": rt_short_id,
+                "attempts": max_attempts,
+                "get_404": last_get_404,
+                "list_absent": last_list_absent,
+                "usage_zero": last_usage_zero,
+                "active_assignments": last_aa,
+                "failure_reason": failure_reason,
+            },
+        )
+        return VerifiedStopResult(
+            verified=False,
+            own_targets_stopped=tuple(stopped_targets),
+            own_still_alive=last_own_alive,
+            foreign_sessions=(),
+            unconfirmed_unnamed=(),
+            usage=last_usage,
+            active_assignments=last_aa,
+            sessions_ok=(last_get_404 and last_list_absent),
+            usage_ok=last_usage_zero,
+            stop_errors=dict(stop_errors),
+            failure_reason=failure_reason,
+            attempts=max_attempts,
+        )
+
     def _stop_and_verify_own_gone(
         self,
         session_name: str,
@@ -2900,6 +3502,8 @@ class R33ColabRunner:
         require_usage_verification: bool = True,
         initial_stop_error: str | None = None,
         initial_stopped_targets: Sequence[str] = (),
+        public_api_runtime_id: str | None = None,
+        watchdog_state_path: Path | None = None,
     ) -> VerifiedStopResult:
         """Unified signal-shielded stop & verification helper shared by ALL 3 paths (Card #924 F3).
 
@@ -2908,6 +3512,25 @@ class R33ColabRunner:
         `Active assignments` as "stopped". Retries `colab stop` up to `config.stop_max_attempts`
         with backoff before failing closed.
         """
+        resolved_pub_rt = (
+            str(public_api_runtime_id or "").strip()
+            or (
+                self._public_api_runtime_id
+                if self.config.boot_backend == "public_api"
+                else None
+            )
+            or (
+                next((str(ep).strip() for ep in own_endpoints if ep and str(ep).strip()), None)
+                if self.config.boot_backend == "public_api"
+                else None
+            )
+        )
+        if resolved_pub_rt:
+            return self._stop_and_verify_public_api_gone(
+                session_name,
+                runtime_id=resolved_pub_rt,
+                watchdog_state_path=watchdog_state_path,
+            )
         max_attempts = max(1, int(self.config.stop_max_attempts))
         backoff_sched = tuple(self.config.stop_retry_backoff_s or (1.0, 2.0, 4.0))
         own_name = str(session_name or "").strip()
@@ -3325,18 +3948,100 @@ class R33ColabRunner:
         own_endpoints: Collection[str] = (),
         pre_create_snapshot: Collection[str] = (),
         initial_entries: Sequence[ColabSessionEntry] | None = None,
+        public_api_runtime_id: str | None = None,
     ) -> _LivenessCheckResult:
-        """CR r2 F1: Re-check `colab sessions` + `colab usage` before declaring `session_lost`.
+        """CR r2 F1 + Card #702 SPEC §3.4: Re-check liveness before declaring `session_lost`.
 
-        - Retries transient `list_session_entries()` failures and empty-list glitches up to
-          `config.liveness_recheck_polls` times.
-        - If `session_name` reappears -> returns `status="alive"` (caller keeps polling, NEVER stops VM).
-        - If our own recorded endpoint is still alive as `[?]` -> returns `status="own_endpoint_alive"`.
-        - ONLY returns `status="confirmed_gone"` when `list_session_entries()` is readable,
-          `own_targets` is empty, `unconfirmed_unnamed` is empty, AND `colab usage` confirms
-          `active_assignments <= len(foreign_sessions)`.
-        - Otherwise returns `status="unverified"` so caller keeps `active_session` and marks `unconfirmed`.
+        In `public_api` mode (SPEC §3.4):
+        - Queries `GET /v1beta/runtimes/{runtime_id}`:
+          - 200 -> re-registers in `sessions.json`, records event, returns `status="alive"`!
+          - Explicit HTTP 404 -> returns `status="confirmed_gone"` (ONLY 404 means disappeared).
+          - Any other error (500, timeout, network) -> returns `status="transient_error"` so caller
+            treats it as transient connectivity loss and NEVER declares `session_lost`!
         """
+        resolved_pub_rt = (
+            str(public_api_runtime_id or "").strip()
+            or (self._public_api_runtime_id if self.config.boot_backend == "public_api" else None)
+            or (
+                next((str(ep).strip() for ep in own_endpoints if ep and str(ep).strip()), None)
+                if self.config.boot_backend == "public_api"
+                else None
+            )
+        )
+        if resolved_pub_rt:
+            client = self._get_public_api_client()
+            try:
+                rt = client.get_runtime(resolved_pub_rt, allow_404=False)
+            except PublicApiRuntimeGoneError:
+                usage_snap: ColabUsageSnapshot | None = None
+                try:
+                    usage_snap = self.transport.query_usage()
+                except Exception:
+                    pass
+                return _LivenessCheckResult(
+                    status="confirmed_gone",
+                    live_entries=(),
+                    partition=SessionOwnershipPartition(
+                        own_targets=(), unconfirmed_unnamed=(), foreign_sessions=()
+                    ),
+                    usage=usage_snap,
+                    failure_reason=f"public_api_runtime_404:{resolved_pub_rt}",
+                    attempts=1,
+                )
+            except Exception as exc:
+                reason = _redact_secrets(
+                    f"public_api_liveness_get_transient:{type(exc).__name__}:{exc}",
+                    extra_secrets=self._extra_secrets,
+                )
+                self._log(reason)
+                return _LivenessCheckResult(
+                    status="transient_error",
+                    live_entries=(),
+                    partition=None,
+                    usage=None,
+                    failure_reason=reason,
+                    attempts=1,
+                )
+
+            assert rt is not None
+            self._apply_public_api_runtime_registration(
+                rt,
+                session_name=session_name,
+                preserve_kernel_state=False,
+            )
+            rereg_at = self.now_fn().astimezone(timezone.utc).isoformat()
+            self._log(
+                f"public_api_session_reregistered:op=liveness_check:runtime_id={resolved_pub_rt}"
+                f":new_expire_time={rt.expire_time}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_session_reregistered",
+                {
+                    "op": "liveness_check",
+                    "reason": "liveness_check_get_alive",
+                    "runtime_id": resolved_pub_rt,
+                    "session_name": session_name,
+                    "reregistered_at_utc": rereg_at,
+                    "new_expire_time": rt.expire_time,
+                },
+                extra_secrets=self._extra_secrets,
+            )
+            return _LivenessCheckResult(
+                status="alive",
+                live_entries=(
+                    ColabSessionEntry(
+                        identifier=session_name,
+                        is_unnamed_orphan=False,
+                        endpoint=rt.endpoint,
+                        hardware=rt.accelerator,
+                    ),
+                ),
+                partition=None,
+                usage=None,
+                failure_reason=None,
+                attempts=1,
+            )
         max_polls = max(1, int(self.config.liveness_recheck_polls))
         interval_s = max(0.0, float(self.config.liveness_recheck_interval_s))
         own_name = str(session_name or "").strip()
@@ -3643,6 +4348,17 @@ class R33ColabRunner:
             session_name=session_name,
             path="crash_recovery",
         )
+        if self.config.boot_backend == "public_api":
+            try:
+                reconcile_expired_watchdogs_under_runs_root(
+                    self.config.runs_root,
+                    api_client=self._get_public_api_client(),
+                    sleep_fn=self.sleep_fn,
+                )
+            except Exception as wd_exc:
+                self._log(
+                    f"public_api_watchdog_startup_sweep_warning:{type(wd_exc).__name__}:{wd_exc}"
+                )
         active = state.get("active_session")
         pending = state.get("pending_session")
         if not isinstance(active, dict) and not isinstance(pending, dict):
@@ -3652,6 +4368,16 @@ class R33ColabRunner:
             old_name = str(active["session_name"])
             old_endpoints = self._extract_own_endpoints(active)
             old_pre_snap = frozenset(str(x) for x in (active.get("pre_sessions_snapshot") or []) if str(x))
+            old_pub_rt = (
+                str(active.get("runtime_id") or "").strip() or None
+                if active.get("boot_backend") == "public_api"
+                else None
+            )
+            old_wd_path = (
+                Path(str(active["watchdog_state_path"]))
+                if active.get("watchdog_state_path")
+                else None
+            )
             stop_res = self._stop_and_verify_own_gone(
                 old_name,
                 own_endpoints=old_endpoints,
@@ -3660,6 +4386,8 @@ class R33ColabRunner:
                 ignore_not_found=True,
                 issue_initial_name_stop=False,
                 require_usage_verification=True,
+                public_api_runtime_id=old_pub_rt,
+                watchdog_state_path=old_wd_path,
             )
             with shield_termination_signals():
                 if stop_res.foreign_sessions:
@@ -3724,6 +4452,16 @@ class R33ColabRunner:
             pending_name = str(pending["session_name"])
             pending_endpoints = self._extract_own_endpoints(pending)
             pre_snap = frozenset(str(x) for x in (pending.get("pre_sessions_snapshot") or []) if str(x))
+            pending_pub_rt = (
+                str(pending.get("runtime_id") or "").strip() or None
+                if pending.get("boot_backend") == "public_api"
+                else None
+            )
+            pending_wd_path = (
+                Path(str(pending["watchdog_state_path"]))
+                if pending.get("watchdog_state_path")
+                else None
+            )
             stop_res = self._stop_and_verify_own_gone(
                 pending_name,
                 own_endpoints=pending_endpoints,
@@ -3732,6 +4470,8 @@ class R33ColabRunner:
                 ignore_not_found=True,
                 issue_initial_name_stop=False,
                 require_usage_verification=True,
+                public_api_runtime_id=pending_pub_rt,
+                watchdog_state_path=pending_wd_path,
             )
             with shield_termination_signals():
                 if stop_res.foreign_sessions:
@@ -3855,6 +4595,501 @@ class R33ColabRunner:
                     self._log(f"orphan_cleanup_verify_failed:{verify_exc}")
         return own_targets, foreign_sessions, unconfirmed_unnamed
 
+    def _acquire_session_via_public_api(
+        self,
+        *,
+        auth_grant: AuthGrant,
+        session_name: str,
+        state: dict[str, Any],
+        remote_status_path: str,
+        remote_outbox_dir: str,
+        remote_receipt_path: str,
+        stage_cu_cap: float | None = None,
+    ) -> tuple[bool, str | None, ColabUsageSnapshot | None, float]:
+        """Acquire a single L4 standard VM via official Colab Public API (Card #702 SPEC §3.1, §3.2, §3.8, §3.9).
+
+        Invariants:
+        - Pre-flight verifies 0 active runtimes via `GET /v1beta/runtimes` and 0 `Active assignments`
+          via `colab usage` (never touches foreign VMs).
+        - Generates `runtime_id` and persists it into `session_state.json` AND `public_api_watchdog.json`
+          and spawns the independent 3h watchdog BEFORE sending `POST /v1beta/runtimes`.
+        - Fixed L4 standard spec (`VARIANT_GPU`, `L4`, `SHAPE_STANDARD`).
+        - Ambiguous boot response (timeout, disconnect, 5xx, 409, LRO timeout) checks
+          `GET /v1beta/runtimes/{runtime_id}` FIRST and attaches to that exact same VM (total = 1).
+        - On failure (verified 404): disarms watchdog, stops, reports, NEVER auto-retries or opens a 2nd VM.
+        """
+        self._check_and_block_if_unconfirmed_state(
+            state,
+            session_name=session_name,
+            path="pre_retry",
+        )
+        client = self._get_public_api_client()
+
+        # Pre-flight: ensure 0 active Colab runtimes (SPEC §5.3 & Wei AQ: max 1 VM, never touch foreign).
+        existing_runtimes = client.list_runtimes()
+        if existing_runtimes:
+            existing_ids = [str(r.get("endpoint") or r.get("name") or "") for r in existing_runtimes]
+            msg = f"public_api_preflight_active_runtime_present:{existing_ids}"
+            self._emit_alert(
+                code="public_api_preflight_active_runtime_present",
+                message=msg,
+                session_name=session_name,
+                details={"active_runtimes": existing_ids},
+            )
+            raise SessionCleanupError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+
+        usage_baseline: ColabUsageSnapshot | None = None
+        try:
+            usage_baseline = self.transport.query_usage()
+        except Exception as exc:
+            self._log(f"public_api_initial_usage_query_skipped:{type(exc).__name__}:{exc}")
+
+        if (
+            usage_baseline is not None
+            and usage_baseline.active_assignments is not None
+            and int(usage_baseline.active_assignments) != 0
+        ):
+            msg = (
+                f"public_api_preflight_usage_active_assignments_nonzero:"
+                f"active={usage_baseline.active_assignments}"
+            )
+            self._emit_alert(
+                code="public_api_preflight_active_runtime_present",
+                message=msg,
+                session_name=session_name,
+                details={"active_assignments": usage_baseline.active_assignments},
+            )
+            raise SessionCleanupError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+
+        effective_stage_cu_cap = (
+            float(stage_cu_cap) if stage_cu_cap is not None else float(self.config.stage_cu_cap)
+        )
+        boot_requested_dt = self.now_fn().astimezone(timezone.utc)
+        boot_requested_iso = boot_requested_dt.isoformat()
+        boot_requested_mono = self.monotonic_fn()
+        attempt_month = to_taipei_year_month(boot_requested_dt)
+        prior_run_cu = float(state.get("cumulative_cu") or 0.0)
+        raw_monthly = state.get("monthly_cu") if isinstance(state.get("monthly_cu"), Mapping) else {}
+        prior_month_cu = float(raw_monthly.get(attempt_month) or 0.0)
+        current_run_month_cu: float | None = (
+            float(raw_monthly.get(attempt_month) or 0.0) if raw_monthly else None
+        )
+
+        # Enforce stage cumulative CU cap (e.g. 100 CU including 54.01 sibling) & monthly cap BEFORE boot.
+        attempt_budget = check_monthly_cu_budget(
+            self.config.runs_root,
+            stage=self.config.stage,
+            stage_cu_cap=effective_stage_cu_cap,
+            year_month=attempt_month,
+            current_run_key=self.config.run_key,
+            current_run_prior_cu=prior_run_cu,
+            current_run_month_cu=current_run_month_cu,
+            sibling_runs_roots=self.config.sibling_runs_roots,
+            check_sibling_locks=False,
+        )
+        attempt_sibling_prior_cu = float(attempt_budget.get("sibling_same_stage_cu") or 0.0)
+        usage_start_dict = (
+            {
+                "remaining_cu": usage_baseline.remaining_cu,
+                "used_cu": usage_baseline.used_cu,
+            }
+            if usage_baseline is not None
+            else None
+        )
+
+        # SPEC §3.1 & §3.8: Generate runtimeId & persist to session_state.json + arm 3h watchdog BEFORE POST!
+        runtime_id = generate_runtime_id(prefix="sv-r33")
+        runtime_name = f"runtimes/{runtime_id}"
+        request_id = str(uuid.uuid4())
+        watchdog_state_path = arm_watchdog_state(
+            run_dir=self.config.run_dir,
+            run_key=self.config.run_key,
+            session_name=session_name,
+            runtime_id=runtime_id,
+            boot_requested_at_utc=boot_requested_dt,
+            max_runtime_s=float(self.config.public_api_max_runtime_s),
+            api_base=self.config.public_api_base,
+            sessions_store_path=self._public_api_sessions_store_path(),
+        )
+        self._public_api_watchdog_state_path = watchdog_state_path
+        self._public_api_boot_requested_mono = boot_requested_mono
+        self._public_api_boot_requested_iso = boot_requested_iso
+
+        state["pending_session"] = {
+            "session_name": session_name,
+            "boot_backend": "public_api",
+            "runtime_id": runtime_id,
+            "runtime_name": runtime_name,
+            "endpoint": runtime_id,
+            "own_endpoints": [runtime_id],
+            "request_id": request_id,
+            "grant_id": auth_grant.grant_id,
+            "attempt": 1,
+            "started_at_iso": boot_requested_iso,
+            "boot_requested_at_iso": boot_requested_iso,
+            "session_month": attempt_month,
+            "prior_cumulative_cu": prior_run_cu,
+            "prior_month_cu": prior_month_cu,
+            "sibling_prior_cu": attempt_sibling_prior_cu,
+            "pre_sessions_snapshot": [],
+            "foreign_sessions_present": False,
+            "usage_start": usage_start_dict,
+            "watchdog_state_path": str(watchdog_state_path),
+            "max_runtime_s": int(self.config.public_api_max_runtime_s),
+            "session_cu_cap": float(self.config.public_api_session_cu_cap),
+        }
+        self._save_state(state)
+
+        if self.config.public_api_watchdog_enabled:
+            enable_launchd = (
+                bool(self.config.public_api_watchdog_launchd)
+                if self.config.public_api_watchdog_launchd is not None
+                else (sys.platform == "darwin")
+            )
+            spawner = self._watchdog_spawner or spawn_detached_watchdog
+            watchdog_pid = spawner(
+                watchdog_state_path,
+                repo_root=self.config.repo_root,
+                poll_interval_s=float(self.config.public_api_watchdog_poll_interval_s),
+                enable_launchd=enable_launchd,
+                launchd_dir=self.config.public_api_watchdog_launchd_dir,
+                load_with_launchctl=(enable_launchd and sys.platform == "darwin" and self.config.public_api_watchdog_launchd_dir is None),
+            )
+            self._log(
+                f"public_api_watchdog_armed:runtime_id={runtime_id}:pid={watchdog_pid}"
+                f":max_runtime_s={self.config.public_api_max_runtime_s}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_watchdog_armed",
+                {
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "watchdog_pid": watchdog_pid,
+                    "boot_requested_at_utc": boot_requested_iso,
+                    "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                },
+                extra_secrets=self._extra_secrets,
+            )
+
+        # Single-use grant (D5 + SPEC §5.4: at most 1 VM, no auto-retry).
+        grant_id = self._consume_grant_persisted(auth_grant=auth_grant, state=state)
+
+        runtime: PublicApiRuntime | None = None
+        recovered_via_get = False
+        try:
+            runtime, recovered_via_get = client.create_runtime(
+                request_id=request_id,
+                runtime_id=runtime_id,
+                accelerator=PUBLIC_API_ACCELERATOR_L4,
+                variant=PUBLIC_API_VARIANT_L4,
+                shape=PUBLIC_API_SHAPE_STANDARD,
+            )
+        except BaseException as boot_exc:
+            # SPEC §3.1: On any error / timeout / disconnect, check GET with same runtime_id FIRST!
+            with shield_termination_signals():
+                try:
+                    existing_rt = client.get_runtime(runtime_id, allow_404=False)
+                except PublicApiRuntimeGoneError:
+                    # Confirmed 404: VM was NOT created -> disarm watchdog, clear pending, fail closed (no 2nd VM).
+                    disarm_watchdog_state(
+                        watchdog_state_path,
+                        reason="boot_failed_verified_404",
+                        unload_with_launchctl=(
+                            sys.platform == "darwin" and bool(self.config.public_api_watchdog_launchd)
+                        ),
+                    )
+                    state["pending_session"] = None
+                    self._save_state(state)
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "public_api_boot_failed_verified_absent",
+                        {
+                            "runtime_id": runtime_id,
+                            "session_name": session_name,
+                            "error": f"{type(boot_exc).__name__}:{boot_exc}",
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    raise
+                except Exception as get_exc:
+                    # Ambiguous: GET failed transiently -> KEEP pending_session & KEEP watchdog armed!
+                    self._record_unconfirmed_vm_and_raise(
+                        state=state,
+                        session_name=session_name,
+                        endpoints=[runtime_id],
+                        path="create_error",
+                        reason=(
+                            f"public_api_boot_uncertain_get_failed:{type(boot_exc).__name__}:{boot_exc}"
+                            f":get_error={type(get_exc).__name__}:{get_exc}"
+                        ),
+                        authorized_at=auth_grant.authorized_at,
+                        cause=boot_exc,
+                    )
+                if existing_rt is not None:
+                    if isinstance(boot_exc, KeyboardInterrupt):
+                        # User interrupted during boot, and VM materialized -> stop via API DELETE immediately!
+                        vstop = self._stop_and_verify_public_api_gone(
+                            session_name,
+                            runtime_id=existing_rt.endpoint,
+                            watchdog_state_path=watchdog_state_path,
+                        )
+                        if vstop.verified:
+                            state["pending_session"] = None
+                            self._save_state(state)
+                            raise SessionCreationInterruptedError(
+                                _redact_secrets(
+                                    f"public_api_boot_interrupted:{session_name}:stopped={existing_rt.endpoint}",
+                                    extra_secrets=self._extra_secrets,
+                                ),
+                                session_name=session_name,
+                                endpoint=existing_rt.endpoint,
+                                own_targets_stopped=[existing_rt.endpoint],
+                            ) from boot_exc
+                        self._record_unconfirmed_vm_and_raise(
+                            state=state,
+                            session_name=session_name,
+                            endpoints=[existing_rt.endpoint],
+                            path="create_interrupted",
+                            reason=f"public_api_boot_interrupted_stop_failed:{vstop.failure_reason}",
+                            authorized_at=auth_grant.authorized_at,
+                            cause=boot_exc,
+                        )
+                    runtime = existing_rt
+                    recovered_via_get = True
+
+        assert runtime is not None
+        self._public_api_runtime_id = runtime.endpoint
+        self._public_api_session_name = session_name
+        # SPEC §3.2: Register into sessions.json (0600) under runner's session_name!
+        self._apply_public_api_runtime_registration(
+            runtime,
+            session_name=session_name,
+            preserve_kernel_state=False,
+        )
+
+        if recovered_via_get:
+            self._log(
+                f"public_api_boot_recovered_via_get:runtime_id={runtime.endpoint}:session={session_name}"
+            )
+            append_ledger_event(
+                self.config.run_dir,
+                "public_api_boot_recovered_via_get",
+                {
+                    "runtime_id": runtime.endpoint,
+                    "session_name": session_name,
+                    "expire_time": runtime.expire_time,
+                },
+                extra_secrets=self._extra_secrets,
+            )
+
+        with shield_termination_signals():
+            state["pending_session"] = None
+            state["last_session_started_at"] = boot_requested_iso
+            state["active_session"] = {
+                "session_name": session_name,
+                "boot_backend": "public_api",
+                "runtime_id": runtime.endpoint,
+                "runtime_name": runtime.name,
+                "endpoint": runtime.endpoint,
+                "own_endpoints": [runtime.endpoint],
+                "token_expire_time": runtime.expire_time,
+                "remote_status_path": remote_status_path,
+                "remote_outbox_dir": remote_outbox_dir,
+                "remote_receipt_path": remote_receipt_path,
+                "authorized_at": auth_grant.authorized_at,
+                "started_at_iso": boot_requested_iso,
+                "boot_requested_at_iso": boot_requested_iso,
+                "session_month": attempt_month,
+                "prior_cumulative_cu": prior_run_cu,
+                "prior_month_cu": prior_month_cu,
+                "sibling_prior_cu": attempt_sibling_prior_cu,
+                "last_session_effective_cu": 0.0,
+                "foreign_sessions_present": False,
+                "pre_sessions_snapshot": [],
+                "usage_start": usage_start_dict,
+                "watchdog_state_path": str(watchdog_state_path),
+                "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                "session_cu_cap": float(self.config.public_api_session_cu_cap),
+            }
+            self._save_state(state)
+        return True, grant_id, usage_baseline, boot_requested_mono
+
+    def _run_public_api_l4_warmup(self, session_name: str) -> str:
+        """SPEC §3.6: Run `nvidia-smi` warmup up to 3 attempts (90s each, 20s gap) verifying L4 GPU.
+
+        If all attempts fail or GPU is not L4, raises `RunnerError` so `finally:` shuts down via
+        API `DELETE`, stops, and reports (NEVER boots a second VM).
+        """
+        max_attempts = max(1, int(self.config.public_api_warmup_max_attempts))
+        timeout_s = max(1.0, float(self.config.public_api_warmup_timeout_s))
+        retry_delay_s = max(0.0, float(self.config.public_api_warmup_retry_delay_s))
+
+        self.config.stage_dir.mkdir(parents=True, exist_ok=True)
+        warmup_script = self.config.stage_dir / "public_api_warmup_nvidia_smi.py"
+        warmup_script.write_text(
+            "import json, subprocess, sys\n"
+            "proc = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], capture_output=True, text=True)\n"
+            "out = (proc.stdout or '').strip()\n"
+            "err = (proc.stderr or '').strip()\n"
+            "if proc.returncode != 0 or not out:\n"
+            "    print(json.dumps({'ok': False, 'rc': proc.returncode, 'gpu_name': out, 'stderr': err[:300]}), flush=True)\n"
+            "    sys.exit(proc.returncode or 1)\n"
+            "print(json.dumps({'ok': True, 'gpu_name': out}), flush=True)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+        last_err = ""
+        for attempt in range(1, max_attempts + 1):
+            t0 = self.monotonic_fn()
+            rc, timed_out, out, err = self.transport.exec_script(
+                session_name,
+                warmup_script,
+                timeout=timeout_s,
+            )
+            elapsed = max(0.0, self.monotonic_fn() - t0)
+            if timed_out:
+                self._record_public_api_exec_hang(
+                    step="warmup_nvidia_smi",
+                    hang_duration_s=elapsed if elapsed > 0.0 else timeout_s,
+                    detail=f"attempt={attempt}/{max_attempts}",
+                )
+                last_err = f"timeout_attempt_{attempt}"
+            else:
+                parsed = _parse_last_json_obj(out) or {}
+                gpu_name = str(parsed.get("gpu_name") or out or "").strip()
+                if rc == 0 and parsed.get("ok") is True:
+                    if "L4" not in gpu_name.upper():
+                        raise RunnerError(
+                            _redact_secrets(
+                                f"public_api_warmup_wrong_gpu:expected=L4:actual={gpu_name}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                        )
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "public_api_warmup_ok",
+                        {
+                            "runtime_id": self._public_api_runtime_id,
+                            "session_name": session_name,
+                            "attempt": attempt,
+                            "gpu_name": gpu_name,
+                            "elapsed_s": round(elapsed, 3),
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return gpu_name
+                if rc == 0 and "L4" in gpu_name.upper():
+                    append_ledger_event(
+                        self.config.run_dir,
+                        "public_api_warmup_ok",
+                        {
+                            "runtime_id": self._public_api_runtime_id,
+                            "session_name": session_name,
+                            "attempt": attempt,
+                            "gpu_name": gpu_name,
+                            "elapsed_s": round(elapsed, 3),
+                        },
+                        extra_secrets=self._extra_secrets,
+                    )
+                    return gpu_name
+                last_err = _redact_secrets(
+                    f"rc={rc}:{err or out}", extra_secrets=self._extra_secrets
+                )[-300:]
+
+            if attempt < max_attempts and retry_delay_s > 0.0:
+                self.sleep_fn(retry_delay_s)
+
+        raise RunnerError(
+            _redact_secrets(
+                f"public_api_warmup_failed_after_{max_attempts}_attempts:{last_err}",
+                extra_secrets=self._extra_secrets,
+            )
+        )
+
+    def _check_remote_unpack_done(
+        self,
+        *,
+        session_name: str,
+        remote_root: str,
+        expected_code_sha: str,
+        expected_shim_sha: str,
+        expected_inputs_sha: str,
+    ) -> bool:
+        """SPEC §3.6: Inspect `<remote_root>/work/stage_unpack_done.json` via HTTP download on exec hang."""
+        remote_marker = f"{remote_root.rstrip('/')}/work/stage_unpack_done.json"
+        local_marker = self.config.run_dir / "stage_unpack_done_check.json"
+        try:
+            self.transport.download_file(session_name, remote_marker, local_marker)
+            doc = json.loads(local_marker.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(doc, Mapping) or doc.get("ok") is not True:
+            return False
+        return (
+            str(doc.get("code_tar_sha256") or "") == expected_code_sha
+            and str(doc.get("shim_tar_sha256") or "") == expected_shim_sha
+            and str(doc.get("inputs_tar_sha256") or "") == expected_inputs_sha
+        )
+
+    def _check_remote_detached_job_started(
+        self,
+        *,
+        session_name: str,
+        remote_root: str,
+    ) -> tuple[bool, bool]:
+        """SPEC §3.6: On detached-launch exec hang, inspect remote work dir before deciding whether to resend.
+
+        Returns `(already_started, confirmed_absent)`:
+        - `(True, False)`: `status.json` or `launch_lock.json` exists for `self.config.run_key` -> DO NOT resend!
+        - `(False, True)`: `list_remote(<remote_root>/work)` explicitly succeeded and neither file exists -> safe to resend.
+        - `(False, False)`: inspection failed / ambiguous -> DO NOT blindly resend (fail closed!).
+        """
+        root_clean = remote_root.rstrip("/")
+        for fname in ("status.json", "launch_lock.json"):
+            local_tmp = self.config.run_dir / f"launch_check_{fname}"
+            try:
+                self.transport.download_file(session_name, f"{root_clean}/work/{fname}", local_tmp)
+                doc = json.loads(local_tmp.read_text(encoding="utf-8"))
+                if isinstance(doc, Mapping) and str(doc.get("run_key") or "").strip() == self.config.run_key:
+                    return True, False
+            except Exception:
+                continue
+
+        try:
+            work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
+        except Exception:
+            return False, False
+        if "status.json" in work_files or "launch_lock.json" in work_files:
+            # File appeared in `ls` (e.g. race with supervisor start) -> never launch a duplicate!
+            return True, False
+        return False, True
+
+    def _check_remote_venv_setup_started(
+        self,
+        *,
+        session_name: str,
+        remote_root: str,
+    ) -> tuple[bool, bool]:
+        """SPEC §3.6: On venv-setup launch hang, inspect remote `setup_venv_status.json` via HTTP."""
+        root_clean = remote_root.rstrip("/")
+        local_tmp = self.config.run_dir / "setup_venv_status_check.json"
+        try:
+            self.transport.download_file(session_name, f"{root_clean}/{VENV_SETUP_STATUS_REL}", local_tmp)
+            doc = json.loads(local_tmp.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping) and str(doc.get("state") or "").strip() in ("running", "completed", "failed"):
+                return True, False
+        except Exception:
+            pass
+        try:
+            work_files = self.transport.list_remote(session_name, f"{root_clean}/work")
+        except Exception:
+            return False, False
+        if "setup_venv_status.json" in work_files:
+            return True, False
+        return False, True
+
     def _acquire_session_with_d9_d5_guard(
         self,
         *,
@@ -3882,6 +5117,16 @@ class R33ColabRunner:
           `session_state.json` and `cu_ledger.jsonl`, alerted, retries halted, and raises
           `UnconfirmedVmError`.
         """
+        if self.config.boot_backend == "public_api":
+            return self._acquire_session_via_public_api(
+                auth_grant=auth_grant,
+                session_name=session_name,
+                state=state,
+                remote_status_path=remote_status_path,
+                remote_outbox_dir=remote_outbox_dir,
+                remote_receipt_path=remote_receipt_path,
+                stage_cu_cap=stage_cu_cap,
+            )
         self._check_and_block_if_unconfirmed_state(
             state,
             session_name=session_name,
@@ -5183,6 +6428,12 @@ class R33ColabRunner:
                 extra_secrets=self._extra_secrets,
             )[-500:]
         elapsed_s = round(max(0.0, self.monotonic_fn() - t0), 6)
+        if timed_out and self.config.boot_backend == "public_api":
+            self._record_public_api_exec_hang(
+                step="keepalive",
+                hang_duration_s=elapsed_s if elapsed_s > 0.0 else float(timeout_s),
+                detail=f"poll={poll_count}",
+            )
 
         append_ledger_event(
             self.config.run_dir,
@@ -5232,11 +6483,13 @@ class R33ColabRunner:
             min(float(self.config.venv_setup_launch_timeout_s), float(self.transport.cli_timeout_s)),
         )
         try:
+            t_venv_launch = self.monotonic_fn()
             s_rc, s_to, s_out, s_err = self.transport.exec_script(
                 session_name,
                 setup_script,
                 timeout=launch_timeout_s,
             )
+            venv_launch_elapsed = max(0.0, self.monotonic_fn() - t_venv_launch)
         except Exception as exc:
             detail = _redact_secrets(
                 f"{type(exc).__name__}:{exc}",
@@ -5247,6 +6500,45 @@ class R33ColabRunner:
             ) from exc
 
         sentinel = _parse_last_json_obj(s_out)
+        if s_to and self.config.boot_backend == "public_api":
+            already_started, confirmed_absent = self._check_remote_venv_setup_started(
+                session_name=session_name,
+                remote_root=remote_root_clean,
+            )
+            self._record_public_api_exec_hang(
+                step="venv_setup_launch",
+                hang_duration_s=venv_launch_elapsed if venv_launch_elapsed > 0.0 else launch_timeout_s,
+                recovered_without_resend=already_started,
+                detail=f"confirmed_absent={confirmed_absent}",
+            )
+            if already_started:
+                sentinel = {"ok": True, "recovered_after_hang": True}
+                s_to = False
+                s_rc = 0
+            elif confirmed_absent:
+                t_retry = self.monotonic_fn()
+                s_rc, s_to, s_out, s_err = self.transport.exec_script(
+                    session_name,
+                    setup_script,
+                    timeout=launch_timeout_s,
+                )
+                retry_elapsed = max(0.0, self.monotonic_fn() - t_retry)
+                sentinel = _parse_last_json_obj(s_out)
+                if s_to:
+                    already_started2, _ = self._check_remote_venv_setup_started(
+                        session_name=session_name,
+                        remote_root=remote_root_clean,
+                    )
+                    self._record_public_api_exec_hang(
+                        step="venv_setup_launch",
+                        hang_duration_s=retry_elapsed if retry_elapsed > 0.0 else launch_timeout_s,
+                        recovered_without_resend=already_started2,
+                        detail="retry_attempt",
+                    )
+                    if already_started2:
+                        sentinel = {"ok": True, "recovered_after_hang": True}
+                        s_to = False
+                        s_rc = 0
         if s_to or s_rc != 0 or not (sentinel and sentinel.get("ok") is True):
             detail = _redact_secrets(s_err or s_out, extra_secrets=self._extra_secrets)[-800:]
             raise PinnedVenvError(
@@ -5305,6 +6597,43 @@ class R33ColabRunner:
         def _check_session_lost_on_error_streak(*, error_source: str) -> None:
             if consecutive_errors < err_threshold:
                 return
+            if self.config.boot_backend == "public_api" and self._public_api_runtime_id:
+                liveness = self._verify_session_missing_or_alive(
+                    session_name,
+                    own_endpoints=(self._public_api_runtime_id,),
+                    public_api_runtime_id=self._public_api_runtime_id,
+                )
+                if liveness.status in ("alive", "transient_error"):
+                    return
+                msg = (
+                    f"vm_venv_setup_session_lost:{session_name}"
+                    f":source={error_source}:consecutive_errors={consecutive_errors}"
+                    f":liveness={liveness.status}"
+                )
+                append_ledger_event(
+                    self.config.run_dir,
+                    "venv_setup_session_lost",
+                    {
+                        "poll": poll_count,
+                        "session_name": session_name,
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "liveness_status": liveness.status,
+                    },
+                    extra_secrets=self._extra_secrets,
+                )
+                self._emit_alert(
+                    code="session_lost",
+                    message=msg,
+                    session_name=session_name,
+                    details={
+                        "phase": "venv_setup",
+                        "error_source": error_source,
+                        "consecutive_errors": consecutive_errors,
+                        "liveness_status": liveness.status,
+                    },
+                )
+                raise PinnedVenvError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
             try:
                 live_sessions = self.transport.list_sessions()
             except Exception as sess_exc:
@@ -5715,7 +7044,7 @@ class R33ColabRunner:
         last_cu_check = cu_meter.evaluate(wall_s=max(0.0, self.monotonic_fn() - session_started_mono))
 
         def _active_session_payload(session_eff_cu: float) -> dict[str, Any]:
-            return {
+            payload: dict[str, Any] = {
                 "session_name": session_name,
                 "endpoint": session_endpoint,
                 "own_endpoints": list(session_own_endpoints),
@@ -5740,6 +7069,31 @@ class R33ColabRunner:
                     else None
                 ),
             }
+            if self.config.boot_backend == "public_api":
+                payload.update({
+                    "boot_backend": "public_api",
+                    "runtime_id": self._public_api_runtime_id or session_endpoint,
+                    "runtime_name": (
+                        f"runtimes/{self._public_api_runtime_id or session_endpoint}"
+                        if (self._public_api_runtime_id or session_endpoint)
+                        else None
+                    ),
+                    "boot_requested_at_iso": self._public_api_boot_requested_iso or session_started_iso,
+                    "token_expire_time": (
+                        self._public_api_token_expires_at.isoformat()
+                        if self._public_api_token_expires_at is not None
+                        else active_snapshot.get("token_expire_time")
+                    ),
+                    "token_refresh_count": int(self._public_api_token_refresh_count),
+                    "watchdog_state_path": (
+                        str(self._public_api_watchdog_state_path)
+                        if self._public_api_watchdog_state_path is not None
+                        else active_snapshot.get("watchdog_state_path")
+                    ),
+                    "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                    "session_cu_cap": float(self.config.public_api_session_cu_cap),
+                })
+            return payload
 
         def _maybe_emit_idle_alert(now_mono: float) -> None:
             nonlocal idle_alerted_at_progress
@@ -5768,37 +7122,50 @@ class R33ColabRunner:
 
             CR r2 F1: Before declaring `session_lost` on an empty `colab sessions` response,
             re-checks `colab sessions` + `colab usage` (`_verify_session_missing_or_alive`).
-            If our session name reappears -> keep polling (NEVER stop VM).
-            If still missing -> abort to `finally:` which runs `_stop_and_verify_cleanup`
-            with `require_usage_verification=True` so mismatched `Active assignments` keeps
-            `active_session` and writes `unconfirmed` instead of clearing state!
+            In `public_api` mode (SPEC §3.4): checks `GET /v1beta/runtimes/{id}`:
+            - 200 -> re-registers in `sessions.json` and keeps polling (`return False`).
+            - 500/timeout -> transient error, keeps polling (`return False`, NEVER `session_lost`).
+            - Explicit 404 -> `confirmed_gone` -> aborts as `session_lost` (`return True`).
             """
             nonlocal final_status, final_detail, last_cu_check, last_alive_mono
-            live_entries: list[ColabSessionEntry] | None = None
-            try:
-                live_entries = self.transport.list_session_entries()
-            except Exception as sess_exc:
-                # Mac offline / network down: cannot verify server sessions; wait for recovery.
-                self._log(
-                    f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
+            if self.config.boot_backend == "public_api":
+                liveness = self._verify_session_missing_or_alive(
+                    session_name,
+                    own_endpoints=session_own_endpoints,
+                    pre_create_snapshot=session_pre_snapshot,
+                    public_api_runtime_id=self._public_api_runtime_id or session_endpoint,
                 )
-            if live_entries is None:
-                return False
-            if any((not e.is_unnamed_orphan) and e.identifier == session_name for e in live_entries):
-                # Confirmed VM is still alive on Colab server.
-                last_alive_mono = self.monotonic_fn()
-                return False
+                if liveness.status == "alive":
+                    last_alive_mono = self.monotonic_fn()
+                    return False
+                if liveness.status == "transient_error":
+                    return False
+            else:
+                live_entries: list[ColabSessionEntry] | None = None
+                try:
+                    live_entries = self.transport.list_session_entries()
+                except Exception as sess_exc:
+                    # Mac offline / network down: cannot verify server sessions; wait for recovery.
+                    self._log(
+                        f"poll_session_liveness_check_error:{error_source}:{type(sess_exc).__name__}:{sess_exc}"
+                    )
+                if live_entries is None:
+                    return False
+                if any((not e.is_unnamed_orphan) and e.identifier == session_name for e in live_entries):
+                    # Confirmed VM is still alive on Colab server.
+                    last_alive_mono = self.monotonic_fn()
+                    return False
 
-            # F1: Re-check `sessions` + `usage` before declaring `session_lost`!
-            liveness = self._verify_session_missing_or_alive(
-                session_name,
-                own_endpoints=session_own_endpoints,
-                pre_create_snapshot=session_pre_snapshot,
-                initial_entries=live_entries,
-            )
-            if liveness.status == "alive":
-                last_alive_mono = self.monotonic_fn()
-                return False
+                # F1: Re-check `sessions` + `usage` before declaring `session_lost`!
+                liveness = self._verify_session_missing_or_alive(
+                    session_name,
+                    own_endpoints=session_own_endpoints,
+                    pre_create_snapshot=session_pre_snapshot,
+                    initial_entries=live_entries,
+                )
+                if liveness.status == "alive":
+                    last_alive_mono = self.monotonic_fn()
+                    return False
 
             # VM vanished mid-run (or unverified mismatch to be fail-closed in `finally:`)!
             alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
@@ -5878,7 +7245,8 @@ class R33ColabRunner:
                         f"cu_cap_exceeded:effective={last_cu_check.total_effective_cu}"
                         f":combined={last_cu_check.combined_effective_cu}"
                         f":sibling_prior={last_cu_check.sibling_prior_cu}"
-                        f":cap={last_cu_check.stage_cu_cap}:source={last_cu_check.limiting_source}"
+                        f":cap={last_cu_check.stage_cu_cap}:session_cap={last_cu_check.session_cu_cap}"
+                        f":source={last_cu_check.limiting_source}"
                     )
                     try:
                         self.heartbeat_writer.write(
@@ -5900,9 +7268,92 @@ class R33ColabRunner:
                     )
                     break
 
+                # 1b. Card #702 SPEC §3.8: Cooperative 3-hour max runtime guard (in addition to detached watchdog).
+                if (
+                    self.config.boot_backend == "public_api"
+                    and wall_s >= float(self.config.public_api_max_runtime_s)
+                ):
+                    final_status = "killed_max_wall"
+                    final_detail = (
+                        f"public_api_max_runtime_exceeded:wall_s={round(wall_s, 1)}"
+                        f":limit_s={self.config.public_api_max_runtime_s}"
+                    )
+                    try:
+                        self.heartbeat_writer.write(
+                            cohort_id=self.config.cohort_id,
+                            stage=f"{self.config.run_mode}_killed_max_wall",
+                            run_key=self.config.run_key,
+                            session_id=session_name,
+                            authorized_at=authorized_at,
+                            cu_used=last_cu_check.total_effective_cu,
+                            detail=final_detail,
+                        )
+                    except Exception as exc:
+                        self._log(f"heartbeat_write_transient_error:{type(exc).__name__}:{exc}")
+                    self._emit_alert(
+                        code="public_api_max_runtime_exceeded",
+                        message=final_detail,
+                        session_name=session_name,
+                        details={
+                            "wall_s": round(wall_s, 3),
+                            "max_runtime_s": int(self.config.public_api_max_runtime_s),
+                        },
+                    )
+                    break
+
+                # 1c. Card #702 SPEC §3.4 & §3.5: Proactive token refresh (T-10m) & missing-registration recovery.
+                if self.config.boot_backend == "public_api":
+                    try:
+                        self._ensure_public_api_registration_and_token(
+                            "poll",
+                            force_refresh=False,
+                            raise_on_transient=False,
+                        )
+                    except PublicApiRuntimeGoneError:
+                        # Explicit HTTP 404 -> VM disappeared.
+                        alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+                        last_cu_check = cu_meter.evaluate(
+                            wall_s=alive_wall_s,
+                            current_usage=current_usage,
+                        )
+                        final_status = "session_lost"
+                        final_detail = (
+                            f"vm_session_lost_mid_poll:{session_name}:source=public_api_get_404"
+                        )
+                        self._emit_alert(
+                            code="session_lost",
+                            message=final_detail,
+                            session_name=session_name,
+                            details={
+                                "error_source": "public_api_get_404",
+                                "runtime_id": self._public_api_runtime_id,
+                            },
+                        )
+                        break
+
                 # 2. Poll VM status.json; on >= N consecutive failures check `colab sessions` (F3).
                 try:
                     remote_status = self._fetch_remote_status(session_name, remote_status_path)
+                except PublicApiRuntimeGoneError:
+                    alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
+                    last_cu_check = cu_meter.evaluate(
+                        wall_s=alive_wall_s,
+                        current_usage=current_usage,
+                    )
+                    final_status = "session_lost"
+                    final_detail = (
+                        f"vm_session_lost_mid_poll:{session_name}:source=public_api_get_404"
+                    )
+                    self._emit_alert(
+                        code="session_lost",
+                        message=final_detail,
+                        session_name=session_name,
+                        details={
+                            "error_source": "public_api_get_404",
+                            "runtime_id": self._public_api_runtime_id,
+                        },
+                    )
+                    break
                 except Exception as exc:
                     consecutive_status_errors += 1
                     self._log(
@@ -6133,6 +7584,15 @@ class R33ColabRunner:
                 )
                 state["downloaded_files"] = downloaded_files
                 state["excluded_outbox_paths"] = excluded_outbox_paths
+                if self.config.boot_backend == "public_api":
+                    state["public_api_telemetry"] = {
+                        "runtime_id": self._public_api_runtime_id or session_endpoint,
+                        "boot_requested_at_iso": self._public_api_boot_requested_iso or session_started_iso,
+                        "closed_at_iso": self.now_fn().astimezone(timezone.utc).isoformat(),
+                        "token_refresh_count": int(self._public_api_token_refresh_count),
+                        "exec_hang_count": len(self._public_api_exec_hangs),
+                        "exec_hangs": list(self._public_api_exec_hangs),
+                    }
                 if cleanup_exc is None:
                     state["active_session"] = None
                     state["pending_session"] = None
@@ -6180,6 +7640,16 @@ class R33ColabRunner:
                             else {}
                         ),
                         "session_month": session_month,
+                        **(
+                            {
+                                "boot_backend": "public_api",
+                                "runtime_id": self._public_api_runtime_id or session_endpoint,
+                                "token_refresh_count": int(self._public_api_token_refresh_count),
+                                "exec_hang_count": len(self._public_api_exec_hangs),
+                            }
+                            if self.config.boot_backend == "public_api"
+                            else {}
+                        ),
                         **last_cu_check.to_dict(),
                     },
                     extra_secrets=self._extra_secrets,
@@ -6382,6 +7852,11 @@ class R33ColabRunner:
         # 3. Write or verify immutable `run.json` (F4: freezes lock, code_tar, shim, env_tree, shim_tar, image_id).
         now_utc = self.now_fn().astimezone(timezone.utc)
         now_iso = now_utc.isoformat()
+        effective_max_vm_wall_s = (
+            min(int(self.config.max_vm_wall_s), int(self.config.public_api_max_runtime_s))
+            if self.config.boot_backend == "public_api"
+            else int(self.config.max_vm_wall_s)
+        )
         candidate_record = ImmutableRunRecord(
             run_key=self.config.run_key,
             cohort_id=self.config.cohort_id,
@@ -6396,7 +7871,7 @@ class R33ColabRunner:
             shim_tar_sha256=shim_tar.tar_sha256,
             image_id=lock_image_id,
             stage_cu_cap=self.config.stage_cu_cap,
-            max_vm_wall_s=self.config.max_vm_wall_s,
+            max_vm_wall_s=effective_max_vm_wall_s,
             idle_alert_seconds=int(self.config.idle_alert_seconds),
             created_at=now_iso,
             stage_bucket_receipt=stage_bucket_receipt,
@@ -6568,6 +8043,11 @@ class R33ColabRunner:
             cumulative_prior_cu=float(state.get("cumulative_cu") or 0.0),
             sibling_prior_cu=sibling_prior_cu,
             foreign_sessions_present=bool(active_session_meta.get("foreign_sessions_present")),
+            session_cu_cap=(
+                float(self.config.public_api_session_cu_cap)
+                if self.config.boot_backend == "public_api"
+                else None
+            ),
         )
         append_ledger_event(
             self.config.run_dir,
@@ -6599,6 +8079,10 @@ class R33ColabRunner:
                     authorized_at=auth_grant.authorized_at,
                     cu_used=cu_meter.cumulative_prior_cu,
                 )
+
+                # 7b. Card #702 SPEC §3.6: Mandatory L4 `nvidia-smi` warmup (3x 90s, 20s gap) in public_api mode.
+                if self.config.boot_backend == "public_api":
+                    self._run_public_api_l4_warmup(session_name)
 
                 # 8. Upload producer code tar, frozen shim tar, staged inputs, optional lock/stage_list, and resume tar.
                 code_parts = self.transport.upload_chunked(
@@ -6637,10 +8121,65 @@ class R33ColabRunner:
                     ),
                     encoding="utf-8",
                 )
+                t_unpack = self.monotonic_fn()
                 rc, timed_out, out, err = self.transport.exec_script(
                     session_name, unpack_script, timeout=self.transport.cli_timeout_s
                 )
+                unpack_elapsed = max(0.0, self.monotonic_fn() - t_unpack)
                 sentinel = _parse_last_json_obj(out)
+                if timed_out and self.config.boot_backend == "public_api":
+                    unpack_already_done = self._check_remote_unpack_done(
+                        session_name=session_name,
+                        remote_root=remote_root,
+                        expected_code_sha=code_tar.tar_sha256,
+                        expected_shim_sha=shim_tar.tar_sha256,
+                        expected_inputs_sha=inputs_tar_sha,
+                    )
+                    self._record_public_api_exec_hang(
+                        step="stage_unpack",
+                        hang_duration_s=unpack_elapsed if unpack_elapsed > 0.0 else self.transport.cli_timeout_s,
+                        recovered_without_resend=unpack_already_done,
+                    )
+                    if unpack_already_done:
+                        sentinel = {"ok": True, "recovered_after_hang": True}
+                        timed_out = False
+                        rc = 0
+                    else:
+                        # Retry once ONLY if remote source tars are still present (unpack did not partially consume them).
+                        try:
+                            content_files = self.transport.list_remote(session_name, "/content")
+                        except Exception:
+                            content_files = []
+                        can_retry_unpack = (
+                            ("code.tar" in content_files or bool(code_parts))
+                            and ("shim.tar" in content_files or bool(shim_parts))
+                            and ("staged_inputs.tar" in content_files or bool(inputs_parts))
+                        )
+                        if can_retry_unpack:
+                            t_unpack2 = self.monotonic_fn()
+                            rc, timed_out, out, err = self.transport.exec_script(
+                                session_name, unpack_script, timeout=self.transport.cli_timeout_s
+                            )
+                            unpack_elapsed2 = max(0.0, self.monotonic_fn() - t_unpack2)
+                            sentinel = _parse_last_json_obj(out)
+                            if timed_out:
+                                unpack_already_done2 = self._check_remote_unpack_done(
+                                    session_name=session_name,
+                                    remote_root=remote_root,
+                                    expected_code_sha=code_tar.tar_sha256,
+                                    expected_shim_sha=shim_tar.tar_sha256,
+                                    expected_inputs_sha=inputs_tar_sha,
+                                )
+                                self._record_public_api_exec_hang(
+                                    step="stage_unpack",
+                                    hang_duration_s=unpack_elapsed2 if unpack_elapsed2 > 0.0 else self.transport.cli_timeout_s,
+                                    recovered_without_resend=unpack_already_done2,
+                                    detail="retry_attempt",
+                                )
+                                if unpack_already_done2:
+                                    sentinel = {"ok": True, "recovered_after_hang": True}
+                                    timed_out = False
+                                    rc = 0
                 if timed_out or rc != 0 or not (sentinel and sentinel.get("ok") is True):
                     detail = _redact_secrets(err or out, extra_secrets=self._extra_secrets)[-800:]
                     raise StagingVerificationError(f"vm_stage_unpack_failed:rc={rc}:timed_out={timed_out}:{detail}")
@@ -6668,14 +8207,34 @@ class R33ColabRunner:
                     "sys.exit(proc.returncode)\n",
                     encoding="utf-8",
                 )
+                t_probe = self.monotonic_fn()
+                probe_to_s = min(300.0, self.transport.cli_timeout_s)
                 p_rc, p_to, p_out, p_err = self.transport.exec_script(
-                    session_name, probe_script, timeout=min(300.0, self.transport.cli_timeout_s)
+                    session_name, probe_script, timeout=probe_to_s
                 )
+                probe_elapsed = max(0.0, self.monotonic_fn() - t_probe)
+                if p_to and self.config.boot_backend == "public_api":
+                    self._record_public_api_exec_hang(
+                        step="env_probe",
+                        hang_duration_s=probe_elapsed if probe_elapsed > 0.0 else probe_to_s,
+                        detail="retrying_readonly_probe",
+                    )
+                    t_probe2 = self.monotonic_fn()
+                    p_rc, p_to, p_out, p_err = self.transport.exec_script(
+                        session_name, probe_script, timeout=probe_to_s
+                    )
+                    probe_elapsed2 = max(0.0, self.monotonic_fn() - t_probe2)
+                    if p_to:
+                        self._record_public_api_exec_hang(
+                            step="env_probe",
+                            hang_duration_s=probe_elapsed2 if probe_elapsed2 > 0.0 else probe_to_s,
+                            detail="retry_attempt",
+                        )
                 if p_to or p_rc != 0:
                     detail = _redact_secrets(p_err or p_out, extra_secrets=self._extra_secrets)[-800:]
                     raise RunnerError(f"vm_env_probe_failed:rc={p_rc}:timed_out={p_to}:{detail}")
 
-                # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + 30h hard self-kill).
+                # 10. Launch detached VM job inside pinned venv (setsid/SIGHUP-immune + hard self-kill).
                 launcher_script = self.config.stage_dir / f"launch_{self.config.run_key}.py"
                 launcher_script.write_text(
                     _render_detached_launcher_script(
@@ -6684,15 +8243,56 @@ class R33ColabRunner:
                         cohort_id=self.config.cohort_id,
                         run_mode=self.config.run_mode,
                         producer_source_sha=self.config.producer_source_sha,
-                        max_vm_wall_s=self.config.max_vm_wall_s,
+                        max_vm_wall_s=effective_max_vm_wall_s,
                         entrypoint=resolved_entrypoint,
                     ),
                     encoding="utf-8",
                 )
+                t_launch = self.monotonic_fn()
+                launch_to_s = min(180.0, self.transport.cli_timeout_s)
                 l_rc, l_to, l_out, l_err = self.transport.exec_script(
-                    session_name, launcher_script, timeout=min(180.0, self.transport.cli_timeout_s)
+                    session_name, launcher_script, timeout=launch_to_s
                 )
+                launch_elapsed = max(0.0, self.monotonic_fn() - t_launch)
                 l_sentinel = _parse_last_json_obj(l_out)
+                if l_to and self.config.boot_backend == "public_api":
+                    # SPEC §3.6: Check remote BEFORE deciding whether to resend; NEVER start training twice!
+                    already_started, confirmed_absent = self._check_remote_detached_job_started(
+                        session_name=session_name,
+                        remote_root=remote_root,
+                    )
+                    self._record_public_api_exec_hang(
+                        step="detached_launch",
+                        hang_duration_s=launch_elapsed if launch_elapsed > 0.0 else launch_to_s,
+                        recovered_without_resend=already_started,
+                        detail=f"confirmed_absent={confirmed_absent}",
+                    )
+                    if already_started:
+                        l_sentinel = {"ok": True, "recovered_after_hang": True, "already_started": True}
+                        l_to = False
+                        l_rc = 0
+                    elif confirmed_absent:
+                        t_launch2 = self.monotonic_fn()
+                        l_rc, l_to, l_out, l_err = self.transport.exec_script(
+                            session_name, launcher_script, timeout=launch_to_s
+                        )
+                        launch_elapsed2 = max(0.0, self.monotonic_fn() - t_launch2)
+                        l_sentinel = _parse_last_json_obj(l_out)
+                        if l_to:
+                            already_started2, _ = self._check_remote_detached_job_started(
+                                session_name=session_name,
+                                remote_root=remote_root,
+                            )
+                            self._record_public_api_exec_hang(
+                                step="detached_launch",
+                                hang_duration_s=launch_elapsed2 if launch_elapsed2 > 0.0 else launch_to_s,
+                                recovered_without_resend=already_started2,
+                                detail="retry_attempt",
+                            )
+                            if already_started2:
+                                l_sentinel = {"ok": True, "recovered_after_hang": True, "already_started": True}
+                                l_to = False
+                                l_rc = 0
                 if l_to or l_rc != 0 or not (l_sentinel and l_sentinel.get("ok") is True):
                     detail = _redact_secrets(l_err or l_out, extra_secrets=self._extra_secrets)[-800:]
                     raise RunnerError(f"vm_detached_launch_failed:rc={l_rc}:timed_out={l_to}:{detail}")
@@ -6903,6 +8503,26 @@ class R33ColabRunner:
         session_name = str(active["session_name"])
         active_own_endpoints = self._extract_own_endpoints(active)
         active_pre_snap = tuple(str(x) for x in (active.get("pre_sessions_snapshot") or []) if str(x))
+        active_pub_rt = (
+            str(active.get("runtime_id") or active.get("endpoint") or "").strip() or None
+            if (self.config.boot_backend == "public_api" or active.get("boot_backend") == "public_api")
+            else None
+        )
+        if active_pub_rt:
+            self._public_api_runtime_id = active_pub_rt
+            self._public_api_session_name = session_name
+            self._public_api_token_expires_at = parse_expire_time_utc(
+                str(active.get("token_expire_time") or "")
+            )
+            self._public_api_token_refresh_count = int(active.get("token_refresh_count") or 0)
+            self._public_api_boot_requested_iso = str(
+                active.get("boot_requested_at_iso") or active.get("started_at_iso") or ""
+            ) or None
+            if active.get("watchdog_state_path"):
+                self._public_api_watchdog_state_path = Path(str(active["watchdog_state_path"]))
+            self.transport.use_public_api = True
+            self.transport.before_cli_hook = self._public_api_before_cli_hook
+            self.transport.on_session_not_found_hook = self._public_api_on_session_not_found_hook
         # CR r2 F1: Re-check `colab sessions` + `colab usage` before declaring `session_lost`!
         # - Retries transient `list_session_entries()` failures and empty-list glitches.
         # - If `session_name` reappears -> continue straight to `_poll_loop` (NEVER stop VM!).
@@ -6913,7 +8533,15 @@ class R33ColabRunner:
             session_name,
             own_endpoints=active_own_endpoints,
             pre_create_snapshot=active_pre_snap,
+            public_api_runtime_id=active_pub_rt,
         )
+        if liveness.status == "transient_error":
+            raise TransportError(
+                _redact_secrets(
+                    f"reconnect_public_api_transient_error:{liveness.failure_reason}",
+                    extra_secrets=self._extra_secrets,
+                )
+            )
         if liveness.status != "alive":
             rec_part = liveness.partition
             stopped_own_eps: list[str] = []
@@ -7068,6 +8696,11 @@ class R33ColabRunner:
             cumulative_prior_cu=base_prior_cu,
             sibling_prior_cu=reconnect_sibling_prior_cu,
             foreign_sessions_present=bool(active.get("foreign_sessions_present")),
+            session_cu_cap=(
+                float(active.get("session_cu_cap") or self.config.public_api_session_cu_cap)
+                if (self.config.boot_backend == "public_api" or active.get("boot_backend") == "public_api")
+                else None
+            ),
         )
         append_ledger_event(
             self.config.run_dir,

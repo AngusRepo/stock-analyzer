@@ -118,6 +118,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional max retry attempts for verified `colab stop` (default: 3).",
     )
+    parser.add_argument(
+        "--boot-backend",
+        choices=("cli", "public_api"),
+        default="cli",
+        help="VM boot backend: 'cli' (default legacy colab new) or 'public_api' (official Colab Public API, Card #702).",
+    )
+    parser.add_argument(
+        "--public-api-max-runtime-s",
+        type=int,
+        default=None,
+        help="Hard max runtime in seconds for public_api mode (default & hard cap: 10800 = 3h).",
+    )
+    parser.add_argument(
+        "--public-api-session-cu-cap",
+        type=float,
+        default=None,
+        help="Single-session CU cap for public_api mode (default & hard cap: 15.0 CU).",
+    )
+    parser.add_argument(
+        "--public-api-sessions-store-path",
+        type=Path,
+        default=None,
+        help="Optional override path for google-colab-cli sessions.json (default: ~/.config/colab-cli/sessions.json).",
+    )
+    parser.add_argument(
+        "--public-api-base",
+        default=None,
+        help="Optional override base URL for Colab Public API (default: https://colaboratory.googleapis.com).",
+    )
     return parser
 
 
@@ -146,6 +175,16 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["create_uncertain_settle_interval_s"] = float(args.create_settle_interval_s)
     if getattr(args, "stop_max_attempts", None) is not None:
         extra_cfg["stop_max_attempts"] = int(args.stop_max_attempts)
+    if getattr(args, "boot_backend", None) is not None:
+        extra_cfg["boot_backend"] = str(args.boot_backend)
+    if getattr(args, "public_api_max_runtime_s", None) is not None:
+        extra_cfg["public_api_max_runtime_s"] = int(args.public_api_max_runtime_s)
+    if getattr(args, "public_api_session_cu_cap", None) is not None:
+        extra_cfg["public_api_session_cu_cap"] = float(args.public_api_session_cu_cap)
+    if getattr(args, "public_api_sessions_store_path", None) is not None:
+        extra_cfg["public_api_sessions_store_path"] = Path(args.public_api_sessions_store_path)
+    if getattr(args, "public_api_base", None) is not None:
+        extra_cfg["public_api_base"] = str(args.public_api_base)
 
     return RunnerConfig(
         run_key=str(args.run_key),
@@ -282,6 +321,7 @@ def main(
         transport = ColabTransport(
             colab_bin=str(args.colab_bin),
             extra_secrets_to_redact=extra_secrets,
+            use_public_api=(config.boot_backend == "public_api"),
         )
         runner = R33ColabRunner(config=config, transport=transport, now_fn=clock_now)
         result = runner.run(

@@ -505,7 +505,15 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     PgTransportUnavailableError,
     freezeFlowRouting,
   } = await import('./pgNativeRouting')
-  const executionRouting = await freezeFlowRouting(env, ['execution'])
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
+  let executionRoutingError: unknown = null
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    // F8 (Wei 12/25 AQ「買停，賣照常」): capture routing error so pollIntradayStopLoss
+    // still runs stop-loss/de-risk sells, then halt BEFORE any new-buy evaluation below!
+    executionRoutingError = err
+  }
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
@@ -516,7 +524,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // for this minute (never swallow global lease_lost or paper_execution_scope errors).
   let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
   try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting)
+    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
+      routingError: executionRoutingError,
+    })
   } catch (error) {
     if (
       error instanceof DomainRoutingConfigError ||
@@ -538,6 +548,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       source: 'run_intraday_check',
     }).catch(() => {})
     holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
+  }
+  // F8 (Wei 12/25 AQ「買停，賣照常」): sell phase finished above; HALT new buys if execution routing failed!
+  if (executionRoutingError !== null || executionRouting === null) {
+    throw executionRoutingError ?? new DomainRoutingConfigError('routing_not_frozen', 'execution')
   }
   // After the buy window, cancelled pending rows no longer carry a plan reference.
   // Holding exits have already checked their own L4 target; do not revalidate a buy batch.
@@ -650,7 +664,10 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       decision: cb.halt ? 'halt' : 'executed',
       side: 'buy',
       riskState: cb,
-    }, executionRouting)
+    }, executionRouting, {
+      policy: 'halt_on_failure',
+      env,
+    })
   }
   // board#249 Part B/C: resolve per-field swing entry constants & recheck limits without failing getTradingConfig.
   const swingEntryResolution = resolveSwingEntryConfig(cfg)

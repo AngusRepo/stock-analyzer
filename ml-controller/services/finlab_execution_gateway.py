@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from services.broker_execution_repository import BrokerExecutionRepository
+from services.pg_native_routing import flow_routing_scope, freeze_flow_routing
 
 
 logger = logging.getLogger(__name__)
@@ -183,7 +184,10 @@ class PersistentFinlabExecutionGateway:
             except queue.Empty:
                 continue
             try:
-                self.repository.record_broker_event(event_type, payload, source=source)
+                # F2 (Card #953 CR r2): Background thread does not inherit FastAPI ContextVar;
+                # freeze execution routing ONCE per broker callback event (fail-closed on KV error).
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    self.repository.record_broker_event(event_type, payload, source=source)
             except Exception:
                 self._unhealthy_reason = "broker_event_persistence_failed"
                 logger.exception("[ExecutionGateway] callback persistence failed")
@@ -194,11 +198,14 @@ class PersistentFinlabExecutionGateway:
         interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
         while not self._stop.wait(interval):
             try:
-                if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
-                    self._recover_connection()
-                elif self.repository.recoverable_legs() or self._unhealthy_reason in {"broker_fill_lot_type_unrecognized", "broker_trade_cache_degraded"} or self._trade_cache_degraded():
-                    # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
-                    self.reconcile_once()
+                # F2 (Card #953 CR r2): Freeze execution routing ONCE per reconciliation cycle
+                # inside the background thread (fail-closed if KV is missing/unreadable).
+                with flow_routing_scope(freeze_flow_routing(["execution"])):
+                    if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
+                        self._recover_connection()
+                    elif self.repository.recoverable_legs() or self._unhealthy_reason in {"broker_fill_lot_type_unrecognized", "broker_trade_cache_degraded"} or self._trade_cache_degraded():
+                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
+                        self.reconcile_once()
             except Exception:
                 self._unhealthy_reason = "broker_reconciliation_failed"
                 logger.exception("[ExecutionGateway] reconciliation failed")

@@ -20,6 +20,7 @@
 
 import type { Bindings } from '../types'
 import { DATA_DOMAINS, type DataDomain } from './dataDomainRegistry'
+import { scopedPaperAccountId } from './paperExecutionScope'
 
 export const PG_NATIVE_ROUTING_KEY_PREFIX = 'db:routing:v1:'
 
@@ -322,6 +323,27 @@ export async function freezeFlowRouting(
     if (!uniqueDomains.includes(domain)) {
       uniqueDomains.push(domain)
     }
+  }
+
+  // F1 (Card #953 CR r2): Inside the native Paper sandbox (`scopedPaperAccountId() != null`),
+  // NEVER read `env.KV` (production `KV_READ_POLICY` intentionally forbids `db:` keys so carry
+  // policy hash stays intact) and NEVER route to an external PG transport — always pin to the
+  // sandbox's private SQLite/D1 database.
+  if (scopedPaperAccountId() !== null) {
+    const sandboxDecisions: Partial<Record<DataDomain, DomainRoutingDecision>> = {}
+    for (const domain of uniqueDomains) {
+      sandboxDecisions[domain] = Object.freeze({
+        domain,
+        engine: 'd1' as const,
+        rawMode: 'd1_only' as const,
+        updatedAt: null,
+        releaseRef: 'native_paper_sandbox',
+      })
+    }
+    return buildFrozenContext(sandboxDecisions, {
+      flowId: options.flowId,
+      frozenAt: options.frozenAt,
+    })
   }
 
   const decisions: Partial<Record<DataDomain, DomainRoutingDecision>> = {}

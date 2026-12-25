@@ -12,7 +12,15 @@ SCRIPT_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from pg_native_parity import PARITY_RULES, compare_result_sets  # noqa: E402
+from pg_native_parity import (  # noqa: E402
+    DualDbParityRunner,
+    PARITY_RULES,
+    ParityCase,
+    compare_result_sets,
+    compute_dual_sql_sha,
+    verify_parity_sha_lockfile,
+    write_parity_sha_lockfile,
+)
 
 
 class TestPgNativeParityRules(unittest.TestCase):
@@ -36,11 +44,84 @@ class TestPgNativeParityRules(unittest.TestCase):
             ["id", "val", "flag", "payload", "ts"],
             [(1, 1.25, None, '{"b":2,"a":1}', "2026-12-25 01:02:03")],
             ["id", "val", "flag", "payload", "ts"],
-            [(decimal.Decimal("1"), 1.25, None, '{"a": 1, "b": 2}', "2026-12-25 01:02:03")],
+            [(1, 1.25, None, '{"a": 1, "b": 2}', "2026-12-25 01:02:03")],
             clock_columns=("ts",),
             json_columns=("payload",),
         )
         self.assertTrue(rep.ok, rep.to_dict())
+
+    def test_f4_strict_decimal_int_float_empty_write_verify_and_tie_warning(self) -> None:
+        # 1. Decimal vs int FAILS (forces explicit ::bigint in PG SQL!)
+        rep_dec_int = compare_result_sets("dec_vs_int", ["s"], [(3,)], ["s"], [(decimal.Decimal("3"),)])
+        self.assertFalse(rep_dec_int.ok)
+        self.assertEqual(rep_dec_int.diffs[0].diff_code, "decimal_type_mismatch")
+
+        # 2. Decimal vs float FAILS (forces explicit ::double precision in PG SQL!)
+        rep_dec_flt = compare_result_sets("dec_vs_flt", ["a"], [(0.3333,)], ["a"], [(decimal.Decimal("0.3333"),)])
+        self.assertFalse(rep_dec_flt.ok)
+        self.assertEqual(rep_dec_flt.diffs[0].diff_code, "decimal_type_mismatch")
+
+        # 3. int vs float FAILS!
+        rep_int_flt = compare_result_sets("int_vs_flt", ["x"], [(3,)], ["x"], [(3.0,)])
+        self.assertFalse(rep_int_flt.ok)
+        self.assertEqual(rep_int_flt.diffs[0].diff_code, "numeric_type_mismatch")
+
+        # 4. Both sides 0 rows FAILS unless allow_empty=True!
+        rep_empty = compare_result_sets("empty_fail", ["x"], [], ["x"], [])
+        self.assertFalse(rep_empty.ok)
+        self.assertEqual(rep_empty.diffs[0].diff_code, "empty_result_set_not_allowed")
+
+        rep_empty_ok = compare_result_sets("empty_ok", ["x"], [], ["x"], [], allow_empty=True)
+        self.assertTrue(rep_empty_ok.ok)
+
+        # 5. Write parity case without verify_* SQL FAILS!
+        import sqlite3
+        scon = sqlite3.connect(":memory:")
+        scon.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+
+        class _StubRunner(DualDbParityRunner):
+            def _run_pg(self, sql, params):
+                return [], [], 1
+
+        runner = _StubRunner(scon, None)
+        rep_no_verify = runner.run_case(
+            ParityCase(
+                case_id="w_no_verify",
+                domain="execution",
+                direction="write",
+                d1_sql="INSERT INTO t VALUES (1)",
+                pg_sql="INSERT INTO execution.t VALUES (1)",
+            )
+        )
+        self.assertFalse(rep_no_verify.ok)
+        self.assertEqual(rep_no_verify.diffs[0].diff_code, "write_missing_verify_sql")
+        scon.close()
+
+        # 6. Suggestion 2: ordered=True emits warning when consecutive rows tie on sort key
+        rep_tie = compare_result_sets(
+            "tie_warn",
+            ["run_date", "id"],
+            [("2026-12-25", 1), ("2026-12-25", 2)],
+            ["run_date", "id"],
+            [("2026-12-25", 1), ("2026-12-25", 2)],
+            ordered=True,
+            order_by_columns=("run_date",),
+        )
+        self.assertTrue(rep_tie.ok)
+        self.assertIn("ordered_tie_on_sort_key:run_date", rep_tie.warnings)
+
+        # 7. SPEC concurrency rule #7: SHA lockfile verifies exact (d1_sql, pg_sql) pairs
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "sha_lock.json"
+            pairs = {"s1": ("SELECT 1", "SELECT 1")}
+            write_parity_sha_lockfile(lp, pairs)
+            self.assertEqual(verify_parity_sha_lockfile(lp, pairs), [])
+            self.assertEqual(
+                verify_parity_sha_lockfile(lp, {"s1": ("SELECT 1", "SELECT 2")}),
+                ["sha_drift:s1"],
+            )
+            self.assertEqual(len(compute_dual_sql_sha("SELECT 1", "SELECT 1")), 64)
 
     def test_mutation_column_schema_and_row_count_fail_red(self) -> None:
         rep_col = compare_result_sets("mut_col", ["a"], [(1,)], ["b"], [(1,)])

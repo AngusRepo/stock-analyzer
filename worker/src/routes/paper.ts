@@ -1460,7 +1460,9 @@ paper.get('/drawdown-check', async (c) => {
   c.header('Cache-Control', 'no-store')
   const today = twToday()
   try {
-    const researchRouting = await freezeFlowRouting(c.env, ['research'])
+    // F8 (Wei 12/25 AQ): when research routing config is missing/unreadable, do NOT return 503;
+    // return current drawdown and mark reference as unavailable (never falling back to D1).
+    const researchRouting = await freezeFlowRouting(c.env, ['research']).catch(() => null)
     const db = paperDomainDatabase(c.env)
     const [snap, { results: held }] = await Promise.all([
       loadLatestNavSnapshot(db, ACCOUNT_ID),
@@ -1483,7 +1485,7 @@ paper.get('/drawdown-check', async (c) => {
       // A failed sub-read (own trades, backtest / Monte Carlo row, or trading config KV) is served once, not shared for 10 minutes.
       (value) => !tradingConfigFailed
         && !('status' in value.own_trades)
-        && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_query_failed$/.test(r.reason)))
+        && ![value.references.backtest_mdd, value.references.mc_p95].some((r) => r.status === 'missing' && /_(query_failed|routing_unavailable)$/.test(r.reason)))
     return c.json(result)
   } catch (error) {
     console.warn('[paper/drawdown-check] read failed:', error)

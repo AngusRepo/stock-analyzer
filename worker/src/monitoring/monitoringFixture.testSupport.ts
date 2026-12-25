@@ -106,6 +106,8 @@ export async function startFixture(): Promise<Fixture> {
     const chainSql = toSingleLineExecSql(chainDdl())
     if (chainSql) await raw.OPS_DB.exec(`${chainSql};`)
     const kv = createMemoryKV()
+    await kv.put('db:routing:v1:execution', JSON.stringify({ mode: 'd1_only' }))
+    await kv.put('db:routing:v1:research', JSON.stringify({ mode: 'd1_only' }))
     const env = { ...raw, KV: kv } as unknown as MonitoringEnv
     return { mf: wb.mf, env, raw, kv }
   } catch (error) {

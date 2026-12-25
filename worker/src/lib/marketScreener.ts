@@ -47,12 +47,18 @@ import { evaluatePriceHistoryGate, loadPrepPriceHistoryCounts, MIN_PRICE_ROWS_FO
 import {
   annotateCandidatesWithStrategySpecs,
 } from './screenerStrategyConsumer'
-import { getAdaptiveParamsForRegime } from './adaptiveConfig'
+import {
+  adaptiveParamsFreshness,
+  describeAdaptiveFreshness,
+  getAdaptiveParamsForRegime,
+  type AdaptiveParams,
+  type AdaptiveParamsFreshness,
+} from './adaptiveConfig'
 import { l1EmptyPoolReason } from './l1EmptyPoolReason'
 import { hmmProvenanceShapeValid, readMarketRegimeState } from './marketRegimeState'
 import { HMM_INPUT_CONTRACT } from './marketRiskRuntime'
 import { applyRegimePolicyToSpecs, l1VetoConfirmSessions } from './regimePolicyConfig'
-import { applyScreenerScoreCalibration, resolveScreenerPolicy } from './screenerPolicy'
+import { applyScreenerScoreCalibration, resolveScreenerPolicy, type ScreenerPolicy } from './screenerPolicy'
 import { extractBreeze2WatchPoint } from './breeze2Runtime'
 import { controllerPostJson } from './controllerClient'
 import {
@@ -3689,6 +3695,32 @@ function screenerInfrastructureFingerprint(error: unknown): string {
   return parts.join(':')
 }
 
+export interface MarketScreenerPolicyResolution {
+  policy: ScreenerPolicy
+  freshness: AdaptiveParamsFreshness
+  adaptiveApplied: boolean
+  logLine: string
+}
+
+export function resolveMarketScreenerPolicy(
+  cfg: TradingConfig,
+  adaptiveParams: AdaptiveParams | null | undefined,
+  nowMs?: number,
+): MarketScreenerPolicyResolution {
+  const freshness = adaptiveParamsFreshness(
+    adaptiveParams ?? { computed_at: '' },
+    cfg.L2_formula?.adaptive_params_max_age_days,
+    nowMs,
+  )
+  const adaptiveApplied = freshness.status === 'fresh'
+  const policy = resolveScreenerPolicy(cfg, adaptiveApplied ? adaptiveParams : null)
+  const logLine =
+    `[Screener v2] adaptive screener delta ${adaptiveApplied ? 'applied' : 'retired (baseline)'}: ` +
+    `${describeAdaptiveFreshness(freshness)} ` +
+    `pool=${policy.sizing.candidatePoolSize} coarse=${policy.sizing.coarseMlQueueSize} shortlist=${policy.sizing.mlShortlistSize}`
+  return { policy, freshness, adaptiveApplied, logLine }
+}
+
 // Wei 2026-12-05 (board#32 / PR #454): TW news sentiment must not move the screener score (shadow-only).
 export const SCREENER_NEWS_SENTIMENT_SCORE_ENABLED = false
 
@@ -3744,7 +3776,17 @@ export async function runBottomUpScreener(env: Bindings, runDate?: string | null
     throw new Error('screener_regime_hmm_provenance_unverified:expected=' + endDate)
   }
   const adaptiveParams = await getAdaptiveParamsForRegime(env.KV, canonicalRegimeState.family)
-  const screenerPolicy = resolveScreenerPolicy(cfg, adaptiveParams)
+  const {
+    policy: screenerPolicy,
+    freshness: adaptiveFreshness,
+    logLine: adaptiveFreshnessLog,
+  } = resolveMarketScreenerPolicy(cfg, adaptiveParams)
+  if (adaptiveFreshness.status === 'fresh') {
+    console.log(adaptiveFreshnessLog)
+  } else {
+    console.warn(adaptiveFreshnessLog)
+  }
+  debugLog.push(adaptiveFreshnessLog)
   const runId = resolveScreenerProducerRunId(endDate, options.producerRunId)
   const funnelItems: ScreenerFunnelItemInput[] = []
   markScreenerStage('bootstrap_config_and_regime')

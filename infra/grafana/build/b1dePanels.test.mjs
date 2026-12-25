@@ -84,9 +84,12 @@ test('#807 B1: sv-resources Cloud SQL row uses Cloud Monitoring bg59sppgm7v9cb a
   assert.match(conn.description, /PostgreSQL 連線數/)
   assert.equal(conn.fieldConfig.defaults.custom.spanNulls, false)
 
-  // Strictly no outbox / routing / parity in #807 B1 (belongs to #808 B2) and no forbidden aligner/metric anywhere on sv-resources
+  // B1 Cloud SQL instance panels themselves use Cloud Monitoring only (outbox/routing/parity live in #808 B2 row below y=44)
+  const b1Raw = JSON.stringify([status, uptime, util, conn])
+  assert.equal(/pg_mirror|pg-mirror|outbox|db:routing|parity_runs/i.test(b1Raw), false, 'B1 instance panels must remain pure Cloud Monitoring')
+
+  // No forbidden aligner/metric anywhere on sv-resources
   const raw = JSON.stringify(resources)
-  assert.equal(/pg_mirror|outbox|db:routing|parity_runs/i.test(raw), false, 'B1 must not include #808 B2 outbox/routing/parity')
   assert.equal(raw.includes('ALIGN_FRACTION_TRUE'), false, 'sv-resources must not contain ALIGN_FRACTION_TRUE')
   assert.equal(raw.includes('database/network/connections'), false, 'sv-resources must not contain MySQL-only network/connections')
 })

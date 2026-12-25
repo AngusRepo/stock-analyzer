@@ -1163,7 +1163,128 @@ function cloudSqlPanels(q, mode, y) {
   return [status, uptime, util, conn]
 }
 
-/** ③ v6 (Wei 12/2 + #807 B1 12/21): cost, D1, Cloud Run latency, and Cloud SQL instance metrics. */
+const PG_MIRROR = '/v1/pg-mirror/learning'
+const PARITY_REASON_WORDS = lit({
+  missing: '尚無摘要',
+  stale: '摘要已過期',
+  invalid_json: '格式錯誤',
+  invalid_shape: '格式錯誤',
+  invalid_schema_version: '版本不符',
+  mode_mismatch: '模式不符',
+  invalid_status: '狀態無效',
+  invalid_run_id: '編號無效',
+  invalid_run_date: '日期無效',
+  missing_finished_at: '缺少完成時間',
+  invalid_finished_at: '時間格式無效',
+  invalid_error_class: '錯誤碼無效',
+  kv_read_failed: 'KV 讀取失敗',
+  kv_binding_missing: 'KV 未綁定',
+})
+const PARITY_DIR_WORDS = lit({
+  pg_extra: 'PG 多出列',
+  pg_missing: 'PG 缺少列',
+  mixed: '雙向差異',
+  checksum_only: '校驗碼不同',
+})
+
+/** Cloud SQL dual-write mirror monitoring row (#808 B2, SPEC §2.1 & §6; Wei AQ 5, 6):
+ * routing mode, outbox pending/poison/table-dirty + oldest pending lag, daily parity, weekly checksum. */
+function pgMirrorPanels(q, y) {
+  const strip = bgKpi('Cloud SQL 雙寫狀態', [q(PG_MIRROR, {
+    root: `($active := routing.status = 'dual_write_read_d1';
+      $bad := outbox.poison + outbox.quarantined_unknown_table;
+      $lag := outbox.oldest_pending_age_min;
+      $pcell := function($p) {
+        $p.state = 'ok' ? 'ok|一致'
+          : $p.state = 'diff' ? 'bad|差異 ' & $string($p.diff_count) & ' 筆'
+          : $p.state = 'error' ? 'bad|失敗'
+          : $p.state = 'stopped' ? 'warn|中斷'
+          : ($active ? 'warn|未知' : 'na|未知')
+      };
+      { 'route': routing.status = 'dual_write_read_d1' ? 'ok|雙寫啟用'
+          : routing.status = 'd1_only' ? 'wait|僅寫 D1'
+          : routing.status = 'not_enabled' ? 'na|未啟用'
+          : 'warn|未知',
+        'pending': outbox.status = 'not_enabled' ? 'na|未啟用'
+          : outbox.status = 'unknown' ? 'warn|未知'
+          : outbox.pending > 0 ? 'warn|' & $string(outbox.pending) & ' 筆'
+          : 'ok|0 筆',
+        'bad': outbox.status = 'not_enabled' ? 'na|未啟用'
+          : outbox.status = 'unknown' ? 'warn|未知'
+          : $bad > 0 ? 'bad|' & $string($bad) & ' 筆'
+          : 'ok|0 筆',
+        'lag': outbox.status = 'not_enabled' ? 'na|未啟用'
+          : outbox.status = 'unknown' ? 'warn|未知'
+          : (outbox.pending = 0 or $lag = null) ? 'ok|無積壓'
+          : ($lag >= 60 ? 'bad|' : $lag >= 15 ? 'warn|' : 'info|') & ${SHORT_DURATION('$lag')},
+        'daily': $pcell(parity.daily),
+        'weekly': $pcell(parity.weekly) })`,
+    columns: [S('route', '雙寫路由'), S('pending', 'Outbox 待補'), S('bad', 'Outbox 異常'), S('lag', '最舊待補延遲'), S('daily', '每日比對'), S('weekly', '每週校驗')],
+  })], 0, y, 24, 3,
+  ['雙寫路由', 'Outbox 待補', 'Outbox 異常', '最舊待補延遲', '每日比對', '每週校驗'].map((name) => ({ name, mappings: TONE6 })),
+  'Learning 域 D1 到 Cloud SQL 雙寫即時狀態（來源：監控 Worker）。雙寫路由＝目前寫入模式（雙寫啟用／僅寫 D1／未啟用／未知）；'
+    + 'Outbox 待補＝尚未補寫到 PG 的佇列筆數；Outbox 異常＝毒丸與隔離筆數（≥1 紅底）；最舊待補延遲＝最久未補寫項目的等待時間；'
+    + '每日比對與每週校驗＝KV 摘要結果，缺摘要、格式不符或過期（每日 > 26 小時、每週 > 7 天 6 小時）時一律顯示未知。')
+
+  const h = tableUnits(3)
+  const outboxTbl = table('雙寫 Outbox 細項', q(PG_MIRROR, {
+    root: `($st := outbox.status; $tp := outbox.table_present;
+      [
+        { 'kind': '負載補寫', 'pending': outbox.pending_by_kind.payload, 'bad': outbox.by_kind.payload - outbox.pending_by_kind.payload },
+        { 'kind': '整表重同步', 'pending': outbox.pending_by_kind.table_dirty, 'bad': outbox.by_kind.table_dirty - outbox.pending_by_kind.table_dirty },
+        { 'kind': '鍵值重同步', 'pending': outbox.pending_by_kind.key_dirty, 'bad': outbox.by_kind.key_dirty - outbox.pending_by_kind.key_dirty }
+      ].{
+        'kind': kind,
+        'state': $tp != true ? ($st = 'unknown' ? 'warn|未知' : 'na|未啟用') : bad > 0 ? 'bad|異常' : pending > 0 ? 'warn|待補' : 'ok|正常',
+        'pending': $tp = true ? $string(pending) & ' 筆' : '—',
+        'bad': $tp = true ? $string(bad) & ' 筆' : '—',
+        'note': $st = 'not_enabled' ? '尚未套用資料表' : $st = 'unknown' ? '讀取失敗' : bad > 0 ? '含毒丸或隔離項目' : pending > 0 ? '等待自動補寫' : '佇列清空'
+      })`,
+    columns: [S('kind', '類型'), S('state', '狀態'), S('pending', '待補'), S('bad', '毒丸／隔離'), S('note', '說明')],
+  }), 0, y + 3, 12, h, {
+    wd: { 類型: 100, 狀態: 80, 待補: 76, '毒丸／隔離': 96 },
+    empty: '尚未啟用',
+    desc: '依補寫類型拆分的 Outbox 佇列明細（負載補寫、整表重同步、鍵值重同步）：待補＝等待補寫的筆數；毒丸／隔離＝超過重試上限或未知資料表的筆數。資料表尚未建立時顯示未啟用。',
+  })
+
+  const parityTbl = table('雙寫比對摘要', q(PG_MIRROR, {
+    root: `($active := routing.status = 'dual_write_read_d1';
+      $rw := ${PARITY_REASON_WORDS}; $dw := ${PARITY_DIR_WORDS};
+      [
+        { 'item': '每日比對', 'p': parity.daily },
+        { 'item': '每週校驗', 'p': parity.weekly }
+      ].($p := p; $st := $p.state; {
+        'item': item,
+        'state': $st = 'ok' ? 'ok|一致' : $st = 'diff' ? 'bad|有差異' : $st = 'error' ? 'bad|失敗' : $st = 'stopped' ? 'warn|中斷' : ($active ? 'warn|未知' : 'na|未知'),
+        'date': $p.run_date ? $p.run_date : '—',
+        'tables': $type($p.tables_checked) = 'number' ? $string($p.tables_checked) & ' 表' : '—',
+        'diff': $type($p.diff_count) = 'number' ? ($string($p.diff_count) & ' 筆／' & $string($p.tables_with_diff) & ' 表') : '—',
+        'note': $st = 'ok' ? '無差異'
+          : $st = 'unknown' ? ($r := $lookup($rw, $p.reason); $r ? $r : '摘要無效')
+          : $st = 'diff' ? ($d := $lookup($dw, $p.weekly_diff_direction); $d ? $d : '已排入補齊')
+          : $st = 'stopped' ? '分段執行中斷'
+          : '執行失敗，見 log'
+      }))`,
+    columns: [S('item', '項目'), S('state', '狀態'), S('date', '檢查日'), S('tables', '檢查表數'), S('diff', '差異'), S('note', '說明')],
+  }), 12, y + 3, 12, h, {
+    wd: { 項目: 88, 狀態: 80, 檢查日: 96, 檢查表數: 84, 差異: 108 },
+    empty: '未知',
+    desc: '每日增量比對與每週全量校驗的 KV 摘要（來源：監控 Worker）。缺摘要、格式不符、版本不符或超過新鮮度門檻（每日 26 小時、每週 7 天 6 小時）時一律顯示未知。',
+  })
+
+  for (const panel of [outboxTbl, parityTbl]) {
+    panel.fieldConfig.overrides.push({
+      matcher: { id: 'byName', options: '狀態' },
+      properties: [
+        { id: 'custom.cellOptions', value: { type: 'color-background', mode: 'basic' } },
+        { id: 'mappings', value: TONE6 },
+      ],
+    })
+  }
+  return [strip, outboxTbl, parityTbl]
+}
+
+/** ③ v6 (Wei 12/2 + #807 B1 + #808 B2 12/21): cost, D1, Cloud Run latency, Cloud SQL instance metrics, and dual-write mirror status. */
 const RESOURCES_DROPPED = new Set(['Cloud Run 請求', 'Cloud Run 服務執行個體', 'Cloud Run Job 執行時段', 'Cloud Run Job 每日成敗', '失敗的 Job（14 天）', 'Scheduler 錯誤日誌（14 天）'])
 function resources6(q, mode) {
   const panels = resources5(q, mode).flat()
@@ -1171,7 +1292,7 @@ function resources6(q, mode) {
   const kept = panels.filter((panel) => !gone.includes(panel) && !gone.some((stat) => sparkOf(panels, stat) === panel))
   const d1 = kept.find((panel) => panel.title === 'D1 各資料庫用量')
   d1.gridPos = { ...d1.gridPos, w: 24 }
-  return [...kept, ...cloudSqlPanels(q, mode, 36)]
+  return [...kept, ...cloudSqlPanels(q, mode, 36), ...pgMirrorPanels(q, 44)]
 }
 
 /** A job-day cell: 'ok|<text>' or 'fail|<text>'; the text (runs and minutes) is what the tooltip shows. */

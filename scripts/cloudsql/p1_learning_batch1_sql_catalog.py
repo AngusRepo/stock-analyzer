@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Card #954 (P1 learning Phase 1 Batch 1): Single-source, stdlib-only loader for ALL
-133 SQL statements across the 13 pure-learning Batch 1 production files (8 Worker TS +
-5 Controller Python).
+137 inventory SQL statements + secondary dynamic variants + standalone lock SQLs across
+the 13 pure-learning Batch 1 production files (8 Worker TS + 5 Controller Python).
 
-Zero copy-pasted SQL in tests, zero third-party runtime dependencies:
-  1. Live D1 SQL is extracted directly from the production files using the exact
+Zero copy-pasted SQL in tests, zero unhashed hand-copied fragments (CR r1 F5), zero
+third-party runtime dependencies:
+  1. Live D1 SQL is extracted directly from production files using the exact
      `inventory_all_sql.py` statement_key digest so every entry maps 1:1 to
      `scripts/cloudsql/all_sql_inventory.json`.
-  2. Live PG-native SQL is extracted directly from each production file's exported
+  2. Every dynamic D1 SQL fragment (`cursorSql`, `historyReferences`, `evidence_reference`,
+     `{sql_where}`, `{where}`, `latestPolicySql`, `rowGuard`, `opb_nav_serving_source.json`
+     `ev_fence_sql`) is extracted directly from production source / AST (never hand-copied).
+  3. Live PG-native SQL is extracted directly from each production file's exported
      `*_PG_SQL` constants and pure `build*PgSql` / `build_*_pg_sql` builders.
 """
 from __future__ import annotations
@@ -59,6 +63,16 @@ BATCH1_EXCLUDED_NEW_GRANT_FILES: tuple[str, ...] = (
     "ml-controller/services/active8_nav_adoption.py",
 )
 
+# CR r1 F1 ratchet: ANY non-domain SQL extracted from the 13 Batch 1 files MUST be explicitly
+# listed here with a rationale. Any unlisted non-domain or unclassified SQL fails offline CI RED.
+BATCH1_NON_DOMAIN_ALLOWLIST: tuple[dict[str, str], ...] = (
+    {
+        "file": "ml-controller/services/active8_nav_baseline.py",
+        "sql_contains": "SELECT 'model_artifact_registry' AS source_table,",
+        "rationale": "String prefix match check (`sql.startswith(...)`) filtering legacy 5-table union snapshots; never executed as a SQL query.",
+    },
+)
+
 
 @dataclass(frozen=True)
 class Batch1DualSql:
@@ -83,16 +97,19 @@ def _extract_file_d1_inventory_map(
     tables_by_domain: dict[str, set[str]],
     domains_by_table: dict[str, list[str]],
     repo_root: Path = REPO_ROOT,
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]], list[dict[str, str]]]:
+    """Return `(inventory_map, allowlisted_non_domain, unclassified)` for `rel_path`."""
     fpath = repo_root / rel_path
-    txt = fpath.read_text(encoding="utf-8", errors="replace")
+    txt = fpath.read_text(encoding="utf-8-sig")
     extracted = (
-        inv._extract_python_sql_literals(txt)
+        inv._extract_python_sql_literals(txt, rel_path)
         if fpath.suffix == ".py"
-        else inv._extract_ts_sql_literals(txt)
+        else inv._extract_ts_sql_literals(txt, rel_path)
     )
     occ_counter: Counter[tuple[str, str, str, str]] = Counter()
     out: dict[str, dict[str, Any]] = {}
+    allowlisted_non_domain: list[dict[str, str]] = []
+    unclassified: list[dict[str, str]] = []
     for fn_name, raw_sql in extracted:
         if inv._is_pg_native_sql(raw_sql):
             continue
@@ -103,7 +120,11 @@ def _extract_file_d1_inventory_map(
         domain, domains_list, tables, is_dynamic = inv._extract_tables_and_domains(
             rel_path, norm_sql, tables_by_domain, domains_by_table
         )
-        if domain == "non_domain":
+        if domain == "non_domain_allowlisted":
+            allowlisted_non_domain.append({"file": rel_path, "function": fn_name, "sql": norm_sql})
+            continue
+        if domain == "unclassified":
+            unclassified.append({"file": rel_path, "function": fn_name, "sql": norm_sql})
             continue
         sig_base = (rel_path, fn_name, direction, norm_sql)
         occ_idx = occ_counter[sig_base]
@@ -124,7 +145,25 @@ def _extract_file_d1_inventory_map(
             "dynamic": is_dynamic,
             "raw_sql": raw_sql,
         }
-    return out
+    return out, allowlisted_non_domain, unclassified
+
+
+def audit_batch1_non_domain_sql(repo_root: Path = REPO_ROOT) -> list[str]:
+    """CR r1 F1 ratchet: verify 0 unclassified SQL and 100% allowlisted non-domain SQL across Batch 1."""
+    tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
+    errors: list[str] = []
+    for rel in BATCH1_ALL_FILES:
+        _, non_dom, unclass = _extract_file_d1_inventory_map(rel, tables_by_domain, domains_by_table, repo_root)
+        for item in unclass:
+            errors.append(f"unclassified_sql:{item['file']}::{item['function']}:{item['sql'][:120]}")
+        for item in non_dom:
+            matched = any(
+                e["file"] == item["file"] and e["sql_contains"] in item["sql"] and e.get("rationale", "").strip()
+                for e in BATCH1_NON_DOMAIN_ALLOWLIST
+            )
+            if not matched:
+                errors.append(f"unallowlisted_non_domain_sql:{item['file']}::{item['function']}:{item['sql'][:120]}")
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +174,10 @@ _TS_CONST_STR_RE = re.compile(
     r"(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(`(?:\\.|[^`])*`|'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\")",
     re.DOTALL,
 )
+_TS_CONST_ALIAS_RE = re.compile(
+    r"(?:export\s+)?const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:;|$)",
+    re.MULTILINE,
+)
 _TS_CONST_CALL_RE = re.compile(
     r"export\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\(([^)]*)\)",
 )
@@ -142,7 +185,7 @@ _TS_STRING_ARRAY_RE = re.compile(
     r"export\s+const\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*\[([\s\S]*?)\]\s*as\s+const",
 )
 _TS_FN_RETURN_TEMPLATE_RE = re.compile(
-    r"(?:export\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)[^{]*\{([\s\S]*?)\n\}",
+    r"(?:export\s+)?function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([\s\S]*?\)[^{]*\{([\s\S]*?)\n\}",
 )
 
 
@@ -173,13 +216,24 @@ def _resolve_ts_template(text: str, env: dict[str, str]) -> str:
     return cur
 
 
-def _extract_ts_exports(rel_path: str, repo_root: Path = REPO_ROOT) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
-    src = (repo_root / rel_path).read_text(encoding="utf-8")
-    consts: dict[str, str] = {}
+def _extract_ts_exports(
+    rel_path: str,
+    repo_root: Path = REPO_ROOT,
+    imported_consts: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
+    src = (repo_root / rel_path).read_text(encoding="utf-8-sig")
+    consts: dict[str, str] = dict(imported_consts or {})
     for m in _TS_CONST_STR_RE.finditer(src):
         name = m.group(1)
         val = _decode_ts_literal(m.group(2))
         consts[name] = val
+
+    # Resolve simple constant re-export aliases (`export const A = B`)
+    for _ in range(3):
+        for m in _TS_CONST_ALIAS_RE.finditer(src):
+            lhs, rhs = m.group(1), m.group(2)
+            if rhs in consts and lhs not in consts:
+                consts[lhs] = consts[rhs]
 
     # Resolve template references between string constants
     for name in list(consts.keys()):
@@ -218,6 +272,24 @@ def _extract_ts_exports(rel_path: str, repo_root: Path = REPO_ROOT) -> tuple[dic
     return consts, arrays, fn_bodies
 
 
+def _extract_ts_nested_type_map(src: str, const_name: str) -> dict[str, dict[str, str]]:
+    """Parse `export const NAME = { tableA: { col1: 'TEXT', ... }, ... } as const` from TS source."""
+    m = re.search(rf"export\s+const\s+{re.escape(const_name)}\s*=\s*\{{([\s\S]*?)\}}\s*as\s+const", src)
+    if not m:
+        raise ValueError(f"Could not extract nested type map {const_name}")
+    body = m.group(1)
+    result: dict[str, dict[str, str]] = {}
+    for tbl_m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*\{([\s\S]*?)\}", body):
+        tname = tbl_m.group(1)
+        cols: dict[str, str] = {}
+        for col_m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*'([^']+)'", tbl_m.group(2)):
+            cols[col_m.group(1)] = col_m.group(2)
+        result[tname] = cols
+    if not result:
+        raise ValueError(f"Empty nested type map {const_name}")
+    return result
+
+
 def _eval_ts_builder_template(fn_body: str, replacements: dict[str, str]) -> str:
     matches = re.findall(r"return\s*`([\s\S]*?)`", fn_body)
     if not matches:
@@ -226,7 +298,144 @@ def _eval_ts_builder_template(fn_body: str, replacements: dict[str, str]) -> str
 
 
 # ---------------------------------------------------------------------------
-# 3. Stdlib-only Python AST constant & pure builder extractor
+# 3. CR r1 F5: Direct source extractors for ALL dynamic D1 SQL fragments
+# ---------------------------------------------------------------------------
+
+def extract_batch1_source_fragments(repo_root: Path = REPO_ROOT) -> dict[str, str]:
+    """Extract every dynamic D1 SQL fragment directly from production source (ZERO hand-copied SQL)."""
+    fragments: dict[str, str] = {}
+
+    # 1. expectedReturnPointerSemanticGuard.ts: cursorSql + historyReferences predicate
+    erg_src = (repo_root / "worker/src/lib/expectedReturnPointerSemanticGuard.ts").read_text(encoding="utf-8-sig")
+    cursor_m = re.search(r"const\s+cursorSql\s*=\s*cursor\s*\?\s*`([\s\S]*?)`\s*:\s*''", erg_src)
+    if not cursor_m:
+        raise ValueError("Could not extract cursorSql from expectedReturnPointerSemanticGuard.ts")
+    fragments["expected_return.cursor_sql"] = cursor_m.group(1)
+
+    hist_m = re.search(
+        r"historyReferences\.map\(\(reference\)\s*=>\s*`([\s\S]*?)`\)\.join\(' OR '\)",
+        erg_src,
+    )
+    if not hist_m:
+        raise ValueError("Could not extract historyReferences predicate template from expectedReturnPointerSemanticGuard.ts")
+    fragments["expected_return.history_ref_item_template"] = hist_m.group(1)
+
+    # 2. opb_nav_serving_source.json: ev_fence_sql
+    serving_source = json.loads(
+        (repo_root / "ml-controller/services/opb_nav_serving_source.json").read_text(encoding="utf-8-sig")
+    )
+    ev_fence = serving_source.get("ev_fence_sql")
+    if not isinstance(ev_fence, str) or not ev_fence.strip():
+        raise ValueError("Missing ev_fence_sql in ml-controller/services/opb_nav_serving_source.json")
+    fragments["opb_nav.ev_fence_sql"] = ev_fence
+
+    # 3. strategyAtomicNavAdoption.ts: latestPolicySql + rowGuard predicate
+    atom_src = (repo_root / "worker/src/lib/strategyAtomicNavAdoption.ts").read_text(encoding="utf-8-sig")
+    latest_pol_m = re.search(r"const\s+latestPolicySql\s*=\s*`([\s\S]*?)`", atom_src)
+    if not latest_pol_m:
+        raise ValueError("Could not extract latestPolicySql from strategyAtomicNavAdoption.ts")
+    fragments["strategy_atomic_nav.latest_policy_sql"] = latest_pol_m.group(1)
+    row_guard_m = re.search(
+        r"function\s+rowGuard\([\s\S]*?db\.prepare\(`([\s\S]*?)`\)",
+        atom_src,
+    )
+    if not row_guard_m:
+        raise ValueError("Could not extract rowGuard SQL from strategyAtomicNavAdoption.ts")
+    fragments["strategy_atomic_nav.row_guard_template"] = row_guard_m.group(1)
+
+    # 4. model_artifact_registry.py: AST extraction of evidence_reference, list_artifact_registry where clauses,
+    #    list_champion_pointers where clause, and upsert_artifact_record conflict clauses
+    mar_src = (repo_root / "ml-controller/services/model_artifact_registry.py").read_text(encoding="utf-8-sig")
+    mar_tree = ast.parse(mar_src, filename="ml-controller/services/model_artifact_registry.py")
+    mar_funcs = {
+        node.name: node
+        for node in mar_tree.body
+        if isinstance(node, ast.FunctionDef)
+    }
+
+    # 4a. evidence_reference inside run_active8_ensemble_bundle_promotion_controller
+    ev_ref_val: str | None = None
+    bundle_fn = mar_funcs.get("run_active8_ensemble_bundle_promotion_controller")
+    if bundle_fn is not None:
+        for node in ast.walk(bundle_fn):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "evidence_reference"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+            ):
+                ev_ref_val = node.value.value
+                break
+    if not ev_ref_val:
+        raise ValueError("Could not extract evidence_reference from model_artifact_registry.py via AST")
+    fragments["model_artifact_registry.evidence_reference"] = ev_ref_val
+
+    # 4b. list_artifact_registry where.append(...) predicates via AST
+    list_art_fn = mar_funcs.get("list_artifact_registry")
+    where_preds: list[str] = []
+    if list_art_fn is not None:
+        for node in ast.walk(list_art_fn):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "where"
+                and node.func.attr == "append"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                where_preds.append(node.args[0].value)
+    if len(where_preds) < 2:
+        raise ValueError(f"Could not extract list_artifact_registry where.append predicates via AST: {where_preds}")
+    fragments["model_artifact_registry.list_artifact_registry_where_model_state"] = (
+        f"WHERE {where_preds[0]} AND {where_preds[1]}"
+    )
+
+    # 4c. list_champion_pointers `where = "WHERE ..."` via AST
+    list_ptr_fn = mar_funcs.get("list_champion_pointers")
+    ptr_where_val: str | None = None
+    if list_ptr_fn is not None:
+        for node in ast.walk(list_ptr_fn):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "where"
+                and isinstance(node.value, ast.Constant)
+                and isinstance(node.value.value, str)
+                and node.value.value.startswith("WHERE ")
+            ):
+                ptr_where_val = node.value.value
+                break
+    if not ptr_where_val:
+        raise ValueError("Could not extract list_champion_pointers where clause via AST")
+    fragments["model_artifact_registry.list_champion_pointers_where"] = ptr_where_val
+
+    # 4d. upsert_artifact_record conflict_clause (mutable & immutable) via AST
+    upsert_fn = mar_funcs.get("upsert_artifact_record")
+    mutable_cc: str | None = None
+    immutable_cc: str | None = None
+    if upsert_fn is not None:
+        for node in ast.walk(upsert_fn):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                s = node.value.strip()
+                if "ON CONFLICT(artifact_id) DO UPDATE SET" in s:
+                    mutable_cc = s
+                elif s == "ON CONFLICT(artifact_id) DO NOTHING":
+                    immutable_cc = s
+    if not mutable_cc or not immutable_cc:
+        raise ValueError("Could not extract upsert_artifact_record ON CONFLICT clauses via AST")
+    fragments["model_artifact_registry.upsert_conflict_mutable"] = mutable_cc
+    fragments["model_artifact_registry.upsert_conflict_immutable"] = immutable_cc
+
+    return fragments
+
+
+# ---------------------------------------------------------------------------
+# 4. Stdlib-only Python AST constant & pure builder extractor
 # ---------------------------------------------------------------------------
 
 def _eval_py_ast_str(node: ast.AST, env: dict[str, Any]) -> str | None:
@@ -273,7 +482,6 @@ def _extract_py_pg_exports(rel_path: str, repo_root: Path = REPO_ROOT) -> tuple[
             if sval is not None:
                 consts[stmt.target.id] = sval
         elif isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("build_") and stmt.name.endswith("_pg_sql"):
-            # Compile ONLY the pure SQL builder function in a clean stdlib-only namespace
             fn_mod = ast.Module(body=[stmt], type_ignores=[])
             ns: dict[str, Any] = dict(consts)
             exec(compile(fn_mod, rel_path, "exec"), ns)  # noqa: S102
@@ -282,24 +490,36 @@ def _extract_py_pg_exports(rel_path: str, repo_root: Path = REPO_ROOT) -> tuple[
     return consts, builders
 
 
+def _load_ts_exports_all(repo_root: Path = REPO_ROOT) -> dict[str, tuple[dict[str, str], dict[str, list[str]], dict[str, str]]]:
+    """Load TS exports respecting cross-file imports (`opbNavRetirement.ts` imports from `opbNavPublication.ts`)."""
+    out: dict[str, tuple[dict[str, str], dict[str, list[str]], dict[str, str]]] = {}
+    pub_rel = "worker/src/lib/opbNavPublication.ts"
+    out[pub_rel] = _extract_ts_exports(pub_rel, repo_root)
+    pub_consts = out[pub_rel][0]
+    for rel in BATCH1_TS_FILES:
+        if rel == pub_rel:
+            continue
+        imported = pub_consts if rel == "worker/src/lib/opbNavRetirement.ts" else None
+        out[rel] = _extract_ts_exports(rel, repo_root, imported_consts=imported)
+    return out
+
+
 # ---------------------------------------------------------------------------
-# 4. Exact 1:1 mapping from all 133 inventory statement_keys -> production PG SQL
+# 5. Exact 1:1 mapping from all 137 inventory statement_keys -> production PG SQL
 # ---------------------------------------------------------------------------
 
 def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1DualSql]:
-    """Load 100% of all 133 Batch 1 `(d1_sql, pg_sql)` pairs directly from production sources."""
+    """Load 100% of all 137 Batch 1 `(d1_sql, pg_sql)` pairs directly from production sources."""
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
 
-    d1_by_file: dict[str, dict[str, dict[str, Any]]] = {
-        rel: _extract_file_d1_inventory_map(rel, tables_by_domain, domains_by_table, repo_root)
-        for rel in BATCH1_ALL_FILES
-    }
-    ts_exports = {rel: _extract_ts_exports(rel, repo_root) for rel in BATCH1_TS_FILES}
-    py_exports = {rel: _extract_py_pg_exports(rel, repo_root) for rel in BATCH1_PY_FILES}
+    d1_by_file: dict[str, dict[str, dict[str, Any]]] = {}
+    for rel in BATCH1_ALL_FILES:
+        m, _, _ = _extract_file_d1_inventory_map(rel, tables_by_domain, domains_by_table, repo_root)
+        d1_by_file[rel] = m
 
-    serving_source = json.loads(
-        (repo_root / "ml-controller/services/opb_nav_serving_source.json").read_text(encoding="utf-8")
-    )
+    ts_exports = _load_ts_exports_all(repo_root)
+    py_exports = {rel: _extract_py_pg_exports(rel, repo_root) for rel in BATCH1_PY_FILES}
+    frags = extract_batch1_source_fragments(repo_root)
 
     catalog: dict[str, Batch1DualSql] = {}
 
@@ -356,7 +576,6 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     f = "worker/src/lib/strategyRouteNavAdoption.ts"
     c, arrs, fns = ts_exports[f]
     reg_cols = arrs["STRATEGY_ROUTE_NAV_REGISTRY_ROW_GUARD_COLUMNS"]
-    # Concrete 3-column guard instantiation for parity testing of dynamic template
     sample_guard_cols = reg_cols[:3]
     d1_row_guard = d1_by_file[f]["learning:read:ac81f2daaa8c5e43"]["raw_sql"].replace(
         "${keys.map(key => `${key} IS ?`).join(' AND ')}",
@@ -394,7 +613,7 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     c, _, _ = ts_exports[f]
     d1_ctx_guard = (
         d1_by_file[f]["learning:read:9a77aadcb4dfd279"]["raw_sql"]
-        .replace("${servingSource.ev_fence_sql}", serving_source["ev_fence_sql"])
+        .replace("${servingSource.ev_fence_sql}", frags["opb_nav.ev_fence_sql"])
         .replace("${LIVE_EV_STATE_SQL}", c["LIVE_EV_STATE_SQL"])
     )
     for sk, sym, guard in (
@@ -422,9 +641,20 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         is_guard_abort=True,
     )
 
-    # ---- File 4: worker/src/lib/opbNavPublication.ts (13 stmts) ----
+    # ---- File 4: worker/src/lib/opbNavPublication.ts (14 stmts — incl. F1 #1 guard at line 203!) ----
     f = "worker/src/lib/opbNavPublication.ts"
     c, _, _ = ts_exports[f]
+    d1_ev_ctx_guard = d1_by_file[f]["learning:read:9c1b0438432adff7"]["raw_sql"].replace(
+        "${EV_FENCE}", frags["opb_nav.ev_fence_sql"]
+    )
+    add(
+        f,
+        "learning:read:9c1b0438432adff7",
+        "OPB_NAV_PUB_GUARD_EV_CONTEXT_PG_SQL",
+        c["OPB_NAV_PUB_GUARD_EV_CONTEXT_PG_SQL"],
+        d1_sql_override=d1_ev_ctx_guard,
+        is_guard_abort=True,
+    )
     for sk, sym, guard in (
         ("learning:read:0c1fb580d1ce62fb", "OPB_NAV_PUB_FORMAL_BASELINE_PG_SQL", False),
         ("learning:read:cd5020e4f2385a2f", "OPB_NAV_PUB_PRIOR_BY_ID_CHECKSUM_PG_SQL", False),
@@ -479,19 +709,21 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         d1_sql_override=d1_interval_first,
     )
     add(f, "learning:read:6ed0949032591381", "EXPECTED_RETURN_POINTERS_PG_SQL", c["EXPECTED_RETURN_POINTERS_PG_SQL"])
-    # Dynamic IN (2 items) instantiated directly from TS builders
     d1_reg_in = d1_by_file[f]["learning:read:deb43cdc3c2113b0"]["raw_sql"].replace("${placeholders}", "?, ?")
     pg_reg_in = _eval_ts_builder_template(fns["buildExpectedReturnRegistryByIdsPgSql"], {"placeholders": "$1, $2"})
     add(f, "learning:read:deb43cdc3c2113b0", "buildExpectedReturnRegistryByIdsPgSql", pg_reg_in, d1_sql_override=d1_reg_in)
     d1_pay_in = d1_by_file[f]["learning:read:a3a5f77949028bcc"]["raw_sql"].replace("${placeholders}", "?, ?")
     pg_pay_in = _eval_ts_builder_template(fns["buildExpectedReturnPayloadsByIdsPgSql"], {"placeholders": "$1, $2"})
     add(f, "learning:read:a3a5f77949028bcc", "buildExpectedReturnPayloadsByIdsPgSql", pg_pay_in, d1_sql_override=d1_pay_in)
-    # Dynamic OR history references (1 open + 1 retired)
+
+    # F5: instantiate historyReferences predicate directly from extracted TS source template!
+    hist_item_tmpl = frags["expected_return.history_ref_item_template"]
+    d1_hist_open = hist_item_tmpl.replace("${reference.open ? '' : 'NOT '}", "")
+    d1_hist_closed = hist_item_tmpl.replace("${reference.open ? '' : 'NOT '}", "NOT ")
     d1_hist_refs_raw = d1_by_file[f]["learning:read:abfd71467f883666"]["raw_sql"]
     d1_hist_refs = re.sub(
         r"\$\{historyReferences\.map\([\s\S]*?\.join\(' OR '\)\}",
-        "(model_name=? AND version=? AND artifact_id=? AND retired_at IS NULL) OR "
-        "(model_name=? AND version=? AND artifact_id=? AND retired_at IS NOT NULL)",
+        f"{d1_hist_open} OR {d1_hist_closed}",
         d1_hist_refs_raw,
     )
     pg_hist_refs = _eval_ts_builder_template(
@@ -523,9 +755,48 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     ):
         add(f, sk, sym, c[sym], is_guard_abort=guard)
 
-    # ---- File 8: worker/src/lib/strategyAtomicNavAdoption.ts (8 stmts) ----
+    # ---- File 8: worker/src/lib/strategyAtomicNavAdoption.ts (11 stmts — incl. F1 #3/#4/#5!) ----
     f = "worker/src/lib/strategyAtomicNavAdoption.ts"
-    c, _, _ = ts_exports[f]
+    c, _, fns = ts_exports[f]
+    atom_src = (repo_root / f).read_text(encoding="utf-8-sig")
+    atom_col_types = _extract_ts_nested_type_map(atom_src, "STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES")
+    # F1 #3: rowGuard on strategy_spec_registry (policy_history table also tested via secondary variant!)
+    reg_sample_keys = ("strategy_id", "version", "name")
+    d1_atom_row_guard = (
+        d1_by_file[f]["learning:read:771588db16be5ac5"]["raw_sql"]
+        .replace("${table}", "strategy_spec_registry")
+        .replace("${keys.map(key => `${key} IS ?`).join(' AND ')}", " AND ".join(f"{k} IS ?" for k in reg_sample_keys))
+    )
+    pg_atom_row_guard = _eval_ts_builder_template(
+        fns["buildStrategyAtomicNavRowGuardPgSql"],
+        {
+            "table": "strategy_spec_registry",
+            "predicates": " AND ".join(
+                f"{k} IS NOT DISTINCT FROM ${i + 1}::{atom_col_types['strategy_spec_registry'][k]}"
+                for i, k in enumerate(reg_sample_keys)
+            ),
+        },
+    )
+    add(
+        f,
+        "learning:read:771588db16be5ac5",
+        "buildStrategyAtomicNavRowGuardPgSql(strategy_spec_registry)",
+        pg_atom_row_guard,
+        d1_sql_override=d1_atom_row_guard,
+        is_guard_abort=True,
+    )
+    # F1 #4 & #5: latestPolicySql checksum guards (lines 111 & 127) resolved from source latestPolicySql!
+    latest_checksum_sql = frags["strategy_atomic_nav.latest_policy_sql"].replace("SELECT *", "SELECT checksum")
+    for sk, sym in (
+        ("learning:read:88b4d9f169a0d5f9", "STRATEGY_ATOMIC_NAV_GUARD_LATEST_POLICY_PG_SQL"),
+        ("learning:read:971d97627a7a1e73", "STRATEGY_ATOMIC_NAV_GUARD_NEW_POLICY_CURRENT_PG_SQL"),
+    ):
+        d1_pol_guard = d1_by_file[f][sk]["raw_sql"].replace(
+            "${latestPolicySql.replace('SELECT *', 'SELECT checksum')}",
+            latest_checksum_sql,
+        )
+        add(f, sk, sym, c[sym], d1_sql_override=d1_pol_guard, is_guard_abort=True)
+
     for sk, sym, guard in (
         ("learning:read:3a056d230dafa422", "STRATEGY_ATOMIC_NAV_ACTIVE_REGISTRY_PG_SQL", False),
         ("learning:read:f27d995c2bdecf9e", "STRATEGY_ATOMIC_NAV_LATEST_POLICY_PG_SQL", False),
@@ -581,21 +852,16 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
     # ---- File 11: ml-controller/services/model_artifact_registry.py (25 stmts) ----
     f = "ml-controller/services/model_artifact_registry.py"
     pc, pb = py_exports[f]
-    # [01] upsert_artifact_record (mutable ON CONFLICT DO UPDATE variant as canonical; immutable variant also tested live!)
-    mar_src = (repo_root / f).read_text(encoding="utf-8")
-    mutable_conflict_m = re.search(r"ON CONFLICT\(artifact_id\) DO UPDATE SET[\s\S]*?updated_at = CURRENT_TIMESTAMP", mar_src)
-    if not mutable_conflict_m:
-        raise ValueError("Could not extract mutable ON CONFLICT clause from model_artifact_registry.py")
+    mar_src = (repo_root / f).read_text(encoding="utf-8-sig")
     add(
         f,
         "learning:write:156c81c2d5ea1841",
         "MODEL_ARTIFACT_UPSERT_MUTABLE_PG_SQL",
         pc["MODEL_ARTIFACT_UPSERT_MUTABLE_PG_SQL"],
         d1_sql_override=d1_by_file[f]["learning:write:156c81c2d5ea1841"]["raw_sql"].replace(
-            "{conflict_clause}", mutable_conflict_m.group(0)
+            "{conflict_clause}", frags["model_artifact_registry.upsert_conflict_mutable"]
         ),
     )
-    # [02] immutable readback
     imm_cols_m = re.search(r"immutable_columns\s*=\s*\(([\s\S]*?)\)", mar_src)
     if not imm_cols_m:
         raise ValueError("Could not extract immutable_columns from model_artifact_registry.py")
@@ -607,17 +873,16 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         pc["MODEL_ARTIFACT_IMMUTABLE_READBACK_PG_SQL"],
         d1_sql_override=d1_by_file[f]["learning:read:6c035e1ab8540918"]["raw_sql"].replace("{EXPR}", ", ".join(imm_cols)),
     )
-    # [03] list_artifact_registry (filtered by model_name + state)
+    # F5: extracted directly from list_artifact_registry AST!
     add(
         f,
         "learning:read:b5e00bd52e13cd7f",
         "build_list_artifact_registry_pg_sql",
         pb["build_list_artifact_registry_pg_sql"](has_model_name=True, has_state=True),
         d1_sql_override=d1_by_file[f]["learning:read:b5e00bd52e13cd7f"]["raw_sql"].replace(
-            "{sql_where}", "WHERE model_name = ? AND state = ?"
+            "{sql_where}", frags["model_artifact_registry.list_artifact_registry_where_model_state"]
         ),
     )
-    # [04] list_artifacts_by_ids (2 items)
     add(
         f,
         "learning:read:01184e299e05f20a",
@@ -625,15 +890,16 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         pb["build_list_artifacts_by_ids_pg_sql"](2),
         d1_sql_override=d1_by_file[f]["learning:read:01184e299e05f20a"]["raw_sql"].replace("{placeholders}", "?, ?"),
     )
-    # [05] list_champion_pointers (filtered by model_name)
+    # F5: extracted directly from list_champion_pointers AST!
     add(
         f,
         "learning:read:159ee222d4a1d856",
         "MODEL_CHAMPION_POINTERS_LIST_BY_MODEL_PG_SQL",
         pc["MODEL_CHAMPION_POINTERS_LIST_BY_MODEL_PG_SQL"],
-        d1_sql_override=d1_by_file[f]["learning:read:159ee222d4a1d856"]["raw_sql"].replace("{where}", "WHERE model_name = ?"),
+        d1_sql_override=d1_by_file[f]["learning:read:159ee222d4a1d856"]["raw_sql"].replace(
+            "{where}", frags["model_artifact_registry.list_champion_pointers_where"]
+        ),
     )
-    # [06]..[15] static
     for sk, sym in (
         ("learning:write:3cc802327a92bf80", "MODEL_ARTIFACT_UPDATE_PROMOTION_PG_SQL"),
         ("learning:write:bfde682e0d0d2e49", "MODEL_ARTIFACT_ARCHIVE_PRIOR_CHAMPION_PG_SQL"),
@@ -647,8 +913,9 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
         ("learning:read:d0351a5712c1834c", "ACTIVE8_ENSEMBLE_ARTIFACT_BY_IDENTITY_PG_SQL"),
     ):
         add(f, sk, sym, pc[sym])
-    # [16]..[25] bundle promotion
-    ev_ref_d1 = "(SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)"
+
+    # F5: evidence_reference extracted directly via AST (ZERO hand-copied SQL!)
+    ev_ref_d1 = frags["model_artifact_registry.evidence_reference"]
     add(
         f,
         "learning:write:03d71fd5173703d0",
@@ -744,19 +1011,27 @@ def load_all_batch1_dual_sql(repo_root: Path = REPO_ROOT) -> dict[str, Batch1Dua
 
 
 def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Batch1DualSql]:
-    """Additional PG-native SQL variants for multi-branch dynamic statements (e.g. cursor page,
-    immutable upsert, non-anchor evidence reference, unfiltered pointer list)."""
-    ts_exports = {rel: _extract_ts_exports(rel, repo_root) for rel in BATCH1_TS_FILES}
+    """Additional PG-native SQL variants for multi-branch dynamic statements and reused JSON SQL
+    (all extracted directly from production sources — ZERO hand-copied SQL fragments)."""
+    ts_exports = _load_ts_exports_all(repo_root)
     py_exports = {rel: _extract_py_pg_exports(rel, repo_root) for rel in BATCH1_PY_FILES}
     tables_by_domain, domains_by_table = inv.load_all_domain_tables(repo_root)
-    d1_erg = _extract_file_d1_inventory_map(
+    frags = extract_batch1_source_fragments(repo_root)
+
+    d1_erg, _, _ = _extract_file_d1_inventory_map(
         "worker/src/lib/expectedReturnPointerSemanticGuard.ts",
         tables_by_domain,
         domains_by_table,
         repo_root,
     )
-    d1_mar = _extract_file_d1_inventory_map(
+    d1_mar, _, _ = _extract_file_d1_inventory_map(
         "ml-controller/services/model_artifact_registry.py",
+        tables_by_domain,
+        domains_by_table,
+        repo_root,
+    )
+    d1_atom, _, _ = _extract_file_d1_inventory_map(
+        "worker/src/lib/strategyAtomicNavAdoption.ts",
         tables_by_domain,
         domains_by_table,
         repo_root,
@@ -764,12 +1039,12 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
 
     out: dict[str, Batch1DualSql] = {}
 
-    # Variant 1: expectedReturnPointerSemanticGuard cursor-paginated next page
+    # Variant 1: expectedReturnPointerSemanticGuard cursor-paginated next page (F5: cursorSql from source!)
     f_erg = "worker/src/lib/expectedReturnPointerSemanticGuard.ts"
     c_erg, _, _ = ts_exports[f_erg]
     d1_next = d1_erg["learning:read:5a5efe782e04fe84"]["raw_sql"].replace(
         "${cursorSql}",
-        "AND (h.effective_at > ? OR (h.effective_at = ? AND h.event_id > ?))",
+        frags["expected_return.cursor_sql"],
     )
     out["variant:expected_return.interval_next_page"] = Batch1DualSql(
         statement_key="variant:expected_return.interval_next_page",
@@ -783,7 +1058,7 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
         dynamic=True,
     )
 
-    # Variant 2: model_artifact_registry immutable upsert (ON CONFLICT DO NOTHING)
+    # Variant 2: model_artifact_registry immutable upsert (F5: ON CONFLICT DO NOTHING from AST!)
     f_mar = "ml-controller/services/model_artifact_registry.py"
     pc_mar, pb_mar = py_exports[f_mar]
     out["variant:model_artifact_registry.upsert_immutable"] = Batch1DualSql(
@@ -794,7 +1069,7 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
         symbol="MODEL_ARTIFACT_UPSERT_IMMUTABLE_PG_SQL",
         direction="write",
         d1_sql=d1_mar["learning:write:156c81c2d5ea1841"]["raw_sql"].replace(
-            "{conflict_clause}", "ON CONFLICT(artifact_id) DO NOTHING"
+            "{conflict_clause}", frags["model_artifact_registry.upsert_conflict_immutable"]
         ),
         pg_sql=pc_mar["MODEL_ARTIFACT_UPSERT_IMMUTABLE_PG_SQL"],
         dynamic=True,
@@ -813,8 +1088,7 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
         dynamic=True,
     )
 
-    # Variant 4: model_artifact_registry bundle pointer upsert with evidence subquery ref
-    ev_ref_d1 = "(SELECT promotion_evidence_json FROM model_champion_pointers WHERE model_name=?)"
+    # Variant 4: model_artifact_registry bundle pointer upsert with evidence subquery ref (F5: AST!)
     out["variant:model_artifact_registry.bundle_pointer_ref"] = Batch1DualSql(
         statement_key="variant:model_artifact_registry.bundle_pointer_ref",
         domain="learning",
@@ -822,7 +1096,9 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
         function="run_active8_ensemble_bundle_promotion_controller",
         symbol="ACTIVE8_BUNDLE_UPSERT_POINTER_REF_PG_SQL",
         direction="write",
-        d1_sql=d1_mar["learning:write:03d71fd5173703d0"]["raw_sql"].replace("{evidence}", ev_ref_d1),
+        d1_sql=d1_mar["learning:write:03d71fd5173703d0"]["raw_sql"].replace(
+            "{evidence}", frags["model_artifact_registry.evidence_reference"]
+        ),
         pg_sql=pc_mar["ACTIVE8_BUNDLE_UPSERT_POINTER_REF_PG_SQL"],
         dynamic=True,
     )
@@ -840,4 +1116,119 @@ def load_batch1_secondary_variants(repo_root: Path = REPO_ROOT) -> dict[str, Bat
         dynamic=True,
     )
 
+    # Variant 6 (F1 #2): opbNavPublication.ts:48, 176, 269 db.prepare(EV_FENCE) reusing shared constant!
+    f_pub = "worker/src/lib/opbNavPublication.ts"
+    c_pub, _, _ = ts_exports[f_pub]
+    out["variant:opb_nav_publication.serving_ev_fence"] = Batch1DualSql(
+        statement_key="variant:opb_nav_publication.serving_ev_fence",
+        domain="learning",
+        file=f_pub,
+        function="readOpbComparisonSource|commitOpbNavChampion|projectOpbNavChampion",
+        symbol="OPB_NAV_SERVING_EV_FENCE_PG_SQL",
+        direction="read",
+        d1_sql=frags["opb_nav.ev_fence_sql"],
+        pg_sql=c_pub["OPB_NAV_SERVING_EV_FENCE_PG_SQL"],
+        dynamic=False,
+    )
+
+    # Variant 7 (F1 #3): strategyAtomicNavAdoption.ts rowGuard on strategy_production_policy_history_v1
+    # (exercises INTEGER/BIGINT `version` + nullable TEXT `base_weight_run_id`!)
+    f_atom = "worker/src/lib/strategyAtomicNavAdoption.ts"
+    _, _, fns_atom = ts_exports[f_atom]
+    atom_src = (repo_root / f_atom).read_text(encoding="utf-8-sig")
+    atom_col_types = _extract_ts_nested_type_map(atom_src, "STRATEGY_ATOMIC_NAV_ROW_GUARD_COLUMN_TYPES")
+    pol_keys = ("policy_id", "knowledge_cutoff_date", "version", "base_weight_run_id", "checksum")
+    d1_pol_row_guard = (
+        d1_atom["learning:read:771588db16be5ac5"]["raw_sql"]
+        .replace("${table}", "strategy_production_policy_history_v1")
+        .replace("${keys.map(key => `${key} IS ?`).join(' AND ')}", " AND ".join(f"{k} IS ?" for k in pol_keys))
+    )
+    pg_pol_row_guard = _eval_ts_builder_template(
+        fns_atom["buildStrategyAtomicNavRowGuardPgSql"],
+        {
+            "table": "strategy_production_policy_history_v1",
+            "predicates": " AND ".join(
+                f"{k} IS NOT DISTINCT FROM ${i + 1}::{atom_col_types['strategy_production_policy_history_v1'][k]}"
+                for i, k in enumerate(pol_keys)
+            ),
+        },
+    )
+    out["variant:strategy_atomic_nav.row_guard_policy_history"] = Batch1DualSql(
+        statement_key="variant:strategy_atomic_nav.row_guard_policy_history",
+        domain="learning",
+        file=f_atom,
+        function="rowGuard",
+        symbol="buildStrategyAtomicNavRowGuardPgSql(strategy_production_policy_history_v1)",
+        direction="read",
+        d1_sql=d1_pol_row_guard,
+        pg_sql=pg_pol_row_guard,
+        dynamic=True,
+        is_guard_abort=True,
+    )
+
     return out
+
+
+def load_batch1_lock_sql(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, str]]:
+    """Return `{lock_key: (source_file, pg_lock_sql)}` for all standalone SPEC concurrency locks."""
+    ts_exports = _load_ts_exports_all(repo_root)
+    py_exports = {rel: _extract_py_pg_exports(rel, repo_root) for rel in BATCH1_PY_FILES}
+    return {
+        "lock:opb_nav_publication.owner": (
+            "worker/src/lib/opbNavPublication.ts",
+            ts_exports["worker/src/lib/opbNavPublication.ts"][0]["OPB_NAV_OWNER_LOCK_PG_SQL"],
+        ),
+        "lock:opb_nav_publication.candidate_for_update": (
+            "worker/src/lib/opbNavPublication.ts",
+            ts_exports["worker/src/lib/opbNavPublication.ts"][0]["OPB_NAV_PUB_LOCK_CANDIDATE_PG_SQL"],
+        ),
+        "lock:opb_nav_retirement.owner": (
+            "worker/src/lib/opbNavRetirement.ts",
+            ts_exports["worker/src/lib/opbNavRetirement.ts"][0]["OPB_NAV_RETIREMENT_LOCK_OWNER_PG_SQL"],
+        ),
+        "lock:strategy_atomic_nav_adoption.policy": (
+            "worker/src/lib/strategyAtomicNavAdoption.ts",
+            ts_exports["worker/src/lib/strategyAtomicNavAdoption.ts"][0]["STRATEGY_ATOMIC_NAV_LOCK_PG_SQL"],
+        ),
+        "lock:strategy_route_nav_adoption.head": (
+            "worker/src/lib/strategyRouteNavAdoption.ts",
+            ts_exports["worker/src/lib/strategyRouteNavAdoption.ts"][0]["STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL"],
+        ),
+        "lock:strategy_route_calibration.head": (
+            "worker/src/lib/strategyRouteCalibration.ts",
+            ts_exports["worker/src/lib/strategyRouteCalibration.ts"][0]["STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL"],
+        ),
+        "lock:paired_nav_sequential_state.nominations": (
+            "ml-controller/services/paired_nav_sequential_state.py",
+            py_exports["ml-controller/services/paired_nav_sequential_state.py"][0]["PAIRED_NAV_SEQ_LOCK_NOMINATIONS_PG_SQL"],
+        ),
+        "lock:paired_nav_sequential_state.assessment_pair": (
+            "ml-controller/services/paired_nav_sequential_state.py",
+            py_exports["ml-controller/services/paired_nav_sequential_state.py"][0]["PAIRED_NAV_SEQ_LOCK_ASSESSMENT_PAIR_PG_SQL"],
+        ),
+        "lock:model_artifact_registry.model_promotion": (
+            "ml-controller/services/model_artifact_registry.py",
+            py_exports["ml-controller/services/model_artifact_registry.py"][0]["MODEL_PROMOTION_OWNER_LOCK_PG_SQL"],
+        ),
+        "lock:model_artifact_registry.active8_bundle": (
+            "ml-controller/services/model_artifact_registry.py",
+            py_exports["ml-controller/services/model_artifact_registry.py"][0]["ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL"],
+        ),
+    }
+
+
+def build_batch1_sha_lock_entries(repo_root: Path = REPO_ROOT) -> dict[str, tuple[str, str]]:
+    """Build deterministic `(d1_sql, pg_sql)` pairs for SPEC #7 SHA-256 lockfile verification."""
+    cat = load_all_batch1_dual_sql(repo_root)
+    variants = load_batch1_secondary_variants(repo_root)
+    locks = load_batch1_lock_sql(repo_root)
+    frags = extract_batch1_source_fragments(repo_root)
+
+    entries: dict[str, tuple[str, str]] = {}
+    for sk, spec in {**cat, **variants}.items():
+        entries[sk] = (spec.d1_sql, spec.pg_sql)
+    for lk, (src_file, pg_sql) in locks.items():
+        entries[lk] = (src_file, pg_sql)
+    for fk, frag_sql in frags.items():
+        entries[f"fragment:{fk}"] = (frag_sql, "")
+    return entries

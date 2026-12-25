@@ -631,6 +631,15 @@ export async function loadPromotedStrategyRouteCalibration(
 }
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25): execute STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL (shared advisory
+//   lock key `'learning:route_calibration_head:1'` with strategyRouteNavAdoption.ts, lock_timeout='5s')
+//   as the standalone first statement in the READ COMMITTED promotion transaction.
+// - Node `pg` driver returns COUNT(*)/SUM(...) int8 as strings; existing `Number(...)` coercions handle it.
+export const STRATEGY_ROUTE_CALIBRATION_LOCK_HEAD_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))
+`
+
 export const STRATEGY_ROUTE_CURRENT_COVERAGE_PG_SQL = `
   SELECT COUNT(*) AS reference_rows,
          SUM(CASE WHEN r.strategy_challenger_affinity_version = $1 THEN 1 ELSE 0 END) AS threshold_affinity_rows,

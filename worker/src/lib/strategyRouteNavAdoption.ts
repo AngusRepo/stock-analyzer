@@ -216,6 +216,16 @@ export async function adoptNavStrategyRoute(db: D1Database, env: Bindings, paylo
 }
 
 // Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+// Phase 2 wiring notes:
+// - Concurrency (SPEC 12/25): execute STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL (shared advisory lock
+//   key `'learning:route_calibration_head:1'` with strategyRouteCalibration.ts, lock_timeout='5s')
+//   as the standalone first statement in the READ COMMITTED transaction before guards/writes.
+// - Guard abort errors: PG raises `invalid input syntax for type integer: "<reason>"`; match via
+//   `.includes('<reason>')`.
+export const STRATEGY_ROUTE_NAV_LOCK_HEAD_PG_SQL = `
+  SELECT pg_advisory_xact_lock(hashtext('learning:route_calibration_head:1'))
+`
+
 export const STRATEGY_ROUTE_NAV_HEAD_PG_SQL = `
   SELECT h.singleton_id, h.run_id, h.artifact_version, h.candidate_route_version, h.route_floor, h.promoted_at,
          r.status, r.gate_json

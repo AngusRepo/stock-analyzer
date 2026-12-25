@@ -3807,6 +3807,19 @@ def run_active8_ensemble_bundle_promotion_controller(
 
 
 # Card #954 (P1 learning Phase 1 Batch 1): PG-native SQL constants (unwired; D1 SQL above unchanged)
+# Phase 2 wiring notes:
+# - Concurrency (SPEC 12/25): execute MODEL_PROMOTION_OWNER_LOCK_PG_SQL (for single-model
+#   run_promotion_controller) or ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL (for atomic bundle
+#   promotion) with lock_timeout='5s' as the standalone first statement of the READ COMMITTED
+#   transaction before guards and writes.
+MODEL_PROMOTION_OWNER_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtext('learning:model_promotion:' || $1::TEXT))"
+)
+
+ACTIVE8_BUNDLE_PROMOTION_LOCK_PG_SQL = (
+    "SELECT pg_advisory_xact_lock(hashtext('learning:active8_bundle_promotion'))"
+)
+
 _PG_NOW_UTC_EXPR = "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
 
 _MODEL_ARTIFACT_REGISTRY_COLS = (

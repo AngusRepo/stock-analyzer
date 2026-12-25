@@ -99,7 +99,9 @@ CREATE TABLE paper_orders (id INTEGER PRIMARY KEY, account_id INTEGER, side TEXT
     "ops": """
 CREATE TABLE pipeline_stage_runs (business_date TEXT, stage TEXT, last_error TEXT);
 CREATE TABLE scheduler_execution_tickets_v1 (ticket_id TEXT PRIMARY KEY, scheduler_job_id TEXT, business_date TEXT,
-  ticket_kind TEXT, status TEXT, last_error TEXT, updated_at TEXT);""",
+  ticket_kind TEXT, status TEXT, last_error TEXT, updated_at TEXT);
+CREATE TABLE ops_chain_stage_state_v1 (business_date TEXT NOT NULL, chain_id TEXT NOT NULL, stage_id TEXT NOT NULL,
+  status TEXT NOT NULL, PRIMARY KEY (business_date, chain_id, stage_id)) WITHOUT ROWID;""",
     "execution": """
 CREATE TABLE live_account_observations_v1 (account_scope TEXT, request_id TEXT, observed_at TEXT, sha256 TEXT,
   payload_json TEXT);""",
@@ -212,12 +214,20 @@ def _fake_read_merged_at(merged_times=None):
     return _read
 
 
-def _fake_verify_main_commit(known_commits=None):
+def _fake_verify_main_commit(known_commits=None, manifests=None):
     allowed = set(DEFAULT_MERGED_AT) if known_commits is None else set(known_commits)
+    store = DEFAULT_MANIFESTS if manifests is None else manifests
 
-    def _verify(commit: str) -> None:
+    def _verify(commit: str, grant_key: str, execution_owner_version: str) -> None:
         if commit not in allowed:
             raise RuntimeError(f"main_sha_not_in_main:{commit}")
+        manifest = store.get(commit)
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("runtime_admission") != grant_key
+            or manifest.get("execution_owner_version") != execution_owner_version
+        ):
+            raise RuntimeError(f"main_sha_manifest_mismatch:{commit}")
 
     return _verify
 
@@ -381,10 +391,13 @@ def test_the_release_timeline_sets_grant_and_owner_per_day():
 def test_health_counters():
     world = World()
     d1, d2, d3, d4, d5 = WINDOW[1:6]
+    # Card #949: all runs (including superseded) count toward each symbol's earliest created_at (MIN).
+    # 2330 first appeared before 08:45 TW in superseded run 2 and was rewritten in ready run 1 -> 0;
+    # 2317 first appeared at 08:45:01 TW -> 1; 2454 only appeared at 11:00 TW in superseded run 2 -> 1.
     world.run("paper", "INSERT INTO pending_buy_runs VALUES (1,?,'ready'),(2,?,'superseded')", [d1, d1])
     world.run("paper", "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
-                       "(1,'2330',?),(1,'2317',?),(2,'2454',?)",
-              [f"{d1} 00:44:59", f"{d1} 00:45:01", f"{d1} 03:00:00"])
+                       "(2,'2330',?),(1,'2330',?),(1,'2317',?),(2,'2454',?)",
+              [f"{d1} 00:44:59", f"{d1} 05:21:00", f"{d1} 00:45:01", f"{d1} 03:00:00"])
     world.run("paper", "UPDATE paper_execution_events SET detail_json=? WHERE trade_date=?",
               [json.dumps({"mark_evidence": {"2330": {"price_date": WINDOW[0]},
                                              "2317": {"price_date": d2, "quote_time": f"{d2}T16:30:00Z"},
@@ -401,7 +414,7 @@ def test_health_counters():
     world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{d4}"])
     evidence, _, _ = _collect(world)
     health = {row["date"]: row["health"] for row in evidence["paper_days"]}
-    assert health[d1]["pending_buys_after_0845"] == 1
+    assert health[d1]["pending_buys_after_0845"] == 2
     assert health[d2]["nav_quote_date_mismatch"] == 3
     assert health[d3]["nav_quote_date_mismatch"] == 1 and health[d3]["evening_chain_incomplete"] == 1
     assert health[d4]["nav_quote_date_mismatch"] == 1 and health[d4]["evening_chain_incomplete"] == 1
@@ -901,7 +914,7 @@ def test_card_901_merged_at_rejects_unrelated_later_merge_and_allows_first_intro
 
     read_manifest = lambda commit: collect._default_read_manifest(commit, repo=repo)
     read_merged_at = lambda commit: collect._default_read_merged_at(commit, repo=repo)
-    verify_main_commit = lambda commit: collect._default_verify_main_commit(commit, repo=repo)
+    verify_main_commit = lambda commit, grant, owner: collect._default_verify_main_commit(commit, grant, owner, repo=repo)
 
     # 1. Introducing merge (m_v1) and its branch commit (c_v1) both PASS (first parent had no manifest file).
     for good_v1 in (m_v1, c_v1):
@@ -1369,7 +1382,7 @@ def test_card_918_offline_blob_none_partial_clone_rejects_unreadable_prior_manif
         manual=_manual(release_timeline=[row_auth_only]),
         read_manifest=lambda c: collect._default_read_manifest(c, repo=partial),
         read_merged_at=lambda c: collect._default_read_merged_at(c, repo=partial),
-        verify_main_commit=lambda c: collect._default_verify_main_commit(c, repo=partial),
+        verify_main_commit=lambda c, g, o: collect._default_verify_main_commit(c, g, o, repo=partial),
     )
     assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
     assert ev["release_timeline"] == []
@@ -1414,16 +1427,16 @@ def test_card_918_receipt_main_sha_must_be_in_main_history(tmp_path):
     _git("merge", "--no-ff", "release/v2", "-m", "Merge v2", date_iso="2026-11-22T18:00:00+08:00")
     m_v2 = _git("rev-parse", "HEAD")
 
-    # Direct helper checks: commits in main history pass; unmerged or nonexistent fail.
-    collect._default_verify_main_commit(m_v1, repo=repo)
-    collect._default_verify_main_commit(c_v2, repo=repo)
-    collect._default_verify_main_commit(m_v2, repo=repo)
+    # Direct helper checks: commits in main history with matching manifest pass; unmerged or nonexistent fail.
+    collect._default_verify_main_commit(m_v1, RELEASE["grant_key"], RELEASE["execution_owner_version"], repo=repo)
+    collect._default_verify_main_commit(c_v2, RELEASE["grant_key"], "native-v8", repo=repo)
+    collect._default_verify_main_commit(m_v2, RELEASE["grant_key"], "native-v8", repo=repo)
     with pytest.raises(RuntimeError, match="main_sha_not_in_main"):
-        collect._default_verify_main_commit(c_unmerged, repo=repo)
+        collect._default_verify_main_commit(c_unmerged, RELEASE["grant_key"], "native-v8", repo=repo)
     with pytest.raises(RuntimeError, match="main_sha_not_found"):
-        collect._default_verify_main_commit("e" * 40, repo=repo)
+        collect._default_verify_main_commit("e" * 40, RELEASE["grant_key"], "native-v8", repo=repo)
     with pytest.raises(ValueError, match="bad_main_sha"):
-        collect._default_verify_main_commit("not-a-sha", repo=repo)
+        collect._default_verify_main_commit("not-a-sha", RELEASE["grant_key"], "native-v8", repo=repo)
 
     # End-to-end Collector + r4_gate_check on an execution_owner_version transition.
     change_day = "2026-11-23"
@@ -1481,7 +1494,7 @@ def test_card_918_receipt_main_sha_must_be_in_main_history(tmp_path):
     hooks = dict(
         read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
         read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
-        verify_main_commit=lambda c: collect._default_verify_main_commit(c, repo=repo),
+        verify_main_commit=lambda c, g, o: collect._default_verify_main_commit(c, g, o, repo=repo),
     )
 
     # Valid main_sha in main history (both merge commit m_v2 and merged branch commit c_v2) -> G1 PASS.
@@ -1528,4 +1541,663 @@ def test_card_918_verify_main_commit_rejects_shallow_clone(tmp_path):
         stderr=subprocess.STDOUT,
     )
     with pytest.raises(RuntimeError, match="shallow_repository_not_allowed"):
-        collect._default_verify_main_commit(head_sha, repo=shallow)
+        collect._default_verify_main_commit(head_sha, RELEASE["grant_key"], RELEASE["execution_owner_version"], repo=shallow)
+
+
+# ---- Card #929: receipt main_sha manifest match, corrupt prior manifest JSON, and missing test coverage ----
+
+
+def _make_v1_attest_receipt(
+    *,
+    change_day: str,
+    from_sha: str,
+    main_sha: str,
+    grant_key: str,
+    to_owner: str,
+    answered_at: str = "2026-11-22T17:30:00+08:00",
+) -> dict:
+    from_dec = {k: SLICE_A_ID[k] for k in POLICY["paper"]["decision_identity_fields"]}
+    to_dec = {**from_dec, "execution_owner_version": to_owner}
+    suites = {
+        "worker": {"sha": main_sha, "tests": 100, "pass": 100, "fail": 0, "skipped": 0,
+                   "base_sha": from_sha, "new_failures": []},
+        "controller": {"sha": main_sha, "passed": 100, "failed": 0, "errors": 0, "skipped": 0,
+                       "base_sha": from_sha, "new_failures": []},
+    }
+    body = {
+        "schema_version": "d12-replay-receipt-v1",
+        "generated_at": "2026-11-22T16:00:00+08:00",
+        "effective_paper_day": change_day,
+        "approval_option": "核准上車 (Recommended)",
+        "release": {"grant_key": grant_key, "main_sha": main_sha},
+        "from_identity": from_dec,
+        "to_identity": to_dec,
+        "from_identity_sha256": gate.sha256_of(from_dec),
+        "to_identity_sha256": gate.sha256_of(to_dec),
+        "changed_fields": ["execution_owner_version"],
+        "replays": [{
+            "kind": "native_execution_attest",
+            "from_release_sha": from_sha,
+            "to_release_sha": main_sha,
+            "native_identity_changes": ["worker/src/lib/riskChecks/p7Streak.ts"],
+            "suites": suites,
+            "metrics": gate.attest_metrics(suites),
+        }],
+    }
+    sha = gate.sha256_of(body)
+    return {
+        "receipt": body,
+        "receipt_sha256": sha,
+        "wei_confirmation": {
+            "aq_question": f"Approve {to_owner}? receipt_sha256={sha}",
+            "aq_options": ["核准上車 (Recommended)", "暫緩"],
+            "aq_answer": "核准上車 (Recommended)",
+            "answered_at": answered_at,
+            "aq_ref": "output/aq-v8.md",
+        },
+    }
+
+
+def test_card_929_receipt_main_sha_rejects_old_missing_mismatched_or_corrupt_manifest(tmp_path):
+    """Card #929 #1: main_sha in main history must ALSO carry a readable JSON object manifest whose
+    runtime_admission == receipt.release.grant_key and execution_owner_version == to_identity.execution_owner_version."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    # C0: old commit on main BEFORE manifest existed (PR #851 S1 repro).
+    _git("init", "-b", "main")
+    (repo / "README.md").write_text("init\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "initial without manifest", date_iso="2026-10-30T10:00:00+08:00")
+    c_no_manifest = _git("rev-parse", "HEAD")
+
+    # M1: v1 manifest (grant=RELEASE['grant_key'], owner='native-v7').
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "v1 manifest", date_iso="2026-10-31T18:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    # M_wrong_grant: owner matches v8, but runtime_admission is an older grant.
+    _write_repo_manifest(repo, grant_key="ml:active8:paper_runtime_approval:v1:old-grant", owner="native-v8", auth="old")
+    _git("add", ".")
+    _git("commit", "-m", "wrong grant manifest", date_iso="2026-11-10T18:00:00+08:00")
+    m_wrong_grant = _git("rev-parse", "HEAD")
+
+    # M_wrong_owner: runtime_admission matches new grant, but execution_owner_version is older.
+    v2_grant = "ml:active8:paper_runtime_approval:v1:slice-b"
+    v2_auth = "Wei 2026-11-22 AQ: go on v8"
+    _write_repo_manifest(repo, grant_key=v2_grant, owner="native-v7-old", auth="old-owner")
+    _git("add", ".")
+    _git("commit", "-m", "wrong owner manifest", date_iso="2026-11-15T18:00:00+08:00")
+    m_wrong_owner = _git("rev-parse", "HEAD")
+
+    # M2: true v2 manifest (grant=v2_grant, owner='native-v8').
+    _git("checkout", "-b", "release/v2")
+    _write_repo_manifest(repo, grant_key=v2_grant, owner="native-v8", auth=v2_auth)
+    _git("add", ".")
+    _git("commit", "-m", "v2 manifest", date_iso="2026-11-22T17:00:00+08:00")
+    c_v2 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v2", "-m", "Merge v2", date_iso="2026-11-22T18:00:00+08:00")
+    m_v2 = _git("rev-parse", "HEAD")
+
+    # Later commits on main with corrupt JSON and non-dict JSON manifests (after m_v2 so m_v2's prior history stays valid).
+    manifest_file = repo / collect.MANIFEST_REL_PATH
+    manifest_file.write_text("{corrupt-json", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "corrupt manifest", date_iso="2026-11-24T10:00:00+08:00")
+    m_corrupt = _git("rev-parse", "HEAD")
+
+    manifest_file.write_text("[]\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "nondict manifest", date_iso="2026-11-24T11:00:00+08:00")
+    m_nondict = _git("rev-parse", "HEAD")
+
+    # Direct verifier assertions.
+    collect._default_verify_main_commit(m_v2, v2_grant, "native-v8", repo=repo)
+    collect._default_verify_main_commit(c_v2, v2_grant, "native-v8", repo=repo)
+    with pytest.raises(subprocess.CalledProcessError):
+        collect._default_verify_main_commit(c_no_manifest, v2_grant, "native-v8", repo=repo)
+    for mismatched in (m_v1, m_wrong_grant, m_wrong_owner):
+        with pytest.raises(RuntimeError, match="main_sha_manifest_mismatch"):
+            collect._default_verify_main_commit(mismatched, v2_grant, "native-v8", repo=repo)
+    with pytest.raises(json.JSONDecodeError):
+        collect._default_verify_main_commit(m_corrupt, v2_grant, "native-v8", repo=repo)
+    with pytest.raises(RuntimeError, match="manifest_invalid"):
+        collect._default_verify_main_commit(m_nondict, v2_grant, "native-v8", repo=repo)
+
+    # End-to-end Collector + r4_gate_check.
+    change_day = "2026-11-23"
+    row_v1 = {**RELEASE, "manifest_commit": m_v1}
+    row_v2 = {
+        **RELEASE,
+        "effective_from": change_day,
+        "grant_key": v2_grant,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": c_v2,
+        "authorization": v2_auth,
+    }
+    hooks = dict(
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
+        verify_main_commit=lambda c, g, o: collect._default_verify_main_commit(c, g, o, repo=repo),
+    )
+
+    good_receipt = _make_v1_attest_receipt(
+        change_day=change_day, from_sha=m_v1, main_sha=m_v2, grant_key=v2_grant, to_owner="native-v8",
+    )
+    ev_ok, col_ok, _ = _collect(
+        manual=_manual(release_timeline=[row_v1, row_v2], d12_replay_receipts=[good_receipt]),
+        **hooks,
+    )
+    assert not any(g.startswith("d12_receipt_main_sha_unverified:") for g in col_ok.gaps)
+    assert len(ev_ok["d12_replay_receipts"]) == 1
+    assert _gate(ev_ok)["gates"]["G1_identity"]["status"] == "PASS"
+
+    for bad_main_sha in (c_no_manifest, m_v1, m_wrong_grant, m_wrong_owner, m_corrupt, m_nondict):
+        bad_receipt = _make_v1_attest_receipt(
+            change_day=change_day, from_sha=m_v1, main_sha=bad_main_sha, grant_key=v2_grant, to_owner="native-v8",
+        )
+        ev_bad, col_bad, _ = _collect(
+            manual=_manual(release_timeline=[row_v1, row_v2], d12_replay_receipts=[bad_receipt]),
+            **hooks,
+        )
+        assert "d12_receipt_main_sha_unverified:0" in col_bad.gaps
+        assert ev_bad["d12_replay_receipts"] == []
+        g1 = _gate(ev_bad)["gates"]["G1_identity"]
+        assert g1["status"] == "FAIL"
+        assert g1["unbridged_change"]["reason"] == "no_receipt"
+
+
+@pytest.mark.parametrize("bad_sha", ["not-a-sha", "1234", "a" * 39, "a" * 41, "g" * 40, "A" * 40, "", None, 12345])
+def test_card_929_receipt_malformed_main_sha_is_excluded_before_verifier(bad_sha):
+    """Card #929 #4 (S3a): malformed main_sha is rejected by Collector with gap and excluded from evidence
+    without even calling verify_main_commit."""
+    change_day = "2026-11-23"
+    later = {
+        **RELEASE,
+        "effective_from": change_day,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": COMMIT_2,
+        "authorization": "Wei 2026-11-23 AQ: go on v8",
+    }
+    receipt = _make_v1_attest_receipt(
+        change_day=change_day,
+        from_sha=COMMIT_1,
+        main_sha=COMMIT_2,
+        grant_key=later["grant_key"],
+        to_owner="native-v8",
+    )
+    receipt["receipt"]["release"]["main_sha"] = bad_sha
+
+    verifier_calls: list[tuple[str, str, str]] = []
+
+    def _permissive_spy(commit: str, grant: str, owner: str) -> None:
+        verifier_calls.append((commit, grant, owner))
+
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[RELEASE, later], d12_replay_receipts=[receipt]),
+        verify_main_commit=_permissive_spy,
+    )
+    assert verifier_calls == []
+    assert "d12_receipt_main_sha_unverified:0" in collector.gaps
+    assert ev["d12_replay_receipts"] == []
+    g1 = _gate(ev)["gates"]["G1_identity"]
+    assert g1["status"] == "FAIL"
+    assert g1["unbridged_change"]["reason"] == "no_receipt"
+
+
+def test_card_929_collector_without_verify_main_commit_uses_default_verifier(tmp_path, monkeypatch):
+    """Card #929 #4 (S3b): instantiating Collector without injecting verify_main_commit exercises the real
+    _default_verify_main_commit wiring end-to-end."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    _git("init", "-b", "main")
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "v1 manifest", date_iso="2026-10-31T18:00:00+08:00")
+    m_v1 = _git("rev-parse", "HEAD")
+
+    _git("checkout", "-b", "feature/unmerged")
+    _write_repo_manifest(repo, grant_key=RELEASE["grant_key"], owner="native-v8", auth="unmerged")
+    _git("add", ".")
+    _git("commit", "-m", "unmerged v2", date_iso="2026-11-22T15:00:00+08:00")
+    c_unmerged = _git("rev-parse", "HEAD")
+
+    v2_auth = "Wei 2026-11-22 AQ: go on v8"
+    _git("checkout", "main")
+    _git("checkout", "-b", "release/v2")
+    _write_repo_manifest(repo, grant_key=RELEASE["grant_key"], owner="native-v8", auth=v2_auth)
+    _git("add", ".")
+    _git("commit", "-m", "v2 manifest", date_iso="2026-11-22T17:00:00+08:00")
+    c_v2 = _git("rev-parse", "HEAD")
+    _git("checkout", "main")
+    _git("merge", "--no-ff", "release/v2", "-m", "Merge v2", date_iso="2026-11-22T18:00:00+08:00")
+    m_v2 = _git("rev-parse", "HEAD")
+
+    monkeypatch.setattr(collect, "ROOT", repo)
+
+    change_day = "2026-11-23"
+    row_v1 = {**RELEASE, "manifest_commit": m_v1}
+    row_v2 = {
+        **RELEASE,
+        "effective_from": change_day,
+        "execution_owner_version": "native-v8",
+        "manifest_commit": c_v2,
+        "authorization": v2_auth,
+    }
+
+    def _run_default_collector(receipt_sha: str):
+        world = World()
+        receipt = _make_v1_attest_receipt(
+            change_day=change_day,
+            from_sha=m_v1,
+            main_sha=receipt_sha,
+            grant_key=row_v2["grant_key"],
+            to_owner="native-v8",
+        )
+        collector = collect.Collector(
+            policy=POLICY,
+            manual=_manual(release_timeline=[row_v1, row_v2], d12_replay_receipts=[receipt]),
+            signal=_signal(),
+            query=world.query,
+            kv_get=world.kv_get,
+            now=NOW,
+        )
+        assert collector._verify_main_commit is collect._default_verify_main_commit
+        return collector.collect(START), collector
+
+    ev_ok, col_ok = _run_default_collector(m_v2)
+    assert not any(g.startswith("d12_receipt_main_sha_unverified:") for g in col_ok.gaps)
+    assert len(ev_ok["d12_replay_receipts"]) == 1
+    assert _gate(ev_ok)["gates"]["G1_identity"]["status"] == "PASS"
+
+    for bad_sha in (c_unmerged, m_v1):
+        ev_bad, col_bad = _run_default_collector(bad_sha)
+        assert "d12_receipt_main_sha_unverified:0" in col_bad.gaps
+        assert ev_bad["d12_replay_receipts"] == []
+        assert _gate(ev_bad)["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+@pytest.mark.parametrize("bad_content,exc_type", [
+    ("{corrupt-json", json.JSONDecodeError),
+    ("[]\n", RuntimeError),
+    ("null\n", RuntimeError),
+])
+def test_card_929_prior_manifest_corrupt_or_nondict_json_is_rejected(tmp_path, bad_content, exc_type):
+    """Card #929 #3 (S2): a historical commit containing corrupt or non-object JSON in MANIFEST_REL_PATH
+    must raise and fail closed instead of being silently skipped."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git = _git_helper(repo)
+
+    _git("init", "-b", "main")
+    _write_repo_manifest(repo, grant_key="g0", owner="native-v6", auth="auth-0")
+    _git("add", ".")
+    _git("commit", "-m", "initial valid manifest", date_iso="2026-12-20T10:00:00+08:00")
+
+    # Corrupt historical manifest commit on main.
+    manifest_file = repo / collect.MANIFEST_REL_PATH
+    manifest_file.write_text(bad_content, encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-m", "corrupt prior manifest", date_iso="2026-12-21T10:00:00+08:00")
+    c_bad = _git("rev-parse", "HEAD")
+
+    # Later valid manifest commit on main.
+    _write_repo_manifest(
+        repo,
+        grant_key=RELEASE["grant_key"],
+        owner=RELEASE["execution_owner_version"],
+        auth=RELEASE["authorization"],
+    )
+    _git("add", ".")
+    _git("commit", "-m", "valid v1 manifest", date_iso="2026-12-22T18:00:00+08:00")
+    c_v1 = _git("rev-parse", "HEAD")
+
+    with pytest.raises(exc_type):
+        collect._read_manifest_optional(c_bad, repo=repo)
+    with pytest.raises(exc_type):
+        collect._default_read_merged_at(c_v1, repo=repo)
+
+    row_v1 = {**RELEASE, "manifest_commit": c_v1}
+    ev, collector, _ = _collect(
+        manual=_manual(release_timeline=[row_v1]),
+        read_manifest=lambda c: collect._default_read_manifest(c, repo=repo),
+        read_merged_at=lambda c: collect._default_read_merged_at(c, repo=repo),
+        verify_main_commit=lambda c, g, o: collect._default_verify_main_commit(c, g, o, repo=repo),
+    )
+    assert f"release_timeline_unverified:{RELEASE['effective_from']}" in collector.gaps
+    assert ev["release_timeline"] == []
+    assert ev["paper_days"] == []
+    assert _gate(ev)["gates"]["G1_identity"]["status"] == "FAIL"
+
+
+# ---- Card #949 (832-G2b): pending_buys_after_0845 MIN across all runs & as_of same-evening stages ----
+
+EXPECTED_SAME_EVENING_STAGES: tuple[str, ...] = (
+    "market-close-refresh",
+    "daily-snapshot",
+    "finlab-v4-backfill",
+    "update",
+    "indicator-queue",
+    "regime-compute",
+    "strategy-learning-mature-evidence",
+    "screener",
+    "allocator-ev-readiness",
+    "ml-predict",
+)
+
+
+def _seed_same_evening_stages(
+    world: World,
+    day: str,
+    *,
+    overrides: dict[str, str] | None = None,
+    omit: set[str] | None = None,
+    next_morning_statuses: dict[str, str | None] | None = None,
+) -> None:
+    """Populate ops_chain_stage_state_v1 with prod chain_ids (daily-snapshot in intraday_guard, others in daily_readiness)."""
+    overrides = overrides or {}
+    omit = omit or set()
+    for stage in EXPECTED_SAME_EVENING_STAGES:
+        if stage in omit:
+            continue
+        chain_id = "intraday_guard" if stage == "daily-snapshot" else "daily_readiness"
+        status = overrides.get(stage, "success")
+        world.run(
+            "ops",
+            "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+            [day, chain_id, stage, status],
+        )
+    watch = (
+        {"pipeline": "pending", "recommendation": "pending"}
+        if next_morning_statuses is None
+        else next_morning_statuses
+    )
+    for next_morning_stage, status in watch.items():
+        if status is None:
+            continue
+        world.run(
+            "ops",
+            "INSERT INTO ops_chain_stage_state_v1 (business_date, chain_id, stage_id, status) VALUES (?,?,?,?)",
+            [day, "daily_readiness", next_morning_stage, status],
+        )
+
+
+def test_card_949_pending_buys_0729_superseded_rewritten_intraday_counts_zero():
+    """Card #949 #1/#4: symbol entering at 07:29 TW (prev day 23:29 UTC) in a superseded run and
+    rewritten repeatedly through 13:21 TW (05:21 UTC) in the latest ready run -> 0."""
+    world = World()
+    day = WINDOW[2]  # 2026-11-11
+    prev_cal_day = collect._day_minus(day, 1)
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (10,?,'superseded'),(11,?,'superseded'),(12,?,'ready')",
+        [day, day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(10,'2330',?),(11,'2330',?),(12,'2330',?),"
+        "(10,'2317',?),(12,'2317',?),"
+        "(10,'2454',?),(12,'2454',?)",
+        [
+            f"{prev_cal_day} 23:29:00",  # 07:29 TW
+            f"{day} 02:15:00",           # 10:15 TW rewrite
+            f"{day} 05:21:00",           # 13:21 TW latest ready run
+            f"{prev_cal_day} 23:29:05",  # 07:29:05 TW
+            f"{day} 05:21:00",           # 13:21 TW
+            f"{day} 00:45:00",           # exactly 08:45:00 TW -> on time
+            f"{day} 05:21:00",           # 13:21 TW
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 0
+
+
+def test_card_949_pending_buys_first_seen_after_0845_counts_once_per_symbol():
+    """Card #949 #1/#4: symbol first appearing at 10:00 TW (or 08:46 TW) across all runs -> 1 per symbol,
+    even if rewritten multiple times; exactly 08:45:00 TW -> 0."""
+    world = World()
+    day = WINDOW[2]
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_runs VALUES (20,?,'superseded'),(21,?,'ready')",
+        [day, day],
+    )
+    world.run(
+        "paper",
+        "INSERT INTO pending_buy_items (run_id,symbol,created_at) VALUES "
+        "(20,'2330',?),(21,'2330',?),"  # 08:45:00 TW then 13:21 TW -> 0
+        "(20,'2317',?),(21,'2317',?),"  # first at 10:00:00 TW then 13:21 TW -> 1
+        "(21,'2454',?)",                # first at 08:46:00 TW -> 1
+        [
+            f"{day} 00:45:00",
+            f"{day} 05:21:00",
+            f"{day} 02:00:00",
+            f"{day} 05:21:00",
+            f"{day} 00:46:00",
+        ],
+    )
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == day)
+    assert health["pending_buys_after_0845"] == 2
+
+
+def test_card_949_evening_chain_as_of_root_success_uses_root_basis():
+    """Card #949 #2: on as_of when root is already success -> 0 with basis='root' and no stage query."""
+    world = World()
+    as_of = WINDOW[-1]
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "root",
+        "root_status": "success",
+        "incomplete": 0,
+        "blockers": [],
+        "stages": None,
+        "next_morning_stages": None,
+    }
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("root_status", ["accepted", "queued", "running", "triggered"])
+def test_card_949_evening_chain_as_of_in_progress_root_all_10_stages_success_is_zero(root_status):
+    """Card #949 CR r1 F1: on as_of with root in {'accepted','queued','running','triggered'} and all
+    10 required stages 'success' (while pipeline & recommendation remain 'pending') -> 0."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status=? WHERE ticket_id=?", [root_status, f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "root_status": root_status,
+        "incomplete": 0,
+        "blockers": [],
+        "stages": {stage: "success" for stage in EXPECTED_SAME_EVENING_STAGES},
+        "next_morning_stages": {"pipeline": "pending", "recommendation": "pending"},
+    }
+    assert tuple(collect.SAME_EVENING_REQUIRED_STAGES) == EXPECTED_SAME_EVENING_STAGES
+    assert "pipeline" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert "recommendation" not in collect.SAME_EVENING_REQUIRED_STAGES
+    assert len(collect.SAME_EVENING_REQUIRED_STAGES) == 10
+
+
+@pytest.mark.parametrize("root_status", ["error", "blocked", "skipped", None, "cancelled", "unknown_status"])
+def test_card_949_evening_chain_as_of_terminal_missing_or_unknown_root_is_one_without_checking_stages(root_status):
+    """Card #949 CR r1 F1: on as_of when root is error/blocked/skipped, missing (None), or unrecognized,
+    ALWAYS return 1 (basis='root') even if all 10 stages are 'success', and do NOT query ops_chain_stage_state_v1."""
+    world = World()
+    as_of = WINDOW[-1]
+    if root_status is None:
+        world.run("ops", "DELETE FROM scheduler_execution_tickets_v1 WHERE ticket_id=?", [f"root-{as_of}"])
+    else:
+        world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status=? WHERE ticket_id=?", [root_status, f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    expected_blocker = "root:missing" if root_status is None else f"root:{root_status}"
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "root",
+        "root_status": root_status,
+        "incomplete": 1,
+        "blockers": [expected_blocker],
+        "stages": None,
+        "next_morning_stages": None,
+    }
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)
+
+
+@pytest.mark.parametrize("watch_stage", ["pipeline", "recommendation"])
+@pytest.mark.parametrize("fail_status", ["error", "blocked", "skipped"])
+def test_card_949_evening_chain_as_of_next_morning_stage_terminal_failure_is_one(watch_stage, fail_status):
+    """Card #949 CR r1 F1: on as_of with root='triggered' and all 10 required stages 'success',
+    if pipeline or recommendation is already error/blocked/skipped on the same evening -> 1 (single query)."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    watch = {"pipeline": "pending", "recommendation": "pending", watch_stage: fail_status}
+    _seed_same_evening_stages(world, as_of, next_morning_statuses=watch)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "root_status": "triggered",
+        "incomplete": 1,
+        "blockers": [f"stage:{watch_stage}:{fail_status}"],
+        "stages": {stage: "success" for stage in EXPECTED_SAME_EVENING_STAGES},
+        "next_morning_stages": watch,
+    }
+    stage_queries = [sql for _, sql in world.sql if "ops_chain_stage_state_v1" in sql]
+    assert len(stage_queries) == 1
+
+
+@pytest.mark.parametrize(
+    "watch",
+    [
+        {"pipeline": "pending", "recommendation": "pending"},
+        {"pipeline": "running", "recommendation": "running"},
+        {"pipeline": "success", "recommendation": "success"},
+        {"pipeline": None, "recommendation": None},
+        {"pipeline": "running", "recommendation": None},
+        {"pipeline": None, "recommendation": "pending"},
+    ],
+)
+def test_card_949_evening_chain_as_of_next_morning_stage_non_terminal_or_absent_stays_zero(watch):
+    """Card #949 CR r1 F1: pipeline/recommendation in pending/running/success or absent stay 0 when all 10
+    required stages are 'success' and root is 'triggered'."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, next_morning_statuses=watch)
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 0
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["basis"] == "same_evening_stages"
+    assert basis["incomplete"] == 0
+    assert basis["blockers"] == []
+    assert basis["next_morning_stages"] == {k: ("missing" if v is None else v) for k, v in watch.items()}
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+def test_card_949_evening_chain_as_of_any_stage_missing_is_one(stage):
+    """Card #949 #2/#4: missing ANY ONE of the 10 required stages on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, omit={stage})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["incomplete"] == 1
+    assert basis["stages"][stage] == "missing"
+    assert basis["blockers"] == [f"stage:{stage}:missing"]
+
+
+@pytest.mark.parametrize("stage", EXPECTED_SAME_EVENING_STAGES)
+@pytest.mark.parametrize("bad_status", ["running", "pending", "error", "skipped", "blocked"])
+def test_card_949_evening_chain_as_of_any_stage_non_success_is_one(stage, bad_status):
+    """Card #949 #2/#4: ANY ONE of the 10 required stages with non-success status on as_of -> 1."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    _seed_same_evening_stages(world, as_of, overrides={stage: bad_status})
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    basis = evidence["collector"]["evening_chain_basis"]
+    assert basis["day"] == as_of and basis["basis"] == "same_evening_stages"
+    assert basis["incomplete"] == 1
+    assert basis["stages"][stage] == bad_status
+    assert basis["blockers"] == [f"stage:{stage}:{bad_status}"]
+
+
+def test_card_949_evening_chain_as_of_stage_table_unreadable_fails_closed():
+    """Card #949 #2: if ops_chain_stage_state_v1 cannot be read on as_of, return 1 (fail closed)."""
+    world = World()
+    as_of = WINDOW[-1]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{as_of}"])
+    world.run("ops", "DROP TABLE ops_chain_stage_state_v1")
+    evidence, _, _ = _collect(world)
+    health = next(r["health"] for r in evidence["paper_days"] if r["date"] == as_of)
+    assert health["evening_chain_incomplete"] == 1
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": as_of,
+        "basis": "same_evening_stages",
+        "root_status": "triggered",
+        "incomplete": 1,
+        "blockers": ["stages:unreadable"],
+        "stages": {stage: "unreadable" for stage in EXPECTED_SAME_EVENING_STAGES},
+        "next_morning_stages": {"pipeline": "unreadable", "recommendation": "unreadable"},
+    }
+
+
+def test_card_949_evening_chain_non_as_of_day_still_requires_root_success():
+    """Card #949 #2/#4: for any day != as_of, root='triggered' with all 10 stages 'success' is STILL 1."""
+    world = World()
+    earlier_day = WINDOW[-2]
+    world.run("ops", "UPDATE scheduler_execution_tickets_v1 SET status='triggered' WHERE ticket_id=?", [f"root-{earlier_day}"])
+    _seed_same_evening_stages(world, earlier_day)
+    evidence, _, _ = _collect(world)
+    health_earlier = next(r["health"] for r in evidence["paper_days"] if r["date"] == earlier_day)
+    health_as_of = next(r["health"] for r in evidence["paper_days"] if r["date"] == WINDOW[-1])
+    assert health_earlier["evening_chain_incomplete"] == 1
+    assert health_as_of["evening_chain_incomplete"] == 0
+    assert evidence["collector"]["evening_chain_basis"] == {
+        "day": WINDOW[-1],
+        "basis": "root",
+        "root_status": "success",
+        "incomplete": 0,
+        "blockers": [],
+        "stages": None,
+        "next_morning_stages": None,
+    }
+    assert not any("ops_chain_stage_state_v1" in sql for _, sql in world.sql)

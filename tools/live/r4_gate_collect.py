@@ -33,7 +33,7 @@ Query = Callable[[str, str, list[Any]], list[Mapping[str, Any]]]  # (domain, sql
 KvGet = Callable[[str], Any]  # key -> raw text or None (strict: raises on transport errors)
 ReadManifest = Callable[[str], Mapping[str, Any]]
 ReadMergedAt = Callable[[str], str]
-VerifyMainCommit = Callable[[str], None]
+VerifyMainCommit = Callable[[str, str, str], None]
 
 PAPER_ACCOUNT_ID = 1
 MANIFEST_REL_PATH = "ml-controller/services/native_execution_behavior_release.json"
@@ -64,14 +64,77 @@ ACCOUNT_OBSERVATION_LATEST_SQL = (
     "SELECT account_scope,request_id,observed_at FROM live_account_observations_v1 "
     "WHERE account_scope=? ORDER BY observed_at DESC LIMIT 1"
 )
+# Card #949 (832-G2b): earliest created_at per symbol across ALL runs (including superseded)
+# on trade_date, using only idx_pending_buy_runs_trade_date and idx_pending_buy_items_run (0 SCAN).
+PENDING_BUYS_AFTER_0845_SQL = (
+    "SELECT i.symbol, MIN(i.created_at) AS first_created_at "
+    "FROM pending_buy_runs r "
+    "JOIN pending_buy_items i ON i.run_id=r.id "
+    "WHERE r.trade_date=? "
+    "GROUP BY i.symbol "
+    "HAVING MIN(i.created_at)>?"
+)
+EVENING_CHAIN_ROOT_SQL = (
+    "SELECT status FROM scheduler_execution_tickets_v1 "
+    "WHERE scheduler_job_id='evening-chain' "
+    "AND business_date=? AND ticket_kind='physical_root' "
+    "ORDER BY updated_at DESC, ticket_id DESC LIMIT 1"
+)
+# Card #949 (832-G2b + CR r1 F1): same-evening stage inspection on as_of.
+# Only in-progress root statuses inspect stages; error/blocked/skipped/missing/unknown root -> 1 (basis='root').
+# daily-snapshot lives in intraday_guard; the other 9 required stages + pipeline/recommendation live in daily_readiness.
+EVENING_CHAIN_ROOT_IN_PROGRESS_STATUSES: tuple[str, ...] = (
+    "accepted",
+    "queued",
+    "running",
+    "triggered",
+)
+SAME_EVENING_CHAIN_IDS: tuple[str, ...] = ("daily_readiness", "intraday_guard")
+SAME_EVENING_REQUIRED_STAGES: tuple[str, ...] = (
+    "market-close-refresh",
+    "daily-snapshot",
+    "finlab-v4-backfill",
+    "update",
+    "indicator-queue",
+    "regime-compute",
+    "strategy-learning-mature-evidence",
+    "screener",
+    "allocator-ev-readiness",
+    "ml-predict",
+)
+# Next-morning stages (~07:30 NTD): pending/running/success/missing on as_of evening is OK,
+# but terminal failure on as_of evening must fail closed (1).
+SAME_EVENING_FAILURE_WATCH_STAGES: tuple[str, ...] = (
+    "pipeline",
+    "recommendation",
+)
+SAME_EVENING_TERMINAL_FAILURE_STATUSES: tuple[str, ...] = (
+    "error",
+    "blocked",
+    "skipped",
+)
+SAME_EVENING_QUERY_STAGES: tuple[str, ...] = (
+    *SAME_EVENING_REQUIRED_STAGES,
+    *SAME_EVENING_FAILURE_WATCH_STAGES,
+)
+SAME_EVENING_STAGES_SQL = (
+    "SELECT stage_id, status FROM ops_chain_stage_state_v1 "
+    "WHERE business_date=? "
+    f"AND chain_id IN ({','.join('?' for _ in SAME_EVENING_CHAIN_IDS)}) "
+    f"AND stage_id IN ({','.join('?' for _ in SAME_EVENING_QUERY_STAGES)})"
+)
 
 
-def _default_read_manifest(commit: str, *, repo: Path = ROOT) -> Mapping[str, Any]:
+def _default_read_manifest(commit: str, *, repo: Path | None = None) -> Mapping[str, Any]:
+    repo_path = ROOT if repo is None else repo
     raw = subprocess.check_output(
-        ["git", "-C", str(repo), "show", f"{commit}:{MANIFEST_REL_PATH}"],
+        ["git", "-C", str(repo_path), "show", f"{commit}:{MANIFEST_REL_PATH}"],
         text=True,
     )
-    return json.loads(raw)
+    parsed = json.loads(raw)
+    if not isinstance(parsed, Mapping):
+        raise RuntimeError(f"manifest_invalid:{commit}")
+    return parsed
 
 
 def _manifest_triplet(manifest: Mapping[str, Any]) -> tuple[Any, Any, Any]:
@@ -93,9 +156,10 @@ def _ensure_not_shallow_repo(repo: Path) -> None:
         raise RuntimeError(f"shallow_repository_not_allowed:{proc.stdout.strip() or proc.returncode}")
 
 
-def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
+def _first_parent_sha(commit_sha: str, *, repo: Path | None = None) -> str | None:
+    repo_path = ROOT if repo is None else repo
     proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit_sha}^1"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit_sha}^1"],
         capture_output=True,
         text=True,
         check=False,
@@ -105,14 +169,15 @@ def _first_parent_sha(commit_sha: str, *, repo: Path = ROOT) -> str | None:
     return proc.stdout.strip()
 
 
-def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[str, Any] | None:
+def _read_manifest_optional(commit_sha: str, *, repo: Path | None = None) -> Mapping[str, Any] | None:
     """Read MANIFEST_REL_PATH at commit_sha, or return None only when absent from its tree.
 
     Uses ``git ls-tree`` so any git or missing-object error (including missing blobs in an
     offline ``--filter=blob:none`` partial clone) raises instead of treating the file as absent.
     """
+    repo_path = ROOT if repo is None else repo
     proc = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", commit_sha, "--", MANIFEST_REL_PATH],
+        ["git", "-C", str(repo_path), "ls-tree", commit_sha, "--", MANIFEST_REL_PATH],
         capture_output=True,
         text=True,
         check=False,
@@ -121,17 +186,27 @@ def _read_manifest_optional(commit_sha: str, *, repo: Path = ROOT) -> Mapping[st
         raise RuntimeError(f"manifest_tree_lookup_failed:{commit_sha}:{proc.stderr.strip() or proc.returncode}")
     if not proc.stdout.strip():
         return None
-    return _default_read_manifest(commit_sha, repo=repo)
+    return _default_read_manifest(commit_sha, repo=repo_path)
 
 
-def _default_verify_main_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> None:
-    """Verify that commit is a full commit SHA present in main's history (not a shallow repo)."""
-    _ensure_not_shallow_repo(repo)
+def _default_verify_main_commit(
+    commit: str,
+    expected_grant_key: str,
+    expected_execution_owner_version: str,
+    *,
+    repo: Path | None = None,
+    main_ref: str | None = None,
+) -> None:
+    """Verify commit is in main's history (non-shallow) and its manifest matches receipt identity."""
+    repo_path = ROOT if repo is None else repo
+    _ensure_not_shallow_repo(repo_path)
     if not gate._is_git_sha(commit):
         raise ValueError(f"bad_main_sha:{commit}")
-    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    if not _non_empty_str(expected_grant_key) or not _non_empty_str(expected_execution_owner_version):
+        raise ValueError(f"bad_main_sha_expected_identity:{commit}")
+    main_sha = _resolve_main_sha(repo_path, main_ref=main_ref)
     resolved = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit}^{{commit}}"],
         capture_output=True,
         text=True,
         check=False,
@@ -139,13 +214,19 @@ def _default_verify_main_commit(commit: str, *, repo: Path = ROOT, main_ref: str
     if resolved.returncode != 0 or resolved.stdout.strip() != commit:
         raise RuntimeError(f"main_sha_not_found:{commit}")
     is_anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit, main_sha],
+        ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", commit, main_sha],
         capture_output=True,
         text=True,
         check=False,
     )
     if is_anc.returncode != 0:
         raise RuntimeError(f"main_sha_not_in_main:{commit}")
+    manifest = _default_read_manifest(commit, repo=repo_path)
+    if (
+        manifest.get("runtime_admission") != expected_grant_key
+        or manifest.get("execution_owner_version") != expected_execution_owner_version
+    ):
+        raise RuntimeError(f"main_sha_manifest_mismatch:{commit}")
 
 
 def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
@@ -162,17 +243,18 @@ def _resolve_main_sha(repo: Path, main_ref: str | None = None) -> str:
     raise RuntimeError("main_ref_not_found")
 
 
-def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+def _find_introducing_commit(commit: str, *, repo: Path | None = None, main_ref: str | None = None) -> str:
     """Return the first-parent commit on main that introduced commit."""
+    repo_path = ROOT if repo is None else repo
     if not gate._is_git_sha(commit):
         raise ValueError(f"bad_manifest_commit:{commit}")
-    main_sha = _resolve_main_sha(repo, main_ref=main_ref)
+    main_sha = _resolve_main_sha(repo_path, main_ref=main_ref)
     commit_sha = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{commit}^{{commit}}"],
         text=True,
     ).strip()
     is_anc = subprocess.run(
-        ["git", "-C", str(repo), "merge-base", "--is-ancestor", commit_sha, main_sha],
+        ["git", "-C", str(repo_path), "merge-base", "--is-ancestor", commit_sha, main_sha],
         check=False,
     )
     if is_anc.returncode != 0:
@@ -180,12 +262,12 @@ def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | 
     if commit_sha == main_sha:
         return commit_sha
     fp = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
+        ["git", "-C", str(repo_path), "rev-list", "--first-parent", f"{commit_sha}..{main_sha}"],
         text=True,
     ).splitlines()
     anc = set(
         subprocess.check_output(
-            ["git", "-C", str(repo), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
+            ["git", "-C", str(repo_path), "rev-list", "--ancestry-path", f"{commit_sha}..{main_sha}"],
             text=True,
         ).splitlines()
     )
@@ -194,13 +276,13 @@ def _find_introducing_commit(commit: str, *, repo: Path = ROOT, main_ref: str | 
         raise RuntimeError(f"merge_commit_not_found:{commit_sha}")
     earliest = on_spine[-1]
     p1 = subprocess.check_output(
-        ["git", "-C", str(repo), "rev-parse", "--verify", f"{earliest}^1"],
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", f"{earliest}^1"],
         text=True,
     ).strip()
     return commit_sha if p1 == commit_sha else earliest
 
 
-def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | None = None) -> str:
+def _default_read_merged_at(commit: str, *, repo: Path | None = None, main_ref: str | None = None) -> str:
     """Return the ISO-8601 committer timestamp when this manifest version first entered main.
 
     Rejects shallow repositories, commits whose introducing commit on main does not carry
@@ -208,35 +290,35 @@ def _default_read_merged_at(commit: str, *, repo: Path = ROOT, main_ref: str | N
     introducing commit preceded on main's first-parent history by a manifest commit with
     the same (runtime_admission, execution_owner_version) pair (SPEC §10).
     """
-    _ensure_not_shallow_repo(repo)
-    introducing_sha = _find_introducing_commit(commit, repo=repo, main_ref=main_ref)
-    cur_manifest = _default_read_manifest(commit, repo=repo)
+    repo_path = ROOT if repo is None else repo
+    _ensure_not_shallow_repo(repo_path)
+    introducing_sha = _find_introducing_commit(commit, repo=repo_path, main_ref=main_ref)
+    cur_manifest = _default_read_manifest(commit, repo=repo_path)
     if not isinstance(cur_manifest, Mapping):
         raise RuntimeError(f"manifest_invalid:{commit}")
     cur_triplet = _manifest_triplet(cur_manifest)
     cur_pair = _manifest_release_pair(cur_manifest)
     if not all(_non_empty_str(v) for v in cur_pair):
         raise RuntimeError(f"manifest_identity_missing:{commit}")
-    intro_manifest = _default_read_manifest(introducing_sha, repo=repo)
+    intro_manifest = _default_read_manifest(introducing_sha, repo=repo_path)
     if not isinstance(intro_manifest, Mapping) or _manifest_triplet(intro_manifest) != cur_triplet:
         raise RuntimeError(f"manifest_not_introduced_by_commit:{introducing_sha}")
-    p1_sha = _first_parent_sha(introducing_sha, repo=repo)
+    p1_sha = _first_parent_sha(introducing_sha, repo=repo_path)
     if p1_sha is not None:
         prior_commits = subprocess.check_output(
-            ["git", "-C", str(repo), "log", "--first-parent", "-m", "--format=%H", p1_sha, "--", MANIFEST_REL_PATH],
+            ["git", "-C", str(repo_path), "log", "--first-parent", "-m", "--format=%H", p1_sha, "--", MANIFEST_REL_PATH],
             text=True,
         ).splitlines()
         for prior_sha in dict.fromkeys(h.strip() for h in prior_commits if h.strip()):
-            try:
-                prior_manifest = _read_manifest_optional(prior_sha, repo=repo)
-            except json.JSONDecodeError:
+            prior_manifest = _read_manifest_optional(prior_sha, repo=repo_path)
+            if prior_manifest is None:
                 continue
             if not isinstance(prior_manifest, Mapping):
-                continue
+                raise RuntimeError(f"manifest_invalid:{prior_sha}")
             if _manifest_release_pair(prior_manifest) == cur_pair:
                 raise RuntimeError(f"manifest_already_on_main_before_commit:{introducing_sha}:{prior_sha}")
     merged_at = subprocess.check_output(
-        ["git", "-C", str(repo), "show", "-s", "--format=%cI", introducing_sha],
+        ["git", "-C", str(repo_path), "show", "-s", "--format=%cI", introducing_sha],
         text=True,
     ).strip()
     gate._tz_datetime(merged_at, "merged_at")
@@ -296,6 +378,7 @@ class Collector:
         self._timeline_checked = False
         self._verified_timeline: list[dict[str, Any]] | None = None
         self._timeline_error: str | None = None
+        self._evening_chain_basis: dict[str, Any] | None = None
 
     def q(self, domain: str, sql: str, params: list[Any]) -> list[Mapping[str, Any]]:
         return self._query(domain, sql, params)
@@ -433,11 +516,10 @@ class Collector:
                 "l3_identity": l3_sha, "allocator_identity": policy_identity}
 
     def pending_buys_after_0845(self, day: str) -> int:
+        """Count symbols whose earliest created_at across ALL runs (including superseded) on day is > 08:45 TW."""
         cutoff = datetime.fromisoformat(f"{day}T08:45:00").replace(tzinfo=TW).astimezone(timezone.utc)
-        rows = self.q("paper", "SELECT COUNT(*) AS n FROM pending_buy_items i JOIN pending_buy_runs r ON r.id=i.run_id "
-                               "WHERE r.trade_date=? AND r.status!='superseded' AND i.created_at>?",
-                      [day, cutoff.strftime("%Y-%m-%d %H:%M:%S")])
-        return int(rows[0]["n"])
+        rows = self.q("paper", PENDING_BUYS_AFTER_0845_SQL, [day, cutoff.strftime("%Y-%m-%d %H:%M:%S")])
+        return len(rows)
 
     def nav_quote_date_mismatch(self, day: str) -> int:
         """Marks not dated the valuation session, unfinished valuations, or no verified valuation."""
@@ -478,14 +560,122 @@ class Collector:
         tickets = self.q("ops", f"{TICKET_SCOPE_VIOLATIONS_SQL_PREFIX}{like})", params)
         return int(stages[0]["n"]) + int(tickets[0]["n"])
 
-    def evening_chain_incomplete(self, day: str) -> int:
-        """The latest evening-chain root ticket is success only after closeEveningChainRootIfComplete."""
-        rows = self.q("ops", "SELECT status FROM scheduler_execution_tickets_v1 WHERE scheduler_job_id='evening-chain' "
-                             "AND business_date=? AND ticket_kind='physical_root' "
-                             "ORDER BY updated_at DESC, ticket_id DESC LIMIT 1", [day])
-        return 0 if rows and rows[0]["status"] == "success" else 1
+    def _same_evening_stages_status(
+        self, day: str
+    ) -> tuple[int, dict[str, str], dict[str, str], list[str]]:
+        """Check all 10 required stages + 2 failure-watch stages (pipeline, recommendation) in one PK query.
 
-    def paper_days(self, window: list[str], previous: Mapping[str, str]) -> list[dict[str, Any]]:
+        Required stages must all be 'success' (missing/read failure/any non-'success' -> 1).
+        Failure-watch stages fail closed (1) if already in ('error', 'blocked', 'skipped');
+        'pending', 'running', 'success', or absent stays 0.
+        """
+        try:
+            rows = self.q(
+                "ops",
+                SAME_EVENING_STAGES_SQL,
+                [day, *SAME_EVENING_CHAIN_IDS, *SAME_EVENING_QUERY_STAGES],
+            )
+        except Exception:  # noqa: BLE001
+            return (
+                1,
+                {stage: "unreadable" for stage in SAME_EVENING_REQUIRED_STAGES},
+                {stage: "unreadable" for stage in SAME_EVENING_FAILURE_WATCH_STAGES},
+                ["stages:unreadable"],
+            )
+        observed: dict[str, list[str]] = {}
+        for row in rows:
+            stage_id = row.get("stage_id")
+            if isinstance(stage_id, str):
+                status = row.get("status")
+                observed.setdefault(stage_id, []).append(str(status) if status is not None else "missing")
+        stages: dict[str, str] = {}
+        next_morning_stages: dict[str, str] = {}
+        blockers: list[str] = []
+        incomplete = 0
+        for stage in SAME_EVENING_REQUIRED_STAGES:
+            statuses = observed.get(stage)
+            if not statuses:
+                stages[stage] = "missing"
+                blockers.append(f"stage:{stage}:missing")
+                incomplete = 1
+            elif all(s == "success" for s in statuses):
+                stages[stage] = "success"
+            else:
+                bad = next(s for s in statuses if s != "success")
+                stages[stage] = bad
+                blockers.append(f"stage:{stage}:{bad}")
+                incomplete = 1
+        for stage in SAME_EVENING_FAILURE_WATCH_STAGES:
+            statuses = observed.get(stage)
+            if not statuses:
+                next_morning_stages[stage] = "missing"
+                continue
+            bad = next((s for s in statuses if s in SAME_EVENING_TERMINAL_FAILURE_STATUSES), None)
+            if bad is not None:
+                next_morning_stages[stage] = bad
+                blockers.append(f"stage:{stage}:{bad}")
+                incomplete = 1
+            else:
+                next_morning_stages[stage] = statuses[0]
+        return incomplete, stages, next_morning_stages, blockers
+
+    def evening_chain_incomplete(self, day: str, *, as_of: str | None = None) -> int:
+        """Check evening-chain completion for day.
+
+        Non-as_of days require the latest evening-chain physical_root ticket to be 'success'.
+        On as_of:
+          - root == 'success' -> 0 (basis='root', stages not consulted).
+          - root in {'accepted', 'queued', 'running', 'triggered'} -> inspect ops_chain_stage_state_v1
+            (all 10 required stages must be 'success'; pipeline/recommendation must not be error/blocked/skipped).
+          - root in {'error', 'blocked', 'skipped'}, missing (None), or any unrecognized status -> 1
+            (basis='root', stages not consulted).
+        """
+        rows = self.q("ops", EVENING_CHAIN_ROOT_SQL, [day])
+        root_status = rows[0]["status"] if rows else None
+        if day != as_of:
+            return 0 if root_status == "success" else 1
+        if root_status == "success":
+            self._evening_chain_basis = {
+                "day": day,
+                "basis": "root",
+                "root_status": "success",
+                "incomplete": 0,
+                "blockers": [],
+                "stages": None,
+                "next_morning_stages": None,
+            }
+            return 0
+        if root_status not in EVENING_CHAIN_ROOT_IN_PROGRESS_STATUSES:
+            blocker = "root:missing" if root_status is None else f"root:{root_status}"
+            self._evening_chain_basis = {
+                "day": day,
+                "basis": "root",
+                "root_status": root_status,
+                "incomplete": 1,
+                "blockers": [blocker],
+                "stages": None,
+                "next_morning_stages": None,
+            }
+            return 1
+        incomplete, stages, next_morning_stages, blockers = self._same_evening_stages_status(day)
+        self._evening_chain_basis = {
+            "day": day,
+            "basis": "same_evening_stages",
+            "root_status": root_status,
+            "incomplete": incomplete,
+            "blockers": blockers,
+            "stages": stages,
+            "next_morning_stages": next_morning_stages,
+        }
+        return incomplete
+
+    def paper_days(
+        self,
+        window: list[str],
+        previous: Mapping[str, str],
+        *,
+        as_of: str | None = None,
+    ) -> list[dict[str, Any]]:
         out = []
         for day in window:
             identity = self.identity(day, previous[day])
@@ -495,7 +685,7 @@ class Collector:
                 "pending_buys_after_0845": self.pending_buys_after_0845(day),
                 "nav_quote_date_mismatch": self.nav_quote_date_mismatch(day),
                 "paper_execution_scope_violation": self.scope_violations(day),
-                "evening_chain_incomplete": self.evening_chain_incomplete(day)}})
+                "evening_chain_incomplete": self.evening_chain_incomplete(day, as_of=as_of)}})
         if out:
             self.gaps.extend(f"health_undefined:{field}" for field in UNDEFINED_HEALTH)
         return out
@@ -604,7 +794,7 @@ class Collector:
         return resolved
 
     def _validate_receipts(self) -> Any:
-        """Verify receipt.release.main_sha is in main history for v1 receipts (fail-closed)."""
+        """Verify receipt.release.main_sha is in main history and its manifest matches receipt identity (fail-closed)."""
         receipts = self.manual.get("d12_replay_receipts", [])  # none is a valid answer
         if not isinstance(receipts, list):
             return receipts
@@ -619,12 +809,20 @@ class Collector:
                 continue
             receipt_obj = entry.get("receipt")
             release_obj = receipt_obj.get("release") if isinstance(receipt_obj, Mapping) else None
+            to_identity = receipt_obj.get("to_identity") if isinstance(receipt_obj, Mapping) else None
             main_sha = release_obj.get("main_sha") if isinstance(release_obj, Mapping) else None
-            if not isinstance(main_sha, str) or not gate._is_git_sha(main_sha):
+            grant_key = release_obj.get("grant_key") if isinstance(release_obj, Mapping) else None
+            owner_version = to_identity.get("execution_owner_version") if isinstance(to_identity, Mapping) else None
+            if (
+                not isinstance(main_sha, str)
+                or not gate._is_git_sha(main_sha)
+                or not _non_empty_str(grant_key)
+                or not _non_empty_str(owner_version)
+            ):
                 self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
                 continue
             try:
-                self._verify_main_commit(main_sha)
+                self._verify_main_commit(main_sha, grant_key, owner_version)
             except Exception:  # noqa: BLE001
                 self.gaps.append(f"d12_receipt_main_sha_unverified:{idx}")
                 continue
@@ -632,6 +830,7 @@ class Collector:
         return verified
 
     def collect(self, calendar_start: str | None = None) -> dict[str, Any]:
+        self._evening_chain_basis = None
         start_day = self._resolve_calendar_start(calendar_start)
         as_of, ad_hoc, days, _ = self.calendar(start_day)
         window = [d for d in days if start_day <= d <= as_of]
@@ -648,7 +847,7 @@ class Collector:
         evidence["d12_replay_receipts"] = self._validate_receipts()
         verified_timeline, _ = self._validate_timeline()
         evidence["release_timeline"] = verified_timeline if verified_timeline is not None else []
-        evidence["paper_days"] = self.paper_days(window, previous)
+        evidence["paper_days"] = self.paper_days(window, previous, as_of=as_of)
         evidence["net_excess_days"] = self.net_excess_days(window, previous)
         if isinstance(self.signal, Mapping) and {"oos_days", "oof"} <= set(self.signal):
             evidence["signal"] = {"oos_days": self.signal["oos_days"], "oof": self.signal["oof"]}
@@ -666,6 +865,7 @@ class Collector:
             "signal_sha256": gate.sha256_of(self.signal) if self.signal is not None else None,
             "manual_fields": [f for f in MANUAL_FIELDS if f in self.manual]
             + ["release_timeline (grant/owner/authorization, verified against manifest_commit)"],
+            "evening_chain_basis": self._evening_chain_basis,
             "gaps": self.gaps,
         }
         return evidence

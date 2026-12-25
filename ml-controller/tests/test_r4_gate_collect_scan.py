@@ -207,3 +207,68 @@ def test_scope_violations_counts_error_and_blocked_tickets_and_uses_indexed_quer
     assert c.scope_violations("2026-12-08") == 2
     assert any("status IN ('error','blocked')" in sql for sql in seen_sql)
     ops.close()
+
+
+def test_card_949_pending_buys_and_same_evening_stages_explain_index_only_zero_scan():
+    """Card #949 #1/#2: real-schema EXPLAIN QUERY PLAN proves index-only SEARCH and zero SCAN for
+    pending_buys_after_0845 and ops_chain_stage_state_v1 same-evening stages queries."""
+    paper = sqlite3.connect(":memory:")
+    paper.executescript((ROOT / "worker" / "domain-schemas" / "paper.sql").read_text(encoding="utf-8"))
+    ops = sqlite3.connect(":memory:")
+    ops.executescript((ROOT / "worker" / "domain-schemas" / "ops.sql").read_text(encoding="utf-8"))
+    # ops_chain_stage_state_v1 (production DDL from worker/domain-migrations/ops/0027_ops_chain_stage_state.sql).
+    ops.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS ops_chain_stage_state_v1 (
+          business_date TEXT NOT NULL,
+          chain_id TEXT NOT NULL,
+          stage_id TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('pending','running','success','error','skipped','blocked')),
+          optional INTEGER NOT NULL DEFAULT 0,
+          expected_by TEXT,
+          attempt INTEGER NOT NULL DEFAULT 0,
+          root_ticket_id TEXT,
+          ticket_id TEXT,
+          run_id TEXT,
+          execution_name TEXT,
+          summary TEXT,
+          error TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          heartbeat_at TEXT,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (business_date, chain_id, stage_id)
+        ) WITHOUT ROWID;
+        """
+    )
+    try:
+        # 1. pending_buys_after_0845: must use trade_date + run_id indexes only, zero SCAN.
+        _assert_shadow_read_only_sql(collect.PENDING_BUYS_AFTER_0845_SQL)
+        pb_plan = _explain(paper, collect.PENDING_BUYS_AFTER_0845_SQL, ["2026-12-24", "2026-12-24 00:45:00"])
+        assert any(
+            "SEARCH r USING" in line and "idx_pending_buy_runs_trade_date" in line for line in pb_plan
+        ), pb_plan
+        assert any(
+            "SEARCH i USING INDEX idx_pending_buy_items_run" in line for line in pb_plan
+        ), pb_plan
+        assert not any("SCAN" in line for line in pb_plan), pb_plan
+
+        # 2. ops_chain_stage_state_v1 same-evening stages (10 required + pipeline & recommendation):
+        #    single PRIMARY KEY lookup, zero SCAN.
+        _assert_shadow_read_only_sql(collect.SAME_EVENING_STAGES_SQL)
+        assert "pipeline" in collect.SAME_EVENING_QUERY_STAGES
+        assert "recommendation" in collect.SAME_EVENING_QUERY_STAGES
+        assert len(collect.SAME_EVENING_QUERY_STAGES) == 12
+        stages_params = [
+            "2026-12-24",
+            *collect.SAME_EVENING_CHAIN_IDS,
+            *collect.SAME_EVENING_QUERY_STAGES,
+        ]
+        stages_plan = _explain(ops, collect.SAME_EVENING_STAGES_SQL, stages_params)
+        assert any(
+            "SEARCH ops_chain_stage_state_v1 USING PRIMARY KEY" in line for line in stages_plan
+        ), stages_plan
+        assert not any("SCAN" in line for line in stages_plan), stages_plan
+    finally:
+        paper.close()
+        ops.close()

@@ -591,12 +591,23 @@ test('2. Whitelist parity (full vs pruned = bit-for-bit identical matrix & refs)
   )
 
   // Static code-read guard: if any developer adds a direct `factorSignals?.<key>` or
-  // `technicalIndicators?.<key>` read in strategySpec.ts or multiStrategyPleRouter.ts
-  // without registering it in the single-source-of-truth whitelist, this test MUST FAIL!
+  // `technicalIndicators?.<key>` read in strategySpec.ts, multiStrategyPleRouter.ts, or
+  // strategyCandidatePool.ts without registering it in the single-source-of-truth whitelist,
+  // this test MUST FAIL.
+  // Note (CR r1 S2): `strategyCandidatePool.ts` also has `dynamicSignalScore(raw.factorSignals)`
+  // / `dynamicSignalScore(raw.technicalIndicators)` via `Object.values(...)`; that helper only
+  // feeds `selection.pools` fallback ranking (`rawSignalSuitabilityScore`) and is NOT consumed by
+  // `strategyNeutralRelabel.ts` (which reads only `plan.l0Annotated` for `buildSelectionEvidenceV4`),
+  // so neutral relabel matrix & reference outputs remain bit-for-bit identical under pruning.
   const specSrc = readText('./strategySpec.ts')
   const routerSrc = readText('./multiStrategyPleRouter.ts')
+  const poolSrc = readText('./strategyCandidatePool.ts')
   const baselineWl = buildRelabelSignalWhitelist(specs)
-  for (const [label, src] of [['strategySpec.ts', specSrc], ['multiStrategyPleRouter.ts', routerSrc]] as const) {
+  for (const [label, src] of [
+    ['strategySpec.ts', specSrc],
+    ['multiStrategyPleRouter.ts', routerSrc],
+    ['strategyCandidatePool.ts', poolSrc],
+  ] as const) {
     const factorMatches = [...src.matchAll(/(?:rawFactorSignals|raw\.factorSignals)\?\.([A-Za-z0-9_]+)/g)]
     for (const m of factorMatches) {
       assert.ok(

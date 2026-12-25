@@ -400,6 +400,14 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       )
     },
 
+    async onRowImageOversized(table, rowBytes, maxBytes): Promise<void> {
+      const effective = intersectWithJobTables([table])
+      await writeDirtyMarker(`rowimg_oversize:${source}`, effective, 'budget', 1)
+      logger.warn(
+        `[pg_mirror] row_image_oversized source=${source} table=${table} row_bytes=${rowBytes} max_bytes=${maxBytes}`,
+      )
+    },
+
     async flushCoalescedTimeoutMarker(): Promise<void> {
       await flushCoalescedOutboxBudget(invocationOutboxBudget, {
         source,

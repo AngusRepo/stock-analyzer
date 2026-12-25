@@ -28,6 +28,14 @@ except ModuleNotFoundError:  # allow pure domain tests to import services withou
     httpx = None
 
 _READ_HTTP = ContextVar('d1_read_http', default=None)
+_LAST_POST_PRIOR_ATTEMPT_UNKNOWN: ContextVar[bool] = ContextVar('d1_last_post_prior_attempt_unknown', default=False)
+
+
+def consume_last_post_prior_attempt_unknown() -> bool:
+    """Return & reset whether the immediately preceding `_post`/`_post_raw` succeeded after an unknown-outcome retry."""
+    val = bool(_LAST_POST_PRIOR_ATTEMPT_UNKNOWN.get())
+    _LAST_POST_PRIOR_ATTEMPT_UNKNOWN.set(False)
+    return val
 
 
 @contextmanager
@@ -307,6 +315,7 @@ def _post(
     }
     last_error: RuntimeError | None = None
     prior_attempt_unknown = False
+    _LAST_POST_PRIOR_ATTEMPT_UNKNOWN.set(False)
     capped = max_attempts is not None
     effective_max_attempts = (
         max(1, int(max_attempts))
@@ -353,6 +362,7 @@ def _post(
                     prior_attempt_unknown = True
                 continue
             raise _attach_prior_unknown(last_error, prior_attempt_unknown)
+        _LAST_POST_PRIOR_ATTEMPT_UNKNOWN.set(prior_attempt_unknown)
         return data
 
     raise _attach_prior_unknown(
@@ -385,6 +395,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
     }
     last_error: RuntimeError | None = None
     prior_attempt_unknown = False
+    _LAST_POST_PRIOR_ATTEMPT_UNKNOWN.set(False)
     capped = max_attempts is not None
     max_attempts = (max(1, int(max_attempts)) if capped
                     else max(1, MAX_D1_RETRIES + 1, MAX_D1_OVERLOAD_RETRIES + 1))
@@ -427,6 +438,7 @@ def _post_raw(body: dict, timeout: float = 60.0, database_id: str | None = None,
                     prior_attempt_unknown = True
                 continue
             raise _attach_prior_unknown(last_error, prior_attempt_unknown)
+        _LAST_POST_PRIOR_ATTEMPT_UNKNOWN.set(prior_attempt_unknown)
         return data
 
     raise _attach_prior_unknown(

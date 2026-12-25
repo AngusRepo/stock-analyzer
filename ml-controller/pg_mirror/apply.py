@@ -55,6 +55,11 @@ SPOOL_MAX_BYTES = 256 * 1024 * 1024  # 256 MiB tmpfs cap (SPEC §3.3)
 MAX_RECONCILE_KEYS = 500
 MAX_DML_SCOPE_PK_BATCH = 250  # SPEC §15-2 (CR r5 F2): retention/DML PK batch ceiling
 VALID_OUTBOX_KINDS = frozenset({"payload", "table_dirty", "key_dirty"})
+ROW_IMAGE_ENTRY_TYPE = "row_image"
+VALID_ROW_IMAGE_OPS = frozenset({"insert", "update", "delete"})
+ROW_IMAGE_MAX_BATCH_BYTES = 2 * 1024 * 1024  # 2 MiB per batch (SPEC 12/25 #7)
+_SAFE_SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FORBIDDEN_ROW_IMAGE_PREFIXES = ("pg_", "sqlite_", "_cf_")
 _ISO_DATE_LIKE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)?$")
 
 _LEADING_COMMENT_RE = re.compile(
@@ -1228,6 +1233,55 @@ def mark_outbox_state(
         return False
 
 
+def _is_safe_row_image_ident(value: Any, *, allow_system_prefix: bool = False) -> bool:
+    if not isinstance(value, str) or not _SAFE_SQL_IDENT_RE.fullmatch(value):
+        return False
+    if not allow_system_prefix and value.lower().startswith(_FORBIDDEN_ROW_IMAGE_PREFIXES):
+        return False
+    return True
+
+
+def _validate_row_image_entry(item: Mapping[str, Any]) -> tuple[bool, str | None]:
+    op = item.get("op")
+    if not isinstance(op, str) or op not in VALID_ROW_IMAGE_OPS:
+        return False, "invalid_payload"
+    table = item.get("table")
+    if not _is_safe_row_image_ident(table):
+        return False, "invalid_payload"
+    pk = item.get("pk")
+    if not isinstance(pk, list) or not pk or len(pk) > 32:
+        return False, "invalid_payload"
+    if not all(_is_safe_row_image_ident(c, allow_system_prefix=True) for c in pk) or len(set(pk)) != len(pk):
+        return False, "invalid_payload"
+    columns = item.get("columns")
+    if not isinstance(columns, list) or len(columns) > 256:
+        return False, "invalid_payload"
+    if not all(_is_safe_row_image_ident(c, allow_system_prefix=True) for c in columns) or len(set(columns)) != len(columns):
+        return False, "invalid_payload"
+    if op == "delete" and columns:
+        return False, "invalid_payload"
+    if op in ("insert", "update") and not columns:
+        return False, "invalid_payload"
+    conflict_keys = item.get("conflict_keys")
+    if conflict_keys is not None:
+        if op != "insert":
+            return False, "invalid_payload"
+        if not isinstance(conflict_keys, list) or not conflict_keys or len(conflict_keys) > 32:
+            return False, "invalid_payload"
+        if not all(_is_safe_row_image_ident(c, allow_system_prefix=True) for c in conflict_keys) or len(set(conflict_keys)) != len(conflict_keys):
+            return False, "invalid_payload"
+    rows = item.get("rows")
+    if not isinstance(rows, list):
+        return False, "invalid_payload"
+    for row in rows:
+        if not isinstance(row, dict):
+            return False, "invalid_payload"
+    meta = item.get("d1_meta")
+    if meta is not None and not isinstance(meta, dict):
+        return False, "invalid_payload"
+    return True, None
+
+
 def _validate_flush_payload(payload: Any) -> tuple[bool, str | None]:
     if not isinstance(payload, dict):
         return False, "invalid_payload"
@@ -1243,6 +1297,14 @@ def _validate_flush_payload(payload: Any) -> tuple[bool, str | None]:
     for item in entries:
         if not isinstance(item, dict):
             return False, "invalid_payload"
+        entry_type = item.get("type")
+        if entry_type == ROW_IMAGE_ENTRY_TYPE:
+            ok_ri, err_ri = _validate_row_image_entry(item)
+            if not ok_ri:
+                return False, err_ri
+            continue
+        if entry_type is not None and entry_type != "sql":
+            return False, "invalid_payload"
         if not isinstance(item.get("sql"), str) or not item["sql"].strip():
             return False, "invalid_payload"
         params = item.get("params", [])
@@ -1257,10 +1319,470 @@ def _validate_flush_payload(payload: Any) -> tuple[bool, str | None]:
 def _collect_payload_tables(entries: Sequence[dict[str, Any]]) -> list[str]:
     tables: list[str] = []
     for entry in entries:
+        if entry.get("type") == ROW_IMAGE_ENTRY_TYPE:
+            tbl = str(entry.get("table") or "").strip()
+            if tbl and _is_safe_row_image_ident(tbl) and tbl not in tables:
+                tables.append(tbl)
+            continue
         for t in extract_table_hints(entry.get("sql", "")):
             if t not in tables:
                 tables.append(t)
     return tables
+
+
+ROW_IMAGE_PG_SQL_BATCH_ROWS = 1000
+_PG_UNNEST_ARRAY_TYPES: dict[str, str] = {
+    "TEXT": "text[]",
+    "BIGINT": "bigint[]",
+    "INTEGER": "integer[]",
+    "DOUBLE PRECISION": "double precision[]",
+    "REAL": "double precision[]",
+    "BOOLEAN": "boolean[]",
+    "BYTEA": "bytea[]",
+}
+
+
+def _pg_unnest_array_type(pg_type: str) -> str:
+    return _PG_UNNEST_ARRAY_TYPES.get(str(pg_type).upper(), "text[]")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_row_image_table_catalog() -> dict[
+    str,
+    tuple[tuple[str, ...], frozenset[str], dict[str, str], frozenset[tuple[str, ...]]],
+]:
+    """Authoritative learning table -> `(pk_columns, allowed_columns, col_pg_types, allowed_conflict_key_sets)`."""
+    from pg_mirror.translate import default_learning_schema  # type: ignore[import-not-found]
+
+    schema = default_learning_schema()
+    catalog: dict[
+        str,
+        tuple[tuple[str, ...], frozenset[str], dict[str, str], frozenset[tuple[str, ...]]],
+    ] = {}
+    for tname, tschema in schema.tables.items():
+        cols = tuple(c.name for c in tschema.columns)
+        pg_types = {c.name: str(c.pg_type).upper() for c in tschema.columns}
+        pk_cols = tuple(tschema.pk_columns)
+        conflict_sets: set[tuple[str, ...]] = set()
+        if pk_cols:
+            conflict_sets.add(pk_cols)
+        for uc in getattr(tschema, "unique_constraints", ()) or ():
+            if not getattr(uc, "is_partial", False) and getattr(uc, "columns", None):
+                conflict_sets.add(tuple(uc.columns))
+        catalog[tname.lower()] = (pk_cols, frozenset(cols), pg_types, frozenset(conflict_sets))
+    return catalog
+
+
+def _coerce_row_image_value(value: Any, pg_type: str) -> Any:
+    norm = normalize_param(value)
+    if norm is None:
+        return None
+    t = str(pg_type).upper()
+    if t in ("BIGINT", "INTEGER"):
+        if isinstance(norm, bool):
+            return int(norm)
+        if isinstance(norm, int):
+            return norm
+        if isinstance(norm, float) and math.isfinite(norm) and norm.is_integer():
+            return int(norm)
+        if isinstance(norm, str):
+            try:
+                return int(norm)
+            except ValueError:
+                pass
+    elif t in ("DOUBLE PRECISION", "REAL"):
+        if isinstance(norm, bool):
+            return float(int(norm))
+        if isinstance(norm, (int, float)):
+            return float(norm)
+        if isinstance(norm, str):
+            try:
+                return float(norm)
+            except ValueError:
+                pass
+    elif t == "TEXT":
+        if not isinstance(norm, str):
+            return str(norm)
+    return norm
+
+
+def _dedupe_rows_keep_last(
+    rows: Sequence[Mapping[str, Any]],
+    key_cols: tuple[str, ...],
+    pg_types: Mapping[str, str],
+) -> list[Mapping[str, Any]]:
+    """Keep the last row for each unique key so multi-row UNNEST SQL preserves last-write-wins semantics."""
+    last_idx: dict[tuple[Any, ...], int] = {}
+    keys: list[tuple[Any, ...]] = []
+    for idx, row in enumerate(rows):
+        k = tuple(_coerce_row_image_value(row[c], pg_types.get(c, "TEXT")) for c in key_cols)
+        keys.append(k)
+        last_idx[k] = idx
+    return [row for idx, row in enumerate(rows) if last_idx[keys[idx]] == idx]
+
+
+def _apply_row_image_entry(
+    cur: Any,
+    entry: Mapping[str, Any],
+    *,
+    applied_at: str,
+    flush_id: str,
+    source: str,
+    target_schema: str = "learning",
+) -> tuple[int, int, int, int]:
+    """Apply one `type='row_image'` entry directly to PG inside the active transaction.
+
+    Uses multi-row `UNNEST` batched SQL (up to `ROW_IMAGE_PG_SQL_BATCH_ROWS` rows per round-trip,
+    CR r1 F3) so 21,000-row flushes complete in milliseconds even over Cloud Run <-> Cloud SQL RTT.
+    Supports optional non-PK UNIQUE `conflict_keys` on `op='insert'` (CR r1 F2).
+    """
+    op = str(entry["op"])
+    table_raw = str(entry["table"]).strip()
+    table_key = table_raw.lower()
+    pk_cols = tuple(str(c) for c in entry["pk"])
+    cols = tuple(str(c) for c in entry["columns"])
+    raw_conflict_keys = entry.get("conflict_keys")
+    conflict_keys: tuple[str, ...] | None = (
+        tuple(str(c) for c in raw_conflict_keys) if raw_conflict_keys is not None else None
+    )
+    rows = entry["rows"]
+    d1_meta = entry.get("d1_meta") or {}
+    d1_entry_changes = d1_meta.get("changes")
+
+    catalog = _load_row_image_table_catalog()
+    meta = catalog.get(table_key)
+    if meta is None:
+        logger.warning(
+            "[pg_mirror] row_image_rejected flush_id=%s source=%s table=%s reason=table_not_whitelisted",
+            flush_id,
+            source,
+            table_raw,
+        )
+        cur.execute(
+            (
+                f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                "(table_name, key_json, reason, enqueued_at, state) "
+                "VALUES (%s, NULL, %s, %s, 'pending')"
+            ),
+            (table_raw, "row_image_table_not_whitelisted", applied_at),
+        )
+        return 0, 0, 1, 1
+
+    schema_pks, allowed_cols, pg_types, allowed_conflict_sets = meta
+    conflict_valid = (
+        conflict_keys is None
+        or (
+            op == "insert"
+            and conflict_keys in allowed_conflict_sets
+            and all(c in allowed_cols for c in conflict_keys)
+        )
+    )
+    if not schema_pks or pk_cols != schema_pks or any(c not in allowed_cols for c in cols) or not conflict_valid:
+        logger.warning(
+            "[pg_mirror] row_image_rejected flush_id=%s source=%s table=%s reason=schema_mismatch",
+            flush_id,
+            source,
+            table_key,
+        )
+        cur.execute(
+            (
+                f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                "(table_name, key_json, reason, enqueued_at, state) "
+                "VALUES (%s, NULL, %s, %s, 'pending')"
+            ),
+            (table_key, "row_image_schema_mismatch", applied_at),
+        )
+        return 0, 0, 1, 1
+
+    if not rows:
+        if isinstance(d1_entry_changes, int) and not isinstance(d1_entry_changes, bool) and d1_entry_changes > 0:
+            logger.warning(
+                "[pg_mirror] row_image_empty_rows_mismatch flush_id=%s source=%s table=%s d1_changes=%d",
+                flush_id,
+                source,
+                table_key,
+                d1_entry_changes,
+            )
+            cur.execute(
+                (
+                    f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                    "(table_name, key_json, reason, enqueued_at, state) "
+                    "VALUES (%s, NULL, 'rowcount_mismatch', %s, 'pending')"
+                ),
+                (table_key, applied_at),
+            )
+            return 0, 1, 0, 1
+        return 0, 0, 0, 0
+
+    safe_target_schema = target_schema if _SAFE_SQL_IDENT_RE.fullmatch(target_schema) else "learning"
+    quoted_table = f'"{safe_target_schema}"."{table_key}"'
+    pk_set = set(pk_cols)
+    pg_changes = 0
+    mismatch_delta = 0
+    reconcile_enqueued = 0
+
+    if op == "insert":
+        conflict_cols = conflict_keys or pk_cols
+        conflict_set = set(conflict_cols)
+        insert_cols = tuple(dict.fromkeys([*pk_cols, *conflict_cols, *cols]))
+        update_cols = tuple(c for c in insert_cols if c not in conflict_set)
+        for row in rows:
+            if any(c not in row for c in insert_cols):
+                logger.warning(
+                    "[pg_mirror] row_image_missing_column flush_id=%s source=%s table=%s op=insert",
+                    flush_id,
+                    source,
+                    table_key,
+                )
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, NULL, 'row_image_missing_column', %s, 'pending')"
+                    ),
+                    (table_key, applied_at),
+                )
+                return pg_changes, 1, 1, reconcile_enqueued + 1
+        cols_sql = ", ".join(f'"{c}"' for c in insert_cols)
+        unnest_sql = ", ".join(
+            f"%s::{_pg_unnest_array_type(pg_types.get(c, 'TEXT'))}" for c in insert_cols
+        )
+        conflict_sql = ", ".join(f'"{k}"' for k in conflict_cols)
+        if update_cols:
+            set_sql = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in update_cols)
+            stmt_sql = (
+                f"INSERT INTO {quoted_table} ({cols_sql}) "
+                f"SELECT {cols_sql} FROM unnest({unnest_sql}) AS __v({cols_sql}) "
+                f"ON CONFLICT ({conflict_sql}) DO UPDATE SET {set_sql}"
+            )
+        else:
+            stmt_sql = (
+                f"INSERT INTO {quoted_table} ({cols_sql}) "
+                f"SELECT {cols_sql} FROM unnest({unnest_sql}) AS __v({cols_sql}) "
+                f"ON CONFLICT ({conflict_sql}) DO NOTHING"
+            )
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                conflict_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[c], pg_types.get(c, "TEXT")) for r in chunk]
+                for c in insert_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
+            rc = cur.rowcount if isinstance(cur.rowcount, int) and cur.rowcount >= 0 else 0
+            pg_changes += rc
+    elif op == "update":
+        set_cols = tuple(c for c in cols if c not in pk_set)
+        if not set_cols:
+            logger.warning(
+                "[pg_mirror] row_image_rejected flush_id=%s source=%s table=%s reason=update_no_set_columns",
+                flush_id,
+                source,
+                table_key,
+            )
+            cur.execute(
+                (
+                    f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                    "(table_name, key_json, reason, enqueued_at, state) "
+                    "VALUES (%s, NULL, 'row_image_no_set_columns', %s, 'pending')"
+                ),
+                (table_key, applied_at),
+            )
+            return 0, 0, 1, 1
+        for row in rows:
+            if any(c not in row for c in (*set_cols, *pk_cols)):
+                logger.warning(
+                    "[pg_mirror] row_image_missing_column flush_id=%s source=%s table=%s op=update",
+                    flush_id,
+                    source,
+                    table_key,
+                )
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, NULL, 'row_image_missing_column', %s, 'pending')"
+                    ),
+                    (table_key, applied_at),
+                )
+                return pg_changes, 1, 1, reconcile_enqueued + 1
+        pk_aliases = tuple(f"__pk_{i}" for i in range(len(pk_cols)))
+        set_aliases = tuple(f"__set_{i}" for i in range(len(set_cols)))
+        unnest_sql = ", ".join(
+            [f"%s::{_pg_unnest_array_type(pg_types.get(k, 'TEXT'))}" for k in pk_cols]
+            + [f"%s::{_pg_unnest_array_type(pg_types.get(c, 'TEXT'))}" for c in set_cols]
+        )
+        all_aliases_sql = ", ".join((*pk_aliases, *set_aliases))
+        set_sql = ", ".join(f'"{c}" = __in.{alias}' for c, alias in zip(set_cols, set_aliases))
+        where_sql = " AND ".join(f'__t."{k}" = __in.{alias}' for k, alias in zip(pk_cols, pk_aliases))
+        ret_sql = ", ".join(f'__t."{k}" AS {alias}' for k, alias in zip(pk_cols, pk_aliases))
+        sel_missing_sql = ", ".join(f"__in.{alias}" for alias in pk_aliases)
+        not_exists_sql = " AND ".join(f"__upd.{alias} = __in.{alias}" for alias in pk_aliases)
+        stmt_sql = (
+            f"WITH __in AS ("
+            f"SELECT {all_aliases_sql} FROM unnest({unnest_sql}) AS __v({all_aliases_sql})"
+            f"), __upd AS ("
+            f"UPDATE {quoted_table} AS __t SET {set_sql} FROM __in WHERE {where_sql} RETURNING {ret_sql}"
+            f") "
+            f"SELECT {sel_missing_sql} FROM __in "
+            f"WHERE NOT EXISTS (SELECT 1 FROM __upd WHERE {not_exists_sql})"
+        )
+        missing_pks: list[dict[str, Any]] = []
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                pk_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[k], pg_types.get(k, "TEXT")) for r in chunk]
+                for k in pk_cols
+            ] + [
+                [_coerce_row_image_value(r[c], pg_types.get(c, "TEXT")) for r in chunk]
+                for c in set_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
+            missing_rows = cur.fetchall()
+            pg_changes += max(0, len(chunk) - len(missing_rows))
+            for mrow in missing_rows:
+                missing_pks.append({k: v for k, v in zip(pk_cols, mrow)})
+        if missing_pks:
+            mismatch_delta = 1
+            logger.warning(
+                "[pg_mirror] row_image_update_missing flush_id=%s source=%s table=%s missing_count=%d",
+                flush_id,
+                source,
+                table_key,
+                len(missing_pks),
+            )
+            for pk_dict in missing_pks[:MAX_RECONCILE_KEYS]:
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, %s, 'row_image_update_missing', %s, 'pending')"
+                    ),
+                    (table_key, json.dumps(pk_dict, separators=(",", ":"), ensure_ascii=False), applied_at),
+                )
+                reconcile_enqueued += 1
+            if len(missing_pks) > MAX_RECONCILE_KEYS:
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, NULL, 'row_image_update_missing_overflow', %s, 'pending')"
+                    ),
+                    (table_key, applied_at),
+                )
+                reconcile_enqueued += 1
+    else:  # delete
+        for row in rows:
+            if any(k not in row for k in pk_cols):
+                logger.warning(
+                    "[pg_mirror] row_image_missing_column flush_id=%s source=%s table=%s op=delete",
+                    flush_id,
+                    source,
+                    table_key,
+                )
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, NULL, 'row_image_missing_column', %s, 'pending')"
+                    ),
+                    (table_key, applied_at),
+                )
+                return pg_changes, 1, 1, reconcile_enqueued + 1
+        pk_aliases = tuple(f"__pk_{i}" for i in range(len(pk_cols)))
+        unnest_sql = ", ".join(
+            f"%s::{_pg_unnest_array_type(pg_types.get(k, 'TEXT'))}" for k in pk_cols
+        )
+        pk_aliases_sql = ", ".join(pk_aliases)
+        where_sql = " AND ".join(f'__t."{k}" = __in.{alias}' for k, alias in zip(pk_cols, pk_aliases))
+        ret_sql = ", ".join(f'__t."{k}" AS {alias}' for k, alias in zip(pk_cols, pk_aliases))
+        sel_missing_sql = ", ".join(f"__in.{alias}" for alias in pk_aliases)
+        not_exists_sql = " AND ".join(f"__del.{alias} = __in.{alias}" for alias in pk_aliases)
+        stmt_sql = (
+            f"WITH __in AS ("
+            f"SELECT {pk_aliases_sql} FROM unnest({unnest_sql}) AS __v({pk_aliases_sql})"
+            f"), __del AS ("
+            f"DELETE FROM {quoted_table} AS __t USING __in WHERE {where_sql} RETURNING {ret_sql}"
+            f") "
+            f"SELECT {sel_missing_sql} FROM __in "
+            f"WHERE NOT EXISTS (SELECT 1 FROM __del WHERE {not_exists_sql})"
+        )
+        missing_delete_pks: list[dict[str, Any]] = []
+        for offset in range(0, len(rows), ROW_IMAGE_PG_SQL_BATCH_ROWS):
+            chunk = _dedupe_rows_keep_last(
+                rows[offset : offset + ROW_IMAGE_PG_SQL_BATCH_ROWS],
+                pk_cols,
+                pg_types,
+            )
+            col_arrays = [
+                [_coerce_row_image_value(r[k], pg_types.get(k, "TEXT")) for r in chunk]
+                for k in pk_cols
+            ]
+            cur.execute(stmt_sql, col_arrays)
+            missing_rows = cur.fetchall()
+            pg_changes += max(0, len(chunk) - len(missing_rows))
+            for mrow in missing_rows:
+                missing_delete_pks.append({k: v for k, v in zip(pk_cols, mrow)})
+        if missing_delete_pks or (
+            isinstance(d1_entry_changes, int)
+            and not isinstance(d1_entry_changes, bool)
+            and pg_changes != d1_entry_changes
+        ):
+            mismatch_delta = 1
+            logger.warning(
+                "[pg_mirror] row_image_delete_mismatch flush_id=%s source=%s table=%s missing_count=%d pg_changes=%d",
+                flush_id,
+                source,
+                table_key,
+                len(missing_delete_pks),
+                pg_changes,
+            )
+            for pk_dict in missing_delete_pks[:MAX_RECONCILE_KEYS]:
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, %s, 'rowcount_mismatch', %s, 'pending')"
+                    ),
+                    (table_key, json.dumps(pk_dict, separators=(",", ":"), ensure_ascii=False), applied_at),
+                )
+                reconcile_enqueued += 1
+            if not missing_delete_pks or len(missing_delete_pks) > MAX_RECONCILE_KEYS:
+                cur.execute(
+                    (
+                        f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                        "(table_name, key_json, reason, enqueued_at, state) "
+                        "VALUES (%s, NULL, 'rowcount_mismatch', %s, 'pending')"
+                    ),
+                    (table_key, applied_at),
+                )
+                reconcile_enqueued += 1
+
+    if (
+        mismatch_delta == 0
+        and isinstance(d1_entry_changes, int)
+        and not isinstance(d1_entry_changes, bool)
+        and pg_changes != d1_entry_changes
+    ):
+        mismatch_delta = 1
+        cur.execute(
+            (
+                f"INSERT INTO {MIRROR_SCHEMA}.reconcile_queue_v1 "
+                "(table_name, key_json, reason, enqueued_at, state) "
+                "VALUES (%s, NULL, 'rowcount_mismatch', %s, 'pending')"
+            ),
+            (table_key, applied_at),
+        )
+        reconcile_enqueued += 1
+
+    return pg_changes, mismatch_delta, 0, reconcile_enqueued
 
 
 def apply_flush(
@@ -1375,8 +1897,15 @@ def apply_flush(
             prepared_dml_indices: list[int] = []
             prepared_dml_entries: list[dict[str, Any]] = []
             ddl_flags: list[bool] = []
+            row_image_flags: list[bool] = []
             norm_params_list: list[list[Any]] = []
             for idx, entry in enumerate(entries):
+                if entry.get("type") == ROW_IMAGE_ENTRY_TYPE:
+                    row_image_flags.append(True)
+                    ddl_flags.append(False)
+                    norm_params_list.append([])
+                    continue
+                row_image_flags.append(False)
                 sql = entry["sql"]
                 norm_params = [normalize_param(v) for v in (entry.get("params") or [])]
                 norm_params_list.append(norm_params)
@@ -1420,11 +1949,26 @@ def apply_flush(
                     translated_by_idx[idx] = tr
 
             for idx, entry in enumerate(entries):
-                sql = entry["sql"]
                 d1_meta = entry.get("d1_meta") or {}
                 d1_entry_changes = d1_meta.get("changes")
                 if isinstance(d1_entry_changes, int) and not isinstance(d1_entry_changes, bool):
                     d1_changes_total += max(0, d1_entry_changes)
+
+                if row_image_flags[idx]:
+                    ri_pg_changes, ri_mismatch, ri_unsupported, ri_reconcile = _apply_row_image_entry(
+                        cur,
+                        entry,
+                        applied_at=applied_at,
+                        flush_id=flush_id,
+                        source=source,
+                    )
+                    pg_changes_total += ri_pg_changes
+                    mismatch_count += ri_mismatch
+                    unsupported_count += ri_unsupported
+                    reconcile_enqueued += ri_reconcile
+                    continue
+
+                sql = entry["sql"]
 
                 if ddl_flags[idx]:
                     unsupported_count += 1

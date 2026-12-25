@@ -21,7 +21,12 @@ import {
   type LearningReadPacingOptions,
 } from './learningReadPacing'
 import { paperExecutionUUID } from './paperExecutionScope'
-import { matrixRunSummaryRefreshBinds, matrixRunSummaryRefreshSql } from './strategyLabelMatrixRunSummary'
+import {
+  MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
+  matrixRunSummaryRefreshBinds,
+  matrixRunSummaryRefreshSql,
+} from './strategyLabelMatrixRunSummary'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export const SELECTION_REFERENCE_CONTRACT_VERSION = 'selection-reference-snapshot-v4-regime-veto-evidence'
 export const SELECTION_REFERENCE_LEGACY_MATURE_CONTRACT_VERSION = 'selection-reference-snapshot-v3'
@@ -1381,8 +1386,11 @@ export async function persistSelectionEvidenceV4(
       `).bind(attemptId, input.producerRunId, attemptId, payloadChecksum),
       // Count summary of the cells just promoted, in the same transaction; a
       // header that another attempt promoted keeps its own summary.
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s
@@ -1869,8 +1877,11 @@ export async function replaceSelectionEvidenceV4ForRelabel(
         input.producerRunId, input.signalDate, input.expectedCurrentLabelerVersion,
         input.producerRunId, attemptId, payloadChecksum, input.expectedCurrentLabelerVersion,
       ),
-      db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
-        ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+      markRowImageStatement(
+        db.prepare(matrixRunSummaryRefreshSql(' AND mr.promotion_attempt_id=? AND mr.payload_checksum=?')).bind(
+          ...matrixRunSummaryRefreshBinds(input.producerRunId, input.signalDate), attemptId, payloadChecksum,
+        ),
+        MATRIX_RUN_SUMMARY_ROW_IMAGE_SPEC,
       ),
       db.prepare(`
         UPDATE selection_evidence_staging_runs_v1 AS s

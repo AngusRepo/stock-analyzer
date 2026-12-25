@@ -1466,6 +1466,39 @@ def _payload_is_window_safe(
     for item in raw_entries:
         if not isinstance(item, Mapping):
             return False
+        if item.get("type") == pg_apply.ROW_IMAGE_ENTRY_TYPE:
+            tbl = str(item.get("table") or "").strip().lower()
+            meta = catalog.get(tbl)
+            if meta is None:
+                if tbl in OFF_WINDOW_MUTATION_TABLES:
+                    return False
+                continue
+            if not _is_off_window_mutable_table(meta):
+                continue
+            if (
+                not meta.keyrange_column
+                or meta.keyrange_mode == "cohort_keyrange"
+                or not meta.keyrange_window_days
+                or meta.keyrange_window_days <= 0
+            ):
+                return False
+            rows = item.get("rows")
+            if not isinstance(rows, list):
+                return False
+            is_ts = meta.keyrange_mode == "timestamp_lookback"
+            win_start_dt = now_u - timedelta(days=int(meta.keyrange_window_days))
+            win_start = format_utc_ts(win_start_dt) if is_ts else win_start_dt.strftime("%Y-%m-%d")
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    return False
+                raw_d = r.get(meta.keyrange_column)
+                if not isinstance(raw_d, str) or not pg_apply._is_iso_date_like(raw_d):
+                    return False
+                clean_d = raw_d.strip()
+                cmp_min = clean_d[:19] if is_ts else clean_d[:10]
+                if cmp_min < win_start:
+                    return False
+            continue
         sql = str(item.get("sql") or "")
         verb = pg_apply.first_effective_sql_token(pg_apply._advance_to_main_statement(sql))
         is_overwrite_insert = False

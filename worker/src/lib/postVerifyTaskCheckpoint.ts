@@ -362,3 +362,211 @@ export async function createPostVerifyTaskCheckpoints(env: Bindings, input: {
   }
   return checkpoints
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const POST_VERIFY_TASK_CHECKPOINT_PG_SQL = {
+  assertAuthority: {
+    statementKey: 'ops:read:5e3681ac59c1b51e',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs stage
+ WHERE stage.business_date = $1
+   AND stage.stage = 'post_verify_chain'
+   AND stage.canonical_run_id = $2
+   AND stage.status = 'running'
+   AND stage.lease_owner = $3
+   AND stage.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   AND $4 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $5
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )
+   AND (
+     $6::text IS NULL
+     OR EXISTS (
+       SELECT 1
+         FROM ops.post_verify_task_receipts_v1
+        WHERE receipt_key = $7 AND state = $8 AND receipt_json = $9
+     )
+   )`,
+  },
+  listRunningReceipts: {
+    statementKey: 'ops:read:b4f07bf77d0d1a50',
+    pgSql: `SELECT receipt_key, receipt_json
+  FROM ops.post_verify_task_receipts_v1
+ WHERE business_date = $1 AND state = $2`,
+  },
+  reclaimExpiredReceipt: {
+    statementKey: 'ops:write:0e4f91be05aaf07f',
+    pgSql: `UPDATE ops.post_verify_task_receipts_v1
+   SET state = $1,
+       receipt_json = $2,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE receipt_key = $3
+   AND state = $4
+   AND receipt_json = $5
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs
+      WHERE business_date = $6
+        AND stage = 'post_verify_chain'
+        AND canonical_run_id = $7
+        AND status = 'running'
+        AND lease_owner = $8
+        AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+   AND $9 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $10
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs
+      WHERE business_date = $11
+        AND stage = 'post_verify_chain'
+        AND status = 'running'
+        AND lease_owner = $12
+        AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+RETURNING receipt_key`,
+  },
+  loadReceiptWithAge: {
+    statementKey: 'ops:read:539a6e0cfe01aa29',
+    pgSql: `SELECT state,
+       receipt_json,
+       CAST(TRUNC((((EXTRACT(EPOCH FROM statement_timestamp()) / 86400.0) + 2440587.5) - sv_compat.julianday(updated_at)) * 86400.0) AS BIGINT) AS age_seconds
+  FROM ops.post_verify_task_receipts_v1
+ WHERE receipt_key = $1`,
+  },
+  archiveInvalidatedReceipt: {
+    statementKey: 'ops:write:3be4b5c5d4e49610',
+    pgSql: `INSERT INTO ops.post_verify_task_receipts_v1 (receipt_key, state, business_date, receipt_json)
+SELECT $1::text, $2::text, $3::text, $4::text
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.pipeline_stage_runs
+    WHERE business_date = $5
+      AND stage = 'post_verify_chain'
+      AND canonical_run_id = $6
+      AND status = 'running'
+      AND lease_owner = $7
+      AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ )
+   AND $8 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $9
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )
+ON CONFLICT DO NOTHING`,
+  },
+  invalidateActiveReceipt: {
+    statementKey: 'ops:write:6377797878a5c0a0',
+    pgSql: `UPDATE ops.post_verify_task_receipts_v1
+   SET state = $1
+ WHERE receipt_key = $2
+   AND state = $3
+   AND receipt_json = $4
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs
+      WHERE business_date = $5
+        AND stage = 'post_verify_chain'
+        AND canonical_run_id = $6
+        AND status = 'running'
+        AND lease_owner = $7
+        AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+   AND $8 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $9
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )
+RETURNING receipt_key`,
+  },
+  claimReceipt: {
+    statementKey: 'ops:write:782b68d32cc549e7',
+    pgSql: `INSERT INTO ops.post_verify_task_receipts_v1 (receipt_key, state, business_date, receipt_json)
+SELECT $1::text, $2::text, $3::text, $4::text
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.pipeline_stage_runs
+    WHERE business_date = $5
+      AND stage = 'post_verify_chain'
+      AND canonical_run_id = $6
+      AND status = 'running'
+      AND lease_owner = $7
+      AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ )
+   AND $8 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $9
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.post_verify_task_receipts_v1
+      WHERE state IN ($10, $11) AND business_date = $12
+   )
+ON CONFLICT (receipt_key) DO UPDATE SET
+  state = EXCLUDED.state,
+  receipt_json = EXCLUDED.receipt_json,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE post_verify_task_receipts_v1.state = $13 AND $14::integer = 1
+RETURNING receipt_key`,
+  },
+  persistTerminalReceipt: {
+    statementKey: 'ops:write:7740c90b4d9d3ac6',
+    pgSql: `UPDATE ops.post_verify_task_receipts_v1
+   SET state = $1,
+       receipt_json = $2,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE receipt_key = $3 AND state = $4 AND receipt_json = $5
+RETURNING receipt_key`,
+  },
+  readbackReceipt: {
+    statementKey: 'ops:read:0aabb4e636df4218',
+    pgSql: `SELECT state, receipt_json
+  FROM ops.post_verify_task_receipts_v1
+ WHERE receipt_key = $1`,
+  },
+  wakeCheckCurrentRoot: {
+    statementKey: 'ops:read:22970b0b1f3c0dd3',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = 'post_verify_chain'
+   AND canonical_run_id = $2
+   AND $3 = (
+     SELECT ticket_id
+       FROM ops.scheduler_execution_tickets_v1
+      WHERE scheduler_job_id = 'evening-chain'
+        AND business_date = $4
+        AND ticket_kind = 'physical_root'
+      ORDER BY updated_at DESC NULLS LAST, ticket_id DESC
+      LIMIT 1
+   )`,
+  },
+} as const

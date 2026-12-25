@@ -492,3 +492,103 @@ export async function runScreenerRecoveryWatchdog(
   })
   return `triggered same-day screener recovery reason=${decision.reason}; ${summary}`
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const SCREENER_RECOVERY_WATCHDOG_PG_SQL = {
+  loadScreenerStage: {
+    statementKey: 'ops:read:5e9f8ef98b40c050',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, cursor_key,
+       processed_count, expected_count, persisted_count, attempt_count,
+       lease_owner, lease_expires_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`,
+  },
+  loadCanonicalChainRunId: {
+    statementKey: 'ops:read:a7cd7e9cfea942d4',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'screener_v2'
+ ORDER BY updated_at DESC NULLS LAST
+ LIMIT 1`,
+  },
+  bindProducerRun: {
+    statementKey: 'ops:write:f70cde49d9f4fbcf',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET cursor_key = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND status = 'running'
+   AND lease_owner = $5
+RETURNING cursor_key`,
+  },
+  settleTriggerCollision: {
+    statementKey: 'ops:write:8fe4859452a53bae',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'waiting',
+       attempt_count = GREATEST(0, attempt_count - 1),
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       last_error = 'screener_active_execution_collision_no_attempt_consumed',
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'running'
+   AND lease_owner = $4`,
+  },
+  settleTriggerError: {
+    statementKey: 'ops:write:10780ba633cf1dd1',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       last_error = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND status = 'running'
+   AND lease_owner = $5`,
+  },
+  loadSuccessfulFunnel: {
+    statementKey: 'ops:read:ab03e2f5a9cc436b',
+    pgSql: `SELECT run_id, universe_count, final_count
+  FROM ops.screener_funnel_runs
+ WHERE date = $1 AND run_id = $2 AND status = 'success' AND COALESCE(universe_count, 0) > 0`,
+  },
+  recordCanonicalCallback: {
+    statementKey: 'ops:write:6b826297be28c665',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = $1,
+       last_error = $2,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3
+   AND stage = $4
+   AND canonical_run_id = $5
+   AND cursor_key = $6
+   AND (status <> 'success' OR $7::text = 'success')
+RETURNING status`,
+  },
+  readFunnelMetadata: {
+    statementKey: 'ops:read:1e36d733a7e4cb04',
+    pgSql: `SELECT metadata
+  FROM ops.screener_funnel_runs
+ WHERE date = $1 AND run_id = $2`,
+  },
+  findSuccessfulManualFunnel: {
+    statementKey: 'ops:read:528c07f5581f6e6f',
+    pgSql: `SELECT run_id
+  FROM ops.screener_funnel_runs
+ WHERE date = $1 AND status = 'success' AND COALESCE(universe_count, 0) > 0
+ LIMIT 1`,
+  },
+} as const

@@ -924,6 +924,7 @@ export async function queuePostPipelineStage(
   return { queued: true, canonicalRunId: state.row.canonical_run_id, status: 'queued' }
 }
 
+
 export async function queuePostVerifyStage(
   env: Pick<Bindings, 'DB' | 'UPDATE_QUEUE'> & Partial<Bindings>,
   input: {
@@ -982,3 +983,675 @@ export async function queuePostVerifyStage(
   }
   return { queued: true, canonicalRunId: state.row.canonical_run_id, status: 'queued' }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const PIPELINE_STAGE_LEASE_PG_SQL = {
+  readRunningLease: {
+    statementKey: 'ops:read:86b0d1efaff3f722',
+    pgSql: `SELECT canonical_run_id,
+       lease_owner,
+       CAST(ROUND((sv_compat.julianday(lease_expires_at) - ((EXTRACT(EPOCH FROM statement_timestamp()) / 86400.0) + 2440587.5)) * 86400.0) AS BIGINT) AS remaining_seconds
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND status = 'running'
+   AND lease_owner IS NOT NULL
+   AND lease_expires_at IS NOT NULL`,
+  },
+  reserveExecutionDispatch: {
+    statementKey: 'ops:write:a97ae6931ddc7389',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status,
+  lease_owner, lease_expires_at, queued_at, started_at, updated_at
+) VALUES (
+  $1, 'pipeline_execution', $2, 'running', $3,
+  to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($4::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (business_date, stage) DO UPDATE SET
+  canonical_run_id = EXCLUDED.canonical_run_id,
+  status = 'running',
+  cursor_key = NULL,
+  processed_count = 0,
+  expected_count = NULL,
+  persisted_count = 0,
+  attempt_count = pipeline_stage_runs.attempt_count + 1,
+  lease_owner = EXCLUDED.lease_owner,
+  lease_expires_at = EXCLUDED.lease_expires_at,
+  queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  started_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  completed_at = NULL,
+  last_error = NULL,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE pipeline_stage_runs.status = 'error'
+  AND ($5::text IS NULL OR pipeline_stage_runs.canonical_run_id = $6::text)
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  commitExecutionDispatch: {
+    statementKey: 'ops:write:776c7fbf91c7f10e',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'waiting',
+       cursor_key = $2,
+       lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($3::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $4
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $5
+   AND status = 'running'
+   AND lease_owner = $6
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  closeExecutionChildRows: {
+    statementKey: 'ops:write:b0b9a4d49c226866',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = $1,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND canonical_run_id = $3
+   AND stage IN ('pipeline_progress', 'pipeline_batches:input_prep', 'pipeline_batches:prepare_prediction_request')
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs e
+      WHERE e.business_date = $4
+        AND e.stage = 'pipeline_execution'
+        AND e.canonical_run_id = $5
+        AND e.status = $6
+   )`,
+  },
+  failExecutionDispatch: {
+    statementKey: 'ops:write:196c210b04274b8b',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       last_error = $1,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $3
+   AND status = 'running'
+   AND lease_owner = $4
+RETURNING status`,
+  },
+  expirePremarketWaiting: {
+    statementKey: 'ops:write:98bd213a07cf2d42',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'error',
+       last_error = $1,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $3
+   AND status = 'waiting'
+   AND last_error = 'awaiting_premarket'
+RETURNING status`,
+  },
+  deferPremarketResumeFailure: {
+    statementKey: 'ops:write:00a28c29e81ec6d3',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $2
+   AND status = 'waiting'
+   AND last_error = 'awaiting_premarket'
+RETURNING business_date`,
+  },
+  acceptExecutionCallback: {
+    statementKey: 'ops:write:0ca416e5c7c6e5c7',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = $1,
+       last_error = $2,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3
+   AND stage = 'pipeline_execution'
+   AND canonical_run_id = $4
+   AND status IN ('running', 'waiting', $5::text)
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  isCanonicalState: {
+    statementKey: 'ops:read:5f185ecd6f113b0d',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND ($4::text IS NULL OR status = $5::text)`,
+  },
+  heartbeatLease: {
+    statementKey: 'ops:write:d5d0de991b0119b7',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($1::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND status = 'running'
+   AND lease_owner = $5
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING business_date`,
+  },
+  enqueueInsert: {
+    statementKey: 'ops:write:45d7c13df156a31e',
+    variant: 'default',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, queued_at, updated_at
+)
+SELECT $1::text, $2::text, $3::text, 'queued',
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE 1 = 1
+ON CONFLICT (business_date, stage) DO NOTHING
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueInsertPostVerify: {
+    statementKey: 'ops:write:45d7c13df156a31e',
+    variant: 'post_verify',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, queued_at, updated_at
+)
+SELECT $1::text, $2::text, $3::text, 'queued',
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE NOT EXISTS (
+   SELECT 1
+     FROM ops.strategy_learning_runs strategy_learning
+    WHERE strategy_learning.business_date = $4
+      AND strategy_learning.canonical_run_id <> $5
+      AND strategy_learning.status IN ('running', 'success')
+      AND strategy_learning.lease_owner IS NOT NULL
+      AND strategy_learning.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ )
+ON CONFLICT (business_date, stage) DO NOTHING
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAdopt: {
+    statementKey: 'ops:write:de00c4e7ac553c57',
+    variant: 'default',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id <> $4
+   AND (
+     status IN ('waiting', 'error')
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAdoptPostVerify: {
+    statementKey: 'ops:write:de00c4e7ac553c57',
+    variant: 'post_verify',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id <> $4
+   AND (
+     pipeline_stage_runs.canonical_run_id = $5
+     OR NOT EXISTS (
+       SELECT 1
+         FROM ops.strategy_learning_runs strategy_learning
+        WHERE strategy_learning.business_date = pipeline_stage_runs.business_date
+          AND strategy_learning.canonical_run_id = pipeline_stage_runs.canonical_run_id
+          AND strategy_learning.status IN ('running', 'success')
+          AND strategy_learning.lease_owner IS NOT NULL
+          AND strategy_learning.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     )
+   )
+   AND (
+     status IN ('waiting', 'error')
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueResume: {
+    statementKey: 'ops:write:d4ef9e8ef19c2424',
+    variant: 'unscoped',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'queued',
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = NULL,
+       last_error = NULL
+ WHERE business_date = $1
+   AND stage = $2
+   AND (
+     status IN ('waiting', 'error')
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueResumeFenced: {
+    statementKey: 'ops:write:d4ef9e8ef19c2424',
+    variant: 'fenced',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'queued',
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = NULL,
+       last_error = NULL
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND (
+     status IN ('waiting', 'error')
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueSupersede: {
+    statementKey: 'ops:write:346190a979cf8043',
+    variant: 'default',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND status = 'success'
+   AND canonical_run_id <> $4
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueSupersedePostVerify: {
+    statementKey: 'ops:write:346190a979cf8043',
+    variant: 'post_verify',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND status = 'success'
+   AND canonical_run_id <> $4
+   AND (
+     pipeline_stage_runs.canonical_run_id = $5
+     OR NOT EXISTS (
+       SELECT 1
+         FROM ops.strategy_learning_runs strategy_learning
+        WHERE strategy_learning.business_date = pipeline_stage_runs.business_date
+          AND strategy_learning.canonical_run_id = pipeline_stage_runs.canonical_run_id
+          AND strategy_learning.status IN ('running', 'success')
+          AND strategy_learning.lease_owner IS NOT NULL
+          AND strategy_learning.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     )
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueReadRow: {
+    statementKey: 'ops:read:ef4e6fc1f4b32a7e',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, cursor_key,
+       processed_count, expected_count, persisted_count, attempt_count,
+       lease_owner, lease_expires_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`,
+  },
+  enqueueAuthorizedInsert: {
+    statementKey: 'ops:write:b3f2dd3560f2d2ea',
+    variant: 'default',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, queued_at, updated_at
+)
+SELECT $1::text, $2::text, $3::text, 'queued',
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.pipeline_stage_runs authority
+    WHERE authority.business_date = $4
+      AND authority.stage = $5
+      AND authority.canonical_run_id = $6
+      AND ($7::text IS NULL OR authority.status = $8::text)
+      AND ($9::text IS NULL OR authority.cursor_key = $10::text)
+      AND ($11::text IS NULL OR (
+        authority.status = 'running'
+        AND authority.lease_owner = $12::text
+        AND authority.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+      ))
+ )
+   AND 1 = 1
+ON CONFLICT (business_date, stage) DO NOTHING
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAuthorizedInsertPostVerify: {
+    statementKey: 'ops:write:b3f2dd3560f2d2ea',
+    variant: 'post_verify',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, queued_at, updated_at
+)
+SELECT $1::text, $2::text, $3::text, 'queued',
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.pipeline_stage_runs authority
+    WHERE authority.business_date = $4
+      AND authority.stage = $5
+      AND authority.canonical_run_id = $6
+      AND ($7::text IS NULL OR authority.status = $8::text)
+      AND ($9::text IS NULL OR authority.cursor_key = $10::text)
+      AND ($11::text IS NULL OR (
+        authority.status = 'running'
+        AND authority.lease_owner = $12::text
+        AND authority.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+      ))
+ )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.strategy_learning_runs strategy_learning
+      WHERE strategy_learning.business_date = $13
+        AND strategy_learning.canonical_run_id <> $14
+        AND strategy_learning.status IN ('running', 'success')
+        AND strategy_learning.lease_owner IS NOT NULL
+        AND strategy_learning.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   )
+ON CONFLICT (business_date, stage) DO NOTHING
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAuthorizedTransition: {
+    statementKey: 'ops:write:ce5d773bd5ae4aee',
+    variant: 'default',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs authority
+      WHERE authority.business_date = $4
+        AND authority.stage = $5
+        AND authority.canonical_run_id = $6
+        AND ($7::text IS NULL OR authority.status = $8::text)
+        AND ($9::text IS NULL OR authority.cursor_key = $10::text)
+        AND ($11::text IS NULL OR (
+          authority.status = 'running'
+          AND authority.lease_owner = $12::text
+          AND authority.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        ))
+   )
+   AND (
+     (
+       canonical_run_id = $13
+       AND (
+         status IN ('waiting', 'error')
+         OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+       )
+     )
+     OR (
+       canonical_run_id <> $14
+       AND (
+         status IN ('waiting', 'error', 'success')
+         OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+       )
+     )
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAuthorizedTransitionPostVerify: {
+    statementKey: 'ops:write:ce5d773bd5ae4aee',
+    variant: 'post_verify',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs authority
+      WHERE authority.business_date = $4
+        AND authority.stage = $5
+        AND authority.canonical_run_id = $6
+        AND ($7::text IS NULL OR authority.status = $8::text)
+        AND ($9::text IS NULL OR authority.cursor_key = $10::text)
+        AND ($11::text IS NULL OR (
+          authority.status = 'running'
+          AND authority.lease_owner = $12::text
+          AND authority.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+        ))
+   )
+   AND (
+     canonical_run_id = $13
+     OR NOT EXISTS (
+       SELECT 1
+         FROM ops.strategy_learning_runs strategy_learning
+        WHERE strategy_learning.business_date = pipeline_stage_runs.business_date
+          AND strategy_learning.canonical_run_id = pipeline_stage_runs.canonical_run_id
+          AND strategy_learning.status IN ('running', 'success')
+          AND strategy_learning.lease_owner IS NOT NULL
+          AND strategy_learning.lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+     )
+   )
+   AND (
+     (
+       canonical_run_id = $14
+       AND (
+         status IN ('waiting', 'error')
+         OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+       )
+     )
+     OR (
+       canonical_run_id <> $15
+       AND (
+         status IN ('waiting', 'error', 'success')
+         OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+       )
+     )
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  enqueueAuthorizedReadRow: {
+    statementKey: 'ops:read:282a6449e34ce5ce',
+    pgSql: `SELECT business_date, stage, canonical_run_id, status, cursor_key,
+       processed_count, expected_count, persisted_count, attempt_count,
+       lease_owner, lease_expires_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`,
+  },
+  claimStage: {
+    statementKey: 'ops:write:5d2a8828e5640d9e',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'running',
+       lease_owner = $1,
+       lease_expires_at = to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($2::text)::interval, 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = COALESCE(started_at, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')),
+       attempt_count = attempt_count + 1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $3
+   AND stage = $4
+   AND ($5::text IS NULL OR canonical_run_id = $6::text)
+   AND (
+     status = 'queued'
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  requeueFenced: {
+    statementKey: 'ops:write:dc49979c0ef8461b',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'queued',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       attempt_count = GREATEST(0, attempt_count - 1),
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'running'
+   AND lease_owner = $4
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING status`,
+  },
+  setCursorFenced: {
+    statementKey: 'ops:write:76364c2e3d7fac75',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET cursor_key = $1,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND canonical_run_id = $4
+   AND status = 'running'
+   AND lease_owner = $5
+   AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+RETURNING cursor_key`,
+  },
+  markStage: {
+    statementKey: 'ops:write:dac550016d180826',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = $1,
+       last_error = $2,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       completed_at = CASE WHEN $3::text IN ('success', 'error') THEN to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $4 AND stage = $5`,
+  },
+  markStageFenced: {
+    statementKey: 'ops:write:6f5f644db2fcf7ed',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = $1,
+       last_error = $2,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       cursor_key = COALESCE($3::text, cursor_key),
+       completed_at = CASE WHEN $4::text IN ('success', 'error') THEN to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') ELSE NULL END,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $5
+   AND stage = $6
+   AND canonical_run_id = $7
+   AND ($8::text IS NULL OR cursor_key = $9::text)
+   AND ($10::text IS NULL OR (
+     status = 'running'
+     AND lease_owner = $11::text
+     AND lease_expires_at >= to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+   ))
+   AND ($12::text IS NULL OR status = $13::text)
+   AND ($14::integer = 0 OR lease_owner IS NULL)
+   AND (status <> 'success' OR $15::text = 'success')
+RETURNING status`,
+  },
+} as const

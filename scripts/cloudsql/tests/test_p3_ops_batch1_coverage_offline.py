@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Card #956 (P3 `ops` Phase 1 Batch 1): Offline CI coverage, structural/semantic SQL parity,
+Phase 1 non-wiring guard, and mutation guard (runs in CI WITHOUT PostgreSQL).
+
+Catches offline (without live PG16):
+  1. Missing inventory coverage: 100% of ALL `statement_key`s in `scripts/cloudsql/all_sql_inventory.json`
+     for the 12 Batch 1 files (120 keys -> 129 branch variants) MUST exist in
+     `load_all_ops_batch1_dual_sql()` AND in `test_p3_ops_batch1_parity_live.COVERED_CASE_KEYS`
+     (`unclassified = 0`).
+  2. Direct production-constant invocation: every `case_key` MUST be invoked in
+     `test_p3_ops_batch1_parity_live.py` via `_run_catalog_case(..., case_key)` (ZERO copy-paste SQL).
+  3. Strict Phase 1 rule: ZERO live wiring to `pgNativeRouting` (`routedQuery*` / `routedExecute`)
+     in any of the 12 Batch 1 files.
+  4. Structural & semantic guards on ALL 129 pairs:
+     - Placeholder count parity (`?` / max `?N` vs max `$N`)
+     - Explicit `ops.` schema qualification
+     - ZERO `SELECT *` / `alias.*` in PG SQL (prevents A10 `legacy_rowid` column leakage)
+     - `ON CONFLICT DO UPDATE SET col = EXCLUDED.col` column alignment
+     - `ORDER BY` direction parity + explicit `NULLS LAST` (DESC) / `NULLS FIRST` (ASC) on EVERY
+       nullable (and non-PK) `ORDER BY` expression
+     - `WHERE col = 'LITERAL'` predicate parity
+  5. Mutation guards: removing a constant, dropping `NULLS LAST`, dropping a `WHERE` status
+     predicate, mutating `EXCLUDED` column, or leaking `SELECT *` ALL fail RED!
+"""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+ML_CONTROLLER_DIR = REPO_ROOT / "ml-controller"
+CLOUDSQL_DIR = REPO_ROOT / "scripts" / "cloudsql"
+TESTS_DIR = CLOUDSQL_DIR / "tests"
+
+for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR), str(TESTS_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from p3_ops_batch1_sql_catalog import (  # noqa: E402
+    OPS_BATCH1_EXCLUDED_NEW_GRANT_FILES,
+    OPS_BATCH1_FILES,
+    OpsBatch1DualSql,
+    load_all_ops_batch1_dual_sql,
+)
+from pg_mirror.translate import load_domain_schema  # noqa: E402
+import test_p3_ops_batch1_parity_live as live_mod  # noqa: E402
+
+_PG_PARAM_RE = re.compile(r"\$(\d+)")
+_SQLITE_NUM_PARAM_RE = re.compile(r"\?(\d+)")
+_SINGLE_QUOTED_STR_RE = re.compile(r"'((?:''|[^'])*)'")
+_DO_UPDATE_ASSIGN_RE = re.compile(r"\b([a-z_][a-z0-9_]*)\s*=\s*EXCLUDED\.([a-z_][a-z0-9_]*)", re.IGNORECASE)
+_ORDER_BY_CLAUSE_RE = re.compile(
+    r"\bORDER\s+BY\s+(.+?)(?=\bLIMIT\b|\bOFFSET\b|\)|;|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_WHERE_CLAUSE_RE = re.compile(
+    r"\bWHERE\s+(.+?)(?=\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|\bRETURNING\b|\bON\s+CONFLICT\b|\)|;|$)",
+    re.IGNORECASE | re.DOTALL,
+)
+_SELECT_STAR_RE = re.compile(r"\bSELECT\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)?\*", re.IGNORECASE)
+
+
+def _strip_single_quoted(sql: str) -> str:
+    return _SINGLE_QUOTED_STR_RE.sub("''", sql)
+
+
+def _count_d1_placeholders(d1_sql: str) -> int:
+    s = _strip_single_quoted(d1_sql)
+    numbered = [int(m.group(1)) for m in _SQLITE_NUM_PARAM_RE.finditer(s)]
+    if numbered:
+        return max(numbered)
+    return s.count("?")
+
+
+def _max_pg_placeholder(pg_sql: str) -> int:
+    nums = [int(m.group(1)) for m in _PG_PARAM_RE.finditer(_strip_single_quoted(pg_sql))]
+    return max(nums) if nums else 0
+
+
+def _parse_all_order_by_clauses(sql: str) -> list[list[tuple[str, str, str | None]]]:
+    clauses: list[list[tuple[str, str, str | None]]] = []
+    for m in _ORDER_BY_CLAUSE_RE.finditer(sql):
+        items: list[tuple[str, str, str | None]] = []
+        for raw in m.group(1).split(","):
+            s = " ".join(raw.strip().split())
+            if not s:
+                continue
+            nulls: str | None = None
+            m_nulls = re.search(r"\bNULLS\s+(FIRST|LAST)\b$", s, re.IGNORECASE)
+            if m_nulls:
+                nulls = f"NULLS {m_nulls.group(1).upper()}"
+                s = s[: m_nulls.start()].strip()
+            direction = "ASC"
+            m_dir = re.search(r"\b(ASC|DESC)\b$", s, re.IGNORECASE)
+            if m_dir:
+                direction = m_dir.group(1).upper()
+                s = s[: m_dir.start()].strip()
+            items.append((s.lower(), direction, nulls))
+        clauses.append(items)
+    return clauses
+
+
+def _where_eq_literals(sql: str) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for m in _WHERE_CLAUSE_RE.finditer(sql):
+        clause = m.group(1)
+        for eq in re.finditer(r"\b([a-z_][a-z0-9_]*)\s*=\s*'([^']*)'", clause, re.IGNORECASE):
+            out.add((eq.group(1).lower(), eq.group(2)))
+    return out
+
+
+def validate_ops_batch1_dual_sql_pair(spec: OpsBatch1DualSql, ops_schema: Any) -> list[str]:
+    """Run offline structural & semantic parity checks on one Batch 1 `(d1_sql, pg_sql)` pair."""
+    errors: list[str] = []
+    d1_sql = spec.d1_sql
+    pg_sql = spec.pg_sql
+
+    # 1. Placeholder parity
+    d1_n = _count_d1_placeholders(d1_sql)
+    pg_n = _max_pg_placeholder(pg_sql)
+    if d1_n != pg_n:
+        errors.append(f"placeholder_count_mismatch: d1={d1_n} vs pg_max=${pg_n}")
+
+    # 2. Explicit `ops.` schema qualification
+    if "ops." not in pg_sql.lower():
+        errors.append("missing_schema_qualification: expected 'ops.' in pg_sql")
+
+    # 3. Zero SELECT * (prevents A10 `legacy_rowid` column leakage)
+    if _SELECT_STAR_RE.search(_strip_single_quoted(pg_sql)):
+        errors.append("forbidden_select_star_in_pg_sql: explicit column list required (A10 legacy_rowid)")
+
+    # 4. ON CONFLICT DO UPDATE SET col = EXCLUDED.col column self-alignment
+    for m in _DO_UPDATE_ASSIGN_RE.finditer(pg_sql):
+        lhs, rhs = m.group(1).lower(), m.group(2).lower()
+        if lhs != rhs:
+            errors.append(f"on_conflict_excluded_column_mismatch: {lhs} = EXCLUDED.{rhs}")
+
+    # 5. ORDER BY parity + explicit NULLS LAST / NULLS FIRST
+    d1_orders = _parse_all_order_by_clauses(d1_sql)
+    pg_orders = _parse_all_order_by_clauses(pg_sql)
+    if len(d1_orders) != len(pg_orders):
+        errors.append(f"order_by_clause_count_mismatch: d1={len(d1_orders)} vs pg={len(pg_orders)}")
+    else:
+        ref_tables = [
+            tbl
+            for tbl in ops_schema.tables
+            if re.search(rf"\bops\.{re.escape(tbl)}\b", pg_sql, re.IGNORECASE)
+        ]
+        for d1_items, pg_items in zip(d1_orders, pg_orders):
+            if len(d1_items) != len(pg_items):
+                errors.append(f"order_by_arity_mismatch: d1={d1_items} vs pg={pg_items}")
+                continue
+            for (d_col, d_dir, _), (p_col, p_dir, p_nulls) in zip(d1_items, pg_items):
+                if d_col != p_col or d_dir != p_dir:
+                    errors.append(f"order_by_mismatch: d1=({d_col} {d_dir}) vs pg=({p_col} {p_dir})")
+                    continue
+                bare_col = p_col.split(".")[-1]
+                col_metas = [
+                    ops_schema.tables[t].columns_by_name[bare_col]
+                    for t in ref_tables
+                    if bare_col in ops_schema.tables[t].columns_by_name
+                ]
+                # Enforce explicit NULLS LAST/FIRST on every nullable column AND every non-PK primary sort column
+                needs_nulls = (
+                    (col_metas and any(not (c.not_null or c.pk_order > 0) for c in col_metas))
+                    or (col_metas and all(c.pk_order == 0 for c in col_metas))
+                )
+                if needs_nulls:
+                    expected_nulls = "NULLS LAST" if p_dir == "DESC" else "NULLS FIRST"
+                    if p_nulls != expected_nulls:
+                        errors.append(
+                            f"order_by_missing_nulls_clause: {p_col} {p_dir} expected {expected_nulls}, got {p_nulls}"
+                        )
+
+    # 6. WHERE col = 'LITERAL' predicate parity
+    d1_lits = _where_eq_literals(d1_sql)
+    pg_lits = _where_eq_literals(pg_sql)
+    missing_lits = d1_lits - pg_lits
+    if missing_lits:
+        errors.append(f"where_literal_predicate_missing_in_pg: {sorted(missing_lits)}")
+
+    return errors
+
+
+class TestP3OpsBatch1CoverageAndGuardsOffline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = load_all_ops_batch1_dual_sql(REPO_ROOT)
+        cls.ops_schema = load_domain_schema("ops", REPO_ROOT / "worker/domain-schemas/ops.sql")
+        cls.inventory = json.loads((CLOUDSQL_DIR / "all_sql_inventory.json").read_text(encoding="utf-8"))
+
+    def test_01_100_percent_inventory_statement_keys_covered(self) -> None:
+        batch1_files = set(OPS_BATCH1_FILES)
+        inv_keys = {
+            s["statement_key"]
+            for s in self.inventory["statements"]
+            if s["file"] in batch1_files
+        }
+        cat_stmt_keys = {spec.statement_key for spec in self.catalog.values()}
+        self.assertEqual(sorted(inv_keys - cat_stmt_keys), [], "Inventory statements missing from Batch 1 PG catalog")
+        self.assertEqual(sorted(cat_stmt_keys - inv_keys), [], "Unknown statements in Batch 1 PG catalog")
+        self.assertEqual(len(inv_keys), 120)
+        self.assertEqual(len(self.catalog), 129)
+
+        # Every catalog case_key MUST be declared & invoked in live parity suite
+        self.assertEqual(sorted(set(self.catalog.keys()) - set(live_mod.COVERED_CASE_KEYS)), [])
+        self.assertEqual(sorted(set(live_mod.COVERED_CASE_KEYS) - set(self.catalog.keys())), [])
+        live_src = (TESTS_DIR / "test_p3_ops_batch1_parity_live.py").read_text(encoding="utf-8")
+        for case_key in sorted(self.catalog.keys()):
+            self.assertIn(f'"{case_key}"', live_src, f"Case {case_key} not invoked in live parity test")
+
+    def test_02_strict_phase1_zero_live_routing_wiring_and_excluded_new_grant_documented(self) -> None:
+        for rel in OPS_BATCH1_FILES:
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            for forbidden in ("pgNativeRouting", "routedQuery", "routedExecute", "freezeFlowRouting"):
+                self.assertNotIn(forbidden, src, f"Phase 1 file {rel} MUST NOT wire {forbidden}")
+        # Excluded native-identity files must remain untouched and explicitly documented
+        self.assertEqual(
+            set(OPS_BATCH1_EXCLUDED_NEW_GRANT_FILES.keys()),
+            {"worker/src/lib/premarketEvidenceStage.ts", "worker/src/lib/artifactExpiry.ts"},
+        )
+
+    def test_03_all_129_cases_pass_offline_structural_and_semantic_guards(self) -> None:
+        all_errors: dict[str, list[str]] = {}
+        for case_key, spec in sorted(self.catalog.items()):
+            errs = validate_ops_batch1_dual_sql_pair(spec, self.ops_schema)
+            if errs:
+                all_errors[case_key] = errs
+        self.assertEqual(all_errors, {}, f"Offline Batch 1 SQL parity violations: {all_errors}")
+
+    def test_04_mutation_guards_fail_red(self) -> None:
+        # Mutation 1: dropping NULLS LAST on ORDER BY updated_at DESC
+        root_spec = self.catalog["ops:read:8aeb1678238913f3"]
+        mut_nulls = OpsBatch1DualSql(**{**root_spec.__dict__, "pg_sql": root_spec.pg_sql.replace("updated_at DESC NULLS LAST", "updated_at DESC")})
+        errs1 = validate_ops_batch1_dual_sql_pair(mut_nulls, self.ops_schema)
+        self.assertTrue(any("order_by_missing_nulls_clause" in e for e in errs1), errs1)
+
+        # Mutation 2: leaking SELECT * (A10 legacy_rowid)
+        mut_star = OpsBatch1DualSql(**{**root_spec.__dict__, "pg_sql": "SELECT * FROM ops.scheduler_execution_tickets_v1 WHERE scheduler_job_id = $1 AND business_date = $2 AND ticket_kind = 'physical_root' ORDER BY updated_at DESC NULLS LAST, ticket_id DESC LIMIT 1"})
+        errs2 = validate_ops_batch1_dual_sql_pair(mut_star, self.ops_schema)
+        self.assertTrue(any("forbidden_select_star_in_pg_sql" in e for e in errs2), errs2)
+
+        # Mutation 3: dropping WHERE status='running' predicate on heartbeatLease
+        hb_spec = self.catalog["ops:write:d5d0de991b0119b7"]
+        mut_where = OpsBatch1DualSql(**{**hb_spec.__dict__, "pg_sql": hb_spec.pg_sql.replace("AND status = 'running'", "")})
+        errs3 = validate_ops_batch1_dual_sql_pair(mut_where, self.ops_schema)
+        self.assertTrue(any("where_literal_predicate_missing_in_pg" in e for e in errs3), errs3)
+
+        # Mutation 4: wrong EXCLUDED column on retention cursor checkpoint
+        cur_spec = self.catalog["ops:write:c87f659b85e3c462"]
+        mut_excl = OpsBatch1DualSql(**{**cur_spec.__dict__, "pg_sql": cur_spec.pg_sql.replace("deleted_rows = EXCLUDED.deleted_rows", "deleted_rows = EXCLUDED.scanned_rows")})
+        errs4 = validate_ops_batch1_dual_sql_pair(mut_excl, self.ops_schema)
+        self.assertTrue(any("on_conflict_excluded_column_mismatch" in e for e in errs4), errs4)
+
+        # Mutation 5: missing constant from catalog breaks 100% coverage invariant
+        partial = dict(self.catalog)
+        removed_key = next(iter(partial))
+        partial.pop(removed_key)
+        self.assertIn(removed_key, set(live_mod.COVERED_CASE_KEYS) - set(partial.keys()))
+
+
+if __name__ == "__main__":
+    unittest.main()

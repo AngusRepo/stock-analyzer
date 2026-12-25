@@ -157,3 +157,73 @@ export async function finishRetentionRun(
     input.runId,
   ).run()
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const RETENTION_RUN_LEDGER_PG_SQL = {
+  beginRun: {
+    statementKey: 'ops:write:a14b48512ceee39f',
+    pgSql: `INSERT INTO ops.data_retention_runs (run_id, policy_id, business_date, status)
+VALUES ($1, $2, $3, 'running')
+ON CONFLICT (run_id) DO UPDATE SET
+  status = 'running', last_error = NULL, completed_at = NULL`,
+  },
+  loadCursor: {
+    statementKey: 'ops:read:e2bcbc54502b8eaf',
+    pgSql: `SELECT policy_id, dataset_id, status, cursor_date, cursor_key, cycle, backlog_remaining
+  FROM ops.data_retention_cursors
+ WHERE policy_id = $1 AND dataset_id = $2`,
+  },
+  checkpointRunItem: {
+    statementKey: 'ops:write:c87f659b85e3c462',
+    pgSql: `INSERT INTO ops.data_retention_run_items (
+  run_id, dataset_id, status, scanned_rows, archived_rows, scrubbed_rows,
+  deleted_rows, archived_bytes, cursor_date, cursor_key, backlog_remaining,
+  evidence_json, last_error
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (run_id, dataset_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  scanned_rows = EXCLUDED.scanned_rows,
+  archived_rows = EXCLUDED.archived_rows,
+  scrubbed_rows = EXCLUDED.scrubbed_rows,
+  deleted_rows = EXCLUDED.deleted_rows,
+  archived_bytes = EXCLUDED.archived_bytes,
+  cursor_date = EXCLUDED.cursor_date,
+  cursor_key = EXCLUDED.cursor_key,
+  backlog_remaining = EXCLUDED.backlog_remaining,
+  evidence_json = EXCLUDED.evidence_json,
+  last_error = EXCLUDED.last_error,
+  completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  checkpointCursor: {
+    statementKey: 'ops:write:db20dd2e9c73c24f',
+    pgSql: `INSERT INTO ops.data_retention_cursors (
+  policy_id, dataset_id, status, cursor_date, cursor_key, cycle,
+  scanned_rows, archived_rows, scrubbed_rows, deleted_rows,
+  backlog_remaining, last_run_id, last_error
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+ON CONFLICT (policy_id, dataset_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  cursor_date = CASE WHEN EXCLUDED.status = 'cycle_complete' THEN NULL ELSE EXCLUDED.cursor_date END,
+  cursor_key = CASE WHEN EXCLUDED.status = 'cycle_complete' THEN NULL ELSE EXCLUDED.cursor_key END,
+  cycle = data_retention_cursors.cycle + CASE WHEN EXCLUDED.status = 'cycle_complete' THEN 1 ELSE 0 END,
+  scanned_rows = data_retention_cursors.scanned_rows + EXCLUDED.scanned_rows,
+  archived_rows = data_retention_cursors.archived_rows + EXCLUDED.archived_rows,
+  scrubbed_rows = data_retention_cursors.scrubbed_rows + EXCLUDED.scrubbed_rows,
+  deleted_rows = data_retention_cursors.deleted_rows + EXCLUDED.deleted_rows,
+  backlog_remaining = EXCLUDED.backlog_remaining,
+  last_run_id = EXCLUDED.last_run_id,
+  last_error = EXCLUDED.last_error,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+  finishRun: {
+    statementKey: 'ops:write:a2bc80e6c6f4dc3a',
+    pgSql: `UPDATE ops.data_retention_runs
+   SET status = $1, scanned_rows = $2, archived_rows = $3, scrubbed_rows = $4,
+       deleted_rows = $5, archived_bytes = $6, last_error = $7,
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE run_id = $8`,
+  },
+} as const

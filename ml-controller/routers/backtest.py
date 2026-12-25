@@ -184,37 +184,69 @@ async def reconcile_weekly_backtest_research_bundle(
     from services.backtest_trade_evidence import canonical_weekly_evidence_error
     from services.d1_domain_client import D1DataDomain
     from services.monte_carlo_service import _d1_query, httpx
+    from services.pg_native_routing import DualSql, routed_async_query
 
     if httpx is None:
         return {"status": "error", "error": "httpx not installed"}
 
-    async with httpx.AsyncClient() as client:
-        backtest_rows = await _d1_query(
-            client,
-            """SELECT id, total_trades, raw_results, created_at
+    _reconcile_bt_sql = DualSql(
+        statement_id="research.reconcile.backtest_by_date",
+        d1_sql="""SELECT id, total_trades, raw_results, created_at
                  FROM backtest_results
                 WHERE run_date = ? AND strategy = 'replay_mode_b'
                 ORDER BY created_at DESC LIMIT 1""",
-            [req.run_date],
-            domain=D1DataDomain.RESEARCH,
-        )
-        mc_rows = await _d1_query(
-            client,
-            """SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at
+        pg_sql=(
+            "SELECT id, total_trades, raw_results, created_at "
+            "FROM research.backtest_results "
+            "WHERE run_date = $1 AND strategy = 'replay_mode_b' "
+            "ORDER BY created_at DESC LIMIT 1"
+        ),
+    )
+    _reconcile_mc_sql = DualSql(
+        statement_id="research.reconcile.mc_by_date",
+        d1_sql="""SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at
                  FROM monte_carlo_results
                 WHERE run_date = ? AND source IN ('paper', 'backtest')
                 ORDER BY created_at DESC""",
-            [req.run_date],
-            domain=D1DataDomain.RESEARCH,
-        )
-        pbo_rows = await _d1_query(
-            client,
-            """SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at
+        pg_sql=(
+            "SELECT id, source, n_trades, go_live_verdict, raw_distribution, created_at "
+            "FROM research.monte_carlo_results "
+            "WHERE run_date = $1 AND source IN ('paper', 'backtest') "
+            "ORDER BY created_at DESC"
+        ),
+    )
+    _reconcile_pbo_sql = DualSql(
+        statement_id="research.reconcile.pbo_by_date",
+        d1_sql="""SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at
                  FROM pbo_results
                 WHERE run_date = ? AND source = 'backtest'
                 ORDER BY created_at DESC LIMIT 1""",
+        pg_sql=(
+            "SELECT id, source, n_trades, pbo, go_live_verdict, raw_details, created_at "
+            "FROM research.pbo_results "
+            "WHERE run_date = $1 AND source = 'backtest' "
+            "ORDER BY created_at DESC LIMIT 1"
+        ),
+    )
+
+    async with httpx.AsyncClient() as client:
+        backtest_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _reconcile_bt_sql,
             [req.run_date],
-            domain=D1DataDomain.RESEARCH,
+        )
+        mc_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _reconcile_mc_sql,
+            [req.run_date],
+        )
+        pbo_rows = await routed_async_query(
+            "research",
+            lambda sql, p=None: _d1_query(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _reconcile_pbo_sql,
+            [req.run_date],
         )
 
     if not backtest_rows:

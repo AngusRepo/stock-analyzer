@@ -108,7 +108,9 @@ def records(root, manifest):
                 content=mining_content(row,artifact['config']))
 
 
-def sql(record, recorded_at):
+def sql(record, recorded_at, *, dialect: str = 'sqlite'):
+    if dialect == 'pg': return _pg_sql(record, recorded_at)
+    if dialect != 'sqlite': raise ValueError(f'research_backfill_unsupported_dialect:{dialect}')
     body=record['payload'];table=TABLES[body['kind']]
     def quote(value):return "'"+value.replace("'","''")+"'"
     values=[record['receipt_id'],body['run_key'],body['logical_id'],encode(body),recorded_at]
@@ -116,11 +118,7 @@ def sql(record, recorded_at):
 
 
 def main():
-    parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root',type=Path,required=True)
-    parser.add_argument('--manifest',type=Path,required=True)
-    parser.add_argument('--output',type=Path,required=True)
-    args=parser.parse_args();manifest=json.loads(args.manifest.read_text(encoding='utf-8'))
+    args=_parse_args();manifest=json.loads(args.manifest.read_text(encoding='utf-8'))
     raw=list(records(args.root,manifest))
     found=list({r['receipt_id']:r for r in raw}.values())
     ids={(r['payload']['run_key'],r['payload']['logical_id'])
@@ -131,7 +129,7 @@ def main():
     # Bounded files support resume and avoid the remote D1 request size limit.
     for index in range(0,len(found),100):
         (args.output/f'backfill-{index//100:03d}.sql').write_text(
-            '\n'.join(sql(r,manifest['finished_at']) for r in found[index:index+100])+'\n',encoding='utf-8')
+            '\n'.join(sql(r,manifest['finished_at'],dialect=args.dialect) for r in found[index:index+100])+'\n',encoding='utf-8')
     report={'schema_version':'research-history-reconciliation-v1',
         'raw_observation_count':len(raw),'deduplicated_observation_count':len(found),
         'observation_counts':dict(Counter(
@@ -142,6 +140,26 @@ def main():
         'source_manifest_sha256':hashlib.sha256(args.manifest.read_bytes()).hexdigest()}
     (args.output/'reconciliation.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf-8')
     print(json.dumps(report,indent=2))
+
+
+def _parse_args():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root',type=Path,required=True)
+    parser.add_argument('--manifest',type=Path,required=True)
+    parser.add_argument('--output',type=Path,required=True)
+    parser.add_argument('--dialect',choices=('sqlite','pg'),default='sqlite')
+    return parser.parse_args()
+
+
+def _pg_sql(record, recorded_at):
+    body = record['payload']; table = TABLES[body['kind']]
+    def quote(value): return "'" + value.replace("'", "''") + "'"
+    values = [record['receipt_id'], body['run_key'], body['logical_id'], encode(body), recorded_at]
+    return (
+        f'INSERT INTO research.{table}(receipt_id,run_key,logical_id,payload_json,recorded_at) '
+        'SELECT ' + ','.join(map(quote, values)) +
+        f' WHERE NOT EXISTS (SELECT 1 FROM research.{table} WHERE receipt_id=' + quote(record['receipt_id']) + ');'
+    )
 
 
 if __name__=='__main__':main()

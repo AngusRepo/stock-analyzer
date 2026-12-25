@@ -877,13 +877,34 @@ async def run_full_backtest(
             preserve_exact_keys=("trade_evidence",),
         )
 
-        success = await _d1_exec(
-            client,
-            """INSERT OR REPLACE INTO backtest_results
+        from services.pg_native_routing import DualSql, routed_async_execute_bool
+
+        _backtest_upsert_sql = DualSql(
+            statement_id="research.backtest_service.upsert_result",
+            d1_sql="""INSERT OR REPLACE INTO backtest_results
                (run_date, strategy, timerange, total_trades, win_rate,
                 sharpe, sortino, calmar, max_drawdown, cagr,
                 profit_factor, expectancy, raw_results)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            pg_sql=(
+                "INSERT INTO research.backtest_results "
+                "(run_date, strategy, timerange, total_trades, win_rate, "
+                "sharpe, sortino, calmar, max_drawdown, cagr, "
+                "profit_factor, expectancy, raw_results) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+                "ON CONFLICT (run_date, strategy, timerange) DO UPDATE SET "
+                "total_trades = EXCLUDED.total_trades, win_rate = EXCLUDED.win_rate, "
+                "sharpe = EXCLUDED.sharpe, sortino = EXCLUDED.sortino, calmar = EXCLUDED.calmar, "
+                "max_drawdown = EXCLUDED.max_drawdown, cagr = EXCLUDED.cagr, "
+                "profit_factor = EXCLUDED.profit_factor, expectancy = EXCLUDED.expectancy, "
+                "raw_results = EXCLUDED.raw_results, "
+                "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+            ),
+        )
+        success = await routed_async_execute_bool(
+            "research",
+            lambda sql, p=None: _d1_exec(client, sql, p, domain=D1DataDomain.RESEARCH),
+            _backtest_upsert_sql,
             [
                 today,
                 result.strategy,
@@ -899,7 +920,6 @@ async def run_full_backtest(
                 result.expectancy,
                 raw_json,
             ],
-            domain=D1DataDomain.RESEARCH,
         )
 
         summary = {

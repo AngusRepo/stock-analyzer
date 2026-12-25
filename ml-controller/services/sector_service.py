@@ -45,6 +45,24 @@ def roc_date(iso_date: str) -> str:
     return f"{roc_year}/{dt.month:02d}/{dt.day:02d}"
 
 
+def parse_official_date_iso(value: object) -> str | None:
+    """Parse YYYYMMDD / YYYY-MM-DD / ROC YYYMMDD / YYY/MM/DD into validated YYYY-MM-DD."""
+    from datetime import datetime
+    digits = re.sub(r"\D", "", str(value or ""))
+    if re.fullmatch(r"\d{8}", digits):
+        iso = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    elif re.fullmatch(r"\d{7}", digits):
+        year = int(digits[:3]) + 1911
+        iso = f"{year}-{digits[3:5]}-{digits[5:7]}"
+    else:
+        return None
+    try:
+        datetime.strptime(iso, "%Y-%m-%d")
+        return iso
+    except ValueError:
+        return None
+
+
 # ─── Data Fetching Functions ─────────────────────────────────────────────────
 
 async def fetch_twse_t86(client: httpx.AsyncClient, date: str) -> list[dict]:
@@ -170,27 +188,51 @@ async def fetch_twse_margin(client: httpx.AsyncClient, date: str) -> list[dict]:
     return results
 
 
-async def fetch_tpex_margin(client: httpx.AsyncClient) -> list[dict]:
-    """TPEX 融資融券。"""
+async def fetch_tpex_margin(client: httpx.AsyncClient, date: str) -> list[dict]:
+    """TPEX 融資融券（核對資料日期，不符或缺日期回空）。"""
     url = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_margin_balance"
     resp = await client.get(url, timeout=30.0)
     resp.raise_for_status()
     body = resp.json()
-    if not isinstance(body, list):
+    if not isinstance(body, list) or not body:
+        return []
+    seen_dates: set[str] = set()
+    for r in body:
+        if not isinstance(r, dict):
+            continue
+        raw_date = r.get("Date") if r.get("Date") is not None else r.get("date")
+        if raw_date is None or str(raw_date).strip() == "":
+            continue
+        parsed_date = parse_official_date_iso(raw_date)
+        if parsed_date is None:
+            logger.warning("TPEX margin unparseable Date=%r for requested=%s", raw_date, date)
+            return []
+        seen_dates.add(parsed_date)
+        if len(seen_dates) > 1:
+            logger.warning("TPEX margin mixed dates=%s for requested=%s", sorted(seen_dates), date)
+            return []
+    if seen_dates != {date}:
+        logger.warning(
+            "TPEX margin date mismatch or missing: requested=%s got=%s",
+            date,
+            next(iter(seen_dates), None),
+        )
         return []
     results = []
     for r in body:
+        if not isinstance(r, dict):
+            continue
         sid = (r.get("SecuritiesCompanyCode") or "").strip()
         if not re.match(r"^\d{4,6}$", sid):
             continue
         results.append({
             "symbol": sid,
-            "margin_buy":     int(r.get("MarginPurchase", "0").replace(",", "") or 0),
-            "margin_sell":    int(r.get("MarginSales", "0").replace(",", "") or 0),
-            "margin_balance": int(r.get("MarginPurchaseBalance", "0").replace(",", "") or 0),
-            "short_buy":      int(r.get("ShortCovering", r.get("ShortBuy", "0")).replace(",", "") or 0),
-            "short_sell":     int(r.get("ShortSale", "0").replace(",", "") or 0),
-            "short_balance":  int(r.get("ShortSaleBalance", "0").replace(",", "") or 0),
+            "margin_buy":     int(str(r.get("MarginPurchase", "0")).replace(",", "") or 0),
+            "margin_sell":    int(str(r.get("MarginSales", "0")).replace(",", "") or 0),
+            "margin_balance": int(str(r.get("MarginPurchaseBalance", "0")).replace(",", "") or 0),
+            "short_buy":      int(str(r.get("ShortCovering", r.get("ShortBuy", "0"))).replace(",", "") or 0),
+            "short_sell":     int(str(r.get("ShortSale", "0")).replace(",", "") or 0),
+            "short_balance":  int(str(r.get("ShortSaleBalance", "0")).replace(",", "") or 0),
         })
     return results
 

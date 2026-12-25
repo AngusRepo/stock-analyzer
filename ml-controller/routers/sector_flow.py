@@ -52,11 +52,17 @@ def _twse_int(value):
 def _twse_report_date_iso(value):
     digits = re.sub(r"\D", "", str(value or ""))
     if re.match(r"^\d{8}$", digits):
-        return f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
-    if re.match(r"^\d{7}$", digits):
+        iso = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+    elif re.match(r"^\d{7}$", digits):
         year = int(digits[:3]) + 1911
-        return f"{year}-{digits[3:5]}-{digits[5:7]}"
-    return None
+        iso = f"{year}-{digits[3:5]}-{digits[5:7]}"
+    else:
+        return None
+    try:
+        datetime.strptime(iso, "%Y-%m-%d")
+        return iso
+    except ValueError:
+        return None
 
 
 def _parse_twse_price_body(text: str):
@@ -337,7 +343,7 @@ async def proxy_tpex_chips(req: TpexProxyRequest):
         follow_redirects=True,
     ) as client:
         chips = await fetch_tpex_chips(client, target_date)
-        margin = await fetch_tpex_margin(client)
+        margin = await fetch_tpex_margin(client, target_date)
 
     logger.info(f"TPEX proxy: {len(chips)} chips + {len(margin)} margins for {target_date}")
     return {"date": target_date, "chips": chips, "margins": margin}
@@ -393,11 +399,14 @@ async def proxy_tpex_prices(req: TpexProxyRequest):
                     raise HTTPException(status_code=503, detail="tpex_upstream_unavailable_after_retries") from exc
                 await asyncio.sleep(.5 * (2 ** attempt))
 
-    report_date = str(body.get("date") or "")
-    requested = target_date.replace("-", "")
-    if report_date and report_date != requested:
-        logger.warning(f"TPEX price proxy stale response: requested={requested} got={report_date}")
-        return {"date": target_date, "report_date": report_date, "prices": []}
+    report_date_iso = _twse_report_date_iso(body.get("date"))
+    if not report_date_iso or report_date_iso != target_date:
+        logger.warning(
+            "TPEX price proxy stale or undated response: requested=%s got=%r",
+            target_date,
+            report_date_iso,
+        )
+        return {"date": target_date, "report_date": report_date_iso, "prices": []}
 
     prices = []
     for table in body.get("tables", []) or []:
@@ -436,8 +445,8 @@ async def proxy_tpex_prices(req: TpexProxyRequest):
                 "volume": pi(row[8]),
             })
 
-    logger.info(f"TPEX price proxy: {len(prices)} prices for {target_date}")
-    return {"date": target_date, "report_date": report_date or requested, "prices": prices}
+    logger.info(f"TPEX price proxy: {len(prices)} prices for {target_date} report_date={report_date_iso}")
+    return {"date": target_date, "report_date": report_date_iso, "prices": prices}
 
 
 @router.get("/twse/ex-dividend")

@@ -99,7 +99,14 @@ import {
 import { resolveCanonicalMarketRisk } from '../lib/marketRiskRuntime'
 import { recordedClosure } from '../lib/twRecordedClosure'
 import { twDaysAgo, twToday } from '../lib/dateUtils'
+import { getPrevTradingDay } from '../lib/paperMarketData'
 import { PAPER_ADJUSTED_BENCHMARK_SYMBOLS, PAPER_BENCHMARK_PRICE_BASIS, PAPER_EXTRA_BENCHMARK_SYMBOLS, loadPaperEtfBenchmarks } from '../lib/paperEtfBenchmarks'
+import {
+  HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+  recordHaltedHoldingNoOrderEventOnce,
+  resolveConfirmedHaltedHoldings,
+  type HaltedHoldingRecord,
+} from '../lib/haltedHoldings'
 
 const paper = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -850,14 +857,46 @@ paper.get('/positions', async (c) => {
   }
   const decaySchedule = [...ehatSwing.values()].some(Boolean) ? await nextDecayCheck(Date.now(), swingClosed).catch(() => null) : null
   const ehatCost = costHurdle(swingCfg)
+  // Card #208 (r1 suggestion #3): reuse per-symbol cache on both intraday and off-hours reads,
+  // and on weekends/holidays resolve against the latest completed trading session so the badge stays visible.
+  let haltedDisplaySession = swingToday
+  let haltedDisplayTtlMs: number | undefined
+  if (!isMarketOpen && positionSymbols.length) {
+    const isWeekend = [0, 6].includes(new Date(`${swingToday}T00:00:00.000Z`).getUTCDay())
+    const isHoliday = !isWeekend && Boolean(await c.env.KV.get(`holiday:${swingToday}`).catch(() => null))
+    if (isWeekend || isHoliday) {
+      haltedDisplaySession = await getPrevTradingDay(databaseForDataDomain(c.env, 'core'), c.env.KV, swingToday).catch(() => swingToday)
+      haltedDisplayTtlMs = 5 * 86_400_000
+    }
+  }
+  const haltedHoldingsMap = positionSymbols.length
+    ? (await resolveConfirmedHaltedHoldings(c.env, {
+      sessionDate: haltedDisplaySession,
+      symbols: positionSymbols,
+      mode: haltedDisplaySession < swingToday ? 'eod' : 'intraday',
+      liveQuotes: isMarketOpen
+        ? intradaySnapshotMap
+        : haltedDisplaySession === swingToday
+          ? postCloseMap
+          : undefined,
+      eodCloseMarks: haltedDisplaySession < swingToday
+        ? new Map([...postCloseMap].map(([symbol, snap]) => [symbol, { price: snap.price, date: snap.trade_date }]))
+        : undefined,
+      reuseIntradayCache: true,
+      refreshTtlMs: haltedDisplayTtlMs,
+    }).catch(() => ({ halted: new Map<string, HaltedHoldingRecord>() }))).halted
+    : new Map<string, HaltedHoldingRecord>()
   const enriched = await Promise.all((positions ?? []).map(async (pos: any) => {
+    const haltedInfo = haltedHoldingsMap.get(pos.symbol) ?? null
     const postClosePrice = postCloseMap.get(pos.symbol)
     const intradaySnapshot = intradaySnapshotMap.get(pos.symbol)
     const intradayQuoteAgeMs = intradaySnapshot
       ? Math.max(0, Date.now() - Date.parse(intradaySnapshot.as_of))
       : null
     const intradayQuoteFresh = intradayQuoteAgeMs != null && intradayQuoteAgeMs <= INTRADAY_PRICE_DISPLAY_MAX_AGE_MS
-    const currentPrice = intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol)
+    const currentPrice = haltedInfo
+      ? haltedInfo.last_close
+      : (intradaySnapshot?.price ?? postClosePrice?.price ?? await getLatestPriceByDomain(c.env, pos.symbol))
     const marketValue  = currentPrice ? currentPrice * pos.shares : 0
     const costBasis    = pos.avg_cost * pos.shares
     const unrealizedPnl    = marketValue - costBasis
@@ -883,14 +922,21 @@ paper.get('/positions', async (c) => {
       market_value:     Math.round(marketValue),
       unrealized_pnl:   Math.round(unrealizedPnl),
       unrealized_pnl_pct: Math.round(unrealizedPnlPct * 100) / 100,
-      price_source:     intradaySnapshot
-        ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
-        : postClosePrice
-          ? postClosePrice.source
-          : isMarketOpen
-            ? 'realtime_unavailable_eod_reference' as const
-            : 'eod' as const,
-      quote_status:     intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
+      price_source:     haltedInfo
+        ? haltedInfo.source
+        : intradaySnapshot
+          ? intradayQuoteFresh ? 'intraday' as const : 'intraday_stale' as const
+          : postClosePrice
+            ? postClosePrice.source
+            : isMarketOpen
+              ? 'realtime_unavailable_eod_reference' as const
+              : 'eod' as const,
+      halted:           Boolean(haltedInfo),
+      halted_valuation_date: haltedInfo?.price_date ?? null,
+      halted_start_date: haltedInfo?.halt_start_date ?? null,
+      halted_official_source: haltedInfo?.official_source ?? null,
+      halted_trading_days: haltedInfo?.halted_trading_days ?? null,
+      quote_status:     haltedInfo ? 'reference' as const : intradaySnapshot ? intradayQuoteFresh ? 'fresh' as const : 'stale' as const : isMarketOpen ? 'unavailable' as const : 'reference' as const,
       quote_is_fresh:   intradayQuoteFresh,
       quote_as_of:      intradaySnapshot?.as_of ?? null,
       quote_source_time: intradaySnapshot?.quote_time ?? null,
@@ -1540,6 +1586,34 @@ paper.post('/buy', async (c) => {
     return c.json({ error: '風控 kill switch 已啟用，禁止新增 Paper 買單', reason: 'risk_kill_switch_active' }, 409)
   }
 
+  // Card #208 (SPEC Appendix #7): reject manual buys on confirmed halted stocks even when explicit price is provided.
+  const buyCheckDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
+  const manualBuyIntradayQuotes = await getIntradayPriceMap(c.env.KV, [symbol]).catch(() => new Map())
+  const manualBuyHalt = await resolveConfirmedHaltedHoldings(c.env, {
+    sessionDate: buyCheckDate,
+    symbols: [symbol],
+    mode: 'intraday',
+    liveQuotes: manualBuyIntradayQuotes,
+    reuseIntradayCache: true,
+    refreshIfStale: true,
+  }).catch(() => null)
+  if (manualBuyHalt && (manualBuyHalt.halted.has(symbol) || manualBuyHalt.confirmedHaltSymbols.has(symbol))) {
+    const meta = manualBuyHalt.halted.get(symbol) ?? manualBuyHalt.confirmedHaltMeta.get(symbol)
+    if (meta) {
+      await recordHaltedHoldingNoOrderEventOnce(c.env, {
+        tradeDate: buyCheckDate,
+        symbol,
+        haltedRecord: meta,
+        source: 'manual_buy',
+        skippedPaths: ['manual_buy'],
+      }).catch(() => {})
+    }
+    return c.json({
+      error: `${symbol} 目前停牌中，禁止手動買入`,
+      reason: HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+    }, 409)
+  }
+
   const resolvedPrice = await resolveManualExecutablePrice(c, symbol, priceOverride)
   const rawPrice = resolvedPrice.price
   if (!rawPrice) return c.json({ error: resolvedPrice.error ?? `找不到 ${symbol} 的可用成交價格，請稍後再試` }, 404)
@@ -1787,6 +1861,34 @@ paper.post('/sell', async (c) => {
     return c.json({
       error: `持股不足，目前 ${pos?.shares ?? 0} 股，欲賣出 ${sharesRaw} 股`,
     }, 400)
+  }
+
+  // Card #208 (SPEC Appendix #7): reject manual sells on confirmed halted stocks even when explicit price is provided.
+  const sellCheckDate = new Date(sellNowMs + 8 * 3600_000).toISOString().slice(0, 10)
+  const manualSellIntradayQuotes = await getIntradayPriceMap(c.env.KV, [symbol]).catch(() => new Map())
+  const manualSellHalt = await resolveConfirmedHaltedHoldings(c.env, {
+    sessionDate: sellCheckDate,
+    symbols: [symbol],
+    mode: 'intraday',
+    liveQuotes: manualSellIntradayQuotes,
+    reuseIntradayCache: true,
+    refreshIfStale: true,
+  }).catch(() => null)
+  if (manualSellHalt && (manualSellHalt.halted.has(symbol) || manualSellHalt.confirmedHaltSymbols.has(symbol))) {
+    const meta = manualSellHalt.halted.get(symbol) ?? manualSellHalt.confirmedHaltMeta.get(symbol)
+    if (meta) {
+      await recordHaltedHoldingNoOrderEventOnce(c.env, {
+        tradeDate: sellCheckDate,
+        symbol,
+        haltedRecord: meta,
+        source: 'manual_sell',
+        skippedPaths: ['manual_sell'],
+      }).catch(() => {})
+    }
+    return c.json({
+      error: `${symbol} 目前停牌中，禁止手動賣出`,
+      reason: HALTED_HOLDING_NO_ORDER_EVENT_REASON,
+    }, 409)
   }
 
   const resolvedPrice = await resolveManualExecutablePrice(c, symbol, priceOverride)

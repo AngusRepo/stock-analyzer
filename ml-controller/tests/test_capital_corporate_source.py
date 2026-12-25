@@ -189,3 +189,133 @@ def test_twse_par_change_requires_exact_preview_identity_and_parity(bad_ratio):
         events, _ = current_par_events(public, ['6949'], '2026-09-07')
         assert events[0]['terms']['share_ratio'] == 20.
         assert events[0]['terms']['last_close'] == 1490.
+
+
+def test_active_capital_reduction_suspensions_emitted_with_stop_date_evidence():
+    """Card #208 (SPEC Appendix #17): emit official.corporate_suspension during [stop_date, resume_date)
+    using exact dates from 2431 (TWSE 12/03-12/11->12/14) and 6108 (TPEx 12/10-12/17->12/18), synthetic prices only."""
+    empty_catalogs = {dataset: pl.DataFrame({'date': ['2026-12-11'], '2431': [None], '6108': [None]})
+                      for dataset in CATALOGS.values()}
+    twse_2431_detail = {
+        'stat': 'OK',
+        'fields': ['股票代號：', '股票名稱：', '停止買賣日期：', '每壹仟股換發新股票：',
+                   '每股退還股款：', '原股每股配發現金股利：', '減資並(有償)現金增資：', '每股認購金額：',
+                   'a. 公開承銷：', 'b. 員工認購：', 'c. 原股東認購：', '按股東持股比例每千股認購：'],
+        'data': [['2431  ', 'fixture', '115/12/03', '750.00000000 股', '0.000000 元/股',
+                  '0 元/股', '0 股', '0 元/股', '0 股', '0 股', '0 股', '0 股']],
+    }
+    tpex_labels = ['股票代號/股票名稱:', '停止買賣日期:', '恢復買賣日期:', '每壹仟股換發新股票:',
+                   '每股退還股款:', '現金增資總股數:', '現金增資認購價:', '現金增資配股率:']
+    tpex_6108_html = '<table>' + ''.join(
+        f'<tr><th>{k}</th><td>{v}</td></tr>'
+        for k, v in zip(tpex_labels, ['6108/fixture', '115/12/10', '115/12/18', '780.00000000 股', '0.00000000 元/股', 'NA', 'NA', 'NA'])
+    ) + '</table>'
+
+    def request(req):
+        if (par := empty_par_packet(req.url.path)) is not None:
+            return httpx.Response(200, json=par)
+        if req.url.path.endswith('TWTC9U'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['停止買賣日期', 'ETF代號'], 'data': []})
+        if req.url.path.endswith('TWTAVUDetail'):
+            return httpx.Response(200, json=twse_2431_detail)
+        if req.url.path.endswith('revivt'):
+            return httpx.Response(200, json={'stat': 'ok', 'tables': [{
+                'fields': ['恢復買賣日期', '股票代號'],
+                'data': [['115/12/18', '6108', 'fixture', '50.00', '64.10', '', '', '', '', '彌補虧損', tpex_6108_html]],
+                'totalCount': 1,
+            }]})
+        assert req.url.path.endswith('TWTAUU')
+        return httpx.Response(200, json={'stat': 'OK', 'fields': ['恢復買賣日期', '股票代號'],
+            'data': [['115/12/14', '2431', 'fixture', '40.00', '53.33', '', '', '', '', '彌補虧損', '2431,20261202']]})
+
+    observed = datetime(2026, 12, 11, 0, 30, tzinfo=timezone.utc)
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        res = fetch_capital_corporate_source(
+            symbols=['2431', '6108'], session_date='2026-12-11',
+            catalogs=empty_catalogs, client=client, clock=lambda: observed,
+        )
+    assert res['actions'] == []
+    assert len(res['suspensions']) == 2
+    by_sym = {s['symbol']: s for s in res['suspensions']}
+    assert by_sym['2431']['stop_date'] == '2026-12-03'
+    assert by_sym['2431']['resume_date'] == '2026-12-14'
+    assert by_sym['2431']['official_source'] == 'official.corporate_suspension'
+    assert by_sym['6108']['stop_date'] == '2026-12-10'
+    assert by_sym['6108']['resume_date'] == '2026-12-18'
+    assert by_sym['6108']['official_source'] == 'official.corporate_suspension'
+
+    # Normal day before stop_date (2026-12-02) has NO active suspensions -> key omitted for bit-for-bit parity!
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        res_normal = fetch_capital_corporate_source(
+            symbols=['2431', '6108'], session_date='2026-12-02',
+            catalogs=empty_catalogs, client=client, clock=lambda: observed,
+        )
+    assert 'suspensions' not in res_normal
+
+
+@pytest.mark.parametrize('case', ['window_rejected', 'upcoming_event_unparseable'])
+def test_suspension_lookahead_never_fails_todays_source(case):
+    """Card #208 r4 F1: evidence look-ahead is optional; today's census stays the only hard gate."""
+    session = '2026-12-28'
+
+    def request(req):
+        if (par := empty_par_packet(req.url.path)) is not None:
+            return httpx.Response(200, json=par)
+        if req.url.path.endswith('TWTC9U'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['停止買賣日期', 'ETF代號'], 'data': []})
+        if req.url.path.endswith('revivt'):
+            return httpx.Response(200, json={'stat': 'ok', 'tables': [{'fields': ['恢復買賣日期', '股票代號'], 'data': [], 'totalCount': 0}]})
+        if req.url.path.endswith('TWTAVUDetail'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['layout changed'], 'data': []})
+        rows = []
+        if req.url.params['endDate'] != session.replace('-', ''):
+            if case == 'window_rejected':
+                return httpx.Response(200, json={'stat': 'end date after today'})
+            rows = [['116/02/03', '2330', 'fixture', '40.00', '53.33', '', '', '', '', 'x', '2330,20270119']]
+        return httpx.Response(200, json={'stat': 'OK', 'fields': ['恢復買賣日期', '股票代號'], 'data': rows})
+
+    catalogs = {dataset: pl.DataFrame({'date': [session], '2330': [None]}) for dataset in CATALOGS.values()}
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        result = fetch_capital_corporate_source(symbols=['2330'], session_date=session, catalogs=catalogs,
+            client=client, clock=lambda: datetime(2026, 12, 28, 0, 20, tzinfo=timezone.utc))
+    assert result['actions'] == [] and 'suspensions' not in result
+    assert result['suspension_scan_errors']
+
+
+def test_tpex_par_value_suspension_6870_emitted_during_window():
+    """Card #208 (SPEC Appendix #22): 6870 TPEx par-value change suspended 12/17-12/25, resumes 12/28 (dates only, synthetic price)."""
+    session = '2026-12-24'
+    empty_catalogs = {dataset: pl.DataFrame({'date': [session], '6870': [None]}) for dataset in CATALOGS.values()}
+    labels = ['證券代號/證券名稱:', '停止買賣日期:', '恢復買賣日期:',
+              '變更股票面額換股率:', '變更前股票面額:', '變更後股票面額:']
+    values = ['6870 / fixture', '115/12/17', '115/12/28', '4.00000000', '10.00', '2.50']
+    detail = '<table>' + ''.join(f'<tr><th>{k}</th><td>{v}</td></tr>' for k, v in zip(labels, values)) + '</table>'
+
+    def request(req):
+        if req.url.path.endswith('TWTB8U'):
+            return httpx.Response(200, json=empty_par_packet(req.url.path))
+        if req.url.path.endswith('pvChgRslt'):
+            packet = empty_par_packet(req.url.path)
+            if req.url.params['endDate'] != session.replace('-', '/'):
+                packet['tables'][0]['data'] = [['1151228', '6870', 'fixture', '100.00', '25.00', '27.50', '22.50', '25.00', detail]]
+                packet['tables'][0]['totalCount'] = 1
+            return httpx.Response(200, json=packet)
+        if req.url.path.endswith('TWTC9U'):
+            return httpx.Response(200, json={'stat': 'OK', 'fields': ['停止買賣日期', 'ETF代號'], 'data': []})
+        if req.url.path.endswith('revivt'):
+            return httpx.Response(200, json={'stat': 'ok', 'tables': [{'fields': ['恢復買賣日期', '股票代號'], 'data': [], 'totalCount': 0}]})
+        return httpx.Response(200, json={'stat': 'OK', 'fields': ['恢復買賣日期', '股票代號'], 'data': []})
+
+    with httpx.Client(transport=httpx.MockTransport(request)) as client:
+        res = fetch_capital_corporate_source(
+            symbols=['6870'], session_date=session, catalogs=empty_catalogs,
+            client=client, clock=lambda: datetime(2026, 12, 24, 0, 20, tzinfo=timezone.utc),
+        )
+    assert res['actions'] == []
+    assert 'suspension_scan_errors' not in res
+    assert len(res['suspensions']) == 1
+    assert res['suspensions'][0]['symbol'] == '6870'
+    assert res['suspensions'][0]['stop_date'] == '2026-12-17'
+    assert res['suspensions'][0]['resume_date'] == '2026-12-28'
+    assert res['suspensions'][0]['kind'] == 'par_value_change'
+    assert res['suspensions'][0]['official_source'] == 'official.corporate_suspension'

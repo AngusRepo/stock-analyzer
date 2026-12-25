@@ -122,6 +122,8 @@ const ENTRY_REASON_LABEL: Record<string, string> = {
   p9_state_unavailable: '盤中回撤無法評估，暫停新倉',
   // 持股既無即時報價也無前一交易日收盤，淨值未知，不依它配置新倉。
   intraday_nav_marks_missing: '持股缺報價、淨值無法估算，暫停新倉',
+  // 卡 #208：確定停牌持股不買不賣，每個交易日留一筆「停牌、未送單」事件。
+  halted_holding_no_order: '停牌、未送單',
   // finlabL5MarketData 五檔品質。
   l5_depth_incomplete: '五檔深度不足',
   missing_l5_quote: '缺五檔報價',

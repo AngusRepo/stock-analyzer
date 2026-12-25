@@ -23,6 +23,11 @@ import { listActiveCooldownSymbols } from './postExit'
 import { listUnfillableBuys } from './l4UnfillableFeedback'
 import { loadDispositionPrecursorHits } from './tradingRestrictions'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import {
+  resolveConfirmedHaltedHoldings,
+  toHaltedHoldingEvidence,
+  type HaltedHoldingRecord,
+} from './haltedHoldings'
 
 /** Use the same legal share, settlement and corporate-action owners as Paper. */
 export async function captureL4AccountContext(
@@ -47,16 +52,55 @@ export async function captureL4AccountContext(
   ).all<{ symbol: string; shares: number }>()
   const prices = await loadMarketPriceHistoryBySymbols(env, positions.map(row => row.symbol),
     { onOrBeforeDate: signalDate, rowsPerSymbol: 1 })
+  const priceBySymbol = new Map(prices.map(row => [row.symbol, row]))
   let marks = new Map(prices.map(row => [row.symbol, Number(row.close)]))
   const intraday=isTwIntradayTradingMinute()
+  const liveQuoteMap = new Map<string, { lastPrice?: number | null }>()
   if (intraday && positions.length) {
     const snapshot=await fetchFinLabL5MarketDataSnapshot(env,positions.map(row=>row.symbol))
     marks=new Map()
     for (const row of positions) {
       const quote=snapshot.quotes.get(row.symbol)
+      if (quote) liveQuoteMap.set(row.symbol, { lastPrice: quote.lastPrice })
       if (quote?.lastPrice!=null && quote.quoteAgeMs!=null && quote.quoteAgeMs<=cfg.position.maxQuoteAgeMs) marks.set(row.symbol,quote.lastPrice)
     }
   }
+  // Card #208 §2.1-2.3: resolve confirmed halted holdings only for positions missing a session mark.
+  const missingMarkSymbols = intraday
+    ? positions.filter(row => !marks.has(row.symbol)).map(row => row.symbol)
+    : positions.filter(row => {
+      const priceRow = priceBySymbol.get(row.symbol)
+      return !priceRow || priceRow.date !== signalDate || !(Number(priceRow.close) > 0)
+    }).map(row => row.symbol)
+  const confirmedHalted = new Map<string, HaltedHoldingRecord>()
+  if (missingMarkSymbols.length > 0) {
+    const todayTw = twToday()
+    const haltedResolution = await resolveConfirmedHaltedHoldings(env, {
+      sessionDate: intraday ? todayTw : signalDate,
+      symbols: missingMarkSymbols,
+      mode: intraday ? 'intraday' : 'eod',
+      liveQuotes: intraday ? liveQuoteMap : undefined,
+      eodCloseMarks: intraday ? undefined : new Map(
+        prices
+          .filter(row => row.date === signalDate && Number(row.close) > 0)
+          .map(row => [row.symbol, { price: Number(row.close), date: row.date }]),
+      ),
+      reuseIntradayCache: intraday,
+      // Card #208 (r1 F1 / SPEC Appendix #2 & #3): Monday/post-holiday mornings may have expired
+      // 24h refresh_status; refresh halt sources for today first. Historical signalDate (< todayTw)
+      // automatically uses [start_date, end_date] without active=1 so resume-day morning stays intact.
+      refreshIfStale: true,
+      refreshTradeDate: todayTw,
+    })
+    for (const [symbol, record] of haltedResolution.halted) {
+      confirmedHalted.set(symbol, record)
+      marks.set(symbol, record.last_close)
+    }
+  }
+  const haltedHoldings = [...confirmedHalted.values()]
+    .sort((a, b) => a.symbol.localeCompare(b.symbol))
+    .map(toHaltedHoldingEvidence)
+  const lockedSymbols = haltedHoldings.map(row => row.symbol)
   const heldValue = requireCompletePaperPositionValue(positions, marks)
   const settlement = await getUnsettledSettlementSummary(db, 1)
   const corporate = await corporateAccountRiskBounds(env, 1, marks)
@@ -88,7 +132,9 @@ export async function captureL4AccountContext(
     if (typeof cap!=='number' || !Number.isFinite(cap) || cap<0 || cap>1) throw new Error('l4_account_name_cap_invalid')
     nameCaps[symbol]=Math.min(nameCaps[symbol] ?? 1,cap)
   }
-  const currentPrices = intraday ? positions.every(row=>marks.has(row.symbol)) : prices.every(row=>row.date===signalDate)
+  const currentPrices = intraday
+    ? positions.every(row=>marks.has(row.symbol))
+    : positions.every(row=>confirmedHalted.has(row.symbol) || (priceBySymbol.get(row.symbol)?.date===signalDate && Number(priceBySymbol.get(row.symbol)?.close)>0))
   const sectors = new Map<string,string>()
   if (positions.length) {
     const {results}=await databaseForDataDomain(env,'core').prepare(`SELECT symbol,sector FROM stocks WHERE symbol IN (${positions.map(()=>'?').join(',')})`).bind(...positions.map(row=>row.symbol)).all<{symbol:string;sector:string|null}>()
@@ -180,7 +226,8 @@ export async function captureL4AccountContext(
     active_plan_id: finalHead?.plan_id ?? null, observed_at: paperExecutionDate().toISOString(), nav, available_cash: cash,
     complete: unchanged && currentPrices && corporate.complete && Number(pending?.n ?? 0) === 0 && Number(exitPending?.n ?? 0) === 0,
     holdings,
-    locked_symbols: [] as string[], forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : [])])], name_caps:nameCaps,
+    locked_symbols: lockedSymbols, forbidden_buys: [...new Set([...vetoes,...cooldownSymbols,...unfillableBlocked,...heldPrecursorForbidden,...(dailyPlanOwner(env) ? positions.map(row=>row.symbol) : []),...lockedSymbols])], name_caps:nameCaps,
+    ...(haltedHoldings.length > 0 ? { halted_holdings: haltedHoldings } : {}),
     risk_limits:riskLimits, fees:decisionFees(cfg.fees),
     account_anchor:{order_watermark:Number(finalOrder?.id ?? 0),cash:Number(account.cash),positions:finalPositions,settlement},
     valuation_source:intraday?'authoritative_intraday_quotes':'canonical_signal_close',

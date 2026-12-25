@@ -4494,3 +4494,46 @@ test('Card #952 CR r1 F4: RestD1Database row_image DELETE retry succeeding with 
     await recorder.finishInvocation()
   }
 })
+
+// ── 47. Card #952 CR r2 S2: markRowImageStatement BEFORE .bind() preserves row_image spec ──
+
+test('Card #952 CR r2 S2: markRowImageStatement called BEFORE .bind() preserves row_image RETURNING capture', async () => {
+  const rawSqlite = new DatabaseSync(':memory:')
+  rawSqlite.exec(`
+    CREATE TABLE parameter_candidate_evidence (
+      id INTEGER PRIMARY KEY,
+      candidate_id TEXT NOT NULL
+    );
+    INSERT INTO parameter_candidate_evidence (id, candidate_id) VALUES (77, 'cand-s2');
+  `)
+  const baseD1 = createSqliteD1(rawSqlite)
+  const flushed: LearningMirrorFlushPayload[] = []
+  const recorder = new LearningMirrorRecorder({
+    source: 'worker',
+    sink: {
+      async sendFlush(payload) {
+        flushed.push(payload)
+        return { ok: true, status: 'applied' }
+      },
+    },
+  })
+  try {
+    const mirrorDb = createLearningMirrorD1(baseD1, recorder)
+    const markedBeforeBind = markRowImageStatement(
+      mirrorDb.prepare('DELETE FROM parameter_candidate_evidence WHERE candidate_id = ?'),
+      { op: 'delete', table: 'parameter_candidate_evidence', pk: ['id'], columns: [] },
+    )
+    const res = await markedBeforeBind.bind('cand-s2').run()
+    assert.equal(res.meta?.changes, 1)
+    assert.deepEqual(res.results, [])
+    await recorder.finishInvocation()
+    const riEntries = flushed
+      .flatMap((p) => p.entries)
+      .filter((e): e is LearningMirrorRowImageEntry => e.type === 'row_image')
+    assert.equal(riEntries.length, 1)
+    assert.deepEqual(riEntries[0].rows, [{ id: 77 }])
+  } finally {
+    await recorder.finishInvocation()
+    rawSqlite.close()
+  }
+})

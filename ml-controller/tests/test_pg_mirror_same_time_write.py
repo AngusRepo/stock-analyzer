@@ -612,3 +612,136 @@ def test_python_d1_client_retry_after_unknown_attempt_marks_table_dirty_for_row_
     finally:
         pg_hook.uninstall(d1_client)
         conn.close()
+
+
+def test_ci_ratchet_tolerates_line_shift_and_rejects_new_untranslatable_sql(
+    tmp_path: Path,
+) -> None:
+    """CR r2 F1:
+    (a) Inserting +20 comment lines at the top of `ml-controller/services/paired_nav_journal.py`
+        (shifting static SQL past ±6 lines) MUST STILL PASS check_learning_same_time_write.
+    (b) Adding a brand-new untranslatable static SQL statement MUST turn CI RED!
+    """
+    import os
+    import shutil
+
+    target_rel = "ml-controller/services/paired_nav_journal.py"
+    tmp_root = tmp_path / "repo_r2_f1"
+    tmp_root.mkdir()
+    for child in REPO_ROOT.iterdir():
+        if child.name == ".git":
+            continue
+        dst = tmp_root / child.name
+        if child.name != "ml-controller":
+            os.symlink(child, dst)
+        else:
+            dst.mkdir()
+            for sub in child.iterdir():
+                sub_dst = dst / sub.name
+                if sub.name != "services":
+                    os.symlink(sub, sub_dst)
+                else:
+                    sub_dst.mkdir()
+                    for leaf in sub.iterdir():
+                        if leaf.name == "paired_nav_journal.py":
+                            shutil.copy2(leaf, sub_dst / leaf.name)
+                        else:
+                            os.symlink(leaf, sub_dst / leaf.name)
+
+    fp = tmp_root / target_rel
+    original = fp.read_text(encoding="utf-8")
+
+    # (a) Insert +20 comment lines at the top of paired_nav_journal.py -> MUST PASS!
+    shifted = "".join(f"# cr-r2-f1-shift-line-{i}\n" for i in range(20)) + original
+    fp.write_text(shifted, encoding="utf-8")
+    rep_shifted = same_time_check.run_check(tmp_root)
+    assert rep_shifted["ok"] is True, (
+        f"CR r2 F1 FAIL: +20 comment lines in paired_nav_journal.py MUST pass! errors={rep_shifted['errors']}"
+    )
+    assert rep_shifted["summary"]["unclassified_total"] == 0
+
+    # (b) Add a new unhandled untranslatable static SQL statement -> MUST turn RED!
+    untranslatable_snippet = (
+        "\ndef _cr_r2_f1_probe_untranslatable(db):\n"
+        "    return db.execute(\"UPDATE strategy_decision_log SET evidence_json = json_patch(evidence_json, '{}') WHERE decision_id = ?\", ['x'])\n"
+    )
+    fp.write_text(original + untranslatable_snippet, encoding="utf-8")
+    rep_bad = same_time_check.run_check(tmp_root)
+    assert rep_bad["ok"] is False, (
+        "CR r2 F1 FAIL: adding a new untranslatable SQL statement MUST turn CI RED!"
+    )
+
+
+def test_apply_row_image_fake_cursor_conflict_keys_and_last_write_wins_dedupe() -> None:
+    """CR r2 S1: CI-executed fake cursor test verifying:
+    (1) PG SQL uses explicit non-PK `ON CONFLICT ("date", "symbol", "strategy_id", "strategy_version") DO UPDATE SET "decision_id" = EXCLUDED."decision_id", ...`
+    (2) Duplicate conflict-key rows in one batch are deduplicated keeping ONLY the last row!
+    """
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCursor:
+        rowcount = 1
+
+        def execute(self, sql: str, params: Any = None) -> None:
+            executed.append((sql, params))
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    cols = [
+        "decision_id", "date", "symbol", "name", "strategy_id", "strategy_version",
+        "strategy_status", "alpha_bucket", "matched", "match_score", "reason_code",
+        "context_json", "evidence_json", "created_at", "context_id", "evidence_artifact_id",
+        "evaluable", "unavailable_reason", "evaluation_contract_version", "evaluability_status",
+    ]
+    base_row = {c: None for c in cols}
+    row_v1 = {
+        **base_row,
+        "decision_id": "dec-old",
+        "date": "2026-12-20",
+        "symbol": "2330",
+        "name": "台積電",
+        "strategy_id": "s1",
+        "strategy_version": "v1",
+        "strategy_status": "active",
+        "alpha_bucket": "momentum",
+        "matched": 0,
+        "reason_code": "first",
+        "evaluable": 1,
+        "evaluation_contract_version": "v2",
+        "evaluability_status": "EVALUABLE",
+    }
+    row_v2 = {
+        **row_v1,
+        "decision_id": "dec-new",
+        "matched": 1,
+        "reason_code": "second-wins",
+    }
+
+    entry = {
+        "type": "row_image",
+        "op": "insert",
+        "table": "strategy_decision_log",
+        "pk": ["decision_id"],
+        "conflict_keys": ["date", "symbol", "strategy_id", "strategy_version"],
+        "columns": cols,
+        "rows": [row_v1, row_v2],
+        "d1_meta": {"changes": 1},
+    }
+    cur = _FakeCursor()
+    pg_changes, mismatch, unsupported, rec = pg_apply._apply_row_image_entry(
+        cur,
+        entry,
+        applied_at="2026-12-25 00:00:00",
+        flush_id="f-s1-test",
+        source="test:s1",
+    )
+    assert unsupported == 0 and mismatch == 0 and rec == 0 and pg_changes == 1
+    assert len(executed) == 1
+    sql, col_arrays = executed[0]
+    assert 'ON CONFLICT ("date", "symbol", "strategy_id", "strategy_version") DO UPDATE SET' in sql
+    assert '"decision_id" = EXCLUDED."decision_id"' in sql
+    # Deduplicated: only 1 row sent per column array, keeping row_v2 ('dec-new', 'second-wins')!
+    assert col_arrays[0] == ["dec-new"], f"Expected last-write-wins dedupe keeping ['dec-new'], got {col_arrays[0]}"
+    reason_idx = cols.index("reason_code")
+    assert col_arrays[reason_idx] == ["second-wins"]

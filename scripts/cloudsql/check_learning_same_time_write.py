@@ -111,6 +111,25 @@ def _has_row_image_marker_for_table(
     return False
 
 
+def _verb_family(verb: str) -> str:
+    """Normalize SQL verb into line-independent DML family (`INSERT` | `UPDATE` | `DELETE`)."""
+    v = verb.strip().upper()
+    if v.startswith("INSERT") or v.startswith("REPLACE"):
+        return "INSERT"
+    if v.startswith("UPDATE"):
+        return "UPDATE"
+    if v.startswith("DELETE"):
+        return "DELETE"
+    return v
+
+
+def _extract_sql_verb_family(sql: str) -> str:
+    m = re.match(r"^\s*(?:--[^\n]*\n\s*)*(?:WITH\b[\s\S]*?\)\s*)?(INSERT|REPLACE|UPDATE|DELETE)\b", sql, re.IGNORECASE)
+    if not m:
+        return ""
+    return _verb_family(m.group(1))
+
+
 def _verify_marker_sites(
     repo_root: Path,
     marker_sites: list[dict[str, Any]],
@@ -386,12 +405,14 @@ def run_check(
     fresh = slw.scan_learning_writers(repo_root)
     _, extracted_all, _, _ = bcorp.collect_static_dml_statements(repo_root, schema)
     ext_by_fl: dict[tuple[str, int], list[dict[str, Any]]] = {}
-    ext_ok_by_file_table: set[tuple[str, str]] = set()
+    ext_ok_by_fvt: dict[tuple[str, str, str], int] = {}
     override_file_lines = {(o["file"], int(o["line"])) for o in cov["overrides"]}
     for e in extracted_all:
         ext_by_fl.setdefault((e["file"], e["line"]), []).append(e)
         if (e["file"], int(e["line"])) not in override_file_lines:
-            ext_ok_by_file_table.add((e["file"], e["table"].lower()))
+            vf = _extract_sql_verb_family(str(e.get("sql") or "")) or _verb_family(str(e.get("verb") or ""))
+            key_fvt = (e["file"], vf, e["table"].lower())
+            ext_ok_by_fvt[key_fvt] = ext_ok_by_fvt.get(key_fvt, 0) + 1
 
     unclassified_static_dynamic: list[str] = []
     truly_dynamic_count = 0
@@ -419,14 +440,21 @@ def run_check(
         if not tables or any((f, verb, tbl) not in dyn_by_ftv for tbl in tables):
             unclassified_dynamic_writers.append(f"{f}:{ln} ({verb} {tables})")
 
-    # Verify EVERY item in `cov["unextracted_dynamic_fragments"]` (119) + `dynamic_fragment_excluded` (3)
-    # = 122+ (superset of PR #880's 121) has its own explicit conclusion (CR r1 S2)!
-    drifted_by_key: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+    # CR r2 F1: Line-number-independent matching for inventory fragments!
+    # 1) Validate every declared line-free entry in `inventory_static_drifted_conclusions` has valid schema.
+    # 2) Any inventory fragment whose line number drifted (e.g. >6 lines due to main edits) yet is
+    #    extracted & cleanly translated in live `ext_ok_by_fvt` (same file, DML verb family, table)
+    #    AUTOMATICALLY passes as `drifted_static_ok` — no line-number re-pinning needed.
     for de in drifted_entries:
         if de.get("conclusion") != "direct_translate":
-            errors.append(f"Invalid drifted static conclusion for {de.get('file')}:{de.get('inventory_line')}")
+            errors.append(
+                f"Invalid drifted static conclusion for {de.get('file')} ({de.get('verb')} {de.get('table')})"
+            )
             continue
-        drifted_by_key[(de["file"], int(de["inventory_line"]), de["verb"].upper(), de["table"].lower())] = de
+        if "inventory_line" in de or "current_extracted_line" in de:
+            errors.append(
+                f"CR r2 F1: inventory_static_drifted_conclusions must NOT pin line numbers ({de.get('file')})"
+            )
 
     unaccounted_inventory_fragments: list[str] = []
     inventory_unextracted = list(cov["unextracted_dynamic_fragments"]) + [
@@ -439,9 +467,10 @@ def run_check(
         ln = int(frag["line"])
         verb = frag["verb"].upper()
         tbl = frag["table"].lower()
+        vf = _verb_family(verb)
         if (f, verb, tbl) in dyn_by_ftv or (f, verb, tbl) in static_ri_index:
             dynamic_manifest_matched_count += 1
-        elif (f, ln, verb, tbl) in drifted_by_key and (f, tbl) in ext_ok_by_file_table:
+        elif ext_ok_by_fvt.get((f, vf, tbl), 0) > 0:
             drifted_static_ok_count += 1
         else:
             unaccounted_inventory_fragments.append(f"{f}:{ln} ({verb} {tbl})")

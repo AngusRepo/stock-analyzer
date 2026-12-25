@@ -1730,630 +1730,364 @@
       "conclusion": "direct_translate",
       "rationale": "Retention release receipt `INSERT INTO learning_retention_releases_v1 ... CASE WHEN changes()=? THEN ? ELSE -1 END` is captured in `pg_mirror_retention_ts_captured.json` and translated directly via `d1_meta.prev_changes`.",
       "verify_from_captured_ts": "receipt_insert_sql"
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1286,
+      "verb": "DELETE FROM",
+      "tables": [
+        "selection_reference_snapshots_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Interpolates constant `validatedAttempt` EXISTS subquery into standard parameterized DELETE FROM selection_reference_snapshots_v1.",
+      "sample_sql": "DELETE FROM selection_reference_snapshots_v1\n WHERE signal_date=? AND producer_run_id=? AND EXISTS (\n   SELECT 1\n     FROM selection_evidence_staging_runs_v1 s\n    WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated'\n      AND s.payload_checksum=?\n      AND s.staged_reference_count=s.expected_reference_count\n      AND s.staged_cell_count=s.expected_cell_count\n      AND NOT EXISTS (\n        SELECT 1 FROM strategy_label_matrix_runs_v4 ready\n         WHERE ready.producer_run_id=s.producer_run_id AND ready.status='ready'\n      )\n )",
+      "sample_params": [
+        "2026-12-20",
+        "run-1",
+        "run-1",
+        "att-1",
+        "chk-1"
+      ]
     }
   ],
   "concurrent_overwrite_parity_latency_note": "Concurrent out-of-order row_image overwrites (SPEC #8) are detected by pg_mirror.parity: within 24h by daily 05:00 TW L0/L1/L2 for rows inside each table's daily window (3 trading days standard; 28 days for the 10 late-maturing tables; full L0 for small tables <20k rows), and at most 7 days (Saturday weekly full-table COUNT + <200k canonical checksum) for historical rows outside the daily window.",
   "inventory_static_drifted_conclusions": [
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 2949,
-      "current_extracted_line": 2988,
-      "verb": "UPDATE",
-      "table": "model_artifact_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 2975,
-      "current_extracted_line": 2988,
-      "verb": "UPDATE",
-      "table": "model_artifact_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3021,
-      "current_extracted_line": 3060,
-      "verb": "UPDATE",
-      "table": "model_champion_history",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3653,
-      "current_extracted_line": 3693,
-      "verb": "UPDATE",
-      "table": "model_artifact_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3654,
-      "current_extracted_line": 3693,
-      "verb": "UPDATE",
-      "table": "model_artifact_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3658,
-      "current_extracted_line": 3698,
-      "verb": "UPDATE",
-      "table": "model_champion_history",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3675,
-      "current_extracted_line": 3715,
       "verb": "UPDATE",
       "table": "active8_ensemble_artifacts_v1",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "ml-controller/services/model_artifact_registry.py",
-      "inventory_line": 3676,
-      "current_extracted_line": 3715,
       "verb": "UPDATE",
-      "table": "active8_ensemble_artifacts_v1",
+      "table": "model_artifact_registry",
+      "occurrence_count": 4,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "ml-controller/services/model_artifact_registry.py",
+      "verb": "UPDATE",
+      "table": "model_champion_history",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "tools/r33_cutover_switch.py",
-      "inventory_line": 604,
-      "current_extracted_line": 650,
       "verb": "DELETE FROM",
       "table": "active8_ensemble_artifacts_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 373,
-      "current_extracted_line": 430,
-      "verb": "INSERT INTO",
-      "table": "canonical_selection_labels_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 412,
-      "current_extracted_line": 470,
       "verb": "DELETE FROM",
       "table": "canonical_selection_label_rejections_v4",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 419,
-      "current_extracted_line": 430,
       "verb": "DELETE FROM",
       "table": "canonical_selection_labels_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 426,
-      "current_extracted_line": 470,
-      "verb": "DELETE FROM",
-      "table": "canonical_selection_label_rejections_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 433,
-      "current_extracted_line": 470,
       "verb": "INSERT INTO",
       "table": "canonical_selection_label_rejections_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/canonicalSelectionLabels.ts",
-      "inventory_line": 444,
-      "current_extracted_line": 506,
       "verb": "INSERT INTO",
       "table": "canonical_selection_label_runs_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/canonicalSelectionLabels.ts",
+      "verb": "INSERT INTO",
+      "table": "canonical_selection_labels_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "inventory_line": 248,
-      "current_extracted_line": 256,
       "verb": "INSERT INTO",
       "table": "strategy_redundancy_artifacts_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1009,
-      "current_extracted_line": 1044,
-      "verb": "INSERT INTO",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1069,
-      "current_extracted_line": 1104,
       "verb": "DELETE FROM",
       "table": "selection_reference_snapshots_staging_v1",
+      "occurrence_count": 3,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1077,
-      "current_extracted_line": 1112,
       "verb": "DELETE FROM",
       "table": "strategy_label_matrix_staging_v4",
+      "occurrence_count": 5,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1088,
-      "current_extracted_line": 1123,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1133,
-      "current_extracted_line": 1112,
       "verb": "INSERT INTO",
-      "table": "strategy_label_matrix_staging_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1218,
-      "current_extracted_line": 1253,
-      "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1250,
-      "current_extracted_line": 1289,
-      "verb": "DELETE FROM",
-      "table": "selection_reference_snapshots_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1254,
-      "current_extracted_line": 1289,
       "verb": "INSERT INTO",
       "table": "selection_reference_snapshots_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1285,
-      "current_extracted_line": 1320,
-      "verb": "INSERT INTO",
-      "table": "strategy_label_matrix_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1318,
-      "current_extracted_line": 1353,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_runs_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1355,
-      "current_extracted_line": 1393,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1366,
-      "current_extracted_line": 1404,
-      "verb": "DELETE FROM",
-      "table": "strategy_label_matrix_staging_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1373,
-      "current_extracted_line": 1411,
-      "verb": "DELETE FROM",
-      "table": "selection_reference_snapshots_staging_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1397,
-      "current_extracted_line": 1404,
-      "verb": "DELETE FROM",
-      "table": "strategy_label_matrix_staging_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1398,
-      "current_extracted_line": 1411,
-      "verb": "DELETE FROM",
-      "table": "selection_reference_snapshots_staging_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1410,
-      "current_extracted_line": 1393,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1579,
-      "current_extracted_line": 1617,
-      "verb": "INSERT INTO",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1644,
-      "current_extracted_line": 1682,
-      "verb": "DELETE FROM",
-      "table": "strategy_label_matrix_staging_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1654,
-      "current_extracted_line": 1617,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1668,
-      "current_extracted_line": 1682,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_staging_v4",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1724,
-      "current_extracted_line": 1692,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1755,
-      "current_extracted_line": 1793,
       "verb": "INSERT INTO",
       "table": "strategy_label_matrix_v4",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1822,
-      "current_extracted_line": 1863,
       "verb": "UPDATE",
       "table": "selection_evidence_staging_runs_v1",
+      "occurrence_count": 8,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1833,
-      "current_extracted_line": 1874,
-      "verb": "DELETE FROM",
-      "table": "strategy_label_matrix_staging_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/selectionReferenceEvidence.ts",
-      "inventory_line": 1906,
-      "current_extracted_line": 1947,
-      "verb": "UPDATE",
-      "table": "selection_evidence_staging_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/signalStrengthBuckets.ts",
-      "inventory_line": 40,
-      "current_extracted_line": 47,
       "verb": "INSERT INTO",
       "table": "signal_strength_bucket_daily_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyEvidenceMetrics.ts",
-      "inventory_line": 854,
-      "current_extracted_line": 873,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_metrics_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "inventory_line": 417,
-      "current_extracted_line": 465,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "strategy_evidence_owner_calibration_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "inventory_line": 448,
-      "current_extracted_line": 496,
-      "verb": "INSERT OR IGNORE INTO",
-      "table": "strategy_evidence_owner_calibration_artifacts_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
-      "inventory_line": 466,
-      "current_extracted_line": 514,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_owner_calibration_head_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "strategy_evidence_owner_calibration_artifacts_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyEvidenceOwnerCalibration.ts",
+      "verb": "INSERT OR IGNORE INTO",
+      "table": "strategy_evidence_owner_calibration_runs_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 2432,
-      "current_extracted_line": 2440,
-      "verb": "INSERT INTO",
-      "table": "strategy_learning_head",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 2645,
-      "current_extracted_line": 2654,
-      "verb": "INSERT INTO",
-      "table": "strategy_reward_ledger",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 3441,
-      "current_extracted_line": 3527,
       "verb": "DELETE FROM",
       "table": "strategy_reward_ledger",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 3731,
-      "current_extracted_line": 3829,
       "verb": "INSERT INTO",
       "table": "strategy_adaptive_policy_history_v2",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 4806,
-      "current_extracted_line": 4927,
       "verb": "INSERT INTO",
       "table": "strategy_evidence_rebuild_runs_v5",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 5165,
-      "current_extracted_line": 5291,
+      "verb": "INSERT INTO",
+      "table": "strategy_learning_head",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_reward_ledger",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyLearning.ts",
       "verb": "UPDATE",
       "table": "selection_reference_snapshots_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 5504,
-      "current_extracted_line": 5642,
       "verb": "UPDATE",
       "table": "strategy_evidence_rebuild_runs_v5",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyLearning.ts",
-      "inventory_line": 5539,
-      "current_extracted_line": 5642,
-      "verb": "UPDATE",
-      "table": "strategy_evidence_rebuild_runs_v5",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1404,
-      "current_extracted_line": 1427,
-      "verb": "INSERT INTO",
-      "table": "strategy_marginal_edge_runs_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1485,
-      "current_extracted_line": 1508,
-      "verb": "INSERT INTO",
-      "table": "strategy_marginal_edge_v4",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1533,
-      "current_extracted_line": 1556,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_dates_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1563,
-      "current_extracted_line": 1586,
-      "verb": "INSERT INTO",
-      "table": "strategy_replacement_decisions_v5",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1629,
-      "current_extracted_line": 1652,
-      "verb": "INSERT INTO",
-      "table": "strategy_replacement_cutover_guards_v5",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1648,
-      "current_extracted_line": 1671,
-      "verb": "UPDATE",
-      "table": "strategy_spec_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1656,
-      "current_extracted_line": 1671,
-      "verb": "UPDATE",
-      "table": "strategy_spec_registry",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1664,
-      "current_extracted_line": 1652,
-      "verb": "INSERT INTO",
-      "table": "strategy_replacement_cutover_guards_v5",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1697,
-      "current_extracted_line": 1720,
       "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_head_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1736,
-      "current_extracted_line": 1760,
-      "verb": "UPDATE",
+      "verb": "INSERT INTO",
       "table": "strategy_marginal_edge_runs_v4",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
-      "inventory_line": 1745,
-      "current_extracted_line": 1760,
+      "verb": "INSERT INTO",
+      "table": "strategy_marginal_edge_v4",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_replacement_cutover_guards_v5",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_replacement_decisions_v5",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
       "verb": "UPDATE",
       "table": "strategy_marginal_edge_runs_v4",
+      "occurrence_count": 2,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyMarginalEdgeV4.ts",
+      "verb": "UPDATE",
+      "table": "strategy_spec_registry",
+      "occurrence_count": 2,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
-      "inventory_line": 365,
-      "current_extracted_line": 390,
+      "verb": "INSERT INTO",
+      "table": "strategy_route_backfill_eligibility_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
       "verb": "UPDATE",
       "table": "strategy_route_backfill_eligibility_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyRouteBackfillEligibility.ts",
-      "inventory_line": 379,
-      "current_extracted_line": 390,
-      "verb": "INSERT INTO",
-      "table": "strategy_route_backfill_eligibility_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     },
     {
       "file": "worker/src/lib/strategyRouteCalibration.ts",
-      "inventory_line": 441,
-      "current_extracted_line": 485,
-      "verb": "INSERT INTO",
-      "table": "strategy_route_calibration_runs_v1",
-      "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
-    },
-    {
-      "file": "worker/src/lib/strategyRouteCalibration.ts",
-      "inventory_line": 496,
-      "current_extracted_line": 526,
       "verb": "INSERT INTO",
       "table": "strategy_route_calibration_head_v1",
+      "occurrence_count": 1,
       "conclusion": "direct_translate",
-      "rationale": "Static translatable SQL whose line number shifted since S1-0 inventory snapshot; verified extracted & translated cleanly in live measure_static_coverage."
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
+    },
+    {
+      "file": "worker/src/lib/strategyRouteCalibration.ts",
+      "verb": "INSERT INTO",
+      "table": "strategy_route_calibration_runs_v1",
+      "occurrence_count": 1,
+      "conclusion": "direct_translate",
+      "rationale": "Line-number-independent static translatable SQL verified live via collect_static_dml_statements + translate_dml (CR r2 F1)."
     }
   ]
 }

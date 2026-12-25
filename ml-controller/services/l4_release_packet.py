@@ -303,7 +303,8 @@ POLICY_PACKET_SCHEMAS=('l4-policy-v2-packet-v1','l4-policy-change-packet-v1','l4
     'l4-policy-risk-nested-add-packet-v1',
     'l4-policy-risk-value-packet-v1','l4-policy-opb-packet-v1','l4-policy-fees-packet-v1',
     'l4-policy-allocation-packet-v1','l4-policy-circuit-scales-packet-v1',
-    'l4-policy-circuit-dead-fields-packet-v1','l4-policy-adaptive-meta-packet-v1',
+    'l4-policy-circuit-dead-fields-packet-v1','l4-policy-intraday-dead-fields-packet-v1',
+    'l4-policy-adaptive-meta-packet-v1',
     'l4-policy-drawdown-halt-packet-v1','l4-policy-position-packet-v1',
     'l4-policy-swing-entry-packet-v1','l4-policy-swing-entry-value-packet-v1')
 
@@ -479,6 +480,41 @@ def prepare_policy_circuit_dead_fields_packet(*,raw_config,merged_config,risk_co
                 raise ValueError('l4_policy_circuit_dead_fields_raw_missing:bullAlignmentThreshold')
             del raw_circuit['bullAlignmentThreshold']
     return {'schema_version':'l4-policy-circuit-dead-fields-packet-v1','activation':activation,
+        'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
+        'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
+        'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),
+        'previous_risk_config_checksum':approval_digest(risk_config),'next_risk_config_checksum':approval_digest(risk_config),
+        'approved_policy_identity':activation['next_policy_identity'],
+        'write_order':['trading:config'],'rollback_order':['trading:config'],
+        'engineering_receipt':deepcopy(engineering_receipt),
+        'remote_mutations_executed':False,'deployment_requires_separate_authorization':True}
+
+
+def prepare_policy_intraday_dead_fields_packet(*,raw_config,merged_config,risk_config,engineering_receipt,source_reference):
+    """A link that removes the four retired trading:config.intraday fields left unread after board#821 (board#903).
+
+    Only trading:config is written; the policy and risk_config stay. Both raw and merged lose the exact
+    same retired intraday keys so the Worker merged readback matches the grant. Starts at the live step or
+    continues a chain like prepare_policy_circuit_dead_fields_packet.
+    """
+    from services.l4_policy_activation import INTRADAY_DEAD_FIELDS,intraday_dead_fields_change_document
+    from services.paired_nav_journal import digest as approval_digest
+    if raw_config.get('l4Distribution')!=merged_config.get('l4Distribution'):
+        raise ValueError('l4_policy_intraday_dead_fields_raw_policy_not_merged_policy')
+    activation,next_merged=intraday_dead_fields_change_document(merged_config,
+        engineering_receipt_checksum=approval_digest(engineering_receipt),source_reference=source_reference)
+    next_raw=deepcopy(raw_config)
+    raw_intraday=next_raw.get('intraday')
+    if not isinstance(raw_intraday,dict):
+        raise ValueError('l4_policy_intraday_dead_fields_raw_intraday_missing')
+    raw_removed=sorted(key for key in INTRADAY_DEAD_FIELDS if key in raw_intraday)
+    if raw_removed!=activation['removed_intraday_keys']:
+        raise ValueError('l4_policy_intraday_dead_fields_raw_mismatch')
+    for key in raw_removed:
+        del raw_intraday[key]
+    if any(next_merged['intraday'].get(k)!=v for k,v in raw_intraday.items()):
+        raise ValueError('l4_policy_intraday_dead_fields_raw_not_merged_intraday')
+    return {'schema_version':'l4-policy-intraday-dead-fields-packet-v1','activation':activation,
         'next_config':next_raw,'next_merged_config':next_merged,'next_risk_config':deepcopy(risk_config),
         'rollback_config':deepcopy(raw_config),'rollback_risk_config':deepcopy(risk_config),
         'previous_config_checksum':approval_digest(raw_config),'next_config_checksum':approval_digest(next_raw),

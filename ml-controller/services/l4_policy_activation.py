@@ -19,7 +19,10 @@ owner and both values match (policy and risk_config unchanged).
 policy and risk_config unchanged), e.g. l4SecondWaitingDeadlineFill (board#644: the 13:20 second_waiting
 limit fill; absent means off). `l4-policy-drawdown-halt-owner-move-v1` moves `trading:config.circuit.drawdownHalt` into
 `trading:risk_config.portfolio.drawdownHalt` in one reviewed step (risk_config written first,
-then trading:config; policy unchanged). One release stages a chain of them as P1..Pn
+then trading:config; policy unchanged). `l4-policy-intraday-dead-fields-removal-v1` removes the
+four retired `trading:config.intraday` fields (`rescoreExitThreshold`, `rescoreWarnThreshold`,
+`rescoreDecaySensitivity`, `maxRescoreExitsPerDay`) left unread after board#821 while preserving
+every other field (policy and risk_config unchanged). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
 step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
@@ -40,6 +43,7 @@ POSITION_SCHEMA = 'l4-policy-position-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
+INTRADAY_DEAD_FIELDS_SCHEMA = 'l4-policy-intraday-dead-fields-removal-v1'
 ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
@@ -47,8 +51,17 @@ SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_VALUE_SCHEMA,
            OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
+           INTRADAY_DEAD_FIELDS_SCHEMA,
            ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, POSITION_SCHEMA,
            SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
+# board#903 (follow-up to board#821): retired trading:config.intraday fields with no remaining reader;
+# only these four keys may be removed (rescoreEnabled and rescoreCooldownMin stay untouched).
+INTRADAY_DEAD_FIELDS = frozenset({
+    'rescoreExitThreshold',
+    'rescoreWarnThreshold',
+    'rescoreDecaySensitivity',
+    'maxRescoreExitsPerDay',
+})
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
 _RISK_PATH_SEGMENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
@@ -943,6 +956,46 @@ def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_c
     return activation, config
 
 
+def next_intraday_dead_fields_config(trading_config):
+    """Remove retired trading:config.intraday fields left unread after board#821 (board#903)."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('intraday_dead_fields_source_policy')
+    intraday = trading_config.get('intraday')
+    if not isinstance(intraday, dict):
+        raise _fail('intraday_dead_fields_source')
+    removed = sorted(key for key in INTRADAY_DEAD_FIELDS if key in intraday)
+    if not removed:
+        raise _fail('intraday_dead_fields_nothing_to_remove')
+    config = deepcopy(trading_config)
+    for key in removed:
+        del config['intraday'][key]
+    return config, removed
+
+
+def intraday_dead_fields_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    """Intraday dead-fields link (board#903): remove retired intraday fields; policy and risk_config stay."""
+    config, removed = next_intraday_dead_fields_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {
+        'schema_version': INTRADAY_DEAD_FIELDS_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'removed_intraday_keys': removed,
+        'previous_policy_checksum': digest(l4),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_intraday_checksum': digest(trading_config.get('intraday')),
+        'next_intraday_checksum': digest(config['intraday']),
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
+    return activation, config
+
+
 def _adaptive_params_identity(adaptive_params):
     """Project and normalize ml:adaptive_params identically to frozen_policy_identity + runtime_configuration_identity."""
     from services.active8_paper_admission import runtime_configuration_identity
@@ -1229,6 +1282,14 @@ def expected_configuration(state, activation):
                 or activation.get('next_circuit_checksum') != digest(config['circuit'])
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('circuit_dead_fields_change')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
+    elif activation.get('schema_version') == INTRADAY_DEAD_FIELDS_SCHEMA:
+        config, removed = next_intraday_dead_fields_config(trading)
+        if (activation.get('removed_intraday_keys') != removed
+                or activation.get('previous_intraday_checksum') != digest(trading.get('intraday'))
+                or activation.get('next_intraday_checksum') != digest(config['intraday'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('intraday_dead_fields_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
         l4 = trading.get('l4Distribution')

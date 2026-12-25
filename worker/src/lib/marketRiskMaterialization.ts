@@ -192,3 +192,86 @@ export async function runStoredRiskV2DriftCheck(coreDb:D1Database,portfolio:Para
   const summary=`stored_risk_v2_drift since=${sinceDate} checked=${checked} skipped_pre_v2=${skipped} failed=${failures.length} policy_changed=${policyChanged.length}`
   return {ok:failures.length===0,summary,failures,policyChanged}
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+export const MARKET_RISK_STRESS_V2_UPSERT_PG_SQL =
+  'INSERT INTO core.market_risk_stress_v2 ' +
+  '(date, schema_version, status, score, calibrated_score, level, quality_checksum, json, checksum, updated_at) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ' +
+  'ON CONFLICT (date) DO UPDATE SET ' +
+  'schema_version = EXCLUDED.schema_version, ' +
+  'status = EXCLUDED.status, ' +
+  'score = EXCLUDED.score, ' +
+  'calibrated_score = EXCLUDED.calibrated_score, ' +
+  'level = EXCLUDED.level, ' +
+  'quality_checksum = EXCLUDED.quality_checksum, ' +
+  'json = EXCLUDED.json, ' +
+  'checksum = EXCLUDED.checksum, ' +
+  'updated_at = EXCLUDED.updated_at'
+
+export const MARKET_RISK_BY_DATE_PG_SQL =
+  'SELECT id, date, vix, vix_level, twii_close, twii_vol20, twii_ma20, twii_bias, ' +
+  'foreign_consecutive_sell, foreign_net_5d, margin_ratio, limit_down_count, limit_down_pct, ' +
+  'risk_score, risk_level, risk_summary, adl_value, adl_trend, margin_maintenance_rate, ' +
+  'bull_alignment_count, bull_alignment_pct, calculated_at ' +
+  'FROM core.market_risk WHERE date = $1 LIMIT 1'
+
+export const MARKET_RISK_QUALITY_BY_DATE_PG_SQL =
+  'SELECT date, schema_version, status, known_score, upper_score, json, checksum, updated_at ' +
+  'FROM core.market_risk_quality_v1 WHERE date = $1'
+
+export const MARKET_RISK_UPSERT_PG_SQL =
+  'INSERT INTO core.market_risk ' +
+  '(date, vix, vix_level, twii_close, twii_vol20, twii_ma20, twii_bias, ' +
+  'foreign_consecutive_sell, foreign_net_5d, margin_ratio, ' +
+  'limit_down_count, limit_down_pct, risk_score, risk_level, risk_summary, ' +
+  'adl_value, adl_trend, bull_alignment_count, bull_alignment_pct) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19) ' +
+  'ON CONFLICT (date) DO UPDATE SET ' +
+  'vix = EXCLUDED.vix, vix_level = EXCLUDED.vix_level, twii_close = EXCLUDED.twii_close, ' +
+  'twii_vol20 = EXCLUDED.twii_vol20, twii_ma20 = EXCLUDED.twii_ma20, twii_bias = EXCLUDED.twii_bias, ' +
+  'foreign_consecutive_sell = EXCLUDED.foreign_consecutive_sell, foreign_net_5d = EXCLUDED.foreign_net_5d, ' +
+  'margin_ratio = EXCLUDED.margin_ratio, limit_down_count = EXCLUDED.limit_down_count, ' +
+  'limit_down_pct = EXCLUDED.limit_down_pct, risk_score = EXCLUDED.risk_score, ' +
+  'risk_level = EXCLUDED.risk_level, risk_summary = EXCLUDED.risk_summary, ' +
+  'adl_value = EXCLUDED.adl_value, adl_trend = EXCLUDED.adl_trend, ' +
+  'bull_alignment_count = EXCLUDED.bull_alignment_count, bull_alignment_pct = EXCLUDED.bull_alignment_pct, ' +
+  'margin_maintenance_rate = NULL, ' +
+  "calculated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+
+export const MARKET_RISK_QUALITY_UPSERT_PG_SQL =
+  'INSERT INTO core.market_risk_quality_v1 ' +
+  '(date, schema_version, status, known_score, upper_score, json, checksum, updated_at) ' +
+  'VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ' +
+  'ON CONFLICT (date) DO UPDATE SET ' +
+  'schema_version = EXCLUDED.schema_version, ' +
+  'status = EXCLUDED.status, ' +
+  'known_score = EXCLUDED.known_score, ' +
+  'upper_score = EXCLUDED.upper_score, ' +
+  'json = EXCLUDED.json, ' +
+  'checksum = EXCLUDED.checksum, ' +
+  'updated_at = EXCLUDED.updated_at'
+
+export const MARKET_BREADTH_UPDATE_BULL_ALIGNMENT_PG_SQL =
+  'UPDATE market.market_breadth SET bull_alignment_pct = $1 WHERE date = $2'
+
+export const MARKET_RISK_QUALITY_READBACK_PG_SQL =
+  'SELECT r.risk_score, q.date, q.schema_version, q.status, q.known_score, q.upper_score, ' +
+  'q.json, q.checksum, q.updated_at ' +
+  'FROM core.market_risk r JOIN core.market_risk_quality_v1 q ON r.date = q.date WHERE r.date = $1'
+
+export const MARKET_RISK_STRESS_V2_BY_DATE_PG_SQL =
+  'SELECT date, schema_version, status, score, calibrated_score, level, quality_checksum, ' +
+  'json, checksum, updated_at ' +
+  'FROM core.market_risk_stress_v2 WHERE date = $1'
+
+export const MARKET_RISK_DRIFT_CHECK_ROWS_PG_SQL =
+  'SELECT q.date AS q_date, q.json AS q_json, q.checksum AS q_checksum, q.updated_at AS q_updated_at, ' +
+  's.date, s.schema_version, s.status, s.score, s.calibrated_score, s.level, ' +
+  's.quality_checksum, s.json, s.checksum, s.updated_at ' +
+  'FROM core.market_risk_quality_v1 q LEFT JOIN core.market_risk_stress_v2 s ON s.date = q.date ' +
+  'WHERE q.date >= $1 ORDER BY q.date ASC'
+
+export const MARKET_RISK_STRESS_V2_LATEST_DATE_PG_SQL =
+  'SELECT MAX(date) AS date FROM core.market_risk_stress_v2'

@@ -1021,3 +1021,197 @@ def main() -> dict[str, Any]:
 
 if __name__ == "__main__":
     main()
+
+
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+RESOLVE_RUN_DATES_LATEST_PG_SQL = (
+    "SELECT MAX(date) AS date "
+    "FROM core.daily_recommendations "
+    "WHERE signal IS NOT NULL "
+    "AND confidence IS NOT NULL "
+    "AND score_components LIKE '%score_v2%'"
+)
+
+MAIN_RECOMMENDATIONS_BY_DATE_PG_SQL = (
+    "SELECT symbol, name, market_segment, score "
+    "FROM core.daily_recommendations "
+    "WHERE date = $1 ORDER BY rank ASC LIMIT 80"
+)
+
+
+def build_tags_query_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return (
+        "SELECT symbol, tag, tag_type, weight FROM market.finlab_taxonomy_tags "
+        f"WHERE symbol IN ({placeholders}) "
+        "AND ((tag_type = 'industry' AND source = 'finlab.security_categories') "
+        "OR (tag_type IN ('industry_theme', 'subindustry') "
+        "AND source = 'finlab.security_industry_themes'))"
+    )
+
+
+def build_finlab_taxonomy_tags_query_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return (
+        "SELECT symbol, tag, tag_type, weight "
+        "FROM market.finlab_taxonomy_tags "
+        f"WHERE symbol IN ({placeholders}) "
+        "AND ((tag_type = 'industry' AND source = 'finlab.security_categories') "
+        "OR (tag_type IN ('industry_theme', 'subindustry') "
+        "AND source = 'finlab.security_industry_themes'))"
+    )
+
+
+def build_upsert_external_pg_sql(row_count: int) -> str:
+    if row_count <= 0:
+        raise ValueError("row_count must be positive")
+    casts = (
+        "text", "text", "text", "text", "text", "text", "text",
+        "text", "text", "double precision", "double precision",
+        "text", "bigint", "text", "text",
+    )
+    width = len(casts)
+    row_tuples = []
+    for row_idx in range(row_count):
+        base = row_idx * width
+        cols_expr = ", ".join(f"${base + col_idx + 1}::{ctype}" for col_idx, ctype in enumerate(casts))
+        row_tuples.append(f"({cols_expr})")
+    values_sql = ", ".join(row_tuples)
+    return (
+        "WITH incoming ("
+        "source_id, source_kind, title, published_at, source_url, symbols_json, themes_json, "
+        "allowed_use, decision_effect, source_quality_score, entity_linking_confidence, "
+        "spam_filter_status, accepted, packet_checksum, raw_json"
+        f") AS (VALUES {values_sql}) "
+        "INSERT INTO market.external_evidence_items ("
+        "source_id, source_kind, title, published_at, source_url, symbols_json, themes_json, "
+        "allowed_use, decision_effect, source_quality_score, entity_linking_confidence, "
+        "spam_filter_status, accepted, packet_checksum, raw_json"
+        ") "
+        "SELECT i.source_id, i.source_kind, i.title, i.published_at, i.source_url, "
+        "i.symbols_json, i.themes_json, i.allowed_use, i.decision_effect, "
+        "i.source_quality_score, i.entity_linking_confidence, i.spam_filter_status, "
+        "i.accepted, i.packet_checksum, i.raw_json "
+        "FROM incoming AS i "
+        "WHERE NOT EXISTS ("
+        "SELECT 1 FROM market.external_evidence_items AS existing "
+        "WHERE existing.source_id = i.source_id "
+        "AND existing.source_url = i.source_url "
+        "AND existing.published_at = i.published_at "
+        "LIMIT 1"
+        ")"
+    )
+
+
+def build_upsert_theme_pg_sql(row_count: int) -> str:
+    if row_count <= 0:
+        raise ValueError("row_count must be positive")
+    width = 11
+    row_tuples = [
+        "(" + ", ".join(f"${row_idx * width + col_idx + 1}" for col_idx in range(width)) + ")"
+        for row_idx in range(row_count)
+    ]
+    values_sql = ", ".join(row_tuples)
+    return (
+        "INSERT INTO market.theme_signals ("
+        "date, concept, source, score, sentiment_avg, evidence_count, symbols_json, "
+        "top_titles, allowed_use, decision_effect, generated_at"
+        f") VALUES {values_sql} "
+        "ON CONFLICT (date, concept, source) DO UPDATE SET "
+        "score = EXCLUDED.score, "
+        "sentiment_avg = EXCLUDED.sentiment_avg, "
+        "evidence_count = EXCLUDED.evidence_count, "
+        "symbols_json = EXCLUDED.symbols_json, "
+        "top_titles = EXCLUDED.top_titles, "
+        "allowed_use = EXCLUDED.allowed_use, "
+        "decision_effect = EXCLUDED.decision_effect, "
+        "generated_at = EXCLUDED.generated_at"
+    )
+
+
+def build_upsert_features_pg_sql(row_count: int) -> str:
+    if row_count <= 0:
+        raise ValueError("row_count must be positive")
+    width = 8
+    row_tuples = [
+        "(" + ", ".join(f"${row_idx * width + col_idx + 1}" for col_idx in range(width)) + ")"
+        for row_idx in range(row_count)
+    ]
+    values_sql = ", ".join(row_tuples)
+    return (
+        "INSERT INTO market.stock_theme_features ("
+        "date, symbol, concept, score, evidence_count, source_breakdown_json, "
+        "top_titles, generated_at"
+        f") VALUES {values_sql} "
+        "ON CONFLICT (date, symbol, concept) DO UPDATE SET "
+        "score = EXCLUDED.score, "
+        "evidence_count = EXCLUDED.evidence_count, "
+        "source_breakdown_json = EXCLUDED.source_breakdown_json, "
+        "top_titles = EXCLUDED.top_titles, "
+        "generated_at = EXCLUDED.generated_at"
+    )
+
+
+UPSERT_QUALITY_PG_SQL = (
+    "INSERT INTO market.source_quality_metrics ("
+    "source, dataset, as_of_date, freshness_status, missing_rate, duplicate_rate, "
+    "schema_drift_status, entity_link_confidence, latest_materialization, metrics_json"
+    ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+    "ON CONFLICT (source, dataset, as_of_date) DO UPDATE SET "
+    "freshness_status = EXCLUDED.freshness_status, "
+    "missing_rate = EXCLUDED.missing_rate, "
+    "duplicate_rate = EXCLUDED.duplicate_rate, "
+    "schema_drift_status = EXCLUDED.schema_drift_status, "
+    "entity_link_confidence = EXCLUDED.entity_link_confidence, "
+    "latest_materialization = EXCLUDED.latest_materialization, "
+    "metrics_json = EXCLUDED.metrics_json"
+)
+
+
+def build_count_generated_theme_signals_pg_sql(date_count: int) -> str:
+    if date_count <= 0:
+        raise ValueError("date_count must be positive")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, date_count + 1))
+    return (
+        f"SELECT COUNT(*) AS n FROM market.theme_signals "
+        f"WHERE date IN ({placeholders}) AND generated_at = ${date_count + 1}"
+    )
+
+
+def build_count_generated_stock_theme_features_pg_sql(date_count: int) -> str:
+    if date_count <= 0:
+        raise ValueError("date_count must be positive")
+    placeholders = ", ".join(f"${idx}" for idx in range(1, date_count + 1))
+    return (
+        f"SELECT COUNT(*) AS n FROM market.stock_theme_features "
+        f"WHERE date IN ({placeholders}) AND generated_at = ${date_count + 1}"
+    )
+
+
+RECEIPT_SOURCE_QUALITY_COUNT_PG_SQL = (
+    "SELECT COUNT(*) AS quality_rows FROM market.source_quality_metrics "
+    "WHERE as_of_date = $1 "
+    "AND source IN ('official_rss', 'company_ir_rss', 'gdelt_events')"
+)
+
+POST_EXTERNAL_EVIDENCE_SUMMARY_PG_SQL = (
+    "SELECT source_id, COUNT(*) AS rows, "
+    "SUM(CASE WHEN accepted = 1 THEN 1 ELSE 0 END) AS accepted, "
+    "MAX(published_at) AS latest "
+    "FROM market.external_evidence_items "
+    "GROUP BY source_id "
+    "ORDER BY source_id ASC"
+)
+
+POST_SOURCE_QUALITY_METRICS_PG_SQL = (
+    "SELECT source, dataset, freshness_status, missing_rate, entity_link_confidence, "
+    "latest_materialization, metrics_json "
+    "FROM market.source_quality_metrics "
+    "WHERE source IN ('official_rss', 'company_ir_rss', 'gdelt_events') "
+    "ORDER BY source ASC, dataset ASC"
+)

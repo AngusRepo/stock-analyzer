@@ -160,3 +160,50 @@ export async function syncFinLabIndustryProjection(env: Bindings): Promise<{
     cleared: changed.filter((row) => !canonical.has(String(row.symbol))).length,
   }
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+export const AUDIT_FINLAB_TAXONOMY_CANONICAL_PG_SQL =
+  "SELECT " +
+  "SUM(CASE WHEN tag_type = 'industry' THEN 1 ELSE 0 END) AS industry_rows, " +
+  "COUNT(DISTINCT CASE WHEN tag_type = 'industry' THEN symbol END) AS industry_symbols, " +
+  "SUM(CASE WHEN tag_type = 'industry_theme' THEN 1 ELSE 0 END) AS industry_theme_rows, " +
+  "COUNT(DISTINCT CASE WHEN tag_type = 'industry_theme' THEN symbol END) AS industry_theme_symbols, " +
+  "SUM(CASE WHEN tag_type = 'subindustry' THEN 1 ELSE 0 END) AS subindustry_rows, " +
+  "COUNT(DISTINCT CASE WHEN tag_type = 'subindustry' THEN symbol END) AS subindustry_symbols, " +
+  "MAX(as_of_date) AS latest_as_of_date " +
+  "FROM market.finlab_taxonomy_tags " +
+  "WHERE (tag_type = 'industry' AND source = $1) " +
+  "OR (tag_type IN ('industry_theme', 'subindustry') AND source = $2)"
+
+export const AUDIT_FINLAB_TAXONOMY_LEGACY_TAGS_PG_SQL =
+  'SELECT COUNT(*) AS total FROM market.stock_tags'
+
+export const AUDIT_FINLAB_TAXONOMY_UNEXPECTED_PG_SQL =
+  "SELECT COUNT(*) AS total " +
+  "FROM market.finlab_taxonomy_tags " +
+  "WHERE tag_type IN ('industry', 'industry_theme', 'subindustry') " +
+  "AND NOT (" +
+  "(tag_type = 'industry' AND source = $1) " +
+  "OR (tag_type IN ('industry_theme', 'subindustry') AND source = $2)" +
+  ")"
+
+export const LOAD_PRIMARY_FINLAB_INDUSTRIES_PG_SQL =
+  "SELECT symbol, tag " +
+  "FROM (" +
+  "SELECT symbol, tag, " +
+  "ROW_NUMBER() OVER (" +
+  "PARTITION BY symbol " +
+  "ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC" +
+  ") AS rn " +
+  "FROM market.finlab_taxonomy_tags " +
+  "WHERE tag_type = 'industry' AND source = $1" +
+  ") AS ranked " +
+  "WHERE rn = 1 " +
+  "ORDER BY symbol ASC"
+
+export const SYNC_CORE_STOCKS_SECTORS_PG_SQL =
+  'SELECT symbol, sector FROM core.stocks ORDER BY symbol ASC'
+
+export const SYNC_CORE_STOCKS_UPDATE_SECTOR_PG_SQL =
+  "UPDATE core.stocks SET sector = $1, updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') WHERE symbol = $2"

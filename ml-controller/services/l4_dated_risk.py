@@ -96,3 +96,53 @@ def estimate_risk(packet, symbols, *, daily_vol_floor=DAILY_VOL_FLOOR):
         repair_required_symbols=[s for s in symbols if packet['coverage'][s]['missing_price_dates']],
         data_guarantee='available observations retained; missing external data remains explicit')
     return result
+
+
+def estimate_beta(packet, symbols, *, reference_symbol, window):
+    """Estimate CAPM beta vs reference_symbol on the sealed dated risk packet (population moments)."""
+    if not is_dated_risk(packet) or packet.get('checksum')!=digest({k:v for k,v in packet.items() if k!='checksum'}):
+        raise ValueError('l4_risk_packet_checksum_invalid')
+    if not symbols or len(symbols)!=len(set(symbols)) or set(symbols)-set(packet['returns']):
+        raise ValueError('l4_risk_packet_symbols_invalid')
+    if type(window) is not int or not MIN_OBSERVATIONS<=window<=packet['lookback']:
+        raise ValueError('l4_beta_window_invalid')
+    if not isinstance(reference_symbol,str) or not reference_symbol:
+        raise ValueError('l4_beta_reference_invalid')
+    if reference_symbol not in packet['returns']:
+        return {'window':window,'reference_symbol':reference_symbol,'reference_available':False,
+            'beta':{},'unavailable':sorted(symbols),'observations':{s:0 for s in symbols}}
+    ref_raw=packet['returns'][reference_symbol][-window:]
+    ref=np.array([np.nan if v is None else float(v) for v in ref_raw],float)
+    ref_ok=np.isfinite(ref)
+    ref_n=int(ref_ok.sum())
+    if ref_n<MIN_OBSERVATIONS:
+        return {'window':window,'reference_symbol':reference_symbol,'reference_available':False,
+            'beta':{},'unavailable':sorted(symbols),'observations':{s:0 for s in symbols}}
+    ref_vals=ref[ref_ok]
+    ref_var=float(np.mean((ref_vals-np.mean(ref_vals))**2))
+    if not math.isfinite(ref_var) or ref_var<=0.:
+        return {'window':window,'reference_symbol':reference_symbol,'reference_available':False,
+            'beta':{},'unavailable':sorted(symbols),'observations':{s:0 for s in symbols}}
+    beta={};unavailable=[];observations={}
+    for symbol in symbols:
+        sym_raw=packet['returns'][symbol][-window:]
+        y=np.array([np.nan if v is None else float(v) for v in sym_raw],float)
+        if len(y)!=len(ref):
+            raise ValueError('l4_risk_packet_shape_invalid')
+        ok=np.isfinite(y)&ref_ok
+        count=int(ok.sum())
+        observations[symbol]=count
+        if count<MIN_OBSERVATIONS:
+            unavailable.append(symbol);continue
+        x_ok=ref[ok];y_ok=y[ok]
+        mx=float(np.mean(x_ok));my=float(np.mean(y_ok))
+        var_x=float(np.mean((x_ok-mx)**2))
+        if not math.isfinite(var_x) or var_x<=0.:
+            unavailable.append(symbol);continue
+        cov_xy=float(np.mean((x_ok-mx)*(y_ok-my)))
+        b=cov_xy/var_x
+        if not math.isfinite(b):
+            unavailable.append(symbol);continue
+        beta[symbol]=max(float(b),0.)
+    return {'window':window,'reference_symbol':reference_symbol,'reference_available':True,
+        'beta':beta,'unavailable':sorted(unavailable),'observations':observations}

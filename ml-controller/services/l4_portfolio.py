@@ -140,6 +140,7 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
     rhs = np.r_[np.zeros(2*n), current, effective_exposure, count_cap, capital_available]
     groups = {}
     group_rows = []
+    weighted_groups_meta = []
     membership_rows=[];membership_limits=[];membership_evidence={}
     for key,group in sorted((membership_groups or {}).items()):
         members=group.get('symbols') or [];limit=group.get('max_count')
@@ -159,10 +160,78 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         matrix=vstack([matrix,hstack([csc_matrix((len(membership_rows),n)),selection,csc_matrix((len(membership_rows),2*n+1))])],format='csc')
         lhs=np.r_[lhs,np.full(len(membership_rows),-np.inf)];rhs=np.r_[rhs,membership_limits]
     for group_id, group in sorted((exposure_groups or {}).items()):
+        if not group_id or not isinstance(group, dict):
+            raise ValueError('l4_portfolio_exposure_group_invalid')
+        has_old = ('symbols' in group) or ('cap' in group)
+        has_new = any(k in group for k in ('loadings', 'lower', 'upper', 'basis'))
+        if has_old and has_new:
+            raise ValueError('l4_portfolio_exposure_group_invalid')
+        if has_new:
+            loadings = group.get('loadings')
+            lower_bound = group.get('lower')
+            upper_bound = group.get('upper')
+            basis = group.get('basis')
+            if (basis != 'invested_weight' or not isinstance(loadings, dict) or not loadings
+                    or set(loadings) - set(symbols)
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                           for v in loadings.values())
+                    or (lower_bound is None and upper_bound is None)):
+                raise ValueError('l4_portfolio_exposure_group_invalid')
+            for bound in (lower_bound, upper_bound):
+                if bound is not None and (isinstance(bound, bool) or not isinstance(bound, (int, float))
+                                          or not math.isfinite(bound)):
+                    raise ValueError('l4_portfolio_exposure_group_invalid')
+            if lower_bound is not None and upper_bound is not None and float(lower_bound) > float(upper_bound):
+                raise ValueError('l4_portfolio_exposure_group_invalid')
+            clean_loadings = {s: float(loadings[s]) for s in sorted(loadings)}
+            loading_vec = np.array([clean_loadings[s] if s in clean_loadings else 0.0 for s in symbols], float)
+            member_mask = np.array([1.0 if s in clean_loadings else 0.0 for s in symbols], float)
+            locked_weight = float(member_mask @ lower)
+            locked_loading_sum = float(loading_vec @ lower)
+            c_lower = c_upper = r_lower = r_upper = None
+            if lower_bound is not None:
+                lb = float(lower_bound)
+                # Σ_{i in group} (l_i - L) w_i >= r_L  <=>  Σ_{i in group} (L - l_i) w_i <= -r_L
+                c_lower = float((loading_vec - lb * member_mask) @ lower)
+                r_lower = min(0.0, c_lower)
+                vec_lo = lb * member_mask - loading_vec
+                cap_lo = -r_lower
+                group_rows.append((vec_lo, cap_lo))
+                matrix = vstack([matrix, csc_matrix(np.r_[vec_lo, np.zeros(3*n+1)][None, :])], format='csc')
+                lhs = np.r_[lhs, -np.inf]
+                rhs = np.r_[rhs, cap_lo]
+            if upper_bound is not None:
+                ub = float(upper_bound)
+                # Σ_{i in group} (l_i - U) w_i <= r_U
+                c_upper = float((loading_vec - ub * member_mask) @ lower)
+                r_upper = max(0.0, c_upper)
+                vec_hi = loading_vec - ub * member_mask
+                cap_hi = r_upper
+                group_rows.append((vec_hi, cap_hi))
+                matrix = vstack([matrix, csc_matrix(np.r_[vec_hi, np.zeros(3*n+1)][None, :])], format='csc')
+                lhs = np.r_[lhs, -np.inf]
+                rhs = np.r_[rhs, cap_hi]
+            groups[group_id] = {
+                'loadings': clean_loadings,
+                'lower': float(lower_bound) if lower_bound is not None else None,
+                'upper': float(upper_bound) if upper_bound is not None else None,
+                'basis': basis,
+                'effective_lower_rhs': r_lower,
+                'effective_upper_rhs': r_upper,
+                'locked_contribution': {
+                    'weight': locked_weight,
+                    'loading_sum': locked_loading_sum,
+                    'lower': c_lower,
+                    'upper': c_upper,
+                },
+                'realized_loading': None,
+            }
+            weighted_groups_meta.append((group_id, loading_vec, member_mask))
+            continue
         members = group.get('symbols') or []
         cap = group.get('cap')
-        if (not group_id or not members or len(set(members)) != len(members)
-                or set(members)-set(symbols) or not isinstance(cap,(int,float))
+        if (not members or len(set(members)) != len(members)
+                or set(members)-set(symbols) or isinstance(cap, bool) or not isinstance(cap,(int,float))
                 or not math.isfinite(cap) or not 0 <= cap <= 1):
             raise ValueError('l4_portfolio_exposure_group_invalid')
         vector = np.array([float(symbol in members) for symbol in symbols])
@@ -327,6 +396,11 @@ def allocate(*, symbols, expected_gross, covariance, current_weights,
         raise ValueError('l4_portfolio_optimality_not_certified')
     if gap < -tolerance:
         raise ValueError('l4_portfolio_invalid_bound')
+    for group_id, loading_vec, member_mask in weighted_groups_meta:
+        member_w = float(member_mask @ best)
+        groups[group_id]['realized_loading'] = (
+            float((loading_vec @ best) / member_w) if member_w > WEIGHT_SUPPORT else None
+        )
     weights = {s: float(max(0., w)) for s, w in zip(symbols, best)}
     return {'weights': weights, 'cash_weight': float(1-best.sum()),
             'trade_uncertainty_penalty':float(uncertainty@abs(best-current)),

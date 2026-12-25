@@ -13,7 +13,7 @@ from services.l4_l3_baseline import native_baseline, attach_baseline
 from services.similarity_evidence import ledoit_wolf_covariance
 from services.l4_numeric_contract import DAILY_VOL_FLOOR, MIN_RETURN_OBSERVATIONS, WEIGHT_SUPPORT
 from services.l4_opb_selection import (POLICY_SCHEMA, arm_policies, context_identity, decision_inputs_digest, is_v2,
-    is_v3, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
+    is_v3, market_proxy, min_weight_for_value, objective_costs, risk_envelope, select_arm, validate_arms, validate_constraints)
 
 PLAN_SCHEMA = 'l4-portfolio-plan-v1'
 # Card #927: plans carrying compact `excluded_pairs_v2` use v2 schema_version so pre-927 Workers
@@ -317,7 +317,10 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
             if len(history)<MIN_RETURN_OBSERVATIONS or any(not math.isfinite(float(v)) for v in history):
                 raise ValueError('l4_distribution_risk_history_missing:'+symbol)
     from services.l4_allocation_contract import risk_groups,full_l3_attribution
-    constraints,groups,pressure,horizon,risk_evidence = risk_groups(symbols,return_history,by_symbol,holdings,constraints,dated_covariance_packet=dated_risk)
+    beta_ref = market_proxy(policy) if (v2 or isinstance(policy.get('opb'), dict)) else None
+    constraints,groups,pressure,horizon,risk_evidence = risk_groups(
+        symbols,return_history,by_symbol,holdings,constraints,
+        dated_covariance_packet=dated_risk,beta_reference=beta_ref)
     covariance = np.asarray((dated_risk or ledoit_wolf_covariance(symbols,return_history,daily_vol_floor=DAILY_VOL_FLOOR))['covariance']).reshape(len(symbols),len(symbols))*horizon
     if dated_risk is not None:
         risk_evidence['dated_history']={k:v for k,v in dated_risk.items() if k not in ('covariance','graph_correlation')}
@@ -337,6 +340,11 @@ def run(recommendations, policy, *, return_history, reward_ledger=(), evidence_s
                 or row.get('risk_skip') is True
                 or isinstance(overlay, dict) and overlay.get('skip') is True):
             forbidden.add(symbol)
+    beta_ev = risk_evidence.get('beta')
+    if beta_ev:
+        if beta_ev.get('halt'):
+            forbidden.update(symbols)
+        forbidden.update(beta_ev.get('forbidden_due_to_beta') or ())
     from services.l4_position_constraints import position_constraints
     membership_groups,excluded_pairs=position_constraints(symbols,by_symbol,holdings,return_history,hard)
     from services.l4_sealed_execution import execution_inputs,seal_execution_evidence,aligned_covariance

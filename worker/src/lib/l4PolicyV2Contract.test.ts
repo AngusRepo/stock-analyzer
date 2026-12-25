@@ -6,6 +6,7 @@ import { checkP4Breadth } from './riskChecks/p4Breadth'
 import { checkP6Momentum } from './riskChecks/p6Momentum'
 import { R33_LOSS_GUARD } from './r33LossGuard.testSupport'
 import { DEFAULT_TRADING_CONFIG, validateTradingConfig } from './tradingConfig'
+import { L4_V2_ALLOCATOR_KEYS, L4_V3_ARM_RANGES } from './l4PolicySchema'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 
 const SCALES = { highVol: 0.5, severeHighVol: 0.5, momentumZone: { RED: 0.3, YELLOW: 0.7 } }
@@ -150,6 +151,57 @@ async function run(): Promise<void> {
   assert.match(v2Errors(cfg => { cfg.l4Distribution.opb.arm_reference_exposure_cap = 0.45 }).join(), /opb.arm_reference_exposure_cap is a v3 OPB field/)
   assert.deepEqual(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.opb.inert_counterfactual =
     { enabled: false, reference_exposure_cap: null, reference_name_cap: null } }), [])
+
+  // board#215: beta_window_sessions & beta_exposure_floor (base + v3 arm) + controller parity.
+  assert.deepEqual(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.constraints.beta_window_sessions = 60 }), [])
+  assert.deepEqual(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.constraints.beta_exposure_floor = 0.6
+  }), [])
+  assert.deepEqual(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.opb.arms.push({ id: 'beta60', beta_exposure_floor: 0.6 })
+  }), [])
+  assert.match(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.constraints.beta_window_sessions = 19 }).join(), /beta_window_sessions/)
+  assert.match(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.constraints.beta_window_sessions = 253 }).join(), /beta_window_sessions/)
+  assert.match(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.constraints.beta_window_sessions = 60.5 }).join(), /beta_window_sessions/)
+  assert.match(v2Errors(cfg => { v3(cfg); cfg.l4Distribution.constraints.beta_exposure_floor = 0.6 }).join(), /requires constraints\.beta_window_sessions/)
+  assert.match(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.constraints.beta_exposure_floor = 0
+  }).join(), /beta_exposure_floor must be in \(0, 2\]/)
+  assert.match(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.constraints.beta_exposure_floor = 2.5
+  }).join(), /beta_exposure_floor must be in \(0, 2\]/)
+  assert.match(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.opb.arms.push({ id: 'beta60', beta_exposure_floor: 0.6 })
+  }).join(), /requires constraints\.beta_window_sessions/)
+  assert.match(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.opb.arms.push({ id: 'bad_beta', beta_exposure_floor: 2.5 })
+  }).join(), /v3 OPB selection arms are invalid: arms/)
+  assert.match(v2Errors(cfg => {
+    v3(cfg)
+    cfg.l4Distribution.constraints.beta_window_sessions = 60
+    cfg.l4Distribution.opb.arms.push({ id: 'bad_win', beta_window_sessions: 40 })
+  }).join(), /v3 OPB selection arms are invalid: arms/)
+  // Parity: Worker L4_V2_ALLOCATOR_KEYS and L4_V3_ARM_RANGES mirror ml-controller l4_opb_selection.py.
+  const pySrc = readFileSync(new URL('../../../ml-controller/services/l4_opb_selection.py', import.meta.url), 'utf8')
+  const pyAlloc = pySrc.match(/ALLOCATOR_KEYS\s*=\s*frozenset\(\{([\s\S]*?)\}\)/)
+  assert.ok(pyAlloc, 'ALLOCATOR_KEYS not found in l4_opb_selection.py')
+  const pyAllocSet = new Set([...pyAlloc[1].matchAll(/'([^']+)'/g)].map(m => m[1]))
+  assert.deepEqual([...L4_V2_ALLOCATOR_KEYS].sort(), [...pyAllocSet].sort())
+  const pyV3 = pySrc.match(/V3_ARM_KEYS\s*=\s*\(([\s\S]*?)\)/)
+  assert.ok(pyV3, 'V3_ARM_KEYS not found in l4_opb_selection.py')
+  const pyV3Set = new Set([...pyV3[1].matchAll(/'([^']+)'/g)].map(m => m[1]))
+  assert.deepEqual(Object.keys(L4_V3_ARM_RANGES).sort(), [...pyV3Set].sort())
 
   // EMERGING/ESB/ROTC targets under v2 surface as an explicit setup error, never a silent SQL drop.
   const orchestrator = readFileSync(new URL('./pendingBuyOrchestrator.ts', import.meta.url), 'utf8')

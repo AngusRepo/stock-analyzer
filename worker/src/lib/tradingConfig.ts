@@ -2694,6 +2694,18 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0
         || ['alpha_strength','turnover_penalty','l2_penalty'].some(k=>!isFiniteNumber(c[k]) || c[k]<0))
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
+      const hasBetaWindow = Boolean(c && 'beta_window_sessions' in c)
+      if (hasBetaWindow && (!Number.isSafeInteger(c.beta_window_sessions) || Number(c.beta_window_sessions) < 20
+        || !Number.isSafeInteger(c.return_history_lookback_sessions)
+        || Number(c.beta_window_sessions) > Number(c.return_history_lookback_sessions)))
+        errors.push('l4Distribution v2 constraints.beta_window_sessions must be an integer between 20 and return_history_lookback_sessions')
+      const hasBaseBetaFloor = Boolean(c && 'beta_exposure_floor' in c)
+      if (hasBaseBetaFloor && (!isFiniteNumber(c.beta_exposure_floor) || c.beta_exposure_floor <= 0 || c.beta_exposure_floor > 2))
+        errors.push('l4Distribution v2 constraints.beta_exposure_floor must be in (0, 2]')
+      const hasArmBetaFloor = Boolean(opb?.schema_version===L4_OPB_V3 && Array.isArray(opb.arms)
+        && opb.arms.some((arm: any) => arm && typeof arm === 'object' && 'beta_exposure_floor' in arm))
+      if ((hasBaseBetaFloor || hasArmBetaFloor) && !hasBetaWindow)
+        errors.push('l4Distribution v2 beta_exposure_floor requires constraints.beta_window_sessions')
       if (opb?.schema_version===L4_OPB_V3) {
         const error=l4OpbV3Error(opb)
         if (error) errors.push(`l4Distribution v3 OPB selection arms are invalid: ${error}`)

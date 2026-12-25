@@ -1,0 +1,620 @@
+"""Card #963 W1/W3/W4: Daily post-close Live NAV snapshot runner, reconciliation alerting, and status readout.
+
+Orchestrates:
+- W1: Post-close daily NAV snapshot triggered after trading:live_config.session.continuous_close
+  (never hardcoded; rejects observed_at / trigger time before close per PR #912 F3).
+  Returns `not_started` (no write, no alert) when Live is not active (`mode='paper'` without
+  trial) or has zero live orders and zero prior snapshots.
+  Idempotent same-day rerun (error on mismatch, never overwrite).
+  Retries every 30m until 21:00 TW; emits Discord alert listing missing quote symbol(s) or
+  failed check when still failing at/after 21:00 TW (or immediately on W3 reconciliation mismatch).
+- W3: Cash reconciliation (`today_cash` vs `prev_cash + fills + settlement + recorded_cashflows`)
+  with integer fee/tax rounding tolerance only and separate dividend / ex-rights reasons.
+- W4: Read-only drawdown pause status for existing `/bot` and Home status surfaces.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+from datetime import datetime, time, timezone
+from typing import Any, Callable, Iterable, Mapping
+from zoneinfo import ZoneInfo
+
+try:
+    import httpx
+except ModuleNotFoundError:  # allow pure offline unit tests without httpx
+    httpx = None
+
+from services.live_config import LiveConfigInvalid, session_close_at, validate_live_config
+from services.live_ledger import (
+    LiveLedger,
+    TW,
+    build_daily_snapshot,
+    evaluate_live_drawdown_pause,
+    reconcile_live_cash,
+    verify_observation_sha256,
+    verify_snapshot_row,
+)
+from services.live_trial import is_trial_enabled
+
+logger = logging.getLogger(__name__)
+
+ALERT_DEADLINE_TW = time(21, 0)
+ALERT_HTTP_TIMEOUT_SECONDS = 3.0
+DAILY_SNAPSHOT_ALERT_KEY = "live_daily_snapshot_failed"
+CASH_RECONCILIATION_ALERT_KEY = "live_cash_reconciliation_failed"
+
+
+def _default_kv_json(key: str) -> Any:
+    from services import kv_client
+
+    return kv_client.get_json(key, default=None, timeout=3.0, strict=True)
+
+
+def _default_holiday(key: str) -> Any:
+    from services import kv_client
+
+    return kv_client.get(key, timeout=3.0, strict=True)
+
+
+def _is_holiday_from_reader(read_holiday: Callable[[str], Any]) -> Callable[[str], bool]:
+    def check(day: str) -> bool:
+        return bool(read_holiday(f"holiday:{day}"))
+
+    return check
+
+
+def _is_trading_day(business_date: str, is_holiday: Callable[[str], bool]) -> bool:
+    parsed = datetime.fromisoformat(f"{business_date}T12:00:00+08:00")
+    if parsed.weekday() >= 5:
+        return False
+    return not bool(is_holiday(business_date))
+
+
+def _default_has_live_orders(query_fn: Callable | None = None) -> bool:
+    if query_fn is None:
+        from services.d1_domain_client import D1DataDomain, DomainD1Client
+
+        query_fn = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True).query
+    intents = query_fn(
+        "SELECT 1 AS present FROM broker_execution_intents "
+        "WHERE status NOT IN ('BLOCKED','REJECTED') LIMIT 1",
+        [],
+        5.0,
+    )
+    if intents:
+        return True
+    intake = query_fn(
+        "SELECT 1 AS present FROM live_intake_orders_v1 "
+        "WHERE status IN ('RELAYED','UNKNOWN') LIMIT 1",
+        [],
+        5.0,
+    )
+    return bool(intake)
+
+
+def _default_day_fills(business_date: str, query_fn: Callable | None = None) -> list[dict[str, Any]]:
+    if query_fn is None:
+        from services.d1_domain_client import D1DataDomain, DomainD1Client
+
+        query_fn = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True).query
+    rows = query_fn(
+        "SELECT i.symbol, i.side, l.lot_type, l.filled_shares, l.average_fill_price "
+        "FROM broker_execution_legs l "
+        "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
+        "WHERE i.trade_date = ? AND COALESCE(l.filled_shares, 0) > 0 "
+        "ORDER BY l.leg_id",
+        [business_date],
+        5.0,
+    )
+    return [dict(r) for r in rows]
+
+
+def _default_alert_store():
+    from services.live_intake import D1IntakeRepository
+
+    return D1IntakeRepository()
+
+
+def build_live_ledger_alert_payload(
+    *,
+    kind: str,
+    business_date: str,
+    reason: str,
+    at: datetime,
+    missing_symbols: Iterable[str] = (),
+    corporate_actions: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Build a safe Discord webhook embed (zero account IDs, zero raw balances)."""
+    tw_stamp = at.astimezone(TW).strftime("%Y-%m-%d %H:%M:%S TW")
+    safe_reason = re.sub(r"[^A-Za-z0-9_.:-]", "_", str(reason or "live_ledger_error"))[:140]
+    safe_day = re.sub(r"[^0-9-]", "", str(business_date or ""))[:10]
+    symbols = sorted({re.sub(r"[^A-Za-z0-9]", "", str(s))[:16] for s in missing_symbols if str(s).strip()})
+    ca_items = [
+        f"{re.sub(r'[^A-Za-z0-9]', '', str(ev.get('symbol') or ''))[:16]}:{re.sub(r'[^A-Za-z0-9_]', '', str(ev.get('event_type') or ''))[:32]}"
+        for ev in corporate_actions
+        if isinstance(ev, Mapping)
+    ]
+
+    lines = [
+        f"**交易日：** `{safe_day}`",
+        f"**失敗檢查 / 原因：** `{safe_reason}`",
+        f"**時間：** {tw_stamp}",
+    ]
+    if symbols:
+        lines.append(f"**缺報價標的：** `{', '.join(symbols)}`")
+    if ca_items:
+        lines.append(f"**股利 / 除權息事件（未算作出入金）：** `{', '.join(ca_items)}`")
+
+    if kind == "reconciliation":
+        title = "⚠️ 實盤每日帳本現金對帳不符 — 當日不關帳"
+        lines.append("券商現金與「昨日現金＋今日成交＋交割＋已記錄出入金」超過整數手續費／稅捨入容許差額，當日尚未關帳，請核對後再補記或處理。")
+        color = 0xED4245
+    else:
+        title = "⚠️ 實盤每日淨值快照失敗 — 已達 21:00 重試上限"
+        lines.append("盤後每 30 分鐘重試至 21:00 仍未成功寫入 `live_daily_snapshots_v1`，請人工檢查上述缺報價標的或失敗檢查。")
+        color = 0xF0B232
+
+    return {
+        "embeds": [
+            {
+                "title": title,
+                "description": "\n".join(lines),
+                "color": color,
+                "footer": {"text": "StockVision · Live Ledger (Card #963)"},
+            }
+        ]
+    }
+
+
+def _send_discord_webhook(payload: dict[str, Any], *, env: Mapping[str, str] | None = None) -> bool:
+    values = env if env is not None else os.environ
+    webhook_url = str(values.get("DISCORD_WEBHOOK_URL") or "").strip()
+    if not webhook_url or httpx is None:
+        return False
+    try:
+        resp = httpx.post(webhook_url, json=payload, timeout=ALERT_HTTP_TIMEOUT_SECONDS)
+        return 200 <= int(resp.status_code) < 300
+    except Exception as exc:
+        logger.warning("[LiveLedgerRunner] Discord alert send failed: %s", exc.__class__.__name__)
+        return False
+
+
+def _emit_deduped_alert(
+    *,
+    alert_store: Any,
+    alert_key: str,
+    business_date: str,
+    reason: str,
+    payload: dict[str, Any],
+    alert_sender: Callable[[dict[str, Any]], Any] | None,
+    env: Mapping[str, str],
+) -> bool:
+    fresh = True
+    if alert_store is not None:
+        try:
+            fresh = bool(alert_store.raise_alert(alert_key[:100], business_date, reason[:300]))
+        except Exception:
+            fresh = True
+    if not fresh:
+        return False
+    try:
+        if alert_sender is not None:
+            result = alert_sender(payload)
+            return True if result is None else bool(result)
+        return _send_discord_webhook(payload, env=env)
+    except Exception as exc:
+        logger.warning("[LiveLedgerRunner] alert_sender failed: %s", exc.__class__.__name__)
+        return False
+
+
+def _clear_alert(alert_store: Any, alert_key: str) -> None:
+    if alert_store is None:
+        return
+    try:
+        alert_store.clear_alert(alert_key[:100])
+    except Exception:
+        pass
+
+
+def _missing_mark_symbols(
+    observation: Mapping[str, Any],
+    marks: Mapping[str, Mapping[str, Any]],
+    business_date: str,
+) -> list[str]:
+    missing: list[str] = []
+    for pos in observation.get("positions") or []:
+        shares = int(pos.get("shares") or 0)
+        if shares <= 0:
+            continue
+        symbol = str(pos.get("symbol") or "").strip()
+        if not symbol:
+            continue
+        mark = marks.get(symbol)
+        price = mark.get("price") if isinstance(mark, Mapping) else None
+        ok = (
+            isinstance(mark, Mapping)
+            and str(mark.get("date") or "") == business_date
+            and bool(str(mark.get("source") or "").strip())
+            and not isinstance(price, bool)
+            and isinstance(price, (int, float))
+            and float(price) > 0
+        )
+        if not ok:
+            missing.append(symbol)
+    return sorted(set(missing))
+
+
+def run_live_daily_snapshot(
+    *,
+    business_date: str | None = None,
+    now: datetime | None = None,
+    env: Mapping[str, str] | None = None,
+    kv_json: Callable[[str], Any] = _default_kv_json,
+    read_holiday: Callable[[str], Any] = _default_holiday,
+    ledger: Any = None,
+    has_live_orders: Callable[[], bool] | None = None,
+    market: Any = None,
+    observation: Mapping[str, Any] | None = None,
+    marks: Mapping[str, Mapping[str, Any]] | None = None,
+    fills_loader: Callable[[str], Iterable[Mapping[str, Any]]] | None = None,
+    corporate_actions_loader: Callable[[str, Iterable[str]], Iterable[Mapping[str, Any]]] | None = None,
+    alert_store: Any = None,
+    alert_sender: Callable[[dict[str, Any]], Any] | None = None,
+    skip_if_closed: bool | None = None,
+    alert_deadline_tw: time = ALERT_DEADLINE_TW,
+    force_alert: bool = False,
+) -> dict[str, Any]:
+    """Execute one post-close daily Live NAV snapshot pass (W1 + W3)."""
+    values = env if env is not None else os.environ
+    current = (now or datetime.now(timezone.utc))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    now_tw = current.astimezone(TW)
+    day = business_date or now_tw.date().isoformat()
+
+    is_holiday = _is_holiday_from_reader(read_holiday)
+    past_deadline = force_alert or (now_tw.date().isoformat() > day) or (now_tw.time() >= alert_deadline_tw)
+
+    def _fail(
+        reason: str,
+        *,
+        kind: str = "snapshot",
+        missing_symbols: Iterable[str] = (),
+        corporate_actions: Iterable[Mapping[str, Any]] = (),
+        extra: Mapping[str, Any] | None = None,
+        immediate_alert: bool = False,
+    ) -> dict[str, Any]:
+        should_alert = immediate_alert or past_deadline
+        alerted = False
+        if should_alert:
+            payload = build_live_ledger_alert_payload(
+                kind=kind,
+                business_date=day,
+                reason=reason,
+                at=current,
+                missing_symbols=missing_symbols,
+                corporate_actions=corporate_actions,
+            )
+            key = CASH_RECONCILIATION_ALERT_KEY if kind == "reconciliation" else DAILY_SNAPSHOT_ALERT_KEY
+            alerted = _emit_deduped_alert(
+                alert_store=alert_store,
+                alert_key=key,
+                business_date=day,
+                reason=reason,
+                payload=payload,
+                alert_sender=alert_sender,
+                env=values,
+            )
+        status_value = (
+            "reconciliation_failed"
+            if kind == "reconciliation"
+            else ("failed_alerted" if should_alert else "retry_pending")
+        )
+        out: dict[str, Any] = {
+            "status": status_value,
+            "business_date": day,
+            "reason": reason,
+            "missing_symbols": sorted(set(str(s) for s in missing_symbols if str(s).strip())),
+            "alerted": alerted,
+            "retry_until_tw": alert_deadline_tw.strftime("%H:%M"),
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    # 1. Read & validate trading:live_config (single owner of session close time and mode).
+    try:
+        raw_live_config = kv_json("trading:live_config")
+    except Exception as exc:
+        return _fail(f"live_config_read_failed:{type(exc).__name__}")
+    if raw_live_config is None:
+        return _fail("live_config_unavailable")
+    try:
+        live_config = validate_live_config(raw_live_config)
+    except LiveConfigInvalid as exc:
+        return _fail(str(exc))
+
+    # 2. Check activation: mode='paper' (without trial) OR zero live orders/ledger => not_started (no write, no alert).
+    trial_enabled = is_trial_enabled(values)
+    if live_config["mode"] == "live" and trial_enabled:
+        return _fail("live_trial_conflicts_with_formal_mode")
+    live_active = (live_config["mode"] == "live") or trial_enabled
+    if not live_active:
+        return {"status": "not_started", "reason": "live_config_mode_paper", "business_date": day, "alerted": False}
+
+    # Resolve ledger before checking orders/snapshots.
+    try:
+        active_ledger = ledger if ledger is not None else LiveLedger()
+    except Exception as exc:
+        return _fail(f"live_ledger_unavailable:{type(exc).__name__}")
+
+    try:
+        has_orders = bool(has_live_orders()) if has_live_orders is not None else _default_has_live_orders()
+        has_snapshots = bool(active_ledger.has_any_snapshot())
+    except Exception as exc:
+        return _fail(f"live_orders_check_failed:{type(exc).__name__}")
+    if not has_orders and not has_snapshots:
+        return {"status": "not_started", "reason": "no_live_orders_yet", "business_date": day, "alerted": False}
+
+    # 3. Trading-day check (holiday KV + weekday).
+    try:
+        if not _is_trading_day(day, is_holiday):
+            return {"status": "skipped", "reason": "non_trading_day", "business_date": day, "alerted": False}
+    except Exception as exc:
+        return _fail(f"trading_calendar_unavailable:{type(exc).__name__}")
+
+    # 4. Session close time from trading:live_config.session (never hardcoded).
+    day_ref = datetime.fromisoformat(f"{day}T12:00:00+08:00")
+    close_at = session_close_at(live_config, day_ref)
+    if now_tw < close_at:
+        return {
+            "status": "rejected",
+            "business_date": day,
+            "reason": "live_ledger_observation_before_session_close",
+            "session_close_tw": live_config["session"]["continuous_close"],
+            "alerted": False,
+        }
+
+    # 5. Scheduled retry shortcut: if caller did not pass an explicit observation and day is already closed,
+    #    verify existing row integrity and return idempotently without re-hitting broker.
+    auto_skip_closed = (observation is None) if skip_if_closed is None else bool(skip_if_closed)
+    if auto_skip_closed:
+        try:
+            existing_scope = active_ledger.latest_account_scope()
+            if existing_scope:
+                existing_row = active_ledger.snapshot_for_date(existing_scope, day)
+                if existing_row is not None:
+                    prev_for_verify = active_ledger.previous_snapshot(existing_scope, day)
+                    ok, verify_err = verify_snapshot_row(existing_row, prev_for_verify)
+                    if not ok:
+                        return _fail(verify_err or "live_snapshot_integrity_failed", immediate_alert=True)
+                    return {
+                        "status": "already_closed",
+                        "idempotent": True,
+                        "business_date": day,
+                        "payload_sha256": existing_row["payload_sha256"],
+                        "drawdown": existing_row["drawdown"],
+                        "alerted": False,
+                    }
+        except Exception as exc:
+            return _fail(f"live_ledger_read_failed:{type(exc).__name__}")
+
+    # 6. Read trading:config fees & broker observation + marks.
+    try:
+        trading_config = kv_json("trading:config")
+        fees = trading_config.get("fees") if isinstance(trading_config, Mapping) else None
+    except Exception as exc:
+        return _fail(f"trading_config_read_failed:{type(exc).__name__}")
+
+    if observation is None:
+        try:
+            if market is None:
+                from services.live_market import GatewayLiveMarket
+
+                risk_config = kv_json("trading:risk_config")
+                market = GatewayLiveMarket(
+                    live_config=live_config,
+                    trading_config=trading_config,
+                    risk_config=risk_config,
+                    trading_day_confirmed=True,
+                    env=values,
+                )
+            observation, marks = market.account(day)
+        except Exception as exc:
+            return _fail(f"live_account_observation_unavailable:{type(exc).__name__}:{exc}")
+    else:
+        marks = marks if marks is not None else {}
+
+    # 7. Verify observation integrity & post-close timestamp before proceeding (PR #912 F3).
+    try:
+        verify_observation_sha256(observation)
+    except ValueError as exc:
+        return _fail(str(exc))
+
+    observed_raw = str(observation.get("observed_at") or "")
+    try:
+        observed_dt = datetime.fromisoformat(observed_raw)
+    except ValueError:
+        return _fail("live_ledger_observation_not_on_business_date")
+    if observed_dt.tzinfo is None or observed_dt.astimezone(TW).date().isoformat() != day:
+        return _fail("live_ledger_observation_not_on_business_date")
+    if observed_dt.astimezone(TW) < close_at:
+        return {
+            "status": "rejected",
+            "business_date": day,
+            "reason": "live_ledger_observation_before_session_close",
+            "session_close_tw": live_config["session"]["continuous_close"],
+            "alerted": False,
+        }
+
+    # Check missing marks explicitly so Discord alert lists exact missing symbol(s).
+    missing_syms = _missing_mark_symbols(observation, marks, day)
+    if missing_syms:
+        return _fail(
+            f"live_ledger_mark_missing:{','.join(missing_syms)}",
+            missing_symbols=missing_syms,
+        )
+
+    account_scope = str(observation["account_scope"])
+    try:
+        existing_same_day = active_ledger.snapshot_for_date(account_scope, day)
+        previous = active_ledger.previous_snapshot(account_scope, day)
+        prev_date = str(previous["business_date"]) if previous is not None else None
+        net_flow = active_ledger.net_flow(account_scope, day, after=prev_date)
+    except Exception as exc:
+        return _fail(f"live_ledger_read_failed:{type(exc).__name__}")
+
+    # 8. W3 Cash Reconciliation (whenever a previous snapshot exists).
+    recon_result: dict[str, Any] | None = None
+    if previous is not None:
+        try:
+            today_fills = list(fills_loader(day)) if fills_loader is not None else _default_day_fills(day)
+            held_symbols = sorted(
+                {str(p.get("symbol") or "").strip() for p in observation.get("positions") or [] if int(p.get("shares") or 0) > 0}
+                | {str(f.get("symbol") or "").strip() for f in today_fills if str(f.get("symbol") or "").strip()}
+            )
+            corp_actions = (
+                list(corporate_actions_loader(day, held_symbols))
+                if corporate_actions_loader is not None
+                else []
+            )
+            recon_result = reconcile_live_cash(
+                previous_snapshot=previous,
+                observation=observation,
+                business_date=day,
+                recorded_cashflows=net_flow,
+                today_fills=today_fills,
+                fees=fees,
+                corporate_actions=corp_actions,
+            )
+        except Exception as exc:
+            return _fail(f"live_ledger_reconciliation_error:{exc}")
+        if not recon_result["matched"]:
+            return _fail(
+                str(recon_result["reason"] or "live_ledger_cash_reconciliation_mismatch"),
+                kind="reconciliation",
+                corporate_actions=recon_result.get("corporate_action_events") or (),
+                extra={"reconciliation": recon_result},
+                immediate_alert=True,
+            )
+
+    # 9. Build & append immutable daily snapshot (idempotent on exact payload_sha256; errors on mismatch).
+    try:
+        snapshot = build_daily_snapshot(
+            observation=observation,
+            business_date=day,
+            marks=marks,
+            net_external_flow=net_flow,
+            previous=previous,
+            session_close=live_config["session"],
+        )
+        saved = active_ledger.append_snapshot(snapshot)
+    except Exception as exc:
+        reason = str(exc) or f"live_snapshot_write_failed:{type(exc).__name__}"
+        return _fail(reason, immediate_alert=(reason == "live_snapshot_conflict"))
+
+    _clear_alert(alert_store, DAILY_SNAPSHOT_ALERT_KEY)
+    _clear_alert(alert_store, CASH_RECONCILIATION_ALERT_KEY)
+
+    return {
+        "status": "ok",
+        "business_date": day,
+        "idempotent": existing_same_day is not None,
+        "payload_sha256": saved["payload_sha256"],
+        "return_index": saved["return_index"],
+        "peak_return_index": saved["peak_return_index"],
+        "drawdown": saved["drawdown"],
+        "net_external_flow": saved["net_external_flow"],
+        "reconciliation": recon_result,
+        "alerted": False,
+    }
+
+
+def get_live_ledger_status(
+    *,
+    now: datetime | None = None,
+    kv_json: Callable[[str], Any] = _default_kv_json,
+    read_holiday: Callable[[str], Any] = _default_holiday,
+    ledger: Any = None,
+) -> dict[str, Any]:
+    """Read-only drawdown buy-pause & latest snapshot status for /bot and Home (zero secrets/amounts)."""
+    current = (now or datetime.now(timezone.utc))
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    today = current.astimezone(TW).date().isoformat()
+    is_holiday = _is_holiday_from_reader(read_holiday)
+
+    try:
+        raw_cfg = kv_json("trading:live_config")
+        if raw_cfg is None:
+            return {
+                "enabled": False,
+                "buy_paused": False,
+                "reason": "live_config_unavailable",
+                "latest_business_date": None,
+                "expected_previous_trading_date": None,
+                "daily_return": None,
+                "drawdown": None,
+            }
+        live_config = validate_live_config(raw_cfg)
+    except Exception as exc:
+        return {
+            "enabled": False,
+            "buy_paused": False,
+            "reason": str(exc) if isinstance(exc, LiveConfigInvalid) else "live_config_unavailable",
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    pause_enabled = bool(live_config["pause"]["enabled"])
+    active_ledger = ledger
+    if active_ledger is None:
+        try:
+            active_ledger = LiveLedger()
+        except Exception:
+            active_ledger = None
+
+    if not pause_enabled:
+        latest_date: str | None = None
+        drawdown: float | None = None
+        if active_ledger is not None:
+            try:
+                scope = active_ledger.latest_account_scope()
+                if scope:
+                    rows = active_ledger.latest_two_snapshots(scope)
+                    if rows:
+                        latest_date = str(rows[0].get("business_date") or "") or None
+                        drawdown = float(rows[0]["drawdown"])
+            except Exception:
+                pass
+        return {
+            "enabled": False,
+            "buy_paused": False,
+            "reason": None,
+            "latest_business_date": latest_date,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": drawdown,
+        }
+
+    eval_result = evaluate_live_drawdown_pause(
+        live_config=live_config,
+        ledger=active_ledger,
+        today=today,
+        side="buy",
+        is_holiday=is_holiday,
+    )
+    return {
+        "enabled": True,
+        "buy_paused": bool(eval_result["buy_paused"]),
+        "reason": eval_result["reason"],
+        "latest_business_date": eval_result["latest_business_date"],
+        "expected_previous_trading_date": eval_result["expected_previous_trading_date"],
+        "daily_return": eval_result["daily_return"],
+        "drawdown": eval_result["drawdown"],
+    }

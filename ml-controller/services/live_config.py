@@ -94,11 +94,10 @@ def validate_live_config(value: Any) -> dict[str, Any]:
     pause = _exact_keys(config["pause"], _PAUSE, "pause")
     if not isinstance(pause["enabled"], bool):
         raise LiveConfigInvalid("live_config_pause_enabled_invalid")
-    for name in ("daily_loss_pct", "cumulative_drawdown_pct"):
-        _loss_line(pause[name], name)
-    if pause["enabled"]:
-        # Card #963 has not implemented runtime buy-pause enforcement yet; fail closed.
-        raise LiveConfigInvalid("live_config_pause_not_implemented")
+    daily_loss = _loss_line(pause["daily_loss_pct"], "daily_loss_pct")
+    cumulative_dd = _loss_line(pause["cumulative_drawdown_pct"], "cumulative_drawdown_pct")
+    if pause["enabled"] and daily_loss is None and cumulative_dd is None:
+        raise LiveConfigInvalid("live_config_pause_thresholds_missing")
     return {key: (dict(config[key]) if isinstance(config[key], Mapping) else config[key]) for key in _TOP}
 
 

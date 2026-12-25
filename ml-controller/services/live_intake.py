@@ -42,7 +42,12 @@ from services.live_config import (
     validate_live_config,
 )
 from services.live_intake_alerts import compute_order_telemetry
-from services.live_ledger import account_holdings, account_nav, pending_settlement_total
+from services.live_ledger import (
+    account_holdings,
+    account_nav,
+    evaluate_live_drawdown_pause,
+    pending_settlement_total,
+)
 from services.live_paper_reader import PaperDenominatorNotReady
 from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
@@ -804,6 +809,8 @@ def run_live_intake(
     pass_deadline_seconds: float | None = None,
     monotonic_clock: Callable[[], float] | None = None,
     pass_started_monotonic: float | None = None,
+    live_ledger: Any = None,
+    is_holiday: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """One pull pass over every committed Paper order (full history, for Paper holdings).
 
@@ -1434,7 +1441,8 @@ def run_live_intake(
            "alignment_state": alignment_state, "record_unreadable_block": record_unreadable_block,
            "paper_orders": paper_orders, "emit": emit, "trial_mode": trial_mode, "env": env or {},
            "trial_authorization_loader": trial_authorization_loader,
-           "dispatch_degraded_alert": dispatch_degraded_alert}
+           "dispatch_degraded_alert": dispatch_degraded_alert,
+           "live_config": live_config, "live_ledger": live_ledger, "is_holiday": is_holiday}
 
     if open_ and can_release and not close_pass and control.get("last_pause_at") is not None:
         _liquidation_topups(
@@ -2444,7 +2452,10 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
           trial_mode: bool = False,
           env: Mapping[str, str] | None = None,
           trial_authorization_loader: Callable[[], Any] | None = None,
-          dispatch_degraded_alert: Callable[..., None] | None = None) -> None:
+          dispatch_degraded_alert: Callable[..., None] | None = None,
+          live_config: Mapping[str, Any] | None = None,
+          live_ledger: Any = None,
+          is_holiday: Callable[[str], bool] | None = None) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
     converted = shares = int(row["live_shares"])
@@ -2590,6 +2601,25 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
             )
             return _hold(ref, summary, trial_err)
+    # Card #963 W4: Buy-pause check at the exact same pre-buy gate as Card #926 trial authorization.
+    # Sells & stop-losses (side == 'sell') are NEVER blocked by this check.
+    if row["side"] == "buy" and isinstance(live_config, Mapping) and (live_config.get("pause") or {}).get("enabled") is True:
+        pause_eval = evaluate_live_drawdown_pause(
+            live_config=live_config,
+            ledger=live_ledger,
+            today=today,
+            side="buy",
+            is_holiday=is_holiday or (lambda _day: False),
+            account_scope=str((account.observation or {}).get("account_scope") or "") or None,
+            current_nav=account.nav,
+        )
+        if not pause_eval["allowed"]:
+            return _block(
+                repository,
+                row,
+                summary,
+                reason=str(pause_eval["reason"] or "live_pause_buy_blocked"),
+            )
 
     # Latency optimization (Card #162 11:42 TW): check submission control & session BEFORE signing
     # the 5s packet so a slow control read never burns post-sign packet TTL!

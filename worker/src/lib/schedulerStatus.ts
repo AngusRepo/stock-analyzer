@@ -105,6 +105,7 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'finlab-revenue-monthly', name: 'FinLab Monthly Revenue Release', schedule: 'Mon-Fri 18:40, 20:40 (from the 10th)', cron: '40 18,20 * * 1-5', timeZone: 'Asia/Taipei', group: 'daily' },
   { id: 'finlab-fundamental-quarterly', name: 'FinLab Quarterly Fundamentals Release', schedule: 'Mon-Fri 19:10, 20:10 (after 3/31, 5/15, 8/14, 11/14)', cron: '10 19,20 * * 1-5', timeZone: 'Asia/Taipei', group: 'daily' },
   { id: 'daily-snapshot', name: 'Daily Snapshot', schedule: 'Weekdays 14:20 + 18:25 settle', cron: '20 6 * * 1-5', group: 'daily' },
+  { id: 'live-daily-snapshot', name: 'Live Daily Snapshot', schedule: 'Mon-Fri 14:00-21:00 / 30m (PAUSED)', cron: '*/30 14-21 * * 1-5', timeZone: 'Asia/Taipei', group: 'daily' },
   { id: 'daily-execution-paper-lineage', name: 'Daily Execution/Paper Lineage', schedule: 'Weekdays 14:35, 14:50, 18:35, 18:50', cron: '35,50 6,10 * * 1-5', group: 'daily' },
   { id: 'external-evidence', name: 'External Evidence', schedule: 'Weekdays 23:15', cron: '15 15 * * 1-5', group: 'daily' },
   { id: 'twse-holiday-sync', name: 'TWSE Holiday Sync', schedule: 'Daily 03:00', cron: '0 19 * * *', group: 'daily' },

@@ -633,8 +633,8 @@ def test_the_broker_cash_recheck_at_submit_uses_the_same_fee_rule(tmp_path: Path
      "live_config_freshness_keys_invalid"),
     ({**_live_config(), "freshness": {"max_packet_age_seconds": 86400, "max_broker_truth_age_seconds": 5}},
      "live_config_freshness_max_packet_age_seconds_out_of_bounds"),
-    ({**_live_config(), "pause": {"enabled": True, "daily_loss_pct": -0.01, "cumulative_drawdown_pct": -0.02}},
-     "live_config_pause_not_implemented"),
+    ({**_live_config(), "pause": {"enabled": True, "daily_loss_pct": None, "cumulative_drawdown_pct": None}},
+     "live_config_pause_thresholds_missing"),
 ])
 def test_live_submit_requires_a_valid_live_config_in_live_mode(tmp_path: Path, config, reason) -> None:
     gateway = FakeGateway()

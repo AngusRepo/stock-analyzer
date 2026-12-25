@@ -19,6 +19,7 @@ from services.execution_submission_control import (
     unreadable_control_reason,
 )
 from services.execution_gateway_shadow_relay import _safe_gateway_url, _truthy, fetch_google_identity_token
+from services.live_ledger import TW, evaluate_live_drawdown_pause
 from services.live_trial import (
     DEGRADED_SELL_ONLY_REASONS,
     TrialAuthorizationError,
@@ -65,6 +66,9 @@ def relay_execution_live_submit(
     submission_control: Any | None = None,
     trial_authorization_loader: Callable[[], Any] | None = None,
     now: datetime | None = None,
+    live_config: Mapping[str, Any] | None = None,
+    live_ledger: Any = None,
+    is_holiday: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     values = env or os.environ
     if not _truthy(values.get("EXECUTION_GATEWAY_LIVE_RELAY_ENABLED")):
@@ -193,6 +197,23 @@ def relay_execution_live_submit(
         expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
         if not scope or is_trial_scope(scope) or approval.get("scope") != scope or expiry is None or expiry <= moment:
             return _not_sent("live_trading_approval_unavailable")
+    # Card #963 W4: Drawdown buy-pause gate alongside trial authorization; sells/stop-losses always pass.
+    if (
+        side == "buy"
+        and isinstance(live_config, Mapping)
+        and isinstance(live_config.get("pause"), Mapping)
+        and live_config["pause"].get("enabled") is True
+    ):
+        pause_day = trade_date or moment.astimezone(TW).date().isoformat()
+        pause_eval = evaluate_live_drawdown_pause(
+            live_config=live_config,
+            ledger=live_ledger,
+            today=pause_day,
+            side="buy",
+            is_holiday=is_holiday or (lambda _day: False),
+        )
+        if not pause_eval["allowed"]:
+            return _not_sent(str(pause_eval["reason"] or "live_pause_buy_blocked"))
     # R17 controller lock: pure check (ZERO network alert I/O before POST).
     try:
         if control is None:

@@ -20,8 +20,8 @@ import hashlib
 import json
 import math
 import re
-from datetime import date, datetime
-from typing import Any, Callable, Mapping
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 
@@ -31,6 +31,11 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _HHMM = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])(?::([0-5][0-9]))?")
 EXTERNAL_CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal"})
 CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend", "commission_rebate"})
+LIVE_LEDGER_LOCK_TIMEOUT = "5s"
+LIVE_LEDGER_ADVISORY_LOCK_NAMESPACE = "execution:live_ledger"
+_PG_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DIVIDEND_EVENT_TYPES = frozenset({"cash_dividend", "ex_dividend", "dividend"})
+_EX_RIGHTS_EVENT_TYPES = frozenset({"ex_rights", "stock_dividend", "rights_issue"})
 
 
 def _canonical(value: Any) -> str:
@@ -107,10 +112,10 @@ def pending_settlement_total(observation: Mapping[str, Any], business_date: str,
     bank may debit it after the observation.
     """
     day = date.fromisoformat(_iso_day(business_date, "business_date"))
-    return sum(_finite(row.get("net_amount"), "settlement_amount")
-               for row in observation.get("settlements") or []
-               if (settled := date.fromisoformat(str(row.get("date")))) > day
-               or (include_business_date and settled == day))
+    return float(sum(_finite(row.get("net_amount"), "settlement_amount")
+                     for row in observation.get("settlements") or []
+                     if (settled := date.fromisoformat(str(row.get("date")))) > day
+                     or (include_business_date and settled == day)))
 
 
 def _verified_positions(
@@ -401,6 +406,51 @@ class LiveLedger:
                            [_scope(account_scope), _iso_day(business_date, "business_date")], 5.0)
         return dict(rows[0]) if rows else None
 
+    def snapshot_for_date(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
+        rows = self._query(
+            "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date=? LIMIT 1",
+            [_scope(account_scope), _iso_day(business_date, "business_date")],
+            5.0,
+        )
+        return dict(rows[0]) if rows else None
+
+    def latest_two_snapshots(self, account_scope: str, *, before_date: str | None = None) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        if before_date is not None:
+            rows = self._query(
+                "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date<? "
+                "ORDER BY business_date DESC LIMIT 2",
+                [scope, _iso_day(before_date, "business_date")],
+                5.0,
+            )
+        else:
+            rows = self._query(
+                "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=? ORDER BY business_date DESC LIMIT 2",
+                [scope],
+                5.0,
+            )
+        return [dict(row) for row in rows]
+
+    def latest_account_scope(self, *, before_date: str | None = None) -> str | None:
+        if before_date is not None:
+            rows = self._query(
+                "SELECT account_scope FROM live_daily_snapshots_v1 WHERE business_date<? "
+                "ORDER BY business_date DESC, created_at DESC LIMIT 1",
+                [_iso_day(before_date, "business_date")],
+                5.0,
+            )
+        else:
+            rows = self._query(
+                "SELECT account_scope FROM live_daily_snapshots_v1 ORDER BY business_date DESC, created_at DESC LIMIT 1",
+                [],
+                5.0,
+            )
+        return str(rows[0]["account_scope"]) if rows and rows[0].get("account_scope") else None
+
+    def has_any_snapshot(self) -> bool:
+        rows = self._query("SELECT 1 AS present FROM live_daily_snapshots_v1 LIMIT 1", [], 5.0)
+        return bool(rows)
+
     def append_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
         body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
         if (snapshot.get("schema_version") != SCHEMA_VERSION
@@ -438,4 +488,822 @@ class LiveLedger:
             raise RuntimeError("live_snapshot_previous_mismatch")
         # A flow was recorded after this snapshot read its window: rebuild it.
         raise RuntimeError("live_snapshot_flow_changed")
-        return dict(snapshot)
+
+
+def verify_snapshot_row(
+    row: Mapping[str, Any],
+    previous_row: Mapping[str, Any] | None,
+) -> tuple[bool, str | None]:
+    """Recompute and verify payload_sha256 and invariants for a stored live_daily_snapshots_v1 row."""
+    try:
+        scope = _scope(row.get("account_scope"))
+        business_date = _iso_day(row.get("business_date"), "business_date")
+        obs_sha = str(row.get("observation_sha256") or "")
+        payload_sha = str(row.get("payload_sha256") or "")
+        if not _SHA256.fullmatch(obs_sha) or not _SHA256.fullmatch(payload_sha):
+            return False, "live_pause_snapshot_sha_mismatch"
+        cash = _finite(row.get("cash"), "cash")
+        unsettled_net = _finite(row.get("unsettled_net"), "unsettled_net")
+        positions_value = _finite(row.get("positions_value"), "positions_value")
+        nav = _finite(row.get("nav"), "nav")
+        net_external_flow = _finite(row.get("net_external_flow"), "net_external_flow")
+        return_index = _finite(row.get("return_index"), "return_index")
+        peak_return_index = _finite(row.get("peak_return_index"), "peak_return_index")
+        drawdown = _finite(row.get("drawdown"), "drawdown")
+        if (
+            positions_value < 0
+            or nav < 0
+            or return_index <= 0
+            or peak_return_index < return_index
+            or drawdown > 0
+        ):
+            return False, "live_pause_snapshot_corrupt"
+        raw_marks = row.get("marks_json")
+        if isinstance(raw_marks, str):
+            marks = json.loads(raw_marks)
+        elif isinstance(raw_marks, Mapping):
+            marks = dict(raw_marks)
+        else:
+            return False, "live_pause_snapshot_corrupt"
+        if not isinstance(marks, Mapping):
+            return False, "live_pause_snapshot_corrupt"
+        prev_date: str | None = None
+        prev_sha: str | None = None
+        if previous_row is not None:
+            prev_date = _iso_day(previous_row.get("business_date"), "previous_business_date")
+            prev_sha = str(previous_row.get("payload_sha256") or "")
+            if not _SHA256.fullmatch(prev_sha) or prev_date >= business_date:
+                return False, "live_pause_snapshot_corrupt"
+            if _scope(previous_row.get("account_scope")) != scope:
+                return False, "live_pause_snapshot_corrupt"
+        body = {
+            "schema_version": SCHEMA_VERSION,
+            "account_scope": scope,
+            "business_date": business_date,
+            "observation_sha256": obs_sha,
+            "cash": cash,
+            "unsettled_net": unsettled_net,
+            "positions_value": positions_value,
+            "nav": nav,
+            "net_external_flow": net_external_flow,
+            "return_index": return_index,
+            "peak_return_index": peak_return_index,
+            "drawdown": drawdown,
+            "marks": dict(sorted(marks.items())),
+            "previous_business_date": prev_date,
+            "previous_payload_sha256": prev_sha,
+        }
+        expected = hashlib.sha256(_canonical(body).encode("utf-8")).hexdigest()
+        if expected != payload_sha:
+            return False, "live_pause_snapshot_sha_mismatch"
+        return True, None
+    except Exception:
+        return False, "live_pause_snapshot_corrupt"
+
+
+def _whole_number(value: float) -> bool:
+    return math.isfinite(value) and abs(value - round(value)) <= 1e-9
+
+
+def compute_fills_cash_impact_and_rounding_tolerance(
+    fills: Iterable[Mapping[str, Any]],
+    fees: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Compute today's net cash impact from filled broker legs and exact integer rounding tolerance.
+
+    Formula & source (Card #963 W3):
+    - Commission per filled leg follows worker/src/lib/paperTradeMath.ts (`calcCommission`,
+      contract `tw-equity-per-leg-floor-v1`):
+        min_comm_i = min(1, fees.minCommission) if odd_lot else fees.minCommission
+        raw_comm_i = V_i * fees.commission
+        comm_i = max(floor(raw_comm_i), min_comm_i)
+      Rounding bound: +1 NT$ per leg where raw_comm_i > min_comm_i and raw_comm_i is non-integer.
+    - Securities transaction tax (sell legs only, Taiwan Securities Transaction Tax Act Art. 2 &
+      worker/src/lib/paperTradeMath.ts `calcTax`):
+        raw_tax_i = V_i * (fees.dayTradeTax if is_day_trade else fees.tax)
+        tax_i = floor(raw_tax_i)
+      Rounding bound: +1 NT$ per sell leg where raw_tax_i is non-integer (floor vs round/ceil).
+    - Fractional notional (e.g. odd-lot shares * fractional tick price):
+      Rounding bound: +1 NT$ per leg where V_i is non-integer.
+    - Zero fills => tolerance is strictly 0 NT$ (never an arbitrary threshold).
+    """
+    filled_list = [dict(f) for f in fills if int(f.get("filled_shares") or 0) > 0]
+    if not filled_list:
+        return {
+            "fills_net_cash": 0.0,
+            "tolerance_twd": 0,
+            "filled_leg_count": 0,
+            "gross_buy_twd": 0.0,
+            "gross_sell_twd": 0.0,
+            "commission_twd": 0,
+            "tax_twd": 0,
+            "rounding_formula": "tw-equity-per-leg-floor-v1:sum(I[V_i not int] + I[c_i>min_i and c_i not int] + I[sell_i and tax_i not int])",
+        }
+    if not isinstance(fees, Mapping):
+        raise ValueError("live_ledger_fees_unavailable")
+    comm_rate = _finite(fees.get("commission"), "fees_commission")
+    min_comm_cfg = _finite(fees.get("minCommission"), "fees_min_commission")
+    tax_rate = _finite(fees.get("tax"), "fees_tax")
+    day_trade_tax_rate = _finite(fees.get("dayTradeTax", tax_rate), "fees_day_trade_tax")
+    if comm_rate < 0 or min_comm_cfg < 0 or tax_rate < 0 or day_trade_tax_rate < 0:
+        raise ValueError("live_ledger_fees_invalid")
+
+    fills_net_cash = 0.0
+    tolerance_twd = 0
+    gross_buy = 0.0
+    gross_sell = 0.0
+    total_comm = 0
+    total_tax = 0
+
+    for leg in filled_list:
+        side = str(leg.get("side") or "").strip().lower()
+        if side not in {"buy", "sell"}:
+            raise ValueError("live_ledger_fill_side_invalid")
+        shares = int(leg.get("filled_shares") or 0)
+        price = _finite(leg.get("average_fill_price"), "fill_price")
+        if shares <= 0 or price <= 0:
+            raise ValueError("live_ledger_fill_invalid")
+        lot_type = str(leg.get("lot_type") or ("odd_lot" if shares < 1000 and shares % 1000 != 0 else "board_lot")).strip().lower()
+        notional = shares * price
+        min_comm = min(1.0, min_comm_cfg) if lot_type == "odd_lot" else min_comm_cfg
+        raw_comm = notional * comm_rate
+        comm_int = int(max(math.floor(raw_comm), int(round(min_comm))))
+        total_comm += comm_int
+
+        if not _whole_number(notional):
+            tolerance_twd += 1
+        if raw_comm > min_comm and not _whole_number(raw_comm):
+            tolerance_twd += 1
+
+        if side == "buy":
+            gross_buy += notional
+            fills_net_cash -= (notional + comm_int)
+        else:
+            is_day_trade = bool(leg.get("is_day_trade"))
+            raw_tax = notional * (day_trade_tax_rate if is_day_trade else tax_rate)
+            tax_int = int(math.floor(raw_tax))
+            total_tax += tax_int
+            if not _whole_number(raw_tax):
+                tolerance_twd += 1
+            gross_sell += notional
+            fills_net_cash += (notional - comm_int - tax_int)
+
+    return {
+        "fills_net_cash": fills_net_cash,
+        "tolerance_twd": int(tolerance_twd),
+        "filled_leg_count": len(filled_list),
+        "gross_buy_twd": gross_buy,
+        "gross_sell_twd": gross_sell,
+        "commission_twd": total_comm,
+        "tax_twd": total_tax,
+        "rounding_formula": "tw-equity-per-leg-floor-v1:sum(I[V_i not int] + I[c_i>min_i and c_i not int] + I[sell_i and tax_i not int])",
+    }
+
+
+def reconcile_live_cash(
+    *,
+    previous_snapshot: Mapping[str, Any],
+    observation: Mapping[str, Any],
+    business_date: str,
+    recorded_cashflows: float,
+    today_fills: Iterable[Mapping[str, Any]],
+    fees: Mapping[str, Any] | None,
+    corporate_actions: Iterable[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """W3 Cash Reconciliation: today's broker cash vs (yesterday cash + fills + settlement + recorded flows).
+
+    Conservation identity for T+2 Taiwan equities:
+        expected_cash_t = prev_cash + fills_net_cash_t + (prev_unsettled - today_unsettled) + recorded_cashflows
+    Equivalently:
+        (today_cash + today_unsettled) - (prev_cash + prev_unsettled + fills_net_cash_t + recorded_cashflows) == 0
+
+    Rules (SPEC §3 W3):
+    - Mismatch exceeding integer fee/tax rounding tolerance => close_allowed=False + alert.
+    - Dividend payout / ex-rights days are NEVER classified as external cash flows and NEVER
+      silently ignored: they return a separate corporate-action reason and prevent auto-close.
+    """
+    _iso_day(business_date, "business_date")
+    prev_cash = _finite(previous_snapshot.get("cash"), "previous_cash")
+    prev_unsettled = _finite(previous_snapshot.get("unsettled_net"), "previous_unsettled")
+    today_cash = _finite(observation.get("bank_balance"), "cash")
+    today_unsettled = pending_settlement_total(observation, business_date)
+    recorded_flow = _finite(recorded_cashflows, "recorded_cashflows")
+
+    fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
+    settlement_delta = prev_unsettled - today_unsettled
+    expected_cash = prev_cash + fill_math["fills_net_cash"] + settlement_delta + recorded_flow
+    diff = today_cash - expected_cash
+    tolerance_twd = int(fill_math["tolerance_twd"])
+    within_tolerance = abs(diff) <= tolerance_twd + 1e-9
+
+    day_events: list[dict[str, Any]] = []
+    has_dividend = False
+    has_ex_rights = False
+    for event in corporate_actions or []:
+        if not isinstance(event, Mapping):
+            continue
+        event_date = str(event.get("date") or "").strip()
+        if event_date and event_date != business_date:
+            continue
+        event_type = str(event.get("event_type") or event.get("kind") or "").strip().lower()
+        symbol = str(event.get("symbol") or "").strip()
+        if event_type in _DIVIDEND_EVENT_TYPES:
+            has_dividend = True
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
+        elif event_type in _EX_RIGHTS_EVENT_TYPES:
+            has_ex_rights = True
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
+        elif event_type:
+            day_events.append({"symbol": symbol, "event_type": event_type, "date": business_date})
+
+    base = {
+        "business_date": business_date,
+        "previous_cash": prev_cash,
+        "previous_unsettled": prev_unsettled,
+        "today_cash": today_cash,
+        "today_unsettled": today_unsettled,
+        "settlement_delta": settlement_delta,
+        "fills_net_cash": fill_math["fills_net_cash"],
+        "recorded_cashflows": recorded_flow,
+        "expected_cash": expected_cash,
+        "diff_twd": diff,
+        "tolerance_twd": tolerance_twd,
+        "filled_leg_count": fill_math["filled_leg_count"],
+        "rounding_formula": fill_math["rounding_formula"],
+        "corporate_action_events": day_events,
+    }
+
+    if day_events:
+        # Never misclassify dividend/ex-rights as external cashflow, and never silently ignore them.
+        if has_ex_rights and not has_dividend:
+            reason = (
+                "live_ledger_cash_reconciliation_ex_rights_event"
+                if not within_tolerance
+                else "live_ledger_corporate_action_ex_rights_review_required"
+            )
+        elif has_dividend and not has_ex_rights:
+            reason = (
+                "live_ledger_cash_reconciliation_dividend_event"
+                if not within_tolerance
+                else "live_ledger_corporate_action_dividend_review_required"
+            )
+        else:
+            reason = (
+                "live_ledger_cash_reconciliation_dividend_and_ex_rights_event"
+                if not within_tolerance
+                else "live_ledger_corporate_action_review_required"
+            )
+        return {**base, "matched": False, "close_allowed": False, "reason": reason}
+
+    if not within_tolerance:
+        return {
+            **base,
+            "matched": False,
+            "close_allowed": False,
+            "reason": "live_ledger_cash_reconciliation_mismatch",
+        }
+
+    return {**base, "matched": True, "close_allowed": True, "reason": None}
+
+
+def previous_tw_trading_day(
+    today: str,
+    is_holiday: Callable[[str], bool],
+    *,
+    max_lookback_days: int = 20,
+) -> str:
+    """Return the immediately preceding TW trading day before `today` (skipping weekends & holidays)."""
+    cursor = date.fromisoformat(_iso_day(today, "today"))
+    for _ in range(max_lookback_days):
+        cursor = cursor - timedelta(days=1)
+        if cursor.weekday() >= 5:
+            continue
+        iso = cursor.isoformat()
+        if bool(is_holiday(iso)):
+            continue
+        return iso
+    raise RuntimeError("live_pause_previous_trading_day_unresolved")
+
+
+def evaluate_live_drawdown_pause(
+    *,
+    live_config: Mapping[str, Any],
+    ledger: Any,
+    today: str,
+    side: str,
+    is_holiday: Callable[[str], bool],
+    account_scope: str | None = None,
+    current_nav: float | None = None,
+) -> dict[str, Any]:
+    """W4 Buy-Pause Check (runs at the same pre-buy gate as Card #926 trial authorization).
+
+    Rules (SPEC §3 W4):
+    - pause.enabled == False: never blocks buys or sells.
+    - pause.enabled == True:
+      * Sells & stop-losses (side == 'sell'): NEVER blocked by this check.
+      * Buys (side != 'sell'): blocked when daily loss or cumulative drawdown hits the configured
+        line, OR when the previous trading day's snapshot is missing, stale, SHA-invalid, corrupt,
+        or unreadable.
+    - Zero hardcoded threshold numbers: thresholds come strictly from live_config['pause'].
+    """
+    side_lower = str(side or "").strip().lower()
+    pause_cfg = live_config.get("pause") if isinstance(live_config, Mapping) else None
+    enabled = bool(isinstance(pause_cfg, Mapping) and pause_cfg.get("enabled") is True)
+    if not enabled:
+        return {
+            "allowed": True,
+            "pause_enabled": False,
+            "buy_paused": False,
+            "reason": None,
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    daily_loss_line = pause_cfg.get("daily_loss_pct") if isinstance(pause_cfg, Mapping) else None
+    cum_dd_line = pause_cfg.get("cumulative_drawdown_pct") if isinstance(pause_cfg, Mapping) else None
+    if daily_loss_line is None and cum_dd_line is None:
+        reason = "live_pause_thresholds_missing"
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": reason,
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    try:
+        expected_prev = previous_tw_trading_day(today, is_holiday)
+    except Exception:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_calendar_unavailable",
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    if ledger is None:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_ledger_unreadable",
+            "latest_business_date": None,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    try:
+        scope = account_scope or ledger.latest_account_scope(before_date=today)
+        if not scope:
+            return {
+                "allowed": side_lower == "sell",
+                "pause_enabled": True,
+                "buy_paused": True,
+                "reason": "live_pause_previous_snapshot_missing",
+                "latest_business_date": None,
+                "expected_previous_trading_date": expected_prev,
+                "daily_return": None,
+                "drawdown": None,
+            }
+        recent = list(ledger.latest_two_snapshots(scope, before_date=today))
+    except Exception:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_ledger_unreadable",
+            "latest_business_date": None,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    if not recent:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_previous_snapshot_missing",
+            "latest_business_date": None,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    latest = recent[0]
+    prev_prev = recent[1] if len(recent) > 1 else None
+    latest_date = str(latest.get("business_date") or "")
+
+    if latest_date < expected_prev:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_previous_snapshot_stale",
+            "latest_business_date": latest_date or None,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+    if latest_date > expected_prev:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": "live_pause_snapshot_date_invalid",
+            "latest_business_date": latest_date or None,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    valid, verify_err = verify_snapshot_row(latest, prev_prev)
+    if not valid:
+        return {
+            "allowed": side_lower == "sell",
+            "pause_enabled": True,
+            "buy_paused": True,
+            "reason": verify_err or "live_pause_snapshot_sha_mismatch",
+            "latest_business_date": latest_date,
+            "expected_previous_trading_date": expected_prev,
+            "daily_return": None,
+            "drawdown": None,
+        }
+
+    latest_index = float(latest["return_index"])
+    latest_peak = float(latest["peak_return_index"])
+    latest_nav = float(latest["nav"])
+    prev_daily_return = (
+        (latest_index / float(prev_prev["return_index"]) - 1.0)
+        if prev_prev is not None and float(prev_prev["return_index"]) > 0
+        else (latest_index - 1.0)
+    )
+    prev_drawdown = float(latest["drawdown"])
+
+    effective_daily_return = prev_daily_return
+    effective_drawdown = prev_drawdown
+
+    if (
+        current_nav is not None
+        and not isinstance(current_nav, bool)
+        and isinstance(current_nav, (int, float))
+        and math.isfinite(float(current_nav))
+        and float(current_nav) > 0
+        and latest_nav > 0
+    ):
+        try:
+            today_flow = float(ledger.net_flow(scope, today, after=latest_date))
+        except Exception:
+            return {
+                "allowed": side_lower == "sell",
+                "pause_enabled": True,
+                "buy_paused": True,
+                "reason": "live_pause_ledger_unreadable",
+                "latest_business_date": latest_date,
+                "expected_previous_trading_date": expected_prev,
+                "daily_return": prev_daily_return,
+                "drawdown": prev_drawdown,
+            }
+        intraday_growth = (float(current_nav) - today_flow) / latest_nav
+        intraday_daily_return = intraday_growth - 1.0
+        if intraday_growth <= 0:
+            intraday_drawdown = -1.0
+        else:
+            intraday_index = latest_index * intraday_growth
+            intraday_peak = max(latest_peak, intraday_index)
+            intraday_drawdown = min(0.0, intraday_index / intraday_peak - 1.0)
+        effective_daily_return = min(prev_daily_return, intraday_daily_return)
+        effective_drawdown = min(prev_drawdown, intraday_drawdown)
+
+    pause_reason: str | None = None
+    if daily_loss_line is not None and effective_daily_return <= float(daily_loss_line):
+        pause_reason = "live_pause_daily_loss_breached"
+    elif cum_dd_line is not None and effective_drawdown <= float(cum_dd_line):
+        pause_reason = "live_pause_cumulative_drawdown_breached"
+
+    buy_paused = pause_reason is not None
+    return {
+        "allowed": True if side_lower == "sell" else (not buy_paused),
+        "pause_enabled": True,
+        "buy_paused": buy_paused,
+        "reason": pause_reason,
+        "latest_business_date": latest_date,
+        "expected_previous_trading_date": expected_prev,
+        "daily_return": effective_daily_return,
+        "drawdown": effective_drawdown,
+    }
+
+
+def live_ledger_advisory_lock_key(account_scope: str) -> int:
+    """Deterministic signed 64-bit PostgreSQL advisory lock key scoped to account_scope (W5)."""
+    scope = _scope(account_scope)
+    digest = hashlib.sha256(f"{LIVE_LEDGER_ADVISORY_LOCK_NAMESPACE}:{scope}".encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+class PgLiveLedger:
+    """PostgreSQL 16 LiveLedger with W5 pg_advisory_xact_lock(account_scope) and 5s lock_timeout.
+
+    Per output/cloudsql-pg-native-cutover-20261225/SPEC.md & Card #963 W5:
+    - Uses PG default READ COMMITTED isolation (never relies on REPEATABLE READ for concurrency).
+    - Both `record_cash_flow` and `append_snapshot` acquire the same transaction-scoped advisory
+      lock keyed on `account_scope` as the FIRST lock statement inside the transaction, with
+      `SET LOCAL lock_timeout = '5s'`.
+    - Lock timeout (SQLSTATE 55P03) fails closed with TimeoutError('live_ledger_lock_timeout').
+    - All DML/SELECT SQL statements use static table names (search_path is scoped per transaction).
+    """
+
+    def __init__(
+        self,
+        *,
+        connect: Callable[[], Any],
+        schema: str | None = "execution",
+        lock_timeout: str = LIVE_LEDGER_LOCK_TIMEOUT,
+        now: Callable[[], datetime] | None = None,
+        after_lock_hook: Callable[[str], None] | None = None,
+    ) -> None:
+        if not re.fullmatch(r"\d+(?:ms|s)", str(lock_timeout or "").strip()):
+            raise ValueError("live_ledger_lock_timeout_invalid")
+        if schema is not None and not _PG_IDENT.fullmatch(schema):
+            raise ValueError("live_ledger_pg_schema_invalid")
+        self._connect = connect
+        self._schema = schema
+        self._lock_timeout = str(lock_timeout).strip()
+        self._now = now or (lambda: datetime.now(TW))
+        self._after_lock_hook = after_lock_hook
+
+    def _set_search_path(self, cur: Any) -> None:
+        if self._schema:
+            cur.execute(f'SET LOCAL search_path = "{self._schema}", pg_catalog')
+
+    def _acquire_xact_lock(self, cur: Any, account_scope: str, op: str) -> int:
+        lock_key = live_ledger_advisory_lock_key(account_scope)
+        self._set_search_path(cur)
+        cur.execute(f"SET LOCAL lock_timeout = '{self._lock_timeout}'")
+        try:
+            cur.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+        except Exception as exc:
+            if getattr(exc, "sqlstate", None) == "55P03" or "lock timeout" in str(exc).lower():
+                raise TimeoutError("live_ledger_lock_timeout") from exc
+            raise
+        if self._after_lock_hook is not None:
+            self._after_lock_hook(op)
+        return lock_key
+
+    @staticmethod
+    def _row_dict(cur: Any, row: Any) -> dict[str, Any]:
+        if isinstance(row, Mapping):
+            return dict(row)
+        cols = [desc[0] for desc in cur.description]
+        return dict(zip(cols, row))
+
+    def _flow(self, flow_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                    "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                    (flow_id,),
+                )
+                found = cur.fetchone()
+                return self._row_dict(cur, found) if found is not None else None
+
+    def record_cash_flow(
+        self,
+        *,
+        flow_id: str,
+        account_scope: str,
+        flow_date: str,
+        kind: str,
+        amount: float,
+        source: str,
+        evidence_sha256: str,
+    ) -> dict[str, Any]:
+        flow_id = str(flow_id or "").strip()
+        if not flow_id or len(flow_id) > 128:
+            raise ValueError("live_cash_flow_id_invalid")
+        flow_date = _iso_day(flow_date, "flow_date")
+        amount = _finite(amount, "flow_amount")
+        if not amount.is_integer():
+            raise ValueError("live_cash_flow_amount_not_whole_twd")
+        if kind not in {"deposit", "withdrawal"} or (kind == "deposit") != (amount > 0) or amount == 0:
+            raise ValueError("live_cash_flow_sign_invalid")
+        if source not in {"wei_manual", "broker_statement"} or not _SHA256.fullmatch(str(evidence_sha256 or "")):
+            raise ValueError("live_cash_flow_evidence_invalid")
+        scope = _scope(account_scope)
+        row = {
+            "flow_id": flow_id,
+            "account_scope": scope,
+            "flow_date": flow_date,
+            "kind": kind,
+            "amount": amount,
+            "source": source,
+            "evidence_sha256": evidence_sha256,
+        }
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._acquire_xact_lock(cur, scope, "record_cash_flow")
+                cur.execute(
+                    "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                    "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                    (flow_id,),
+                )
+                found = cur.fetchone()
+                existing = self._row_dict(cur, found) if found is not None else None
+                if existing is None:
+                    cur.execute(
+                        "INSERT INTO live_cash_flows_v1 "
+                        "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
+                        "SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
+                        "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
+                        "ON CONFLICT(flow_id) DO NOTHING",
+                        (*row.values(), self._now().isoformat(), scope, flow_date),
+                    )
+                    cur.execute(
+                        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                        "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                        (flow_id,),
+                    )
+                    found = cur.fetchone()
+                    existing = self._row_dict(cur, found) if found is not None else None
+                    if existing is None:
+                        cur.execute(
+                            "SELECT business_date FROM live_daily_snapshots_v1 "
+                            "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
+                            (scope,),
+                        )
+                        latest = cur.fetchone()
+                        if latest is not None and str(latest[0]) >= flow_date:
+                            raise ValueError("live_cash_flow_date_already_closed")
+                if existing is None or any(existing[key] != value for key, value in row.items()):
+                    raise ValueError("live_cash_flow_conflict")
+                conn.commit()
+                return existing
+
+    def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s",
+                    (_scope(account_scope), business_date, after or ""),
+                )
+                row = cur.fetchone()
+                return _finite(row[0] if row else 0, "flow_total")
+
+    def previous_snapshot(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date<%s "
+                    "ORDER BY business_date DESC LIMIT 1",
+                    (_scope(account_scope), _iso_day(business_date, "business_date")),
+                )
+                row = cur.fetchone()
+                return self._row_dict(cur, row) if row is not None else None
+
+    def snapshot_for_date(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date=%s LIMIT 1",
+                    (_scope(account_scope), _iso_day(business_date, "business_date")),
+                )
+                row = cur.fetchone()
+                return self._row_dict(cur, row) if row is not None else None
+
+    def latest_two_snapshots(self, account_scope: str, *, before_date: str | None = None) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                if before_date is not None:
+                    cur.execute(
+                        "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date<%s "
+                        "ORDER BY business_date DESC LIMIT 2",
+                        (scope, _iso_day(before_date, "business_date")),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM live_daily_snapshots_v1 WHERE account_scope=%s "
+                        "ORDER BY business_date DESC LIMIT 2",
+                        (scope,),
+                    )
+                return [self._row_dict(cur, row) for row in cur.fetchall()]
+
+    def latest_account_scope(self, *, before_date: str | None = None) -> str | None:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                if before_date is not None:
+                    cur.execute(
+                        "SELECT account_scope FROM live_daily_snapshots_v1 WHERE business_date<%s "
+                        "ORDER BY business_date DESC, created_at DESC LIMIT 1",
+                        (_iso_day(before_date, "business_date"),),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT account_scope FROM live_daily_snapshots_v1 "
+                        "ORDER BY business_date DESC, created_at DESC LIMIT 1",
+                    )
+                row = cur.fetchone()
+                return str(row[0]) if row and row[0] else None
+
+    def has_any_snapshot(self) -> bool:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute("SELECT 1 FROM live_daily_snapshots_v1 LIMIT 1")
+                return cur.fetchone() is not None
+
+    def append_snapshot(self, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        body = {key: value for key, value in snapshot.items() if key != "payload_sha256"}
+        if (
+            snapshot.get("schema_version") != SCHEMA_VERSION
+            or hashlib.sha256(_canonical(body).encode()).hexdigest() != snapshot.get("payload_sha256")
+        ):
+            raise ValueError("live_snapshot_integrity_failed")
+        scope, day = snapshot["account_scope"], snapshot["business_date"]
+        after = snapshot.get("previous_business_date") or ""
+        values = (
+            snapshot["account_scope"],
+            snapshot["business_date"],
+            snapshot["observation_sha256"],
+            snapshot["cash"],
+            snapshot["unsettled_net"],
+            snapshot["positions_value"],
+            snapshot["nav"],
+            snapshot["net_external_flow"],
+            snapshot["return_index"],
+            snapshot["peak_return_index"],
+            snapshot["drawdown"],
+            _canonical(snapshot["marks"]),
+            snapshot["payload_sha256"],
+            self._now().isoformat(),
+        )
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._acquire_xact_lock(cur, scope, "append_snapshot")
+                cur.execute(
+                    "INSERT INTO live_daily_snapshots_v1 "
+                    "(account_scope,business_date,observation_sha256,cash,unsettled_net,positions_value,nav,"
+                    "net_external_flow,return_index,peak_return_index,drawdown,marks_json,payload_sha256,created_at) "
+                    "SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s "
+                    "WHERE (SELECT COALESCE(SUM(amount),0) FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s)=%s "
+                    "AND NOT EXISTS (SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>%s) "
+                    "AND (SELECT payload_sha256 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date<%s "
+                    "ORDER BY business_date DESC LIMIT 1) IS NOT DISTINCT FROM %s "
+                    "ON CONFLICT(account_scope,business_date) DO NOTHING",
+                    (
+                        *values,
+                        scope,
+                        day,
+                        after,
+                        snapshot["net_external_flow"],
+                        scope,
+                        day,
+                        scope,
+                        day,
+                        snapshot.get("previous_payload_sha256"),
+                    ),
+                )
+                cur.execute(
+                    "SELECT payload_sha256 FROM live_daily_snapshots_v1 "
+                    "WHERE account_scope=%s AND business_date=%s",
+                    (scope, day),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    if row[0] != snapshot["payload_sha256"]:
+                        raise RuntimeError("live_snapshot_conflict")
+                    conn.commit()
+                    return dict(snapshot)
+                cur.execute(
+                    "SELECT business_date, payload_sha256 FROM live_daily_snapshots_v1 "
+                    "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
+                    (scope,),
+                )
+                latest = cur.fetchone()
+                if latest is not None and str(latest[0]) > day:
+                    raise RuntimeError("live_snapshot_out_of_order")
+                if (latest[1] if latest is not None else None) != snapshot.get("previous_payload_sha256"):
+                    raise RuntimeError("live_snapshot_previous_mismatch")
+                raise RuntimeError("live_snapshot_flow_changed")

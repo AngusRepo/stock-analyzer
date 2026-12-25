@@ -100,6 +100,7 @@ const TASK_NAMES: Record<string, string> = {
   'morning-setup': 'Morning Setup',
   'premarket-evidence-watchdog': 'Premarket Evidence Recovery',
   'daily-snapshot': 'Daily Snapshot',
+  'live-daily-snapshot': 'Live Daily Snapshot',
   adapt: 'Adapt Params',
   'daily-report': 'Daily Report',
   'paper-intraday-cache-clear': 'Paper Intraday Cache Clear',

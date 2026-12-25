@@ -19,6 +19,11 @@ export type OfficialRestrictionSource =
   | 'official.twse_halt'
   | 'official.tpex_halt'
 
+export interface OfficialRestrictionAnnouncement {
+  date: string
+  clauses: number[]
+}
+
 export interface OfficialRestrictionRow {
   symbol: string
   name: string | null
@@ -29,6 +34,11 @@ export interface OfficialRestrictionRow {
   /** ISO last restricted day, inclusive; null while open-ended. */
   endDate: string | null
   detail: string | null
+  /**
+   * board#912 F1: all exchange announcement dates (and full-text parsed clauses, prior to any
+   * 240-char title truncation) observed for this symbol in the feed/window, sorted by date ASC.
+   */
+  announcements?: OfficialRestrictionAnnouncement[]
 }
 
 export interface OfficialRestrictionSnapshot {
@@ -148,6 +158,92 @@ function text(value: unknown): string | null {
   return t ? t : null
 }
 
+const ATTENTION_CLAUSE_RE = /第\s*([一二三四五六七八九十]+|\d+)\s*款/g
+const CHINESE_DIGITS: Record<string, number> = {
+  一: 1,
+  二: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+}
+
+function parseClauseTokenToNumber(token: string): number | null {
+  const clean = token.trim()
+  if (!clean) return null
+  if (/^\d+$/.test(clean)) {
+    const n = Number(clean)
+    return Number.isSafeInteger(n) && n > 0 ? n : null
+  }
+  if (clean === '十') return 10
+  if (clean.includes('十')) {
+    const [tensStr, onesStr] = clean.split('十')
+    if (clean.split('十').length !== 2) return null
+    const tens = tensStr === '' ? 1 : CHINESE_DIGITS[tensStr]
+    const ones = onesStr === '' ? 0 : CHINESE_DIGITS[onesStr]
+    if (tens == null || ones == null) return null
+    return tens * 10 + ones
+  }
+  return CHINESE_DIGITS[clean] ?? null
+}
+
+/** Extract raw clause tokens (`第X款`, e.g. `['一', '四']`) from official attention text or title. */
+export function parseAttentionClauses(value: string | null | undefined): string[] {
+  if (typeof value !== 'string' || !value) return []
+  const clauses: string[] = []
+  for (const match of value.matchAll(ATTENTION_CLAUSE_RE)) {
+    if (match[1]) clauses.push(match[1])
+  }
+  return clauses
+}
+
+/** Extract sorted unique positive clause numbers (`第X款` -> `[1, 4, 13]`) from full official text. */
+export function parseAttentionClauseNumbers(value: string | null | undefined): number[] {
+  if (typeof value !== 'string' || !value) return []
+  const nums = new Set<number>()
+  for (const match of value.matchAll(ATTENTION_CLAUSE_RE)) {
+    const parsed = match[1] ? parseClauseTokenToNumber(match[1]) : null
+    if (parsed !== null) nums.add(parsed)
+  }
+  return [...nums].sort((a, b) => a - b)
+}
+
+function accumulateAnnouncement(
+  map: Map<string, Map<string, Set<number>>>,
+  symbol: string,
+  announcedDate: string,
+  rawDetail: string | null,
+): void {
+  let byDate = map.get(symbol)
+  if (!byDate) {
+    byDate = new Map<string, Set<number>>()
+    map.set(symbol, byDate)
+  }
+  let clauseSet = byDate.get(announcedDate)
+  if (!clauseSet) {
+    clauseSet = new Set<number>()
+    byDate.set(announcedDate, clauseSet)
+  }
+  for (const c of parseAttentionClauseNumbers(rawDetail)) {
+    clauseSet.add(c)
+  }
+}
+
+function finalizeAnnouncements(
+  byDate: Map<string, Set<number>> | undefined,
+): OfficialRestrictionAnnouncement[] {
+  if (!byDate || byDate.size === 0) return []
+  return [...byDate.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([date, set]) => ({
+      date,
+      clauses: [...set].sort((a, b) => a - b),
+    }))
+}
+
 // ─── response shape guards ───────────────────────────────────────────────────
 
 function twseRecords(body: unknown, source: string, required: string[]): Array<Record<string, unknown>> {
@@ -212,26 +308,41 @@ export function twseDispositionSnapshot(body: unknown, tradeDate: string): Offic
 export function twseAttentionSnapshot(body: unknown, tradeDate: string): OfficialRestrictionSnapshot {
   const source = 'official.twse_notice'
   const parsed: OfficialRestrictionRow[] = []
+  // board#912 F1: collect ALL announcement dates + full-text clauses in the 20-day window per symbol.
+  const announcementsBySymbol = new Map<string, Map<string, Set<number>>>()
   for (const record of twseRecords(body, source, ['證券代號', '證券名稱', '日期'])) {
     const symbol = cleanSymbol(record['證券代號'])
     if (!symbol) continue
     const announcedDate = rocToIso(record['日期'])
     if (!announcedDate) throw new OfficialSourceError(source, `date_unparseable:${symbol}:${String(record['日期'])}`)
     if (announcedDate > tradeDate) continue
+    const detail = text(record['注意交易資訊'])
+    accumulateAnnouncement(announcementsBySymbol, symbol, announcedDate, detail)
     parsed.push({
       symbol,
       name: text(record['證券名稱']),
       announcedDate,
       startDate: tradeDate,
       endDate: null,
-      detail: text(record['注意交易資訊']),
+      detail,
     })
   }
   if (!parsed.length) throw new OfficialSourceError(source, `empty_window:${TWSE_NOTICE_LOOKBACK_DAYS}d`)
   const latest = parsed.reduce((max, row) => (row.announcedDate! > max ? row.announcedDate! : max), '')
+  const latestBySymbol = new Map<string, OfficialRestrictionRow>()
+  for (const row of parsed) {
+    if (row.announcedDate !== latest) continue
+    const existing = latestBySymbol.get(row.symbol)
+    if (!existing || (row.detail ?? '') > (existing.detail ?? '')) {
+      latestBySymbol.set(row.symbol, {
+        ...row,
+        announcements: finalizeAnnouncements(announcementsBySymbol.get(row.symbol)),
+      })
+    }
+  }
   return {
     source, type: 'attention', market: 'LISTED', coverageStart: null, closures: [],
-    rows: parsed.filter((row) => row.announcedDate === latest),
+    rows: [...latestBySymbol.values()],
     sourceUrl: 'https://www.twse.com.tw/rwd/zh/announcement/notice',
   }
 }
@@ -293,14 +404,41 @@ export function tpexDispositionSnapshot(body: unknown, tradeDate: string): Offic
 
 export function tpexAttentionSnapshot(body: unknown, tradeDate: string): OfficialRestrictionSnapshot {
   const source = 'official.tpex_notice'
-  const rows: OfficialRestrictionRow[] = []
+  // board#912 T1 + F1: TPEX warning feed can return multiple rows for the same symbol across
+  // different announcement dates; deterministically keep the row with the latest announcedDate
+  // regardless of array order AND accumulate ALL announcement dates + full-text clauses in the feed.
+  const latestBySymbol = new Map<string, OfficialRestrictionRow>()
+  const announcementsBySymbol = new Map<string, Map<string, Set<number>>>()
   for (const record of tpexRecords(body, source, ['Date'])) {
     const symbol = cleanSymbol(record.SecuritiesCompanyCode)
     if (!symbol) continue
     const announcedDate = rocToIso(record.Date)
     if (!announcedDate) throw new OfficialSourceError(source, `date_unparseable:${symbol}:${String(record.Date)}`)
-    rows.push({ symbol, name: text(record.CompanyName), announcedDate, startDate: tradeDate, endDate: null, detail: text(record.TradingInformation) })
+    const detail = text(record.TradingInformation)
+    accumulateAnnouncement(announcementsBySymbol, symbol, announcedDate, detail)
+    const candidate: OfficialRestrictionRow = {
+      symbol,
+      name: text(record.CompanyName),
+      announcedDate,
+      startDate: tradeDate,
+      endDate: null,
+      detail,
+    }
+    const existing = latestBySymbol.get(symbol)
+    if (
+      !existing
+      || announcedDate > (existing.announcedDate ?? '')
+      || (announcedDate === existing.announcedDate && (candidate.detail ?? '') > (existing.detail ?? ''))
+    ) {
+      latestBySymbol.set(symbol, candidate)
+    }
   }
+  const rows = [...latestBySymbol.values()]
+    .map((row) => ({
+      ...row,
+      announcements: finalizeAnnouncements(announcementsBySymbol.get(row.symbol)),
+    }))
+    .sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0))
   return {
     source, type: 'attention', market: 'OTC', coverageStart: null, rows, closures: [],
     sourceUrl: 'https://www.tpex.org.tw/openapi/v1/tpex_trading_warning_information',

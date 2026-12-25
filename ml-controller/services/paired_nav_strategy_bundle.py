@@ -231,7 +231,8 @@ def capture_strategy_context(*, selection, recommendation_context, signal_date, 
     """Freeze canonical risk for today's pool PLUS each private account's holdings."""
     from services.l4_distribution_context import worker_request
     from services.paired_nav_native_holdings import capture_native_holdings
-    from services.l4_risk_history import load_held_risk_payloads,load_canonical_risk_payloads
+    from services.l4_held_risk_degrade import load_held_risk_payloads_or_placeholders
+    from services.l4_risk_history import load_canonical_risk_payloads
     from services.paired_nav_collection import capture_allocator_return_history, replay_allocator_return_history
     from services.paired_nav_journal import _timestamp
     from datetime import datetime,timezone,timedelta
@@ -249,7 +250,7 @@ def capture_strategy_context(*, selection, recommendation_context, signal_date, 
     symbols={p['symbol'] for p in account['holdings']}
     symbols.update(s for d in holdings['definitions'].values() for arm in ('baseline','candidate') for s in d['arms'][arm])
     payloads=recommendation_context['inputs']['payloads']
-    held=load_held_risk_payloads(holdings=[{'symbol':s} for s in sorted(symbols)],
+    held=load_held_risk_payloads_or_placeholders(holdings=[{'symbol':s} for s in sorted(symbols)],
         payloads=payloads,signal_date=signal_date,lookback=lookback)
     # The formal allocator already sealed and replay-verified this complete
     # dated risk read. Reuse it only when the private holding population is

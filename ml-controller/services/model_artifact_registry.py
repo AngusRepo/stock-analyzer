@@ -651,6 +651,7 @@ def _artifact_record_from_registration(
         and set(_nested_dict(release_completion_stage.get("receipts"))) == set(release_contract_stage.get("models") or [])
     )
     owns_root_lifecycle = owns_release_lifecycle
+    deployment_epochs_rejected = False
     if owns_root_lifecycle:
         enriched_registration["oof_lifecycle_resume"] = lifecycle_resume
         enriched_registration["release_training_contract"] = release_contract_stage
@@ -658,6 +659,32 @@ def _artifact_record_from_registration(
         if child_training_run_id and child_training_run_id != lifecycle_run_id:
             enriched_registration["artifact_training_run_id"] = child_training_run_id
         enriched_registration["training_run_id"] = lifecycle_run_id
+        from services.r33_full_fit_epochs import requires_fold_early_stop_epochs
+        if requires_fold_early_stop_epochs(model_name):
+            dep_map = release_contract_stage.get("deployment_epochs")
+            expected_entry = dep_map.get(model_name) if isinstance(dep_map, dict) else None
+            meta = _nested_dict(enriched_registration.get("metadata"))
+            dep_fit = _nested_dict(meta.get("deployment_fit"))
+            fit_rep = _nested_dict(meta.get("fit_report"))
+            actual_ep = dep_fit.get("epochs")
+            expected_ep = expected_entry.get("epochs") if isinstance(expected_entry, dict) else None
+            expected_folds = expected_entry.get("fold_values") if isinstance(expected_entry, dict) else None
+            if (
+                not isinstance(expected_ep, int)
+                or isinstance(expected_ep, bool)
+                or not isinstance(actual_ep, int)
+                or isinstance(actual_ep, bool)
+                or actual_ep != expected_ep
+                or fit_rep.get("fold_early_stop_epochs") != expected_folds
+            ):
+                deployment_epochs_rejected = True
+                enriched_registration["status"] = "error"
+                enriched_registration["deployment_epochs_mismatch"] = {
+                    "expected_epochs": expected_ep,
+                    "actual_epochs": actual_ep,
+                    "expected_fold_values": expected_folds,
+                    "actual_fold_values": fit_rep.get("fold_early_stop_epochs"),
+                }
     outer_oof_owner = evidence.get("oof_promotion_evidence")
     if isinstance(outer_oof_owner, dict) and outer_oof_owner:
         enriched_registration["model_cpcv"] = outer_oof_owner
@@ -690,7 +717,12 @@ def _artifact_record_from_registration(
         offline_feature_release_candidate_type
         and offline_gate["decision"] in {"PASS", "STRONG_PASS"}
     )
-    state = offline_gate["state"]
+    state = "rejected" if deployment_epochs_rejected else offline_gate["state"]
+    if deployment_epochs_rejected and "deployment_epochs_mismatch" not in offline_gate["failed_gates"]:
+        offline_gate["failed_gates"].append("deployment_epochs_mismatch")
+        offline_gate["decision"] = "FAIL"
+        offline_gate["status"] = "failed"
+        offline_gate["state"] = "rejected"
     promotion_decision = "eligible_pending_approval" if eligible_pending_approval else "not_evaluated"
     snapshot = (
         (payload_dict.get("stages") or {}).get("dataset_snapshot")

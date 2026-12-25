@@ -2,6 +2,7 @@
 import type { PortfolioRiskMetric, PortfolioRiskResponse } from './api'
 import type { StatusTone } from './colorTokens'
 import { formatDateShort, formatNumber } from './format'
+import { formatSectorLabel } from './sectorLabel'
 
 export type BandKind = 'safe' | 'warn' | 'danger' | 'plain'
 export type BulletView = {
@@ -117,7 +118,7 @@ function sectorDetail(m: PortfolioRiskMetric, risk: PortfolioRiskResponse): stri
   const topSymbols: string[] = d.symbols ?? []
   const uncategorized: string[] = d.uncategorized ?? []
   const noRow: string[] = d.no_stocks_row ?? []
-  const parts = [`${d.sector}：${topSymbols.join('、')}`]
+  const parts = [`${formatSectorLabel(d.sector)}：${topSymbols.join('、')}`]
   const blank = uncategorized.filter((s) => !noRow.includes(s))
   if (blank.length) parts.push(`${blank.join('、')} 無產業分類，不計入`)
   if (noRow.length) parts.push(`${noRow.join('、')} 無 stocks 資料，不計入`)

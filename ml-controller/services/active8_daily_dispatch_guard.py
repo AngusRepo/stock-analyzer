@@ -30,6 +30,7 @@ SCAN_LIMIT = 100
 # this allowance the history is not as expected.
 REPLAY_CADENCE = "opb_arm_replay"
 REPLAY_DATE_ENV = "OOF_MATERIALIZE_OPB_REPLAY_DATE"
+REPLAY_CONTEXT_ENV = "OOF_MATERIALIZE_OPB_REPLAY_CONTEXT"
 REPLAY_CLAIM_ENV = "OOF_MATERIALIZE_OPB_REPLAY_CLAIM_ID"
 REPLAY_SCAN_LIMIT = 200
 REPLAY_SCHEMA = "active8-opb-arm-replay-dispatch-v1"
@@ -78,7 +79,7 @@ def _save(bucket, path: str, state: dict, generation: int, deadline: float):
 
 def _env(execution) -> dict:
     wanted = {"OOF_MATERIALIZE_CADENCE", "OOF_MATERIALIZE_END_DATE", "OOF_MATERIALIZE_DISPATCH_CLAIM_ID",
-              REPLAY_DATE_ENV, REPLAY_CLAIM_ENV}
+              REPLAY_DATE_ENV, REPLAY_CONTEXT_ENV, REPLAY_CLAIM_ENV}
     return {v.name: v.value for c in execution.template.containers for v in c.env if v.name in wanted}
 
 
@@ -108,22 +109,37 @@ def _since(client, day: str, deadline: float):
         yield item, _env(item)
 
 
-def replay_executions(client, day: str, deadline: float) -> list:
-    """Replay-mode executions ever started for business date `day`, in any state.
+def _validate_replay_context(context_identity: str | None) -> str | None:
+    if context_identity is None:
+        return None
+    if not isinstance(context_identity, str) or not re.fullmatch(r"[0-9a-f]{64}", context_identity):
+        raise ValueError("active8_opb_replay_dispatch_identity_invalid")
+    return context_identity
+
+
+def replay_executions(client, day: str, deadline: float, context_identity: str | None = None) -> list:
+    """Replay-mode executions ever started for business date `day` (scoped to `context_identity` when given).
 
     A history longer than the scan allowance raises (the caller does not start one)."""
+    context_identity = _validate_replay_context(context_identity)
     seen, matches = 0, []
     for item, values in _since(client, day, deadline):
         seen += 1
         if seen > SCAN_LIMIT + REPLAY_SCAN_LIMIT:
             raise DailyDispatchBlocked("provider_history_scan_budget_requires_repair")
         if values.get("OOF_MATERIALIZE_CADENCE") == REPLAY_CADENCE and values.get(REPLAY_DATE_ENV) == day:
+            if context_identity is not None and values.get(REPLAY_CONTEXT_ENV) != context_identity:
+                continue
             matches.append(item)
     return matches
 
 
-def _replay_path(day: str) -> str:
-    # Next to the daily fence of the same date (same bucket and prefix), its own object.
+def _replay_path(day: str, context_identity: str | None = None) -> str:
+    # Next to the daily fence of the same date (same bucket and prefix), its own object
+    # per OPB context_identity fingerprint (board#824) so a fingerprint change starts a fresh cap.
+    context_identity = _validate_replay_context(context_identity)
+    if context_identity is not None:
+        return f"operations/active8-daily-dispatch/v1/{day}/opb-arm-replay-{context_identity}.json"
     return f"operations/active8-daily-dispatch/v1/{day}/opb-arm-replay.json"
 
 
@@ -131,7 +147,7 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _observe_replay(client, name: str, day: str, deadline: float):
+def _observe_replay(client, name: str, day: str, deadline: float, context_identity: str | None = None):
     if not name.startswith(client._parent + "/executions/") or "/" in name.rsplit("/executions/", 1)[-1]:
         raise DailyDispatchBlocked("provider_execution_job_mismatch")
     execution = client._get_executions_client().get_execution(
@@ -139,7 +155,8 @@ def _observe_replay(client, name: str, day: str, deadline: float):
     )
     values = _env(execution)
     if (execution.name != name or values.get("OOF_MATERIALIZE_CADENCE") != REPLAY_CADENCE
-            or values.get(REPLAY_DATE_ENV) != day):
+            or values.get(REPLAY_DATE_ENV) != day
+            or (context_identity is not None and values.get(REPLAY_CONTEXT_ENV) != context_identity)):
         raise DailyDispatchBlocked("provider_execution_date_mismatch")
     return execution
 
@@ -150,32 +167,34 @@ def _job_execution(execution):
 
 
 def dispatch_replay_guarded(client, bucket, *, day: str, env_overrides: dict, max_executions: int,
-                            deadline: float):
-    """Start one replay execution for business date `day` under a GCS generation claim.
+                            deadline: float, context_identity: str | None = None):
+    """Start one replay execution for business date `day` (scoped to `context_identity` when given)
+    under a GCS generation claim.
 
     Returns ("spawned", JobExecution), ("busy", JobExecution | None) or ("capped", count).
     The claim (sequence number + claim id, saved with if_generation_match) is taken
     before RunJob, so concurrent entries cannot both start one: the loser answers busy
-    and never calls RunJob. At most `max_executions` claims a date, and none while the
-    last claimed execution runs (busy), so the last one's receipt is readable before
-    `capped`. Research dispatch only: a claim that never reached the provider expires
+    and never calls RunJob. At most `max_executions` claims per (date, context_identity),
+    and none while the last claimed execution runs (busy), so the last one's receipt is readable
+    before `capped`. Research dispatch only: a claim that never reached the provider expires
     after REPLAY_CLAIM_STALE_SECONDS and stays counted (conservative).
     """
     if date.fromisoformat(day).isoformat() != day:
         raise ValueError("active8_opb_replay_dispatch_identity_invalid")
+    context_identity = _validate_replay_context(context_identity)
     if bucket is None:
         raise DailyDispatchBlocked("durable_dispatch_guard_unavailable")
-    path = _replay_path(day)
+    path = _replay_path(day, context_identity)
     try:
         state, generation = _load(bucket, path, deadline)
     except PreconditionFailed:
         return "busy", None                  # another entry is writing the fence right now
     if state is None:
-        # First claim of the date: what the provider already ran counts (executions
-        # started before this fence existed, or by a lost state object).
-        started = replay_executions(client, day, deadline)
+        # First claim of the (date, context_identity): what the provider already ran for it counts.
+        started = replay_executions(client, day, deadline, context_identity=context_identity)
         running = next((e for e in started if _state(e) == "running"), None)
         state = {"schema_version": REPLAY_SCHEMA, "business_date": day, "job": client._parent,
+                 **({"context_identity": context_identity} if context_identity is not None else {}),
                  "started": len(started), "status": "dispatched" if running else "ready",
                  "execution_name": running.name if running else "", "claim_id": "", "claimed_at": ""}
         try:
@@ -184,11 +203,13 @@ def dispatch_replay_guarded(client, bucket, *, day: str, env_overrides: dict, ma
         except PreconditionFailed:
             return "busy", None
     if (state.get("schema_version") != REPLAY_SCHEMA or state.get("business_date") != day
+            or (context_identity is not None and state.get("context_identity") != context_identity)
             or state.get("job") != client._parent or type(state.get("started")) is not int
             or state["started"] < 0 or state.get("status") not in {"ready", "dispatching", "dispatched"}):
         raise DailyDispatchBlocked("replay_dispatch_guard_invalid")
     if state["status"] == "dispatched":
-        execution = _observe_replay(client, str(state.get("execution_name") or ""), day, deadline)
+        execution = _observe_replay(client, str(state.get("execution_name") or ""), day, deadline,
+                                    context_identity=context_identity)
         if _state(execution) == "running":
             return "busy", _job_execution(execution)
     elif state["status"] == "dispatching":
@@ -217,8 +238,11 @@ def dispatch_replay_guarded(client, bucket, *, day: str, env_overrides: dict, ma
     except PreconditionFailed:
         return "busy", None                  # another entry holds this sequence number
     _, claimed_generation = _load(bucket, path, deadline)
+    run_env = {**env_overrides, REPLAY_CLAIM_ENV: claim_id}
+    if context_identity is not None:
+        run_env[REPLAY_CONTEXT_ENV] = context_identity
     try:
-        execution = client.run_job(env_overrides={**env_overrides, REPLAY_CLAIM_ENV: claim_id},
+        execution = client.run_job(env_overrides=run_env,
                                    reject_if_running=True, deadline_seconds=deadline - time.monotonic())
     except JobAlreadyRunningError as exc:
         # Refused (the OOF job runs): nothing started, the sequence number is returned.

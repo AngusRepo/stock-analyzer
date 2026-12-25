@@ -180,6 +180,10 @@ class UniversalRetrainTriggerRequest(BaseModel):
         default="modal",
         description="Full-fit compute producer: 'modal' (default) or 'colab' (external request).",
     )
+    deployment_epochs: dict[str, dict[str, Any]] | None = Field(
+        default=None,
+        description="Per-alias 7-fold median early-stop epochs for ModernNCA/MASTER families.",
+    )
 
     @model_validator(mode="after")
     def validate_full_fit_cutoff(self):
@@ -1472,6 +1476,7 @@ async def _dispatch_prebuilt_oof_full_fit(
                 producer_source_sha=_runtime_source_sha(),
                 model_profile_schema_version=req.model_profile_schema_version,
                 models=req.release_roster,
+                deployment_epochs=req.deployment_epochs,
             ),
             "timesfm_l175_feature_release": {"requested": False},
             "followup_webhook_url": followup_webhook_url,

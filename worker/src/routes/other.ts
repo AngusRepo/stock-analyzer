@@ -1986,11 +1986,10 @@ async function loadCanonicalChipPressureDetail(db: D1Database) {
   }
 }
 
-async function loadCanonicalRegimeRiskDetail(db: D1Database) {
+export async function loadCanonicalRegimeRiskDetail(db: D1Database) {
   try {
-    const [futuresRows, worldRow] = await Promise.all([
-      db.prepare(
-        `WITH latest_date AS (
+    const futuresRows = await db.prepare(
+      `WITH latest_date AS (
            SELECT MAX(date) AS date
            FROM canonical_regime_context_daily
            WHERE dataset = 'futures_institutional_investors_trading_summary'
@@ -2037,40 +2036,7 @@ async function loadCanonicalRegimeRiskDetail(db: D1Database) {
           AND prev.field = c.field
          GROUP BY tx.participant_id, tx.label, tx.category
          ORDER BY CASE tx.participant_id WHEN 'dealer' THEN 1 WHEN 'trust' THEN 2 WHEN 'foreign' THEN 3 ELSE 4 END`
-      ).all<any>(),
-      db.prepare(
-        `WITH latest_date AS (
-           SELECT MAX(date) AS date
-           FROM canonical_regime_context_daily
-           WHERE dataset = 'world_index'
-             AND field = 'world_adj_close'
-         ),
-         previous_date AS (
-           SELECT MAX(date) AS date
-           FROM canonical_regime_context_daily
-           WHERE dataset = 'world_index'
-             AND field = 'world_adj_close'
-             AND date < (SELECT date FROM latest_date)
-         )
-         SELECT
-           (SELECT date FROM latest_date) AS date,
-           AVG(CASE
-             WHEN prev.value IS NOT NULL AND prev.value != 0
-             THEN ((cur.value - prev.value) / prev.value) * 100.0
-             ELSE NULL
-           END) AS world_adj_close_change_pct,
-           COUNT(*) AS world_index_count
-         FROM canonical_regime_context_daily cur
-         LEFT JOIN canonical_regime_context_daily prev
-           ON prev.dataset = cur.dataset
-          AND prev.field = cur.field
-          AND prev.category = cur.category
-          AND prev.date = (SELECT date FROM previous_date)
-         WHERE cur.date = (SELECT date FROM latest_date)
-           AND cur.dataset = 'world_index'
-           AND cur.field = 'world_adj_close'`
-      ).first<any>(),
-    ])
+    ).all<any>()
     const participantRows = (futuresRows?.results ?? []).map((row: any) => ({
       id: String(row.participant_id ?? ''),
       label: String(row.label ?? ''),
@@ -2129,9 +2095,9 @@ async function loadCanonicalRegimeRiskDetail(db: D1Database) {
       previousDate: participantRows.find((row) => row.previousDate)?.previousDate ?? null,
     })
     const futuresBreakdown = [...participantRows, totalRow]
-    if (!totalRow.date && !worldRow?.date) return null
+    if (!totalRow.date) return null
     return {
-      date: totalRow.date ?? worldRow?.date ?? null,
+      date: totalRow.date,
       futuresInstNetTradeLots: totalRow.netTradeLots,
       futuresInstNetOiLots: totalRow.netOiLots,
       futuresInstPreviousNetOiLots: totalRow.previousNetOiLots,
@@ -2142,9 +2108,7 @@ async function loadCanonicalRegimeRiskDetail(db: D1Database) {
       futuresInstNetOiDeltaAmountK: totalRow.netOiDeltaAmountK,
       previousDate: totalRow.previousDate,
       futuresInstitutionalBreakdown: futuresBreakdown,
-      worldAdjCloseChangePct: numberOrNull(worldRow?.world_adj_close_change_pct),
       coverageCount: totalRow.coverageCount,
-      worldIndexCount: numberOrNull(worldRow?.world_index_count),
       source: 'canonical_regime_context_daily.finlab',
     }
   } catch (e) {

@@ -107,14 +107,22 @@ def load_pool_contract() -> dict[str, Any]:
 
 
 def default_rg_passthrough() -> frozenset[str]:
-    """Market-level columns that pass through Rank-Gauss unchanged (SPEC §3.2)."""
-    from .market_conditioner import arm_columns
-    added_16, _ = arm_columns("mkt16")
-    try:
-        added_18, _ = arm_columns("mkt18")
-    except ValueError:
-        added_18 = []
-    return frozenset((*MKT_BASE_COLUMNS, *added_16, *added_18))
+    """Market-level columns that pass through Rank-Gauss unchanged (SPEC §3.2; #747 PR-2b).
+
+    Derives the union of `add` columns across every arm declared in
+    `market_conditioner_contract_v1.json` so official-flow arms (`mkt16o`, `mkt18o`)
+    and any future arms are preserved by `select_feature_pool` and passed through RG unchanged.
+    """
+    from .market_conditioner import arm_columns, load_contract
+    cols: set[str] = set(MKT_BASE_COLUMNS)
+    contract = load_contract()
+    for arm in (contract.get("arms") or {}):
+        try:
+            added, _ = arm_columns(arm)
+        except ValueError:
+            continue
+        cols.update(added)
+    return frozenset(cols)
 
 
 def _resolve_feature_names(data: dict, ctx: dict | None = None) -> list[str]:
@@ -316,6 +324,10 @@ def market_block_transform(data: dict, *, ctx: dict | None = None, arm: str = "m
 
 def market_block_mkt16(data: dict, *, ctx: dict | None = None) -> tuple[dict, dict]:
     return market_block_transform(data, ctx=ctx, arm="mkt16")
+
+
+def market_block_mkt16o(data: dict, *, ctx: dict | None = None) -> tuple[dict, dict]:
+    return market_block_transform(data, ctx=ctx, arm="mkt16o")
 
 
 # ── Feature pools (SPEC §3.3) ───────────────────────────────────────────────────────────────────
@@ -643,6 +655,7 @@ VARIANT_TRANSFORMS = {
     "feature_pool:notech38": feature_pool_notech38,
     "feature_pool:chipfund21": feature_pool_chipfund21,
     "market_block:mkt16": market_block_mkt16,
+    "market_block:mkt16o": market_block_mkt16o,
     "label_horizon:20": label_horizon_20,
     "label_resid3": label_resid3,
 }

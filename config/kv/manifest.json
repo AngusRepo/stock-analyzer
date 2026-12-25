@@ -368,6 +368,21 @@
           "optuna": false,
           "note": "board#214 (Wei 12/18 & 12/21 AQ Q1-Q3): fixed price lookback window in trading sessions (excluding R33_FEATURE_WARMUP_SESSIONS=252) shared across all profiles, replacing the retired VIX/TWII bias regime lookback in ml-controller/services/training_policy.py. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent or invalid KV section leaves the merged config (Paper grant identity) unchanged. Field-level degradation: invalid values log a warning, are omitted from merged output, and resolve to 1280 via resolveMlTrainingConfig / training_policy.resolve_training_lookback without failing validateTradingConfig or getTradingConfig. Absent in prod KV falls back to 1280 (unchanged R33 behavior). Values above 1280 have not been capture-length verified yet. Not in any Optuna search space."
         },
+        "screener.dispositionPrecursor": {
+          "owner": "trading:config",
+          "type": "object{enabled?:boolean, otcConsecutiveDays?:int, listedConsecutiveDays?:int, refreshTtlMinutes?:int}",
+          "range": "enabled boolean; otcConsecutiveDays int [1, 10]; listedConsecutiveDays int [1, 10]; refreshTtlMinutes int [1, 720]",
+          "default": {
+            "enabled": true,
+            "otcConsecutiveDays": 2,
+            "listedConsecutiveDays": 3,
+            "refreshTtlMinutes": 30
+          },
+          "optional": true,
+          "default_owner": "worker/src/lib/tradingConfig.ts:DISPOSITION_PRECURSOR_CONFIG_DEFAULTS",
+          "optuna": false,
+          "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announcements / announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice} (with stale-halt fallback for twse_halt/tpex_halt). enabled=false disables disposition precursor blocking only and does NOT disable pre-L0 official restriction refresh. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
+        },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",
           "type": "number",

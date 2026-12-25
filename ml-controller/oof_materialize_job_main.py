@@ -74,7 +74,21 @@ async def _execute_lifecycle(**kwargs) -> dict[str, Any]:
         logger.exception('[OofMaterializeJob] account closure failed; independent label refresh continues')
         result = {'status': 'failed', 'reason': 'daily_account_closure_failed', 'error_type': type(exc).__name__}
     data_result = await data_task
-    result['opb_arm_replay'] = await replay_task
+    replay_result = await replay_task
+    if isinstance(replay_result, dict):
+        replay_result = dict(replay_result)
+        replay_result.setdefault('business_date', business_date)
+        if 'context_identity' not in replay_result:
+            try:
+                from services.l4_opb_replay_dispatch import _policy_is_v3, current_context_identity
+                if _policy_is_v3(config):
+                    replay_result['context_identity'] = current_context_identity(config)
+            except Exception as exc:
+                logger.warning(
+                    '[OofMaterializeJob] failed to resolve opb replay context_identity error_type=%s error=%s',
+                    type(exc).__name__, str(exc)[:200],
+                )
+    result['opb_arm_replay'] = replay_result
     result['forward_learning_data'] = data_result['forward_learning_data']
     if data_result.get('status') == 'failed':
         result.update(accounting_status=result.get('status'), status='failed',
@@ -547,15 +561,37 @@ def _dependency_retry_reason(result: dict[str, Any]) -> str:
     return "dependency_retry_required"
 
 
+def _opb_deferred_subject(business_date: Any, context_identity: Any) -> str:
+    """Suffix `@<business_date>:<fp8>` identifying which business date and OPB fingerprint
+    deferred days belong to (board#824 Item 3). Empty when neither is valid."""
+    import re
+    day = str(business_date or "").strip()
+    day = day if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day) else ""
+    fp = str(context_identity or "").strip()
+    fp8 = fp[:8].lower() if re.fullmatch(r"[0-9a-fA-F]{8,64}", fp) else ""
+    if day and fp8:
+        return f"@{day}:{fp8}"
+    if day:
+        return f"@{day}"
+    if fp8:
+        return f"@{fp8}"
+    return ""
+
+
 def _opb_attention(replay: Any) -> str:
     """`attention=` token of the OPB arm replay (status classification unchanged), on the
     nightly OOF summary and the independent replay summary alike: terminal rejections,
-    the failed, missing-price and deferred days left for the next business date, a run
-    that failed before any day (config, D1), and warm-start outcomes (`opb_warm_*`).
+    the failed, missing-price and deferred days left for the next business date (with
+    `@<business_date>:<fp8>` on deferred when known), a run that failed before any day
+    (config, D1), and warm-start outcomes (`opb_warm_*`).
     Matches the Worker's `opbReplayAttention` token set verbatim."""
     replay = replay if isinstance(replay, dict) else {}
+    subject = _opb_deferred_subject(replay.get("business_date"), replay.get("context_identity"))
     keys = ("rejected", "failed", "missing_price", "deferred")
-    parts = [f"opb_replay_{key}:{len(replay[key + '_dates'])}" for key in keys if replay.get(key + "_dates")]
+    parts = [
+        f"opb_replay_{key}:{len(replay[key + '_dates'])}{subject if key == 'deferred' else ''}"
+        for key in keys if replay.get(key + "_dates")
+    ]
     if replay.get("status") == "failed" and not replay.get("failed_dates"):
         parts.append("opb_replay_run_failed")      # setup failure (config, D1): no day was tried
     warm = replay.get("warm_start")

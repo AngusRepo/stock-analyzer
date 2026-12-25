@@ -7,34 +7,53 @@ import json
 import os
 import re
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 CLOUDSQL_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = CLOUDSQL_DIR.parents[1]
-SCRATCH_ROOT = Path(
-    os.environ.get("CLOUDSQL_SCRATCH_DIR", str(REPO_ROOT.parents[1] / ".claude-scratch" / "cloudsql-s1"))
-)
-LOGICAL_DIR = SCRATCH_ROOT / "logical_repo"
 CONTRACT_PATH = CLOUDSQL_DIR / "trigger_error_contract.json"
 
 if str(CLOUDSQL_DIR) not in sys.path:
     sys.path.insert(0, str(CLOUDSQL_DIR))
 
+import schema_logical as sl  # noqa: E402
 import translate_triggers as tt  # noqa: E402
 
 
+def _load_domain_schemas() -> dict[str, dict[str, Any]]:
+    """Load 7-domain logical schemas from explicit env override or live current repo HEAD."""
+    logical_dir_env = os.environ.get("CLOUDSQL_LOGICAL_DIR", "").strip()
+    if logical_dir_env:
+        base = Path(logical_dir_env)
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in tt.DOMAINS}
+    scratch_env = os.environ.get("CLOUDSQL_SCRATCH_DIR", "").strip()
+    if scratch_env:
+        base = Path(scratch_env) / "logical_repo"
+        return {dom: json.loads((base / f"{dom}.json").read_text(encoding="utf-8")) for dom in tt.DOMAINS}
+    return {dom: sl.extract_logical_from_repo(dom, rev="HEAD", repo_root=REPO_ROOT) for dom in tt.DOMAINS}
+
+
 class TestTranslateTriggers(unittest.TestCase):
-    def test_translate_all_167_triggers_across_7_domains_zero_omissions_and_lifo_names(self) -> None:
-        if not LOGICAL_DIR.is_dir():
-            self.skipTest(f"Local scratch logical_repo not present at {LOGICAL_DIR}")
+    def test_translate_all_triggers_across_7_domains_zero_omissions_and_lifo_names(self) -> None:
+        schemas = _load_domain_schemas()
         by_domain: dict[str, int] = {}
+        expected_by_domain: dict[str, int] = {}
+        source_triggers: list[dict[str, Any]] = []
+        source_groups_by_key: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
         all_records: list[dict] = []
         all_sql_by_domain: dict[str, str] = {}
         groups_by_key: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
 
         for dom in tt.DOMAINS:
-            schema = json.loads((LOGICAL_DIR / f"{dom}.json").read_text(encoding="utf-8"))
+            schema = schemas[dom]
+            expected_by_domain[dom] = len(schema["triggers"])
+            source_triggers.extend(schema["triggers"])
+            for trg in schema["triggers"]:
+                source_groups_by_key[(dom, trg["table"], trg["timing"], trg["event"])].append(trg)
+
             res = tt.translate_domain_triggers(schema)
             self.assertEqual(res["trigger_count"], len(schema["triggers"]))
             by_domain[dom] = res["trigger_count"]
@@ -47,21 +66,42 @@ class TestTranslateTriggers(unittest.TestCase):
                 self.assertLessEqual(len(fn_only.encode("utf-8")), 63, fn_only)
                 groups_by_key[(dom, rec["table"], rec["timing"], rec["event"])].append(rec)
 
-        self.assertEqual(len(all_records), 167)
+        expected_total = sum(expected_by_domain.values())
+        self.assertGreater(expected_total, 0)
+        for dom, cnt in expected_by_domain.items():
+            self.assertGreater(cnt, 0, f"Expected non-zero triggers in {dom}")
+        self.assertEqual(len(all_records), expected_total)
+        self.assertEqual(by_domain, expected_by_domain)
         self.assertEqual(
-            by_domain,
-            {"learning": 108, "market": 24, "research": 12, "ops": 11, "paper": 5, "core": 4, "execution": 3},
+            sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "UPDATE"),
+            sum(1 for t in source_triggers if t["timing"] == "BEFORE" and t["event"] == "UPDATE"),
         )
-        self.assertEqual(sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "UPDATE"), 62)
-        self.assertEqual(sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "DELETE"), 32)
-        self.assertEqual(sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "INSERT"), 56)
-        self.assertEqual(sum(1 for r in all_records if r["timing"] == "AFTER"), 17)
-        self.assertEqual(sum(1 for r in all_records if r["has_when"]), 76)
-        self.assertEqual(sum(1 for r in all_records if r["update_of"]), 12)
+        self.assertEqual(
+            sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "DELETE"),
+            sum(1 for t in source_triggers if t["timing"] == "BEFORE" and t["event"] == "DELETE"),
+        )
+        self.assertEqual(
+            sum(1 for r in all_records if r["timing"] == "BEFORE" and r["event"] == "INSERT"),
+            sum(1 for t in source_triggers if t["timing"] == "BEFORE" and t["event"] == "INSERT"),
+        )
+        self.assertEqual(
+            sum(1 for r in all_records if r["timing"] == "AFTER"),
+            sum(1 for t in source_triggers if t["timing"] == "AFTER"),
+        )
+        self.assertEqual(
+            sum(1 for r in all_records if r["has_when"]),
+            sum(1 for t in source_triggers if bool(t.get("when"))),
+        )
+        self.assertEqual(
+            sum(1 for r in all_records if r["update_of"]),
+            sum(1 for t in source_triggers if bool(t.get("update_of"))),
+        )
 
-        # F1: Verify ALL 8 multi-trigger groups have PG alphabetical order == SQLite LIFO (descending creation_order)
+        # F1: Verify ALL multi-trigger groups have PG alphabetical order == SQLite LIFO (descending creation_order)
+        expected_multi_groups = {k: v for k, v in source_groups_by_key.items() if len(v) >= 2}
         multi_groups = {k: v for k, v in groups_by_key.items() if len(v) >= 2}
-        self.assertEqual(len(multi_groups), 8)
+        self.assertGreaterEqual(len(expected_multi_groups), 2)
+        self.assertEqual(len(multi_groups), len(expected_multi_groups))
         for key, grp in multi_groups.items():
             pg_alpha = [r["trigger_name"] for r in sorted(grp, key=lambda x: x["pg_trigger_name"])]
             sqlite_lifo = [r["trigger_name"] for r in sorted(grp, key=lambda x: -int(x["creation_order"]))]
@@ -230,15 +270,24 @@ class TestTranslateTriggers(unittest.TestCase):
         with self.assertRaises(tt.Untranslatable):
             tt.translate_trigger(comment_trig, "learning", {"t"})
 
-    def test_f2_committed_trigger_error_contract_matches_reconciled_formats_and_55_pairs(self) -> None:
+    def test_f2_committed_trigger_error_contract_matches_reconciled_formats_and_live_schema(self) -> None:
         self.assertTrue(CONTRACT_PATH.is_file(), f"Missing committed contract: {CONTRACT_PATH}")
         committed = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+        schemas = _load_domain_schemas()
+
+        with tempfile.TemporaryDirectory(prefix="s0_3_contract_") as td:
+            td_path = Path(td)
+            for dom, schema in schemas.items():
+                (td_path / f"{dom}.json").write_text(json.dumps(schema), encoding="utf-8")
+            fresh = tt.build_trigger_error_contract(td_path, REPO_ROOT)
 
         self.assertEqual(committed["schema_version"], "cloudsql-s0-3-trigger-error-contract-v2")
-        self.assertEqual(committed["summary"]["total_triggers"], 167)
-        self.assertEqual(committed["summary"]["distinct_error_messages"], 48)
-        self.assertEqual(committed["summary"]["domain_message_pairs"], 55)
-        self.assertEqual(len(committed["contracts"]), 55)
+        self.assertGreater(fresh["summary"]["total_triggers"], 0)
+        self.assertEqual(committed["summary"]["total_triggers"], fresh["summary"]["total_triggers"])
+        self.assertEqual(committed["summary"]["total_trigger_tables"], fresh["summary"]["total_trigger_tables"])
+        self.assertEqual(committed["summary"]["distinct_error_messages"], fresh["summary"]["distinct_error_messages"])
+        self.assertEqual(committed["summary"]["domain_message_pairs"], fresh["summary"]["domain_message_pairs"])
+        self.assertEqual(len(committed["contracts"]), len(fresh["contracts"]))
 
         # F2: Worker template includes (extended: SQLITE_CONSTRAINT_TRIGGER); controller tagged 【待證實】
         self.assertIn(
@@ -253,12 +302,23 @@ class TestTranslateTriggers(unittest.TestCase):
         # Suggestion #3: sqlite_master audit sites explicitly tagged
         self.assertGreaterEqual(committed["summary"]["sqlite_master_audit_sites_for_stage1_rewrite"], 7)
 
-        if LOGICAL_DIR.is_dir():
-            fresh = tt.build_trigger_error_contract(LOGICAL_DIR, REPO_ROOT)
-            self.assertEqual(
-                {(c["domain"], c["message"]) for c in committed["contracts"]},
-                {(c["domain"], c["message"]) for c in fresh["contracts"]},
-            )
+        # Every committed (domain, message) pair MUST exactly match live schema triggers (0 obsolete, 0 missing)
+        self.assertEqual(
+            {(c["domain"], c["message"]) for c in committed["contracts"]},
+            {(c["domain"], c["message"]) for c in fresh["contracts"]},
+        )
+        live_triggers_by_dom = {
+            dom: {(t["table"], t["name"]) for t in schemas[dom]["triggers"]}
+            for dom in tt.DOMAINS
+        }
+        for entry in committed["contracts"]:
+            self.assertTrue(entry["source_triggers"], f"Contract entry has no source_triggers: {entry['message']}")
+            for st in entry["source_triggers"]:
+                self.assertIn(
+                    (st["table"], st["trigger_name"]),
+                    live_triggers_by_dom[entry["domain"]],
+                    f"Obsolete trigger referenced in contract: {entry['domain']}.{st['table']}.{st['trigger_name']}",
+                )
 
         # Verify E1 public hygiene on contract JSON
         raw = CONTRACT_PATH.read_text(encoding="utf-8")

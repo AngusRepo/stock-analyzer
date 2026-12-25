@@ -318,6 +318,11 @@ export interface TradingConfig {
     // HL1-4#a DelistingMonitor：近 8 日成交 session 數 <= 此值即剔除（未設定時預設 2；長休市時由 holiday:* 自動下修）。
     // 資料品質門檻，不是 alpha 參數 → 不屬於 Optuna search space。
     delistingMonitorMaxRecentSessions?: number
+    // board#912 (Wei 12/23 AQ): L0 disposition precursor block + pre-L0 official restriction refresh TTL.
+    // Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity.
+    // Resolved per-field by resolveDispositionPrecursorConfig (defaults: enabled=true, otcConsecutiveDays=2,
+    // listedConsecutiveDays=3, refreshTtlMinutes=30).
+    dispositionPrecursor?: DispositionPrecursorConfig
   }
   rrg: {
     leadingBonus: number         // Leading 象限加分（預設 10）
@@ -2502,6 +2507,131 @@ export function resolveMlTrainingConfig(raw: unknown): MlTrainingConfigResolutio
     warnings,
     source: 'trading:config',
   }
+}
+
+/** board#912 (Wei 12/23 AQ): trading:config.screener.dispositionPrecursor (omitted from DEFAULT_TRADING_CONFIG). */
+export interface DispositionPrecursorConfig {
+  enabled?: boolean
+  otcConsecutiveDays?: number
+  listedConsecutiveDays?: number
+  refreshTtlMinutes?: number
+}
+
+export interface ResolvedDispositionPrecursorConfig {
+  enabled: boolean
+  otcConsecutiveDays: number
+  listedConsecutiveDays: number
+  refreshTtlMinutes: number
+}
+
+export interface DispositionPrecursorConfigResolution {
+  values: ResolvedDispositionPrecursorConfig
+  warnings: SwingEntryFieldError[]
+}
+
+export const DISPOSITION_PRECURSOR_CONFIG_DEFAULTS: Readonly<ResolvedDispositionPrecursorConfig> = Object.freeze({
+  enabled: true,
+  otcConsecutiveDays: 2,
+  listedConsecutiveDays: 3,
+  refreshTtlMinutes: 30,
+})
+
+export const DISPOSITION_PRECURSOR_CONFIG_BOUNDS = Object.freeze({
+  otcConsecutiveDays: [1, 10] as readonly [number, number],
+  listedConsecutiveDays: [1, 10] as readonly [number, number],
+  refreshTtlMinutes: [1, 720] as readonly [number, number],
+})
+
+const DISPOSITION_PRECURSOR_CONFIG_KEYS = new Set<string>([
+  'enabled',
+  'otcConsecutiveDays',
+  'listedConsecutiveDays',
+  'refreshTtlMinutes',
+])
+
+/**
+ * board#912 (Wei 12/23 AQ): per-field resolution of trading:config.screener.dispositionPrecursor.
+ * Absent or invalid fields degrade only that field to defaults (enabled=true, otcConsecutiveDays=2,
+ * listedConsecutiveDays=3, refreshTtlMinutes=30) with warning; never fails validateTradingConfig.
+ */
+export function resolveDispositionPrecursorConfig(
+  config?: Pick<TradingConfig, 'screener'> | null,
+): DispositionPrecursorConfigResolution {
+  const raw = config?.screener?.dispositionPrecursor as unknown
+  if (raw === undefined) {
+    return { values: { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS }, warnings: [] }
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      values: { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS },
+      warnings: [{ field: 'screener.dispositionPrecursor', reason: 'must be a plain object; degraded to defaults' }],
+    }
+  }
+  const obj = raw as Record<string, unknown>
+  const values: ResolvedDispositionPrecursorConfig = { ...DISPOSITION_PRECURSOR_CONFIG_DEFAULTS }
+  const warnings: SwingEntryFieldError[] = []
+  for (const key of Object.keys(obj)) {
+    if (!DISPOSITION_PRECURSOR_CONFIG_KEYS.has(key)) {
+      warnings.push({ field: `screener.dispositionPrecursor.${key}`, reason: 'unknown field (ignored)' })
+    }
+  }
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== 'boolean') {
+      values.enabled = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.enabled
+      warnings.push({ field: 'screener.dispositionPrecursor.enabled', reason: 'must be boolean; degraded to true' })
+    } else {
+      values.enabled = obj.enabled
+    }
+  }
+  if (obj.otcConsecutiveDays !== undefined) {
+    if (
+      typeof obj.otcConsecutiveDays !== 'number'
+      || !Number.isSafeInteger(obj.otcConsecutiveDays)
+      || obj.otcConsecutiveDays < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.otcConsecutiveDays[0]
+      || obj.otcConsecutiveDays > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.otcConsecutiveDays[1]
+    ) {
+      values.otcConsecutiveDays = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.otcConsecutiveDays
+      warnings.push({
+        field: 'screener.dispositionPrecursor.otcConsecutiveDays',
+        reason: 'must be an integer in [1, 10]; degraded to 2',
+      })
+    } else {
+      values.otcConsecutiveDays = obj.otcConsecutiveDays
+    }
+  }
+  if (obj.listedConsecutiveDays !== undefined) {
+    if (
+      typeof obj.listedConsecutiveDays !== 'number'
+      || !Number.isSafeInteger(obj.listedConsecutiveDays)
+      || obj.listedConsecutiveDays < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.listedConsecutiveDays[0]
+      || obj.listedConsecutiveDays > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.listedConsecutiveDays[1]
+    ) {
+      values.listedConsecutiveDays = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.listedConsecutiveDays
+      warnings.push({
+        field: 'screener.dispositionPrecursor.listedConsecutiveDays',
+        reason: 'must be an integer in [1, 10]; degraded to 3',
+      })
+    } else {
+      values.listedConsecutiveDays = obj.listedConsecutiveDays
+    }
+  }
+  if (obj.refreshTtlMinutes !== undefined) {
+    if (
+      typeof obj.refreshTtlMinutes !== 'number'
+      || !Number.isSafeInteger(obj.refreshTtlMinutes)
+      || obj.refreshTtlMinutes < DISPOSITION_PRECURSOR_CONFIG_BOUNDS.refreshTtlMinutes[0]
+      || obj.refreshTtlMinutes > DISPOSITION_PRECURSOR_CONFIG_BOUNDS.refreshTtlMinutes[1]
+    ) {
+      values.refreshTtlMinutes = DISPOSITION_PRECURSOR_CONFIG_DEFAULTS.refreshTtlMinutes
+      warnings.push({
+        field: 'screener.dispositionPrecursor.refreshTtlMinutes',
+        reason: 'must be an integer in [1, 720]; degraded to 30',
+      })
+    } else {
+      values.refreshTtlMinutes = obj.refreshTtlMinutes
+    }
+  }
+  return { values, warnings }
 }
 
 export function validateTradingConfig(config: TradingConfig, privateResearch = false): string[] {

@@ -318,8 +318,8 @@ async function setupLive1221ReadinessFixture(opts?: {
   for (const attDate of opts?.attentionDays ?? []) {
     f.sqls.market.prepare(
       `INSERT INTO canonical_trading_restrictions(symbol,restriction_type,market_segment,start_date,end_date,source,source_date,lineage_json,active)
-       VALUES('8932','attention','TPEX',?,?,'official.tpex_notice',?,'{}',1)`,
-    ).run(attDate, attDate, attDate)
+       VALUES('8932','attention','TPEX',?,?,'official.tpex_notice',?,?,1)`,
+    ).run(attDate, attDate, attDate, JSON.stringify({ announced_date: attDate }))
   }
   if (opts?.dispositionBlocked) {
     f.sqls.market.prepare(

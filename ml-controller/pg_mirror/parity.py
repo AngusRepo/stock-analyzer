@@ -2001,6 +2001,58 @@ def _query_l0_side(
     return {"row_count": total_count, "pk_min": pk_min, "pk_max": pk_max}, rows_read
 
 
+def _build_daily_table_reconcile_key(
+    spec: TableParitySpec,
+    *,
+    run_date: str,
+    now_utc: datetime,
+    daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
+    second_prev_trading_day: str | None = None,
+    observed_max_values: Sequence[Any] = (),
+) -> dict[str, Any] | None:
+    """Build bounded date-range `key_json` for daily L0/L1 parity discrepancies (Card #904 / PR #750 S3).
+
+    Allows S1-4 catch-up to reconcile the exact daily window slice and mark `reconciled`
+    (instead of escalating 18 off-window-mutable large tables to `needs_weekend_reload`).
+    """
+    win = spec.window
+    if (
+        win is None
+        or not win.column
+        or win.mode
+        not in {
+            "date_lookback",
+            "timestamp_lookback",
+            "date_lookback_dual_partial_index",
+            "horizon_date_lookback",
+        }
+    ):
+        return None
+    cutoff_date, cutoff_dt = resolve_daily_window_cutoff(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+    )
+    is_ts = win.mode == "timestamp_lookback"
+    diff_min = format_utc_ts(cutoff_dt) if is_ts else cutoff_date.isoformat()
+    diff_max = format_utc_ts(now_utc) if is_ts else run_date
+    for obs in observed_max_values:
+        norm = _normalize_window_date_key(obs, is_ts=is_ts)
+        if norm and norm > diff_max:
+            diff_max = norm
+    if diff_max < diff_min:
+        diff_max = diff_min
+    return {
+        "date_col": win.column,
+        "diff_min_date": diff_min,
+        "diff_max_date": diff_max,
+        "window_mode": win.mode,
+        "source": "parity_daily",
+    }
+
+
 def _build_l0_layer_result(
     spec: TableParitySpec,
     *,
@@ -2016,6 +2068,7 @@ def _build_l0_layer_result(
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
     reused_from_l1: bool = False,
+    table_reconcile_key: dict[str, Any] | None = None,
 ) -> LayerResult:
     diffs: list[dict[str, Any]] = []
     count_delta = abs(int(d1_row_count) - int(pg_row_count))
@@ -2067,6 +2120,7 @@ def _build_l0_layer_result(
         diff_count=diff_count,
         metrics=l0_metrics,
         needs_table_reconcile=(diff_count > 0),
+        table_reconcile_key=table_reconcile_key if diff_count > 0 else None,
         rows_read=rows_read,
     )
 
@@ -2120,6 +2174,13 @@ def run_table_l0(
     pg_m, _ = _query_l0_side(
         spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
     )
+    daily_rec_key = _build_daily_table_reconcile_key(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+    )
     return _build_l0_layer_result(
         spec,
         d1_row_count=int(d1_m["row_count"]),
@@ -2134,6 +2195,7 @@ def run_table_l0(
         daily_window_days=daily_window_days,
         clock_tolerance_seconds=clock_tolerance_seconds,
         reused_from_l1=False,
+        table_reconcile_key=daily_rec_key,
     )
 
 
@@ -2318,6 +2380,7 @@ def _build_l1_layer_result(
     run_date: str,
     daily_window_days: int = DEFAULT_DAILY_WINDOW_DAYS,
     clock_tolerance_seconds: float = DEFAULT_CLOCK_TOLERANCE_SECONDS,
+    table_reconcile_key: dict[str, Any] | None = None,
 ) -> LayerResult:
     diffs: list[dict[str, Any]] = []
     if d1_m["pk_distinct"] != pg_m["pk_distinct"]:
@@ -2396,6 +2459,7 @@ def _build_l1_layer_result(
         diff_count=diff_count,
         metrics=l1_metrics,
         needs_table_reconcile=(diff_count > 0),
+        table_reconcile_key=table_reconcile_key if diff_count > 0 else None,
         rows_read=rows_read,
     )
 
@@ -2464,6 +2528,21 @@ def run_table_l0_and_l1(
     pg_m, _ = _query_l1_side(
         spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
     )
+    observed_maxes: list[Any] = []
+    if spec.window and spec.window.column:
+        wcol = spec.window.column
+        if wcol in d1_m["columns"]:
+            observed_maxes.append(d1_m["columns"][wcol].get("max"))
+        if wcol in pg_m["columns"]:
+            observed_maxes.append(pg_m["columns"][wcol].get("max"))
+    daily_rec_key = _build_daily_table_reconcile_key(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        observed_max_values=observed_maxes,
+    )
     l1_res = _build_l1_layer_result(
         spec,
         d1_m=d1_m,
@@ -2473,6 +2552,7 @@ def run_table_l0_and_l1(
         run_date=run_date,
         daily_window_days=daily_window_days,
         clock_tolerance_seconds=clock_tolerance_seconds,
+        table_reconcile_key=daily_rec_key,
     )
     if _can_derive_l0_from_l1(spec):
         d1_pk_min = {pk: d1_m["columns"][pk]["min"] for pk in spec.pk_columns}
@@ -2493,6 +2573,7 @@ def run_table_l0_and_l1(
             daily_window_days=daily_window_days,
             clock_tolerance_seconds=clock_tolerance_seconds,
             reused_from_l1=True,
+            table_reconcile_key=daily_rec_key,
         )
     else:
         l0_res = run_table_l0(
@@ -2560,6 +2641,21 @@ def run_table_l1(
     pg_m, _ = _query_l1_side(
         spec, pg_branches, dialect="pg", pg_conn=pg_conn, learning_schema=learning_schema
     )
+    observed_maxes: list[Any] = []
+    if spec.window and spec.window.column:
+        wcol = spec.window.column
+        if wcol in d1_m["columns"]:
+            observed_maxes.append(d1_m["columns"][wcol].get("max"))
+        if wcol in pg_m["columns"]:
+            observed_maxes.append(pg_m["columns"][wcol].get("max"))
+    daily_rec_key = _build_daily_table_reconcile_key(
+        spec,
+        run_date=run_date,
+        now_utc=now_utc,
+        daily_window_days=daily_window_days,
+        second_prev_trading_day=second_prev_trading_day,
+        observed_max_values=observed_maxes,
+    )
     return _build_l1_layer_result(
         spec,
         d1_m=d1_m,
@@ -2569,6 +2665,7 @@ def run_table_l1(
         run_date=run_date,
         daily_window_days=daily_window_days,
         clock_tolerance_seconds=clock_tolerance_seconds,
+        table_reconcile_key=daily_rec_key,
     )
 
 
@@ -3036,11 +3133,18 @@ def run_table_l2(
     eff_days = effective_daily_window_days(spec, daily_window_days)
     is_vacuous = diff_count == 0 and len(d1_pks) == 0 and len(pg_pks) == 0
     layer_status = "diff" if diff_count > 0 else ("vacuous" if is_vacuous else "ok")
+    l2_exhaustive = (
+        len(d1_pks) <= sample_size
+        and len(pg_pks) <= sample_size
+        and len(d1_pks) < max_pk_fetch
+        and len(pg_pks) < max_pk_fetch
+    )
     l2_metrics: dict[str, Any] = {
         "window_mode": spec.window.mode if spec.window else None,
         "daily_window_days": eff_days,
         "sample_size_cap": sample_size,
         "sampled_rows": len(target_pks),
+        "l2_exhaustive": l2_exhaustive,
         "missing_in_pg": missing_in_pg,
         "extra_in_pg": extra_in_pg,
         "cell_diff_count": cell_diff_count,
@@ -3977,7 +4081,10 @@ def run_parity(
                                 mirror_schema=mirror_schema,
                             )
                             report.reconcile_enqueued += 1
-                            table_key_reconciled = True
+                            # Only suppress table-level date-range reconcile when L2 checked 100% of
+                            # window rows (exhaustive) or for non-L2 layers (e.g. weekly clock diffs).
+                            if lres.level != "L2" or bool(lres.metrics.get("l2_exhaustive", True)):
+                                table_key_reconciled = True
                     elif lres.needs_table_reconcile:
                         table_needs_table_reconcile = True
                         if lres.table_reconcile_key is not None:

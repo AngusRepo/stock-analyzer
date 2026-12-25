@@ -961,6 +961,70 @@ class TestPgMirrorTranslateOffline(unittest.TestCase):
             self.assertEqual(r.reason, expected_reason, f"F13 reason mismatch for {sql}: got {r.reason}")
             self.assertIsNotNone(r.table, f"F13 unsupported missing table for {sql}")
 
+    def test_card904_s1_wrapped_sum_div_wrapped_param_div_and_int_param_to_text_unsupported(self) -> None:
+        """Card #904 Item 5 (PR #749 r7 S1):
+        1) Integer SUM wrapped in ABS / MAX / COALESCE / scalar subquery then divided -> unsupported.
+        2) Untyped param wrapped in ABS(?) / (SELECT ?) / COALESCE(?,1) / MAX(?,1) / CASE then divided -> unsupported.
+        3) `(int + ?)` converted to TEXT via CAST(... AS TEXT) or `||` -> unsupported (D1 '6.0' vs PG '6').
+        Positive control: plain BIGINT column CAST/concat without untyped param stays ok.
+        """
+        sum_div_cases = [
+            "INSERT INTO predictions (id, model_name, horizon) SELECT 99, 'm', ABS(SUM(horizon)) / 2 FROM predictions",
+            "INSERT INTO predictions (id, model_name, predicted_price) SELECT 99, 'm', ABS(SUM(horizon)) / 2 FROM predictions",
+            "INSERT INTO predictions (id, model_name, horizon) SELECT 99, 'm', MAX(SUM(horizon), 1) / 2 FROM predictions",
+            "INSERT INTO predictions (id, model_name, horizon) SELECT 99, 'm', COALESCE(SUM(horizon), 0) / 2 FROM predictions",
+            "UPDATE predictions SET horizon = (SELECT SUM(horizon) FROM predictions) / 2 WHERE id = ?",
+            "UPDATE predictions SET horizon = COALESCE((SELECT SUM(horizon) FROM predictions), 0) / 2 WHERE id = ?",
+        ]
+        for sql in sum_div_cases:
+            params = [1] if "?" in sql else []
+            r = translate_dml(sql, params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"Card #904 wrapped SUM/div leaked: {sql}")
+            self.assertEqual(r.reason, "sum_in_division_unsupported", f"Wrong reason for {sql}: {r.reason}")
+
+        param_div_cases = [
+            ("UPDATE predictions SET predicted_price = ABS(?) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE predictions SET horizon = (SELECT ?) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE predictions SET predicted_price = (SELECT ?) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE predictions SET horizon = COALESCE(?, 1) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE predictions SET horizon = MAX(?, 1) / 2 WHERE id = ?", [5, 1]),
+            ("UPDATE predictions SET horizon = (CASE WHEN 1=1 THEN ? ELSE 1 END) / 2 WHERE id = ?", [5, 1]),
+        ]
+        for sql, params in param_div_cases:
+            r = translate_dml(sql, params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"Card #904 wrapped param/div leaked: {sql}")
+            self.assertEqual(r.reason, "param_in_div_mod_unsupported", f"Wrong reason for {sql}: {r.reason}")
+
+        int_param_to_text_cases = [
+            ("UPDATE predictions SET model_name = CAST(horizon + ? AS TEXT) WHERE id = ?", [1, 1]),
+            ("UPDATE predictions SET model_name = (horizon + ?) || '' WHERE id = ?", [1, 1]),
+            ("UPDATE predictions SET model_name = 'p_' || (horizon + ?) WHERE id = ?", [1, 1]),
+            ("UPDATE predictions SET model_name = CAST(ABS(horizon + ?) AS TEXT) WHERE id = ?", [1, 1]),
+            ("UPDATE predictions SET model_name = CAST(COALESCE(horizon + ?, 0) AS TEXT) WHERE id = ?", [1, 1]),
+        ]
+        for sql, params in int_param_to_text_cases:
+            r = translate_dml(sql, params, schema=self.schema)
+            self.assertEqual(r.status, "unsupported", f"Card #904 (int+?)->TEXT leaked: {sql}")
+            self.assertEqual(
+                r.reason,
+                "untyped_param_arithmetic_to_text_unsupported",
+                f"Wrong reason for {sql}: {r.reason}",
+            )
+
+        # Positive controls: plain BIGINT column (no untyped param) to TEXT stays ok
+        ok_cast = translate_dml(
+            "UPDATE predictions SET model_name = CAST(horizon AS TEXT) WHERE id = ?",
+            [1],
+            schema=self.schema,
+        )
+        self.assertEqual(ok_cast.status, "ok")
+        ok_concat = translate_dml(
+            "UPDATE predictions SET model_name = horizon || '_d' WHERE id = ?",
+            [1],
+            schema=self.schema,
+        )
+        self.assertEqual(ok_concat.status, "ok")
+
 
 @pytest.mark.live_pg
 class TestPgMirrorTranslateLivePg(unittest.TestCase):

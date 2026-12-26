@@ -794,3 +794,49 @@ export async function processMaintenanceBacklogDrain(
     run_date: msg.triggerTime,
   }, env)
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const MAINTENANCE_BACKLOG_DRAIN_PG_SQL = {
+  auditOwnerStatus: {
+    statementKey: 'ops:read:8903592c69329830',
+    pgSql: `SELECT status
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE business_date = $1 AND task = $2 AND run_id = $3
+ LIMIT 1`,
+  },
+  currentAuditTicket: {
+    statementKey: 'ops:read:1a77de5d318eff90',
+    pgSql: `SELECT status, last_summary, last_error
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2 AND task = $3 AND business_date = $4`,
+  },
+  readAuditChunkTicket: {
+    statementKey: 'ops:read:d17a483e5fd973d2',
+    pgSql: `SELECT metadata_json, status
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1 AND run_id = $2`,
+  },
+  saveAuditChunkReceipt: {
+    statementKey: 'ops:write:2dc0c71f9b532e2f',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = jsonb_set(metadata_json::jsonb, '{maintenance_chunk}', ($1::text)::jsonb, true)::text
+ WHERE ticket_id = $2
+   AND run_id = $3
+   AND metadata_json = $4
+   AND status IN ('accepted', 'queued', 'running', 'triggered')`,
+  },
+  markAuditContinuationDispatched: {
+    statementKey: 'ops:write:cac9c5c52b4e9a16',
+    pgSql: `UPDATE ops.scheduler_execution_tickets_v1
+   SET metadata_json = jsonb_set(metadata_json::jsonb, '{maintenance_chunk,dispatched}', 'true'::jsonb, true)::text
+ WHERE ticket_id = $1
+   AND run_id = $2
+   AND sv_compat.json_extract(metadata_json, '$.maintenance_chunk.cycle') = $3::text
+   AND sv_compat.json_extract(metadata_json, '$.maintenance_chunk.attempt') = $4::text
+   AND sv_compat.json_extract(metadata_json, '$.maintenance_chunk.failures') = $5::text
+   AND COALESCE(sv_compat.json_extract(metadata_json, '$.maintenance_chunk.result.deferred'), '') = $6::text`,
+  },
+} as const

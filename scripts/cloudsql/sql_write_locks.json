@@ -32,6 +32,164 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
+      "sql_contains": "AND NOT EXISTS(SELECT 1 FROM post_verify_task_receipts_v1 WHERE state IN (?,?) AND business_date=?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5000ms'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5000ms'",
+        "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+        "POST_VERIFY_RECEIPT_LOCK_TIMEOUT_PG_SQL",
+        "POST_VERIFY_RECEIPT_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r1 F1 + SPEC concurrency rule #2/#3: cross-row NOT EXISTS across distinct receipt_key PKs on the same business_date; MUST run standalone SET LOCAL lock_timeout='5000ms' + SELECT pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0)) as first statements in the transaction."
+    },
+    {
+      "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
+      "sql_contains": "UPDATE post_verify_task_receipts_v1 SET state=?,receipt_json=?,updated_at=CURRENT_TIMESTAMP WHERE receipt_key=? AND state=? AND receipt_json=? AND ${authority}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5000ms'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5000ms'",
+        "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+        "POST_VERIFY_RECEIPT_LOCK_TIMEOUT_PG_SQL",
+        "POST_VERIFY_RECEIPT_LOCK_PG_SQL"
+      ],
+      "rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt so stale-lease reclaim and new task claims serialize cleanly."
+    },
+    {
+      "file": "worker/src/lib/postVerifyTaskCheckpoint.ts",
+      "sql_contains": "INSERT OR IGNORE INTO post_verify_task_receipts_v1(receipt_key,state,business_date,receipt_json) SELECT ?,?,?,? WHERE ${authority}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5000ms'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5000ms'",
+        "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+        "POST_VERIFY_RECEIPT_LOCK_TIMEOUT_PG_SQL",
+        "POST_VERIFY_RECEIPT_LOCK_PG_SQL"
+      ],
+      "rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt during invalidated-receipt archival."
+    },
+    {
+      "file": "worker/src/lib/finlabCompletionOutbox.ts",
+      "sql_contains": "attempt_count=MAX(0,attempt_count-1)",
+      "lock": "single_row",
+      "rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage); does not inspect other rows."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "attempt_count=MAX(0, attempt_count-1)",
+      "lock": "single_row",
+      "rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage) fenced by lease_owner."
+    },
+    {
+      "file": "worker/src/lib/screenerRecoveryWatchdog.ts",
+      "sql_contains": "attempt_count=MAX(0, attempt_count-1)",
+      "lock": "single_row",
+      "rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage) fenced by lease_owner."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "AND stage IN ('pipeline_progress', 'pipeline_batches:input_prep', 'pipeline_batches:prepare_prediction_request') AND EXISTS (SELECT 1 FROM pipeline_stage_runs e",
+      "lock": "single_row",
+      "rationale": "Idempotent observability child-row close executed inside the same transaction immediately after the parent pipeline_execution terminal UPDATE, which already holds the PG row lock on the parent."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "WHERE ${noForeignLiveStrategyLearningSql} ON CONFLICT(business_date, stage) DO NOTHING",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock with 5s lock_timeout shared with strategyLearningRunState.ts."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "AND canonical_run_id<>? ${liveStrategyLearningGuardSql} AND ( status IN ('waiting', 'error')",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAdoptPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before replacing post_verify_chain owner; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "AND status='success' AND canonical_run_id<>? ${liveStrategyLearningGuardSql}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueSupersedePostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before superseding post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "WHERE ${authoritySql} AND ${noForeignLiveStrategyLearningSql} ON CONFLICT(business_date, stage) DO NOTHING",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
+    },
+    {
+      "file": "worker/src/lib/pipelineStageLease.ts",
+      "sql_contains": "WHERE business_date=? AND stage=? AND ${authoritySql} ${liveStrategyLearningGuardSql}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedTransitionPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before taking over post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "sql_contains": "ON CONFLICT(business_date, chain_id, stage_id) DO UPDATE SET",
+      "lock": "single_row",
+      "rationale": "Single PK (business_date, chain_id, stage_id) CAS on (status, attempt); WHERE EXISTS checks only immutable chain pre-creation anchor row, and PG row lock + recheck guarantees strictly 1 winner."
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "sql_contains": "DELETE FROM ${STATE} WHERE chain_id=?2 AND business_date=(SELECT business_date FROM ${STATE}",
+      "lock": "single_row",
+      "rationale": "Idempotent retention trim of oldest business_date < cutoff for a chain; concurrent trims are harmless (2nd delete affects 0 rows)."
+    },
+    {
+      "file": "worker/src/lib/opsChainStageState.ts",
+      "sql_contains": "DELETE FROM ${TRANSITIONS} WHERE chain_id=?2 AND business_date=(SELECT business_date FROM ${TRANSITIONS}",
+      "lock": "single_row",
+      "rationale": "Idempotent retention trim of oldest transition business_date < cutoff for a chain; concurrent trims are harmless (2nd delete affects 0 rows)."
+    },
+    {
+      "file": "worker/src/lib/postScreenerContinuation.ts",
+      "sql_contains": "AND EXISTS ( SELECT 1 FROM pipeline_stage_runs pipeline WHERE pipeline.business_date=?",
+      "lock": "single_row",
+      "rationale": "Single PK (business_date, 'post_screener_continuation') CAS UPDATE paired in the same atomic transaction with single PK (business_date, 'pipeline_auto_redispatch') INSERT ON CONFLICT DO NOTHING; PG row lock re-evaluates CAS and guarantees at-most-once recovery per date."
+    },
+    {
+      "file": "worker/src/lib/postScreenerContinuation.ts",
+      "sql_contains": "INSERT OR IGNORE INTO pipeline_stage_runs (business_date, stage, canonical_run_id, status, cursor_key, completed_at)",
+      "lock": "single_row",
+      "rationale": "Single PK (business_date, 'pipeline_auto_redispatch') INSERT ON CONFLICT DO NOTHING paired in the same atomic transaction immediately after the recoveryCas UPDATE."
     }
   ]
 }

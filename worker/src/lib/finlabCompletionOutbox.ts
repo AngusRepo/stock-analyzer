@@ -112,3 +112,111 @@ export async function runFinLabCompletionStage(
     throw error
   } finally { await heartbeat.stop() }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const FINLAB_COMPLETION_OUTBOX_PG_SQL = {
+  insertStage: {
+    statementKey: 'ops:write:a08c7ea72566a903',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, queued_at, updated_at
+) VALUES (
+  $1, $2, $3, 'queued', $4,
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (business_date, stage) DO UPDATE SET
+  status = 'queued',
+  cursor_key = EXCLUDED.cursor_key,
+  attempt_count = 0,
+  lease_owner = NULL,
+  lease_expires_at = NULL,
+  started_at = NULL,
+  completed_at = NULL,
+  last_error = NULL,
+  queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+WHERE $5::integer = 1
+  AND sv_compat.json_extract(pipeline_stage_runs.cursor_key, '$.runId') <> $6::text
+  AND pipeline_stage_runs.status IN ('success', 'error', 'waiting')`,
+  },
+  rearmMarketStage: {
+    statementKey: 'ops:write:bb4d3ed3acceff0d',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'queued',
+       cursor_key = $1,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = 'finlab_market'
+   AND status IN ('error', 'waiting')`,
+  },
+  readMarketStageStatus: {
+    statementKey: 'ops:read:41dd9aae4b605af0',
+    pgSql: `SELECT status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'finlab_market'`,
+  },
+  requeueRetryableStages: {
+    statementKey: 'ops:write:765c535f8a1c128c',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'queued',
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage IN ('finlab_market', 'finlab_sequence')
+   AND attempt_count < 3
+   AND (
+     status IN ('error', 'waiting')
+     OR (status = 'running' AND lease_expires_at < to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+   )`,
+  },
+  listQueuedStages: {
+    statementKey: 'ops:read:56eb6642cf352064',
+    pgSql: `SELECT stage, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1
+   AND canonical_run_id = $2
+   AND stage IN ('finlab_market', 'finlab_sequence')
+   AND status = 'queued'
+   AND attempt_count < 3`,
+  },
+  readStageState: {
+    statementKey: 'ops:read:e84e8113dd11ffa2',
+    pgSql: `SELECT status, attempt_count, cursor_key
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`,
+  },
+  closeSupersededProgress: {
+    statementKey: 'ops:write:d14eb6e8e51ef874',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET status = 'success',
+       last_error = 'superseded_by_finlab_market',
+       completed_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = 'finlab_progress'
+   AND status <> 'success'`,
+  },
+  decrementWaitingAttemptCount: {
+    statementKey: 'ops:write:4d639b7088384520',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET attempt_count = GREATEST(0, attempt_count - 1)
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'waiting'
+   AND lease_owner IS NULL`,
+  },
+} as const

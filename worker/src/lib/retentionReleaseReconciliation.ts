@@ -75,3 +75,73 @@ export async function reconcileRetentionReleases(
     .bind(policyId,dataset,last.released_at,last.artifact_id,rows.length>=limit?1:0).run()
   return { checked:rows.length,reconciled,backlog_remaining:rows.length>=limit }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants & builder.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ * Explicit column list on `run_artifacts` prevents A10 `legacy_rowid` column leakage.
+ * Also covers the file's `multi_domain` source-release read (`multi_domain:read:ffe4146265d50cba`)
+ * per Claude SA's 12/25 multi-domain file completion rule.
+ */
+const VALID_SOURCE_RELEASE_DOMAINS = new Set([
+  'market', 'learning', 'execution', 'ops', 'research', 'paper', 'core',
+])
+
+export function buildReadSourceReleaseReceiptsPgSql(sourceDomain: string): string {
+  if (!VALID_SOURCE_RELEASE_DOMAINS.has(sourceDomain)) {
+    throw new Error('retention_source_release_domain_invalid')
+  }
+  return `SELECT artifact_id, checksum, dataset_id, row_count, released_at
+  FROM ${sourceDomain}.${sourceDomain}_retention_releases_v1
+ WHERE dataset_id = $1
+   AND released_at < to_char((statement_timestamp() AT TIME ZONE 'UTC') + interval '-5 seconds', 'YYYY-MM-DD HH24:MI:SS')
+   AND (released_at > $2 OR (released_at = $3 AND artifact_id > $4))
+ ORDER BY released_at ASC NULLS FIRST, artifact_id ASC
+ LIMIT $5`
+}
+
+export const RETENTION_RELEASE_RECONCILIATION_PG_SQL = {
+  checkSavedRunItem: {
+    statementKey: 'ops:read:a60cc52aad5cedde',
+    pgSql: `SELECT 1 AS ok
+  FROM ops.data_retention_run_items
+ WHERE status = 'success'
+   AND deleted_rows = $1
+   AND CASE WHEN sv_compat.json_valid(evidence_json)
+            THEN sv_compat.json_extract(evidence_json, '$.artifact_id') END = $2
+   AND sv_compat.json_extract(evidence_json, '$.checksum') = $3
+ LIMIT 1`,
+  },
+  loadRunArtifact: {
+    statementKey: 'ops:read:ce6b5bfa58d120c0',
+    pgSql: `SELECT artifact_id, retention_class, status, domain, business_date,
+       producer_run_id, canonical_run_id, r2_key, checksum, schema_version,
+       row_count, byte_size, created_at, retain_until, pinned, legal_hold,
+       hard_ref_count, checksum_verified_at, payload_deleted_at, metadata_json, updated_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1`,
+  },
+  insertReconciledRun: {
+    statementKey: 'ops:write:9b1c5dad7ccb993a',
+    pgSql: `INSERT INTO ops.data_retention_runs (run_id, policy_id, business_date, status, completed_at)
+VALUES ($1, $2, $3, 'success', to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+ON CONFLICT DO NOTHING`,
+  },
+  insertReconciledRunItem: {
+    statementKey: 'ops:write:351bbe2df5628835',
+    pgSql: `INSERT INTO ops.data_retention_run_items (
+  run_id, dataset_id, status, archived_rows, deleted_rows, archived_bytes, backlog_remaining, evidence_json
+) VALUES ($1, $2, 'success', $3, $4, $5, 0, $6)
+ON CONFLICT DO NOTHING`,
+  },
+  upsertReconcileCursor: {
+    statementKey: 'ops:write:e63010bd60998672',
+    pgSql: `INSERT INTO ops.data_retention_cursors (policy_id, dataset_id, status, cursor_date, cursor_key, backlog_remaining)
+VALUES ($1, $2, 'running', $3, $4, $5)
+ON CONFLICT (policy_id, dataset_id) DO UPDATE SET
+  cursor_date = EXCLUDED.cursor_date,
+  cursor_key = EXCLUDED.cursor_key,
+  backlog_remaining = EXCLUDED.backlog_remaining,
+  updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')`,
+  },
+} as const

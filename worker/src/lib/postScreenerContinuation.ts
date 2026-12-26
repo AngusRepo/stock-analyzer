@@ -462,3 +462,145 @@ export async function enqueuePostScreenerPipelineRecovery(
     lastError,
   }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL above remains byte-for-byte unchanged.
+ */
+export const POST_SCREENER_CONTINUATION_PG_SQL = {
+  reclaimStaleQueued: {
+    statementKey: 'ops:write:c9fb35b49b00ec75',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $1
+   AND stage = $2
+   AND canonical_run_id = $3
+   AND status = 'queued'
+   AND COALESCE(queued_at, updated_at) < to_char((statement_timestamp() AT TIME ZONE 'UTC') + ($4::text)::interval, 'YYYY-MM-DD HH24:MI:SS')
+RETURNING canonical_run_id`,
+  },
+  readPipelineExecutionForCloudReconcile: {
+    statementKey: 'ops:read:ba4292d874d3cac1',
+    pgSql: `SELECT canonical_run_id, status, cursor_key, last_error, lease_owner, lease_expires_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'`,
+  },
+  readPipelineExecutionFailure: {
+    statementKey: 'ops:read:129b06efc2fa8fa5',
+    pgSql: `SELECT canonical_run_id, status, last_error, updated_at
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'`,
+  },
+  recoveryCasProvenance: {
+    statementKey: 'ops:write:2593b246b7c302f2',
+    variant: 'provenance',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND (
+     (status = 'success' AND canonical_run_id <> $4)
+     OR (status = 'error' AND canonical_run_id = $5)
+   )
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs pipeline
+      WHERE pipeline.business_date = $6
+        AND pipeline.stage = 'pipeline_execution'
+        AND pipeline.canonical_run_id = $7
+        AND pipeline.status = 'error'
+        AND pipeline.last_error = $8
+        AND pipeline.updated_at = $9
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  recoveryCasTransient: {
+    statementKey: 'ops:write:2593b246b7c302f2',
+    variant: 'transient',
+    pgSql: `UPDATE ops.pipeline_stage_runs
+   SET canonical_run_id = $1,
+       status = 'queued',
+       cursor_key = NULL,
+       processed_count = 0,
+       expected_count = NULL,
+       persisted_count = 0,
+       attempt_count = 0,
+       lease_owner = NULL,
+       lease_expires_at = NULL,
+       queued_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       started_at = NULL,
+       completed_at = NULL,
+       last_error = NULL,
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE business_date = $2
+   AND stage = $3
+   AND (
+     (status = 'success' AND canonical_run_id <> $4)
+     OR (status = 'error' AND canonical_run_id = $5)
+   )
+   AND EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs pipeline
+      WHERE pipeline.business_date = $6
+        AND pipeline.stage = 'pipeline_execution'
+        AND pipeline.canonical_run_id = $7
+        AND pipeline.status = 'error'
+        AND pipeline.last_error = $8
+        AND pipeline.updated_at = $9
+   )
+   AND NOT EXISTS (
+     SELECT 1
+       FROM ops.pipeline_stage_runs marker
+      WHERE marker.business_date = $10
+        AND marker.stage = 'pipeline_auto_redispatch'
+   )
+RETURNING business_date, stage, canonical_run_id, status, cursor_key,
+          processed_count, expected_count, persisted_count, attempt_count,
+          lease_owner, lease_expires_at`,
+  },
+  insertAutoRedispatchMarker: {
+    statementKey: 'ops:write:2355e9ab260db5fa',
+    pgSql: `INSERT INTO ops.pipeline_stage_runs (
+  business_date, stage, canonical_run_id, status, cursor_key, completed_at
+)
+SELECT $1::text, 'pipeline_auto_redispatch', $2::text, 'success', $3::text,
+       to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.pipeline_stage_runs continuation
+    WHERE continuation.business_date = $4
+      AND continuation.stage = $5
+      AND continuation.canonical_run_id = $6
+      AND continuation.status = 'queued'
+ )
+ON CONFLICT DO NOTHING`,
+  },
+  readContinuationStage: {
+    statementKey: 'ops:read:6953f4d89c3b9106',
+    pgSql: `SELECT canonical_run_id, status
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = $2`,
+  },
+  checkAutoRedispatchUsed: {
+    statementKey: 'ops:read:a4ef95a604b98722',
+    pgSql: `SELECT 1 AS used
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_auto_redispatch'`,
+  },
+} as const

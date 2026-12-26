@@ -576,3 +576,171 @@ export async function precreateDailyReadinessChainForDate(env: Bindings, busines
     return 'chain_state=failed'
   }
 }
+
+/**
+ * Card #956 (P3 `ops` Phase 1 Batch 1): Named PostgreSQL-native SQL constants.
+ * Phase 1 ONLY — NOT wired into live execution flow; D1 SQL (`CHAIN_STAGE_SQL`) above remains byte-for-byte unchanged.
+ */
+export const CHAIN_STAGE_PG_SQL = {
+  read: {
+    statementKey: 'ops:read:d7172fd95584d8ac',
+    pgSql: `SELECT status, attempt, run_id, execution_name, summary, started_at, heartbeat_at, updated_at
+  FROM ops.ops_chain_stage_state_v1
+ WHERE business_date = $1 AND chain_id = $2 AND stage_id = $3`,
+  },
+  upsert: {
+    statementKey: 'ops:write:752393ace7ee9f5a',
+    pgSql: `INSERT INTO ops.ops_chain_stage_state_v1 (
+  business_date, chain_id, stage_id, status, optional, expected_by, attempt,
+  root_ticket_id, ticket_id, run_id, execution_name, summary, error,
+  started_at, completed_at, heartbeat_at, updated_at
+)
+SELECT $1::text, $2::text, $3::text, $4::text, $5::integer, NULL::text, $6::integer,
+       $7::text, $8::text, $9::text, $10::text, $11::text, $12::text,
+       $13::text, $14::text, NULL::text, $15::text
+ WHERE EXISTS (
+   SELECT 1
+     FROM ops.ops_chain_stage_state_v1
+    WHERE business_date = $1 AND chain_id = $2 AND stage_id = $18
+ )
+ON CONFLICT (business_date, chain_id, stage_id) DO UPDATE SET
+  status = EXCLUDED.status,
+  attempt = GREATEST(ops_chain_stage_state_v1.attempt, EXCLUDED.attempt),
+  root_ticket_id = CASE WHEN EXCLUDED.status = 'running' AND ops_chain_stage_state_v1.status <> 'running'
+    THEN EXCLUDED.root_ticket_id ELSE COALESCE(EXCLUDED.root_ticket_id, ops_chain_stage_state_v1.root_ticket_id) END,
+  ticket_id = CASE WHEN EXCLUDED.status = 'running' AND ops_chain_stage_state_v1.status <> 'running'
+    THEN EXCLUDED.ticket_id ELSE COALESCE(EXCLUDED.ticket_id, ops_chain_stage_state_v1.ticket_id) END,
+  run_id = CASE WHEN EXCLUDED.status = 'running' AND ops_chain_stage_state_v1.status <> 'running'
+    THEN EXCLUDED.run_id ELSE COALESCE(EXCLUDED.run_id, ops_chain_stage_state_v1.run_id) END,
+  execution_name = CASE WHEN EXCLUDED.status = 'running' AND ops_chain_stage_state_v1.status <> 'running'
+    THEN EXCLUDED.execution_name ELSE COALESCE(EXCLUDED.execution_name, ops_chain_stage_state_v1.execution_name) END,
+  summary = CASE WHEN EXCLUDED.status = 'running' AND ops_chain_stage_state_v1.status <> 'running'
+    THEN EXCLUDED.summary ELSE COALESCE(EXCLUDED.summary, ops_chain_stage_state_v1.summary) END,
+  error = EXCLUDED.error,
+  started_at = CASE WHEN EXCLUDED.status = 'running' THEN EXCLUDED.started_at
+    ELSE COALESCE(ops_chain_stage_state_v1.started_at, EXCLUDED.started_at) END,
+  completed_at = EXCLUDED.completed_at,
+  heartbeat_at = NULL,
+  updated_at = EXCLUDED.updated_at
+WHERE ops_chain_stage_state_v1.status = $16
+  AND ops_chain_stage_state_v1.attempt = $17
+  AND NOT (
+    EXCLUDED.status = 'running'
+    AND ops_chain_stage_state_v1.status IN ('success', 'error', 'skipped', 'blocked')
+    AND EXCLUDED.attempt <= ops_chain_stage_state_v1.attempt
+  )
+RETURNING status`,
+  },
+  transition: {
+    statementKey: 'ops:write:54e2b1abb8e71944',
+    pgSql: `INSERT INTO ops.ops_chain_stage_transitions_v1 (
+  business_date, chain_id, stage_id, transition_at, to_status,
+  from_status, attempt, ticket_id, run_id, summary
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING`,
+  },
+  refresh: {
+    statementKey: 'ops:write:a436672e00e21672',
+    pgSql: `UPDATE ops.ops_chain_stage_state_v1
+   SET summary = $4,
+       error = COALESCE($5::text, error),
+       run_id = COALESCE($6::text, run_id),
+       ticket_id = COALESCE($7::text, ticket_id),
+       completed_at = $8,
+       updated_at = $8
+ WHERE business_date = $1
+   AND chain_id = $2
+   AND stage_id = $3
+   AND status = $9
+   AND updated_at < $10`,
+  },
+  heartbeat: {
+    statementKey: 'ops:write:efac4c8870debec9',
+    pgSql: `UPDATE ops.ops_chain_stage_state_v1
+   SET heartbeat_at = $4
+ WHERE business_date = $1
+   AND chain_id = $2
+   AND stage_id = $3
+   AND status = 'running'
+   AND execution_name IS NULL
+   AND COALESCE(heartbeat_at, started_at, '') < $5`,
+  },
+  waitChange: {
+    statementKey: 'ops:write:b2ec0d03455882bd',
+    pgSql: `UPDATE ops.ops_chain_stage_state_v1
+   SET summary = $4, heartbeat_at = NULL, updated_at = $5
+ WHERE business_date = $1
+   AND chain_id = $2
+   AND stage_id = $3
+   AND status = 'running'
+   AND COALESCE(summary, '') = $6`,
+  },
+  executionName: {
+    statementKey: 'ops:write:6a420b7622941d2e',
+    pgSql: `UPDATE ops.ops_chain_stage_state_v1
+   SET execution_name = $4, updated_at = $5
+ WHERE business_date = $1
+   AND chain_id = $2
+   AND stage_id = $3
+   AND status = 'running'
+   AND COALESCE(execution_name, '') <> $4`,
+  },
+  tradeDateChain: {
+    statementKey: 'ops:read:21310880b0d6eeb6',
+    pgSql: `SELECT business_date, expected_by
+  FROM ops.ops_chain_stage_state_v1
+ WHERE business_date >= $1
+   AND business_date < $2
+   AND chain_id = $3
+   AND stage_id = $4
+ ORDER BY business_date DESC NULLS LAST
+ LIMIT 1`,
+  },
+  reanchor: {
+    statementKey: 'ops:write:1860c43475f5840f',
+    pgSql: `UPDATE ops.ops_chain_stage_state_v1
+   SET expected_by = $4
+ WHERE business_date = $1
+   AND chain_id = $2
+   AND stage_id = $3
+   AND COALESCE(expected_by, '') <> $4`,
+  },
+  precreate: {
+    statementKey: 'ops:write:9f68565c73d9a694',
+    pgSql: `INSERT INTO ops.ops_chain_stage_state_v1 (
+  business_date, chain_id, stage_id, status, optional, expected_by, attempt, updated_at
+) VALUES ($1, $2, $3, 'pending', $4, $5, 0, $6)
+ON CONFLICT DO NOTHING`,
+  },
+  retainState: {
+    statementKey: 'ops:write:c3ddf941cc1b0238',
+    pgSql: `DELETE FROM ops.ops_chain_stage_state_v1
+ WHERE chain_id = $2
+   AND business_date = (
+     SELECT business_date
+       FROM ops.ops_chain_stage_state_v1
+      WHERE business_date < $1 AND chain_id = $2
+      ORDER BY business_date ASC NULLS FIRST
+      LIMIT 1
+   )`,
+  },
+  retainTransitions: {
+    statementKey: 'ops:write:641c1f23ce4a6245',
+    pgSql: `DELETE FROM ops.ops_chain_stage_transitions_v1
+ WHERE chain_id = $2
+   AND business_date = (
+     SELECT business_date
+       FROM ops.ops_chain_stage_transitions_v1
+      WHERE business_date < $1 AND chain_id = $2
+      ORDER BY business_date ASC NULLS FIRST
+      LIMIT 1
+   )`,
+  },
+  canonicalRun: {
+    statementKey: 'ops:read:d5e4cfb5aebbbb3a',
+    pgSql: `SELECT canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE business_date = $1 AND stage = 'pipeline_execution'
+ LIMIT 1`,
+  },
+} as const

@@ -69,7 +69,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 736,
         "writes_requiring_lock": 48,
-        "writes_missing_lock": 48
+        "writes_missing_lock": 34
       },
       "core": {
         "total": 240,
@@ -54273,8 +54273,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage); does not inspect other rows."
     },
     {
       "statement_key": "ops:write:d14eb6e8e51ef874",
@@ -56310,8 +56310,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Single PK (business_date, chain_id, stage_id) CAS on (status, attempt); WHERE EXISTS checks only immutable chain pre-creation anchor row, and PG row lock + recheck guarantees strictly 1 winner."
     },
     {
       "statement_key": "ops:write:a436672e00e21672",
@@ -56464,8 +56464,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Idempotent retention trim of oldest transition business_date < cutoff for a chain; concurrent trims are harmless (2nd delete affects 0 rows)."
     },
     {
       "statement_key": "ops:write:6a420b7622941d2e",
@@ -56530,8 +56530,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Idempotent retention trim of oldest business_date < cutoff for a chain; concurrent trims are harmless (2nd delete affects 0 rows)."
     },
     {
       "statement_key": "ops:write:b3019575d2ddb655",
@@ -56839,8 +56839,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Idempotent observability child-row close executed inside the same transaction immediately after the parent pipeline_execution terminal UPDATE, which already holds the PG row lock on the parent."
     },
     {
       "statement_key": "ops:write:776c7fbf91c7f10e",
@@ -56927,8 +56927,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueSupersedePostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before superseding post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:45d7c13df156a31e",
@@ -56949,8 +56949,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock with 5s lock_timeout shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:d4ef9e8ef19c2424",
@@ -56993,8 +56993,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAdoptPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before replacing post_verify_chain owner; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:read:282a6449e34ce5ce",
@@ -57037,8 +57037,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedInsertPostVerify inspects ops.strategy_learning_runs for foreign live leases; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:ce5d773bd5ae4aee",
@@ -57059,8 +57059,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_rationale": "CR r3 / PR #928 F2 (SPEC #2-#4): enqueueAuthorizedTransitionPostVerify inspects ops.strategy_learning_runs via liveStrategyLearningGuardSql before taking over post_verify_chain; MUST acquire standalone per-business_date ops:strategy_learning_stage advisory lock shared with strategyLearningRunState.ts."
     },
     {
       "statement_key": "ops:write:98bd213a07cf2d42",
@@ -57235,8 +57235,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage) fenced by lease_owner."
     },
     {
       "statement_key": "ops:write:a97ae6931ddc7389",
@@ -57683,8 +57683,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Single PK (business_date, 'pipeline_auto_redispatch') INSERT ON CONFLICT DO NOTHING paired in the same atomic transaction immediately after the recoveryCas UPDATE."
     },
     {
       "statement_key": "ops:write:2593b246b7c302f2",
@@ -57705,8 +57705,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "Single PK (business_date, 'post_screener_continuation') CAS UPDATE paired in the same atomic transaction with single PK (business_date, 'pipeline_auto_redispatch') INSERT ON CONFLICT DO NOTHING; PG row lock re-evaluates CAS and guarantees at-most-once recovery per date."
     },
     {
       "statement_key": "ops:write:c9fb35b49b00ec75",
@@ -57841,8 +57841,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_rationale": "CR r1 F1 + SPEC concurrency rule #2/#3: cross-row NOT EXISTS across distinct receipt_key PKs on the same business_date; MUST run standalone SET LOCAL lock_timeout='5000ms' + SELECT pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0)) as first statements in the transaction."
     },
     {
       "statement_key": "ops:read:0aabb4e636df4218",
@@ -57952,8 +57952,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt so stale-lease reclaim and new task claims serialize cleanly."
     },
     {
       "statement_key": "ops:write:3be4b5c5d4e49610",
@@ -57974,8 +57974,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:post_verify_receipt:' || $1::text, 0))",
+      "lock_rationale": "Shares per-business_date pg_advisory_xact_lock ('ops:post_verify_receipt:' || business_date, 5s lock_timeout) with claimReceipt during invalidated-receipt archival."
     },
     {
       "statement_key": "ops:write:6377797878a5c0a0",
@@ -60708,8 +60708,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "single_row",
+      "lock_rationale": "SQLite 2-arg scalar MAX(0, attempt_count-1) on single PK row (business_date, stage) fenced by lease_owner."
     },
     {
       "statement_key": "ops:read:600259756ee4ad5c",

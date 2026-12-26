@@ -230,3 +230,73 @@ export function buildScreenerSeedPruneSql(symbolCount: number): string {
   const placeholders = Array.from({ length: count }, () => '?').join(',')
   return `DELETE FROM daily_recommendations WHERE date = ? AND symbol NOT IN (${placeholders})`
 }
+
+// PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+export const SCREENER_SEED_UPSERT_PG_SQL = `
+  INSERT INTO core.daily_recommendations
+    (date, stock_id, symbol, name, sector, rank, score,
+     chip_score, tech_score, momentum_score, ml_score, current_price,
+     reason, watch_points, score_components, has_buy_signal, industry,
+     market_segment, recommendation_lane, eligible_for_ml, eligible_for_pending_buy)
+  VALUES ($1, (SELECT id FROM core.stocks WHERE symbol = $2), $3, $4, $5, $6, $7,
+          $8, $9, $10, 0, $11, $12, $13, $14, 0, $15, $16, $17, $18, $19)
+  ON CONFLICT (date, stock_id) DO UPDATE SET
+    symbol = EXCLUDED.symbol,
+    name = EXCLUDED.name,
+    sector = EXCLUDED.sector,
+    chip_score = EXCLUDED.chip_score,
+    tech_score = EXCLUDED.tech_score,
+    momentum_score = EXCLUDED.momentum_score,
+    current_price = EXCLUDED.current_price,
+    industry = EXCLUDED.industry,
+    rank = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.rank ELSE core.daily_recommendations.rank END,
+    score = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.score ELSE core.daily_recommendations.score END,
+    reason = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.reason ELSE core.daily_recommendations.reason END,
+    watch_points = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.watch_points ELSE core.daily_recommendations.watch_points END,
+    score_components = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.score_components ELSE core.daily_recommendations.score_components END,
+    has_buy_signal = CASE
+      WHEN core.daily_recommendations.signal IS NULL
+       AND core.daily_recommendations.confidence IS NULL
+       AND COALESCE(core.daily_recommendations.ml_score, 0) = 0
+      THEN EXCLUDED.has_buy_signal ELSE core.daily_recommendations.has_buy_signal END,
+    market_segment = EXCLUDED.market_segment,
+    recommendation_lane = EXCLUDED.recommendation_lane,
+    eligible_for_ml = EXCLUDED.eligible_for_ml,
+    eligible_for_pending_buy = EXCLUDED.eligible_for_pending_buy
+`
+
+export const SCREENER_SEED_PRUNE_ALL_PG_SQL =
+  'DELETE FROM core.daily_recommendations WHERE date = $1'
+
+export function buildScreenerSeedPrunePgSql(symbolCount: number): string {
+  const count = Math.max(0, Math.floor(Number(symbolCount) || 0))
+  if (count <= 0) {
+    return SCREENER_SEED_PRUNE_ALL_PG_SQL
+  }
+  if (count > 40) {
+    throw new Error('buildScreenerSeedPrunePgSql supports at most 40 symbols; use pruneScreenerSeedRows for larger sets')
+  }
+  const placeholders = Array.from({ length: count }, (_, idx) => `$${idx + 2}`).join(',')
+  return `DELETE FROM core.daily_recommendations WHERE date = $1 AND symbol NOT IN (${placeholders})`
+}

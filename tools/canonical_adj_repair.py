@@ -197,3 +197,39 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+
+# Note (CR r1 Suggestion 2): `jsonb_set(...)::text` normalizes JSON key order and whitespace
+# compared to SQLite `json_set(...)`, while preserving semantic JSON content; no consumer
+# hashes the raw `lineage_json` text of `canonical_market_daily`.
+REPAIR_UPDATE_CANONICAL_MARKET_DAILY_PG_SQL = (
+    "UPDATE market.canonical_market_daily "
+    "SET adj_open = $1, adj_high = $2, adj_low = $3, adj_close = $4, "
+    "lineage_json = jsonb_set("
+    "COALESCE(lineage_json, '{}')::jsonb, '{adjusted_repair}', $5::jsonb, true"
+    ")::text "
+    "WHERE stock_id = $6 AND date = $7 AND source = $8"
+)
+
+REPAIR_UPDATE_LEGACY_STOCK_PRICES_PG_SQL = (
+    "UPDATE market.stock_prices SET adj_close = $1 WHERE stock_id = $2 AND date = $3"
+)
+
+REPAIR_LOAD_CANONICAL_MARKET_DAILY_PG_SQL = (
+    "SELECT stock_id, date, adj_close "
+    "FROM market.canonical_market_daily "
+    "WHERE source = $1 AND date = $2"
+)
+
+REPAIR_LOAD_LEGACY_STOCK_PRICES_PG_SQL = (
+    "SELECT stock_id, date, adj_close FROM market.stock_prices WHERE date = $1"
+)
+
+
+def build_repair_load_stocks_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return f"SELECT id, symbol FROM core.stocks WHERE symbol IN ({placeholders})"

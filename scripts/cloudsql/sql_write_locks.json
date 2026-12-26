@@ -32,6 +32,42 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/screenerSeedQuality.ts",
+      "sql_contains": "(SELECT id FROM stocks WHERE symbol=?)",
+      "lock": "single_row",
+      "rationale": "Subquery only resolves immutable core.stocks(symbol->id) FK lookup; UPSERT ON CONFLICT(date, stock_id) locks and inspects only the target row's own signal/confidence/ml_score columns."
+    },
+    {
+      "file": "tools/materialize_external_evidence_once.py",
+      "sql_contains": "FROM external_evidence_items existing",
+      "lock": "pg_advisory_xact_lock(hashtext('market:external_evidence_items:upsert'))",
+      "rationale": "market.external_evidence_items has no UNIQUE(source_id, source_url, published_at); transaction must acquire UPSERT_EXTERNAL_LOCK_PG_SQL first under lock_timeout='5s' to prevent concurrent READ COMMITTED NOT EXISTS duplicate inserts."
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "sql_contains": "FROM sector_taxonomy_membership_snapshots_v1 better",
+      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
+      "rationale": "Correlated EXISTS self-dedupe on market.sector_taxonomy_membership_snapshots_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "sql_contains": "FROM finlab_taxonomy_tags better",
+      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
+      "rationale": "Correlated EXISTS self-dedupe on market.finlab_taxonomy_tags; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "sql_contains": "WHERE runs.snapshot_date=sector_flow.date",
+      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
+      "rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
+    },
+    {
+      "file": "tools/repair_finlab_taxonomy_owner.py",
+      "sql_contains": "WHERE runs.snapshot_date=sector_flow_stocks.date",
+      "lock": "pg_advisory_xact_lock(hashtext('market:finlab_taxonomy_owner:repair'))",
+      "rationale": "Cross-table NOT EXISTS against sector_taxonomy_snapshot_runs_v1; transaction must acquire REPAIR_TAXONOMY_LOCK_PG_SQL first under lock_timeout='5s'."
     }
   ]
 }

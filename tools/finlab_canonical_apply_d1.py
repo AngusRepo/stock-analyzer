@@ -57,6 +57,17 @@ def _current_listing(symbols: list[str]) -> dict[str, dict]:
     return {str(row.get("symbol")): row for row in rows}
 
 
+# PG-native SQL constants (Card #955 P2 Phase 1 — not wired into live execution)
+def build_current_listing_pg_sql(symbol_count: int) -> str:
+    if symbol_count <= 0:
+        raise ValueError("symbol_count must be positive")
+    placeholders = ",".join(f"${idx}" for idx in range(1, symbol_count + 1))
+    return (
+        "SELECT symbol, listing_observed_at, listing_checksum "
+        f"FROM core.stocks WHERE symbol IN ({placeholders})"
+    )
+
+
 def stocks_capture_blockers(rows: list[dict], current: dict[str, dict]) -> list[str]:
     """Target rows the upsert would not write: the listing_observed_at guard skips an older
     capture, and an equal clock with another checksum aborts on the conflict trigger."""

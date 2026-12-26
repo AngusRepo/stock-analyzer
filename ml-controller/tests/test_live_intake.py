@@ -2493,7 +2493,8 @@ def test_f1_two_level_weighted_avg_buy_and_sell_round_to_legal_ticks_and_submit_
     assert json.loads(repo.get("paper_orders:2")["conversion_json"])["limit_price"] == 100.5
     assert json.loads(repo.get("paper_orders:3")["conversion_json"])["inputs"]["paper_price"] == 99.87
     assert json.loads(repo.get("paper_orders:3")["conversion_json"])["limit_price"] == 99.8
-    assert [(c["side"], c["price"]) for c in real_gw.calls] == [("buy", 100.5), ("sell", 99.8)]
+    # Sell orders are prioritized before buy orders so slow buys never starve stop-losses.
+    assert [(c["side"], c["price"]) for c in real_gw.calls] == [("sell", 99.8), ("buy", 100.5)]
     # F6: verify writer='live_intake' persisted on inserted rows
     writers = {r[0] for r in conn.execute("SELECT writer FROM live_intake_orders_v1").fetchall()}
     assert writers == {"live_intake"}

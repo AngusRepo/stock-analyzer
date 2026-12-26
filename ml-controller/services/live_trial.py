@@ -35,8 +35,10 @@ Core invariants:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
+import os
 import re
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Iterable, Mapping
@@ -48,6 +50,15 @@ AUTH_ENV_KEY = "LIVE_TRIAL_AUTHORIZATION_JSON"
 SOURCE_SHA_ENV_KEY = "STOCKVISION_SOURCE_SHA"
 FORMAL_RECEIPT_ENV_KEY = "LIVE_GATE_RECEIPT_SHA256"
 TRIAL_SCOPE_PREFIX = "trial-authorization-v1:"
+CONFIRMATION_CODE_DOMAIN = "live-trial-ui-confirmation-v1"
+TRIAL_RESUME_WORKER_SECRET_ENV_KEY = "LIVE_TRIAL_RESUME_WORKER_SECRET"
+TRIAL_RESUME_TIMESTAMP_HEADER = "X-Trial-Resume-Timestamp"
+TRIAL_RESUME_SIGNATURE_HEADER = "X-Trial-Resume-Signature"
+TRIAL_RESUME_ACTOR_HEADER = "X-Trial-Resume-Actor"
+TRIAL_RESUME_SIGNATURE_DOMAIN = "live-trial-resume-v2"
+FORMAL_RESUME_SIGNATURE_DOMAIN = "live-formal-resume-v2"
+FORMAL_RESUME_BINDING_DOMAIN = "live-formal-resume-binding-v2"
+TRIAL_RESUME_SIGNATURE_MAX_SKEW_SECONDS = 300
 VALID_SERVICE_ROLES = frozenset({"controller", "gateway"})
 
 REQUIRED_KEYS = frozenset({
@@ -425,6 +436,208 @@ def is_sha256_hex(value: str) -> bool:
     return bool(_SHA256_RE.fullmatch(value))
 
 
+def trial_authorization_confirmation_code(auth: Mapping[str, Any]) -> str:
+    """F5: Deterministic UI confirmation code derived from canonical deployed authorization.
+
+    Domain-separated from trial_authorization_sha256 so status responses NEVER expose the raw hash.
+    """
+    normalized = validate_trial_authorization(auth)
+    canonical = canonical_trial_json(normalized)
+    digest = hashlib.sha256(f"{CONFIRMATION_CODE_DOMAIN}:{canonical}".encode("utf-8")).hexdigest()
+    return f"trial-confirm-{digest[:24]}"
+
+
+def formal_resume_binding_code(
+    approval_scope: str,
+    approval_expires_at: str,
+    gate_receipt_sha256: str,
+) -> str:
+    """Domain-separated digest binding all 3 formal resume approval values (never logs raw receipt)."""
+    scope = str(approval_scope or "").strip()
+    expires = str(approval_expires_at or "").strip()
+    receipt = str(gate_receipt_sha256 or "").strip().lower()
+    payload = f"{FORMAL_RESUME_BINDING_DOMAIN}\n{scope}\n{expires}\n{receipt}".encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _resume_hmac_message(
+    domain: str,
+    request_id: str,
+    binding_code: str,
+    actor: str,
+    timestamp: str,
+) -> bytes:
+    parts = (domain, request_id, binding_code, actor, timestamp)
+    if any((not p) or ("\n" in p) or ("\r" in p) for p in parts):
+        raise ValueError("live_resume_hmac_field_invalid")
+    return "\n".join(parts).encode("utf-8")
+
+
+def _trial_resume_hmac_message(request_id: str, confirmation_code: str, actor: str, timestamp: str) -> bytes:
+    return _resume_hmac_message(TRIAL_RESUME_SIGNATURE_DOMAIN, request_id, confirmation_code, actor, timestamp)
+
+
+def sign_trial_resume_worker_request(
+    *,
+    secret: str,
+    request_id: str,
+    confirmation_code: str,
+    actor: str,
+    timestamp: int | str,
+) -> dict[str, str]:
+    """Build Worker -> Controller HMAC signature headers for trial resume (binding actor + request_id + code)."""
+    key = str(secret or "").strip()
+    if not key:
+        raise ValueError("live_trial_resume_worker_secret_unconfigured")
+    clean_actor = str(actor or "").strip()
+    ts_str = str(int(timestamp))
+    sig = hmac.new(
+        key.encode("utf-8"),
+        _trial_resume_hmac_message(request_id.strip(), confirmation_code.strip(), clean_actor, ts_str),
+        hashlib.sha256,
+    ).hexdigest()
+    return {
+        TRIAL_RESUME_TIMESTAMP_HEADER: ts_str,
+        TRIAL_RESUME_SIGNATURE_HEADER: sig,
+        TRIAL_RESUME_ACTOR_HEADER: clean_actor,
+    }
+
+
+def sign_formal_resume_worker_request(
+    *,
+    secret: str,
+    request_id: str,
+    approval_scope: str,
+    approval_expires_at: str,
+    gate_receipt_sha256: str,
+    actor: str,
+    timestamp: int | str,
+) -> dict[str, str]:
+    """Build Worker -> Controller HMAC signature headers for formal resume (binding actor + request_id + approval)."""
+    key = str(secret or "").strip()
+    if not key:
+        raise ValueError("live_trial_resume_worker_secret_unconfigured")
+    clean_actor = str(actor or "").strip()
+    ts_str = str(int(timestamp))
+    binding = formal_resume_binding_code(approval_scope, approval_expires_at, gate_receipt_sha256)
+    sig = hmac.new(
+        key.encode("utf-8"),
+        _resume_hmac_message(FORMAL_RESUME_SIGNATURE_DOMAIN, request_id.strip(), binding, clean_actor, ts_str),
+        hashlib.sha256,
+    ).hexdigest()
+    return {
+        TRIAL_RESUME_TIMESTAMP_HEADER: ts_str,
+        TRIAL_RESUME_SIGNATURE_HEADER: sig,
+        TRIAL_RESUME_ACTOR_HEADER: clean_actor,
+    }
+
+
+def verify_resume_worker_signature(
+    *,
+    domain: str,
+    env: Mapping[str, str] | None,
+    headers: Mapping[str, str] | None,
+    request_id: str,
+    binding_code: str,
+    actor: str,
+    now: datetime | None = None,
+    max_skew_seconds: int = TRIAL_RESUME_SIGNATURE_MAX_SKEW_SECONDS,
+) -> tuple[str | None, str | None]:
+    """F3 + SA Ruling: Fail-closed Worker HMAC verification binding actor + request_id + binding_code + timestamp.
+
+    Returns ``(verified_actor, None)`` when valid, or ``(None, reason)`` when rejected.
+    Callers MUST use ONLY the returned ``verified_actor``.
+    """
+    values = env if env is not None else os.environ
+    secret = str(values.get(TRIAL_RESUME_WORKER_SECRET_ENV_KEY) or "").strip()
+    if not secret:
+        return None, "live_trial_resume_worker_secret_unconfigured"
+    ctrl_token = str(values.get("ML_CONTROLLER_SECRET") or "").strip()
+    if ctrl_token and hmac.compare_digest(secret.encode("utf-8"), ctrl_token.encode("utf-8")):
+        return None, "live_trial_resume_worker_secret_must_be_distinct"
+    if not headers:
+        return None, "live_trial_worker_signature_required"
+
+    lowered = {str(k).lower(): str(v).strip() for k, v in headers.items() if k is not None}
+    ts_raw = lowered.get(TRIAL_RESUME_TIMESTAMP_HEADER.lower(), "")
+    sig_raw = lowered.get(TRIAL_RESUME_SIGNATURE_HEADER.lower(), "").lower()
+    actor_header = lowered.get(TRIAL_RESUME_ACTOR_HEADER.lower(), "")
+    if not ts_raw or not sig_raw or not actor_header:
+        return None, "live_trial_worker_signature_required"
+    if not re.fullmatch(r"\d{1,12}", ts_raw) or not _SHA256_RE.fullmatch(sig_raw):
+        return None, "live_trial_worker_signature_invalid"
+
+    body_actor = str(actor or "").strip()
+    if not body_actor or not hmac.compare_digest(actor_header.encode("utf-8"), body_actor.encode("utf-8")):
+        return None, "live_resume_worker_actor_mismatch"
+
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    now_epoch = int(current.timestamp())
+    if abs(now_epoch - int(ts_raw)) > int(max_skew_seconds):
+        return None, "live_trial_worker_signature_expired"
+
+    try:
+        message = _resume_hmac_message(domain, request_id.strip(), binding_code.strip(), actor_header, ts_raw)
+    except ValueError:
+        return None, "live_trial_worker_signature_invalid"
+
+    expected = hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig_raw, expected):
+        return None, "live_trial_worker_signature_invalid"
+    return actor_header, None
+
+
+def verify_trial_resume_worker_signature(
+    *,
+    env: Mapping[str, str] | None,
+    headers: Mapping[str, str] | None,
+    request_id: str,
+    confirmation_code: str,
+    actor: str,
+    now: datetime | None = None,
+    max_skew_seconds: int = TRIAL_RESUME_SIGNATURE_MAX_SKEW_SECONDS,
+) -> tuple[str | None, str | None]:
+    """F3: Verify Worker HMAC signature on POST /finlab/execution/resume-trial (binds actor)."""
+    return verify_resume_worker_signature(
+        domain=TRIAL_RESUME_SIGNATURE_DOMAIN,
+        env=env,
+        headers=headers,
+        request_id=request_id,
+        binding_code=confirmation_code,
+        actor=actor,
+        now=now,
+        max_skew_seconds=max_skew_seconds,
+    )
+
+
+def verify_formal_resume_worker_signature(
+    *,
+    env: Mapping[str, str] | None,
+    headers: Mapping[str, str] | None,
+    request_id: str,
+    approval_scope: str,
+    approval_expires_at: str,
+    gate_receipt_sha256: str,
+    actor: str,
+    now: datetime | None = None,
+    max_skew_seconds: int = TRIAL_RESUME_SIGNATURE_MAX_SKEW_SECONDS,
+) -> tuple[str | None, str | None]:
+    """SA Ruling: Verify Worker HMAC signature on POST /finlab/execution/resume (binds actor + approval)."""
+    binding = formal_resume_binding_code(approval_scope, approval_expires_at, gate_receipt_sha256)
+    return verify_resume_worker_signature(
+        domain=FORMAL_RESUME_SIGNATURE_DOMAIN,
+        env=env,
+        headers=headers,
+        request_id=request_id,
+        binding_code=binding,
+        actor=actor,
+        now=now,
+        max_skew_seconds=max_skew_seconds,
+    )
+
+
 def is_degraded_sell_control_binding(control_state: Mapping[str, Any] | None) -> bool:
     """True when control_state represents a readable, active, unpaused trial resume in degraded sell-only mode."""
     if not isinstance(control_state, Mapping):
@@ -454,3 +667,140 @@ def matches_degraded_sell_approval(
         and str(approval.get("trial_authorization_sha256") or "").strip().lower()
         == str(control_state.get("trial_authorization_sha256") or "").strip().lower()
     )
+
+
+_UI_FIELD_LABELS: dict[str, str] = {
+    "schema_version": "schema_version",
+    "start_date": "start_date（開始日）",
+    "end_date": "end_date（結束日）",
+    "max_single_order_twd": "max_single_order_twd（單筆上限）",
+    "max_cumulative_buy_twd": "max_cumulative_buy_twd（累計上限）",
+    "max_concurrent_symbols": "max_concurrent_symbols（檔數上限）",
+    "controller_release_sha": "controller_release_sha（controller 版本 SHA）",
+    "gateway_release_sha": "gateway_release_sha（gateway 版本 SHA）",
+    "wei_approval_text": "wei_approval_text（Wei 核准原文）",
+    "wei_approved_at": "wei_approved_at（Wei 核准時間）",
+}
+
+
+def inspect_trial_authorization_status(
+    env: Mapping[str, str] | None,
+    *,
+    loader: Callable[[], Any] | None = None,
+    service: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Card #964 (W4): Safe, UI-facing inspection of trial authorization without exposing secrets or hashes.
+
+    Returns which fields are missing/invalid when not ready, and only the 5 display fields
+    (start_date, end_date, max_single_order_twd, max_cumulative_buy_twd, max_concurrent_symbols)
+    when valid.
+    """
+    enabled = is_trial_enabled(env)
+    missing: list[str] = []
+    if not enabled:
+        missing.append("LIVE_TRIAL_ENABLED")
+
+    raw: Any = None
+    read_reason: str | None = None
+    try:
+        raw = _read_raw_authorization(env, loader=loader)
+    except TrialAuthorizationError as exc:
+        read_reason = exc.reason
+        if exc.reason == "trial_authorization_missing":
+            missing.append("LIVE_TRIAL_AUTHORIZATION_JSON")
+        else:
+            missing.append("LIVE_TRIAL_AUTHORIZATION_JSON（格式無法解析）")
+
+    if raw is not None:
+        if not isinstance(raw, Mapping):
+            read_reason = read_reason or "trial_authorization_not_object"
+            missing.append("LIVE_TRIAL_AUTHORIZATION_JSON（必須為 JSON 物件）")
+        else:
+            for key in sorted(REQUIRED_KEYS):
+                val = raw.get(key)
+                if val is None or (isinstance(val, str) and not val.strip()):
+                    missing.append(_UI_FIELD_LABELS.get(key, key))
+            unknown = sorted(set(raw.keys()) - REQUIRED_KEYS)
+            if unknown:
+                missing.append(f"未知欄位:{','.join(unknown)}")
+
+    if not enabled:
+        return {
+            "trial_enabled": False,
+            "valid": False,
+            "release_sha_match": False,
+            "missing_fields": missing,
+            "reason": "live_trial_disabled",
+            "confirmation_code": None,
+            "summary": None,
+        }
+    if read_reason is not None or missing:
+        return {
+            "trial_enabled": True,
+            "valid": False,
+            "release_sha_match": False,
+            "missing_fields": missing,
+            "reason": read_reason or "trial_authorization_keys_invalid",
+            "confirmation_code": None,
+            "summary": None,
+        }
+
+    current = now or datetime.now(timezone.utc)
+    role = trial_service_role(env, service=service)
+    try:
+        auth, _ = load_trial_authorization(env, loader=loader, service=service, now=current)
+    except TrialAuthorizationError as exc:
+        field_hint = exc.reason
+        for key, label in _UI_FIELD_LABELS.items():
+            if key in exc.reason:
+                field_hint = label
+                break
+        if exc.reason == "trial_release_sha_mismatch":
+            field_hint = f"{role}_release_sha（與部署版本 SHA 不符）"
+        elif exc.reason == "trial_authorization_wei_approved_at_future":
+            field_hint = "wei_approved_at（不得晚於現在時間）"
+        elif exc.reason == "trial_authorization_conflicts_with_formal_receipt":
+            field_hint = "授權不可與正式 R4 收據相同"
+        return {
+            "trial_enabled": True,
+            "valid": False,
+            "release_sha_match": False,
+            "missing_fields": [field_hint],
+            "reason": exc.reason,
+            "confirmation_code": None,
+            "summary": None,
+        }
+
+    window_err = check_trial_window(auth, now=current, side="buy")
+    if window_err is not None:
+        label = (
+            f"尚未到開始日（{auth['start_date']}）"
+            if window_err == "trial_authorization_not_started"
+            else f"授權已到期（{auth['end_date']}）"
+        )
+        return {
+            "trial_enabled": True,
+            "valid": False,
+            "release_sha_match": True,
+            "missing_fields": [label],
+            "reason": window_err,
+            "confirmation_code": None,
+            "summary": None,
+        }
+
+    return {
+        "trial_enabled": True,
+        "valid": True,
+        "release_sha_match": True,
+        "missing_fields": [],
+        "reason": None,
+        "confirmation_code": trial_authorization_confirmation_code(auth),
+        "summary": {
+            "start_date": auth["start_date"],
+            "end_date": auth["end_date"],
+            "max_single_order_twd": auth["max_single_order_twd"],
+            "max_cumulative_buy_twd": auth["max_cumulative_buy_twd"],
+            "max_concurrent_symbols": auth["max_concurrent_symbols"],
+        },
+    }

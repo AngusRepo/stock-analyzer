@@ -147,6 +147,13 @@ foreach ($job in $manifest.jobs) {
     & gcloud @args *> $null
     if ($LASTEXITCODE -ne 0) { throw "gcloud scheduler sync failed for $($job.id)" }
   }
+  if ($desiredState -eq 'PAUSED') {
+    Write-Host "[scheduler-sync] pause $($job.id) (desiredState=PAUSED)"
+    if (-not $DryRun) {
+      & gcloud scheduler jobs pause $job.id --project $Project --location $Location --quiet *> $null
+      if ($LASTEXITCODE -ne 0) { throw "gcloud scheduler pause failed for $($job.id)" }
+    }
+  }
 
   foreach ($legacyId in @($job.legacyIds)) {
     $legacyId = [string]$legacyId

@@ -50,6 +50,8 @@ const SYNC_REQUIRED_TASKS = new Set([
   'paired-native-execution',
   'update', 'pipeline', 'post-screener-pipeline',
   'intraday-rescore',
+  'live-intake',
+  'live-intake-close',
   'alpha-quality', 'sector-leaders', 'optuna-queue',
   'weekly-backtest',
   'corporate-history-weekly',
@@ -186,7 +188,7 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       return c.json({ success: true, skipped: true, retired: true, task, reason: retiredReason }, 200)
     }
     const maintenanceBackfill = task === 'data-domain-shadow-backfill'
-    const minuteTask = task === 'intraday-check' || task === 'paired-native-execution' || task === 'strategy-nav-execution'
+    const minuteTask = task === 'intraday-check' || task === 'live-intake' || task === 'paired-native-execution' || task === 'strategy-nav-execution'
     const rateLimitNamespace = maintenanceBackfill
       ? 'admin-maintenance:data-domain-shadow-backfill'
       : minuteTask ? `admin-minute:${task}` : 'admin'
@@ -425,6 +427,8 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
       'recommendation',
       'screener',
       'intraday-rescore',
+  'live-intake',
+  'live-intake-close',
       'backtest',
       'weekly-backtest',
       'weekly-drift-retrain',

@@ -20,7 +20,7 @@ from services.broker_execution_repository import D1BrokerExecutionRepository
 from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
 from services.finlab_live_submit_service import run_finlab_live_submit
 from services.finlab_execution_shadow_service import run_finlab_execution_shadow
-from services.live_trial import is_trial_enabled
+from services.live_trial import inspect_trial_authorization_status, is_trial_enabled
 
 
 SERVICE_ROLE = os.environ.get("EXECUTION_GATEWAY_SERVICE_ROLE", "")
@@ -42,6 +42,7 @@ class ShadowRequest(BaseModel):
 
 class AccountObservationRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=128)
+    persist: bool = True
 
 
 class BrokerTruthRequest(BaseModel):
@@ -153,8 +154,11 @@ def submission_state(authorization: str | None = Header(default=None)) -> dict[s
     state = gateway.submission_control.state()  # never raises; unreadable reads paused
     flag = lambda name: str(os.environ.get(name) or "").lower() in {"1", "true", "yes", "enabled"}  # noqa: E731
     receipt = state.get("receipt") if isinstance(state.get("receipt"), dict) else None
+    now_fn = getattr(gateway.submission_control, "_now", None)
+    current_now = now_fn() if callable(now_fn) else None
+    trial_status = inspect_trial_authorization_status(os.environ, service="gateway", now=current_now)
     return {
-        # Only the chain position; approval scope, expiry and gate receipt values stay out.
+        # Only the chain position and safe trial validation status; approval values/secrets stay out.
         "status": state.get("status"), "reason": state.get("reason"),
         "durable_pause": state.get("durable_pause"), "policy": state.get("policy"),
         "last_pause_at": state.get("last_pause_at"),
@@ -162,6 +166,13 @@ def submission_state(authorization: str | None = Header(default=None)) -> dict[s
         "finlab_live_submit_enabled": flag("FINLAB_LIVE_SUBMIT_ENABLED"),
         "live_trial_enabled": is_trial_enabled(os.environ),
         "trial_authorization_present": bool(str(os.environ.get("LIVE_TRIAL_AUTHORIZATION_JSON") or "").strip()),
+        "trial_authorization": {
+            "trial_enabled": bool(trial_status.get("trial_enabled")),
+            "valid": bool(trial_status.get("valid")),
+            "reason": trial_status.get("reason"),
+            "release_sha_match": bool(trial_status.get("release_sha_match")),
+            "confirmation_code": trial_status.get("confirmation_code"),
+        },
         "approval_values_present": {
             name: bool(str(os.environ.get(name) or "").strip())
             for name in ("LIVE_TRADING_APPROVAL_SCOPE", "LIVE_TRADING_APPROVAL_EXPIRES_AT", "LIVE_GATE_RECEIPT_SHA256")
@@ -190,7 +201,9 @@ def capture_account_observation(req: AccountObservationRequest,
                                 authorization: str | None = Header(default=None)) -> dict[str, Any]:
     _verify_service_token(authorization)
     try:
-        return gateway.capture_account_observation(request_id=req.request_id)
+        if req.persist:
+            return gateway.capture_account_observation(request_id=req.request_id)
+        return gateway.capture_account_observation(request_id=req.request_id, persist=False)
     except ValueError as exc:
         raise HTTPException(422, "live account source rejected") from exc
     except Exception as exc:

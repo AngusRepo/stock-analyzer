@@ -639,15 +639,29 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     assert opb_b['prior']['used'] is True
     assert opb_b['arm_statistics']['ra_3p5']['live']['samples'] == 0
 
-    # F5: opb_prior.py --append requires --cutoff-date, reads min_exposure_ratio & E_ref from --policy, derives lag, and rejects duplicates!
+    # F5: opb_prior.py --append requires --cutoff-date, --append-evidence, reads min_exposure_ratio & E_ref from --policy, derives lag, and rejects duplicates!
     import hashlib
     existing_path = tmp_path / 'prior.json'
+    existing_ev_path = tmp_path / 'prior_evidence.json'
     rows_path = tmp_path / 'matured.json'
     policy_path = tmp_path / 'policy.json'
     out_path = tmp_path / 'next_prior.json'
     evidence_path = tmp_path / 'next_evidence.json'
     report_path = tmp_path / 'report.json'
+    prior_ev_bytes = json.dumps({
+        'mode': 'build',
+        'evidence_through': prior['evidence_through'],
+        'reward': prior['reward'],
+        'arm_reference_exposure_cap': prior['arm_reference_exposure_cap'],
+        'equivalent_sessions': prior['equivalent_sessions'],
+        'live_bleed_guard_k': prior['live_bleed_guard_k'],
+        'se_method': 'overlap_floor',
+        'se_method_params': {'holding_window': 5, 'hac_lag': 4, 'overlap_floor': True},
+        'arms': prior['arms'],
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    prior = {**prior, 'evidence_sha256': hashlib.sha256(prior_ev_bytes).hexdigest()}
     existing_path.write_text(json.dumps(prior), encoding='utf-8')
+    existing_ev_path.write_bytes(prior_ev_bytes)
     rows_path.write_text(json.dumps(ledger_a), encoding='utf-8')
     policy_path.write_text(json.dumps({'l4Distribution': {'opb': policy_a['opb']}}), encoding='utf-8')
 
@@ -656,7 +670,8 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
         opb_prior.main(['build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(existing_path)])
 
     rc = opb_prior.main([
-        'build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(existing_path),
+        'build', '--input', str(rows_path), '--policy', str(policy_path),
+        '--append', str(existing_path), '--append-evidence', str(existing_ev_path),
         '--cutoff-date', '2026-12-01', '--out', str(out_path),
         '--evidence-out', str(evidence_path), '--report-out', str(report_path),
     ])
@@ -678,7 +693,8 @@ def test_4_l3_identity_change_keeps_prior_resets_live_and_append_tool(tmp_path):
     # Re-appending the same batch MUST be rejected (no fake SE shrinkage!)
     with pytest.raises(ValueError, match='opb_prior_append_date_overlap'):
         opb_prior.main([
-            'build', '--input', str(rows_path), '--policy', str(policy_path), '--append', str(out_path),
+            'build', '--input', str(rows_path), '--policy', str(policy_path),
+            '--append', str(out_path), '--append-evidence', str(evidence_path),
             '--cutoff-date', '2026-12-10', '--out', str(tmp_path / 'dup.json'),
         ])
 
@@ -2023,6 +2039,7 @@ def test_f1_prior_arm_reference_exposure_cap_schema_runtime_and_prepare_opb(monk
         cutoff_date='2026-09-30',
         arm_reference_exposure_cap=0.45,
         return_evidence=True,
+        existing_evidence_bytes=built_ev_path.read_bytes(),
     )
     assert json.loads(app_ev_bytes.decode('utf-8'))['equivalent_sessions'] == 250
     app_ev_path = tmp_path / 'appended_evidence.json'
@@ -2120,30 +2137,46 @@ def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_rew
         if r['signal_date'] in ratio04_days and r['arm_digest'] == d_3p5:
             r['arm_exposure'] = 0.32  # 0.32 / 0.80 = 0.40
 
+    import hashlib
+    ex_ev_bytes = json.dumps({
+        'mode': 'build',
+        'evidence_through': existing_prior['evidence_through'],
+        'reward': existing_prior['reward'],
+        'arm_reference_exposure_cap': existing_prior['arm_reference_exposure_cap'],
+        'equivalent_sessions': existing_prior['equivalent_sessions'],
+        'live_bleed_guard_k': existing_prior['live_bleed_guard_k'],
+        'se_method': 'overlap_floor',
+        'se_method_params': {'holding_window': 5, 'hac_lag': 4, 'overlap_floor': True},
+        'arms': existing_prior['arms'],
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    existing_prior = {**existing_prior, 'evidence_sha256': hashlib.sha256(ex_ev_bytes).hexdigest()}
     ledger_path = tmp_path / 'ledger.json'
     prior_path = tmp_path / 'existing_prior.json'
+    prior_ev_path = tmp_path / 'existing_prior_evidence.json'
     policy_path = tmp_path / 'policy_030.json'
     ledger_path.write_text(json.dumps(ledger), encoding='utf-8')
     prior_path.write_text(json.dumps(existing_prior), encoding='utf-8')
+    prior_ev_path.write_bytes(ex_ev_bytes)
     policy_path.write_text(json.dumps({'l4Distribution': {'opb': pol['opb']}}), encoding='utf-8')
 
     # 1. No hardcoded 0.5 default: omitting BOTH --policy and --min-exposure-ratio on ledger rows MUST fail closed!
     with pytest.raises(ValueError, match='opb_prior_min_exposure_ratio_required'):
         opb_prior.main([
-            'build', '--input', str(ledger_path), '--append', str(prior_path),
+            'build', '--input', str(ledger_path), '--append', str(prior_path), '--append-evidence', str(prior_ev_path),
             '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'no_min.json'),
         ])
     # Conflicting --min-exposure-ratio vs --policy fails closed!
     with pytest.raises(ValueError, match='opb_prior_min_exposure_ratio_policy_mismatch'):
         opb_prior.main([
             'build', '--input', str(ledger_path), '--policy', str(policy_path),
-            '--min-exposure-ratio', '0.5', '--append', str(prior_path),
+            '--min-exposure-ratio', '0.5', '--append', str(prior_path), '--append-evidence', str(prior_ev_path),
             '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'conflict.json'),
         ])
     # Reading min_exposure_ratio=0.30 from --policy keeps ALL 25 days (including the 5 ratio=0.40 days!)
     out_030 = tmp_path / 'appended_030.json'
     assert opb_prior.main([
-        'build', '--input', str(ledger_path), '--policy', str(policy_path), '--append', str(prior_path),
+        'build', '--input', str(ledger_path), '--policy', str(policy_path),
+        '--append', str(prior_path), '--append-evidence', str(prior_ev_path),
         '--cutoff-date', '2026-12-01', '--out', str(out_030),
     ]) == 0
     appended_030 = json.loads(out_030.read_text(encoding='utf-8'))
@@ -2160,7 +2193,8 @@ def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_rew
     short_path.write_text(json.dumps(ledger_short_arm), encoding='utf-8')
     with pytest.raises(ValueError, match='opb_prior_append_insufficient_arm_sessions'):
         opb_prior.main([
-            'build', '--input', str(short_path), '--policy', str(policy_path), '--append', str(prior_path),
+            'build', '--input', str(short_path), '--policy', str(policy_path),
+            '--append', str(prior_path), '--append-evidence', str(prior_ev_path),
             '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'short_out.json'),
         ])
 
@@ -2192,7 +2226,8 @@ def test_spec11_3_opb_prior_no_default_exposure_short_arm_error_and_required_rew
     bad_eref_pol_path.write_text(json.dumps(bad_eref_pol), encoding='utf-8')
     with pytest.raises(ValueError, match='opb_prior_append_arm_reference_exposure_cap_mismatch'):
         opb_prior.main([
-            'build', '--input', str(ledger_path), '--policy', str(bad_eref_pol_path), '--append', str(prior_path),
+            'build', '--input', str(ledger_path), '--policy', str(bad_eref_pol_path),
+            '--append', str(prior_path), '--append-evidence', str(prior_ev_path),
             '--cutoff-date', '2026-12-01', '--out', str(tmp_path / 'bad_eref.json'),
         ])
 
@@ -2248,6 +2283,19 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
             exit_window=20,
         )
     # CLI run with 22 days succeeds and reports min_sessions_per_arm == 22
+    import hashlib
+    exec_ex_ev_bytes = json.dumps({
+        'mode': 'build',
+        'evidence_through': existing_exec_prior['evidence_through'],
+        'reward': existing_exec_prior['reward'],
+        'arm_reference_exposure_cap': existing_exec_prior['arm_reference_exposure_cap'],
+        'equivalent_sessions': existing_exec_prior['equivalent_sessions'],
+        'live_bleed_guard_k': existing_exec_prior['live_bleed_guard_k'],
+        'se_method': 'overlap_floor',
+        'se_method_params': {'holding_window': 20, 'hac_lag': 19, 'overlap_floor': True},
+        'arms': existing_exec_prior['arms'],
+    }, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    existing_exec_prior_cli = {**existing_exec_prior, 'evidence_sha256': hashlib.sha256(exec_ex_ev_bytes).hexdigest()}
     exec_pol_path = tmp_path / 'exec_policy.json'
     exec_pol_path.write_text(json.dumps({
         'reward': REWARD_EXECUTION_AWARE,
@@ -2255,7 +2303,9 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
         'arm_reference_exposure_cap': 0.45,
     }), encoding='utf-8')
     exec_prior_path = tmp_path / 'exec_prior.json'
-    exec_prior_path.write_text(json.dumps(existing_exec_prior), encoding='utf-8')
+    exec_prior_path.write_text(json.dumps(existing_exec_prior_cli), encoding='utf-8')
+    exec_prior_ev_path = tmp_path / 'exec_prior_evidence.json'
+    exec_prior_ev_path.write_bytes(exec_ex_ev_bytes)
     exec_in_22 = tmp_path / 'exec_in_22.json'
     exec_in_22.write_text(json.dumps({
         'reward': REWARD_EXECUTION_AWARE,
@@ -2269,7 +2319,8 @@ def test_cr_r4_append_min_22_days_exec_aware_and_zero_diff_arm_reason(tmp_path):
     rep_22 = tmp_path / 'rep_22.json'
     assert opb_prior.main([
         'build', '--input', str(exec_in_22), '--policy', str(exec_pol_path),
-        '--append', str(exec_prior_path), '--cutoff-date', '2026-12-31',
+        '--append', str(exec_prior_path), '--append-evidence', str(exec_prior_ev_path),
+        '--cutoff-date', '2026-12-31',
         '--out', str(tmp_path / 'out_22.json'), '--report-out', str(rep_22),
     ]) == 0
     rep = json.loads(rep_22.read_text(encoding='utf-8'))
@@ -4727,7 +4778,8 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
     with pytest.raises(ValueError, match='l4_policy_opb_prior_se_method_prereg_mismatch:base_bootstrap_replicates'):
         _verify_prior_evidence_bytes(washed_prior, washed_ev_bytes, prereg_bytes=prereg_bytes)
 
-    # Bypass #1b: Old/forged append receipt WITHOUT base_se_method -> MUST BE REJECTED when --prereg is given!
+    # Bypass #1b (CR r12 F2-殘): Old/forged append receipt WITHOUT base_se_method MUST ALWAYS BE REJECTED —
+    # with --prereg, WITHOUT --prereg, AND with --expected-prior-se-method overlap_floor (without --prereg)!
     app_no_base_prior, app_no_base_ev = opb_prior.append_to_prior(
         prior_bad_reps, new_arm_series={d_3p5: (app1_d, app1_mkt, app1_dates)},
         cutoff_date='2026-06-30', arm_reference_exposure_cap=0.45, exit_window=11,
@@ -4735,6 +4787,21 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
     )
     with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
         _verify_prior_evidence_bytes(app_no_base_prior, app_no_base_ev, prereg_bytes=prereg_bytes)
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
+        _verify_prior_evidence_bytes(app_no_base_prior, app_no_base_ev)
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
+        _verify_prior_evidence_bytes(app_no_base_prior, app_no_base_ev, expected_prior_se_method='overlap_floor')
+    app_no_base_ev_path = tmp_path / 'app_no_base_ev.json'
+    app_no_base_ev_path.write_bytes(app_no_base_ev)
+    opb_no_base_path = tmp_path / 'opb_no_base.json'
+    opb_no_base_path.write_text(json.dumps({**opb_base, 'prior': app_no_base_prior}), encoding='utf-8')
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
+        _run_prepare(tmp_path / 'out_app_no_base_no_prereg', opb_no_base_path, ['--prior-evidence', str(app_no_base_ev_path)])
+    with pytest.raises(ValueError, match='l4_policy_opb_prior_append_base_se_method_required'):
+        _run_prepare(
+            tmp_path / 'out_app_no_base_exp_ov', opb_no_base_path,
+            ['--prior-evidence', str(app_no_base_ev_path), '--expected-prior-se-method', 'overlap_floor'],
+        )
 
     # Valid build -> 1st --append (with --append-evidence) -> 2nd --append (repeated!) -> ACCEPTED with --prereg,
     # and REJECTED without --prereg!
@@ -4766,6 +4833,12 @@ def test_spec20_prepare_opb_prereg_se_method_consistency_and_live_floor_unchange
     }), encoding='utf-8')
     app2_prior_path = tmp_path / 'app2_prior.json'
     app2_ev_path = tmp_path / 'app2_ev.json'
+    # CR r12 F2-殘: CLI --append WITHOUT --append-evidence MUST fail closed!
+    with pytest.raises(ValueError, match='opb_prior_append_evidence_required'):
+        opb_prior.main([
+            'build', '--input', str(app2_in_path), '--append', str(app1_prior_path),
+            '--cutoff-date', '2026-08-31', '--out', str(tmp_path / 'app2_no_ev.json'),
+        ])
     assert opb_prior.main([
         'build', '--input', str(app2_in_path), '--append', str(app1_prior_path),
         '--append-evidence', str(app1_ev_path), '--cutoff-date', '2026-08-31',

@@ -63,6 +63,7 @@ Usage:
     --input prev_context_matured_rows.json \
     --policy opb_policy.json \
     --append existing_prior.json \
+    --append-evidence existing_prior_evidence.json \
     --cutoff-date 2027-01-31 \
     --out next_prior.json \
     --evidence-out next-prior-evidence.json
@@ -1489,8 +1490,10 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError('opb_prior_append_requires_overlap_floor')
         if args.execution_blocks is not None:
             raise ValueError('opb_prior_append_requires_overlap_floor')
+        if args.append_evidence is None:
+            raise ValueError('opb_prior_append_evidence_required')
         existing = validate_prior(json.loads(Path(args.append).read_text(encoding='utf-8')))
-        existing_ev_bytes = Path(args.append_evidence).read_bytes() if args.append_evidence is not None else None
+        existing_ev_bytes = Path(args.append_evidence).read_bytes()
         if eff_reward is not None and eff_reward != existing['reward']:
             raise ValueError('opb_prior_append_reward_mismatch')
         reward = existing['reward']

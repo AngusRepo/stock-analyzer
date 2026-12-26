@@ -546,7 +546,7 @@ def _verify_prior_evidence_bytes_with_meta(
     base_se_method = ev_doc.get('base_se_method') if ev_mode == 'append' else None
     base_se_params = ev_doc.get('base_se_method_params') if ev_mode == 'append' else None
     base_ev_sha = ev_doc.get('base_evidence_sha256') if ev_mode == 'append' else None
-    if ev_mode == 'append' and any(x is not None for x in (base_se_method, base_se_params, base_ev_sha)):
+    if ev_mode == 'append':
         if (not isinstance(base_se_method, str) or base_se_method not in PRIOR_SE_METHODS
                 or not isinstance(base_se_params, dict)
                 or not isinstance(base_ev_sha, str) or len(base_ev_sha) != 64

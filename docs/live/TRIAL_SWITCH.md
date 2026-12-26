@@ -72,6 +72,11 @@
    - 新授權的 `wei_approved_at` 必須嚴格晚於本次停止時間（`last_pause_at`）且不可晚於現在，因此建議**先按停止，再以停止後的時間點簽發新授權**。
 3. **由 Wei 親自重新開啟（`resume-trial`）**：確認新授權已生效於兩端後，由 Wei 呼叫 `POST /finlab/execution/resume-trial` 帶入新授權的 `trial_authorization_sha256`，恢復正常買賣送單（新授權累計買進從 0 起算）。
 
+### 試單結束與切換正式實盤操作規定
+
+- **試單結束後要按停止**：試單期滿或結束試單時，務必先按下「一鍵停止／退回紙上」（`POST /api/admin/execution/return-to-paper`），再關閉 `LIVE_TRIAL_ENABLED` 與移除試單授權。若未先按停止就直接關閉 `LIVE_TRIAL_ENABLED`，控制鏈最新一筆仍是進行中的試單開啟紀錄，系統會進入降級只賣模式並每日發送一次 `live_trial_disabled` 告警。
+- **從試單換正式，要先按停止**：從試單切換到正式實盤（設定 `trading:live_config.mode='live'`、關閉 `LIVE_TRIAL_ENABLED`）之前，**必須先按一鍵停止**結束試單開啟紀錄，再以正式收據重新開啟（`resume`）。若未先按停止，控制鏈最新一筆仍為試單開啟（`authorization_kind='trial'`），intake 與 gateway 都會因 `authorization_kind` 不符而拒絕正式買賣送單（`live_trial_formal_authorization_mismatch`）。
+
 ## 4. 一鍵退回紙上優先權（規則 5）、開啟前檢查與帳本分離（規則 6）
 
 - 試單共用 R17 `live_submission_control_v1` 雜湊鏈：

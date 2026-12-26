@@ -148,7 +148,12 @@ def canonical_trial_json(auth: Mapping[str, Any]) -> str:
 def trial_authorization_sha256(auth: Mapping[str, Any]) -> str:
     """Domain-separated SHA-256 digest of a validated, canonicalized trial authorization."""
     normalized = validate_trial_authorization(auth)
-    material = f"{SCHEMA_VERSION}:{canonical_trial_json(normalized)}".encode("utf-8")
+    try:
+        material = f"{SCHEMA_VERSION}:{canonical_trial_json(normalized)}".encode("utf-8")
+    except UnicodeEncodeError:
+        raise TrialAuthorizationError("trial_authorization_wei_approval_text_invalid") from None
+    except (OverflowError, ValueError, TypeError):
+        raise TrialAuthorizationError("trial_authorization_read_failed") from None
     return hashlib.sha256(material).hexdigest()
 
 
@@ -162,11 +167,14 @@ def parse_aware_timestamp(value: Any) -> datetime | None:
         text = f"{text[:-1]}+00:00"
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        utc = parsed.astimezone(timezone.utc)
+        # Ensure TW timezone conversion cannot overflow at year 0001 / 9999 boundaries.
+        utc.astimezone(TW)
+        return utc
+    except (ValueError, OverflowError, TypeError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def check_trial_approved_at(auth: Mapping[str, Any], *, now: datetime) -> str | None:
@@ -190,14 +198,24 @@ def _parse_date(value: Any, field: str) -> date:
 
 
 def _positive_amount(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
-    return float(value)
+    try:
+        numeric = float(value)
+    except (OverflowError, ValueError, TypeError):
+        raise TrialAuthorizationError(f"trial_authorization_{field}_invalid") from None
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
+    return numeric
 
 
 def _positive_int(value: Any, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise TrialAuthorizationError(f"trial_authorization_{field}_invalid")
+    try:
+        str(value)
+    except (OverflowError, ValueError, TypeError):
+        raise TrialAuthorizationError(f"trial_authorization_{field}_invalid") from None
     return value
 
 
@@ -235,6 +253,10 @@ def validate_trial_authorization(value: Any) -> dict[str, Any]:
     stripped_text = approval_text.strip()
     if not stripped_text or stripped_text.startswith("<"):
         raise TrialAuthorizationError("trial_authorization_wei_approval_text_invalid")
+    try:
+        stripped_text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TrialAuthorizationError("trial_authorization_wei_approval_text_invalid") from None
 
     approved_at_raw = value["wei_approved_at"]
     if parse_aware_timestamp(approved_at_raw) is None:
@@ -365,24 +387,27 @@ def check_trial_buy_caps(
     held_symbols: Iterable[str],
 ) -> str | None:
     """Enforce all three buy caps without shrinking (SPEC 附錄：試單 Rule 3)."""
-    if (
-        isinstance(order_notional_twd, bool)
-        or not isinstance(order_notional_twd, (int, float))
-        or not math.isfinite(order_notional_twd)
-        or order_notional_twd <= 0
-    ):
+    if isinstance(order_notional_twd, bool) or not isinstance(order_notional_twd, (int, float)):
         return "trial_order_notional_invalid"
-    if (
-        isinstance(cumulative_buy_twd, bool)
-        or not isinstance(cumulative_buy_twd, (int, float))
-        or not math.isfinite(cumulative_buy_twd)
-        or cumulative_buy_twd < 0
-    ):
+    try:
+        order_notional = float(order_notional_twd)
+    except (OverflowError, ValueError, TypeError):
+        return "trial_order_notional_invalid"
+    if not math.isfinite(order_notional) or order_notional <= 0:
+        return "trial_order_notional_invalid"
+
+    if isinstance(cumulative_buy_twd, bool) or not isinstance(cumulative_buy_twd, (int, float)):
+        return "trial_cumulative_buy_unreadable"
+    try:
+        cumulative_buy = float(cumulative_buy_twd)
+    except (OverflowError, ValueError, TypeError):
+        return "trial_cumulative_buy_unreadable"
+    if not math.isfinite(cumulative_buy) or cumulative_buy < 0:
         return "trial_cumulative_buy_unreadable"
 
-    if float(order_notional_twd) > float(auth["max_single_order_twd"]):
+    if order_notional > float(auth["max_single_order_twd"]):
         return "trial_single_order_cap_exceeded"
-    if float(cumulative_buy_twd) + float(order_notional_twd) > float(auth["max_cumulative_buy_twd"]):
+    if cumulative_buy + order_notional > float(auth["max_cumulative_buy_twd"]):
         return "trial_cumulative_buy_cap_exceeded"
 
     target = str(symbol or "").strip()

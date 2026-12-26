@@ -2801,6 +2801,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     max_attempts = 2 if row["side"] == "sell" else 1
     current_expected = expected
     result: dict[str, Any] = {}
+    outcome = ""
     for attempt_idx in range(max_attempts):
         try:
             packet, signature = market.signed_packet(intent, key, today)
@@ -3128,8 +3129,35 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             summary["unknown"].append(ref)  # stays UNKNOWN until reconciliation settles it
             break
 
-    # CR r2 F1: emit degraded sell-only alert strictly AFTER relay finishes (whether submit succeeded or failed).
-    effective_degraded = pending_degraded_reason or (str(result.get("trial_degraded_alert") or "").strip() or None)
+    # CR r2 F1 + CR r3 S1: emit degraded sell-only alert strictly AFTER relay finishes (whether submit
+    # succeeded or failed, AND also when gateway blocks a buy/sell with a degraded reason such as a
+    # gateway-only release SHA mismatch so a buy-only day never goes silent).
+    gateway_degraded: str | None = None
+    if trial_mode and outcome == "blocked":
+        degraded_candidates: list[str] = []
+        raw_block_reason = str(result.get("reason") or "").strip()
+        if raw_block_reason:
+            degraded_candidates.append(raw_block_reason)
+            if raw_block_reason.startswith("live_submission_paused:"):
+                degraded_candidates.append(raw_block_reason.split(":", 1)[1].strip())
+        raw_blocked_reasons = result.get("blocked_reasons")
+        if isinstance(raw_blocked_reasons, (list, tuple)):
+            for item in raw_blocked_reasons:
+                text = str(item or "").strip()
+                if text:
+                    degraded_candidates.append(text)
+                    if text.startswith("live_submission_paused:"):
+                        degraded_candidates.append(text.split(":", 1)[1].strip())
+        for candidate in degraded_candidates:
+            if candidate in DEGRADED_SELL_ONLY_REASONS:
+                gateway_degraded = candidate
+                break
+
+    effective_degraded = (
+        pending_degraded_reason
+        or (str(result.get("trial_degraded_alert") or "").strip() or None)
+        or gateway_degraded
+    )
     if effective_degraded is not None and dispatch_degraded_alert is not None:
         dispatch_degraded_alert(
             effective_degraded,

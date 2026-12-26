@@ -4315,3 +4315,267 @@ def test_r3_mut_gap4_403_during_5min_settle_poll_records_global_block_in_ledger(
     assert any(r.get("event") == "global_block" for r in rows)
     with pytest.raises(BootAbuseBlockedError):
         check_boot_allowed(ledger, now_utc=clock.now() + timedelta(hours=2))
+
+
+# ---------------------------------------------------------------------------
+# 17. r4.1 Shared-Module Cross-Check Fixes (`cr-942w` parity)
+# ---------------------------------------------------------------------------
+
+
+def test_r4_1_watchdog_dynamic_module_resolution_verbatim_copy_for_colab_mining(
+    tmp_path: Path,
+) -> None:
+    """r4.1 Fix #1: Verbatim copy of the 3 shared files (`boot_ledger.py`, `public_api.py`,
+    `public_api_watchdog.py`) into `research/colab_public_api/shared/` MUST dynamically resolve
+    `WATCHDOG_MODULE_NAME == 'research.colab_public_api.shared.public_api_watchdog'` and
+    `MODULE_REPO_ROOT == fake_repo_root` in BOTH `install_launchd_plist` AND `spawn_detached_watchdog`!
+    """
+    import plistlib
+    import shutil
+    from scripts.r33_colab.runner import public_api_watchdog as local_wd
+
+    # 1. In stock-analyzer itself, dynamic resolution still resolves exact module name & repo root!
+    assert local_wd.WATCHDOG_MODULE_NAME == "scripts.r33_colab.runner.public_api_watchdog"
+    assert local_wd.MODULE_REPO_ROOT == Path(local_wd.__file__).resolve().parents[3]
+
+    # 2. Copy the 3 shared files verbatim into a separate `research/colab_public_api/shared/` tree!
+    fake_repo = tmp_path / "fake-colab-mining-repo"
+    shared_dir = fake_repo / "research" / "colab_public_api" / "shared"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    for pkg_dir in (fake_repo / "research", fake_repo / "research" / "colab_public_api", shared_dir):
+        (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+
+    runner_dir = Path(local_wd.__file__).resolve().parent
+    for fname in ("boot_ledger.py", "public_api.py", "public_api_watchdog.py"):
+        shutil.copy2(runner_dir / fname, shared_dir / fname)
+
+    run_dir = tmp_path / "run_942"
+    launchd_dir = tmp_path / "launchd_942"
+    probe_script = (
+        "import json, plistlib, sys\n"
+        "from datetime import datetime, timezone\n"
+        "from pathlib import Path\n"
+        "import research.colab_public_api.shared.public_api_watchdog as wd\n"
+        "state_p = wd.arm_watchdog_state(\n"
+        f"    run_dir=Path({str(run_dir)!r}),\n"
+        "    run_key='card-942-test', session_name='sv-942', runtime_id='m-s-942dyn01',\n"
+        "    boot_requested_at_utc=datetime(2026, 12, 26, 4, 0, 0, tzinfo=timezone.utc),\n"
+        ")\n"
+        "label, plist_p = wd.install_launchd_plist(\n"
+        "    state_p, run_key='card-942-test', runtime_id='m-s-942dyn01',\n"
+        f"    launchd_dir=Path({str(launchd_dir)!r}), load_with_launchctl=False,\n"
+        ")\n"
+        "plist = plistlib.loads(plist_p.read_bytes())\n"
+        "captured = {}\n"
+        "class _FakeP:\n"
+        "    pid = 42424\n"
+        "def _fake_popen(cmd, **kw):\n"
+        "    captured['cmd'] = list(cmd)\n"
+        "    captured['cwd'] = kw.get('cwd')\n"
+        "    captured['pythonpath'] = (kw.get('env') or {}).get('PYTHONPATH')\n"
+        "    return _FakeP()\n"
+        "wd.subprocess.Popen = _fake_popen\n"
+        "wd.spawn_detached_watchdog(state_p, enable_launchd=False)\n"
+        "print(json.dumps({\n"
+        "    'module_name': wd.WATCHDOG_MODULE_NAME,\n"
+        "    'repo_root': str(wd.MODULE_REPO_ROOT),\n"
+        "    'plist_args': plist['ProgramArguments'],\n"
+        "    'plist_wd': plist['WorkingDirectory'],\n"
+        "    'spawn_cmd': captured['cmd'],\n"
+        "    'spawn_cwd': captured['cwd'],\n"
+        "    'spawn_pp': captured['pythonpath'],\n"
+        "}))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        cwd=str(fake_repo),
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(fake_repo)},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    out = json.loads(proc.stdout.strip())
+    want_mod = "research.colab_public_api.shared.public_api_watchdog"
+    want_root = str(fake_repo.resolve())
+    assert out["module_name"] == want_mod
+    assert out["repo_root"] == want_root
+    assert out["plist_args"][1:3] == ["-m", want_mod]
+    assert out["plist_wd"] == want_root
+    assert out["spawn_cmd"][1:3] == ["-m", want_mod]
+    assert out["spawn_cwd"] == want_root
+    assert want_root in str(out["spawn_pp"])
+    assert "scripts.r33_colab" not in json.dumps(out)
+
+
+def test_r4_1_watchdog_403_on_delete_records_global_block_and_surfaces_persist_failure(
+    tmp_path: Path,
+) -> None:
+    """r4.1 Fix #2 (`M3` / SPEC line 552):
+    1. When watchdog `DELETE` receives HTTP 403, it MUST write `global_block` to `boot_attempts.jsonl`
+       AND still keep retrying shutdown until verified gone (never skipping shutdown!).
+    2. When writing `global_block` fails (e.g. missing/unwritable ledger), it MUST NOT swallow
+       silently: records `boot_ledger_block_persist_error` in watchdog state & `cu_ledger.jsonl`
+       (`封鎖沒有記到`) and emits notification, while STILL completing shutdown retries!
+    """
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.public_api import PublicApiHttpError
+    from scripts.r33_colab.runner.public_api_watchdog import execute_force_delete_for_state
+
+    now_dt = datetime(2026, 12, 26, 5, 0, 0, tzinfo=timezone.utc)
+    ledger = tmp_path / "watchdog_403.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    run_dir = tmp_path / "run_wd403"
+    state_path = arm_watchdog_state(
+        run_dir=run_dir,
+        run_key="wd-403-run",
+        session_name="sv-wd-403",
+        runtime_id="m-s-wd403rt01",
+        boot_requested_at_utc=now_dt - timedelta(hours=3, minutes=5),
+        boot_attempts_ledger=ledger,
+        card_id="702",
+        accelerator="L4",
+    )
+
+    class _Delete403ThenGoneClient(ColabPublicApiClient):
+        def __init__(self) -> None:
+            self.delete_calls = 0
+
+        def get_secrets_best_effort(self) -> tuple[str, ...]:
+            return ()
+
+        def delete_runtime(self, runtime_id: str) -> None:
+            self.delete_calls += 1
+            if self.delete_calls == 1:
+                raise PublicApiHttpError("DELETE forbidden", status_code=403)
+
+        def get_runtime(self, runtime_id: str, *, allow_404: bool = False) -> Any:
+            raise PublicApiRuntimeGoneError(f"gone:{runtime_id}")
+
+        def list_runtimes(self) -> list[dict[str, Any]]:
+            return []
+
+    client = _Delete403ThenGoneClient()
+    res = execute_force_delete_for_state(
+        state_path,
+        api_client=client,
+        max_attempts=3,
+        backoff_s=(0.0, 0.0),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: now_dt,
+    )
+    assert res["verified"] is True
+    assert client.delete_calls == 2  # Did NOT skip shutdown after 403!
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "global_block" and "watchdog_force_delete" in r.get("reason", "") for r in rows)
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger, now_utc=now_dt + timedelta(hours=1))
+
+    # Case 2: Ledger write failure (missing ledger file) MUST emit loud error & still finish shutdown!
+    missing_ledger = tmp_path / "missing_wd_ledger.jsonl"
+    run_dir2 = tmp_path / "run_wd403_fail"
+    state_path2 = arm_watchdog_state(
+        run_dir=run_dir2,
+        run_key="wd-403-fail",
+        session_name="sv-wd-403-fail",
+        runtime_id="m-s-wd403rt02",
+        boot_requested_at_utc=now_dt - timedelta(hours=3, minutes=5),
+        boot_attempts_ledger=missing_ledger,
+        card_id="702",
+    )
+    notifs: list[tuple[str, str]] = []
+    client2 = _Delete403ThenGoneClient()
+    res2 = execute_force_delete_for_state(
+        state_path2,
+        api_client=client2,
+        max_attempts=3,
+        backoff_s=(0.0, 0.0),
+        sleep_fn=lambda _: None,
+        now_fn=lambda: now_dt,
+        notify_fn=lambda t, m: notifs.append((t, m)),
+    )
+    assert res2["verified"] is True
+    wd_doc2 = load_watchdog_state(state_path2)
+    assert "封鎖沒有記到" in str(wd_doc2.get("boot_ledger_block_persist_error") or "")
+    assert any("封鎖沒有記到" in t or "封鎖沒有記到" in m for t, m in notifs)
+    cu_rows = [json.loads(ln) for ln in (run_dir2 / "cu_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "boot_ledger_block_persist_failed" for r in cu_rows)
+
+
+def test_r4_1_boot_ledger_missing_trailing_newline_and_intra_file_backward_ts_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """r4.1 Fix #3 (SPEC line 541 / `test_a5`, `test_a6c`):
+    1. Non-empty ledger missing trailing `\\n` MUST fail closed (`boot_ledger_incomplete_last_line`).
+    2. Intra-file backward timestamp (`row[i].ts_utc < row[i-1].ts_utc`) MUST fail closed
+       (`boot_ledger_backward_timestamp`), even when `now_utc` is well after all rows!
+    """
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootLedgerCorruptError,
+        check_boot_allowed,
+        reserve_boot_attempt,
+    )
+
+    now_dt = datetime(2026, 12, 26, 6, 0, 0, tzinfo=timezone.utc)
+
+    # 1. Non-empty file missing trailing newline -> fail closed!
+    no_nl = tmp_path / "no_trailing_nl.jsonl"
+    row_ok = json.dumps(
+        {
+            "event": "boot_attempt",
+            "ts_utc": "2026-12-26T01:00:00+00:00",
+            "card_id": "702",
+            "accelerator": "L4",
+            "transport": "public_api",
+            "attempt_id": "att-no-nl",
+        }
+    )
+    no_nl.write_bytes(row_ok.encode("utf-8"))  # NO trailing b"\n"!
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_incomplete_last_line"):
+        check_boot_allowed(no_nl, now_utc=now_dt)
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_incomplete_last_line"):
+        reserve_boot_attempt(no_nl, now_utc=now_dt, card_id="702", accelerator="L4", transport="public_api")
+
+    # 2. Intra-file backward timestamp (`row 2` earlier than `row 1`) -> fail closed!
+    back_ts = tmp_path / "intra_file_backward.jsonl"
+    r1 = json.dumps(
+        {
+            "event": "boot_attempt",
+            "ts_utc": "2026-12-26T02:00:00+00:00",
+            "card_id": "702",
+            "accelerator": "L4",
+            "transport": "public_api",
+            "attempt_id": "att-b1",
+        }
+    )
+    r2 = json.dumps(
+        {
+            "event": "boot_attempt",
+            "ts_utc": "2026-12-26T01:30:00+00:00",  # 30 min EARLIER than row 1!
+            "card_id": "702",
+            "accelerator": "L4",
+            "transport": "public_api",
+            "attempt_id": "att-b2",
+        }
+    )
+    back_ts.write_text(r1 + "\n" + r2 + "\n", encoding="utf-8")
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_backward_timestamp"):
+        check_boot_allowed(back_ts, now_utc=now_dt)
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_backward_timestamp"):
+        reserve_boot_attempt(back_ts, now_utc=now_dt, card_id="702", accelerator="L4", transport="public_api")
+
+
+def test_r4_1_redact_public_api_secrets_scrubs_colab_dev_proxy_urls() -> None:
+    """r4.1 Fix #4 (`test_f1b`): `*.colab.dev` proxy URLs MUST be completely redacted to
+    `<REDACTED_COLAB_URL>` so neither the `.colab.dev` host nor query token ever leaks!
+    """
+    sample = "Failed calling https://8080-gpu-l4-s-abc.prod.colab.dev/?token=abc123xyz during exec"
+    redacted = str(redact_public_api_secrets(sample))
+    assert "colab.dev" not in redacted
+    assert "8080-gpu-l4-s-abc" not in redacted
+    assert "abc123xyz" not in redacted
+    assert "<REDACTED_COLAB_URL>" in redacted
+
+    # Public API endpoint URL itself (`colab.googleapis.com`) is NOT a proxy URL and remains visible
+    api_url = "POST https://colab.googleapis.com/v1beta/runtimes returned 503"
+    assert "https://colab.googleapis.com/v1beta/runtimes" in str(redact_public_api_secrets(api_url))

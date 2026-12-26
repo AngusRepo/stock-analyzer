@@ -38,6 +38,10 @@ import sys
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
+from .boot_ledger import (
+    detect_boot_abuse_signal,
+    record_boot_abuse_block,
+)
 from .public_api import (
     ColabPublicApiClient,
     DEFAULT_COLAB_SESSIONS_PATH,
@@ -71,10 +75,32 @@ def _append_watchdog_ledger_event(
         fh.flush()
         os.fsync(fh.fileno())
 
+def _resolve_watchdog_module_and_root() -> tuple[str, Path]:
+    """Dynamically resolve `(dotted_module_name, package_repo_root)` from this file's import path.
+
+    Works verbatim in BOTH `scripts.r33_colab.runner.public_api_watchdog` (stock-analyzer)
+    AND `research.colab_public_api.shared.public_api_watchdog` (colab-mining) without hardcoding!
+    """
+    file_path = Path(__file__).resolve()
+    spec_name = getattr(__spec__, "name", None) if "__spec__" in globals() else None
+    mod_name = str(spec_name or __name__ or "").strip()
+    if mod_name and mod_name != "__main__":
+        depth = mod_name.count(".")
+        if depth < len(file_path.parents):
+            return mod_name, file_path.parents[depth]
+    # Fallback when executed directly as a script: walk up `__init__.py` package dirs.
+    parts = [file_path.stem]
+    cur = file_path.parent
+    while (cur / "__init__.py").is_file() and cur.parent != cur:
+        parts.append(cur.name)
+        cur = cur.parent
+    return ".".join(reversed(parts)), cur
+
+
 WATCHDOG_SCHEMA_VERSION = "r33-colab-public-api-watchdog-v1"
 WATCHDOG_STATE_FILENAME = "public_api_watchdog.json"
 WATCHDOG_LOG_FILENAME = "public_api_watchdog.log"
-MODULE_REPO_ROOT = Path(__file__).resolve().parents[3]
+WATCHDOG_MODULE_NAME, MODULE_REPO_ROOT = _resolve_watchdog_module_and_root()
 DEFAULT_WATCHDOG_POLL_INTERVAL_S = 15.0
 DEFAULT_WATCHDOG_READY_TIMEOUT_S = 60.0
 DEFAULT_WATCHDOG_READY_POLL_INTERVAL_S = 0.25
@@ -203,9 +229,9 @@ def install_launchd_plist(
 ) -> tuple[str, Path]:
     """Write a zero-secret macOS LaunchAgent plist for reboot catch-up & readiness self-check (F3/F4).
 
-    - Runs `python -m scripts.r33_colab.runner.public_api_watchdog --state-file <path> --reconcile-once`
+    - Runs `python -m <WATCHDOG_MODULE_NAME> --state-file <path> --reconcile-once`
       directly with `WorkingDirectory` and `PYTHONPATH` pinned to `MODULE_REPO_ROOT` (no `~/.zshrc`
-      dependency!).
+      dependency, works verbatim in both `stock-analyzer` and `colab-mining`!).
     - NEVER embeds OAuth/proxy tokens, GCP project IDs, account emails, or proxy URLs in the plist.
     """
     label = _safe_launchd_label(run_key, runtime_id)
@@ -220,7 +246,7 @@ def install_launchd_plist(
         "ProgramArguments": [
             str(python_executable),
             "-m",
-            "scripts.r33_colab.runner.public_api_watchdog",
+            WATCHDOG_MODULE_NAME,
             "--state-file",
             str(Path(state_path).resolve()),
             "--reconcile-once",
@@ -315,6 +341,9 @@ def arm_watchdog_state(
     api_base: str = DEFAULT_PUBLIC_API_BASE,
     sessions_store_path: Path = DEFAULT_COLAB_SESSIONS_PATH,
     state_path: Path | None = None,
+    boot_attempts_ledger: Path | str | None = None,
+    card_id: str = "",
+    accelerator: str = "L4",
 ) -> Path:
     """Persist armed watchdog target BEFORE sending `POST /v1beta/runtimes` (SPEC §3.8)."""
     clean_rt_id = validate_runtime_id(runtime_id)
@@ -329,6 +358,8 @@ def arm_watchdog_state(
     doc = {
         "schema_version": WATCHDOG_SCHEMA_VERSION,
         "run_key": str(run_key),
+        "card_id": str(card_id or ""),
+        "accelerator": str(accelerator or "L4"),
         "session_name": str(session_name),
         "runtime_id": clean_rt_id,
         "runtime_name": f"runtimes/{clean_rt_id}",
@@ -339,6 +370,9 @@ def arm_watchdog_state(
         "deadline_epoch": round(deadline_epoch, 6),
         "api_base": str(api_base).rstrip("/"),
         "sessions_store_path": str(Path(sessions_store_path)),
+        "boot_attempts_ledger": (
+            str(Path(boot_attempts_ledger)) if boot_attempts_ledger is not None else None
+        ),
         "run_dir": str(Path(run_dir)),
         "status": "armed",
         "disarmed": False,
@@ -349,6 +383,8 @@ def arm_watchdog_state(
         "launchagent_ready_error": None,
         "consecutive_delete_failures": 0,
         "notified_failure_threshold": False,
+        "boot_ledger_block_recorded": False,
+        "boot_ledger_block_persist_error": None,
         "launchd_label": None,
         "launchd_plist_path": None,
     }
@@ -390,7 +426,7 @@ def spawn_detached_watchdog(
     cmd = [
         str(python_executable),
         "-m",
-        "scripts.r33_colab.runner.public_api_watchdog",
+        WATCHDOG_MODULE_NAME,
         "--state-file",
         str(state_path),
         "--poll-interval-s",
@@ -489,6 +525,92 @@ def wait_for_watchdog_ready(
         sleep_fn(min(max(0.01, float(poll_interval_s)), max(0.0, deadline - now_m)))
 
 
+def _extract_abuse_signal_from_exc(exc: BaseException) -> str | None:
+    if getattr(exc, "status_code", None) == 403:
+        return "http_403"
+    return detect_boot_abuse_signal(str(exc))
+
+
+def _record_watchdog_global_block(
+    state_path: Path,
+    doc: Mapping[str, Any],
+    *,
+    run_dir: Path,
+    runtime_id: str,
+    session_name: str,
+    phase: str,
+    abuse_signal: str,
+    redacted_error: str,
+    now_utc: datetime,
+    secrets: tuple[str, ...],
+    notifier: Callable[[str, str], Any] = _send_macos_notification_best_effort,
+) -> tuple[bool, str | None]:
+    """Record `global_block` to shared `boot_attempts.jsonl` when watchdog hits 403/abuse (SPEC L552 / M3).
+
+    NEVER swallows ledger persistence failures silently: records loud `boot_ledger_block_persist_failed`
+    event + watchdog state error + stderr/notification while allowing VM shutdown retries to continue!
+    """
+    ledger_raw = str(doc.get("boot_attempts_ledger") or "").strip()
+    if not ledger_raw:
+        return False, None
+    ledger_path = Path(ledger_raw)
+    try:
+        record_boot_abuse_block(
+            ledger_path,
+            now_utc=now_utc,
+            card_id=str(doc.get("card_id") or doc.get("run_key") or ""),
+            run_key=str(doc.get("run_key") or ""),
+            accelerator=str(doc.get("accelerator") or "L4"),
+            transport="public_api",
+            abuse_signal=abuse_signal,
+            reason=f"watchdog_{phase}:{abuse_signal}:{redacted_error}"[:280],
+        )
+        _update_watchdog_state_fields(
+            state_path,
+            {"boot_ledger_block_recorded": True, "boot_ledger_block_persist_error": None},
+        )
+        return True, None
+    except Exception as ledger_exc:
+        persist_err = str(
+            redact_public_api_secrets(
+                f"boot_ledger_block_persist_failed(封鎖沒有記到):phase={phase}:signal={abuse_signal}"
+                f":ledger={ledger_path}:{type(ledger_exc).__name__}:{ledger_exc}",
+                extra_secrets=secrets,
+            )
+        )
+        try:
+            _update_watchdog_state_fields(state_path, {"boot_ledger_block_persist_error": persist_err})
+        except Exception:
+            pass
+        try:
+            _append_watchdog_ledger_event(
+                run_dir,
+                "boot_ledger_block_persist_failed",
+                {
+                    "runtime_id": runtime_id,
+                    "session_name": session_name,
+                    "phase": phase,
+                    "abuse_signal": abuse_signal,
+                    "error": persist_err,
+                },
+                extra_secrets=secrets,
+            )
+        except Exception:
+            pass
+        try:
+            print(f"[CRITICAL] {persist_err}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
+        try:
+            notifier(
+                "StockVision Watchdog CRITICAL: 封鎖沒有記到",
+                persist_err,
+            )
+        except Exception:
+            pass
+        return False, persist_err
+
+
 def perform_watchdog_readiness_probe(
     state_path: Path,
     *,
@@ -517,6 +639,21 @@ def perform_watchdog_readiness_probe(
             )
         )
         _update_watchdog_state_fields(p, {err_key: err_msg})
+        probe_sig = _extract_abuse_signal_from_exc(exc)
+        if probe_sig is not None:
+            run_dir_raw = str(doc.get("run_dir") or "").strip()
+            _record_watchdog_global_block(
+                p,
+                doc,
+                run_dir=Path(run_dir_raw) if run_dir_raw else p.parent,
+                runtime_id=str(doc.get("runtime_id") or ""),
+                session_name=str(doc.get("session_name") or ""),
+                phase=f"readiness_{role}",
+                abuse_signal=probe_sig,
+                redacted_error=err_msg,
+                now_utc=now_fn(),
+                secrets=secrets,
+            )
         return False
 
     ts_iso = now_fn().astimezone(timezone.utc).isoformat()
@@ -577,42 +714,57 @@ def _attempt_single_delete_and_verify(
     runtime_id: str,
     *,
     secrets: tuple[str, ...],
-) -> tuple[bool, str | None]:
-    """Perform one `DELETE` + strict verification (`GET` explicit 404 AND `list_runtimes` absent)."""
+) -> tuple[bool, str | None, str | None]:
+    """Perform one `DELETE` + strict verification (`GET` explicit 404 AND `list_runtimes` absent).
+
+    Returns `(verified_gone, redacted_error, abuse_signal_if_any)`.
+    """
     try:
         client.delete_runtime(runtime_id)
     except Exception as exc:
-        return False, str(
-            redact_public_api_secrets(
-                f"watchdog_delete_error:{type(exc).__name__}:{exc}",
-                extra_secrets=secrets,
-            )
+        return (
+            False,
+            str(
+                redact_public_api_secrets(
+                    f"watchdog_delete_error:{type(exc).__name__}:{exc}",
+                    extra_secrets=secrets,
+                )
+            ),
+            _extract_abuse_signal_from_exc(exc),
         )
 
     # Verification 1: GET MUST return explicit HTTP 404 (DELETE 200 alone is NEVER sufficient!).
     try:
         rt_still = client.get_runtime(runtime_id, allow_404=False)
         if rt_still is not None:
-            return False, f"watchdog_runtime_still_exists_after_delete:{runtime_id}"
+            return False, f"watchdog_runtime_still_exists_after_delete:{runtime_id}", None
     except PublicApiRuntimeGoneError:
         pass
     except Exception as exc:
-        return False, str(
-            redact_public_api_secrets(
-                f"watchdog_get_verify_error:{type(exc).__name__}:{exc}",
-                extra_secrets=secrets,
-            )
+        return (
+            False,
+            str(
+                redact_public_api_secrets(
+                    f"watchdog_get_verify_error:{type(exc).__name__}:{exc}",
+                    extra_secrets=secrets,
+                )
+            ),
+            _extract_abuse_signal_from_exc(exc),
         )
 
     # Verification 2: API `list_runtimes` MUST NOT contain our runtime.
     try:
         live = client.list_runtimes()
     except Exception as exc:
-        return False, str(
-            redact_public_api_secrets(
-                f"watchdog_list_verify_error:{type(exc).__name__}:{exc}",
-                extra_secrets=secrets,
-            )
+        return (
+            False,
+            str(
+                redact_public_api_secrets(
+                    f"watchdog_list_verify_error:{type(exc).__name__}:{exc}",
+                    extra_secrets=secrets,
+                )
+            ),
+            _extract_abuse_signal_from_exc(exc),
         )
 
     still_listed = any(
@@ -621,8 +773,8 @@ def _attempt_single_delete_and_verify(
         for item in live
     )
     if still_listed:
-        return False, f"watchdog_runtime_still_in_list_after_delete:{runtime_id}"
-    return True, None
+        return False, f"watchdog_runtime_still_in_list_after_delete:{runtime_id}", None
+    return True, None, None
 
 
 def execute_force_delete_for_state(
@@ -661,6 +813,7 @@ def execute_force_delete_for_state(
     notifier = notify_fn or _send_macos_notification_best_effort
     consecutive_failures = int(doc.get("consecutive_delete_failures") or 0)
     notified = bool(doc.get("notified_failure_threshold", False))
+    abuse_block_recorded = bool(doc.get("boot_ledger_block_recorded", False))
     verified = False
     last_error: str | None = None
     attempts_done = 0
@@ -674,7 +827,7 @@ def execute_force_delete_for_state(
         attempts_done += 1
         client = api_client or ColabPublicApiClient(api_base=api_base)
         secrets = client.get_secrets_best_effort()
-        ok, err_str = _attempt_single_delete_and_verify(client, runtime_id, secrets=secrets)
+        ok, err_str, abuse_sig = _attempt_single_delete_and_verify(client, runtime_id, secrets=secrets)
         if ok:
             verified = True
             last_error = None
@@ -683,6 +836,24 @@ def execute_force_delete_for_state(
 
         consecutive_failures += 1
         last_error = str(redact_public_api_secrets(err_str or "delete_unverified", extra_secrets=secrets))
+        # M3 / SPEC line 552: Watchdog 403/abuse on DELETE/GET/list MUST write `global_block` to shared
+        # `boot_attempts.jsonl` (AFTER attempting shutdown, NEVER skipping retries or swallowing failures!).
+        if abuse_sig is not None and not abuse_block_recorded:
+            recorded_ok, _ = _record_watchdog_global_block(
+                p,
+                cur_doc or doc,
+                run_dir=run_dir,
+                runtime_id=runtime_id,
+                session_name=session_name,
+                phase="force_delete",
+                abuse_signal=abuse_sig,
+                redacted_error=last_error,
+                now_utc=now_fn(),
+                secrets=secrets,
+                notifier=notifier,
+            )
+            if recorded_ok:
+                abuse_block_recorded = True
         def _record_retry_failure(cur_state: dict[str, Any]) -> dict[str, Any]:
             cur_state["status"] = "retrying_delete"
             cur_state["attempts"] = int(cur_state.get("attempts") or 0) + 1

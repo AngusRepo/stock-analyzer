@@ -177,6 +177,20 @@ _PUBLIC_API_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"ya29\.[A-Za-z0-9._-]{8,}"),
         "<REDACTED_TOKEN>",
     ),
+    # Colab runtime proxy URLs (`*.colab.dev`, `*.googleusercontent.com`, etc.) — MUST run BEFORE
+    # generic `token=` redaction so neither proxy host nor query token ever leaks (SPEC §3.10 / test_f1b)!
+    (
+        re.compile(r"https?://[^\s'\"<>)\]}]*\.colab\.dev[^\s'\"<>)\]}]*", re.IGNORECASE),
+        "<REDACTED_COLAB_URL>",
+    ),
+    (
+        re.compile(
+            r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
+            r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*",
+            re.IGNORECASE,
+        ),
+        "<REDACTED_PROXY_URL>",
+    ),
     (
         re.compile(
             r"(?i)(\b(?:authorization|x-goog-user-project|x-colab-runtime-proxy-token|"
@@ -206,14 +220,6 @@ _PUBLIC_API_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
         "<REDACTED_ACCOUNT>",
-    ),
-    # Runtime proxy connection URLs (SPEC §3.10: never print or persist connection URLs)
-    (
-        re.compile(
-            r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
-            r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*"
-        ),
-        "<REDACTED_PROXY_URL>",
     ),
 )
 

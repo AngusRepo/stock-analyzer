@@ -5133,6 +5133,9 @@ class R33ColabRunner:
             max_runtime_s=float(self.config.public_api_max_runtime_s),
             api_base=self.config.public_api_base,
             sessions_store_path=self._public_api_sessions_store_path(),
+            boot_attempts_ledger=boot_ledger_path,
+            card_id=boot_card_label,
+            accelerator=ALLOWED_GPU_TYPE,
         )
         self._public_api_watchdog_state_path = watchdog_state_path
         self._public_api_boot_requested_mono = boot_requested_mono

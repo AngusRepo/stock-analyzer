@@ -286,10 +286,16 @@ def _parse_and_summarize_locked(
             f"boot_ledger_unreadable:{ledger_path}:{type(exc).__name__}:{exc}"
         ) from exc
 
-    # Truncated non-empty file without trailing newline could indicate an incomplete last line;
-    # still parse JSON per line so truncated JSON raises BootLedgerCorruptError immediately.
+    # SPEC line 541: Non-empty ledger missing trailing newline indicates an incomplete/truncated
+    # last line (and would glue the next append onto it) -> MUST fail-closed!
+    if raw_bytes and not raw_bytes.endswith(b"\n"):
+        raise BootLedgerCorruptError(
+            f"boot_ledger_incomplete_last_line:{ledger_path}:missing_trailing_newline"
+        )
+
     boot_attempt_ts: dict[str, datetime] = {}
     all_event_ts: list[datetime] = []
+    prev_ts_utc: datetime | None = None
     unresolved_block: dict[str, Any] | None = None
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
@@ -308,6 +314,13 @@ def _parse_and_summarize_locked(
             )
 
         ts_utc = _parse_record_timestamp_utc(obj, line_no=line_no, path=ledger_path)
+        # SPEC line 541: Intra-file backward timestamp (row earlier than previous row) -> fail-closed!
+        if prev_ts_utc is not None and ts_utc < prev_ts_utc:
+            raise BootLedgerCorruptError(
+                f"boot_ledger_backward_timestamp:{ledger_path}:line={line_no}"
+                f":ts={ts_utc.isoformat()}:prev={prev_ts_utc.isoformat()}"
+            )
+        prev_ts_utc = ts_utc
         all_event_ts.append(ts_utc)
 
         event_kind = str(obj.get("event") or "").strip().lower()

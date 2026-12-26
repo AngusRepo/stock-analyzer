@@ -1,15 +1,14 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:51d1d8707e7467dc28f9bbecde66831d3a3aaf1b4d4a8923d0637e42f5372851",
+  "execution_owner_version": "native-paper-v1:13aa40305d5ff16158331d9c1f705cd10d882d327a86b8242b8a0899ffad7e8c",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/25 AQ「8 支都上，修好的也跟上 (Recommended)」、「7 支都提前 (Recommended)」；設定清理 Wei 12/26 AQ「順便刪 (Recommended)」(new-grant train-20261226)",
+  "authorization": "Wei 12/26 AQ「11 支都上 (Recommended)」、「同意，600 秒／60 秒／5 檔 (Recommended)」；風控三欄先寫 KV「可以，明天一起寫 (Recommended)」(new-grant train-20261227)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261226-ng",
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261227-ng",
   "policy_runtime_admissions": [
-    "ml:active8:paper_runtime_approval:v1:train-20261226-ng-p1",
-    "ml:active8:paper_runtime_approval:v1:train-20261226-ng-p2"
+    "ml:active8:paper_runtime_approval:v1:train-20261227-ng-p1"
   ]
 }

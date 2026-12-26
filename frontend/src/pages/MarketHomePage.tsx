@@ -1692,10 +1692,16 @@ function HomeLiveDrawdownPauseBadge() {
       </StatusBadge>
     )
   }
-  const unreadable = dp?.status === 'unreadable'
+  const liveActive = dp?.live_active === true
+    || (dp?.live_active !== false && (
+      state.data?.status === 'live_submission_open'
+      || state.data?.trial_authorization?.trial_enabled === true
+    ))
+  const unreadable = dp?.status === 'unavailable'
+    || dp?.status === 'unreadable'
     || dp?.status === 'unknown'
     || (Boolean(dp?.reason) && dp?.enabled === false)
-  if (unreadable) {
+  if (liveActive && unreadable) {
     return (
       <StatusBadge
         tone="warn"

@@ -2622,8 +2622,10 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
             )
             return _hold(ref, summary, trial_err)
-    # Card #963 W4 + CR r1 F5: Buy-pause check uses the per-pass cached bounded evaluation
-    # (1 attempt, 1.5s cap) so buys never stall sells. Sells & stop-losses NEVER enter this check.
+    # Card #963 W4 + CR r1 F5 + CR r2: Buy-pause check uses the per-pass cached bounded evaluation
+    # (1 attempt, 1.5s cap) and shares the result with relay so buys never re-read ledger or stall sells.
+    # Sells & stop-losses NEVER enter this check.
+    pause_eval: Mapping[str, Any] | None = None
     if row["side"] == "buy" and isinstance(live_config, Mapping) and (live_config.get("pause") or {}).get("enabled") is True:
         pause_scope = str((account.observation or {}).get("account_scope") or "") or None
         if read_drawdown_pause is not None:
@@ -2716,7 +2718,10 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             return
         # CR r2 F2(4): ZERO D1/network alert work between signing and relay!
         try:
-            result = dict(relay(packet, signature))
+            if pause_eval is not None and _accepts_kwarg(relay, "drawdown_pause_eval"):
+                result = dict(relay(packet, signature, drawdown_pause_eval=pause_eval))
+            else:
+                result = dict(relay(packet, signature))
         except Exception as exc:
             result = {"status": "unknown", "reason": f"relay_exception:{type(exc).__name__}"}
         sign_to_submit_ms = round(max(0.0, (time.monotonic() - signed_mono) * 1000.0), 2)

@@ -129,6 +129,8 @@ def _kv_reader(
     fees: dict[str, Any] = FEES,
     *,
     corporate_actions_by_day: dict[str, list[dict[str, Any]]] | None = None,
+    covered_symbols_by_day: dict[str, list[str]] | None = None,
+    default_covered_symbols: list[str] | None = None,
     corporate_actions_error: Exception | None = None,
     corporate_actions_missing: bool = False,
 ):
@@ -146,9 +148,16 @@ def _kv_reader(
                 return None
             day = key.split("market:corporate_actions:v1:", 1)[1]
             actions = (corporate_actions_by_day or {}).get(day, [])
+            if covered_symbols_by_day is not None and day in covered_symbols_by_day:
+                covered = covered_symbols_by_day[day]
+            elif default_covered_symbols is not None:
+                covered = default_covered_symbols
+            else:
+                covered = ["2330", "2454", "2317"]
             return {
                 "schema_version": "paper-corporate-source-v1",
                 "session_date": day,
+                "covered_symbols": covered,
                 "actions": actions,
             }
         return None
@@ -184,6 +193,10 @@ def test_scenario_1_five_days_with_deposit_and_withdrawal_keeps_drawdown_flow_ne
         )
 
     # Day 1 (2026-12-14 Mon): Initial 100,000 cash + 100 shares @ 1000 = 200,000 NAV.
+    _insert_fill(
+        conn, intent_id="s1-init-buy", leg_id="s1-init-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=1000.0,
+    )
     ledger.record_cash_flow(
         flow_id="init-1", account_scope=SCOPE, flow_date="2026-12-14",
         kind="deposit", amount=200_000, source="wei_manual", evidence_sha256=EVIDENCE,
@@ -472,7 +485,7 @@ def test_w3_rounding_tolerance_is_strictly_integer_fee_tax_and_dividend_is_separ
     assert recon_div["reason"] == "live_ledger_cash_reconciliation_dividend_event"
     assert recon_div["recorded_cashflows"] == 0.0
 
-    # Ex-rights day even with 0 cash delta: never silently ignored!
+    # Ex-rights day even with 0 cash delta: held in pending manual confirmation (SA Ruling #1)!
     recon_xr = ll.reconcile_live_cash(
         previous_snapshot=prev,
         observation=_obs("2026-12-15", 100_000.0),
@@ -483,7 +496,7 @@ def test_w3_rounding_tolerance_is_strictly_integer_fee_tax_and_dividend_is_separ
         corporate_actions=[{"symbol": "2330", "event_type": "ex_rights", "date": "2026-12-15"}],
     )
     assert recon_xr["matched"] is False and recon_xr["close_allowed"] is False
-    assert recon_xr["reason"] == "live_ledger_corporate_action_ex_rights_review_required"
+    assert recon_xr["reason"] == "live_ledger_corporate_action_pending_manual_confirmation"
 
 
 # ---------------------------------------------------------------------------
@@ -887,7 +900,7 @@ def test_w4_status_readout_exposes_reason_code_without_secrets():
         read_holiday=lambda _k: None,
         ledger=ledger,
     )
-    assert unreadable["status"] == "unreadable"
+    assert unreadable["status"] == "unavailable"
     assert unreadable["reason"] == "live_config_unavailable"
 
 
@@ -919,9 +932,9 @@ def _insert_fill(
     conn.execute(
         "INSERT INTO broker_execution_legs "
         "(leg_id,intent_id,leg_key,client_tag,lot_type,requested_shares,broker_quantity,status,"
-        "filled_shares,average_fill_price) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "broker_order_id,filled_shares,average_fill_price) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (leg_id, intent_id, "leg-1", f"tag-{leg_id}", lot_type, filled_shares, filled_shares,
-         "FILLED", filled_shares, price),
+         "FILLED", f"ord-{leg_id}", filled_shares, price),
     )
     conn.commit()
 
@@ -1021,9 +1034,13 @@ def test_f2_missing_one_and_two_close_days_with_fills_closes_cleanly():
 # ---------------------------------------------------------------------------
 
 def test_f3_dividend_event_unrecorded_blocks_then_cash_dividend_closes_with_twr_return_and_zero_external_flow():
-    ledger, alert_store, _ = _sqlite_env()
+    ledger, alert_store, conn = _sqlite_env()
     live_cfg = _live_config(mode="live")
     alerts: list[dict[str, Any]] = []
+    _insert_fill(
+        conn, intent_id="f3-init-buy", leg_id="f3-init-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=1000.0,
+    )
 
     # Day 1: 100,000 cash + 100 shares 2330 @ 1000 = 200,000 NAV.
     d1 = runner.run_live_daily_snapshot(
@@ -1513,9 +1530,13 @@ def test_f5_gateway_and_controller_hung_pause_db_never_stalls_concurrent_sell(mo
 # ---------------------------------------------------------------------------
 
 def test_f6_day_one_reconciles_fills_against_broker_unsettled_then_closes_day1_and_day2():
-    ledger, alert_store, _ = _sqlite_env()
+    ledger, alert_store, conn = _sqlite_env()
     live_cfg = _live_config(mode="live")
-    day1_fills = [{"symbol": "2330", "side": "buy", "lot_type": "odd_lot", "filled_shares": 100, "average_fill_price": 100.0}]
+    _insert_fill(
+        conn, intent_id="f6-d1-buy", leg_id="f6-d1-leg", trade_date="2026-12-14",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    day1_fills = [{"symbol": "2330", "side": "buy", "trade_date": "2026-12-14", "lot_type": "odd_lot", "filled_shares": 100, "average_fill_price": 100.0}]
 
     # Pass 1 (14:00 TW): Day 1 has buy fill (-10,014), but broker unsettled list is still EMPTY -> MUST NOT close!
     p1 = runner.run_live_daily_snapshot(
@@ -1597,3 +1618,1136 @@ def test_live_cash_flow_cli_requires_explicit_target_and_never_implicitly_switch
     ])
     assert code_d1 == 0 and out_d1["ok"] is True
     assert called == {"d1": 1, "pg": 0}
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R1: Real D1BrokerExecutionRepository weighted-avg fill price end-to-end
+# ---------------------------------------------------------------------------
+
+def _real_broker_repo(conn: sqlite3.Connection):
+    from services.broker_execution_repository import D1BrokerExecutionRepository
+
+    def query(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> list[dict[str, Any]]:
+        return [dict(row) for row in conn.execute(sql, params or []).fetchall()]
+
+    def execute(sql: str, params: list[Any] | None = None, timeout: float = 5.0) -> dict[str, Any]:
+        cur = conn.execute(sql, params or [])
+        rows = [dict(row) for row in cur.fetchall()] if cur.description else []
+        conn.commit()
+        return {"ok": True, "results": rows}
+
+    return D1BrokerExecutionRepository(query_fn=query, execute_fn=execute), query
+
+
+def _reserve_and_ack_leg(
+    repo: Any,
+    *,
+    key: str,
+    trade_date: str,
+    symbol: str,
+    side: str,
+    requested_shares: int,
+    limit_price: float,
+    lot_type: str,
+    broker_order_id: str,
+) -> dict[str, Any]:
+    finlab_qty = requested_shares // 1000 if lot_type == "board_lot" else requested_shares
+    packet = {
+        "schema_version": PACKET_SCHEMA,
+        "idempotency_key": key,
+        "trade_date": trade_date,
+        "approval": {"scope": "scope-r1"},
+        "intent": {
+            "accountId": 1,
+            "symbol": symbol,
+            "side": side,
+            "requestedShares": requested_shares,
+            "limitPrice": limit_price,
+            "orderLegs": [
+                {
+                    "lotType": lot_type,
+                    "shares": requested_shares,
+                    "finlabQuantity": finlab_qty,
+                    "oddLot": lot_type == "odd_lot",
+                }
+            ],
+        },
+    }
+    res = repo.reserve_intent(packet)
+    intent_id = str(res["intent_id"])
+    claimed = repo.claim_leg(intent_id, f"0:{lot_type}")
+    assert claimed is not None
+    return repo.mark_submit_ack(str(claimed["leg_id"]), broker_order_id, {"intent_id": intent_id})
+
+
+def test_r1_real_broker_repo_two_price_three_partial_and_partial_cancel_close_cleanly():
+    """CR r2 R1: Real D1BrokerExecutionRepository recomputes weighted average_fill_price from
+    DEAL_CALLBACK events (two-price fill, three partial fills, partial fill then cancel) so
+    daily ledger closes cleanly within exact rounding tolerance."""
+    ledger, alert_store, conn = _sqlite_env()
+    repo, query = _real_broker_repo(conn)
+    live_cfg = _live_config(mode="live")
+
+    # Day 0: 500,000 cash, 0 positions.
+    d0 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 500_000.0),
+        marks={},
+        execution_query=query,
+        alert_store=alert_store,
+    )
+    assert d0["status"] == "ok"
+
+    # Day 1 (2026-12-15): Two-price fill on 2330: 1,000 @ 100.0 + 1,000 @ 100.5 => 2,000 @ 100.25!
+    # Notional = 200,500; comm = floor(200,500 * 0.001425 = 285.7125) = 285; net = -200,785 (tol = 1).
+    leg1 = _reserve_and_ack_leg(
+        repo, key="r1-two-price", trade_date="2026-12-15", symbol="2330", side="buy",
+        requested_shares=2000, limit_price=101.0, lot_type="board_lot", broker_order_id="B-R1-1",
+    )
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "B-R1-1", "client_tag": leg1["client_tag"], "filled_shares": 1000, "price": 100.0, "exchange_sequence": "seq-1"},
+        source="shioaji_callback",
+    )
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "B-R1-1", "client_tag": leg1["client_tag"], "filled_shares": 1000, "price": 100.5, "exchange_sequence": "seq-2"},
+        source="shioaji_callback",
+    )
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 500_000.0, [("2330", 2000)], [("2026-12-17", -200_785.0)]),
+        marks={"2330": _mark("2026-12-15", 101.0)},
+        execution_query=query,
+        alert_store=alert_store,
+    )
+    assert d1["status"] == "ok" and d1["reconciliation"]["matched"] is True
+
+    # Day 2 (2026-12-16): Three partial fills on 2454 odd_lot: 100 @ 50.0 + 200 @ 51.0 + 100 @ 52.0 => 400 @ 51.0!
+    # Notional = 20,400; comm = floor(20,400 * 0.001425 = 29.07) = 29; net = -20,429 (tol = 1).
+    leg2 = _reserve_and_ack_leg(
+        repo, key="r1-three-partial", trade_date="2026-12-16", symbol="2454", side="buy",
+        requested_shares=400, limit_price=52.0, lot_type="odd_lot", broker_order_id="B-R1-2",
+    )
+    for seq, sh, px in (("s1", 100, 50.0), ("s2", 200, 51.0), ("s3", 100, 52.0)):
+        repo.record_broker_event(
+            "DEAL_CALLBACK",
+            {"broker_order_id": "B-R1-2", "client_tag": leg2["client_tag"], "filled_shares": sh, "price": px, "exchange_sequence": seq},
+            source="shioaji_callback",
+        )
+    d2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-16",
+        now=datetime(2026, 12, 16, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs(
+            "2026-12-16", 500_000.0, [("2330", 2000), ("2454", 400)],
+            [("2026-12-17", -200_785.0), ("2026-12-18", -20_429.0)],
+        ),
+        marks={"2330": _mark("2026-12-16", 101.0), "2454": _mark("2026-12-16", 51.5)},
+        execution_query=query,
+        alert_store=alert_store,
+    )
+    assert d2["status"] == "ok" and d2["reconciliation"]["matched"] is True
+
+    # Day 3 (2026-12-17): Partial fill (200 of 500 @ 40.0) then CANCELLED on 2317!
+    # Notional = 8,000; comm = floor(8,000 * 0.001425 = 11.4) = 11; net = -8,011.
+    # Also Day 1 (-200,785) settled in bank today => bank = 500,000 - 200,785 = 299,215.
+    leg3 = _reserve_and_ack_leg(
+        repo, key="r1-partial-cancel", trade_date="2026-12-17", symbol="2317", side="buy",
+        requested_shares=500, limit_price=40.0, lot_type="odd_lot", broker_order_id="B-R1-3",
+    )
+    repo.record_broker_event(
+        "DEAL_CALLBACK",
+        {"broker_order_id": "B-R1-3", "client_tag": leg3["client_tag"], "filled_shares": 200, "price": 40.0, "exchange_sequence": "c1"},
+        source="shioaji_callback",
+    )
+    repo.record_broker_event(
+        "ORDER_CALLBACK",
+        {"broker_order_id": "B-R1-3", "client_tag": leg3["client_tag"], "status": "Cancelled", "exchange_sequence": "c2"},
+        source="shioaji_callback",
+    )
+    d3 = runner.run_live_daily_snapshot(
+        business_date="2026-12-17",
+        now=datetime(2026, 12, 17, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs(
+            "2026-12-17", 299_215.0, [("2330", 2000), ("2454", 400), ("2317", 200)],
+            [("2026-12-18", -20_429.0), ("2026-12-21", -8_011.0)],
+        ),
+        marks={"2330": _mark("2026-12-17", 101.0), "2454": _mark("2026-12-17", 51.5), "2317": _mark("2026-12-17", 40.5)},
+        execution_query=query,
+        alert_store=alert_store,
+    )
+    assert d3["status"] == "ok" and d3["reconciliation"]["matched"] is True
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R2: Day-1 compares ONLY unsettled T+2 fills using TW trading calendar
+# ---------------------------------------------------------------------------
+
+def test_r2_day_one_delayed_1_2_3_5_days_and_holiday_only_compares_unsettled_fills():
+    """CR r2 R2: Day-1 delayed by 1, 2, 3, and 5 trading days (and spanning holidays) closes cleanly;
+    same-day fill still missing from broker unsettled list STILL refuses to close."""
+    live_cfg = _live_config(mode="live")
+
+    # Fill on Mon 2026-12-14: 100 shares @ 100 => -10,014, T+2 settlement = Wed 2026-12-16 (no holiday).
+    for close_day, settlements, expect_settled_excluded in [
+        ("2026-12-15", [("2026-12-16", -10_014.0)], 0),  # +1 trading day: still unsettled!
+        ("2026-12-16", [], 1),                            # +2 trading days: already settled in bank!
+        ("2026-12-17", [], 1),                            # +3 trading days: already settled in bank!
+        ("2026-12-21", [], 1),                            # +5 trading days: already settled in bank!
+    ]:
+        ledger, alert_store, conn = _sqlite_env()
+        _insert_fill(
+            conn, intent_id="r2-buy", leg_id="r2-leg", trade_date="2026-12-14",
+            symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+        )
+        bank_cash = 100_000.0 if settlements else 89_986.0
+        res = runner.run_live_daily_snapshot(
+            business_date=close_day,
+            now=datetime.fromisoformat(f"{close_day}T14:05:00+08:00"),
+            env={},
+            kv_json=_kv_reader(live_cfg),
+            read_holiday=lambda _k: None,
+            ledger=ledger,
+            has_live_orders=lambda: True,
+            observation=_obs(close_day, bank_cash, [("2330", 100)], settlements=settlements),
+            marks={"2330": _mark(close_day, 102.0)},
+            alert_store=alert_store,
+        )
+        assert res["status"] == "ok", f"close_day={close_day} failed: {res}"
+        assert res["reconciliation"]["settled_excluded_fill_count"] == expect_settled_excluded
+
+    # Spanning a TWSE holiday: Tue 2026-12-15 is a holiday -> Mon 12/14 fill settles Thu 2026-12-17!
+    def holiday_1215(key: str) -> Any:
+        return "1" if key == "holiday:2026-12-15" else None
+
+    ledger_h, alert_h, conn_h = _sqlite_env()
+    _insert_fill(
+        conn_h, intent_id="r2-h-buy", leg_id="r2-h-leg", trade_date="2026-12-14",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    # On Wed 2026-12-16 with holiday on 12/15, fill is STILL unsettled (settles 12/17) -> empty unsettled MUST fail!
+    res_h_missing = runner.run_live_daily_snapshot(
+        business_date="2026-12-16",
+        now=datetime(2026, 12, 16, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=holiday_1215,
+        ledger=ledger_h,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-16", 100_000.0, [("2330", 100)], settlements=[]),
+        marks={"2330": _mark("2026-12-16", 102.0)},
+        alert_store=alert_h,
+    )
+    assert res_h_missing["status"] == "reconciliation_failed"
+    assert res_h_missing["reason"] == "live_ledger_day1_unsettled_mismatch"
+
+    # On Thu 2026-12-17 (T+2 with holiday skipped), fill is settled -> closes cleanly!
+    res_h_ok = runner.run_live_daily_snapshot(
+        business_date="2026-12-17",
+        now=datetime(2026, 12, 17, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=holiday_1215,
+        ledger=ledger_h,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-17", 89_986.0, [("2330", 100)], settlements=[]),
+        marks={"2330": _mark("2026-12-17", 102.0)},
+        alert_store=alert_h,
+    )
+    assert res_h_ok["status"] == "ok" and res_h_ok["reconciliation"]["settled_excluded_fill_count"] == 1
+
+    # Mixed old settled fill (12/14) + same-day unsettled fill (12/17) missing from broker unsettled -> STILL refuses!
+    ledger_m, alert_m, conn_m = _sqlite_env()
+    _insert_fill(
+        conn_m, intent_id="r2-old", leg_id="r2-old-leg", trade_date="2026-12-14",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    _insert_fill(
+        conn_m, intent_id="r2-today", leg_id="r2-today-leg", trade_date="2026-12-17",
+        symbol="2454", side="buy", lot_type="odd_lot", filled_shares=50, price=200.0,
+    )
+    res_same_day_missing = runner.run_live_daily_snapshot(
+        business_date="2026-12-17",
+        now=datetime(2026, 12, 17, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger_m,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-17", 89_986.0, [("2330", 100), ("2454", 50)], settlements=[]),
+        marks={"2330": _mark("2026-12-17", 100.0), "2454": _mark("2026-12-17", 200.0)},
+        alert_store=alert_m,
+    )
+    assert res_same_day_missing["status"] == "reconciliation_failed"
+    assert res_same_day_missing["reason"] == "live_ledger_day1_unsettled_mismatch"
+    assert res_same_day_missing["reconciliation"]["settled_excluded_fill_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R3 + SA Ruling #1: Ex-rights / Stock Dividend / Capital Reduction / Cash Capital Increase
+# ---------------------------------------------------------------------------
+
+def test_r3_sa1_ex_rights_holds_pending_manual_confirmation_until_m1c_confirms_and_cash_matches():
+    """SA Ruling #1: ex-rights/stock-dividend/capital-reduction/cash-capital-increase blocks close
+    + alerts until M1-c records confirmation with Wei approval text; after confirmation closes
+    cleanly; mismatched cash STILL blocks!"""
+    import live_corporate_action_confirm as ca_confirm_cli
+
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    alerts: list[dict[str, Any]] = []
+    _insert_fill(
+        conn, intent_id="r3-buy", leg_id="r3-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=1000.0,
+    )
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-14", 1000.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d1["status"] == "ok"
+
+    # Day 2 (2026-12-15): Stock dividend (kind='stock') on 2330.
+    xr_kv = _kv_reader(
+        live_cfg,
+        corporate_actions_by_day={
+            "2026-12-15": [
+                {
+                    "action_id": "xr-2330-2026",
+                    "symbol": "2330",
+                    "kind": "stock",
+                    "ex_date": "2026-12-15",
+                    "payable_date": "2026-12-30",
+                    "stock_per_share": 0.1,
+                }
+            ]
+        },
+    )
+    # Before M1-c confirmation: blocks in pending_manual_confirmation + alerts!
+    d2_before = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=xr_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 910.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_before["status"] == "reconciliation_failed"
+    assert d2_before["reason"] == "live_ledger_corporate_action_pending_manual_confirmation"
+    assert d2_before["alerted"] is True and len(alerts) == 1
+    assert "live_corporate_action_confirm.py" in alerts[0]["embeds"][0]["description"]
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # Empty wei_approval_text rejected by CLI (exit 2).
+    bad_code, bad_out = ca_confirm_cli.run_cli([
+        "--confirmation-id", "ca-bad-1", "--account-scope", SCOPE,
+        "--business-date", "2026-12-15", "--symbol", "2330", "--event-type", "stock_dividend",
+        "--wei-approval-text", "   ", "--evidence-sha256", EVIDENCE,
+    ], ledger=ledger)
+    assert bad_code == 2 and bad_out["reason"] == "live_corporate_action_confirmation_approval_text_required"
+
+    # Dry-run succeeds without writing; --apply writes append-only confirmation!
+    dry_code, dry_out = ca_confirm_cli.run_cli([
+        "--confirmation-id", "ca-2330-20261215", "--account-scope", SCOPE,
+        "--business-date", "2026-12-15", "--symbol", "2330", "--event-type", "stock_dividend",
+        "--wei-approval-text", "Wei 核准 2026-12-15 2330 配股確認，照券商持股與現金關帳",
+        "--evidence-sha256", EVIDENCE,
+    ], ledger=ledger)
+    assert dry_code == 0 and dry_out["ok"] is True and dry_out["applied"] is False
+    assert ledger.list_corporate_action_confirmations(SCOPE, "2026-12-15") == []
+
+    apply_code, apply_out = ca_confirm_cli.run_cli([
+        "--confirmation-id", "ca-2330-20261215", "--account-scope", SCOPE,
+        "--business-date", "2026-12-15", "--symbol", "2330", "--event-type", "stock_dividend",
+        "--wei-approval-text", "Wei 核准 2026-12-15 2330 配股確認，照券商持股與現金關帳",
+        "--evidence-sha256", EVIDENCE, "--apply",
+    ], ledger=ledger)
+    assert apply_code == 0 and apply_out["applied"] is True
+
+    # Even AFTER confirmation, mismatched cash amount STILL blocks!
+    d2_bad_cash = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 30, tzinfo=TW),
+        env={},
+        kv_json=xr_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 105_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 910.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_bad_cash["status"] == "reconciliation_failed"
+    assert d2_bad_cash["reason"] == "live_ledger_cash_reconciliation_ex_rights_event"
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # With matching cash after confirmation: closes cleanly preserving confirmation metadata!
+    d2_ok = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 15, 0, tzinfo=TW),
+        env={},
+        kv_json=xr_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 910.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_ok["status"] == "ok"
+    assert d2_ok["reconciliation"]["reason"] == "live_ledger_corporate_action_ex_rights_confirmed"
+    assert d2_ok["reconciliation"]["confirmed_corporate_actions"][0]["confirmation_id"] == "ca-2330-20261215"
+
+    # Also verify capital_reduction and cash_capital_increase hold in pending_manual_confirmation.
+    for ev_type in ("capital_reduction", "cash_capital_increase"):
+        rec = ll.reconcile_live_cash(
+            previous_snapshot={"cash": 100_000.0, "unsettled_net": 0.0, "business_date": "2026-12-15"},
+            observation=_obs("2026-12-16", 100_000.0),
+            business_date="2026-12-16",
+            recorded_cashflows=0.0,
+            today_fills=[],
+            fees=FEES,
+            corporate_actions=[{"symbol": "2330", "event_type": ev_type, "date": "2026-12-16"}],
+        )
+        assert rec["matched"] is False
+        assert rec["reason"] == "live_ledger_corporate_action_pending_manual_confirmation"
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R4 + SA Ruling #2: Status route hard 4s budget using fast_fail=True
+# ---------------------------------------------------------------------------
+
+def test_r4_sa2_submission_state_route_returns_under_4s_when_ledger_stalls_5s(monkeypatch):
+    """CR r2 R4 + SA #2: Even when ledger stalls for 5s (both pause.enabled=true and false),
+    GET /finlab/execution/submission-state returns in < 2.0s (well under 4.0s), primary
+    submission control status stays intact, and drawdown_pause reports status='unavailable'."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import routers.finlab as finlab_router
+
+    class FastControl:
+        def state_with_trial_ui_status(self, **kw):
+            return {
+                "status": "live_submission_open",
+                "durable_pause": False,
+                "trial_authorization": {"trial_enabled": True, "valid": True},
+            }
+
+    seen_init: list[dict[str, Any]] = []
+
+    class StallingLedger:
+        def __init__(self, *, fast_fail: bool = False, read_timeout: float = 5.0, **kw):
+            seen_init.append({"fast_fail": fast_fail, "read_timeout": read_timeout})
+
+        def latest_account_scope(self, **kw):
+            time.sleep(5.0)
+            return SCOPE
+
+        def latest_two_snapshots(self, *a, **kw):
+            time.sleep(5.0)
+            return []
+
+    monkeypatch.setattr(finlab_router, "D1SubmissionControl", lambda: FastControl())
+    monkeypatch.setattr(runner, "LiveLedger", StallingLedger)
+
+    app = FastAPI()
+    app.include_router(finlab_router.router)
+    client = TestClient(app)
+
+    for pause_enabled in (False, True):
+        cfg = _live_config(mode="live", pause_enabled=pause_enabled, daily_loss_pct=-0.05 if pause_enabled else None)
+        monkeypatch.setattr("services.kv_client.get_json", lambda key, **kw: cfg if key == "trading:live_config" else None)
+        monkeypatch.setattr("services.kv_client.get", lambda key, **kw: None)
+
+        t0 = time.monotonic()
+        resp = client.get("/finlab/execution/submission-state")
+        elapsed = time.monotonic() - t0
+        assert resp.status_code == 200
+        body = resp.json()
+        assert elapsed < 2.0, f"Status route must return < 2.0s (hard cap 4.0s), took {elapsed:.2f}s"
+        assert body["status"] == "live_submission_open", "Primary control status must stay intact!"
+        assert body["drawdown_pause"]["status"] == "unavailable"
+        assert body["drawdown_pause"]["reason"] == "live_ledger_status_timeout"
+
+    assert len(seen_init) >= 2
+    assert all(item["fast_fail"] is True and item["read_timeout"] <= 1.0 for item in seen_init)
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R5: Closed-day guard (cash_dividend & commission_rebate), not-yet-settled & covered_symbols
+# ---------------------------------------------------------------------------
+
+def test_r5_hole1_closed_day_dividend_and_rebate_rejected_with_next_open_date_and_not_yet_settled_reason():
+    """CR r2 R5 Hole 1:
+    - Recording cash_dividend or commission_rebate for flow_date <= latest_closed_business_date
+      is REJECTED with live_cash_flow_date_already_closed and CLI prints next_open_trading_date.
+    - Dividend event day with 0 cash diff sets reason='live_ledger_dividend_not_yet_settled'."""
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    _insert_fill(
+        conn, intent_id="r5-buy", leg_id="r5-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=1000.0,
+    )
+    # Day 1 (2026-12-14 Mon): closed cleanly.
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-14", 1000.0)},
+        alert_store=alert_store,
+    )
+    assert d1["status"] == "ok"
+
+    # Day 2 (2026-12-18 Fri): Dividend event day, but dividend NOT yet credited at 14:00 (0 cash diff).
+    # Closes with reason='live_ledger_dividend_not_yet_settled' (NOT 'reconciled')!
+    div_kv = _kv_reader(
+        live_cfg,
+        corporate_actions_by_day={
+            "2026-12-18": [
+                {"action_id": "div-1", "symbol": "2330", "kind": "cash", "ex_date": "2026-11-20", "payable_date": "2026-12-18"}
+            ]
+        },
+    )
+    d2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-18",
+        now=datetime(2026, 12, 18, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=div_kv,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-18", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-18", 1000.0)},
+        alert_store=alert_store,
+    )
+    assert d2["status"] == "ok"
+    assert d2["reconciliation"]["reason"] == "live_ledger_dividend_not_yet_settled"
+
+    # Evening dividend arrives (+500): trying to record on closed Fri 2026-12-18 MUST be rejected
+    # and recommend Mon 2026-12-21 (skipping weekend)! Same for commission_rebate!
+    for kind in ("cash_dividend", "commission_rebate"):
+        c_dry, out_dry = cash_flow_cli.run_cli([
+            "--flow-id", f"{kind}-closed-dry", "--account-scope", SCOPE,
+            "--flow-date", "2026-12-18", "--kind", kind, "--amount", "500",
+            "--source", "broker_statement", "--evidence-sha256", EVIDENCE,
+        ], ledger=ledger)
+        assert c_dry == 1 and out_dry["reason"] == "live_cash_flow_date_already_closed"
+        assert out_dry["next_open_trading_date"] == "2026-12-21"
+
+        c_app, out_app = cash_flow_cli.run_cli([
+            "--flow-id", f"{kind}-closed-apply", "--account-scope", SCOPE,
+            "--flow-date", "2026-12-18", "--kind", kind, "--amount", "500",
+            "--source", "broker_statement", "--evidence-sha256", EVIDENCE, "--apply",
+        ], ledger=ledger)
+        assert c_app == 1 and out_app["reason"] == "live_cash_flow_date_already_closed"
+        assert out_app["next_open_trading_date"] == "2026-12-21"
+
+    # Recording on recommended next open trading date (2026-12-21 Mon) succeeds, and 12/21 closes cleanly!
+    c_ok, out_ok = cash_flow_cli.run_cli([
+        "--flow-id", "div-20261221", "--account-scope", SCOPE,
+        "--flow-date", "2026-12-21", "--kind", "cash_dividend", "--amount", "500",
+        "--source", "broker_statement", "--evidence-sha256", EVIDENCE, "--apply",
+    ], ledger=ledger)
+    assert c_ok == 0 and out_ok["applied"] is True
+    d3 = runner.run_live_daily_snapshot(
+        business_date="2026-12-21",
+        now=datetime(2026, 12, 21, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-21", 100_500.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-21", 1000.0)},
+        alert_store=alert_store,
+    )
+    assert d3["status"] == "ok" and d3["net_external_flow"] == 0.0
+    assert d3["return_index"] == pytest.approx(200_500.0 / 200_000.0)
+
+
+def test_r5_hole2_covered_symbols_distinguishes_uncovered_held_symbol_on_cash_mismatch():
+    """CR r2 R5 Hole 2: If live holds 2330 but market:corporate_actions:v1 only covers [2454],
+    clean cash still closes (recording uncovered symbol), while cash mismatch emits
+    live_ledger_corporate_actions_symbol_not_covered:2330."""
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    alerts: list[dict[str, Any]] = []
+    _insert_fill(
+        conn, intent_id="r5h2-buy", leg_id="r5h2-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=1000.0,
+    )
+    kv_uncovered = _kv_reader(live_cfg, default_covered_symbols=["2454"])
+
+    # Day 1: Cash matches cleanly -> closes cleanly while preserving uncovered_corporate_action_symbols=['2330'].
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=kv_uncovered,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-14", 1000.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d1["status"] == "ok"
+    assert d1["reconciliation"]["uncovered_corporate_action_symbols"] == ["2330"]
+
+    # Day 2: 2330 received +500 dividend (not in corporate_actions because 2330 is NOT in covered_symbols!)
+    # Cash mismatches -> MUST emit live_ledger_corporate_actions_symbol_not_covered:2330!
+    d2 = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=kv_uncovered,
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_500.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-15", 1000.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2["status"] == "reconciliation_failed"
+    assert d2["reason"] == "live_ledger_corporate_actions_symbol_not_covered:2330"
+    assert d2["alerted"] is True
+    assert "2330" in alerts[0]["embeds"][0]["description"]
+
+
+# ---------------------------------------------------------------------------
+# CR r2 R6: commission_rebate wired end-to-end into CLI, reconcile_live_cash & TWR
+# ---------------------------------------------------------------------------
+
+def test_r6_commission_rebate_cli_reconciles_cash_and_counts_toward_twr_return():
+    ledger, alert_store, _ = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0),
+        marks={},
+        alert_store=alert_store,
+    )
+    assert d1["status"] == "ok"
+
+    # Day 2: +534 monthly commission rebate arrives -> fails before recording.
+    d2_before = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_534.0),
+        marks={},
+        alert_store=alert_store,
+    )
+    assert d2_before["status"] == "reconciliation_failed"
+
+    # Record via tools/live/live_cash_flow.py --kind commission_rebate --apply
+    code, out = cash_flow_cli.run_cli([
+        "--flow-id", "rebate-20261215", "--account-scope", SCOPE,
+        "--flow-date", "2026-12-15", "--kind", "commission_rebate", "--amount", "534",
+        "--source", "broker_statement", "--evidence-sha256", EVIDENCE, "--apply",
+    ], ledger=ledger)
+    assert code == 0 and out["applied"] is True
+
+    d2_after = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 30, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_534.0),
+        marks={},
+        alert_store=alert_store,
+    )
+    assert d2_after["status"] == "ok"
+    assert d2_after["net_external_flow"] == 0.0
+    assert d2_after["reconciliation"]["recorded_commission_rebates"] == 534.0
+    assert d2_after["return_index"] == pytest.approx(100_534.0 / 100_000.0)
+
+
+# ---------------------------------------------------------------------------
+# CR r2 W1 & W2 + SA Ruling #3: Holdings reconciliation + emergency manual sell recovery
+# ---------------------------------------------------------------------------
+
+def test_w2_sa3_broker_holdings_changed_while_fills_late_refuses_close_zero_inflated_nav():
+    """W2 + SA #3: Broker holdings updated (+100 shares 2330) while fills & unsettled are still late
+    -> refuses to close (0 snapshot written, no inflated NAV!), emits alert naming symbol & diff;
+    once fills & unsettled arrive, closes cleanly."""
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    alerts: list[dict[str, Any]] = []
+
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=datetime(2026, 12, 14, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0),
+        marks={},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d1["status"] == "ok"
+
+    # Day 2 Pass 1: Broker already shows 100 shares of 2330 (+10,000), but fill callback & unsettled are LATE!
+    # Cash is still 100,000, unsettled is still 0 -> cash alone would match, inflating NAV by +10%!
+    # W2 holdings check MUST refuse to close!
+    d2_late = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 5, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0, [("2330", 100)], settlements=[]),
+        marks={"2330": _mark("2026-12-15", 100.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_late["status"] == "reconciliation_failed"
+    assert d2_late["reason"] == "live_ledger_holdings_mismatch"
+    assert d2_late["alerted"] is True and len(alerts) == 1
+    assert "2330" in alerts[0]["embeds"][0]["description"]
+    assert "+100" in alerts[0]["embeds"][0]["description"]
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # Day 2 Pass 2 (30m later): Fill & unsettled (-10,014) arrive -> closes cleanly with exact NAV!
+    _insert_fill(
+        conn, intent_id="w2-buy", leg_id="w2-leg", trade_date="2026-12-15",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=100.0,
+    )
+    d2_ok = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 35, tzinfo=TW),
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-15", 100_000.0, [("2330", 100)], settlements=[("2026-12-17", -10_014.0)]),
+        marks={"2330": _mark("2026-12-15", 100.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_ok["status"] == "ok"
+    assert d2_ok["return_index"] == pytest.approx(99_986.0 / 100_000.0)
+
+
+def test_w1_emergency_manual_sell_blocks_until_aligned_then_closes_preserving_twr_return():
+    """W1: When Wei manually sells 100 shares of 2330 without a system sell order, daily close
+    refuses + alerts (naming 2330 & -100 diff); after align_ledger_with_broker, daily close
+    succeeds cleanly preserving return continuity (NOT treated as external deposit), and Day 3
+    resumes strict cash reconciliation."""
+    from services.live_position_alignment import align_ledger_with_broker
+
+    ledger, alert_store, conn = _sqlite_env()
+    live_cfg = _live_config(mode="live")
+    alerts: list[dict[str, Any]] = []
+    _insert_fill(
+        conn, intent_id="w1-buy", leg_id="w1-leg", trade_date="2026-12-10",
+        symbol="2330", side="buy", lot_type="odd_lot", filled_shares=100, price=350.0,
+    )
+
+    # Use explicit ledger clock matching day timestamps so alignment event_time orders strictly after Day 1.
+    clock_box = [datetime(2026, 12, 14, 14, 5, tzinfo=TW)]
+    ledger._now = lambda: clock_box[0]
+
+    # Day 1 (2026-12-14): 100,000 cash + 100 shares 2330 @ 350 = 135,000 NAV.
+    d1 = runner.run_live_daily_snapshot(
+        business_date="2026-12-14",
+        now=clock_box[0],
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-14", 100_000.0, [("2330", 100)]),
+        marks={"2330": _mark("2026-12-14", 350.0)},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d1["status"] == "ok" and d1["return_index"] == pytest.approx(1.0)
+
+    # Day 2 (2026-12-15): Wei manually sold 100 shares of 2330 in broker app for +34,846 unsettled!
+    # Broker observation: 100,000 cash, +34,846 unsettled (settles 12/17), 0 shares!
+    clock_box[0] = datetime(2026, 12, 15, 14, 5, tzinfo=TW)
+    obs_d2 = _obs("2026-12-15", 100_000.0, [], settlements=[("2026-12-17", 34_846.0)])
+    d2_before = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=clock_box[0],
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=obs_d2,
+        marks={},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_before["status"] == "reconciliation_failed"
+    assert d2_before["reason"] == "live_ledger_holdings_mismatch"
+    assert d2_before["alerted"] is True and len(alerts) == 1
+    assert "2330" in alerts[0]["embeds"][0]["description"]
+    assert "-100" in alerts[0]["embeds"][0]["description"]
+    assert ledger.snapshot_for_date(SCOPE, "2026-12-15") is None
+
+    # Shared alignment helper aligns ledger to broker holdings (100 -> 0, delta_shares = -100).
+    align_res = align_ledger_with_broker(
+        ledger._query,
+        ledger._execute,
+        obs_d2,
+        actor="m1-c",
+        reason="Wei emergency manual sell 2330 100 shares",
+        request_id="align-w1-20261215",
+        today="2026-12-15",
+        now=datetime(2026, 12, 15, 14, 20, tzinfo=TW),
+    )
+    assert align_res["aligned"] is True and align_res["adjustments"][0]["delta_shares"] == -100
+
+    # Day 2 retry after alignment: closes cleanly preserving TWR return (134,846 / 135,000), net_external_flow=0!
+    clock_box[0] = datetime(2026, 12, 15, 14, 30, tzinfo=TW)
+    d2_after = runner.run_live_daily_snapshot(
+        business_date="2026-12-15",
+        now=clock_box[0],
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=obs_d2,
+        marks={},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d2_after["status"] == "ok"
+    assert d2_after["net_external_flow"] == 0.0
+    assert d2_after["reconciliation"]["reason"] == "live_ledger_cash_reconciliation_broker_alignment_reconciled"
+    assert d2_after["return_index"] == pytest.approx(134_846.0 / 135_000.0)
+
+    # Day 3 (2026-12-16): Alignment was consumed by Day 2; an unrecorded +1,000 cash jump MUST STILL fail!
+    clock_box[0] = datetime(2026, 12, 16, 14, 5, tzinfo=TW)
+    d3_mismatch = runner.run_live_daily_snapshot(
+        business_date="2026-12-16",
+        now=clock_box[0],
+        env={},
+        kv_json=_kv_reader(live_cfg),
+        read_holiday=lambda _k: None,
+        ledger=ledger,
+        has_live_orders=lambda: True,
+        observation=_obs("2026-12-16", 101_000.0, [], settlements=[("2026-12-17", 34_846.0)]),
+        marks={},
+        alert_store=alert_store,
+        alert_sender=lambda p: alerts.append(p) or True,
+    )
+    assert d3_mismatch["status"] == "reconciliation_failed"
+    assert d3_mismatch["reason"] == "live_ledger_cash_reconciliation_mismatch"
+
+
+# ---------------------------------------------------------------------------
+# CR r2 SA Ruling #4 & Non-blocking: exact threshold boundary, gateway fast_fail, relay cache share
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("line", [-0.07, -0.08, -0.09, -0.10, -0.11, -0.19, -0.20])
+def test_sa4_drawdown_exact_threshold_boundary_always_triggers_pause(line: float):
+    """SA #4: Exact hits at -7%, -8%, -9%, -10%, -11%, -19%, -20% MUST pause despite float rounding."""
+    ledger, _, _ = _sqlite_env()
+    s1 = _seed_snapshot(ledger, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+    exact_nav = round(100_000.0 * (1.0 + line), 2)
+    _seed_snapshot(ledger, "2026-12-15", exact_nav, prev=s1, flow=0.0)
+
+    cfg_daily = _live_config(mode="live", pause_enabled=True, daily_loss_pct=line, cumulative_drawdown_pct=-0.50)
+    res_daily = ll.evaluate_live_drawdown_pause(
+        live_config=cfg_daily, ledger=ledger, today="2026-12-16", side="buy", is_holiday=lambda _d: False,
+    )
+    assert res_daily["allowed"] is False and res_daily["reason"] == "live_pause_daily_loss_breached"
+
+    cfg_cum = _live_config(mode="live", pause_enabled=True, daily_loss_pct=-0.50, cumulative_drawdown_pct=line)
+    res_cum = ll.evaluate_live_drawdown_pause(
+        live_config=cfg_cum, ledger=ledger, today="2026-12-16", side="buy", is_holiday=lambda _d: False,
+    )
+    assert res_cum["allowed"] is False and res_cum["reason"] == "live_pause_cumulative_drawdown_breached"
+
+    # Strictly better than line by 1 bps MUST still allow!
+    ledger_ok, _, _ = _sqlite_env()
+    s1_ok = _seed_snapshot(ledger_ok, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+    _seed_snapshot(ledger_ok, "2026-12-15", round(100_000.0 * (1.0 + line + 0.0001), 2), prev=s1_ok, flow=0.0)
+    res_ok = ll.evaluate_live_drawdown_pause(
+        live_config=cfg_daily, ledger=ledger_ok, today="2026-12-16", side="buy", is_holiday=lambda _d: False,
+    )
+    assert res_ok["allowed"] is True
+
+
+def test_sa4_drawdown_boundary_kills_lt_vs_le_mutation():
+    """Exact IEEE 754 equality at line + DRAWDOWN_THRESHOLD_EPSILON pauses (<=), while strictly above allows."""
+    ledger, _, _ = _sqlite_env()
+    # Power-of-2 NAV (65,536 -> 57,344) gives exact -0.125; line = -0.125 - eps => line + eps == -0.125 bit-for-bit.
+    _seed_snapshot(ledger, "2026-12-14", 65_536.0, prev=None, flow=65_536.0)
+    line = -0.125 - ll.DRAWDOWN_THRESHOLD_EPSILON
+    assert (57_344.0 / 65_536.0 - 1.0) == (line + ll.DRAWDOWN_THRESHOLD_EPSILON)
+    cfg = _live_config(mode="live", pause_enabled=True, daily_loss_pct=line, cumulative_drawdown_pct=-0.50)
+    res_at_bound = ll.evaluate_live_drawdown_pause(
+        live_config=cfg, ledger=ledger, today="2026-12-15", side="buy",
+        is_holiday=lambda _d: False, current_nav=57_344.0,
+    )
+    assert res_at_bound["allowed"] is False and res_at_bound["reason"] == "live_pause_daily_loss_breached"
+
+    res_above = ll.evaluate_live_drawdown_pause(
+        live_config=cfg, ledger=ledger, today="2026-12-15", side="buy",
+        is_holiday=lambda _d: False, current_nav=57_345.0,
+    )
+    assert res_above["allowed"] is True
+
+
+def test_sa4_gateway_instantiates_live_ledger_with_fast_fail_true(monkeypatch, tmp_path):
+    """SA #4: Changing gateway's LiveLedger(fast_fail=True) -> False MUST turn this test RED!"""
+    import services.finlab_live_submit_service as submit_svc
+
+    captured: list[dict[str, Any]] = []
+    ledger_mem, _, _ = _sqlite_env()
+    s1 = _seed_snapshot(ledger_mem, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+    _seed_snapshot(ledger_mem, "2026-12-15", 90_000.0, prev=s1, flow=0.0)
+
+    def spy_live_ledger(*, fast_fail: bool = False, read_timeout: float = 5.0, **kw):
+        captured.append({"fast_fail": fast_fail, "read_timeout": read_timeout})
+        return ledger_mem
+
+    monkeypatch.setattr(submit_svc, "LiveLedger", spy_live_ledger)
+    cfg_on = _live_config(mode="live", pause_enabled=True, daily_loss_pct=-0.05, cumulative_drawdown_pct=-0.10)
+    hmac_secret = "s" * 32
+    cert_path = tmp_path / "fake.pfx"
+    cert_path.write_bytes(b"fake-cert")
+    gw_env = {
+        "FINLAB_LIVE_SUBMIT_ENABLED": "1",
+        "EXECUTION_GATEWAY_SERVICE_ROLE": "dedicated_execution_gateway",
+        "LIVE_EXECUTION_HMAC_SECRET": hmac_secret,
+        "LIVE_TRADING_APPROVAL_SCOPE": "wei-scope-1",
+        "LIVE_TRADING_APPROVAL_EXPIRES_AT": "2026-12-31T00:00:00+00:00",
+        "SHIOAJI_API_KEY": "k", "SHIOAJI_SECRET_KEY": "s", "SHIOAJI_ACCOUNT_ID": "acc",
+        "SHIOAJI_CERT_PATH": str(cert_path), "SHIOAJI_CERT_PASSWORD": "pw", "SHIOAJI_CERT_PERSON_ID": "A123456789",
+    }
+
+    class FakeRepo:
+        def find_intent(self, key):
+            return None
+        def daily_side_order_count(self, td, side):
+            return 0
+        def open_sell_shares(self, td, sym, exclude_key=""):
+            return 0
+        def reserve_intent(self, pkt):
+            raise AssertionError("buy must be blocked before reserve_intent")
+
+    class FakeGateway:
+        def assert_live_submission_allowed(self, side=None, trading_date=None):
+            return None
+        def revalidate_broker_truth(self, symbol):
+            return {"account_match": True, "available_cash": 100_000.0, "position_shares": 0, "held_symbols": []}
+
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=TW)
+    today = "2026-12-16"
+    pkt = {
+        "schema_version": PACKET_SCHEMA,
+        "idempotency_key": "live-intake:paper_orders:gw-ff-buy",
+        "trade_date": today,
+        "generated_at": now.astimezone(timezone.utc).isoformat(),
+        "expires_at": (now + timedelta(seconds=5)).astimezone(timezone.utc).isoformat(),
+        "approval": {"approved_by": "Wei", "scope": "wei-scope-1"},
+        "controls": {"risk_checks_passed": True, "kill_switch_active": False, "market_session_open": True,
+                     "trading_day_confirmed": True, "market_phase": "continuous", "broker_truth_ready": True},
+        "execution_quote_max_age_ms": {"book": 1500, "l5_board": 5000, "l5_odd_lot": 5000, "signal": 15000},
+        "intent": {
+            "schemaVersion": "stockvision-order-intent-v1", "tradeDate": today, "symbol": "2454", "side": "buy",
+            "liveSubmitRequested": False, "requestedShares": 100, "limitPrice": 100.0, "minPrice": 100.0,
+            "maxPrice": 100.0, "orderLegs": [{"lotType": "odd_lot", "shares": 100, "finlabQuantity": 100, "oddLot": True}],
+        },
+        "execution_snapshots": {"odd_lot": {"schema_version": "authoritative_execution_snapshot_v1", "lot_type": "odd_lot",
+                                            "status": "ready", "selected_source": "shioaji_proxy_orderbook",
+                                            "max_age_ms": 1500, "bid": 99.5, "ask": 100.0, "age_ms": 100}},
+        "broker_truth": {"status": "ready", "observed_at": now.astimezone(timezone.utc).isoformat(),
+                         "exchange": "TSE", "reference_price": 100.0, "limit_up": 110.0, "limit_down": 90.0,
+                         "available_cash": 100_000.0, "position_shares": 0},
+    }
+    res = run_finlab_live_submit(
+        packet=pkt,
+        signature=sign_packet(pkt, hmac_secret),
+        allow_live_submit=True,
+        env=gw_env,
+        gateway=FakeGateway(),
+        repository=FakeRepo(),
+        risk_loader=lambda: RISK_CONFIG,
+        live_config_loader=lambda: cfg_on,
+        fees_loader=lambda: FEES,
+        snapshot_revalidator=lambda _p: {"errors": [], "observations": {}},
+        is_holiday=lambda _d: False,
+        now=now.astimezone(timezone.utc),
+    )
+    assert res["status"] == "blocked" and res["reason"] == "live_pause_daily_loss_breached"
+    assert len(captured) == 1
+    assert captured[0]["fast_fail"] is True, "Gateway MUST construct LiveLedger(fast_fail=True)!"
+    assert captured[0]["read_timeout"] <= ll.PAUSE_CHECK_TIMEOUT_SECONDS
+
+
+def test_cr2_intake_shares_per_pass_drawdown_result_with_relay_single_ledger_read():
+    """CR r2 #2: Controller evaluates drawdown pause ONCE per pass and forwards drawdown_pause_eval
+    to relay_execution_live_submit so 3 buy orders read the ledger 1 time total (not 4 times!)."""
+    ledger, intake_repo, _ = _sqlite_env()
+    s1 = _seed_snapshot(ledger, "2026-12-14", 100_000.0, prev=None, flow=100_000.0)
+    _seed_snapshot(ledger, "2026-12-15", 101_000.0, prev=s1, flow=0.0)
+    cfg_on = _live_config(mode="live", pause_enabled=True, daily_loss_pct=-0.05, cumulative_drawdown_pct=-0.10)
+
+    read_count = {"calls": 0}
+
+    class CountingLedger:
+        def latest_account_scope(self, **kw):
+            return ledger.latest_account_scope(**kw)
+
+        def latest_two_snapshots(self, scope, **kw):
+            read_count["calls"] += 1
+            return ledger.latest_two_snapshots(scope, **kw)
+
+        def net_flow(self, scope, day, *, after=None):
+            return ledger.net_flow(scope, day, after=after)
+
+    env = {
+        "EXECUTION_GATEWAY_LIVE_RELAY_ENABLED": "1",
+        "EXECUTION_GATEWAY_URL": "https://gateway.example.com",
+        "EXECUTION_GATEWAY_SERVICE_TOKEN": "svc-tok",
+        "LIVE_EXECUTION_HMAC_SECRET": "test-secret-key",
+        "LIVE_TRADING_APPROVAL_SCOPE": "formal:test",
+        "LIVE_TRADING_APPROVAL_EXPIRES_AT": "2026-12-31T23:59:59+00:00",
+    }
+
+    class StubResp:
+        status_code = 200
+        def json(self):
+            return {"status": "submitted", "submitted_orders": [{"broker_order_id": "O1"}]}
+
+    class OpenCtrl:
+        def closed_reason_for_side(self, side, **kw):
+            return None
+        def closed_reason(self):
+            return None
+
+    counting = CountingLedger()
+
+    def relay_fn(packet, signature, *, drawdown_pause_eval=None):
+        return relay_execution_live_submit(
+            packet=packet,
+            signature=signature,
+            allow_live_submit=True,
+            env=env,
+            identity_token_provider=lambda _aud: "id-tok",
+            post_fn=lambda *a, **kw: StubResp(),
+            submission_control=OpenCtrl(),
+            now=datetime(2026, 12, 16, 10, 0, tzinfo=TW),
+            live_config=cfg_on,
+            live_ledger=counting,
+            is_holiday=lambda _d: False,
+            drawdown_pause_eval=drawdown_pause_eval,
+        )
+
+    class StubMarket:
+        def account(self, day):
+            return _obs(day, 500_000.0, observed_at=f"{day}T09:10:00+08:00"), {}
+        def quote(self, symbol, side, day):
+            return {"price": 100.0, "source": "shioaji_snapshot_last_trade", "date": day}
+        def signed_packet(self, intent, key, day):
+            pkt = {
+                "schema_version": PACKET_SCHEMA,
+                "idempotency_key": key,
+                "trade_date": day,
+                "generated_at": f"{day}T09:59:59+08:00",
+                "expires_at": f"{day}T10:05:00+08:00",
+                "approval": {"scope": "formal:test"},
+                "intent": {**intent, "accountId": 1, "limitPrice": 100.0, "requestedShares": int(intent["requestedShares"]),
+                           "orderLegs": [{"lotType": "odd_lot", "shares": int(intent["requestedShares"]),
+                                          "finlabQuantity": int(intent["requestedShares"]), "oddLot": True}]},
+            }
+            return pkt, sign_packet(pkt, env["LIVE_EXECUTION_HMAC_SECRET"])
+
+    now = datetime(2026, 12, 16, 10, 0, tzinfo=TW)
+    paper_orders = [
+        {"id": 101, "symbol": "2330", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:10:00"},
+        {"id": 102, "symbol": "2454", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:11:00"},
+        {"id": 103, "symbol": "2317", "side": "buy", "shares": 100, "price": 100.0, "created_at": "2026-12-16 01:12:00"},
+    ]
+    summary = run_live_intake(
+        paper_orders=paper_orders,
+        live_config=cfg_on,
+        trading_day_confirmed=True,
+        submission_state=lambda: {"status": "live_submission_open", "durable_pause": False,
+                                  "last_pause_at": "2026-12-10T00:00:00+00:00", "authorization_kind": "formal"},
+        market=StubMarket(),
+        repository=intake_repo,
+        relay=relay_fn,
+        status=lambda _k: {"status": "submitted"},
+        fees=FEES,
+        risk_config=RISK_CONFIG,
+        paper_portfolio_value=lambda _d: 500_000.0,
+        now=now,
+        clock=lambda: now,
+        env=env,
+        live_ledger=counting,
+        is_holiday=lambda _d: False,
+    )
+    assert len(summary["relayed"]) == 3
+    assert read_count["calls"] == 1, f"Expected 1 shared ledger read for 3 buy orders, got {read_count['calls']}"

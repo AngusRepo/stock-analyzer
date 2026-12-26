@@ -4,6 +4,7 @@ import json
 import os
 import asyncio
 import re
+import time
 from typing import Any, Mapping
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -1351,13 +1352,16 @@ def trial_preflight_status_live(*, env: Mapping[str, str] | None = None) -> dict
 
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
+    started = time.monotonic()
     control = D1SubmissionControl()
     combined_fn = getattr(control, "state_with_trial_ui_status", None)
     if callable(combined_fn):
-        state = dict(combined_fn(
-            timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
-            max_attempts=UI_STATUS_MAX_ATTEMPTS,
-        ))
+        state = dict(
+            combined_fn(
+                timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+                max_attempts=UI_STATUS_MAX_ATTEMPTS,
+            )
+        )
     else:
         base = control.state(
             timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
@@ -1365,13 +1369,29 @@ def submission_state_route() -> dict:
         )
         ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
         state = {**base, "trial_authorization": ui_status_fn()} if callable(ui_status_fn) else dict(base)
+    # CR r2 R4 + SA #2: Total route budget <= 4.0s (ledger status capped at <= 1.0s fast-fail).
+    # Primary submission-control state is ALWAYS returned intact even if ledger status times out.
+    remaining_budget = min(1.0, max(0.0, 3.8 - (time.monotonic() - started)))
+    if remaining_budget < 0.05:
+        state["drawdown_pause"] = {
+            "status": "unavailable",
+            "enabled": False,
+            "buy_paused": False,
+            "reason": "live_ledger_status_budget_exhausted",
+            "latest_business_date": None,
+            "expected_previous_trading_date": None,
+            "daily_return": None,
+            "drawdown": None,
+            "live_active": None,
+        }
+        return state
     try:
         from services.live_ledger_runner import get_live_ledger_status
 
-        state["drawdown_pause"] = get_live_ledger_status()
+        state["drawdown_pause"] = get_live_ledger_status(total_timeout_seconds=remaining_budget)
     except Exception:
         state["drawdown_pause"] = {
-            "status": "unreadable",
+            "status": "unavailable",
             "enabled": False,
             "buy_paused": False,
             "reason": "live_ledger_status_unavailable",
@@ -1379,6 +1399,7 @@ def submission_state_route() -> dict:
             "expected_previous_trading_date": None,
             "daily_return": None,
             "drawdown": None,
+            "live_active": None,
         }
     return state
 

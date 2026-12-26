@@ -4248,6 +4248,7 @@
       "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/broker_execution_repository.py",
+        "ml-controller/services/live_ledger.py",
         "ml-controller/services/live_position_alignment.py",
         "worker/src/lib/retentionExactRows.ts"
       ]

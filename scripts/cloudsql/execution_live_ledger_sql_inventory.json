@@ -80,6 +80,61 @@
       "rationale": "Read-only cash_dividend aggregation for cash reconciliation; excluded from net_external_flow so TWR treats dividends as portfolio return."
     },
     {
+      "id": "execution.live_cash_flows_v1.select_commission_rebates",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.commission_rebates_total",
+      "table": "live_cash_flows_v1",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "live_cash_flows_v1"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only commission_rebate aggregation for cash reconciliation (PR #912 R6); excluded from net_external_flow so TWR treats rebates as portfolio return."
+    },
+    {
+      "id": "execution.broker_execution_events.insert_corporate_action_confirmation",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.record_corporate_action_confirmation",
+      "table": "broker_execution_events",
+      "operation": "WRITE",
+      "reads_other_rows_or_tables": true,
+      "referenced_tables": [
+        "broker_execution_events",
+        "live_daily_snapshots_v1"
+      ],
+      "lock": "pg_advisory_xact_lock(account_scope)",
+      "lock_key_derivation": "int64_signed_be(sha256('execution:live_ledger:' || account_scope)[0:8])",
+      "lock_timeout": "5s",
+      "rationale": "Checks NOT EXISTS on live_daily_snapshots_v1(account_scope, business_date >= business_date) before inserting an append-only M1-c corporate action confirmation into broker_execution_events; shares account_scope advisory lock with live_daily_snapshots_v1.insert."
+    },
+    {
+      "id": "execution.broker_execution_events.select_corporate_action_confirmation",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.get_corporate_action_confirmation",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only lookup of an append-only corporate action confirmation by confirmation_id."
+    },
+    {
+      "id": "execution.broker_execution_events.list_corporate_action_confirmations",
+      "file": "ml-controller/services/live_ledger.py",
+      "symbol": "PgLiveLedger.list_corporate_action_confirmations",
+      "table": "broker_execution_events",
+      "operation": "READ",
+      "reads_other_rows_or_tables": false,
+      "referenced_tables": [
+        "broker_execution_events"
+      ],
+      "lock": "read_only",
+      "rationale": "Read-only listing of M1-c corporate action confirmations for daily close reconciliation."
+    },
+    {
       "id": "execution.live_daily_snapshots_v1.select_previous",
       "file": "ml-controller/services/live_ledger.py",
       "symbol": "PgLiveLedger.previous_snapshot",

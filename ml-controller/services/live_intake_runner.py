@@ -241,11 +241,17 @@ def run_live_intake_pass(
     def _is_holiday(day_str: str) -> bool:
         return bool(read_holiday("holiday:" + day_str))
 
-    def _default_relay(packet: Mapping[str, Any], signature: str) -> Mapping[str, Any]:
+    def _default_relay(
+        packet: Mapping[str, Any],
+        signature: str,
+        *,
+        drawdown_pause_eval: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
         relay_kwargs: dict[str, Any] = {
             "packet": packet, "signature": signature, "allow_live_submit": True,
             "env": env, "submission_control": control,
             "live_config": live_config, "live_ledger": active_live_ledger, "is_holiday": _is_holiday,
+            "drawdown_pause_eval": drawdown_pause_eval,
         }
         if trial_authorization_loader is not None:
             relay_kwargs["trial_authorization_loader"] = trial_authorization_loader

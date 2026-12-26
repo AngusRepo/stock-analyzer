@@ -35,9 +35,31 @@ CASH_FLOW_KINDS = frozenset({"deposit", "withdrawal", "cash_dividend", "commissi
 LIVE_LEDGER_LOCK_TIMEOUT = "5s"
 LIVE_LEDGER_ADVISORY_LOCK_NAMESPACE = "execution:live_ledger"
 PAUSE_CHECK_TIMEOUT_SECONDS = 1.5
+STATUS_CHECK_TIMEOUT_SECONDS = 1.0
+DRAWDOWN_THRESHOLD_EPSILON = 1e-9
 _PG_IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_SYMBOL_RE = re.compile(r"[A-Za-z0-9]{1,16}")
 _DIVIDEND_EVENT_TYPES = frozenset({"cash_dividend", "ex_dividend", "dividend"})
-_EX_RIGHTS_EVENT_TYPES = frozenset({"ex_rights", "stock_dividend", "rights_issue"})
+_EX_RIGHTS_EVENT_TYPES = frozenset({
+    "ex_rights",
+    "stock_dividend",
+    "rights_issue",
+    "capital_reduction",
+    "reverse_split",
+    "cash_capital_increase",
+    "subscription",
+})
+CORPORATE_ACTION_CONFIRMATION_SCHEMA_VERSION = "live-corporate-action-confirm-v1"
+CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE = "RECOVERY"
+CORPORATE_ACTION_CONFIRMATION_SOURCE = "live_corporate_action_confirmation"
+CORPORATE_ACTION_CONFIRMATION_STATUS = "confirmed"
+CORPORATE_ACTION_CONFIRMATION_TYPES = frozenset({
+    "ex_rights",
+    "stock_dividend",
+    "capital_reduction",
+    "cash_capital_increase",
+    "rights_issue",
+})
 
 
 def _run_with_timeout(fn: Callable[[], Any], timeout_seconds: float) -> Any:
@@ -340,32 +362,129 @@ class LiveLedger:
                "kind": kind, "amount": amount, "source": source, "evidence_sha256": evidence_sha256}
         existing = self._flow(flow_id)
         if existing is None:
-            if kind in EXTERNAL_CASH_FLOW_KINDS:
-                # One statement: an external flow dated on or before a day whose snapshot
-                # already fixed its return would never enter any return index, so it is refused.
-                self._execute(
-                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
-                    "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
-                    "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
-                    "ON CONFLICT(flow_id) DO NOTHING",
-                    [*row.values(), self._now().isoformat(), row["account_scope"], flow_date], 5.0)
-                existing = self._flow(flow_id)
-                latest = self.previous_snapshot(row["account_scope"], "9999-12-31") if existing is None else None
-                if latest is not None and str(latest["business_date"]) >= flow_date:
-                    raise ValueError("live_cash_flow_date_already_closed")
-            else:
-                # cash_dividend / commission_rebate are NOT external cash flows (count toward
-                # return and never alter net_external_flow), so append-only recording stays open
-                # for cash reconciliation.
-                self._execute(
-                    "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
-                    "evidence_sha256,recorded_at) VALUES (?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(flow_id) DO NOTHING",
-                    [*row.values(), self._now().isoformat()], 5.0)
-                existing = self._flow(flow_id)
+            # CR r2 R5: Reject ALL cash-flow kinds (including cash_dividend & commission_rebate)
+            # on any date already closed by a daily snapshot (flow_date <= latest_closed_business_date).
+            # A late dividend/rebate must be recorded on the next open (unclosed) trading date.
+            self._execute(
+                "INSERT INTO live_cash_flows_v1 (flow_id,account_scope,flow_date,kind,amount,source,"
+                "evidence_sha256,recorded_at) SELECT ?,?,?,?,?,?,?,? WHERE NOT EXISTS ("
+                "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
+                "ON CONFLICT(flow_id) DO NOTHING",
+                [*row.values(), self._now().isoformat(), row["account_scope"], flow_date], 5.0)
+            existing = self._flow(flow_id)
+            latest = self.previous_snapshot(row["account_scope"], "9999-12-31") if existing is None else None
+            if latest is not None and str(latest["business_date"]) >= flow_date:
+                raise ValueError("live_cash_flow_date_already_closed")
         if existing is None or any(existing[key] != value for key, value in row.items()):
             raise ValueError("live_cash_flow_conflict")
         return existing
+
+    def get_corporate_action_confirmation(self, confirmation_id: str) -> dict[str, Any] | None:
+        clean_id = str(confirmation_id or "").strip()
+        if not clean_id:
+            return None
+        event_id = _corporate_action_confirm_event_id(clean_id)
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE event_id=? AND event_type=? AND source=? AND event_status=? LIMIT 1",
+            [
+                event_id,
+                CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                CORPORATE_ACTION_CONFIRMATION_STATUS,
+            ],
+            self._read_timeout,
+        )
+        if not rows:
+            return None
+        return _parse_corporate_action_confirmation_row(rows[0])
+
+    def record_corporate_action_confirmation(
+        self,
+        *,
+        confirmation_id: str,
+        account_scope: str,
+        business_date: str,
+        symbol: str,
+        event_type: str,
+        wei_approval_text: str,
+        evidence_sha256: str,
+        actor: str = "m1-c",
+    ) -> dict[str, Any]:
+        """Append-only M1-c confirmation for ex-rights/stock-dividend/capital-reduction/cash-capital-increase (SA #1)."""
+        validated = validate_corporate_action_confirmation(
+            confirmation_id=confirmation_id,
+            account_scope=account_scope,
+            business_date=business_date,
+            symbol=symbol,
+            event_type=event_type,
+            wei_approval_text=wei_approval_text,
+            evidence_sha256=evidence_sha256,
+            actor=actor,
+        )
+        event_id = _corporate_action_confirm_event_id(validated["confirmation_id"])
+        existing = self.get_corporate_action_confirmation(validated["confirmation_id"])
+        if existing is None:
+            confirmed_at = self._now().isoformat()
+            record = {
+                "schema_version": CORPORATE_ACTION_CONFIRMATION_SCHEMA_VERSION,
+                **validated,
+                "confirmed_at": confirmed_at,
+            }
+            self._execute(
+                "INSERT INTO broker_execution_events "
+                "(event_id,intent_id,leg_id,broker_order_id,client_tag,event_type,"
+                "event_status,event_time,exchange_sequence,payload_json,source) "
+                "SELECT ?,NULL,NULL,NULL,NULL,?,?,?,?,?,? WHERE NOT EXISTS ("
+                "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=? AND business_date>=?) "
+                "ON CONFLICT(event_id) DO NOTHING",
+                [
+                    event_id,
+                    CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                    CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    confirmed_at,
+                    validated["confirmation_id"],
+                    _canonical(record),
+                    CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                    validated["account_scope"],
+                    validated["business_date"],
+                ],
+                5.0,
+            )
+            existing = self.get_corporate_action_confirmation(validated["confirmation_id"])
+            if existing is None:
+                latest = self.previous_snapshot(validated["account_scope"], "9999-12-31")
+                if latest is not None and str(latest["business_date"]) >= validated["business_date"]:
+                    raise ValueError("live_corporate_action_confirmation_date_already_closed")
+                raise RuntimeError("live_corporate_action_confirmation_not_persisted")
+        if any(existing.get(k) != v for k, v in validated.items()):
+            raise ValueError("live_corporate_action_confirmation_conflict")
+        return existing
+
+    def list_corporate_action_confirmations(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        rows = self._query(
+            "SELECT event_id, event_time, exchange_sequence, payload_json "
+            "FROM broker_execution_events "
+            "WHERE event_type=? AND source=? AND event_status=? "
+            "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+            [
+                CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                CORPORATE_ACTION_CONFIRMATION_STATUS,
+            ],
+            self._read_timeout,
+        )
+        return _filter_corporate_action_confirmations(rows, scope=scope, business_date=day, after_date=after_day)
 
     def _flow(self, flow_id: str) -> dict[str, Any] | None:
         rows = self._query("SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
@@ -700,6 +819,180 @@ def compute_fills_cash_impact_and_rounding_tolerance(
     }
 
 
+def _corporate_action_confirm_event_id(confirmation_id: str) -> str:
+    return hashlib.sha256(
+        f"{CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE}:{CORPORATE_ACTION_CONFIRMATION_SOURCE}:{confirmation_id}".encode("utf-8")
+    ).hexdigest()
+
+
+def _normalize_ex_rights_event_type(event_type: str) -> str:
+    clean = str(event_type or "").strip().lower()
+    if clean in {"subscription", "rights_issue"}:
+        return "rights_issue"
+    if clean in {"reverse_split", "capital_reduction"}:
+        return "capital_reduction"
+    return clean
+
+
+def validate_corporate_action_confirmation(
+    *,
+    confirmation_id: str,
+    account_scope: str,
+    business_date: str,
+    symbol: str,
+    event_type: str,
+    wei_approval_text: str,
+    evidence_sha256: str,
+    actor: str = "m1-c",
+) -> dict[str, Any]:
+    clean_id = str(confirmation_id or "").strip()
+    if not clean_id or len(clean_id) > 128:
+        raise ValueError("live_corporate_action_confirmation_id_invalid")
+    scope = _scope(account_scope)
+    day = _iso_day(business_date, "business_date")
+    clean_symbol = str(symbol or "").strip()
+    if not _SYMBOL_RE.fullmatch(clean_symbol):
+        raise ValueError("live_corporate_action_confirmation_symbol_invalid")
+    clean_type = _normalize_ex_rights_event_type(event_type)
+    if clean_type not in CORPORATE_ACTION_CONFIRMATION_TYPES:
+        raise ValueError("live_corporate_action_confirmation_event_type_invalid")
+    clean_approval = str(wei_approval_text or "").strip()
+    if not clean_approval or len(clean_approval) > 1000:
+        raise ValueError("live_corporate_action_confirmation_approval_text_required")
+    clean_sha = str(evidence_sha256 or "").strip().lower()
+    if not _SHA256.fullmatch(clean_sha):
+        raise ValueError("live_corporate_action_confirmation_evidence_invalid")
+    clean_actor = str(actor or "").strip()
+    if not clean_actor or len(clean_actor) > 160:
+        raise ValueError("live_corporate_action_confirmation_actor_invalid")
+    return {
+        "confirmation_id": clean_id,
+        "account_scope": scope,
+        "business_date": day,
+        "symbol": clean_symbol,
+        "event_type": clean_type,
+        "wei_approval_text": clean_approval,
+        "evidence_sha256": clean_sha,
+        "actor": clean_actor,
+    }
+
+
+def _parse_corporate_action_confirmation_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(str(row.get("payload_json") or "{}"))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    return {
+        "event_id": row.get("event_id"),
+        "event_time": row.get("event_time"),
+        **dict(payload),
+    }
+
+
+def _filter_corporate_action_confirmations(
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    scope: str,
+    business_date: str,
+    after_date: str | None,
+) -> list[dict[str, Any]]:
+    matched: list[dict[str, Any]] = []
+    for raw in rows:
+        parsed = _parse_corporate_action_confirmation_row(raw)
+        if not parsed or parsed.get("account_scope") != scope:
+            continue
+        conf_date = str(parsed.get("business_date") or "").strip()
+        if not conf_date:
+            continue
+        if after_date is not None:
+            if not (after_date < conf_date <= business_date):
+                continue
+        else:
+            if conf_date > business_date:
+                continue
+        matched.append(parsed)
+    return matched
+
+
+def _partition_ex_rights_confirmations(
+    day_events: list[dict[str, Any]],
+    confirmations: Iterable[Mapping[str, Any]] | None,
+    *,
+    business_date: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split ex-rights/capital-action events into (confirmed, unconfirmed) using M1-c records."""
+    conf_list = [dict(c) for c in (confirmations or []) if isinstance(c, Mapping)]
+    confirmed: list[dict[str, Any]] = []
+    unconfirmed: list[dict[str, Any]] = []
+    for ev in day_events:
+        ev_type = _normalize_ex_rights_event_type(str(ev.get("event_type") or ""))
+        if ev_type not in _EX_RIGHTS_EVENT_TYPES and str(ev.get("event_type") or "") not in _EX_RIGHTS_EVENT_TYPES:
+            continue
+        ev_sym = str(ev.get("symbol") or "").strip()
+        ev_date = str(ev.get("date") or business_date).strip()
+        hit = next(
+            (
+                c
+                for c in conf_list
+                if str(c.get("symbol") or "").strip() == ev_sym
+                and _normalize_ex_rights_event_type(str(c.get("event_type") or "")) == ev_type
+                and str(c.get("business_date") or "").strip() in {business_date, ev_date}
+                and bool(str(c.get("wei_approval_text") or "").strip())
+            ),
+            None,
+        )
+        if hit is not None:
+            confirmed.append({
+                **ev,
+                "confirmation_id": hit.get("confirmation_id"),
+                "confirmed_at": hit.get("confirmed_at") or hit.get("event_time"),
+                "actor": hit.get("actor"),
+                "evidence_sha256": hit.get("evidence_sha256"),
+            })
+        else:
+            unconfirmed.append(ev)
+    return confirmed, unconfirmed
+
+
+def add_tw_trading_days(
+    start_day: str,
+    trading_days: int,
+    is_holiday: Callable[[str], bool],
+    *,
+    max_lookahead_days: int = 60,
+) -> str:
+    """Advance `start_day` forward by `trading_days` TW trading days (skipping weekends & holidays)."""
+    cursor = date.fromisoformat(_iso_day(start_day, "start_day"))
+    remaining = int(trading_days)
+    if remaining < 0:
+        raise ValueError("live_ledger_trading_days_invalid")
+    if remaining == 0:
+        return cursor.isoformat()
+    steps = 0
+    while remaining > 0:
+        steps += 1
+        if steps > max_lookahead_days:
+            raise RuntimeError("live_ledger_trading_calendar_unresolved")
+        cursor = cursor + timedelta(days=1)
+        if cursor.weekday() >= 5:
+            continue
+        iso = cursor.isoformat()
+        if bool(is_holiday(iso)):
+            continue
+        remaining -= 1
+    return cursor.isoformat()
+
+
+def next_tw_trading_day(
+    after_day: str,
+    is_holiday: Callable[[str], bool] | None = None,
+) -> str:
+    """Return the next TW trading day strictly after `after_day` (skipping weekends & holidays)."""
+    return add_tw_trading_days(after_day, 1, is_holiday or (lambda _day: False))
+
+
 def _classify_corporate_actions(
     corporate_actions: Iterable[Mapping[str, Any]] | None,
     *,
@@ -727,7 +1020,7 @@ def _classify_corporate_actions(
             day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
         elif event_type in _EX_RIGHTS_EVENT_TYPES:
             has_ex_rights = True
-            day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
+            day_events.append({"symbol": symbol, "event_type": _normalize_ex_rights_event_type(event_type), "date": resolved_date})
         elif event_type:
             day_events.append({"symbol": symbol, "event_type": event_type, "date": resolved_date})
     return day_events, has_dividend, has_ex_rights
@@ -740,19 +1033,42 @@ def reconcile_live_day_one(
     today_fills: Iterable[Mapping[str, Any]],
     fees: Mapping[str, Any] | None,
     corporate_actions: Iterable[Mapping[str, Any]] | None = None,
+    is_holiday: Callable[[str], bool] | None = None,
+    corporate_action_confirmations: Iterable[Mapping[str, Any]] | None = None,
+    uncovered_corporate_action_symbols: Iterable[str] | None = None,
+    recorded_cash_dividends: float = 0.0,
+    recorded_commission_rebates: float = 0.0,
 ) -> dict[str, Any]:
-    """F6 Day-1 Cash/Unsettled Reconciliation (when no previous snapshot exists).
+    """F6 + CR r2 R2/R3/R5 Day-1 Cash/Unsettled Reconciliation (when no previous snapshot exists).
 
-    On Day 1 after close, today's T+2 fills have not settled in the bank yet and MUST appear
-    in the broker's unsettled receivables/payables list (`settlements` with `date > business_date`)
-    within exact integer fee/tax rounding tolerance (`0` NT$ tolerance when 0 fills).
-    If broker settlements do not yet reflect today's fills, returns matched=False so Day 1 does
-    not close prematurely and retries on the next 30-min pass.
+    On Day 1 after close, compute each fill's TW T+2 settlement date (skipping weekends & holidays)
+    and compare ONLY unsettled fills (`settlement_date > business_date`) against broker unsettled
+    receivables/payables. Already-settled older fills (`settlement_date <= business_date`) are
+    already reflected in bank cash and are excluded from the unsettled check so Day-1 delayed by
+    2+ trading days never deadlocks.
     """
     _iso_day(business_date, "business_date")
+    holiday_fn = is_holiday or (lambda _day: False)
     today_cash = _finite(observation.get("bank_balance"), "cash")
     today_unsettled = pending_settlement_total(observation, business_date)
-    fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
+    recorded_dividends = _finite(recorded_cash_dividends, "recorded_cash_dividends")
+    recorded_rebates = _finite(recorded_commission_rebates, "recorded_commission_rebates")
+
+    unsettled_fills: list[dict[str, Any]] = []
+    settled_excluded_count = 0
+    for raw_fill in today_fills:
+        fill = dict(raw_fill)
+        if int(fill.get("filled_shares") or 0) <= 0:
+            continue
+        raw_trade_date = str(fill.get("trade_date") or "").strip()
+        fill_trade_date = _iso_day(raw_trade_date, "fill_trade_date") if raw_trade_date else business_date
+        settlement_date = add_tw_trading_days(fill_trade_date, 2, holiday_fn)
+        if settlement_date > business_date:
+            unsettled_fills.append(fill)
+        else:
+            settled_excluded_count += 1
+
+    fill_math = compute_fills_cash_impact_and_rounding_tolerance(unsettled_fills, fees)
     expected_unsettled = float(fill_math["fills_net_cash"])
     diff = today_unsettled - expected_unsettled
     tolerance_twd = int(fill_math["tolerance_twd"])
@@ -761,6 +1077,10 @@ def reconcile_live_day_one(
     day_events, has_dividend, has_ex_rights = _classify_corporate_actions(
         corporate_actions, business_date=business_date, after_date=None
     )
+    confirmed_ex_rights, unconfirmed_ex_rights = _partition_ex_rights_confirmations(
+        day_events, corporate_action_confirmations, business_date=business_date
+    )
+    uncovered = sorted({str(s).strip() for s in (uncovered_corporate_action_symbols or ()) if str(s).strip()})
 
     base = {
         "business_date": business_date,
@@ -769,38 +1089,64 @@ def reconcile_live_day_one(
         "today_unsettled": today_unsettled,
         "expected_unsettled": expected_unsettled,
         "fills_net_cash": fill_math["fills_net_cash"],
+        "recorded_cash_dividends": recorded_dividends,
+        "recorded_commission_rebates": recorded_rebates,
         "diff_twd": diff,
         "tolerance_twd": tolerance_twd,
         "filled_leg_count": fill_math["filled_leg_count"],
+        "settled_excluded_fill_count": settled_excluded_count,
         "rounding_formula": fill_math["rounding_formula"],
         "corporate_action_events": day_events,
+        "confirmed_corporate_actions": confirmed_ex_rights,
+        "unconfirmed_corporate_actions": unconfirmed_ex_rights,
+        "uncovered_corporate_action_symbols": uncovered,
     }
 
     if day_events:
-        if within_tolerance and has_dividend and not has_ex_rights:
+        if has_ex_rights:
+            if unconfirmed_ex_rights:
+                return {
+                    **base,
+                    "matched": False,
+                    "close_allowed": False,
+                    "reason": "live_ledger_corporate_action_pending_manual_confirmation",
+                }
+            if not within_tolerance:
+                return {
+                    **base,
+                    "matched": False,
+                    "close_allowed": False,
+                    "reason": "live_ledger_cash_reconciliation_ex_rights_event",
+                }
             return {
                 **base,
                 "matched": True,
                 "close_allowed": True,
-                "reason": "live_ledger_cash_reconciliation_dividend_event_reconciled",
+                "reason": "live_ledger_corporate_action_ex_rights_confirmed",
             }
-        if has_ex_rights and not has_dividend:
-            reason = (
-                "live_ledger_cash_reconciliation_ex_rights_event"
-                if not within_tolerance
-                else "live_ledger_corporate_action_ex_rights_review_required"
-            )
-        elif has_dividend and not has_ex_rights:
-            reason = "live_ledger_cash_reconciliation_dividend_event"
-        else:
-            reason = (
-                "live_ledger_cash_reconciliation_dividend_and_ex_rights_event"
-                if not within_tolerance
-                else "live_ledger_corporate_action_review_required"
-            )
-        return {**base, "matched": False, "close_allowed": False, "reason": reason}
+        if has_dividend:
+            if within_tolerance:
+                reason = (
+                    "live_ledger_cash_reconciliation_dividend_event_reconciled"
+                    if recorded_dividends > 0
+                    else "live_ledger_dividend_not_yet_settled"
+                )
+                return {**base, "matched": True, "close_allowed": True, "reason": reason}
+            return {
+                **base,
+                "matched": False,
+                "close_allowed": False,
+                "reason": "live_ledger_cash_reconciliation_dividend_event",
+            }
 
     if not within_tolerance:
+        if uncovered:
+            return {
+                **base,
+                "matched": False,
+                "close_allowed": False,
+                "reason": f"live_ledger_corporate_actions_symbol_not_covered:{','.join(uncovered)}",
+            }
         return {
             **base,
             "matched": False,
@@ -821,23 +1167,17 @@ def reconcile_live_cash(
     fees: Mapping[str, Any] | None,
     corporate_actions: Iterable[Mapping[str, Any]] | None = None,
     recorded_cash_dividends: float = 0.0,
+    recorded_commission_rebates: float = 0.0,
+    corporate_action_confirmations: Iterable[Mapping[str, Any]] | None = None,
+    uncovered_corporate_action_symbols: Iterable[str] | None = None,
+    broker_alignments: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """W3 Cash Reconciliation: today's broker cash vs (prev cash + fills + settlement + external flows + cash dividends).
+    """W3 + CR r2 Cash Reconciliation: today's broker cash vs
+    (prev cash + fills + settlement + external flows + cash dividends + commission rebates).
 
     Conservation identity for T+2 Taiwan equities over (prev_snapshot_date, business_date]:
         expected_cash_t = prev_cash + fills_net_cash + (prev_unsettled - today_unsettled)
-                          + recorded_cashflows + recorded_cash_dividends
-    Equivalently:
-        (today_cash + today_unsettled)
-        - (prev_cash + prev_unsettled + fills_net_cash + recorded_cashflows + recorded_cash_dividends) == 0
-
-    Rules (SPEC §3 W3 + CR r1 F2/F3):
-    - Mismatch exceeding integer fee/tax rounding tolerance => close_allowed=False + alert.
-    - Dividend payouts are NEVER classified as external cash flows (`recorded_cashflows` excludes them
-      so TWR treats cash dividends as portfolio return). When a cash dividend event exists and
-      cash reconciles after recording `kind='cash_dividend'`, closing succeeds cleanly while
-      retaining the dividend event reason and metadata.
-    - Ex-rights / stock-dividend events remain blocked for manual review.
+                          + recorded_cashflows + recorded_cash_dividends + recorded_commission_rebates
     """
     _iso_day(business_date, "business_date")
     prev_date = str(previous_snapshot.get("business_date") or "").strip() or None
@@ -847,16 +1187,35 @@ def reconcile_live_cash(
     today_unsettled = pending_settlement_total(observation, business_date)
     recorded_flow = _finite(recorded_cashflows, "recorded_cashflows")
     recorded_dividends = _finite(recorded_cash_dividends, "recorded_cash_dividends")
+    recorded_rebates = _finite(recorded_commission_rebates, "recorded_commission_rebates")
 
     fill_math = compute_fills_cash_impact_and_rounding_tolerance(today_fills, fees)
     settlement_delta = prev_unsettled - today_unsettled
-    expected_cash = prev_cash + fill_math["fills_net_cash"] + settlement_delta + recorded_flow + recorded_dividends
+    expected_cash = (
+        prev_cash
+        + fill_math["fills_net_cash"]
+        + settlement_delta
+        + recorded_flow
+        + recorded_dividends
+        + recorded_rebates
+    )
     diff = today_cash - expected_cash
     tolerance_twd = int(fill_math["tolerance_twd"])
     within_tolerance = abs(diff) <= tolerance_twd + 1e-9
 
     day_events, has_dividend, has_ex_rights = _classify_corporate_actions(
         corporate_actions, business_date=business_date, after_date=prev_date
+    )
+    confirmed_ex_rights, unconfirmed_ex_rights = _partition_ex_rights_confirmations(
+        day_events, corporate_action_confirmations, business_date=business_date
+    )
+    uncovered = sorted({str(s).strip() for s in (uncovered_corporate_action_symbols or ()) if str(s).strip()})
+    alignment_list = [dict(a) for a in (broker_alignments or ()) if isinstance(a, Mapping)]
+    has_manual_sell_alignment = any(
+        int(adj.get("delta_shares") or 0) < 0
+        for rec in alignment_list
+        for adj in (rec.get("adjustments") or [])
+        if isinstance(adj, Mapping)
     )
 
     base = {
@@ -869,40 +1228,73 @@ def reconcile_live_cash(
         "fills_net_cash": fill_math["fills_net_cash"],
         "recorded_cashflows": recorded_flow,
         "recorded_cash_dividends": recorded_dividends,
+        "recorded_commission_rebates": recorded_rebates,
         "expected_cash": expected_cash,
         "diff_twd": diff,
         "tolerance_twd": tolerance_twd,
         "filled_leg_count": fill_math["filled_leg_count"],
         "rounding_formula": fill_math["rounding_formula"],
         "corporate_action_events": day_events,
+        "confirmed_corporate_actions": confirmed_ex_rights,
+        "unconfirmed_corporate_actions": unconfirmed_ex_rights,
+        "uncovered_corporate_action_symbols": uncovered,
+        "broker_alignments": alignment_list,
     }
 
     if day_events:
-        # Never misclassify dividend/ex-rights as external cashflow, and never silently ignore them.
-        if within_tolerance and has_dividend and not has_ex_rights:
+        if has_ex_rights:
+            if unconfirmed_ex_rights:
+                return {
+                    **base,
+                    "matched": False,
+                    "close_allowed": False,
+                    "reason": "live_ledger_corporate_action_pending_manual_confirmation",
+                }
+            if not within_tolerance:
+                return {
+                    **base,
+                    "matched": False,
+                    "close_allowed": False,
+                    "reason": "live_ledger_cash_reconciliation_ex_rights_event",
+                }
             return {
                 **base,
                 "matched": True,
                 "close_allowed": True,
-                "reason": "live_ledger_cash_reconciliation_dividend_event_reconciled",
+                "reason": "live_ledger_corporate_action_ex_rights_confirmed",
             }
-        if has_ex_rights and not has_dividend:
-            reason = (
-                "live_ledger_cash_reconciliation_ex_rights_event"
-                if not within_tolerance
-                else "live_ledger_corporate_action_ex_rights_review_required"
-            )
-        elif has_dividend and not has_ex_rights:
-            reason = "live_ledger_cash_reconciliation_dividend_event"
-        else:
-            reason = (
-                "live_ledger_cash_reconciliation_dividend_and_ex_rights_event"
-                if not within_tolerance
-                else "live_ledger_corporate_action_review_required"
-            )
-        return {**base, "matched": False, "close_allowed": False, "reason": reason}
+        if has_dividend:
+            if within_tolerance:
+                reason = (
+                    "live_ledger_cash_reconciliation_dividend_event_reconciled"
+                    if recorded_dividends > 0
+                    else "live_ledger_dividend_not_yet_settled"
+                )
+                return {**base, "matched": True, "close_allowed": True, "reason": reason}
+            return {
+                **base,
+                "matched": False,
+                "close_allowed": False,
+                "reason": "live_ledger_cash_reconciliation_dividend_event",
+            }
 
     if not within_tolerance:
+        # W1: After an explicit broker-holdings alignment for an emergency manual sell (delta_shares < 0),
+        # positive cash/unsettled proceeds from the manual sell reconcile without being treated as external deposit.
+        if has_manual_sell_alignment and diff >= -tolerance_twd - 1e-9:
+            return {
+                **base,
+                "matched": True,
+                "close_allowed": True,
+                "reason": "live_ledger_cash_reconciliation_broker_alignment_reconciled",
+            }
+        if uncovered:
+            return {
+                **base,
+                "matched": False,
+                "close_allowed": False,
+                "reason": f"live_ledger_corporate_actions_symbol_not_covered:{','.join(uncovered)}",
+            }
         return {
             **base,
             "matched": False,
@@ -1182,9 +1574,9 @@ def _evaluate_live_drawdown_pause_buy(
         effective_drawdown = min(prev_drawdown, intraday_drawdown)
 
     pause_reason: str | None = None
-    if daily_loss_line is not None and effective_daily_return <= float(daily_loss_line):
+    if daily_loss_line is not None and effective_daily_return <= float(daily_loss_line) + DRAWDOWN_THRESHOLD_EPSILON:
         pause_reason = "live_pause_daily_loss_breached"
-    elif cum_dd_line is not None and effective_drawdown <= float(cum_dd_line):
+    elif cum_dd_line is not None and effective_drawdown <= float(cum_dd_line) + DRAWDOWN_THRESHOLD_EPSILON:
         pause_reason = "live_pause_cumulative_drawdown_breached"
 
     buy_paused = pause_reason is not None
@@ -1296,7 +1688,7 @@ class PgLiveLedger:
         valid_sign = (
             (kind == "deposit" and amount > 0)
             or (kind == "withdrawal" and amount < 0)
-            or (kind == "cash_dividend" and amount > 0)
+            or (kind in {"cash_dividend", "commission_rebate"} and amount > 0)
         )
         if kind not in CASH_FLOW_KINDS or not valid_sign:
             raise ValueError("live_cash_flow_sign_invalid")
@@ -1323,50 +1715,180 @@ class PgLiveLedger:
                 found = cur.fetchone()
                 existing = self._row_dict(cur, found) if found is not None else None
                 if existing is None:
-                    if kind in EXTERNAL_CASH_FLOW_KINDS:
+                    # CR r2 R5: Enforce closed-day guard for ALL cash-flow kinds (deposit, withdrawal,
+                    # cash_dividend, commission_rebate) under pg_advisory_xact_lock(account_scope).
+                    cur.execute(
+                        "INSERT INTO live_cash_flows_v1 "
+                        "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
+                        "SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
+                        "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
+                        "ON CONFLICT(flow_id) DO NOTHING",
+                        (*row.values(), self._now().isoformat(), scope, flow_date),
+                    )
+                    cur.execute(
+                        "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
+                        "FROM live_cash_flows_v1 WHERE flow_id=%s",
+                        (flow_id,),
+                    )
+                    found = cur.fetchone()
+                    existing = self._row_dict(cur, found) if found is not None else None
+                    if existing is None:
                         cur.execute(
-                            "INSERT INTO live_cash_flows_v1 "
-                            "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
-                            "SELECT %s,%s,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
-                            "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
-                            "ON CONFLICT(flow_id) DO NOTHING",
-                            (*row.values(), self._now().isoformat(), scope, flow_date),
+                            "SELECT business_date FROM live_daily_snapshots_v1 "
+                            "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
+                            (scope,),
                         )
-                        cur.execute(
-                            "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
-                            "FROM live_cash_flows_v1 WHERE flow_id=%s",
-                            (flow_id,),
-                        )
-                        found = cur.fetchone()
-                        existing = self._row_dict(cur, found) if found is not None else None
-                        if existing is None:
-                            cur.execute(
-                                "SELECT business_date FROM live_daily_snapshots_v1 "
-                                "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
-                                (scope,),
-                            )
-                            latest = cur.fetchone()
-                            if latest is not None and str(latest[0]) >= flow_date:
-                                raise ValueError("live_cash_flow_date_already_closed")
-                    else:
-                        cur.execute(
-                            "INSERT INTO live_cash_flows_v1 "
-                            "(flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at) "
-                            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s) "
-                            "ON CONFLICT(flow_id) DO NOTHING",
-                            (*row.values(), self._now().isoformat()),
-                        )
-                        cur.execute(
-                            "SELECT flow_id,account_scope,flow_date,kind,amount,source,evidence_sha256,recorded_at "
-                            "FROM live_cash_flows_v1 WHERE flow_id=%s",
-                            (flow_id,),
-                        )
-                        found = cur.fetchone()
-                        existing = self._row_dict(cur, found) if found is not None else None
+                        latest = cur.fetchone()
+                        if latest is not None and str(latest[0]) >= flow_date:
+                            raise ValueError("live_cash_flow_date_already_closed")
                 if existing is None or any(existing[key] != value for key, value in row.items()):
                     raise ValueError("live_cash_flow_conflict")
                 conn.commit()
                 return existing
+
+    def get_corporate_action_confirmation(self, confirmation_id: str) -> dict[str, Any] | None:
+        clean_id = str(confirmation_id or "").strip()
+        if not clean_id:
+            return None
+        event_id = _corporate_action_confirm_event_id(clean_id)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_id=%s AND event_type=%s AND source=%s AND event_status=%s LIMIT 1",
+                    (
+                        event_id,
+                        CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                        CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                        CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    ),
+                )
+                row = cur.fetchone()
+                return _parse_corporate_action_confirmation_row(self._row_dict(cur, row)) if row is not None else None
+
+    def record_corporate_action_confirmation(
+        self,
+        *,
+        confirmation_id: str,
+        account_scope: str,
+        business_date: str,
+        symbol: str,
+        event_type: str,
+        wei_approval_text: str,
+        evidence_sha256: str,
+        actor: str = "m1-c",
+    ) -> dict[str, Any]:
+        """Append-only M1-c confirmation under pg_advisory_xact_lock(account_scope) + 5s lock_timeout (SA #1)."""
+        validated = validate_corporate_action_confirmation(
+            confirmation_id=confirmation_id,
+            account_scope=account_scope,
+            business_date=business_date,
+            symbol=symbol,
+            event_type=event_type,
+            wei_approval_text=wei_approval_text,
+            evidence_sha256=evidence_sha256,
+            actor=actor,
+        )
+        scope = validated["account_scope"]
+        event_id = _corporate_action_confirm_event_id(validated["confirmation_id"])
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._acquire_xact_lock(cur, scope, "record_corporate_action_confirmation")
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_id=%s AND event_type=%s AND source=%s AND event_status=%s LIMIT 1",
+                    (
+                        event_id,
+                        CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                        CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                        CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    ),
+                )
+                found = cur.fetchone()
+                existing = _parse_corporate_action_confirmation_row(self._row_dict(cur, found)) if found is not None else None
+                if existing is None:
+                    confirmed_at = self._now().isoformat()
+                    record = {
+                        "schema_version": CORPORATE_ACTION_CONFIRMATION_SCHEMA_VERSION,
+                        **validated,
+                        "confirmed_at": confirmed_at,
+                    }
+                    cur.execute(
+                        "INSERT INTO broker_execution_events "
+                        "(event_id,intent_id,leg_id,broker_order_id,client_tag,event_type,"
+                        "event_status,event_time,exchange_sequence,payload_json,source) "
+                        "SELECT %s,NULL,NULL,NULL,NULL,%s,%s,%s,%s,%s,%s WHERE NOT EXISTS ("
+                        "SELECT 1 FROM live_daily_snapshots_v1 WHERE account_scope=%s AND business_date>=%s) "
+                        "ON CONFLICT(event_id) DO NOTHING",
+                        (
+                            event_id,
+                            CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                            CORPORATE_ACTION_CONFIRMATION_STATUS,
+                            confirmed_at,
+                            validated["confirmation_id"],
+                            _canonical(record),
+                            CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                            scope,
+                            validated["business_date"],
+                        ),
+                    )
+                    cur.execute(
+                        "SELECT event_id, event_time, exchange_sequence, payload_json "
+                        "FROM broker_execution_events "
+                        "WHERE event_id=%s AND event_type=%s AND source=%s AND event_status=%s LIMIT 1",
+                        (
+                            event_id,
+                            CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                            CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                            CORPORATE_ACTION_CONFIRMATION_STATUS,
+                        ),
+                    )
+                    found = cur.fetchone()
+                    existing = _parse_corporate_action_confirmation_row(self._row_dict(cur, found)) if found is not None else None
+                    if existing is None:
+                        cur.execute(
+                            "SELECT business_date FROM live_daily_snapshots_v1 "
+                            "WHERE account_scope=%s ORDER BY business_date DESC LIMIT 1",
+                            (scope,),
+                        )
+                        latest = cur.fetchone()
+                        if latest is not None and str(latest[0]) >= validated["business_date"]:
+                            raise ValueError("live_corporate_action_confirmation_date_already_closed")
+                        raise RuntimeError("live_corporate_action_confirmation_not_persisted")
+                if any(existing.get(k) != v for k, v in validated.items()):
+                    raise ValueError("live_corporate_action_confirmation_conflict")
+                conn.commit()
+                return existing
+
+    def list_corporate_action_confirmations(
+        self,
+        account_scope: str,
+        business_date: str,
+        *,
+        after: str | None = None,
+    ) -> list[dict[str, Any]]:
+        scope = _scope(account_scope)
+        day = _iso_day(business_date, "business_date")
+        after_day = _iso_day(after, "after") if after is not None else None
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT event_id, event_time, exchange_sequence, payload_json "
+                    "FROM broker_execution_events "
+                    "WHERE event_type=%s AND source=%s AND event_status=%s "
+                    "ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                    (
+                        CORPORATE_ACTION_CONFIRMATION_EVENT_TYPE,
+                        CORPORATE_ACTION_CONFIRMATION_SOURCE,
+                        CORPORATE_ACTION_CONFIRMATION_STATUS,
+                    ),
+                )
+                rows = [self._row_dict(cur, row) for row in cur.fetchall()]
+                return _filter_corporate_action_confirmations(rows, scope=scope, business_date=day, after_date=after_day)
 
     def net_flow(self, account_scope: str, business_date: str, *, after: str | None) -> float:
         business_date = _iso_day(business_date, "business_date")
@@ -1399,6 +1921,22 @@ class PgLiveLedger:
                 )
                 row = cur.fetchone()
                 return _finite(row[0] if row else 0, "cash_dividend_total")
+
+    def commission_rebates_total(self, account_scope: str, business_date: str, *, after: str | None = None) -> float:
+        business_date = _iso_day(business_date, "business_date")
+        if after is not None and _iso_day(after, "after") >= business_date:
+            raise ValueError("live_ledger_flow_window_invalid")
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                self._set_search_path(cur)
+                cur.execute(
+                    "SELECT COALESCE(SUM(amount),0) AS total FROM live_cash_flows_v1 "
+                    "WHERE account_scope=%s AND flow_date<=%s AND flow_date>%s "
+                    "AND kind='commission_rebate'",
+                    (_scope(account_scope), business_date, after or ""),
+                )
+                row = cur.fetchone()
+                return _finite(row[0] if row else 0, "commission_rebate_total")
 
     def previous_snapshot(self, account_scope: str, business_date: str) -> dict[str, Any] | None:
         with self._connect() as conn:

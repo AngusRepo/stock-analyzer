@@ -234,7 +234,7 @@ export function buildAdminGcpTriggerTaskMap(
         throw new Error(`live_daily_snapshot_http_${response.status}`)
       }
       const st = String(payload.status ?? '')
-      if (st === 'ok' || st === 'already_closed' || st === 'not_started' || st === 'skipped') {
+      if (st === 'ok' || st === 'already_closed' || st === 'not_started' || st === 'skipped' || st === 'retry_pending') {
         return JSON.stringify(payload)
       }
       throw new Error(`live_daily_snapshot_${st || 'failed'}:${String(payload.reason ?? 'unknown')}`)

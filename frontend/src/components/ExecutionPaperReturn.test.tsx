@@ -134,17 +134,18 @@ test('Card #963 W4: surfaces drawdown buy-pause reason code inline when buy_paus
   assert.ok(html.includes('賣單與停損照常'), 'must clarify sells and stop-losses remain active')
 })
 
-test('Card #963 CR r1: surfaces 讀不到 when drawdown pause config is unreadable', () => {
-  const html = renderToStaticMarkup(
+test('Card #963 CR r1/r2: surfaces 讀不到 when live is active and hides it when live mode is disabled', () => {
+  const htmlLiveActive = renderToStaticMarkup(
     <ExecutionPaperReturnBody
       data={{
         status: 'live_submission_open',
         durable_pause: false,
         drawdown_pause: {
-          status: 'unreadable',
+          status: 'unavailable',
           enabled: false,
           buy_paused: false,
-          reason: 'live_config_unavailable',
+          reason: 'live_ledger_status_timeout',
+          live_active: true,
         },
       }}
       isError={false}
@@ -155,9 +156,41 @@ test('Card #963 CR r1: surfaces 讀不到 when drawdown pause config is unreadab
       onRefresh={() => {}}
     />,
   )
-  assert.ok(html.includes('data-testid="execution-drawdown-pause-unreadable"'), 'must render unreadable state line')
-  assert.ok(html.includes('實盤回撤停買：讀不到'), 'must display 讀不到 instead of 沒有停買')
-  assert.ok(html.includes('live_config_unavailable'), 'must show exact unreadable reason code')
+  assert.ok(htmlLiveActive.includes('data-testid="execution-drawdown-pause-unreadable"'), 'must render unreadable state line when live is active')
+  assert.ok(htmlLiveActive.includes('實盤回撤停買：讀不到'), 'must display 讀不到 instead of 沒有停買')
+  assert.ok(htmlLiveActive.includes('live_ledger_status_timeout'), 'must show exact unreadable reason code')
+
+  // CR r2 #5: when live mode is disabled (paper + no active trial), hide the alarming 讀不到 badge.
+  const htmlPaperDisabled = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={{
+        status: 'live_submission_paused',
+        durable_pause: true,
+        trial_authorization: {
+          trial_enabled: false,
+          valid: false,
+          missing_fields: [],
+          reason: 'live_trial_disabled',
+          summary: null,
+        },
+        drawdown_pause: {
+          status: 'unavailable',
+          enabled: false,
+          buy_paused: false,
+          reason: 'live_config_unavailable',
+          live_active: false,
+        },
+      }}
+      isError={false}
+      dataUpdatedAt={Date.parse('2026-12-25T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  assert.ok(!htmlPaperDisabled.includes('execution-drawdown-pause-unreadable'), 'must hide 讀不到 when live mode is disabled')
+  assert.ok(!htmlPaperDisabled.includes('實盤回撤停買：讀不到'), 'must not display alarming 讀不到 text when paper/disabled')
 })
 
 test('F1: read failure NEVER displays 已停止 even when cache still holds stale paused data', () => {

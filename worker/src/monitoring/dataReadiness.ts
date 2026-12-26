@@ -200,3 +200,110 @@ export const MATERIALIZATION_SOURCES: Array<{ key: string; label: string; source
   { key: 'business_signal', label: '景氣對策信號', source: 'canonical_regime_context_daily dataset=tw_business_indicators', warnLagDays: 45, failLagDays: 60, scope: '景氣月頻資料' },
   { key: 'gdelt_global_news', label: 'GDELT 全球新聞脈絡', source: 'external_evidence_items source_id=gdelt_events', warnLagDays: 7, failLagDays: 14, required: false, scope: '最新消息下方全球脈絡' },
 ]
+
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// All statements in this module are read-only monitoring queries on market.*.
+export const DATA_READINESS_ROWID_MARK_PG_SQL_BY_TABLE = {
+  stock_prices: 'SELECT MAX(id) AS mark FROM market.stock_prices',
+  chip_data: 'SELECT MAX(id) AS mark FROM market.chip_data',
+  technical_indicators: 'SELECT MAX(id) AS mark FROM market.technical_indicators',
+  canonical_market_daily: 'SELECT MAX(legacy_rowid) AS mark FROM market.canonical_market_daily',
+} as const
+
+export const DATA_READINESS_LATEST_DATE_PG_SQL_BY_TABLE = {
+  stock_prices: 'SELECT MAX(date) AS latest_date FROM market.stock_prices',
+  chip_data: 'SELECT MAX(date) AS latest_date FROM market.chip_data',
+  technical_indicators: 'SELECT MAX(date) AS latest_date FROM market.technical_indicators',
+} as const
+
+export const DATA_READINESS_COUNT_ON_DATE_PG_SQL_BY_TABLE = {
+  stock_prices: 'SELECT COUNT(*) AS count FROM market.stock_prices WHERE date = $1',
+  chip_data: 'SELECT COUNT(*) AS count FROM market.chip_data WHERE date = $1',
+  technical_indicators: 'SELECT COUNT(*) AS count FROM market.technical_indicators WHERE date = $1',
+} as const
+
+export function buildDataReadinessLatestForSymbolPgSql(
+  table: 'canonical_market_index_daily' | 'canonical_futures_daily',
+  daySession: boolean,
+): string {
+  const qualified = table === 'canonical_market_index_daily'
+    ? 'market.canonical_market_index_daily'
+    : table === 'canonical_futures_daily'
+      ? 'market.canonical_futures_daily'
+      : ''
+  if (!qualified) throw new Error(`data_readiness_invalid_symbol_table:${table}`)
+  const session = daySession ? " AND session = 'day'" : ''
+  return `SELECT MAX(date) AS latest_date FROM ${qualified} WHERE symbol = $1${session}`
+}
+
+export function buildDataReadinessCountForSymbolsPgSql(
+  table: 'canonical_market_index_daily' | 'canonical_futures_daily',
+  symbolCount: number,
+  daySession: boolean,
+): string {
+  const qualified = table === 'canonical_market_index_daily'
+    ? 'market.canonical_market_index_daily'
+    : table === 'canonical_futures_daily'
+      ? 'market.canonical_futures_daily'
+      : ''
+  if (!qualified) throw new Error(`data_readiness_invalid_symbol_table:${table}`)
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`data_readiness_invalid_symbol_count:${symbolCount}`)
+  }
+  const marks = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  const session = daySession ? " AND session = 'day'" : ''
+  return ({
+    pgSql: `SELECT COUNT(*) AS rows_on_latest FROM ${qualified} WHERE symbol IN (${marks})${session} AND date = $${symbolCount + 1}`,
+  }).pgSql
+}
+
+export const DATA_READINESS_REGIME_CONTEXT_LATEST_PG_SQL =
+  'SELECT MAX(date) AS latest_date FROM market.canonical_regime_context_daily WHERE dataset = $1'
+
+export const DATA_READINESS_REGIME_CONTEXT_COUNT_PG_SQL =
+  'SELECT COUNT(*) AS rows_on_latest FROM market.canonical_regime_context_daily WHERE dataset = $1 AND date = $2'
+
+export const DATA_READINESS_LISTED_OTC_HIT_PG_SQL =
+  "SELECT 1 AS hit FROM market.canonical_market_daily WHERE date = $1 AND market_segment = 'LISTED_OTC' LIMIT 1"
+
+export const DATA_READINESS_CANONICAL_MARKET_PREV_DATE_PG_SQL =
+  'SELECT MAX(date) AS d FROM market.canonical_market_daily WHERE date < $1'
+
+export const DATA_READINESS_CANONICAL_MARKET_MAX_DATE_PG_SQL =
+  'SELECT MAX(date) AS d FROM market.canonical_market_daily'
+
+export const DATA_READINESS_MARKET_OVERVIEW_STATS_PG_SQL = `SELECT COUNT(CASE WHEN prev.close IS NOT NULL THEN 1 END) AS market_breadth_rows,
+          COUNT(CASE WHEN cur.volume IS NOT NULL OR cur.value IS NOT NULL THEN 1 END) AS turnover_rows,
+          COUNT(*) AS rows_on_latest
+     FROM market.canonical_market_daily cur
+     LEFT JOIN market.canonical_market_daily prev
+       ON prev.stock_id = cur.stock_id AND prev.date = $1 AND prev.market_segment = cur.market_segment
+    WHERE cur.date = $2 AND cur.market_segment = 'LISTED_OTC' AND cur.close IS NOT NULL`
+
+export const DATA_READINESS_LATEST_BY_DATE_MAX_PG_SQL_BY_TABLE = {
+  canonical_market_summary_daily: 'SELECT MAX(date) AS latest_date FROM market.canonical_market_summary_daily',
+  canonical_institutional_amount_daily: 'SELECT MAX(date) AS latest_date FROM market.canonical_institutional_amount_daily',
+} as const
+
+export const DATA_READINESS_LATEST_BY_DATE_STATS_PG_SQL_BY_TABLE = {
+  canonical_market_summary_daily: `SELECT COUNT(*) AS rows_on_latest,
+       SUM(CASE WHEN margin_balance_value IS NOT NULL OR margin_balance_units IS NOT NULL THEN 1 ELSE 0 END)::bigint AS margin_rows,
+       SUM(CASE WHEN short_balance_units IS NOT NULL THEN 1 ELSE 0 END)::bigint AS short_rows
+  FROM market.canonical_market_summary_daily WHERE date = $1`,
+  canonical_institutional_amount_daily:
+    'SELECT COUNT(*) AS rows_on_latest FROM market.canonical_institutional_amount_daily WHERE date = $1',
+} as const
+
+export const DATA_READINESS_GDELT_RECENT_COUNT_PG_SQL =
+  "SELECT COUNT(*) AS rows_on_latest FROM market.external_evidence_items WHERE source_id = 'gdelt_events' AND published_at >= $1 AND accepted = 1"
+
+export const DATA_READINESS_GDELT_LATEST_DATE_PG_SQL =
+  "SELECT published_at AS latest_date FROM market.external_evidence_items WHERE source_id = 'gdelt_events' AND accepted = 1 ORDER BY published_at DESC, id ASC LIMIT 1"
+
+// Single JSON parse via sv_compat.json_extract (validates jsonb internally, zero duplicate JSON parsing).
+export const DATA_READINESS_GDELT_QUALITY_PG_SQL = `SELECT freshness_status, latest_materialization,
+                      sv_compat.json_extract(metrics_json, '$.root_cause') AS root_cause
+                 FROM market.source_quality_metrics
+                WHERE source = 'gdelt_events' AND dataset = $1
+                ORDER BY as_of_date DESC, id ASC
+                LIMIT 1`

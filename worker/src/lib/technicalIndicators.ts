@@ -456,6 +456,44 @@ export const INDICATOR_RECENT_PRICES_AS_OF_SQL =
 export const INDICATOR_RECENT_PRICES_SQL =
   'SELECT date, close, high, low, volume FROM stock_prices WHERE stock_id=? ORDER BY date DESC LIMIT 70'
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared writers on market.technical_indicators:
+//   - worker/src/lib/technicalIndicators.ts (single-row UNIQUE(stock_id, date) upsert)
+//   - scripts/backfill.ts (historical backfill)
+//   - worker/src/lib/datasetSnapshots.ts (retention/snapshot helpers)
+//   - worker/src/lib/legacyHotDataRetirement.ts, worker/src/lib/retentionExactRows.ts,
+//     ml-controller/services/retention_archive.py (cold retention)
+export const INDICATOR_RECENT_PRICES_AS_OF_PG_SQL =
+  'SELECT date, close, high, low, volume FROM market.stock_prices WHERE stock_id = $1 AND date <= $2 ORDER BY date DESC LIMIT 70'
+
+export const INDICATOR_RECENT_PRICES_PG_SQL =
+  'SELECT date, close, high, low, volume FROM market.stock_prices WHERE stock_id = $1 ORDER BY date DESC LIMIT 70'
+
+export const INDICATOR_UPSERT_PG_SQL = `INSERT INTO market.technical_indicators
+   (stock_id, date, ma5, ma10, ma20, ma60, rsi14, macd, macd_signal, macd_hist,
+    bb_upper, bb_mid, bb_lower, atr14, plus_di14, minus_di14, adx14, parabolic_sar,
+    cci20, volume_weighted_rsi14, volume_momentum_divergence_13_27_10,
+    squeeze_on, squeeze_release, squeeze_momentum, obv_temperature_60,
+    adaptive_rsi_midline_50, adaptive_rsi_upper_50, adaptive_rsi_lower_50,
+    adaptive_rsi_overbought, adaptive_rsi_oversold)
+ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+ ON CONFLICT (stock_id, date) DO UPDATE SET
+   ma5 = EXCLUDED.ma5, ma10 = EXCLUDED.ma10, ma20 = EXCLUDED.ma20, ma60 = EXCLUDED.ma60,
+   rsi14 = EXCLUDED.rsi14, macd = EXCLUDED.macd, macd_signal = EXCLUDED.macd_signal,
+   macd_hist = EXCLUDED.macd_hist, bb_upper = EXCLUDED.bb_upper, bb_mid = EXCLUDED.bb_mid,
+   bb_lower = EXCLUDED.bb_lower, atr14 = EXCLUDED.atr14, plus_di14 = EXCLUDED.plus_di14,
+   minus_di14 = EXCLUDED.minus_di14, adx14 = EXCLUDED.adx14,
+   parabolic_sar = EXCLUDED.parabolic_sar, cci20 = EXCLUDED.cci20,
+   volume_weighted_rsi14 = EXCLUDED.volume_weighted_rsi14,
+   volume_momentum_divergence_13_27_10 = EXCLUDED.volume_momentum_divergence_13_27_10,
+   squeeze_on = EXCLUDED.squeeze_on, squeeze_release = EXCLUDED.squeeze_release,
+   squeeze_momentum = EXCLUDED.squeeze_momentum, obv_temperature_60 = EXCLUDED.obv_temperature_60,
+   adaptive_rsi_midline_50 = EXCLUDED.adaptive_rsi_midline_50,
+   adaptive_rsi_upper_50 = EXCLUDED.adaptive_rsi_upper_50,
+   adaptive_rsi_lower_50 = EXCLUDED.adaptive_rsi_lower_50,
+   adaptive_rsi_overbought = EXCLUDED.adaptive_rsi_overbought,
+   adaptive_rsi_oversold = EXCLUDED.adaptive_rsi_oversold`
+
 export function buildIndicatorPriceReadStatement(
   db: D1Database,
   stockId: number,

@@ -39,6 +39,26 @@ except ImportError:
 
 # ── Data Loading ─────────────────────────────────────────────────────────────
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared tables: core.stocks, market.stock_prices (read-only).
+OPTUNA_BARRIER_TOP_STOCKS_PG_SQL = """
+    SELECT s.id, s.symbol, COUNT(*) AS cnt
+    FROM core.stocks s
+    JOIN market.stock_prices sp ON sp.stock_id = s.id
+    WHERE s.delisted_date IS NULL
+    GROUP BY s.id, s.symbol
+    HAVING COUNT(*) >= $1
+    ORDER BY cnt DESC, s.id ASC
+    LIMIT 10
+""".strip()
+
+OPTUNA_BARRIER_STOCK_PRICES_PG_SQL = (
+    "SELECT date, open, high, low, close, volume "
+    "FROM market.stock_prices "
+    "WHERE stock_id = $1 "
+    "ORDER BY date ASC"
+)
+
 def load_prices_from_csv(csv_path: str) -> pl.DataFrame:
     """Load OHLCV from local CSV (for testing)."""
     df = pl.read_csv(csv_path, try_parse_dates=True)

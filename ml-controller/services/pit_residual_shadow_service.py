@@ -28,6 +28,63 @@ PRIMARY_HORIZON_SESSIONS = 10
 market_d1 = d1_domain_client.client_for_domain("market")
 learning_d1 = d1_domain_client.client_for_domain("learning")
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared writers on learning.pit_factor_shadow_daily_v1:
+#   - ml-controller/services/pit_residual_shadow_service.py (single-row PK upsert)
+#   - ml-controller/services/retention_archive.py (cold retention delete)
+#   - worker/src/lib/retentionExactRows.ts (retention exact-row delete)
+PIT_RESIDUAL_LATEST_TAXONOMY_SNAPSHOT_PG_SQL = """
+SELECT snapshot_date, membership_checksum
+  FROM market.sector_taxonomy_snapshot_runs_v1
+ WHERE tag_type = 'industry'
+   AND status = 'ready'
+   AND snapshot_date <= $1
+ ORDER BY snapshot_date DESC
+ LIMIT 1
+""".strip()
+
+PIT_RESIDUAL_TAXONOMY_MEMBERSHIP_PG_SQL = """
+SELECT symbol, tag
+  FROM market.sector_taxonomy_membership_snapshots_v1
+ WHERE snapshot_date = $1
+   AND snapshot_id = $2
+   AND tag_type = 'industry'
+   AND source = 'finlab.security_categories'
+   AND membership_checksum = $3
+   AND tag IS NOT NULL
+   AND BTRIM(tag) NOT IN ('', 'nan', 'None')
+ ORDER BY symbol ASC, tag ASC
+""".strip()
+
+PIT_RESIDUAL_UPSERT_SHADOW_PG_SQL = """
+INSERT INTO learning.pit_factor_shadow_daily_v1 (
+  signal_date, symbol, industry, taxonomy_snapshot_date, taxonomy_checksum,
+  residual_momentum_rank, breadth_rank, flow_diffusion_rank,
+  research_base_score, research_shadow_score, residual_weight,
+  primary_horizon_sessions, decision_effect, factor_contract_version,
+  diagnostics_json, updated_at
+)
+VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'none', $13, $14,
+  to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+)
+ON CONFLICT (signal_date, symbol) DO UPDATE SET
+  industry = EXCLUDED.industry,
+  taxonomy_snapshot_date = EXCLUDED.taxonomy_snapshot_date,
+  taxonomy_checksum = EXCLUDED.taxonomy_checksum,
+  residual_momentum_rank = EXCLUDED.residual_momentum_rank,
+  breadth_rank = EXCLUDED.breadth_rank,
+  flow_diffusion_rank = EXCLUDED.flow_diffusion_rank,
+  research_base_score = EXCLUDED.research_base_score,
+  research_shadow_score = EXCLUDED.research_shadow_score,
+  residual_weight = EXCLUDED.residual_weight,
+  primary_horizon_sessions = EXCLUDED.primary_horizon_sessions,
+  decision_effect = 'none',
+  factor_contract_version = EXCLUDED.factor_contract_version,
+  diagnostics_json = EXCLUDED.diagnostics_json,
+  updated_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+""".strip()
+
 
 @dataclass(frozen=True)
 class PitResidualConfig:

@@ -79,6 +79,98 @@ MARKET_D1_CLIENT = client_proxy_for_domain(D1DataDomain.MARKET)
 
 BACKTEST_SNAPSHOT_COMPONENTS = ("stocks", "prices", "indicators", "chips", "market_risk")
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared tables: core.stocks, core.market_risk, market.stock_prices, market.technical_indicators,
+# market.chip_data, market.canonical_chip_daily, market.canonical_broker_flow_daily,
+# learning.predictions (all read-only).
+
+
+def build_backtest_load_stocks_pg_sql(symbol_count: int = 0) -> str:
+    """PG-native SQL for BacktestDataset._load_stocks (0 => full universe, >0 => inline IN)."""
+    if symbol_count < 0:
+        raise ValueError(f"invalid_symbol_count:{symbol_count}")
+    where_clauses = [
+        "(delisted_date IS NULL OR delisted_date >= $1)",
+        "(listed_date IS NULL OR listed_date <= $2)",
+    ]
+    if symbol_count > 0:
+        placeholders = ", ".join(f"${i}" for i in range(3, 3 + symbol_count))
+        where_clauses.append(f"symbol IN ({placeholders})")
+    return (
+        "SELECT id, symbol, name, COALESCE(listing_market, market) AS market, sector, "
+        "in_current_watchlist, listed_date, delisted_date, listed_date_source, "
+        "listing_observed_at, listing_checksum "
+        "FROM core.stocks "
+        f"WHERE {' AND '.join(where_clauses)}"
+    )
+
+
+BACKTEST_LOAD_PRICES_PG_SQL = """
+    SELECT stock_id, date, open, high, low, close,
+           volume, avg_price
+    FROM market.stock_prices
+    WHERE date >= $1 AND date <= $2
+""".strip()
+
+BACKTEST_LOAD_INDICATORS_PG_SQL = """
+    SELECT stock_id, date, ma5, ma10, ma20, ma60,
+           rsi14, macd, macd_signal, macd_hist,
+           atr14, bb_upper, bb_mid, bb_lower
+    FROM market.technical_indicators
+    WHERE date >= $1 AND date <= $2
+""".strip()
+
+BACKTEST_LOAD_CHIPS_PG_SQL = """
+    SELECT symbol, date,
+           foreign_buy, foreign_sell, foreign_net,
+           trust_buy, trust_sell, trust_net,
+           dealer_buy, dealer_sell, dealer_net,
+           margin_balance, short_balance
+    FROM market.chip_data
+    WHERE date >= $1 AND date <= $2
+""".strip()
+
+BACKTEST_LOAD_CANONICAL_CHIPS_PG_SQL = """
+    SELECT stock_id AS symbol, date,
+           margin_usage_ratio,
+           short_buy, short_sell, short_stock_repayment, short_usage_ratio,
+           security_lending_sell, security_lending_sell_return,
+           security_lending_sell_balance, security_lending_balance
+    FROM market.canonical_chip_daily
+    WHERE date >= $1 AND date <= $2
+""".strip()
+
+BACKTEST_LOAD_CANONICAL_BROKER_FLOW_PG_SQL = """
+    SELECT stock_id AS symbol, date,
+           net_shares AS broker_net_shares,
+           estimated_amount AS broker_estimated_amount,
+           broker_count,
+           concentration AS broker_concentration
+    FROM market.canonical_broker_flow_daily
+    WHERE date >= $1 AND date <= $2
+""".strip()
+
+BACKTEST_LOAD_MARKET_RISK_PG_SQL = """
+    SELECT date, vix, vix_level, twii_close, twii_vol20, twii_ma20, twii_bias,
+           foreign_consecutive_sell, foreign_net_5d, margin_ratio,
+           limit_down_count, limit_down_pct,
+           risk_score, risk_level,
+           adl_value, adl_trend,
+           bull_alignment_count, bull_alignment_pct
+    FROM core.market_risk
+    WHERE date >= $1 AND date <= $2
+    ORDER BY date
+""".strip()
+
+BACKTEST_LOAD_ML_PREDICTIONS_PG_SQL = """
+    SELECT id, stock_id, generated_at, prediction_date AS d, direction_accuracy AS conf
+    FROM learning.predictions
+    WHERE model_name = 'ensemble'
+      AND prediction_date >= $1
+      AND prediction_date <= $2
+      AND direction_accuracy IS NOT NULL
+""".strip()
+
 
 def _snapshot_metadata(manifest: dict[str, Any]) -> dict[str, Any]:
     raw = manifest.get("metadata_json")

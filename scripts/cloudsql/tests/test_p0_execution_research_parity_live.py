@@ -1248,6 +1248,56 @@ class TestResearchDomainParityLive(unittest.TestCase):
                 (rid,),
             )
 
+    def test_polish3_research_trial_ledger_two_connection_concurrent_insert_on_conflict_do_nothing(self) -> None:
+        """CR r5 Polish #3: Two concurrent PG16 connections inserting the exact same receipt_id
+        under READ COMMITTED must return 0 rows on the 2nd connection (NO pg_23505!) and leave
+        EXACTLY 1 row — matching SQLite's idempotent WHERE NOT EXISTS behavior."""
+        import re
+        import threading
+
+        pg_sql = re.sub(r"\$\d+", "%s", rtl._PG_APPEND_SQL_BY_TABLE["research_trial_observations_v1"])
+        rid = "b" * 64
+        payload = json.dumps({"schema_version": rtl.SCHEMA, "kind": "trial", "run_key": "r-race", "logical_id": "t-1"})
+        params = (rid, "r-race", "t-1", payload, "2026-12-26T00:00:00Z", rid)
+
+        c1 = _connect_pg()
+        c2 = _connect_pg()
+        c1.autocommit = False
+        c2.autocommit = False
+        c2_err: list[BaseException] = []
+        c2_rowcount: list[int] = []
+        c1_inserted = threading.Event()
+
+        def conn2_worker() -> None:
+            try:
+                c1_inserted.wait(timeout=5.0)
+                with c2.cursor() as cur2:
+                    cur2.execute(pg_sql, params)
+                    c2_rowcount.append(cur2.rowcount)
+                c2.commit()
+            except BaseException as exc:
+                c2_err.append(exc)
+                c2.rollback()
+
+        t2 = threading.Thread(target=conn2_worker)
+        t2.start()
+        try:
+            with c1.cursor() as cur1:
+                cur1.execute(pg_sql, params)
+                self.assertEqual(cur1.rowcount, 1)
+                c1_inserted.set()
+                threading.Event().wait(0.08)
+            c1.commit()
+            t2.join(timeout=10.0)
+            self.assertEqual(c2_err, [], f"2nd concurrent insert must NOT throw pg_23505: {c2_err}")
+            self.assertEqual(c2_rowcount, [0], f"2nd concurrent insert must insert 0 rows, got {c2_rowcount}")
+            with self.pg_conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM research.research_trial_observations_v1 WHERE receipt_id = %s", (rid,))
+                self.assertEqual(cur.fetchone()[0], 1)
+        finally:
+            c1.close()
+            c2.close()
+
 
 if __name__ == "__main__":
     unittest.main()

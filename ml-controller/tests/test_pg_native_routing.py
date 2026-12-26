@@ -740,6 +740,108 @@ class TestPgNativeRouting(unittest.TestCase):
             gateway.close()
             conn.close()
 
+    def test_s3_gateway_requeue_overflow_latches_unhealthy_and_never_autoclears(self) -> None:
+        """CR r5 Polish #2a (mutation-guarded S3): if _event_loop re-queue hits queue.Full
+        during transient routing failure, it MUST latch broker_callback_queue_overflow and
+        NEVER auto-clear on subsequent routing KV recovery!"""
+        import queue
+        from services.broker_execution_repository import D1BrokerExecutionRepository
+        from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+        from services import kv_client
+
+        repo = D1BrokerExecutionRepository(query_fn=lambda *a, **k: [], execute_fn=lambda *a, **k: {"success": True})
+        gateway = PersistentFinlabExecutionGateway(
+            repo,
+            env={
+                "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+                "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+                "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+                "EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS": "0.05",
+            },
+        )
+        gateway._events.put_nowait(("DEAL_CALLBACK", {"event_id": "ovf-1"}, "test"))
+
+        orig_put_nowait = gateway._events.put_nowait
+        def _raise_full(item):
+            raise queue.Full()
+
+        gateway._events.put_nowait = _raise_full  # type: ignore[method-assign]
+        orig_wait = gateway._stop.wait
+        def _stop_after_first_wait(timeout=None):
+            gateway._stop.set()
+            return True
+
+        gateway._stop.wait = _stop_after_first_wait  # type: ignore[method-assign]
+        try:
+            with mock.patch.object(
+                gateway,
+                "_freeze_flow_routing_with_retry",
+                side_effect=DomainRoutingConfigError("routing_config_unreadable", "execution"),
+            ):
+                gateway._event_loop()
+            self.assertEqual(gateway._callback_overflow, 1)
+            self.assertEqual(
+                gateway._unhealthy_reason,
+                "broker_callback_queue_overflow",
+                "Re-queue queue.Full MUST latch broker_callback_queue_overflow!",
+            )
+            # Even after KV recovers, _freeze_flow_routing_with_retry MUST NOT clear overflow!
+            gateway._stop.clear()
+            with mock.patch.object(kv_client, "get", return_value=json.dumps({"mode": "d1_only"})):
+                gateway._freeze_flow_routing_with_retry(attempts=1)
+            self.assertEqual(gateway._unhealthy_reason, "broker_callback_queue_overflow")
+        finally:
+            gateway._events.put_nowait = orig_put_nowait  # type: ignore[method-assign]
+            gateway._stop.wait = orig_wait  # type: ignore[method-assign]
+
+    def test_s4_gateway_event_loop_progressive_backoff_increases_on_consecutive_routing_failures(self) -> None:
+        """CR r5 Polish #2b (mutation-guarded S4): consecutive routing KV failures in _event_loop
+        MUST increase wait backoff progressively instead of spinning at a flat 0.15s!"""
+        from services.broker_execution_repository import D1BrokerExecutionRepository
+        from services.finlab_execution_gateway import PersistentFinlabExecutionGateway
+
+        repo = D1BrokerExecutionRepository(query_fn=lambda *a, **k: [], execute_fn=lambda *a, **k: {"success": True})
+        gateway = PersistentFinlabExecutionGateway(
+            repo,
+            env={
+                "LIVE_EXECUTION_GATEWAY_MODE": "persistent_singleton",
+                "LIVE_EXECUTION_SINGLE_INSTANCE_CONFIRMED": "1",
+                "LIVE_EXECUTION_CONTINUOUS_CPU_CONFIRMED": "1",
+                "EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS": "0.10",
+                "EXECUTION_ROUTING_RETRY_MAX_BACKOFF_SECONDS": "5.0",
+            },
+        )
+        gateway._events.put_nowait(("DEAL_CALLBACK", {"event_id": "bo-1"}, "test"))
+
+        recorded_waits: list[float] = []
+        orig_wait = gateway._stop.wait
+        def _capture_wait(timeout=None):
+            if timeout is not None:
+                recorded_waits.append(float(timeout))
+            if len(recorded_waits) >= 4:
+                gateway._stop.set()
+            return False
+
+        gateway._stop.wait = _capture_wait  # type: ignore[method-assign]
+        try:
+            with mock.patch.object(
+                gateway,
+                "_freeze_flow_routing_with_retry",
+                side_effect=DomainRoutingConfigError("routing_config_missing", "execution"),
+            ):
+                gateway._event_loop()
+            self.assertEqual(len(recorded_waits), 4)
+            self.assertTrue(
+                recorded_waits[0] < recorded_waits[1] < recorded_waits[2] < recorded_waits[3],
+                f"Expected strictly increasing backoff delays, got {recorded_waits}",
+            )
+            self.assertAlmostEqual(recorded_waits[0], 0.10, places=4)
+            self.assertAlmostEqual(recorded_waits[1], 0.20, places=4)
+            self.assertAlmostEqual(recorded_waits[2], 0.40, places=4)
+            self.assertAlmostEqual(recorded_waits[3], 0.80, places=4)
+        finally:
+            gateway._stop.wait = orig_wait  # type: ignore[method-assign]
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,10 +2,10 @@
 
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
-- Total statements (deduplicated per statement, line-number-independent): **3349** (Reads: **2378**, Writes: **971**, Files: **559**)
-- Machine-translatable (`yes`): **2360** (70.5%)
-- Manual PG rewrite (`no`): **989**
-- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3268**)
+- Total statements (deduplicated per statement, line-number-independent): **3351** (Reads: **2384**, Writes: **967**, Files: **556**)
+- Machine-translatable (`yes`): **2366** (70.6%)
+- Manual PG rewrite (`no`): **985**
+- PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3270**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
 
@@ -13,30 +13,30 @@
 
 | Domain | Reads | Writes | Total | Files | Auto-Draft (`yes`) | Manual (`no`) | Auto % | PG Verified | PG Pending | Writes Needing Lock |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `learning` | 811 | 302 | 1113 | 255 | 797 | 316 | 71.6% | 0 | 1113 | 54 |
-| `market` | 454 | 106 | 560 | 144 | 382 | 178 | 68.2% | 0 | 560 | 15 |
-| `ops` | 415 | 326 | 741 | 181 | 578 | 163 | 78.0% | 0 | 741 | 48 |
-| `core` | 187 | 51 | 238 | 102 | 159 | 79 | 66.8% | 0 | 238 | 2 |
-| `paper` | 307 | 131 | 438 | 113 | 375 | 63 | 85.6% | 0 | 438 | 25 |
+| `learning` | 805 | 296 | 1101 | 249 | 791 | 310 | 71.8% | 0 | 1101 | 54 |
+| `market` | 463 | 107 | 570 | 147 | 389 | 181 | 68.2% | 0 | 570 | 15 |
+| `ops` | 409 | 326 | 735 | 181 | 570 | 165 | 77.6% | 0 | 735 | 48 |
+| `core` | 186 | 51 | 237 | 101 | 158 | 79 | 66.7% | 0 | 237 | 2 |
+| `paper` | 319 | 132 | 451 | 114 | 389 | 62 | 86.3% | 0 | 451 | 25 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
 | `execution` | 14 | 15 | 29 | 5 | 28 | 1 | 96.6% | 29 | 0 | 2 |
-| `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 92 | 4 |
+| `multi_domain` | 71 | 19 | 90 | 35 | 0 | 90 | 0.0% | 0 | 90 | 4 |
 | `system_meta` | 85 | 2 | 87 | 52 | 0 | 87 | 0.0% | 1 | 86 | 0 |
 
 ## Top Manual-Rewrite Reasons
 
 | Reason | Count |
 |---|---:|
-| `dynamic_sql_template` | 729 |
+| `dynamic_sql_template` | 727 |
 | `sqlite_system_meta` | 65 |
-| `table_valued_function_manual_rewrite:json_each` | 32 |
+| `table_valued_function_manual_rewrite:json_each` | 31 |
 | `function_not_whitelisted` | 23 |
 | `multi_domain_shared_sql` | 17 |
 | `unsupported_function:json` | 14 |
 | `unsupported_datetime_modifier` | 12 |
-| `indexed_by_manual_rewrite` | 12 |
-| `rowid_reference_manual_rewrite` | 10 |
+| `indexed_by_manual_rewrite` | 10 |
 | `json_extract_table_column_unsupported` | 9 |
+| `rowid_reference_manual_rewrite` | 9 |
 | `forbidden_identifier` | 8 |
 | `insert_select_missing_identity` | 7 |
 | `json_type_manual_rewrite` | 5 |
@@ -44,6 +44,7 @@
 | `unexpected_expression_token` | 4 |
 | `column_not_whitelisted` | 3 |
 | `unsupported_function:json_group_array` | 3 |
+| `forbidden_identifier_prefix:pg_` | 3 |
 | `unsupported_insert_source` | 2 |
 | `unexpected_character` | 2 |
 | `semicolon_not_allowed` | 2 |
@@ -51,7 +52,6 @@
 | `expected_keyword_select` | 2 |
 | `invalid_julianday_arity` | 2 |
 | `table_not_in_domain_schema:futures_price` | 2 |
-| `table_not_in_domain_schema:workers_ai_debate_balances_v2` | 2 |
 
 ## Pilot Domain Detail: `execution`
 
@@ -119,10 +119,10 @@
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `UPDATE` | `strategy_mining_runs` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT OR REPLACE INTO` | `strategy_mining_candidates` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT INTO` | `strategy_backtest_results` | `yes` | `migrated_verified` | `single_row` | `-` |
-| `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT OR REPLACE INTO` | `strategy_mining_runs` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT OR REPLACE INTO` | `strategy_promotion_ledger` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT OR REPLACE INTO` | `strategy_similarity_matrix` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `UPDATE` | `strategy_mining_runs` | `yes` | `migrated_verified` | `single_row` | `-` |
+| `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `INSERT OR REPLACE INTO` | `strategy_mining_runs` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `<module>` | `write` | `UPDATE` | `strategy_backtest_results` | `yes` | `migrated_verified` | `single_row` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `_existing_run_row` | `read` | `SELECT` | `strategy_mining_runs` | `yes` | `migrated_verified` | `-` | `-` |
 | `ml-controller/strategy_mining_job_main.py` | `_load_previous_completed_telemetry` | `read` | `SELECT` | `strategy_mining_runs` | `yes` | `migrated_verified` | `-` | `-` |

@@ -4867,3 +4867,497 @@ def test_r4_2_f6_settle_evidence_strict_json_only_and_stopped_at_match(
     # 3756s * 2.73 / 3600 = 2.8482666... -> rounded to 4 decimals = 2.8483 (exact = 2.848267)
     assert res["session_effective_cu"] == pytest.approx(3756.0 * 2.73 / 3600.0, abs=1e-4)
     assert res["stopped_at"] == "2026-12-24T20:06:00+00:00"
+
+
+# ---------------------------------------------------------------------------
+# 19. CR r4.1 Item #3 (F2: Pre-Redaction CLI 403 + All Paths) & Item #4 (F4: Cross-Card Ledger Guard)
+# ---------------------------------------------------------------------------
+
+REAL_081_USAGE_403 = (
+    "[colab] Warning: failed to fetch compute-unit info: Failed to issue request GET "
+    "https://colab.research.google.com/tun/m/ccu-info: Forbidden "
+    "(Tunnel API access denied; pass --public-api to use the Public API)"
+)
+REAL_081_SESSIONS_403_TUN = (
+    "ColabRequestError: Failed to issue request GET \n"
+    "https://colab.research.google.com/tun/m/assignments: Forbidden (Tunnel API \n"
+    "access denied; pass --public-api to use the Public API)"
+)
+REAL_081_SESSIONS_403_PUB = (
+    "ColabRequestError: Failed to issue request GET \n"
+    "https://colaboratory.googleapis.com/v1beta/runtimes: Forbidden (Public API \n"
+    "access denied; pass --no-public-api to use the tunnel API)"
+)
+REAL_081_STOP_403_TUN = (
+    "ColabRequestError: Failed to issue request GET \n"
+    "https://colab.research.google.com/tun/m/assignments: Forbidden (Tunnel API \n"
+    "access denied; pass --public-api to use the Public API)"
+)
+REAL_081_NEW_403_SINGLE_LINE = (
+    "ColabRequestError: Failed to issue request GET "
+    "https://colab.research.google.com/tun/m/assign?nbh=56711e59_b3ae&variant=GPU&accelerator=L4: "
+    "Forbidden (Tunnel API access denied; pass --public-api to use the Public API)"
+)
+REAL_081_NEW_403_WRAPPED = (
+    "ColabRequestError: Failed to issue request GET \n"
+    "https://colab.research.google.com/tun/m/assign?nbh=8861e62d_ea78_4096_b1d1_5d11d\n"
+    "0f7c470........&variant=GPU&accelerator=L4: Forbidden (Tunnel API access denied;\n"
+    "pass --public-api to use the Public API)"
+)
+REAL_081_NEW_OUTCOME5 = (
+    "accelerator\n  Field required [type=missing, input_value={'outcome': 5}, input_type=dict]"
+)
+
+
+def test_r4_2_f2_transport_pre_redaction_403_detection_across_all_081_cli_outputs() -> None:
+    """CR r4.1 Item #3 (F2): `ColabTransport` MUST detect 403/Forbidden/outcome:5 on RAW CLI output
+    BEFORE `_redact_secrets` runs and attach `abuse_signal` on `TransportError`/`SessionCleanupError`
+    across `new`, `sessions`, `stop`, and `usage` (single-line & wrapped, tunnel & public API)!
+    """
+    from scripts.r33_colab.runner.transport import (
+        SessionCleanupError,
+        TransportError,
+        extract_abuse_signal,
+    )
+
+    # 1. `usage` 403 (rc=1) -> TransportError carries abuse_signal & redacts /tun/ URL!
+    t = ColabTransport(colab_bin="colab")
+    t._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(  # type: ignore[method-assign]
+        ["colab", *args], returncode=1, stdout="", stderr=REAL_081_USAGE_403
+    )
+    with pytest.raises(TransportError) as e_usage:
+        t.query_usage()
+    assert e_usage.value.abuse_signal == "colab_cli_forbidden"
+    assert extract_abuse_signal(e_usage.value) == "colab_cli_forbidden"
+    assert "tun/m/ccu-info" not in str(e_usage.value)
+
+    # 1b. `usage` 403 warning even if rc=0 (unparseable) -> still attaches abuse_signal!
+    t._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(  # type: ignore[method-assign]
+        ["colab", *args], returncode=0, stdout=REAL_081_USAGE_403, stderr=""
+    )
+    with pytest.raises(TransportError) as e_usage0:
+        t.query_usage()
+    assert e_usage0.value.abuse_signal == "colab_cli_forbidden"
+
+    # 2. `sessions` 403 (tunnel & public API)
+    for payload in (REAL_081_SESSIONS_403_TUN, REAL_081_SESSIONS_403_PUB):
+        t._cli = lambda args, *, timeout=None, _p=payload: subprocess.CompletedProcess(  # type: ignore[method-assign]
+            ["colab", *args], returncode=1, stdout="", stderr=_p
+        )
+        with pytest.raises(TransportError) as e_sess:
+            t.list_session_entries()
+        assert e_sess.value.abuse_signal == "colab_cli_forbidden"
+        assert "tun/m/assignments" not in str(e_sess.value)
+
+    # 3. `stop` 403 (even with `ignore_not_found=True`!)
+    t._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(  # type: ignore[method-assign]
+        ["colab", *args], returncode=1, stdout="", stderr=REAL_081_STOP_403_TUN
+    )
+    with pytest.raises(SessionCleanupError) as e_stop:
+        t.stop_session("sv-stop-403", ignore_not_found=True)
+    assert e_stop.value.abuse_signal == "colab_cli_forbidden"
+    assert extract_abuse_signal(e_stop.value) == "colab_cli_forbidden"
+
+    # 4. `new` 403 (single-line, 80-col wrapped, AND outcome: 5)
+    for payload, want_sig in (
+        (REAL_081_NEW_403_SINGLE_LINE, "colab_cli_forbidden"),
+        (REAL_081_NEW_403_WRAPPED, "colab_cli_forbidden"),
+        (REAL_081_NEW_OUTCOME5, "outcome_5"),
+    ):
+        t._cli = lambda args, *, timeout=None, _p=payload: subprocess.CompletedProcess(  # type: ignore[method-assign]
+            ["colab", *args], returncode=1, stdout="", stderr=_p
+        )
+        with pytest.raises(TransportError) as e_new:
+            t.create_session("sv-new-403", gpu_type="L4")
+        assert e_new.value.abuse_signal == want_sig
+        assert "tun/m/assign" not in str(e_new.value)
+
+
+def test_r4_2_f2_legacy_cli_preboot_usage_403_records_global_block_and_never_calls_new(
+    tmp_path: Path,
+) -> None:
+    """CR r4.1 Item #3 (F2): Legacy `cli` pre-boot `colab usage` returning exact 0.8.1 403 MUST write
+    `global_block` to shared `boot_attempts.jsonl`, raise `BootAbuseBlockedError`, send 0 `colab new`,
+    and NEVER fall through to `initial_usage_query_skipped`!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    clock = FakeClock()
+    ledger = tmp_path / "cli_preboot_usage_403.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, stage_items, grant, _, _, _ = _build_fixture(tmp_path)
+    cfg_cli = replace(cfg, boot_backend="cli", boot_attempts_ledger=ledger)
+
+    called_ops: list[str] = []
+    t = ColabTransport(colab_bin="colab")
+
+    def _fake_cli(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        op = args[0] if args else ""
+        called_ops.append(op)
+        if op == "sessions":
+            return subprocess.CompletedProcess(["colab", *args], 0, "[colab] No active sessions.\n", "")
+        if op == "usage":
+            return subprocess.CompletedProcess(["colab", *args], 1, "", REAL_081_USAGE_403)
+        raise AssertionError(f"unexpected colab command after usage 403: {args}")
+
+    t._cli = _fake_cli  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg_cli,
+        transport=t,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-cli-u403")
+
+    assert called_ops == ["sessions", "usage"]
+    assert "new" not in called_ops
+    assert grant.consumed is False
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "global_block" and r.get("transport") == "cli" for r in rows)
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger, now_utc=clock.now() + timedelta(hours=2))
+
+
+def test_r4_2_f2_legacy_cli_teardown_403_finishes_stop_attempts_then_records_global_block_and_alerts_on_write_fail(
+    tmp_path: Path,
+) -> None:
+    """CR r4.1 Item #3 (F2): Legacy `cli` teardown `_stop_and_verify_own_gone` encountering 403 on
+    `stop`/`sessions`/`usage` MUST finish all shutdown attempts FIRST, THEN write `global_block` to
+    `boot_attempts.jsonl`, and NEVER swallow ledger write errors (emits `封鎖沒有記到` alert)!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    clock = FakeClock()
+    ledger = tmp_path / "cli_teardown_403.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, _, _, _, _, _ = _build_fixture(tmp_path)
+    cfg_cli = replace(
+        cfg,
+        boot_backend="cli",
+        boot_attempts_ledger=ledger,
+        stop_max_attempts=2,
+        stop_retry_backoff_s=(0.0, 0.0),
+    )
+
+    stop_attempts: list[str] = []
+    t = ColabTransport(colab_bin="colab")
+
+    def _fake_cli_td(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+        op = args[0] if args else ""
+        if op == "stop":
+            stop_attempts.append(op)
+            return subprocess.CompletedProcess(["colab", *args], 1, "", REAL_081_STOP_403_TUN)
+        if op == "sessions":
+            return subprocess.CompletedProcess(["colab", *args], 1, "", REAL_081_SESSIONS_403_TUN)
+        if op == "usage":
+            return subprocess.CompletedProcess(["colab", *args], 1, "", REAL_081_USAGE_403)
+        return subprocess.CompletedProcess(["colab", *args], 0, "", "")
+
+    t._cli = _fake_cli_td  # type: ignore[method-assign]
+    runner = R33ColabRunner(
+        config=cfg_cli,
+        transport=t,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    res = runner._stop_and_verify_own_gone("sv-td-403")
+    assert res.verified is False
+    # All 2 stop attempts ran FIRST (never skipped shutdown on first 403!)
+    assert len(stop_attempts) == 2
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "global_block" and "cli_teardown" in r.get("reason", "") for r in rows)
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger, now_utc=clock.now() + timedelta(hours=2))
+
+    # Case 2: Missing/unwritable boot ledger during teardown 403 -> NEVER swallowed; loud `封鎖沒有記到`!
+    missing_ledger = tmp_path / "missing_td_ledger.jsonl"
+    cfg_fail = replace(cfg_cli, boot_attempts_ledger=missing_ledger)
+    runner_fail = R33ColabRunner(
+        config=cfg_fail,
+        transport=t,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    res_fail = runner_fail._stop_and_verify_own_gone("sv-td-403-fail")
+    assert res_fail.verified is False
+    assert "封鎖沒有記到" in str(res_fail.failure_reason or "")
+    assert any(
+        a.code == "boot_ledger_block_persist_failed" and "封鎖沒有記到" in a.message
+        for a in runner_fail.alerts
+    )
+
+
+def test_r4_2_f2_api_mode_preboot_and_midrun_usage_403_stop_vm_first_and_record_global_block(
+    tmp_path: Path,
+) -> None:
+    """CR r4.1 Item #3 (F2): In `public_api` mode:
+    - Pre-boot `colab usage` 403 -> writes `global_block`, 0 `POST` calls, grant unconsumed.
+    - Mid-run `colab usage` 403 -> stops VM FIRST (`DELETE` + verified 404, 0 VMs alive), THEN writes `global_block`!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+    from scripts.r33_colab.runner.transport import TransportError
+
+    # Part A: API pre-boot `usage` 403 (using real ColabTransport._cli parsing!)
+    clock_a = FakeClock()
+    api_a = FakePublicApiState(clock_a, token_ttl_s=3600.0)
+    ledger_a = tmp_path / "api_preboot_usage_403.jsonl"
+    ledger_a.write_text("", encoding="utf-8")
+    cfg_a, stage_items_a, grant_a, sessions_a, shim_a, prod_a = _build_fixture(tmp_path / "a")
+    cfg_a = replace(cfg_a, boot_attempts_ledger=ledger_a)
+
+    class _PrebootUsage403Transport(FaithfulFakeColabCliTransport):
+        def query_usage(self) -> ColabUsageSnapshot:
+            real_t = ColabTransport(colab_bin="colab")
+            real_t._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(  # type: ignore[method-assign]
+                ["colab", *args], 1, "", REAL_081_USAGE_403
+            )
+            return real_t.query_usage()
+
+    runner_a = R33ColabRunner(
+        config=cfg_a,
+        transport=_PrebootUsage403Transport(
+            api_state=api_a,
+            sessions_store_path=sessions_a,
+            clock=clock_a,
+            default_shim_sha256=shim_a,
+            default_producer_sha=prod_a,
+        ),
+        sleep_fn=clock_a.sleep,
+        monotonic_fn=clock_a.monotonic,
+        now_fn=clock_a.now,
+        public_api_client=_make_api_client(api_a, clock_a),
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        runner_a.run(auth_grant=grant_a, stage_items=stage_items_a, session_name="sv-api-pu403")
+    assert api_a.post_calls == []
+    assert grant_a.consumed is False
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger_a, now_utc=clock_a.now() + timedelta(hours=2))
+
+    # Part B: API mid-run `usage` 403 -> stops VM FIRST, THEN writes `global_block`!
+    clock_b = FakeClock()
+    api_b = FakePublicApiState(clock_b, token_ttl_s=3600.0)
+    ledger_b = tmp_path / "api_midrun_usage_403.jsonl"
+    ledger_b.write_text("", encoding="utf-8")
+    cfg_b, stage_items_b, grant_b, sessions_b, shim_b, prod_b = _build_fixture(tmp_path / "b")
+    cfg_b = replace(cfg_b, boot_attempts_ledger=ledger_b)
+
+    class _MidrunUsage403Transport(FaithfulFakeColabCliTransport):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            self._usage_calls = 0
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            self._usage_calls += 1
+            if self._usage_calls == 2:
+                # Mid-run poll query_usage hits real 0.8.1 403!
+                real_t = ColabTransport(colab_bin="colab")
+                real_t._cli = lambda args, *, timeout=None: subprocess.CompletedProcess(  # type: ignore[method-assign]
+                    ["colab", *args], 1, "", REAL_081_USAGE_403
+                )
+                return real_t.query_usage()
+            return super().query_usage()
+
+    runner_b = R33ColabRunner(
+        config=cfg_b,
+        transport=_MidrunUsage403Transport(
+            api_state=api_b,
+            sessions_store_path=sessions_b,
+            clock=clock_b,
+            default_shim_sha256=shim_b,
+            default_producer_sha=prod_b,
+        ),
+        sleep_fn=clock_b.sleep,
+        monotonic_fn=clock_b.monotonic,
+        now_fn=clock_b.now,
+        public_api_client=_make_api_client(api_b, clock_b),
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        runner_b.run(auth_grant=grant_b, stage_items=stage_items_b, session_name="sv-api-mu403")
+    # VM was stopped FIRST (`DELETE` + verified gone, 0 runtimes left alive)!
+    assert len(api_b.post_calls) == 1
+    assert len(api_b.delete_calls) == 1
+    assert not api_b.runtimes
+    # AND `global_block` persisted in `boot_attempts.jsonl`!
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger_b, now_utc=clock_b.now() + timedelta(hours=2))
+
+
+def test_r4_2_f4_shared_boot_ledger_active_public_api_machine_blocks_cli_and_settle_until_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r4.1 Item #4 (F4):
+    When shared `boot_attempts.jsonl` has an active `public_api` machine opened by ANOTHER card
+    (e.g. Card `#942`, `machine_key='a1b2c3d4e5f60708'`, no matching `machine_stopped` row):
+    1. Legacy `cli` runner aborts BEFORE first `colab sessions`/`usage`/`new`, naming `card_id=942`,
+       sending 0 `colab` commands, leaving `auth_grant` unconsumed!
+    2. `--settle-closed-session` (legacy `use_public_api=False`) ALSO aborts BEFORE `colab sessions`,
+       naming `card_id=942`, sending 0 `colab` commands!
+    3. Once `machine_stopped` is appended for that `machine_key`, BOTH unblock and proceed normally!
+    4. Also verifies direct plug-in compatibility with `#942` r2.1's `boot_ledger.list_active_public_api_machines`.
+    """
+    from dataclasses import replace
+    import scripts.r33_colab.runner.boot_ledger as bl_mod
+    from scripts.r33_colab.runner.runner import (
+        _find_active_public_api_machines_in_shared_ledger,
+        settle_closed_session,
+    )
+
+    clock = FakeClock()
+    now_dt = clock.now().astimezone(timezone.utc)
+    shared_ledger = tmp_path / "shared_cross_card.jsonl"
+    # Card #942 opened an A100 via Public API 1 hour ago (past 30-min cooldown!) and has NOT stopped it!
+    row_att = {
+        "event": "boot_attempt",
+        "ts_utc": (now_dt - timedelta(hours=1)).isoformat(),
+        "card_id": "942",
+        "accelerator": "A100",
+        "transport": "public_api",
+        "attempt_id": "att-942-active-1",
+        "machine_key": "a1b2c3d4e5f60708",
+    }
+    row_res = {
+        "event": "boot_result",
+        "ts_utc": (now_dt - timedelta(hours=1) + timedelta(seconds=12)).isoformat(),
+        "card_id": "942",
+        "accelerator": "A100",
+        "transport": "public_api",
+        "attempt_id": "att-942-active-1",
+        "machine_key": "a1b2c3d4e5f60708",
+        "outcome": "ok",
+    }
+    shared_ledger.write_text(
+        json.dumps(row_att, sort_keys=True) + "\n" + json.dumps(row_res, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Legacy `cli` runner MUST abort with 0 `colab` commands & name `card_id=942`!
+    cfg, stage_items, grant, _, _, _ = _build_fixture(tmp_path)
+    cfg_cli = replace(cfg, boot_backend="cli", boot_attempts_ledger=shared_ledger)
+    cli_cmds: list[str] = []
+
+    class _ZeroSpyTransport(ColabTransport):
+        def list_session_entries(self) -> list[Any]:
+            cli_cmds.append("sessions")
+            return []
+
+        def list_sessions(self) -> list[str]:
+            cli_cmds.append("sessions")
+            return []
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            cli_cmds.append("usage")
+            return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)
+
+        def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
+            cli_cmds.append("new")
+            return {"session_name": session_name}
+
+    spy_t = _ZeroSpyTransport()
+    runner_cli = R33ColabRunner(
+        config=cfg_cli,
+        transport=spy_t,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    with pytest.raises(RunnerError, match="card_id=942"):
+        runner_cli.run(auth_grant=grant, stage_items=stage_items, session_name="sv-cli-942block")
+    assert cli_cmds == []
+    assert grant.consumed is False
+
+    # 2. `--settle-closed-session` MUST ALSO abort with 0 `colab` commands & name `card_id=942`!
+    runs_root = tmp_path / "settle_runs"
+    s_dir = runs_root / "shadow-a-s3c3-f4"
+    s_dir.mkdir(parents=True, exist_ok=True)
+    (s_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "run_key": "shadow-a-s3c3-f4",
+                "stage": "shadow_a",
+                "cumulative_cu": 0.0,
+                "monthly_cu": {"2026-12": 0.0},
+                "active_session": {
+                    "session_name": "sv-s3c3-f4",
+                    "started_at_iso": (now_dt - timedelta(hours=3)).isoformat(),
+                    "session_month": "2026-12",
+                    "prior_cumulative_cu": 0.0,
+                    "prior_month_cu": 0.0,
+                },
+                "pending_session": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    stopped_iso = (now_dt - timedelta(hours=2)).isoformat()
+    ev_json = tmp_path / "ev_f4.json"
+    ev_json.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-s3c3-f4",
+                "stopped": True,
+                "stopped_at": stopped_iso,
+                "active_assignments": 0,
+                "usage_delta_cu": 2.73,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(RunnerError, match="card_id=942"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3-f4",
+            stopped_at=stopped_iso,
+            evidence_path=ev_json,
+            transport=spy_t,
+            now_fn=lambda: now_dt,
+            boot_attempts_ledger=shared_ledger,
+        )
+    assert cli_cmds == []
+
+    # 3. Append `machine_stopped` for `a1b2c3d4e5f60708` -> BOTH unblock cleanly!
+    row_stop = {
+        "event": "machine_stopped",
+        "ts_utc": (now_dt - timedelta(minutes=10)).isoformat(),
+        "card_id": "942",
+        "accelerator": "A100",
+        "transport": "public_api",
+        "attempt_id": "att-942-active-1",
+        "machine_key": "a1b2c3d4e5f60708",
+        "reason": "stopped",
+    }
+    with shared_ledger.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row_stop, sort_keys=True) + "\n")
+
+    assert _find_active_public_api_machines_in_shared_ledger(shared_ledger, now_utc=now_dt) == []
+    # Legacy `cli` active-machine guard now passes cleanly!
+    runner_cli._check_and_block_if_active_public_api_vm_present(session_name="sv-cli-942ok")
+    # `--settle-closed-session` now proceeds and settles cleanly!
+    res = settle_closed_session(
+        runs_root=runs_root,
+        run_key="shadow-a-s3c3-f4",
+        stopped_at=stopped_iso,
+        evidence_path=ev_json,
+        transport=spy_t,
+        now_fn=lambda: now_dt,
+        boot_attempts_ledger=shared_ledger,
+    )
+    assert res["ok"] is True and res["status"] == "settled"
+    assert cli_cmds == ["sessions", "usage"]
+
+    # 4. Verify plug-in hook when `#942` r2.1 exposes `boot_ledger.list_active_public_api_machines`!
+    monkeypatch.setattr(
+        bl_mod,
+        "list_active_public_api_machines",
+        lambda p: [{"card_id": "942", "machine_key": "deadbeef12345678", "accelerator": "G4"}],
+        raising=False,
+    )
+    with pytest.raises(RunnerError, match="card_id=942"):
+        runner_cli._check_and_block_if_active_public_api_vm_present(session_name="sv-cli-hook")

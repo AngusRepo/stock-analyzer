@@ -72,8 +72,62 @@ _KEY_VALUE_SECRET_RE = re.compile(
 _EMAIL_ACCOUNT_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _COLAB_PROXY_URL_RE = re.compile(
     r"https?://[^\s'\"<>)\]}]*(?:googleusercontent\.com|colab\.research\.google\.com/tun|"
-    r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*"
+    r"runtime[-.]?proxy|proxy\.colab)[^\s'\"<>)\]}]*(?<![:;,.])"
 )
+# Real `google-colab-cli 0.8.1` 403/Forbidden output patterns matched on RAW output BEFORE URL redaction
+# (e.g. `Failed to issue request GET https://.../tun/m/ccu-info: Forbidden (...)` or wrapped `ColabRequestError`).
+_RAW_CLI_BOX_DRAWING_RE = re.compile(r"[│─╭╮╰╯┌┐└┘├┤┬┴┼┃━╔╗╚╝║═]")
+_RAW_CLI_WHITESPACE_RE = re.compile(r"\s+")
+_RAW_CLI_ABUSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "colab_cli_forbidden",
+        re.compile(
+            r"(?:ColabRequestError\s*:.*?\bForbidden\b|"
+            r"Failed\s+to\s+issue\s+request\s+(?:GET|POST|PUT|DELETE|PATCH)\s+\S+.*?\bForbidden\b)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+    ),
+    ("suspected_abusive_activity", re.compile(r"suspected\s+abusive\s+activity", re.IGNORECASE)),
+    ("INELIGIBLE_RUNTIME_SPEC", re.compile(r"INELIGIBLE_RUNTIME_SPEC", re.IGNORECASE)),
+    ("outcome_5", re.compile(r"""(?:['"]outcome['"]|\boutcome)\s*[:=]\s*5\b""", re.IGNORECASE)),
+    ("http_403", re.compile(r"(?:\bhttp\s*403\b|\bstatus(?:_code)?\s*[:=]\s*403\b|\b403\s+forbidden\b)", re.IGNORECASE)),
+)
+
+
+def detect_raw_cli_abuse_signal(raw_text: Any) -> str | None:
+    """Detect 403 / Forbidden / outcome:5 / abuse signals on RAW CLI output BEFORE URL redaction (CR r4.1 F2)."""
+    if raw_text is None:
+        return None
+    text = str(raw_text)
+    if not text.strip():
+        return None
+    sig = detect_boot_abuse_signal(text)
+    if sig is not None:
+        return sig
+    cleaned = _RAW_CLI_BOX_DRAWING_RE.sub(" ", text)
+    collapsed = _RAW_CLI_WHITESPACE_RE.sub(" ", cleaned)
+    for label, pattern in _RAW_CLI_ABUSE_PATTERNS:
+        if pattern.search(text) or pattern.search(collapsed):
+            return label
+    return None
+
+
+def extract_abuse_signal(exc: BaseException | None) -> str | None:
+    """Extract pre-redaction `abuse_signal` from `TransportError` / exception chain, falling back to raw text."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        attached = getattr(cur, "abuse_signal", None)
+        if isinstance(attached, str) and attached.strip():
+            return attached.strip()
+        if getattr(cur, "status_code", None) == 403:
+            return "http_403"
+        sig = detect_raw_cli_abuse_signal(str(cur))
+        if sig is not None:
+            return sig
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return None
 _AUTH_COMMAND_TOTP_RE = re.compile(
     r"(?i)\b(go|resume)(\s+[A-Za-z0-9._:-]+\s+)(\d{6,8})\b"
 )
@@ -156,7 +210,11 @@ _UNNAMED_ENDPOINT_RE = re.compile(r"^m-s-[A-Za-z0-9_-]+$")
 
 
 class TransportError(RuntimeError):
-    """Base redacted transport failure."""
+    """Base redacted transport failure (carries pre-redaction `abuse_signal` when detected)."""
+
+    def __init__(self, message: str, *, abuse_signal: str | None = None) -> None:
+        super().__init__(message)
+        self.abuse_signal: str | None = abuse_signal
 
 
 class L4UnavailableError(TransportError):
@@ -182,8 +240,9 @@ class SessionCreationInterruptedError(TransportError):
         colab_new_timed_out: bool = False,
         own_targets_stopped: Sequence[str] = (),
         stop_error: str | None = None,
+        abuse_signal: str | None = None,
     ) -> None:
-        super().__init__(message)
+        super().__init__(message, abuse_signal=abuse_signal)
         self.session_name = session_name
         self.endpoint = endpoint
         self.signal_detail = signal_detail
@@ -421,7 +480,10 @@ def parse_colab_usage_output(stdout: str) -> ColabUsageSnapshot:
             usage_rate_hourly=usage_rate,
             active_assignments=active_assignments,
         )
-    raise TransportError(f"colab_usage_unparseable:{redacted[-300:]}")
+    raise TransportError(
+        f"colab_usage_unparseable:{redacted[-300:]}",
+        abuse_signal=detect_raw_cli_abuse_signal(stdout),
+    )
 
 
 _COLAB_SESSION_HARDWARE_RE = re.compile(r"(?i)\|\s*Hardware\s*:\s*([^|\r\n]+)")
@@ -876,8 +938,11 @@ class ColabTransport:
         proc = self._cli(cli_args, timeout=eff_timeout)
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction so redacted URLs never hide 403!
+            abuse_sig = detect_raw_cli_abuse_signal(raw_err)
             if (
                 session_name
+                and abuse_sig is None
                 and self.on_session_not_found_hook is not None
                 and _is_session_not_found_detail(raw_err)
             ):
@@ -885,8 +950,13 @@ class ColabTransport:
                     proc = self._cli(cli_args, timeout=eff_timeout)
                     if proc.returncode == 0:
                         return proc.stdout
+                    raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+                    abuse_sig = detect_raw_cli_abuse_signal(raw_err)
             detail = self.redact(proc.stderr or proc.stdout or "")[-1000:]
-            raise TransportError(f"colab_{op}_failed:{proc.returncode}:{detail}")
+            raise TransportError(
+                f"colab_{op}_failed:{proc.returncode}:{detail}",
+                abuse_signal=abuse_sig,
+            )
         return proc.stdout
 
     def _run_colab_new_isolated(
@@ -1097,6 +1167,7 @@ class ColabTransport:
                             colab_new_timed_out=(was_timeout or backend_timed_out),
                             own_targets_stopped=stopped,
                             stop_error=stop_err,
+                            abuse_signal=detect_raw_cli_abuse_signal(raw_intr_out),
                         ) from interrupt_exc
                 if was_timeout or proc_res is None:
                     detail = self.redact(
@@ -1137,11 +1208,16 @@ class ColabTransport:
 
         if proc.returncode != 0:
             raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
+            # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction!
+            abuse_sig = detect_raw_cli_abuse_signal(raw_err)
             detail = self.redact(raw_err)[-1000:]
             # Wei 12/26 AQ Rule 5: 403 / outcome: 5 / abuse / INELIGIBLE_RUNTIME_SPEC must NEVER be
             # misclassified as retryable L4 capacity unavailability!
-            if detect_boot_abuse_signal(raw_err) is not None:
-                raise TransportError(f"colab_new_failed:{proc.returncode}:{detail}")
+            if abuse_sig is not None:
+                raise TransportError(
+                    f"colab_new_failed:{proc.returncode}:{detail}",
+                    abuse_signal=abuse_sig,
+                )
             if re.search(r"(?i)allocation\s+request\s+for\s+\S+\s+timed\s+out", raw_err):
                 raise SessionCreationTimeoutError(f"colab_new_backend_timeout:{detail}")
             if _is_l4_unavailable_detail(raw_err):
@@ -1179,11 +1255,14 @@ class ColabTransport:
                 raise SessionCleanupError(self.redact(f"colab_stop_failed:{session_name}:{exc}")) from exc
             if proc.returncode != 0:
                 raw_err = f"{proc.stderr or ''}\n{proc.stdout or ''}".strip()
-                if ignore_not_found and _is_session_not_found_detail(raw_err):
+                # CR r4.1 F2: Detect 403/abuse on RAW output BEFORE URL redaction!
+                abuse_sig = detect_raw_cli_abuse_signal(raw_err)
+                if ignore_not_found and abuse_sig is None and _is_session_not_found_detail(raw_err):
                     return
                 detail = self.redact(raw_err)[-1000:]
                 raise SessionCleanupError(
-                    self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}")
+                    self.redact(f"colab_stop_failed:{session_name}:rc={proc.returncode}:{detail}"),
+                    abuse_signal=abuse_sig,
                 )
 
     def list_sessions(self) -> list[str]:

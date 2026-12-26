@@ -50,17 +50,20 @@ from scripts.r33_colab.shim.run_job import (
     has_alpha_model_roster,
     load_alpha_model_roster,
 )
+from . import boot_ledger as _boot_ledger_mod
 from .boot_ledger import (
     BootAbuseBlockedError,
+    BootLedgerCorruptError,
     BootLedgerError,
     DEFAULT_BOOT_COOLDOWN_S,
     DEFAULT_DAILY_BOOT_CAP,
     HARD_DAILY_BOOT_CAP,
     MIN_BOOT_COOLDOWN_S,
     ReservedBootAttempt,
+    boot_ledger_lock_path,
     check_boot_allowed,
     clear_global_block,
-    detect_boot_abuse_signal,
+    detect_boot_abuse_signal as _boot_ledger_detect_abuse_signal,
     record_boot_abuse_block,
     record_boot_attempt_outcome,
     reserve_boot_attempt,
@@ -103,6 +106,7 @@ from .transport import (
     ColabSessionEntry,
     ColabTransport,
     ColabUsageSnapshot,
+    extract_abuse_signal,
     FOLD_HEARTBEAT_INTERVAL_S,
     L4UnavailableError,
     SessionCleanupError,
@@ -141,6 +145,169 @@ QUOTA_PROJECT_ENV_VARS: tuple[str, ...] = (
     "GOOGLE_CLOUD_PROJECT",
     "GCLOUD_PROJECT",
 )
+
+
+def detect_boot_abuse_signal(exc_or_text: Any) -> str | None:
+    """Unified runner 403/abuse detector: checks pre-redaction `TransportError.abuse_signal` FIRST (CR r4.1 F2)."""
+    if isinstance(exc_or_text, BaseException):
+        sig = extract_abuse_signal(exc_or_text)
+        if sig is not None:
+            return sig
+    return _boot_ledger_detect_abuse_signal(exc_or_text)
+
+
+_SHARED_LEDGER_TERMINAL_ABSENT_OUTCOMES: frozenset[str] = frozenset({
+    "stopped",
+    "deleted",
+    "teardown_verified",
+    "watchdog_deleted",
+    "post_rejected",
+    "failed_absent",
+    "aborted_absent",
+    "cancelled_absent",
+    "confirmed_absent",
+    "completed",
+    "400_rejected",
+    "403_rejected",
+    "404_absent",
+    "429_rejected",
+    "503_unavailable",
+    "rejected",
+    "failed_no_vm",
+})
+
+
+def _find_active_public_api_machines_in_shared_ledger(
+    ledger_path: Path,
+    *,
+    now_utc: datetime,
+) -> list[dict[str, Any]]:
+    """CR r4.1 F4: Detect ANY active `public_api` VM across ALL cards in shared `boot_attempts.jsonl`.
+
+    Plugs cleanly into `#942` r2.1's `boot_ledger.list_active_public_api_machines` or
+    `read_boot_ledger_snapshot(...).active_public_api_runtimes` when present, and falls back to
+    flock-protected scanning of `boot_attempts.jsonl` rows (`boot_attempt`/`boot_result` with
+    `transport=="public_api"` + `machine_key`/`runtime_id` not closed by `machine_stopped` or
+    terminal-absent `boot_result`). Fails closed if ledger is missing or corrupt.
+    """
+    p = Path(ledger_path)
+    if not p.exists():
+        raise BootLedgerCorruptError(f"boot_ledger_missing:{p}")
+    if not p.is_file():
+        raise BootLedgerCorruptError(f"boot_ledger_not_regular_file:{p}")
+
+    # 1. Preferred hook for `#942` r2.1 `boot_ledger.py` once copied verbatim.
+    list_fn = getattr(_boot_ledger_mod, "list_active_public_api_machines", None)
+    if callable(list_fn):
+        raw_items = list_fn(p)
+        return [
+            dict(item) if isinstance(item, Mapping) else {"machine_key": str(item)}
+            for item in (raw_items or ())
+        ]
+
+    read_snap_fn = getattr(_boot_ledger_mod, "read_boot_ledger_snapshot", None)
+    if callable(read_snap_fn):
+        snap = read_snap_fn(p, now_utc=now_utc)
+        if hasattr(snap, "active_public_api_runtimes"):
+            return [dict(item) for item in getattr(snap, "active_public_api_runtimes") or ()]
+
+    # 2. Fallback scan under canonical `boot_attempts.jsonl.lock` (before `#942` r2.1 copy).
+    lock_p = boot_ledger_lock_path(p)
+    if not p.parent.is_dir():
+        raise BootLedgerCorruptError(f"boot_ledger_parent_dir_missing:{p.parent}")
+    try:
+        lock_fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+    except Exception as exc:
+        raise BootLedgerCorruptError(f"boot_ledger_lock_unwritable:{lock_p}:{type(exc).__name__}:{exc}") from exc
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            raw_bytes = p.read_bytes()
+            text = raw_bytes.decode("utf-8")
+        except Exception as exc:
+            raise BootLedgerCorruptError(f"boot_ledger_unreadable:{p}:{type(exc).__name__}:{exc}") from exc
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+    if raw_bytes and not raw_bytes.endswith(b"\n"):
+        raise BootLedgerCorruptError(f"boot_ledger_incomplete_last_line:{p}:missing_trailing_newline")
+
+    active_by_key: dict[str, dict[str, Any]] = {}
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise BootLedgerCorruptError(f"boot_ledger_corrupt_json:{p}:line={line_no}:{exc.msg}") from exc
+        if not isinstance(obj, Mapping):
+            raise BootLedgerCorruptError(f"boot_ledger_non_object_record:{p}:line={line_no}")
+
+        ev = str(obj.get("event") or "").strip().lower()
+        aid = str(obj.get("attempt_id") or "").strip()
+        transport_val = str(obj.get("transport") or "").strip().lower()
+        mkey = str(obj.get("machine_key") or "").strip().lower()
+        rt_id = str(obj.get("runtime_id") or "").strip()
+        card_val = str(obj.get("card_id") or "").strip()
+        accel_val = str(obj.get("accelerator") or "").strip()
+        ts_val = str(obj.get("ts_utc") or "").strip()
+        ident = mkey or rt_id
+
+        def _remove_matching() -> None:
+            if aid and aid in active_by_key:
+                active_by_key.pop(aid, None)
+            if mkey:
+                for k in [k for k, v in active_by_key.items() if v.get("machine_key") == mkey]:
+                    active_by_key.pop(k, None)
+            if rt_id:
+                for k in [k for k, v in active_by_key.items() if v.get("runtime_id") == rt_id]:
+                    active_by_key.pop(k, None)
+
+        if ev == "boot_attempt":
+            if transport_val == "public_api" and ident:
+                key = aid or f"mk:{ident}"
+                active_by_key[key] = {
+                    "attempt_id": aid or None,
+                    "machine_key": mkey or None,
+                    "runtime_id": rt_id or None,
+                    "card_id": card_val,
+                    "accelerator": accel_val,
+                    "transport": "public_api",
+                    "ts_utc": ts_val,
+                }
+        elif ev == "boot_result":
+            outcome = str(obj.get("outcome") or "").strip().lower()
+            if outcome in _SHARED_LEDGER_TERMINAL_ABSENT_OUTCOMES:
+                _remove_matching()
+            elif transport_val == "public_api" and ident:
+                key = aid or f"mk:{ident}"
+                prev = active_by_key.get(key) or {}
+                active_by_key[key] = {
+                    "attempt_id": aid or prev.get("attempt_id"),
+                    "machine_key": mkey or prev.get("machine_key"),
+                    "runtime_id": rt_id or prev.get("runtime_id"),
+                    "card_id": card_val or str(prev.get("card_id") or ""),
+                    "accelerator": accel_val or str(prev.get("accelerator") or ""),
+                    "transport": "public_api",
+                    "ts_utc": ts_val or str(prev.get("ts_utc") or ""),
+                    "outcome": outcome,
+                }
+            elif aid and aid in active_by_key:
+                active_by_key[aid]["outcome"] = outcome
+                if card_val:
+                    active_by_key[aid]["card_id"] = card_val
+                if mkey:
+                    active_by_key[aid]["machine_key"] = mkey
+                if rt_id:
+                    active_by_key[aid]["runtime_id"] = rt_id
+        elif ev == "machine_stopped":
+            _remove_matching()
+
+    return list(active_by_key.values())
 
 
 def _load_public_api_module() -> Any:
@@ -3537,10 +3704,31 @@ class R33ColabRunner:
         return findings
 
     def _check_and_block_if_active_public_api_vm_present(self, *, session_name: str = "") -> None:
-        """CR r3 F4: Refuse legacy `cli` mode BEFORE calling `colab sessions` if ANY Public API VM is active/unclosed."""
+        """CR r3/r4.1 F4: Refuse legacy `cli` mode BEFORE calling `colab sessions` if ANY Public API VM
+        is active/unclosed either in local `runs_root`/`sibling_runs_roots` OR in the shared
+        `boot_attempts.jsonl` ledger (including machines opened by other cards such as `#942`)!
+        """
         if self.config.boot_backend != "cli":
             return
         findings = self._find_active_public_api_vms_in_roots()
+        boot_ledger_path = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
+        shared_active = _find_active_public_api_machines_in_shared_ledger(
+            boot_ledger_path,
+            now_utc=self.now_fn().astimezone(timezone.utc),
+        )
+        for item in shared_active:
+            card_id = str(item.get("card_id") or "unknown")
+            mk = str(item.get("machine_key") or item.get("runtime_id") or item.get("attempt_id") or "")
+            findings.append(
+                {
+                    "run_key": f"card_id={card_id}",
+                    "card_id": card_id,
+                    "reason": "shared_boot_ledger_active_public_api_machine",
+                    "runtime_id": mk,
+                    "machine_key": str(item.get("machine_key") or ""),
+                    "accelerator": str(item.get("accelerator") or ""),
+                }
+            )
         if not findings:
             return
         summary = ", ".join(
@@ -3864,6 +4052,26 @@ class R33ColabRunner:
         last_usage_ok = False
         last_sessions_err: str | None = None
         last_usage_err: str | None = None
+        teardown_abuse_signal: str | None = None
+        teardown_abuse_detail: str = ""
+
+        def _latch_teardown_abuse(exc_obj: BaseException, step: str) -> None:
+            nonlocal teardown_abuse_signal, teardown_abuse_detail
+            sig = detect_boot_abuse_signal(exc_obj)
+            if sig is not None and teardown_abuse_signal is None:
+                teardown_abuse_signal = sig
+                teardown_abuse_detail = f"cli_teardown_{step}:{type(exc_obj).__name__}:{exc_obj}"
+
+        def _flush_teardown_abuse_block() -> tuple[bool, str | None]:
+            if teardown_abuse_signal is None:
+                return True, None
+            return self._record_global_block_or_alert(
+                abuse_signal=teardown_abuse_signal,
+                reason=teardown_abuse_detail,
+                session_name=own_name,
+                backend="cli",
+                phase="cli_teardown",
+            )
 
         def _try_stop(target: str, *, allow_not_found: bool) -> bool:
             try:
@@ -3873,6 +4081,7 @@ class R33ColabRunner:
                 stop_errors.pop(target, None)
                 return True
             except Exception as exc:
+                _latch_teardown_abuse(exc, f"stop_{target}")
                 stop_errors[target] = _redact_secrets(
                     f"{type(exc).__name__}:{exc}", extra_secrets=self._extra_secrets
                 )
@@ -3908,6 +4117,7 @@ class R33ColabRunner:
                     sessions_ok = True
                     last_sessions_err = None
                 except Exception as s_exc:
+                    _latch_teardown_abuse(s_exc, "sessions")
                     last_sessions_err = _redact_secrets(
                         f"list_sessions_failed:{type(s_exc).__name__}:{s_exc}",
                         extra_secrets=self._extra_secrets,
@@ -3944,6 +4154,7 @@ class R33ColabRunner:
                                 own_vm_identified=own_vm_identified,
                             )
                         except Exception as s_exc2:
+                            _latch_teardown_abuse(s_exc2, "sessions_reverify")
                             sessions_ok = False
                             last_sessions_err = _redact_secrets(
                                 f"list_sessions_reverify_failed:{type(s_exc2).__name__}:{s_exc2}",
@@ -3976,6 +4187,7 @@ class R33ColabRunner:
                     else:
                         last_usage_err = "usage_active_assignments_missing"
                 except Exception as u_exc:
+                    _latch_teardown_abuse(u_exc, "usage")
                     last_usage_err = _redact_secrets(
                         f"query_usage_failed:{type(u_exc).__name__}:{u_exc}",
                         extra_secrets=self._extra_secrets,
@@ -4017,6 +4229,7 @@ class R33ColabRunner:
                             last_unconfirmed = part_re.unconfirmed_unnamed
                             accounted_other = len(last_foreign) + len(last_unconfirmed)
                         except Exception as s_re_exc:
+                            _latch_teardown_abuse(s_re_exc, "sessions_after_mismatch")
                             last_sessions_ok = False
                             sessions_ok = False
                             last_sessions_err = _redact_secrets(
@@ -4033,6 +4246,7 @@ class R33ColabRunner:
                             if not usage_ok:
                                 last_usage_err = "usage_active_assignments_missing"
                         except Exception as u_re_exc:
+                            _latch_teardown_abuse(u_re_exc, "usage_after_mismatch")
                             usage_ok = False
                             last_usage_ok = False
                             last_usage_err = _redact_secrets(
@@ -4064,6 +4278,8 @@ class R33ColabRunner:
                         stop_errors.pop(ep, None)
 
                 if sessions_ok and (not last_own_alive) and (not stop_errors) and usage_verified:
+                    # CR r4.1 F2: Shutdown attempts finished FIRST; now persist any latched 403/abuse block!
+                    _flush_teardown_abuse_block()
                     return VerifiedStopResult(
                         verified=True,
                         own_targets_stopped=tuple(stopped_targets),
@@ -4084,6 +4300,9 @@ class R33ColabRunner:
                     if delay > 0.0:
                         self.sleep_fn(delay)
 
+        # CR r4.1 F2: All teardown attempts finished FIRST; now persist any latched 403/abuse block
+        # (NEVER swallow ledger write failure — `_record_global_block_or_alert` emits loud 「封鎖沒有記到」!).
+        persisted_ok, persist_err = _flush_teardown_abuse_block()
         reasons: list[str] = []
         if not last_sessions_ok:
             reasons.append(last_sessions_err or "sessions_unreadable")
@@ -4101,6 +4320,8 @@ class R33ColabRunner:
                     f"active_assignments_mismatch:active={last_active_assignments}"
                     f":accounted={len(last_foreign) + len(last_unconfirmed)}"
                 )
+        if not persisted_ok and persist_err:
+            reasons.append(f"boot_ledger_block_persist_failed(封鎖沒有記到):{persist_err}")
         failure_reason = ";".join(reasons) or "stop_verification_failed"
         return VerifiedStopResult(
             verified=False,
@@ -8388,7 +8609,18 @@ class R33ColabRunner:
                 # 2. Poll VM status.json; on >= N consecutive failures check `colab sessions` (F3).
                 try:
                     remote_status = self._fetch_remote_status(session_name, remote_status_path)
+                except BootAbuseBlockedError:
+                    raise
                 except Exception as exc:
+                    status_abuse = detect_boot_abuse_signal(exc)
+                    if status_abuse is not None:
+                        raise BootAbuseBlockedError(
+                            _redact_secrets(
+                                f"BLOCKED:poll_status_abuse:signal={status_abuse}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            abuse_signal=status_abuse,
+                        ) from exc
                     if _is_public_api_runtime_gone_exc(exc):
                         alive_wall_s = max(0.0, last_alive_mono - session_started_mono)
                         last_cu_check = cu_meter.evaluate(
@@ -8635,8 +8867,11 @@ class R33ColabRunner:
                 if post_usage is None:
                     try:
                         post_usage = self.transport.query_usage()
-                    except Exception:
-                        pass
+                    except Exception as post_u_exc:
+                        post_u_sig = detect_boot_abuse_signal(post_u_exc)
+                        if post_u_sig is not None and mid_run_abuse_signal is None:
+                            mid_run_abuse_signal = post_u_sig
+                            mid_run_abuse_detail = f"post_teardown_usage:{type(post_u_exc).__name__}:{post_u_exc}"
                 # Card #921 Item 5 + CR r1 S1: If a CONFIRMED foreign VM appeared between the last
                 # poll and teardown, switch to own wall_cu before booking final CU so monthly budget
                 # is not polluted. Unconfirmed `[?]` or unidentified assignments stay conservative.
@@ -10144,7 +10379,8 @@ def settle_closed_session(
             expected_stopped_at=stopped_dt,
         )
 
-        # F4 guard: if running legacy `colab sessions` (use_public_api=False), ensure no OTHER run
+        # F4 guard: if running legacy `colab sessions` (use_public_api=False), ensure NO other run
+        # (in `runs_root`/`sibling_runs_roots` OR ANY card in shared `boot_attempts.jsonl`, e.g. #942)
         # has an active Public API VM whose sessions.json entry would be pruned!
         if not getattr(transport, "use_public_api", False):
             for scan_root in (runs_root_path, *(Path(p) for p in sibling_runs_roots)):
@@ -10165,6 +10401,20 @@ def settle_closed_session(
                             raise RunnerError(
                                 f"settle_blocked_active_public_api_vm_in_other_run:{child.name}"
                             )
+            settle_ledger_p = resolve_boot_attempts_ledger_path(boot_attempts_ledger)
+            shared_active = _find_active_public_api_machines_in_shared_ledger(
+                settle_ledger_p,
+                now_utc=now_dt,
+            )
+            if shared_active:
+                summary = ", ".join(
+                    f"card_id={item.get('card_id') or 'unknown'}"
+                    f":machine_key={item.get('machine_key') or item.get('runtime_id') or item.get('attempt_id') or ''}"
+                    for item in shared_active
+                )
+                raise RunnerError(
+                    f"settle_blocked_active_public_api_machine_in_shared_ledger:{summary}"
+                )
 
         # Point 2: Live remote verification — MUST confirm 0 running VMs via BOTH `sessions` & `usage`!
         def _record_settle_abuse_if_any(exc_obj: BaseException, step: str) -> None:

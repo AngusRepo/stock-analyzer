@@ -843,6 +843,7 @@ async function scrubArchivedRows(
             table: target.table,
             pk: [target.keyColumn],
             columns: target.blobColumns,
+            extraReturningColumns: [target.dateColumn],
           })
         : stmt,
     )

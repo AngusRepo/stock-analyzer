@@ -135,6 +135,8 @@ def _verify_marker_sites(
     marker_sites: list[dict[str, Any]],
     errors: list[str],
     ctx: str,
+    *,
+    extra_returning_columns: list[str] | None = None,
 ) -> int:
     """CR r1 F5: Verify EVERY concrete call site (all 16 across static + dynamic) individually.
 
@@ -158,6 +160,26 @@ def _verify_marker_sites(
         lines = text.splitlines()
         marker_token = "mark_row_image_sql(" if rel_file.endswith(".py") else "markRowImageStatement("
 
+        def _check_extra_returning(start_idx: int) -> None:
+            if not extra_returning_columns or rel_file.endswith(".py"):
+                return
+            spec_scope = "\n".join(lines[start_idx : min(len(lines), start_idx + 80)])
+            if "extraReturningColumns" not in spec_scope:
+                errors.append(
+                    f"{ctx} ({site_id} at {rel_file}:{start_idx + 1}): missing extraReturningColumns={extra_returning_columns!r}"
+                )
+                return
+            for col in extra_returning_columns:
+                has_literal = bool(re.search(rf"extraReturningColumns\s*:\s*\[[^\]]*['\"]{re.escape(col)}['\"]", spec_scope))
+                has_date_col_ref = (
+                    col == "date"
+                    and bool(re.search(r"extraReturningColumns\s*:\s*\[[^\]]*target\.dateColumn", spec_scope))
+                )
+                if not (has_literal or has_date_col_ref):
+                    errors.append(
+                        f"{ctx} ({site_id} at {rel_file}:{start_idx + 1}): extraReturningColumns missing required column {col!r}"
+                    )
+
         if "anchor_pattern" in site:
             pat = re.compile(site["anchor_pattern"], re.MULTILINE)
             matches = list(pat.finditer(text))
@@ -175,6 +197,7 @@ def _verify_marker_sites(
                         f"{ctx} ({site_id} #{idx + 1} at {rel_file}:{start_line + 1}): missing {marker_token} after anchor"
                     )
                 else:
+                    _check_extra_returning(start_line)
                     verified_occurrences += 1
         else:
             pat = re.compile(site["call_pattern"], re.MULTILINE)
@@ -195,6 +218,7 @@ def _verify_marker_sites(
                         f"{ctx} ({site_id} #{idx + 1} at {rel_file}:{start_line + 1}): NOT wrapped by {marker_token}"
                     )
                 else:
+                    _check_extra_returning(lo)
                     verified_occurrences += 1
     return verified_occurrences
 
@@ -208,6 +232,7 @@ def _verify_schema_spec(
     errors: list[str],
     ctx: str,
     conflict_keys: list[str] | None = None,
+    extra_returning_columns: list[str] | None = None,
 ) -> None:
     ts = schema.tables.get(table)
     if ts is None:
@@ -219,6 +244,10 @@ def _verify_schema_spec(
     bad_cols = [c for c in columns if c not in allowed]
     if bad_cols:
         errors.append(f"{ctx}: columns {bad_cols!r} not in learning.sql schema for {table}")
+    if extra_returning_columns:
+        bad_extra = [c for c in extra_returning_columns if c not in allowed]
+        if bad_extra:
+            errors.append(f"{ctx}: extra_returning_columns {bad_extra!r} not in learning.sql schema for {table}")
     if op == "delete" and columns:
         errors.append(f"{ctx}: delete row_image must have empty columns")
     if op in ("insert", "update") and not columns:
@@ -262,6 +291,11 @@ def run_check(
     for entry in static_row_image:
         key = (entry["file"], entry["verb"].upper(), entry["table"].lower())
         static_ri_index[key] = entry
+        extra_ret = (
+            list(entry["extra_returning_columns"])
+            if entry.get("extra_returning_columns") is not None
+            else None
+        )
         _verify_schema_spec(
             schema,
             entry["table"],
@@ -271,6 +305,7 @@ def run_check(
             errors,
             f"static_row_image:{entry['id']}",
             conflict_keys=list(entry["conflict_keys"]) if entry.get("conflict_keys") is not None else None,
+            extra_returning_columns=extra_ret,
         )
         for mf in entry["marker_files"]:
             if not _has_row_image_marker_for_table(repo_root, mf, entry["table"]):
@@ -282,6 +317,7 @@ def run_check(
             list(entry.get("marker_sites") or []),
             errors,
             f"static_row_image:{entry['id']}",
+            extra_returning_columns=extra_ret,
         )
 
     formal_overrides = [
@@ -305,12 +341,14 @@ def run_check(
 
     # 2. Validate every entry in dynamic_sql_dispositions
     dyn_by_ftv: dict[tuple[str, str, str], dict[str, Any]] = {}
+    dyn_registered_live_counts: dict[tuple[str, str, str], int] = {}
     conclusions_count: dict[str, int] = {"direct_translate": 0, "row_image": 0, "one_off_tool": 0}
 
     for entry in dyn_entries:
         rel = entry["file"]
         verb = entry["verb"].upper()
         tables = [t.lower() for t in entry.get("tables") or []]
+        category = str(entry.get("category") or "")
         conclusion = entry.get("conclusion")
         if conclusion not in VALID_CONCLUSIONS:
             errors.append(f"Invalid conclusion {conclusion!r} for {rel}:{entry.get('line')}")
@@ -321,6 +359,10 @@ def run_check(
             continue
         for tbl in tables:
             dyn_by_ftv[(rel, verb, tbl)] = entry
+            if category != "dynamic_fragment_excluded":
+                dyn_registered_live_counts[(rel, verb, tbl)] = (
+                    dyn_registered_live_counts.get((rel, verb, tbl), 0) + 1
+                )
 
         if conclusion == "direct_translate":
             cap_key = entry.get("verify_from_captured_ts")
@@ -370,6 +412,11 @@ def run_check(
             if not marker_files:
                 errors.append(f"{rel}:{entry.get('line')}: row_image missing marker_files")
             pk_by_table = entry.get("pk_by_table")
+            extra_ret = (
+                list(entry["extra_returning_columns"])
+                if entry.get("extra_returning_columns") is not None
+                else None
+            )
             for tbl in tables:
                 pk_list = list(pk_by_table[tbl]) if isinstance(pk_by_table, dict) else list(entry.get("pk") or [])
                 _verify_schema_spec(
@@ -381,6 +428,7 @@ def run_check(
                     errors,
                     f"dynamic_row_image:{rel}:{entry.get('line')}:{tbl}",
                     conflict_keys=list(entry["conflict_keys"]) if entry.get("conflict_keys") is not None else None,
+                    extra_returning_columns=extra_ret,
                 )
                 for mf in marker_files:
                     if not _has_row_image_marker_for_table(repo_root, mf, tbl):
@@ -392,6 +440,7 @@ def run_check(
                 list(entry.get("marker_sites") or []),
                 errors,
                 f"dynamic_row_image:{rel}:{entry.get('line')}",
+                extra_returning_columns=extra_ret,
             )
         elif conclusion == "one_off_tool":
             if not rel.startswith("tools/") and rel not in ALLOWED_NON_TOOLS_ONE_OFF:
@@ -404,28 +453,42 @@ def run_check(
     # 3. Verify 0 unclassified writers across live scan_learning_writers AND measure_static_coverage!
     fresh = slw.scan_learning_writers(repo_root)
     _, extracted_all, _, _ = bcorp.collect_static_dml_statements(repo_root, schema)
-    ext_by_fl: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    ext_by_fl: dict[tuple[str, int], list[tuple[int, str, str]]] = {}
     ext_ok_by_fvt: dict[tuple[str, str, str], int] = {}
     override_file_lines = {(o["file"], int(o["line"])) for o in cov["overrides"]}
-    for e in extracted_all:
-        ext_by_fl.setdefault((e["file"], e["line"]), []).append(e)
+    for ext_idx, e in enumerate(extracted_all):
+        vf = _extract_sql_verb_family(str(e.get("sql") or "")) or _verb_family(str(e.get("verb") or ""))
+        tbl_l = e["table"].lower()
+        ext_by_fl.setdefault((e["file"], int(e["line"])), []).append((ext_idx, vf, tbl_l))
         if (e["file"], int(e["line"])) not in override_file_lines:
-            vf = _extract_sql_verb_family(str(e.get("sql") or "")) or _verb_family(str(e.get("verb") or ""))
-            key_fvt = (e["file"], vf, e["table"].lower())
+            key_fvt = (e["file"], vf, tbl_l)
             ext_ok_by_fvt[key_fvt] = ext_ok_by_fvt.get(key_fvt, 0) + 1
 
+    # Card #961 CR r1 F1: match each static_writer to an extracted static statement strictly
+    # within line delta (-1, 0, +1), with matching DML verb family, and 1-to-1 consumption so
+    # an unregistered dynamic write near an existing static write can NEVER hide in its shadow.
+    consumed_ext_indices: set[int] = set()
     unclassified_static_dynamic: list[str] = []
+    live_dynamic_lines_by_ftv: dict[tuple[str, str, str], list[int]] = {}
     truly_dynamic_count = 0
     for w in fresh["static_writers"]:
         if not w.get("writes_learning_db"):
             continue
-        f, ln, verb, tbl = w["file"], w["line"], w["verb"].upper(), w["table"].lower()
-        matched_ext = any(
-            e["table"].lower() == tbl for d in range(-8, 9) for e in ext_by_fl.get((f, ln + d), ())
-        )
-        if matched_ext:
+        f, ln, verb, tbl = w["file"], int(w["line"]), w["verb"].upper(), w["table"].lower()
+        w_vf = _verb_family(verb)
+        matched_ext_idx: int | None = None
+        for d in (0, -1, 1):
+            for ext_idx, ext_vf, ext_tbl in ext_by_fl.get((f, ln + d), ()):
+                if ext_idx not in consumed_ext_indices and ext_tbl == tbl and ext_vf == w_vf:
+                    matched_ext_idx = ext_idx
+                    break
+            if matched_ext_idx is not None:
+                break
+        if matched_ext_idx is not None:
+            consumed_ext_indices.add(matched_ext_idx)
             continue
         truly_dynamic_count += 1
+        live_dynamic_lines_by_ftv.setdefault((f, verb, tbl), []).append(ln)
         if (f, verb, tbl) not in dyn_by_ftv:
             unclassified_static_dynamic.append(f"{f}:{ln} ({verb} {tbl})")
 
@@ -435,10 +498,25 @@ def run_check(
         if not d.get("writes_learning_db"):
             continue
         dynamic_writers_count += 1
-        f, ln, verb = d["file"], d["line"], d["verb"].upper()
+        f, ln, verb = d["file"], int(d["line"]), d["verb"].upper()
         tables = [t.lower() for t in d.get("resolved_learning_tables") or []]
+        for tbl in tables:
+            live_dynamic_lines_by_ftv.setdefault((f, verb, tbl), []).append(ln)
         if not tables or any((f, verb, tbl) not in dyn_by_ftv for tbl in tables):
             unclassified_dynamic_writers.append(f"{f}:{ln} ({verb} {tables})")
+
+    # Card #961 #2: Count guard — for every (file, verb, table) tuple, if live detected
+    # dynamic writes exceed the registered disposition count, fail RED immediately so a
+    # newly added dynamic statement in an already-registered (file, verb, table) can NEVER slip through!
+    dynamic_count_exceeded: list[str] = []
+    for key_ftv, lines_list in sorted(live_dynamic_lines_by_ftv.items()):
+        f, verb, tbl = key_ftv
+        reg_cnt = dyn_registered_live_counts.get(key_ftv, 0)
+        if len(lines_list) > reg_cnt:
+            sorted_lines = sorted(lines_list)
+            dynamic_count_exceeded.append(
+                f"{f} ({verb} {tbl}): live={len(lines_list)} > registered={reg_cnt} lines={sorted_lines}"
+            )
 
     # CR r2 F1: Line-number-independent matching for inventory fragments!
     # 1) Validate every declared line-free entry in `inventory_static_drifted_conclusions` has valid schema.
@@ -485,6 +563,11 @@ def run_check(
             f"Unclassified dynamic_writers ({len(unclassified_dynamic_writers)}): "
             + ", ".join(unclassified_dynamic_writers[:10])
         )
+    if dynamic_count_exceeded:
+        errors.append(
+            f"Dynamic write count exceeded registered dispositions ({len(dynamic_count_exceeded)}): "
+            + "; ".join(dynamic_count_exceeded[:10])
+        )
     if unaccounted_inventory_fragments:
         errors.append(
             f"Unaccounted inventory unextracted fragments ({len(unaccounted_inventory_fragments)}): "
@@ -503,12 +586,14 @@ def run_check(
             "dynamic_one_off_tool": conclusions_count["one_off_tool"],
             "live_truly_dynamic_static_writers": truly_dynamic_count,
             "live_learning_dynamic_writers": dynamic_writers_count,
+            "dynamic_count_exceeded": len(dynamic_count_exceeded),
             "inventory_unextracted_total": len(inventory_unextracted),
             "inventory_unextracted_matched_manifest": dynamic_manifest_matched_count,
             "inventory_unextracted_drifted_static_ok": drifted_static_ok_count,
             "unclassified_total": (
                 len(unclassified_static_dynamic)
                 + len(unclassified_dynamic_writers)
+                + len(dynamic_count_exceeded)
                 + len(unaccounted_inventory_fragments)
             ),
         },

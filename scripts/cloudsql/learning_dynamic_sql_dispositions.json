@@ -177,6 +177,9 @@
         "reason_code",
         "evidence_json"
       ],
+      "extra_returning_columns": [
+        "date"
+      ],
       "marker_files": [
         "worker/src/lib/strategyLearning.ts"
       ],
@@ -209,6 +212,9 @@
         "match_score",
         "reason_code",
         "evidence_json"
+      ],
+      "extra_returning_columns": [
+        "date"
       ],
       "marker_files": [
         "worker/src/lib/strategyNeutralRelabel.ts"
@@ -427,6 +433,25 @@
         "rp",
         "ok",
         "chk",
+        "2026-12-20T00:00:00Z"
+      ]
+    },
+    {
+      "file": "ml-controller/services/l4_opb_arm_replay.py",
+      "line": 743,
+      "verb": "INSERT INTO",
+      "tables": [
+        "l4_opb_arm_replay_retry_v1"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Constant `RETRY_COLUMNS` tuple joined into parameterized INSERT ... ON CONFLICT DO UPDATE (uncovered by Card #961 CR r1 F1 strict static matching).",
+      "sample_sql": "INSERT INTO l4_opb_arm_replay_retry_v1(context_identity,signal_date,reason,detail_json,attempts,last_attempt_at) VALUES(?,?,?,?,1,?) ON CONFLICT(context_identity,signal_date) DO UPDATE SET reason=excluded.reason,detail_json=excluded.detail_json,attempts=attempts+1,last_attempt_at=excluded.last_attempt_at",
+      "sample_params": [
+        "ctx",
+        "2026-12-20",
+        "missing_price",
+        "{}",
         "2026-12-20T00:00:00Z"
       ]
     },
@@ -1122,6 +1147,26 @@
     },
     {
       "file": "worker/src/lib/selectionReferenceEvidence.ts",
+      "line": 1810,
+      "verb": "DELETE FROM",
+      "tables": [
+        "strategy_label_matrix_v4"
+      ],
+      "category": "truly_dynamic_static_writer",
+      "conclusion": "direct_translate",
+      "rationale": "Second `DELETE FROM strategy_label_matrix_v4` interpolating constant `validatedAttempt` EXISTS subquery (uncovered by Card #961 CR r1 F1 strict static matching).",
+      "sample_sql": "DELETE FROM strategy_label_matrix_v4 WHERE signal_date=? AND producer_run_id=? AND EXISTS (SELECT 1 FROM selection_evidence_staging_runs_v1 s WHERE s.producer_run_id=? AND s.attempt_id=? AND s.status='validated' AND s.payload_checksum=? AND s.staged_reference_count=s.expected_reference_count AND s.staged_cell_count=s.expected_cell_count AND EXISTS (SELECT 1 FROM strategy_label_matrix_runs_v4 ready WHERE ready.producer_run_id=s.producer_run_id AND ready.signal_date=s.signal_date AND ready.status='ready' AND ready.labeler_version=?))",
+      "sample_params": [
+        "2026-12-20",
+        "r1",
+        "r1",
+        "a1",
+        "chk",
+        "v4"
+      ]
+    },
+    {
+      "file": "worker/src/lib/selectionReferenceEvidence.ts",
       "line": 1830,
       "verb": "UPDATE",
       "tables": [
@@ -1633,6 +1678,9 @@
       "columns": [
         "context_json",
         "evidence_json"
+      ],
+      "extra_returning_columns": [
+        "date"
       ],
       "marker_files": [
         "worker/src/lib/auditJsonArchive.ts"

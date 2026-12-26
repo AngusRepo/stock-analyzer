@@ -207,7 +207,9 @@ class PersistentFinlabExecutionGateway:
         raise last_exc
 
     def _event_loop(self) -> None:
-        retry_backoff = max(0.05, float(self.env.get("EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS") or 0.15))
+        base_backoff = max(0.05, float(self.env.get("EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS") or 0.15))
+        max_backoff = max(base_backoff, float(self.env.get("EXECUTION_ROUTING_RETRY_MAX_BACKOFF_SECONDS") or 15.0))
+        consecutive_routing_failures = 0
         while not self._stop.is_set():
             try:
                 event_type, payload, source = self._events.get(timeout=0.5)
@@ -220,15 +222,29 @@ class PersistentFinlabExecutionGateway:
                     # (never drop a fill!) and mark a distinct auto-clearing reason.
                     routing = self._freeze_flow_routing_with_retry()
                 except DomainRoutingConfigError:
+                    consecutive_routing_failures += 1
                     if self._unhealthy_reason is None:
                         self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
                     try:
                         self._events.put_nowait((event_type, payload, source))
                     except queue.Full:
+                        # S3 (Card #953 CR r4): Overflowing callback queue on re-queue must latch
+                        # broker_callback_queue_overflow (matching _enqueue) so it does not auto-clear!
                         self._callback_overflow += 1
-                    logger.warning("[ExecutionGateway] transient routing config read failure; re-queued callback event")
-                    self._stop.wait(retry_backoff)
+                        self._unhealthy_reason = "broker_callback_queue_overflow"
+                        logger.critical("[ExecutionGateway] broker callback queue overflow during routing retry re-queue")
+                    # S4 (Card #953 CR r4): Progressive exponential backoff + throttled warning logs
+                    # while routing key remains unavailable.
+                    wait_seconds = min(max_backoff, base_backoff * (2 ** min(consecutive_routing_failures - 1, 6)))
+                    if consecutive_routing_failures == 1 or consecutive_routing_failures % 10 == 0:
+                        logger.warning(
+                            "[ExecutionGateway] transient routing config read failure (consecutive=%d, backoff=%.2fs); re-queued callback event",
+                            consecutive_routing_failures,
+                            wait_seconds,
+                        )
+                    self._stop.wait(wait_seconds)
                     continue
+                consecutive_routing_failures = 0
                 with flow_routing_scope(routing):
                     self.repository.record_broker_event(event_type, payload, source=source)
                 if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:

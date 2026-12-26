@@ -436,7 +436,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 64,
+      "line": 78,
       "verb": "INSERT INTO",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -457,7 +457,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 86,
+      "line": 100,
       "verb": "INSERT INTO",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -481,7 +481,7 @@
     },
     {
       "file": "worker/src/lib/riskAudit.ts",
-      "line": 105,
+      "line": 119,
       "verb": "DELETE FROM",
       "table": "risk_audit_log",
       "context": "W1+P",
@@ -2087,7 +2087,7 @@
     "rowid_alias_multi_row_idless_sites": [
       {
         "file": "worker/src/lib/riskAudit.ts",
-        "line": 86,
+        "line": 100,
         "verb": "INSERT INTO",
         "table": "risk_audit_log",
         "rowid_alias_pk": "id",

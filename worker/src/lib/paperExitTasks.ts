@@ -892,15 +892,6 @@ export async function runEODExit(
     ).catch(() => {})
     throw new ExitPreconditionUnreadableError('prices_unreadable', err)
   }
-  if (exitQuoteMap.size === 0) {
-    // F2 (Card #953 CR r3): Emit alert AND throw paper_eod_quote_coverage_incomplete (matching main)
-    // so a zero-quote EOD run is never silently recorded as succeeded!
-    await sendDiscordNotification(
-      (env as any).DISCORD_WEBHOOK_URL,
-      '[EODExit/F8] HALTED: zero broker quotes readable for open positions; no sell orders sent.',
-    ).catch(() => {})
-    throw new Error('paper_eod_quote_coverage_incomplete:' + exitSymbols.join(','))
-  }
   const exitAtrMap = await batchGetAtrByDomain(env, exitSymbols)
   const prevDay = await getPrevTradingDay(databaseForDataDomain(env, 'core'), env.KV)
   const cb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
@@ -1227,6 +1218,14 @@ export async function runEODExit(
     return !quote || !Number.isFinite(quote.last) || quote.last <= 0
   })
   if (missingEodQuotes.length) {
+    if (exitQuoteMap.size === 0) {
+      // F2 (Card #953 CR r4): Alert at the existing missing-quote throw site (after eod_exit audit
+      // is written, matching main, and compatible with PR #896 halted-holding filtering on rebase).
+      await sendDiscordNotification(
+        (env as any).DISCORD_WEBHOOK_URL,
+        '[EODExit/F8] HALTED: zero broker quotes readable for open positions; no sell orders sent.',
+      ).catch(() => {})
+    }
     throw new Error('paper_eod_quote_coverage_incomplete:' + missingEodQuotes.join(','))
   }
   console.log('[EODExit] Done.')
@@ -1390,15 +1389,18 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
-  if (quoteMap.size === 0) {
+  const effectivePriceMap = quoteMap
+  if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
-    // Suggestion 1: daily-deduped Discord alert (not once per minute)
+    // F2 (Card #953 CR r4) + Suggestion 1: When ALL held stocks have zero readable broker prices,
+    // record missing quote events, emit daily-deduped alert, and throw ExitPreconditionUnreadableError
+    // so runIntradayCheck halts new buys (SPEC Rule ②). Partial missing quotes keep existing behavior.
     await sendDailyDedupedDiscordAlert(
       env,
       'stop_loss:zero_quotes',
       '[IntradayStopLoss/F8] HALTED: zero broker quotes readable for held positions; retrying next cycle.',
     )
-    return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
+    throw new ExitPreconditionUnreadableError('prices_unreadable', 'zero_broker_quotes')
   }
 
   let applicableL4Plan: Awaited<ReturnType<typeof readL4PortfolioPlan>> = null

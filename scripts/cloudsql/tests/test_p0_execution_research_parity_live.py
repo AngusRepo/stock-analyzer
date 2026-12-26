@@ -478,7 +478,7 @@ class TestExecutionDomainParityLive(unittest.TestCase):
         bf_risk_state = json.dumps({"halt": False, "_backfill_id": bf_id})
         bf_params = (
             bf_recorded_at, "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
-            0.15, 0.65, 0.55, bf_risk_state, None, "cfg-orig-v1", bf_id,
+            0.15, 0.65, 0.55, bf_risk_state, None, "cfg-orig-v1", bf_recorded_at, bf_id,
         )
         _run_catalog_case(
             self, self.runner, executed, "exec.risk_audit.backfill_insert_idempotent",
@@ -625,7 +625,7 @@ class TestExecutionDomainParityLive(unittest.TestCase):
             risk_json = json.dumps({"halt": False, "_backfill_id": bf_id})
             params = (
                 recorded_at, "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
-                0.15, 0.65, 0.55, risk_json, None, orig_ver, bf_id,
+                0.15, 0.65, 0.55, risk_json, None, orig_ver, recorded_at, bf_id,
             )
             c1 = _connect_pg()
             c2 = _connect_pg()
@@ -685,7 +685,7 @@ class TestExecutionDomainParityLive(unittest.TestCase):
         unlocked_id = "backfill:v1:race:unlocked_neg:0003"
         unlocked_params = (
             "2026-12-25 04:16:00", "eod_exit", 1, "2330", "sell", "executed", 0, 0, "normal",
-            0.15, 0.65, 0.55, json.dumps({"halt": False, "_backfill_id": unlocked_id}), None, "cfg-neg", unlocked_id,
+            0.15, 0.65, 0.55, json.dumps({"halt": False, "_backfill_id": unlocked_id}), None, "cfg-neg", "2026-12-25 04:16:00", unlocked_id,
         )
         c1 = _connect_pg()
         c2 = _connect_pg()

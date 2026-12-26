@@ -585,7 +585,12 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   // Suggestion 1: emit daily-deduped Discord alert when buys halt due to unreadable routing config.
   if (executionRoutingError !== null || executionRouting === null) {
     if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
-      await cancelUnfilledPendingBuysBeforeClose().catch(() => {})
+      await cancelUnfilledPendingBuysBeforeClose().catch((err) => {
+        console.error(
+          '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+          err instanceof Error ? err.message : String(err),
+        )
+      })
     }
     const routingErr = executionRoutingError ?? new DomainRoutingConfigError('routing_not_frozen', 'execution')
     const reasonCode = routingErr instanceof DomainRoutingConfigError ? routingErr.code : 'routing_unavailable'

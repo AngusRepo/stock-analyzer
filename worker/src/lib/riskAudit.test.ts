@@ -10,9 +10,11 @@ import {
   RISK_AUDIT_BACKFILL_INDEX_KEY,
   RISK_AUDIT_BACKFILL_PG_LOCK_SQL,
   RISK_AUDIT_BACKFILL_PG_LOCK_TIMEOUT_SQL,
+  sendDailyDedupedDiscordAlert,
   writeAuditEntry,
   type RiskAuditAlertEvent,
 } from './riskAudit'
+import { setDiscordWebhookTimeoutMsForTests } from './notify'
 import {
   createFrozenFlowRouting,
   DomainRoutingConfigError,
@@ -477,7 +479,8 @@ test('F4 (CR r3): 3 same-day production failures without idempotencyKey backfill
 function buildRealFlowFixture(opts?: {
   nowIso?: string
   routingMode?: 'd1_only' | 'missing' | 'kv_error' | 'pg_unreachable' | 'audit_d1_fail' | 'audit_d1_transient_once'
-  quoteMode?: 'stop_loss_and_buy' | 'tp2_exit_and_buy' | 'derisk_only_above_stop' | 'zero_quotes'
+  quoteMode?: 'stop_loss_and_buy' | 'tp2_exit_and_buy' | 'derisk_only_above_stop' | 'zero_quotes' | 'zero_quotes_once_then_buy'
+  discordMode?: 'ok' | 'hang' | 'fail_500_once' | 'always_500'
   deRiskRed?: boolean
   includePendingBuy?: boolean
   failHoldingsReadOnce?: boolean
@@ -632,9 +635,26 @@ function buildRealFlowFixture(opts?: {
 
   const origFetch = globalThis.fetch
   const quoteMode = opts?.quoteMode ?? 'stop_loss_and_buy'
+  const discordMode = opts?.discordMode ?? 'ok'
+  let discordAttempts = 0
+  let quoteCalls = 0
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input)
     if (url.startsWith('https://discord-fixture.invalid')) {
+      discordAttempts += 1
+      if (discordMode === 'hang') {
+        return await new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal
+          if (sig?.aborted) {
+            reject(new DOMException('aborted', 'AbortError'))
+            return
+          }
+          sig?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true })
+        })
+      }
+      if (discordMode === 'always_500' || (discordMode === 'fail_500_once' && discordAttempts === 1)) {
+        return new Response('discord_500', { status: 500 })
+      }
       try {
         const body = JSON.parse(String(init?.body ?? '{}'))
         if (typeof body.content === 'string') discordMessages.push(body.content)
@@ -643,6 +663,13 @@ function buildRealFlowFixture(opts?: {
     }
     if (quoteMode === 'zero_quotes') {
       return Response.json({ status: 'ok', quotes: {} })
+    }
+    if (quoteMode === 'zero_quotes_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook'))) {
+      quoteCalls += 1
+      // First batch (pollIntradayStopLoss board_lot + odd_lot) returns empty quotes; later calls succeed!
+      if (quoteCalls <= 2) {
+        return Response.json({ status: 'ok', quotes: {} })
+      }
     }
     const time = new Date(Date.now()).toISOString()
     const makeQuote = (symbol: string, px: number) => ({
@@ -731,6 +758,7 @@ function buildRealFlowFixture(opts?: {
   }
 
   const cleanup = () => {
+    setDiscordWebhookTimeoutMsForTests(null)
     setDefaultPgExecutorResolver(null)
     globalThis.fetch = origFetch
     mock.timers.reset()
@@ -741,7 +769,7 @@ function buildRealFlowFixture(opts?: {
     mock.timers.enable({ apis: ['Date'], now: Date.parse(nowIso) })
   }
 
-  return { f, discordMessages, orderCounts, execD1Touched: () => execD1Touched, enableClock, cleanup }
+  return { f, discordMessages, discordAttempts: () => discordAttempts, orderCounts, execD1Touched: () => execD1Touched, enableClock, cleanup }
 }
 
 test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD exit, and runIntradayCheck under all failure modes', async () => {
@@ -834,8 +862,9 @@ test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD 
     }
   }
 
-  // 3. runIntradayCheck: normal d1_only vs routing missing/kv_error -> healthy baseline (sell=1, buy=1) vs halted (sell=1, buy=0 + Discord alert)!
-  for (const mode of ['d1_only', 'missing', 'kv_error'] as const) {
+  // 3. runIntradayCheck (S1): normal d1_only vs routing missing/kv_error/audit_d1_fail/pg_unreachable
+  //    -> healthy baseline (sell=1, buy=1) vs halted (sell=1, buy=0)!
+  for (const mode of ['d1_only', 'missing', 'kv_error', 'audit_d1_fail', 'pg_unreachable'] as const) {
     resetDailyAlertDedupeForTests()
     const fx = buildRealFlowFixture({
       nowIso: '2026-09-14T02:00:00Z', // 10:00 TW
@@ -870,21 +899,27 @@ test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD 
       if (mode === 'd1_only') {
         await runIntradayCheck(fx.f.env)
         const counts = fx.orderCounts()
-        assert.equal(counts.sells, 1, 'runIntradayCheck/d1_only baseline: stop-loss sell MUST execute (sell=1)')
+        assert.equal(counts.sells, 1, 'runIntradayCheck/d1_only baseline: exit sell MUST execute (sell=1)')
         assert.equal(counts.buys, 1, 'runIntradayCheck/d1_only baseline: healthy pending buy MUST execute (buy=1)')
       } else {
         await assert.rejects(
           runIntradayCheck(fx.f.env),
-          (err: unknown) => err instanceof DomainRoutingConfigError,
-          `runIntradayCheck/${mode}: MUST halt buys with DomainRoutingConfigError`,
+          (err: unknown) => {
+            if (mode === 'missing' || mode === 'kv_error') return err instanceof DomainRoutingConfigError
+            if (mode === 'pg_unreachable') return err instanceof PgExecutionError
+            return err instanceof Error && /SQLITE_BUSY|database is locked/i.test(err.message)
+          },
+          `runIntradayCheck/${mode}: MUST halt buys with explicit failure`,
         )
         const counts = fx.orderCounts()
-        assert.equal(counts.sells, 1, `runIntradayCheck/${mode}: stop-loss sell MUST still execute (sell=1)`)
+        assert.equal(counts.sells, 1, `runIntradayCheck/${mode}: exit sell MUST still execute (sell=1)`)
         assert.equal(counts.buys, 0, `runIntradayCheck/${mode}: new buy MUST be halted (buy=0)`)
-        assert.ok(
-          fx.discordMessages.some((m) => m.includes('New buys HALTED')),
-          `runIntradayCheck/${mode}: Suggestion 1 daily-deduped buy-halt alert must fire`,
-        )
+        if (mode === 'missing' || mode === 'kv_error') {
+          assert.ok(
+            fx.discordMessages.some((m) => m.includes('New buys HALTED')),
+            `runIntradayCheck/${mode}: Suggestion 1 daily-deduped buy-halt alert must fire`,
+          )
+        }
       }
     } finally {
       fx.cleanup()
@@ -892,24 +927,166 @@ test('F6 Part 2 (CR r3): real E2E sell/buy flows across stop-loss, de-risk, EOD 
   }
 })
 
-test('F2 (CR r3): zero-quote runEODExit emits alert, sends 0 sells, and throws paper_eod_quote_coverage_incomplete', async () => {
+test('F2 (CR r4): zero-quote runEODExit writes eod_exit audit row, emits alert, sends 0 sells, and throws paper_eod_quote_coverage_incomplete; zero-quote pollIntradayStopLoss halts runIntradayCheck buys (sell=0, buy=0)', async () => {
+  // 1. EOD zero-quote: writes eod_exit audit row (matching main), emits alert, sends 0 sells, throws!
   resetDailyAlertDedupeForTests()
-  const fx = buildRealFlowFixture({
-    nowIso: '2026-09-14T05:20:00Z',
-    routingMode: 'd1_only',
-    quoteMode: 'zero_quotes',
-  })
-  fx.enableClock()
-  try {
-    await assert.rejects(
-      runEODExit(fx.f.env),
-      /paper_eod_quote_coverage_incomplete:2330/,
-      'Zero-quote EOD MUST throw paper_eod_quote_coverage_incomplete (matching main)',
-    )
-    assert.equal(fx.orderCounts().sells, 0)
-    assert.ok(fx.discordMessages.some((m) => m.includes('[EODExit/F8] HALTED: zero broker quotes')))
-  } finally {
-    fx.cleanup()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T05:20:00Z',
+      routingMode: 'd1_only',
+      quoteMode: 'zero_quotes',
+    })
+    fx.enableClock()
+    try {
+      await assert.rejects(
+        runEODExit(fx.f.env),
+        /paper_eod_quote_coverage_incomplete:2330/,
+        'Zero-quote EOD MUST throw paper_eod_quote_coverage_incomplete (matching main)',
+      )
+      assert.equal(fx.orderCounts().sells, 0)
+      assert.ok(fx.discordMessages.some((m) => m.includes('[EODExit/F8] HALTED: zero broker quotes')))
+      const eodAuditCnt = Number(
+        (fx.f.sqls.execution.prepare("SELECT COUNT(*) AS cnt FROM risk_audit_log WHERE trigger_event='eod_exit'").get() as any)?.cnt ?? 0,
+      )
+      assert.equal(eodAuditCnt, 1, 'F2 (CR r4): zero-quote EOD must still write eod_exit audit row like main')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. Intraday zero-quote during pollIntradayStopLoss (then quotes recover!):
+  //    MUST throw ExitPreconditionUnreadableError('prices_unreadable') -> sell=0, buy=0, alert=1!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      routingMode: 'd1_only',
+      quoteMode: 'zero_quotes_once_then_buy',
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+        'F2 (CR r4): zero broker quotes in pollIntradayStopLoss MUST halt runIntradayCheck buys with ExitPreconditionUnreadableError(prices_unreadable)',
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: zero broker quotes'))
+      assert.equal(zeroAlerts.length, 1)
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('F3 (CR r4): hanging Discord webhook times out so EOD & de-risk sells still execute (sell=1); daily dedupe retries after HTTP 500 up to 3 attempts/day', async () => {
+  // 1. Hanging Discord + audit write failure -> EOD exit STILL sells (sell=1)!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T05:20:00Z',
+      routingMode: 'audit_d1_fail',
+      discordMode: 'hang',
+    })
+    setDiscordWebhookTimeoutMsForTests(80)
+    fx.enableClock()
+    try {
+      await runEODExit(fx.f.env)
+      assert.equal(fx.orderCounts().sells, 1, 'F3: hanging Discord must NOT block EOD exit sell')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. Hanging Discord + audit write failure -> de-risk sell STILL executes (sell=1)!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      routingMode: 'audit_d1_fail',
+      quoteMode: 'derisk_only_above_stop',
+      deRiskRed: true,
+      discordMode: 'hang',
+    })
+    setDiscordWebhookTimeoutMsForTests(80)
+    fx.enableClock()
+    try {
+      await pollIntradayStopLoss(fx.f.env, {
+        halt: false,
+        maxPositionPct: 0.12,
+        buyConfThreshold: 0.6,
+        sellConfThreshold: 0.4,
+        deRiskExistingPositions: true,
+        targetExposurePct: 0.2,
+        marketRiskLevel: 'red',
+      })
+      assert.equal(fx.orderCounts().sells, 1, 'F3: hanging Discord must NOT block de-risk sell')
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 3. First Discord call returns HTTP 500 -> NOT marked sent -> 2nd call succeeds -> 3rd call deduped!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      discordMode: 'fail_500_once',
+    })
+    fx.enableClock()
+    try {
+      const r1 = await sendDailyDedupedDiscordAlert(fx.f.env, 'f3:retry_test', '[Alert] attempt 1')
+      const r2 = await sendDailyDedupedDiscordAlert(fx.f.env, 'f3:retry_test', '[Alert] attempt 2')
+      const r3 = await sendDailyDedupedDiscordAlert(fx.f.env, 'f3:retry_test', '[Alert] attempt 3')
+      assert.equal(r1, false, '1st call returned HTTP 500 -> delivered=false')
+      assert.equal(r2, true, '2nd call succeeded -> delivered=true')
+      assert.equal(r3, false, '3rd call deduped after success')
+      assert.equal(fx.discordAttempts(), 2, 'Exactly 2 webhook attempts (1 failed 500 + 1 succeeded, 3rd deduped)')
+      assert.equal(fx.discordMessages.length, 1)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 4. 3 consecutive HTTP 500s -> stops after 3 attempts that day (4th call suppressed)!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:00:00Z',
+      discordMode: 'always_500',
+    })
+    fx.enableClock()
+    try {
+      for (let i = 0; i < 4; i++) {
+        assert.equal(await sendDailyDedupedDiscordAlert(fx.f.env, 'f3:cap_test', `[Alert] try ${i}`), false)
+      }
+      assert.equal(fx.discordAttempts(), 3, 'F3: must cap failed daily alert retries at 3 attempts/day')
+    } finally {
+      fx.cleanup()
+    }
   }
 })
 
@@ -976,7 +1153,7 @@ test('Supplement + Suggestions 1 & 4: trading:config alert, daily-deduped zero-q
     }
   }
 
-  // 2. Suggestion 1: pollIntradayStopLoss zero-quote alert is daily-deduped (not once per minute)
+  // 2. Suggestion 1 + F2 (CR r4): pollIntradayStopLoss zero-quote throws ExitPreconditionUnreadableError AND dedupes daily alert (not once per minute)
   resetDailyAlertDedupeForTests()
   {
     const fx = buildRealFlowFixture({
@@ -986,8 +1163,14 @@ test('Supplement + Suggestions 1 & 4: trading:config alert, daily-deduped zero-q
     })
     fx.enableClock()
     try {
-      await pollIntradayStopLoss(fx.f.env)
-      await pollIntradayStopLoss(fx.f.env)
+      await assert.rejects(
+        pollIntradayStopLoss(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+      )
+      await assert.rejects(
+        pollIntradayStopLoss(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+      )
       const zeroAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: zero broker quotes'))
       assert.equal(zeroAlerts.length, 1, 'pollIntradayStopLoss zero-quote alert must dedupe daily')
     } finally {

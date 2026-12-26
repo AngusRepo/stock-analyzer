@@ -423,11 +423,14 @@ function resolveEngineForCall(
   return routing.getEngine(domain)
 }
 
-function classifyPgErrorCode(err: unknown): string {
+export function classifyPgErrorCode(err: unknown): string {
   if (err && typeof err === 'object') {
     const rec = err as Record<string, unknown>
     if (typeof rec.code === 'string' && /^[0-9A-Z]{5}$/.test(rec.code)) {
       return `pg_${rec.code}`
+    }
+    if (typeof rec.code === 'string' && rec.code === 'SNAPSHOT_PG_TIMEOUT') {
+      return 'timeout'
     }
     if (typeof rec.name === 'string' && /timeout/i.test(rec.name)) {
       return 'timeout'

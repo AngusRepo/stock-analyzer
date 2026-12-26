@@ -8,6 +8,7 @@ export interface SchedulerCallbackContext {
   schedulerTicketId?: string
   schedulerRunId?: string
   policyReason?: string
+  tradingDayConfirmed?: boolean
   oofProducer?: 'modal' | 'colab'
   fullFitProducer?: 'modal' | 'colab'
   isManualTrigger?: boolean

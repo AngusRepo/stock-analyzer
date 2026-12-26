@@ -6,10 +6,22 @@ import hashlib
 import hmac
 import json
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
 
 from services.live_config import LiveConfigInvalid, buy_cash_required, in_continuous_session, live_limits
+from services.live_trial import (
+    DEGRADED_SELL_ONLY_REASONS,
+    TrialAuthorizationError,
+    check_trial_window,
+    is_sha256_hex,
+    is_trial_enabled,
+    is_trial_scope,
+    load_trial_authorization,
+    matches_degraded_sell_approval,
+    trial_approval_scope,
+    try_trial_authorization_sha256,
+)
 
 
 SCHEMA_VERSION = "stockvision-live-execution-packet-v1"
@@ -399,12 +411,42 @@ def validate_execution_packet(
     live_config: Mapping[str, Any] | None = None,
     fees: Mapping[str, Any] | None = None,
     now: datetime | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
+    service: str | None = None,
+    degraded_sell_control: Mapping[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     config, freshness = _limits(live_config, env, errors)
-    if config is not None and config["mode"] != "live":
-        errors.append("live_config_mode_not_live")
+    intent_preview = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+    side_preview = str(intent_preview.get("side") or "").lower()
+    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
+    trial_enabled = is_trial_enabled(env)
+    trial_packet = str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope"))
+    degraded_disabled_sell = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and side_preview == "sell"
+        and matches_degraded_sell_approval(degraded_sell_control, approval)
+    )
+    trial_disabled_paper_packet = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and not degraded_disabled_sell
+        and trial_packet
+    )
+    trial_mode = config is not None and config["mode"] == "paper" and (trial_enabled or degraded_disabled_sell)
+    if config is not None:
+        if config["mode"] == "live" and trial_enabled:
+            errors.append("live_trial_conflicts_with_formal_mode")
+        elif config["mode"] != "live" and not trial_mode:
+            if trial_disabled_paper_packet:
+                # CR r4 F2: return explicit degraded reason when gateway forgot LIVE_TRIAL_ENABLED for a trial packet.
+                errors.append("live_trial_disabled")
+            else:
+                errors.append("live_config_mode_not_live")
     if packet.get("schema_version") != SCHEMA_VERSION:
         errors.append("execution_packet_schema_invalid")
 
@@ -424,15 +466,85 @@ def validate_execution_packet(
     if expires_at is None or now >= expires_at:
         errors.append("execution_packet_expired")
 
-    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
-    approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
-    approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
-    if str(approval.get("approved_by") or "").strip() != "Wei":
-        errors.append("explicit_wei_approval_required")
-    if not approved_scope or str(approval.get("scope") or "").strip() != approved_scope:
-        errors.append("live_trading_approval_scope_mismatch")
-    if approval_expiry is None or now >= approval_expiry:
-        errors.append("live_trading_approval_expired")
+    trial_auth: dict[str, Any] | None = None
+    if trial_mode:
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
+        if not trial_enabled:
+            # Admitted solely via degraded_disabled_sell (Wei 12/26 AQ: unset LIVE_TRIAL_ENABLED with active unpaused trial resume).
+            pass
+        else:
+            try:
+                trial_auth, trial_sha = load_trial_authorization(
+                    env,
+                    loader=trial_authorization_loader,
+                    service=service,
+                    now=now,
+                )
+            except TrialAuthorizationError as exc:
+                degraded_sell_ok = (
+                    side_preview == "sell"
+                    and exc.reason in DEGRADED_SELL_ONLY_REASONS
+                    and matches_degraded_sell_approval(degraded_sell_control, approval)
+                )
+                if not degraded_sell_ok:
+                    errors.append(exc.reason)
+            else:
+                degraded_sell_packet = (
+                    side_preview == "sell"
+                    and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
+                )
+                scope_and_sha_ok = (
+                    str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                    and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+                )
+                if not scope_and_sha_ok:
+                    if side_preview == "sell" and matches_degraded_sell_approval(degraded_sell_control, approval):
+                        # Wei 12/26 AQ (F2 #4): auth replaced before re-open; active trial resume evaluated via resume-time hash.
+                        trial_auth = None
+                    else:
+                        # CR r4 F2: when gateway holds a different trial authorization than a well-formed trial packet,
+                        # return explicit degraded reason so buy-only days still emit the degraded alert.
+                        pkt_scope = str(approval.get("scope") or "").strip()
+                        pkt_sha = str(approval.get("trial_authorization_sha256") or "").strip().lower()
+                        if is_trial_scope(pkt_scope) and is_sha256_hex(pkt_sha) and pkt_scope == trial_approval_scope(pkt_sha):
+                            errors.append("trial_authorization_changed_since_resume")
+                        else:
+                            errors.append("live_trial_approval_mismatch")
+                else:
+                    if not degraded_sell_packet and (
+                        approval.get("degraded_sell_only_reason") is not None
+                        or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                        or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
+                    ):
+                        errors.append("live_trial_approval_mismatch")
+                    window_err = check_trial_window(trial_auth, now=now, side=side_preview)
+                    if window_err:
+                        errors.append(window_err)
+    elif trial_disabled_paper_packet:
+        # CR r4 F2: trial_disabled_paper_packet already recorded live_trial_disabled above;
+        # validate trial approval shape without adding formal-only approval errors.
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if str(approval.get("kind") or "").strip() != "trial":
+            errors.append("live_trial_approval_kind_required")
+    else:
+        if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
+            errors.append("live_trial_cannot_substitute_formal")
+        formal_receipt = str(env.get("LIVE_GATE_RECEIPT_SHA256") or "").strip().lower()
+        trial_hash_present = try_trial_authorization_sha256(env, loader=trial_authorization_loader)
+        if formal_receipt and trial_hash_present and formal_receipt == trial_hash_present:
+            errors.append("live_trial_cannot_substitute_formal")
+        approved_scope = str(env.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
+        approval_expiry = parse_time(env.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
+        if str(approval.get("approved_by") or "").strip() != "Wei":
+            errors.append("explicit_wei_approval_required")
+        if not approved_scope or is_trial_scope(approved_scope) or str(approval.get("scope") or "").strip() != approved_scope:
+            errors.append("live_trading_approval_scope_mismatch")
+        if approval_expiry is None or now >= approval_expiry:
+            errors.append("live_trading_approval_expired")
 
     controls = packet.get("controls") if isinstance(packet.get("controls"), Mapping) else {}
     required_true = ("risk_checks_passed", "market_session_open", "trading_day_confirmed", "broker_truth_ready")
@@ -493,6 +605,8 @@ def validate_execution_packet(
     side = str(intent.get("side") or "").lower()
     shares = requested_shares(intent)
     if side == "buy":
+        if trial_mode and trial_auth is not None and shares * price > float(trial_auth["max_single_order_twd"]):
+            errors.append("trial_single_order_cap_exceeded")
         cash = _positive(broker_truth.get("available_cash"))
         required = buy_cash_required(shares, price, fees)
         if required is None:

@@ -66,6 +66,7 @@ def run_live_intake_pass(
     relay: Callable[[Mapping[str, Any], str], Mapping[str, Any]] | None = None,
     status: Callable[[str], Mapping[str, Any]] | None = None,
     warn: Callable[[str, Mapping[str, Any]], None] | None = None,
+    trial_authorization_loader: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     if allow_live_submit is not True:
         return _early("idle", "allow_live_submit_required")
@@ -131,21 +132,20 @@ def run_live_intake_pass(
     trading_day = trading_day_confirmed(now, read_holiday)
 
     from services.execution_gateway_live_relay import relay_execution_live_submit, relay_execution_live_status
-    from services.execution_submission_control import D1SubmissionControl, order_path_read_timeout
+    from services.execution_submission_control import D1SubmissionControl, _accepts_kwarg, order_path_read_timeout
     from services.live_market import GatewayLiveMarket, LiveMarketUnavailable
     from services.live_paper_reader import D1PaperReader
 
     try:
-        market = (market_factory or GatewayLiveMarket)(
-            live_config=live_config, trading_config=trading_config, risk_config=risk_config,
-            trading_day_confirmed=trading_day, env=env)
-    except LiveMarketUnavailable as exc:
-        # CR r3 F5(3): early-return pass failure must emit a daily-once alert.
-        return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, str(exc))
-    try:
         reader = reader or D1PaperReader()
-        # The same control reaches the relay: its chain read keeps the order-path bound (R17).
-        control = control or D1SubmissionControl(env=env, read_timeout=order_path_read_timeout(env))
+        # The same control reaches the relay and market: its chain read keeps the order-path bound (R17).
+        control_kwargs: dict[str, Any] = {
+            "env": env,
+            "read_timeout": order_path_read_timeout(env),
+        }
+        if trial_authorization_loader is not None:
+            control_kwargs["trial_authorization_loader"] = trial_authorization_loader
+        control = control or D1SubmissionControl(**control_kwargs)
         repository = repository or D1IntakeRepository()
     except Exception as exc:
         return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, f"live_intake_d1_unavailable:{type(exc).__name__}")
@@ -153,6 +153,21 @@ def run_live_intake_pass(
         repository.clear_alert(TRADING_CONFIG_ALERT)
     except Exception:
         pass
+    try:
+        market_ctor = market_factory or GatewayLiveMarket
+        market_kwargs: dict[str, Any] = {
+            "live_config": live_config, "trading_config": trading_config, "risk_config": risk_config,
+            "trading_day_confirmed": trading_day, "env": env,
+        }
+        if trial_authorization_loader is not None:
+            market_kwargs["trial_authorization_loader"] = trial_authorization_loader
+        if market_factory is None or _accepts_kwarg(market_ctor, "submission_state"):
+            binding_fn = getattr(control, "active_trial_binding", None)
+            market_kwargs["submission_state"] = binding_fn if callable(binding_fn) else control.state
+        market = market_ctor(**market_kwargs)
+    except LiveMarketUnavailable as exc:
+        # CR r3 F5(3): early-return pass failure must emit a daily-once alert.
+        return _alert_config(PASS_BLOCKED_ALERT, PASS_BLOCKED_ALERT, str(exc))
     try:
         paper_orders = reader.orders()
     except Exception as exc:
@@ -171,6 +186,7 @@ def run_live_intake_pass(
         if callable(notifier)
         else None
     )
+    degraded_notifier = getattr(control, "notify_trial_degraded_sell", None)
 
     # Wei 12/26 AQ + CR r3 F2: wire shared execution ledger & batched alignment reader.
     # If an explicit execution_repository is supplied (including legacy test stubs implementing
@@ -180,11 +196,19 @@ def run_live_intake_pass(
     all_ledgers_fn = getattr(ledger_source, "all_system_position_ledgers", None)
     sellable_fn = getattr(ledger_source, "system_sellable_shares", None)
 
+    def _default_relay(packet: Mapping[str, Any], signature: str) -> Mapping[str, Any]:
+        relay_kwargs: dict[str, Any] = {
+            "packet": packet, "signature": signature, "allow_live_submit": True,
+            "env": env, "submission_control": control,
+        }
+        if trial_authorization_loader is not None:
+            relay_kwargs["trial_authorization_loader"] = trial_authorization_loader
+        return relay_execution_live_submit(**relay_kwargs)
+
     return run_live_intake(
         paper_orders=paper_orders, live_config=live_config, trading_day_confirmed=trading_day,
         submission_state=_fast_submission_state, market=market, repository=repository,
-        relay=relay or (lambda packet, signature: relay_execution_live_submit(
-            packet=packet, signature=signature, allow_live_submit=True, env=env, submission_control=control)),
+        relay=relay or _default_relay,
         status=status or (lambda key: relay_execution_live_status(key, env=env)),
         fees=fees if isinstance(fees, Mapping) else None, risk_config=risk_config,
         paper_portfolio_value=reader.portfolio_value, now=now, clock=clock, warn=warn,
@@ -192,4 +216,6 @@ def run_live_intake_pass(
         system_position_ledger=ledger_fn,
         all_system_position_ledgers=all_ledgers_fn,
         notify_control_unreadable=notify_unreadable,
+        notify_trial_degraded=degraded_notifier if callable(degraded_notifier) else None,
+        env=env, trial_authorization_loader=trial_authorization_loader,
     )

@@ -23,6 +23,7 @@ from services.execution_submission_control import (
     ALERT_CLOSE_FLUSH_TIMEOUT_SECONDS,
     AsyncSubmissionControlAlertDispatcher,
     D1SubmissionControl,
+    _accepts_kwarg,
     notify_control_unreadable_blocked,
     order_path_read_timeout,
     unreadable_control_reason,
@@ -111,7 +112,7 @@ class PersistentFinlabExecutionGateway:
         self.account_factory = account_factory
         # R17: every leg re-reads the durable pause/resume chain under the broker lock.
         self.submission_control = submission_control if submission_control is not None else D1SubmissionControl(
-            env=self.env, read_timeout=order_path_read_timeout(self.env))
+            env=self.env, read_timeout=order_path_read_timeout(self.env), service="gateway")
         self._now = now or clock or (lambda: datetime.now(timezone.utc))
         self._account: Any | None = None
         self._clock = clock or self._now
@@ -502,9 +503,23 @@ class PersistentFinlabExecutionGateway:
         buy_count: int = 0,
         sell_count: int = 0,
         trading_date: str | None = None,
+        expected_kind: str | None = None,
     ) -> None:
         try:
-            reason = self.submission_control.closed_reason()
+            if side is not None and hasattr(self.submission_control, "closed_reason_for_side"):
+                fn = self.submission_control.closed_reason_for_side
+                kwargs: dict[str, Any] = {}
+                if _accepts_kwarg(fn, "trading_date"):
+                    kwargs["trading_date"] = trading_date
+                if expected_kind is not None and _accepts_kwarg(fn, "expected_kind"):
+                    kwargs["expected_kind"] = expected_kind
+                reason = fn(side, **kwargs)
+            else:
+                fn = self.submission_control.closed_reason
+                kwargs = {}
+                if expected_kind is not None and _accepts_kwarg(fn, "expected_kind"):
+                    kwargs["expected_kind"] = expected_kind
+                reason = fn(**kwargs)
         except Exception as exc:
             self._notify_unreadable_block(
                 "live_submission_control_unavailable",
@@ -537,11 +552,14 @@ class PersistentFinlabExecutionGateway:
         expires_at: datetime | str,
         now: datetime | Callable[[], datetime] | None = None,
         trading_date: str | None = None,
+        expected_kind: str | None = None,
     ) -> str:
         if not re.fullmatch(r"[A-Za-z0-9]{6}", client_tag):
             raise RuntimeError("broker_client_tag_invalid")
         with self._lock:
-            self.assert_live_submission_allowed(side=side, trading_date=trading_date)
+            self.assert_live_submission_allowed(
+                side=side, trading_date=trading_date, expected_kind=expected_kind
+            )
             slow_path = not self._started  # broker login has no time bound
             self.ensure_started()
             if self._trade_cache_degraded():
@@ -549,7 +567,9 @@ class PersistentFinlabExecutionGateway:
                 slow_path = True
             if slow_path:
                 # A pause acknowledged during login or reconciliation must still stop this leg.
-                self.assert_live_submission_allowed(side=side, trading_date=trading_date)
+                self.assert_live_submission_allowed(
+                    side=side, trading_date=trading_date, expected_kind=expected_kind
+                )
             health = self.health()
             if not health["healthy"]:
                 raise RuntimeError(str(health["unhealthy_reason"] or "execution_gateway_unhealthy"))
@@ -583,10 +603,15 @@ class PersistentFinlabExecutionGateway:
             cash = float(self._account.get_cash())
             positions = list(api.list_positions(api.stock_account, unit=sj.Unit.Share) or [])
             position_shares = 0
+            held_totals: dict[str, int] = {}
             for position in positions:
                 code = str(_field(position, "code", "") or _field(position, "stock_id", ""))
+                qty = int(float(_field(position, "quantity", 0) or 0))
+                if code:
+                    held_totals[code] = held_totals.get(code, 0) + qty
                 if code == symbol:
-                    position_shares += int(float(_field(position, "quantity", 0) or 0))
+                    position_shares += qty
+            held_symbols = sorted(code for code, qty in held_totals.items() if qty > 0)
             actual_account_id = str(_field(api.stock_account, "account_id", "") or "")
             expected_account_id = str(self.env.get("SHIOAJI_ACCOUNT_ID") or "")
             return {
@@ -594,6 +619,7 @@ class PersistentFinlabExecutionGateway:
                 "observed_at": datetime.now(timezone.utc).isoformat(),
                 "available_cash": cash,
                 "position_shares": position_shares,
+                "held_symbols": held_symbols,
                 "account_match": bool(actual_account_id and expected_account_id and actual_account_id == expected_account_id),
             }
 

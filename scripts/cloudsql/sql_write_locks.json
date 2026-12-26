@@ -1,0 +1,37 @@
+{
+  "schema_version": "stockvision-cloudsql-write-locks-v1",
+  "spec_ref": "output/cloudsql-pg-native-cutover-20261225/SPEC.md",
+  "description": "Explicit concurrency lock decisions for writes that inspect other rows/tables (EXISTS, NOT EXISTS, SUM, COUNT, subqueries, select-then-write). Each entry specifies either a PG lock name or 'single_row' with rationale.",
+  "rules": [
+    {
+      "file": "worker/src/lib/riskAudit.ts",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE timestamp = ? AND json_extract(risk_state_json, '$._backfill_id') = ?)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('execution:risk_audit_backfill:' || $1::text, 0))",
+        "routedLockedExecute"
+      ],
+      "rationale": "F4/F6/F8/S2 idempotent backfill checks (timestamp, _backfill_id) using idx_risk_audit_ts before insert; serialized per backfillId advisory lock with 5s lock_timeout inside the same PG transaction via routedLockedExecute."
+    },
+    {
+      "file": "ml-controller/services/research_trial_ledger.py",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
+      "lock": "single_row",
+      "rationale": "Only inspects the exact same PRIMARY KEY receipt_id being inserted; PG PRIMARY KEY uniqueness + BEFORE INSERT immutability trigger on receipt_id prevent duplicate writes."
+    },
+    {
+      "file": "ml-controller/services/broker_execution_repository.py",
+      "sql_contains": "filled_shares=MAX(filled_shares,?)",
+      "lock": "single_row",
+      "rationale": "Scalar 2-arg MAX(filled_shares, ?) on single row WHERE leg_id = ?; does not inspect other rows."
+    },
+    {
+      "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
+      "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
+      "lock": "single_row",
+      "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    }
+  ]
+}

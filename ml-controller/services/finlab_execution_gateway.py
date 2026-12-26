@@ -16,9 +16,16 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
 from services.broker_execution_repository import BrokerExecutionRepository
+from services.pg_native_routing import (
+    DomainRoutingConfigError,
+    flow_routing_scope,
+    freeze_flow_routing,
+)
 
 
 logger = logging.getLogger(__name__)
+
+TRANSIENT_ROUTING_UNAVAILABLE_REASON = "routing_config_transient_unavailable"
 
 
 class BrokerOrderRejected(RuntimeError):
@@ -176,14 +183,72 @@ class PersistentFinlabExecutionGateway:
             "shioaji_connection_callback",
         )
 
+    def _freeze_flow_routing_with_retry(
+        self,
+        *,
+        attempts: int = 3,
+        delay_seconds: float = 0.05,
+    ) -> Any:
+        """F5 (Card #953 CR r3): Retry transient KV routing reads before degrading;
+        auto-clear TRANSIENT_ROUTING_UNAVAILABLE_REASON on the next successful read."""
+        last_exc: DomainRoutingConfigError | None = None
+        for attempt in range(max(1, attempts)):
+            try:
+                routing = freeze_flow_routing(["execution"])
+                if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
+                    self._unhealthy_reason = None
+                return routing
+            except DomainRoutingConfigError as exc:
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    if self._stop.wait(delay_seconds):
+                        break
+        assert last_exc is not None
+        raise last_exc
+
     def _event_loop(self) -> None:
+        base_backoff = max(0.05, float(self.env.get("EXECUTION_ROUTING_RETRY_BACKOFF_SECONDS") or 0.15))
+        max_backoff = max(base_backoff, float(self.env.get("EXECUTION_ROUTING_RETRY_MAX_BACKOFF_SECONDS") or 15.0))
+        consecutive_routing_failures = 0
         while not self._stop.is_set():
             try:
                 event_type, payload, source = self._events.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                self.repository.record_broker_event(event_type, payload, source=source)
+                try:
+                    # F2 + F5 (Card #953 CR r2/r3): Background thread freezes execution routing
+                    # with bounded retry; on persistent transient failure, re-queue the event
+                    # (never drop a fill!) and mark a distinct auto-clearing reason.
+                    routing = self._freeze_flow_routing_with_retry()
+                except DomainRoutingConfigError:
+                    consecutive_routing_failures += 1
+                    if self._unhealthy_reason is None:
+                        self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                    try:
+                        self._events.put_nowait((event_type, payload, source))
+                    except queue.Full:
+                        # S3 (Card #953 CR r4): Overflowing callback queue on re-queue must latch
+                        # broker_callback_queue_overflow (matching _enqueue) so it does not auto-clear!
+                        self._callback_overflow += 1
+                        self._unhealthy_reason = "broker_callback_queue_overflow"
+                        logger.critical("[ExecutionGateway] broker callback queue overflow during routing retry re-queue")
+                    # S4 (Card #953 CR r4): Progressive exponential backoff + throttled warning logs
+                    # while routing key remains unavailable.
+                    wait_seconds = min(max_backoff, base_backoff * (2 ** min(consecutive_routing_failures - 1, 6)))
+                    if consecutive_routing_failures == 1 or consecutive_routing_failures % 10 == 0:
+                        logger.warning(
+                            "[ExecutionGateway] transient routing config read failure (consecutive=%d, backoff=%.2fs); re-queued callback event",
+                            consecutive_routing_failures,
+                            wait_seconds,
+                        )
+                    self._stop.wait(wait_seconds)
+                    continue
+                consecutive_routing_failures = 0
+                with flow_routing_scope(routing):
+                    self.repository.record_broker_event(event_type, payload, source=source)
+                if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
+                    self._unhealthy_reason = None
             except Exception:
                 self._unhealthy_reason = "broker_event_persistence_failed"
                 logger.exception("[ExecutionGateway] callback persistence failed")
@@ -194,11 +259,29 @@ class PersistentFinlabExecutionGateway:
         interval = max(10.0, float(self.env.get("LIVE_EXECUTION_RECONCILE_SECONDS") or 30))
         while not self._stop.wait(interval):
             try:
-                if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
-                    self._recover_connection()
-                elif self.repository.recoverable_legs() or self._unhealthy_reason in {"broker_fill_lot_type_unrecognized", "broker_trade_cache_degraded"} or self._trade_cache_degraded():
-                    # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
-                    self.reconcile_once()
+                try:
+                    # F2 + F5 (Card #953 CR r2/r3): Retry transient KV reads during reconcile;
+                    # use distinct auto-clearing reason instead of latching permanent failure.
+                    routing = self._freeze_flow_routing_with_retry()
+                except DomainRoutingConfigError:
+                    if self._unhealthy_reason is None:
+                        self._unhealthy_reason = TRANSIENT_ROUTING_UNAVAILABLE_REASON
+                    logger.warning("[ExecutionGateway] transient routing config read failure during reconcile; will retry")
+                    continue
+                with flow_routing_scope(routing):
+                    if not self._connected or (self._unhealthy_reason or "").startswith("broker_connection:"):
+                        self._recover_connection()
+                    elif (
+                        self.repository.recoverable_legs()
+                        or self._unhealthy_reason in {
+                            "broker_fill_lot_type_unrecognized",
+                            "broker_trade_cache_degraded",
+                            TRANSIENT_ROUTING_UNAVAILABLE_REASON,
+                        }
+                        or self._trade_cache_degraded()
+                    ):
+                        # Callback-first. Poll only ambiguous SUBMITTING/UNKNOWN outcomes.
+                        self.reconcile_once()
             except Exception:
                 self._unhealthy_reason = "broker_reconciliation_failed"
                 logger.exception("[ExecutionGateway] reconciliation failed")
@@ -232,6 +315,11 @@ class PersistentFinlabExecutionGateway:
         self._runtime_guard()
         with self._lock:
             if self._started:
+                if self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON:
+                    try:
+                        self._freeze_flow_routing_with_retry(attempts=1)
+                    except DomainRoutingConfigError:
+                        pass
                 if self._unhealthy_reason:
                     raise RuntimeError(self._unhealthy_reason)
                 return
@@ -402,6 +490,7 @@ class PersistentFinlabExecutionGateway:
                 or self._unhealthy_reason == "broker_reconciliation_failed"
                 or self._unhealthy_reason == "broker_fill_lot_type_unrecognized"
                 or self._unhealthy_reason == "broker_trade_cache_degraded"
+                or self._unhealthy_reason == TRANSIENT_ROUTING_UNAVAILABLE_REASON
             ):
                 self._unhealthy_reason = None
             self._connected = True

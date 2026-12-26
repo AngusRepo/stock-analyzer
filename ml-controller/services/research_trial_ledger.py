@@ -7,9 +7,94 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from services.pg_native_routing import (
+    DualSql,
+    routed_batch_execute,
+    routed_query,
+)
+
 TABLES = {'source': 'research_trial_sources_v1', 'run': 'research_trial_runs_v1',
           'trial': 'research_trial_observations_v1'}
 SCHEMA = 'research-trial-observation-v1'
+
+_TRIGGER_CHECK_SQL = DualSql(
+    statement_id="research.trial_ledger.assert_immutable_triggers",
+    d1_sql="SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?,?,?)",
+    pg_sql=(
+        "SELECT t.tgname AS name, "
+        "pg_get_triggerdef(t.oid) || ' ' || COALESCE(pg_get_functiondef(t.tgfoid), '') AS sql "
+        "FROM pg_trigger t "
+        "JOIN pg_class c ON c.oid = t.tgrelid "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE NOT t.tgisinternal AND n.nspname = 'research' AND c.relname IN ($1, $2, $3)"
+    ),
+)
+
+_PG_APPEND_SQL_BY_TABLE = {
+    'research_trial_sources_v1': (
+        "INSERT INTO research.research_trial_sources_v1"
+        "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
+        "SELECT $1, $2, $3, $4, $5 "
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_sources_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
+    ),
+    'research_trial_runs_v1': (
+        "INSERT INTO research.research_trial_runs_v1"
+        "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
+        "SELECT $1, $2, $3, $4, $5 "
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_runs_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
+    ),
+    'research_trial_observations_v1': (
+        "INSERT INTO research.research_trial_observations_v1"
+        "(receipt_id, run_key, logical_id, payload_json, recorded_at) "
+        "SELECT $1, $2, $3, $4, $5 "
+        "WHERE NOT EXISTS (SELECT 1 FROM research.research_trial_observations_v1 WHERE receipt_id = $6) "
+        "ON CONFLICT (receipt_id) DO NOTHING"
+    ),
+}
+
+_PG_READBACK_SQL_BY_TABLE = {
+    'research_trial_sources_v1': (
+        "SELECT run_key, logical_id, payload_json FROM research.research_trial_sources_v1 WHERE receipt_id = $1"
+    ),
+    'research_trial_runs_v1': (
+        "SELECT run_key, logical_id, payload_json FROM research.research_trial_runs_v1 WHERE receipt_id = $1"
+    ),
+    'research_trial_observations_v1': (
+        "SELECT run_key, logical_id, payload_json FROM research.research_trial_observations_v1 WHERE receipt_id = $1"
+    ),
+}
+
+_PG_LIST_ALL_SQL_BY_TABLE = {
+    'research_trial_sources_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_sources_v1 ORDER BY receipt_id LIMIT $1"
+    ),
+    'research_trial_runs_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_runs_v1 ORDER BY receipt_id LIMIT $1"
+    ),
+    'research_trial_observations_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_observations_v1 ORDER BY receipt_id LIMIT $1"
+    ),
+}
+
+_PG_LIST_BY_RUN_SQL_BY_TABLE = {
+    'research_trial_sources_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_sources_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2"
+    ),
+    'research_trial_runs_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_runs_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2"
+    ),
+    'research_trial_observations_v1': (
+        "SELECT receipt_id, run_key, logical_id, payload_json "
+        "FROM research.research_trial_observations_v1 WHERE run_key = $1 ORDER BY receipt_id LIMIT $2"
+    ),
+}
 
 
 def encode(value: Any) -> str:
@@ -33,12 +118,12 @@ def observation(kind: str, *, run_key: str, logical_id: str, source: dict, conte
 
 
 def assert_schema(query):
-    rows=query("SELECT name,sql FROM sqlite_master WHERE type='trigger' AND tbl_name IN (?,?,?)", list(TABLES.values()))
+    rows = routed_query("research", query, _TRIGGER_CHECK_SQL, list(TABLES.values()))
     definitions={r['name']:r['sql'] or '' for r in rows}
     for table in TABLES.values():
         for suffix,operation in (('update','UPDATE'),('delete','DELETE'),('replace','INSERT')):
             sql=definitions.get(table+'_no_'+suffix,'')
-            if not re.search(r'BEFORE\s+'+operation+r'\s+ON\s+'+table,sql,re.I) or 'research_ledger_immutable' not in sql:
+            if not re.search(r'BEFORE\s+'+operation+r'\s+ON\s+(?:research\.)?'+table,sql,re.I) or 'research_ledger_immutable' not in sql:
                 raise RuntimeError('research_ledger_immutable_schema_missing')
 
 
@@ -48,10 +133,26 @@ def append(record: dict, *, query, writer) -> str:
         raise ValueError('research_ledger_checksum_invalid')
     table = TABLES[body['kind']]
     assert_schema(query)
-    writer([(f'INSERT INTO {table}(receipt_id,run_key,logical_id,payload_json,recorded_at) '
-             'SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM '+table+' WHERE receipt_id=?)',
-             [rid, body['run_key'], body['logical_id'], encode(body), datetime.now(timezone.utc).isoformat(),rid])])
-    rows = query(f'SELECT run_key,logical_id,payload_json FROM {table} WHERE receipt_id=?', [rid])
+    d1_insert_sql = (
+        f'INSERT INTO {table}(receipt_id,run_key,logical_id,payload_json,recorded_at) '
+        'SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM '+table+' WHERE receipt_id=?)'
+    )
+    insert_params = [rid, body['run_key'], body['logical_id'], encode(body), datetime.now(timezone.utc).isoformat(), rid]
+    routed_batch_execute(
+        "research",
+        writer,
+        [(DualSql(statement_id=f"research.trial_ledger.append.{table}", d1_sql=d1_insert_sql, pg_sql=_PG_APPEND_SQL_BY_TABLE[table]), insert_params)],
+    )
+    rows = routed_query(
+        "research",
+        query,
+        DualSql(
+            statement_id=f"research.trial_ledger.readback.{table}",
+            d1_sql=f'SELECT run_key,logical_id,payload_json FROM {table} WHERE receipt_id=?',
+            pg_sql=_PG_READBACK_SQL_BY_TABLE[table],
+        ),
+        [rid],
+    )
     if (len(rows) != 1 or rows[0]['payload_json'] != encode(body)
             or rows[0]['run_key']!=body['run_key'] or rows[0]['logical_id']!=body['logical_id']):
         raise RuntimeError('research_ledger_publication_mismatch')
@@ -67,7 +168,17 @@ def verified_rows(kind: str, *, query, run_key: str | None = None, limit: int = 
     params: list[Any] = []
     if run_key is not None:
         sql += ' WHERE run_key=?'; params.append(run_key)
-    rows = query(sql + ' ORDER BY receipt_id LIMIT ?', [*params, limit + 1])
+    pg_sql = _PG_LIST_BY_RUN_SQL_BY_TABLE[table] if run_key is not None else _PG_LIST_ALL_SQL_BY_TABLE[table]
+    rows = routed_query(
+        "research",
+        query,
+        DualSql(
+            statement_id=f"research.trial_ledger.verified_rows.{table}",
+            d1_sql=sql + ' ORDER BY receipt_id LIMIT ?',
+            pg_sql=pg_sql,
+        ),
+        [*params, limit + 1],
+    )
     if len(rows) > limit:
         raise ValueError('research_ledger_truncated_read')
     results = []

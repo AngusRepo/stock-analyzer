@@ -28,6 +28,12 @@ async function run() {
     DB: fakeDb('legacy'),
     EXECUTION_DB: fakeDb('execution'),
     PAPER_DB: fakeDb('paper'),
+    KV: {
+      async get(key: string) {
+        if (key === 'db:routing:v1:execution') return JSON.stringify({ mode: 'd1_only' })
+        return null
+      },
+    },
     MULTI_D1_ACTIVE_DOMAINS: '',
     EVIDENCE_ARTIFACT_WRITER: {
       async write(input: any) {

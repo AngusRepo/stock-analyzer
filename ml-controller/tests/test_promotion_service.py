@@ -620,3 +620,15 @@ def test_normalize_latest_backtest_row_preserves_execution_and_optimizer_evidenc
     assert out["trial_sharpe_distribution"] == [0.1, 0.2]
     assert out["effective_trials"] == 2
     assert out["trial_distribution_lineage"]["artifact_id"] == "ga-trials"
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

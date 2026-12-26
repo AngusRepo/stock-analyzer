@@ -9,7 +9,15 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from services import promotion_service  # noqa: E402
+from services.pg_native_routing import flow_routing_scope, freeze_flow_routing  # noqa: E402
 from services.validation_governance import hansen_spa_reality_check  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _freeze_research_d1():
+    ctx = freeze_flow_routing(["research"], kv_reader=lambda _k: '{"mode":"d1_only"}')
+    with flow_routing_scope(ctx):
+        yield
 
 
 @pytest.mark.parametrize("alpha_policy", [False, True])

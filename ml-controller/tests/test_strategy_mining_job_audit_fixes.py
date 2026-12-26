@@ -589,3 +589,15 @@ def test_retry_marks_rows_only_an_earlier_attempt_wrote_as_superseded(monkeypatc
     assert sqls[0] == ("strategy_mining_candidates", ["superseded_by_retry", "run__old"])
     assert sqls[1] == ("strategy_backtest_results", ["superseded_by_retry", "run__c1", "run__old", "run"])
     assert sqls[2] == ("strategy_promotion_ledger", ["superseded_by_retry", "run__old__challenger_packet"])
+
+import pytest as _pytest_p0_routing  # noqa: E402
+from services.pg_native_routing import (  # noqa: E402
+    create_frozen_flow_routing as _create_frozen_flow_routing,
+    flow_routing_scope as _flow_routing_scope,
+)
+
+
+@_pytest_p0_routing.fixture(autouse=True)
+def _freeze_d1_routing_for_unit_tests():
+    with _flow_routing_scope(_create_frozen_flow_routing({'research': "d1"})):
+        yield

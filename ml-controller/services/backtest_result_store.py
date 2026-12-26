@@ -11,6 +11,45 @@ from services.backtest_trade_evidence import (
     build_backtest_trade_evidence,
 )
 from services.d1_domain_client import D1DataDomain, client_for_domain
+from services.pg_native_routing import DualSql, routed_execute, routed_query
+
+REPLAY_BACKTEST_INSERT_PG_SQL = (
+    "INSERT INTO research.backtest_results "
+    "(run_date, strategy, timerange, total_trades, win_rate, "
+    "sharpe, sortino, calmar, max_drawdown, cagr, "
+    "profit_factor, expectancy, raw_results) "
+    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) "
+    "ON CONFLICT DO NOTHING"
+)
+
+REPLAY_BACKTEST_INSERT_D1_SQL = """
+        INSERT OR IGNORE INTO backtest_results
+        (run_date, strategy, timerange, total_trades, win_rate,
+         sharpe, sortino, calmar, max_drawdown, cagr,
+         profit_factor, expectancy, raw_results)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """
+
+REPLAY_BACKTEST_INSERT_SQL = DualSql(
+    statement_id="research.backtest_store.insert_ignore",
+    d1_sql=REPLAY_BACKTEST_INSERT_D1_SQL,
+    pg_sql=REPLAY_BACKTEST_INSERT_PG_SQL,
+)
+
+REPLAY_BACKTEST_LOOKUP_SQL = DualSql(
+    statement_id="research.backtest_store.find_existing",
+    d1_sql="""
+        SELECT id, raw_results
+        FROM backtest_results
+        WHERE run_date = ? AND strategy = ? AND timerange = ?
+        LIMIT 1
+        """,
+    pg_sql=(
+        "SELECT id, raw_results FROM research.backtest_results "
+        "WHERE run_date = $1 AND strategy = $2 AND timerange = $3 LIMIT 1"
+    ),
+)
+_REPLAY_BACKTEST_LOOKUP_SQL = REPLAY_BACKTEST_LOOKUP_SQL
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -91,13 +130,7 @@ def build_replay_backtest_insert(
         max_utf8_bytes=BACKTEST_EVIDENCE_MAX_UTF8_BYTES,
         preserve_exact_keys=tuple(exact_keys),
     )
-    sql = """
-        INSERT OR IGNORE INTO backtest_results
-        (run_date, strategy, timerange, total_trades, win_rate,
-         sharpe, sortino, calmar, max_drawdown, cagr,
-         profit_factor, expectancy, raw_results)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """
+    sql = REPLAY_BACKTEST_INSERT_D1_SQL
     params = [
         run_date,
         strategy or f"replay_mode_{mode.lower()}",
@@ -137,13 +170,10 @@ def persist_replay_backtest(
         strategy_lab_record=strategy_lab_record,
         walk_forward=walk_forward,
     )
-    existing = research_client.query(
-        """
-        SELECT id, raw_results
-        FROM backtest_results
-        WHERE run_date = ? AND strategy = ? AND timerange = ?
-        LIMIT 1
-        """,
+    existing = routed_query(
+        "research",
+        lambda q_sql, q_params=None: research_client.query(q_sql, q_params, timeout=60.0),
+        _REPLAY_BACKTEST_LOOKUP_SQL,
         params[:3],
         timeout=60.0,
     )
@@ -159,5 +189,15 @@ def persist_replay_backtest(
             "existing_row_id": existing[0].get("id"),
             "rows_written": 0,
         }
-    result = research_client.execute(sql, params=params, timeout=60.0)
+    result = routed_execute(
+        "research",
+        lambda ex_sql, ex_params=None: research_client.execute(ex_sql, params=ex_params, timeout=60.0),
+        DualSql(
+            statement_id=REPLAY_BACKTEST_INSERT_SQL.statement_id,
+            d1_sql=sql,
+            pg_sql=REPLAY_BACKTEST_INSERT_SQL.pg_sql,
+        ),
+        params,
+        timeout=60.0,
+    )
     return {**result, "idempotent": False}

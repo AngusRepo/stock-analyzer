@@ -11,6 +11,21 @@ import { paperAccountId, paperExecutionNow, paperExecutionDate } from './paperEx
 import type { Bindings } from '../types'
 import { paperDomainDatabase } from './paperDomainDatabase'
 import { formatTradeNotification, sendDiscordNotification } from './notify'
+import { sendDailyDedupedDiscordAlert } from './riskAudit'
+
+export class ExitPreconditionUnreadableError extends Error {
+  readonly code: 'holdings_unreadable' | 'prices_unreadable' | 'sell_order_state_unreadable'
+
+  constructor(
+    code: 'holdings_unreadable' | 'prices_unreadable' | 'sell_order_state_unreadable',
+    cause?: unknown,
+  ) {
+    const detail = cause instanceof Error ? cause.message : String(cause ?? '')
+    super(`exit_precondition_unreadable:${code}${detail ? `:${detail}` : ''}`)
+    this.name = 'ExitPreconditionUnreadableError'
+    this.code = code
+  }
+}
 import { checkExitConditions, type ExitDecision } from './paperExitPolicy'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import {
@@ -836,11 +851,34 @@ export async function forceDayTradeClose(env: Bindings, cfg: TradingConfig, toda
   }
 }
 
-export async function runEODExit(env: Bindings): Promise<void> {
+export async function runEODExit(
+  env: Bindings,
+  options?: { onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void },
+): Promise<void> {
   console.log('[EODExit] Starting...')
-  const cfg = await getTradingConfig(env.KV)
+  const { freezeFlowRouting } = await import('./pgNativeRouting')
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
+  let executionRoutingError: unknown = null
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
+    // block EOD exit or de-risk sells as long as holdings, prices, and sell-order state are readable.
+    executionRoutingError = err
+  }
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:eod_exit',
+      '[TradingConfig/Alert] trading:config unreadable in runEODExit: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
 
-  const { results: exitPositions } = await paperDomainDatabase(env).prepare(
+  const eodHoldingsSql =
     `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
             initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
             tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
@@ -848,8 +886,19 @@ export async function runEODExit(env: Bindings): Promise<void> {
               WHERE po.account_id=paper_positions.account_id
                 AND po.symbol=paper_positions.symbol AND po.side='buy'
               ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-     FROM paper_positions WHERE account_id=? AND shares>0`,
-  ).bind(paperAccountId()).all<any>()
+     FROM paper_positions WHERE account_id=? AND shares>0`
+  let exitPositions: any[] | null = null
+  try {
+    const res = await paperDomainDatabase(env).prepare(eodHoldingsSql).bind(paperAccountId()).all<any>()
+    exitPositions = res.results ?? []
+  } catch (err) {
+    // F8 precondition: unreadable holdings/sell-order state -> HALT, retry next cycle, immediate alert!
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[EODExit/F8] HALTED: holdings or sell-order state unreadable (cannot verify duplicate sell safety); retrying next cycle.',
+    ).catch(() => {})
+    throw new ExitPreconditionUnreadableError('holdings_unreadable', err)
+  }
 
   if (!exitPositions || exitPositions.length === 0) {
     console.log('[EODExit] no open positions')
@@ -857,11 +906,20 @@ export async function runEODExit(env: Bindings): Promise<void> {
   }
 
   const exitSymbols = exitPositions.map((p: any) => p.symbol)
-  const exitQuoteMap = await batchGetIntradayOHLC(exitSymbols, {
-    SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
-    PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
-    requireBrokerQuote: true,
-  })
+  let exitQuoteMap: Map<string, IntradayOHLC>
+  try {
+    exitQuoteMap = await batchGetIntradayOHLC(exitSymbols, {
+      SHIOAJI_PROXY_URL: (env as any).SHIOAJI_PROXY_URL,
+      PROXY_SERVICE_TOKEN: (env as any).PROXY_SERVICE_TOKEN,
+      requireBrokerQuote: true,
+    })
+  } catch (err) {
+    await sendDiscordNotification(
+      (env as any).DISCORD_WEBHOOK_URL,
+      '[EODExit/F8] HALTED: market prices unreadable for open positions; retrying next cycle.',
+    ).catch(() => {})
+    throw new ExitPreconditionUnreadableError('prices_unreadable', err)
+  }
   const eodToday = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   const missingEodQuoteSymbols = exitSymbols.filter((symbol: string) => {
     const quote = exitQuoteMap.get(symbol)
@@ -972,6 +1030,11 @@ export async function runEODExit(env: Bindings): Promise<void> {
           ? 'adjusted'
           : cb.halt ? 'halt' : 'executed',
       riskState: cb,
+    }, executionRouting, {
+      policy: 'buffer_and_continue',
+      env,
+      routingError: executionRoutingError,
+      onAlert: options?.onAuditAlert,
     })
   }
 
@@ -1240,6 +1303,14 @@ export async function runEODExit(env: Bindings): Promise<void> {
     return !quote || !Number.isFinite(quote.last) || quote.last <= 0
   })
   if (missingEodQuotes.length) {
+    if (exitQuoteMap.size === 0) {
+      // F2 (Card #953 CR r4): Alert at the existing missing-quote throw site (after eod_exit audit
+      // is written, matching main, and compatible with PR #896 halted-holding filtering on rebase).
+      await sendDiscordNotification(
+        (env as any).DISCORD_WEBHOOK_URL,
+        '[EODExit/F8] HALTED: zero broker quotes readable for open positions; no sell orders sent.',
+      ).catch(() => {})
+    }
     throw new Error('paper_eod_quote_coverage_incomplete:' + missingEodQuotes.join(','))
   }
   console.log('[EODExit] Done.')
@@ -1255,10 +1326,37 @@ export type IntradayStopLossPollResult = {
 export async function pollIntradayStopLoss(
   env: Bindings,
   portfolioRisk?: CircuitBreakerState,
+  flowRouting?: import('./pgNativeRouting').FlowRoutingContext | null,
+  options?: {
+    routingError?: unknown
+    onAuditAlert?: (alert: import('./riskAudit').RiskAuditAlertEvent) => void
+  },
 ): Promise<IntradayStopLossPollResult> {
-  const cfg = await getTradingConfig(env.KV)
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = flowRouting ?? null
+  let executionRoutingError: unknown = options?.routingError ?? null
+  if (flowRouting === undefined) {
+    try {
+      executionRouting = await (await import('./pgNativeRouting')).freezeFlowRouting(env, ['execution'])
+    } catch (err) {
+      // F8 (Wei 12/25 AQ「買停，賣照常」): missing/unreadable execution routing MUST NOT
+      // block stop-loss or intraday de-risk sells when holdings, prices, and sell-order state are readable.
+      executionRouting = null
+      executionRoutingError = err
+    }
+  }
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:intraday_stop_loss',
+      '[TradingConfig/Alert] trading:config unreadable in pollIntradayStopLoss: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
   let effectivePortfolioRisk = portfolioRisk ?? await checkCircuitBreakersForDomains(env, cfg, env.KV)
-  const { results: positions } = await paperDomainDatabase(env).prepare(
+  const stopLossHoldingsSql =
     `SELECT symbol, shares, avg_cost, name, entry_price, entry_date,
             initial_stop, trailing_stop, highest_since_entry, stop_multiplier,
             tp1_price, tp2_price, tp1_hit, original_shares, trade_lifecycle_json,
@@ -1266,8 +1364,20 @@ export async function pollIntradayStopLoss(
               WHERE po.account_id=paper_positions.account_id
                 AND po.symbol=paper_positions.symbol AND po.side='buy'
               ORDER BY po.id DESC LIMIT 1) AS entry_order_note
-     FROM paper_positions WHERE account_id=? AND shares>0`,
-  ).bind(paperAccountId()).all<any>()
+     FROM paper_positions WHERE account_id=? AND shares>0`
+  let positions: any[] | null = null
+  try {
+    const res = await paperDomainDatabase(env).prepare(stopLossHoldingsSql).bind(paperAccountId()).all<any>()
+    positions = res.results ?? []
+  } catch (err) {
+    // F3 + F8 precondition: unreadable holdings or sell-order state -> HALT sells AND new buys, retry next cycle, alert!
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'stop_loss:holdings_unreadable',
+      '[IntradayStopLoss/F8] HALTED: holdings or sell-order state unreadable (cannot verify duplicate sell safety); retrying next cycle.',
+    )
+    throw new ExitPreconditionUnreadableError('holdings_unreadable', err)
+  }
 
   if (!positions || positions.length === 0) {
     return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
@@ -1302,10 +1412,21 @@ export async function pollIntradayStopLoss(
     boardLot: executionQuoteAges.l5Board,
     oddLot: executionQuoteAges.l5OddLot,
   }
-  const [boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
-    batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
-    batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),
-  ])
+  let boardLotQuoteMap: Map<string, IntradayOHLC>
+  let oddLotQuoteMap: Map<string, IntradayOHLC>
+  try {
+    ;[boardLotQuoteMap, oddLotQuoteMap] = await Promise.all([
+      batchGetIntradayOHLC(boardLotSymbols, { ...quoteEnv, marketDataLotType: 'board_lot' }),
+      batchGetIntradayOHLC(oddLotSymbols, { ...quoteEnv, marketDataLotType: 'odd_lot' }),
+    ])
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'stop_loss:prices_unreadable',
+      '[IntradayStopLoss/F8] HALTED: broker prices unreadable for held positions; retrying next cycle.',
+    )
+    throw new ExitPreconditionUnreadableError('prices_unreadable', err)
+  }
   const quoteMap = new Map<string, IntradayOHLC>()
   for (const pos of positions) {
     const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
@@ -1411,6 +1532,44 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
+  const isBrokerGatewayStatus = (status: string | undefined): boolean =>
+    status === 'http_502' || status === 'http_504' || status === 'http_530'
+  const isMonitoringUnreachableStatus = (status: string): boolean =>
+    /^monitoring_(?:snapshots|quotes)_(?:fetch_failed|http_(?:502|503|504|530))$/.test(status)
+
+  if (quoteMap.size === 0 && missingQuotePositions.length > 0) {
+    // R2 + SA Decision (Card #953 CR r6): check `quoteMap.size === 0` BEFORE `effectivePriceMap.size === 0`
+    // so a halted holding's last_close in `effectivePriceMap` never masks a broker outage for the
+    // remaining non-halted holdings. Halt buys + alert ONLY when every non-halted missing holding
+    // hit broker disconnect (`batch_fetch_failed` / `proxy_disconnected`) or gateway outage
+    // (`http_502` / `http_504` / `http_530`, or unstructured `http_503` where monitoring endpoints
+    // also failed with 502/503/504/530 or fetch error — keeping single-lot 503 while proxy
+    // `/snapshots` & `/quotes` respond 200, `simtrade_active`, `simtrade_only`, `stale_depth`,
+    // zero quote, and missing-symbol responses on the prior-close buy path).
+    const allBrokerDisconnected = missingQuotePositions.every((pos: any) => {
+      const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
+      const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
+      const parsed = (holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []).map(orderbookDiagnosticFields)
+      const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
+      if (book?.status === 'batch_fetch_failed' || book?.status === 'proxy_disconnected' || isBrokerGatewayStatus(book?.status)) {
+        return true
+      }
+      if (book?.status === 'http_503') {
+        const monitoring = parsed.filter(fields => fields.status.startsWith('monitoring_'))
+        return monitoring.length === 0 || monitoring.every(fields => isMonitoringUnreachableStatus(fields.status))
+      }
+      return false
+    })
+    if (allBrokerDisconnected) {
+      await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
+      await sendDailyDedupedDiscordAlert(
+        env,
+        'stop_loss:zero_quotes',
+        '[IntradayStopLoss/F8] HALTED: broker connection unreachable for held positions; retrying next cycle.',
+      )
+      throw new ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')
+    }
+  }
   if (effectivePriceMap.size === 0) {
     await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
@@ -1494,6 +1653,11 @@ export async function pollIntradayStopLoss(
         decision: intradayDeRiskPlan?.required ? 'adjusted' : effectivePortfolioRisk.halt ? 'halt' : 'executed',
         side: 'sell',
         riskState: effectivePortfolioRisk,
+      }, executionRouting, {
+        policy: 'buffer_and_continue',
+        env,
+        routingError: executionRoutingError,
+        onAlert: options?.onAuditAlert,
       })
     }
   }

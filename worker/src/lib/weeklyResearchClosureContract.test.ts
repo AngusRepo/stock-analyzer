@@ -148,7 +148,7 @@ assert(
 )
 
 assert(
-  backtestRouter.includes('@router.post("/research-bundle/reconcile")') &&
+  /@router\.post\(\s*"\/research-bundle\/reconcile"[\s\S]*?\)/.test(backtestRouter) &&
     backtestRouter.includes('canonical_weekly_evidence_error') &&
     backtestRouter.includes('"evidence_read_only": True') &&
     workflows.includes('runWeeklyBacktestEvidenceReconciliation') &&

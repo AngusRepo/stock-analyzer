@@ -109,7 +109,7 @@
   "static_writers": [
     {
       "file": "ml-controller/graphs/weekly_audit_graph.py",
-      "line": 343,
+      "line": 366,
       "verb": "INSERT OR REPLACE INTO",
       "table": "weekly_audit_reports",
       "context": "OTHER",
@@ -4653,7 +4653,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1242,
+      "line": 1248,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4678,7 +4678,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1269,
+      "line": 1275,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1+S",
@@ -4701,7 +4701,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1303,
+      "line": 1309,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4726,7 +4726,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1327,
+      "line": 1333,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4751,7 +4751,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1335,
+      "line": 1341,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4776,7 +4776,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1360,
+      "line": 1366,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4826,7 +4826,7 @@
     },
     {
       "file": "worker/src/lib/observabilityEvents.ts",
-      "line": 1509,
+      "line": 1534,
       "verb": "INSERT INTO",
       "table": "observability_events",
       "context": "W1",
@@ -8675,7 +8675,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -8954,7 +8954,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",

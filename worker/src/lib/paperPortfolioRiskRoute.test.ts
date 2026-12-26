@@ -124,6 +124,7 @@ function createFixtureHarness(snapshots: Array<{ date: string; total_value: numb
     position: { maxPositions: 5 },
   })
   const kvStore = new Map<string, string>([
+    ['db:routing:v1:research', JSON.stringify({ mode: 'd1_only' })],
     ['trading:config', JSON.stringify(tradingConfig)],
     ['trading:risk_config', JSON.stringify({
       portfolio: { greenTargetExposure: 0.9, yellowTargetExposure: 0.6, redTargetExposure: 0.3 },
@@ -292,6 +293,29 @@ test('LATEST_NAV_SNAPSHOT_SQL ignores non-positive latest row to match /drawdown
     assert.equal(r.body.nav_source.total_value, 950_000)
     assert.equal(d.body.drawdown.as_of, '2026-12-03')
     assert.equal(d.body.drawdown.current_nav, 950_000)
+  } finally {
+    mock.timers.reset()
+    resetWorkerReadCacheMemory()
+  }
+})
+
+test('F8 (Wei 12/25 AQ): GET /drawdown-check returns 200 with current drawdown and unavailable references when research routing KV is missing', async () => {
+  resetWorkerReadCacheMemory()
+  mock.timers.enable({ apis: ['Date'], now: AS_OF_NOW })
+  try {
+    const h = createFixtureHarness([
+      { date: '2026-12-03', total_value: 950_000 },
+      { date: '2026-12-04', total_value: 920_000 },
+    ])
+    h.kvStore.delete('db:routing:v1:research')
+    const d = await h.request('/drawdown-check')
+    assert.equal(d.status, 200)
+    assert.equal(d.body.status, 'success')
+    assert.equal(d.body.drawdown.current_nav, 920_000)
+    assert.equal(d.body.references.backtest_mdd.status, 'missing')
+    assert.equal(d.body.references.backtest_mdd.reason, 'research_routing_unavailable')
+    assert.equal(d.body.references.mc_p95.status, 'missing')
+    assert.equal(d.body.references.mc_p95.reason, 'research_routing_unavailable')
   } finally {
     mock.timers.reset()
     resetWorkerReadCacheMemory()

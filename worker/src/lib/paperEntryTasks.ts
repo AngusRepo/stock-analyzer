@@ -15,7 +15,7 @@ export { isCorrelationWaitingForPairedExit } from './l4CorrelatedExitGuard'
 import { paperExecutionDate, paperExecutionNow, paperAccountId, paperExecutionFetch, paperExecutionUUID } from './paperExecutionScope'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sendDiscordNotification } from './notify'
-import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig } from './tradingConfig'
+import { decisionFees, executionQuoteMaxAgeMs, getCurrentRegime as getCurrentSltpRegime, getTradingConfig, L4_ENTRY_CONTINUATION_DEADLINE_DEFAULT, l4EntryContinuationDeadlineMs, l4EntryDeadlineMs, l4SecondWaitingDeadlineFillEnabled, l5MinDepthLevels, resolveSltpForRegime, resolveSwingEntryConfig, type TradingConfig } from './tradingConfig'
 import { batchGetExecutionOrderbooks, batchGetIntradayOHLC, batchGetIntradayPrices, isCallAuctionOrderbookStatus, orderbookDiagnosticFields, type IntradayOHLC } from './paperIntradayData'
 import { executionBookQuoteAgeMs, executionBookSourceFromLotType, executionBookTimingAges, intradayQuoteObservedAtMs } from './executionBookTiming'
 import { INTRADAY_PRICE_DISPLAY_MAX_AGE_MS, putIntradayPrice } from './paperIntradayPriceCache'
@@ -491,7 +491,18 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
-  const cfg = await getTradingConfig(env.KV)
+  const { sendDailyDedupedDiscordAlert } = await import('./riskAudit')
+  let cfg: TradingConfig
+  try {
+    cfg = await getTradingConfig(env.KV)
+  } catch (err) {
+    await sendDailyDedupedDiscordAlert(
+      env,
+      'trading_config_unreadable:intraday_check',
+      '[TradingConfig/Alert] trading:config unreadable in runIntradayCheck: buys and sells halted until KV recovers.',
+    )
+    throw err
+  }
   const riskCfg = await getRiskConfig(env.KV)
   const configuredMaxSingleNamePct = riskCfg.position.maxSingleNamePct
   const { hour: twHour, minute: twMin } = getTwClockParts()
@@ -499,18 +510,78 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
   const isMarketOpen = isTwIntradayTradingMinute()
 
   if (!isMarketOpen) return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
+  const {
+    DomainRoutingConfigError,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    freezeFlowRouting,
+  } = await import('./pgNativeRouting')
+  let executionRouting: import('./pgNativeRouting').FlowRoutingContext | null = null
+  let executionRoutingError: unknown = null
+  try {
+    executionRouting = await freezeFlowRouting(env, ['execution'])
+  } catch (err) {
+    // F8 (Wei 12/25 AQ「買停，賣照常」): capture routing error so pollIntradayStopLoss
+    // still runs stop-loss/de-risk sells, then halt BEFORE any new-buy evaluation below!
+    executionRoutingError = err
+  }
   const today = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
   if (!await refreshIntradayExecutionLease(opsDb, leaseRunId)) {
     throw new Error('intraday_execution_lease_lost_after_precheck')
   }
 
+  const cancelUnfilledPendingBuysBeforeClose = async (): Promise<void> => {
+    const pendingSnapshot = await withD1ReadRetry(
+      'close_pending_snapshot',
+      'pending_buy_state',
+      () => loadPendingBuySnapshot(env, today, { allowFallbackRecent: false }),
+    )
+    if (pendingSnapshot.pendingBuys.length > 0) {
+      const pendingBuys = pendingSnapshot.pendingBuys
+      const cancelled = pendingBuys.map((b) => b.symbol).join(', ')
+      console.log(`[Intraday] cancelling unfilled pending buys before close: ${cancelled}`)
+      void sendDiscordNotification(
+        (env as any).DISCORD_WEBHOOK_URL,
+        `Cancel unfilled pending buys before close\n${pendingBuys.map((b) => `- ${b.symbol} ${b.name} @ $${b.ml_entry_price}`).join('\n')}`,
+      )
+      await markPendingBuyExecutionEvents(
+        env,
+        today,
+        pendingBuys,
+        pendingBuys.map((item) => ({ symbol: item.symbol, status: 'cancelled', reason: 'rod_cancelled' })),
+        { stage: 'intraday_close', reason: 'rod_cancelled' },
+      )
+    }
+  }
   const baseCb = await checkCircuitBreakersForDomains(env, cfg, env.KV)
   // board#802 (v1.3 R0b, CR F2): isolate pollIntradayStopLoss errors so new-buy evaluation still runs
   // for this minute (never swallow global lease_lost or paper_execution_scope errors).
+  const { ExitPreconditionUnreadableError } = await import('./paperExitTasks')
   let holdingPoll: Awaited<ReturnType<typeof pollIntradayStopLoss>>
   try {
-    holdingPoll = await pollIntradayStopLoss(env, baseCb)
+    holdingPoll = await pollIntradayStopLoss(env, baseCb, executionRouting, {
+      routingError: executionRoutingError,
+    })
   } catch (error) {
+    // F3 (Card #953 CR r3) + CR r5 Polish #1: Never swallow unreadable holdings/broker-quote preconditions
+    // into board#802 catch — halt both sells AND new buys immediately, while still cancelling unfilled
+    // pending buys after 13:21/13:25 before rethrowing!
+    if (
+      error instanceof ExitPreconditionUnreadableError ||
+      error instanceof DomainRoutingConfigError ||
+      error instanceof PgTransportUnavailableError ||
+      error instanceof PgExecutionError
+    ) {
+      if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
+        await cancelUnfilledPendingBuysBeforeClose().catch((cancelErr) => {
+          console.error(
+            '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+            cancelErr instanceof Error ? cancelErr.message : String(cancelErr),
+          )
+        })
+      }
+      throw error
+    }
     const msg = error instanceof Error ? error.message : String(error)
     if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
     console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
@@ -524,6 +595,27 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       source: 'run_intraday_check',
     }).catch(() => {})
     holdingPoll = { status: 'error', positions: 0, quoted: 0, missing_symbols: [] } as any
+  }
+  // F8 (Wei 12/25 AQ「買停，賣照常」): sell phase finished above.
+  // Suggestion 4: still cancel unfilled pending buys at 13:25 before throwing!
+  // Suggestion 1: emit daily-deduped Discord alert when buys halt due to unreadable routing config.
+  if (executionRoutingError !== null || executionRouting === null) {
+    if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
+      await cancelUnfilledPendingBuysBeforeClose().catch((err) => {
+        console.error(
+          '[Intraday/F8] 13:25 cancel unfilled pending buys failed:',
+          err instanceof Error ? err.message : String(err),
+        )
+      })
+    }
+    const routingErr = executionRoutingError ?? new DomainRoutingConfigError('routing_not_frozen', 'execution')
+    const reasonCode = routingErr instanceof DomainRoutingConfigError ? routingErr.code : 'routing_unavailable'
+    await sendDailyDedupedDiscordAlert(
+      env,
+      `routing_unreadable_buy_halt:intraday:${reasonCode}`,
+      `[Intraday/F8] New buys HALTED because execution routing config is unreadable (${reasonCode}); stop-loss/de-risk sells remain active.`,
+    )
+    throw routingErr
   }
   // After the buy window, cancelled pending rows no longer carry a plan reference.
   // Holding exits have already checked their own L4 target; do not revalidate a buy batch.
@@ -574,28 +666,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   if (twHour === 13 && twMin === 24) await forceDayTradeClose(env, cfg, today)
   if (twHour === 13 && twMin >= (paperSwingOwner ? 21 : 25)) {
-
-    const pendingSnapshot = await withD1ReadRetry(
-      'close_pending_snapshot',
-      'pending_buy_state',
-      () => loadPendingBuySnapshot(env, today, { allowFallbackRecent: false }),
-    )
-    if (pendingSnapshot.pendingBuys.length > 0) {
-      const pendingBuys = pendingSnapshot.pendingBuys
-      const cancelled = pendingBuys.map((b) => b.symbol).join(', ')
-      console.log(`[Intraday] cancelling unfilled pending buys before close: ${cancelled}`)
-      void sendDiscordNotification(
-        (env as any).DISCORD_WEBHOOK_URL,
-        `Cancel unfilled pending buys before close\n${pendingBuys.map((b) => `- ${b.symbol} ${b.name} @ $${b.ml_entry_price}`).join('\n')}`,
-      )
-      await markPendingBuyExecutionEvents(
-        env,
-        today,
-        pendingBuys,
-        pendingBuys.map((item) => ({ symbol: item.symbol, status: 'cancelled', reason: 'rod_cancelled' })),
-        { stage: 'intraday_close', reason: 'rod_cancelled' },
-      )
-    }
+    await cancelUnfilledPendingBuysBeforeClose()
     return holdingPoll
   }
 
@@ -636,6 +707,9 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       decision: cb.halt ? 'halt' : 'executed',
       side: 'buy',
       riskState: cb,
+    }, executionRouting, {
+      policy: 'halt_on_failure',
+      env,
     })
   }
   // board#249 Part B/C: resolve per-field swing entry constants & recheck limits without failing getTradingConfig.

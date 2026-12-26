@@ -1739,7 +1739,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 3252,
+      "line": 3258,
       "verb": "INSERT INTO",
       "table": "sector_heat",
       "context": "W1+S",
@@ -1764,7 +1764,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 5584,
+      "line": 5630,
       "verb": "INSERT OR IGNORE INTO",
       "table": "screener_selection_history",
       "context": "W1+S",
@@ -3449,7 +3449,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -3742,7 +3742,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",

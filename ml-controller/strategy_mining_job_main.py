@@ -293,6 +293,295 @@ def _safe_float(value: Any) -> float | None:
     return out if math.isfinite(out) else None
 
 
+from services.pg_native_routing import (
+    DomainRoutingConfigError,
+    DualSql,
+    PgExecutionError,
+    PgTransportUnavailableError,
+    current_flow_routing,
+    flow_routing_scope,
+    freeze_flow_routing,
+    freeze_flow_routing_from_raw,
+    routed_batch_execute,
+    routed_execute,
+    try_routed_pg_query,
+)
+
+# Card #953 (P0): Checked-in PG-native SQL definitions for strategy mining (research domain).
+# For read queries that keep their literal D1 string in the Board #636 read call site,
+# `DualSql.d1_sql` is left empty so there is only ONE canonical D1 SQL copy in this file (CR r1 S7).
+_SM_SQL_PREV_TELEMETRY = DualSql(
+    statement_id="research.mining.prev_completed_telemetry",
+    d1_sql="",
+    pg_sql=(
+        "SELECT run_id, run_date, config_json, telemetry_json, updated_at "
+        "FROM research.strategy_mining_runs "
+        "WHERE run_date >= $1 AND status = 'completed' AND run_id != $2 "
+        "ORDER BY updated_at DESC NULLS LAST LIMIT 1"
+    ),
+)
+_SM_SQL_PRIOR_MT_RUNS = DualSql(
+    statement_id="research.mining.prior_multiple_testing_runs",
+    d1_sql="",
+    pg_sql=(
+        "SELECT run_id, run_date, status, config_json, telemetry_json "
+        "FROM research.strategy_mining_runs "
+        "WHERE run_date >= $1 AND status IN ('completed', 'error', 'running') AND run_id != $2 "
+        "ORDER BY run_date ASC NULLS FIRST"
+    ),
+)
+_SM_SQL_EXISTING_RUN = DualSql(
+    statement_id="research.mining.existing_run_row",
+    d1_sql="",
+    pg_sql="SELECT status, telemetry_json FROM research.strategy_mining_runs WHERE run_id = $1",
+)
+_SM_SQL_UPSERT_RUN = DualSql(
+    statement_id="research.mining.upsert_run",
+    d1_sql="""
+        INSERT OR REPLACE INTO strategy_mining_runs (
+          run_id, run_date, cadence, algorithm, feature_registry_version,
+          feature_pool_count, core_prior_count, evidence_watch_count,
+          config_json, telemetry_json, status, decision_effect, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'research_only', CURRENT_TIMESTAMP)
+        """,
+    pg_sql=(
+        "INSERT INTO research.strategy_mining_runs ("
+        "run_id, run_date, cadence, algorithm, feature_registry_version, "
+        "feature_pool_count, core_prior_count, evidence_watch_count, "
+        "config_json, telemetry_json, status, decision_effect, updated_at"
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'running', 'research_only', "
+        "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) "
+        "ON CONFLICT (run_id) DO UPDATE SET "
+        "run_date = EXCLUDED.run_date, cadence = EXCLUDED.cadence, algorithm = EXCLUDED.algorithm, "
+        "feature_registry_version = EXCLUDED.feature_registry_version, "
+        "feature_pool_count = EXCLUDED.feature_pool_count, core_prior_count = EXCLUDED.core_prior_count, "
+        "evidence_watch_count = EXCLUDED.evidence_watch_count, config_json = EXCLUDED.config_json, "
+        "telemetry_json = EXCLUDED.telemetry_json, status = 'running', decision_effect = 'research_only', "
+        "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+        "updated_at = EXCLUDED.updated_at"
+    ),
+)
+_SM_SQL_MARK_SEARCH_STARTED = DualSql(
+    statement_id="research.mining.mark_search_started",
+    d1_sql="UPDATE strategy_mining_runs SET telemetry_json = ?, updated_at = CURRENT_TIMESTAMP WHERE run_id = ?",
+    pg_sql=(
+        "UPDATE research.strategy_mining_runs "
+        "SET telemetry_json = $1, "
+        "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+        "WHERE run_id = $2"
+    ),
+)
+_SM_SQL_UPDATE_RUN = DualSql(
+    statement_id="research.mining.update_run",
+    d1_sql="""
+        UPDATE strategy_mining_runs
+        SET status = ?, telemetry_json = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE run_id = ?
+        """,
+    pg_sql=(
+        "UPDATE research.strategy_mining_runs "
+        "SET status = $1, telemetry_json = $2, "
+        "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+        "WHERE run_id = $3"
+    ),
+)
+_SM_SQL_UPSERT_CANDIDATE = DualSql(
+    statement_id="research.mining.upsert_candidate",
+    d1_sql="""
+                INSERT OR REPLACE INTO strategy_mining_candidates (
+                  candidate_id, run_id, algorithm, factor_ids_json, factor_weights_json,
+                  family_id, novelty_score, similarity_penalty, max_pairwise_similarity,
+                  validation_status, promotion_state, decision_effect, metrics_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, CURRENT_TIMESTAMP)
+                """,
+    pg_sql=(
+        "INSERT INTO research.strategy_mining_candidates ("
+        "candidate_id, run_id, algorithm, factor_ids_json, factor_weights_json, "
+        "family_id, novelty_score, similarity_penalty, max_pairwise_similarity, "
+        "validation_status, promotion_state, decision_effect, metrics_json, updated_at"
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'none', $12, "
+        "to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) "
+        "ON CONFLICT (candidate_id) DO UPDATE SET "
+        "run_id = EXCLUDED.run_id, algorithm = EXCLUDED.algorithm, "
+        "factor_ids_json = EXCLUDED.factor_ids_json, factor_weights_json = EXCLUDED.factor_weights_json, "
+        "family_id = EXCLUDED.family_id, novelty_score = EXCLUDED.novelty_score, "
+        "similarity_penalty = EXCLUDED.similarity_penalty, max_pairwise_similarity = EXCLUDED.max_pairwise_similarity, "
+        "validation_status = EXCLUDED.validation_status, promotion_state = EXCLUDED.promotion_state, "
+        "decision_effect = 'none', metrics_json = EXCLUDED.metrics_json, "
+        "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), "
+        "updated_at = EXCLUDED.updated_at"
+    ),
+)
+_SM_PG_UPSERT_CANDIDATE = _SM_SQL_UPSERT_CANDIDATE.pg_sql
+
+_SM_SQL_UPDATE_BACKTEST = DualSql(
+    statement_id="research.mining.update_backtest",
+    d1_sql="""
+UPDATE strategy_backtest_results
+SET start_date = ?, end_date = ?, cagr = ?, sharpe = ?, max_drawdown = ?, calmar = ?, turnover = ?,
+    pbo = ?, deflated_sharpe_probability = ?, evidence_json = ?
+WHERE candidate_id = ? AND run_id = ?
+""",
+    pg_sql=(
+        "UPDATE research.strategy_backtest_results "
+        "SET start_date = $1, end_date = $2, cagr = $3, sharpe = $4, max_drawdown = $5, "
+        "calmar = $6, turnover = $7, pbo = $8, deflated_sharpe_probability = $9, evidence_json = $10 "
+        "WHERE candidate_id = $11 AND run_id = $12"
+    ),
+)
+_SM_PG_UPDATE_BACKTEST = _SM_SQL_UPDATE_BACKTEST.pg_sql
+
+_SM_SQL_INSERT_BACKTEST = DualSql(
+    statement_id="research.mining.insert_backtest",
+    d1_sql="""
+                INSERT INTO strategy_backtest_results (
+                  candidate_id, run_id, source, start_date, end_date, cagr,
+                  sharpe, max_drawdown, calmar, turnover, pbo,
+                  deflated_sharpe_probability, decision, evidence_json
+                ) VALUES (?, ?, 'finlab', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'research_only', ?)
+                """,
+    pg_sql=(
+        "INSERT INTO research.strategy_backtest_results ("
+        "candidate_id, run_id, source, start_date, end_date, cagr, "
+        "sharpe, max_drawdown, calmar, turnover, pbo, "
+        "deflated_sharpe_probability, decision, evidence_json"
+        ") VALUES ($1, $2, 'finlab', $3, $4, $5, $6, $7, $8, $9, $10, $11, 'research_only', $12)"
+    ),
+)
+_SM_PG_INSERT_BACKTEST = _SM_SQL_INSERT_BACKTEST.pg_sql
+
+_SM_SQL_UPSERT_SIMILARITY = DualSql(
+    statement_id="research.mining.upsert_similarity",
+    d1_sql="""
+                    INSERT OR REPLACE INTO strategy_similarity_matrix (
+                      run_id, left_id, right_id, similarity, similarity_method, feature_overlap
+                    ) VALUES (?, ?, ?, ?, 'candidate_factor_jaccard', ?)
+                    """,
+    pg_sql=(
+        "INSERT INTO research.strategy_similarity_matrix ("
+        "run_id, left_id, right_id, similarity, similarity_method, feature_overlap"
+        ") VALUES ($1, $2, $3, $4, 'candidate_factor_jaccard', $5) "
+        "ON CONFLICT (run_id, left_id, right_id) DO UPDATE SET "
+        "similarity = EXCLUDED.similarity, similarity_method = EXCLUDED.similarity_method, "
+        "feature_overlap = EXCLUDED.feature_overlap, hit_overlap = NULL, cluster_overlap = NULL, "
+        "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+    ),
+)
+_SM_PG_UPSERT_SIMILARITY = _SM_SQL_UPSERT_SIMILARITY.pg_sql
+
+_SM_SQL_UPSERT_PROMOTION = DualSql(
+    statement_id="research.mining.upsert_promotion_packet",
+    d1_sql="""
+                INSERT OR REPLACE INTO strategy_promotion_ledger (
+                  ledger_id, candidate_id, run_id, from_state, to_state, decision,
+                  failed_gates_json, packet_json, real_trading_effect
+                ) VALUES (?, ?, ?, 'research_candidate', ?, ?, ?, ?, 'none')
+                """,
+    pg_sql=(
+        "INSERT INTO research.strategy_promotion_ledger ("
+        "ledger_id, candidate_id, run_id, from_state, to_state, decision, "
+        "failed_gates_json, packet_json, real_trading_effect"
+        ") VALUES ($1, $2, $3, 'research_candidate', $4, $5, $6, $7, 'none') "
+        "ON CONFLICT (ledger_id) DO UPDATE SET "
+        "candidate_id = EXCLUDED.candidate_id, run_id = EXCLUDED.run_id, "
+        "from_state = 'research_candidate', to_state = EXCLUDED.to_state, decision = EXCLUDED.decision, "
+        "failed_gates_json = EXCLUDED.failed_gates_json, packet_json = EXCLUDED.packet_json, "
+        "real_trading_effect = 'none', approved_by = NULL, approved_at = NULL, "
+        "created_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')"
+    ),
+)
+_SM_PG_UPSERT_PROMOTION = _SM_SQL_UPSERT_PROMOTION.pg_sql
+_SM_SQL_CANDIDATES_BY_RUN = DualSql(
+    statement_id="research.mining.candidates_by_run",
+    d1_sql="",
+    pg_sql="SELECT candidate_id FROM research.strategy_mining_candidates WHERE run_id = $1",
+)
+
+
+def _sm_build_find_persisted_backtests_pg(n_ids: int) -> DualSql:
+    pg_marks = ", ".join(f"${idx}" for idx in range(1, n_ids + 1))
+    return DualSql(
+        statement_id="research.mining.find_persisted_backtests",
+        d1_sql="",
+        pg_sql=(
+            "SELECT candidate_id FROM research.strategy_backtest_results "
+            f"WHERE candidate_id IN ({pg_marks}) AND run_id = ${n_ids + 1}"
+        ),
+    )
+
+
+def _sm_build_stale_backtests_lookup_pg(n_ids: int) -> DualSql:
+    pg_marks = ", ".join(f"${idx}" for idx in range(1, n_ids + 1))
+    return DualSql(
+        statement_id="research.mining.stale_backtests_lookup",
+        d1_sql="",
+        pg_sql=(
+            "SELECT candidate_id FROM research.strategy_backtest_results "
+            f"WHERE candidate_id IN ({pg_marks}) AND run_id = ${n_ids + 1}"
+        ),
+    )
+
+
+def _sm_build_stale_packets_lookup_pg(n_ids: int) -> DualSql:
+    pg_marks = ", ".join(f"${idx}" for idx in range(1, n_ids + 1))
+    return DualSql(
+        statement_id="research.mining.stale_packets_lookup",
+        d1_sql="",
+        pg_sql=(
+            "SELECT ledger_id FROM research.strategy_promotion_ledger "
+            f"WHERE candidate_id IN ({pg_marks}) AND run_id = ${n_ids + 1}"
+        ),
+    )
+
+
+def _sm_build_supersede_candidates_sql(n_ids: int) -> DualSql:
+    marks = ", ".join("?" for _ in range(n_ids))
+    pg_marks = ", ".join(f"${idx}" for idx in range(2, n_ids + 2))
+    return DualSql(
+        statement_id="research.mining.supersede_candidates",
+        d1_sql=(
+            "UPDATE strategy_mining_candidates SET validation_status = ?, promotion_state = 'research_candidate', "
+            f"updated_at = CURRENT_TIMESTAMP WHERE candidate_id IN ({marks})"
+        ),
+        pg_sql=(
+            "UPDATE research.strategy_mining_candidates SET validation_status = $1, promotion_state = 'research_candidate', "
+            "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') "
+            f"WHERE candidate_id IN ({pg_marks})"
+        ),
+    )
+
+
+def _sm_build_supersede_backtests_sql(n_ids: int) -> DualSql:
+    marks = ", ".join("?" for _ in range(n_ids))
+    pg_marks = ", ".join(f"${idx}" for idx in range(2, n_ids + 2))
+    return DualSql(
+        statement_id="research.mining.supersede_backtests",
+        d1_sql=(
+            "UPDATE strategy_backtest_results SET decision = ? "
+            f"WHERE candidate_id IN ({marks}) AND run_id = ?"
+        ),
+        pg_sql=(
+            "UPDATE research.strategy_backtest_results SET decision = $1 "
+            f"WHERE candidate_id IN ({pg_marks}) AND run_id = ${n_ids + 2}"
+        ),
+    )
+
+
+def _sm_build_supersede_packets_sql(n_ids: int) -> DualSql:
+    marks = ", ".join("?" for _ in range(n_ids))
+    pg_marks = ", ".join(f"${idx}" for idx in range(2, n_ids + 2))
+    return DualSql(
+        statement_id="research.mining.supersede_packets",
+        d1_sql=(
+            "UPDATE strategy_promotion_ledger SET to_state = 'research_candidate', decision = ? "
+            f"WHERE ledger_id IN ({marks})"
+        ),
+        pg_sql=(
+            "UPDATE research.strategy_promotion_ledger SET to_state = 'research_candidate', decision = $1 "
+            f"WHERE ledger_id IN ({pg_marks})"
+        ),
+    )
+
 # run_date lower bound for history reads: keeps them on idx_strategy_mining_runs_date (mining began 2026-06-17).
 MINING_HISTORY_FLOOR_DATE = "2026-01-01"
 
@@ -302,17 +591,26 @@ def _load_previous_completed_telemetry() -> dict[str, Any] | None:
     # would search a different family on the same holdout), so the current run_id is excluded.
     current_run_id = os.environ.get("STRATEGY_MINING_RUN_ID", "").strip()
     try:
-        rows = d1_client.query(
-            """
+        pg_hit, rows = try_routed_pg_query(
+            "research",
+            _SM_SQL_PREV_TELEMETRY,
+            [MINING_HISTORY_FLOOR_DATE, current_run_id],
+            timeout=30.0,
+        )
+        if not pg_hit:
+            rows = d1_client.query(
+                """
             SELECT run_id, run_date, config_json, telemetry_json, updated_at
             FROM strategy_mining_runs
             WHERE run_date >= ? AND status = 'completed' AND run_id != ?
             ORDER BY updated_at DESC
             LIMIT 1
             """,
-            [MINING_HISTORY_FLOOR_DATE, current_run_id],
-            timeout=30.0,
-        )
+                [MINING_HISTORY_FLOOR_DATE, current_run_id],
+                timeout=30.0,
+            )
+    except (DomainRoutingConfigError, PgTransportUnavailableError, PgExecutionError):
+        raise
     except Exception as exc:
         LOGGER.warning("strategy mining adaptive telemetry read skipped: %s", exc)
         return None
@@ -366,17 +664,24 @@ def _prior_multiple_testing_runs(*, current_run_id: str) -> list[dict[str, Any]]
     and counts only its earlier attempts' ledgers. Task retries of one run_id are summed.
     Raises on read failure; the caller turns that into a promotion-blocking gate.
     """
-    rows = d1_client.query(
-        """
+    pg_hit, rows = try_routed_pg_query(
+        "research",
+        _SM_SQL_PRIOR_MT_RUNS,
+        [MINING_HISTORY_FLOOR_DATE, current_run_id],
+        timeout=60.0,
+    )
+    if not pg_hit:
+        rows = d1_client.query(
+            """
         SELECT run_id, run_date, status, config_json, telemetry_json
         FROM strategy_mining_runs
         WHERE run_date >= ? AND status IN ('completed', 'error', 'running') AND run_id != ?
         ORDER BY run_date
         """,
-        # The run_date floor turns the read into an index SEARCH (no SCAN); mining began 2026-06-17.
-        [MINING_HISTORY_FLOOR_DATE, current_run_id],
-        timeout=60.0,
-    )
+            # The run_date floor turns the read into an index SEARCH (no SCAN); mining began 2026-06-17.
+            [MINING_HISTORY_FLOOR_DATE, current_run_id],
+            timeout=60.0,
+        )
     out: list[dict[str, Any]] = []
     for row in rows or []:
         try:
@@ -856,11 +1161,13 @@ def _ranked_rows(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]
 
 def _existing_run_row(run_id: str) -> tuple[str | None, dict[str, Any] | None]:
     """(status, telemetry) of this run_id's row, or (None, None). Unparsable telemetry -> {"unparsable": True}."""
-    rows = d1_client.query(
-        "SELECT status, telemetry_json FROM strategy_mining_runs WHERE run_id = ?",
-        [run_id],
-        timeout=30.0,
-    )
+    pg_hit, rows = try_routed_pg_query("research", _SM_SQL_EXISTING_RUN, [run_id], timeout=30.0)
+    if not pg_hit:
+        rows = d1_client.query(
+            "SELECT status, telemetry_json FROM strategy_mining_runs WHERE run_id = ?",
+            [run_id],
+            timeout=30.0,
+        )
     if not rows:
         return None, None
     row = rows[0] or {}
@@ -940,14 +1247,10 @@ def _insert_run(run_id: str, run_date: str, cadence: str, args: argparse.Namespa
             else (role_counts.get("evidence_watch") or 0)
         )
     )
-    _d1_writer.execute(
-        """
-        INSERT OR REPLACE INTO strategy_mining_runs (
-          run_id, run_date, cadence, algorithm, feature_registry_version,
-          feature_pool_count, core_prior_count, evidence_watch_count,
-          config_json, telemetry_json, status, decision_effect, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'research_only', CURRENT_TIMESTAMP)
-        """,
+    routed_execute(
+        "research",
+        lambda sql, p=None: _d1_writer.execute(sql, p, timeout=60.0),
+        _SM_SQL_UPSERT_RUN,
         [
             run_id,
             run_date,
@@ -972,8 +1275,10 @@ def _mark_search_started(run_id: str, started: dict[str, Any]) -> dict[str, Any]
     nothing", so the search must not start.
     """
     marked = {**started, "search_started_at": _now_tw().isoformat()}
-    _d1_writer.execute(
-        "UPDATE strategy_mining_runs SET telemetry_json = ?, updated_at = CURRENT_TIMESTAMP WHERE run_id = ?",
+    routed_execute(
+        "research",
+        lambda sql, p=None: _d1_writer.execute(sql, p, timeout=60.0),
+        _SM_SQL_MARK_SEARCH_STARTED,
         [_json_dumps(marked), run_id],
         timeout=60.0,
     )
@@ -1050,12 +1355,10 @@ def _update_run(
     run_id: str, *, status: str, telemetry: dict[str, Any], started: dict[str, Any] | None = None
 ) -> None:
     telemetry = _prepare_run_update_telemetry(status=status, telemetry=telemetry, started=started)
-    _d1_writer.execute(
-        """
-        UPDATE strategy_mining_runs
-        SET status = ?, telemetry_json = ?, updated_at = CURRENT_TIMESTAMP
-        WHERE run_id = ?
-        """,
+    routed_execute(
+        "research",
+        lambda sql, p=None: _d1_writer.execute(sql, p, timeout=60.0),
+        _SM_SQL_UPDATE_RUN,
         [status, _json_dumps(telemetry), run_id],
         timeout=60.0,
     )
@@ -1124,13 +1427,7 @@ def _persist_candidates(run_id: str, report: dict[str, Any], *, execute: bool = 
         metrics["research_evidence"] = evidence
         statements.append(
             (
-                """
-                INSERT OR REPLACE INTO strategy_mining_candidates (
-                  candidate_id, run_id, algorithm, factor_ids_json, factor_weights_json,
-                  family_id, novelty_score, similarity_penalty, max_pairwise_similarity,
-                  validation_status, promotion_state, decision_effect, metrics_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'none', ?, CURRENT_TIMESTAMP)
-                """,
+                _SM_SQL_UPSERT_CANDIDATE.d1_sql,
                 [
                     _ledger_candidate_id(run_id, raw_id),
                     run_id,
@@ -1150,16 +1447,26 @@ def _persist_candidates(run_id: str, report: dict[str, Any], *, execute: bool = 
     _assert_d1_params("candidates", statements)
     if not execute:
         return {"statements": statements}
-    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
+    result = routed_batch_execute(
+        "research",
+        lambda stmts: _d1_writer.batch_execute(stmts, timeout=60.0, chunk_size=50),
+        [
+            (
+                DualSql(
+                    statement_id="research.mining.upsert_candidate",
+                    d1_sql=sql,
+                    pg_sql=_SM_PG_UPSERT_CANDIDATE,
+                ),
+                params,
+            )
+            for sql, params in statements
+        ],
+        timeout=60.0,
+    )
     return {"selected": len(selected), "batch": result}
 
 
-_BACKTEST_UPDATE_SQL = """
-UPDATE strategy_backtest_results
-SET start_date = ?, end_date = ?, cagr = ?, sharpe = ?, max_drawdown = ?, calmar = ?, turnover = ?,
-    pbo = ?, deflated_sharpe_probability = ?, evidence_json = ?
-WHERE candidate_id = ? AND run_id = ?
-"""
+_BACKTEST_UPDATE_SQL = _SM_SQL_UPDATE_BACKTEST.d1_sql
 
 
 def _persist_backtests(run_id: str, report: dict[str, Any], *, execute: bool = True) -> dict[str, Any]:
@@ -1198,13 +1505,7 @@ def _persist_backtests(run_id: str, report: dict[str, Any], *, execute: bool = T
         }
         statements.append(
             (
-                """
-                INSERT INTO strategy_backtest_results (
-                  candidate_id, run_id, source, start_date, end_date, cagr,
-                  sharpe, max_drawdown, calmar, turnover, pbo,
-                  deflated_sharpe_probability, decision, evidence_json
-                ) VALUES (?, ?, 'finlab', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'research_only', ?)
-                """,
+                _SM_SQL_INSERT_BACKTEST.d1_sql,
                 [
                     _ledger_candidate_id(run_id, raw_id),
                     run_id,
@@ -1233,25 +1534,51 @@ def _persist_backtests(run_id: str, report: dict[str, Any], *, execute: bool = T
     persisted: set[str] = set()
     for start in range(0, len(candidate_ids), 50):
         chunk = candidate_ids[start:start + 50]
-        rows = d1_client.query(
-            "SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN ("
-            + ", ".join("?" for _ in chunk)
-            + ") AND run_id = ?",
+        pg_hit, rows = try_routed_pg_query(
+            "research",
+            _sm_build_find_persisted_backtests_pg(len(chunk)),
             [*chunk, run_id],
             timeout=30.0,
         )
+        if not pg_hit:
+            rows = d1_client.query(
+                "SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN ("
+                + ", ".join("?" for _ in chunk)
+                + ") AND run_id = ?",
+                [*chunk, run_id],
+                timeout=30.0,
+            )
         persisted.update(str(row.get("candidate_id")) for row in rows or [])
     # Candidate ids are positional (eval counters), so an existing row from an earlier attempt may
     # describe a different factor set: it is overwritten with this attempt's values, and only the
     # missing candidates are inserted.
-    writes: list[tuple[str, list[Any]]] = []
+    dual_writes: list[tuple[DualSql, list[Any]]] = []
     for sql, params in statements:
         if params[0] in persisted:
-            writes.append((_BACKTEST_UPDATE_SQL, [*params[2:], params[0], run_id]))
+            dual_writes.append((
+                DualSql(
+                    statement_id="research.mining.update_backtest",
+                    d1_sql=_BACKTEST_UPDATE_SQL,
+                    pg_sql=_SM_PG_UPDATE_BACKTEST,
+                ),
+                [*params[2:], params[0], run_id],
+            ))
         else:
-            writes.append((sql, params))
-    result = _d1_writer.batch_execute(writes, timeout=60.0, chunk_size=50)
-    return {"selected": len(writes), "inserted": len(writes) - len(persisted), "updated": len(persisted), "batch": result}
+            dual_writes.append((
+                DualSql(
+                    statement_id="research.mining.insert_backtest",
+                    d1_sql=sql,
+                    pg_sql=_SM_PG_INSERT_BACKTEST,
+                ),
+                params,
+            ))
+    result = routed_batch_execute(
+        "research",
+        lambda stmts: _d1_writer.batch_execute(stmts, timeout=60.0, chunk_size=50),
+        dual_writes,
+        timeout=60.0,
+    )
+    return {"selected": len(dual_writes), "inserted": len(dual_writes) - len(persisted), "updated": len(persisted), "batch": result}
 
 
 def _jaccard(left: set[str], right: set[str]) -> float:
@@ -1279,11 +1606,7 @@ def _persist_candidate_similarity(run_id: str, report: dict[str, Any], *, execut
                 continue
             statements.append(
                 (
-                    """
-                    INSERT OR REPLACE INTO strategy_similarity_matrix (
-                      run_id, left_id, right_id, similarity, similarity_method, feature_overlap
-                    ) VALUES (?, ?, ?, ?, 'candidate_factor_jaccard', ?)
-                    """,
+                    _SM_SQL_UPSERT_SIMILARITY.d1_sql,
                     [
                         run_id,
                         _ledger_candidate_id(run_id, left_raw),
@@ -1296,7 +1619,22 @@ def _persist_candidate_similarity(run_id: str, report: dict[str, Any], *, execut
     _assert_d1_params("candidate_similarity", statements)
     if not execute:
         return {"statements": statements}
-    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=100)
+    result = routed_batch_execute(
+        "research",
+        lambda stmts: _d1_writer.batch_execute(stmts, timeout=60.0, chunk_size=100),
+        [
+            (
+                DualSql(
+                    statement_id="research.mining.upsert_similarity",
+                    d1_sql=sql,
+                    pg_sql=_SM_PG_UPSERT_SIMILARITY,
+                ),
+                params,
+            )
+            for sql, params in statements
+        ],
+        timeout=60.0,
+    )
     return {"selected": len(statements), "batch": result}
 
 
@@ -1333,12 +1671,7 @@ def _persist_promotion_packets(run_id: str, report: dict[str, Any], *, execute: 
         }
         statements.append(
             (
-                """
-                INSERT OR REPLACE INTO strategy_promotion_ledger (
-                  ledger_id, candidate_id, run_id, from_state, to_state, decision,
-                  failed_gates_json, packet_json, real_trading_effect
-                ) VALUES (?, ?, ?, 'research_candidate', ?, ?, ?, ?, 'none')
-                """,
+                _SM_SQL_UPSERT_PROMOTION.d1_sql,
                 [
                     f"{run_id}__{raw_id}__challenger_packet",
                     _ledger_candidate_id(run_id, raw_id),
@@ -1353,7 +1686,22 @@ def _persist_promotion_packets(run_id: str, report: dict[str, Any], *, execute: 
     _assert_d1_params("ledger", statements)
     if not execute:
         return {"statements": statements}
-    result = _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
+    result = routed_batch_execute(
+        "research",
+        lambda stmts: _d1_writer.batch_execute(stmts, timeout=60.0, chunk_size=50),
+        [
+            (
+                DualSql(
+                    statement_id="research.mining.upsert_promotion_packet",
+                    d1_sql=sql,
+                    pg_sql=_SM_PG_UPSERT_PROMOTION,
+                ),
+                params,
+            )
+            for sql, params in statements
+        ],
+        timeout=60.0,
+    )
     return {"selected": len(statements), "batch": result}
 
 
@@ -1461,48 +1809,68 @@ def _supersede_stale_attempt_rows(run_id: str, planned: dict[str, Any]) -> dict[
     written_candidates = ids("candidates")
     written_backtests = ids("backtests")
     written_packets = ids("promotion_packets")
-    rows = d1_client.query(
-        "SELECT candidate_id FROM strategy_mining_candidates WHERE run_id = ?", [run_id], timeout=30.0,
-    )
+    pg_hit, rows = try_routed_pg_query("research", _SM_SQL_CANDIDATES_BY_RUN, [run_id], timeout=30.0)
+    if not pg_hit:
+        rows = d1_client.query(
+            "SELECT candidate_id FROM strategy_mining_candidates WHERE run_id = ?", [run_id], timeout=30.0,
+        )
     run_candidates = sorted({str(row.get("candidate_id")) for row in rows or [] if row.get("candidate_id")})
     stale_candidates = [cid for cid in run_candidates if cid not in written_candidates]
     stale_backtests: set[str] = set()
     stale_packets: set[str] = set()
     for chunk in _chunks(run_candidates):
         marks = ", ".join("?" for _ in chunk)
-        for row in d1_client.query(
-            f"SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN ({marks}) AND run_id = ?",
-            [*chunk, run_id], timeout=30.0,
-        ) or []:
+        pg_bt_hit, bt_rows = try_routed_pg_query(
+            "research",
+            _sm_build_stale_backtests_lookup_pg(len(chunk)),
+            [*chunk, run_id],
+            timeout=30.0,
+        )
+        if not pg_bt_hit:
+            bt_rows = d1_client.query(
+                f"SELECT candidate_id FROM strategy_backtest_results WHERE candidate_id IN ({marks}) AND run_id = ?",
+                [*chunk, run_id], timeout=30.0,
+            )
+        for row in bt_rows or []:
             if str(row.get("candidate_id")) not in written_backtests:
                 stale_backtests.add(str(row.get("candidate_id")))
-        for row in d1_client.query(
-            f"SELECT ledger_id FROM strategy_promotion_ledger WHERE candidate_id IN ({marks}) AND run_id = ?",
-            [*chunk, run_id], timeout=30.0,
-        ) or []:
+        pg_pk_hit, pk_rows = try_routed_pg_query(
+            "research",
+            _sm_build_stale_packets_lookup_pg(len(chunk)),
+            [*chunk, run_id],
+            timeout=30.0,
+        )
+        if not pg_pk_hit:
+            pk_rows = d1_client.query(
+                f"SELECT ledger_id FROM strategy_promotion_ledger WHERE candidate_id IN ({marks}) AND run_id = ?",
+                [*chunk, run_id], timeout=30.0,
+            )
+        for row in pk_rows or []:
             if str(row.get("ledger_id")) not in written_packets:
                 stale_packets.add(str(row.get("ledger_id")))
-    statements: list[tuple[str, list[Any]]] = []
+    dual_statements: list[tuple[DualSql, list[Any]]] = []
     for chunk in _chunks(stale_candidates):
-        statements.append((
-            "UPDATE strategy_mining_candidates SET validation_status = ?, promotion_state = 'research_candidate', "
-            f"updated_at = CURRENT_TIMESTAMP WHERE candidate_id IN ({', '.join('?' for _ in chunk)})",
+        dual_statements.append((
+            _sm_build_supersede_candidates_sql(len(chunk)),
             [SUPERSEDED_BY_RETRY, *chunk],
         ))
     for chunk in _chunks(sorted(stale_backtests)):
-        statements.append((
-            "UPDATE strategy_backtest_results SET decision = ? "
-            f"WHERE candidate_id IN ({', '.join('?' for _ in chunk)}) AND run_id = ?",
+        dual_statements.append((
+            _sm_build_supersede_backtests_sql(len(chunk)),
             [SUPERSEDED_BY_RETRY, *chunk, run_id],
         ))
     for chunk in _chunks(sorted(stale_packets)):
-        statements.append((
-            "UPDATE strategy_promotion_ledger SET to_state = 'research_candidate', decision = ? "
-            f"WHERE ledger_id IN ({', '.join('?' for _ in chunk)})",
+        dual_statements.append((
+            _sm_build_supersede_packets_sql(len(chunk)),
             [SUPERSEDED_BY_RETRY, *chunk],
         ))
-    if statements:
-        _d1_writer.batch_execute(statements, timeout=60.0, chunk_size=50)
+    if dual_statements:
+        routed_batch_execute(
+            "research",
+            lambda stmts: _d1_writer.batch_execute(stmts, timeout=60.0, chunk_size=50),
+            dual_statements,
+            timeout=60.0,
+        )
     return {"candidates": len(stale_candidates), "backtests": len(stale_backtests), "promotion_packets": len(stale_packets)}
 
 
@@ -1967,7 +2335,7 @@ def _run_strategy_mining() -> int:
             canary_tmp_dir.cleanup()
 
 
-def main() -> int:
+def main(*, research_routing_raw: str | None = None) -> int:
     # F4: Modal mounts this file without `pg_mirror/`; only install on Cloud Run Job runtime.
     if os.environ.get("CLOUD_RUN_JOB", "").strip():
         from pg_mirror.hook import install as install_pg_mirror_hook
@@ -1979,7 +2347,16 @@ def main() -> int:
     _LAST_CANARY_SUMMARY = None
     terminal_error: str | None = None
     try:
-        exit_code = int(_run_strategy_mining())
+        active_ctx = current_flow_routing()
+        if active_ctx is not None and "research" in active_ctx.domains:
+            exit_code = int(_run_strategy_mining())
+        else:
+            if research_routing_raw is not None:
+                routing_ctx = freeze_flow_routing_from_raw({"research": research_routing_raw})
+            else:
+                routing_ctx = freeze_flow_routing(["research"])
+            with flow_routing_scope(routing_ctx):
+                exit_code = int(_run_strategy_mining())
     except Exception as exc:  # Includes setup/login/import failures before the inner run ledger exists.
         exit_code = 1
         terminal_error = f"{type(exc).__name__}:{exc}"

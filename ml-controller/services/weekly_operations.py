@@ -88,7 +88,17 @@ async def run_weekly_operations(task: str, run_date: str) -> dict:
                 if run_date != datetime.now(ZoneInfo('Asia/Taipei')).date().isoformat():
                     raise RuntimeError('weekly_audit_historical_archive_missing')
                 from graphs.weekly_audit_graph import generate_weekly_audit
-                return await generate_weekly_audit()
+                from services.pg_native_routing import (
+                    current_flow_routing,
+                    flow_routing_scope,
+                    freeze_flow_routing_async,
+                )
+                ctx = current_flow_routing()
+                if ctx is not None and "research" in ctx.domains:
+                    return await generate_weekly_audit()
+                frozen = await freeze_flow_routing_async(["research"])
+                with flow_routing_scope(frozen):
+                    return await generate_weekly_audit()
             result = await checkpoint(store, 'audit', audit, fence)
             return {'status':'completed','summary':f"report verified date={run_date}", 'audit':result}
         from routers.model_pool import compute_weekly_ic, ComputeWeeklyICRequest, artifact_registry_promotion_queue

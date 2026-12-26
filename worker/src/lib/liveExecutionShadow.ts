@@ -7,6 +7,7 @@ import {
   type ExecutionShadowClientEnv,
 } from './liveExecutionGatewayClient'
 import { recordPaperExecutionEvent } from './paperExecutionEvents'
+import { isKvOutageSnapshotActive } from './paperKvOutageSnapshot'
 import { getRiskConfig } from './riskConfig'
 import type { StockVisionOrderIntent } from './stockvisionOrderIntent'
 import type { TwOrderLotType } from './twMarketRules'
@@ -44,6 +45,39 @@ export async function runLiveExecutionShadow(input: {
     return {
       result: { status: 'blocked', reason: 'execution_shadow_client_disabled', can_submit_real_order: false },
       guardBlocked: false,
+    }
+  }
+  // Card #965 (CR r1 #8, SPEC §2 #2): Live execution controls MUST stay fail-closed during KV outage
+  // snapshot mode — never flip killSwitch open using a snapshotted paper risk_config.
+  if (isKvOutageSnapshotActive(input.env)) {
+    const blockedResult = {
+      status: 'blocked',
+      reason: 'kv_outage_live_control_fail_closed',
+      can_submit_real_order: false,
+      live_submit_enabled: false,
+      kill_switch_active: true,
+    }
+    await recordPaperExecutionEvent(input.env, {
+      tradeDate: input.intent.tradeDate,
+      symbol: input.intent.symbol,
+      side: input.intent.side,
+      eventType: 'live_execution_shadow',
+      status: 'blocked',
+      reason: 'kv_outage_live_control_fail_closed',
+      detail: {
+        source: input.source,
+        order_intent: input.intent,
+        shadow_result: blockedResult,
+        can_submit_real_order: false,
+        live_submit_enabled: false,
+        kill_switch_active: true,
+      },
+      pendingRunId: input.pendingRunId ?? null,
+      source: input.source,
+    })
+    return {
+      result: blockedResult,
+      guardBlocked: truthy(input.env.LIVE_EXECUTION_SHADOW_GUARD_ENABLED),
     }
   }
   const riskConfig = await getRiskConfig(input.env.KV)

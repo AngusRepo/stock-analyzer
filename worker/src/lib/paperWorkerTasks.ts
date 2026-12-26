@@ -426,15 +426,29 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
     { entryPrice, costBasisPerShare: pos?.avg_cost, exitPrice: sellPrice, shares, commission, tax },
   )
 
-  await executeContinuousPaperBatch(exitEnv,[
+  if (runtime.snapshot) {
+    const {
+      getActiveKvOutageLeaseOwner,
+      verifyPaperKvOutageLeaseStillOwned,
+    } = await import('./paperKvOutageSnapshot')
+    const leaseOwner = getActiveKvOutageLeaseOwner(exitEnv)
+    if (leaseOwner) {
+      const leaseCheck = await verifyPaperKvOutageLeaseStillOwned(tradeDate, leaseOwner)
+      if (!leaseCheck.owned) {
+        throw new Error(`kv_outage_lease_lost_before_sell:${leaseCheck.reason}`)
+      }
+    }
+  }
+
+  const batchRes = await executeContinuousPaperBatch(exitEnv,[
     shares === Number(pos.shares)
-      ? paperDb.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=?').bind(paperAccountId(), symbol)
-      : paperDb.prepare('UPDATE paper_positions SET shares=shares-? WHERE account_id=? AND symbol=?')
-          .bind(shares, paperAccountId(), symbol),
+      ? paperDb.prepare('DELETE FROM paper_positions WHERE account_id=? AND symbol=? AND shares=?').bind(paperAccountId(), symbol, Number(pos.shares))
+      : paperDb.prepare('UPDATE paper_positions SET shares=shares-? WHERE account_id=? AND symbol=? AND shares=?')
+          .bind(shares, paperAccountId(), symbol, Number(pos.shares)),
     paperDb.prepare(`
       INSERT INTO paper_orders
         (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
-      VALUES (?, ?, ?, 'sell', ?, ?, ?, ?, ?, ?, 'EXIT', NULL, ?)
+      VALUES (?, CASE WHEN changes() = 1 THEN ? ELSE NULL END, ?, 'sell', ?, ?, ?, ?, ?, ?, 'EXIT', NULL, ?)
     `).bind(
       paperAccountId(),
       symbol,
@@ -448,6 +462,11 @@ export async function executeRescoreSell(env: Bindings, params: RescoreSellParam
       sellNote,
     ),
   ])
+  if (batchRes.length !== 2 || batchRes.some((r) => r.success !== true)
+    || Number(batchRes[0]?.meta?.changes) !== 1
+    || Number(batchRes[1]?.meta?.changes) !== 1) {
+    throw new Error('paper_sell_position_contention')
+  }
   const orderId = await recordSellSettlement(paperDb, exitEnv.KV, paperAccountId(), symbol, proceeds)
   await recordPaperExecutionEvent(exitEnv, {
     symbol,

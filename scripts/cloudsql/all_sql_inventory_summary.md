@@ -3,8 +3,8 @@
 - Schema version: `stockvision-cloudsql-p0-all-sql-inventory-v2`
 - Spec: `output/cloudsql-pg-native-cutover-20261225/SPEC.md`
 - Total statements (deduplicated per statement, line-number-independent): **3349** (Reads: **2378**, Writes: **971**, Files: **559**)
-- Machine-translatable (`yes`): **2360** (70.5%)
-- Manual PG rewrite (`no`): **989**
+- Machine-translatable (`yes`): **2354** (70.3%)
+- Manual PG rewrite (`no`): **995**
 - PG-native migrated & parity-verified (catalog-matched): **80** (offline tool exempt: **1**, pending: **3268**)
 - Allowlisted non-domain SQL (explicit rationale): **33**
 - Unclassified: **0**
@@ -17,7 +17,7 @@
 | `market` | 454 | 106 | 560 | 144 | 382 | 178 | 68.2% | 0 | 560 | 15 |
 | `ops` | 415 | 326 | 741 | 181 | 578 | 163 | 78.0% | 0 | 741 | 48 |
 | `core` | 187 | 51 | 238 | 102 | 159 | 79 | 66.8% | 0 | 238 | 2 |
-| `paper` | 307 | 131 | 438 | 113 | 375 | 63 | 85.6% | 0 | 438 | 25 |
+| `paper` | 307 | 131 | 438 | 113 | 369 | 69 | 84.2% | 0 | 438 | 25 |
 | `research` | 32 | 19 | 51 | 15 | 41 | 10 | 80.4% | 50 | 0 | 2 |
 | `execution` | 14 | 15 | 29 | 5 | 28 | 1 | 96.6% | 29 | 0 | 2 |
 | `multi_domain` | 73 | 19 | 92 | 37 | 0 | 92 | 0.0% | 0 | 92 | 4 |
@@ -39,6 +39,7 @@
 | `json_extract_table_column_unsupported` | 9 |
 | `forbidden_identifier` | 8 |
 | `insert_select_missing_identity` | 7 |
+| `changes_outside_receipt_guard` | 7 |
 | `json_type_manual_rewrite` | 5 |
 | `sum_non_bigint_unsupported` | 4 |
 | `unexpected_expression_token` | 4 |
@@ -51,7 +52,6 @@
 | `expected_keyword_select` | 2 |
 | `invalid_julianday_arity` | 2 |
 | `table_not_in_domain_schema:futures_price` | 2 |
-| `table_not_in_domain_schema:workers_ai_debate_balances_v2` | 2 |
 
 ## Pilot Domain Detail: `execution`
 

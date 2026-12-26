@@ -19,6 +19,7 @@ import {
 import { classifySchedulerSummary, logSchedulerResult } from './schedulerRunLogger'
 import { activeDataDomainShadowBackfillRunId } from './dataDomainShadowSession'
 import { runEodExitUnderIntradayLease } from './eodExitLease'
+import { paperExecutionDate, paperExecutionNow } from './paperExecutionScope'
 import { verifiedDataDomainControlPlaneDatabase, requireLegacyShadowSource } from './legacyDatabase'
 
 const RESCORE_SLOT_TASK_BY_CRON: Record<string, string> = {
@@ -921,8 +922,9 @@ export function buildAdminWorkerDomainTaskMap(
       return ensurePremarketEventChain(c.env,twToday())
     },
     'intraday-check': () => {
-      const h = (new Date().getUTCHours() + 8) % 24
-      const m = new Date().getUTCMinutes()
+      const now = paperExecutionDate()
+      const h = (now.getUTCHours() + 8) % 24
+      const m = now.getUTCMinutes()
       const open = h >= 9 && (h < 13 || (h === 13 && m <= 30))
       if (!open && !c.req.query('force')) return Promise.resolve('SKIPPED: 非台股盤中時段，請加 force=1')
       return deps.runIntradayCheck()
@@ -930,7 +932,8 @@ export function buildAdminWorkerDomainTaskMap(
     'eod-exit': () => {
       // AUD-4: the window starts at the manifest's scheduled minute (single owner) and spans 10 minutes.
       const schedule = eodExitSchedule()
-      const twMinute = ((new Date().getUTCHours() + 8) % 24) * 60 + new Date().getUTCMinutes()
+      const now = paperExecutionDate()
+      const twMinute = ((now.getUTCHours() + 8) % 24) * 60 + now.getUTCMinutes()
       const validEod = twMinute >= schedule.twMinute && twMinute < schedule.windowEndTwMinute
       if (!validEod && !c.req.query('force')) return Promise.resolve(`SKIPPED: 僅限 EOD ${eodExitWindowLabel(schedule)} TW，請加 force=1`)
       return runEodExitUnderIntradayLease(c.env, () => deps.runEODExit())
@@ -967,7 +970,7 @@ export function buildAdminWorkerDomainTaskMap(
       const { runIntradayRescore } = await import('./cronOrchestrator')
       const cron = inferIntradayRescoreCron(c.req.query('cron'), c.req.header('X-CloudScheduler-ScheduleTime'))
       const slotTask = RESCORE_SLOT_TASK_BY_CRON[cron]
-      const runDate = twToday()
+      const runDate = new Date(paperExecutionNow() + 8 * 3600_000).toISOString().slice(0, 10)
       const startedAt = Date.now()
       if (slotTask) {
         await logSchedulerResult(c.env.KV, slotTask, {
@@ -975,19 +978,21 @@ export function buildAdminWorkerDomainTaskMap(
           summary: `started cron=${cron}`,
           duration_ms: 0,
           run_date: runDate,
-          strict: true,
-        })
+          strict: false,
+        }).catch((err) => console.warn('[admin-trigger] intraday-rescore start log failed (non-fatal):', err))
       }
       try {
-        const summary = await runIntradayRescore(c.env, cron, runDate)
+        const summary = await runIntradayRescore(c.env, cron, runDate, {
+          tradingDayConfirmed: schedulerContext.tradingDayConfirmed === true,
+        })
         if (slotTask) {
           await logSchedulerResult(c.env.KV, slotTask, {
             status: classifySchedulerSummary(summary),
             summary,
             duration_ms: Date.now() - startedAt,
             run_date: runDate,
-            strict: true,
-          })
+            strict: false,
+          }).catch((err) => console.warn('[admin-trigger] intraday-rescore completion log failed (non-fatal):', err))
         }
         return summary
       } catch (error) {
@@ -998,8 +1003,8 @@ export function buildAdminWorkerDomainTaskMap(
             duration_ms: Date.now() - startedAt,
             run_date: runDate,
             error: String(error),
-            strict: true,
-          })
+            strict: false,
+          }).catch((err) => console.warn('[admin-trigger] intraday-rescore error log failed (non-fatal):', err))
         }
         throw error
       }

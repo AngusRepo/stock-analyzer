@@ -480,13 +480,18 @@ function shouldPersistActiveExecutionStatus(status: PendingBuyActiveExecutionSta
     status === 'quote_unavailable'
 }
 
-async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Promise<IntradayStopLossPollResult> {
+async function runIntradayCheckUnlocked(
+  env: Bindings,
+  leaseRunId: string,
+  options?: { tradingDayConfirmed?: boolean },
+): Promise<IntradayStopLossPollResult> {
   const paperSwingOwner = env.PAPER_INTRADAY_ENTRY_OWNER === SWING_POLICY_VERSION
   const paperOr15Owner = paperSwingOwner || String(env.PAPER_INTRADAY_ENTRY_OWNER ?? '').trim() === 'or15_vwap_v1'
   const opsDb = databaseForDataDomain(env, 'ops')
   const { sendDailyDedupedDiscordAlert } = await import('./riskAudit')
   const {
     acquirePaperKvOutageLease,
+    attachKvOutageLeaseOwner,
     canExecuteNewBuys,
     getActiveKvOutageLeaseOwner,
     KvOutageSnapshotUnavailableError,
@@ -502,7 +507,11 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   let runtime: Awaited<ReturnType<typeof resolvePaperExitRuntime>>
   try {
-    runtime = await resolvePaperExitRuntime(env, { today, caller: 'runIntradayCheck' })
+    runtime = await resolvePaperExitRuntime(env, {
+      today,
+      caller: 'runIntradayCheck',
+      tradingDayConfirmed: options?.tradingDayConfirmed === true,
+    })
   } catch (err) {
     if (!(err instanceof KvOutageSnapshotUnavailableError)) {
       await sendDailyDedupedDiscordAlert(
@@ -513,7 +522,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
     }
     throw err
   }
-  const exitEnv = runtime.exitEnv
+  let exitEnv = runtime.exitEnv
   const isSnapshotMode = runtime.mode === 'kv_outage_snapshot'
   const cfg = runtime.tradingConfig
   const riskCfg = isSnapshotMode ? runtime.riskConfig : await getRiskConfig(env.KV)
@@ -528,13 +537,14 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
 
   // §7(4): During KV outage, enforce 120s TTL lease on Cloud SQL paper DB if not already acquired by cronOrchestrator.
   let acquiredOutageLeaseOwner: string | null = null
-  if (isSnapshotMode && !getActiveKvOutageLeaseOwner(env)) {
+  if (isSnapshotMode && !getActiveKvOutageLeaseOwner(exitEnv)) {
     const leaseResult = await acquirePaperKvOutageLease(today, leaseRunId)
     if (!leaseResult.acquired) {
       console.log(`[Intraday/KvOutage] paper DB lease busy (${leaseResult.reason}); skipping pass`)
       return { status: 'partial', positions: 0, quoted: 0, missing_symbols: [] }
     }
     acquiredOutageLeaseOwner = leaseRunId
+    exitEnv = attachKvOutageLeaseOwner(exitEnv, leaseRunId)
   }
 
   const { baseCb, holdingPoll, stoppedForSnapshot } = await (async () => {
@@ -557,6 +567,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
       try {
         holdingPoll = await pollIntradayStopLoss(exitEnv, baseCb, executionRouting, {
           routingError: executionRoutingError,
+          tradingDayConfirmed: options?.tradingDayConfirmed === true,
         })
       } catch (error) {
         // F3 (Card #953 CR r3): Never swallow unreadable holdings/prices/sell-order preconditions
@@ -571,7 +582,7 @@ async function runIntradayCheckUnlocked(env: Bindings, leaseRunId: string): Prom
           throw error
         }
         const msg = error instanceof Error ? error.message : String(error)
-        if (/lease_lost|paper_execution_scope/i.test(msg)) throw error
+        if (/lease_lost|paper_sell_position_contention|paper_execution_scope/i.test(msg)) throw error
         console.error(`[Intraday] pollIntradayStopLoss failed (continuing to new-buy evaluation): ${msg}`)
         await recordPaperExecutionEvent(exitEnv, {
           tradeDate: today,
@@ -3627,7 +3638,10 @@ export function lockedEntryShares(input: { lotType: 'odd_lot' | 'board_lot'; aut
   return shares >= (input.lotType === 'odd_lot' ? 1 : 1000) ? shares : null
 }
 
-export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossPollResult> {
+export async function runIntradayCheck(
+  env: Bindings,
+  options?: { tradingDayConfirmed?: boolean },
+): Promise<IntradayStopLossPollResult> {
   if (!isTwIntradayTradingMinute()) {
     return { status: 'healthy_empty', positions: 0, quoted: 0, missing_symbols: [] }
   }
@@ -3647,7 +3661,7 @@ export async function runIntradayCheck(env: Bindings): Promise<IntradayStopLossP
   }
   if (lease.waitedForEod) console.log('[Intraday] waited for the EOD exit lease; running the same-minute tick')
   try {
-    return await runIntradayCheckUnlocked(env, runId)
+    return await runIntradayCheckUnlocked(env, runId, options)
   } finally {
     await releaseIntradayExecutionLease(opsDb, runId).catch((error) => {
       console.warn('[Intraday] D1 lease release failed:',

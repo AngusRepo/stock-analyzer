@@ -44,8 +44,10 @@ import type { Bindings } from '../types'
 import { DATA_DOMAINS, type DataDomain } from './dataDomainRegistry'
 import { capturePaperNotification, paperExecutionDate, paperExecutionFetch, paperExecutionNow, scopedPaperAccountId } from './paperExecutionScope'
 import {
+  classifyPgErrorCode,
   createFrozenFlowRoutingFromDecisions,
   parseDomainRoutingRaw,
+  PgExecutionError,
   pgNativeRoutingKvKey,
   resolveDefaultPgExecutor,
   type DomainRoutingDecision,
@@ -71,10 +73,16 @@ import {
 export const PAPER_KV_OUTAGE_SNAPSHOT_SCHEMA_VERSION = 'paper-kv-outage-snapshot-v1' as const
 export const SNAPSHOT_HOLIDAY_WINDOW_DAYS = 14
 export const PAPER_KV_OUTAGE_LEASE_TTL_SECONDS = 120
+export const SNAPSHOT_PG_LOCK_TIMEOUT_MS = 5_000
+export const SNAPSHOT_PG_STATEMENT_TIMEOUT_MS = 5_200
+export const SNAPSHOT_PG_TOTAL_TIMEOUT_MS = 6_000
 const DEFAULT_KV_RETRY_ATTEMPTS = 2
 const DEFAULT_KV_RETRY_DELAY_MS = 25
 
 // ─── Static PostgreSQL 16 Statements (Cloud SQL `paper` schema only, single-row PK) ───
+
+const SQL_SET_LOCAL_LOCK_TIMEOUT = "SET LOCAL lock_timeout = '5s'"
+const SQL_SET_LOCAL_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '5200ms'"
 
 const SQL_UPSERT_SNAPSHOT = `
 INSERT INTO paper.paper_kv_outage_snapshots_v1
@@ -85,8 +93,9 @@ ON CONFLICT (trade_date) DO UPDATE SET
   payload_sha256 = EXCLUDED.payload_sha256,
   captured_at = EXCLUDED.captured_at,
   updated_at = EXCLUDED.updated_at
-WHERE paper.paper_kv_outage_snapshots_v1.payload_sha256 <> EXCLUDED.payload_sha256
+WHERE paper.paper_kv_outage_snapshots_v1.payload_sha256 IS DISTINCT FROM EXCLUDED.payload_sha256
   AND paper.paper_kv_outage_snapshots_v1.invalidated_at IS NULL
+RETURNING trade_date, payload_sha256
 `
 
 const SQL_SELECT_SNAPSHOT_BY_DATE = `
@@ -132,6 +141,25 @@ UPDATE paper.paper_kv_outage_snapshots_v1
        updated_at = $1
  WHERE trade_date = $2
    AND lease_owner = $3
+`
+
+const SQL_VERIFY_OUTAGE_LEASE_OWNED = `
+SELECT lease_owner
+  FROM paper.paper_kv_outage_snapshots_v1
+ WHERE trade_date = $1
+   AND invalidated_at IS NULL
+   AND lease_owner = $2
+   AND lease_expires_at > $3
+`
+
+const SQL_LOCK_OUTAGE_LEASE_OWNED = `
+SELECT lease_owner
+  FROM paper.paper_kv_outage_snapshots_v1
+ WHERE trade_date = $1
+   AND invalidated_at IS NULL
+   AND lease_owner = $2
+   AND lease_expires_at > $3
+ FOR UPDATE
 `
 
 const SQL_CLAIM_OUTAGE_ALERT = `
@@ -202,11 +230,50 @@ SELECT trade_date, pending_cooldowns_json
  ORDER BY trade_date ASC
 `
 
+const SQL_SELECT_PENDING_COOLDOWNS_FOR_UPDATE = `
+SELECT pending_cooldowns_json
+  FROM paper.paper_kv_outage_snapshots_v1
+ WHERE trade_date = $1
+ FOR UPDATE
+`
+
 const SQL_SET_PENDING_COOLDOWNS = `
 UPDATE paper.paper_kv_outage_snapshots_v1
    SET pending_cooldowns_json = $1,
        updated_at = $2
  WHERE trade_date = $3
+`
+
+const SQL_PG_SELL_DELETE_POSITION = `
+DELETE FROM paper.paper_positions
+ WHERE account_id = $1
+   AND symbol = $2
+   AND shares = $3
+RETURNING symbol, shares
+`
+
+const SQL_PG_SELL_UPDATE_POSITION = `
+UPDATE paper.paper_positions
+   SET shares = $1,
+       updated_at = $2
+ WHERE account_id = $3
+   AND symbol = $4
+   AND shares = $5
+RETURNING symbol, shares
+`
+
+const SQL_PG_SELL_INSERT_ORDER = `
+INSERT INTO paper.paper_orders
+  (account_id, symbol, name, side, shares, price, commission, tax, total_cost, source, signal, confidence, note)
+VALUES ($1, $2, $3, 'sell', $4, $5, $6, $7, $8, $9, $10, $11, $12)
+RETURNING id
+`
+
+const SQL_PG_SELL_INSERT_SETTLEMENT = `
+INSERT INTO paper.paper_settlements
+  (account_id, order_id, symbol, side, amount, trade_date, settlement_date)
+VALUES ($1, $2, $3, 'sell', $4, $5, $6)
+RETURNING id
 `
 
 // ─── Types ──────────────────────────────────────────────────────────────────
@@ -328,21 +395,24 @@ export interface SnapshotCaptureResult {
   reason?: string
 }
 
-// ─── Process-local state (cache only for write dedup; NEVER used for cold-start outage fallback!) ───
+// ─── Process-local alert throttle state (NEVER used for snapshot SHA dedup or cold-start fallback!) ───
 
-const _lastCapturedShaByDate = new Map<string, string>()
 const _daytradeCorruptAlertedByDate = new Set<string>()
 const _p9MissingAlertedByDate = new Set<string>()
+const _adminTriggerDegradedAlertedByKey = new Set<string>()
 
 let _kvRetryConfig = {
   attempts: DEFAULT_KV_RETRY_ATTEMPTS,
   delayMs: DEFAULT_KV_RETRY_DELAY_MS,
 }
 
+let _snapshotPgTotalTimeoutMs = SNAPSHOT_PG_TOTAL_TIMEOUT_MS
+
 export function resetPaperKvOutageSnapshotStateForTests(): void {
-  _lastCapturedShaByDate.clear()
   _daytradeCorruptAlertedByDate.clear()
   _p9MissingAlertedByDate.clear()
+  _adminTriggerDegradedAlertedByKey.clear()
+  _snapshotPgTotalTimeoutMs = SNAPSHOT_PG_TOTAL_TIMEOUT_MS
 }
 
 export function setKvOutageRetryConfigForTests(opts: { attempts?: number; delayMs?: number }): void {
@@ -350,6 +420,57 @@ export function setKvOutageRetryConfigForTests(opts: { attempts?: number; delayM
     attempts: Math.max(1, Math.floor(opts.attempts ?? DEFAULT_KV_RETRY_ATTEMPTS)),
     delayMs: Math.max(0, Math.floor(opts.delayMs ?? DEFAULT_KV_RETRY_DELAY_MS)),
   }
+}
+
+export function setSnapshotPgTimeoutForTests(totalTimeoutMs?: number): void {
+  _snapshotPgTotalTimeoutMs = totalTimeoutMs != null && Number.isFinite(totalTimeoutMs) && totalTimeoutMs > 0
+    ? Math.floor(totalTimeoutMs)
+    : SNAPSHOT_PG_TOTAL_TIMEOUT_MS
+}
+
+class SnapshotPgTimeoutError extends Error {
+  readonly code = 'SNAPSHOT_PG_TIMEOUT'
+  constructor(timeoutMs: number) {
+    super(`snapshot_pg_timeout:${timeoutMs}ms`)
+    this.name = 'TimeoutError'
+  }
+}
+
+async function withSnapshotPgTimeout<T>(op: () => Promise<T>, totalTimeoutMs = _snapshotPgTotalTimeoutMs): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    return await Promise.race([
+      op(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new SnapshotPgTimeoutError(totalTimeoutMs)), totalTimeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer != null) clearTimeout(timer)
+  }
+}
+
+/**
+ * Execute a snapshot Cloud SQL operation inside a bounded transaction with
+ * `SET LOCAL lock_timeout = '5s'`, `SET LOCAL statement_timeout = '5s'`, and a
+ * JS total timeout cap so PG lock contention or hung sockets never stall stop-loss.
+ */
+async function runSnapshotPgTransaction<T>(
+  pg: PgQueryExecutor,
+  fn: (tx: PgQueryExecutor) => Promise<T>,
+  options?: { totalTimeoutMs?: number },
+): Promise<T> {
+  const timeoutMs = options?.totalTimeoutMs ?? _snapshotPgTotalTimeoutMs
+  return await withSnapshotPgTimeout(async () => {
+    if (typeof pg.transaction === 'function') {
+      return await pg.transaction(async (tx) => {
+        await tx.execute(SQL_SET_LOCAL_LOCK_TIMEOUT, [])
+        await tx.execute(SQL_SET_LOCAL_STATEMENT_TIMEOUT, [])
+        return await fn(tx)
+      })
+    }
+    return await fn(pg)
+  }, timeoutMs)
 }
 
 // ─── Symbol Tagging for Active Snapshot Mode ────────────────────────────────
@@ -530,8 +651,8 @@ export async function deliverKvOutageDiscordAlert(
       signal: AbortSignal.timeout(5_000),
     })
     return Boolean(res && res.ok)
-  } catch (err) {
-    console.warn(`[KvOutageSnapshot] Discord alert delivery failed: ${err instanceof Error ? err.message : String(err)}`)
+  } catch {
+    console.warn('[KvOutageSnapshot] Discord alert delivery failed (code=delivery_failed)')
     return false
   }
 }
@@ -570,12 +691,11 @@ export async function emitSnapshotDedupedAlert(args: {
   const { claimSql, revertSql } = alertSqlPair(args.kind)
   let claimed = false
   try {
-    const res = await args.pg.execute(claimSql, [nowIso, args.tradeDate])
+    const res = await runSnapshotPgTransaction(args.pg, (tx) => tx.execute(claimSql, [nowIso, args.tradeDate]))
     claimed = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
   } catch (err) {
     console.warn(
-      `[KvOutageSnapshot] alert dedup claim failed (${args.kind}); falling back to direct alert:`,
-      err instanceof Error ? err.message : String(err),
+      `[KvOutageSnapshot] alert dedup claim failed (${args.kind}); falling back to direct alert (code=${classifyPgErrorCode(err)})`,
     )
     const ok = await send(args.env, args.message)
     return { sent: ok, deduped: false, reverted: false, direct: true }
@@ -588,16 +708,31 @@ export async function emitSnapshotDedupedAlert(args: {
   const delivered = await send(args.env, args.message)
   if (!delivered) {
     const revertNowIso = paperExecutionDate().toISOString()
-    await args.pg.execute(revertSql, [revertNowIso, args.tradeDate, nowIso]).catch((err) => {
+    await runSnapshotPgTransaction(args.pg, (tx) => tx.execute(revertSql, [revertNowIso, args.tradeDate, nowIso])).catch((err) => {
       console.warn(
-        `[KvOutageSnapshot] alert dedup revert failed (${args.kind}):`,
-        err instanceof Error ? err.message : String(err),
+        `[KvOutageSnapshot] alert dedup revert failed (${args.kind}, code=${classifyPgErrorCode(err)})`,
       )
     })
     return { sent: false, deduped: false, reverted: true, direct: false }
   }
 
   return { sent: true, deduped: false, reverted: false, direct: false }
+}
+
+export async function emitAdminTriggerKvDegradedAlert(
+  env: { DISCORD_WEBHOOK_URL?: string } | null | undefined,
+  task: string,
+  tradeDate: string,
+  degradedReasons: readonly string[],
+): Promise<boolean> {
+  if (degradedReasons.length === 0) return false
+  const dedupKey = `${tradeDate}:${task}:${degradedReasons.join(',')}`
+  if (_adminTriggerDegradedAlertedByKey.has(dedupKey)) return false
+  _adminTriggerDegradedAlertedByKey.add(dedupKey)
+  return await deliverKvOutageDiscordAlert(
+    env,
+    `[KvOutage/EntryDegraded] /api/admin/trigger/${task} (${tradeDate}) KV gate unreadable (${degradedReasons.join(',')}): rate-limit and scheduler:pause:global bypassed for exit-capable task; trading-day & config verification strictly delegated fail-closed to Cloud SQL snapshot.`,
+  )
 }
 
 // ─── Daytrade Eligible Parsing (§7(4) partial degradation) ──────────────────
@@ -796,21 +931,22 @@ export async function capturePaperKvOutageSnapshotIfEligible(
 
   // Always check recovery backfill + recovery alert when KV is healthy!
   await handleKvRecoveryIfNeeded(env, today, pg).catch((err) => {
-    console.warn('[KvOutageSnapshot] recovery flush/alert check failed (non-fatal):', err instanceof Error ? err.message : String(err))
+    console.warn(`[KvOutageSnapshot] recovery flush/alert check failed (non-fatal, code=${classifyPgErrorCode(err)})`)
   })
 
-  if (_lastCapturedShaByDate.get(today) === payloadSha256) {
-    return { status: 'unchanged', tradeDate: today, payloadSha256 }
-  }
-
+  // Always compare against the Cloud SQL row's stored `payload_sha256` (WHERE payload_sha256 IS DISTINCT FROM EXCLUDED.payload_sha256)
+  // rather than skipping via a per-isolate in-memory SHA cache (prevents A -> B -> A stale snapshot across isolates).
   const nowIso = paperExecutionDate().toISOString()
   try {
-    await pg.execute(SQL_UPSERT_SNAPSHOT, [today, payloadJson, payloadSha256, nowIso])
-    _lastCapturedShaByDate.set(today, payloadSha256)
-    return { status: 'captured', tradeDate: today, payloadSha256 }
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_UPSERT_SNAPSHOT, [today, payloadJson, payloadSha256, nowIso]),
+    )
+    const written = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
+    return { status: written ? 'captured' : 'unchanged', tradeDate: today, payloadSha256 }
   } catch (err) {
-    console.warn('[KvOutageSnapshot] Cloud SQL snapshot upsert failed (non-fatal):', err instanceof Error ? err.message : String(err))
-    return { status: 'error', tradeDate: today, reason: err instanceof Error ? err.message : String(err) }
+    const code = classifyPgErrorCode(err)
+    console.warn(`[KvOutageSnapshot] Cloud SQL snapshot upsert failed (non-fatal, code=${code})`)
+    return { status: 'error', tradeDate: today, reason: code }
   }
 }
 
@@ -983,22 +1119,25 @@ export async function loadValidatedPaperKvOutageSnapshot(
 
   let row: PaperKvOutageSnapshotRow | null = null
   try {
-    const res = await pg.query<PaperKvOutageSnapshotRow>(SQL_SELECT_SNAPSHOT_BY_DATE, [today])
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.query<PaperKvOutageSnapshotRow>(SQL_SELECT_SNAPSHOT_BY_DATE, [today]),
+    )
     row = res.rows[0] ?? null
   } catch (err) {
+    const code = classifyPgErrorCode(err)
     // Snapshot table itself unreadable -> alert directly without dedup (§7(5))!
     await emitSnapshotDedupedAlert({
       env,
       pg: null,
       tradeDate: today,
       kind: 'stale',
-      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and Cloud SQL snapshot table is unreadable: sells and buys HALTED (0 sells, 0 buys).`,
+      message: `[KvOutage/HALT] KV unreadable in ${options.caller} (${today}) and Cloud SQL snapshot table is unreadable (code=${code}): sells and buys HALTED (0 sells, 0 buys).`,
       deliver: options.deliverAlert,
     })
     throw new KvOutageSnapshotUnavailableError(
       'snapshot_table_unreadable',
       today,
-      err instanceof Error ? err.message : String(err),
+      code,
     )
   }
 
@@ -1006,7 +1145,9 @@ export async function loadValidatedPaperKvOutageSnapshot(
     // Check if there is an older snapshot purely for diagnostic clarity (never write a row!).
     let latestDate: string | null = null
     try {
-      const latestRes = await pg.query<{ trade_date: string }>(SQL_SELECT_LATEST_SNAPSHOT_DATE, [])
+      const latestRes = await runSnapshotPgTransaction(pg, (tx) =>
+        tx.query<{ trade_date: string }>(SQL_SELECT_LATEST_SNAPSHOT_DATE, []),
+      )
       latestDate = latestRes.rows[0]?.trade_date ?? null
     } catch {
       latestDate = null
@@ -1259,12 +1400,14 @@ export async function resolvePaperExitRuntime(
     }
 
     // Best-effort snapshot capture & recovery flush when KV is healthy and paper is on Cloud SQL.
+    // Default tradingDayConfirmed is strictly FALSE: only callers that verified an open trading day pass true!
+    // Bounded by 5s PG lock/statement timeout; failure/timeout NEVER blocks normal-mode stop-loss exits.
     await capturePaperKvOutageSnapshotIfEligible(env, {
       today,
-      tradingDayConfirmed: options.tradingDayConfirmed ?? true,
+      tradingDayConfirmed: options.tradingDayConfirmed === true,
       pgExecutor: options.pgExecutor,
     }).catch((err) => {
-      console.warn('[KvOutageSnapshot] healthy-path capture failed (non-fatal):', err instanceof Error ? err.message : String(err))
+      console.warn(`[KvOutageSnapshot] healthy-path capture failed (non-fatal, code=${classifyPgErrorCode(err)})`)
     })
 
     return {
@@ -1316,7 +1459,7 @@ export async function acquirePaperKvOutageLease(
   today: string,
   owner: string,
   options: { ttlSec?: number; pgExecutor?: PgQueryExecutor | null } = {},
-): Promise<{ acquired: boolean; reason: 'acquired' | 'busy' | 'pg_unavailable' | 'error' }> {
+): Promise<{ acquired: boolean; reason: 'acquired' | 'busy' | 'pg_unavailable' | 'error'; errorCode?: string }> {
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg) return { acquired: false, reason: 'pg_unavailable' }
   const ttlSec = Math.max(10, Math.floor(options.ttlSec ?? PAPER_KV_OUTAGE_LEASE_TTL_SECONDS))
@@ -1324,12 +1467,37 @@ export async function acquirePaperKvOutageLease(
   const nowIso = new Date(nowMs).toISOString()
   const expiresAtIso = new Date(nowMs + ttlSec * 1000).toISOString()
   try {
-    const res = await pg.execute(SQL_ACQUIRE_OUTAGE_LEASE, [owner, expiresAtIso, nowIso, today])
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_ACQUIRE_OUTAGE_LEASE, [owner, expiresAtIso, nowIso, today]),
+    )
     const acquired = Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
     return { acquired, reason: acquired ? 'acquired' : 'busy' }
   } catch (err) {
-    console.warn('[KvOutageSnapshot] lease acquire failed:', err instanceof Error ? err.message : String(err))
-    return { acquired: false, reason: 'error' }
+    const code = classifyPgErrorCode(err)
+    console.warn(`[KvOutageSnapshot] lease acquire failed (code=${code})`)
+    return { acquired: false, reason: 'error', errorCode: code }
+  }
+}
+
+export async function verifyPaperKvOutageLeaseStillOwned(
+  today: string,
+  owner: string | null | undefined,
+  options: { pgExecutor?: PgQueryExecutor | null } = {},
+): Promise<{ owned: boolean; reason: 'owned' | 'missing_owner' | 'lease_lost' | 'pg_unavailable' | 'error'; errorCode?: string }> {
+  if (!owner || !owner.trim()) return { owned: false, reason: 'missing_owner' }
+  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+  if (!pg) return { owned: false, reason: 'pg_unavailable' }
+  const nowIso = paperExecutionDate().toISOString()
+  try {
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.query<{ lease_owner: string }>(SQL_VERIFY_OUTAGE_LEASE_OWNED, [today, owner, nowIso]),
+    )
+    const owned = Array.isArray(res.rows) && res.rows.length === 1 && res.rows[0]?.lease_owner === owner
+    return { owned, reason: owned ? 'owned' : 'lease_lost' }
+  } catch (err) {
+    const code = classifyPgErrorCode(err)
+    console.warn(`[KvOutageSnapshot] lease verify failed (code=${code})`)
+    return { owned: false, reason: 'error', errorCode: code }
   }
 }
 
@@ -1341,9 +1509,117 @@ export async function releasePaperKvOutageLease(
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg) return
   const nowIso = paperExecutionDate().toISOString()
-  await pg.execute(SQL_RELEASE_OUTAGE_LEASE, [nowIso, today, owner]).catch((err) => {
-    console.warn('[KvOutageSnapshot] lease release failed (non-fatal):', err instanceof Error ? err.message : String(err))
+  await runSnapshotPgTransaction(pg, (tx) =>
+    tx.execute(SQL_RELEASE_OUTAGE_LEASE, [nowIso, today, owner]),
+  ).catch((err) => {
+    console.warn(`[KvOutageSnapshot] lease release failed (non-fatal, code=${classifyPgErrorCode(err)})`)
   })
+}
+
+export interface PgOutageLeaseGuardedSellArgs {
+  pg: PgQueryExecutor
+  tradeDate: string
+  leaseOwner: string
+  accountId: number
+  symbol: string
+  name: string
+  expectedShares: number
+  sellShares: number
+  price: number
+  commission: number
+  tax: number
+  proceeds: number
+  source: string
+  signal: string
+  confidence: number | null
+  note: string
+  settlementDate: string
+}
+
+/**
+ * Atomic PostgreSQL 16 single-transaction outage sell:
+ *   1. `SET LOCAL lock_timeout = '5s'` + `SET LOCAL statement_timeout = '5s'`
+ *   2. Lock & verify `lease_owner = $2 AND lease_expires_at > $3 AND invalidated_at IS NULL FOR UPDATE`
+ *   3. `DELETE` or `UPDATE paper.paper_positions ... WHERE account_id=$1 AND symbol=$2 AND shares=$3 RETURNING`
+ *   4. `INSERT INTO paper.paper_orders ... RETURNING id` + `INSERT INTO paper.paper_settlements ...`
+ * Any lease loss or position contention rolls back the entire transaction atomically.
+ */
+export async function executePaperOutageLeaseGuardedSellPg(
+  args: PgOutageLeaseGuardedSellArgs,
+): Promise<{ orderId: number; settlementId: number }> {
+  if (!args.leaseOwner || !args.leaseOwner.trim()) {
+    throw new Error('kv_outage_lease_lost_before_sell')
+  }
+  if (!Number.isSafeInteger(args.expectedShares) || args.expectedShares <= 0
+    || !Number.isSafeInteger(args.sellShares) || args.sellShares <= 0
+    || args.sellShares > args.expectedShares) {
+    throw new Error('paper_sell_transaction_invalid')
+  }
+  const remainingShares = args.expectedShares - args.sellShares
+  const nowIso = paperExecutionDate().toISOString()
+  try {
+    return await runSnapshotPgTransaction(args.pg, async (tx) => {
+      const leaseRes = await tx.query<{ lease_owner: string }>(
+        SQL_LOCK_OUTAGE_LEASE_OWNED,
+        [args.tradeDate, args.leaseOwner, nowIso],
+      )
+      if (!Array.isArray(leaseRes.rows) || leaseRes.rows.length !== 1 || leaseRes.rows[0]?.lease_owner !== args.leaseOwner) {
+        throw new Error('kv_outage_lease_lost_before_sell')
+      }
+
+      const posRes = remainingShares === 0
+        ? await tx.execute(SQL_PG_SELL_DELETE_POSITION, [args.accountId, args.symbol, args.expectedShares])
+        : await tx.execute(SQL_PG_SELL_UPDATE_POSITION, [remainingShares, nowIso, args.accountId, args.symbol, args.expectedShares])
+      const posAffected = Array.isArray(posRes.rows) ? posRes.rows.length : Number(posRes.rowCount ?? 0)
+      if (posAffected !== 1) {
+        throw new Error('paper_sell_position_contention')
+      }
+
+      const orderRes = await tx.execute(SQL_PG_SELL_INSERT_ORDER, [
+        args.accountId,
+        args.symbol,
+        args.name,
+        args.sellShares,
+        args.price,
+        args.commission,
+        args.tax,
+        args.proceeds,
+        args.source,
+        args.signal,
+        args.confidence,
+        args.note,
+      ])
+      const orderId = Number((orderRes.rows?.[0] as { id?: unknown } | undefined)?.id ?? NaN)
+      if (!Number.isSafeInteger(orderId)) {
+        throw new Error('paper_sell_transaction_incomplete')
+      }
+
+      const settleRes = await tx.execute(SQL_PG_SELL_INSERT_SETTLEMENT, [
+        args.accountId,
+        orderId,
+        args.symbol,
+        args.proceeds,
+        args.tradeDate,
+        args.settlementDate,
+      ])
+      const settlementId = Number((settleRes.rows?.[0] as { id?: unknown } | undefined)?.id ?? NaN)
+      if (!Number.isSafeInteger(settlementId)) {
+        throw new Error('paper_sell_settlement_readback_missing')
+      }
+      return { orderId, settlementId }
+    })
+  } catch (err) {
+    if (err instanceof Error && (
+      err.message === 'kv_outage_lease_lost_before_sell'
+      || err.message === 'paper_sell_position_contention'
+      || err.message === 'paper_sell_transaction_invalid'
+      || err.message === 'paper_sell_transaction_incomplete'
+      || err.message === 'paper_sell_settlement_readback_missing'
+    )) {
+      throw err
+    }
+    throw new PgExecutionError(classifyPgErrorCode(err), 'paper', 'outage_lease_guarded_sell')
+  }
 }
 
 // ─── Rollback Snapshot Invalidation Helper ──────────────────────────────────
@@ -1356,11 +1632,69 @@ export async function invalidatePaperKvOutageSnapshot(
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg) return false
   const nowIso = paperExecutionDate().toISOString()
-  const res = await pg.execute(SQL_INVALIDATE_SNAPSHOT, [nowIso, reason, today])
-  return Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
+  try {
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_INVALIDATE_SNAPSHOT, [nowIso, reason, today]),
+    )
+    return Number(res.rowCount ?? 0) > 0 || (Array.isArray(res.rows) && res.rows.length > 0)
+  } catch (err) {
+    throw new PgExecutionError(classifyPgErrorCode(err), 'paper', 'invalidate_snapshot')
+  }
 }
 
 // ─── Pending Cooldown / Stop-Day-Freeze Backfill Queue (§7(4)) ──────────────
+
+const COOLDOWN_TRADING_DAY_SECONDS = Math.round(1.5 * 86400)
+
+function parseCooldownTimestampMs(rawJson: string | null | undefined, fallbackQueuedAt?: string, fallbackTtlSec?: number): {
+  setAtMs: number
+  expiresAtMs: number
+} {
+  let setAtMs = fallbackQueuedAt ? Date.parse(fallbackQueuedAt) : NaN
+  let expiresAtMs = Number.isFinite(setAtMs) && fallbackTtlSec != null ? setAtMs + fallbackTtlSec * 1000 : NaN
+  if (rawJson && rawJson.trim()) {
+    try {
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>
+      const rawSet = typeof parsed.set_at === 'string'
+        ? Date.parse(parsed.set_at)
+        : typeof parsed.updated_at === 'string'
+          ? Date.parse(parsed.updated_at)
+          : NaN
+      if (Number.isFinite(rawSet)) setAtMs = rawSet
+      const rawExp = typeof parsed.expires_at === 'string'
+        ? Date.parse(parsed.expires_at)
+        : typeof parsed.until === 'string'
+          ? Date.parse(parsed.until)
+          : NaN
+      if (Number.isFinite(rawExp)) {
+        expiresAtMs = rawExp
+      } else if (Number.isFinite(setAtMs)) {
+        const days = Number(parsed.days)
+        if (Number.isFinite(days) && days > 0) {
+          expiresAtMs = setAtMs + days * COOLDOWN_TRADING_DAY_SECONDS * 1000
+        } else if (fallbackTtlSec != null) {
+          expiresAtMs = setAtMs + fallbackTtlSec * 1000
+        } else {
+          expiresAtMs = setAtMs + 86400 * 1000
+        }
+      }
+    } catch {
+      // keep fallback timestamps
+    }
+  }
+  return { setAtMs, expiresAtMs }
+}
+
+function cooldownEntrySignature(entry: PendingCooldownBackfillEntry): string {
+  return `${entry.key}|${entry.queued_at}|${entry.payload_json}`
+}
+
+function isCooldownEntryExpired(entry: PendingCooldownBackfillEntry, nowMs: number): boolean {
+  const queuedMs = Date.parse(entry.queued_at)
+  const elapsedSec = Number.isFinite(queuedMs) ? Math.max(0, Math.floor((nowMs - queuedMs) / 1000)) : 0
+  const remainingTtl = Math.floor(Number(entry.ttl_seconds ?? 86400)) - elapsedSec
+  return remainingTtl <= 0
+}
 
 export async function enqueuePendingCooldownBackfill(
   entry: Omit<PendingCooldownBackfillEntry, 'queued_at'> & { queued_at?: string },
@@ -1374,39 +1708,80 @@ export async function enqueuePendingCooldownBackfill(
     queued_at: nowIso,
   }
   try {
-    const res = await pg.execute(SQL_APPEND_PENDING_COOLDOWN, [
-      JSON.stringify([fullEntry]),
-      nowIso,
-      entry.trade_date,
-    ])
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.execute(SQL_APPEND_PENDING_COOLDOWN, [
+        JSON.stringify([fullEntry]),
+        nowIso,
+        entry.trade_date,
+      ]),
+    )
     return Number(res.rowCount ?? 0) > 0
   } catch (err) {
-    console.warn('[KvOutageSnapshot] enqueuePendingCooldownBackfill failed (non-fatal):', err instanceof Error ? err.message : String(err))
+    console.warn(`[KvOutageSnapshot] enqueuePendingCooldownBackfill failed (non-fatal, code=${classifyPgErrorCode(err)})`)
     return false
+  }
+}
+
+export async function loadActivePendingCooldownBackfills(
+  options: { pgExecutor?: PgQueryExecutor | null; nowMs?: number } = {},
+): Promise<PendingCooldownBackfillEntry[]> {
+  const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
+  if (!pg) return []
+  const nowMs = options.nowMs ?? paperExecutionNow()
+  try {
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.query<{ trade_date: string; pending_cooldowns_json: string }>(SQL_SELECT_PENDING_COOLDOWN_ROWS, []),
+    )
+    const active: PendingCooldownBackfillEntry[] = []
+    for (const row of res.rows ?? []) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(row.pending_cooldowns_json || '[]')
+      } catch {
+        continue
+      }
+      if (!Array.isArray(parsed)) continue
+      for (const item of parsed as PendingCooldownBackfillEntry[]) {
+        if (!item || typeof item.key !== 'string' || !item.key.trim()) continue
+        if (!isCooldownEntryExpired(item, nowMs)) {
+          active.push(item)
+        }
+      }
+    }
+    return active
+  } catch (err) {
+    console.warn(`[KvOutageSnapshot] loadActivePendingCooldownBackfills failed (non-fatal, code=${classifyPgErrorCode(err)})`)
+    return []
   }
 }
 
 export async function flushPendingCooldownBackfills(
   env: Pick<Bindings, 'KV'>,
-  options: { pgExecutor?: PgQueryExecutor | null } = {},
-): Promise<{ flushed: number; failed: number }> {
+  options: {
+    pgExecutor?: PgQueryExecutor | null
+    /** Optional hook invoked after KV flush writes and before PG FOR UPDATE queue trim (for concurrency tests). */
+    beforeQueueCommitHook?: () => Promise<void>
+  } = {},
+): Promise<{ flushed: number; failed: number; skippedNewer: number; unflushedEntries: PendingCooldownBackfillEntry[] }> {
   const pg = options.pgExecutor !== undefined ? options.pgExecutor : resolveDefaultPgExecutor('paper')
   if (!pg || !env?.KV || typeof env.KV.put !== 'function') {
-    return { flushed: 0, failed: 0 }
+    return { flushed: 0, failed: 0, skippedNewer: 0, unflushedEntries: [] }
   }
   let rows: Array<{ trade_date: string; pending_cooldowns_json: string }> = []
   try {
-    const res = await pg.query<{ trade_date: string; pending_cooldowns_json: string }>(
-      SQL_SELECT_PENDING_COOLDOWN_ROWS,
-      [],
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.query<{ trade_date: string; pending_cooldowns_json: string }>(SQL_SELECT_PENDING_COOLDOWN_ROWS, []),
     )
     rows = res.rows ?? []
-  } catch {
-    return { flushed: 0, failed: 0 }
+  } catch (err) {
+    console.warn(`[KvOutageSnapshot] pending cooldown queue select failed (code=${classifyPgErrorCode(err)})`)
+    return { flushed: 0, failed: 0, skippedNewer: 0, unflushedEntries: [] }
   }
 
   let flushed = 0
   let failed = 0
+  let skippedNewer = 0
+  const unflushedEntries: PendingCooldownBackfillEntry[] = []
   const nowMs = paperExecutionNow()
   const nowIso = new Date(nowMs).toISOString()
 
@@ -1420,42 +1795,105 @@ export async function flushPendingCooldownBackfills(
     }
     if (entries.length === 0) continue
 
-    // Keep latest entry per KV key
+    // Group entries by key and pick the newest entry per key to write to KV.
+    const entriesByKey = new Map<string, PendingCooldownBackfillEntry[]>()
     const latestByKey = new Map<string, PendingCooldownBackfillEntry>()
     for (const item of entries) {
-      if (item && typeof item.key === 'string' && item.key.trim()) {
+      if (!item || typeof item.key !== 'string' || !item.key.trim()) continue
+      const list = entriesByKey.get(item.key) ?? []
+      list.push(item)
+      entriesByKey.set(item.key, list)
+      const prev = latestByKey.get(item.key)
+      if (!prev) {
         latestByKey.set(item.key, item)
+      } else {
+        const prevTs = parseCooldownTimestampMs(prev.payload_json, prev.queued_at, prev.ttl_seconds).setAtMs
+        const curTs = parseCooldownTimestampMs(item.payload_json, item.queued_at, item.ttl_seconds).setAtMs
+        if (!Number.isFinite(prevTs) || (Number.isFinite(curTs) && curTs >= prevTs)) {
+          latestByKey.set(item.key, item)
+        }
       }
     }
 
-    const remaining: PendingCooldownBackfillEntry[] = []
-    for (const item of latestByKey.values()) {
+    // Track ONLY the exact entry signatures that were flushed, superseded by a newer KV entry, or expired.
+    const removableSignatures = new Set<string>()
+    for (const [key, item] of latestByKey.entries()) {
+      const group = entriesByKey.get(key) ?? [item]
       const queuedMs = Date.parse(item.queued_at)
       const elapsedSec = Number.isFinite(queuedMs) ? Math.max(0, Math.floor((nowMs - queuedMs) / 1000)) : 0
       const remainingTtl = Math.floor(Number(item.ttl_seconds ?? 86400)) - elapsedSec
       if (remainingTtl <= 0) {
-        // Already expired before recovery -> drop cleanly
+        // Already expired before recovery -> remove safely
+        for (const e of group) removableSignatures.add(cooldownEntrySignature(e))
         continue
       }
+
       try {
+        // Read existing KV value FIRST so we never overwrite a newer KV cooldown/freeze!
+        let existingRaw: string | null = null
+        if (typeof env.KV.get === 'function') {
+          existingRaw = await env.KV.get(item.key, 'text')
+        }
+        if (existingRaw != null && existingRaw.trim() !== '') {
+          const existingTs = parseCooldownTimestampMs(existingRaw)
+          const incomingTs = parseCooldownTimestampMs(item.payload_json, item.queued_at, item.ttl_seconds)
+          const existingNewerSet = Number.isFinite(existingTs.setAtMs) && Number.isFinite(incomingTs.setAtMs)
+            && existingTs.setAtMs >= incomingTs.setAtMs
+          const existingNewerExp = Number.isFinite(existingTs.expiresAtMs) && Number.isFinite(incomingTs.expiresAtMs)
+            && existingTs.expiresAtMs >= incomingTs.expiresAtMs
+          if (existingNewerSet || existingNewerExp) {
+            skippedNewer += 1
+            for (const e of group) removableSignatures.add(cooldownEntrySignature(e))
+            continue
+          }
+        }
+
         await env.KV.put(item.key, item.payload_json, { expirationTtl: Math.max(60, remainingTtl) })
         flushed += 1
+        for (const e of group) removableSignatures.add(cooldownEntrySignature(e))
       } catch {
         failed += 1
-        remaining.push(item)
+        unflushedEntries.push(item)
       }
     }
 
-    await pg.execute(SQL_SET_PENDING_COOLDOWNS, [
-      JSON.stringify(remaining),
-      nowIso,
-      row.trade_date,
-    ]).catch((err) => {
-      console.warn('[KvOutageSnapshot] pending cooldown queue update failed:', err instanceof Error ? err.message : String(err))
-    })
+    if (options.beforeQueueCommitHook) {
+      await options.beforeQueueCommitHook()
+    }
+
+    if (removableSignatures.size === 0) {
+      continue
+    }
+
+    // Surgical removal inside a single PG transaction with SELECT ... FOR UPDATE so any entries
+    // concurrently appended by another connection while we were flushing KV are strictly preserved!
+    try {
+      await runSnapshotPgTransaction(pg, async (tx) => {
+        const lockedRes = await tx.query<{ pending_cooldowns_json: string }>(
+          SQL_SELECT_PENDING_COOLDOWNS_FOR_UPDATE,
+          [row.trade_date],
+        )
+        const liveRaw = lockedRes.rows?.[0]?.pending_cooldowns_json ?? '[]'
+        let liveEntries: PendingCooldownBackfillEntry[] = []
+        try {
+          const parsedLive = JSON.parse(liveRaw || '[]')
+          if (Array.isArray(parsedLive)) liveEntries = parsedLive as PendingCooldownBackfillEntry[]
+        } catch {
+          liveEntries = []
+        }
+        const remaining = liveEntries.filter((entry) => !removableSignatures.has(cooldownEntrySignature(entry)))
+        await tx.execute(SQL_SET_PENDING_COOLDOWNS, [
+          JSON.stringify(remaining),
+          nowIso,
+          row.trade_date,
+        ])
+      })
+    } catch (err) {
+      console.warn(`[KvOutageSnapshot] pending cooldown queue update failed (code=${classifyPgErrorCode(err)})`)
+    }
   }
 
-  return { flushed, failed }
+  return { flushed, failed, skippedNewer, unflushedEntries }
 }
 
 export async function handleKvRecoveryIfNeeded(
@@ -1471,9 +1909,11 @@ export async function handleKvRecoveryIfNeeded(
   // Check if today's snapshot had an outage alert without a recovery alert yet.
   let recoveryAlertSent = false
   try {
-    const res = await pg.query<Pick<PaperKvOutageSnapshotRow, 'outage_alerted_at' | 'recovered_alerted_at'>>(
-      SQL_SELECT_SNAPSHOT_BY_DATE,
-      [today],
+    const res = await runSnapshotPgTransaction(pg, (tx) =>
+      tx.query<Pick<PaperKvOutageSnapshotRow, 'outage_alerted_at' | 'recovered_alerted_at'>>(
+        SQL_SELECT_SNAPSHOT_BY_DATE,
+        [today],
+      ),
     )
     const row = res.rows[0]
     if (row && row.outage_alerted_at != null && row.recovered_alerted_at == null) {
@@ -1489,7 +1929,7 @@ export async function handleKvRecoveryIfNeeded(
       recoveryAlertSent = alertRes.sent
     }
   } catch (err) {
-    console.warn('[KvOutageSnapshot] recovery alert check failed:', err instanceof Error ? err.message : String(err))
+    console.warn(`[KvOutageSnapshot] recovery alert check failed (code=${classifyPgErrorCode(err)})`)
   }
 
   return {

@@ -23,9 +23,16 @@ During a total Cloudflare KV outage, cold-start Workers read `paper.paper_kv_out
    ```
    (Prevent any Worker instance with a warm/stale KV read from writing a fresh snapshot or mutating Cloud SQL paper tables during rollback.)
 4. **Verify readback BEFORE touching KV**:
-   Execute the readback queries from `p5_paper_rollback_guard.py plan` and pass the captured JSON to:
+   Execute the readback queries from `p5_paper_rollback_guard.py plan` (which check `has_table_privilege` across recursive role memberships for fixed canonical roles `sv_trade` and `sv_worker_bg`) and pass the captured JSON to:
    ```bash
    python3 scripts/cloudsql/p5_paper_rollback_guard.py check-json --input <readback.json>
    ```
+   (Or run live read-only PG 16 verification directly via `p5_paper_rollback_guard.py check-live --trade-date YYYY-MM-DD --writes-stopped-confirmed`.)
    **DO NOT proceed if exit code != 0.**
-5. **Backfill PG deltas to D1 and switch `db:routing:v1:paper` back to `d1_only`** (per Card #953 P5 procedure).
+5. **Backfill PG deltas to D1 and switch `db:routing:v1:paper` back to `d1_only` via the guarded switcher** (per Card #953 P5 procedure):
+   ```bash
+   python3 scripts/cloudsql/pg_native_routing_switch.py switch \
+     --domain paper --mode d1_only --release-ref <git_sha> \
+     --trade-date YYYY-MM-DD --rollback-readback-json <readback.json> --execute
+   ```
+   (`pg_native_routing_switch.py` unconditionally enforces `p5_paper_rollback_guard` before mutating `db:routing:v1:paper`.)

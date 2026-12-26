@@ -353,10 +353,21 @@ function formatDiscordAlertLine(item: IntradayExitAlertItem): string {
   return `Ê 轉負 ${item.symbol}：最新 Ê ${formatEhat(item.ehat)}｜距停損 ${formatStopDistance(item.stop_distance_pct)}｜持有 ${formatHoldDays(item.sessions_held, item.max_hold_sessions)}`
 }
 
-export async function runIntradayRescore(env: Bindings, cron: string, twTodayStr: string): Promise<string> {
-  const { getTradingConfig } = await import('./tradingConfig')
-  const cfg = await getTradingConfig(env.KV)
-  const evaluation = await evaluateIntradayExitAlerts(env, twTodayStr, cfg)
+export async function runIntradayRescore(
+  env: Bindings,
+  cron: string,
+  twTodayStr: string,
+  options?: { tradingDayConfirmed?: boolean },
+): Promise<string> {
+  const { resolvePaperExitRuntime } = await import('./paperKvOutageSnapshot')
+  const runtime = await resolvePaperExitRuntime(env, {
+    today: twTodayStr,
+    caller: 'runIntradayRescore',
+    tradingDayConfirmed: options?.tradingDayConfirmed === true,
+  })
+  const exitEnv = runtime.exitEnv
+  const cfg = runtime.tradingConfig
+  const evaluation = await evaluateIntradayExitAlerts(exitEnv, twTodayStr, cfg)
 
   if (evaluation.skipped === 'rescore_disabled') return 'SKIP: rescoreEnabled=false'
   if (evaluation.skipped === 'market_closed') return 'SKIP: market_closed'

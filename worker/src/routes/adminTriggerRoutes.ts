@@ -8,6 +8,7 @@ import type { SchedulerCallbackContext, TaskHandler } from '../lib/adminTriggerT
 import { resolveNextTwSessionClosure, shouldRunScheduledTask } from '../lib/schedulerPolicy'
 import { databaseForDataDomain } from '../lib/dataDomainRegistry'
 import { setOpsRuntimeTicket } from '../lib/opsRuntimeScope'
+import { paperExecutionNow } from '../lib/paperExecutionScope'
 import { parseActive8TriggerProducers } from '../lib/active8OofProducerPolicy'
 import {
   admitSchedulerExecutionTicket,
@@ -30,6 +31,16 @@ interface TriggerRouteDeps {
 const SCHEDULER_TASK_ALIASES: Record<string, string> = {
   'model-ic-tracker': 'model-ic-full-check',
 }
+
+// Card #965 (CR r1 #1): Exit-capable tasks MUST NOT fail 500 at the HTTP admin trigger
+// entry when Cloudflare KV is unreadable; rate-limit and scheduler:pause:global KV failures
+// degrade explicitly (with operator alert) and delegate fail-closed verification to the
+// Cloud SQL outage snapshot. All non-exit tasks preserve exact existing fail-closed behavior.
+const KV_OUTAGE_EXIT_CAPABLE_TASKS = new Set([
+  'intraday-check',
+  'eod-exit',
+  'intraday-rescore',
+])
 
 export function resolveSchedulerTaskAlias(task: string): string {
   return SCHEDULER_TASK_ALIASES[task] ?? task
@@ -310,13 +321,38 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
     // From here this request owns the admitted ticket.
     Object.assign(admitted, { db: ticketDb, ticketId: schedulerTicketId, runId: executionRunId })
 
-    const rlCount = parseInt((await c.env.KV.get(rlKey)) ?? '0', 10)
-    if (rlCount >= rateLimit) {
-      const summary = `rate limit exceeded (${rateLimit}/hr)`
-      await updateTicket('blocked', 'scheduler_http', summary, summary)
-      return c.json({ success: false, error: summary, ticket_id: schedulerTicketId }, 429)
+    const isExitCapableTask = KV_OUTAGE_EXIT_CAPABLE_TASKS.has(task)
+    const degradedKvGateReasons: string[] = []
+    if (isExitCapableTask) {
+      let rlCount = 0
+      let rlReadOk = false
+      try {
+        rlCount = parseInt((await c.env.KV.get(rlKey)) ?? '0', 10)
+        rlReadOk = true
+      } catch {
+        degradedKvGateReasons.push('rate_limit_kv_read_unreadable_bypassed')
+      }
+      if (rlReadOk) {
+        if (rlCount >= rateLimit) {
+          const summary = `rate limit exceeded (${rateLimit}/hr)`
+          await updateTicket('blocked', 'scheduler_http', summary, summary)
+          return c.json({ success: false, error: summary, ticket_id: schedulerTicketId }, 429)
+        }
+        try {
+          await c.env.KV.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
+        } catch {
+          degradedKvGateReasons.push('rate_limit_kv_write_unreadable_bypassed')
+        }
+      }
+    } else {
+      const rlCount = parseInt((await c.env.KV.get(rlKey)) ?? '0', 10)
+      if (rlCount >= rateLimit) {
+        const summary = `rate limit exceeded (${rateLimit}/hr)`
+        await updateTicket('blocked', 'scheduler_http', summary, summary)
+        return c.json({ success: false, error: summary, ticket_id: schedulerTicketId }, 429)
+      }
+      await c.env.KV.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
     }
-    await c.env.KV.put(rlKey, String(rlCount + 1), { expirationTtl: 3600 })
 
     if (requestedRunDate) {      const {
         historicalLearningLineageBlockedMessage,
@@ -344,29 +380,69 @@ export function createAdminTriggerRoutes(deps: TriggerRouteDeps) {
         ? (schedulerContext.businessDate ?? indicatorWatchdogFallbackDate)
         : requestedRunDate
     )
+    const nowTw = new Date(paperExecutionNow() + 8 * 3600_000)
+    const twDateForEntry = nowTw.toISOString().slice(0, 10)
     if (!c.req.query('force')) {
-      const decision = await shouldRunScheduledTask({ task, kv: c.env.KV, checkAdHocClosure: true, alertEnv: c.env })
-      schedulerContext.policyReason = decision.reason
-      if (!decision.shouldRun) {
-        const summary = `skipped by scheduler policy: ${decision.reason}`
-        await updateTicket('skipped', 'scheduler_http', summary)
-        await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
-        return c.json({
-          success: true,
-          skipped: true,
-          task,
-          tw_date: decision.twDate,
-          policy: decision.policy.kind,
-          reason: decision.reason,
-          message: `${task} ${summary}`,
-        })
+      let decision: Awaited<ReturnType<typeof shouldRunScheduledTask>> | null = null
+      try {
+        decision = await shouldRunScheduledTask({ task, kv: c.env.KV, nowTw, checkAdHocClosure: true, alertEnv: c.env })
+      } catch (policyErr) {
+        if (!isExitCapableTask) throw policyErr
+        // Weekend check needs zero KV and MUST still skip even during total KV outage.
+        const dow = nowTw.getUTCDay()
+        if (dow === 0 || dow === 6) {
+          const summary = `skipped by scheduler policy: weekend:${twDateForEntry}; kv_outage_degraded`
+          await updateTicket('skipped', 'scheduler_http', summary)
+          return c.json({
+            success: true,
+            skipped: true,
+            task,
+            tw_date: twDateForEntry,
+            policy: 'trading_day',
+            reason: `weekend:${twDateForEntry}`,
+            message: `${task} ${summary}`,
+          })
+        }
+        // Exit-capable task with unreadable KV: global pause switch (scheduler:pause:global) and
+        // KV holiday calendar are unreadable; explicitly alert degraded gate and delegate
+        // fail-closed trading-day + config verification to today's Cloud SQL snapshot.
+        degradedKvGateReasons.push('scheduler_policy_kv_unreadable_pause_switch_unknown')
+        schedulerContext.policyReason = 'kv_outage_degraded_exit_fallback'
+        schedulerContext.tradingDayConfirmed = false
       }
-      if (task === 'evening-chain') {
-        // A closure announced tonight for the next session must be on record
-        // before the chain resolves its target trading date.
-        await resolveNextTwSessionClosure(c.env.KV, decision.twDate, c.env)
-          .catch((error) => console.error('[evening-chain] next-session closure check failed:', error))
+      if (decision) {
+        schedulerContext.policyReason = decision.reason
+        if (!decision.shouldRun) {
+          const summary = `skipped by scheduler policy: ${decision.reason}`
+          await updateTicket('skipped', 'scheduler_http', summary)
+          await logSchedulerResult(c.env.KV, task, { status: 'skipped', summary, duration_ms: 0, run_date: receiptRunDate() })
+          return c.json({
+            success: true,
+            skipped: true,
+            task,
+            tw_date: decision.twDate,
+            policy: decision.policy.kind,
+            reason: decision.reason,
+            message: `${task} ${summary}`,
+          })
+        }
+        if (decision.policy.holidayGated) {
+          schedulerContext.tradingDayConfirmed = true
+        }
+        if (task === 'evening-chain') {
+          // A closure announced tonight for the next session must be on record
+          // before the chain resolves its target trading date.
+          await resolveNextTwSessionClosure(c.env.KV, decision.twDate, c.env)
+            .catch((error) => console.error('[evening-chain] next-session closure check failed:', error))
+        }
       }
+    }
+    if (degradedKvGateReasons.length > 0) {
+      console.warn(
+        `[admin-trigger] ${task} KV gate degraded (${degradedKvGateReasons.join(',')}); bypassing rate-limit/global-pause for exit safety and delegating to Cloud SQL snapshot.`,
+      )
+      const { emitAdminTriggerKvDegradedAlert } = await import('../lib/paperKvOutageSnapshot')
+      await emitAdminTriggerKvDegradedAlert(c.env, task, twDateForEntry, degradedKvGateReasons).catch(() => {})
     }
 
     const { inspectStorageAdmission } = await import('../lib/storageAdmissionControl')

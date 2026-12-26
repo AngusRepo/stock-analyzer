@@ -349,13 +349,27 @@ async function loadPendingBuyRestrictionPolicy(env: Bindings, tradeDate: string)
   }
 }
 
-async function collectCooldownSet(kv: KVNamespace, tradeDate: string, buyRecs: BuyRecommendationRow[]): Promise<{
+async function collectCooldownSet(
+  kv: KVNamespace,
+  tradeDate: string,
+  buyRecs: BuyRecommendationRow[],
+  unflushedBackfills: ReadonlyArray<import('./paperKvOutageSnapshot').PendingCooldownBackfillEntry> = [],
+): Promise<{
   cooldownSet: Set<string>
   stopDayFrozen: boolean
 }> {
   const { isOnCooldown, isStopDayFrozen } = await import('./postExit')
-  const stopDayFrozen = await isStopDayFrozen(kv, tradeDate)
+  let stopDayFrozen = await isStopDayFrozen(kv, tradeDate)
   const cooldownSet = new Set<string>()
+  // Card #965 (CR r1 #4): Any pending Cloud SQL cooldown / stop-day-freeze entries that failed to flush
+  // back to KV MUST still be merged into the morning exclusion set so we never re-buy a stopped-out stock.
+  for (const entry of unflushedBackfills) {
+    if (entry.kind === 'stop_day_freeze' && (entry.trade_date === tradeDate || entry.key === `paper:stop_day_freeze:${tradeDate}`)) {
+      stopDayFrozen = true
+    } else if (entry.kind === 'cooldown' && entry.symbol) {
+      cooldownSet.add(entry.symbol)
+    }
+  }
   if (stopDayFrozen) return { cooldownSet, stopDayFrozen }
   for (const rec of buyRecs) {
     if (await isOnCooldown(kv, rec.symbol)) cooldownSet.add(rec.symbol)
@@ -491,9 +505,26 @@ export async function checkCircuitBreakersForDomains(
 
 export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
   console.log('[MorningSetup] Starting...')
-  const { canExecuteNewBuys } = await import('./paperKvOutageSnapshot')
+  const {
+    canExecuteNewBuys,
+    flushPendingCooldownBackfills,
+    loadActivePendingCooldownBackfills,
+  } = await import('./paperKvOutageSnapshot')
   if (!canExecuteNewBuys(env)) {
     throw new Error('kv_outage_snapshot_new_buys_blocked:morning_setup')
+  }
+  // Card #965 (CR r1 #4): Flush any queued Cloud SQL cooldown / stop-day-freeze backfills into KV
+  // BEFORE reading cooldowns or building morning pending buys. Any entries still remaining (e.g. partial
+  // KV write failure) are merged directly into the active exclusion set below.
+  let unflushedCooldownBackfills: import('./paperKvOutageSnapshot').PendingCooldownBackfillEntry[] = []
+  try {
+    const flushRes = await flushPendingCooldownBackfills(env)
+    unflushedCooldownBackfills = flushRes.unflushedEntries.length > 0
+      ? flushRes.unflushedEntries
+      : await loadActivePendingCooldownBackfills()
+  } catch (err) {
+    console.warn('[MorningSetup] pending cooldown backfill flush failed (merging DB queue):', err instanceof Error ? err.name : 'unknown')
+    unflushedCooldownBackfills = await loadActivePendingCooldownBackfills().catch(() => [])
   }
   const {
     DomainRoutingConfigError,
@@ -794,7 +825,7 @@ export async function setupMorningPendingBuys(env: Bindings): Promise<void> {
     }
 
     const restrictionPolicy = await loadPendingBuyRestrictionPolicy(env, pendingDate)
-    const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs)
+    const { cooldownSet, stopDayFrozen } = await collectCooldownSet(env.KV, pendingDate, buyRecs, unflushedCooldownBackfills)
     if (stopDayFrozen) {
       await persistPendingBuys(env, pendingDate, [], {
         status: 'empty',

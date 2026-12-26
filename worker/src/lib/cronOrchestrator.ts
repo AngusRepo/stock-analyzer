@@ -158,14 +158,15 @@ async function runIntradayHeartbeat(env: Bindings, ctx: ExecutionContext, twToda
     }
 
     // §7(4): skip reading paper:pending_buys* during KV outage.
+    // Do NOT treat a single paper:pending_buys read error as total KV outage (let cron:intraday-lock
+    // and resolvePaperExitRuntime detect actual KV outage).
     let pendingBeforeState = buildPendingBuyStateSummary([], null)
     if (!kvOutageMode) {
       try {
         const pendingBefore = await loadPendingBuySnapshot(env, twTodayStr, { allowFallbackRecent: false })
         pendingBeforeState = buildPendingBuyStateSummary(pendingBefore.pendingBuys, pendingBefore.meta)
       } catch (err) {
-        console.warn('[Cron/Intraday] pending_buys read failed (entering outage-safe path):', err)
-        kvOutageMode = true
+        console.warn('[Cron/Intraday] pending_buys read failed (non-fatal):', err)
       }
     }
 

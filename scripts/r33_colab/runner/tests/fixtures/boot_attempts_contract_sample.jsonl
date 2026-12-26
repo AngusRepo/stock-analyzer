@@ -1,0 +1,18 @@
+{"accelerator": "A100", "attempt_id": "sample-att-01", "card_id": "943", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T00:00:00+00:00"}
+{"accelerator": "A100", "attempt_id": "sample-att-01", "card_id": "943", "event": "boot_result", "outcome": "503_unavailable", "transport": "public_api", "ts_utc": "2026-12-26T00:00:10+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-02", "card_id": "702", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T00:30:00+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-02", "card_id": "702", "event": "boot_result", "outcome": "ok", "transport": "public_api", "ts_utc": "2026-12-26T00:30:15+00:00"}
+{"accelerator": "CPU", "attempt_id": "sample-att-03", "card_id": "860", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T01:00:00+00:00"}
+{"accelerator": "CPU", "attempt_id": "sample-att-03", "card_id": "860", "event": "boot_result", "outcome": "ok", "transport": "public_api", "ts_utc": "2026-12-26T01:00:12+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-04", "card_id": "702", "event": "boot_attempt", "transport": "cli", "ts_utc": "2026-12-26T01:30:00+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-04", "card_id": "702", "event": "boot_result", "outcome": "http_403_forbidden", "transport": "cli", "ts_utc": "2026-12-26T01:30:05+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-04", "card_id": "702", "event": "global_block", "reason": "colab_cli_forbidden:POST /tun/m/assign: Forbidden", "transport": "cli", "ts_utc": "2026-12-26T01:30:05+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-clear-01", "approval_text": "Wei 2026-12-26 approved resume after cooldown verification", "card_id": "702", "event": "global_block_cleared", "transport": "cli", "ts_utc": "2026-12-26T02:00:00+00:00"}
+{"accelerator": "G4", "attempt_id": "sample-att-05", "card_id": "943", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T02:05:00+00:00"}
+{"accelerator": "G4", "attempt_id": "sample-att-05", "card_id": "943", "event": "boot_result", "outcome": "ok", "transport": "public_api", "ts_utc": "2026-12-26T02:05:10+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-06", "card_id": "702", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T02:35:00+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-06", "card_id": "702", "event": "boot_result", "outcome": "ok", "transport": "public_api", "ts_utc": "2026-12-26T02:35:08+00:00"}
+{"accelerator": "A100", "attempt_id": "sample-att-07", "card_id": "943", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T03:05:00+00:00"}
+{"accelerator": "A100", "attempt_id": "sample-att-07", "card_id": "943", "event": "boot_result", "outcome": "503_unavailable", "transport": "public_api", "ts_utc": "2026-12-26T03:05:05+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-08", "card_id": "702", "event": "boot_attempt", "transport": "public_api", "ts_utc": "2026-12-26T03:35:00+00:00"}
+{"accelerator": "L4", "attempt_id": "sample-att-08", "card_id": "702", "event": "boot_result", "outcome": "ok", "transport": "public_api", "ts_utc": "2026-12-26T03:35:10+00:00"}

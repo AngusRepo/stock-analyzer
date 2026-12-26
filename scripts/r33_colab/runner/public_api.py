@@ -14,8 +14,10 @@ commit `eb25350`) and hardened for StockVision R33 runner (`SPEC.md` §3.1-§3.1
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -24,11 +26,53 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 import uuid
 
-import filelock
-import requests
+try:
+    import filelock as _filelock
+except ModuleNotFoundError:  # pragma: no cover - bare Homebrew Python without filelock (CR r1 F5)
+    _filelock = None  # type: ignore[assignment]
+
+try:
+    import requests as _requests
+except ModuleNotFoundError:  # pragma: no cover - bare Homebrew Python without requests (CR r1 F5)
+    _requests = None  # type: ignore[assignment]
+
+
+def _require_requests() -> Any:
+    if _requests is None:
+        raise PublicApiError(
+            "missing_optional_dependency_requests:install_requests_for_public_api_mode"
+        )
+    return _requests
+
+
+def _requests_network_exceptions() -> tuple[type[BaseException], ...]:
+    if _requests is None:
+        return ()
+    return (_requests.Timeout, _requests.ConnectionError, _requests.RequestException)
+
+
+@contextmanager
+def _sessions_store_lock(store_path: Path, *, write: bool) -> Iterator[None]:
+    """Acquire `filelock.ReadWriteLock` when available, else stdlib `fcntl.flock` on `<store>.lock`."""
+    lock_file = f"{store_path}.lock"
+    if _filelock is not None:
+        rw_lock = _filelock.ReadWriteLock(lock_file, is_singleton=False)
+        ctx = rw_lock.write_lock() if write else rw_lock.read_lock()
+        with ctx:
+            yield
+        return
+    fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, _OWNER_ONLY_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -574,7 +618,7 @@ class ColabPublicApiClient:
         token_provider: TokenProvider | None = None,
         quota_project_provider: Callable[[], str] | None = None,
         request_timeout_s: float = 45.0,
-        session: requests.Session | None = None,
+        session: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -582,7 +626,7 @@ class ColabPublicApiClient:
         self._token_provider = token_provider or load_colab_cli_oauth_token
         self._quota_project_provider = quota_project_provider or load_quota_project_id
         self.request_timeout_s = float(request_timeout_s)
-        self._session = session or requests.Session()
+        self._session = session if session is not None else _require_requests().Session()
         self._sleep_fn = sleep_fn
         self._monotonic_fn = monotonic_fn
 
@@ -639,26 +683,28 @@ class ColabPublicApiClient:
                 json=json_body,
                 timeout=eff_timeout,
             )
-        except requests.Timeout as exc:
-            raise requests.Timeout(
-                redact_public_api_secrets(
-                    f"public_api_timeout:{method} {path}:{exc}", extra_secrets=secrets
-                )
-            ) from None
-        except requests.ConnectionError as exc:
-            raise requests.ConnectionError(
-                redact_public_api_secrets(
-                    f"public_api_connection_error:{method} {path}:{type(exc).__name__}:{exc}",
-                    extra_secrets=secrets,
-                )
-            ) from None
-        except requests.RequestException as exc:
-            raise requests.RequestException(
-                redact_public_api_secrets(
-                    f"public_api_transport_error:{method} {path}:{type(exc).__name__}:{exc}",
-                    extra_secrets=secrets,
-                )
-            ) from None
+        except Exception as exc:
+            if _requests is not None and isinstance(exc, _requests.Timeout):
+                raise _requests.Timeout(
+                    redact_public_api_secrets(
+                        f"public_api_timeout:{method} {path}:{exc}", extra_secrets=secrets
+                    )
+                ) from None
+            if _requests is not None and isinstance(exc, _requests.ConnectionError):
+                raise _requests.ConnectionError(
+                    redact_public_api_secrets(
+                        f"public_api_connection_error:{method} {path}:{type(exc).__name__}:{exc}",
+                        extra_secrets=secrets,
+                    )
+                ) from None
+            if _requests is not None and isinstance(exc, _requests.RequestException):
+                raise _requests.RequestException(
+                    redact_public_api_secrets(
+                        f"public_api_transport_error:{method} {path}:{type(exc).__name__}:{exc}",
+                        extra_secrets=secrets,
+                    )
+                ) from None
+            raise
 
         if allow_404 and resp.status_code == 404:
             return {}
@@ -779,20 +825,27 @@ class ColabPublicApiClient:
         lro_poll_interval_s: float = DEFAULT_LRO_POLL_INTERVAL_S,
         lro_timeout_s: float = DEFAULT_LRO_TIMEOUT_S,
         reconcile_get_delay_s: float = 0.0,
+        allow_non_l4_spec: bool = False,
     ) -> tuple[PublicApiRuntime, bool]:
-        """`POST /v1beta/runtimes?runtimeId=<id>&requestId=<uuid>` with fixed L4 standard spec.
+        """`POST /v1beta/runtimes?runtimeId=<id>&requestId=<uuid>`.
 
         Returns `(runtime, recovered_via_get)`:
-        - Fixed L4 standard spec enforced (`VARIANT_GPU`, `L4`, `SHAPE_STANDARD`).
-        - On ambiguous response (timeout, connection error, 5xx, 409 ALREADY_EXISTS, or LRO
+        - By default (`allow_non_l4_spec=False`), enforces fixed L4 standard spec
+          (`VARIANT_GPU`, `L4`, `SHAPE_STANDARD`) for R33 monthly training.
+        - Shared callers (Card #942 / #943 / #860) may pass `allow_non_l4_spec=True` for
+          explicitly approved specs (e.g. A100, G4, TPU/CPU).
+        - On ambiguous response (timeout, connection error, 5xx, 408, 409 ALREADY_EXISTS, or LRO
           timeout/error), checks `GET /v1beta/runtimes/{runtime_id}` FIRST! If present, attaches
           to that EXACT same runtime (`recovered_via_get=True`, total VMs = 1).
         - NEVER generates a new `runtime_id` or opens a second VM.
         """
-        if (
-            str(variant).strip() != PUBLIC_API_VARIANT_L4
-            or str(accelerator).strip().upper() != PUBLIC_API_ACCELERATOR_L4
-            or str(shape).strip() != PUBLIC_API_SHAPE_STANDARD
+        clean_variant = str(variant).strip()
+        clean_accel = str(accelerator).strip().upper()
+        clean_shape = str(shape).strip()
+        if not allow_non_l4_spec and (
+            clean_variant != PUBLIC_API_VARIANT_L4
+            or clean_accel != PUBLIC_API_ACCELERATOR_L4
+            or clean_shape != PUBLIC_API_SHAPE_STANDARD
         ):
             raise ValueError(
                 f"disallowed_public_api_spec:variant={variant!r}:accelerator={accelerator!r}:shape={shape!r}"
@@ -807,13 +860,13 @@ class ColabPublicApiClient:
             "requestId": fixed_req_id,
             "runtimeId": fixed_rt_id,
         }
-        payload = {
-            "runtimeSpec": {
-                "variant": PUBLIC_API_VARIANT_L4,
-                "accelerator": PUBLIC_API_ACCELERATOR_L4,
-                "shape": PUBLIC_API_SHAPE_STANDARD,
-            }
+        runtime_spec: dict[str, str] = {
+            "variant": clean_variant,
+            "shape": clean_shape,
         }
+        if clean_accel:
+            runtime_spec["accelerator"] = clean_accel
+        payload = {"runtimeSpec": runtime_spec}
 
         def _try_get_same_runtime() -> PublicApiRuntime | None:
             if reconcile_get_delay_s > 0:
@@ -828,7 +881,7 @@ class ColabPublicApiClient:
                 params=params,
                 json_body=payload,
             )
-        except (requests.Timeout, requests.ConnectionError, requests.RequestException):
+        except _requests_network_exceptions():
             # SPEC §3.1: Ambiguous boot response -> ALWAYS check GET with the exact same runtimeId FIRST!
             existing = _try_get_same_runtime()
             if existing is not None:
@@ -892,7 +945,7 @@ class ColabPublicApiClient:
                         slept_total += step_sleep
                 try:
                     op = self.get_operation(op_name)
-                except (requests.Timeout, requests.ConnectionError, requests.RequestException):
+                except _requests_network_exceptions():
                     existing = _try_get_same_runtime()
                     if existing is not None:
                         return existing, True
@@ -996,12 +1049,11 @@ def register_api_runtime_in_cli_store(
     """
     store_path = Path(sessions_store_path)
     store_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = filelock.ReadWriteLock(f"{store_path}.lock", is_singleton=False)
     token_expires_at = runtime.expire_time or (
         datetime.now(timezone.utc) + timedelta(hours=1)
     ).isoformat()
 
-    with lock.write_lock():
+    with _sessions_store_lock(store_path, write=True):
         existing: dict[str, Any] = {}
         if store_path.exists():
             raw = store_path.read_text(encoding="utf-8")
@@ -1063,8 +1115,7 @@ def is_session_registered_in_cli_store(
     store_path = Path(sessions_store_path)
     if not store_path.exists():
         return False
-    lock = filelock.ReadWriteLock(f"{store_path}.lock", is_singleton=False)
-    with lock.read_lock():
+    with _sessions_store_lock(store_path, write=False):
         try:
             raw = store_path.read_text(encoding="utf-8")
             if not raw.strip():
@@ -1092,8 +1143,7 @@ def unregister_cli_store_session(
     store_path = Path(sessions_store_path)
     if not store_path.exists():
         return False
-    lock = filelock.ReadWriteLock(f"{store_path}.lock", is_singleton=False)
-    with lock.write_lock():
+    with _sessions_store_lock(store_path, write=True):
         raw = store_path.read_text(encoding="utf-8")
         if not raw.strip():
             return False

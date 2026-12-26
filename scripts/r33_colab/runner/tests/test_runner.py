@@ -1058,8 +1058,10 @@ class TestD5SingleSessionAuthD9L4RetryAndS1OrphanGuard:
             producer_sha=sha,
             run_key="r33-d9-cross-midnight",
         )
+        midnight_ledger = tmp_path / "_test_boot_attempts_midnight.jsonl"
+        midnight_ledger.write_text("", encoding="utf-8")
         cfg2 = RunnerConfig(
-            **{**cfg2.__dict__, "boot_attempts_ledger": tmp_path / "_test_boot_attempts_midnight.jsonl"}
+            **{**cfg2.__dict__, "boot_attempts_ledger": midnight_ledger}
         )
         # 2027-01-15T12:30:00Z == 2027-01-15 20:30 Asia/Taipei
         clock2 = FakeClock(start_epoch=datetime(2027, 1, 15, 12, 30, tzinfo=timezone.utc).timestamp())

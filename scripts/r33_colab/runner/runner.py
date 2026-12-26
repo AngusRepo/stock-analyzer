@@ -59,6 +59,7 @@ from .boot_ledger import (
     MIN_BOOT_COOLDOWN_S,
     ReservedBootAttempt,
     check_boot_allowed,
+    clear_global_block,
     detect_boot_abuse_signal,
     record_boot_abuse_block,
     record_boot_attempt_outcome,
@@ -2247,6 +2248,17 @@ class R33ColabRunner:
             # SPEC §3.4: ONLY explicit 404 counts as VM disappeared.
             raise
         except Exception as exc:
+            # CR r3 F2: Mid-run 403 / abuse signal on token refresh or GET MUST abort so `finally:`
+            # stops the VM FIRST and then records `global_block` in the shared boot ledger!
+            abuse_sig = detect_boot_abuse_signal(exc)
+            if abuse_sig is not None:
+                raise BootAbuseBlockedError(
+                    _redact_secrets(
+                        f"BLOCKED:public_api_mid_run_abuse_detected:op={op}:signal={abuse_sig}:{exc}",
+                        extra_secrets=self._extra_secrets,
+                    ),
+                    abuse_signal=abuse_sig,
+                ) from exc
             # SPEC §3.4: non-404 error (500, timeout, network) is transient — NEVER mark as gone!
             self._log(
                 f"public_api_get_transient_error:op={op}:missing_local={missing_local}"
@@ -2340,6 +2352,15 @@ class R33ColabRunner:
         except pub.PublicApiRuntimeGoneError:
             raise
         except Exception as exc:
+            abuse_sig = detect_boot_abuse_signal(exc)
+            if abuse_sig is not None:
+                raise BootAbuseBlockedError(
+                    _redact_secrets(
+                        f"BLOCKED:public_api_reregister_abuse_detected:op={op}:signal={abuse_sig}:{exc}",
+                        extra_secrets=self._extra_secrets,
+                    ),
+                    abuse_signal=abuse_sig,
+                ) from exc
             self._log(
                 f"public_api_reregister_transient_error:op={op}:{type(exc).__name__}:{exc}"
             )
@@ -3366,6 +3387,178 @@ class R33ColabRunner:
             session_name=session_name,
         )
 
+    def _record_global_block_or_alert(
+        self,
+        *,
+        abuse_signal: str,
+        reason: str,
+        session_name: str,
+        backend: str | None = None,
+        attempt_id: str | None = None,
+        phase: str = "",
+    ) -> tuple[bool, str | None]:
+        """CR r3 F2: Persist `global_block` to shared `boot_attempts.jsonl`; NEVER swallow write errors!
+
+        If persisting `global_block` fails, emits a loud `boot_ledger_block_persist_failed` alert
+        explicitly stating 「封鎖沒有記到」 and returns `(False, redacted_error)`.
+        """
+        boot_ledger_path = resolve_boot_attempts_ledger_path(self.config.boot_attempts_ledger)
+        boot_card_label = str(self.config.boot_card_id or self.config.run_key or "702")
+        eff_transport = str(backend or self.config.boot_backend or "cli")
+        safe_reason = _redact_secrets(reason, extra_secrets=self._extra_secrets)
+        try:
+            record_boot_abuse_block(
+                boot_ledger_path,
+                now_utc=self.now_fn().astimezone(timezone.utc),
+                card_id=boot_card_label,
+                run_key=self.config.run_key,
+                accelerator=ALLOWED_GPU_TYPE,
+                transport=eff_transport,
+                abuse_signal=abuse_signal,
+                reason=f"{abuse_signal}:{safe_reason}",
+                attempt_id=attempt_id,
+            )
+        except Exception as write_exc:
+            persist_err = _redact_secrets(
+                f"{type(write_exc).__name__}:{write_exc}",
+                extra_secrets=self._extra_secrets,
+            )
+            loud_msg = (
+                f"BLOCKED:封鎖沒有記到 (boot_ledger_block_persist_failed)"
+                f":phase={phase or 'unknown'}:signal={abuse_signal}"
+                f":ledger={boot_ledger_path}:write_error={persist_err}"
+            )
+            self._log(loud_msg)
+            self._emit_alert(
+                code="boot_ledger_block_persist_failed",
+                message=loud_msg,
+                session_name=session_name,
+                details={
+                    "block_persisted": False,
+                    "phase": phase,
+                    "abuse_signal": abuse_signal,
+                    "ledger_path": str(boot_ledger_path),
+                    "write_error": persist_err,
+                },
+            )
+            return False, persist_err
+
+        self._emit_alert(
+            code="boot_abuse_blocked",
+            message=_redact_secrets(
+                f"BLOCKED:global_block_recorded:phase={phase or 'unknown'}:signal={abuse_signal}:{safe_reason}",
+                extra_secrets=self._extra_secrets,
+            ),
+            session_name=session_name,
+            details={
+                "block_persisted": True,
+                "phase": phase,
+                "abuse_signal": abuse_signal,
+                "ledger_path": str(boot_ledger_path),
+            },
+        )
+        return True, None
+
+    def _find_active_public_api_vms_in_roots(self) -> list[dict[str, Any]]:
+        """CR r3 F4: Scan `runs_root` + `sibling_runs_roots` for ANY active/unclosed Public API VM."""
+        wd_filename = "public_api_watchdog.json"
+        roots_to_scan: list[Path] = []
+        seen_resolved: set[str] = set()
+        for candidate in (Path(self.config.runs_root), *(Path(p) for p in self.config.sibling_runs_roots)):
+            try:
+                key = str(candidate.resolve())
+            except OSError:
+                key = str(candidate)
+            if key in seen_resolved:
+                continue
+            seen_resolved.add(key)
+            roots_to_scan.append(candidate)
+
+        findings: list[dict[str, Any]] = []
+        for root in roots_to_scan:
+            if not root.is_dir():
+                continue
+            try:
+                children = sorted(root.iterdir())
+            except OSError as exc:
+                findings.append({"root": str(root), "reason": f"runs_root_unreadable:{type(exc).__name__}"})
+                continue
+            for child in children:
+                if not child.is_dir():
+                    continue
+                wd_path = child / wd_filename
+                if wd_path.exists():
+                    try:
+                        wd_doc = json.loads(wd_path.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        findings.append(
+                            {
+                                "run_key": child.name,
+                                "reason": f"public_api_watchdog_unreadable:{type(exc).__name__}",
+                            }
+                        )
+                        continue
+                    if isinstance(wd_doc, Mapping):
+                        is_done = bool(wd_doc.get("disarmed") is True) or str(
+                            wd_doc.get("status") or ""
+                        ) in ("disarmed", "triggered_deleted")
+                        if not is_done:
+                            findings.append(
+                                {
+                                    "run_key": child.name,
+                                    "reason": "public_api_watchdog_armed",
+                                    "runtime_id": str(wd_doc.get("runtime_id") or ""),
+                                    "status": str(wd_doc.get("status") or ""),
+                                }
+                            )
+                st_path = child / "session_state.json"
+                if st_path.exists():
+                    try:
+                        st_doc = json.loads(st_path.read_text(encoding="utf-8"))
+                    except Exception as exc:
+                        findings.append(
+                            {
+                                "run_key": child.name,
+                                "reason": f"session_state_unreadable:{type(exc).__name__}",
+                            }
+                        )
+                        continue
+                    if isinstance(st_doc, Mapping):
+                        for field_name in ("active_session", "pending_session"):
+                            sess = st_doc.get(field_name)
+                            if isinstance(sess, Mapping) and str(sess.get("boot_backend") or "") == "public_api":
+                                findings.append(
+                                    {
+                                        "run_key": child.name,
+                                        "reason": f"{field_name}_public_api",
+                                        "runtime_id": str(sess.get("runtime_id") or sess.get("endpoint") or ""),
+                                    }
+                                )
+        return findings
+
+    def _check_and_block_if_active_public_api_vm_present(self, *, session_name: str = "") -> None:
+        """CR r3 F4: Refuse legacy `cli` mode BEFORE calling `colab sessions` if ANY Public API VM is active/unclosed."""
+        if self.config.boot_backend != "cli":
+            return
+        findings = self._find_active_public_api_vms_in_roots()
+        if not findings:
+            return
+        summary = ", ".join(
+            f"{f.get('run_key') or f.get('root')}:{f.get('reason')}:{f.get('runtime_id', '')}"
+            for f in findings
+        )
+        msg = (
+            f"cli_mode_blocked_active_public_api_vm_present:{summary}"
+            ":refusing_legacy_colab_sessions_without_public_api_flag"
+        )
+        self._emit_alert(
+            code="cli_blocked_by_active_public_api_vm",
+            message=_redact_secrets(msg, extra_secrets=self._extra_secrets),
+            session_name=session_name,
+            details={"findings": findings},
+        )
+        raise RunnerError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
+
     def _stop_and_verify_public_api_gone(
         self,
         session_name: str,
@@ -3400,6 +3593,15 @@ class R33ColabRunner:
         last_usage_zero = False
         last_own_alive: tuple[str, ...] = ()
         last_reason: str | None = None
+        teardown_abuse_signal: str | None = None
+        teardown_abuse_detail: str = ""
+
+        def _capture_teardown_abuse(exc_obj: BaseException, step: str) -> None:
+            nonlocal teardown_abuse_signal, teardown_abuse_detail
+            sig = detect_boot_abuse_signal(exc_obj)
+            if sig is not None and teardown_abuse_signal is None:
+                teardown_abuse_signal = sig
+                teardown_abuse_detail = f"{step}:{type(exc_obj).__name__}:{exc_obj}"
 
         with shield_termination_signals():
             for attempt in range(1, max_attempts + 1):
@@ -3411,6 +3613,7 @@ class R33ColabRunner:
                         stopped_targets.append(rt_short_id)
                     stop_errors.pop(rt_short_id, None)
                 except Exception as del_exc:
+                    _capture_teardown_abuse(del_exc, "delete_runtime")
                     err_s = _redact_secrets(
                         f"public_api_delete_failed:{type(del_exc).__name__}:{del_exc}",
                         extra_secrets=self._extra_secrets,
@@ -3429,6 +3632,7 @@ class R33ColabRunner:
                 except pub.PublicApiRuntimeGoneError:
                     get_is_404 = True
                 except Exception as g_exc:
+                    _capture_teardown_abuse(g_exc, "get_runtime_verify")
                     get_err = _redact_secrets(
                         f"public_api_get_verify_failed:{type(g_exc).__name__}:{g_exc}",
                         extra_secrets=self._extra_secrets,
@@ -3450,6 +3654,7 @@ class R33ColabRunner:
                     if still_listed:
                         list_err = f"public_api_runtime_still_in_list:{rt_short_id}"
                 except Exception as l_exc:
+                    _capture_teardown_abuse(l_exc, "list_runtimes_verify")
                     list_err = _redact_secrets(
                         f"public_api_list_verify_failed:{type(l_exc).__name__}:{l_exc}",
                         extra_secrets=self._extra_secrets,
@@ -3472,6 +3677,7 @@ class R33ColabRunner:
                     else:
                         usage_err = "usage_active_assignments_missing"
                 except Exception as u_exc:
+                    _capture_teardown_abuse(u_exc, "usage_verify")
                     usage_err = _redact_secrets(
                         f"public_api_usage_verify_failed:{type(u_exc).__name__}:{u_exc}",
                         extra_secrets=self._extra_secrets,
@@ -3518,6 +3724,14 @@ class R33ColabRunner:
                         },
                         extra_secrets=self._extra_secrets,
                     )
+                    if teardown_abuse_signal is not None:
+                        self._record_global_block_or_alert(
+                            abuse_signal=teardown_abuse_signal,
+                            reason=teardown_abuse_detail,
+                            session_name=own_name,
+                            backend="public_api",
+                            phase="teardown_public_api",
+                        )
                     return VerifiedStopResult(
                         verified=True,
                         own_targets_stopped=tuple(stopped_targets),
@@ -3544,6 +3758,15 @@ class R33ColabRunner:
                     delay = float(backoff_sched[min(attempt - 1, len(backoff_sched) - 1)])
                     if delay > 0.0:
                         self.sleep_fn(delay)
+
+        if teardown_abuse_signal is not None:
+            self._record_global_block_or_alert(
+                abuse_signal=teardown_abuse_signal,
+                reason=teardown_abuse_detail,
+                session_name=own_name,
+                backend="public_api",
+                phase="teardown_public_api",
+            )
 
         failure_reason = last_reason or "public_api_delete_verification_failed"
         self._emit_alert(
@@ -4462,6 +4685,8 @@ class R33ColabRunner:
             session_name=session_name,
             path="crash_recovery",
         )
+        # CR r3 F4: In legacy `cli` mode, NEVER run `colab sessions` while ANY Public API VM is active/unclosed!
+        self._check_and_block_if_active_public_api_vm_present(session_name=session_name)
         if self.config.boot_backend == "public_api":
             try:
                 wd = _load_watchdog_module()
@@ -4766,7 +4991,26 @@ class R33ColabRunner:
         client = self._get_public_api_client()
 
         # Pre-flight 1: ensure 0 active Colab runtimes (SPEC §5.3 & Wei AQ: max 1 VM, never touch foreign).
-        existing_runtimes = client.list_runtimes()
+        # CR r3 F2: 403 / abuse on pre-flight `list_runtimes` MUST record `global_block` immediately!
+        try:
+            existing_runtimes = client.list_runtimes()
+        except Exception as list_exc:
+            list_abuse = detect_boot_abuse_signal(list_exc)
+            if list_abuse is not None:
+                persisted, p_err = self._record_global_block_or_alert(
+                    abuse_signal=list_abuse,
+                    reason=f"preflight_list_runtimes:{type(list_exc).__name__}:{list_exc}",
+                    session_name=session_name,
+                    backend="public_api",
+                    phase="preflight_list_runtimes",
+                )
+                msg = _redact_secrets(
+                    f"BLOCKED:public_api_preflight_list_runtimes_abuse:signal={list_abuse}:{list_exc}"
+                    + (f":封鎖沒有記到:{p_err}" if not persisted else ""),
+                    extra_secrets=self._extra_secrets,
+                )
+                raise BootAbuseBlockedError(msg, abuse_signal=list_abuse) from list_exc
+            raise
         if existing_runtimes:
             existing_ids = [str(r.get("endpoint") or r.get("name") or "") for r in existing_runtimes]
             msg = f"public_api_preflight_active_runtime_present:{existing_ids}"
@@ -4778,8 +5022,8 @@ class R33ColabRunner:
             )
             raise SessionCleanupError(_redact_secrets(msg, extra_secrets=self._extra_secrets))
 
-        # Pre-flight 2 (CR r1 F6): `colab usage` MUST succeed within 3 retries with readable Active assignments == 0.
-        # Fail-closed BEFORE POST and BEFORE consuming grant!
+        # Pre-flight 2 (CR r1 F6 + CR r3 F2): `colab usage` MUST succeed within 3 retries with readable Active assignments == 0.
+        # Any 403/abuse signal immediately writes `global_block` and stops (zero retries)!
         usage_retries = max(1, int(self.config.public_api_preflight_usage_retries))
         usage_retry_delay_s = max(0.0, float(self.config.public_api_preflight_usage_retry_delay_s))
         usage_baseline: ColabUsageSnapshot | None = None
@@ -4794,6 +5038,21 @@ class R33ColabRunner:
                     last_usage_err = None
                     break
             except Exception as exc:
+                usage_abuse = detect_boot_abuse_signal(exc)
+                if usage_abuse is not None:
+                    persisted, p_err = self._record_global_block_or_alert(
+                        abuse_signal=usage_abuse,
+                        reason=f"preflight_usage:{type(exc).__name__}:{exc}",
+                        session_name=session_name,
+                        backend="public_api",
+                        phase="preflight_usage",
+                    )
+                    msg = _redact_secrets(
+                        f"BLOCKED:public_api_preflight_usage_abuse:signal={usage_abuse}:{exc}"
+                        + (f":封鎖沒有記到:{p_err}" if not persisted else ""),
+                        extra_secrets=self._extra_secrets,
+                    )
+                    raise BootAbuseBlockedError(msg, abuse_signal=usage_abuse) from exc
                 last_usage_err = _redact_secrets(
                     f"attempt={u_attempt}:{type(exc).__name__}:{exc}",
                     extra_secrets=self._extra_secrets,
@@ -5041,6 +5300,8 @@ class R33ColabRunner:
                         f"{type(boot_exc).__name__}:{boot_exc}",
                         extra_secrets=self._extra_secrets,
                     )
+                    block_persisted_ok = True
+                    block_persist_err: str | None = None
                     try:
                         record_boot_attempt_outcome(
                             reserved_boot,
@@ -5050,8 +5311,36 @@ class R33ColabRunner:
                             blocked=bool(abuse_signal),
                             abuse_signal=abuse_signal,
                         )
-                    except Exception:
-                        pass
+                    except Exception as ledger_write_exc:
+                        if abuse_signal is not None:
+                            # CR r3 F2: NEVER swallow block-write failure! Emit loud 「封鎖沒有記到」 alert!
+                            block_persisted_ok = False
+                            block_persist_err = _redact_secrets(
+                                f"{type(ledger_write_exc).__name__}:{ledger_write_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                            loud_msg = (
+                                f"BLOCKED:封鎖沒有記到 (boot_ledger_block_persist_failed)"
+                                f":phase=boot_error:signal={abuse_signal}"
+                                f":ledger={boot_ledger_path}:write_error={block_persist_err}"
+                            )
+                            self._log(loud_msg)
+                            self._emit_alert(
+                                code="boot_ledger_block_persist_failed",
+                                message=loud_msg,
+                                session_name=session_name,
+                                details={
+                                    "block_persisted": False,
+                                    "phase": "boot_error",
+                                    "abuse_signal": abuse_signal,
+                                    "ledger_path": str(boot_ledger_path),
+                                    "write_error": block_persist_err,
+                                },
+                            )
+                        else:
+                            self._log(
+                                f"boot_result_record_warning:{type(ledger_write_exc).__name__}:{ledger_write_exc}"
+                            )
 
                     if _is_explicit_public_api_4xx_rejection(boot_exc):
                         wd.disarm_watchdog_state(
@@ -5071,13 +5360,15 @@ class R33ColabRunner:
                                 "session_name": session_name,
                                 "status_code": getattr(boot_exc, "status_code", None),
                                 "abuse_signal": abuse_signal,
+                                "block_persisted": block_persisted_ok,
                                 "error": boot_err_summary,
                             },
                             extra_secrets=self._extra_secrets,
                         )
                         if abuse_signal is not None:
                             msg = _redact_secrets(
-                                f"BLOCKED:public_api_boot_abuse_detected:signal={abuse_signal}:{boot_exc}",
+                                f"BLOCKED:public_api_boot_abuse_detected:signal={abuse_signal}:{boot_exc}"
+                                + (f":封鎖沒有記到:{block_persist_err}" if not block_persisted_ok else ""),
                                 extra_secrets=self._extra_secrets,
                             )
                             self._emit_alert(
@@ -5087,6 +5378,7 @@ class R33ColabRunner:
                                 details={
                                     "runtime_id": runtime_id,
                                     "abuse_signal": abuse_signal,
+                                    "block_persisted": block_persisted_ok,
                                     "ledger_path": str(boot_ledger_path),
                                 },
                             )
@@ -5121,20 +5413,17 @@ class R33ColabRunner:
                             get_abuse = detect_boot_abuse_signal(get_exc)
                             if get_abuse is not None and abuse_signal is None:
                                 abuse_signal = get_abuse
-                                try:
-                                    record_boot_abuse_block(
-                                        boot_ledger_path,
-                                        now_utc=self.now_fn().astimezone(timezone.utc),
-                                        card=boot_card_label,
-                                        run_key=self.config.run_key,
-                                        machine_type=ALLOWED_GPU_TYPE,
-                                        backend="public_api",
-                                        abuse_signal=get_abuse,
-                                        result=last_get_err,
-                                        attempt_id=reserved_boot.attempt_id,
-                                    )
-                                except Exception:
-                                    pass
+                                ok_p, p_err = self._record_global_block_or_alert(
+                                    abuse_signal=get_abuse,
+                                    reason=f"settle_get:{last_get_err}",
+                                    session_name=session_name,
+                                    backend="public_api",
+                                    attempt_id=reserved_boot.attempt_id,
+                                    phase="settle_poll_get",
+                                )
+                                if not ok_p:
+                                    block_persisted_ok = False
+                                    block_persist_err = p_err
 
                         elapsed_settle = max(0.0, self.monotonic_fn() - settle_start_mono)
                         if elapsed_settle >= settle_window_s:
@@ -5587,12 +5876,34 @@ class R33ColabRunner:
             session_name=session_name,
             path="pre_retry",
         )
-        # Pre-flight (Card #804 / Card #924):
+        # CR r3 F4: In legacy `cli` mode, NEVER run `colab sessions` (without `--public-api`) while
+        # ANY Public API VM is still active/unclosed across `runs_root` + `sibling_runs_roots`!
+        self._check_and_block_if_active_public_api_vm_present(session_name=session_name)
+        # Pre-flight (Card #804 / Card #924 + CR r3 F2):
         # - Fail closed ONLY if our own `session_name` is already alive (duplicate name collision).
+        # - If `list_session_entries` returns 403/abuse -> immediately write `global_block`!
         # - If foreign session(s) (e.g. research VM or pre-existing browser Colab) are already running,
         #   warn + log + record ledger event so Wei can decide, NEVER stop them, snapshot them in
         #   `pre_create_snapshot`, and continue monthly training without aborting.
-        pre_entries = self.transport.list_session_entries()
+        try:
+            pre_entries = self.transport.list_session_entries()
+        except Exception as sess_exc:
+            sess_abuse = detect_boot_abuse_signal(sess_exc)
+            if sess_abuse is not None:
+                persisted, p_err = self._record_global_block_or_alert(
+                    abuse_signal=sess_abuse,
+                    reason=f"cli_preflight_sessions:{type(sess_exc).__name__}:{sess_exc}",
+                    session_name=session_name,
+                    backend="cli",
+                    phase="cli_preflight_sessions",
+                )
+                msg = _redact_secrets(
+                    f"BLOCKED:cli_preflight_sessions_abuse:signal={sess_abuse}:{sess_exc}"
+                    + (f":封鎖沒有記到:{p_err}" if not persisted else ""),
+                    extra_secrets=self._extra_secrets,
+                )
+                raise BootAbuseBlockedError(msg, abuse_signal=sess_abuse) from sess_exc
+            raise
         pre_sessions = [
             ident
             for ident in (str(e.identifier or "").strip() for e in pre_entries)
@@ -5653,6 +5964,21 @@ class R33ColabRunner:
         try:
             usage_baseline = self.transport.query_usage()
         except Exception as exc:
+            usage_abuse = detect_boot_abuse_signal(exc)
+            if usage_abuse is not None:
+                persisted, p_err = self._record_global_block_or_alert(
+                    abuse_signal=usage_abuse,
+                    reason=f"cli_preflight_usage:{type(exc).__name__}:{exc}",
+                    session_name=session_name,
+                    backend="cli",
+                    phase="cli_preflight_usage",
+                )
+                msg = _redact_secrets(
+                    f"BLOCKED:cli_preflight_usage_abuse:signal={usage_abuse}:{exc}"
+                    + (f":封鎖沒有記到:{p_err}" if not persisted else ""),
+                    extra_secrets=self._extra_secrets,
+                )
+                raise BootAbuseBlockedError(msg, abuse_signal=usage_abuse) from exc
             self._log(f"initial_usage_query_skipped:{type(exc).__name__}:{exc}")
 
         # Card #921 Item 5 + CR r1 S1: Latch whether ANY confirmed foreign VM was seen before boot
@@ -6609,6 +6935,8 @@ class R33ColabRunner:
                     # Record outcome in shared boot ledger (marking BLOCKED on 403/abuse), consume grant,
                     # and apply unified F2/F3/S4 verification!
                     cli_abuse_sig = detect_boot_abuse_signal(exc)
+                    cli_block_persisted = True
+                    cli_block_persist_err: str | None = None
                     try:
                         record_boot_attempt_outcome(
                             reserved_cli_boot,
@@ -6621,19 +6949,44 @@ class R33ColabRunner:
                             blocked=bool(cli_abuse_sig),
                             abuse_signal=cli_abuse_sig,
                         )
-                    except Exception:
-                        pass
+                    except Exception as cli_lw_exc:
+                        if cli_abuse_sig is not None:
+                            cli_block_persisted = False
+                            cli_block_persist_err = _redact_secrets(
+                                f"{type(cli_lw_exc).__name__}:{cli_lw_exc}",
+                                extra_secrets=self._extra_secrets,
+                            )
+                            loud_msg = (
+                                f"BLOCKED:封鎖沒有記到 (boot_ledger_block_persist_failed)"
+                                f":phase=cli_boot_error:signal={cli_abuse_sig}"
+                                f":ledger={boot_ledger_path_cli}:write_error={cli_block_persist_err}"
+                            )
+                            self._log(loud_msg)
+                            self._emit_alert(
+                                code="boot_ledger_block_persist_failed",
+                                message=loud_msg,
+                                session_name=session_name,
+                                details={
+                                    "block_persisted": False,
+                                    "phase": "cli_boot_error",
+                                    "abuse_signal": cli_abuse_sig,
+                                    "ledger_path": str(boot_ledger_path_cli),
+                                    "write_error": cli_block_persist_err,
+                                },
+                            )
                     if cli_abuse_sig is not None:
                         self._emit_alert(
                             code="boot_abuse_blocked",
                             message=_redact_secrets(
-                                f"BLOCKED:cli_boot_abuse_detected:signal={cli_abuse_sig}:{exc}",
+                                f"BLOCKED:cli_boot_abuse_detected:signal={cli_abuse_sig}:{exc}"
+                                + (f":封鎖沒有記到:{cli_block_persist_err}" if not cli_block_persisted else ""),
                                 extra_secrets=self._extra_secrets,
                             ),
                             session_name=session_name,
                             details={
                                 "backend": "cli",
                                 "abuse_signal": cli_abuse_sig,
+                                "block_persisted": cli_block_persisted,
                                 "ledger_path": str(boot_ledger_path_cli),
                             },
                         )
@@ -7812,6 +8165,8 @@ class R33ColabRunner:
             )
             return True
 
+        mid_run_abuse_signal: str | None = None
+        mid_run_abuse_detail: str = ""
         try:
             while True:
                 poll_count += 1
@@ -7827,7 +8182,18 @@ class R33ColabRunner:
                 poll_confirmed_foreign_vms: list[str] = []
                 try:
                     poll_entries = self.transport.list_session_entries()
+                except BootAbuseBlockedError:
+                    raise
                 except Exception as sess_exc:
+                    sess_abuse = detect_boot_abuse_signal(sess_exc)
+                    if sess_abuse is not None:
+                        raise BootAbuseBlockedError(
+                            _redact_secrets(
+                                f"BLOCKED:poll_sessions_abuse:signal={sess_abuse}:{sess_exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            abuse_signal=sess_abuse,
+                        ) from sess_exc
                     self._log(f"poll_sessions_check_transient_error:{type(sess_exc).__name__}:{sess_exc}")
                     poll_entries = None
                 if poll_entries is not None:
@@ -7844,7 +8210,18 @@ class R33ColabRunner:
                 current_usage: ColabUsageSnapshot | None = None
                 try:
                     current_usage = self.transport.query_usage()
+                except BootAbuseBlockedError:
+                    raise
                 except Exception as exc:
+                    u_abuse = detect_boot_abuse_signal(exc)
+                    if u_abuse is not None:
+                        raise BootAbuseBlockedError(
+                            _redact_secrets(
+                                f"BLOCKED:poll_usage_abuse:signal={u_abuse}:{exc}",
+                                extra_secrets=self._extra_secrets,
+                            ),
+                            abuse_signal=u_abuse,
+                        ) from exc
                     self._log(f"usage_query_transient_error:{type(exc).__name__}:{exc}")
 
                 if poll_confirmed_foreign_vms and not cu_meter.foreign_sessions_present:
@@ -8220,6 +8597,16 @@ class R33ColabRunner:
                 # 5. 45-min idle progress alert (SPEC §4).
                 _maybe_emit_idle_alert(self.monotonic_fn())
                 self.sleep_fn(self.config.poll_interval_seconds)
+        except BootAbuseBlockedError as poll_abuse_exc:
+            mid_run_abuse_signal = poll_abuse_exc.abuse_signal or detect_boot_abuse_signal(poll_abuse_exc) or "http_403"
+            mid_run_abuse_detail = str(poll_abuse_exc)
+            raise
+        except Exception as poll_other_exc:
+            sig = detect_boot_abuse_signal(poll_other_exc)
+            if sig is not None:
+                mid_run_abuse_signal = sig
+                mid_run_abuse_detail = f"{type(poll_other_exc).__name__}:{poll_other_exc}"
+            raise
         finally:
             with shield_termination_signals():
                 post_usage: ColabUsageSnapshot | None = None
@@ -8335,6 +8722,16 @@ class R33ColabRunner:
                     },
                     extra_secrets=self._extra_secrets,
                 )
+                # CR r3 F2: If 403/abuse occurred mid-run, ALWAYS stop the VM FIRST (above), THEN
+                # persist `global_block` (emitting loud 「封鎖沒有記到」 alert if ledger write fails)!
+                if mid_run_abuse_signal is not None:
+                    self._record_global_block_or_alert(
+                        abuse_signal=mid_run_abuse_signal,
+                        reason=mid_run_abuse_detail,
+                        session_name=session_name,
+                        backend=self.config.boot_backend,
+                        phase="mid_run_poll",
+                    )
 
         if cleanup_exc is not None:
             raise SessionCleanupError(
@@ -8750,6 +9147,8 @@ class R33ColabRunner:
         # inside `_poll_loop`, where poller relies on SIGTERM exiting while leaving the VM & `active_session` alive!).
         launched = False
         pre_launch_session_lost = False
+        pre_launch_abuse_signal: str | None = None
+        pre_launch_abuse_detail: str = ""
         with convert_termination_signals_to_keyboard_interrupt():
             try:
                 self.heartbeat_writer.write(
@@ -8983,6 +9382,16 @@ class R33ColabRunner:
                 if "vm_venv_setup_session_lost:" in str(exc):
                     pre_launch_session_lost = True
                 raise
+            except BootAbuseBlockedError as pre_abuse_exc:
+                pre_launch_abuse_signal = pre_abuse_exc.abuse_signal or "http_403"
+                pre_launch_abuse_detail = str(pre_abuse_exc)
+                raise
+            except Exception as pre_other_exc:
+                sig = detect_boot_abuse_signal(pre_other_exc)
+                if sig is not None:
+                    pre_launch_abuse_signal = sig
+                    pre_launch_abuse_detail = f"{type(pre_other_exc).__name__}:{pre_other_exc}"
+                raise
             finally:
                 if not launched:
                     with shield_termination_signals():
@@ -9055,6 +9464,14 @@ class R33ColabRunner:
                                     "action_required": "inspect_colab_sessions_confirm_vm_ownership_then_clear_unconfirmed_vm",
                                 }
                             self._save_state(state)
+                        if pre_launch_abuse_signal is not None:
+                            self._record_global_block_or_alert(
+                                abuse_signal=pre_launch_abuse_signal,
+                                reason=pre_launch_abuse_detail,
+                                session_name=session_name,
+                                backend=self.config.boot_backend,
+                                phase="pre_launch",
+                            )
                         if cleanup_failed_exc is not None:
                             raise cleanup_failed_exc
                         if pre_unconfirmed:
@@ -9500,3 +9917,410 @@ class R33ColabRunner:
             state=state,
             resume_plan=None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Formal Closed-Session Settlement (`--settle-closed-session`, Card #702 F5)
+# ---------------------------------------------------------------------------
+
+
+def _parse_iso_tz_utc(raw: str, *, field_name: str) -> datetime:
+    text = str(raw or "").strip()
+    if not text:
+        raise ValueError(f"{field_name}_empty")
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError as exc:
+        raise ValueError(f"{field_name}_invalid_iso:{raw!r}:{exc}") from exc
+    if dt.tzinfo is None:
+        raise ValueError(f"{field_name}_missing_timezone:{raw!r}")
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_settle_evidence_file(
+    evidence_path: Path,
+    *,
+    expected_session_name: str,
+) -> tuple[str, float, dict[str, Any]]:
+    """Validate stop evidence file (JSON or structured text/markdown) and return `(sha256, usage_delta_cu, meta)`.
+
+    Supported formats:
+    1. JSON object:
+       - `session_name` (or `session`) MUST equal `expected_session_name`.
+       - Must confirm stop (`stopped=true`, `stop_verified=true`, `active_assignments=0`,
+         `stopped_at` non-empty, or `event`/`status` mentioning stop/closed/deleted).
+       - Usage delta via `usage_delta_cu` / `cu_delta`, OR pair
+         (`balance_before_cu`/`usage_start_cu` and `balance_after_cu`/`usage_end_cu`).
+    2. Structured text / Markdown:
+       - Must contain exact `expected_session_name` token AND a stop confirmation keyword
+         (`stopped`, `colab stop`, `Active assignments: 0`, `unassign`, `deleted`, `停機`, `已停`, `已關`).
+       - Usage delta via `usage_delta_cu: <N>`, `cu_delta: <N>`, `帳差 <N> CU`,
+         `balance_before_cu: <A>` + `balance_after_cu: <B>`, or `<A> CU -> <B> CU`.
+    """
+    p = Path(evidence_path)
+    if not p.exists() or not p.is_file():
+        raise ValueError(f"settle_evidence_missing_or_not_file:{p}")
+    raw_bytes = p.read_bytes()
+    if not raw_bytes.strip():
+        raise ValueError(f"settle_evidence_empty:{p}")
+    ev_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"settle_evidence_not_utf8:{p}:{exc}") from exc
+
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            doc = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"settle_evidence_invalid_json:{p}:{exc.msg}") from exc
+        if not isinstance(doc, Mapping):
+            raise ValueError(f"settle_evidence_json_not_object:{p}")
+        ev_sess = str(doc.get("session_name") or doc.get("session") or "").strip()
+        if ev_sess != expected_session_name:
+            raise ValueError(
+                f"settle_evidence_session_name_mismatch:expected={expected_session_name!r}:actual={ev_sess!r}"
+            )
+        has_stop = bool(
+            doc.get("stopped") is True
+            or doc.get("stop_verified") is True
+            or doc.get("session_stopped") is True
+            or doc.get("active_assignments") == 0
+            or str(doc.get("stopped_at") or "").strip()
+            or any(
+                tok in str(doc.get("event") or doc.get("status") or "").lower()
+                for tok in ("stop", "closed", "deleted", "unassign")
+            )
+        )
+        if not has_stop:
+            raise ValueError(f"settle_evidence_missing_stop_record:{p}")
+        delta_val: float | None = None
+        for k in ("usage_delta_cu", "cu_delta", "balance_delta_cu"):
+            if doc.get(k) is not None and not isinstance(doc.get(k), bool):
+                delta_val = float(doc[k])
+                break
+        if delta_val is None:
+            before_raw = next(
+                (doc[k] for k in ("balance_before_cu", "usage_start_cu", "remaining_cu_before") if doc.get(k) is not None),
+                None,
+            )
+            after_raw = next(
+                (doc[k] for k in ("balance_after_cu", "usage_end_cu", "remaining_cu_after") if doc.get(k) is not None),
+                None,
+            )
+            if before_raw is not None and after_raw is not None:
+                delta_val = max(0.0, float(before_raw) - float(after_raw))
+        if delta_val is None or not math.isfinite(delta_val) or delta_val < 0.0:
+            raise ValueError(f"settle_evidence_missing_or_invalid_usage_delta:{p}")
+        return ev_sha, float(delta_val), {"format": "json", "session_name": ev_sess}
+
+    # Structured text / Markdown evidence
+    sess_pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(expected_session_name)}(?![A-Za-z0-9_-])")
+    if not sess_pat.search(text):
+        raise ValueError(
+            f"settle_evidence_session_name_mismatch:expected={expected_session_name!r}:not_found_in_evidence"
+        )
+    if not re.search(
+        r"(?i)(?:\bstopped\b|colab\s+stop|active\s+assignments\s*[:=]\s*0|\bunassign\b|\bdeleted\b|停機|已停|已關)",
+        text,
+    ):
+        raise ValueError(f"settle_evidence_missing_stop_record:{p}")
+
+    delta_val = None
+    m_delta = re.search(
+        r"(?i)(?:usage_delta_cu|cu_delta|balance_delta_cu|帳差)\s*[:=：]?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?",
+        text,
+    )
+    if m_delta:
+        delta_val = float(m_delta.group(1))
+    else:
+        m_before = re.search(
+            r"(?i)(?:balance_before(?:_cu)?|usage_start(?:_cu)?)\s*[:=：]\s*([0-9]+(?:\.[0-9]+)?)",
+            text,
+        )
+        m_after = re.search(
+            r"(?i)(?:balance_after(?:_cu)?|usage_end(?:_cu)?)\s*[:=：]\s*([0-9]+(?:\.[0-9]+)?)",
+            text,
+        )
+        if m_before and m_after:
+            delta_val = max(0.0, float(m_before.group(1)) - float(m_after.group(1)))
+        else:
+            m_arrow = re.search(
+                r"([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?\s*(?:->|→)\s*([0-9]+(?:\.[0-9]+)?)\s*(?:CU)?",
+                text,
+            )
+            if m_arrow:
+                delta_val = max(0.0, float(m_arrow.group(1)) - float(m_arrow.group(2)))
+    if delta_val is None or not math.isfinite(delta_val) or delta_val < 0.0:
+        raise ValueError(f"settle_evidence_missing_or_invalid_usage_delta:{p}")
+    return ev_sha, float(delta_val), {"format": "text", "session_name": expected_session_name}
+
+
+def settle_closed_session(
+    *,
+    runs_root: Path,
+    run_key: str,
+    stopped_at: str,
+    evidence_path: Path,
+    transport: ColabTransport,
+    now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    sibling_runs_roots: Sequence[Path] = (),
+    extra_secrets: tuple[str, ...] = (),
+    boot_attempts_ledger: Path | None = None,
+    boot_card_id: str = "",
+) -> dict[str, Any]:
+    """Formally settle an unclosed `session_state.json` entry with verified stop evidence (Card #702 F5).
+
+    Enforces Claude's 7-point settlement contract:
+    1. Acquires `runs_root` exclusive flock so it never races with a live runner/poller.
+    2. Verifies live remote has 0 active VMs (`list_session_entries()` empty AND `query_usage()`
+       readable with `active_assignments == 0`; fails closed on error or any live VM!).
+       Also refuses legacy `colab sessions` if another run has an active Public API VM.
+    3. Validates `stopped_at` has timezone and strictly `started_at < stopped_at <= now_utc`.
+    4. Validates `--evidence <file>` exists, matches `active_session["session_name"]`, confirms stop,
+       computes SHA-256, and extracts evidence usage delta.
+    5. Charges `max((stopped_at - started_at) * L4_CU_PER_HOUR / 3600, evidence_usage_delta_cu)`
+       monotonically against existing `cumulative_cu` and `monthly_cu[session_month]`.
+    6. Records `closed_session_settled` in `cu_ledger.jsonl` with separate `stopped_at` (actual stop),
+       `settled_at` (real `now_utc`), `evidence_sha256`, and calculation formula; clears ONLY this run's
+       `active_session`/`pending_session` (never touches sibling runs!).
+    7. Idempotent / no double-charge: re-running on an already-settled run returns `already_settled`
+       with `cu_added=0.0` without mutating `cumulative_cu` or appending a duplicate charge!
+    """
+    runs_root_path = Path(runs_root)
+    run_dir = runs_root_path / str(run_key)
+    state_path = run_dir / "session_state.json"
+    if not state_path.is_file():
+        raise RunnerError(f"settle_session_state_missing:{state_path}")
+
+    # Acquire exclusive runs_root flock (matching R33ColabRunner._acquire_runner_lock).
+    runs_root_path.mkdir(parents=True, exist_ok=True)
+    lock_path = runs_root_path / RUNNER_LOCK_FILENAME
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RunnerBusyError(f"runner_lock_held:settle_closed_session:{lock_path}") from exc
+
+        # Parse state first to check idempotency and target session metadata.
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise RunnerError(f"settle_session_state_corrupt:{state_path}:{type(exc).__name__}:{exc}") from exc
+        if not isinstance(state, dict):
+            raise RunnerError(f"settle_session_state_not_object:{state_path}")
+
+        open_sess = state.get("active_session") or state.get("pending_session")
+        if not isinstance(open_sess, Mapping):
+            prev_settled = state.get("last_settled_closed_session")
+            if isinstance(prev_settled, Mapping):
+                # Point 6: Idempotent — re-running on already settled run MUST NOT double-charge!
+                return {
+                    "ok": True,
+                    "status": "already_settled",
+                    "already_settled": True,
+                    "run_key": str(run_key),
+                    "session_name": prev_settled.get("session_name"),
+                    "cu_added": 0.0,
+                    "cumulative_cu": float(state.get("cumulative_cu") or 0.0),
+                    "monthly_cu": dict(state.get("monthly_cu") or {}),
+                    "previous_settlement": dict(prev_settled),
+                }
+            raise RunnerError(f"settle_no_open_session:{run_key}")
+
+        target_session_name = str(open_sess.get("session_name") or "").strip()
+        if not target_session_name:
+            raise RunnerError(f"settle_open_session_missing_name:{run_key}")
+
+        # Point 3a: Validate timestamps strictly BEFORE mutating anything.
+        started_raw = str(open_sess.get("started_at_iso") or open_sess.get("boot_requested_at_iso") or "").strip()
+        started_dt = _parse_iso_tz_utc(started_raw, field_name="started_at")
+        stopped_dt = _parse_iso_tz_utc(stopped_at, field_name="stopped_at")
+        now_dt = now_fn().astimezone(timezone.utc)
+        if stopped_dt <= started_dt:
+            raise ValueError(
+                f"settle_stopped_at_not_after_started_at:stopped_at={stopped_dt.isoformat()}"
+                f":started_at={started_dt.isoformat()}"
+            )
+        if stopped_dt > now_dt:
+            raise ValueError(
+                f"settle_stopped_at_in_future:stopped_at={stopped_dt.isoformat()}:now={now_dt.isoformat()}"
+            )
+
+        # Point 3b: Validate evidence file & exact session_name match + SHA-256.
+        evidence_sha256, evidence_usage_delta_cu, evidence_meta = _parse_settle_evidence_file(
+            Path(evidence_path),
+            expected_session_name=target_session_name,
+        )
+
+        # F4 guard: if running legacy `colab sessions` (use_public_api=False), ensure no OTHER run
+        # has an active Public API VM whose sessions.json entry would be pruned!
+        if not getattr(transport, "use_public_api", False):
+            for scan_root in (runs_root_path, *(Path(p) for p in sibling_runs_roots)):
+                if not scan_root.is_dir():
+                    continue
+                for child in sorted(scan_root.iterdir()):
+                    if not child.is_dir() or child.name == str(run_key):
+                        continue
+                    wd_p = child / "public_api_watchdog.json"
+                    if wd_p.exists():
+                        try:
+                            wd_d = json.loads(wd_p.read_text(encoding="utf-8"))
+                        except Exception:
+                            raise RunnerError(f"settle_blocked_unreadable_public_api_watchdog:{child.name}")
+                        if isinstance(wd_d, Mapping) and not (
+                            wd_d.get("disarmed") is True or wd_d.get("status") in ("disarmed", "triggered_deleted")
+                        ):
+                            raise RunnerError(
+                                f"settle_blocked_active_public_api_vm_in_other_run:{child.name}"
+                            )
+
+        # Point 2: Live remote verification — MUST confirm 0 running VMs via BOTH `sessions` & `usage`!
+        def _record_settle_abuse_if_any(exc_obj: BaseException, step: str) -> None:
+            sig = detect_boot_abuse_signal(exc_obj)
+            if sig is None:
+                return
+            ledger_p = resolve_boot_attempts_ledger_path(boot_attempts_ledger)
+            try:
+                record_boot_abuse_block(
+                    ledger_p,
+                    now_utc=now_dt,
+                    card_id=str(boot_card_id or run_key),
+                    run_key=str(run_key),
+                    accelerator=ALLOWED_GPU_TYPE,
+                    transport=("public_api" if getattr(transport, "use_public_api", False) else "cli"),
+                    abuse_signal=sig,
+                    reason=f"settle_{step}:{type(exc_obj).__name__}:{exc_obj}",
+                )
+            except Exception as write_exc:
+                raise BootAbuseBlockedError(
+                    _redact_secrets(
+                        f"BLOCKED:封鎖沒有記到 (boot_ledger_block_persist_failed):settle_{step}:signal={sig}:{write_exc}",
+                        extra_secrets=extra_secrets,
+                    ),
+                    abuse_signal=sig,
+                ) from exc_obj
+
+        try:
+            live_entries = transport.list_session_entries()
+        except Exception as exc:
+            _record_settle_abuse_if_any(exc, "sessions")
+            raise RunnerError(
+                _redact_secrets(
+                    f"settle_remote_sessions_check_failed:{type(exc).__name__}:{exc}",
+                    extra_secrets=extra_secrets,
+                )
+            ) from exc
+        if live_entries:
+            active_ids = [str(e.identifier or e.endpoint or "") for e in live_entries]
+            raise RunnerError(f"settle_remote_vm_still_active:sessions={active_ids}")
+
+        try:
+            live_usage = transport.query_usage()
+        except Exception as exc:
+            _record_settle_abuse_if_any(exc, "usage")
+            raise RunnerError(
+                _redact_secrets(
+                    f"settle_remote_usage_check_failed:{type(exc).__name__}:{exc}",
+                    extra_secrets=extra_secrets,
+                )
+            ) from exc
+        if live_usage.active_assignments is None:
+            raise RunnerError("settle_remote_usage_active_assignments_missing")
+        if int(live_usage.active_assignments) != 0:
+            raise RunnerError(
+                f"settle_remote_vm_still_active:active_assignments={live_usage.active_assignments}"
+            )
+
+        # Point 4: CU = max((stopped_at - started_at) * L4_CU_PER_HOUR / 3600, evidence_usage_delta_cu)
+        wall_s = (stopped_dt - started_dt).total_seconds()
+        wall_cu = compute_wall_cu(wall_s)
+        session_effective_cu = max(wall_cu, evidence_usage_delta_cu)
+        limiting_source = "wall_clock" if wall_cu >= evidence_usage_delta_cu else "evidence_usage_delta"
+        formula = (
+            f"max(({stopped_dt.isoformat()} - {started_dt.isoformat()}) * {L4_CU_PER_HOUR}/3600, "
+            f"evidence_usage_delta_cu) = max({wall_cu:.6f}, {evidence_usage_delta_cu:.6f}) = {session_effective_cu:.6f}"
+        )
+
+        session_month = str(open_sess.get("session_month") or "").strip() or to_taipei_year_month(started_dt)
+        existing_cum = float(state.get("cumulative_cu") or 0.0)
+        prior_run_cu = float(open_sess.get("prior_cumulative_cu", existing_cum))
+        raw_monthly = dict(state.get("monthly_cu") or {}) if isinstance(state.get("monthly_cu"), Mapping) else {}
+        existing_month_cu = float(raw_monthly.get(session_month) or 0.0)
+        prior_month_cu = float(open_sess.get("prior_month_cu", existing_month_cu))
+
+        new_cumulative_cu = round(max(existing_cum, prior_run_cu + session_effective_cu), 6)
+        new_month_cu = round(max(existing_month_cu, prior_month_cu + session_effective_cu), 6)
+        cu_added = round(max(0.0, new_cumulative_cu - existing_cum), 6)
+
+        settled_at_iso = now_dt.isoformat()
+        settlement_record = {
+            "session_name": target_session_name,
+            "started_at": started_dt.isoformat(),
+            "stopped_at": stopped_dt.isoformat(),
+            "settled_at": settled_at_iso,
+            "evidence_path": Path(evidence_path).name,
+            "evidence_sha256": evidence_sha256,
+            "evidence_format": evidence_meta.get("format"),
+            "wall_s": round(wall_s, 3),
+            "l4_cu_per_hour": L4_CU_PER_HOUR,
+            "wall_cu": round(wall_cu, 6),
+            "evidence_usage_delta_cu": round(evidence_usage_delta_cu, 6),
+            "session_effective_cu": round(session_effective_cu, 6),
+            "limiting_source": limiting_source,
+            "formula": formula,
+            "session_month": session_month,
+            "prior_cumulative_cu": round(prior_run_cu, 6),
+            "new_cumulative_cu": new_cumulative_cu,
+            "prior_month_cu": round(prior_month_cu, 6),
+            "new_month_cu": new_month_cu,
+            "cu_added": cu_added,
+            "remote_active_assignments": 0,
+            "verification_status": "confirmed",
+        }
+
+        # Point 5: Append audit event to `cu_ledger.jsonl` and atomically clear ONLY this run's open session!
+        append_ledger_event(
+            run_dir,
+            "closed_session_settled",
+            settlement_record,
+            extra_secrets=extra_secrets,
+        )
+        raw_monthly[session_month] = new_month_cu
+        state["cumulative_cu"] = new_cumulative_cu
+        state["monthly_cu"] = raw_monthly
+        state["active_session"] = None
+        state["pending_session"] = None
+        state["unconfirmed_vm"] = None
+        state["vm_verification_status"] = "confirmed"
+        state["last_settled_closed_session"] = settlement_record
+
+        tmp_state = run_dir / f".session_state.{os.getpid()}.{time.time_ns()}.tmp"
+        serialized = json.dumps(state, sort_keys=True, indent=2) + "\n"
+        tmp_fd = os.open(str(tmp_state), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_state, state_path)
+        except Exception:
+            tmp_state.unlink(missing_ok=True)
+            raise
+
+        return {
+            "ok": True,
+            "status": "settled",
+            "already_settled": False,
+            "run_key": str(run_key),
+            **settlement_record,
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)

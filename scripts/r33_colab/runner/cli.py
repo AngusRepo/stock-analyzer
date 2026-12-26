@@ -23,7 +23,15 @@ from .ledger import (
     resolve_stage_cu_cap,
     to_taipei_year_month,
 )
-from .runner import AuthGrant, R33ColabRunner, RunnerConfig, RunnerError, StageItem, UnconfirmedVmError
+from .runner import (
+    AuthGrant,
+    R33ColabRunner,
+    RunnerConfig,
+    RunnerError,
+    StageItem,
+    UnconfirmedVmError,
+    settle_closed_session,
+)
 from .transport import (
     ColabTransport,
     SessionCreationInterruptedError,
@@ -57,7 +65,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs-root", type=Path, required=True, help="Primary runs_root directory.")
     add_sibling_runs_root_argument(parser)
     parser.add_argument("--run-key", required=True, help="Target run_key.")
-    parser.add_argument("--stage", required=True, help="CU budget stage name (e.g. shadow_b, monthly_oof).")
+    parser.add_argument("--stage", default=None, help="CU budget stage name (e.g. shadow_b, monthly_oof).")
     parser.add_argument(
         "--stage-cu-cap-override",
         type=float,
@@ -154,6 +162,34 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Shared JSONL ledger path for Wei 12/26 AQ boot throttling & abuse-block rules.",
     )
+    parser.add_argument(
+        "--boot-card-id",
+        default=None,
+        help="Card ID recorded in shared boot_attempts.jsonl (e.g. '702', '943').",
+    )
+    parser.add_argument(
+        "--settle-closed-session",
+        action="store_true",
+        help=(
+            "Formally settle an unclosed session_state.json entry using verified stop evidence "
+            "(requires --stopped-at <ISO_TZ> and --evidence <PATH>; verifies remote 0 VMs first)."
+        ),
+    )
+    parser.add_argument(
+        "--stopped-at",
+        default=None,
+        help="Actual VM stop timestamp in ISO-8601 format WITH timezone (for --settle-closed-session).",
+    )
+    parser.add_argument(
+        "--evidence",
+        type=Path,
+        default=None,
+        help=(
+            "Path to stop evidence file for --settle-closed-session. Supports JSON "
+            "({session_name, stopped/stopped_at, usage_delta_cu or balance_before_cu+balance_after_cu}) "
+            "or structured text/markdown containing session_name, stop confirmation, and usage delta."
+        ),
+    )
     return parser
 
 
@@ -162,6 +198,7 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
     missing = [
         flag
         for flag, attr in (
+            ("--stage", "stage"),
             ("--cohort-id", "cohort_id"),
             ("--producer-source-sha", "producer_source_sha"),
             ("--request-sha256", "request_sha256"),
@@ -194,6 +231,8 @@ def runner_config_from_args(args: argparse.Namespace) -> RunnerConfig:
         extra_cfg["public_api_base"] = str(args.public_api_base)
     if getattr(args, "boot_attempts_ledger", None) is not None:
         extra_cfg["boot_attempts_ledger"] = Path(args.boot_attempts_ledger)
+    if getattr(args, "boot_card_id", None) is not None:
+        extra_cfg["boot_card_id"] = str(args.boot_card_id)
 
     return RunnerConfig(
         run_key=str(args.run_key),
@@ -280,7 +319,56 @@ def main(
         (str(args.gcs_bucket_name),) if getattr(args, "gcs_bucket_name", None) else ()
     )
 
+    if getattr(args, "settle_closed_session", False):
+        try:
+            if not getattr(args, "stopped_at", None) or not getattr(args, "evidence", None):
+                raise ValueError("settle_closed_session_requires_stopped_at_and_evidence")
+            transport = ColabTransport(
+                colab_bin=str(args.colab_bin),
+                extra_secrets_to_redact=extra_secrets,
+                use_public_api=(getattr(args, "boot_backend", "cli") == "public_api"),
+            )
+            summary = settle_closed_session(
+                runs_root=args.runs_root,
+                run_key=str(args.run_key),
+                stopped_at=str(args.stopped_at),
+                evidence_path=Path(args.evidence),
+                transport=transport,
+                now_fn=clock_now,
+                sibling_runs_roots=siblings,
+                extra_secrets=extra_secrets,
+                boot_attempts_ledger=getattr(args, "boot_attempts_ledger", None),
+                boot_card_id=str(getattr(args, "boot_card_id", None) or ""),
+            )
+        except (
+            BootLedgerError,
+            MonthlyCuBudgetExceededError,
+            SiblingRunsRootError,
+            RunnerError,
+            TransportError,
+            ValueError,
+            OSError,
+        ) as exc:
+            err_doc = {
+                "ok": False,
+                "error_type": type(exc).__name__,
+                "error": _redact_secrets(str(exc), extra_secrets=extra_secrets),
+            }
+            print(json.dumps(err_doc, sort_keys=True), file=sys.stderr)
+            return 1
+        print(json.dumps(summary, sort_keys=True))
+        return 0
+
     if args.check_budget_only:
+        if not args.stage:
+            print(
+                json.dumps(
+                    {"ok": False, "error_type": "ValueError", "error": "runner_cli_missing_required_args:--stage"},
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 1
         year_month = str(args.year_month or "").strip() or to_taipei_year_month(clock_now())
         try:
             stage_cap = resolve_stage_cu_cap(args.stage, override_cap=args.stage_cu_cap_override)

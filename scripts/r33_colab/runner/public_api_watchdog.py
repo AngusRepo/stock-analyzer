@@ -38,7 +38,6 @@ import sys
 import time
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from .ledger import append_ledger_event
 from .public_api import (
     ColabPublicApiClient,
     DEFAULT_COLAB_SESSIONS_PATH,
@@ -49,6 +48,28 @@ from .public_api import (
     unregister_cli_store_session,
     validate_runtime_id,
 )
+
+
+def _append_watchdog_ledger_event(
+    run_dir: Path,
+    event_type: str,
+    payload: Mapping[str, Any],
+    *,
+    extra_secrets: Sequence[str] = (),
+) -> None:
+    """Self-contained redacted JSONL append to `<run_dir>/cu_ledger.jsonl` (decoupled from `ledger.py` for #942 reuse)."""
+    target_dir = Path(run_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "event": str(event_type),
+        **redact_public_api_secrets(dict(payload), extra_secrets=extra_secrets),
+    }
+    ledger_path = target_dir / "cu_ledger.jsonl"
+    with ledger_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
 
 WATCHDOG_SCHEMA_VERSION = "r33-colab-public-api-watchdog-v1"
 WATCHDOG_STATE_FILENAME = "public_api_watchdog.json"
@@ -685,7 +706,7 @@ def execute_force_delete_for_state(
                 pass
         doc = _mutate_watchdog_state(p, _record_retry_failure)
         try:
-            append_ledger_event(
+            _append_watchdog_ledger_event(
                 run_dir,
                 "public_api_watchdog_delete_retry_failed",
                 {
@@ -749,7 +770,7 @@ def execute_force_delete_for_state(
 
     try:
         secrets_final = (api_client.get_secrets_best_effort() if api_client is not None else ())
-        append_ledger_event(
+        _append_watchdog_ledger_event(
             run_dir,
             "public_api_watchdog_force_delete",
             {

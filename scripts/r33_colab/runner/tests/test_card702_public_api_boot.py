@@ -2720,6 +2720,7 @@ def test_r2_f1_get_operation_4xx_never_disarms_watchdog_or_clears_pending_and_de
     api_state.get_operation_http_status = op_status
     api_state.get_always_error = op_status
     shared_ledger = tmp_path / "shared_boot_attempts.jsonl"
+    shared_ledger.write_text("", encoding="utf-8")
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
     from dataclasses import replace
 
@@ -2782,6 +2783,7 @@ def test_r2_f1_post_timeout_then_try_get_same_runtime_4xx_never_disarms_watchdog
     api_state.post_timeout_after_create = True
     api_state.get_always_error = get_status
     shared_ledger = tmp_path / "shared_boot_attempts.jsonl"
+    shared_ledger.write_text("", encoding="utf-8")
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
     cfg = replace(cfg, boot_attempts_ledger=shared_ledger)
     transport = FaithfulFakeColabCliTransport(
@@ -2874,6 +2876,7 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
     )
 
     ledger = tmp_path / "boot_attempts.jsonl"
+    ledger.write_text("", encoding="utf-8")
     # Start 2026-12-26 10:00:00+08:00 == 2026-12-26 02:00:00Z
     t0 = datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc)
 
@@ -2915,6 +2918,7 @@ def test_wei_1226_rule1_and_rule2_daily_cap_8_taipei_midnight_and_30min_global_c
 
     # Now test Taipei midnight boundary + cross-midnight 30-min cooldown!
     ledger2 = tmp_path / "boot_attempts_midnight.jsonl"
+    ledger2.write_text("", encoding="utf-8")
     # 2026-12-26 23:55:00+08:00 == 2026-12-26 15:55:00Z
     tw_2355 = datetime(2026, 12, 26, 15, 55, 0, tzinfo=timezone.utc)
     # Seed 8 attempts ending at 23:55 TW (spaced 30 min back)
@@ -3008,8 +3012,8 @@ def test_wei_1226_rule3_fail_closed_corrupt_unreadable_concurrent_flock_and_defa
 
     # 3. Missing timestamp / naive timestamp / non-object JSON -> fail-closed
     for name, content, match in (
-        ("no_ts.jsonl", json.dumps({"card": "702", "backend": "cli"}) + "\n", "missing_timestamp"),
-        ("naive_ts.jsonl", json.dumps({"timestamp": "2026-12-26T04:00:00", "card": "702"}) + "\n", "naive_timestamp"),
+        ("no_ts.jsonl", json.dumps({"event": "boot_attempt", "card_id": "702", "transport": "cli", "attempt_id": "a1"}) + "\n", "missing_ts_utc"),
+        ("naive_ts.jsonl", json.dumps({"event": "boot_attempt", "ts_utc": "2026-12-26T04:00:00", "card_id": "702", "attempt_id": "a1"}) + "\n", "naive_ts_utc"),
         ("non_obj.jsonl", json.dumps(["not", "a", "dict"]) + "\n", "non_object_record"),
     ):
         fp = tmp_path / name
@@ -3028,10 +3032,19 @@ def test_wei_1226_rule3_fail_closed_corrupt_unreadable_concurrent_flock_and_defa
     finally:
         unreadable.chmod(0o600)
 
-    # 5. Plain sibling-tool JSONL line (no attempt_id, using `ts`) counts & enforces cooldown!
+    # 5. Unified-schema sibling-tool `boot_attempt` JSONL line counts & enforces cooldown!
     sibling_jsonl = tmp_path / "sibling.jsonl"
     sibling_jsonl.write_text(
-        json.dumps({"ts": (now - timedelta(minutes=10)).isoformat(), "card": "943", "machine_type": "A100", "result": "503"})
+        json.dumps(
+            {
+                "event": "boot_attempt",
+                "ts_utc": (now - timedelta(minutes=10)).isoformat(),
+                "card_id": "943",
+                "accelerator": "A100",
+                "transport": "public_api",
+                "attempt_id": "sib-943-1",
+            }
+        )
         + "\n",
         encoding="utf-8",
     )
@@ -3040,6 +3053,7 @@ def test_wei_1226_rule3_fail_closed_corrupt_unreadable_concurrent_flock_and_defa
 
     # 6. Concurrent threads racing under `fcntl.flock` -> exactly 1 succeeds, 1 blocked by cooldown!
     race_ledger = tmp_path / "race.jsonl"
+    race_ledger.write_text("", encoding="utf-8")
     barrier = threading.Barrier(2)
     outcomes: list[str] = []
     out_lock = threading.Lock()
@@ -3068,6 +3082,40 @@ def test_wei_1226_rule3_fail_closed_corrupt_unreadable_concurrent_flock_and_defa
     t1.join(timeout=10.0)
     t2.join(timeout=10.0)
     assert sorted(outcomes) == ["cooldown", "ok"]
+
+    # 6b. Deterministic EXCLUSIVE lock (`LOCK_EX`) verification: holding `LOCK_SH` on the canonical
+    # lock file MUST block `check_boot_allowed` until released (kills `LOCK_EX -> LOCK_SH` mutation 100%!).
+    import fcntl
+    from scripts.r33_colab.runner.boot_ledger import boot_ledger_lock_path, check_boot_allowed
+
+    lock_file = boot_ledger_lock_path(race_ledger)
+    sh_fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR, 0o600)
+    entered = threading.Event()
+    finished = threading.Event()
+    err_box: list[BaseException] = []
+
+    def _blocked_reader() -> None:
+        entered.set()
+        try:
+            check_boot_allowed(race_ledger, now_utc=now + timedelta(hours=1))
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            err_box.append(exc)
+        finally:
+            finished.set()
+
+    try:
+        fcntl.flock(sh_fd, fcntl.LOCK_SH)
+        t_ex = threading.Thread(target=_blocked_reader)
+        t_ex.start()
+        assert entered.wait(timeout=2.0) is True
+        # While LOCK_SH is held by another fd, LOCK_EX MUST NOT proceed!
+        assert finished.wait(timeout=0.2) is False, "boot_ledger lock is NOT exclusive (LOCK_EX)!"
+    finally:
+        fcntl.flock(sh_fd, fcntl.LOCK_UN)
+        os.close(sh_fd)
+    assert finished.wait(timeout=5.0) is True
+    t_ex.join(timeout=5.0)
+    assert err_box == []
 
     # 7. Default path resolution (read-only!) points to sibling `colab-mining/work/boot_attempts.jsonl`
     monkeypatch.delenv("R33_COLAB_BOOT_ATTEMPTS_LEDGER", raising=False)
@@ -3134,6 +3182,7 @@ def test_wei_1226_rule5_immediate_global_stop_on_abuse_signals_and_blocks_subseq
     api_state.post_fail_http_status = 403 if expected_signal == "http_403" else 400
     api_state.post_fail_http_message = signal_payload
     shared_ledger = tmp_path / "shared_abuse.jsonl"
+    shared_ledger.write_text("", encoding="utf-8")
     cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
     cfg = replace(cfg, boot_attempts_ledger=shared_ledger)
     transport = FaithfulFakeColabCliTransport(
@@ -3165,13 +3214,14 @@ def test_wei_1226_rule5_immediate_global_stop_on_abuse_signals_and_blocks_subseq
         authorized_by="Wei",
         authorized_at=clock.now().isoformat(),
     )
-    with pytest.raises(BootAbuseBlockedError, match="unresolved_abuse_block"):
+    with pytest.raises(BootAbuseBlockedError, match="unresolved_global_block"):
         runner.run(auth_grant=grant2, stage_items=stage_items, session_name="sv-abuse-pub-2")
     assert len(api_state.post_calls) == 1  # ZERO 2nd POST!
     assert grant2.consumed is False
 
     # 2. Legacy CLI path also triggers immediate BLOCKED (zero retries!)
     cli_ledger = tmp_path / "cli_abuse.jsonl"
+    cli_ledger.write_text("", encoding="utf-8")
     cfg_cli = replace(cfg, boot_backend="cli", run_key="r33-cli-abuse", boot_attempts_ledger=cli_ledger)
     grant_cli = AuthGrant(
         grant_id="grant-cli-abuse",
@@ -3354,3 +3404,914 @@ def test_r2_s4_watchdog_persists_triggered_deleted_status_before_launchctl_booto
     assert observed_at_bootout[0]["status"] == "triggered_deleted"
     assert observed_at_bootout[0]["disarmed"] is True
     assert observed_at_bootout[0]["delete_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 15. CR r3 Mandatory Fixes (F1, F2, F3, F4, F5) + 4 Missing Mutation Gaps
+# ---------------------------------------------------------------------------
+
+
+def test_r3_f1_shared_ledger_contract_fixture_lock_filename_duplicate_id_and_boot_card_id(
+    tmp_path: Path,
+) -> None:
+    """CR r3 F1:
+    - Canonical shared lock filename is `<ledger_filename>.lock` (`boot_attempts.jsonl.lock`, NOT hidden `.boot_attempts...`).
+    - Shared contract fixture `boot_attempts_contract_sample.jsonl` validates 8/day cap, 30-min cooldown,
+      `global_block`, `global_block_cleared` (with `approval_text`), and `boot_result` non-counting.
+    - Duplicate `attempt_id` on `boot_attempt` fails closed (`BootLedgerCorruptError`).
+    - CLI `--boot-card-id` wires cleanly into `RunnerConfig.boot_card_id` and writes `card_id` to ledger.
+    """
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootAbuseBlockedError,
+        BootCooldownActiveError,
+        BootDailyCapExceededError,
+        BootLedgerCorruptError,
+        boot_ledger_lock_path,
+        check_boot_allowed,
+        clear_global_block,
+        record_boot_abuse_block,
+        reserve_boot_attempt,
+    )
+
+    fixture_path = Path(__file__).parent / "fixtures" / "boot_attempts_contract_sample.jsonl"
+    assert fixture_path.is_file()
+    fixture_lines = [ln for ln in fixture_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    # Copy fixture into tmp_path so we never mutate the repo fixture file
+    work_ledger = tmp_path / "boot_attempts.jsonl"
+    assert boot_ledger_lock_path(work_ledger) == tmp_path / "boot_attempts.jsonl.lock"
+    assert not boot_ledger_lock_path(work_ledger).name.startswith(".")
+
+    # Case A: First 9 lines end with `global_block` (after 4 attempts) -> MUST block!
+    work_ledger.write_text("\n".join(fixture_lines[:9]) + "\n", encoding="utf-8")
+    with pytest.raises(BootAbuseBlockedError, match="unresolved_global_block"):
+        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 3, 0, 0, tzinfo=timezone.utc))
+    assert (tmp_path / "boot_attempts.jsonl.lock").exists()
+    assert not (tmp_path / ".boot_attempts.jsonl.lock").exists()
+
+    # Case B: First 10 lines include `global_block_cleared` with approval_text -> unblocked;
+    # at 01:45Z (15 min after sample-att-04 at 01:30Z) -> blocked by 30-min cooldown!
+    work_ledger.write_text("\n".join(fixture_lines[:10]) + "\n", encoding="utf-8")
+    with pytest.raises(BootCooldownActiveError):
+        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc) - timedelta(minutes=1))
+    # At 02:01Z (31 min after 01:30Z) -> allowed, count == 4 (boot_result & global_block & cleared NOT counted)!
+    snap_after_clear = check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 2, 1, 0, tzinfo=timezone.utc))
+    assert snap_after_clear.attempts_today == 4
+
+    # Case C: Full fixture has 8 `boot_attempt`s on 2026-12-26 (Taipei) -> 9th blocked by 8/day cap!
+    work_ledger.write_text("\n".join(fixture_lines) + "\n", encoding="utf-8")
+    with pytest.raises(BootDailyCapExceededError, match="attempts_today=8"):
+        check_boot_allowed(work_ledger, now_utc=datetime(2026, 12, 26, 6, 0, 0, tzinfo=timezone.utc))
+
+    # Case D: Duplicate `attempt_id` on `boot_attempt` MUST fail closed!
+    dup_ledger = tmp_path / "dup_attempts.jsonl"
+    dup_ledger.write_text("\n".join(fixture_lines[:2]) + "\n", encoding="utf-8")
+    with pytest.raises(BootLedgerCorruptError, match="duplicate_attempt_id"):
+        reserve_boot_attempt(
+            dup_ledger,
+            now_utc=datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc),
+            card_id="702",
+            accelerator="L4",
+            transport="public_api",
+            attempt_id="sample-att-01",
+        )
+    # Also test duplicate already on disk fails closed on read!
+    dup_ledger.write_text(fixture_lines[0] + "\n" + fixture_lines[0] + "\n", encoding="utf-8")
+    with pytest.raises(BootLedgerCorruptError, match="duplicate_attempt_id"):
+        check_boot_allowed(dup_ledger, now_utc=datetime(2026, 12, 26, 2, 0, 0, tzinfo=timezone.utc))
+
+    # Case E: `clear_global_block` helper requires non-empty `approval_text` and clears block cleanly.
+    clr_ledger = tmp_path / "clear_test.jsonl"
+    clr_ledger.write_text("", encoding="utf-8")
+    record_boot_abuse_block(
+        clr_ledger,
+        now_utc=datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc),
+        card_id="702",
+        accelerator="L4",
+        transport="public_api",
+        abuse_signal="http_403",
+        reason="http_403:test",
+    )
+    with pytest.raises(ValueError, match="approval_text_must_be_non_empty"):
+        clear_global_block(
+            clr_ledger,
+            now_utc=datetime(2026, 12, 26, 1, 5, 0, tzinfo=timezone.utc),
+            card_id="702",
+            approval_text="   ",
+        )
+    clear_global_block(
+        clr_ledger,
+        now_utc=datetime(2026, 12, 26, 1, 5, 0, tzinfo=timezone.utc),
+        card_id="702",
+        approval_text="Wei 12/26 approved resume",
+    )
+    snap_unblocked = check_boot_allowed(clr_ledger, now_utc=datetime(2026, 12, 26, 1, 10, 0, tzinfo=timezone.utc))
+    assert snap_unblocked.unresolved_block is None
+    assert snap_unblocked.attempts_today == 0
+
+    # Case F: CLI `--boot-card-id` parses cleanly.
+    parser = build_arg_parser()
+    parsed = parser.parse_args(
+        [
+            "--runs-root",
+            str(tmp_path),
+            "--run-key",
+            "rk-card",
+            "--stage",
+            "shadow_a",
+            "--boot-card-id",
+            "702",
+            "--check-budget-only",
+        ]
+    )
+    assert parsed.boot_card_id == "702"
+
+
+@pytest.mark.parametrize(
+    ("real_cli_stderr", "expected_signal"),
+    [
+        (
+            "POST#1\n"
+            "ColabRequestError: Failed to issue request POST \n"
+            "https://colab.research.google.com/tun/m/assign?nbh=b58b62c6_5a32_4965_a33b_78b9e\n"
+            "7f1e1dc........&variant=GPU&accelerator=L4: Forbidden (Run 'colab \n"
+            "test-public-api' or 'colab whoami' to check auth access)\n",
+            "colab_cli_forbidden",
+        ),
+        (
+            "ColabRequestError: Failed to issue request GET \n"
+            "https://colab.research.google.com/tun/m/assign?nbh=227ab423_c6f8_45b0_9cf7_dddbe\n"
+            "950e2dc........&variant=GPU&accelerator=L4: Forbidden (Run 'colab \n"
+            "test-public-api' or 'colab whoami' to check auth access)\n",
+            "colab_cli_forbidden",
+        ),
+        (
+            "ValidationError: 4 validation errors for PostAssignmentResponse\n"
+            "accelerator\n"
+            "  Field required [type=missing, input_value={'outcome': 5}, input_type=dict]\n",
+            "outcome_5",
+        ),
+    ],
+)
+def test_r3_f2_real_google_colab_cli_403_multiline_and_single_quote_outcome5_trigger_global_block(
+    tmp_path: Path, real_cli_stderr: str, expected_signal: str
+) -> None:
+    """CR r3 F2: Exact real `google-colab-cli 0.8.1` stderr outputs (80-col wrapped POST/GET Forbidden
+    without literal '403', plus single-quoted `{'outcome': 5}`) trigger `BootAbuseBlockedError` AND
+    persist `global_block` to `boot_attempts.jsonl`!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootAbuseBlockedError,
+        check_boot_allowed,
+        detect_boot_abuse_signal,
+    )
+
+    assert detect_boot_abuse_signal(real_cli_stderr) == expected_signal
+
+    clock = FakeClock()
+    cli_ledger = tmp_path / "boot_attempts.jsonl"
+    cli_ledger.write_text("", encoding="utf-8")
+    cfg, stage_items, grant, _, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg_cli = replace(
+        cfg,
+        boot_backend="cli",
+        run_key="r33-real-cli-403",
+        boot_attempts_ledger=cli_ledger,
+        boot_card_id="702",
+    )
+    grant_cli = AuthGrant(
+        grant_id="grant-real-cli-403",
+        run_key=cfg_cli.run_key,
+        request_sha256=cfg_cli.request_sha256,
+        authorized_by="Wei",
+        authorized_at=clock.now().isoformat(),
+    )
+
+    class _RealCliErrTransport(ColabTransport):
+        def _cli(self, cli_args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+            if cli_args and cli_args[0] == "new":
+                return subprocess.CompletedProcess(
+                    ["colab", *cli_args], returncode=1, stdout="", stderr=real_cli_stderr
+                )
+            if cli_args and cli_args[0] == "usage":
+                return subprocess.CompletedProcess(
+                    ["colab", *cli_args],
+                    returncode=0,
+                    stdout="Current balance: 2000.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(["colab", *cli_args], returncode=0, stdout="", stderr="")
+
+    runner = R33ColabRunner(
+        config=cfg_cli,
+        transport=_RealCliErrTransport(),
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    with pytest.raises(BootAbuseBlockedError) as exc_info:
+        runner.run(auth_grant=grant_cli, stage_items=stage_items, session_name="sv-real-cli-403")
+    assert exc_info.value.abuse_signal == expected_signal
+
+    # Shared ledger MUST have `global_block` persisted -> blocks subsequent boots!
+    rows = [json.loads(ln) for ln in cli_ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "global_block" and r.get("card_id") == "702" for r in rows)
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(cli_ledger, now_utc=clock.now() + timedelta(hours=2))
+
+
+def test_r3_f2_preflight_list_runtimes_403_and_mid_run_token_refresh_403_stop_vm_first_and_alert_on_write_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r3 F2:
+    1. Pre-boot `list_runtimes()` returning 403 writes `global_block` and sends 0 `POST`s!
+    2. Mid-run token refresh `GET` returning 403 STOPS THE VM FIRST (0 VMs left alive!) AND writes `global_block`!
+    3. If writing `global_block` fails (unwritable ledger), NEVER swallows silently — emits loud
+       `boot_ledger_block_persist_failed` alert stating 「封鎖沒有記到」!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    # 1. Pre-boot `list_runtimes()` 403 -> writes `global_block`, 0 POSTs!
+    clock1 = FakeClock()
+    api_state1 = FakePublicApiState(clock1, token_ttl_s=3600.0)
+    ledger1 = tmp_path / "ledger_preflight_403.jsonl"
+    ledger1.write_text("", encoding="utf-8")
+    cfg1, items1, grant1, store1, shim1, prod1 = _build_fixture(tmp_path / "p1")
+    cfg1 = replace(cfg1, boot_attempts_ledger=ledger1, boot_card_id="702")
+    client1 = _make_api_client(api_state1, clock1)
+
+    def boom_list_403() -> list[dict[str, Any]]:
+        raise PublicApiHttpError("public_api_http_403:GET /v1beta/runtimes:suspected abusive activity", status_code=403)
+
+    client1.list_runtimes = boom_list_403  # type: ignore[method-assign]
+    r1 = R33ColabRunner(
+        config=cfg1,
+        transport=FaithfulFakeColabCliTransport(
+            api_state=api_state1, sessions_store_path=store1, clock=clock1,
+            default_shim_sha256=shim1, default_producer_sha=prod1,
+        ),
+        sleep_fn=clock1.sleep,
+        monotonic_fn=clock1.monotonic,
+        now_fn=clock1.now,
+        public_api_client=client1,
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        r1.run(auth_grant=grant1, stage_items=items1, session_name="sv-pre-403")
+    assert api_state1.post_calls == []
+    assert grant1.consumed is False
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger1, now_utc=clock1.now() + timedelta(hours=2))
+
+    # 2. Mid-run token refresh `GET` returns 403 -> STOPS VM FIRST (0 VMs alive!) AND writes `global_block`!
+    clock2 = FakeClock()
+    api_state2 = FakePublicApiState(clock2, token_ttl_s=12 * 60.0)  # Refresh triggers after 1st 5-min poll!
+    ledger2 = tmp_path / "ledger_midrun_403.jsonl"
+    ledger2.write_text("", encoding="utf-8")
+    cfg2, items2, grant2, store2, shim2, prod2 = _build_fixture(tmp_path / "p2")
+    cfg2 = replace(cfg2, boot_attempts_ledger=ledger2, boot_card_id="702", poll_interval_seconds=300.0)
+    t2 = FaithfulFakeColabCliTransport(
+        api_state=api_state2, sessions_store_path=store2, clock=clock2,
+        default_shim_sha256=shim2, default_producer_sha=prod2,
+    )
+    t2.status_poll_sequence = [
+        {"state": "running", "completed_tasks": ["w0"], "outbox_files": []},
+        {"state": "running", "completed_tasks": ["w1"], "outbox_files": []},
+        {"state": "completed", "completed_tasks": ["all"], "outbox_files": []},
+    ]
+    # Inject 403 on the VERY FIRST `GET /v1beta/runtimes/{id}` (which is the mid-run token refresh!)
+    api_state2.get_error_queue = [403]
+    r2 = R33ColabRunner(
+        config=cfg2,
+        transport=t2,
+        sleep_fn=clock2.sleep,
+        monotonic_fn=clock2.monotonic,
+        now_fn=clock2.now,
+        public_api_client=_make_api_client(api_state2, clock2),
+    )
+    with pytest.raises(BootAbuseBlockedError):
+        r2.run(auth_grant=grant2, stage_items=items2, session_name="sv-mid-403")
+    # VM MUST HAVE BEEN STOPPED FIRST (0 VMs left alive!) AND `global_block` persisted!
+    assert len(api_state2.delete_calls) == 1
+    assert not api_state2.runtimes
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger2, now_utc=clock2.now() + timedelta(hours=2))
+
+    # 3. Block write failure MUST emit loud `boot_ledger_block_persist_failed` alert with 「封鎖沒有記到」!
+    clock3 = FakeClock()
+    api_state3 = FakePublicApiState(clock3, token_ttl_s=3600.0)
+    api_state3.post_fail_http_status = 403
+    ledger3 = tmp_path / "ledger_write_fail.jsonl"
+    ledger3.write_text("", encoding="utf-8")
+    cfg3, items3, grant3, store3, shim3, prod3 = _build_fixture(tmp_path / "p3")
+    cfg3 = replace(cfg3, boot_attempts_ledger=ledger3, boot_card_id="702")
+
+    # Make ledger unwritable ONLY when recording outcome/block (after reserve_boot_attempt succeeded)
+    import scripts.r33_colab.runner.runner as runner_mod
+
+    def fail_outcome_write(*args: Any, **kwargs: Any) -> None:
+        raise OSError("simulated_readonly_filesystem")
+
+    monkeypatch.setattr(runner_mod, "record_boot_attempt_outcome", fail_outcome_write)
+    r3 = R33ColabRunner(
+        config=cfg3,
+        transport=FaithfulFakeColabCliTransport(
+            api_state=api_state3, sessions_store_path=store3, clock=clock3,
+            default_shim_sha256=shim3, default_producer_sha=prod3,
+        ),
+        sleep_fn=clock3.sleep,
+        monotonic_fn=clock3.monotonic,
+        now_fn=clock3.now,
+        public_api_client=_make_api_client(api_state3, clock3),
+    )
+    with pytest.raises(BootAbuseBlockedError, match="封鎖沒有記到"):
+        r3.run(auth_grant=grant3, stage_items=items3, session_name="sv-write-fail-403")
+    persist_alerts = [a for a in r3.alerts if a.code == "boot_ledger_block_persist_failed"]
+    assert len(persist_alerts) == 1
+    assert "封鎖沒有記到" in persist_alerts[0].message
+
+
+@pytest.mark.parametrize("backend", ["cli", "public_api"])
+def test_r3_f3_missing_boot_ledger_file_fails_closed_without_auto_creating_for_both_backends(
+    tmp_path: Path, backend: str
+) -> None:
+    """CR r3 F3: Missing `boot_attempts.jsonl` (even when parent dir exists!) fails closed with
+    `BootLedgerCorruptError('boot_ledger_missing:...')`, NEVER auto-creates the file, sends 0 boot
+    requests, and does NOT consume `auth_grant`!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootLedgerCorruptError, check_boot_allowed
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    missing_ledger = tmp_path / "nonexistent_boot_attempts.jsonl"
+    assert not missing_ledger.exists()
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_missing"):
+        check_boot_allowed(missing_ledger, now_utc=clock.now())
+    assert not missing_ledger.exists()
+
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg_m = replace(cfg, boot_backend=backend, boot_attempts_ledger=missing_ledger)  # type: ignore[arg-type]
+
+    cli_calls: list[str] = []
+
+    class _SpyCliTransport(ColabTransport):
+        def list_session_entries(self) -> list[Any]:
+            cli_calls.append("sessions")
+            return []
+
+        def list_sessions(self) -> list[str]:
+            cli_calls.append("sessions")
+            return []
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            cli_calls.append("usage")
+            return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)
+
+        def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
+            cli_calls.append("new")
+            return {"session_name": session_name}
+
+    transport: ColabTransport = (
+        FaithfulFakeColabCliTransport(
+            api_state=api_state, sessions_store_path=sessions_store, clock=clock,
+            default_shim_sha256=shim_sha, default_producer_sha=prod_sha,
+        )
+        if backend == "public_api"
+        else _SpyCliTransport()
+    )
+    runner = R33ColabRunner(
+        config=cfg_m,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock) if backend == "public_api" else None,
+    )
+    with pytest.raises(BootLedgerCorruptError, match="boot_ledger_missing"):
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name=f"sv-missing-{backend}")
+
+    assert not missing_ledger.exists()  # NEVER auto-created!
+    assert api_state.post_calls == []
+    assert "new" not in cli_calls
+    assert grant.consumed is False
+
+
+def test_r3_f4_legacy_cli_blocked_before_colab_sessions_when_public_api_vm_still_active(
+    tmp_path: Path,
+) -> None:
+    """CR r3 F4 exact Claude repro:
+    Public API VM crashes after boot (`active_session` with `boot_backend='public_api'` + armed
+    `public_api_watchdog.json`). 32 minutes later a different `run_key` in the same `runs_root`
+    starts in legacy `cli` mode -> MUST abort BEFORE `colab sessions`: 0 commands sent, grant unconsumed!
+    """
+    from dataclasses import replace
+
+    clock = FakeClock()
+    cfg_base, stage_items, _, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+
+    # Simulate crashed Public API run still alive in the same `runs_root`!
+    api_run_dir = cfg_base.runs_root / "r33-crashed-api-run"
+    api_run_dir.mkdir(parents=True, exist_ok=True)
+    arm_watchdog_state(
+        run_dir=api_run_dir,
+        run_key="r33-crashed-api-run",
+        session_name="sv-api-alive",
+        runtime_id="sv-r33-alive99",
+        boot_requested_at_utc=clock.now(),
+        max_runtime_s=3 * 3600,
+    )
+    (api_run_dir / "session_state.json").write_text(
+        json.dumps(
+            {
+                "run_key": "r33-crashed-api-run",
+                "stage": "shadow_a",
+                "cumulative_cu": 0.0,
+                "monthly_cu": {},
+                "active_session": {
+                    "session_name": "sv-api-alive",
+                    "boot_backend": "public_api",
+                    "runtime_id": "sv-r33-alive99",
+                    "started_at_iso": clock.now().isoformat(),
+                },
+                "pending_session": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 32 minutes later (past cooldown!), a different run_key starts in `cli` mode!
+    clock.advance(32 * 60.0)
+    cfg_cli = replace(cfg_base, boot_backend="cli", run_key="r33-cli-intruder")
+    grant_cli = AuthGrant(
+        grant_id="grant-cli-f4",
+        run_key=cfg_cli.run_key,
+        request_sha256=cfg_cli.request_sha256,
+        authorized_by="Wei",
+        authorized_at=clock.now().isoformat(),
+    )
+
+    sent_commands: list[str] = []
+
+    class _ZeroCmdSpyTransport(ColabTransport):
+        def list_session_entries(self) -> list[Any]:
+            sent_commands.append("sessions")
+            return []
+
+        def list_sessions(self) -> list[str]:
+            sent_commands.append("sessions")
+            return []
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            sent_commands.append("usage")
+            return ColabUsageSnapshot(remaining_cu=2000.0, active_assignments=0)
+
+        def create_session(self, session_name: str, *, gpu_type: str = "L4") -> dict[str, Any]:
+            sent_commands.append("new")
+            return {"session_name": session_name}
+
+    runner_cli = R33ColabRunner(
+        config=cfg_cli,
+        transport=_ZeroCmdSpyTransport(),
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+    )
+    with pytest.raises(RunnerError, match="cli_mode_blocked_active_public_api_vm_present"):
+        runner_cli.run(auth_grant=grant_cli, stage_items=stage_items, session_name="sv-cli-intruder")
+
+    # CRITICAL F4 assertion: ZERO commands sent (not even `colab sessions`!) and grant NOT consumed!
+    assert sent_commands == []
+    assert grant_cli.consumed is False
+    assert any(a.code == "cli_blocked_by_active_public_api_vm" for a in runner_cli.alerts)
+
+
+def test_r3_f5_settle_closed_session_s3c3_exact_math_cli_and_all_4_counterexamples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR r3 F5 (Claude's 7-point spec on Card #702):
+    - Happy path with exact `s3c3` timestamps (`19:03:24Z` -> `20:06:00Z`, evidence delta `2.81 CU`)
+      computes `~2.8483 CU`, writes `closed_session_settled` with separate `stopped_at` & real `settled_at`,
+      `evidence_sha256`, `formula`, clears ONLY `s3c3` (leaves sibling untouched), and works via CLI!
+    - Counter-example (a): remote VM still alive -> fails closed!
+    - Counter-example (b): invalid `stopped_at` (`<= started_at` or `> now_utc` or naive) -> fails closed!
+    - Counter-example (c): evidence `session_name` mismatch -> fails closed!
+    - Counter-example (d): running settle TWICE -> idempotent `already_settled`, 0 double charge!
+    """
+    from scripts.r33_colab.runner.cli import main as cli_main
+    from scripts.r33_colab.runner.runner import settle_closed_session
+
+    runs_root = tmp_path / "runs"
+    s3c3_dir = runs_root / "shadow-a-s3c3"
+    s3c3_dir.mkdir(parents=True, exist_ok=True)
+    other_dir = runs_root / "shadow-a-other"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    other_state_orig = json.dumps(
+        {
+            "run_key": "shadow-a-other",
+            "stage": "shadow_a",
+            "cumulative_cu": 12.34,
+            "monthly_cu": {"2026-12": 12.34},
+            "active_session": {"session_name": "sv-other-untouched", "started_at_iso": "2026-12-25T00:00:00+00:00"},
+            "pending_session": None,
+        },
+        sort_keys=True,
+    )
+    (other_dir / "session_state.json").write_text(other_state_orig, encoding="utf-8")
+
+    s3c3_initial_state = {
+        "run_key": "shadow-a-s3c3",
+        "stage": "shadow_a",
+        "cumulative_cu": 0.0,
+        "monthly_cu": {"2026-12": 0.0},
+        "active_session": {
+            "session_name": "sv-r33-s3c3",
+            "started_at_iso": "2026-12-24T19:03:24+00:00",
+            "session_month": "2026-12",
+            "prior_cumulative_cu": 0.0,
+            "prior_month_cu": 0.0,
+        },
+        "pending_session": None,
+    }
+    (s3c3_dir / "session_state.json").write_text(json.dumps(s3c3_initial_state), encoding="utf-8")
+
+    ev_json = tmp_path / "s3c3_stop_evidence.json"
+    ev_json.write_text(
+        json.dumps(
+            {
+                "session_name": "sv-r33-s3c3",
+                "stopped": True,
+                "stopped_at": "2026-12-24T20:06:00+00:00",
+                "active_assignments": 0,
+                "balance_before_cu": 2287.23,
+                "balance_after_cu": 2284.42,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_wrong_session = tmp_path / "wrong_session_evidence.json"
+    ev_wrong_session.write_text(
+        json.dumps({"session_name": "sv-some-other-session", "stopped": True, "usage_delta_cu": 2.81}),
+        encoding="utf-8",
+    )
+
+    real_now = datetime(2026, 12, 26, 4, 30, 0, tzinfo=timezone.utc)
+
+    class _RemoteMockTransport(ColabTransport):
+        def __init__(self, *, sessions: list[str], aa: int | None) -> None:
+            super().__init__()
+            self._sessions = list(sessions)
+            self._aa = aa
+
+        def list_session_entries(self) -> list[Any]:
+            from scripts.r33_colab.runner.transport import ColabSessionEntry
+
+            return [ColabSessionEntry(identifier=s, is_unnamed_orphan=False) for s in self._sessions]
+
+        def query_usage(self) -> ColabUsageSnapshot:
+            return ColabUsageSnapshot(remaining_cu=2279.90, active_assignments=self._aa)
+
+    # Counter-example (a): Remote VM still alive -> fails closed!
+    # Independently test BOTH `live_entries != []` (even if usage reports aa=0) AND `aa > 0`!
+    with pytest.raises(RunnerError, match="settle_remote_vm_still_active"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_json,
+            transport=_RemoteMockTransport(sessions=["sv-still-running"], aa=0),
+            now_fn=lambda: real_now,
+        )
+    with pytest.raises(RunnerError, match="settle_remote_vm_still_active"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_json,
+            transport=_RemoteMockTransport(sessions=[], aa=1),
+            now_fn=lambda: real_now,
+        )
+
+    # Counter-example (b): Invalid `stopped_at` (<= started_at, > now_utc, or missing tz) -> fails closed!
+    clean_t = _RemoteMockTransport(sessions=[], aa=0)
+    with pytest.raises(ValueError, match="settle_stopped_at_not_after_started_at"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-24T19:03:24Z",
+            evidence_path=ev_json,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+    with pytest.raises(ValueError, match="settle_stopped_at_in_future"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-26T05:00:00Z",
+            evidence_path=ev_json,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+    with pytest.raises(ValueError, match="stopped_at_missing_timezone"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-24T20:06:00",
+            evidence_path=ev_json,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # Counter-example (c): Evidence `session_name` mismatch -> fails closed!
+    with pytest.raises(ValueError, match="settle_evidence_session_name_mismatch"):
+        settle_closed_session(
+            runs_root=runs_root,
+            run_key="shadow-a-s3c3",
+            stopped_at="2026-12-24T20:06:00Z",
+            evidence_path=ev_wrong_session,
+            transport=clean_t,
+            now_fn=lambda: real_now,
+        )
+
+    # Happy path: settle `s3c3` cleanly!
+    res = settle_closed_session(
+        runs_root=runs_root,
+        run_key="shadow-a-s3c3",
+        stopped_at="2026-12-24T20:06:00Z",
+        evidence_path=ev_json,
+        transport=clean_t,
+        now_fn=lambda: real_now,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "settled"
+    assert res["already_settled"] is False
+    # 3756s * 2.73 / 3600 = 2.8483 CU > 2.81 CU evidence delta!
+    assert res["session_effective_cu"] == pytest.approx(2.8483, abs=1e-4)
+    assert res["stopped_at"] == "2026-12-24T20:06:00+00:00"
+    assert res["settled_at"] == real_now.isoformat()
+    assert res["evidence_sha256"] == sha256_file(ev_json)
+    assert "max(" in res["formula"]
+
+    # State cleared ONLY for `s3c3`; sibling run untouched!
+    s3c3_after = json.loads((s3c3_dir / "session_state.json").read_text(encoding="utf-8"))
+    assert s3c3_after["active_session"] is None
+    assert s3c3_after["cumulative_cu"] == pytest.approx(2.8483, abs=1e-4)
+    assert s3c3_after["monthly_cu"]["2026-12"] == pytest.approx(2.8483, abs=1e-4)
+    assert (other_dir / "session_state.json").read_text(encoding="utf-8") == other_state_orig
+
+    # `cu_ledger.jsonl` has separate `stopped_at` & `settled_at`, `evidence_sha256`, `formula`!
+    ledger_events = [json.loads(ln) for ln in (s3c3_dir / "cu_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(ledger_events) == 1
+    assert ledger_events[0]["event"] == "closed_session_settled"
+    assert ledger_events[0]["stopped_at"] == "2026-12-24T20:06:00+00:00"
+    assert ledger_events[0]["settled_at"] == real_now.isoformat()
+    assert ledger_events[0]["evidence_sha256"] == sha256_file(ev_json)
+
+    # Counter-example (d): Re-running settle TWICE -> idempotent `already_settled`, ZERO double charge!
+    res2 = settle_closed_session(
+        runs_root=runs_root,
+        run_key="shadow-a-s3c3",
+        stopped_at="2026-12-24T20:06:00Z",
+        evidence_path=ev_json,
+        transport=clean_t,
+        now_fn=lambda: real_now,
+    )
+    assert res2["ok"] is True
+    assert res2["status"] == "already_settled"
+    assert res2["already_settled"] is True
+    assert res2["cu_added"] == 0.0
+    assert res2["cumulative_cu"] == pytest.approx(2.8483, abs=1e-4)
+    # Ledger did NOT get a duplicate charge event!
+    ledger_events_after = [
+        json.loads(ln) for ln in (s3c3_dir / "cu_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()
+    ]
+    assert len(ledger_events_after) == 1
+
+    # Also verify CLI `--settle-closed-session` entrypoint & structured markdown evidence!
+    md_run = runs_root / "shadow-a-md"
+    md_run.mkdir(parents=True, exist_ok=True)
+    (md_run / "session_state.json").write_text(
+        json.dumps(
+            {
+                "run_key": "shadow-a-md",
+                "stage": "shadow_a",
+                "cumulative_cu": 1.0,
+                "monthly_cu": {"2026-12": 1.0},
+                "active_session": {
+                    "session_name": "sv-md-1",
+                    "started_at_iso": "2026-12-24T19:00:00+00:00",
+                    "session_month": "2026-12",
+                    "prior_cumulative_cu": 1.0,
+                    "prior_month_cu": 1.0,
+                },
+                "pending_session": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_md = tmp_path / "evidence.md"
+    ev_md.write_text(
+        "# Stop record\nSession `sv-md-1` stopped cleanly.\nActive assignments: 0\n帳差 3.50 CU\n",
+        encoding="utf-8",
+    )
+    import scripts.r33_colab.runner.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "ColabTransport", lambda **kwargs: clean_t)
+    rc = cli_main(
+        [
+            "--runs-root",
+            str(runs_root),
+            "--run-key",
+            "shadow-a-md",
+            "--settle-closed-session",
+            "--stopped-at",
+            "2026-12-24T19:30:00Z",
+            "--evidence",
+            str(ev_md),
+        ],
+        now_fn=lambda: real_now,
+    )
+    assert rc == 0
+    md_after = json.loads((md_run / "session_state.json").read_text(encoding="utf-8"))
+    assert md_after["active_session"] is None
+    # Evidence delta 3.50 > wall_cu 1.365 -> 1.0 + 3.50 = 4.50 CU!
+    assert md_after["cumulative_cu"] == pytest.approx(4.5, abs=1e-4)
+
+
+# ---------------------------------------------------------------------------
+# 16. Close ALL 4 Missing Mutation Tests from Claude r3 CR (`mut.py` A, B, D, E)
+# ---------------------------------------------------------------------------
+
+
+def test_r3_mut_gap1_run_colab_new_isolated_forces_assign_retries_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """r3 CR Mutation Gap #1 (`A_new_env_retries`): `_run_colab_new_isolated` (the real `colab new` path!)
+    MUST pass `COLAB_CLI_ASSIGN_RETRIES='0'` to `subprocess.Popen` even when parent env sets `'5'`!
+    """
+    monkeypatch.setenv("COLAB_CLI_ASSIGN_RETRIES", "5")
+    t = ColabTransport(colab_bin="colab")
+    captured_popen_envs: list[dict[str, str]] = []
+
+    class _FakePopen:
+        returncode = 0
+        pid = 12345
+
+        def __init__(self, cmd: list[str], **kwargs: Any) -> None:
+            captured_popen_envs.append(dict(kwargs.get("env") or {}))
+
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            return '{"endpoint": "m-s-test-isolated"}', ""
+
+    monkeypatch.setattr(subprocess, "Popen", _FakePopen)
+    proc_res, intr_exc, was_timeout = t._run_colab_new_isolated(
+        ["new", "-s", "sv-iso", "--gpu", "L4"],
+        timeout=30.0,
+    )
+    assert intr_exc is None
+    assert was_timeout is False
+    assert proc_res is not None and proc_res.returncode == 0
+    assert captured_popen_envs and captured_popen_envs[0].get("COLAB_CLI_ASSIGN_RETRIES") == "0"
+
+
+@pytest.mark.parametrize("rewind_s", [1.0, 3600.0, 2 * 86400.0])
+def test_r3_mut_gap2_clock_backward_protection_kills_abs_mutation(
+    tmp_path: Path, rewind_s: float
+) -> None:
+    """r3 CR Mutation Gap #2 (`B_clock_back`): Clock going backwards by 1s, 1h, or 2 days MUST fail
+    closed (`BootCooldownActiveError`) — kills replacing signed `(now - last)` with `abs(now - last)`!
+    """
+    from scripts.r33_colab.runner.boot_ledger import (
+        BootCooldownActiveError,
+        check_boot_allowed,
+        reserve_boot_attempt,
+    )
+
+    ledger = tmp_path / "clock_back.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    t0 = datetime(2026, 12, 26, 4, 0, 0, tzinfo=timezone.utc)
+    reserve_boot_attempt(
+        ledger, now_utc=t0, card_id="702", accelerator="L4", transport="public_api"
+    )
+    # Rewind clock strictly BEFORE t0 (1s, 1h, or 2 days — note 1h and 2d have |elapsed| >= 1800s!)
+    with pytest.raises(BootCooldownActiveError):
+        check_boot_allowed(ledger, now_utc=t0 - timedelta(seconds=rewind_s))
+    with pytest.raises(BootCooldownActiveError):
+        reserve_boot_attempt(
+            ledger,
+            now_utc=t0 - timedelta(seconds=rewind_s),
+            card_id="702",
+            accelerator="L4",
+            transport="public_api",
+        )
+
+    # Also test clock backward relative to a non-attempt event (`boot_result` in future even though
+    # `boot_attempt` was >30min ago) -> kills dropping the `last_event_utc` guard!
+    ledger2 = tmp_path / f"clock_back_evt_{int(rewind_s)}.jsonl"
+    ledger2.write_text("", encoding="utf-8")
+    res2 = reserve_boot_attempt(
+        ledger2, now_utc=t0 - timedelta(hours=2), card_id="702", accelerator="L4", transport="public_api"
+    )
+    from scripts.r33_colab.runner.boot_ledger import record_boot_attempt_outcome
+
+    record_boot_attempt_outcome(res2, now_utc=t0, outcome="ok")
+    with pytest.raises(BootCooldownActiveError, match="boot_ledger_clock_backward"):
+        check_boot_allowed(ledger2, now_utc=t0 - timedelta(seconds=10.0))
+
+
+def test_r3_mut_gap3_post_boot_abuse_signal_then_vm_found_stops_vm_never_attaches(
+    tmp_path: Path,
+) -> None:
+    """r3 CR Mutation Gap #3 (`D_abuse_attach`):
+    `POST` returns 200+LRO, `get_operation` returns 403 (`abuse_signal='http_403'`), then during the
+    5-min settle poll `GET /v1beta/runtimes/{id}` finds the VM alive -> runner MUST STOP THE VM
+    IMMEDIATELY (`DELETE` + verified 404, 0 VMs left alive) and raise `BootAbuseBlockedError` —
+    NEVER attach and run training on it!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    api_state.post_return_lro_name = "operations/op-gap3"
+    api_state.get_operation_http_status = 403
+    # During settle poll, GET returns the live VM!
+    ledger = tmp_path / "gap3.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(BootAbuseBlockedError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-gap3")
+    assert exc_info.value.abuse_signal == "http_403"
+    rt_id = api_state.post_calls[0]["runtimeId"]
+    assert api_state.delete_calls == [rt_id]
+    assert not api_state.runtimes
+    # Must NEVER have started warmup/staging/exec on the VM!
+    assert transport.warmup_exec_count == 0
+
+
+def test_r3_mut_gap4_403_during_5min_settle_poll_records_global_block_in_ledger(
+    tmp_path: Path,
+) -> None:
+    """r3 CR Mutation Gap #4 (`E_settle_get403_noblock`):
+    `POST` times out (NO abuse signal on POST!), then during the 5-min reconcile poll
+    `GET /v1beta/runtimes/{id}` returns HTTP 403 -> runner MUST write `global_block` to
+    `boot_attempts.jsonl` so subsequent boots are blocked, AND keep watchdog armed + send DELETE!
+    """
+    from dataclasses import replace
+    from scripts.r33_colab.runner.boot_ledger import BootAbuseBlockedError, check_boot_allowed
+
+    clock = FakeClock()
+    api_state = FakePublicApiState(clock, token_ttl_s=3600.0)
+    # 1st GET inside create_runtime._try_get_same_runtime returns 404 (so boot_exc stays requests.Timeout,
+    # NOT 403!), THEN during runner's 5-min settle poll GET returns 403!
+    api_state.post_delayed_create_after_gets = 9999
+    api_state.get_error_queue = [404, 403, 403, 403]
+    ledger = tmp_path / "gap4.jsonl"
+    ledger.write_text("", encoding="utf-8")
+    cfg, stage_items, grant, sessions_store, shim_sha, prod_sha = _build_fixture(tmp_path)
+    cfg = replace(cfg, boot_attempts_ledger=ledger)
+    transport = FaithfulFakeColabCliTransport(
+        api_state=api_state,
+        sessions_store_path=sessions_store,
+        clock=clock,
+        default_shim_sha256=shim_sha,
+        default_producer_sha=prod_sha,
+    )
+    runner = R33ColabRunner(
+        config=cfg,
+        transport=transport,
+        sleep_fn=clock.sleep,
+        monotonic_fn=clock.monotonic,
+        now_fn=clock.now,
+        public_api_client=_make_api_client(api_state, clock),
+    )
+    with pytest.raises(UnconfirmedVmError) as exc_info:
+        runner.run(auth_grant=grant, stage_items=stage_items, session_name="sv-gap4")
+    # Original error was Timeout (NO 403 on POST!)
+    assert isinstance(exc_info.value.__cause__, requests.Timeout)
+    # Watchdog stayed armed & defensive DELETE sent!
+    wd_doc = load_watchdog_state(cfg.run_dir / WATCHDOG_STATE_FILENAME)
+    assert wd_doc["disarmed"] is False
+    assert len(api_state.delete_calls) == 1
+    # AND 403 seen during 5-min settle poll MUST have persisted `global_block` to `boot_attempts.jsonl`!
+    rows = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert any(r.get("event") == "global_block" for r in rows)
+    with pytest.raises(BootAbuseBlockedError):
+        check_boot_allowed(ledger, now_utc=clock.now() + timedelta(hours=2))

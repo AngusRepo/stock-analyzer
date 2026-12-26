@@ -65,6 +65,7 @@ def test_the_aliases_are_the_explicit_allow_list():
         "ModernNCA_MKT16O": ("ModernNCA", "mkt16o"),
         "MASTER_MKT16O": ("MASTER", "mkt16o"),
         "MASTER_RESID3_MKT16O": ("MASTER", "resid3_mkt16o"),
+        "LightGBM_NOETF_CRASH": ("LightGBM", "noetf_crash"),
     }
     assert ALIASES == (*market, *roster.R33_VARIANT_CHALLENGER_BASE) and set(roster.R33_CHALLENGER_BASE) == set(ALIASES)
     assert {family for family, _arm in roster.R33_CHALLENGER_BASE.values()} == {

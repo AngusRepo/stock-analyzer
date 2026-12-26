@@ -96,6 +96,9 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'us-leading', name: 'US Leading', schedule: 'Mon-Fri 06:30', cron: '30 22 * * SUN-THU', group: 'daily' },
   { id: 'kv-config-drift', name: 'KV Config Drift', schedule: 'Daily 06:00', cron: '0 22 * * *', group: 'daily' },
   { id: 'paper-or-range-audit', name: 'Paper OR Range Audit', schedule: 'Mon-Fri 06:10', cron: '10 22 * * 0-4', group: 'daily' },
+  { id: 'tw-news-ingest', name: 'TW News Ingest (evening)', schedule: 'Mon-Fri 21:30', cron: '30 13 * * 1-5', group: 'daily' },
+  { id: 'tw-news-ingest-premarket', name: 'TW News Ingest (premarket)', schedule: 'Mon-Fri 06:25', cron: '25 22 * * SUN-THU', group: 'daily' },
+  { id: 'tw-news-official-daily', name: 'TW Official Material Information', schedule: 'Daily 06:25', cron: '25 22 * * *', group: 'daily' },
   { id: 'news-analyst', name: 'News Analyst', schedule: 'Mon-Fri 06:45', cron: '45 22 * * SUN-THU', group: 'daily' },
   { id: 'morning-setup', name: 'Morning Setup', schedule: 'Mon-Fri 07:15', cron: '15 23 * * SUN-THU', group: 'daily' },
   { id: 'premarket-evidence-watchdog', name: 'Premarket Evidence Recovery', schedule: 'Mon-Fri 07:00-08:50', cron: '*/10 7-8 * * 1-5', timeZone: 'Asia/Taipei', group: 'daily' },
@@ -120,7 +123,6 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'orphan-reachability-gc', name: 'Orphan Reachability GC', schedule: 'Daily 03:20', cron: '20 19 * * *', group: 'daily' },
   { id: 'storage-health-check', name: 'Storage Health Check', schedule: 'Daily 06:45', cron: '45 22 * * *', group: 'daily' },
   { id: 'learning-retention-readiness', name: 'Learning Ten-Year Retention Readiness', schedule: 'Daily 02:20', cron: '20 18 * * *', group: 'daily' },
-  { id: 'legacy-learning-deletion-readiness', name: 'Legacy Learning Deletion Readiness', schedule: 'Daily 06:50', cron: '50 22 * * *', group: 'daily' },
   { id: 'storage-integrity-audit', name: 'Storage Integrity Audit', schedule: 'Sunday 03:30', cron: '30 19 * * 6', group: 'weekly' },
 
   { id: 'intraday-check', name: 'Intraday Check', schedule: 'Mon-Fri 09:00-13:30 per-min', cron: '* 1-4 * * 1-5 + 0-30 5 * * 1-5', group: 'intraday' },

@@ -50,6 +50,15 @@ const AUDIT_JSON_NON_PAPER_TARGETS_DURING_PARITY_PROTECTION = [
 
 const CUTOVER_PROBE_DOMAINS = new Set<DataDomain>(DATA_DOMAINS)
 
+/** Market-wide TW official material announcements (TWSE + TPEx): evening, premarket, and the
+ * calendar-daily official-file run. Any unhealthy source fails the run (twNewsIngest.twNewsFailures). */
+async function runTwNewsTask(env: any, mode: 'evening' | 'premarket' | 'official_daily'): Promise<string> {
+  const { runTwNewsIngest } = await import('./twNewsIngest')
+  const result = await runTwNewsIngest(env, { mode })
+  if (result.failures.length) throw new Error(`tw_news_ingest_failed ${result.failures.join(',')} | ${result.summary}`)
+  return result.summary
+}
+
 function resolveCutoverProbeDomain(rawDomain: string): DataDomain {
   const domain = rawDomain.trim().toLowerCase() as DataDomain
   if (!CUTOVER_PROBE_DOMAINS.has(domain)) {
@@ -1005,11 +1014,11 @@ export function buildAdminWorkerDomainTaskMap(
       return runPremarketEvidenceWatchdog(c.env)
     },
     'news-analyst': () => runPremarketProducerTask('news-analyst', async () => {
-      const { runDailyNewsAnalysis } = await import('./newsAnalyst')
+      const { newsAnalystRunSummary, runDailyNewsAnalysis } = await import('./newsAnalyst')
       const report = await runDailyNewsAnalysis(c.env as any)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
       await ensurePremarketEventChain(c.env,twToday())
-      return `bias=${report.bias} conf=${report.confidence.toFixed(2)} factors=${report.key_factors.length}`
+      return newsAnalystRunSummary(report)
     }),
     'twse-holiday-sync': async () => {
       const { runTwseHolidaySyncBounded } = await import('./twseHolidayCalendar')
@@ -1640,6 +1649,9 @@ export function buildAdminWorkerDomainTaskMap(
       if (failed.length) throw new Error(summary + ' | failed_checks=' + failed.join(','))
       return summary
     },
+    'tw-news-ingest': () => runTwNewsTask(c.env, 'evening'),
+    'tw-news-ingest-premarket': () => runTwNewsTask(c.env, 'premarket'),
+    'tw-news-official-daily': () => runTwNewsTask(c.env, 'official_daily'),
     'paper-or-range-audit': async () => {
       // Read-only; any finding throws so the scheduler alerts.
       const { runPaperOrRangeAudit } = await import('./paperOrRangeAudit')
@@ -1902,32 +1914,30 @@ export function buildAdminWorkerDomainTaskMap(
       if (result.status === 'error') throw new Error(`retention cold restamp failed ${summarizeRetentionColdRestamp(result)}`)
       return summarizeRetentionColdRestamp(result)
     },
-    'legacy-learning-deletion-readiness': async () => {
-      const { inspectLegacyLearningDeletionReadiness } = await import('./learningTenYearRetentionReadiness')
-      const result = await inspectLegacyLearningDeletionReadiness(
-        await verifiedDataDomainControlPlaneDatabase(c.env),
-        databaseForDataDomain(c.env, 'learning'),
-        requestedRunDate() || twToday(),
-        databaseForDataDomain(c.env, 'ops'),
-      )
-      return `legacy_learning_deletion_readiness ${JSON.stringify(result)}`
-    },
     'us-leading': async () => {
       c.executionCtx.waitUntil((async () => {
         const { refreshUsdTwdRate } = await import('./usdTwdRate')
         const r = await refreshUsdTwdRate(c.env)
         if (r.status !== 'yahoo') console.warn('[usd-twd] refresh failed:', r.reasons.join(','))
       })().catch((e) => console.warn('[usd-twd] refresh failed:', e)))
-      c.executionCtx.waitUntil((async () => {
-        const { refreshCreditSpreadFree } = await import('./creditSpreadFree')
+      const creditFreePromise = (async () => {
+        const { refreshCreditSpreadFree, summarizeCreditFreeResult } = await import('./creditSpreadFree')
         const r = await refreshCreditSpreadFree(c.env)
-        if (r.oas !== 'ok' || r.proxy !== 'ok') console.warn('[credit-free] refresh:', r.reasons.join(','))
-      })().catch((e) => console.warn('[credit-free] refresh failed:', e)))
+        const summary = summarizeCreditFreeResult(r)
+        if (summary.oas !== 'ok' || summary.proxy !== 'ok') {
+          console.warn('[credit-free] refresh:', summary.reasons.join(','))
+        }
+        return summary
+      })().catch((e) => {
+        console.warn('[credit-free] refresh failed:', e)
+        return { oas: 'failed' as const, proxy: 'failed' as const, reasons: ['credit_free_unexpected_error'] }
+      })
       const { fetchAndStoreUSLeading } = await import('./usLeading')
       const signal = await fetchAndStoreUSLeading(c.env)
       const { ensurePremarketEventChain } = await import('./premarketEventChain')
-      await ensurePremarketEventChain(c.env,twToday())
-      return signal
+      await ensurePremarketEventChain(c.env, twToday())
+      const creditFree = await creditFreePromise
+      return signal ? { ...signal, credit_free: creditFree } : { credit_free: creditFree }
     },
     adapt: async () => {
       const { runAdaptiveUpdate } = await import('./adaptiveEngine')

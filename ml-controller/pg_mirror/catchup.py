@@ -38,12 +38,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -345,6 +347,7 @@ class TableCatchupMeta:
     horizon_values: tuple[int, ...] = DEFAULT_HORIZON_VALUES
     off_window_mutable: bool = False
     unique_key_sets: tuple[tuple[str, ...], ...] = ()
+    pk_pg_types: tuple[str, ...] = ()
 
     def resolved_d1_rowid_col(self) -> str:
         return self.d1_rowid_column or self.rowid_column or (self.pk_columns[0] if self.pk_columns else "_rowid_")
@@ -480,6 +483,10 @@ def load_table_catalog(
             if not pk_cols and not without_rowid:
                 pk_cols = ("legacy_rowid",)
             pk_type_map = {str(r[1]): str(r[2] or "").upper() for r in col_info}
+            pk_pg_types = tuple(
+                "BIGINT" if pk == "legacy_rowid" else _sqlite_decl_to_pg_type(pk_type_map.get(pk, ""))
+                for pk in pk_cols
+            )
             leading_pk_type = pk_type_map.get(pk_cols[0], "") if pk_cols else ""
             leading_pk_is_text = bool(pk_cols) and ("INT" not in leading_pk_type and "REAL" not in leading_pk_type and "NUM" not in leading_pk_type and leading_pk_type != "")
 
@@ -596,6 +603,7 @@ def load_table_catalog(
                     or (c_class == "updated_at" and upd_indexed)
                 ),
                 unique_key_sets=tuple(unique_sets_list),
+                pk_pg_types=pk_pg_types,
             )
     except CatalogUnavailableError:
         raise
@@ -1466,6 +1474,39 @@ def _payload_is_window_safe(
     for item in raw_entries:
         if not isinstance(item, Mapping):
             return False
+        if item.get("type") == pg_apply.ROW_IMAGE_ENTRY_TYPE:
+            tbl = str(item.get("table") or "").strip().lower()
+            meta = catalog.get(tbl)
+            if meta is None:
+                if tbl in OFF_WINDOW_MUTATION_TABLES:
+                    return False
+                continue
+            if not _is_off_window_mutable_table(meta):
+                continue
+            if (
+                not meta.keyrange_column
+                or meta.keyrange_mode == "cohort_keyrange"
+                or not meta.keyrange_window_days
+                or meta.keyrange_window_days <= 0
+            ):
+                return False
+            rows = item.get("rows")
+            if not isinstance(rows, list):
+                return False
+            is_ts = meta.keyrange_mode == "timestamp_lookback"
+            win_start_dt = now_u - timedelta(days=int(meta.keyrange_window_days))
+            win_start = format_utc_ts(win_start_dt) if is_ts else win_start_dt.strftime("%Y-%m-%d")
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    return False
+                raw_d = r.get(meta.keyrange_column)
+                if not isinstance(raw_d, str) or not pg_apply._is_iso_date_like(raw_d):
+                    return False
+                clean_d = raw_d.strip()
+                cmp_min = clean_d[:19] if is_ts else clean_d[:10]
+                if cmp_min < win_start:
+                    return False
+            continue
         sql = str(item.get("sql") or "")
         verb = pg_apply.first_effective_sql_token(pg_apply._advance_to_main_statement(sql))
         is_overwrite_insert = False
@@ -1561,6 +1602,151 @@ def _enqueue_post_replay_reconcile(
     )
 
 
+def _sqlite_decl_to_pg_type(decl: str) -> str:
+    """Map SQLite declared column type to canonical PG 16 type for PK coercion (Card #904 / PR #748 S3)."""
+    up = (decl or "").strip().upper()
+    if "INT" in up:
+        return "BIGINT"
+    if any(tok in up for tok in ("REAL", "FLOA", "DOUB")):
+        return "DOUBLE PRECISION"
+    if "BLOB" in up or "BYTEA" in up:
+        return "BYTEA"
+    if "BOOL" in up:
+        return "BOOLEAN"
+    return "TEXT"
+
+
+_INT_STR_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _coerce_pk_value(val: Any, pg_type: str | None) -> tuple[bool, Any]:
+    """Cast a PK value to its canonical PG Python type BEFORE comparing or deleting (Card #904 / PR #748 S3).
+
+    Prevents integer PKs receiving string `'5'` from missing integer `5` in `found_vals` and
+    falsely deleting valid PG rows! Returns `(ok, coerced_value)`.
+    """
+    if val is None:
+        return False, None
+    if pg_type is None:
+        return True, val
+    pt = pg_type.upper()
+    if pt == "BIGINT":
+        if isinstance(val, bool):
+            return False, None
+        if isinstance(val, int):
+            return True, val
+        if isinstance(val, float):
+            if not math.isfinite(val) or not val.is_integer():
+                return False, None
+            return True, int(val)
+        if isinstance(val, Decimal):
+            if not val.is_finite() or val != int(val):
+                return False, None
+            return True, int(val)
+        if isinstance(val, str):
+            s = val.strip()
+            if _INT_STR_RE.fullmatch(s):
+                return True, int(s)
+            return False, None
+        return False, None
+    if pt == "DOUBLE PRECISION":
+        if isinstance(val, bool):
+            return False, None
+        if isinstance(val, (int, float, Decimal)):
+            fv = float(val)
+            return (True, fv) if math.isfinite(fv) else (False, None)
+        if isinstance(val, str):
+            try:
+                fv = float(val.strip())
+                return (True, fv) if math.isfinite(fv) else (False, None)
+            except ValueError:
+                return False, None
+        return False, None
+    if pt == "TEXT":
+        if isinstance(val, str):
+            return True, val
+        if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+            return True, str(val)
+        return False, None
+    if pt == "BOOLEAN":
+        if isinstance(val, bool):
+            return True, val
+        if isinstance(val, int) and val in (0, 1):
+            return True, bool(val)
+        return False, None
+    return True, val
+
+
+def _infer_pg_type_from_sample(val: Any) -> str | None:
+    if isinstance(val, bool):
+        return "BOOLEAN"
+    if isinstance(val, int):
+        return "BIGINT"
+    if isinstance(val, float):
+        return "DOUBLE PRECISION"
+    if isinstance(val, str):
+        return "TEXT"
+    return None
+
+
+def _resolve_pk_pg_types(
+    meta: TableCatchupMeta,
+    pg_conn: Any = None,
+    learning_schema: str = "learning",
+) -> tuple[str | None, ...]:
+    """Resolve canonical PG column types aligned 1-to-1 with `meta.pk_columns`."""
+    if meta.pk_pg_types and len(meta.pk_pg_types) == len(meta.pk_columns):
+        return tuple(meta.pk_pg_types)
+    resolved: list[str | None] = []
+    # Optional live PG catalog fallback when TableCatchupMeta was constructed without pk_pg_types.
+    pg_col_types: dict[str, str] = {}
+    if pg_conn is not None and not hasattr(pg_conn, "conn"):
+        try:
+            with pg_conn.cursor() as cur:
+                cur.execute(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = %s AND table_name = %s",
+                    (learning_schema, meta.table),
+                )
+                for cname, dtype in cur.fetchall():
+                    dt = str(dtype or "").lower()
+                    if "int" in dt:
+                        pg_col_types[str(cname)] = "BIGINT"
+                    elif "double" in dt or "real" in dt or "numeric" in dt:
+                        pg_col_types[str(cname)] = "DOUBLE PRECISION"
+                    elif "bool" in dt:
+                        pg_col_types[str(cname)] = "BOOLEAN"
+                    elif "bytea" in dt:
+                        pg_col_types[str(cname)] = "BYTEA"
+                    else:
+                        pg_col_types[str(cname)] = "TEXT"
+        except Exception:
+            _safe_rollback(pg_conn)
+    for idx, pk in enumerate(meta.pk_columns):
+        if pk == "legacy_rowid":
+            resolved.append("BIGINT")
+        elif pk in pg_col_types:
+            resolved.append(pg_col_types[pk])
+        elif idx == 0 and meta.leading_pk_is_text:
+            resolved.append("TEXT")
+        else:
+            resolved.append(None)
+    return tuple(resolved)
+
+
+def _normalize_pk_tuple(
+    pk_vals: Sequence[Any],
+    pk_types: Sequence[str | None],
+) -> tuple[bool, tuple[Any, ...]]:
+    out: list[Any] = []
+    for val, pt in zip(pk_vals, pk_types):
+        ok, coerced = _coerce_pk_value(val, pt)
+        if not ok:
+            return False, ()
+        out.append(coerced)
+    return True, tuple(out)
+
+
 def _extract_diff_date_range(key_obj: Any, reason: str) -> tuple[str | None, str | None] | None:
     """Extract optional `(min_date, max_date)` discrepancy range passed by `#750` weekly parity (§12-1)."""
     if isinstance(key_obj, Mapping):
@@ -1583,6 +1769,74 @@ def _extract_diff_date_range(key_obj: Any, reason: str) -> tuple[str | None, str
     return None
 
 
+def _resolve_in_window_diff_scope(
+    meta: TableCatchupMeta,
+    key_obj: Any,
+    diff_range: tuple[str | None, str | None] | None,
+    now_utc: datetime,
+) -> tuple[bool, tuple[str, str, str] | None]:
+    """Check whether a `reconcile_queue_v1` diff date range is proven inside `meta`'s lookback window.
+
+    Card #904 (PR #748 S1 + PR #750 S3):
+      - When daily/weekly parity supplies a bounded date range (`diff_min_date`..`diff_max_date`)
+        that falls strictly inside `meta.keyrange_window_days` (or indexed `updated_at` window),
+        catch-up can reconcile the exact window slice and mark `'reconciled'` (instead of forcing
+        all 18 off-window-mutable tables into `'needs_weekend_reload'`).
+      - Unscoped markers (`diff_range is None`) and out-of-window ranges (`min_diff < window_start`)
+        MUST still return `(False, None)` so they escalate fail-closed to `'needs_weekend_reload'`.
+    """
+    if diff_range is None or not diff_range[0]:
+        return False, None
+
+    requested_col: str | None = None
+    if isinstance(key_obj, Mapping):
+        raw_col = key_obj.get("date_col")
+        if isinstance(raw_col, str) and raw_col.strip():
+            requested_col = raw_col.strip()
+
+    now_u = now_utc.astimezone(timezone.utc)
+
+    # 1. Indexed `full` keyrange tables (date_lookback, timestamp_lookback, dual partial, horizon_date)
+    if (
+        meta.keyrange_column
+        and meta.keyrange_mode != "cohort_keyrange"
+        and meta.keyrange_window_days
+        and meta.keyrange_window_days > 0
+    ):
+        if requested_col is not None and requested_col != meta.keyrange_column:
+            return False, None
+        is_ts = meta.keyrange_mode == "timestamp_lookback"
+        window_start_dt = now_u - timedelta(days=meta.keyrange_window_days)
+        window_start_str = format_utc_ts(window_start_dt) if is_ts else window_start_dt.strftime("%Y-%m-%d")
+        min_d = diff_range[0][:19] if is_ts else diff_range[0][:10]
+        if min_d < window_start_str:
+            return False, None
+        if diff_range[1]:
+            max_d = diff_range[1][:19] if is_ts else diff_range[1][:10]
+            if is_ts and len(max_d) == 10:
+                max_d = f"{max_d} 23:59:59"
+            if min_d <= max_d:
+                return True, (meta.keyrange_column, min_d, max_d)
+        return True, None
+
+    # 2. Indexed `updated_at` tables with bounded parity date range (<= 35d lookback)
+    if meta.catchup_class == "updated_at" and meta.updated_at_indexed and meta.updated_at_column:
+        if requested_col is not None and requested_col != meta.updated_at_column:
+            return False, None
+        min_raw = diff_range[0].strip()
+        max_raw = (diff_range[1] or "").strip()
+        if not max_raw:
+            return False, None
+        min_d = f"{min_raw[:10]} 00:00:00" if len(min_raw) == 10 else min_raw[:19]
+        max_d = f"{max_raw[:10]} 23:59:59" if len(max_raw) == 10 else max_raw[:19]
+        cutoff_str = format_utc_ts(now_u - timedelta(days=35))
+        if min_d < cutoff_str or min_d > max_d:
+            return False, None
+        return True, (meta.updated_at_column, min_d, max_d)
+
+    return False, None
+
+
 # ── Single-key & paginated table reconcile (F4, F8, Sugg #5) ─────────────────
 def _reconcile_single_key(
     *,
@@ -1594,9 +1848,16 @@ def _reconcile_single_key(
 ) -> str:
     safe_table = _safe_ident(meta.table)
     safe_pks = [_safe_ident(c) for c in meta.pk_columns]
+    pk_types = _resolve_pk_pg_types(meta, pg_conn, learning_schema)
+    cast_pk_map: dict[str, Any] = {}
+    for c, pt in zip(safe_pks, pk_types):
+        ok, coerced = _coerce_pk_value(pk_dict[c], pt)
+        if not ok:
+            raise ValueError(f"invalid_pk_cast:{c}")
+        cast_pk_map[c] = coerced
     cols_sql = ", ".join(f'"{_safe_ident(c)}"' for c in meta.all_columns)
     where_sql = " AND ".join(f'"{c}" = ?' for c in safe_pks)
-    params = [pk_dict[c] for c in safe_pks]
+    params = [cast_pk_map[c] for c in safe_pks]
     sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE {where_sql} LIMIT 1'
     rows = guarded_d1.query_guarded(
         sql,
@@ -1621,7 +1882,7 @@ def _reconcile_single_key(
         schema=learning_schema,
         table=safe_table,
         pk_columns=safe_pks,
-        pk_values=pk_dict,
+        pk_values=cast_pk_map,
     )
     return "deleted"
 
@@ -1636,19 +1897,29 @@ def _reconcile_pk_batch(
 ) -> str:
     """Reconcile an explicit list of PKs (`<= 250`, e.g. retention cold-archive DELETE / UPDATE, SPEC §15-2 F2).
 
+    Card #904 (PR #748 S3): Casts every PK value to its canonical PG column type BEFORE querying,
+    comparing against `found_vals`, or deleting from PG — preventing string `'5'` on an integer PK
+    from missing integer `5` in `found_vals` and falsely deleting valid PG rows.
     Batches single-column PK lookups (`WHERE pk IN (?, ...)`, <= 50 params/query) to minimize D1 HTTP calls.
-    Returns `'reconciled'` or `'needs_weekend_reload'` (if immutable trigger `P0001` rejects update/delete).
+    Returns `'reconciled'` or `'needs_weekend_reload'` (if immutable trigger `P0001` or invalid PK cast).
     """
     if not pk_batch:
         return "needs_weekend_reload"
     safe_table = _safe_ident(meta.table)
     safe_pks = [_safe_ident(c) for c in meta.pk_columns]
     cols_sql = ", ".join(f'"{_safe_ident(c)}"' for c in meta.all_columns)
+    pk_types = _resolve_pk_pg_types(meta, pg_conn, learning_schema)
 
     # Fast batched path for single-column explicit PKs (e.g. predictions.id, strategy_decision_log.decision_id).
     if len(safe_pks) == 1 and all(isinstance(item, Mapping) and safe_pks[0] in item for item in pk_batch):
         pk_col = safe_pks[0]
-        pk_vals = [item[pk_col] for item in pk_batch]
+        pk_type = pk_types[0] if pk_types else None
+        pk_vals: list[Any] = []
+        for item in pk_batch:
+            ok, coerced = _coerce_pk_value(item[pk_col], pk_type)
+            if not ok:
+                return "needs_weekend_reload"
+            pk_vals.append(coerced)
         try:
             for i in range(0, len(pk_vals), MAX_PK_BATCH_QUERY_SIZE):
                 chunk = pk_vals[i : i + MAX_PK_BATCH_QUERY_SIZE]
@@ -1661,7 +1932,13 @@ def _reconcile_pk_batch(
                     estimated_rows_read=max(1, len(chunk)),
                     allow_small_table_scan=False,
                 )
-                found_vals = {r[pk_col] for r in rows}
+                eff_type = pk_type
+                if eff_type is None and rows:
+                    eff_type = _infer_pg_type_from_sample(rows[0].get(pk_col))
+                found_vals: set[Any] = set()
+                for r in rows:
+                    ok_r, coerced_r = _coerce_pk_value(r[pk_col], eff_type)
+                    found_vals.add(coerced_r if ok_r else r[pk_col])
                 if rows:
                     pg_upsert_rows(
                         pg_conn,
@@ -1672,14 +1949,17 @@ def _reconcile_pk_batch(
                         rows=rows,
                         do_nothing=(meta.catchup_class == "append_only"),
                     )
-                for missing_v in chunk:
-                    if missing_v not in found_vals:
+                for raw_v in chunk:
+                    ok_c, cmp_v = _coerce_pk_value(raw_v, eff_type)
+                    if not ok_c:
+                        return "needs_weekend_reload"
+                    if cmp_v not in found_vals:
                         pg_delete_by_pk(
                             pg_conn,
                             schema=learning_schema,
                             table=safe_table,
                             pk_columns=safe_pks,
-                            pk_values={pk_col: missing_v},
+                            pk_values={pk_col: cmp_v},
                         )
             return "reconciled"
         except Exception as exc:
@@ -1694,15 +1974,20 @@ def _reconcile_pk_batch(
             if not isinstance(item, Mapping):
                 return "needs_weekend_reload"
             if all(pk in item for pk in safe_pks):
-                _reconcile_single_key(
-                    guarded_d1=guarded_d1,
-                    pg_conn=pg_conn,
-                    learning_schema=learning_schema,
-                    meta=meta,
-                    pk_dict=item,
-                )
+                try:
+                    _reconcile_single_key(
+                        guarded_d1=guarded_d1,
+                        pg_conn=pg_conn,
+                        learning_schema=learning_schema,
+                        meta=meta,
+                        pk_dict=item,
+                    )
+                except ValueError:
+                    return "needs_weekend_reload"
             elif "_rowid_" in item and not meta.without_rowid:
-                rid = item["_rowid_"]
+                ok_rid, rid = _coerce_pk_value(item["_rowid_"], "BIGINT")
+                if not ok_rid:
+                    return "needs_weekend_reload"
                 sql = f'SELECT {cols_sql} FROM "{safe_table}" WHERE _rowid_ = ? LIMIT 1'
                 rows = guarded_d1.query_guarded(
                     sql,
@@ -2186,30 +2471,51 @@ def _estimate_table_window_rows(
     anchor_dt: datetime,
     solo_trigger_rows: int,
     cache: dict[tuple[str, str], int],
+    explicit_date_scope: tuple[str, str, str] | None = None,
 ) -> tuple[int, int]:
-    """Dynamically estimate rows in `meta`'s keyrange window before starting reconcile (CR r5 F1).
+    """Dynamically estimate rows in `meta`'s keyrange window before starting reconcile (CR r5 F1, Card #904 S2).
 
-    Returns `(estimated_window_rows, probe_d1_rows_read)`:
+    Returns `(estimated_window_rows, probe_d1_rows_read)` taking `max(PG_est, D1_est)`:
       1. Returns immediately if catalog `estimated_window_rows` already >= `solo_trigger_rows` (0 D1 reads).
       2. Queries PG indexed `COUNT(*)` across branches (0 D1 rows_read — catches `strategy_label_matrix_v4`
-         and `strategy_decision_log` with ZERO D1 cost in production!).
-      3. Only when PG count < `solo_trigger_rows` (e.g. PG empty/lagging), runs a lightweight
-         EXPLAIN-gated D1 covering-index probe (`LIMIT solo_trigger+1` for small test caps, or
-         min/max date seek + 1-2 day bounded count extrapolation for 200k prod caps).
+         and `strategy_decision_log` with ZERO D1 cost when PG is caught up).
+      3. Whenever PG count < `solo_trigger_rows` (e.g. PG lagging 3 trading days behind D1), runs a
+         zero-SCAN EXPLAIN-gated D1 covering-index probe (NO `SELECT COUNT(*) FROM (SELECT ...)` subquery,
+         which produces `SCAN (subquery-1)` in SQLite!) and takes `max(pg_total, d1_est)`.
     """
-    if not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days:
-        return max(0, int(meta.estimated_window_rows)), 0
+    est_branches: list[tuple[str, tuple[Any, ...], str, tuple[Any, ...], str, Any, Any]] = []
+    if explicit_date_scope is not None:
+        d_col, d_min, d_max = explicit_date_scope
+        safe_col = _safe_ident(d_col)
+        mode = meta.keyrange_mode or "date_lookback"
+        if meta.keyrange_column == safe_col and mode == "date_lookback_dual_partial_index":
+            pcol = _safe_ident(meta.partial_null_column or "counterfactual_reward")
+            est_branches = [
+                (f'"{pcol}" IS NULL', (), f'"{pcol}" IS NULL AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (d_min, d_max), safe_col, d_min, d_max),
+                (f'"{pcol}" IS NOT NULL', (), f'"{pcol}" IS NOT NULL AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (d_min, d_max), safe_col, d_min, d_max),
+            ]
+        elif meta.keyrange_column == safe_col and mode == "horizon_date_lookback":
+            for h in (meta.horizon_values or DEFAULT_HORIZON_VALUES):
+                est_branches.append(
+                    ('"horizon_days" = ?', (int(h),), f'"horizon_days" = %s AND "{safe_col}" >= %s AND "{safe_col}" <= %s', (int(h), d_min, d_max), safe_col, d_min, d_max)
+                )
+        else:
+            est_branches = [("", (), f'"{safe_col}" >= %s AND "{safe_col}" <= %s', (d_min, d_max), safe_col, d_min, d_max)]
+        cutoff_key = f"scope:{safe_col}:{d_min}..{d_max}"
+    else:
+        if not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days:
+            return max(0, int(meta.estimated_window_rows)), 0
+        raw_branches = _build_keyrange_branches(meta, anchor_dt)
+        if not raw_branches:
+            return max(0, int(meta.estimated_window_rows)), 0
+        est_branches = [(*b, None) for b in raw_branches]
+        cutoff_key = str(raw_branches[0][5])
 
-    branches = _build_keyrange_branches(meta, anchor_dt)
-    if not branches:
-        return max(0, int(meta.estimated_window_rows)), 0
-
-    cutoff_key = str(branches[0][5])
     cache_key = (meta.table, cutoff_key)
     if cache_key in cache:
         return cache[cache_key], 0
 
-    best_est = max(0, int(meta.estimated_window_rows))
+    best_est = 0 if explicit_date_scope is not None else max(0, int(meta.estimated_window_rows))
     if best_est >= solo_trigger_rows:
         cache[cache_key] = best_est
         return best_est, 0
@@ -2217,7 +2523,7 @@ def _estimate_table_window_rows(
     # 1. PG indexed COUNT(*) across branches (0 D1 rows_read).
     pg_total = 0
     pg_ok = True
-    for _, _, pg_where, pg_params, _, _ in branches:
+    for _, _, pg_where, pg_params, _, _, _ in est_branches:
         cnt = pg_count_where(
             pg_conn,
             schema=learning_schema,
@@ -2235,69 +2541,82 @@ def _estimate_table_window_rows(
         cache[cache_key] = best_est
         return best_est, 0
 
-    # 2. Lightweight D1 indexed probe when PG count < solo_trigger_rows.
+    # 2. Lightweight zero-SCAN D1 indexed probe whenever PG count < solo_trigger_rows (Card #904 S2).
     probe_rows_read = 0
-    if learning_reader is None or meta.estimated_rows < DEFAULT_SMALL_TABLE_ROW_THRESHOLD:
+    if learning_reader is None:
         cache[cache_key] = best_est
         return best_est, 0
 
     safe_table = _safe_ident(meta.table)
+    is_ts = meta.keyrange_mode == "timestamp_lookback" or (
+        explicit_date_scope is not None and len(str(explicit_date_scope[1])) > 10
+    )
     d1_est = 0
     try:
-        for d1_prefix, d1_prefix_params, _, _, range_col, cutoff in branches:
+        for d1_prefix, d1_prefix_params, _, _, range_col, cutoff, upper in est_branches:
             safe_col = _safe_ident(range_col)
             prefix = f"{d1_prefix} AND " if d1_prefix else ""
+            if upper is not None:
+                range_where = f'{prefix}"{safe_col}" >= ? AND "{safe_col}" <= ?'
+                range_params: list[Any] = [*d1_prefix_params, cutoff, upper]
+            else:
+                range_where = f'{prefix}"{safe_col}" >= ?'
+                range_params = [*d1_prefix_params, cutoff]
+
             if solo_trigger_rows <= 20_000:
+                # Direct covering-index probe WITHOUT derived-table subquery (zero `SCAN (subquery-1)`!).
                 probe_limit = max(1, int(solo_trigger_rows) + 1)
-                probe_sql = (
-                    f'SELECT COUNT(*) AS cnt FROM ('
-                    f'SELECT 1 FROM "{safe_table}" WHERE {prefix}"{safe_col}" >= ? LIMIT ?'
-                    f")"
-                )
-                probe_params = [*d1_prefix_params, cutoff, probe_limit]
+                probe_sql = f'SELECT 1 FROM "{safe_table}" WHERE {range_where} LIMIT ?'
+                probe_params = [*range_params, probe_limit]
                 plan = learning_reader.explain(probe_sql, probe_params)
                 if plan and not explain_plan_has_scan(plan):
                     res = learning_reader.query(probe_sql, probe_params)
                     probe_rows_read += max(0, int(res.rows_read))
-                    if res.rows:
-                        d1_est += int(res.rows[0].get("cnt") or 0)
+                    d1_est += len(res.rows)
             else:
-                # Production scale (200k): 2 index seeks (min/max date, 1 row each) + 1-day bounded count.
+                # Production scale (200k): 2 index seeks (min/max date, 1 row each) + direct indexed 1-day COUNT(*).
                 min_sql = (
                     f'SELECT "{safe_col}" AS v FROM "{safe_table}" '
-                    f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" ASC LIMIT 1'
+                    f'WHERE {range_where} ORDER BY "{safe_col}" ASC LIMIT 1'
                 )
                 max_sql = (
                     f'SELECT "{safe_col}" AS v FROM "{safe_table}" '
-                    f'WHERE {prefix}"{safe_col}" >= ? ORDER BY "{safe_col}" DESC LIMIT 1'
+                    f'WHERE {range_where} ORDER BY "{safe_col}" DESC LIMIT 1'
                 )
-                min_params = [*d1_prefix_params, cutoff]
-                min_plan = learning_reader.explain(min_sql, min_params)
+                min_plan = learning_reader.explain(min_sql, range_params)
                 if not min_plan or explain_plan_has_scan(min_plan):
                     continue
-                min_res = learning_reader.query(min_sql, min_params)
+                min_res = learning_reader.query(min_sql, range_params)
                 probe_rows_read += max(0, int(min_res.rows_read))
                 if not min_res.rows or min_res.rows[0].get("v") is None:
                     continue
                 min_v = str(min_res.rows[0]["v"])
 
-                max_res = learning_reader.query(max_sql, min_params)
+                max_res = learning_reader.query(max_sql, range_params)
                 probe_rows_read += max(0, int(max_res.rows_read))
                 max_v = str(max_res.rows[0]["v"]) if (max_res.rows and max_res.rows[0].get("v") is not None) else min_v
 
-                day_sql = (
-                    f'SELECT COUNT(*) AS cnt FROM ('
-                    f'SELECT 1 FROM "{safe_table}" WHERE {prefix}"{safe_col}" = ? LIMIT 50001'
-                    f")"
-                )
-                day_params = [*d1_prefix_params, max_v]
-                day_plan = learning_reader.explain(day_sql, day_params)
-                if not day_plan or explain_plan_has_scan(day_plan):
-                    continue
-                day_res = learning_reader.query(day_sql, day_params)
-                probe_rows_read += max(0, int(day_res.rows_read))
-                max_day_cnt = int(day_res.rows[0].get("cnt") or 0) if day_res.rows else 0
-                if min_v == max_v:
+                def _probe_single_day_count(day_val: str) -> int:
+                    nonlocal probe_rows_read
+                    if is_ts:
+                        day_prefix = day_val[:10]
+                        d_sql = (
+                            f'SELECT COUNT(*) AS cnt FROM "{safe_table}" '
+                            f'WHERE {prefix}"{safe_col}" >= ? AND "{safe_col}" <= ?'
+                        )
+                        d_params: list[Any] = [*d1_prefix_params, f"{day_prefix} 00:00:00", f"{day_prefix} 23:59:59"]
+                    else:
+                        d_sql = f'SELECT COUNT(*) AS cnt FROM "{safe_table}" WHERE {prefix}"{safe_col}" = ?'
+                        d_params = [*d1_prefix_params, day_val]
+                    d_plan = learning_reader.explain(d_sql, d_params)
+                    if not d_plan or explain_plan_has_scan(d_plan):
+                        return 0
+                    d_res = learning_reader.query(d_sql, d_params)
+                    probe_rows_read += max(0, int(d_res.rows_read))
+                    return int(d_res.rows[0].get("cnt") or 0) if d_res.rows else 0
+
+                max_day_cnt = _probe_single_day_count(max_v)
+                if min_v[:10] == max_v[:10]:
                     d1_est += max_day_cnt
                 else:
                     try:
@@ -2307,7 +2626,12 @@ def _estimate_table_window_rows(
                         est_active_days = max(2, min(cal_days, int(round(cal_days * 5 / 7)) + 1))
                     except ValueError:
                         est_active_days = max(2, int(meta.keyrange_window_days or 14))
-                    d1_est += max_day_cnt * est_active_days
+                    branch_est = max_day_cnt * est_active_days
+                    if branch_est < solo_trigger_rows:
+                        # Guard against partial/half-written latest day (`max_v`) by also checking `min_v`.
+                        min_day_cnt = _probe_single_day_count(min_v)
+                        branch_est = max(max_day_cnt, min_day_cnt) * est_active_days
+                    d1_est += branch_est
     except D1OverloadStopError:
         raise
     except Exception:
@@ -3329,9 +3653,16 @@ def _run_catchup_locked(
     solo_trigger_rows = max(1, int(max_rows_read_per_run * SOLO_LARGE_TRIGGER_RATIO))
     solo_cap = max(max_rows_read_per_run, int(large_table_solo_max_rows_read))
 
-    def _is_large_window_table(meta: TableCatchupMeta, marked_dt: datetime) -> bool:
+    def _is_large_window_table(
+        meta: TableCatchupMeta,
+        marked_dt: datetime,
+        *,
+        explicit_date_scope: tuple[str, str, str] | None = None,
+    ) -> bool:
         nonlocal extra_solo_rows_read
-        if not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days:
+        if explicit_date_scope is None and (
+            not meta.keyrange_column or meta.keyrange_mode == "cohort_keyrange" or not meta.keyrange_window_days
+        ):
             return False
         anchor_dt = min(marked_dt.astimezone(timezone.utc), now)
         est, probe_rr = _estimate_table_window_rows(
@@ -3342,6 +3673,7 @@ def _run_catchup_locked(
             anchor_dt=anchor_dt,
             solo_trigger_rows=solo_trigger_rows,
             cache=window_est_cache,
+            explicit_date_scope=explicit_date_scope,
         )
         if probe_rr > 0:
             guarded_d1.total_rows_read += probe_rr
@@ -3680,10 +4012,12 @@ def _run_catchup_locked(
                             result.weekend_reload_required_tables.append(tname)
                     continue
 
-                # 4. Table-level reconcile_queue_v1 entry — shared F1 dynamic large-window solo pass!
+                # 4. Table-level reconcile_queue_v1 entry — shared F1 dynamic large-window solo pass
+                #    + Card #904 (PR #748 S1 + PR #750 S3) bounded parity date-range reconciliation!
                 enqueued_dt = parse_utc_ts(q_item.get("enqueued_at")) or now
                 diff_range = _extract_diff_date_range(key_obj, q_item.get("reason") or "")
-                is_large = _is_large_window_table(meta, enqueued_dt)
+                in_window_scoped, explicit_scope = _resolve_in_window_diff_scope(meta, key_obj, diff_range, now)
+                is_large = _is_large_window_table(meta, enqueued_dt, explicit_date_scope=explicit_scope)
                 if is_large:
                     if guarded_d1.total_rows_read > 0 or extra_solo_rows_read > 0:
                         logger.info(
@@ -3696,7 +4030,8 @@ def _run_catchup_locked(
                         meta=meta,
                         marked_dt=enqueued_dt,
                         diff_date_range=diff_range,
-                        allow_off_window_reconciled=False,
+                        allow_off_window_reconciled=in_window_scoped,
+                        explicit_date_scope=explicit_scope,
                     )
                     if solo_outcome == "reconciled":
                         pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
@@ -3715,17 +4050,29 @@ def _run_catchup_locked(
                                 result.weekend_reload_required_tables.append(tname)
                     break
 
-                outcome = _reconcile_table_dirty(
-                    guarded_d1=guarded_d1,
-                    pg_conn=pg_conn,
-                    learning_schema=learning_schema,
-                    meta=meta,
-                    marked_at_utc=enqueued_dt,
-                    now_utc=now,
-                    small_table_page_size=small_table_page_size,
-                    small_table_threshold=small_table_threshold,
-                    diff_date_range=diff_range,
-                )
+                if explicit_scope is not None:
+                    outcome = _reconcile_explicit_date_range(
+                        guarded_d1=guarded_d1,
+                        pg_conn=pg_conn,
+                        learning_schema=learning_schema,
+                        meta=meta,
+                        date_col=explicit_scope[0],
+                        min_date=explicit_scope[1],
+                        max_date=explicit_scope[2],
+                    )
+                else:
+                    outcome = _reconcile_table_dirty(
+                        guarded_d1=guarded_d1,
+                        pg_conn=pg_conn,
+                        learning_schema=learning_schema,
+                        meta=meta,
+                        marked_at_utc=enqueued_dt,
+                        now_utc=now,
+                        small_table_page_size=small_table_page_size,
+                        small_table_threshold=small_table_threshold,
+                        diff_date_range=diff_range,
+                        allow_off_window_reconciled=in_window_scoped,
+                    )
                 if outcome == "reconciled":
                     pg_mark_reconcile_queue_state(pg_conn, [qid], state="reconciled", mirror_schema=mirror_schema)
                     result.reconcile_queue_processed += 1

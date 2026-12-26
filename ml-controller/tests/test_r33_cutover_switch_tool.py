@@ -99,14 +99,29 @@ def world(monkeypatch, tmp_path):
             learning.pointer.update({k: packet['ensemble_row'][k] for k in r33_switch.IDENTITY_KEYS})
         return {'status': 'ok'} if confirm else {'status': 'dry_run', 'can_promote': True}
     monkeypatch.setattr(tool, '_promote', promote)
+    # Policy JSON fixture (single threshold owner per Wei 12/21 Q3 & 12/22 AQ).
+    policy_path = tmp_path / 'r33_auto_promotion_policy.json'
+    policy_path.write_text(json.dumps({
+        'schema_version': 'r33-auto-promotion-policy-v1',
+        'scope': 'paper',
+        'thresholds': {
+            'l3_monthly_nonregression': {
+                'hac_level': 0.90,
+                'min_upper_bound': 0.0,
+                'min_paired_days': 20,
+                'recipe_bh_q': 0.10,
+                'recipe_net_excess_insufficient': 'undetermined',
+            }
+        },
+    }))
     # The fixture's kv-config `before` is pre-R33 (no swing exit fields), so its rollback names them.
-    run = lambda command, step, execute=False, swing=(None, None): tool.activate(
+    run = lambda command, step, execute=False, swing=(None, None), policy=policy_path: tool.activate(
         Namespace(out=tmp_path, step=step, execute=execute, swing_hard_stop_pct=swing[0],
-                  swing_max_hold_sessions=swing[1]), undo=command == 'rollback')
+                  swing_max_hold_sessions=swing[1], policy=policy), undo=command == 'rollback')
     restored = deepcopy(packet['writes']['kv-config']['before'])
     restored['exit'] = {**restored.get('exit', {}), **ORL}
     return types.SimpleNamespace(packet=packet, kv=kv, learning=learning, writes=writes, run=run, live=live,
-                                 restored=restored,
+                                 restored=restored, policy_path=policy_path,
                                  out=tmp_path, blobs=blobs, deployed=deployed, head=head, dirty=dirty, worker=worker)
 
 
@@ -117,7 +132,8 @@ ORL_ARGS = (-.08, 20)
 
 def _validate_at(validate):
     from test_r33_switch import NOW
-    return lambda packet, now, rollback=False: validate(packet, now=NOW, rollback=rollback)
+    return lambda packet, now, rollback=False, nonregression_thresholds=None: validate(
+        packet, now=NOW, rollback=rollback, nonregression_thresholds=nonregression_thresholds)
 
 
 def test_steps_run_one_at_a_time_and_only_in_order(world):
@@ -398,14 +414,30 @@ def _full_fit_metadata(model, known='2026-10-30', **fit):
 def prepare_world(world, monkeypatch, tmp_path):
     """prepare's reads up to the serving table: the label attestation runs on full-fit metadata."""
     import hashlib
-    from test_r33_switch import _bundle, _nonregression
+    from test_r33_switch import LIVE_SERVING_MODELS, _bundle, _nonregression, _nonregression_provenance
     from services import d1_domain_client
     bundle = _bundle()
     bundle_bytes = json.dumps(bundle).encode()
     bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
     nr_raw, nr_sha = _nonregression(cohort_id=bundle['cohort_id'], bundle_sha256=bundle_sha)
     nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
-    blobs = {'bundle.json': bundle_bytes, bundle['oof_checks']['path']: b'{}', nr_path: nr_raw}
+    prov_raw = _nonregression_provenance(
+        series_sha256=nr_sha, new_cohort_id=bundle['cohort_id'],
+        prev_cohort_id='old', serving_models=LIVE_SERVING_MODELS,
+    )
+    prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+    live_bundle = {
+        'cohort_id': 'old',
+        'calibration': {'model_order': list(LIVE_SERVING_MODELS)},
+        'artifacts': {m: {} for m in LIVE_SERVING_MODELS},
+    }
+    blobs = {
+        'bundle.json': bundle_bytes,
+        bundle['oof_checks']['path']: b'{}',
+        nr_path: nr_raw,
+        prov_path: prov_raw,
+        'r33/monthly_candidates/old/bundle.json': json.dumps(live_bundle).encode(),
+    }
     for model, item in bundle['artifacts'].items():
         blobs[item['metadata_path']] = json.dumps(_full_fit_metadata(model)).encode()
 
@@ -422,7 +454,7 @@ def prepare_world(world, monkeypatch, tmp_path):
     (tmp_path / 'no-config-changes').mkdir()
     monkeypatch.setattr(tool, 'CONFIG_CHANGES_DIR', tmp_path / 'no-config-changes')
     args = Namespace(out=tmp_path / 'prepare', bundle_path='bundle.json', serving_table=tmp_path / 'no-table.json',
-                     nonregression_sha256=nr_sha)
+                     nonregression_sha256=nr_sha, policy=world.policy_path)
     return types.SimpleNamespace(bundle=bundle, bundle_sha=bundle_sha, blobs=blobs, args=args, world=world)
 
 
@@ -865,13 +897,15 @@ def test_t11_prepare_refuses_missing_nonregression_sha_before_rebuild_and_check(
 
 def test_t12_prepare_blocks_and_saves_nonregression_json_before_rebuild(prepare_world, monkeypatch, capsys):
     from services import r33_crossfit_serving
-    from test_r33_switch import _nonregression
+    from test_r33_switch import _nonregression, _nonregression_provenance
     monkeypatch.setattr(r33_crossfit_serving, 'rebuild_and_check',
                         lambda *a, **kw: (_ for _ in ()).throw(AssertionError('rebuild_and_check should not run')))
     bad_raw, bad_sha = _nonregression(cohort_id='c1', bundle_sha256=prepare_world.bundle_sha,
                                       diffs={('composition', None, 'net_excess'): [-0.02] * 20})
     nr_path = r33_switch.nonregression_path('c1')
+    prov_path = r33_switch.nonregression_provenance_path('c1')
     prepare_world.blobs[nr_path] = bad_raw
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256=bad_sha)
     prepare_world.args.nonregression_sha256 = bad_sha
     with pytest.raises(SystemExit, match='r33_switch:nonregression_would_block_cutover:composition:-:net_excess'):
         tool.prepare(prepare_world.args)
@@ -915,7 +949,7 @@ def test_t15_rollback_dry_run_accepts_old_packet_without_nonregression(world):
     # Forward activate refuses it, while rollback dry-run succeeds.
     with pytest.raises(RuntimeError, match='r33_switch:packet_nonregression_invalid'):
         world.run('activate', 'admission')
-    world.run('rollback', 'kv-config', swing=ORL_ARGS)
+    world.run('rollback', 'kv-config', swing=ORL_ARGS, policy=None)
     assert (world.out / 'rollback-kv-config-dry-run.json').exists()
 
 
@@ -929,7 +963,7 @@ def _setup_full_prepare_world(world, monkeypatch, tmp_path, *, signal=0.01, fit_
     from services import d1_domain_client, r33_calibration_job, r33_crossfit_serving as serving
     from services import r33_probability_table as prob
     from test_r33_rank_pool import _pool_table
-    from test_r33_switch import _bundle, _inputs as switch_inputs, _nonregression
+    from test_r33_switch import LIVE_SERVING_MODELS, _bundle, _inputs as switch_inputs, _nonregression, _nonregression_provenance
 
     inp = switch_inputs()
     bundle = _bundle()
@@ -938,7 +972,23 @@ def _setup_full_prepare_world(world, monkeypatch, tmp_path, *, signal=0.01, fit_
     bundle_sha = hashlib.sha256(bundle_bytes).hexdigest()
     nr_raw, nr_sha = _nonregression(cohort_id=bundle['cohort_id'], bundle_sha256=bundle_sha)
     nr_path = r33_switch.nonregression_path(bundle['cohort_id'])
-    blobs = {bundle_path: bundle_bytes, bundle['oof_checks']['path']: b'{}', nr_path: nr_raw}
+    prov_raw = _nonregression_provenance(
+        series_sha256=nr_sha, new_cohort_id=bundle['cohort_id'],
+        prev_cohort_id='old', serving_models=LIVE_SERVING_MODELS,
+    )
+    prov_path = r33_switch.nonregression_provenance_path(bundle['cohort_id'])
+    live_bundle = {
+        'cohort_id': 'old',
+        'calibration': {'model_order': list(LIVE_SERVING_MODELS)},
+        'artifacts': {m: {} for m in LIVE_SERVING_MODELS},
+    }
+    blobs = {
+        bundle_path: bundle_bytes,
+        bundle['oof_checks']['path']: b'{}',
+        nr_path: nr_raw,
+        prov_path: prov_raw,
+        'r33/monthly_candidates/old/bundle.json': json.dumps(live_bundle).encode('utf-8'),
+    }
     for model, item in bundle['artifacts'].items():
         blobs[item['metadata_path']] = json.dumps(_full_fit_metadata(model)).encode('utf-8')
 
@@ -1041,6 +1091,7 @@ def _setup_full_prepare_world(world, monkeypatch, tmp_path, *, signal=0.01, fit_
         swing_hard_stop_pct=inp['exit_rules']['swingHardStopPct'],
         swing_max_hold_sessions=inp['exit_rules']['swingMaxHoldSessions'],
         nonregression_sha256=nr_sha,
+        policy=world.policy_path,
         recalibration_approval=None,
         config_changes=None,
         no_config_changes=False,
@@ -1092,8 +1143,8 @@ def test_s2_prepare_fit_failure_records_truncated_error_and_still_seals_packet(w
     assert set(packet['probability_table']) == {'error'}
     assert packet['probability_table']['error'].startswith('ops_d1_proxy_down:')
     assert len(packet['probability_table']['error']) == 200
-    from test_r33_switch import NOW
-    r33_switch.validate_packet(deepcopy(packet), now=NOW)
+    from test_r33_switch import NOW, TEST_NR_THRESHOLDS
+    r33_switch.validate_packet(deepcopy(packet), now=NOW, nonregression_thresholds=TEST_NR_THRESHOLDS)
 
     summary = json.loads(capsys.readouterr().out.strip().splitlines()[-1])['probability_table']
     assert summary['serving_usable'] is False and summary['error'] == packet['probability_table']['error']
@@ -1299,7 +1350,8 @@ def test_s5_e2e_prepare_r33_row_daily_loader_and_probability_for_view(
 
     for step in r33_switch.STEPS[:4]:
         tool.activate(Namespace(out=env.out, step=step, execute=True,
-                                swing_hard_stop_pct=None, swing_max_hold_sessions=None), undo=False)
+                                swing_hard_stop_pct=None, swing_max_hold_sessions=None,
+                                policy=env.args.policy), undo=False)
 
     # Both skill > 0 and skill <= 0 tables are uploaded to GCS (skill <= 0 stays as evidence).
     prob_path = packet['probability_table']['path']
@@ -1323,3 +1375,70 @@ def test_s5_e2e_prepare_r33_row_daily_loader_and_probability_for_view(
     else:
         assert loaded is None
         assert prob.probability_for_view(loaded, ev2) is None
+
+
+def test_t16_prepare_and_activate_require_valid_policy_file_and_respect_policy_thresholds(prepare_world, world, tmp_path):
+    """Card #841 / Wei 12/21 Q3: CLI reads nonregression thresholds strictly from --policy (fail-closed)."""
+    missing = tmp_path / 'does_not_exist_policy.json'
+    prepare_world.args.policy = missing
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_missing:'):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()
+
+    bad_policy = tmp_path / 'bad_policy.json'
+    bad_policy.write_text(json.dumps({'schema_version': 'r33-auto-promotion-policy-v1', 'thresholds': {}}))
+    prepare_world.args.policy = bad_policy
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_invalid:'):
+        tool.prepare(prepare_world.args)
+
+    # Tightening policy min_paired_days to 25 blocks the 20-day fixture (proves CLI uses policy file).
+    strict_policy = tmp_path / 'strict_policy.json'
+    strict_policy.write_text(json.dumps({
+        'schema_version': 'r33-auto-promotion-policy-v1',
+        'thresholds': {
+            'l3_monthly_nonregression': {
+                'hac_level': 0.90, 'min_upper_bound': 0.0, 'min_paired_days': 25,
+                'recipe_bh_q': 0.10, 'recipe_net_excess_insufficient': 'undetermined',
+            }
+        },
+    }))
+    prepare_world.args.policy = strict_policy
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_insufficient_days:.*n=20<25'):
+        tool.prepare(prepare_world.args)
+
+    # Forward activate refuses missing or mismatched policy thresholds.
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_policy_missing:'):
+        world.run('activate', 'kv-config', policy=missing)
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_insufficient_days:.*n=20<25'):
+        world.run('activate', 'kv-config', policy=strict_policy)
+
+
+def test_t17_prepare_verifies_nonregression_provenance_fail_closed(prepare_world):
+    """Card #907 / SPEC A4 & A6 #6: tool.prepare rejects missing/mismatched provenance before rebuild."""
+    from test_r33_switch import _nonregression_provenance
+
+    prov_path = r33_switch.nonregression_provenance_path('c1')
+    nr_sha = prepare_world.args.nonregression_sha256
+
+    # 1. Wrong prev_cohort_id
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256=nr_sha, prev_cohort_id='wrong-prev')
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_prev_cohort_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 2. Wrong serving_models (differs from live bundle)
+    prepare_world.blobs[prov_path] = _nonregression_provenance(
+        series_sha256=nr_sha, prev_cohort_id='old', serving_models=('LightGBM', 'ExtraTrees')
+    )
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_serving_models_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 3. Wrong outputs.series_sha256
+    prepare_world.blobs[prov_path] = _nonregression_provenance(series_sha256='0' * 64, prev_cohort_id='old')
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_series_sha_mismatch'):
+        tool.prepare(prepare_world.args)
+
+    # 4. Missing provenance blob
+    del prepare_world.blobs[prov_path]
+    with pytest.raises(RuntimeError, match='r33_switch:nonregression_provenance_missing:' + prov_path):
+        tool.prepare(prepare_world.args)
+    assert not (prepare_world.args.out / 'packet.json').exists()

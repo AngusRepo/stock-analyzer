@@ -135,13 +135,14 @@ test('stop-outs from before the open still scale E in session', async () => {
 })
 
 // B2: the production consumer of the single-name cap. Wei 12/06 (單檔上限＝maxSingleNamePct/greenTargetExposure × E，
-// E 是唯一降風險 owner): name_cap = min(cap, cap / green x E). E = level target x P1/P5/P6, so a layer outside E (P4
-// high-vol breadth) leaves the cap alone, P7 stays off the plan's name_cap, and a halt (black) is 0.
+// E 是唯一降風險 owner): name_cap = min(cap, cap / green x E). E = level target x P1/P5/P6, so low bull alignment
+// (retired per Card #939) leaves P4 un-triggered and keeps E/name_cap identical, P7 stays off the plan's name_cap,
+// and a halt (black) is 0.
 const B2_CASES = [
   // name, level, score, P5 stops, P7, bull alignment, expected E
   ['green', 'green', 10, 0, false, 60, P.greenTargetExposure],
   ['P5 loss streak', 'green', 10, 3, false, 60, P.greenTargetExposure * .5],
-  ['P4 high-vol only (outside E)', 'green', 10, 0, false, 10, P.greenTargetExposure],
+  ['low bull alignment (no P4 trigger)', 'green', 10, 0, false, 10, P.greenTargetExposure],
   ['ORANGE market', 'orange', 50, 0, false, 60, P.orangeTargetExposure],
   ['RED market', 'red', 70, 0, false, 60, P.redTargetExposure],
   ['RED and P5', 'red', 70, 3, false, 60, P.redTargetExposure * .5],
@@ -159,7 +160,7 @@ for (const [name, level, score, stops, p7, alignment, E] of B2_CASES) {
       const ctx = (await withPaperExecutionScope(f.ports, () => captureL4AccountContext(f.env, '2026-09-11'))).result
       if (stops) assert.ok(r.triggeredLayers.includes('P5'))
       if (p7) assert.ok(r.triggeredLayers.includes('P7') && (r.newBuyNameScale as number) < 1, JSON.stringify(r.triggeredLayers))
-      if (alignment < 20) assert.ok(r.triggeredLayers.includes('P3') && r.maxPositionPct < .08, `${r.triggeredLayers} ${r.maxPositionPct}`)
+      if (alignment < 20) assert.ok(!r.triggeredLayers.includes('P3') && r.maxPositionPct === .08, `${r.triggeredLayers} ${r.maxPositionPct}`)
       if (level === 'red') assert.equal(r.marketTargetExposurePct, P.redTargetExposure)
       assert.equal(r.halt, false)
       assert.ok(Math.abs((r.targetExposurePct as number) - E) < 1e-12, String(r.targetExposurePct))

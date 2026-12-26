@@ -614,6 +614,125 @@ class RepoHygieneTests(unittest.TestCase):
                 f"Expected allowlisted file proxy call to fail, got: {findings_allowlisted_proxy}",
             )
 
+    def test_p9_windows_portability_blocks_bad_examples_and_accepts_guarded_controls(self) -> None:
+        """Card #960: static guard catches unguarded POSIX mode checks and hardcoded path delimiters/separators."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_clean_repo(root)
+
+            # ── Clean controls (must PASS) ──
+            _write(
+                root,
+                "worker/src/lib/okPortable.test.ts",
+                "import assert from 'node:assert/strict'\n"
+                "import fs from 'node:fs'\n"
+                "import path from 'node:path'\n"
+                "import { fileURLToPath } from 'node:url'\n"
+                "const ROOT = fileURLToPath(new URL('../../', import.meta.url))\n"
+                "const rel = path.relative(ROOT, file).replace(/\\\\/g, '/')\n"
+                "const env = { PYTHONPATH: [ROOT, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter) }\n"
+                "const httpPath = new URL('https://example.com/api/health').pathname\n"
+                "if (process.platform !== 'win32') {\n"
+                "  const mode = fs.statSync(spoolPath).mode & 0o777\n"
+                "  assert.equal(mode, 0o600)\n"
+                "}\n"
+                "function helper(p: string, platform = process.platform) {\n"
+                "  if (platform === 'win32') return false\n"
+                "  assert.equal(fs.statSync(p).mode & 0o777, 0o600)\n"
+                "  return true\n"
+                "}\n"
+                "// Comment mentioning fs.statSync(x).mode & 0o777 and PYTHONPATH: [a, b].join(':') must not trigger\n",
+            )
+            _write(
+                root,
+                "ml-controller/tests/test_ok_portable.py",
+                "import os\nimport stat\nimport sys\n\n"
+                "def test_guarded(tmp_path):\n"
+                "    env = {'PYTHONPATH': os.pathsep.join([str(tmp_path), 'b'])}\n"
+                "    if sys.platform != 'win32':\n"
+                "        assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700\n",
+            )
+            _write(
+                root,
+                "ml-controller/tests/test_ok_skipif.py",
+                "import os\nimport pytest\n\n"
+                "pytestmark = pytest.mark.skipif(os.name == 'nt', reason='linux only')\n\n"
+                "def test_linux_only(tmp_path):\n"
+                "    assert tmp_path.stat().st_mode & 0o777 == 0o700\n",
+            )
+            self.assertEqual(hygiene.run_all_checks(root), [])
+
+            # ── Bad examples (EVERY one must turn RED) ──
+            # 1) Card #960 exact failure: unguarded 0600 mode check (even after '{bad-json' + an earlier guarded helper!)
+            _write(
+                root,
+                "worker/src/lib/badMode.test.ts",
+                "const broken = JSON.parse('{bad-json')\n"
+                "function guardedHelper(p: string) {\n"
+                "  if (process.platform === 'win32') return false\n"
+                "  assert.equal(fs.statSync(p).mode & 0o777, 0o600)\n"
+                "  return true\n"
+                "}\n"
+                "test('unguarded', () => {\n"
+                "  try {\n"
+                "    const mode = fs.statSync(spoolPath).mode & 0o777\n"
+                "    assert.equal(mode, 0o600)\n"
+                "  } finally {}\n"
+                "})\n",
+            )
+            # 2) Card #653/#712/#833 exact failure: multiline PYTHONPATH joined with ':'
+            _write(
+                root,
+                "worker/src/lib/badPythonpath.test.ts",
+                "const env = {\n"
+                "  ...process.env,\n"
+                "  PYTHONPATH: [\n"
+                "    resolve(process.cwd(), '..'),\n"
+                "    process.env.PYTHONPATH,\n"
+                "  ].filter(Boolean).join(':'),\n"
+                "}\n",
+            )
+            # 3) Card #653 exact failure: new URL(..., import.meta.url).pathname
+            _write(
+                root,
+                "worker/src/lib/badUrlPathname.test.ts",
+                "const WORKER_ROOT = new URL('../../', import.meta.url).pathname\n",
+            )
+            # 4) Hardcoded '/' separator assertion on OS path without normalizing '\'
+            _write(
+                root,
+                "worker/src/lib/badSlashSep.test.ts",
+                "assert.equal(path.relative(root, file), 'src/lib/foo.ts')\n",
+            )
+            # 5) Python unguarded st_mode / S_IMODE assertion
+            _write(
+                root,
+                "ml-controller/tests/test_bad_perm.py",
+                "import stat\n\n"
+                "def test_perm(tmp_path):\n"
+                "    assert stat.S_IMODE(tmp_path.stat().st_mode) == 0o700\n",
+            )
+            # 6) Python hardcoded ':' in PYTHONPATH
+            _write(
+                root,
+                "ml-controller/tests/test_bad_pythonpath.py",
+                "def test_env(tmp_path):\n"
+                "    env = {'PYTHONPATH': f'{tmp_path}:/extra'}\n"
+                "    assert env\n",
+            )
+
+            findings = hygiene.run_all_checks(root)
+            joined = "\n".join(findings)
+            self.assertIn("p9-win-portability: worker/src/lib/badMode.test.ts unguarded POSIX file mode check", joined)
+            self.assertIn("p9-win-portability: worker/src/lib/badPythonpath.test.ts hardcoded ':' delimiter in PYTHONPATH/PATH", joined)
+            self.assertIn("p9-win-portability: worker/src/lib/badUrlPathname.test.ts uses new URL(..., import.meta.url).pathname", joined)
+            self.assertIn("p9-win-portability: worker/src/lib/badSlashSep.test.ts hardcoded '/' separator on OS path", joined)
+            self.assertIn("p9-win-portability: ml-controller/tests/test_bad_perm.py unguarded POSIX st_mode/S_IMODE assertion", joined)
+            self.assertIn("p9-win-portability: ml-controller/tests/test_bad_pythonpath.py hardcoded ':' delimiter in PYTHONPATH/PATH", joined)
+            self.assertNotIn("okPortable.test.ts", joined)
+            self.assertNotIn("test_ok_portable.py", joined)
+            self.assertNotIn("test_ok_skipif.py", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

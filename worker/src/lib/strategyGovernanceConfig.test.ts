@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { adminConfigCoreRoutes } from '../routes/adminConfigCoreRoutes'
 import { adminConfigLifecycleRoutes } from '../routes/adminConfigLifecycleRoutes'
 import { adminConfigWorkflowRoutes } from '../routes/adminConfigWorkflowRoutes'
@@ -30,6 +32,7 @@ import {
 } from './strategyGovernanceConfig'
 import {
   DEFAULT_TRADING_CONFIG,
+  buildChampionTradingConfig,
   getTradingConfig,
   invalidateConfigCache,
   setChallenger,
@@ -1061,4 +1064,123 @@ test('Path 10 (Claude C1): OPB retirement preserves strategyGovernance and passe
   )
   assert.equal(rawAfterRetire.alphaFramework.allocation.opbArmPrior, undefined)
   await assertIsolateCacheCleanAndRawPreserved(f.kv, APPROVED_GOVERNANCE, 'Path 10 OPB retirement')
+})
+
+// ─── 4. Card #551 (12/25 SA): mergeConfig invariance & manifest/CLI parity ──
+
+test('board#551: trading:config with vs without strategyGovernance produces 100% identical merged config across buildChampionTradingConfig, getTradingConfig, and GET /api/admin/config?fresh=1', async (t) => {
+  const { db } = createSqliteD1(t, [
+    'model_artifact_registry',
+    'model_champion_pointers',
+    'model_champion_history',
+    'expected_return_artifact_payloads',
+    'expected_return_owner_state_v2',
+    'expected_return_forward_guard_state',
+  ])
+
+  const rawWithout: Record<string, any> = {
+    ...makeBaseTradingConfig(),
+    regimePolicy: {
+      l1VetoConfirmSessions: 1,
+    },
+    mlTraining: {
+      priceLookbackSessions: 1280,
+    },
+  }
+  const rawWith: Record<string, any> = {
+    ...structuredClone(rawWithout),
+    strategyGovernance: { ...APPROVED_GOVERNANCE },
+  }
+
+  // 1) Pure mergeConfig via buildChampionTradingConfig (including optional l4Distribution block)
+  const rawWithL4WithoutGov: Record<string, any> = {
+    ...structuredClone(rawWithout),
+    l4Distribution: {
+      operating_mode: 'single_b_tabpack_v1',
+      opb: { enabled: true, market_proxy: '0050' },
+    },
+  }
+  const rawWithL4AndGov: Record<string, any> = {
+    ...structuredClone(rawWithL4WithoutGov),
+    strategyGovernance: { ...APPROVED_GOVERNANCE },
+  }
+  const mergedWithout = buildChampionTradingConfig(rawWithL4WithoutGov) as Record<string, any>
+  const mergedWith = buildChampionTradingConfig(rawWithL4AndGov) as Record<string, any>
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedWithout, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(mergedWith, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.deepEqual(mergedWith, mergedWithout)
+  const canonicalWithout = JSON.stringify(canonical(mergedWithout))
+  const canonicalWith = JSON.stringify(canonical(mergedWith))
+  assert.equal(canonicalWith, canonicalWithout)
+  assert.equal(sha256Hex(canonicalWith), sha256Hex(canonicalWithout))
+
+  // 2) Live KV read path via getTradingConfig(kv, { bypassCache: true })
+  const kvWithout = new FakeKV()
+  const kvWith = new FakeKV()
+  await kvWithout.put('trading:config', JSON.stringify(rawWithout))
+  await kvWith.put('trading:config', JSON.stringify(rawWith))
+  invalidateConfigCache()
+  const kvMergedWithout = await getTradingConfig(kvWithout as unknown as KVNamespace, { bypassCache: true }) as Record<string, any>
+  invalidateConfigCache()
+  const kvMergedWith = await getTradingConfig(kvWith as unknown as KVNamespace, { bypassCache: true }) as Record<string, any>
+  assert.equal(Object.prototype.hasOwnProperty.call(kvMergedWithout, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.equal(Object.prototype.hasOwnProperty.call(kvMergedWith, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+  assert.deepEqual(kvMergedWith, kvMergedWithout)
+  assert.equal(JSON.stringify(canonical(kvMergedWith)), JSON.stringify(canonical(kvMergedWithout)))
+
+  // 3) Exact HTTP route called by active8_nav_adoption._read_execution_configuration -> GET /api/admin/config?fresh=1
+  const resWithout = await adminConfigCoreRoutes.request('/api/admin/config?fresh=1', {
+    method: 'GET',
+    headers: authHeaders(),
+  }, makeEnv(kvWithout, db))
+  const resWith = await adminConfigCoreRoutes.request('/api/admin/config?fresh=1', {
+    method: 'GET',
+    headers: authHeaders(),
+  }, makeEnv(kvWith, db))
+  assert.equal(resWithout.status, 200)
+  assert.equal(resWith.status, 200)
+  const bodyWithoutText = await resWithout.text()
+  const bodyWithText = await resWith.text()
+  assert.equal(bodyWithText, bodyWithoutText, 'GET /api/admin/config?fresh=1 response bytes must be identical')
+  const bodyWithJson = JSON.parse(bodyWithText) as Record<string, any>
+  assert.equal(Object.prototype.hasOwnProperty.call(bodyWithJson, STRATEGY_GOVERNANCE_CONFIG_KEY), false)
+})
+
+test('board#551: config/kv/manifest.json and tools/seed_strategy_governance_kv.py match strategyGovernanceConfig.ts bounds', () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL('../../../config/kv/manifest.json', import.meta.url), 'utf8'),
+  )
+  const fields = manifest.keys['trading:config'].fields as Record<string, any>
+  for (const key of STRATEGY_GOVERNANCE_ALLOWED_KEYS) {
+    const manifestKey = `${STRATEGY_GOVERNANCE_CONFIG_KEY}.${key}`
+    const entry = fields[manifestKey]
+    const bounds = STRATEGY_GOVERNANCE_FIELD_BOUNDS[key]
+    assert.ok(entry, `${manifestKey} missing from config/kv/manifest.json`)
+    assert.equal(entry.owner, 'trading:config')
+    assert.equal(entry.type, 'integer')
+    assert.equal(entry.range, `[${bounds.min}, ${bounds.max}]`)
+    assert.equal(entry.optional, false)
+    assert.equal(entry.no_default, true)
+    assert.equal(entry.optuna, false)
+    assert.equal('default' in entry, false, `${manifestKey} must not declare a default`)
+    assert.equal('value' in entry, false, `${manifestKey} must not store a live KV value`)
+    assert.match(String(entry.written_by ?? ''), /tools\/seed_strategy_governance_kv\.py/)
+  }
+
+  const repo = fileURLToPath(new URL('../../../', import.meta.url))
+  const python = process.env.NAV_TEST_PYTHON || 'python3'
+  const pyOut = execFileSync(
+    python,
+    [
+      '-c',
+      'import json, sys; sys.path.insert(0, "tools"); '
+      + 'from seed_strategy_governance_kv import load_field_bounds; '
+      + 'bounds = load_field_bounds(); '
+      + 'print(json.dumps({k: {"min": v[0], "max": v[1]} for k, v in bounds.items()}))',
+    ],
+    { cwd: repo, encoding: 'utf8' },
+  )
+  const parsed = JSON.parse(pyOut)
+  assert.deepEqual(Object.keys(parsed), [...STRATEGY_GOVERNANCE_ALLOWED_KEYS])
+  assert.deepEqual(parsed, STRATEGY_GOVERNANCE_FIELD_BOUNDS)
 })

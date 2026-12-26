@@ -136,7 +136,7 @@ test('Cloud Run 延遲 p95 groups by service_name with p95 only and 4 service co
   assert.equal(new Set(colors.filter(Boolean)).size, 4, 'all 4 Cloud Run services must have distinct fixed colours')
 })
 
-test('sv-resources panels have zero gridPos overlaps and fit 24 columns × height 44 (36 P0 + 8 Cloud SQL B1)', () => {
+test('sv-resources panels have zero gridPos overlaps and fit 24 columns × height 53 (36 P0 + 8 Cloud SQL B1 + 9 Dual-Write B2)', () => {
   const boxes = resources.panels.map((p) => ({ title: p.title || '(sparkline)', ...p.gridPos }))
   for (const b of boxes) {
     assert.ok(b.x >= 0 && b.w > 0 && b.x + b.w <= 24, `${b.title} exceeds 24 cols`)
@@ -150,7 +150,7 @@ test('sv-resources panels have zero gridPos overlaps and fit 24 columns × heigh
     }
   }
   const maxY = Math.max(...boxes.map((b) => b.y + b.h))
-  assert.equal(maxY, 44)
+  assert.equal(maxY, 53)
 })
 
 test('mock.mjs reproduces credit blinding (net freeze from day 7+) and Cloud SQL gross > 0 / net = 0', () => {

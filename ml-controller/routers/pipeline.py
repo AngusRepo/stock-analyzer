@@ -175,12 +175,21 @@ async def _emit_subtask_callbacks(
     recommendation_closed = seed_rows_n > 0 and recos_n + filtered_n == seed_rows_n
     seed_drop_audit = metrics.get("screener_seed_drop_audit")
     seed_drop_suffix = ""
+    drop_count = 0
+    dropped_symbols: list[str] = []
     if isinstance(seed_drop_audit, dict):
         drop_status = str(seed_drop_audit.get("status") or "")
         drop_count = int(seed_drop_audit.get("dropped_no_stock_id_count") or 0)
+        raw_dropped = seed_drop_audit.get("dropped_no_stock_id_symbols")
+        if isinstance(raw_dropped, list):
+            dropped_symbols = [str(s).strip() for s in raw_dropped if str(s).strip()]
         seed_drop_suffix = f" seed_dropped_no_stock_id={drop_count}"
         if drop_status and drop_status != "balanced":
             seed_drop_suffix += f" seed_drop_audit={drop_status}"
+    seed_drop_error: str | None = None
+    if drop_count >= 1:
+        symbols_text = ", ".join(dropped_symbols) if dropped_symbols else "未提供清單"
+        seed_drop_error = f"seed 合併漏掉 {drop_count} 檔（缺股票編號）：{symbols_text}"
     prediction_summary = (
         f"run_id={run_id} symbols={prediction_symbols}/{prediction_seed_symbols} rows={predictions_n} "
         f"models={prediction_models} incomplete_active_model_symbols={incomplete_active_models} "
@@ -193,15 +202,17 @@ async def _emit_subtask_callbacks(
     subtasks = [
         (
             "ml-predict",
-            predictions_n > 0 and prediction_symbol_closure and incomplete_active_models == 0,
+            predictions_n > 0 and prediction_symbol_closure and incomplete_active_models == 0 and drop_count == 0,
             prediction_summary,
             predictions_n > 0 or prediction_symbols > 0,
+            seed_drop_error,
         ),
         (
             "recommendation",
             recommendation_closed,
             f"run_id={run_id} recos_updated={recos_n} filtered={filtered_n} seed_rows={seed_rows_n} closure={recommendation_closed}",
             seed_rows_n > 0 or recos_n > 0,
+            None,
         ),
     ]
     no_entry = metrics.get("l1_no_new_entries") if metrics.get("entry_decision") == "no_new_entries" else None
@@ -209,7 +220,10 @@ async def _emit_subtask_callbacks(
         # board#519 A: an empty L1 pool closes both children with nothing to predict or recommend.
         summary = (f"run_id={run_id} entry_decision=no_new_entries "
                    f"l1_empty_reason={no_entry.get('l1_empty_reason')} screener_run_id={no_entry.get('screener_run_id')}")
-        subtasks = [("ml-predict", True, summary, True), ("recommendation", True, summary, True)]
+        subtasks = [
+            ("ml-predict", drop_count == 0, summary, True, seed_drop_error),
+            ("recommendation", True, summary, True, None),
+        ]
 
     # Error results carry no metrics, so only a recorded pre-ML phase failure
     # proves the children never ran; anything else stays a child error.
@@ -219,7 +233,7 @@ async def _emit_subtask_callbacks(
     )
     upstream_failed = overall_status != "success" and failed_phase in PRE_ML_PIPELINE_PHASES
 
-    def _payload(task: str, ok: bool, summary: str, reached: bool) -> dict:
+    def _payload(task: str, ok: bool, summary: str, reached: bool, task_error: str | None = None) -> dict:
         if overall_status == "success" and ok:
             status = "success"
         elif upstream_failed and not reached:
@@ -237,7 +251,7 @@ async def _emit_subtask_callbacks(
         if run_date:
             payload["run_date"] = run_date
         if status != "success":
-            payload["error"] = overall_error or f"{task}: no output"
+            payload["error"] = overall_error or task_error or f"{task}: no output"
         return payload
 
     async def _send(payload: dict, client: httpx.AsyncClient | None = None) -> None:

@@ -215,6 +215,7 @@ def test_expected_feature_names_contract_derivation_and_controller_parity(monkey
         "LightGBM_NOTECH_MKT16O": ("notech_mkt16o", 54),
         "LightGBM_CHIPFUND_MKT16O": ("chipfund_mkt16o", 37),
         "LightGBM_H20_MKT16O": ("h20_mkt16o", 145),
+        "LightGBM_NOETF_CRASH": ("noetf_crash", 132),
     }
     derived_counts: dict[str, int] = {}
     for alias, (variant_key, count) in expected_counts.items():

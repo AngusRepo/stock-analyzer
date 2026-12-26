@@ -569,43 +569,6 @@ export type ObservabilityEventReport = {
   }>
 }
 
-export type ObservabilityIncident = {
-  id: string
-  severity: ObservabilitySeverity
-  status: 'open' | 'watch' | 'resolved'
-  domain: ObservabilityDomain
-  owner: string
-  title: string
-  root_cause: string
-  impact: string
-  first_seen?: string
-  last_seen?: string
-  affected_symbols: string[]
-  run_ids: string[]
-  next_action: string
-  source_event_ids: string[]
-  evidence: Record<string, unknown>
-}
-
-export type ObservabilityDrilldownReport = {
-  success: true
-  version: 'obs-drilldown-v1'
-  generated_at: string
-  date: string
-  overall: ObservabilitySeverity
-  incidents: ObservabilityIncident[]
-  domain_summary: Array<{
-    domain: ObservabilityDomain
-    owner: string
-    open_count: number
-    worst_severity: ObservabilitySeverity
-  }>
-  operator_questions: Array<{
-    question: string
-    answer_path: string
-  }>
-}
-
 export type StorageCapacitySnapshot = {
   success: true
   schema_version: 'storage-capacity-snapshot-v2'
@@ -650,36 +613,7 @@ export const storageApi = {
   capacity: () => get<StorageCapacitySnapshot>('/admin/storage/capacity'),
 }
 
-export type ShadowEvidenceClock = {
-  mechanism: 'shadow_a' | 'rfs_allocator' | 'execution_parity'
-  label: string
-  governance: 'comparison_only' | 'manual_only'
-  auto_promote: false
-  status: string
-  latest_evidence_date: string | null
-  sample_count: number | null
-  distinct_dates: number
-  supported_regimes: string[]
-  coverage: number | null
-  incumbent_delta: number | null
-  confidence_bound: number | null
-  blockers: string[]
-  artifact_or_packet_checksum: string | null
-  details: Record<string, unknown>
-}
-
-export type ShadowEvidenceClockReport = {
-  success: true
-  mode: 'read_only'
-  schema_version: 'shadow-evidence-clocks-v1'
-  generated_at: string
-  clocks_are_independent: true
-  production_effect: false
-  clocks: ShadowEvidenceClock[]
-}
-
 export const observabilityApi = {
-  evidenceClocks: () => get<ShadowEvidenceClockReport>('/admin/observability/evidence-clocks'),
   events: (opts?: { date?: string; live?: boolean; reuseRecent?: boolean }) => {
     const params = new URLSearchParams()
     if (opts?.date) params.set('date', opts.date)
@@ -688,101 +622,8 @@ export const observabilityApi = {
     const query = params.toString()
     return get<ObservabilityEventReport>(`/admin/observability/events${query ? `?${query}` : ''}`)
   },
-  drilldown: (opts?: { date?: string; live?: boolean }) => {
-    const params = new URLSearchParams()
-    if (opts?.date) params.set('date', opts.date)
-    if (opts?.live) params.set('live', '1')
-    const query = params.toString()
-    return get<ObservabilityDrilldownReport>(`/admin/observability/drilldown${query ? `?${query}` : ''}`)
-  },
   reviewGaPromotion: (body: { action: 'request' | 'approve' | 'reject'; level?: 'L3' | 'L4'; reason?: string }) =>
     post<any>('/admin/ga-promotion/review', body),
-}
-
-export type OpsRunbookReport = {
-  success: true
-  version: 'ops-runbook-v1'
-  mode: 'read_only'
-  rollback_playbook: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  resource_cleanup: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  disaster_drill: Array<{
-    id: string
-    title: string
-    owner: string
-    command_hint: string
-    mutation_requires_approval: boolean
-  }>
-  release_gate: string[]
-}
-
-export type OpsResourceAuditReport = {
-  success: true
-  version: 'ops-resource-audit-v1'
-  mode: 'read_only'
-  generated_at: string
-  items: Array<{
-    id: string
-    owner: string
-    status: 'ok' | 'warn' | 'manual_required'
-    summary: string
-    metrics: Record<string, unknown>
-    mutation_allowed: false
-    next_action: string
-  }>
-}
-
-export type DataDomainCutoverReadinessReport = {
-  success: true
-  schema_version: 'data-domain-cutover-readiness-v2'
-  strict_enable_allowed: boolean
-  active_domains: string[]
-  strict_requested: boolean
-  routing_contract_gates: Record<string, boolean>
-  projection_contract_gates: Record<string, boolean>
-  domains: Array<{
-    domain: string
-    data_ready: boolean
-    cutover_ready: boolean
-    blockers: string[]
-    data_blockers: string[]
-    contract_blockers: string[]
-    owned_tables: number
-    completed_tables: number
-    parity_tables: number
-    incomplete_tables: string[]
-    parity_blocked_tables: string[]
-    unresolved_route_tables: string[]
-    pending_projection_events: number
-    projection_error_events: number
-    cutover_status: string
-    aggregate_parity_checked_at: string | null
-    required_parity_not_before: string | null
-    routing_contract_ready: boolean
-    projection_contract_ready: boolean
-    cutover_probe_checked_at: string | null
-    cutover_probe_epoch: number | null
-    current_writer_epoch: number | null
-    current_writer_state: string | null
-  }>
-}
-
-export const opsApi = {
-  runbook: () => get<OpsRunbookReport>('/admin/ops/runbook'),
-  resourceAudit: () => get<OpsResourceAuditReport>('/admin/ops/resource-audit'),
-  cutoverReadiness: (domain = 'learning') =>
-    get<DataDomainCutoverReadinessReport>(`/admin/data-domains/cutover-readiness?domain=${encodeURIComponent(domain)}`),
 }
 
 export type StrategySpecStatus = 'candidate' | 'active' | 'retired'
@@ -1988,19 +1829,6 @@ export type ModelPoolWorkbenchResponse = {
   overview: ModelPoolOverview | null
 }
 
-/** Which verified controller observation a workbench half came from (Worker snapshot cache). */
-// /api/paper/gate-calibration: one outcome per pending_buy check plus paper_orders buys over the
-// Taiwan trading-date window; total_events = filled + deferred + blocked + skipped.
-export type PaperGateCalibrationRow = {
-  outcome: 'deferred' | 'blocked' | 'skipped'
-  event_type: 'pending_buy'
-  status: string
-  reason: string
-  source: string | null
-  count: number
-  last_seen: string | null
-}
-
 /** GET /api/paper/bar-health：今日波段進場檢查的分 K 資料健康（來源、換源、報價年齡、開盤區間完整度、最近錯誤）。 */
 export type BarHealthSymbol = {
   symbol: string
@@ -2104,51 +1932,6 @@ export type PortfolioRiskResponse = {
   holdings: Array<{ symbol: string; shares: number; close: number | null; weight_nav: number | null; sector: string | null;
     beta: number | null; beta_overlap: number; adv: number | null; adv_ratio: number | null; days_to_liquidate: number | null }>
   missing_settings: Array<{ metric: PortfolioRiskMetric['key']; band: 'limit' | 'warn'; note: string }>
-}
-
-export type PaperGateIntradayCounts = {
-  filled: number
-  deferred: number
-  blocked: number
-  skipped: number
-  total: number
-}
-
-export type PaperGateIntradayBucket = PaperGateIntradayCounts & {
-  start: string
-  end: string
-}
-
-export type PaperGateIntraday = {
-  schema_version: 'paper-gate-intraday-v1'
-  timezone: string
-  bucket_minutes: number
-  session_start: string
-  session_end: string
-  time_basis: string
-  buckets: PaperGateIntradayBucket[]
-  outside_session: {
-    before: PaperGateIntradayCounts
-    after: PaperGateIntradayCounts
-    unknown: PaperGateIntradayCounts
-  }
-}
-
-export type PaperGateCalibrationResponse = {
-  status: 'success'
-  days: number
-  window_start: string
-  window_end: string
-  denominator_definition: string
-  total_events: number
-  filled_events: number
-  deferred_events: number
-  blocked_events: number
-  skipped_events: number
-  /** Subset of skipped_events. */
-  cancelled_events: number
-  rows: PaperGateCalibrationRow[]
-  intraday?: PaperGateIntraday
 }
 
 export type ModelPoolWorkbenchSnapshotMeta = {
@@ -2357,7 +2140,6 @@ export const paperApi = {
   riskAudit:       (date?: string, options?: ApiRequestOptions) => get<any>(`/paper/quadrant-filter${date ? `?date=${date}` : ''}`, options),
   displayQuotes: (symbols: string[], options?: ApiRequestOptions) => get<any>('/paper/display-quotes?symbols=' + encodeURIComponent(symbols.join(',')), options),
   pendingBuys:     (options?: ApiRequestOptions) => get<any>('/paper/pending-buys', options),
-  gateCalibration: (days = 7) => get<PaperGateCalibrationResponse>(`/paper/gate-calibration?days=${days}`),
   barHealth: () => get<BarHealthResponse>('/paper/bar-health'),
   drawdownCheck: () => get<DrawdownCheckResponse>('/paper/drawdown-check'),
   portfolioRisk: () => get<PortfolioRiskResponse>('/paper/portfolio-risk'),

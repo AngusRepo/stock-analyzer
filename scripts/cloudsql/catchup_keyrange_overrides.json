@@ -22,11 +22,11 @@
         "idx_strategy_label_matrix_challenger_v2"
       ],
       "where_evidence": [
-        "worker/src/lib/selectionReferenceEvidence.ts:1277 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1316 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1779 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
-        "worker/src/lib/selectionReferenceEvidence.ts:1786 (INSERT INTO strategy_label_matrix_v4 ...)",
-        "worker/src/lib/strategyLearning.ts:5231 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1284 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1323 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1810 (DELETE WHERE signal_date=? AND producer_run_id=? AND EXISTS ...)",
+        "worker/src/lib/selectionReferenceEvidence.ts:1817 (INSERT INTO strategy_label_matrix_v4 ...)",
+        "worker/src/lib/strategyLearning.ts:5286 (UPDATE WHERE signal_date=? AND producer_run_id=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/dataDomainShadowBackfill.ts:109,121,198,423 (retired migration-era shadow backfill dynamic INSERT/DELETE on strategy_label_matrix_v4)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:109-114 (retention DELETE by signal_date; currently code-blocked)"
       ],
@@ -42,9 +42,9 @@
         "idx_strategy_decision_log_date"
       ],
       "where_evidence": [
-        "worker/src/lib/strategyLearning.ts:1939,2990 (INSERT daily decisions)",
-        "worker/src/lib/strategyLearning.ts:5375 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
-        "worker/src/lib/strategyNeutralRelabel.ts:1671,2010 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyLearning.ts:1941,3012 (INSERT daily decisions)",
+        "worker/src/lib/strategyLearning.ts:5438 (UPDATE WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
+        "worker/src/lib/strategyNeutralRelabel.ts:2319,2847 (UPDATE evaluability WHERE date=? AND symbol=? AND strategy_id=? AND strategy_version=?)",
         "worker/src/lib/legacyStrategyEvidenceMigration.ts:222 (UPDATE WHERE decision_id=? ...)",
         "worker/src/lib/auditJsonArchive.ts:148-172,243-276,784 (UPDATE JSON blob scrub WHERE decision_id IN ... AND date < ?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionLearningDrainGates.ts:102-108 (45d hot-window retention DELETE by date)"
@@ -135,8 +135,8 @@
         "idx_selection_reference_v1_date"
       ],
       "where_evidence": [
-        "worker/src/lib/selectionReferenceEvidence.ts:664,1281,1285,1822 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
-        "worker/src/lib/strategyLearning.ts:5252 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/selectionReferenceEvidence.ts:671,1288,1292,1853 (DELETE/INSERT/UPDATE WHERE signal_date=? AND producer_run_id=?)",
+        "worker/src/lib/strategyLearning.ts:5312 (UPDATE WHERE signal_date=? AND producer_run_id=?)",
         "worker/src/lib/strategyLearningCutoverContinuity.ts:282 (UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/selectionReferenceRepair.ts:220,393 (repair INSERT OR IGNORE / UPDATE WHERE signal_date=? AND symbol=? AND producer_run_id=?)",
         "worker/src/lib/retentionExactRows.ts:47 -> worker/src/lib/retentionArchiveOnly.ts:180 (archive source by signal_date)"

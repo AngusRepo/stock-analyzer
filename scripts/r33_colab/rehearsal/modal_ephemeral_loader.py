@@ -58,6 +58,7 @@ from .modal_container_worker import (
     _resolve_tabular_matrix,
     _run_controller_metadata_blocker,
     _run_nf_serving_forward,
+    _run_serving_artifact_block_reason,
     _run_torch_serving_forward,
     _verify_official_flow_metadata,
     _verify_variant_challenger_receipt,

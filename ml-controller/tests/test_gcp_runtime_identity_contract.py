@@ -30,8 +30,12 @@ def test_no_runtime_workload_uses_default_compute_identity() -> None:
     assert "stockvision-ml-service-secret" not in pipeline_secrets
     assert "stockvision-gemini-api-key" not in pipeline_secrets
     assert "stockvision-anthropic-api-key" not in pipeline_secrets
-    # deploy_ml_controller.sh binds ML_SERVICE_SECRET from this secret on the controller service.
+    # deploy_ml_controller.sh binds ML_SERVICE_SECRET and MONITORING_CONTROLLER_READ_TOKEN on controller service only.
     assert "stockvision-ml-service-token" in contract["secret_access"]["controller"]
+    assert "stockvision-monitoring-controller-read-token" in contract["secret_access"]["controller"]
+    for alias, secrets in contract["secret_access"].items():
+        if alias != "controller":
+            assert "stockvision-monitoring-controller-read-token" not in secrets
 
 
 def test_controller_override_role_covers_every_invoked_job() -> None:
@@ -171,6 +175,8 @@ def test_broker_credentials_are_isolated_to_execution_gateway() -> None:
         assert "/secrets/shioaji/" not in rendered_map[key]
     assert "ML_SERVICE_SECRET=" in rendered_map["SVC"]
     assert "RETRAIN_CALLBACK_TOKEN=" in rendered_map["SVC"]
+    assert "MONITORING_CONTROLLER_READ_TOKEN=" in rendered_map["SVC"]
+    assert "MONITORING_CONTROLLER_READ_TOKEN=" not in rendered_map["RUN"]
 
 
 def test_deploy_ml_controller_never_binds_retired_gemini_api_key() -> None:
@@ -351,6 +357,16 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
         for forbidden_role in ("roles/cloudsql.admin", "roles/cloudsql.editor", "roles/editor", "roles/owner"):
             assert forbidden_role in out
 
+    # board#217: cutover script grants secretAccessor for stockvision-monitoring-controller-read-token to controller ONLY.
+    controller_member = f"serviceAccount:{contract['service_accounts']['controller']}"
+    expected_read_token_grant = (
+        f"[dry-run] gcloud secrets add-iam-policy-binding stockvision-monitoring-controller-read-token "
+        f"--project={contract['project_id']} --member={controller_member} "
+        f"--role=roles/secretmanager.secretAccessor --quiet"
+    )
+    assert expected_read_token_grant in out
+    assert out.count("stockvision-monitoring-controller-read-token") == 1
+
     # Also verify -Apply readback enforcement (pass, missing conditional binding, and forbidden role violation)
     # using a local fake gcloud shim and minimal temp contract (zero GCP network calls).
     minimal_contract = {
@@ -411,7 +427,7 @@ def test_cutover_script_applies_and_verifies_cloudsql_bindings_and_forbidden_rol
     fake_gcloud.chmod(fake_gcloud.stat().st_mode | stat.S_IXUSR)
 
     env = dict(os.environ)
-    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+    env["PATH"] = f"{fake_bin}{os.pathsep}{env.get('PATH', '')}"
     env["FAKE_POLICY_JSON"] = str(policy_file)
     env["FAKE_GCLOUD_LOG"] = str(log_file)
     env["NO_COLOR"] = "1"

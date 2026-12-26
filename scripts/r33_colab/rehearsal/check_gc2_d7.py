@@ -50,7 +50,10 @@ from .common import (
     parse_candidate_list,
     write_gate_report,
 )
-from .modal_container_worker import _run_controller_metadata_blocker
+from .modal_container_worker import (
+    _run_controller_metadata_blocker,
+    _run_serving_artifact_block_reason,
+)
 from .modal_ephemeral_loader import (
     CARD_BUDGET_CAPS_USD,
     D7_DEC29_NEW_ALIASES,
@@ -203,6 +206,18 @@ def _check_v3_type_invariants(
             elif cmc_status != "passed" or cmc_blocker is not None:
                 errs.append(f"controller_metadata_blocked:{cmc_fn}:{cmc_blocker or cmc_status}")
 
+    # Card #917 / PR #802 S1: Enforce live `serving_resolver._artifact_block_reason` receipt for ALL model types.
+    sac = inv.get("serving_artifact_check")
+    if not isinstance(sac, Mapping):
+        errs.append("serving_artifact_check_missing")
+    else:
+        sac_status = str(sac.get("status") or "").strip()
+        sac_blocker = sac.get("blocker")
+        if sac_status == "unverified":
+            errs.append(f"serving_artifact_unverified:{sac.get('reason') or '_artifact_block_reason'}")
+        elif sac_status != "passed" or sac_blocker is not None:
+            errs.append(f"serving_artifact_blocked:{sac_blocker or sac_status}")
+
     return errs
 
 
@@ -340,33 +355,54 @@ def _run_release_and_pit_validators(
     else:
         pit_ok = not missing_from_receipts
 
-    # CR r5 F4: Directly invoke live controller metadata blocker on every compared alias's release metadata.
+    # CR r5 F4 + Card #917: Directly invoke live controller metadata blocker AND `serving_resolver._artifact_block_reason`
+    # on every compared alias's release metadata (never duplicate rules!).
     for alias in target_aliases:
         try:
             spec = resolve_model_type_spec(alias)
         except UnknownModelTypeError:
             continue
-        if not spec.requires_controller_metadata_blocker:
-            continue
         meta_doc: Mapping[str, Any] | None = None
+        art_path_hint: str | None = None
+        art_sha_hint: str | None = None
         if alias in validated_receipts and isinstance(validated_receipts[alias].get("metadata"), Mapping):
             meta_doc = validated_receipts[alias]["metadata"]
+            art_path_hint = str(validated_receipts[alias].get("artifact_path") or "").strip() or None
+            art_sha_hint = str(validated_receipts[alias].get("checksum") or "").strip() or None
         elif alias in raw_receipts and isinstance(raw_receipts[alias], Mapping):
             raw_meta = raw_receipts[alias].get("metadata")
             if isinstance(raw_meta, Mapping):
                 meta_doc = raw_meta
+            art_path_hint = str(raw_receipts[alias].get("artifact_path") or "").strip() or None
+            art_sha_hint = str(raw_receipts[alias].get("checksum") or "").strip() or None
+
         if meta_doc is None:
-            errs.append(f"release_metadata_missing_for_blocker:{alias}")
+            if spec.requires_controller_metadata_blocker:
+                errs.append(f"release_metadata_missing_for_blocker:{alias}")
+            errs.append(f"release_metadata_missing_for_serving_check:{alias}")
             continue
-        cmc = _run_controller_metadata_blocker(
+
+        if spec.requires_controller_metadata_blocker:
+            cmc = _run_controller_metadata_blocker(
+                alias=alias,
+                base_family=spec.base_family,
+                metadata=meta_doc,
+            )
+            if cmc["status"] == "unverified":
+                errs.append(f"release_metadata_unverified:{alias}:{cmc.get('reason') or cmc.get('blocker_fn')}")
+            elif cmc["status"] != "passed":
+                errs.append(f"release_metadata_blocked:{alias}:{cmc.get('blocker_fn')}:{cmc.get('blocker')}")
+
+        sac = _run_serving_artifact_block_reason(
             alias=alias,
-            base_family=spec.base_family,
             metadata=meta_doc,
+            artifact_filename=art_path_hint,
+            artifact_sha256=art_sha_hint,
         )
-        if cmc["status"] == "unverified":
-            errs.append(f"release_metadata_unverified:{alias}:{cmc.get('reason') or cmc.get('blocker_fn')}")
-        elif cmc["status"] != "passed":
-            errs.append(f"release_metadata_blocked:{alias}:{cmc.get('blocker_fn')}:{cmc.get('blocker')}")
+        if sac["status"] == "unverified":
+            errs.append(f"release_serving_artifact_unverified:{alias}:{sac.get('reason') or '_artifact_block_reason'}")
+        elif sac["status"] != "passed":
+            errs.append(f"release_serving_artifact_blocked:{alias}:{sac.get('blocker')}")
 
     return receipts_ok, pit_ok, errs
 
@@ -559,7 +595,10 @@ def _evaluate_gate(
         unverified_aliases: list[str] = sorted({
             alias
             for alias, errs in invariant_failures.items()
-            if any(str(e).startswith("controller_metadata_unverified:") for e in errs)
+            if any(
+                str(e).startswith(("controller_metadata_unverified:", "serving_artifact_unverified:"))
+                for e in errs
+            )
         })
 
         receipts_validated: bool | None = None
@@ -573,7 +612,7 @@ def _evaluate_gate(
             receipts_validated = receipts_ok
             pit_binding_clean = pit_ok
             for ve in val_errs:
-                if ve.startswith("release_metadata_unverified:"):
+                if ve.startswith(("release_metadata_unverified:", "release_serving_artifact_unverified:")):
                     parts = ve.split(":", 2)
                     if len(parts) >= 2 and parts[1] not in unverified_aliases:
                         unverified_aliases.append(parts[1])

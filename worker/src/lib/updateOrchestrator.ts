@@ -6209,7 +6209,8 @@ export async function processUpdateBatch(
       if (stmt) {
         preparedUpserts[index] = { stockId, stmt }
       }
-      if (Number(stock.in_current_watchlist ?? 0) === 1) {
+      // Per-stock news is the US Yahoo path only; Taiwan news is ingested market-wide by tw-news-ingest.
+      if (Number(stock.in_current_watchlist ?? 0) === 1 && String(stock.market ?? '').toUpperCase() === 'US') {
         watchlistNewsStocks.push({
           id: stock.id,
           symbol: stock.symbol,

@@ -97,16 +97,16 @@ async function run(): Promise<void> {
   }, DEFAULT_TRADING_CONFIG, deps)
   assert.equal(healthyP3, null, 'green/yellow market risk must not be reported as a triggered P3 layer')
 
-  const healthyBreadth = await checkP4Breadth({
+  const lowAlignmentHealthyBreadth = await checkP4Breadth({
     ...severeDrop,
     level: 'yellow',
     shockLevel: null,
     breadthLevel: null,
     deRiskExistingPositions: false,
     advanceRatio: 0.55,
-    bullAlignmentRatio: 0.35,
+    bullAlignmentRatio: 0.05,
   }, DEFAULT_TRADING_CONFIG, deps)
-  assert.equal(healthyBreadth, null, '0.35 ratio must be compared with configured 20% as 0.20, not 20')
+  assert.equal(lowAlignmentHealthyBreadth, null, 'low bullAlignmentRatio must not trigger P4 when breadthLevel is null (Card #939)')
 
   const missingBreadth = await checkP4Breadth({
     ...mismatched,

@@ -6,11 +6,14 @@ Allocation replay is useful evidence but never claims execution parity/NAV.
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any
 
 from services.paired_nav_journal import Query, Writer, digest, encode, freeze_snapshot, read_snapshot
+
+logger = logging.getLogger(__name__)
 
 
 def shadow_failure(stage: str, exc: Exception) -> dict[str, Any]:
@@ -94,7 +97,17 @@ def allocation_projection(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                    for row in rows], key=lambda row: row['symbol'])
 
 
-def capture_allocator_return_history(*, payloads, signal_date, saved=None, held_payloads=None, canonical_risk_payloads=None, lookback=None):
+def _with_beta_reference(payloads, held_payloads, beta_reference_payload):
+    rows = [*payloads, *held_payloads]
+    if beta_reference_payload is None:
+        return rows
+    existing = {str(p.get('symbol') or p.get('stock_id') or '') for p in rows}
+    if str(beta_reference_payload.get('symbol') or '') not in existing:
+        rows.append(beta_reference_payload)
+    return rows
+
+
+def capture_allocator_return_history(*, payloads, signal_date, saved=None, held_payloads=None, canonical_risk_payloads=None, lookback=None, beta_reference_payload=None):
     """Freeze the original risk-window owner once; never infer it from length."""
     from services.recommendation_service import build_return_history_from_payloads
     if saved is not None:
@@ -109,21 +122,35 @@ def capture_allocator_return_history(*, payloads, signal_date, saved=None, held_
         'production_effect': False, 'promotion_allowed': False, 'nav_maturity_credit': 0}
     if held_payloads is not None:
         from services.l4_dated_risk import build_dated_risk
-        body.update(schema_version='allocator-return-history-context-v3', held_payloads=held_payloads)
-        if canonical_risk_payloads is not None:
-            body['canonical_risk_payloads']=canonical_risk_payloads
-        body['return_history'] = build_dated_risk(
-            canonical_risk_payloads if canonical_risk_payloads is not None else [*payloads, *held_payloads],
-            signal_date=signal_date, lookback=lookback)
+        if beta_reference_payload is not None:
+            body.update(schema_version='allocator-return-history-context-v4', held_payloads=held_payloads,
+                        beta_reference_payload=beta_reference_payload)
+            if canonical_risk_payloads is not None:
+                body['canonical_risk_payloads'] = canonical_risk_payloads
+            body['return_history'] = build_dated_risk(
+                canonical_risk_payloads if canonical_risk_payloads is not None
+                else _with_beta_reference(payloads, held_payloads, beta_reference_payload),
+                signal_date=signal_date, lookback=lookback)
+        else:
+            body.update(schema_version='allocator-return-history-context-v3', held_payloads=held_payloads)
+            if canonical_risk_payloads is not None:
+                body['canonical_risk_payloads']=canonical_risk_payloads
+            body['return_history'] = build_dated_risk(
+                canonical_risk_payloads if canonical_risk_payloads is not None else [*payloads, *held_payloads],
+                signal_date=signal_date, lookback=lookback)
+    elif beta_reference_payload is not None:
+        raise ValueError('l4_risk_beta_reference_requires_dated_context')
     context = {**body, 'content_checksum': digest(body)}
     replay_allocator_return_history(context, payloads=payloads, signal_date=signal_date)
     return context
 
 
-def replay_allocator_return_history(context, *, payloads, signal_date):
+def replay_allocator_return_history(context, *, payloads, signal_date, beta_reference_symbol=None):
     from datetime import date
     from services.recommendation_service import build_return_history_from_payloads
-    if (not isinstance(context, dict) or context.get('schema_version') not in ('allocator-return-history-context-v1', 'allocator-return-history-context-v2', 'allocator-return-history-context-v3')
+    if (not isinstance(context, dict) or context.get('schema_version') not in (
+                'allocator-return-history-context-v1', 'allocator-return-history-context-v2',
+                'allocator-return-history-context-v3', 'allocator-return-history-context-v4')
             or context.get('content_checksum') != digest({k:v for k,v in context.items() if k != 'content_checksum'})
             or context.get('source_identity') != allocator_source_identity()
             or context.get('signal_date') != signal_date or context.get('payload_checksum') != digest(payloads)
@@ -134,24 +161,43 @@ def replay_allocator_return_history(context, *, payloads, signal_date):
         for row in payload.get('prices') or []:
             if date.fromisoformat(str(row.get('date') or '')[:10]) > cutoff:
                 raise ValueError('paired_nav_allocator_history_future_price')
-    if context['schema_version'] in ('allocator-return-history-context-v2','allocator-return-history-context-v3'):
+    if context['schema_version'] in ('allocator-return-history-context-v2','allocator-return-history-context-v3','allocator-return-history-context-v4'):
         from services.l4_risk_history import aligned_dated_history
         held = context.get('held_payloads')
         if not isinstance(held, list) or any(p.get('role') != 'held_only_risk_not_l3_candidate'
                 or p.get('source') != 'market.stock_prices.adj_close' or p.get('as_of_date') != signal_date for p in held):
             raise ValueError('l4_risk_held_provenance_invalid')
-        if context['schema_version']=='allocator-return-history-context-v3':
+        if context['schema_version'] in ('allocator-return-history-context-v3', 'allocator-return-history-context-v4'):
             from services.l4_dated_risk import build_dated_risk
+            beta_ref = None
+            expected_syms = {p['symbol'] for p in [*payloads, *held]}
+            if context['schema_version'] == 'allocator-return-history-context-v4':
+                from services.l4_opb_selection import MARKET_PROXY_PATTERN
+                beta_ref = context.get('beta_reference_payload')
+                if (not isinstance(beta_ref, dict)
+                        or beta_ref.get('role') != 'beta_reference_not_l3_candidate'
+                        or beta_ref.get('source') != 'market.stock_prices.adj_close'
+                        or beta_ref.get('as_of_date') != signal_date
+                        or not isinstance(beta_ref.get('symbol'), str)
+                        or not re.fullmatch(MARKET_PROXY_PATTERN, beta_ref['symbol'])
+                        or (beta_reference_symbol is not None and beta_ref['symbol'] != beta_reference_symbol)):
+                    raise ValueError('l4_risk_beta_reference_provenance_invalid')
+                for row in beta_ref.get('prices') or []:
+                    if date.fromisoformat(str(row.get('date') or '')[:10]) > cutoff:
+                        raise ValueError('paired_nav_allocator_history_future_price')
+                expected_syms = expected_syms | {beta_ref['symbol']}
             risk_payloads=context.get('canonical_risk_payloads')
             if risk_payloads is not None:
-                if (not isinstance(risk_payloads,list) or {p['symbol'] for p in risk_payloads}!={p['symbol'] for p in [*payloads,*held]}
+                if (not isinstance(risk_payloads,list) or {p['symbol'] for p in risk_payloads}!=expected_syms
                         or any(not _canonical_risk_provenance(p) or p.get('role')!='canonical_risk_only'
                             or p.get('as_of_date')!=signal_date for p in risk_payloads)):
                     raise ValueError('l4_risk_canonical_provenance_invalid')
                 captures = [p['price_capture'] for p in risk_payloads if 'price_capture' in p]
                 if captures and (len(captures) != len(risk_payloads) or any(p != captures[0] for p in captures)):
                     raise ValueError('l4_risk_capture_identity_mismatch')
-            result=build_dated_risk(risk_payloads if risk_payloads is not None else [*payloads,*held],signal_date=signal_date,lookback=context['lookback'])
+            source_payloads = (risk_payloads if risk_payloads is not None
+                               else _with_beta_reference(payloads, held, beta_ref))
+            result=build_dated_risk(source_payloads,signal_date=signal_date,lookback=context['lookback'])
         else:
             result, intervals = aligned_dated_history([*payloads, *held], signal_date=signal_date, lookback=context['lookback'])
             if intervals != context.get('return_intervals'):
@@ -228,8 +274,14 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
         if risk_config_reader is not None:
             risk_config = risk_config_reader()
         if allocator_history_context is not None:
+            l4_pol = (alpha_policy or {}).get('l4Distribution') or (trading_config or {}).get('l4Distribution')
+            beta_sym = None
+            if allocator_history_context.get('schema_version') == 'allocator-return-history-context-v4' and isinstance(l4_pol, dict):
+                from services.l4_opb_selection import market_proxy
+                beta_sym = market_proxy(l4_pol)
             original_history = replay_allocator_return_history(allocator_history_context,
-                payloads=recommendation_context['inputs']['payloads'], signal_date=signal_date)
+                payloads=recommendation_context['inputs']['payloads'], signal_date=signal_date,
+                beta_reference_symbol=beta_sym)
             if original_history != return_history:
                 raise ValueError('paired_nav_allocator_history_input_mismatch')
         if trading_config.get('l4Distribution') is None and needs_nav_control(trading_config):
@@ -348,19 +400,36 @@ def run_and_capture_allocation(*, recommendations: list[dict[str, Any]], ranking
                 extra['native_execution_environment'] = environment
         selection=(recommendation_context or {}).get('l3_candidate_selection') or {}
         if any(c.get('strategy_bundle') is not None for c in selection.get('candidates',[])):
-            from services.paired_nav_strategy_bundle import capture_strategy_context
             if previous is not None:
                 keys=('strategy_bundle_account','strategy_bundle_native_holdings','strategy_bundle_risk_context')
-                if any(key not in previous for key in keys):
+                previous_context = previous.get('strategy_bundle_context')
+                if all(key in previous for key in keys) and previous_context is None:
+                    extra.update({key:previous[key] for key in keys})
+                elif (not any(key in previous for key in keys)
+                        and isinstance(previous_context, dict)
+                        and previous_context.get('status') == 'failed'
+                        and previous_context.get('stage') == 'strategy_bundle_context'):
+                    extra['strategy_bundle_context'] = previous_context
+                else:
                     raise ValueError('paired_nav_strategy_original_account_missing')
-                extra.update({key:previous[key] for key in keys})
             else:
+                from services.paired_nav_strategy_bundle import capture_strategy_context
                 from services.l4_opb_selection import allocator_return_history_lookback
-                extra.update(capture_strategy_context(selection=selection,recommendation_context=recommendation_context,
-                    signal_date=signal_date,query=query,writer=writer,
-                    formal_risk_context=allocator_history_context, capture_source=risk_capture_source,
-                    lookback=allocator_return_history_lookback(trading_config.get('l4Distribution')),
-                    outbox_client=outbox_client))
+                try:
+                    extra.update(capture_strategy_context(selection=selection,recommendation_context=recommendation_context,
+                        signal_date=signal_date,query=query,writer=writer,
+                        formal_risk_context=allocator_history_context, capture_source=risk_capture_source,
+                        lookback=allocator_return_history_lookback(trading_config.get('l4Distribution')),
+                        outbox_client=outbox_client))
+                except Exception as exc:
+                    strategy_failure = shadow_failure('strategy_bundle_context', exc)
+                    extra['strategy_bundle_context'] = strategy_failure
+                    logger.warning(
+                        'paired_nav_strategy_bundle_context_failed stage=%s reason=%s error_type=%s',
+                        strategy_failure['stage'],
+                        strategy_failure['reason'],
+                        strategy_failure['error_type'],
+                    )
         learning_defer_events: list[dict[str, Any]] = []
         receipt = freeze_snapshot(signal_date=signal_date, source_run_id=source_run_id,
             snapshot_kind='allocation_context', query=query, writer=writer,

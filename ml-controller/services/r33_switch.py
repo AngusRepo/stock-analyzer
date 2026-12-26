@@ -25,13 +25,12 @@ LOSS_GUARD_FIELDS = ('lookbackSessions', 'releaseAfterSessions', 'channel', 'min
 NONREGRESSION_KIND = 'l3_monthly_nonregression'
 NONREGRESSION_PREFIX = 'r33/auto_promotion'
 NONREGRESSION_NAME = 'nonregression_series.json'
+NONREGRESSION_PROVENANCE_NAME = 'nonregression_provenance.json'
+NONREGRESSION_PROVENANCE_SCHEMA = 'r33-l3-nonregression-provenance-v1'
 NONREGRESSION_SCHEMA = 'r33-cutover-nonregression-v1'
-# Wei 12/05 rule: any series with HAC90 upper bound < 0 blocks cutover (no override).
-NONREGRESSION_HAC_LEVEL = 0.90
-NONREGRESSION_MIN_UPPER = 0.0
-# Wei 12/11 AQ Q1 (#641): n >= 20 paired days required per series, matching ADDENDUM §C /
-# docs/live/r4_gate_policy_v2.json d12_replay.thresholds.l3_monthly_nonregression.min_paired_days.
-NONREGRESSION_MIN_DAYS = 20
+# Wei 12/21 Q3 & 12/22 AQ: nonregression thresholds (hac_level, min_upper, min_paired_days,
+# recipe_bh_q, recipe_net_excess_insufficient) have a single owner in the policy file
+# (r33_auto_promotion_policy.json); never hardcoded here.
 _NONREGRESSION_TOP_KEYS = frozenset({'kind', 'cohort_id', 'lifecycle_receipt_sha256', 'series'})
 _NONREGRESSION_SERIES_KEYS = frozenset({'check', 'member', 'metric', 'days'})
 _NONREGRESSION_DAY_KEYS = frozenset({'date', 'diff'})
@@ -135,6 +134,13 @@ def nonregression_path(cohort_id: str) -> str:
     return f'{NONREGRESSION_PREFIX}/{cohort_id}/{NONREGRESSION_NAME}'
 
 
+def nonregression_provenance_path(cohort_id: str) -> str:
+    """Fixed GCS object path of a cohort's sealed nonregression provenance (never caller-chosen)."""
+    if not isinstance(cohort_id, str) or not cohort_id.strip():
+        raise _fail('nonregression_cohort_id_invalid')
+    return f'{NONREGRESSION_PREFIX}/{cohort_id}/{NONREGRESSION_PROVENANCE_NAME}'
+
+
 def _is_hex_sha256(value) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(ch in '0123456789abcdef' for ch in value)
 
@@ -143,14 +149,141 @@ def _reject_json_constant(token: str):
     raise ValueError(f'non_finite_json_constant:{token}')
 
 
+def _validate_nonregression_thresholds(*, hac_level, min_upper, min_paired_days,
+                                       recipe_bh_q, recipe_net_excess_insufficient) -> tuple[float, float, int, float, str]:
+    from services.r33_degradation_check import VALID_RECIPE_NET_EXCESS_INSUFFICIENT
+    if type(hac_level) not in (int, float) or not math.isfinite(hac_level) or not (0.0 < float(hac_level) < 1.0):
+        raise _fail('nonregression_threshold_invalid:hac_level')
+    if type(min_upper) not in (int, float) or not math.isfinite(min_upper):
+        raise _fail('nonregression_threshold_invalid:min_upper')
+    if type(min_paired_days) is not int or min_paired_days < 2:
+        raise _fail('nonregression_threshold_invalid:min_paired_days')
+    if type(recipe_bh_q) not in (int, float) or not math.isfinite(recipe_bh_q) or not (0.0 < float(recipe_bh_q) <= 1.0):
+        raise _fail('nonregression_threshold_invalid:recipe_bh_q')
+    if not isinstance(recipe_net_excess_insufficient, str) or recipe_net_excess_insufficient not in VALID_RECIPE_NET_EXCESS_INSUFFICIENT:
+        raise _fail('nonregression_threshold_invalid:recipe_net_excess_insufficient')
+    return float(hac_level), float(min_upper), int(min_paired_days), float(recipe_bh_q), recipe_net_excess_insufficient
+
+
+def _parse_nonregression_thresholds(thresholds) -> tuple[float, float, int, float, str]:
+    """Fail-closed extraction of v2 non-regression thresholds from a policy or threshold dict."""
+    if not isinstance(thresholds, dict):
+        raise _fail('nonregression_thresholds_required')
+    from services.r33_degradation_check import extract_nonregression_thresholds
+    try:
+        norm = extract_nonregression_thresholds(thresholds)
+    except ValueError as exc:
+        raise _fail('nonregression_thresholds_invalid:' + str(exc)) from exc
+    return _validate_nonregression_thresholds(
+        hac_level=norm['hac_level'],
+        min_upper=norm['min_upper_bound'],
+        min_paired_days=norm['min_paired_days'],
+        recipe_bh_q=norm['recipe_bh_q'],
+        recipe_net_excess_insufficient=norm['recipe_net_excess_insufficient'],
+    )
+
+
+def _normalize_serving_models(models, *, reason: str) -> list[str]:
+    if not isinstance(models, (list, tuple)) or not models:
+        raise _fail(reason)
+    if any(not isinstance(m, str) or not m.strip() for m in models):
+        raise _fail(reason)
+    if len(set(models)) != len(models):
+        raise _fail(reason)
+    from services.alpha_model_roster import r33_slot_order, validate_r33_roster
+    try:
+        return list(validate_r33_roster(r33_slot_order(models)))
+    except ValueError as exc:
+        raise _fail(reason) from exc
+
+
+def check_nonregression_provenance(
+    raw: bytes | None,
+    *,
+    series_sha256: str,
+    cohort_id: str,
+    prev_cohort_id: str,
+    serving_models,
+) -> dict:
+    """Pure fail-closed verifier of nonregression_provenance.json (SPEC A4).
+
+    Checks:
+    1. outputs.series_sha256 == series_sha256;
+    2. prev_cohort_id == live pointer's cohort_id;
+    3. serving_models == live bundle's serving model list;
+    plus schema_version and new_cohort_id binding.
+    """
+    import hashlib
+    import json
+
+    if raw is None or not isinstance(raw, (bytes, bytearray)):
+        raise _fail('nonregression_provenance_required')
+    raw_bytes = bytes(raw)
+    if not _is_hex_sha256(series_sha256):
+        raise _fail('nonregression_sha256_required')
+    if not isinstance(cohort_id, str) or not cohort_id.strip():
+        raise _fail('nonregression_cohort_id_invalid')
+    if not isinstance(prev_cohort_id, str) or not prev_cohort_id.strip():
+        raise _fail('nonregression_prev_cohort_id_invalid')
+    expected_serving = _normalize_serving_models(serving_models, reason='nonregression_serving_models_invalid')
+
+    try:
+        text = raw_bytes.decode('utf-8')
+        doc = json.loads(text, parse_constant=_reject_json_constant)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise _fail('nonregression_provenance_not_json') from exc
+    if not isinstance(doc, dict) or doc.get('schema_version') != NONREGRESSION_PROVENANCE_SCHEMA:
+        raise _fail('nonregression_provenance_schema')
+    if doc.get('new_cohort_id') != cohort_id:
+        raise _fail('nonregression_provenance_cohort_mismatch')
+    outputs = doc.get('outputs')
+    if not isinstance(outputs, dict) or outputs.get('series_sha256') != series_sha256:
+        raise _fail('nonregression_provenance_series_sha_mismatch')
+    if doc.get('prev_cohort_id') != prev_cohort_id:
+        raise _fail('nonregression_provenance_prev_cohort_mismatch')
+    raw_serving = doc.get('serving_models')
+    try:
+        prov_serving = _normalize_serving_models(raw_serving, reason='nonregression_provenance_serving_models_mismatch')
+    except RuntimeError:
+        raise _fail('nonregression_provenance_serving_models_mismatch')
+    if prov_serving != expected_serving:
+        raise _fail('nonregression_provenance_serving_models_mismatch')
+
+    return {
+        'schema_version': NONREGRESSION_PROVENANCE_SCHEMA,
+        'path': nonregression_provenance_path(cohort_id),
+        'sha256': hashlib.sha256(raw_bytes).hexdigest(),
+        'new_cohort_id': cohort_id,
+        'prev_cohort_id': prev_cohort_id,
+        'serving_models': expected_serving,
+        'series_sha256': series_sha256,
+        'provenance_text': text,
+    }
+
+
 def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | None, cohort_id: str,
-                                bundle_sha256: str, roster) -> dict:
-    """Pure fail-closed verifier of #619 nonregression_series.json; recomputes HAC90 upper bounds."""
+                                bundle_sha256: str, roster, hac_level: float, min_upper: float,
+                                min_paired_days: int, recipe_bh_q: float,
+                                recipe_net_excess_insufficient: str) -> dict:
+    """Pure fail-closed verifier of #619/#907 nonregression_series.json using the shared v2 evaluator.
+
+    Thresholds (hac_level, min_upper, min_paired_days, recipe_bh_q, recipe_net_excess_insufficient)
+    are required policy-driven inputs (Wei 12/21 Q3 & 12/22 AQ). Delegates rule evaluation directly
+    to services.r33_degradation_check.evaluate_nonregression_series (SPEC A1).
+    """
     from datetime import date
     import hashlib
     import json
-    from services.r33_oof_checks import _hac_bounds
+    from services.r33_degradation_check import evaluate_nonregression_series
 
+    (hac_level_val, min_upper_val, min_days_val,
+     bh_q_val, insuff_policy_val) = _validate_nonregression_thresholds(
+        hac_level=hac_level,
+        min_upper=min_upper,
+        min_paired_days=min_paired_days,
+        recipe_bh_q=recipe_bh_q,
+        recipe_net_excess_insufficient=recipe_net_excess_insufficient,
+    )
     if raw is None or not isinstance(raw, (bytes, bytearray)):
         raise _fail('nonregression_receipt_required')
     raw_bytes = bytes(raw)
@@ -186,8 +319,7 @@ def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | Non
     seen: set[tuple[str, str | None, str]] = set()
     comp_metrics: set[str] = set()
     recipe_by_member: dict[str, set[str]] = {}
-    metrics: list[dict] = []
-    blocking: list[str] = []
+    validated_series: list[dict] = []
 
     for item in series:
         if not isinstance(item, dict) or set(item) != _NONREGRESSION_SERIES_KEYS:
@@ -213,7 +345,7 @@ def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | Non
             raise _fail('nonregression_receipt_schema:series.days')
 
         label = f"{check}:{member if member is not None else '-'}:{metric}"
-        vals: list[float] = []
+        clean_days: list[dict] = []
         prev_day: str | None = None
         for row in days:
             if not isinstance(row, dict) or set(row) != _NONREGRESSION_DAY_KEYS:
@@ -231,17 +363,9 @@ def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | Non
             prev_day = day_str
             if type(diff_val) not in (int, float) or not math.isfinite(diff_val):
                 raise _fail('nonregression_series_invalid:' + label)
-            vals.append(float(diff_val))
+            clean_days.append({'date': day_str, 'diff': float(diff_val)})
 
-        if len(vals) < NONREGRESSION_MIN_DAYS:
-            raise _fail(f'nonregression_insufficient_days:{label}:n={len(vals)}<{NONREGRESSION_MIN_DAYS}')
-
-        mean_val = float(sum(vals) / len(vals))
-        upper_val = float(_hac_bounds(vals, level=NONREGRESSION_HAC_LEVEL)[1])
-        metrics.append({'check': check, 'member': member, 'metric': metric,
-                        'n': len(vals), 'mean': mean_val, 'hac90_upper': upper_val})
-        if upper_val < NONREGRESSION_MIN_UPPER:
-            blocking.append(label)
+        validated_series.append({'check': check, 'member': member, 'metric': metric, 'days': clean_days})
         if check == 'composition':
             comp_metrics.add(metric)
         else:
@@ -253,6 +377,18 @@ def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | Non
         if ms != set(_NONREGRESSION_METRICS):
             raise _fail('nonregression_kind_missing:recipe:' + member)
 
+    evaluated = evaluate_nonregression_series(
+        validated_series,
+        hac_level=hac_level_val,
+        min_upper_bound=min_upper_val,
+        min_paired_days=min_days_val,
+        recipe_bh_q=bh_q_val,
+        recipe_net_excess_insufficient=insuff_policy_val,
+    )
+    if evaluated['insufficient_days']:
+        first = evaluated['insufficient_days'][0]
+        raise _fail(f"nonregression_insufficient_days:{first['label']}:n={first['n']}<{min_days_val}")
+
     recipe_members = [m for m in roster_list if m in recipe_by_member]
     members_without_recipe = [m for m in roster_list if m not in recipe_by_member]
     return {
@@ -262,20 +398,26 @@ def check_nonregression_receipt(raw: bytes | None, *, expected_sha256: str | Non
         'sha256': actual_sha,
         'cohort_id': cohort_id,
         'lifecycle_receipt_sha256': bundle_sha256,
-        'hac_level': NONREGRESSION_HAC_LEVEL,
-        'min_upper_bound': NONREGRESSION_MIN_UPPER,
-        'min_paired_days': NONREGRESSION_MIN_DAYS,
-        'metrics': metrics,
+        'hac_level': hac_level_val,
+        'min_upper_bound': min_upper_val,
+        'min_paired_days': min_days_val,
+        'recipe_bh_q': bh_q_val,
+        'recipe_net_excess_insufficient': insuff_policy_val,
+        'metrics': evaluated['metrics'],
         'recipe_members': recipe_members,
         'members_without_recipe': members_without_recipe,
-        'would_block_cutover': bool(blocking),
-        'blocking': blocking,
+        'recipe_status': 'exempt_no_prior_oof' if not recipe_members else 'compared',
+        'would_block_cutover': evaluated['would_block_cutover'],
+        'blocking': evaluated['blocking'],
+        'undetermined': evaluated['undetermined'],
+        'raw_upper_below_zero': evaluated['raw_upper_below_zero'],
+        'bh': evaluated['bh'],
         'receipt_text': text,
     }
 
 
-def check_packet_nonregression(packet) -> None:
-    """validate_packet: forward activation re-verifies the stored nonregression receipt text."""
+def check_packet_nonregression(packet, *, nonregression_thresholds=None, live_serving_models=None) -> None:
+    """validate_packet: forward activation re-verifies the stored nonregression series and provenance."""
     record = packet.get('nonregression')
     baseline, ensemble = packet['baseline_pointer'], packet['ensemble']
     if baseline['cohort_id'] == ensemble['cohort_id']:
@@ -284,6 +426,11 @@ def check_packet_nonregression(packet) -> None:
         return
     if not isinstance(record, dict) or not isinstance(record.get('receipt_text'), str):
         raise _fail('packet_nonregression_invalid')
+    prov = record.get('provenance')
+    if not isinstance(prov, dict) or not isinstance(prov.get('provenance_text'), str):
+        raise _fail('packet_nonregression_invalid')
+    (hac_level, min_upper, min_paired_days,
+     recipe_bh_q, recipe_net_excess_insufficient) = _parse_nonregression_thresholds(nonregression_thresholds)
     bundle_sha = packet['approval']['approved_r33_cutover']['candidate_bundle']['sha256']
     recomputed = check_nonregression_receipt(
         record['receipt_text'].encode('utf-8'),
@@ -291,7 +438,30 @@ def check_packet_nonregression(packet) -> None:
         cohort_id=ensemble['cohort_id'],
         bundle_sha256=bundle_sha,
         roster=ensemble['model_order'],
+        hac_level=hac_level,
+        min_upper=min_upper,
+        min_paired_days=min_paired_days,
+        recipe_bh_q=recipe_bh_q,
+        recipe_net_excess_insufficient=recipe_net_excess_insufficient,
     )
+    expected_serving = live_serving_models if live_serving_models is not None else prov.get('serving_models')
+    prior = packet['approval'].get('prior_runtime_approval') or {}
+    prior_cutover = prior.get('approved_r33_cutover') if isinstance(prior, dict) else None
+    if isinstance(prior_cutover, dict) and isinstance(prior_cutover.get('artifacts'), dict) and prior_cutover['artifacts']:
+        prior_serving = _normalize_serving_models(
+            list(prior_cutover['artifacts'].keys()),
+            reason='packet_nonregression_invalid',
+        )
+        if _normalize_serving_models(expected_serving, reason='packet_nonregression_invalid') != prior_serving:
+            raise _fail('nonregression_provenance_serving_models_mismatch')
+    recomputed_prov = check_nonregression_provenance(
+        prov['provenance_text'].encode('utf-8'),
+        series_sha256=recomputed['sha256'],
+        cohort_id=ensemble['cohort_id'],
+        prev_cohort_id=baseline['cohort_id'],
+        serving_models=expected_serving,
+    )
+    recomputed['provenance'] = recomputed_prov
     if recomputed != record or recomputed['would_block_cutover'] is not False:
         raise _fail('packet_nonregression_invalid')
 
@@ -547,7 +717,9 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
             bundle_sha256, serving_table, training_label_known_max, source_evidence, exit_rules, business_date,
             effective_signal_date, wei_approval, source_reference, approved_at, runtime_key, runtime_before,
             archive_uri, serving_sanity, oof_checks_report, now, live_ensemble=None, recalibration_approval=None,
-            config_changes=None, nonregression_receipt=None, nonregression_sha256=None, probability_table=None):
+            config_changes=None, nonregression_receipt=None, nonregression_sha256=None,
+            nonregression_thresholds=None, nonregression_provenance=None, live_serving_models=None,
+            probability_table=None):
     """Every value the five steps write, validated with the same owners serving uses.
 
     serving_sanity is r33_crossfit_serving.serving_curve_sanity of this serving table at the
@@ -578,17 +750,42 @@ def prepare(*, raw_config, merged_config, prior, old_admission, pointer, current
                                  approval=recalibration_approval)
     new_cohort = pointer.get('cohort_id') != ensemble['cohort_id']
     if new_cohort:
+        (hac_level, min_upper, min_paired_days,
+         recipe_bh_q, recipe_net_excess_insufficient) = _parse_nonregression_thresholds(nonregression_thresholds)
         nonregression = check_nonregression_receipt(
             nonregression_receipt,
             expected_sha256=nonregression_sha256,
             cohort_id=ensemble['cohort_id'],
             bundle_sha256=bundle_sha256,
             roster=ensemble['model_order'],
+            hac_level=hac_level,
+            min_upper=min_upper,
+            min_paired_days=min_paired_days,
+            recipe_bh_q=recipe_bh_q,
+            recipe_net_excess_insufficient=recipe_net_excess_insufficient,
         )
+        prior_cutover = prior.get('approved_r33_cutover') if isinstance(prior, dict) else None
+        if (isinstance(prior_cutover, dict) and isinstance(prior_cutover.get('artifacts'), dict)
+                and prior_cutover['artifacts']):
+            prior_serving = _normalize_serving_models(
+                list(prior_cutover['artifacts'].keys()),
+                reason='nonregression_serving_models_invalid',
+            )
+            if _normalize_serving_models(live_serving_models, reason='nonregression_serving_models_invalid') != prior_serving:
+                raise _fail('nonregression_provenance_serving_models_mismatch')
+        prov_record = check_nonregression_provenance(
+            nonregression_provenance,
+            series_sha256=nonregression['sha256'],
+            cohort_id=ensemble['cohort_id'],
+            prev_cohort_id=pointer.get('cohort_id'),
+            serving_models=live_serving_models,
+        )
+        nonregression['provenance'] = prov_record
         if nonregression['would_block_cutover']:
             raise _fail('nonregression_would_block_cutover:' + ','.join(nonregression['blocking']))
     else:
-        if nonregression_receipt is not None or nonregression_sha256 is not None:
+        if (nonregression_receipt is not None or nonregression_sha256 is not None
+                or nonregression_provenance is not None):
             raise _fail('nonregression_receipt_without_a_new_cohort')
         nonregression = None
     oof_checks = oof_checks_receipt(oof_checks_report, checksum=bundle['oof_checks']['checksum'])
@@ -742,7 +939,7 @@ def seal(packet):
     return packet
 
 
-def validate_packet(packet, *, now, rollback=False):
+def validate_packet(packet, *, now, rollback=False, nonregression_thresholds=None):
     """At every activation: the seal, and the same owners prepare ran, on the values about to be written.
 
     The seal is an unkeyed digest, so it only catches accidents; re-validating means an edited
@@ -776,7 +973,7 @@ def validate_packet(packet, *, now, rollback=False):
     check_packet_oof_checks(packet.get('oof_checks'), evidence=evidence, ensemble=ensemble)
     check_packet_recalibration(packet, now=now)
     if not rollback:
-        check_packet_nonregression(packet)
+        check_packet_nonregression(packet, nonregression_thresholds=nonregression_thresholds)
     before, after = writes['kv-config']['before'], writes['kv-config']['after']
     granted = approval['configuration']['trading_config']
     changed = changed_paths(before, after)

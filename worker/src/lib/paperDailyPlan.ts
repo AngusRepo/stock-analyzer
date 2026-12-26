@@ -1,7 +1,7 @@
 import { paperExecutionNow } from './paperExecutionScope'
 import { premarketPublicationCutoff } from './premarketPublicationWindow'
 /** A sealed daily execution view; never forges the original optimizer proof. */
-import { validateL4PortfolioPlan, type L4PortfolioPlan } from './l4PortfolioPlan'
+import { isSymbolExposureGroup, validateL4PortfolioPlan, type L4ExposureGroup, type L4PortfolioPlan } from './l4PortfolioPlan'
 import { decodeExcludedPairs } from './l4ExcludedPairs'
 import { WEIGHT_SUPPORT } from './l4NumericContract'
 
@@ -24,6 +24,24 @@ export interface DailyPlanReview {
 }
 export type RiskRestriction = { symbol: string; maxWeight: number; reason: string }
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v)
+function exposureGroupViolated(group: L4ExposureGroup, weights: Record<string, number>, candidate?: string): boolean {
+  if (isSymbolExposureGroup(group)) {
+    if (candidate !== undefined && !group.symbols.includes(candidate)) return false
+    return group.symbols.reduce((acc, s) => acc + (weights[s] ?? 0), 0) > group.effective_cap + 1e-8
+  }
+  const entries = Object.entries(group.loadings)
+  if (group.lower !== null && group.lower !== undefined) {
+    const rLower = group.effective_lower_rhs ?? 0
+    const lhsLower = entries.reduce((acc, [s, val]) => acc + (val - group.lower!) * (weights[s] ?? 0), 0)
+    if (lhsLower < rLower - 1e-8) return true
+  }
+  if (group.upper !== null && group.upper !== undefined) {
+    const rUpper = group.effective_upper_rhs ?? 0
+    const lhsUpper = entries.reduce((acc, [s, val]) => acc + (val - group.upper!) * (weights[s] ?? 0), 0)
+    if (lhsUpper > rUpper + 1e-8) return true
+  }
+  return false
+}
 function stable(v: any): string {
   if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']'
   if (v && typeof v === 'object') return '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}'
@@ -94,8 +112,7 @@ export function validateDailyReview(plan: L4PortfolioPlan, review: DailyPlanRevi
     if (sum > Math.max(c.exposure_cap, lockedExposure) + 1e-8 || (c.max_positions !== null && count > c.max_positions))
       throw new Error('daily_plan_backfill_constraint_violation')
     for (const group of Object.values(c.exposure_groups ?? {})) {
-      const exposure = group.symbols.reduce((acc, s) => acc + (review.weights[s] ?? 0), 0)
-      if (exposure > group.effective_cap + 1e-8) throw new Error('daily_plan_backfill_constraint_violation')
+      if (exposureGroupViolated(group, review.weights)) throw new Error('daily_plan_backfill_constraint_violation')
     }
     for (const group of Object.values(c.membership_groups ?? {})) {
       const active = group.symbols.filter((s) => (review.weights[s] ?? 0) > WEIGHT_SUPPORT).length
@@ -239,8 +256,7 @@ export function selectL4InPlanBackfills(input: {
       if (activeNames.size > maxAllowedPositions) continue
 
       const exposureGroupFail = Object.values(c.exposure_groups ?? {}).some((group) =>
-        group.symbols.includes(cand)
-        && group.symbols.reduce((acc, s) => acc + (candidateWeights[s] ?? 0), 0) > group.effective_cap + 1e-8,
+        exposureGroupViolated(group, candidateWeights, cand),
       )
       if (exposureGroupFail) continue
 

@@ -298,6 +298,7 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     import torch
 
     from app import alstm_family as fam
+    from app import serving_resolver
 
     torch.manual_seed(11)
     rng = np.random.default_rng(105)
@@ -342,6 +343,7 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     meta: dict[str, Any] = {
         "model_name": "ALSTM",
         "version": "v-parity",
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "artifact_schema": fam.ARTIFACT_SCHEMA,
         "architecture": arch,
         "input_contract": {"schema_version": "alstm-alpha360-input-v1", "seq_len": fam.SEQ_LEN},
@@ -394,6 +396,7 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     assert res["loaded_ok"] is True
     assert res["loaded_via"] == "app.alstm_family.predict_payloads"
     assert res["invariants"]["controller_metadata_check"]["status"] == "passed"
+    assert res["invariants"]["serving_artifact_check"]["status"] == "passed"
     expected_image_id = resolve_verified_image_id(repo_root=REPO_ROOT)
     assert (
         _check_v3_type_invariants(
@@ -405,6 +408,36 @@ def test_parity_alstm_pt_predict_payloads_with_input_normalization_zero_diff() -
     )
     actual = np.asarray(res["forward_output"]["raw_scores"], dtype=np.float64)
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=0.0)
+
+    # Card #917 negative parity check: stripping `target_semantic_version` causes serving_artifact_check -> blocked -> FAIL!
+    meta_no_tsv = dict(meta)
+    meta_no_tsv.pop("target_semantic_version", None)
+    res_no_tsv = _load_serving_in_modal_container({
+        "alias": "ALSTM",
+        "base_family": "ALSTM",
+        "artifact_filename": "ALSTM.pt",
+        "artifact_bytes": art_bytes,
+        "metadata_bytes": json.dumps(meta_no_tsv).encode("utf-8"),
+        "fixture_payload": {
+            "as_of": signal_date,
+            "symbols": symbols,
+            "by_alias": {
+                "ALSTM": {
+                    "signal_date": signal_date,
+                    "symbols": symbols,
+                    "payloads": payloads,
+                }
+            },
+        },
+    })
+    assert res_no_tsv["invariants"]["serving_artifact_check"]["status"] == "blocked"
+    assert "artifact_target_semantic_missing" in str(res_no_tsv["invariants"]["serving_artifact_check"]["blocker"])
+    errs_no_tsv = _check_v3_type_invariants(
+        resolve_model_type_spec("ALSTM"),
+        {**res_no_tsv, "ephemeral_only": True, "deployed": False, "image_id": expected_image_id},
+        expected_image_id=expected_image_id,
+    )
+    assert any(e.startswith("serving_artifact_blocked:artifact_target_semantic_missing") for e in errs_no_tsv)
 
 
 @pytest.mark.parametrize("model_name", ["PatchTST", "iTransformer"])
@@ -599,6 +632,7 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
 
     import torch
     from app import modernnca_family as mf
+    from app import serving_resolver
 
     torch.manual_seed(31)
     rng = np.random.default_rng(108)
@@ -643,6 +677,7 @@ def test_parity_modernnca_pt_when_merged_zero_diff() -> None:
         "model_name": "ModernNCA",
         "version": "v-parity",
         "checksum": checksum,
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "artifact_schema": mf.ARTIFACT_SCHEMA,
         "input_contract_version": mf.INPUT_CONTRACT_VERSION,
         "transform_config": bundle["transform_config"],
@@ -715,6 +750,7 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
 
     import torch
     from app import master_family as mmf
+    from app import serving_resolver
     from app.variant_challengers import artifact_variant_metadata
 
     torch.manual_seed(41)
@@ -759,6 +795,7 @@ def test_parity_master_pt_when_merged_zero_diff(alias: str, target_mode: str) ->
         "model_name": alias,
         "version": "v-parity",
         "checksum": checksum,
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "artifact_schema": mmf.ARTIFACT_SCHEMA,
         "input_contract_version": mmf.INPUT_CONTRACT_VERSION,
         "channels": channels,
@@ -850,6 +887,7 @@ def test_parity_lightgbm_rg_variants_and_h20_when_merged_zero_diff(
     _require_deps("lightgbm", "scipy", allow_oserror_local=True)
 
     import lightgbm as lgb
+    from app import serving_resolver
     from app.formal_feature_contract import FEATURES131
     from app.market_conditioner import BLOCK_SCHEMA, _block_sha, _declared, arm_columns, conditioner_for_arm
 
@@ -914,6 +952,7 @@ def test_parity_lightgbm_rg_variants_and_h20_when_merged_zero_diff(
         "model_name": alias,
         "version": "v-parity",
         "checksum": _sha256_prefixed(art_bytes),
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "feature_names": list(tx_names),
         "variant_challenger": vc.artifact_variant_metadata({
             "alias": alias,
@@ -992,6 +1031,7 @@ def test_v3_invariants_official_flow_artifact_conditioner_metadata_when_merged(
 ) -> None:
     """CR r3 F2: Official flow ExtraTrees_MKT16O/18O use real `artifact_conditioner_metadata` and pass V3 invariants."""
     _require_deps("sklearn", "scipy")
+    from app import serving_resolver
     from app.market_conditioner import arm_feature_names, load_contract
     from app.market_conditioner_release import artifact_conditioner_metadata
 
@@ -1024,6 +1064,7 @@ def test_v3_invariants_official_flow_artifact_conditioner_metadata_when_merged(
         "model_name": alias,
         "version": "v-parity",
         "checksum": _sha256_prefixed(art_bytes),
+        "target_semantic_version": serving_resolver.LABEL_SCHEMA_VERSION,
         "feature_names": list(names),
         "market_conditioner": mc_block,
     }

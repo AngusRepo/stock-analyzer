@@ -265,6 +265,8 @@ def challenger_promotion_evidence(windows: list[dict], date_cluster_ics, build_e
 
 _BLOCKS_LOCK = threading.Lock()
 _BLOCKS_CACHE: dict[str, dict] = {}
+_STOCK_BLOCKS_LOCK = threading.Lock()
+_STOCK_BLOCKS_CACHE: dict[str, dict] = {}
 
 
 def serving_capture(views: dict) -> tuple[str, dict]:
@@ -286,6 +288,24 @@ def serving_blocks(views: dict, *, bucket_factory) -> dict:
             _BLOCKS_CACHE.clear()  # one serving day per container at a time
             _BLOCKS_CACHE[key] = build_blocks(bucket_factory(), capture)
         return _BLOCKS_CACHE[key]
+
+
+def serving_stock_block(views: dict, *, bucket_factory) -> dict:
+    """The crash-state stock block of the serving prep's sealed price capture, built once per prep receipt."""
+    key, capture = serving_capture(views)
+    price_capture = capture.get("price_capture")
+    if not isinstance(price_capture, dict):
+        raise ValueError("crash_state_serving_price_capture_missing")
+    with _STOCK_BLOCKS_LOCK:
+        if key not in _STOCK_BLOCKS_CACHE:
+            _STOCK_BLOCKS_CACHE.clear()  # one serving day per container at a time
+            bucket = bucket_factory()
+            from .crash_state_block import build
+            _STOCK_BLOCKS_CACHE[key] = build(
+                lambda path: bucket.blob(path).download_as_bytes(),
+                price_capture,
+            )
+        return _STOCK_BLOCKS_CACHE[key]
 
 
 def arm_blocks(arm: str) -> tuple[str, ...]:

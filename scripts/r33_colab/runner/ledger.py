@@ -357,10 +357,78 @@ def validate_and_scan_sibling_runs_roots(
                 )
             pending_sess = state_doc.get("pending_session")
             if bool(pending_sess):
+                raw_cum = _try_parse_non_negative_float(state_doc.get("cumulative_cu"))
+                cum_str = f"{raw_cum:.6g}" if raw_cum is not None else repr(state_doc.get("cumulative_cu"))
                 raise SiblingRunsRootError(
-                    f"sibling_session_open:pending_session_present:run_key={run_key}:path={state_file}"
-                    ":run_reconnect_or_reconcile_on_sibling_first_to_settle_cu"
+                    f"sibling_session_open:pending_session_present:run_key={run_key}"
+                    f":cumulative_cu={cum_str}:path={state_file}"
+                    ":confirm_no_vm_running_then_clear_pending_session_to_null_and_keep_dir"
+                    f" (目前 cumulative_cu={cum_str}；確認沒有 VM 後，把 session_state.json 的"
+                    " pending_session 清成 null；目錄留在原地，它的 CU 才會算進去)"
                 )
+
+            # Card #921 Item 2 + CR r1 F1:
+            # - PR #860+ runs (which persist `vm_verification_status` in `session_state.json`):
+            #   `session_state.json` is the single source of truth (`active_session`, `pending_session`,
+            #   `unconfirmed_vm`). Never re-block on historical `cu_ledger.jsonl` `session_closed`
+            #   after `reconnect()` recovery or operator clearing `unconfirmed_vm` to `null`.
+            # - Pre-PR-#860 legacy runs (no `vm_verification_status` key in `session_state.json`):
+            #   inspect last `session_closed` in `cu_ledger.jsonl`. Refuse if `session_stopped` is not
+            #   True OR if `verification_status` is explicitly present and not `"confirmed"`. Do NOT
+            #   refuse when `verification_status` is absent (normal pre-#860 runs) or when
+            #   `sessions_verified_empty` is False (approved foreign CPU VM alive at teardown).
+            if "vm_verification_status" in state_doc:
+                unconf_vm = state_doc.get("unconfirmed_vm")
+                if bool(unconf_vm):
+                    raise SiblingRunsRootError(
+                        f"sibling_session_unsettled:unconfirmed_vm_present:run_key={run_key}:path={state_file}"
+                        ":confirm_colab_sessions_then_clear_unconfirmed_vm_to_null_in_session_state_keep_dir"
+                        " (確認 `colab sessions` 沒有自己的 VM 後，把 session_state.json 的"
+                        " unconfirmed_vm 清成 null；目錄留在原地，它的 CU 才會算進去)"
+                    )
+            else:
+                ledger_file = child / "cu_ledger.jsonl"
+                if ledger_file.exists() or ledger_file.is_symlink():
+                    if not ledger_file.is_file():
+                        raise SiblingRunsRootError(f"sibling_ledger_unreadable:{ledger_file}")
+                    try:
+                        ledger_lines = ledger_file.read_text(encoding="utf-8").splitlines()
+                    except Exception as exc:
+                        raise SiblingRunsRootError(
+                            f"sibling_ledger_unreadable:{ledger_file}:{type(exc).__name__}:{exc}"
+                        ) from exc
+                    last_session_closed: Mapping[str, Any] | None = None
+                    for line_no, raw_line in enumerate(ledger_lines, start=1):
+                        stripped = raw_line.strip()
+                        if not stripped:
+                            continue
+                        try:
+                            evt = json.loads(stripped)
+                        except Exception as exc:
+                            raise SiblingRunsRootError(
+                                f"sibling_ledger_unreadable:{ledger_file}:line={line_no}:{type(exc).__name__}:{exc}"
+                            ) from exc
+                        if not isinstance(evt, Mapping):
+                            raise SiblingRunsRootError(
+                                f"sibling_ledger_not_object:{ledger_file}:line={line_no}"
+                            )
+                        if evt.get("event") == "session_closed":
+                            last_session_closed = evt
+                    if last_session_closed is not None:
+                        stopped_ok = last_session_closed.get("session_stopped") is True
+                        verification_status = last_session_closed.get("verification_status")
+                        verified_ok = (verification_status is None) or (verification_status == "confirmed")
+                        if (not stopped_ok) or (not verified_ok):
+                            raise SiblingRunsRootError(
+                                f"sibling_session_unsettled:last_session_closed_not_confirmed"
+                                f":run_key={run_key}:path={ledger_file}"
+                                f":session_stopped={last_session_closed.get('session_stopped')!r}"
+                                f":verification_status={verification_status!r}"
+                                ":confirm_colab_sessions_stopped_then_reconcile_or_mark_vm_verification_status_confirmed_and_unconfirmed_vm_null_keep_dir"
+                                " (確認 `colab sessions` 沒有自己的 VM 後，補跑 reconnect 結清，或在"
+                                " session_state.json 確認 active_session/pending_session/unconfirmed_vm 皆為 null"
+                                " 並加上 vm_verification_status=\"confirmed\"；目錄留在原地)"
+                            )
 
             run_stage = ""
             run_created_at = ""
@@ -481,6 +549,220 @@ def validate_and_scan_sibling_runs_roots(
         same_stage_cu=same_stage_total,
         same_stage_entries=tuple(same_stage_entries),
     )
+
+
+def _try_parse_non_negative_float(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def read_sibling_same_stage_cu_by_root_best_effort(
+    runs_root: Path,
+    sibling_runs_roots: Sequence[Path | str] = (),
+    *,
+    stage: str = "",
+    current_run_key: str = "",
+) -> dict[str, float]:
+    """Best-effort per-sibling-root read of live same-stage CU for `reconnect()` fallback (Card #921 / CR r1 S4).
+
+    Unlike `validate_and_scan_sibling_runs_roots`, this helper intentionally tolerates open
+    siblings (`active_session`/`pending_session`), held `.r33_colab_runner.lock`, unsettled
+    state/ledger entries, and missing/corrupt sibling directories so `reconnect()` can
+    enforce per-sibling `max(recorded_i, live_i)` without aborting an active VM.
+    """
+    if not sibling_runs_roots or isinstance(sibling_runs_roots, (str, bytes, os.PathLike)):
+        return {}
+    target_stage = str(stage or "").strip()
+    target_run_key = str(current_run_key or "").strip()
+    if not target_run_key:
+        return {}
+
+    self_root = Path(runs_root)
+    self_exists = self_root.exists()
+    self_resolved = self_root.resolve(strict=False)
+    seen_roots: list[Path] = []
+    by_root: dict[str, float] = {}
+
+    for raw_sib in sibling_runs_roots:
+        sib_str = str(raw_sib or "").strip()
+        if not sib_str:
+            continue
+        sib_path = Path(sib_str)
+        if not sib_path.exists() or not sib_path.is_dir():
+            continue
+        try:
+            sib_resolved = sib_path.resolve(strict=True)
+        except OSError:
+            continue
+
+        is_same_as_self = sib_resolved == self_resolved
+        if not is_same_as_self and self_exists:
+            try:
+                is_same_as_self = os.path.samefile(self_root, sib_path)
+            except OSError:
+                is_same_as_self = False
+        if is_same_as_self:
+            continue
+
+        is_dup = False
+        for prev in seen_roots:
+            if sib_resolved == prev:
+                is_dup = True
+                break
+            try:
+                if os.path.samefile(prev, sib_resolved):
+                    is_dup = True
+                    break
+            except OSError:
+                continue
+        if is_dup:
+            continue
+        seen_roots.append(sib_resolved)
+
+        if (sib_resolved / "session_state.json").exists() or (sib_resolved / "run.json").exists():
+            continue
+
+        try:
+            children = sorted(sib_resolved.iterdir())
+        except OSError:
+            continue
+
+        root_total = 0.0
+        root_readable = False
+        for child in children:
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            dir_run_key = child.name.strip()
+            if dir_run_key != target_run_key:
+                continue
+            state_file = child / "session_state.json"
+            if not state_file.is_file():
+                continue
+            try:
+                state_doc = json.loads(state_file.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(state_doc, Mapping):
+                continue
+            raw_state_run_key = state_doc.get("run_key")
+            if not isinstance(raw_state_run_key, str) or raw_state_run_key.strip() != dir_run_key:
+                continue
+
+            run_stage = ""
+            run_file = child / "run.json"
+            if run_file.is_file():
+                try:
+                    run_doc = json.loads(run_file.read_text(encoding="utf-8"))
+                    if isinstance(run_doc, Mapping):
+                        rj_key = run_doc.get("run_key")
+                        if isinstance(rj_key, str) and rj_key.strip() == dir_run_key:
+                            run_stage = str(run_doc.get("stage") or "").strip()
+                except Exception:
+                    pass
+            if not run_stage:
+                run_stage = str(state_doc.get("stage") or "").strip()
+
+            stage_matches = (not target_stage) or (not run_stage) or (run_stage == target_stage)
+            if not stage_matches:
+                continue
+
+            candidates: list[float] = []
+            cum_cu = _try_parse_non_negative_float(state_doc.get("cumulative_cu"))
+            if cum_cu is not None:
+                candidates.append(cum_cu)
+
+            raw_monthly = state_doc.get("monthly_cu")
+            if isinstance(raw_monthly, Mapping):
+                monthly_sum = 0.0
+                valid_monthly = True
+                for m_val in raw_monthly.values():
+                    parsed_m = _try_parse_non_negative_float(m_val)
+                    if parsed_m is None:
+                        valid_monthly = False
+                        break
+                    monthly_sum = round(monthly_sum + parsed_m, 6)
+                if valid_monthly and raw_monthly:
+                    candidates.append(monthly_sum)
+
+            active_sess = state_doc.get("active_session")
+            if isinstance(active_sess, Mapping):
+                prior_c = _try_parse_non_negative_float(active_sess.get("prior_cumulative_cu"))
+                last_eff = _try_parse_non_negative_float(active_sess.get("last_session_effective_cu"))
+                if prior_c is not None and last_eff is not None:
+                    candidates.append(round(prior_c + last_eff, 6))
+
+            if candidates:
+                root_readable = True
+                effective_cu = round(max(candidates), 6)
+                if effective_cu > 0.0:
+                    root_total = round(root_total + effective_cu, 6)
+
+        if root_readable:
+            by_root[str(sib_resolved)] = round(root_total, 6)
+
+    return by_root
+
+
+def read_sibling_same_stage_cu_best_effort(
+    runs_root: Path,
+    sibling_runs_roots: Sequence[Path | str] = (),
+    *,
+    stage: str = "",
+    current_run_key: str = "",
+) -> float:
+    """Best-effort aggregate read of live sibling same-stage CU (delegates to per-root reader)."""
+    by_root = read_sibling_same_stage_cu_by_root_best_effort(
+        runs_root,
+        sibling_runs_roots,
+        stage=stage,
+        current_run_key=current_run_key,
+    )
+    return round(sum(by_root.values()), 6)
+
+
+def merge_sibling_prior_cu(
+    recorded_total: float,
+    recorded_by_root: Mapping[str, Any] | None,
+    live_by_root: Mapping[str, Any] | None,
+) -> tuple[float, dict[str, float]]:
+    """Merge recorded and live sibling same-stage CU using per-sibling `max(recorded_i, live_i)` (CR r1 S4).
+
+    When per-sibling recorded breakdown is available, compares each sibling root independently so an
+    increase in sibling A is captured even when sibling B becomes unreadable/corrupt. Falls back cleanly
+    to aggregate `max(recorded_total, sum(live_by_root))` for legacy state files without per-root breakdown.
+    """
+    rec_total = round(max(0.0, float(recorded_total or 0.0)), 6)
+    rec_map: dict[str, float] = {}
+    if isinstance(recorded_by_root, Mapping):
+        for k, v in recorded_by_root.items():
+            key = str(k or "").strip()
+            parsed = _try_parse_non_negative_float(v)
+            if key and parsed is not None:
+                rec_map[key] = round(parsed, 6)
+    live_map: dict[str, float] = {}
+    if isinstance(live_by_root, Mapping):
+        for k, v in live_by_root.items():
+            key = str(k or "").strip()
+            parsed = _try_parse_non_negative_float(v)
+            if key and parsed is not None:
+                live_map[key] = round(parsed, 6)
+
+    if rec_map:
+        merged_map: dict[str, float] = {}
+        for root_key in sorted(set(rec_map.keys()) | set(live_map.keys())):
+            merged_map[root_key] = round(max(rec_map.get(root_key, 0.0), live_map.get(root_key, 0.0)), 6)
+        merged_total = round(max(rec_total, sum(merged_map.values())), 6)
+        return merged_total, merged_map
+
+    live_total = round(sum(live_map.values()), 6)
+    return round(max(rec_total, live_total), 6), dict(live_map)
 
 
 def compute_monthly_cu_usage(
@@ -659,6 +941,18 @@ def check_monthly_cu_budget(
         month_prior = round(max(0.0, float(current_run_month_cu)), 6)
         current_run_projected = round(month_prior + remaining_stage_headroom, 6)
     projected_total = round(other_used + current_run_projected, 6)
+    sibling_same_stage_by_root: dict[str, float] = {
+        str(p): 0.0 for p in sibling_scan.resolved_roots
+    }
+    for entry in sibling_scan.same_stage_entries:
+        src_root = str(entry.get("source_root") or "").strip()
+        if src_root:
+            sibling_same_stage_by_root[src_root] = round(
+                sibling_same_stage_by_root.get(src_root, 0.0)
+                + float(entry.get("cumulative_cu") or 0.0),
+                6,
+            )
+
     summary = {
         "pool": budget_scope,
         "year_month": target_ym,
@@ -670,6 +964,7 @@ def check_monthly_cu_budget(
         "sibling_runs_roots": [str(p) for p in sibling_scan.resolved_roots],
         "sibling_month_used_cu": sibling_scan.month_used_cu,
         "sibling_same_stage_cu": sibling_same_stage_cu,
+        "sibling_same_stage_by_root": sibling_same_stage_by_root,
         "combined_stage_prior_cu": combined_stage_prior,
         "remaining_stage_headroom_cu": remaining_stage_headroom,
         "projected_total_cu": projected_total,

@@ -18,6 +18,7 @@ import { modelRosterReport } from './modelRoster'
 import { modelServingReport, opbLedgerReport, policySealReport, servingGuardReport, signalBucketsReport } from './modelOps'
 import { opbReport } from './opb'
 import { paperNavReport } from './paperNav'
+import { pgMirrorLearningReport } from './pgMirror'
 import { d1OverloadReport, failureClassesReport, kvDriftReport } from './schedulerTickets'
 import { tradingChannelHealthReport } from './tradingChannel'
 import { isTradingDay } from './tradingDay'
@@ -126,6 +127,7 @@ const V6_SOURCES: Record<string, Route> = {
   '/v1/data-quality/sources': { ttl: OPB_TTL_S, params: [], page: '② 頁底資料來源品質、FinLab 落地（FinLab、PTT、新聞、RSS、GDELT；取代 OBS FinLab Dagster 面板）',
     run: (env, nowMs) => dataSourcesReport(env, nowMs) },
   '/v1/d1/overloaded': { ttl: SLOW_TTL_S, params: [], page: '① D1 overloaded 次數（24h，scheduler tickets）', run: (env, nowMs) => d1OverloadReport(env, nowMs) },
+  '/v1/pg-mirror/learning': { ttl: STATE_TTL_S, params: [], page: '③ Cloud SQL 雙寫狀態（outbox／routing／parity 摘要）', run: (env, nowMs) => pgMirrorLearningReport(env, nowMs) },
 }
 export const V6_ROUTES: Record<string, Route> = withStamps(V6_SOURCES)
 

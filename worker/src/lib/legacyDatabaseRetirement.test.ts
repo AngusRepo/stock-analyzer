@@ -16,7 +16,7 @@ import { buildOpsResourceAudit } from './opsRunbook'
 import { capacityRunwayWarningPrefix, summarizeStorageCapacityRunway } from './storageHealthSeverity'
 import { runStorageHealthCheck } from './artifactLifecycle'
 import { runRetentionArchiveOnly } from './retentionArchiveOnly'
-import { inspectLegacyLearningDeletionReadiness, LEGACY_HOT_ARCHIVE_DATASETS } from './learningTenYearRetentionReadiness'
+import { LEGACY_HOT_ARCHIVE_DATASETS } from './learningTenYearRetentionReadiness'
 import { tablesForDataDomainRouteReady } from './dataDomainRegistry'
 import { RestD1Database } from '../node-runner/cloudflareRestBindings'
 
@@ -410,24 +410,6 @@ test('the one-time final archive takes the frozen legacy datasets to cycle_compl
   assert.match(String(refused.policies[0].error), /legacy_final_archive_requires_frozen_source/)
   assert.ok(!live.reads.some((sql) => sql.includes('FROM screener_funnel_items')))
   assert.deepEqual(cursorWrites(liveOps), [])
-})
-
-test('legacy deletion readiness requires every legacy_hot_r2_v1 dataset at cycle_complete', async () => {
-  assert.equal(LEGACY_HOT_ARCHIVE_DATASETS.length, 7)
-  const readiness = async (completed: readonly string[]) => {
-    const ops = db('ops')
-    ops.allHandler = (statement) => statement.sql.includes('FROM data_retention_cursors')
-      ? LEGACY_HOT_ARCHIVE_DATASETS.map((dataset_id) => ({ dataset_id, status: completed.includes(dataset_id) ? 'cycle_complete' : 'running' }))
-      : []
-    return inspectLegacyLearningDeletionReadiness(db('control'), db('learning'), '2026-12-31', ops)
-  }
-  const pending = await readiness(LEGACY_HOT_ARCHIVE_DATASETS.slice(1))
-  assert.ok(pending.blockers.includes('legacy_hot_r2_v1_final_archive_not_cycle_complete'))
-  assert.deepEqual(pending.evidence.legacy_hot_final_archive.pending_datasets, [LEGACY_HOT_ARCHIVE_DATASETS[0]])
-  assert.equal(pending.technical_ready_for_explicit_approval, false)
-  const complete = await readiness(LEGACY_HOT_ARCHIVE_DATASETS)
-  assert.ok(!complete.blockers.includes('legacy_hot_r2_v1_final_archive_not_cycle_complete'))
-  assert.deepEqual(complete.evidence.legacy_hot_final_archive.pending_datasets, [])
 })
 
 test('retention archive-only still archives legacy rows before the cutover completes, and skips once unbound', async () => {

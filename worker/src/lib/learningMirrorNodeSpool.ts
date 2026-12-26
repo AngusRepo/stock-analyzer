@@ -118,7 +118,9 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
   const now = options.now ?? Date.now
   const markerTimeoutMs = options.markerTimeoutMs ?? D1_COMMIT_UNKNOWN_MARKER_TIMEOUT_MS
   const opsMarkerTimeoutMs = computeMarkerOpsTimeoutMs(markerTimeoutMs)
-  const invocationOutboxBudget = createInvocationOutboxBudget(markerTimeoutMs)
+  // SPEC 12/24 補六: node-runner jobs are long-running background batch jobs; only failed/timed-out
+  // ops D1 and KV marker writes deduct from the 10s ops / 5s KV budgets.
+  const invocationOutboxBudget = createInvocationOutboxBudget(markerTimeoutMs, { opsFailuresOnly: true })
   const markerKv = applyMarkerBudgetClient(options.kv ?? null, Math.max(1, markerTimeoutMs - opsMarkerTimeoutMs))
 
   // SPEC 12/23 補二 #4 & 補三 #5–#7 / CR r5 F2: dedicated 1-attempt, 0-retry, 0-429-sleep REST
@@ -395,6 +397,14 @@ export function createNodeSpoolMirrorSink(options: NodeSpoolMirrorSinkOptions): 
       logger.error(
         `[pg_mirror] d1_commit_unknown flush_id=${flushId} source=${source} ` +
         `error_class=d1_commit_unknown table_count=${effective.length} persisted=${persisted}`,
+      )
+    },
+
+    async onRowImageOversized(table, rowBytes, maxBytes): Promise<void> {
+      const effective = intersectWithJobTables([table])
+      await writeDirtyMarker(`rowimg_oversize:${source}`, effective, 'budget', 1)
+      logger.warn(
+        `[pg_mirror] row_image_oversized source=${source} table=${table} row_bytes=${rowBytes} max_bytes=${maxBytes}`,
       )
     },
 

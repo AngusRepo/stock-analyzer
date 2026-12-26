@@ -485,6 +485,42 @@ class TestBuildPgDdl(unittest.TestCase):
         )
         self.assertEqual(pg_mig_norm, expected_stmt)
 
+    def test_card962_sv_compat_sqlite_datetime_and_date_no_float_julianday_and_migration_synced(self) -> None:
+        """Card #962: sqlite_date/sqlite_datetime avoid float64 julianday and match standalone PG migration."""
+        import re
+
+        repo_root = Path(__file__).resolve().parents[3]
+        mig_path = (
+            repo_root
+            / "scripts/cloudsql/pg_migrations/sv_compat/0001_fix_sqlite_datetime_and_date_precision.sql"
+        )
+        self.assertTrue(mig_path.is_file(), f"Missing standalone PG migration: {mig_path}")
+        mig_sql = mig_path.read_text(encoding="utf-8")
+
+        fn_pat = re.compile(
+            r"CREATE OR REPLACE FUNCTION sv_compat\.(sqlite_date|sqlite_datetime)\([^\n]+\n.*?\$\$;",
+            re.DOTALL,
+        )
+        ddl_fns = {m.group(1): m.group(0) for m in fn_pat.finditer(bpd.SCHEMA_COMPAT_SQL_BODY)}
+        mig_fns = {m.group(1): m.group(0) for m in fn_pat.finditer(mig_sql)}
+
+        self.assertEqual(set(ddl_fns.keys()), {"sqlite_date", "sqlite_datetime"})
+        self.assertEqual(set(mig_fns.keys()), {"sqlite_date", "sqlite_datetime"})
+
+        for name in ("sqlite_date", "sqlite_datetime"):
+            body = ddl_fns[name]
+            # Must NOT depend on float64 julianday / to_timestamp
+            self.assertNotIn("sv_compat.julianday", body)
+            self.assertNotIn("to_timestamp(", body)
+            self.assertNotIn("double precision", body.lower())
+            self.assertIn("IMMUTABLE", body)
+            # Standalone PG migration must be byte-for-byte identical to build_pg_ddl.py
+            self.assertEqual(
+                mig_fns[name],
+                body,
+                f"Drift detected between build_pg_ddl.py and {mig_path.name} for sv_compat.{name}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -362,6 +362,9 @@ async def _run() -> int:
             held_risk = result.get("l4_held_risk_load")
             if isinstance(held_risk, dict) and held_risk.get("status"):
                 summary += f" held_risk={held_risk['status']}"
+            beta_ref = result.get("l4_beta_reference")
+            if isinstance(beta_ref, dict) and beta_ref.get("status") and beta_ref.get("status") != "ok":
+                summary += f" beta_ref={beta_ref['status']}"
         elif isinstance(result,dict) and result.get('status')=='awaiting_premarket':
             await report('awaiting_premarket', status='waiting')
             status='triggered'
@@ -419,6 +422,14 @@ async def _run() -> int:
             and result["l4_held_risk_load"].get("status")):
         # board#673: held-risk D1 read fell back to the sealed capture; the Worker alerts once per day.
         overall_payload["l4_held_risk_load"] = result["l4_held_risk_load"]
+    if (
+        status == "success"
+        and isinstance(result, dict)
+        and isinstance(result.get("l4_beta_reference"), dict)
+        and result["l4_beta_reference"].get("status")
+        and result["l4_beta_reference"].get("status") != "ok"
+    ):
+        overall_payload["l4_beta_reference"] = result["l4_beta_reference"]
     if run_date:
         overall_payload["run_date"] = run_date
     if error:

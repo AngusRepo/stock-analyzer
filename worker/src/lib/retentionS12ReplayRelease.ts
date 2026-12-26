@@ -2,6 +2,7 @@ import type { ReplayReleaseProjection, ReplayScalarRow } from './retentionS12Rep
 import { REPLAY_COMPACT_DOMAIN, REPLAY_COMPACT_SCHEMA, replayRowChecksum, replayProducerChecksum, replayStatusJson } from './retentionS12ReplayProjection'
 import { sha256Text } from './datasetSnapshots'
 import { CANONICAL_SELECTION_ROUNDTRIP_COST_BPS } from './canonicalSelectionLabels'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export async function assertReplayReleaseProjection(rows: ReplayScalarRow[], source: {artifact_id:string;checksum:string},
   compact?: ReplayReleaseProjection): Promise<ReplayReleaseProjection> {
@@ -50,7 +51,7 @@ export async function replayReleaseStatements(db: D1Database, rows: ReplayScalar
         json_extract(value,'$.status_json') FROM json_each(?)`).bind(compact.source_artifact_id,keys),
     // SQLite evaluates the ORIGINAL eligibility and fee expressions on original rows, not rounded JS values.
     // Known-at is part of the grouping key: an as-of read must not see later outcomes from the same signal day.
-    db.prepare(`INSERT INTO s12_replay_cold_rewards_v1
+    markRowImageStatement(db.prepare(`INSERT INTO s12_replay_cold_rewards_v1
       (artifact_id,signal_date,outcome_known_date,engine_signature,samples,hits,reward_sum)
       SELECT ?,o.signal_date,date(json_extract(o.detail_json,'$.replay_diagnostics.outcome_known_date')),
         json_extract(o.detail_json,'$.replay_diagnostics.replay_engine_signature'),COUNT(*),
@@ -66,6 +67,13 @@ export async function replayReleaseStatements(db: D1Database, rows: ReplayScalar
       GROUP BY o.signal_date,date(json_extract(o.detail_json,'$.replay_diagnostics.outcome_known_date')),
         json_extract(o.detail_json,'$.replay_diagnostics.replay_engine_signature')`)
       .bind(compact.source_artifact_id,CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,CANONICAL_SELECTION_ROUNDTRIP_COST_BPS,keys),
+      {
+        op: 'insert',
+        table: 's12_replay_cold_rewards_v1',
+        pk: ['artifact_id', 'signal_date', 'outcome_known_date', 'engine_signature'],
+        columns: ['artifact_id', 'signal_date', 'outcome_known_date', 'engine_signature', 'samples', 'hits', 'reward_sum'],
+      },
+    ),
   ]
 }
 

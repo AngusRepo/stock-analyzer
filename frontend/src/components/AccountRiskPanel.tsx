@@ -184,7 +184,7 @@ export function buildAccountRiskTooltips(data: AccountRiskStateResponse) {
     `P1／P5 倍數：MIN(P1, P5) = ${fmtScale(overall.account_exposure_scale)}（另有 P6、市場風險共同決定實際總曝險 E；讀取失敗層不改動倍數）。`,
     overall.p9_target_exposure_pct != null
       ? `P9 鎖存覆寫：目標曝險降為 ${overall.p9_target_exposure_pct}% 並要求減碼（de_risk_existing_positions=true）。`
-      : '註：S1 總開關、P3 市場風險、P6、P7 屬市場／系統層，另見「市場風險與進場卡控」。',
+      : '註：S1 總開關、P3 市場風險、P6、P7 屬市場／系統層，另見「組合風險」。',
     cutoffDesc,
   ].join('\n')
 

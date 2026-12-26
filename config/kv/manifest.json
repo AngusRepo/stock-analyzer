@@ -3,7 +3,7 @@
   "store": "gs://stockvision-config-private/kv-config/",
   "keys": {
     "trading:config": {
-      "digest": "35e56f10c5ed6d9fa3691c93d9e65bda4e4bc2d3d5461305ffc34657cf003ecc",
+      "digest": "a45945fdfbbb790bbb88f93c08ba8fc7200ce263329bd948aa3991fb0d979a38",
       "runtime_owned": [
         "alphaFramework.allocation.controller",
         "alphaFramework.allocation.opbArmPrior",
@@ -78,6 +78,24 @@
           "default_owner": "none: absent keeps every arm's risk_aversion / l2_penalty unscaled (pre-D1b arms)",
           "optuna": false,
           "note": "D1b (Wei 2026-12-08): E_ref, the risk exposure cap at which every OPB v3 challenger's effective risk_aversion / l2_penalty (its own override or the value inherited from base) applies as written. ml-controller l4_opb_selection.arm_policies scales both by E_ref/E at the plan's exposure cap E > 0 (the v3 objective per unit of exposure is mu'x - (ra*E) x'Sigma x and name_cap scales with E, so a fixed value is another rule under every risk light); base stays raw; E <= 0 keeps the inert path. Value 0.45 (orange: arms unchanged). Part of the approved OPB policy identity and the OPB ledger context identity, so it is written with a policy activation (tools/activate_l4_policy.py), never alone. Not in any Optuna search space; changed by hand only."
+        },
+        "l4Distribution.constraints.beta_window_sessions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[20, return_history_lookback_sessions]",
+          "optional": true,
+          "default_owner": "none: absent disables beta estimation (current behavior unchanged)",
+          "optuna": false,
+          "note": "board#215 (Wei 2026-12-13): rolling CAPM beta window in trading sessions against l4Distribution.opb.market_proxy (0050) on the sealed dated risk packet. Required whenever base or any OPB v3 arm sets beta_exposure_floor; not overridable per arm so arms share one beta definition. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
+        },
+        "l4Distribution.constraints.beta_exposure_floor": {
+          "owner": "trading:config",
+          "type": "number",
+          "range": "(0, 2]",
+          "optional": true,
+          "default_owner": "none: absent disables the beta exposure lower bound (current behavior unchanged)",
+          "optuna": false,
+          "note": "board#215 (Wei 2026-12-13): invested-weight normalized portfolio beta lower bound (sum(w_i * beta_i) >= floor * sum(w_i)) enforced as a hard MILP constraint in l4_portfolio.allocate (weighted exposure_groups). Also overridable per OPB v3 arm (V3_ARM_KEYS) while sharing base beta_window_sessions. 不寫＝關閉；1 月 A/B arm；改值要 Wei go."
         },
         "alphaFramework.riskOverlay.extremeVolThreshold": {
           "owner": "trading:config",
@@ -382,6 +400,56 @@
           "default_owner": "worker/src/lib/tradingConfig.ts:DISPOSITION_PRECURSOR_CONFIG_DEFAULTS",
           "optuna": false,
           "note": "board#912 (Wei 12/23 AQ): L0 disposition precursor block (consecutive Clause-1 attention trading days by lineage_json.announcements / announced_date: OTC default 2, LISTED default 3; held positions preserved through L0 and added to L4 forbidden_buys) plus pre-L0 refresh TTL (default 30m) for official.{twse,tpex}_{punish,notice} (with stale-halt fallback for twse_halt/tpex_halt). enabled=false disables disposition precursor blocking only and does NOT disable pre-L0 official restriction refresh. Deliberately omitted from DEFAULT_TRADING_CONFIG so an absent KV section preserves Paper grant config identity. Invalid fields degrade per-field to defaults with warning without failing validateTradingConfig. Not in any Optuna search space."
+        },
+        "strategyGovernance.minEvaluableDecisions": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 10000]",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/seed_strategy_governance_kv.py (add-only raw KV seed, dry-run default; --execute writes after Wei go)",
+          "note": "board#551 / PR #501 (Wei approved 30/30/10/6/4): minimum evaluable strategy decisions required for strategy governance eligibility (validated strictly by worker/src/lib/strategyGovernanceConfig.ts with zero code fallback defaults). Deliberately excluded from tradingConfig.ts mergeConfig so seeding leaves Worker merged config (GET /api/admin/config?fresh=1) and Paper grant identity unchanged; preserved across all 10 Worker trading:config write paths. Not in any Optuna or GA search space; changed by hand only."
+        },
+        "strategyGovernance.minRewardSamples": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 10000]",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/seed_strategy_governance_kv.py (add-only raw KV seed, dry-run default; --execute writes after Wei go)",
+          "note": "board#551 / PR #501 (Wei approved 30/30/10/6/4): minimum realized reward samples required for strategy governance eligibility (validated strictly by worker/src/lib/strategyGovernanceConfig.ts with zero code fallback defaults). Deliberately excluded from tradingConfig.ts mergeConfig so seeding leaves Worker merged config (GET /api/admin/config?fresh=1) and Paper grant identity unchanged; preserved across all 10 Worker trading:config write paths. Not in any Optuna or GA search space; changed by hand only."
+        },
+        "strategyGovernance.minMatureDates": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 250]",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/seed_strategy_governance_kv.py (add-only raw KV seed, dry-run default; --execute writes after Wei go)",
+          "note": "board#551 / PR #501 (Wei approved 30/30/10/6/4): minimum mature evaluation trading dates required for strategy governance eligibility (validated strictly by worker/src/lib/strategyGovernanceConfig.ts with zero code fallback defaults). Deliberately excluded from tradingConfig.ts mergeConfig so seeding leaves Worker merged config (GET /api/admin/config?fresh=1) and Paper grant identity unchanged; preserved across all 10 Worker trading:config write paths. Not in any Optuna or GA search space; changed by hand only."
+        },
+        "strategyGovernance.minActiveStrategies": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 26]",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/seed_strategy_governance_kv.py (add-only raw KV seed, dry-run default; --execute writes after Wei go)",
+          "note": "board#551 / PR #501 (Wei approved 30/30/10/6/4): minimum active strategy count guardrail in versioned production policy roster (validated strictly by worker/src/lib/strategyGovernanceConfig.ts with zero code fallback defaults). Deliberately excluded from tradingConfig.ts mergeConfig so seeding leaves Worker merged config (GET /api/admin/config?fresh=1) and Paper grant identity unchanged; preserved across all 10 Worker trading:config write paths. Not in any Optuna or GA search space; changed by hand only."
+        },
+        "strategyGovernance.maxMonthlyRosterChanges": {
+          "owner": "trading:config",
+          "type": "integer",
+          "range": "[1, 26]",
+          "optional": false,
+          "no_default": true,
+          "optuna": false,
+          "written_by": "tools/seed_strategy_governance_kv.py (add-only raw KV seed, dry-run default; --execute writes after Wei go)",
+          "note": "board#551 / PR #501 (Wei approved 30/30/10/6/4): maximum strategy roster changes (additions/retirements) permitted per monthly cutover (validated strictly by worker/src/lib/strategyGovernanceConfig.ts with zero code fallback defaults). Deliberately excluded from tradingConfig.ts mergeConfig so seeding leaves Worker merged config (GET /api/admin/config?fresh=1) and Paper grant identity unchanged; preserved across all 10 Worker trading:config write paths. Not in any Optuna or GA search space; changed by hand only."
         },
         "risk.sharpe_rolling_threshold": {
           "owner": "trading:config",

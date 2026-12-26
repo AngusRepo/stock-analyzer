@@ -248,6 +248,7 @@ def test_controller_variant_feature_counts_match_ml_service_and_release_attestat
         "notech_mkt16o": 54,
         "chipfund_mkt16o": 37,
         "h20_mkt16o": 145,
+        "noetf_crash": 132,
     }
 
     profiles = challenger_profiles(schema_version=R33_PROFILE)
@@ -262,9 +263,9 @@ def test_controller_variant_feature_counts_match_ml_service_and_release_attestat
         dataset_snapshot={"business_date": "2026-12-22", "snapshot_id": "s:2026-12-22"},
         producer_source_sha="b" * 40,
         model_profile_schema_version=R33_PROFILE,
-        models=["LightGBM", "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20"],
+        models=["LightGBM", "LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "LightGBM_NOETF_CRASH"],
     )
-    for alias in ("LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20"):
+    for alias in ("LightGBM_NOETF", "LightGBM_NOTECH", "LightGBM_CHIPFUND", "LightGBM_H20", "LightGBM_NOETF_CRASH"):
         req_cfg = profiles[alias]["required_effective_config"]
         att = build_model_training_config_attestation(contract=contract, model_name=alias, effective_config=req_cfg)
         assert validate_model_training_config_attestation(att, expected_model_name=alias) is att

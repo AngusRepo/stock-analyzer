@@ -1,7 +1,8 @@
-"""Card #713-D4F (#723) tests:
-- R33_FAMILY_DISABLED env parsing (all 4 valid {ModernNCA, MASTER} subsets + invalid tokens fail closed)
+"""Card #713-D4F (#723) + Card #865 (TY-11) tests:
+- R33_FAMILY_DISABLED env parsing (all 10 R33_MODELS families, subtract-only, >= 1 active family, invalid tokens fail closed)
 - Cohort tag & model_set propagation into walk_forward dispatch.json and orchestrator_payload (Modal + Colab)
-- build_oof_full_fit_dispatch_plan across 7 / 8 / 9 / 10-family R33_COHORT_MODEL_SETS + mode (b) challengers
+- build_oof_full_fit_dispatch_plan across historical and disabled-family R33 model_sets + mode (b) challengers
+- r33_monthly_lifecycle manifest admission, RW family size m = 30 - k, O-arm exclusion non-blocking (SPEC risk 11), and serving fail-closed
 - r33_monthly_lifecycle mkt16 precheck propagation to mode (b) variants & C6 cross-env guard with new families
 """
 from __future__ import annotations
@@ -54,14 +55,19 @@ def test_r33_family_disabled_four_valid_combinations_all_in_cohort_model_sets(mo
 @pytest.mark.parametrize(
     "bad_value",
     [
-        "ALSTM",
-        "LightGBM",
+        "XGBoost",
+        "DLinear",
+        "LightGBM_NOETF",
+        "ExtraTrees_MKT16O",
+        "MASTER_RESID3",
         "modernnca",
-        "ModernNCA,ALSTM",
-        "MASTER,Unknown",
+        "lightgbm",
+        "ModernNCA,Unknown",
+        "MASTER,XGBoost",
         ",",
         "ModernNCA,",
         ",MASTER",
+        "LightGBM,,TabM",
     ],
 )
 def test_r33_family_disabled_rejects_invalid_tokens(monkeypatch, bad_value):
@@ -69,6 +75,58 @@ def test_r33_family_disabled_rejects_invalid_tokens(monkeypatch, bad_value):
     with pytest.raises(ValueError, match="r33_family_disable_invalid"):
         wf._r33_disabled_families()
     with pytest.raises(ValueError, match="r33_family_disable_invalid"):
+        wf._r33_active_training_model_set()
+
+
+def test_r33_family_disabled_supports_all_ten_families_and_requires_min_one_active(monkeypatch):
+    """Card #865 (TY-11): R33_FAMILY_DISABLED accepts any proper subset of all 10 R33_MODELS
+    families (subtract-only, preserving R33_SLOT_ORDER), requires >= R33_MIN_ACTIVE_FAMILIES (1)
+    remaining family, and fails closed if all families are disabled."""
+    from services.alpha_model_roster import (
+        R33_SLOT_ORDER,
+        is_r33_training_model_set,
+        validate_r33_roster,
+        validate_r33_training_model_set,
+    )
+
+    assert wf.R33_DISABLEABLE_FAMILIES == frozenset(R33_MODELS)
+    assert len(wf.R33_DISABLEABLE_FAMILIES) == 10
+    assert wf.R33_MIN_ACTIVE_FAMILIES == 1
+
+    # 1. Each of the 10 base families can be disabled individually, producing 10 distinct cohort tags.
+    tags = {}
+    for fam in R33_MODELS:
+        monkeypatch.setenv("R33_FAMILY_DISABLED", fam)
+        assert wf._r33_disabled_families() == (fam,)
+        active = wf._r33_active_training_model_set()
+        expected = tuple(m for m in R33_MODELS if m != fam)
+        assert active == expected
+        assert len(active) == len(R33_MODELS) - 1
+        assert is_r33_training_model_set(active)
+        assert validate_r33_training_model_set(active) == active
+        assert validate_r33_roster(active) == active
+        assert active == tuple(m for m in R33_SLOT_ORDER if m in active)
+        tags[fam] = wf.r33_roster_cohort_tag(active)
+    assert len(set(tags.values())) == len(R33_MODELS)
+    assert wf.R33_ROSTER_COHORT_TAG not in tags.values()
+
+    # 2. Multi-family disable across original 8 + new 2, reversed order + whitespace + duplicates.
+    monkeypatch.setenv("R33_FAMILY_DISABLED", " MASTER , LightGBM , TimeXer , LightGBM ")
+    assert wf._r33_disabled_families() == ("LightGBM", "TimeXer", "MASTER")
+    active_multi = wf._r33_active_training_model_set()
+    assert active_multi == tuple(m for m in R33_MODELS if m not in {"LightGBM", "TimeXer", "MASTER"})
+    assert set(active_multi) < set(R33_MODELS)
+
+    # 3. Disabling 9 of 10 families (leaving exactly 1 = R33_MIN_ACTIVE_FAMILIES) succeeds.
+    for survivor in ("LightGBM", "ExtraTrees", "TimeXer", "ALSTM", "MASTER"):
+        disabled_9 = ",".join(m for m in R33_MODELS if m != survivor)
+        monkeypatch.setenv("R33_FAMILY_DISABLED", disabled_9)
+        assert wf._r33_active_training_model_set() == (survivor,)
+
+    # 4. Disabling ALL 10 families fails closed (empty active model_set refused).
+    monkeypatch.setenv("R33_FAMILY_DISABLED", ",".join(R33_MODELS))
+    assert wf._r33_disabled_families() == R33_MODELS
+    with pytest.raises(ValueError, match="r33_family_disable_invalid:min_active_families_not_met"):
         wf._r33_active_training_model_set()
 
 
@@ -129,6 +187,9 @@ def _manifest_for_model_set(model_set: tuple[str, ...], *, challengers: tuple[st
         (R33_EIGHT_FAMILY_MODELS, True),
         ((*R33_EIGHT_FAMILY_MODELS, "ModernNCA"), True),
         ((*R33_EIGHT_FAMILY_MODELS, "MASTER"), True),
+        (tuple(m for m in R33_MODELS if m != "LightGBM"), True),
+        (tuple(m for m in R33_MODELS if m not in {"LightGBM", "ExtraTrees", "TimeXer", "PatchTST"}), True),
+        (("ExtraTrees",), True),
         (R33_MODELS, False),
     ],
 )
@@ -146,11 +207,14 @@ def test_build_oof_full_fit_dispatch_plan_accepts_every_valid_r33_cohort_model_s
     assert ("cohort_model_set" in plan) is expect_cohort_key
     if expect_cohort_key:
         assert plan["cohort_model_set"] == sorted(model_set)
+    assert ("tree" in plan["train_model_groups"]) is bool({"LightGBM", "ExtraTrees"} & set(model_set))
+    assert ("timexer" in plan["train_model_groups"]) is ("TimeXer" in model_set)
+    assert ("patchtst" in plan["train_model_groups"]) is ("PatchTST" in model_set)
     assert ("ModernNCA" in plan["artifact_lifecycle_targets"]) is ("ModernNCA" in model_set)
     assert ("MASTER" in plan["artifact_lifecycle_targets"]) is ("MASTER" in model_set)
 
-    # Subset S with new formal families + mode (b) challengers
-    selected = [m for m in ("LightGBM", "ModernNCA", "MASTER") if m in model_set] + [
+    # Subset S with active base families + mode (b) challengers
+    selected = [m for m in ("LightGBM", "ExtraTrees", "ModernNCA", "MASTER") if m in model_set] + [
         "LightGBM_NOTECH",
         "MASTER_RESID3",
     ]
@@ -160,10 +224,36 @@ def test_build_oof_full_fit_dispatch_plan_accepts_every_valid_r33_cohort_model_s
     assert "market_challenger" in sub_plan["train_model_groups"]
 
 
-def test_build_oof_full_fit_dispatch_plan_rejects_corrupt_model_set():
-    bad = _manifest_for_model_set(tuple(m for m in R33_MODELS if m != "LightGBM"))
+@pytest.mark.parametrize(
+    "bad_model_set",
+    [
+        (),
+        ("ExtraTrees", "LightGBM"),
+        ("LightGBM", "LightGBM"),
+        ("LightGBM", "XGBoost"),
+        ("LightGBM", "DLinear"),
+        ("LightGBM", "LightGBM_NOETF"),
+        ("LightGBM", "UnknownFamily"),
+    ],
+)
+def test_build_oof_full_fit_dispatch_plan_rejects_corrupt_model_set(bad_model_set):
+    bad = _manifest_for_model_set(bad_model_set)
     with pytest.raises(ValueError, match="oof_full_fit_roster_profile_mismatch"):
         wf.build_oof_full_fit_dispatch_plan(bad)
+
+
+def test_build_oof_full_fit_dispatch_plan_rejects_disabled_base_family_in_release_models(monkeypatch):
+    """A base family excluded via R33_FAMILY_DISABLED (absent from manifest model_set) MUST NOT
+    be allowed to sneak back into full-fit release_models."""
+    monkeypatch.setattr(wf, "build_oof_full_fit_feature_consensus", lambda manifest: {"status": "ready"})
+    monkeypatch.setattr("services.r33_roster_selection.release_evidence_gap", lambda ev, min_folds: None)
+    without_lgbm = tuple(m for m in R33_MODELS if m != "LightGBM")
+    manifest = _manifest_for_model_set(without_lgbm, challengers=("LightGBM_NOTECH",))
+    with pytest.raises(ValueError, match="release_training_roster_not_a_candidate_subset"):
+        wf.build_oof_full_fit_dispatch_plan(manifest, release_models=["LightGBM", "ExtraTrees"])
+    # Challenger alias LightGBM_NOTECH is allowed independently (only base family was disabled)
+    ok = wf.build_oof_full_fit_dispatch_plan(manifest, release_models=["ExtraTrees", "LightGBM_NOTECH"])
+    assert ok["release_models"] == ["ExtraTrees", "LightGBM_NOTECH"]
 
 
 def test_run_walk_forward_oof_lifecycle_writes_disabled_model_set_to_dispatch_and_request(monkeypatch):
@@ -220,19 +310,40 @@ def test_run_walk_forward_oof_lifecycle_writes_disabled_model_set_to_dispatch_an
     monkeypatch.setattr(wf, "_oof_lifecycle_calendar", lambda *a, **k: (dates, cal))
     monkeypatch.setattr(wf, "walk_forward_run", _fake_walk_forward_run)
 
-    # 1. Invalid env -> HTTP 422 r33_family_disable_invalid
-    monkeypatch.setenv("R33_FAMILY_DISABLED", "ALSTM")
-    req_bad = wf.OofLifecycleRequest(
+    # 1. Invalid env (unknown token or disabling all 10 families) -> HTTP 422 r33_family_disable_invalid
+    for bad_env in ("XGBoost", ",".join(R33_MODELS)):
+        monkeypatch.setenv("R33_FAMILY_DISABLED", bad_env)
+        req_bad = wf.OofLifecycleRequest(
+            cadence="monthly",
+            model_profile_schema_version=R33_PROFILE,
+            oof_producer="colab",
+            full_fit_producer="colab",
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            asyncio.run(wf.run_walk_forward_oof_lifecycle(req_bad))
+        assert exc_info.value.status_code == 422
+        assert "r33_family_disable_invalid" in str(exc_info.value.detail)
+    assert not captured_plans
+
+    # 1b. Valid disable original family (LightGBM,TimeXer) + excluding O-arm challengers via env
+    # MUST NOT block January trigger (Card #865 TY-11 + SPEC risk 11).
+    monkeypatch.setenv("R33_FAMILY_DISABLED", "LightGBM,TimeXer")
+    monkeypatch.setenv("R33_OOF_CHALLENGER_MODELS", "lgbm_mkt0,et_mkt9")
+    expected_8_orig = tuple(m for m in R33_MODELS if m not in {"LightGBM", "TimeXer"})
+    req_orig = wf.OofLifecycleRequest(
         cadence="monthly",
         model_profile_schema_version=R33_PROFILE,
         oof_producer="colab",
         full_fit_producer="colab",
     )
-    with pytest.raises(HTTPException) as exc_info:
-        asyncio.run(wf.run_walk_forward_oof_lifecycle(req_bad))
-    assert exc_info.value.status_code == 422
-    assert "r33_family_disable_invalid" in str(exc_info.value.detail)
-    assert not captured_plans
+    out_orig = asyncio.run(wf.run_walk_forward_oof_lifecycle(req_orig))
+    assert out_orig["dispatch_status"] == "external_requested"
+    assert wf.r33_roster_cohort_tag(expected_8_orig) in out_orig["cohort_id"]
+    assert captured_plans[-1].models == list(expected_8_orig)
+    assert captured_plans[-1].challenger_models == ["lgbm_mkt0", "et_mkt9"]
+    assert "et_mkt16o" not in captured_plans[-1].challenger_models
+    assert "et_mkt18o" not in captured_plans[-1].challenger_models
+    monkeypatch.delenv("R33_OOF_CHALLENGER_MODELS", raising=False)
 
     # 2. Valid disable ModernNCA -> Colab external_requested + dispatch.json carries exact 9-family model_set
     monkeypatch.setenv("R33_FAMILY_DISABLED", "ModernNCA")
@@ -566,3 +677,182 @@ def test_r1_nits_walk_forward_dry_run_env_and_continuation_ignores_invalid_env(m
     cont_out = asyncio.run(wf.run_walk_forward_oof_lifecycle(cont_req))
     assert cont_out["status"] == "pending"
     assert cont_out["reason"] == "cohort_manifest_not_ready_for_continuation"
+
+
+def test_ty11_disabled_families_and_excluded_o_arms_shrink_rw_family_and_serving_fails_closed():
+    """Card #865 (TY-11) end-to-end invariants:
+    1. Excluded base families (absent from manifest.model_set) & excluded O-arm challengers
+       (not trained via R33_OOF_CHALLENGER_MODELS -> no_oof) do NOT enter RW family (m = total - k)
+       and do NOT block selection.
+    2. Serving roster checks fail closed when a disabled family is injected or published order is
+       missing/mismatched, while serving cleanly for the published reduced roster.
+    """
+    import numpy as np
+    import polars as pl
+    from services.alpha_model_roster import (
+        R33_CHALLENGER_MODELS,
+        serving_roster_order,
+        validate_r33_roster,
+        validate_r33_training_model_set,
+    )
+    from services.model_artifact_registry import _ensemble_model_order
+    from services.r33_roster_selection import per_model_gate
+
+    # Synthetic OOF over 10 days x 8 stocks x 2 folds
+    days = [f"2026-06-{d:02d}" for d in range(1, 11)]
+    symbols = [f"23{i:02d}" for i in range(8)]
+    pool_by_date = {d: set(symbols) for d in days}
+    rng = np.random.default_rng(865)
+
+    def _build_oof_and_attest(active_models: tuple[str, ...]):
+        rows = []
+        attest = {}
+        for idx, d in enumerate(days):
+            fold = "w0" if idx < 5 else "w1"
+            y = np.linspace(-0.04, 0.04, len(symbols))
+            for m_i, m in enumerate(active_models):
+                noise = rng.normal(0.0, 0.005, size=len(symbols))
+                scores = y + noise + 0.0001 * m_i
+                for sym, sc, tgt in zip(symbols, scores, y):
+                    rows.append({
+                        "prediction_date": d,
+                        "symbol": sym,
+                        "model_name": m,
+                        "raw_score": float(sc),
+                        "target_return": float(tgt),
+                        "label_known_date": d,
+                        "fold_id": fold,
+                        "entry_limit_up": False,
+                    })
+        for m in active_models:
+            attest[m] = {
+                "w0": {"status": "ready", "test_start": "2026-06-01", "train_label_known_max": "2026-05-25"},
+                "w1": {"status": "ready", "test_start": "2026-06-06", "train_label_known_max": "2026-05-30"},
+            }
+        return pl.DataFrame(rows), attest
+
+    # Full run: 4 base families + 2 O-arm challengers -> RW family m = 6
+    base_4 = ("LightGBM", "ExtraTrees", "TabM", "TimeXer")
+    o_arms = ("ExtraTrees_MKT16O", "ExtraTrees_MKT18O")
+    oof_full, att_full = _build_oof_and_attest((*base_4, *o_arms))
+    _, gate_full = per_model_gate(
+        oof=oof_full,
+        pool_by_date=pool_by_date,
+        attestations=att_full,
+        candidates=(*base_4, *o_arms),
+        folds=["w0", "w1"],
+        rng=np.random.default_rng(1),
+    )
+    assert len(gate_full["rw_family"]) == 6
+    assert set(gate_full["rw_family"]) == set((*base_4, *o_arms))
+    assert gate_full["models"]["LightGBM"]["signal"]["rw_family_size"] == 6
+
+    # Exclude k=2: 1 base family (TimeXer via R33_FAMILY_DISABLED) + 1 O-arm (ExtraTrees_MKT18O via
+    # R33_OOF_CHALLENGER_MODELS -> not trained, no OOF). RW family shrinks to m = 6 - 2 = 4.
+    base_3 = ("LightGBM", "ExtraTrees", "TabM")
+    oof_red, att_red = _build_oof_and_attest((*base_3, "ExtraTrees_MKT16O"))
+    passed_red, gate_red = per_model_gate(
+        oof=oof_red,
+        pool_by_date=pool_by_date,
+        attestations=att_red,
+        candidates=(*base_3, *o_arms),  # lifecycle passes (*manifest["model_set"], *R33_CHALLENGER_MODELS)
+        folds=["w0", "w1"],
+        rng=np.random.default_rng(1),
+    )
+    assert len(gate_red["rw_family"]) == 4
+    assert gate_red["models"]["LightGBM"]["signal"]["rw_family_size"] == 4
+    assert "TimeXer" not in gate_red["rw_family"]
+    assert "TimeXer" not in gate_red["models"]
+    assert "ExtraTrees_MKT18O" not in gate_red["rw_family"]
+    assert gate_red["models"]["ExtraTrees_MKT18O"]["first_failed_gate"] == "no_oof"
+    assert "ExtraTrees_MKT16O" in gate_red["rw_family"]
+    assert passed_red  # O-arm exclusion does NOT block selection
+
+    # Serving fail-closed checks on reduced published roster (LightGBM & TimeXer disabled)
+    published = validate_r33_roster(("ExtraTrees", "TabM", "ExtraTrees_MKT16O"))
+    assert serving_roster_order(set(published), published=list(published)) == published
+    # Injecting a disabled base family into serving artifacts fails closed
+    with pytest.raises(ValueError, match="alpha_roster_serving_order_not_published"):
+        serving_roster_order({*published, "LightGBM"}, published=list(published))
+    # Dropping an active member from serving pool fails closed
+    with pytest.raises(ValueError, match="alpha_roster_serving_order_not_published"):
+        serving_roster_order({"ExtraTrees", "TabM"}, published=list(published))
+    # Omitting published order for reduced R33 roster fails closed
+    with pytest.raises(ValueError, match="alpha_roster_r33_published_order_required"):
+        serving_roster_order(set(published))
+    # Ensemble registry helper enforces exact published roster
+    from services.r33_ensemble import KIND as R33_ENSEMBLE_KIND, SCHEMA as R33_ENSEMBLE_SCHEMA
+    payload_ok = {
+        "schema_version": R33_ENSEMBLE_SCHEMA,
+        "kind": R33_ENSEMBLE_KIND,
+        "model_order": list(published),
+        "observation_artifacts": {m: {"artifact_id": m} for m in published},
+    }
+    assert _ensemble_model_order(payload_ok) == published
+    payload_extra_disabled = {
+        **payload_ok,
+        "observation_artifacts": {**payload_ok["observation_artifacts"], "TimeXer": {"artifact_id": "TimeXer"}},
+    }
+    with pytest.raises(ValueError, match="alpha_roster_serving_order_not_published"):
+        _ensemble_model_order(payload_extra_disabled)
+
+    # Training model_set validator refuses challengers and invalid shapes
+    with pytest.raises(ValueError, match="alpha_roster_r33_training_model_set_invalid"):
+        validate_r33_training_model_set(("LightGBM", R33_CHALLENGER_MODELS[0]))
+    with pytest.raises(ValueError, match="alpha_roster_r33_training_model_set_invalid"):
+        validate_r33_training_model_set(())
+
+
+def test_ty11_modal_orchestrator_accepts_r33_training_subset():
+    """Verify Modal walk_forward_orchestrator roster policy accepts every valid R33_FAMILY_DISABLED
+    subset (including TabM/GNN disables and 1-family survivors) and rejects invalid/non-R33 subsets."""
+    from pathlib import Path
+    from app.oof_forward_source_contract import assess_orchestrator_roster_policy
+
+    # 1. Single-family disables across all 10 R33_MODELS families (including TabM & GNN)
+    for disabled in R33_MODELS:
+        subset = [m for m in R33_MODELS if m != disabled]
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=subset,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is True
+        assert policy["roster_ready"] is True
+        assert policy["evidence_models"] == subset
+
+    # 2. Multi-family disable (TabM + GNN) and min-1 survivor
+    for subset in ([m for m in R33_MODELS if m not in {"TabM", "GNN"}], ["TimeXer"]):
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=subset,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is True
+        assert policy["roster_ready"] is True
+        assert policy["evidence_models"] == subset
+
+    # 3. Invalid subsets (empty, unknown token, out-of-order) and non-R33 partial rosters fail closed
+    for bad_models in ([], ["LightGBM", "XGBoost"], ["ExtraTrees", "LightGBM"]):
+        policy = assess_orchestrator_roster_policy(
+            profile_schema=R33_PROFILE,
+            models=bad_models,
+            active8_models=list(R33_MODELS),
+        )
+        assert policy["r33_training_subset"] is False
+        assert policy["roster_ready"] is False
+        assert policy["evidence_models"] == list(R33_MODELS)
+
+    legacy_subset = assess_orchestrator_roster_policy(
+        profile_schema="active8-release-model-profiles-v3",
+        models=["LightGBM", "ExtraTrees"],
+        active8_models=["LightGBM", "XGBoost", "ExtraTrees", "TabM", "GNN"],
+    )
+    assert legacy_subset["r33_training_subset"] is False
+    assert legacy_subset["roster_ready"] is False
+
+    # 4. Confirm walk_forward_orchestrator delegates directly to assess_orchestrator_roster_policy
+    src = (Path(__file__).resolve().parents[2] / "ml-service" / "modal_app.py").read_text(encoding="utf-8")
+    assert "assess_orchestrator_roster_policy(" in src
+    assert 'roster_policy["evidence_models"]' in src
+    assert 'roster_policy["roster_ready"]' in src

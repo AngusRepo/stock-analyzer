@@ -25,6 +25,98 @@ const HEATMAP_ALIASES = [['cloud_run', 'Cloud Run'], ['cloud_storage', 'Cloud St
   ['cloud_sql', 'Cloud SQL']]
 const CLOUD_RUN_SERVICES = [['ml-controller', 420], ['shioaji-proxy', 180], ['shioaji-research', 310], ['stockvision-execution-gateway', 110]]
 
+/** Canonical /v1/pg-mirror/learning fixture scenarios (#808 B2):
+ * healthy dual-write, backlog/poison alert, pre-0035 not_enabled, and corrupt/stale unknown. */
+export function pgMirrorMockScenarios(nowIso) {
+  const now = Date.parse(nowIso)
+  const today = new Date(now + TW).toISOString().slice(0, 10)
+  const head = { generated_at: nowIso, rows_read: 0, queries: 1, cache_ttl_s: 30 }
+  const isoAgo = (ms) => new Date(now - ms).toISOString()
+  const unknownParity = (mode, reason) => ({
+    key: `pg_mirror:parity:v1:${mode}`, mode, state: 'unknown', reason,
+    run_id: null, run_date: null, finished_at: null, age_hours: null, error_class: null,
+    tables_checked: null, tables_skipped: null, tables_with_diff: null, diff_count: null,
+    reconcile_enqueued: null, rows_read: null, diff_tables: [], diff_tables_truncated: 0,
+    skipped_tables: [], skipped_tables_truncated: 0, weekly_diff_direction: null,
+  })
+  const okParity = (mode, ageHours) => ({
+    key: `pg_mirror:parity:v1:${mode}`, mode, state: 'ok', reason: null,
+    run_id: `parity-${mode}-${today}`, run_date: today, finished_at: isoAgo(ageHours * 3600_000),
+    age_hours: ageHours, error_class: null, tables_checked: 24, tables_skipped: 0,
+    tables_with_diff: 0, diff_count: 0, reconcile_enqueued: 0, rows_read: 18420,
+    diff_tables: [], diff_tables_truncated: 0, skipped_tables: [], skipped_tables_truncated: 0,
+    weekly_diff_direction: null,
+  })
+  return {
+    healthy: {
+      ...head,
+      domain: 'learning', enabled: true, status: 'ok',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'dual_write_read_d1', status: 'dual_write_read_d1',
+        configured: true, updated_at: isoAgo(18 * 3600_000), release_ref: 'a4685b2', reason: null,
+      },
+      outbox: {
+        status: 'ok', table_present: true, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: null,
+      },
+      parity: { daily: okParity('daily', 2.5), weekly: okParity('weekly', 38.0) },
+    },
+    backlog_alert: {
+      ...head, queries: 2, rows_read: 7,
+      domain: 'learning', enabled: true, status: 'alert',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'dual_write_read_d1', status: 'dual_write_read_d1',
+        configured: true, updated_at: isoAgo(18 * 3600_000), release_ref: 'a4685b2', reason: null,
+      },
+      outbox: {
+        status: 'alert', table_present: true, pending: 5, poison: 1, quarantined_unknown_table: 1,
+        by_kind: { payload: 3, table_dirty: 3, key_dirty: 1 },
+        pending_by_kind: { payload: 2, table_dirty: 2, key_dirty: 1 },
+        oldest_pending_at: isoAgo(42.5 * 60_000), oldest_pending_age_min: 42.5, reason: null,
+      },
+      parity: {
+        daily: {
+          ...okParity('daily', 3.0), state: 'diff', error_class: 'parity_diff_detected',
+          tables_with_diff: 1, diff_count: 3, reconcile_enqueued: 1, diff_tables: ['predictions'],
+        },
+        weekly: okParity('weekly', 40.0),
+      },
+    },
+    not_enabled: {
+      ...head, queries: 0,
+      domain: 'learning', enabled: false, status: 'not_enabled',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'd1_only', status: 'not_enabled',
+        configured: false, updated_at: null, release_ref: null, reason: 'missing',
+      },
+      outbox: {
+        status: 'not_enabled', table_present: false, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: 'table_not_created',
+      },
+      parity: { daily: unknownParity('daily', 'missing'), weekly: unknownParity('weekly', 'missing') },
+    },
+    unknown: {
+      ...head,
+      domain: 'learning', enabled: false, status: 'unknown',
+      routing: {
+        key: 'db:routing:v1:learning', mode: 'unknown', status: 'unknown',
+        configured: false, updated_at: null, release_ref: null, reason: 'invalid_json',
+      },
+      outbox: {
+        status: 'ok', table_present: true, pending: 0, poison: 0, quarantined_unknown_table: 0,
+        by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        pending_by_kind: { payload: 0, table_dirty: 0, key_dirty: 0 },
+        oldest_pending_at: null, oldest_pending_age_min: null, reason: null,
+      },
+      parity: { daily: unknownParity('daily', 'stale'), weekly: unknownParity('weekly', 'invalid_schema_version') },
+    },
+  }
+}
+
 export function mockResponses(nowIso) {
   const now = Date.parse(nowIso)
   const today = new Date(now + TW).toISOString().slice(0, 10)
@@ -477,5 +569,6 @@ function v6Responses({ now, today, date, weekday, head }) {
         gap_fill: { run_id: `finlab-v4-daily-${last}`, generated_at: `${last}T15:00:00.000Z`, status: 'ready', dataset_count: 9, finlab_rows: 18000,
           gap_fill_rows: 9, value_conflicts: 0, candidates_total: 9, candidates: 9, quarantined: 0, diff_lanes: 9, diff_unobserved_lanes: 3, diff_missing_in_stockvision: 388, diff_value_conflicts: 0 } }
     })(),
+    '/v1/pg-mirror/learning': pgMirrorMockScenarios(new Date(now).toISOString()).healthy,
   }
 }

@@ -1256,8 +1256,11 @@ class TestVmLostMidPollF3AndIdleAlert:
         status_seq: list[dict[str, Any] | Exception] = [TransportError("mac_offline")] * 10 + [
             {"state": "completed", "completed_tasks": ["done"], "outbox_files": []}
         ]
-        # Pre-create list_sessions returns [] once, then 9 consecutive network failures while offline, then alive.
-        list_seq: list[list[str] | Exception] = [[]] + [TransportError("mac_offline")] * 9 + [[]]
+        # Pre-create list_sessions returns [] once, then fails throughout the 10 offline polls
+        # (10 per-poll checks + 9 error-streak liveness checks = 19 failures), then Poll 11 sees own session, then teardown [].
+        list_seq: list[list[str] | Exception] = (
+            [[]] + [TransportError("mac_offline")] * 19 + [["sv-offline-50m"], []]
+        )
         transport = FakeColabTransport(
             status_seq=status_seq,
             list_sessions_seq=list_seq,
@@ -1451,8 +1454,11 @@ class TestMacOffline30MinReconnectVersionFreezeAndS3Retry:
                 ],
             },
         ]
-        # Session stays alive during Mac offline; list_sessions returns [] pre-create then fails while Mac offline.
-        list_seq: list[list[str] | Exception] = [[]] + [TransportError("mac_offline")] * 5 + [[]]
+        # Session stays alive during Mac offline; list_sessions returns [] pre-create, fails throughout the
+        # 6 offline polls (6 per-poll checks + 5 error-streak liveness checks = 11 failures), then sees own session, then [].
+        list_seq: list[list[str] | Exception] = (
+            [[]] + [TransportError("mac_offline")] * 11 + [["sv-offline-30m"], []]
+        )
         transport = FakeColabTransport(
             status_seq=status_seq,
             list_sessions_seq=list_seq,

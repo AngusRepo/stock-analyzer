@@ -28,6 +28,8 @@ def missed_setup_window(collection, *, query, kv_read=None, now=None):
         raise ValueError('paired_nav_l3_candidate_selection_failed')
     if (context.get('opb_candidate_selection') or {}).get('status') == 'failed':
         raise ValueError('paired_nav_opb_candidate_selection_failed')
+    if (context.get('strategy_bundle_context') or {}).get('status') == 'failed':
+        raise ValueError('paired_nav_strategy_context_failed')
     if selection.get('status') != 'candidate_ensembles_frozen':
         return None
     if (selection.get('signal_date') != manifest['signal_date']

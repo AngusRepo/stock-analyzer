@@ -26,10 +26,15 @@ $env:PYTHONUTF8 = '1'
 $env:PYTHONIOENCODING = 'utf-8'
 $env:PYTHONPATH = (Join-Path $Root 'ml-controller') + [IO.Path]::PathSeparator + (Join-Path $Root 'ml-service')
 
+$GateFailures = @()
+
 Write-Host '[P9 gate] worker type-check'
 Push-Location (Join-Path $Root 'worker')
 npm run type-check
-if ($LASTEXITCODE -ne 0) { throw "worker type-check failed" }
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning '[P9 gate] worker type-check failed; continuing remaining P9 checks'
+  $GateFailures += 'worker type-check failed'
+}
 
 Write-Host '[P9 gate] worker contract tests'
 $WorkerTestSources = @(Get-ChildItem -Path (Join-Path (Get-Location) 'src\lib') -Filter '*.test.ts' |
@@ -83,7 +88,9 @@ for ($offset = 0; $offset -lt $WorkerTestSources.Count; $offset += $WorkerTestBa
   $FailedWorkerTests += $batchFailures
 }
 if ($FailedWorkerTests.Count -gt 0) {
-  throw "worker contract tests failed ($($FailedWorkerTests.Count)): $($FailedWorkerTests -join ', ')"
+  $WorkerFailureSummary = "worker contract tests failed ($($FailedWorkerTests.Count)): $($FailedWorkerTests -join ', ')"
+  Write-Warning "[P9 gate] $WorkerFailureSummary; continuing to ml-controller contract tests"
+  $GateFailures += $WorkerFailureSummary
 }
 Pop-Location
 
@@ -95,38 +102,63 @@ $ControllerParallel = @()
 & $ControllerPython -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('xdist') else 1)"
 if ($LASTEXITCODE -eq 0) { $ControllerParallel = @('-n', 'logical', '--dist', 'worksteal') }
 & $ControllerPython -m pytest @ControllerParallel tests\test_verify_pipeline_graph.py tests\test_no_tests_package_imports.py tests\test_p6_emerging_ml_contract.py tests\test_p7_model_upgrade_research_track.py tests\test_p8_adaptive_meta_contract.py tests\test_market_segment_policy.py tests\test_model_ic_tracker.py tests\test_train_serve_parity_contract.py tests\test_sector_flow_proxy.py tests\test_pipeline_callback_contract.py tests\test_retrain_followup_telemetry.py tests\test_oof_compute_wait.py tests\test_oof_materialize_job_contract.py tests\test_nav_opb_daily_primary.py tests\test_nav_daily_adoption.py tests\test_walk_forward_active8_contract.py tests\test_active8_paper_admission.py tests\test_paired_native_registration.py tests\test_paired_nav_execution_environment.py tests\test_native_storage_equivalence.py tests\test_nav_gcs_transport.py tests\test_nav_io_scope.py tests\test_nav_display_shared_cold_scope.py tests\test_strategy_nav_read_model.py tests\test_daily_nav_read_receipt.py tests\test_paired_native_prestart.py tests\test_paper_native_tick_route.py tests\test_paired_nav_strategy_bundle.py tests\test_d1_domain_client.py tests\test_research_validation.py tests\test_research_study_capture.py tests\test_research_canonical_bundle_view.py tests\test_retention_history.py tests\test_research_search_validation.py tests\test_promotion_service.py tests\test_alpha_evidence_runner.py tests\test_parameter_candidate_validation_chain.py tests\test_promotion_risk_domains.py tests\test_allocator_forecast_archive.py tests\test_allocator_ev_fusion_artifact_builder.py -q
-if ($LASTEXITCODE -ne 0) { throw "ml-controller contract tests failed" }
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning '[P9 gate] ml-controller contract tests failed; continuing remaining P9 checks'
+  $GateFailures += 'ml-controller contract tests failed'
+}
 & $ControllerPython -m pytest tests\test_weekly_source_preflight.py tests\test_weekly_evidence_service.py tests\test_weekly_job_closure.py tests\test_backtest_corporate_accounting.py tests\test_backtest_snapshot_loader.py -q
-if ($LASTEXITCODE -ne 0) { throw "weekly source preflight tests failed" }
+if ($LASTEXITCODE -ne 0) {
+  Write-Warning '[P9 gate] weekly source preflight tests failed; continuing remaining P9 checks'
+  $GateFailures += 'weekly source preflight tests failed'
+}
 Pop-Location
 
 if (-not $SkipFrontendBuild) {
   Write-Host '[P9 gate] frontend build'
   Push-Location (Join-Path $Root 'frontend')
   npm run build
-  if ($LASTEXITCODE -ne 0) { throw "frontend build failed" }
+  if ($LASTEXITCODE -ne 0) {
+    Write-Warning '[P9 gate] frontend build failed; continuing remaining P9 checks'
+    $GateFailures += 'frontend build failed'
+  }
   Pop-Location
 }
 
 Write-Host '[P9 gate] diff hygiene'
 Push-Location $Root
 git diff --check
-if ($LASTEXITCODE -ne 0) { throw "git diff --check failed" }
+if ($LASTEXITCODE -ne 0) { $GateFailures += 'git diff --check failed' }
 Pop-Location
 
 Write-Host '[P9 gate] P12 secret scan'
-& (Join-Path $PSScriptRoot 'p12_secret_scan.ps1') -Root $Root
-if ($LASTEXITCODE -ne 0) { throw "P12 secret scan failed" }
+try {
+  & (Join-Path $PSScriptRoot 'p12_secret_scan.ps1') -Root $Root
+  if ($LASTEXITCODE -ne 0) { $GateFailures += 'P12 secret scan failed' }
+} catch {
+  $GateFailures += "P12 secret scan failed: $($_.Exception.Message)"
+}
 
 if ($RuntimeSecretAudit) {
   Write-Host '[P9 gate] Cloud Run runtime secret audit'
-  & (Join-Path $PSScriptRoot 'audit_cloudrun_secret_bindings.ps1')
-  if ($LASTEXITCODE -ne 0) { throw "Cloud Run runtime secret audit failed" }
+  try {
+    & (Join-Path $PSScriptRoot 'audit_cloudrun_secret_bindings.ps1')
+    if ($LASTEXITCODE -ne 0) { $GateFailures += 'Cloud Run runtime secret audit failed' }
+  } catch {
+    $GateFailures += "Cloud Run runtime secret audit failed: $($_.Exception.Message)"
+  }
 }
 
 Write-Host '[P9 gate] Bug Hunter CPD gate'
-& (Join-Path $PSScriptRoot 'bug_hunter_cpd_gate.ps1') -Root $Root -MaxAgeHours $BugHunterMaxAgeHours -Skip:$SkipBugHunter
-if ($LASTEXITCODE -ne 0) { throw "Bug Hunter CPD gate failed" }
+try {
+  & (Join-Path $PSScriptRoot 'bug_hunter_cpd_gate.ps1') -Root $Root -MaxAgeHours $BugHunterMaxAgeHours -Skip:$SkipBugHunter
+  if ($LASTEXITCODE -ne 0) { $GateFailures += 'Bug Hunter CPD gate failed' }
+} catch {
+  $GateFailures += "Bug Hunter CPD gate failed: $($_.Exception.Message)"
+}
+
+if ($GateFailures.Count -gt 0) {
+  throw "P9 gate failed ($($GateFailures.Count) stage(s)): $($GateFailures -join '; ')"
+}
 
 if ($LiveSmoke) {
   Write-Host '[P9 gate] live smoke'

@@ -3267,8 +3267,8 @@ def simulate_entries_for_date(
     # Mode B circuit breakers, as Paper applies them (Wei 10/30, replay aligned to Paper):
     #   circuit_cfg: dict view of trading:config.circuit
     #   current_drawdown_30d: from compute_drawdown_30d(equity_curve, day)
-    # The drawdown halt, the drawdown position scale and the bull-alignment halving
-    # (Layer 4 below) remain. Paper computes a
+    # The drawdown halt and the drawdown position scale remain (Layer 4 bullAlignmentThreshold
+    # retired per Wei 10/29 A2 Q5 / Card #213 D12 / #939). Paper computes a
     # buy confidence threshold (circuit.buyConfThreshold, adaptive delta, accuracy
     # raise) but no buy reads it since 06-14: the L4 sparse BUY decides. The replay
     # has no confidence entry gate either. (The same inputs set Paper's sell threshold
@@ -3283,11 +3283,8 @@ def simulate_entries_for_date(
     #     -> levels in L2_formula.medium_risk_levels (default none) get medium_risk_scale (Paper parity)
     #     -> no risk-level SL/TP add: Paper never consumes ml:adaptive_params.sl_tp_override,
     #        so the replay applies none and Optuna does not search sltp_add_* (Wei 10/30 B).
-    #   bull_align_pct: market_breadth.bull_alignment_pct for `day` (0-100 %)
-    #     -> if < circuit.bullAlignmentThreshold -> budget x 0.5 (Paper's P4 still triggers on it)
     l2_formula_cfg: Optional[dict] = None,
     risk_level: Optional[str] = None,
-    bull_align_pct: Optional[float] = None,
     # 2026-04-20 #28 P5: night drop (US leading) + PF quality blend
     #   prev_night_drop: us_market_signals.gspc_return for most recent US close
     #     (as a ratio, e.g. -0.015 for -1.5%; matches D1 storage convention).
@@ -3521,7 +3518,7 @@ def simulate_entries_for_date(
             )
             sizing_mode = "risk_parity"
 
-        # 2026-04-20 #28 P4: Mode B budget multipliers (dd scale, bull align).
+        # 2026-04-20 #28 P4: Mode B budget multiplier (dd scale; bullAlignmentThreshold retired per Card #939).
         # Applied AFTER Kelly/risk-parity so confidence-based sizing stays primary.
         if ml_predictions is not None and circuit_cfg is not None:
             # Layer 3: drawdownScaleStart → mddMultFloor linear scaling.
@@ -3540,13 +3537,6 @@ def simulate_entries_for_date(
                         (dd_halt - current_drawdown_30d) / (dd_halt - dd_scale_start),
                     )
                     budget *= mdd_mult
-
-            # Layer 4: bullAlignmentThreshold → halve position when breadth weak.
-            # Paper.ts source 347-352: position × 0.5 when < threshold.
-            if bull_align_pct is not None:
-                bull_thresh = float(circuit_cfg.get("bullAlignmentThreshold", 20))
-                if bull_align_pct < bull_thresh:
-                    budget *= 0.5
 
         # 2026-04-20 #28 P5: medium_risk_scale + PF quality blend (Mode B only).
         # Both live under L2_formula, applied on budget AFTER circuit-level mults.
@@ -5181,15 +5171,10 @@ def replay_period(
                 circuit_cfg=circuit_cfg_b,
                 current_drawdown_30d=current_dd_b,
                 l2_formula_cfg=(params or {}).get("L2_formula") if mode == "B" else None,
-                # 2026-04-20 #28 P4 bull align + opt-in medium scale (no SL/TP add, Wei 10/30 B)
+                # 2026-04-20 #28 P4 opt-in medium scale (no SL/TP add, Wei 10/30 B; bullAlignmentThreshold retired, Card #939)
                 risk_level=(
                     market_state.get_risk(prev_decision_date).risk_level
                     if (mode == "B" and market_state is not None and market_state.get_risk(prev_decision_date))
-                    else None
-                ),
-                bull_align_pct=(
-                    market_state.get_breadth(prev_decision_date).bull_alignment_pct
-                    if (mode == "B" and market_state is not None and market_state.get_breadth(prev_decision_date))
                     else None
                 ),
                 # 2026-04-20 #28 P5 night drop + PF quality blend

@@ -1,4 +1,5 @@
 import { isD1CapacityError } from './d1CapacityErrors'
+import { LEARNING_MIRROR_INNER_STATEMENT_SYMBOL } from './learningMirrorRecorder'
 
 // Cost-based pacing bounds for learning-db read scans (marginal_edge, reward_ledger).
 // Infrastructure protection constants (not trading parameters; no KV entry).
@@ -285,6 +286,9 @@ export function createPacedLearningD1(
       },
       raw<T = unknown[]>(...args: unknown[]) {
         return runGuarded(() => (raw.raw as (...params: unknown[]) => Promise<T[]>)(...args))
+      },
+      get [LEARNING_MIRROR_INNER_STATEMENT_SYMBOL]() {
+        return (raw as unknown as Record<symbol, unknown> | null | undefined)?.[LEARNING_MIRROR_INNER_STATEMENT_SYMBOL]
       },
     } as unknown as D1PreparedStatement
     rawStatements.set(wrapped as unknown as object, raw)

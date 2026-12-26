@@ -164,7 +164,6 @@ export interface TradingConfig {
     drawdownRaisedConf: number   // 回撤/低準確率時提高的信心門檻（預設 0.70）
     // Deprecated（FG-11c-P2，P2 退役）：新程式不讀；保留是為了 config identity 跟 live grant 一致；KV 欄位與 Optuna l2 那一維交給 CFG-RETIRE-DEAD-RISKOVERLAY-KNOBS 移除。
     lowAccuracyThreshold: number
-    bullAlignmentThreshold: number // Layer4 多頭排列警戒線（預設 20）
     // ── Sprint 4-1: L2 drawdown scaling 常數 ───────────────────────────────
     drawdownScaleStart: number   // 開始縮減部位的回撤起點（預設 0.03）
     mddMultFloor: number         // mddMultiplier 下限（預設 0.2 = 縮到 20%）
@@ -522,7 +521,6 @@ export const DEFAULT_TRADING_CONFIG: TradingConfig = {
     drawdownReducedPosPct: 0.04,
     drawdownRaisedConf: 0.70,
     lowAccuracyThreshold: 0.45,
-    bullAlignmentThreshold: 20,
     // Sprint 4-1
     drawdownScaleStart: 0.03,
     mddMultFloor: 0.2,
@@ -2696,6 +2694,18 @@ export function validateTradingConfig(config: TradingConfig, privateResearch = f
         || Number(c.return_history_lookback_sessions)>504 || !isFiniteNumber(c.risk_aversion) || c.risk_aversion<0
         || ['alpha_strength','turnover_penalty','l2_penalty'].some(k=>!isFiniteNumber(c[k]) || c[k]<0))
         errors.push('l4Distribution v2 constraints must hold allocator-owned parameters only')
+      const hasBetaWindow = Boolean(c && 'beta_window_sessions' in c)
+      if (hasBetaWindow && (!Number.isSafeInteger(c.beta_window_sessions) || Number(c.beta_window_sessions) < 20
+        || !Number.isSafeInteger(c.return_history_lookback_sessions)
+        || Number(c.beta_window_sessions) > Number(c.return_history_lookback_sessions)))
+        errors.push('l4Distribution v2 constraints.beta_window_sessions must be an integer between 20 and return_history_lookback_sessions')
+      const hasBaseBetaFloor = Boolean(c && 'beta_exposure_floor' in c)
+      if (hasBaseBetaFloor && (!isFiniteNumber(c.beta_exposure_floor) || c.beta_exposure_floor <= 0 || c.beta_exposure_floor > 2))
+        errors.push('l4Distribution v2 constraints.beta_exposure_floor must be in (0, 2]')
+      const hasArmBetaFloor = Boolean(opb?.schema_version===L4_OPB_V3 && Array.isArray(opb.arms)
+        && opb.arms.some((arm: any) => arm && typeof arm === 'object' && 'beta_exposure_floor' in arm))
+      if ((hasBaseBetaFloor || hasArmBetaFloor) && !hasBetaWindow)
+        errors.push('l4Distribution v2 beta_exposure_floor requires constraints.beta_window_sessions')
       if (opb?.schema_version===L4_OPB_V3) {
         const error=l4OpbV3Error(opb)
         if (error) errors.push(`l4Distribution v3 OPB selection arms are invalid: ${error}`)

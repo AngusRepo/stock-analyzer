@@ -15,7 +15,10 @@ const followup = fs.readFileSync('../ml-controller/routers/retrain_followup.py',
 
 const active8Monthly = manifest.jobs.find((job: any) => job.id === 'active8-oof-monthly')
 assert(active8Monthly?.task === 'active8-oof-monthly', 'Active-8 monthly must be the canonical release task')
-assert(active8Monthly?.query === 'sync=1', 'Active-8 monthly must preserve observable synchronous admission')
+const active8MonthlyQuery = new URLSearchParams(String(active8Monthly?.query ?? ''))
+assert(active8MonthlyQuery.get('sync') === '1', 'Active-8 monthly must preserve observable synchronous admission')
+assert(active8MonthlyQuery.get('oof_producer') === 'colab', 'Active-8 monthly must pin oof_producer=colab (board#626)')
+assert(active8Monthly?.desiredState === 'PAUSED', 'Active-8 monthly must remain PAUSED (board#626)')
 assert(active8Monthly?.timeZone === 'Asia/Taipei', 'Active-8 monthly must use TW wall-clock time')
 assert(active8Monthly?.legacyIds?.includes('monthly-retrain'), 'Active-8 monthly must declare the scheduler identity it replaces')
 assert(manifest.deleteJobIds?.includes('monthly-retrain'), 'retired monthly-retrain must stay explicitly allowlisted for deletion')

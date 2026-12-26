@@ -8,10 +8,15 @@
  * cutover invariants remain single-owned.
  */
 import type { Bindings } from '../types'
-import { readAtomicSourcePayload } from './atomicStrategySource'
-import type { AtomicStrategySource } from './atomicStrategyShadow'
+import {
+  buildRelabelSignalWhitelist,
+  pruneRawSignalsForRelabel,
+  type StreamedAtomicRelabelSource,
+} from './atomicSourceStreamParser'
+import { readAtomicSourceInputsStreaming } from './atomicStrategySource'
 import { databaseForDataDomain } from './dataDomainRegistry'
 import { sha256Text } from './datasetSnapshots'
+import { markRowImageStatement } from './learningMirrorRecorder'
 import {
   DECISION_LOG_FLOOR_DATASET,
   decisionLogDateReleased,
@@ -127,7 +132,7 @@ export function isDeterministicNeutralRelabelAbort(abortReason: string | null | 
   return false
 }
 
-const D1_MATRIX_PAGE_SIZE = 4000
+const D1_MATRIX_PAGE_SIZE = 2000
 const D1_DECISION_UPDATE_BATCH_SIZE = 50
 const FLOAT_EPSILON = 1e-9
 
@@ -500,20 +505,524 @@ function cellKey(row: Pick<StrategyLabelMatrixRowV4, 'symbol' | 'strategy_id' | 
   return `${clean(row.symbol)}|${clean(row.strategy_id)}|${clean(row.strategy_version)}`
 }
 
+function rowBit0(value: unknown): number {
+  return num(value) > 0 ? 1 : 0
+}
+
+function rowBit1(value: unknown): number {
+  return num(value, 1) > 0 ? 1 : 0
+}
+
+function rawWeightNumber(value: unknown): number {
+  return value == null || value === '' ? 0 : Number(value)
+}
+
+interface SymbolWeightSumState {
+  origPos: number
+  nextPos: number
+  activePosCount: number
+  posChanged: boolean
+  origCh: number
+  nextCh: number
+  activeChCount: number
+  chChanged: boolean
+}
+
+interface DeferredDayFieldDiff {
+  kind: 'position_weight' | 'challenger_position_weight' | 'overlap'
+  symbol: string
+  strategyId: string
+  origVal: number
+  nextVal: number
+}
+
+interface RecomputedMatrixIndex {
+  bySymbol: Map<string, Map<string, number>>
+  strategyKeyIntern: Map<string, string>
+  uniqueCount: number
+}
+
+function buildRecomputedMatrixIndex(recomputedMatrix: StrategyLabelMatrixRowV4[]): RecomputedMatrixIndex {
+  const bySymbol = new Map<string, Map<string, number>>()
+  const strategyKeyIntern = new Map<string, string>()
+  let uniqueCount = 0
+  for (let i = 0; i < recomputedMatrix.length; i += 1) {
+    const row = recomputedMatrix[i]
+    const symbol = clean(row.symbol)
+    const rawStratKey = `${clean(row.strategy_id)}|${clean(row.strategy_version)}`
+    let stratKey = strategyKeyIntern.get(rawStratKey)
+    if (!stratKey) {
+      stratKey = rawStratKey
+      strategyKeyIntern.set(rawStratKey, stratKey)
+    }
+    let symMap = bySymbol.get(symbol)
+    if (!symMap) {
+      symMap = new Map<string, number>()
+      bySymbol.set(symbol, symMap)
+    }
+    if (!symMap.has(stratKey)) uniqueCount += 1
+    symMap.set(stratKey, i)
+  }
+  return { bySymbol, strategyKeyIntern, uniqueCount }
+}
+
+function lookupIndexedMatrixRow(
+  index: RecomputedMatrixIndex,
+  row: Pick<StrategyLabelMatrixRowV4, 'symbol' | 'strategy_id' | 'strategy_version'>,
+): number | undefined {
+  const symMap = index.bySymbol.get(clean(row.symbol))
+  if (!symMap) return undefined
+  const stratKey = index.strategyKeyIntern.get(`${clean(row.strategy_id)}|${clean(row.strategy_version)}`)
+  if (!stratKey) return undefined
+  return symMap.get(stratKey)
+}
+
+function checkInvariant12RowPair(
+  orig: StrategyLabelMatrixRowV4,
+  next: StrategyLabelMatrixRowV4,
+  pushViolation: (msg: string, fieldKey?: string) => void,
+  s0193HitChangedSymbols: Set<string>,
+  nextOverlapValuesByStrategy: Map<string, Set<number>>,
+  counters: { s0193NewlyEvaluable: number; s0193NewHits: number; otherStrategyDiffs: number },
+): void {
+  const origSymbol = clean(orig.symbol)
+  const origStrategyId = clean(orig.strategy_id)
+  const nextStrategyId = clean(next.strategy_id)
+  const origEval = rowBit0(orig.evaluable)
+  const nextEval = rowBit0(next.evaluable)
+  const origHit = rowBit0(orig.strategy_hit)
+  const nextHit = rowBit0(next.strategy_hit)
+  const nextOverlapRounded = Number(num(next.overlap).toFixed(6))
+
+  let overlapSet = nextOverlapValuesByStrategy.get(nextStrategyId)
+  if (!overlapSet) {
+    overlapSet = new Set<number>()
+    nextOverlapValuesByStrategy.set(nextStrategyId, overlapSet)
+  }
+  overlapSet.add(nextOverlapRounded)
+
+  if (origStrategyId === STRATEGY_0193_ID) {
+    if (origEval === 1 && nextEval === 0) {
+      pushViolation(`s0193_evaluable_regressed:${origSymbol}`)
+    } else if (origEval === 0 && nextEval === 1) {
+      const prevReason = clean(orig.unavailable_reason)
+      if (!prevReason.includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)) {
+        pushViolation(`s0193_non_neutral_evaluable_flip:${origSymbol}:prev_reason=${prevReason || 'none'}`)
+      }
+      const origRegimeEligible = rowBit1(orig.regime_eligible)
+      const nextRegimeEligible = rowBit1(next.regime_eligible)
+      const nextPreRegimeHit = rowBit0(next.pre_regime_setup_hit)
+      // CR F1: regime-eligibility & formal-veto invariants on every 0193 neutral-flipped cell.
+      if (origRegimeEligible !== nextRegimeEligible) {
+        pushViolation(
+          `s0193_regime_eligible_changed:${origSymbol}:${origRegimeEligible}->${nextRegimeEligible}`,
+        )
+      }
+      const expectedHit = nextPreRegimeHit === 1 && nextRegimeEligible === 1 ? 1 : 0
+      if (nextHit !== expectedHit) {
+        pushViolation(
+          `s0193_strategy_hit_regime_inconsistent:${origSymbol}:hit=${nextHit}:pre=${nextPreRegimeHit}:regime=${nextRegimeEligible}`,
+        )
+      }
+      const expectVeto = nextPreRegimeHit === 1 && nextRegimeEligible === 0
+      const vetoReason = clean(next.formal_veto_reason) || null
+      if (expectVeto) {
+        if (!vetoReason || !vetoReason.startsWith('unsupported_regime:')) {
+          pushViolation(
+            `s0193_formal_veto_reason_invalid:${origSymbol}:reason=${vetoReason ?? 'null'}`,
+          )
+        }
+      } else if (vetoReason !== null) {
+        pushViolation(
+          `s0193_unexpected_formal_veto_reason:${origSymbol}:reason=${vetoReason}`,
+        )
+      }
+      // CR S12: lock flipped cell state (unavailable_reason must clear; no-setup cells stay 0).
+      if (clean(next.unavailable_reason)) {
+        pushViolation(
+          `s0193_evaluable_unavailable_reason_non_null:${origSymbol}:reason=${clean(next.unavailable_reason)}`,
+        )
+      }
+      if (nextPreRegimeHit === 0) {
+        const nextCounterfactual = num(next.counterfactual_affinity)
+        if (!sameNumber(nextCounterfactual, 0)) {
+          pushViolation(
+            `s0193_no_setup_counterfactual_affinity_non_zero:${origSymbol}:${nextCounterfactual}`,
+          )
+        }
+        const nextMatchStrength = num(next.match_strength)
+        if (!sameNumber(nextMatchStrength, 0)) {
+          pushViolation(
+            `s0193_no_setup_match_strength_non_zero:${origSymbol}:${nextMatchStrength}`,
+          )
+        }
+      }
+      counters.s0193NewlyEvaluable += 1
+    } else if (origEval === 1 && nextEval === 1 && origHit !== nextHit) {
+      pushViolation(`s0193_already_evaluable_hit_changed:${origSymbol}:${origHit}->${nextHit}`)
+    }
+    if (origHit !== nextHit) {
+      s0193HitChangedSymbols.add(origSymbol)
+      if (origHit === 0 && nextHit === 1) counters.s0193NewHits += 1
+    }
+  } else {
+    const evaluableChanged = origEval !== nextEval
+      || clean(orig.evaluability_status) !== clean(next.evaluability_status)
+      || !sameNullableText(orig.unavailable_reason, next.unavailable_reason)
+    const hitChanged = origHit !== nextHit
+    if (evaluableChanged || hitChanged) {
+      counters.otherStrategyDiffs += 1
+      pushViolation(
+        `other_strategy_evaluable_or_hit_changed:${origSymbol}:${origStrategyId}`
+        + `:eval=${origEval}->${nextEval}:hit=${origHit}->${nextHit}`,
+      )
+    }
+  }
+}
+
+function checkInvariant3StrictFields(
+  orig: StrategyLabelMatrixRowV4,
+  next: StrategyLabelMatrixRowV4,
+  pushViolation: (msg: string, fieldKey?: string) => void,
+): void {
+  const origSymbol = clean(orig.symbol)
+  const origStrategyId = clean(orig.strategy_id)
+  const origEval = rowBit0(orig.evaluable)
+  const nextEval = rowBit0(next.evaluable)
+  const origHit = rowBit0(orig.strategy_hit)
+  const nextHit = rowBit0(next.strategy_hit)
+  const origEvalStatus = clean(orig.evaluability_status)
+  const nextEvalStatus = clean(next.evaluability_status)
+  const origUnavail = clean(orig.unavailable_reason)
+
+  const isS0193NeutralNoHitFlip = origStrategyId === STRATEGY_0193_ID
+    && origEval === 0
+    && origUnavail.includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
+    && nextEval === 1
+    && origHit === 0
+    && nextHit === 0
+  const origNeutralStrippedReason = origStrategyId === STRATEGY_0193_ID
+    && origEval === 0
+    && nextEval === 0
+    && origEvalStatus === nextEvalStatus
+    && origUnavail.includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
+    ? origUnavail
+        .split('|')
+        .map((part) => part.trim())
+        .filter((part) => part && part !== NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
+        .join('|') || null
+    : null
+  const isS0193NeutralReasonStrippedOnly = origNeutralStrippedReason != null
+    && sameNullableText(origNeutralStrippedReason, next.unavailable_reason)
+
+  const checkField = (field: string, equal: boolean) => {
+    if (!equal) {
+      pushViolation(`field_changed_without_s0193_hit_change:${origSymbol}:${origStrategyId}:${field}`, field)
+    }
+  }
+
+  checkField('strategy_status', clean(orig.strategy_status) === clean(next.strategy_status))
+  checkField('alpha_bucket', clean(orig.alpha_bucket) === clean(next.alpha_bucket))
+  checkField('family_id', clean(orig.family_id) === clean(next.family_id))
+  checkField('production_owner', rowBit0(orig.production_owner) === rowBit0(next.production_owner))
+  checkField('regime_eligible', rowBit1(orig.regime_eligible) === rowBit1(next.regime_eligible))
+  checkField('weak_label', sameNumber(num(orig.weak_label), num(next.weak_label)))
+  checkField('affinity', sameNumber(num(orig.affinity), num(next.affinity)))
+  checkField('challenger_affinity', sameNumber(num(orig.challenger_affinity), num(next.challenger_affinity)))
+
+  if (!isS0193NeutralNoHitFlip) {
+    checkField('pre_regime_setup_hit', rowBit0(orig.pre_regime_setup_hit) === rowBit0(next.pre_regime_setup_hit))
+    checkField('formal_veto_reason', sameNullableText(orig.formal_veto_reason, next.formal_veto_reason))
+    checkField('counterfactual_affinity', sameNumber(num(orig.counterfactual_affinity), num(next.counterfactual_affinity)))
+    checkField('match_strength', sameNumber(num(orig.match_strength), num(next.match_strength)))
+    checkField('threshold_margin', sameNumber(num(orig.threshold_margin), num(next.threshold_margin)))
+    checkField('affinity_evidence_count', sameNumber(num(orig.affinity_evidence_count), num(next.affinity_evidence_count)))
+    checkField('evaluable', origEval === nextEval)
+    checkField('evaluability_status', origEvalStatus === nextEvalStatus)
+    if (!isS0193NeutralReasonStrippedOnly) {
+      checkField('unavailable_reason', sameNullableText(orig.unavailable_reason, next.unavailable_reason))
+    }
+  }
+}
+
+function checkDayLevelWeightOrOverlapDiff(
+  diff: DeferredDayFieldDiff,
+  hasS0193HitChange: boolean,
+  noEvidenceStrategyIds: ReadonlySet<string>,
+  nextOverlapValuesByStrategy: Map<string, Set<number>>,
+  dayLevelPositionWeightStrategies: Set<string>,
+  dayLevelOverlapStrategies: Set<string>,
+  pushViolation: (msg: string, fieldKey?: string) => void,
+): void {
+  if (diff.kind === 'overlap') {
+    const uniformForStrategy = (nextOverlapValuesByStrategy.get(diff.strategyId)?.size ?? 0) === 1
+    const allowedNoEvidenceDayOverlap = hasS0193HitChange
+      && uniformForStrategy
+      && noEvidenceStrategyIds.has(diff.strategyId)
+    if (allowedNoEvidenceDayOverlap) {
+      dayLevelOverlapStrategies.add(diff.strategyId)
+    } else {
+      pushViolation(
+        `field_changed_without_s0193_hit_change:${diff.symbol}:${diff.strategyId}:overlap:${diff.origVal}->${diff.nextVal}`,
+        'overlap',
+      )
+    }
+    return
+  }
+
+  const zeroWeightPreserved = diff.kind === 'position_weight'
+    ? (!sameNumber(diff.origVal, 0) && !sameNumber(diff.nextVal, 0))
+    : true
+  const allowedDayPositionWeight = hasS0193HitChange
+    && Number.isFinite(diff.origVal)
+    && Number.isFinite(diff.nextVal)
+    && diff.nextVal >= 0
+    && diff.nextVal <= 1
+    && zeroWeightPreserved
+  if (allowedDayPositionWeight) {
+    dayLevelPositionWeightStrategies.add(diff.strategyId)
+  } else {
+    pushViolation(
+      `field_changed_without_s0193_hit_change:${diff.symbol}:${diff.strategyId}:${diff.kind}:${diff.origVal}->${diff.nextVal}`,
+      diff.kind,
+    )
+  }
+}
+
+function checkSymbolWeightSums(
+  symbolWeightSums: Map<string, SymbolWeightSumState>,
+  pushViolation: (msg: string, fieldKey?: string) => void,
+): void {
+  for (const [symbol, sums] of symbolWeightSums.entries()) {
+    if (sums.posChanged) {
+      const maxDelta = sums.origPos === 0 ? 1e-6 : Math.max(0.002, sums.activePosCount * 0.001 + 1e-6)
+      if (!Number.isFinite(sums.origPos) || !Number.isFinite(sums.nextPos) || Math.abs(sums.nextPos - sums.origPos) > maxDelta) {
+        pushViolation(
+          `symbol_weight_sum_changed:${symbol}:position_weight:${sums.origPos.toFixed(4)}->${sums.nextPos.toFixed(4)}`,
+          'position_weight',
+        )
+      }
+    }
+    if (sums.chChanged) {
+      const maxDelta = sums.origCh === 0 ? 1e-6 : Math.max(0.002, sums.activeChCount * 0.001 + 1e-6)
+      if (!Number.isFinite(sums.origCh) || !Number.isFinite(sums.nextCh) || Math.abs(sums.nextCh - sums.origCh) > maxDelta) {
+        pushViolation(
+          `symbol_weight_sum_changed:${symbol}:challenger_position_weight:${sums.origCh.toFixed(4)}->${sums.nextCh.toFixed(4)}`,
+          'challenger_position_weight',
+        )
+      }
+    }
+  }
+}
+
 /**
- * Pure invariant checker (SPEC §2 PR-B #2.4, CR r4 F1/F2):
- * 1. Non-0193 strategies: evaluable, evaluability_status, unavailable_reason, and
- *    strategy_hit MUST match original matrix cell-by-cell (0 changes).
- * 2. Strategy 0193: ONLY cells whose previous unavailable_reason contains
- *    non_discriminative_feature_ref:us_sentiment_score:neutral_market_signal may
- *    flip evaluable 0 -> 1. Never 1 -> 0, and already-evaluable hits cannot flip.
- * 3. Other fields (affinity, challenger_affinity, etc.) may ONLY change on symbols
- *    where 0193 hit changed — with two narrow day-level recomputation accountings
- *    strictly gated on `s0193HitChangedSymbols.size > 0`:
- *    (a) uniform strategy-level `overlap` recomputation on 'no_evidence' strategies;
- *    (b) day-level crowding/diversification recomputation of `position_weight` and
- *        `challenger_position_weight` (Wei 2026-12-15 AQ; multiStrategyPleRouter.ts:800-958,1192-1214).
- *    When `s0193HitChangedSymbols.size === 0`, both remain 100% strict (0 changes allowed).
+ * Streaming symbol-grouped invariant evaluator used when paging `strategy_label_matrix_v4`
+ * from D1 (`ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC`).
+ * Evaluates each symbol's ~26 rows on the fly and discards them immediately instead of
+ * materializing all 22k original matrix rows or 4 normalized Maps in memory.
+ */
+export function createNeutralRelabelInvariantStream(
+  recomputedMatrix: StrategyLabelMatrixRowV4[],
+  options: {
+    noEvidenceStrategyIds?: ReadonlySet<string>
+    maxViolationSamples?: number
+  } = {},
+): {
+  pushOriginalRow: (row: StrategyLabelMatrixRowV4) => void
+  finalize: () => NeutralRelabelInvariantAudit
+} {
+  const maxSamples = Math.max(1, options.maxViolationSamples ?? 25)
+  const noEvidenceStrategyIds = options.noEvidenceStrategyIds ?? new Set<string>()
+  const nextIndex = buildRecomputedMatrixIndex(recomputedMatrix)
+  const nextMatched = new Uint8Array(recomputedMatrix.length)
+  const s0193HitChangedSymbols = new Set<string>()
+  const nextOverlapValuesByStrategy = new Map<string, Set<number>>()
+  const counters = { s0193NewlyEvaluable: 0, s0193NewHits: 0, otherStrategyDiffs: 0 }
+
+  let violationCount = 0
+  const violationCountsByField: Record<string, number> = {}
+  const pass1Violations: string[] = []
+  const pass2Violations: string[] = []
+  const recordViolation = (bucket: string[], msg: string, fieldKey?: string) => {
+    violationCount += 1
+    const key = fieldKey ?? (msg.split(':')[0] || 'unknown')
+    violationCountsByField[key] = (violationCountsByField[key] ?? 0) + 1
+    if (bucket.length < maxSamples) bucket.push(msg)
+  }
+
+  let origCellCount = 0
+  let currentSymbol: string | null = null
+  let currentSymbolRows: StrategyLabelMatrixRowV4[] = []
+  const deferredDiffs: DeferredDayFieldDiff[] = []
+  const changedWeightSums = new Map<string, SymbolWeightSumState>()
+
+  const flushSymbolGroup = () => {
+    if (!currentSymbolRows.length) return
+    const sym = currentSymbol!
+    let symbolHitChanged = false
+
+    // Pass 1 for this symbol: invariants 1 & 2, and detect whether 0193 hit changed on this symbol.
+    for (const orig of currentSymbolRows) {
+      origCellCount += 1
+      const nextIdx = lookupIndexedMatrixRow(nextIndex, orig)
+      if (nextIdx === undefined) {
+        recordViolation(pass1Violations, `missing_recomputed_cell:${cellKey(orig)}`)
+        continue
+      }
+      nextMatched[nextIdx] = 1
+      const next = recomputedMatrix[nextIdx]
+      const beforeSize = s0193HitChangedSymbols.size
+      checkInvariant12RowPair(
+        orig,
+        next,
+        (msg, fieldKey) => recordViolation(pass1Violations, msg, fieldKey),
+        s0193HitChangedSymbols,
+        nextOverlapValuesByStrategy,
+        counters,
+      )
+      if (s0193HitChangedSymbols.size > beforeSize || s0193HitChangedSymbols.has(sym)) {
+        symbolHitChanged = true
+      }
+    }
+
+    // Pass 2 for this symbol (only when 0193 hit did NOT change on this symbol).
+    if (!symbolHitChanged) {
+      const symSums: SymbolWeightSumState = {
+        origPos: 0,
+        nextPos: 0,
+        activePosCount: 0,
+        posChanged: false,
+        origCh: 0,
+        nextCh: 0,
+        activeChCount: 0,
+        chChanged: false,
+      }
+      for (const orig of currentSymbolRows) {
+        const nextIdx = lookupIndexedMatrixRow(nextIndex, orig)
+        if (nextIdx === undefined) continue
+        const next = recomputedMatrix[nextIdx]
+        const origPosRaw = rawWeightNumber(orig.position_weight)
+        const nextPosRaw = rawWeightNumber(next.position_weight)
+        const origChRaw = rawWeightNumber(orig.challenger_position_weight)
+        const nextChRaw = rawWeightNumber(next.challenger_position_weight)
+
+        symSums.origPos += origPosRaw
+        symSums.nextPos += nextPosRaw
+        if (origPosRaw > 0 || nextPosRaw > 0) symSums.activePosCount += 1
+        symSums.origCh += origChRaw
+        symSums.nextCh += nextChRaw
+        if (origChRaw > 0 || nextChRaw > 0) symSums.activeChCount += 1
+
+        checkInvariant3StrictFields(
+          orig,
+          next,
+          (msg, fieldKey) => recordViolation(pass2Violations, msg, fieldKey),
+        )
+
+        const strategyId = clean(orig.strategy_id)
+        if (!Number.isFinite(origPosRaw) || !Number.isFinite(nextPosRaw) || !sameNumber(origPosRaw, nextPosRaw)) {
+          symSums.posChanged = true
+          deferredDiffs.push({ kind: 'position_weight', symbol: sym, strategyId, origVal: origPosRaw, nextVal: nextPosRaw })
+        }
+        if (!Number.isFinite(origChRaw) || !Number.isFinite(nextChRaw) || !sameNumber(origChRaw, nextChRaw)) {
+          symSums.chChanged = true
+          deferredDiffs.push({ kind: 'challenger_position_weight', symbol: sym, strategyId, origVal: origChRaw, nextVal: nextChRaw })
+        }
+        const origOverlap = num(orig.overlap)
+        const nextOverlap = num(next.overlap)
+        if (!sameNumber(origOverlap, nextOverlap)) {
+          deferredDiffs.push({ kind: 'overlap', symbol: sym, strategyId, origVal: origOverlap, nextVal: nextOverlap })
+        }
+      }
+      if (symSums.posChanged || symSums.chChanged) {
+        changedWeightSums.set(sym, symSums)
+      }
+    }
+
+    currentSymbolRows = []
+  }
+
+  return {
+    pushOriginalRow(row: StrategyLabelMatrixRowV4): void {
+      const sym = clean(row.symbol)
+      if (currentSymbol !== null && sym !== currentSymbol) {
+        flushSymbolGroup()
+      }
+      currentSymbol = sym
+      currentSymbolRows.push(row)
+    },
+    finalize(): NeutralRelabelInvariantAudit {
+      flushSymbolGroup()
+
+      const sizeViolations: string[] = []
+      if (origCellCount !== nextIndex.uniqueCount) {
+        recordViolation(sizeViolations, `grid_size_mismatch:orig=${origCellCount}:next=${nextIndex.uniqueCount}`)
+      }
+
+      const unexpectedViolations: string[] = []
+      for (const [, symMap] of nextIndex.bySymbol.entries()) {
+        for (const [, idx] of symMap.entries()) {
+          if (!nextMatched[idx]) {
+            recordViolation(unexpectedViolations, `unexpected_recomputed_cell:${cellKey(recomputedMatrix[idx])}`)
+          }
+        }
+      }
+
+      const dayLevelOverlapStrategies = new Set<string>()
+      const dayLevelPositionWeightStrategies = new Set<string>()
+      const hasS0193HitChange = s0193HitChangedSymbols.size > 0
+      for (const diff of deferredDiffs) {
+        checkDayLevelWeightOrOverlapDiff(
+          diff,
+          hasS0193HitChange,
+          noEvidenceStrategyIds,
+          nextOverlapValuesByStrategy,
+          dayLevelPositionWeightStrategies,
+          dayLevelOverlapStrategies,
+          (msg, fieldKey) => recordViolation(pass2Violations, msg, fieldKey),
+        )
+      }
+
+      const weightSumViolations: string[] = []
+      if (hasS0193HitChange) {
+        checkSymbolWeightSums(
+          changedWeightSums,
+          (msg, fieldKey) => recordViolation(weightSumViolations, msg, fieldKey),
+        )
+      }
+
+      const violations = [
+        ...sizeViolations,
+        ...pass1Violations,
+        ...unexpectedViolations,
+        ...pass2Violations,
+        ...weightSumViolations,
+      ].slice(0, maxSamples)
+
+      const sortedViolationCountsByField = Object.fromEntries(
+        Object.entries(violationCountsByField).sort(([a], [b]) => a.localeCompare(b)),
+      )
+      return {
+        ok: violationCount === 0 && counters.otherStrategyDiffs === 0,
+        s0193NewlyEvaluable: counters.s0193NewlyEvaluable,
+        s0193NewHits: counters.s0193NewHits,
+        s0193HitChangedSymbols,
+        otherStrategyDiffs: counters.otherStrategyDiffs,
+        dayLevelOverlapRecomputedStrategies: [...dayLevelOverlapStrategies].sort(),
+        dayLevelPositionWeightRecomputedStrategies: [...dayLevelPositionWeightStrategies].sort(),
+        violationCount,
+        violationCountsByField: sortedViolationCountsByField,
+        violations,
+      }
+    },
+  }
+}
+
+/**
+ * Pure invariant checker (SPEC §2 PR-B #2.4, CR r4 F1/F2, 2026-12-24 memory fix #4):
+ * Evaluates row-by-row directly against `originalMatrix` and `recomputedMatrix`
+ * without duplicating either array into normalized Maps (0 row clones).
+ * Every criterion and violation message is 100% unchanged.
  */
 export function evaluateNeutralRelabelInvariants(
   originalMatrix: StrategyLabelMatrixRowV4[],
@@ -534,150 +1043,64 @@ export function evaluateNeutralRelabelInvariants(
     if (violations.length < maxSamples) violations.push(msg)
   }
 
-  const rawWeight = (value: unknown): number => (value == null || value === '' ? 0 : Number(value))
-  const origByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  const origRawByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  for (const row of originalMatrix) {
-    const key = cellKey(row)
-    origRawByKey.set(key, row)
-    origByKey.set(key, normalizeMatrixRow(row))
-  }
-  const nextByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  const nextRawByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  for (const row of recomputedMatrix) {
-    const key = cellKey(row)
-    nextRawByKey.set(key, row)
-    nextByKey.set(key, normalizeMatrixRow(row))
-  }
+  const nextIndex = buildRecomputedMatrixIndex(recomputedMatrix)
+  const nextMatched = new Uint8Array(recomputedMatrix.length)
 
-  if (origByKey.size !== nextByKey.size) {
-    pushViolation(`grid_size_mismatch:orig=${origByKey.size}:next=${nextByKey.size}`)
+  if (originalMatrix.length !== nextIndex.uniqueCount) {
+    pushViolation(`grid_size_mismatch:orig=${originalMatrix.length}:next=${nextIndex.uniqueCount}`)
   }
 
   const s0193HitChangedSymbols = new Set<string>()
   const nextOverlapValuesByStrategy = new Map<string, Set<number>>()
-  let s0193NewlyEvaluable = 0
-  let s0193NewHits = 0
-  let otherStrategyDiffs = 0
+  const counters = { s0193NewlyEvaluable: 0, s0193NewHits: 0, otherStrategyDiffs: 0 }
 
-  for (const [key, orig] of origByKey.entries()) {
-    const next = nextByKey.get(key)
-    if (!next) {
-      pushViolation(`missing_recomputed_cell:${key}`)
+  for (let i = 0; i < originalMatrix.length; i += 1) {
+    const orig = originalMatrix[i]
+    const nextIdx = lookupIndexedMatrixRow(nextIndex, orig)
+    if (nextIdx === undefined) {
+      pushViolation(`missing_recomputed_cell:${cellKey(orig)}`)
       continue
     }
-    const overlapSet = nextOverlapValuesByStrategy.get(next.strategy_id) ?? new Set<number>()
-    overlapSet.add(Number(next.overlap.toFixed(6)))
-    nextOverlapValuesByStrategy.set(next.strategy_id, overlapSet)
-
-    if (orig.strategy_id === STRATEGY_0193_ID) {
-      if (orig.evaluable === 1 && next.evaluable === 0) {
-        pushViolation(`s0193_evaluable_regressed:${orig.symbol}`)
-      } else if (orig.evaluable === 0 && next.evaluable === 1) {
-        const prevReason = clean(orig.unavailable_reason)
-        if (!prevReason.includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)) {
-          pushViolation(`s0193_non_neutral_evaluable_flip:${orig.symbol}:prev_reason=${prevReason || 'none'}`)
-        }
-        // CR F1: regime-eligibility & formal-veto invariants on every 0193 neutral-flipped cell.
-        if (orig.regime_eligible !== next.regime_eligible) {
-          pushViolation(
-            `s0193_regime_eligible_changed:${orig.symbol}:${orig.regime_eligible}->${next.regime_eligible}`,
-          )
-        }
-        const expectedHit = next.pre_regime_setup_hit === 1 && next.regime_eligible === 1 ? 1 : 0
-        if (next.strategy_hit !== expectedHit) {
-          pushViolation(
-            `s0193_strategy_hit_regime_inconsistent:${orig.symbol}:hit=${next.strategy_hit}:pre=${next.pre_regime_setup_hit}:regime=${next.regime_eligible}`,
-          )
-        }
-        const expectVeto = next.pre_regime_setup_hit === 1 && next.regime_eligible === 0
-        const vetoReason = clean(next.formal_veto_reason) || null
-        if (expectVeto) {
-          if (!vetoReason || !vetoReason.startsWith('unsupported_regime:')) {
-            pushViolation(
-              `s0193_formal_veto_reason_invalid:${orig.symbol}:reason=${vetoReason ?? 'null'}`,
-            )
-          }
-        } else if (vetoReason !== null) {
-          pushViolation(
-            `s0193_unexpected_formal_veto_reason:${orig.symbol}:reason=${vetoReason}`,
-          )
-        }
-        // CR S12: lock flipped cell state (unavailable_reason must clear; no-setup cells stay 0).
-        if (clean(next.unavailable_reason)) {
-          pushViolation(
-            `s0193_evaluable_unavailable_reason_non_null:${orig.symbol}:reason=${clean(next.unavailable_reason)}`,
-          )
-        }
-        if (next.pre_regime_setup_hit === 0) {
-          if (!sameNumber(next.counterfactual_affinity, 0)) {
-            pushViolation(
-              `s0193_no_setup_counterfactual_affinity_non_zero:${orig.symbol}:${next.counterfactual_affinity}`,
-            )
-          }
-          if (!sameNumber(next.match_strength, 0)) {
-            pushViolation(
-              `s0193_no_setup_match_strength_non_zero:${orig.symbol}:${next.match_strength}`,
-            )
-          }
-        }
-        s0193NewlyEvaluable += 1
-      } else if (orig.evaluable === 1 && next.evaluable === 1 && orig.strategy_hit !== next.strategy_hit) {
-        pushViolation(`s0193_already_evaluable_hit_changed:${orig.symbol}:${orig.strategy_hit}->${next.strategy_hit}`)
-      }
-      if (orig.strategy_hit !== next.strategy_hit) {
-        s0193HitChangedSymbols.add(orig.symbol)
-        if (orig.strategy_hit === 0 && next.strategy_hit === 1) s0193NewHits += 1
-      }
-    } else {
-      const evaluableChanged = orig.evaluable !== next.evaluable
-        || orig.evaluability_status !== next.evaluability_status
-        || !sameNullableText(orig.unavailable_reason, next.unavailable_reason)
-      const hitChanged = orig.strategy_hit !== next.strategy_hit
-      if (evaluableChanged || hitChanged) {
-        otherStrategyDiffs += 1
-        pushViolation(
-          `other_strategy_evaluable_or_hit_changed:${orig.symbol}:${orig.strategy_id}`
-          + `:eval=${orig.evaluable}->${next.evaluable}:hit=${orig.strategy_hit}->${next.strategy_hit}`,
-        )
-      }
-    }
+    nextMatched[nextIdx] = 1
+    checkInvariant12RowPair(
+      orig,
+      recomputedMatrix[nextIdx],
+      pushViolation,
+      s0193HitChangedSymbols,
+      nextOverlapValuesByStrategy,
+      counters,
+    )
   }
 
-  for (const key of nextByKey.keys()) {
-    if (!origByKey.has(key)) {
-      pushViolation(`unexpected_recomputed_cell:${key}`)
+  for (const [, symMap] of nextIndex.bySymbol.entries()) {
+    for (const [, idx] of symMap.entries()) {
+      if (!nextMatched[idx]) {
+        pushViolation(`unexpected_recomputed_cell:${cellKey(recomputedMatrix[idx])}`)
+      }
     }
   }
 
   const noEvidenceStrategyIds = options.noEvidenceStrategyIds ?? new Set<string>()
   const dayLevelOverlapStrategies = new Set<string>()
   const dayLevelPositionWeightStrategies = new Set<string>()
-  const symbolWeightSums = new Map<string, {
-    origPos: number
-    nextPos: number
-    activePosCount: number
-    posChanged: boolean
-    origCh: number
-    nextCh: number
-    activeChCount: number
-    chChanged: boolean
-  }>()
+  const symbolWeightSums = new Map<string, SymbolWeightSumState>()
+  const hasS0193HitChange = s0193HitChangedSymbols.size > 0
 
   // Invariant 3: on symbols where 0193 hit did NOT change, other fields must not change.
-  for (const [key, orig] of origByKey.entries()) {
-    const next = nextByKey.get(key)
-    if (!next) continue
-    if (s0193HitChangedSymbols.has(orig.symbol)) continue
+  for (let i = 0; i < originalMatrix.length; i += 1) {
+    const orig = originalMatrix[i]
+    const nextIdx = lookupIndexedMatrixRow(nextIndex, orig)
+    if (nextIdx === undefined) continue
+    const origSymbol = clean(orig.symbol)
+    if (s0193HitChangedSymbols.has(origSymbol)) continue
 
-    const rawOrig = origRawByKey.get(key) ?? orig
-    const rawNext = nextRawByKey.get(key) ?? next
-    const origPosRaw = rawWeight(rawOrig.position_weight)
-    const nextPosRaw = rawWeight(rawNext.position_weight)
-    const origChRaw = rawWeight(rawOrig.challenger_position_weight)
-    const nextChRaw = rawWeight(rawNext.challenger_position_weight)
+    const next = recomputedMatrix[nextIdx]
+    const origPosRaw = rawWeightNumber(orig.position_weight)
+    const nextPosRaw = rawWeightNumber(next.position_weight)
+    const origChRaw = rawWeightNumber(orig.challenger_position_weight)
+    const nextChRaw = rawWeightNumber(next.challenger_position_weight)
 
-    let symSums = symbolWeightSums.get(orig.symbol)
+    let symSums = symbolWeightSums.get(origSymbol)
     if (!symSums) {
       symSums = {
         origPos: 0,
@@ -689,7 +1112,7 @@ export function evaluateNeutralRelabelInvariants(
         activeChCount: 0,
         chChanged: false,
       }
-      symbolWeightSums.set(orig.symbol, symSums)
+      symbolWeightSums.set(origSymbol, symSums)
     }
     symSums.origPos += origPosRaw
     symSums.nextPos += nextPosRaw
@@ -698,132 +1121,51 @@ export function evaluateNeutralRelabelInvariants(
     symSums.nextCh += nextChRaw
     if (origChRaw > 0 || nextChRaw > 0) symSums.activeChCount += 1
 
-    const isS0193NeutralNoHitFlip = orig.strategy_id === STRATEGY_0193_ID
-      && orig.evaluable === 0
-      && clean(orig.unavailable_reason).includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
-      && next.evaluable === 1
-      && orig.strategy_hit === 0
-      && next.strategy_hit === 0
-    const origNeutralStrippedReason = orig.strategy_id === STRATEGY_0193_ID
-      && orig.evaluable === 0
-      && next.evaluable === 0
-      && orig.evaluability_status === next.evaluability_status
-      && clean(orig.unavailable_reason).includes(NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
-      ? clean(orig.unavailable_reason)
-          .split('|')
-          .map((part) => part.trim())
-          .filter((part) => part && part !== NEUTRAL_MARKET_SIGNAL_UNAVAILABLE_REASON)
-          .join('|') || null
-      : null
-    const isS0193NeutralReasonStrippedOnly = origNeutralStrippedReason != null
-      && sameNullableText(origNeutralStrippedReason, next.unavailable_reason)
+    checkInvariant3StrictFields(orig, next, pushViolation)
 
-    const strictFields: Array<[string, boolean]> = [
-      ['strategy_status', orig.strategy_status === next.strategy_status],
-      ['alpha_bucket', orig.alpha_bucket === next.alpha_bucket],
-      ['family_id', orig.family_id === next.family_id],
-      ['production_owner', orig.production_owner === next.production_owner],
-      ['regime_eligible', orig.regime_eligible === next.regime_eligible],
-      ['weak_label', sameNumber(orig.weak_label, next.weak_label)],
-      ['affinity', sameNumber(orig.affinity, next.affinity)],
-      ['challenger_affinity', sameNumber(orig.challenger_affinity, next.challenger_affinity)],
-    ]
-    if (!isS0193NeutralNoHitFlip) {
-      // Non-0193 strategies and non-neutral-flipped 0193 cells remain 100% strict on all fields.
-      strictFields.push(
-        ['pre_regime_setup_hit', orig.pre_regime_setup_hit === next.pre_regime_setup_hit],
-        ['formal_veto_reason', sameNullableText(orig.formal_veto_reason, next.formal_veto_reason)],
-        ['counterfactual_affinity', sameNumber(orig.counterfactual_affinity, next.counterfactual_affinity)],
-        ['match_strength', sameNumber(orig.match_strength, next.match_strength)],
-        ['threshold_margin', sameNumber(orig.threshold_margin, next.threshold_margin)],
-        ['affinity_evidence_count', sameNumber(orig.affinity_evidence_count, next.affinity_evidence_count)],
-        ['evaluable', orig.evaluable === next.evaluable],
-        ['evaluability_status', orig.evaluability_status === next.evaluability_status],
+    const strategyId = clean(orig.strategy_id)
+    if (!Number.isFinite(origPosRaw) || !Number.isFinite(nextPosRaw) || !sameNumber(origPosRaw, nextPosRaw)) {
+      symSums.posChanged = true
+      checkDayLevelWeightOrOverlapDiff(
+        { kind: 'position_weight', symbol: origSymbol, strategyId, origVal: origPosRaw, nextVal: nextPosRaw },
+        hasS0193HitChange,
+        noEvidenceStrategyIds,
+        nextOverlapValuesByStrategy,
+        dayLevelPositionWeightStrategies,
+        dayLevelOverlapStrategies,
+        pushViolation,
       )
-      if (!isS0193NeutralReasonStrippedOnly) {
-        strictFields.push(
-          ['unavailable_reason', sameNullableText(orig.unavailable_reason, next.unavailable_reason)],
-        )
-      }
     }
-
-    for (const [field, equal] of strictFields) {
-      if (!equal) {
-        pushViolation(`field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:${field}`, field)
-      }
+    if (!Number.isFinite(origChRaw) || !Number.isFinite(nextChRaw) || !sameNumber(origChRaw, nextChRaw)) {
+      symSums.chChanged = true
+      checkDayLevelWeightOrOverlapDiff(
+        { kind: 'challenger_position_weight', symbol: origSymbol, strategyId, origVal: origChRaw, nextVal: nextChRaw },
+        hasS0193HitChange,
+        noEvidenceStrategyIds,
+        nextOverlapValuesByStrategy,
+        dayLevelPositionWeightStrategies,
+        dayLevelOverlapStrategies,
+        pushViolation,
+      )
     }
-
-    // CR r4 F1 + r5/r6 S21 (Wei 2026-12-15 AQ): allow day-level crowding/diversification recomputation of
-    // position_weight and challenger_position_weight ONLY when s0193HitChangedSymbols.size > 0,
-    // values are finite in [0, 1], and per-symbol weight sum is preserved within round3 tolerance.
-    // Zero-weight support invariance (0 stays 0; >0 stays >0) applies ONLY to position_weight —
-    // challenger_position_weight may legitimately swap cluster representatives (0 <-> >0) when crowding changes.
-    // On days with 0 0193 hit changes, both remain 100% strict (any change aborts).
-    for (const [pwField, pwOrig, pwNext] of [
-      ['position_weight', origPosRaw, nextPosRaw],
-      ['challenger_position_weight', origChRaw, nextChRaw],
-    ] as const) {
-      if (!Number.isFinite(pwOrig) || !Number.isFinite(pwNext) || !sameNumber(pwOrig, pwNext)) {
-        if (pwField === 'position_weight') symSums.posChanged = true
-        else symSums.chChanged = true
-        const zeroWeightPreserved = pwField === 'position_weight'
-          ? (!sameNumber(pwOrig, 0) && !sameNumber(pwNext, 0))
-          : true
-        const allowedDayPositionWeight = s0193HitChangedSymbols.size > 0
-          && Number.isFinite(pwOrig)
-          && Number.isFinite(pwNext)
-          && pwNext >= 0
-          && pwNext <= 1
-          && zeroWeightPreserved
-        if (allowedDayPositionWeight) {
-          dayLevelPositionWeightStrategies.add(next.strategy_id)
-        } else {
-          pushViolation(
-            `field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:${pwField}:${pwOrig}->${pwNext}`,
-            pwField,
-          )
-        }
-      }
-    }
-
-    if (!sameNumber(orig.overlap, next.overlap)) {
-      const uniformForStrategy = (nextOverlapValuesByStrategy.get(next.strategy_id)?.size ?? 0) === 1
-      const allowedNoEvidenceDayOverlap = s0193HitChangedSymbols.size > 0
-        && uniformForStrategy
-        && noEvidenceStrategyIds.has(next.strategy_id)
-      if (allowedNoEvidenceDayOverlap) {
-        dayLevelOverlapStrategies.add(next.strategy_id)
-      } else {
-        pushViolation(
-          `field_changed_without_s0193_hit_change:${orig.symbol}:${orig.strategy_id}:overlap:${orig.overlap}->${next.overlap}`,
-          'overlap',
-        )
-      }
+    const origOverlap = num(orig.overlap)
+    const nextOverlap = num(next.overlap)
+    if (!sameNumber(origOverlap, nextOverlap)) {
+      checkDayLevelWeightOrOverlapDiff(
+        { kind: 'overlap', symbol: origSymbol, strategyId, origVal: origOverlap, nextVal: nextOverlap },
+        hasS0193HitChange,
+        noEvidenceStrategyIds,
+        nextOverlapValuesByStrategy,
+        dayLevelPositionWeightStrategies,
+        dayLevelOverlapStrategies,
+        pushViolation,
+      )
     }
   }
 
   // CR r5/r6 S21 + S23: per-symbol weight sum preservation for non-0193-hit symbols whose weights shifted.
-  if (s0193HitChangedSymbols.size > 0) {
-    for (const [symbol, sums] of symbolWeightSums.entries()) {
-      if (sums.posChanged) {
-        const maxDelta = sums.origPos === 0 ? 1e-6 : Math.max(0.002, sums.activePosCount * 0.001 + 1e-6)
-        if (!Number.isFinite(sums.origPos) || !Number.isFinite(sums.nextPos) || Math.abs(sums.nextPos - sums.origPos) > maxDelta) {
-          pushViolation(
-            `symbol_weight_sum_changed:${symbol}:position_weight:${sums.origPos.toFixed(4)}->${sums.nextPos.toFixed(4)}`,
-            'position_weight',
-          )
-        }
-      }
-      if (sums.chChanged) {
-        const maxDelta = sums.origCh === 0 ? 1e-6 : Math.max(0.002, sums.activeChCount * 0.001 + 1e-6)
-        if (!Number.isFinite(sums.origCh) || !Number.isFinite(sums.nextCh) || Math.abs(sums.nextCh - sums.origCh) > maxDelta) {
-          pushViolation(
-            `symbol_weight_sum_changed:${symbol}:challenger_position_weight:${sums.origCh.toFixed(4)}->${sums.nextCh.toFixed(4)}`,
-            'challenger_position_weight',
-          )
-        }
-      }
-    }
+  if (hasS0193HitChange) {
+    checkSymbolWeightSums(symbolWeightSums, pushViolation)
   }
 
   const sortedViolationCountsByField = Object.fromEntries(
@@ -831,11 +1173,11 @@ export function evaluateNeutralRelabelInvariants(
   )
 
   return {
-    ok: violationCount === 0 && otherStrategyDiffs === 0,
-    s0193NewlyEvaluable,
-    s0193NewHits,
+    ok: violationCount === 0 && counters.otherStrategyDiffs === 0,
+    s0193NewlyEvaluable: counters.s0193NewlyEvaluable,
+    s0193NewHits: counters.s0193NewHits,
     s0193HitChangedSymbols,
-    otherStrategyDiffs,
+    otherStrategyDiffs: counters.otherStrategyDiffs,
     dayLevelOverlapRecomputedStrategies: [...dayLevelOverlapStrategies].sort(),
     dayLevelPositionWeightRecomputedStrategies: [...dayLevelPositionWeightStrategies].sort(),
     violationCount,
@@ -875,6 +1217,85 @@ async function loadReadyMatrixRunHeader(
   `).bind(signalDate, producerRunId).first<MatrixRunHeaderRow>()
 }
 
+type CompactReferenceDeltaRow = {
+  symbol: string
+  strategy_selected: number | string
+  strategy_router_score: number | string | null
+  strategy_challenger_route_score: number | string | null
+}
+
+async function loadReferenceDeltaRows(
+  learningDb: D1Database,
+  signalDate: string,
+  producerRunId: string,
+): Promise<CompactReferenceDeltaRow[]> {
+  const rows: CompactReferenceDeltaRow[] = []
+  let cursorSymbol = ''
+  for (;;) {
+    const page = await learningDb.prepare(`
+      SELECT symbol, strategy_selected, strategy_router_score, strategy_challenger_route_score
+        FROM selection_reference_snapshots_v1
+       WHERE signal_date = ? AND producer_run_id = ? AND hard_gate_passed = 1
+         AND symbol > ?
+       ORDER BY symbol ASC
+       LIMIT 500
+    `).bind(signalDate, producerRunId, cursorSymbol).all<CompactReferenceDeltaRow>()
+    const batch = page.results ?? []
+    rows.push(...batch)
+    if (batch.length < 500) break
+    cursorSymbol = clean(batch.at(-1)?.symbol)
+  }
+  return rows
+}
+
+async function loadReferenceSymbolsOnly(
+  learningDb: D1Database,
+  signalDate: string,
+  producerRunId: string,
+): Promise<string[]> {
+  const symbols: string[] = []
+  let cursorSymbol = ''
+  for (;;) {
+    const page = await learningDb.prepare(`
+      SELECT symbol
+        FROM selection_reference_snapshots_v1
+       WHERE signal_date = ? AND producer_run_id = ? AND hard_gate_passed = 1
+         AND symbol > ?
+       ORDER BY symbol ASC
+       LIMIT 500
+    `).bind(signalDate, producerRunId, cursorSymbol).all<{ symbol: string }>()
+    const batch = page.results ?? []
+    for (const row of batch) symbols.push(clean(row.symbol))
+    if (batch.length < 500) break
+    cursorSymbol = clean(batch.at(-1)?.symbol)
+  }
+  return symbols
+}
+
+async function loadDistinctMatrixStrategies(
+  learningDb: D1Database,
+  signalDate: string,
+  producerRunId: string,
+): Promise<Map<string, StrategySpecStatus>> {
+  const res = await learningDb.prepare(`
+    SELECT DISTINCT strategy_id, strategy_version, strategy_status
+      FROM strategy_label_matrix_v4
+     WHERE signal_date = ? AND producer_run_id = ?
+  `).bind(signalDate, producerRunId).all<{
+    strategy_id: string
+    strategy_version: string
+    strategy_status: string
+  }>()
+  const map = new Map<string, StrategySpecStatus>()
+  for (const row of res.results ?? []) {
+    map.set(
+      `${clean(row.strategy_id)}|${clean(row.strategy_version)}`,
+      clean(row.strategy_status) as StrategySpecStatus,
+    )
+  }
+  return map
+}
+
 async function loadReferenceRows(
   learningDb: D1Database,
   signalDate: string,
@@ -906,12 +1327,13 @@ async function loadReferenceRows(
   return rows
 }
 
-async function loadMatrixRowsPaginated(
+async function streamMatrixRowsPaginated(
   learningDb: D1Database,
   signalDate: string,
   producerRunId: string,
-): Promise<StrategyLabelMatrixRowV4[]> {
-  const rows: StrategyLabelMatrixRowV4[] = []
+  onRow: (row: StrategyLabelMatrixRowV4) => void,
+): Promise<number> {
+  let totalRows = 0
   let cursorSymbol = ''
   let cursorStrategyId = ''
   let cursorStrategyVersion = ''
@@ -936,15 +1358,85 @@ async function loadMatrixRowsPaginated(
       cursorSymbol, cursorStrategyId, cursorStrategyVersion,
       D1_MATRIX_PAGE_SIZE,
     ).all<any>()
-    const batch = (page.results ?? []).map(normalizeMatrixRow)
-    rows.push(...batch)
+    const batch = page.results ?? []
+    for (const rawRow of batch) {
+      totalRows += 1
+      onRow(rawRow as StrategyLabelMatrixRowV4)
+    }
     if (batch.length < D1_MATRIX_PAGE_SIZE) break
     const last = batch.at(-1)!
-    cursorSymbol = last.symbol
-    cursorStrategyId = last.strategy_id
-    cursorStrategyVersion = last.strategy_version
+    cursorSymbol = clean(last.symbol)
+    cursorStrategyId = clean(last.strategy_id)
+    cursorStrategyVersion = clean(last.strategy_version)
   }
-  return rows
+  return totalRows
+}
+
+async function loadCurrentMatrixSummaryForRestore(
+  learningDb: D1Database,
+  signalDate: string,
+  producerRunId: string,
+): Promise<{
+  keysBySymbol: Map<string, Set<string>>
+  strategyKeyIntern: Map<string, string>
+  s0193StateByKey: Map<string, { evaluable: number; strategy_hit: number }>
+}> {
+  const keysBySymbol = new Map<string, Set<string>>()
+  const strategyKeyIntern = new Map<string, string>()
+  const s0193StateByKey = new Map<string, { evaluable: number; strategy_hit: number }>()
+  let cursorSymbol = ''
+  let cursorStrategyId = ''
+  let cursorStrategyVersion = ''
+  for (;;) {
+    const page = await learningDb.prepare(`
+      SELECT symbol, strategy_id, strategy_version, evaluable, strategy_hit
+        FROM strategy_label_matrix_v4
+       WHERE signal_date = ? AND producer_run_id = ?
+         AND (symbol, strategy_id, strategy_version) > (?, ?, ?)
+       ORDER BY symbol ASC, strategy_id ASC, strategy_version ASC
+       LIMIT ?
+    `).bind(
+      signalDate, producerRunId,
+      cursorSymbol, cursorStrategyId, cursorStrategyVersion,
+      D1_MATRIX_PAGE_SIZE,
+    ).all<{
+      symbol: string
+      strategy_id: string
+      strategy_version: string
+      evaluable: number | string
+      strategy_hit: number | string
+    }>()
+    const batch = page.results ?? []
+    for (const row of batch) {
+      const symbol = clean(row.symbol)
+      const strategyId = clean(row.strategy_id)
+      const strategyVersion = clean(row.strategy_version)
+      const rawStratKey = `${strategyId}|${strategyVersion}`
+      let stratKey = strategyKeyIntern.get(rawStratKey)
+      if (!stratKey) {
+        stratKey = rawStratKey
+        strategyKeyIntern.set(rawStratKey, stratKey)
+      }
+      let set = keysBySymbol.get(symbol)
+      if (!set) {
+        set = new Set<string>()
+        keysBySymbol.set(symbol, set)
+      }
+      set.add(stratKey)
+      if (strategyId === STRATEGY_0193_ID) {
+        s0193StateByKey.set(`${symbol}|${stratKey}`, {
+          evaluable: rowBit0(row.evaluable),
+          strategy_hit: rowBit0(row.strategy_hit),
+        })
+      }
+    }
+    if (batch.length < D1_MATRIX_PAGE_SIZE) break
+    const last = batch.at(-1)!
+    cursorSymbol = clean(last.symbol)
+    cursorStrategyId = clean(last.strategy_id)
+    cursorStrategyVersion = clean(last.strategy_version)
+  }
+  return { keysBySymbol, strategyKeyIntern, s0193StateByKey }
 }
 
 async function loadCanonicalScreenerArtifactRow(
@@ -1029,6 +1521,7 @@ async function readVerifiedFunnelScoringRawSignals(
   meteredEnv: Pick<Bindings, 'ARTIFACTS'>,
   row: SourceArtifactRow,
   referenceSymbols: ReadonlySet<string>,
+  signalWhitelist?: ReturnType<typeof buildRelabelSignalWhitelist>,
 ): Promise<FunnelFallbackScoringData> {
   const envelope = await readVerifiedJsonFromMeteredR2(meteredEnv, row.r2_key, row.checksum)
   if (
@@ -1051,7 +1544,10 @@ async function readVerifiedFunnelScoringRawSignals(
     if (!evidence) return
     const isScoring = clean(item.stage) === 'scoring' && clean(item.decision) === 'pass'
     if (hasUsableRawSignals(evidence.raw_signals) && (isScoring || !rawSignalsBySymbol.has(symbol))) {
-      rawSignalsBySymbol.set(symbol, evidence.raw_signals as Record<string, unknown>)
+      const pruned = signalWhitelist
+        ? pruneRawSignalsForRelabel(evidence.raw_signals, signalWhitelist) as Record<string, unknown>
+        : evidence.raw_signals as Record<string, unknown>
+      rawSignalsBySymbol.set(symbol, pruned)
       const scoreAfter = finiteOrNull(item.scoreAfter)
       if (scoreAfter != null) scoreBySymbol.set(symbol, scoreAfter)
       if (evidence.score_components != null) scoreComponentsBySymbol.set(symbol, evidence.score_components)
@@ -1194,7 +1690,7 @@ async function markRebuildV5PendingAndRefreshStats(
 }
 
 function computeSelectionDelta(
-  originalRefs: StoredReferenceRow[],
+  originalRefs: CompactReferenceDeltaRow[],
   recomputedRefs: Array<{
     symbol: string
     strategy_selected: number
@@ -1305,27 +1801,6 @@ export async function runStrategyNeutralRelabelForDate(
     )
   }
 
-  const [references, originalMatrix] = await Promise.all([
-    loadReferenceRows(learningDb, signalDate, producerRunId),
-    loadMatrixRowsPaginated(learningDb, signalDate, producerRunId),
-  ])
-  if (
-    !references.length
-    || references.length !== num(matrixRun.reference_candidate_count)
-    || originalMatrix.length !== num(matrixRun.expected_cell_count)
-  ) {
-    return abortedRelabelReport(
-      signalDate,
-      dryRun,
-      `neutral_relabel_matrix_coverage_mismatch:${signalDate}:refs=${references.length}/${matrixRun.reference_candidate_count}:cells=${originalMatrix.length}/${matrixRun.expected_cell_count}`,
-      {
-        producer_run_id: producerRunId,
-        from_labeler_version: fromLabeler,
-        reference_symbols: references.length,
-      },
-    )
-  }
-
   const sourceRow = await loadCanonicalScreenerArtifactRow(opsDb, signalDate, producerRunId)
   if (!sourceRow) {
     return abortedRelabelReport(
@@ -1335,33 +1810,187 @@ export async function runStrategyNeutralRelabelForDate(
       {
         producer_run_id: producerRunId,
         from_labeler_version: fromLabeler,
-        reference_symbols: references.length,
+        reference_symbols: num(matrixRun.reference_candidate_count),
       },
     )
   }
 
-  const referenceSymbols = references.map((row) => clean(row.symbol))
-  const referenceSymbolSet = new Set(referenceSymbols)
   const { env: meteredEnv, stats: r2Stats } = createMeteredArtifactEnv(env.ARTIFACTS, sourceRow.r2_key)
   const normalizedSourceRow: SourceArtifactRow = {
     ...sourceRow,
     created_at: sqlUtc(sourceRow.created_at),
   }
 
-  let atomicSource: AtomicStrategySource | null = null
-  let fallbackScoring: FunnelFallbackScoringData | null = null
-  let rawSignalSource: 'atomic_strategy_source' | 'screener_funnel_chunks' = 'atomic_strategy_source'
-  try {
-    atomicSource = await readAtomicSourcePayload(meteredEnv, normalizedSourceRow)
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    if (message === 'atomic_source_missing_or_wrong_run') {
-      rawSignalSource = 'screener_funnel_chunks'
-      try {
-        fallbackScoring = await readVerifiedFunnelScoringRawSignals(meteredEnv, normalizedSourceRow, referenceSymbolSet)
-      } catch (fallbackError) {
-        const fallbackMsg = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
-        return abortedRelabelReport(
+  type CompactRecomputedRef = {
+    symbol: string
+    strategy_selected: number
+    strategy_router_score: number | null
+    strategy_challenger_route_score: number | null
+  }
+  type ComputePhaseResult =
+    | { ok: false; report: NeutralRelabelDayReport }
+    | {
+        ok: true
+        rawSignalSource: 'atomic_strategy_source' | 'screener_funnel_chunks'
+        matrix: StrategyLabelMatrixRowV4[]
+        recomputedRefs: CompactRecomputedRef[]
+        strategyCount: number
+        universeSymbolsWithRaw: Set<string>
+        noEvidenceStrategyIds: Set<string>
+        tier2ReferenceDeltaRows?: CompactReferenceDeltaRow[]
+      }
+
+  // Board #232 memory fix #3: read source -> compute -> exit helper scope so source,
+  // pruned universe, specs, options, and breadth plan are released BEFORE loading
+  // historical references and streaming the old matrix from D1.
+  const computeRelabelOutput = async (): Promise<ComputePhaseResult> => {
+    let streamedSource: StreamedAtomicRelabelSource | null = null
+    let rawSignalSource: 'atomic_strategy_source' | 'screener_funnel_chunks' = 'atomic_strategy_source'
+    try {
+      streamedSource = await readAtomicSourceInputsStreaming(meteredEnv, normalizedSourceRow)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (message === 'atomic_source_missing_or_wrong_run') {
+        rawSignalSource = 'screener_funnel_chunks'
+      } else {
+        return {
+          ok: false,
+          report: abortedRelabelReport(
+            signalDate,
+            dryRun,
+            `neutral_relabel_r2_source_read_failed:${signalDate}:${message}`,
+            {
+              producer_run_id: producerRunId,
+              from_labeler_version: fromLabeler,
+              chunk_count: r2Stats.chunkCount,
+              r2_read_bytes: r2Stats.r2ReadBytes,
+              reference_symbols: num(matrixRun.reference_candidate_count),
+            },
+          ),
+        }
+      }
+    }
+
+    const noEvidenceStrategyIds = new Set<string>()
+    const universeSymbolsWithRaw = new Set<string>()
+
+    if (streamedSource) {
+      const { universe: recomputeUniverse, specs: recomputeSpecs, options: recomputeOptions } = streamedSource.inputs
+      streamedSource = null
+      for (const candidate of recomputeUniverse) {
+        const symbol = clean(candidate?.symbol)
+        if (symbol && hasUsableRawSignals(candidate.raw_signals)) {
+          universeSymbolsWithRaw.add(symbol)
+        }
+      }
+      const overrides = recomputeOptions.strategyPortfolioMetrics ?? {}
+      for (const spec of recomputeSpecs) {
+        const ov = overrides[spec.id] as Record<string, unknown> | undefined
+        const status = clean(ov?.strategy_metric_status)
+        const sources = Array.isArray(ov?.metric_sources) ? ov.metric_sources : []
+        if (!ov || !['ready', 'reward_only', 'backtest_only'].includes(status) || sources.length === 0) {
+          noEvidenceStrategyIds.add(spec.id)
+        }
+      }
+      // In-place use of streamed inputs (no structuredClone copies).
+      // Release universe, options, and non-l0Annotated plan fields before building the 22k-row matrix.
+      let l0Annotated: any[] | null = buildLayer1StrategyBreadthPlan(recomputeUniverse, recomputeSpecs, recomputeOptions).l0Annotated
+      recomputeUniverse.length = 0
+      const built = buildSelectionEvidenceV4({
+        signalDate,
+        producerRunId,
+        candidates: l0Annotated,
+        specs: recomputeSpecs,
+        strategyRegistryChecksum: clean(matrixRun.strategy_registry_checksum),
+      })
+      l0Annotated = null
+      const recomputedRefs: CompactRecomputedRef[] = built.references.map((ref) => ({
+        symbol: ref.symbol,
+        strategy_selected: ref.strategy_selected,
+        strategy_router_score: ref.strategy_router_score,
+        strategy_challenger_route_score: ref.strategy_challenger_route_score,
+      }))
+      return {
+        ok: true,
+        rawSignalSource,
+        matrix: built.matrix,
+        recomputedRefs,
+        strategyCount: built.strategyCount,
+        universeSymbolsWithRaw,
+        noEvidenceStrategyIds,
+      }
+    }
+
+    // Tier 2 fallback (`screener_funnel_chunks`): load distinct strategy keys & specs first
+    // so funnel items can be signal-pruned on ingest, and release all inputs before streaming old matrix.
+    const [matrixStrategyStatusByKey, fullReferences] = await Promise.all([
+      loadDistinctMatrixStrategies(learningDb, signalDate, producerRunId),
+      loadReferenceRows(learningDb, signalDate, producerRunId),
+    ])
+    if (!fullReferences.length || fullReferences.length !== num(matrixRun.reference_candidate_count)) {
+      return {
+        ok: false,
+        report: abortedRelabelReport(
+          signalDate,
+          dryRun,
+          `neutral_relabel_matrix_coverage_mismatch:${signalDate}:refs=${fullReferences.length}/${matrixRun.reference_candidate_count}:cells=0/${matrixRun.expected_cell_count}`,
+          {
+            producer_run_id: producerRunId,
+            from_labeler_version: fromLabeler,
+            raw_signal_source: rawSignalSource,
+            reference_symbols: fullReferences.length,
+          },
+        ),
+      }
+    }
+
+    const referenceSymbols = fullReferences.map((row) => clean(row.symbol))
+    const referenceSymbolSet = new Set(referenceSymbols)
+    const registrySpecs = dryRun
+      ? await loadStrategySpecsReadOnly(learningDb)
+      : (await listStrategySpecsForLearning(learningDb, {
+          asOfDate: signalDate,
+          includeRetired: true,
+        })).specs
+    const recomputeSpecs = registrySpecs
+      .filter((spec) => matrixStrategyStatusByKey.has(`${spec.id}|${spec.version}`))
+      .map((spec) => ({
+        ...spec,
+        status: matrixStrategyStatusByKey.get(`${spec.id}|${spec.version}`) ?? spec.status,
+      }))
+    if (recomputeSpecs.length !== matrixStrategyStatusByKey.size) {
+      return {
+        ok: false,
+        report: abortedRelabelReport(
+          signalDate,
+          dryRun,
+          `neutral_relabel_strategy_specs_incomplete:${signalDate}:${recomputeSpecs.length}/${matrixStrategyStatusByKey.size}`,
+          {
+            producer_run_id: producerRunId,
+            from_labeler_version: fromLabeler,
+            raw_signal_source: rawSignalSource,
+            chunk_count: r2Stats.chunkCount,
+            r2_read_bytes: r2Stats.r2ReadBytes,
+            reference_symbols: fullReferences.length,
+          },
+        ),
+      }
+    }
+
+    const signalWhitelist = buildRelabelSignalWhitelist(recomputeSpecs)
+    let fallbackScoring: FunnelFallbackScoringData
+    try {
+      fallbackScoring = await readVerifiedFunnelScoringRawSignals(
+        meteredEnv,
+        normalizedSourceRow,
+        referenceSymbolSet,
+        signalWhitelist,
+      )
+    } catch (fallbackError) {
+      const fallbackMsg = fallbackError instanceof Error ? fallbackError.message : String(fallbackError)
+      return {
+        ok: false,
+        report: abortedRelabelReport(
           signalDate,
           dryRun,
           `neutral_relabel_funnel_read_failed:${signalDate}:${fallbackMsg}`,
@@ -1371,123 +2000,33 @@ export async function runStrategyNeutralRelabelForDate(
             raw_signal_source: rawSignalSource,
             chunk_count: r2Stats.chunkCount,
             r2_read_bytes: r2Stats.r2ReadBytes,
-            reference_symbols: references.length,
+            reference_symbols: fullReferences.length,
           },
-        )
-      }
-    } else {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_r2_source_read_failed:${signalDate}:${message}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
-    }
-  }
-
-  let recomputeUniverse: StrategyCandidatePoolCandidate[]
-  let recomputeSpecs: StrategySpec[]
-  let recomputeOptions: Parameters<typeof buildLayer1StrategyBreadthPlan>[2]
-  const noEvidenceStrategyIds = new Set<string>()
-
-  if (atomicSource) {
-    const candidateBySymbol = new Map<string, StrategyCandidatePoolCandidate>()
-    for (const candidate of atomicSource.inputs.universe ?? []) {
-      const symbol = clean(candidate?.symbol)
-      if (symbol) candidateBySymbol.set(symbol, candidate)
-    }
-    const missingRawSymbols = referenceSymbols.filter((symbol) => {
-      const candidate = candidateBySymbol.get(symbol)
-      return !candidate || !hasUsableRawSignals(candidate.raw_signals)
-    })
-    if (missingRawSymbols.length) {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_missing_raw_signals:${signalDate}:count=${missingRawSymbols.length}:sample=${missingRawSymbols.slice(0, 10).join(',')}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          raw_signal_source: rawSignalSource,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
-    }
-    recomputeUniverse = structuredClone(atomicSource.inputs.universe)
-    recomputeSpecs = structuredClone(atomicSource.inputs.specs)
-    recomputeOptions = structuredClone(atomicSource.inputs.options)
-
-    const overrides = recomputeOptions.strategyPortfolioMetrics ?? {}
-    for (const spec of recomputeSpecs) {
-      const ov = overrides[spec.id] as Record<string, unknown> | undefined
-      const status = clean(ov?.strategy_metric_status)
-      const sources = Array.isArray(ov?.metric_sources) ? ov.metric_sources : []
-      if (!ov || !['ready', 'reward_only', 'backtest_only'].includes(status) || sources.length === 0) {
-        noEvidenceStrategyIds.add(spec.id)
+        ),
       }
     }
-  } else {
-    const scoring = fallbackScoring!
-    const missingRawSymbols = referenceSymbols.filter((symbol) => !scoring.rawSignalsBySymbol.has(symbol))
-    if (missingRawSymbols.length) {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_missing_raw_signals:${signalDate}:count=${missingRawSymbols.length}:sample=${missingRawSymbols.slice(0, 10).join(',')}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          raw_signal_source: rawSignalSource,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
-    }
 
-    const matrixStrategyStatusByKey = new Map<string, StrategySpecStatus>()
-    for (const row of originalMatrix) {
-      matrixStrategyStatusByKey.set(
-        `${row.strategy_id}|${row.strategy_version}`,
-        row.strategy_status as StrategySpecStatus,
-      )
+    const missingRawSymbols = referenceSymbols.filter((symbol) => !fallbackScoring.rawSignalsBySymbol.has(symbol))
+    if (missingRawSymbols.length) {
+      return {
+        ok: false,
+        report: abortedRelabelReport(
+          signalDate,
+          dryRun,
+          `neutral_relabel_missing_raw_signals:${signalDate}:count=${missingRawSymbols.length}:sample=${missingRawSymbols.slice(0, 10).join(',')}`,
+          {
+            producer_run_id: producerRunId,
+            from_labeler_version: fromLabeler,
+            raw_signal_source: rawSignalSource,
+            chunk_count: r2Stats.chunkCount,
+            r2_read_bytes: r2Stats.r2ReadBytes,
+            reference_symbols: fullReferences.length,
+          },
+        ),
+      }
     }
-    // CR S9: in dryRun mode use pure SELECT reads (zero CREATE TABLE/INDEX IF NOT EXISTS).
-    const registrySpecs = dryRun
-      ? await loadStrategySpecsReadOnly(learningDb)
-      : (await listStrategySpecsForLearning(learningDb, {
-          asOfDate: signalDate,
-          includeRetired: true,
-        })).specs
-    recomputeSpecs = registrySpecs
-      .filter((spec) => matrixStrategyStatusByKey.has(`${spec.id}|${spec.version}`))
-      .map((spec) => ({
-        ...spec,
-        status: matrixStrategyStatusByKey.get(`${spec.id}|${spec.version}`) ?? spec.status,
-      }))
-    if (recomputeSpecs.length !== matrixStrategyStatusByKey.size) {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_strategy_specs_incomplete:${signalDate}:${recomputeSpecs.length}/${matrixStrategyStatusByKey.size}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          raw_signal_source: rawSignalSource,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
-    }
+    for (const symbol of referenceSymbols) universeSymbolsWithRaw.add(symbol)
+
     const strategyIds = [...new Set(recomputeSpecs.map((spec) => spec.id))].sort()
     const productionPolicy = await loadStrategyProductionPolicyForHistoricalReconstructionBefore(
       learningDb, signalDate, strategyIds, { skipEnsure: dryRun },
@@ -1503,41 +2042,47 @@ export async function runStrategyNeutralRelabelForDate(
         ? productionPolicy.state.strategy_weights
         : productionPolicy.strategy_weights
     if (!strategyWeights) {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_production_weights_missing:${signalDate}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          raw_signal_source: rawSignalSource,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
+      return {
+        ok: false,
+        report: abortedRelabelReport(
+          signalDate,
+          dryRun,
+          `neutral_relabel_production_weights_missing:${signalDate}`,
+          {
+            producer_run_id: producerRunId,
+            from_labeler_version: fromLabeler,
+            raw_signal_source: rawSignalSource,
+            chunk_count: r2Stats.chunkCount,
+            r2_read_bytes: r2Stats.r2ReadBytes,
+            reference_symbols: fullReferences.length,
+          },
+        ),
+      }
     }
-    const regime = scoring.regimeFromMetadata
+    const regime = fallbackScoring.regimeFromMetadata
       ?? await readHistoricalHmmRegimeFamily(env.KV, signalDate, marketDb)
     if (!regime) {
-      return abortedRelabelReport(
-        signalDate,
-        dryRun,
-        `neutral_relabel_regime_missing:${signalDate}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: fromLabeler,
-          raw_signal_source: rawSignalSource,
-          chunk_count: r2Stats.chunkCount,
-          r2_read_bytes: r2Stats.r2ReadBytes,
-          reference_symbols: references.length,
-        },
-      )
+      return {
+        ok: false,
+        report: abortedRelabelReport(
+          signalDate,
+          dryRun,
+          `neutral_relabel_regime_missing:${signalDate}`,
+          {
+            producer_run_id: producerRunId,
+            from_labeler_version: fromLabeler,
+            raw_signal_source: rawSignalSource,
+            chunk_count: r2Stats.chunkCount,
+            r2_read_bytes: r2Stats.r2ReadBytes,
+            reference_symbols: fullReferences.length,
+          },
+        ),
+      }
     }
 
-    recomputeUniverse = references.map((ref) => {
+    const recomputeUniverse: StrategyCandidatePoolCandidate[] = fullReferences.map((ref) => {
       const symbol = clean(ref.symbol)
-      const rawSignals = scoring.rawSignalsBySymbol.get(symbol)!
+      const rawSignals = fallbackScoring.rawSignalsBySymbol.get(symbol)!
       const currentPrice = finiteOrNull((rawSignals as any).currentPrice ?? (rawSignals as any).current_price)
       return {
         symbol,
@@ -1545,13 +2090,19 @@ export async function runStrategyNeutralRelabelForDate(
         sector: ref.sector ?? undefined,
         industry: ref.sector ?? undefined,
         market_segment: ref.market_segment ?? 'listed_otc',
-        score: scoring.scoreBySymbol.get(symbol) ?? finiteOrNull(ref.score_v2) ?? 0,
-        score_components: scoring.scoreComponentsBySymbol.get(symbol) ?? ref.score_components ?? undefined,
+        score: fallbackScoring.scoreBySymbol.get(symbol) ?? finiteOrNull(ref.score_v2) ?? 0,
+        score_components: fallbackScoring.scoreComponentsBySymbol.get(symbol) ?? ref.score_components ?? undefined,
         current_price: currentPrice,
         raw_signals: rawSignals as any,
       }
     })
-    recomputeOptions = {
+    const tier2ReferenceDeltaRows: CompactReferenceDeltaRow[] = fullReferences.map((ref) => ({
+      symbol: ref.symbol,
+      strategy_selected: ref.strategy_selected,
+      strategy_router_score: ref.strategy_router_score,
+      strategy_challenger_route_score: ref.strategy_challenger_route_score,
+    }))
+    const recomputeOptions: Parameters<typeof buildLayer1StrategyBreadthPlan>[2] = {
       targetSize: recomputeUniverse.length,
       coarseMlQueueSize: recomputeUniverse.length,
       regime,
@@ -1560,30 +2111,127 @@ export async function runStrategyNeutralRelabelForDate(
       productionStrategyWeights: strategyWeights,
     }
     for (const spec of recomputeSpecs) noEvidenceStrategyIds.add(spec.id)
+
+    let l0Annotated: any[] | null = buildLayer1StrategyBreadthPlan(recomputeUniverse, recomputeSpecs, recomputeOptions).l0Annotated
+    recomputeUniverse.length = 0
+    const built = buildSelectionEvidenceV4({
+      signalDate,
+      producerRunId,
+      candidates: l0Annotated,
+      specs: recomputeSpecs,
+      strategyRegistryChecksum: clean(matrixRun.strategy_registry_checksum),
+    })
+    l0Annotated = null
+    const recomputedRefs: CompactRecomputedRef[] = built.references.map((ref) => ({
+      symbol: ref.symbol,
+      strategy_selected: ref.strategy_selected,
+      strategy_router_score: ref.strategy_router_score,
+      strategy_challenger_route_score: ref.strategy_challenger_route_score,
+    }))
+    return {
+      ok: true,
+      rawSignalSource,
+      matrix: built.matrix,
+      recomputedRefs,
+      strategyCount: built.strategyCount,
+      universeSymbolsWithRaw,
+      noEvidenceStrategyIds,
+      tier2ReferenceDeltaRows,
+    }
   }
 
-  // Full-day recompute through the exact production L1 -> L1.25 -> L1.5 router.
-  const plan = buildLayer1StrategyBreadthPlan(recomputeUniverse, recomputeSpecs, recomputeOptions)
-  const filteredAnnotated = plan.l0Annotated.filter((candidate) => referenceSymbolSet.has(clean(candidate.symbol)))
-  const built = buildSelectionEvidenceV4({
-    signalDate,
-    producerRunId,
-    candidates: filteredAnnotated as any[],
-    specs: recomputeSpecs,
-    strategyRegistryChecksum: clean(matrixRun.strategy_registry_checksum),
-  })
+  const computed = await computeRelabelOutput()
+  if (computed.ok === false) return computed.report
 
-  const selectionDelta = computeSelectionDelta(references, built.references)
-  const invariantAudit = evaluateNeutralRelabelInvariants(originalMatrix, built.matrix, {
+  const {
+    rawSignalSource,
+    strategyCount,
+    universeSymbolsWithRaw,
+    noEvidenceStrategyIds,
+  } = computed
+
+  // Source & plan are now released; load lightweight references and stream the old matrix.
+  const references = computed.tier2ReferenceDeltaRows
+    ?? await loadReferenceDeltaRows(learningDb, signalDate, producerRunId)
+  if (!references.length || references.length !== num(matrixRun.reference_candidate_count)) {
+    return abortedRelabelReport(
+      signalDate,
+      dryRun,
+      `neutral_relabel_matrix_coverage_mismatch:${signalDate}:refs=${references.length}/${matrixRun.reference_candidate_count}:cells=0/${matrixRun.expected_cell_count}`,
+      {
+        producer_run_id: producerRunId,
+        from_labeler_version: fromLabeler,
+        raw_signal_source: rawSignalSource,
+        chunk_count: r2Stats.chunkCount,
+        r2_read_bytes: r2Stats.r2ReadBytes,
+        reference_symbols: references.length,
+      },
+    )
+  }
+
+  const referenceSymbols = references.map((row) => clean(row.symbol))
+  const referenceSymbolSet = new Set(referenceSymbols)
+  const missingRawSymbols = referenceSymbols.filter((symbol) => !universeSymbolsWithRaw.has(symbol))
+  if (missingRawSymbols.length) {
+    return abortedRelabelReport(
+      signalDate,
+      dryRun,
+      `neutral_relabel_missing_raw_signals:${signalDate}:count=${missingRawSymbols.length}:sample=${missingRawSymbols.slice(0, 10).join(',')}`,
+      {
+        producer_run_id: producerRunId,
+        from_labeler_version: fromLabeler,
+        raw_signal_source: rawSignalSource,
+        chunk_count: r2Stats.chunkCount,
+        r2_read_bytes: r2Stats.r2ReadBytes,
+        reference_symbols: references.length,
+      },
+    )
+  }
+
+  const recomputedRefs = computed.recomputedRefs.length === referenceSymbolSet.size
+    && computed.recomputedRefs.every((ref) => referenceSymbolSet.has(clean(ref.symbol)))
+    ? computed.recomputedRefs
+    : computed.recomputedRefs.filter((ref) => referenceSymbolSet.has(clean(ref.symbol)))
+  const recomputedMatrix = recomputedRefs.length === computed.recomputedRefs.length
+    ? computed.matrix
+    : computed.matrix.filter((row) => referenceSymbolSet.has(clean(row.symbol)))
+  computed.matrix = []
+  computed.recomputedRefs = []
+
+  const selectionDelta = computeSelectionDelta(references, recomputedRefs)
+  const invariantStream = createNeutralRelabelInvariantStream(recomputedMatrix, {
     noEvidenceStrategyIds,
   })
-  const s0193Cells = built.matrix.filter((row) => row.strategy_id === STRATEGY_0193_ID)
+  const originalMatrixCount = await streamMatrixRowsPaginated(
+    learningDb,
+    signalDate,
+    producerRunId,
+    (row) => invariantStream.pushOriginalRow(row),
+  )
+  if (originalMatrixCount !== num(matrixRun.expected_cell_count)) {
+    return abortedRelabelReport(
+      signalDate,
+      dryRun,
+      `neutral_relabel_matrix_coverage_mismatch:${signalDate}:refs=${references.length}/${matrixRun.reference_candidate_count}:cells=${originalMatrixCount}/${matrixRun.expected_cell_count}`,
+      {
+        producer_run_id: producerRunId,
+        from_labeler_version: fromLabeler,
+        raw_signal_source: rawSignalSource,
+        chunk_count: r2Stats.chunkCount,
+        r2_read_bytes: r2Stats.r2ReadBytes,
+        reference_symbols: references.length,
+      },
+    )
+  }
+
+  const invariantAudit = invariantStream.finalize()
+  const s0193Cells = recomputedMatrix.filter((row) => row.strategy_id === STRATEGY_0193_ID)
   const estimatedWrites: NeutralRelabelEstimatedWrites = {
-    matrix_rows: built.matrix.length,
+    matrix_rows: recomputedMatrix.length,
     reference_rows: references.length,
     decision_log_0193_rows: s0193Cells.length,
     run_header_rows: 1,
-    total: built.matrix.length + references.length + s0193Cells.length + 1,
+    total: recomputedMatrix.length + references.length + s0193Cells.length + 1,
   }
 
   if (!invariantAudit.ok) {
@@ -1598,7 +2246,7 @@ export async function runStrategyNeutralRelabelForDate(
         chunk_count: r2Stats.chunkCount,
         r2_read_bytes: r2Stats.r2ReadBytes,
         reference_symbols: references.length,
-        recomputed_cells: built.matrix.length,
+        recomputed_cells: recomputedMatrix.length,
         s0193_newly_evaluable: invariantAudit.s0193NewlyEvaluable,
         s0193_new_hits: invariantAudit.s0193NewHits,
         s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
@@ -1629,7 +2277,7 @@ export async function runStrategyNeutralRelabelForDate(
     chunk_count: r2Stats.chunkCount,
     r2_read_bytes: r2Stats.r2ReadBytes,
     reference_symbols: references.length,
-    recomputed_cells: built.matrix.length,
+    recomputed_cells: recomputedMatrix.length,
     s0193_newly_evaluable: invariantAudit.s0193NewlyEvaluable,
     s0193_new_hits: invariantAudit.s0193NewHits,
     s0193_hit_changed_symbols: invariantAudit.s0193HitChangedSymbols.size,
@@ -1651,13 +2299,13 @@ export async function runStrategyNeutralRelabelForDate(
     producerRunId,
     expectedCurrentLabelerVersion: fromLabeler,
     expectedReferenceSymbols: referenceSymbols,
-    strategyCount: built.strategyCount,
+    strategyCount,
     strategyRegistryChecksum: clean(matrixRun.strategy_registry_checksum),
     labelerVersion: STRATEGY_FORMAL_LABELER_VERSION,
     referenceContractVersion: clean(matrixRun.reference_contract_version) || SELECTION_REFERENCE_CONTRACT_VERSION,
     evidenceArtifactId: clean(matrixRun.evidence_artifact_id),
     challengerAffinityVersion: STRATEGY_AFFINITY_CHALLENGER_VERSION,
-    matrix: built.matrix,
+    matrix: recomputedMatrix,
   })
 
   // Update 0193 strategy_decision_log cells with json_patch audit stamp.
@@ -1667,7 +2315,7 @@ export async function runStrategyNeutralRelabelForDate(
   const auditFromLabeler = fromLabeler === STRATEGY_FORMAL_LABELER_VERSION
     ? STRATEGY_FORMAL_LABELER_PRIOR_VERSION
     : fromLabeler
-  const decisionStatements = s0193Cells.map((cell) => learningDb.prepare(`
+  const decisionStatements = s0193Cells.map((cell) => markRowImageStatement(learningDb.prepare(`
     UPDATE strategy_decision_log
        SET evaluable = ?,
            evaluability_status = ?,
@@ -1714,7 +2362,15 @@ export async function runStrategyNeutralRelabelForDate(
     cell.symbol,
     cell.strategy_id,
     cell.strategy_version,
-  ))
+  ), {
+    op: 'update',
+    table: 'strategy_decision_log',
+    pk: ['decision_id'],
+    columns: [
+      'evaluable', 'evaluability_status', 'unavailable_reason',
+      'evaluation_contract_version', 'matched', 'match_score', 'reason_code', 'evidence_json',
+    ],
+  }))
   let decisionLogUpdated = 0
   for (let offset = 0; offset < decisionStatements.length; offset += D1_DECISION_UPDATE_BATCH_SIZE) {
     const results = await learningDb.batch(decisionStatements.slice(offset, offset + D1_DECISION_UPDATE_BATCH_SIZE))
@@ -1746,33 +2402,137 @@ export async function runStrategyNeutralRelabelForDate(
   }
 }
 
-function parseRestorePayloadText(text: string): NeutralRelabelRestorePayload {
-  const trimmed = text.trim()
-  if (!trimmed) throw new Error('neutral_restore_payload_empty')
-  if (trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed)
-      if (parsed && typeof parsed === 'object' && parsed.run_header && Array.isArray(parsed.matrix_rows)) {
-        return parsed as NeutralRelabelRestorePayload
+interface RestoreRecordSink {
+  onHeader: (header: NeutralRelabelRestoreHeader) => void
+  onMatrixRow: (row: StrategyLabelMatrixRowV4) => void
+  onDecisionLogRow: (row: NeutralRelabelRestoreDecisionLogRow) => void
+}
+
+/**
+ * Stream-parse a JSONL (or single-object JSON) restore backup from an R2 object
+ * line-by-line via `obj.body` (`ReadableStream<Uint8Array>`) + streaming UTF-8
+ * `TextDecoder`, never materializing a 25 MB string or `split('\n')` array.
+ * Falls back cleanly to index-scanning `obj.text()` when test mocks omit `.body`.
+ */
+async function streamRestoreBackupFromR2Object(
+  obj: any,
+  sink: RestoreRecordSink,
+): Promise<void> {
+  const state: { sawAnyLine: boolean; mode: 'unknown' | 'jsonl' | 'json_multiline' } = {
+    sawAnyLine: false,
+    mode: 'unknown',
+  }
+  const multilineJsonParts: string[] = []
+
+  const emitSinglePayloadObject = (parsed: any) => {
+    if (!parsed || typeof parsed !== 'object' || !parsed.run_header || !Array.isArray(parsed.matrix_rows)) {
+      throw new Error('neutral_restore_payload_run_header_missing')
+    }
+    sink.onHeader(parsed.run_header as NeutralRelabelRestoreHeader)
+    for (const row of parsed.matrix_rows) sink.onMatrixRow(row)
+    for (const row of parsed.decision_log_rows ?? []) sink.onDecisionLogRow(row)
+  }
+
+  const processLine = (rawLine: string) => {
+    const cleanLine = rawLine.trim()
+    if (!cleanLine) return
+    state.sawAnyLine = true
+    if (state.mode === 'json_multiline') {
+      multilineJsonParts.push(rawLine)
+      return
+    }
+    if (state.mode === 'unknown') {
+      try {
+        const rec = JSON.parse(cleanLine)
+        if (rec && typeof rec === 'object' && rec.run_header && Array.isArray(rec.matrix_rows)) {
+          state.mode = 'jsonl'
+          emitSinglePayloadObject(rec)
+          return
+        }
+        state.mode = 'jsonl'
+        if (rec?.kind === 'run_header' && rec.data) sink.onHeader(rec.data)
+        else if (rec?.kind === 'matrix_row' && rec.data) sink.onMatrixRow(rec.data)
+        else if (rec?.kind === 'decision_log_row' && rec.data) sink.onDecisionLogRow(rec.data)
+        return
+      } catch (err) {
+        if (cleanLine.startsWith('{')) {
+          state.mode = 'json_multiline'
+          multilineJsonParts.push(rawLine)
+          return
+        }
+        throw err
       }
-    } catch {
-      // Multi-line JSONL starts with '{' too; fall through to line-by-line parsing.
+    }
+    const rec = JSON.parse(cleanLine)
+    if (rec?.kind === 'run_header' && rec.data) sink.onHeader(rec.data)
+    else if (rec?.kind === 'matrix_row' && rec.data) sink.onMatrixRow(rec.data)
+    else if (rec?.kind === 'decision_log_row' && rec.data) sink.onDecisionLogRow(rec.data)
+  }
+
+  const processTextIncrementally = (text: string) => {
+    let start = 0
+    const len = text.length
+    while (start < len) {
+      const nl = text.indexOf('\n', start)
+      if (nl === -1) {
+        processLine(text.slice(start))
+        break
+      }
+      const end = nl > start && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl
+      processLine(text.slice(start, end))
+      start = nl + 1
     }
   }
-  // Support JSONL backup bundle where lines carry { kind: 'run_header'|'matrix_row'|'decision_log_row', data: ... }
-  let runHeader: NeutralRelabelRestoreHeader | null = null
-  const matrixRows: StrategyLabelMatrixRowV4[] = []
-  const decisionLogRows: NeutralRelabelRestoreDecisionLogRow[] = []
-  for (const line of trimmed.split(/\r?\n/)) {
-    const cleanLine = line.trim()
-    if (!cleanLine) continue
-    const rec = JSON.parse(cleanLine)
-    if (rec?.kind === 'run_header' && rec.data) runHeader = rec.data
-    else if (rec?.kind === 'matrix_row' && rec.data) matrixRows.push(rec.data)
-    else if (rec?.kind === 'decision_log_row' && rec.data) decisionLogRows.push(rec.data)
+
+  const body = obj?.body
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader() as ReadableStreamDefaultReader<Uint8Array>
+    const decoder = new TextDecoder('utf-8')
+    let remainder = ''
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (!value || value.byteLength === 0) continue
+        const decoded = decoder.decode(value, { stream: true })
+        if (!decoded) continue
+        let pos = 0
+        let nl = decoded.indexOf('\n', pos)
+        if (nl === -1) {
+          remainder += decoded
+          continue
+        }
+        const firstPart = decoded.slice(0, nl)
+        const firstLine = remainder + (firstPart.endsWith('\r') ? firstPart.slice(0, -1) : firstPart)
+        remainder = ''
+        processLine(firstLine)
+        pos = nl + 1
+        while ((nl = decoded.indexOf('\n', pos)) !== -1) {
+          const end = nl > pos && decoded.charCodeAt(nl - 1) === 13 ? nl - 1 : nl
+          processLine(decoded.slice(pos, end))
+          pos = nl + 1
+        }
+        if (pos < decoded.length) {
+          remainder = decoded.slice(pos)
+        }
+      }
+      const tail = decoder.decode()
+      if (tail) remainder += tail
+      if (remainder) {
+        processLine(remainder.endsWith('\r') ? remainder.slice(0, -1) : remainder)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+  } else {
+    const text = await obj.text()
+    processTextIncrementally(text)
   }
-  if (!runHeader) throw new Error('neutral_restore_payload_run_header_missing')
-  return { run_header: runHeader, matrix_rows: matrixRows, decision_log_rows: decisionLogRows }
+
+  if (!state.sawAnyLine) throw new Error('neutral_restore_payload_empty')
+  if (state.mode === 'json_multiline') {
+    emitSinglePayloadObject(JSON.parse(multilineJsonParts.join('\n')))
+  }
 }
 
 export async function runStrategyNeutralRestoreForDate(
@@ -1803,29 +2563,24 @@ export async function runStrategyNeutralRestoreForDate(
     )
   }
 
-  let payload = options.restorePayload ?? null
-  if (!payload && clean(options.restoreR2Key)) {
-    const obj = await (env.ARTIFACTS as any)?.get(clean(options.restoreR2Key))
-    if (!obj) {
-      return abortedRestoreReport(signalDate, dryRun, `neutral_restore_r2_backup_missing:${clean(options.restoreR2Key)}`)
-    }
-    try {
-      payload = parseRestorePayloadText(await obj.text())
-    } catch (error) {
-      return abortedRestoreReport(
-        signalDate,
-        dryRun,
-        `neutral_restore_r2_backup_invalid:${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
+  const directPayload = options.restorePayload ?? null
+  const restoreR2Key = clean(options.restoreR2Key)
+  if (!directPayload && !restoreR2Key) {
+    return abortedRestoreReport(signalDate, dryRun, `neutral_restore_payload_required:${signalDate}`)
   }
   if (
-    !payload
-    || !payload.run_header
-    || !Array.isArray(payload.matrix_rows)
-    || !Array.isArray(payload.decision_log_rows)
+    directPayload
+    && (!directPayload.run_header || !Array.isArray(directPayload.matrix_rows) || !Array.isArray(directPayload.decision_log_rows))
   ) {
     return abortedRestoreReport(signalDate, dryRun, `neutral_restore_payload_required:${signalDate}`)
+  }
+
+  let r2Obj: any = null
+  if (!directPayload) {
+    r2Obj = await (env.ARTIFACTS as any)?.get(restoreR2Key)
+    if (!r2Obj) {
+      return abortedRestoreReport(signalDate, dryRun, `neutral_restore_r2_backup_missing:${restoreR2Key}`)
+    }
   }
 
   const producerRunId = await loadCanonicalProducerRunId(opsDb, signalDate)
@@ -1842,13 +2597,125 @@ export async function runStrategyNeutralRestoreForDate(
     )
   }
 
-  const header = payload.run_header
+  const [referenceSymbols, currentSummary] = await Promise.all([
+    loadReferenceSymbolsOnly(learningDb, signalDate, producerRunId),
+    loadCurrentMatrixSummaryForRestore(learningDb, signalDate, producerRunId),
+  ])
+
+  let header: NeutralRelabelRestoreHeader | null = null
+  let matrixRowCount = 0
+  let firstInvalidMatrixRowKey: string | null = null
+  let firstChallengerVersion: string | null = null
+  const matrixLabelerVersions = new Set<string>()
+  const seenRestoreKeysBySymbol = new Map<string, Set<string>>()
+  const expectedS0193DecisionKeys = new Set<string>()
+  let s0193EvaluableToRevert = 0
+  let s0193HitsToRevert = 0
+  const restoreMatrix: StrategyLabelMatrixRowV4[] = []
+  const decisionLogRows: NeutralRelabelRestoreDecisionLogRow[] = []
+  const currentRegistryChecksum = clean(currentRun.strategy_registry_checksum)
+
+  const handleMatrixRow = (rawRow: any) => {
+    const row = normalizeMatrixRow(rawRow)
+    matrixRowCount += 1
+    if (!firstChallengerVersion && row.challenger_affinity_version) {
+      firstChallengerVersion = row.challenger_affinity_version
+    }
+    matrixLabelerVersions.add(row.labeler_version)
+
+    const sym = row.symbol
+    const stratKey = currentSummary.strategyKeyIntern.get(`${row.strategy_id}|${row.strategy_version}`)
+    const inCurrent = Boolean(stratKey && currentSummary.keysBySymbol.get(sym)?.has(stratKey))
+    let symSeen = seenRestoreKeysBySymbol.get(sym)
+    if (!symSeen) {
+      symSeen = new Set<string>()
+      seenRestoreKeysBySymbol.set(sym, symSeen)
+    }
+    const seenKey = stratKey ?? `${row.strategy_id}|${row.strategy_version}`
+    if (
+      row.signal_date !== signalDate
+      || row.producer_run_id !== producerRunId
+      || row.strategy_registry_checksum !== currentRegistryChecksum
+      || !inCurrent
+      || symSeen.has(seenKey)
+    ) {
+      if (!firstInvalidMatrixRowKey) firstInvalidMatrixRowKey = cellKey(row)
+      return
+    }
+    symSeen.add(seenKey)
+
+    if (row.strategy_id === STRATEGY_0193_ID) {
+      const fullKey = `${sym}|${seenKey}`
+      expectedS0193DecisionKeys.add(fullKey)
+      const curr = currentSummary.s0193StateByKey.get(fullKey)
+      if (curr) {
+        if (curr.evaluable !== row.evaluable) s0193EvaluableToRevert += 1
+        if (curr.strategy_hit !== row.strategy_hit) s0193HitsToRevert += 1
+      }
+    }
+
+    if (!dryRun) {
+      restoreMatrix.push(row)
+    }
+  }
+
+  const handleDecisionLogRow = (row: NeutralRelabelRestoreDecisionLogRow) => {
+    if (dryRun) {
+      // In dryRun, keep only lightweight key fields for validation (drop evidence_json).
+      decisionLogRows.push({
+        date: row.date,
+        symbol: row.symbol,
+        strategy_id: row.strategy_id,
+        strategy_version: row.strategy_version,
+        evaluable: 0,
+        evaluability_status: '',
+        unavailable_reason: null,
+        matched: 0,
+        match_score: null,
+        reason_code: '',
+        evidence_json: '',
+      })
+    } else {
+      decisionLogRows.push(row)
+    }
+  }
+
+  if (directPayload) {
+    header = directPayload.run_header
+    for (const row of directPayload.matrix_rows) handleMatrixRow(row)
+    for (const row of directPayload.decision_log_rows) handleDecisionLogRow(row)
+  } else {
+    try {
+      await streamRestoreBackupFromR2Object(r2Obj, {
+        onHeader: (h) => { header = h },
+        onMatrixRow: handleMatrixRow,
+        onDecisionLogRow: handleDecisionLogRow,
+      })
+      if (!header) throw new Error('neutral_restore_payload_run_header_missing')
+    } catch (error) {
+      return abortedRestoreReport(
+        signalDate,
+        dryRun,
+        `neutral_restore_r2_backup_invalid:${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+    r2Obj = null
+  }
+
+  currentSummary.keysBySymbol.clear()
+  currentSummary.s0193StateByKey.clear()
+  seenRestoreKeysBySymbol.clear()
+
+  if (!header) {
+    return abortedRestoreReport(signalDate, dryRun, `neutral_restore_payload_required:${signalDate}`)
+  }
+
   const targetLabeler = clean(header.labeler_version)
   const targetContract = clean(header.reference_contract_version) || SELECTION_REFERENCE_CONTRACT_VERSION
   if (
     clean(header.signal_date) !== signalDate
     || clean(header.producer_run_id) !== producerRunId
-    || clean(header.strategy_registry_checksum) !== clean(currentRun.strategy_registry_checksum)
+    || clean(header.strategy_registry_checksum) !== currentRegistryChecksum
     || targetContract !== clean(currentRun.reference_contract_version)
     || clean(header.evidence_artifact_id) !== clean(currentRun.evidence_artifact_id)
     || num(header.reference_candidate_count) !== num(currentRun.reference_candidate_count)
@@ -1882,17 +2749,11 @@ export async function runStrategyNeutralRestoreForDate(
     )
   }
 
-  const [references, currentMatrix] = await Promise.all([
-    loadReferenceRows(learningDb, signalDate, producerRunId),
-    loadMatrixRowsPaginated(learningDb, signalDate, producerRunId),
-  ])
-  const referenceSymbols = references.map((row) => clean(row.symbol))
-  const restoreMatrix = payload.matrix_rows.map(normalizeMatrixRow)
-  if (restoreMatrix.length !== num(currentRun.expected_cell_count)) {
+  if (matrixRowCount !== num(currentRun.expected_cell_count)) {
     return abortedRestoreReport(
       signalDate,
       dryRun,
-      `neutral_restore_matrix_count_mismatch:${restoreMatrix.length}/${currentRun.expected_cell_count}`,
+      `neutral_restore_matrix_count_mismatch:${matrixRowCount}/${currentRun.expected_cell_count}`,
       {
         producer_run_id: producerRunId,
         from_labeler_version: clean(currentRun.labeler_version),
@@ -1900,37 +2761,22 @@ export async function runStrategyNeutralRestoreForDate(
       },
     )
   }
-  const currentKeys = new Set(currentMatrix.map(cellKey))
-  const restoreByKey = new Map<string, StrategyLabelMatrixRowV4>()
-  for (const row of restoreMatrix) {
-    const key = cellKey(row)
-    if (
-      row.signal_date !== signalDate
-      || row.producer_run_id !== producerRunId
-      || row.labeler_version !== targetLabeler
-      || row.strategy_registry_checksum !== clean(currentRun.strategy_registry_checksum)
-      || !currentKeys.has(key)
-      || restoreByKey.has(key)
-    ) {
-      return abortedRestoreReport(
-        signalDate,
-        dryRun,
-        `neutral_restore_matrix_row_invalid:${key}`,
-        {
-          producer_run_id: producerRunId,
-          from_labeler_version: clean(currentRun.labeler_version),
-          to_labeler_version: targetLabeler,
-        },
-      )
-    }
-    restoreByKey.set(key, row)
+  const hasLabelerMismatch = matrixLabelerVersions.size !== 1 || !matrixLabelerVersions.has(targetLabeler)
+  if (firstInvalidMatrixRowKey || hasLabelerMismatch) {
+    return abortedRestoreReport(
+      signalDate,
+      dryRun,
+      `neutral_restore_matrix_row_invalid:${firstInvalidMatrixRowKey ?? `labeler_mismatch:${[...matrixLabelerVersions].join(',')}`}`,
+      {
+        producer_run_id: producerRunId,
+        from_labeler_version: clean(currentRun.labeler_version),
+        to_labeler_version: targetLabeler,
+      },
+    )
   }
 
-  const expectedS0193DecisionKeys = new Set(
-    restoreMatrix.filter((row) => row.strategy_id === STRATEGY_0193_ID).map(cellKey),
-  )
   const seenDecisionKeys = new Set<string>()
-  for (const row of payload.decision_log_rows) {
+  for (const row of decisionLogRows) {
     const key = `${clean(row.symbol)}|${clean(row.strategy_id)}|${clean(row.strategy_version)}`
     if (
       clean(row.date) !== signalDate
@@ -1964,16 +2810,6 @@ export async function runStrategyNeutralRestoreForDate(
     )
   }
 
-  let s0193EvaluableToRevert = 0
-  let s0193HitsToRevert = 0
-  for (const curr of currentMatrix) {
-    if (curr.strategy_id !== STRATEGY_0193_ID) continue
-    const target = restoreByKey.get(cellKey(curr))
-    if (!target) continue
-    if (curr.evaluable !== target.evaluable) s0193EvaluableToRevert += 1
-    if (curr.strategy_hit !== target.strategy_hit) s0193HitsToRevert += 1
-  }
-
   const baseReport: NeutralRestoreDayReport = {
     signal_date: signalDate,
     producer_run_id: producerRunId,
@@ -1984,29 +2820,30 @@ export async function runStrategyNeutralRestoreForDate(
     abort_reason: null,
     from_labeler_version: clean(currentRun.labeler_version),
     to_labeler_version: targetLabeler,
-    matrix_cells_to_restore: restoreMatrix.length,
+    matrix_cells_to_restore: matrixRowCount,
     s0193_evaluable_to_revert: s0193EvaluableToRevert,
     s0193_hits_to_revert: s0193HitsToRevert,
-    decision_log_rows_to_restore: payload.decision_log_rows.length,
+    decision_log_rows_to_restore: decisionLogRows.length,
   }
   if (dryRun) return baseReport
 
-  const challengerVersion = restoreMatrix[0]?.challenger_affinity_version ?? STRATEGY_AFFINITY_CHALLENGER_VERSION
+  const challengerVersion = firstChallengerVersion ?? STRATEGY_AFFINITY_CHALLENGER_VERSION
   const replaced = await replaceSelectionEvidenceV4ForRelabel(learningDb, {
     signalDate,
     producerRunId,
     expectedCurrentLabelerVersion: clean(currentRun.labeler_version),
     expectedReferenceSymbols: referenceSymbols,
     strategyCount: num(currentRun.strategy_count),
-    strategyRegistryChecksum: clean(currentRun.strategy_registry_checksum),
+    strategyRegistryChecksum: currentRegistryChecksum,
     labelerVersion: targetLabeler,
     referenceContractVersion: targetContract,
     evidenceArtifactId: clean(currentRun.evidence_artifact_id),
     challengerAffinityVersion: challengerVersion,
     matrix: restoreMatrix,
   })
+  restoreMatrix.length = 0
 
-  const restoreStatements = payload.decision_log_rows.map((row) => learningDb.prepare(`
+  const restoreStatements = decisionLogRows.map((row) => learningDb.prepare(`
     UPDATE strategy_decision_log
        SET evaluable = ?,
            evaluability_status = ?,

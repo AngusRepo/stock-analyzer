@@ -1196,56 +1196,91 @@ export async function loadStrategyMarginalEdgeSource(
     .sort(([left], [right]) => left.localeCompare(right))
   let completed = false
   try {
-    for (const [signalDate, producerRunId] of canonicalOwners) {
-      let cursorSymbol = ''
-      let cursorStrategyId = ''
-      let cursorStrategyVersion = ''
-      for (;;) {
-        const page = await pacer.runPage(() => db.prepare(`
-          SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
-                 m.family_id, m.production_owner, m.strategy_hit,
-                 l.absolute_return_net, l.residual_return_net
-            FROM strategy_label_matrix_v4 m
-            JOIN strategy_label_matrix_runs_v4 mr
-              ON mr.producer_run_id=m.producer_run_id
-             AND mr.signal_date=m.signal_date
-             AND mr.status='ready'
-             AND mr.labeler_version IN (${formalLabelerPlaceholders})
-             AND m.labeler_version=mr.labeler_version
-            JOIN canonical_selection_labels_v4 l
-              ON l.signal_date=m.signal_date
-             AND l.symbol=m.symbol
-             AND l.producer_run_id=m.producer_run_id
-             AND l.label_schema_version='canonical-strategy-selection-label-v4'
-           WHERE m.signal_date=?
-             AND m.producer_run_id=?
-             AND l.outcome_known_date <= ?
-             AND m.strategy_status IN ('active', 'candidate')
-             AND EXISTS (
-               SELECT 1 FROM strategy_spec_registry eligible_owner
-                WHERE eligible_owner.strategy_id=m.strategy_id
-                  AND eligible_owner.version=m.strategy_version
-                  AND eligible_owner.owner_type='strategy'
-                  AND eligible_owner.status IN ('active','candidate')
-                  AND eligible_owner.promotion_status <> 'retired'
-                  AND eligible_owner.variant_id NOT LIKE 's12_%'
-             )
-             AND (m.symbol, m.strategy_id, m.strategy_version) > (?, ?, ?)
-           ORDER BY m.symbol, m.strategy_id, m.strategy_version
-           LIMIT ?
-        `).bind(
-          ...STRATEGY_FORMAL_LABELER_VERSIONS,
-          signalDate, producerRunId, asOfDate,
-          cursorSymbol, cursorStrategyId, cursorStrategyVersion,
-          rowBound,
-        ).all<OutcomeCell>())
-        const rows = page.results ?? []
-        source.append(rows)
-        if (rows.length < rowBound) break
-        const last = rows.at(-1)!
-        cursorSymbol = last.symbol
-        cursorStrategyId = last.strategy_id
-        cursorStrategyVersion = last.strategy_version
+    if (canonicalOwners.length > 0) {
+      // Preload the two small reference lists once per run (mr ~104 rows,
+      // eligible_owner ~40 rows) so the per-date matrix query does not repeat
+      // per-row EXISTS/JOIN lookups. Fail-closed: read errors propagate and
+      // empty lists short-circuit to zero rows (never "allow all").
+      const readyRunsResult = await pacer.runAuxQuery(() => db.prepare(`
+        SELECT mr.producer_run_id, mr.signal_date, mr.labeler_version
+          FROM strategy_label_matrix_runs_v4 mr
+         WHERE mr.signal_date >= ?
+           AND mr.signal_date <= ?
+           AND mr.status='ready'
+           AND mr.labeler_version IN (${formalLabelerPlaceholders})
+      `).bind(startDate, asOfDate, ...STRATEGY_FORMAL_LABELER_VERSIONS).all<{
+        producer_run_id: string
+        signal_date: string
+        labeler_version: string
+      }>())
+      const eligibleOwnersResult = await pacer.runAuxQuery(() => db.prepare(`
+        SELECT eligible_owner.strategy_id, eligible_owner.version
+          FROM strategy_spec_registry eligible_owner
+         WHERE eligible_owner.owner_type='strategy'
+           AND eligible_owner.status IN ('active','candidate')
+           AND eligible_owner.promotion_status <> 'retired'
+           AND eligible_owner.variant_id NOT LIKE 's12_%'
+      `).all<{ strategy_id: string; version: string }>())
+
+      const readyLabelerByOwner = new Map<string, string>()
+      for (const row of readyRunsResult.results ?? []) {
+        if (row.signal_date != null && row.producer_run_id != null && row.labeler_version != null) {
+          readyLabelerByOwner.set(`${row.signal_date}\0${row.producer_run_id}`, String(row.labeler_version))
+        }
+      }
+      const eligibleOwnerKeys = new Set<string>()
+      for (const row of eligibleOwnersResult.results ?? []) {
+        if (row.strategy_id != null && row.version != null) {
+          eligibleOwnerKeys.add(`${row.strategy_id}\0${row.version}`)
+        }
+      }
+
+      if (readyLabelerByOwner.size > 0 && eligibleOwnerKeys.size > 0) {
+        for (const [signalDate, producerRunId] of canonicalOwners) {
+          const readyLabelerVersion = readyLabelerByOwner.get(`${signalDate}\0${producerRunId}`)
+          if (readyLabelerVersion === undefined) continue
+          let cursorSymbol = ''
+          let cursorStrategyId = ''
+          let cursorStrategyVersion = ''
+          for (;;) {
+            // Eligible-owner filtering is applied in TypeScript against the
+            // preloaded registry set. Pagination termination and cursor MUST
+            // use the raw D1 rows before filtering (same pattern as #867).
+            const page = await pacer.runPage(() => db.prepare(`
+              SELECT m.signal_date, m.symbol, m.strategy_id, m.strategy_version,
+                     m.family_id, m.production_owner, m.strategy_hit,
+                     l.absolute_return_net, l.residual_return_net
+                FROM strategy_label_matrix_v4 m
+                JOIN canonical_selection_labels_v4 l
+                  ON l.signal_date=m.signal_date
+                 AND l.symbol=m.symbol
+                 AND l.producer_run_id=m.producer_run_id
+                 AND l.label_schema_version='canonical-strategy-selection-label-v4'
+               WHERE m.signal_date=?
+                 AND m.producer_run_id=?
+                 AND l.outcome_known_date <= ?
+                 AND m.labeler_version=?
+                 AND m.strategy_status IN ('active', 'candidate')
+                 AND (m.symbol, m.producer_run_id, m.strategy_id, m.strategy_version) > (?, ?, ?, ?)
+               ORDER BY m.symbol, m.producer_run_id, m.strategy_id, m.strategy_version
+               LIMIT ?
+            `).bind(
+              signalDate, producerRunId, asOfDate, readyLabelerVersion,
+              cursorSymbol, producerRunId, cursorStrategyId, cursorStrategyVersion,
+              rowBound,
+            ).all<OutcomeCell>())
+            const rows = page.results ?? []
+            const eligibleRows = rows.filter((row) => (
+              eligibleOwnerKeys.has(`${row.strategy_id}\0${row.strategy_version}`)
+            ))
+            if (eligibleRows.length > 0) source.append(eligibleRows)
+            if (rows.length < rowBound) break
+            const last = rows.at(-1)!
+            cursorSymbol = last.symbol
+            cursorStrategyId = last.strategy_id
+            cursorStrategyVersion = last.strategy_version
+          }
+        }
       }
     }
     completed = true

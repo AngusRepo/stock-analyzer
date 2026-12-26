@@ -9,6 +9,7 @@ import {
   raiseMarketReleasedDateFloorStatement,
   raiseReleasedDateFloorStatement,
 } from './learningReleasedDateFloor'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export function sourceReleaseTable(domain: string): string {
   if (!['market', 'learning', 'execution', 'ops', 'research', 'paper', 'core'].includes(domain))
@@ -23,7 +24,7 @@ export function sourceReleaseTable(domain: string): string {
  */
 function metaShadowColdStatsStatement(db: D1Database, rows: Record<string, unknown>[]) {
   const rowids = rows.map((row) => row.__cursor_key)
-  return db.prepare(`INSERT INTO meta_shadow_cold_stats_v1
+  const stmt = db.prepare(`INSERT INTO meta_shadow_cold_stats_v1
       (policy_id, archived_samples, reward_count, reward_sum, latest_decision_at, updated_at)
     SELECT policy_id,
            COUNT(*) AS archived_samples,
@@ -45,6 +46,12 @@ function metaShadowColdStatsStatement(db: D1Database, rows: Record<string, unkno
         ELSE meta_shadow_cold_stats_v1.latest_decision_at
       END,
       updated_at = CURRENT_TIMESTAMP`).bind(JSON.stringify(rowids))
+  return markRowImageStatement(stmt, {
+    op: 'insert',
+    table: 'meta_shadow_cold_stats_v1',
+    pk: ['policy_id'],
+    columns: ['policy_id', 'archived_samples', 'reward_count', 'reward_sum', 'latest_decision_at', 'updated_at'],
+  })
 }
 
 export async function releaseArchivedRows(db: D1Database, source: RetentionArchiveSource,

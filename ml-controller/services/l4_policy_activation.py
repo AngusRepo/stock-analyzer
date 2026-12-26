@@ -19,7 +19,10 @@ owner and both values match (policy and risk_config unchanged).
 policy and risk_config unchanged), e.g. l4SecondWaitingDeadlineFill (board#644: the 13:20 second_waiting
 limit fill; absent means off). `l4-policy-drawdown-halt-owner-move-v1` moves `trading:config.circuit.drawdownHalt` into
 `trading:risk_config.portfolio.drawdownHalt` in one reviewed step (risk_config written first,
-then trading:config; policy unchanged). One release stages a chain of them as P1..Pn
+then trading:config; policy unchanged). `l4-policy-intraday-dead-fields-removal-v1` removes the
+four retired `trading:config.intraday` fields (`rescoreExitThreshold`, `rescoreWarnThreshold`,
+`rescoreDecaySensitivity`, `maxRescoreExitsPerDay`) left unread after board#821 while preserving
+every other field (policy and risk_config unchanged). One release stages a chain of them as P1..Pn
 grants; grant k names the chain prefix 1..k and the validator recomputes every
 step from the source grant's configuration. Nothing accepts an arbitrary config.
 """
@@ -40,6 +43,7 @@ POSITION_SCHEMA = 'l4-policy-position-change-v1'
 ALLOCATION_REMOVAL_SCHEMA = 'l4-policy-allocation-owner-removal-v1'
 CIRCUIT_SCALES_SCHEMA = 'l4-policy-circuit-scales-change-v1'
 CIRCUIT_DEAD_FIELDS_SCHEMA = 'l4-policy-circuit-scales-change-v2'
+INTRADAY_DEAD_FIELDS_SCHEMA = 'l4-policy-intraday-dead-fields-removal-v1'
 ADAPTIVE_META_SCHEMA = 'l4-policy-adaptive-meta-change-v1'
 DRAWDOWN_HALT_MOVE_SCHEMA = 'l4-policy-drawdown-halt-owner-move-v1'
 SWING_ENTRY_SCHEMA = 'l4-policy-swing-entry-change-v1'
@@ -47,8 +51,17 @@ SWING_ENTRY_VALUE_SCHEMA = 'l4-policy-swing-entry-value-change-v1'
 SCHEMAS = (SCHEMA, CHANGE_SCHEMA, RISK_SCHEMA, RISK_NESTED_ADD_SCHEMA, RISK_VALUE_SCHEMA,
            OPB_CHANGE_SCHEMA, FEES_SCHEMA,
            ALLOCATION_REMOVAL_SCHEMA, CIRCUIT_SCALES_SCHEMA, CIRCUIT_DEAD_FIELDS_SCHEMA,
+           INTRADAY_DEAD_FIELDS_SCHEMA,
            ADAPTIVE_META_SCHEMA, DRAWDOWN_HALT_MOVE_SCHEMA, POSITION_SCHEMA,
            SWING_ENTRY_SCHEMA, SWING_ENTRY_VALUE_SCHEMA)
+# board#903 (follow-up to board#821): retired trading:config.intraday fields with no remaining reader;
+# only these four keys may be removed (rescoreEnabled and rescoreCooldownMin stay untouched).
+INTRADAY_DEAD_FIELDS = frozenset({
+    'rescoreExitThreshold',
+    'rescoreWarnThreshold',
+    'rescoreDecaySensitivity',
+    'maxRescoreExitsPerDay',
+})
 ADAPTIVE_META_ALLOWED_PATH = 'meta_layer.immutable_risk_boundaries'
 _RISK_PATH_SEGMENT_RE = re.compile(r'^[A-Za-z0-9_]+$')
 # Whitelisted existing trading:risk_config fields a risk-value link may change (board#669 / #229).
@@ -847,8 +860,20 @@ def circuit_scales_change_document(trading_config, *, engineering_receipt_checks
     return activation, config
 
 
-def next_circuit_dead_fields_config(trading_config):
-    """Remove retired circuit.highVolReducedPosPct and (if still present) circuit.positionScales.lossStreak (board#134)."""
+CIRCUIT_DEAD_FIELDS = frozenset({
+    'highVolReducedPosPct',
+    'positionScales.lossStreak',
+    'bullAlignmentThreshold',
+})
+
+
+def next_circuit_dead_fields_config(trading_config, *, target_paths=None):
+    """Remove retired circuit dead fields (board#134: highVolReducedPosPct, positionScales.lossStreak; board#939: bullAlignmentThreshold).
+
+    When `target_paths` is supplied (chain replay / validation), removes only those exact paths
+    so historical activations remain deterministic even if another retired field was still in KV
+    at that earlier step. When `target_paths` is None (prepare), removes every present retired field.
+    """
     l4 = trading_config.get('l4Distribution')
     if not isinstance(l4, dict) or l4.get('scope') != 'paper':
         raise _fail('circuit_dead_fields_source_policy')
@@ -870,32 +895,53 @@ def next_circuit_dead_fields_config(trading_config):
             or isinstance(high_vol_scale, bool) or type(high_vol_scale) not in (int, float)
             or not math.isfinite(high_vol_scale) or not (0 < high_vol_scale <= 1)):
         raise _fail('high_vol_owner_disagrees')
-    config = deepcopy(trading_config)
-    removed = []
-    if 'highVolReducedPosPct' in circuit:
-        reduced = circuit['highVolReducedPosPct']
-        if isinstance(reduced, bool) or type(reduced) not in (int, float) or not math.isfinite(reduced):
-            raise _fail('high_vol_owner_disagrees')
-        if max_pos * high_vol_scale != reduced:
-            raise _fail('high_vol_owner_disagrees')
-        del config['circuit']['highVolReducedPosPct']
-        removed.append('highVolReducedPosPct')
+
+    if target_paths is not None:
+        if (not isinstance(target_paths, list) or not target_paths
+                or any(not isinstance(path, str) for path in target_paths)
+                or target_paths != sorted(set(target_paths))
+                or not set(target_paths) <= CIRCUIT_DEAD_FIELDS):
+            raise _fail('circuit_dead_fields_change')
+        to_remove = list(target_paths)
     else:
-        raise _fail('circuit_dead_fields_nothing_to_remove' if 'lossStreak' not in scales else 'high_vol_reduced_pos_pct_missing')
-    if 'lossStreak' in scales:
-        streak_scale = scales['lossStreak']
-        if isinstance(streak_scale, bool) or type(streak_scale) not in (int, float) or streak_scale != guard_scale:
-            raise _fail('loss_streak_owner_disagrees')
-        del config['circuit']['positionScales']['lossStreak']
-        removed.append('positionScales.lossStreak')
-    removed = sorted(removed)
-    if not removed:
-        raise _fail('circuit_dead_fields_nothing_to_remove')
-    return config, removed
+        to_remove = []
+        if 'highVolReducedPosPct' in circuit:
+            to_remove.append('highVolReducedPosPct')
+        if 'lossStreak' in scales:
+            to_remove.append('positionScales.lossStreak')
+        if 'bullAlignmentThreshold' in circuit:
+            to_remove.append('bullAlignmentThreshold')
+        to_remove.sort()
+        if not to_remove:
+            raise _fail('circuit_dead_fields_nothing_to_remove')
+
+    config = deepcopy(trading_config)
+    for path in to_remove:
+        if path == 'highVolReducedPosPct':
+            if 'highVolReducedPosPct' not in circuit:
+                raise _fail('high_vol_reduced_pos_pct_missing')
+            reduced = circuit['highVolReducedPosPct']
+            if isinstance(reduced, bool) or type(reduced) not in (int, float) or not math.isfinite(reduced):
+                raise _fail('high_vol_owner_disagrees')
+            if max_pos * high_vol_scale != reduced:
+                raise _fail('high_vol_owner_disagrees')
+            del config['circuit']['highVolReducedPosPct']
+        elif path == 'positionScales.lossStreak':
+            if 'lossStreak' not in scales:
+                raise _fail('circuit_dead_fields_change')
+            streak_scale = scales['lossStreak']
+            if isinstance(streak_scale, bool) or type(streak_scale) not in (int, float) or streak_scale != guard_scale:
+                raise _fail('loss_streak_owner_disagrees')
+            del config['circuit']['positionScales']['lossStreak']
+        elif path == 'bullAlignmentThreshold':
+            if 'bullAlignmentThreshold' not in circuit:
+                raise _fail('circuit_dead_fields_change')
+            del config['circuit']['bullAlignmentThreshold']
+    return config, to_remove
 
 
 def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
-    """Circuit dead-fields link v2: remove circuit.highVolReducedPosPct and optional positionScales.lossStreak."""
+    """Circuit dead-fields link v2: remove present retired circuit fields (highVolReducedPosPct, positionScales.lossStreak, bullAlignmentThreshold)."""
     config, removed = next_circuit_dead_fields_config(trading_config)
     if not engineering_receipt_checksum or not source_reference:
         raise _fail('review_reference')
@@ -907,6 +953,46 @@ def circuit_dead_fields_change_document(trading_config, *, engineering_receipt_c
         'previous_circuit_checksum': digest(trading_config.get('circuit')),
         'next_circuit_checksum': digest(config['circuit']),
         'engineering_receipt_checksum': engineering_receipt_checksum, 'source_reference': source_reference}
+    return activation, config
+
+
+def next_intraday_dead_fields_config(trading_config):
+    """Remove retired trading:config.intraday fields left unread after board#821 (board#903)."""
+    l4 = trading_config.get('l4Distribution')
+    if not isinstance(l4, dict) or l4.get('scope') != 'paper':
+        raise _fail('intraday_dead_fields_source_policy')
+    intraday = trading_config.get('intraday')
+    if not isinstance(intraday, dict):
+        raise _fail('intraday_dead_fields_source')
+    removed = sorted(key for key in INTRADAY_DEAD_FIELDS if key in intraday)
+    if not removed:
+        raise _fail('intraday_dead_fields_nothing_to_remove')
+    config = deepcopy(trading_config)
+    for key in removed:
+        del config['intraday'][key]
+    return config, removed
+
+
+def intraday_dead_fields_change_document(trading_config, *, engineering_receipt_checksum, source_reference):
+    """Intraday dead-fields link (board#903): remove retired intraday fields; policy and risk_config stay."""
+    config, removed = next_intraday_dead_fields_config(trading_config)
+    if not engineering_receipt_checksum or not source_reference:
+        raise _fail('review_reference')
+    l4 = trading_config['l4Distribution']
+    activation = {
+        'schema_version': INTRADAY_DEAD_FIELDS_SCHEMA,
+        'scope': 'paper',
+        'maturity_transfer': False,
+        'account_reset': False,
+        'removed_intraday_keys': removed,
+        'previous_policy_checksum': digest(l4),
+        'next_policy_checksum': digest(l4),
+        'next_policy_identity': (l4.get('opb') or {}).get('approved_policy_identity'),
+        'previous_intraday_checksum': digest(trading_config.get('intraday')),
+        'next_intraday_checksum': digest(config['intraday']),
+        'engineering_receipt_checksum': engineering_receipt_checksum,
+        'source_reference': source_reference,
+    }
     return activation, config
 
 
@@ -1190,12 +1276,20 @@ def expected_configuration(state, activation):
             raise _fail('circuit_scales_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == CIRCUIT_DEAD_FIELDS_SCHEMA:
-        config, removed = next_circuit_dead_fields_config(trading)
+        config, removed = next_circuit_dead_fields_config(trading, target_paths=activation.get('removed_circuit_paths'))
         if (activation.get('removed_circuit_paths') != removed
                 or activation.get('previous_circuit_checksum') != digest(trading.get('circuit'))
                 or activation.get('next_circuit_checksum') != digest(config['circuit'])
                 or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
             raise _fail('circuit_dead_fields_change')
+        l4, next_risk = trading['l4Distribution'], deepcopy(risk)
+    elif activation.get('schema_version') == INTRADAY_DEAD_FIELDS_SCHEMA:
+        config, removed = next_intraday_dead_fields_config(trading)
+        if (activation.get('removed_intraday_keys') != removed
+                or activation.get('previous_intraday_checksum') != digest(trading.get('intraday'))
+                or activation.get('next_intraday_checksum') != digest(config['intraday'])
+                or activation.get('next_policy_checksum') != activation.get('previous_policy_checksum')):
+            raise _fail('intraday_dead_fields_change')
         l4, next_risk = trading['l4Distribution'], deepcopy(risk)
     elif activation.get('schema_version') == ADAPTIVE_META_SCHEMA:
         l4 = trading.get('l4Distribution')

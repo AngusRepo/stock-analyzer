@@ -140,8 +140,10 @@ def forced_reductions(symbols, current, targets, mu, constraints, locked=()):
             if excess - taken > 1e-8:
                 raise ValueError('l4_sealed_forced_uncovered')
 
-    # b. exposure_groups (mu ascending, symbol tiebreak)
+    # b. exposure_groups (mu ascending, symbol tiebreak; weighted ratio groups are non-monotonic and not forced caps)
     for _, group in sorted((constraints.get('exposure_groups') or {}).items()):
+        if 'loadings' in group:
+            continue
         g_idx = [sym_to_idx[s] for s in group['symbols'] if s in sym_to_idx]
         excess = max(0.0, float(sum(w[i] for i in g_idx)) - float(group['effective_cap']))
         if excess > 1e-12:
@@ -214,7 +216,18 @@ def seal_execution_evidence(config, symbols, current, gross, covariance, result,
         for group in c.get('membership_groups',{}).values():
             if sum(w[sym_idx[s]]>WEIGHT_SUPPORT for s in group['symbols'])>group['effective_count']:return False
         for group in c.get('exposure_groups',{}).values():
-            if sum(w[sym_idx[s]] for s in group['symbols'])>group['effective_cap']+1e-8:return False
+            if 'loadings' in group:
+                loadings=group['loadings']
+                member_w=sum(w[sym_idx[s]] for s in loadings)
+                weighted_sum=sum(float(val)*w[sym_idx[s]] for s,val in loadings.items())
+                if group.get('lower') is not None:
+                    r_l=group['effective_lower_rhs'] if group.get('effective_lower_rhs') is not None else 0.0
+                    if weighted_sum-float(group['lower'])*member_w<r_l-1e-8:return False
+                if group.get('upper') is not None:
+                    r_u=group['effective_upper_rhs'] if group.get('effective_upper_rhs') is not None else 0.0
+                    if weighted_sum-float(group['upper'])*member_w>r_u+1e-8:return False
+            else:
+                if sum(w[sym_idx[s]] for s in group['symbols'])>group['effective_cap']+1e-8:return False
         for i,j in excluded_pair_indices:
             if w[i]>WEIGHT_SUPPORT and w[j]>WEIGHT_SUPPORT and not (current[i]>WEIGHT_SUPPORT and current[j]>WEIGHT_SUPPORT and w[i]<=current[i]+1e-8 and w[j]<=current[j]+1e-8):return False
         return True

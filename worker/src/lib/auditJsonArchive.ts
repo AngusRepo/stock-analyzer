@@ -12,6 +12,7 @@ import {
   type RetentionCursor,
 } from './retentionRunLedger'
 import { databaseForDataDomain, databaseForTable } from './dataDomainRegistry'
+import { markRowImageStatement } from './learningMirrorRecorder'
 
 export const AUDIT_JSON_ARCHIVE_KIND = 'd1_audit_json_archive'
 const AUDIT_JSON_RETENTION_POLICY_ID = 'audit_json_r2_v1'
@@ -834,7 +835,17 @@ async function scrubArchivedRows(
   const perStatement = auditJsonRowsPerUpdateStatement(target.blobColumns.length)
   for (let i = 0; i < rows.length; i += perStatement) {
     const exact = buildAuditJsonCompareAndSwap(target, rows.slice(i, i + perStatement), pointerFor, { moveRowid })
-    statements.push(db.prepare(exact.sql).bind(exact.rowsJson, cutoffDate))
+    const stmt = db.prepare(exact.sql).bind(exact.rowsJson, cutoffDate)
+    statements.push(
+      target.table === 'strategy_decision_log'
+        ? markRowImageStatement(stmt, {
+            op: 'update',
+            table: target.table,
+            pk: [target.keyColumn],
+            columns: target.blobColumns,
+          })
+        : stmt,
+    )
   }
   let changed = 0
   for (let i = 0; i < statements.length; i += 50) {

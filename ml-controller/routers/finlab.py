@@ -4,10 +4,10 @@ import json
 import os
 import asyncio
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from fastapi import APIRouter, Header, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.concurrency import run_in_threadpool
 
 from services.finlab_execution_smoke import run_finlab_execution_smoke
@@ -228,6 +228,11 @@ class FinLabLiveResumeRequest(FinLabPaperReturnRequest):
     gate_receipt_sha256: str = Field(min_length=64, max_length=64)
 
 
+class FinLabLiveTrialResumeRequest(FinLabPaperReturnRequest):
+    """R1 / SA Ruling #1: HTTP resume-trial accepts ONLY confirmation_code + Worker HMAC (never raw SHA)."""
+    model_config = ConfigDict(extra="forbid")
+    use_deployed_authorization: bool = True
+    confirmation_code: str = Field(min_length=1, max_length=128)
 class FinLabLiveSubmitRequest(BaseModel):
     packet: dict[str, Any] = Field(default_factory=dict)
     # Retained only so legacy callers receive an explicit fail-closed response.
@@ -1214,12 +1219,80 @@ def resume_live(body: Any) -> dict:
         return {**control.state(), "resume_confirmed": False}
 
 
+@router.post("/execution/resume-trial")
+async def resume_trial_live_route(request: Request) -> dict:
+    """Card #926 (832-TR) + Card #964 F5 trial resume. Parsed outside FastAPI so 422 never echoes authorization values."""
+    return await run_in_threadpool(resume_trial_live, await request.body(), headers=request.headers)
+
+
+def resume_trial_live(
+    body: Any,
+    *,
+    headers: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
+    now: Any = None,
+) -> dict:
+    """Open trial submission using the separate Trial Authorization (never formal R4 receipt).
+
+    R1 + SA Ruling #1: The HTTP route accepts ONLY confirmation_code + Worker HMAC signature
+    signed with LIVE_TRIAL_RESUME_WORKER_SECRET. Passing trial_authorization_sha256 or omitting
+    confirmation_code / Worker HMAC returns 422 with 0 control rows written.
+    """
+    from services.live_trial import verify_trial_resume_worker_signature
+
+    try:
+        parsed = json.loads(body) if isinstance(body, (bytes, str)) else body
+        if not isinstance(parsed, Mapping) or "trial_authorization_sha256" in parsed:
+            raise ValueError("raw_trial_authorization_sha256_forbidden")
+        req = FinLabLiveTrialResumeRequest.model_validate(parsed)
+    except ValueError:
+        raise HTTPException(422, "live_trial_resume_request_invalid") from None
+    if req.use_deployed_authorization is not True:
+        raise HTTPException(422, "live_trial_resume_request_invalid")
+    if not req.confirmation_code.strip():
+        raise HTTPException(422, "live_trial_confirmation_code_required")
+
+    sig_err = verify_trial_resume_worker_signature(
+        env=env,
+        headers=headers,
+        request_id=req.request_id,
+        confirmation_code=req.confirmation_code,
+        now=now,
+    )
+    if sig_err is not None:
+        raise HTTPException(422, sig_err)
+
+    control = D1SubmissionControl(env=env) if env is not None else D1SubmissionControl()
+    try:
+        return control.resume_trial_deployed(
+            request_id=req.request_id,
+            actor=req.actor,
+            reason=req.reason,
+            confirmation_code=req.confirmation_code,
+        )
+    except SubmissionControlConflict as exc:
+        if getattr(exc, "details", None):
+            raise HTTPException(409, {"reason": str(exc), **exc.details}) from exc
+        raise HTTPException(409, str(exc)) from exc
+    except Exception:
+        return {**control.state(), "resume_confirmed": False}
 @router.get("/execution/submission-state")
 def submission_state_route() -> dict:
-    return D1SubmissionControl().state(
+    control = D1SubmissionControl()
+    combined_fn = getattr(control, "state_with_trial_ui_status", None)
+    if callable(combined_fn):
+        return combined_fn(
+            timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
+            max_attempts=UI_STATUS_MAX_ATTEMPTS,
+        )
+    base = control.state(
         timeout=UI_STATUS_READ_TIMEOUT_SECONDS,
         max_attempts=UI_STATUS_MAX_ATTEMPTS,
     )
+    ui_status_fn = getattr(control, "trial_authorization_ui_status", None)
+    if callable(ui_status_fn):
+        return {**base, "trial_authorization": ui_status_fn()}
+    return base
 
 
 @router.get("/execution/live-intents/{idempotency_key}")

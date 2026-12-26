@@ -221,10 +221,24 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
     `expected no full-table SCAN on broker_execution_intents i, got:\n${details}`)
 }
 
-// The generated domain schema carries the same Live tables and 0010 index.
+// Card #964 (W1 / SA 12/26): execution-DB distributed lease table (0011_live_intake_lease.sql).
+{
+  const db = migrated()
+  const ins = 'INSERT INTO live_intake_lease_v1 (lease_key,holder_id,state,acquired_at,expires_at,expired_takeover,writer,updated_at) VALUES (?,?,?,?,?,?,?,?)'
+  throwsSql(db, ins, ['other_key', 'h1', 'active', 't1', 't2', 0, 'live_intake', 't1'], /CHECK/)
+  throwsSql(db, ins, ['live_intake_runner', 'h1', 'bad_state', 't1', 't2', 0, 'live_intake', 't1'], /CHECK/)
+  throwsSql(db, ins, ['live_intake_runner', 'h1', 'active', 't1', 't2', 0, 'other_writer', 't1'], /CHECK/)
+  db.prepare(ins).run('live_intake_runner', 'h1', 'active', '2026-12-25T01:00:00Z', '2026-12-25T01:01:30Z', 0, 'live_intake', '2026-12-25T01:00:00Z')
+  db.prepare("UPDATE live_intake_lease_v1 SET state='idle', last_success_at='2026-12-25T01:00:05Z', last_status='ok', updated_at='2026-12-25T01:00:05Z' WHERE lease_key='live_intake_runner'").run()
+  const row = db.prepare("SELECT state, last_status FROM live_intake_lease_v1 WHERE lease_key='live_intake_runner'").get() as { state: string; last_status: string }
+  assert.equal(row.state, 'idle')
+  assert.equal(row.last_status, 'ok')
+}
+
+// The generated domain schema carries the same Live tables (0005-0009, 0011) and 0010 index.
 {
   const schema = fs.readFileSync(path.join('domain-schemas', 'execution.sql'), 'utf8')
-  for (const table of LIVE_TABLES) assert.match(schema, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}`))
+  for (const table of [...LIVE_TABLES, 'live_intake_lease_v1']) assert.match(schema, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}`))
   assert.match(schema, /CREATE INDEX IF NOT EXISTS idx_broker_execution_intents_symbol_side/)
 }
 console.log('live ledger migration contract passed')

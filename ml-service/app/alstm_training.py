@@ -385,13 +385,20 @@ def load_serving_model(bucket, entry: dict):
     return model, norm
 
 
-def alstm_batch_predict(payloads: list[dict], *, signal_date: str, entry: dict, bucket=None) -> dict:
+def alstm_batch_predict(payloads: list[dict], *, signal_date: str, entry: dict, bucket=None,
+                        expected_sessions=None) -> dict:
     """Daily serving stage: {results: [...], n_input, n_success, receipt}."""
     if bucket is None:
         from .model_store import _get_bucket
         bucket = _get_bucket()
     model, norm = load_serving_model(bucket, entry)
-    results, receipt = fam.predict_payloads(model, norm, payloads, signal_date=str(signal_date)[:10])
+    results, receipt = fam.predict_payloads(
+        model,
+        norm,
+        payloads,
+        signal_date=str(signal_date)[:10],
+        expected_sessions=expected_sessions,
+    )
     return {"results": results, "n_input": len(payloads),
             "n_success": sum(1 for r in results if not r.get("error")), "receipt": receipt,
             "version": entry.get("version"), "math": "alstm_alpha360_v1"}

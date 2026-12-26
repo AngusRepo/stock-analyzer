@@ -11,6 +11,12 @@ import json
 import time
 import numpy as np
 
+from .sequence_training import (
+    SERVING_CALENDAR_LOOKBACK_SESSIONS,
+    canonical_session_calendar,
+    dropped_window_sessions,
+    validate_serving_calendar,
+)
 from .timexer_contract import metadata_contract, SCORE_SEMANTIC, canonical_checksum
 from .timexer_runtime import load_checkpoint, predict_asof
 
@@ -64,7 +70,8 @@ def feature_receipt(bucket, reference, signal_date, *, expected_semantic="formal
 
 
 def batch_predict(*, series_list, artifact_identity, feature_source, signal_date,
-                  version, horizon_used=5, bucket=None, pit_feature_sources=None):
+                  version, horizon_used=5, bucket=None, pit_feature_sources=None,
+                  expected_sessions=None, receipt_out=None):
     import torch
     from .model_store import _get_bucket
     started = time.monotonic()
@@ -110,9 +117,6 @@ def batch_predict(*, series_list, artifact_identity, feature_source, signal_date
         raise ValueError('pit_contract_version_serving_mismatch')
     if projection and receipt['feature_names_path'] not in receipt['output_checksums']:
         raise ValueError('timexer_projection_names_checksum_required')
-    torch.set_float32_matmul_precision('high')
-    model, settings = load_checkpoint(bucket.blob(identity['artifact_path']).download_as_bytes(),
-        expected_checksum=identity['checksum'], expected_variant=config['variant'], device='cuda')
     histories = {}
     for row in series_list:
         symbol = str(row.get('symbol') or row.get('stock_id') or '')
@@ -120,7 +124,71 @@ def batch_predict(*, series_list, artifact_identity, feature_source, signal_date
                 or not row.get('dates') or row['dates'][-1] > signal_date):
             raise ValueError('timexer_price_history_identity_invalid')
         histories[symbol] = (row['dates'], row['prices'])
-    calendar = sorted({d for dates,_ in histories.values() for d in dates})
+    union_calendar = sorted({str(d)[:10] for dates, _ in histories.values() for d in dates if d})
+    calendar = canonical_session_calendar([{'dates': dates} for dates, _ in histories.values()])
+    window_len = int((config.get('architecture') or {}).get('seq_len') or 168)
+    dropped_sessions = dropped_window_sessions(
+        union_calendar=union_calendar,
+        canonical_calendar=calendar,
+        window_sessions=window_len,
+    )
+    cal_check = validate_serving_calendar(
+        calendar=calendar,
+        expected_sessions=expected_sessions,
+        signal_date=signal_date,
+        lookback_sessions=SERVING_CALENDAR_LOOKBACK_SESSIONS,
+    )
+    common_meta = {
+        'model': 'TimeXer',
+        'version': version,
+        'horizon_used': 5,
+        'score_semantic_version': SCORE_SEMANTIC,
+        'artifact_id': identity['artifact_id'],
+        'artifact_checksum': identity['checksum'],
+        'feature_receipt_checksum': receipt['receipt_checksum'],
+        **({'feature_projection': {'source_semantic': LEGACY_SEMANTIC,
+            'target_semantic': FEATURE131_SEMANTIC, 'feature_names_sha256': FEATURES131_SHA256}} if projection else {}),
+        'inference_device': 'cuda',
+        'matmul_precision': 'high',
+    }
+    if not cal_check['ok']:
+        batch_reason = cal_check['reason']
+        missing_sessions = list(cal_check['missing_sessions'])
+        results = [
+            {
+                'symbol': symbol,
+                'raw_score': None,
+                'forecast_pct': None,
+                'available': False,
+                'reason': batch_reason,
+                'error': batch_reason,
+                **({'missing_sessions': missing_sessions} if missing_sessions else {}),
+                **common_meta,
+            }
+            for symbol in histories
+        ]
+        calendar_receipt = {
+            'calendar_sessions': len(calendar),
+            'union_sessions': len(union_calendar),
+            'dropped_sessions': dropped_sessions,
+            'missing_sessions': missing_sessions,
+            'calendar_status': batch_reason,
+            'reason_counts': {batch_reason: len(results)} if results else {},
+            'scored': 0,
+            'unavailable': len(results),
+            'expected_window_sessions': cal_check['expected_window_sessions'],
+            'signal_session_present': bool(calendar and calendar[-1] == str(signal_date)[:10]),
+        }
+        print('TIMEXER_INFERENCE', config['variant'], len(results), 0,
+              round(time.monotonic() - started, 3),
+              json.dumps(calendar_receipt, sort_keys=True), flush=True)
+        if isinstance(receipt_out, dict):
+            receipt_out.clear()
+            receipt_out.update(calendar_receipt)
+        return results
+    torch.set_float32_matmul_precision('high')
+    model, settings = load_checkpoint(bucket.blob(identity['artifact_path']).download_as_bytes(),
+        expected_checksum=identity['checksum'], expected_variant=config['variant'], device='cuda')
     outputs, seen = {}, set()
     prefix = feature_source['source_gcs_prefix'].rstrip('/')
     for index in range(receipt['batch_count']):
@@ -153,18 +221,52 @@ def batch_predict(*, series_list, artifact_identity, feature_source, signal_date
         outputs.update({row['symbol']: row for row in predictions})
         del matrix, features
     results = []
+    reason_counts = {}
     for symbol in histories:
         row = outputs.get(symbol, {'symbol':symbol, 'raw_score':None, 'available':False,
                                   'reason':'timexer_causal_context_unavailable'})
-        results.append({**row, 'forecast_pct':row['raw_score'], 'model':'TimeXer',
-            'version':version, 'horizon_used':5, 'score_semantic_version':SCORE_SEMANTIC,
-            'artifact_id':identity['artifact_id'], 'artifact_checksum':identity['checksum'],
-            'feature_receipt_checksum':receipt['receipt_checksum'],
-            **({'feature_projection':{'source_semantic':LEGACY_SEMANTIC,
-                'target_semantic':FEATURE131_SEMANTIC,'feature_names_sha256':FEATURES131_SHA256}} if projection else {}),
-            'inference_device':'cuda', 'matmul_precision':'high'})
+        if not row.get('available'):
+            reason_key = str(row.get('reason') or 'timexer_causal_context_unavailable')
+            reason_counts[reason_key] = reason_counts.get(reason_key, 0) + 1
+        results.append({**row, 'forecast_pct':row['raw_score'], **common_meta})
     del model
     torch.cuda.empty_cache()
+    n_scored = sum(1 for r in results if r.get('available') is True)
+    calendar_receipt = {
+        'calendar_sessions': len(calendar),
+        'union_sessions': len(union_calendar),
+        'dropped_sessions': dropped_sessions,
+        'missing_sessions': [],
+        'calendar_status': 'ok',
+        'reason_counts': dict(sorted(reason_counts.items())),
+        'scored': n_scored,
+        'unavailable': len(results) - n_scored,
+        'expected_window_sessions': cal_check['expected_window_sessions'],
+        'signal_session_present': True,
+    }
     print('TIMEXER_INFERENCE', config['variant'], len(results),
-          sum(r['available'] for r in results), round(time.monotonic()-started,3), flush=True)
+          n_scored, round(time.monotonic()-started,3),
+          json.dumps(calendar_receipt, sort_keys=True), flush=True)
+    if isinstance(receipt_out, dict):
+        receipt_out.clear()
+        receipt_out.update(calendar_receipt)
     return results
+
+
+def batch_predict_with_receipt(*, series_list, artifact_identity, feature_source, signal_date,
+                               version, horizon_used=5, bucket=None, pit_feature_sources=None,
+                               expected_sessions=None):
+    receipt_out = {}
+    results = batch_predict(
+        series_list=series_list,
+        artifact_identity=artifact_identity,
+        feature_source=feature_source,
+        signal_date=signal_date,
+        version=version,
+        horizon_used=horizon_used,
+        bucket=bucket,
+        pit_feature_sources=pit_feature_sources,
+        expected_sessions=expected_sessions,
+        receipt_out=receipt_out,
+    )
+    return results, receipt_out

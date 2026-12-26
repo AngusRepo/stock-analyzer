@@ -1,11 +1,15 @@
 {
   "schema_version": "native-paper-behavior-release-v1",
-  "execution_owner_version": "native-paper-v1:20118bad53d50965daa914d101e509d1b77fd8e060f54d759f066830b57c7a8a",
+  "execution_owner_version": "native-paper-v1:51d1d8707e7467dc28f9bbecde66831d3a3aaf1b4d4a8923d0637e42f5372851",
   "scope": "paper",
   "source_equivalence": false,
   "maturity_transfer": false,
   "efficacy_status": "unproven",
-  "authorization": "Wei 12/25 AQ「17 支都上，今天過審的急件也上 (Recommended)」(new-grant train-20261225)",
+  "authorization": "Wei 12/25 AQ「8 支都上，修好的也跟上 (Recommended)」、「7 支都提前 (Recommended)」；設定清理 Wei 12/26 AQ「順便刪 (Recommended)」(new-grant train-20261226)",
   "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
-  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261225-ng"
+  "runtime_admission": "ml:active8:paper_runtime_approval:v1:train-20261226-ng",
+  "policy_runtime_admissions": [
+    "ml:active8:paper_runtime_approval:v1:train-20261226-ng-p1",
+    "ml:active8:paper_runtime_approval:v1:train-20261226-ng-p2"
+  ]
 }

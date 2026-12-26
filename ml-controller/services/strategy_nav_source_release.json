@@ -4,10 +4,10 @@
   "source_equivalence": false,
   "maturity_transfer": false,
   "production_baseline_verified": true,
-  "production_baseline_source": "a63b7b5fd0cfdd730f2040233e8159025a6dab24",
+  "production_baseline_source": "0ac9536d835f43e586ee168dadae4d5d1e39a135",
   "production_baseline_receipt_checksum": "c422fb0a8e9a4a110058d1df11a7cd4a8ef49a292708bb3b3b9cf1cb5c38a15d",
-  "prior_approval_checksum": "88cc90ae41ee990ba072ccf65e92f3f76985b0ddfc5aeb1d06ce079e03bccb5c",
-  "prior_configuration_checksum": "12e8bedfb1e67f5c6761adb1891ff22746fc81bdad8f23e074fbae7c390d067f",
+  "prior_approval_checksum": "ac5a51de513085c78570a1c7c05aa11cfb98d364fac23313053b5c43ccc64151",
+  "prior_configuration_checksum": "5f28568d327ff21d517909971eff9dcb6df59cda0a5863d87709d3800e31897d",
   "approved_sources": {
     "allocator_source_identity": {
       "recommendation_service.py": "bb58f2e280db7bc7ec7063e837b2b3e8fc419994f1a02d79451a4600e9604b1e",
@@ -20,7 +20,7 @@
       "strategy_nav_distribution.py": "20d2f874f1355460b2198638227aae4da1f4ecc22e1805d7eefb43618865f8c0",
       "expected_return_numeric.py": "8a7b117581404a58c2fe3382c65ea3ba5ccffb3d503a1233e3f59b58b646e11c",
       "active_model_policy.py": "23f1a3f2973a8601948463b05754c7485b247c2bf866bae83fc902718962de93",
-      "paired_nav_collection.py": "b1e7ccbe627083470dffb09e7b2f7f722c1614613e15b4fdb29f89f70ea519c8",
+      "paired_nav_collection.py": "19b3ff89927e60a283dcd4df67b911d5f9364822bb30c64cd72d1344923deea4",
       "paired_nav_opb_prior.py": "1a562eff2121c4bab8d5cfb7b13db4ea0aa769ea239bc27d5a7004a3bc0ca590",
       "opb_nav_control.py": "27d1875e1754a7f7eba142016422588596b7ba7100fecd82bf835bb954084136",
       "opb_nav_serving_source.json": "7f1fd9a3be8e2b383b77e12452ebcb2e449e7e46c43ab94138153092a9c4930d",
@@ -34,18 +34,18 @@
       "l4_tabpack_budget_protocol.py": "232e57c94b413b8639f910813daeba193e997e3bed666a71418c5e5c4694005b",
       "l4_tabpack_median.py": "91917cb6185407027acdece3ed6173a59479a809828b6ec10072d3b59c27b925",
       "paper_strategy_mode.py": "15c283bbc24a667a23d37b247900a32c008771283a8dadf89543c53d9a164972",
-      "l4_portfolio.py": "4789548571e4062c4c05427b84b756e22eef4e5fe5bcd58562cb4ae80d824409",
-      "l4_distribution_runtime.py": "13b1ee50c0b8d4a381fc99cfd04c605d3c3bf1ba505967dddbccdda2bdba3453",
+      "l4_portfolio.py": "8bf81c555270f41fb891361851ccfc8e4a3d76b6c5eff5353b1f8f0b37eee1e5",
+      "l4_distribution_runtime.py": "115cd7f476281d2acd622235f0f6efd60f1c706aff01ed1b3774712c5da8bb4b",
       "l4_distribution_context.py": "7c85546bca8baabdacde365eeb636dceba17485987f01a2157919e882b6dee17",
-      "l4_risk_history.py": "036ab0a81d05931c0d48b59d1bff6177b71b8d4270d8cd85281466f38b0fede3",
-      "l4_dated_risk.py": "f10c43919802a8e86b0fd15e8db744a411cf3a9c6e94a117add5b5fd1ce84ada",
-      "l4_allocation_contract.py": "8c0ebcb0fee7ecda8f46eccfe70d18b39043b29ec701edf873f9283bbbd929c1",
+      "l4_risk_history.py": "aa921082118cb33cc68d162f5592d8db246215334ca88690d0529fdb66ec440b",
+      "l4_dated_risk.py": "70b03d28ca2e02e2be542151d2634508e1c86a8b3a92e9ff0853efec228e1ccf",
+      "l4_allocation_contract.py": "264e9e7d2031dbe89e10d7e233c21834b4513d9ef62d1a2e34c375279f3ecefa",
       "similarity_evidence.py": "900f6cf5983bfc2e6ff1f445bc67c83ab2271dca7fc45746c19490130003c9cd",
       "l4_position_constraints.py": "21350e3f1c757107e0ffd8ec9fdb15894abe4f7b75638278a9ee66fa0d894f47",
       "l4_excluded_pairs.py": "3382b8796b1dae227005c6595b8c4cd648a143fb09f6d91aa299ccf3c19a5954",
-      "l4_sealed_execution.py": "b8fe8ea2c7c2ea8db380c12543885b80c92c57e51b26f9efd9a5c2785f3440c8",
+      "l4_sealed_execution.py": "639778973ea5a07d9f1c005fa13516e1bd76033d5935e6ea1afedb9e5459e4d6",
       "l4_execution_evidence.py": "46346b4c003e822b5dff719ccebfd8bcfe1577fafa00f6bf758d021559f5578d",
-      "l4_opb_selection.py": "a8a242999bbf8ef684104e6f4513897490820ef8ce4a14a65344d03a3ccb6208",
+      "l4_opb_selection.py": "682712032f7b426ed159a44bd5fec8e9733765ccb9d7e2ce7dec9cce102c6ba9",
       "l4_numeric_contract.py": "8328964aa3c15cdb0241945f3838097b7fce5c393049e5f2a454581999fb3203",
       "l4_opb_arm_replay.py": "48b27b909605fa1a27f0b21c32dce8594d646e18d17b19ff523845b2dcb83fbb",
       "forward_net_return.py": "8057de678399be65bf33d82254e640cef0aeb09c608dcd3c089f9c013e2f3eac",
@@ -59,7 +59,7 @@
     "l3_inference_source_identity": {
       "paired_nav_recommendation_path.py": "3a8be14e6f27661ed40c0c77263d38f3bebd0401e9220a3eaac3e7342eb8146a",
       "strict_json_clone.py": "0eae919d581b4f57fa4950224c72e901ec04a244354d5ec252a3c6ff4d383466",
-      "paired_nav_l3_candidate.py": "e63dc44b6598c40c8b4383800180d4cfc49e764f3d6f0ca9b7559fa292a4a454",
+      "paired_nav_l3_candidate.py": "3d2b7d68c67d810975fee0d08d5d01030e0c2d962127d27941680f2433edb6c2",
       "paired_nav_l3_dispatch.py": "19bdfef7cff0231db33a76f76772bdded13ed8f96d35587bf6d0dbff76010f48",
       "paired_nav_strategy_bundle.py": "704cad33fd74f3d7f7bebabe73cf005c912f546d2c597439afaf2e4075172628",
       "recommendation_service.py": "bb58f2e280db7bc7ec7063e837b2b3e8fc419994f1a02d79451a4600e9604b1e",
@@ -99,9 +99,46 @@
       "r33_serving_inputs.py": "47a818f1362602fa27e7d93406059dc7adfc382061098f81f9455f65e9507f33",
       "r33_cutover.py": "78b8f3cfc06e4589c30226205184f47b6047f9075eadd85969d5dd3155073939",
       "l4_extreme_vol_admission.py": "b502116f1a3725eff0fb4eabc032777cf91def65be57a8065ba8e73bdcc0a5a8",
-      "alpha_model_roster.py": "cca56f6bd833031e65c9674a53abca0e3d2a2c74566a87192c844bd7148d545c"
+      "alpha_model_roster.py": "9e9cbc5eb02a335b8dfac17fb9db73e923108338bad060b2fc76ea7b11e6123d"
     }
   },
-  "execution_owner_version": "native-paper-v1:20118bad53d50965daa914d101e509d1b77fd8e060f54d759f066830b57c7a8a",
-  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md"
+  "execution_owner_version": "native-paper-v1:51d1d8707e7467dc28f9bbecde66831d3a3aaf1b4d4a8923d0637e42f5372851",
+  "review": "output/herdr-handoff-20261018/sys-cleanup-20261028/runbook_k20_repin_grant.md",
+  "policy_activations": [
+    {
+      "schema_version": "l4-policy-circuit-scales-change-v2",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "removed_circuit_paths": [
+        "bullAlignmentThreshold"
+      ],
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "previous_circuit_checksum": "76f9cabcbc41e980cf605cac97de1f1491e6558521b1d6f3c3db607f5a09a44c",
+      "next_circuit_checksum": "52c41ea21c0ff947fc2b0cf14ca7bd62250cf68b48ac6336eee6de801a9bfa56",
+      "engineering_receipt_checksum": "080a801a756a0c4380f29dd583e395cd50c8080db88f4106e79ca21c119e6c71",
+      "source_reference": "Wei 12/26 AQ「順便刪 (Recommended)」"
+    },
+    {
+      "schema_version": "l4-policy-intraday-dead-fields-removal-v1",
+      "scope": "paper",
+      "maturity_transfer": false,
+      "account_reset": false,
+      "removed_intraday_keys": [
+        "maxRescoreExitsPerDay",
+        "rescoreDecaySensitivity",
+        "rescoreExitThreshold",
+        "rescoreWarnThreshold"
+      ],
+      "previous_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_checksum": "20290c021ce5ce8184435f8198643da1658d02c09e82bf880228e7d81eea562e",
+      "next_policy_identity": "9f21a5f39afa9aa0bc68eabaa7e6503c5c3d22c3fe6b0c447c34057cc7d94633",
+      "previous_intraday_checksum": "22bea9df4cacbba9f113d9df8c12882506e97dfe23d04d3700cb8dbfc85e61ad",
+      "next_intraday_checksum": "18de120d4836cbde2878761fb26cb061bab5cb1edaf8c13f694965f2e9f5f2a7",
+      "engineering_receipt_checksum": "0be1185eec82627b2494ca31567f014441d4e7a865db2a07a23d69fc15419295",
+      "source_reference": "Wei 12/26 AQ「順便刪 (Recommended)」"
+    }
+  ]
 }

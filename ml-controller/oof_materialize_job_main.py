@@ -359,6 +359,11 @@ async def _execute_oof_lifecycle(
         ensure_active8_daily_prep,
     )
     from services.external_producer import validate_producer_mode
+    from services.r33_roster_selection import verify_expected_r33_env
+
+    # Card #968 F1: verify 4-env parity against controller service BEFORE prep or training dispatch.
+    # Skipped cleanly when OOF_MATERIALIZE_EXPECTED_R33_ENV is absent (manual direct Job run).
+    verify_expected_r33_env()
 
     validated_oof_producer = (
         validate_producer_mode(oof_producer, field_name="oof_producer")
@@ -680,6 +685,16 @@ def _summary(run_id: str, result: dict[str, Any], *, mode: str) -> str:
         or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
     ):
         parts.append("external_runner_stale=true")
+    incumbent_health = result.get("incumbent_health")
+    if isinstance(incumbent_health, dict) and incumbent_health:
+        parts.append(f"incumbent_health={incumbent_health.get('status') or 'unknown'}")
+        if "incumbent_healthy" in incumbent_health:
+            ih_val = incumbent_health.get("incumbent_healthy")
+            parts.append(
+                f"incumbent_healthy={'null' if ih_val is None else ('true' if ih_val else 'false')}"
+            )
+        if incumbent_health.get("reason"):
+            parts.append(f"incumbent_health_reason={str(incumbent_health['reason'])[:120]}")
     if result.get('comparison_review_status'):
         parts.extend(['comparison_review=' + result['comparison_review_status'],
             'completion_scope=' + result['completion_scope']])
@@ -1060,6 +1075,8 @@ async def _run() -> int:
                 raise RuntimeError(f"invalid OOF materialize mode: {mode}")
             if cadence not in {"daily", "weekly", "monthly"}:
                 raise RuntimeError(f"invalid OOF materialize cadence: {cadence}")
+            from services.r33_roster_selection import verify_expected_r33_env
+            verify_expected_r33_env()
             oof_producer = (
                 validate_producer_mode(oof_producer_raw, field_name="OOF_MATERIALIZE_OOF_PRODUCER")
                 if oof_producer_raw is not None
@@ -1205,6 +1222,20 @@ async def _run() -> int:
             or (result.get("full_fit_dispatch") or {}).get("external_runner_stale") is True
         ):
             payload["metadata"]["external_runner_stale"] = True
+        incumbent_health = result.get("incumbent_health")
+        if isinstance(incumbent_health, dict) and incumbent_health:
+            ih_meta: dict[str, Any] = {
+                "status": incumbent_health.get("status"),
+                "incumbent_healthy": incumbent_health.get("incumbent_healthy"),
+                "reason": incumbent_health.get("reason"),
+                "path": incumbent_health.get("path"),
+                "alert_triggered": bool(incumbent_health.get("alert_triggered")),
+                "alert_sent": bool(incumbent_health.get("alert_sent")),
+                "report_only": True,
+            }
+            if incumbent_health.get("elapsed_seconds") is not None:
+                ih_meta["elapsed_seconds"] = incumbent_health.get("elapsed_seconds")
+            payload["metadata"]["incumbent_health"] = ih_meta
         resolved_oof_producer, resolved_full_fit_producer, authorized_at = await asyncio.to_thread(
             _resolve_callback_producer_metadata_sync,
             cadence=cadence,

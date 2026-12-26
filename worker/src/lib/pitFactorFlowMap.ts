@@ -146,6 +146,130 @@ export const PIT_FACTOR_FUNNEL_POINTS_SQL = `WITH canonical_runs AS MATERIALIZED
          ON i.run_id = r.run_id AND i.stage = ?
       ORDER BY i.date ASC, i.id ASC`
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: ops.screener_funnel_runs, ops.canonical_run_heads, ops.screener_funnel_items,
+// market.sector_taxonomy_snapshot_runs_v1, market.sector_taxonomy_membership_snapshots_v1,
+// learning.pit_factor_shadow_daily_v1, core.stocks (all read-only).
+export const PIT_FACTOR_FUNNEL_POINTS_PG_SQL = `WITH canonical_runs AS MATERIALIZED (
+       SELECT r.run_id, r.date, r.candidate_count
+         FROM ops.screener_funnel_runs r
+         JOIN ops.canonical_run_heads h
+           ON h.run_id = r.run_id
+          AND h.logical_run_key = 'screener:' || r.date || ':TW:production:market_screener'
+        WHERE r.date <= $1
+          AND r.status = 'success'
+          AND EXISTS (
+            SELECT 1 FROM ops.screener_funnel_items x
+             WHERE x.run_id = r.run_id AND x.stage = $2
+          )
+        ORDER BY r.date DESC, r.run_id ASC
+        LIMIT $3
+     )
+     SELECT i.date, i.symbol, i.name, i.evidence, r.candidate_count
+       FROM canonical_runs r
+       INNER JOIN ops.screener_funnel_items i
+         ON i.run_id = r.run_id AND i.stage = $4
+      ORDER BY i.date ASC, i.id ASC`
+
+export function buildPitFactorTaxonomyMembershipPgSql(dateCount: number): string {
+  if (!Number.isInteger(dateCount) || dateCount < 1) {
+    throw new Error(`pit_factor_taxonomy_invalid_date_count:${dateCount}`)
+  }
+  const dateValues = Array.from({ length: dateCount }, (_, i) => `($${i + 1}::text)`).join(', ')
+  const pTag1 = dateCount + 1
+  const pTag2 = dateCount + 2
+  const pTag3 = dateCount + 3
+  const pSymJson = dateCount + 4
+  const pParent1 = dateCount + 5
+  const pParent2 = dateCount + 6
+  return `
+      WITH requested_dates(signal_date) AS (VALUES ${dateValues}),
+      snapshot_candidates AS (
+        SELECT requested_dates.signal_date,
+               snapshot_runs.snapshot_date,
+               snapshot_runs.membership_checksum,
+               ROW_NUMBER() OVER (
+                 PARTITION BY requested_dates.signal_date
+                 ORDER BY snapshot_runs.snapshot_date DESC, snapshot_runs.snapshot_id ASC
+               ) AS rn
+          FROM requested_dates
+          JOIN market.sector_taxonomy_snapshot_runs_v1 snapshot_runs
+            ON snapshot_runs.tag_type = $${pTag1}
+           AND snapshot_runs.status = 'ready'
+           AND snapshot_runs.snapshot_date <= requested_dates.signal_date
+      ),
+      storage_candidates AS (
+        SELECT candidates.signal_date,
+               storage_runs.snapshot_date,
+               storage_runs.snapshot_id,
+               ROW_NUMBER() OVER (
+                 PARTITION BY candidates.signal_date
+                 ORDER BY storage_runs.snapshot_date DESC, storage_runs.snapshot_id ASC
+               ) AS rn
+          FROM snapshot_candidates candidates
+          JOIN market.sector_taxonomy_snapshot_runs_v1 storage_runs
+            ON storage_runs.tag_type = $${pTag2}
+           AND storage_runs.status = 'ready'
+           AND storage_runs.membership_checksum = candidates.membership_checksum
+           AND storage_runs.snapshot_date <= candidates.snapshot_date
+         WHERE candidates.rn = 1
+           AND EXISTS (
+             SELECT 1 FROM market.sector_taxonomy_membership_snapshots_v1 probe
+              WHERE probe.snapshot_id = storage_runs.snapshot_id
+                AND probe.snapshot_date = storage_runs.snapshot_date
+                AND probe.tag_type = storage_runs.tag_type)
+      ),
+      resolved_snapshots AS (
+        SELECT signal_date, snapshot_date, snapshot_id
+          FROM storage_candidates
+         WHERE rn = 1
+      )
+      SELECT resolved.signal_date AS date, membership.symbol, membership.tag
+        FROM resolved_snapshots resolved
+        JOIN market.sector_taxonomy_membership_snapshots_v1 membership
+          ON membership.snapshot_date = resolved.snapshot_date
+         AND membership.snapshot_id = resolved.snapshot_id
+         AND membership.tag_type = $${pTag3}
+         AND membership.source = 'finlab.security_industry_themes'
+       WHERE membership.symbol IN (SELECT jsonb_array_elements_text($${pSymJson}::text::jsonb))
+         AND ($${pParent1}::text IS NULL OR sv_compat.json_extract(membership.source_lineage_json, '$.parent') = $${pParent2})
+       ORDER BY resolved.signal_date ASC, membership.symbol ASC, membership.tag ASC
+    `
+}
+
+export function buildPitFactorStockSeriesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`pit_factor_stock_series_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${3 + i}`).join(', ')
+  return `WITH recent_dates AS (
+       SELECT DISTINCT signal_date
+         FROM learning.pit_factor_shadow_daily_v1
+        WHERE signal_date <= $1
+          AND decision_effect = 'none'
+        ORDER BY signal_date DESC
+        LIMIT $2
+     )
+     SELECT signal_date, symbol, industry, residual_momentum_rank,
+            breadth_rank, flow_diffusion_rank, research_base_score,
+            research_shadow_score, factor_contract_version
+       FROM learning.pit_factor_shadow_daily_v1
+      WHERE signal_date IN (SELECT signal_date FROM recent_dates)
+        AND symbol IN (${placeholders})
+        AND residual_weight = 0.10
+        AND primary_horizon_sessions = 10
+        AND decision_effect = 'none'
+      ORDER BY signal_date ASC, symbol ASC`
+}
+
+export function buildPitFactorStockNamesPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount < 1) {
+    throw new Error(`pit_factor_stock_names_invalid_symbol_count:${symbolCount}`)
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(', ')
+  return `SELECT symbol, name FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
 async function loadFunnelPoints(env: Bindings, requestedDate: string, days: number): Promise<PitFactorFunnelPoint[]> {
   const opsDb = databaseForDataDomain(env, 'ops')
   const { results } = await opsDb.prepare(PIT_FACTOR_FUNNEL_POINTS_SQL)

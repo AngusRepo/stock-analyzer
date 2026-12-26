@@ -1,5 +1,20 @@
 import { verifiedCanonicalSessions } from './canonicalSessionIntegrity'
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared writers on market.market_trading_sessions:
+//   - worker/src/lib/indicatorSessionPrerequisite.ts (single-row PK upsert)
+//   - worker/src/lib/priceHorizonProjection.ts (PK upsert)
+//   - ml-controller/services/retention_archive.py (cold retention)
+//   - worker/src/lib/retentionExactRows.ts (retention exact-row delete)
+export const INDICATOR_SESSION_UPSERT_PG_SQL = `
+  INSERT INTO market.market_trading_sessions (session_date, source, sample_size)
+  VALUES ($1, $2, $3)
+  ON CONFLICT (session_date) DO UPDATE SET
+    source = EXCLUDED.source,
+    sample_size = EXCLUDED.sample_size,
+    materialized_at = to_char(CURRENT_TIMESTAMP AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+`
+
 /** Refresh the source-verified calendar before risk/HMM reads it. No labels or models. */
 export async function materializeIndicatorSessions(db: D1Database, date: string): Promise<number> {
   const end = new Date(date + 'T00:00:00Z')

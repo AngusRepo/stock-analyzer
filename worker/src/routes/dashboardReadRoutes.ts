@@ -81,6 +81,37 @@ export const DASHBOARD_PBO_LATEST_SQL: DualSqlSpec = {
     'go_live_verdict, verdict_reason, created_at ' +
     'FROM research.pbo_results ORDER BY run_date DESC, created_at DESC NULLS LAST LIMIT 1',
 }
+
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared tables: core.stocks, market.stock_prices, paper.paper_execution_events,
+// market.sector_flow, paper.decision_logs (all read-only).
+export const DASHBOARD_STOCK_IDENTITY_PG_SQL =
+  'SELECT id, symbol, name, market, sector FROM core.stocks WHERE id = $1'
+
+export const DASHBOARD_STOCK_PRICES_PG_SQL =
+  'SELECT date, open, high, low, close, volume FROM market.stock_prices WHERE stock_id = $1 AND date >= $2 ORDER BY date ASC'
+
+export const DASHBOARD_PAPER_PREVIEW_EVENTS_PG_SQL = `
+  SELECT event_type, status, reason, detail_json, created_at
+  FROM paper.paper_execution_events
+  WHERE symbol = $1
+    AND event_type IN ('finlab_preview', 'finlab_execution_preview')
+    AND status IN ('blocked', 'warning', 'error')
+  ORDER BY created_at DESC, id ASC
+  LIMIT 50
+`
+
+export const DASHBOARD_SECTOR_FLOW_BY_SECTOR_PG_SQL = `
+  SELECT date, sector, classification, total_net, foreign_net, trust_net
+  FROM market.sector_flow
+  WHERE sector = $1
+  ORDER BY date DESC, classification DESC NULLS LAST, id DESC
+  LIMIT $2
+`
+
+export const DASHBOARD_DECISION_LOGS_BY_DATE_PG_SQL =
+  'SELECT * FROM paper.decision_logs WHERE date = $1 ORDER BY total_score DESC NULLS LAST, id ASC'
+
 import {
   ARCHIVED_STATUS_LABEL,
   loadDrainedDatasetArchiveStatus,

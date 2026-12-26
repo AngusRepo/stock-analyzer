@@ -17,6 +17,22 @@ logger = logging.getLogger(__name__)
 
 # Industry taxonomy is owned exclusively by FinLab canonical materialization.
 
+# Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+# Shared table: market.finlab_taxonomy_tags (read-only).
+SECTOR_SERVICE_FINLAB_INDUSTRY_MAPPING_PG_SQL = """
+SELECT symbol, tag
+  FROM (
+    SELECT symbol, tag,
+           ROW_NUMBER() OVER (
+             PARTITION BY symbol ORDER BY sv_compat.sqlite_date(as_of_date) DESC NULLS LAST, tag ASC
+           ) AS rn
+      FROM market.finlab_taxonomy_tags
+     WHERE tag_type = 'industry'
+       AND source = 'finlab.security_categories'
+  ) AS ranked
+ WHERE rn = 1
+""".strip()
+
 
 
 # ─── Utility Functions ────────────────────────────────────────────────────────

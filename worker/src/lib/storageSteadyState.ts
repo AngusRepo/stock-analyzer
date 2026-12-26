@@ -24,6 +24,13 @@ export const STEADY_STATE_SESSIONS_SQL = `SELECT session_date
  WHERE session_date >= ?
    AND session_date <= ?`
 
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared table: market.market_trading_sessions (read-only).
+export const STEADY_STATE_SESSIONS_PG_SQL = `SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date >= $1
+   AND session_date <= $2`
+
 export type StorageSteadyStateExemption = {
   readonly night_date: string
   readonly binding_name: string

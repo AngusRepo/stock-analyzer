@@ -32,6 +32,276 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "worker/src/lib/auditJsonArchive.ts",
+      "sql_contains": "WITH backed_up AS MATERIALIZED (SELECT value FROM json_each(?)) UPDATE ${target.table}",
+      "lock": "pg_advisory_xact_lock(hashtextextended('audit_json_archive:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "AUDIT_JSON_LOCK_TIMEOUT_PG_SQL",
+        "AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL",
+        "buildAuditJsonCompareAndSwapRowLockPgSql",
+        "FOR UPDATE"
+      ],
+      "rationale": "Content-checked CAS scrub across 6 archived tables (plus optional ref_v2_move legacy_rowid MAX()+1+ord on learning.strategy_decision_log); per-table advisory xact lock with 5s lock_timeout + standalone ORDER BY pk ASC FOR UPDATE row lock serialize concurrent archival batches and non-archival writers."
+    },
+    {
+      "file": "worker/src/lib/auditJsonArchive.ts",
+      "sql_contains": "UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE((SELECT MAX(${target.keyColumn}) FROM ${target.table}), 0))",
+      "lock": "single_row",
+      "rationale": "SQLite-only sqlite_sequence B-tree page compaction (DESIGN_CHANGE_REQUIRED); never executed on Cloud SQL PG16 (PG uses in-place CAS under audit_json_archive advisory lock + VACUUM)."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE rowid IN ( SELECT rowid FROM scheduler_execution_tickets_v1",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "LOCAL_MAINT_LOCK_TIMEOUT_PG_SQL",
+        "O4_TICKET_CLEANUP_ADVISORY_LOCK_PG_SQL",
+        "O4_TICKET_TERMINAL_45D_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "O-4 bounded 45d content-checked DELETE on ops.scheduler_execution_tickets_v1; advisory xact lock with 5s lock_timeout + standalone ORDER BY legacy_rowid ASC LIMIT 250 FOR UPDATE row lock prevent concurrent cleanup overlap and status-transition races."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM scheduler_execution_tickets_v1 WHERE expires_at < CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:scheduler_execution_tickets_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "LOCAL_MAINT_LOCK_TIMEOUT_PG_SQL",
+        "O4_TICKET_CLEANUP_ADVISORY_LOCK_PG_SQL",
+        "O4_TICKET_TERMINAL_400D_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "400d fallback content-checked DELETE on ops.scheduler_execution_tickets_v1; shares ops:scheduler_execution_tickets_cleanup advisory xact lock + standalone ORDER BY legacy_rowid ASC FOR UPDATE row lock with the 45d path."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM data_retention_run_items WHERE run_id=? AND dataset_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "O4_NOOP_RETENTION_ADVISORY_LOCK_PG_SQL",
+        "O4_NOOP_ITEM_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-delete noop cleanup of ops.data_retention_run_items; advisory xact lock with 5s lock_timeout + standalone FOR UPDATE row lock prevent concurrent delete/update races."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM data_retention_runs WHERE run_id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_retention_noop_cleanup', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "O4_NOOP_RETENTION_ADVISORY_LOCK_PG_SQL",
+        "O4_NOOP_RUN_ROW_LOCK_PG_SQL",
+        "O4_NOOP_RUN_ITEMS_GUARD_SHARE_PG_SQL",
+        "FOR UPDATE",
+        "FOR SHARE"
+      ],
+      "rationale": "Select-then-delete noop cleanup of ops.data_retention_runs guarded by NOT EXISTS on ops.data_retention_run_items; advisory xact lock + FOR UPDATE on run row + FOR SHARE guard on child items prevent deleting a run that gained items concurrently."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "UPDATE alert_rules SET last_triggered=datetime('now'), is_active=0 WHERE id=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "ALERT_RULES_USER_ADVISORY_LOCK_PG_SQL",
+        "CHECK_ALERTS_RULE_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-write in checkAlerts deactivating active alert_rules and inserting alert_notifications; shares per-user advisory xact lock key core:alert_rules:user:<user_id> with worker/src/routes/other.ts (Batch 955-b2) + standalone FOR UPDATE row lock to prevent duplicate triggers."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "INSERT INTO alert_notifications (user_id, alert_id, stock_symbol, rule_type, threshold, triggered_price)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:alert_rules:user:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "ALERT_RULES_USER_ADVISORY_LOCK_PG_SQL",
+        "CHECK_ALERTS_RULE_ROW_LOCK_PG_SQL",
+        "CHECK_ALERTS_INSERT_NOTIFICATION_PG_SQL"
+      ],
+      "rationale": "Paired with CHECK_ALERTS_DEACTIVATE_RULE_PG_SQL inside the same per-user advisory lock + FOR UPDATE transaction so overlapping checkAlerts runs never emit duplicate alert_notifications."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM alert_notifications WHERE created_at < datetime('now', '-1 year')",
+      "lock": "single_row",
+      "rationale": "Time-based retention prune on append-only core.alert_notifications inspecting only each row's own created_at column."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "DELETE FROM intraday_minute_bars WHERE trade_date < date('now', '-90 days')",
+      "lock": "single_row",
+      "rationale": "Time-based retention prune on market.intraday_minute_bars inspecting only each row's own trade_date column."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "INSERT INTO shareholding (stock_id, date, total_shares, holder_count",
+      "lock": "single_row",
+      "rationale": "Single-row idempotent upsert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/localMaintenance.ts",
+      "sql_contains": "INSERT OR REPLACE INTO factor_scores (feature, ic_mean, ic_std, icir, ic_trend, effective, updated_at)",
+      "lock": "single_row",
+      "rationale": "Dead legacy schema-mismatched write (DESIGN_CHANGE_REQUIRED; market.factor_scores schema has (stock_id, date, momentum1m, ...) not (feature, ic_mean, ...), swallowed by .catch(() => {}) in D1 and never executed on PG16)."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "-- Daily sector evidence must belong to this decision session",
+      "lock": "single_row",
+      "rationale": "Read-only SELECT on market.sector_flow_stocks LEFT JOIN market.sector_flow misclassified as verb='--' by inventory_all_sql.py due to leading SQL comment; performs zero writes."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "DELETE FROM daily_recommendations WHERE date = ? AND symbol = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "MARKET_SCREENER_LOCK_TIMEOUT_PG_SQL",
+        "PRUNE_SCREENER_SEED_ADVISORY_LOCK_PG_SQL",
+        "PRUNE_SCREENER_SEED_SYMBOL_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-delete stale seed prune on core.daily_recommendations for a given date; per-date advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock serialize concurrent screener seed writes/prunes. Phase 2 cutover precondition (CR r1 S4): all other shared core.daily_recommendations writers (screenerSeedQuality.ts, auditJsonArchive.ts, recommendation_service.py, native_paper_state.py, screener_core_replay.py) must acquire this same advisory lock before live PG wiring."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "DELETE FROM daily_recommendations WHERE date = ?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:daily_recommendations:date:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "MARKET_SCREENER_LOCK_TIMEOUT_PG_SQL",
+        "PRUNE_SCREENER_SEED_ADVISORY_LOCK_PG_SQL",
+        "PRUNE_SCREENER_SEED_ALL_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Full-date empty-seed prune on core.daily_recommendations; shares per-date advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock with per-symbol prune."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0 AND symbol=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SCREENER_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "SCREENER_WATCHLIST_SYMBOL_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Select-then-write screener watchlist rotation on core.stocks; advisory xact lock with 5s lock_timeout + standalone ORDER BY id ASC FOR UPDATE row lock prevent overlapping screener runs from wiping each other's active watchlist. Phase 2 cutover precondition (CR r1 S4): all other shared core.stocks watchlist writers listed in marketScreener.ts header must acquire this same advisory lock before live PG wiring."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "UPDATE stocks SET in_current_watchlist=0 WHERE source='screener' AND COALESCE(pinned,0)=0",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SCREENER_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "SCREENER_WATCHLIST_ALL_ROW_LOCK_PG_SQL",
+        "FOR UPDATE"
+      ],
+      "rationale": "Bulk screener watchlist clear on core.stocks when candidate set is empty; shares core:stocks:screener_watchlist advisory xact lock + standalone ORDER BY id ASC FOR UPDATE row lock."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT INTO stocks (symbol, name, market, sector, in_current_watchlist, source)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SCREENER_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "SCREENER_WATCHLIST_UPSERT_STOCK_PG_SQL"
+      ],
+      "rationale": "Step 2 of updateScreenerWatchlist on core.stocks; shares core:stocks:screener_watchlist advisory xact lock with Step 1 deactivation so concurrent screener rotations stay atomic."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "UPDATE stocks SET in_current_watchlist=1 WHERE symbol IN (${ph})",
+      "lock": "pg_advisory_xact_lock(hashtextextended('core:stocks:screener_watchlist', 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "SCREENER_WATCHLIST_ADVISORY_LOCK_PG_SQL",
+        "buildScreenerWatchlistEnsureActivePgSql"
+      ],
+      "rationale": "Post-seed watchlist activation safeguard on core.stocks; shares core:stocks:screener_watchlist advisory xact lock with updateScreenerWatchlist."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT INTO strategy_redundancy_artifacts_v1",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY artifact_id via ON CONFLICT (artifact_id) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT INTO screener_funnel_runs",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY run_id via ON CONFLICT (run_id) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT INTO screener_funnel_items",
+      "lock": "single_row",
+      "rationale": "Append-only funnel item insert with surrogate PRIMARY KEY id; inspects no other rows."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "UPDATE pipeline_runs SET status='ready'",
+      "lock": "single_row",
+      "rationale": "Single-row CAS transition scoped to PRIMARY KEY run_id AND status='writing'."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "UPDATE pipeline_runs SET status='failed'",
+      "lock": "single_row",
+      "rationale": "Single-row status transition scoped to PRIMARY KEY run_id."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT INTO sector_heat",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(date, sector) via ON CONFLICT (date, sector) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/marketScreener.ts",
+      "sql_contains": "INSERT OR IGNORE INTO screener_selection_history",
+      "lock": "single_row",
+      "rationale": "Single-row idempotent insert keyed on UNIQUE(date, symbol) via ON CONFLICT (date, symbol) DO NOTHING."
+    },
+    {
+      "file": "ml-controller/services/pit_residual_shadow_service.py",
+      "sql_contains": "INSERT INTO pit_factor_shadow_daily_v1",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY (signal_date, symbol) via ON CONFLICT (signal_date, symbol) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/indicatorSessionPrerequisite.ts",
+      "sql_contains": "INSERT INTO market_trading_sessions",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on PRIMARY KEY session_date via ON CONFLICT (session_date) DO UPDATE."
+    },
+    {
+      "file": "worker/src/lib/technicalIndicators.ts",
+      "sql_contains": "INSERT INTO technical_indicators",
+      "lock": "single_row",
+      "rationale": "Single-row upsert keyed on UNIQUE(stock_id, date) via ON CONFLICT (stock_id, date) DO UPDATE."
     }
   ]
 }

@@ -1398,3 +1398,327 @@ export function summarizeAuditJsonArchiveRun(result: AuditJsonArchiveRunResult):
 export function isAuditJsonArchiveTarget(value: string): value is AuditJsonArchiveTargetId {
   return TARGET_BY_ID.has(value as AuditJsonArchiveTargetId)
 }
+
+// Card #955 Batch 955-b3 (Phase 1 PG-native SQL — additive, not wired into live execution).
+// Shared writers across the 6 archived tables:
+//   - learning.strategy_decision_log: auditJsonArchive.ts, strategyLearning.ts, strategyNeutralRelabel.ts,
+//     legacyStrategyEvidenceMigration.ts, legacyHotDataRetirement.ts, retentionExactRows.ts,
+//     ml-controller/services/retention_archive.py, tools/validate_formal137_repair_roadmap.py
+//   - ops.screener_funnel_items: auditJsonArchive.ts, marketScreener.ts, artifactLifecycle.ts,
+//     pitResidualFunnelEnrichment.ts, datasetSnapshots.ts, legacyHotDataRetirement.ts,
+//     retentionExactRows.ts, ml-controller/services/retention_archive.py,
+//     ml-controller/services/recommendation_service.py, tools/screener_funnel_universe_backfill.ts,
+//     tools/screener_l05_receipt_backfill.ts
+//   - paper.paper_execution_events: auditJsonArchive.ts, paperExecutionEvents.ts, l4EntryContinuation.ts,
+//     paperCorporateActions.ts, paperCorporateOpeningBasis.ts, paperExitTasks.ts, paperWorkerTasks.ts,
+//     retentionExactRows.ts, ml-controller/services/retention_archive.py
+//   - paper.pending_buy_items: auditJsonArchive.ts, pendingBuyStore.ts, retentionExactRows.ts,
+//     ml-controller/services/retention_archive.py
+//   - paper.pending_buy_filter_audit: auditJsonArchive.ts, pendingBuyOrchestrator.ts, retentionExactRows.ts,
+//     ml-controller/services/retention_archive.py
+//   - core.daily_recommendations: auditJsonArchive.ts, marketScreener.ts, screenerSeedQuality.ts,
+//     ml-controller/services/recommendation_service.py, ml-controller/services/native_paper_state.py,
+//     ml-controller/services/screener_core_replay.py
+// SQLite-only `sqlite_sequence` compaction (`rewrite_move_seq` UPDATE/SELECT in `scrubArchivedRows`)
+// and SQLite-only `ref_v2_move` `rowid = MAX(rowid)+1+ord` (`moveRowid: true`) are NOT translated to PG:
+// PG MVCC reclaims space via VACUUM without mutating PK `id` or `legacy_rowid` (mutating `legacy_rowid`
+// ahead of PG's IDENTITY sequence causes `UniqueViolation` on subsequent inserts; tracked in
+// `DESIGN_CHANGE_REQUIRED_STATEMENTS` / `DESIGN_CHANGE_REQUIRED_VARIANTS`). PG uses in-place CAS for
+// `strategy_decision_log_ref_v2` and throws fail-closed if `moveRowid: true` or `moveAutoincrementSeqOffset` is passed.
+export const AUDIT_JSON_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const AUDIT_JSON_ARCHIVE_ADVISORY_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('audit_json_archive:' || $1::text, 0))"
+
+const AUDIT_JSON_PG_DOMAIN_BY_TABLE: Record<AuditJsonArchiveTable, 'core' | 'learning' | 'ops' | 'paper'> = {
+  strategy_decision_log: 'learning',
+  screener_funnel_items: 'ops',
+  paper_execution_events: 'paper',
+  pending_buy_items: 'paper',
+  pending_buy_filter_audit: 'paper',
+  daily_recommendations: 'core',
+}
+
+const AUDIT_JSON_PG_UPDATE_PREFIX_BY_TABLE: Record<AuditJsonArchiveTable, string> = {
+  strategy_decision_log: 'UPDATE learning.strategy_decision_log',
+  screener_funnel_items: 'UPDATE ops.screener_funnel_items',
+  paper_execution_events: 'UPDATE paper.paper_execution_events',
+  pending_buy_items: 'UPDATE paper.pending_buy_items',
+  pending_buy_filter_audit: 'UPDATE paper.pending_buy_filter_audit',
+  daily_recommendations: 'UPDATE core.daily_recommendations',
+}
+
+const AUDIT_JSON_PG_COL_CAST_BY_TABLE: Record<AuditJsonArchiveTable, Record<string, 'bigint' | 'double precision'>> = {
+  strategy_decision_log: {
+    matched: 'bigint',
+    match_score: 'double precision',
+    evaluable: 'bigint',
+  },
+  screener_funnel_items: {
+    id: 'bigint',
+    score_before: 'double precision',
+    score_after: 'double precision',
+    rank: 'bigint',
+  },
+  paper_execution_events: {
+    id: 'bigint',
+    account_id: 'bigint',
+    order_id: 'bigint',
+    pending_run_id: 'bigint',
+  },
+  pending_buy_items: {
+    id: 'bigint',
+    run_id: 'bigint',
+  },
+  pending_buy_filter_audit: {
+    id: 'bigint',
+    run_id: 'bigint',
+  },
+  daily_recommendations: {
+    id: 'bigint',
+    stock_id: 'bigint',
+    rank: 'bigint',
+    score: 'double precision',
+    confidence: 'double precision',
+  },
+}
+
+function auditJsonPgQualifiedTable(table: AuditJsonArchiveTable): string {
+  return `${AUDIT_JSON_PG_DOMAIN_BY_TABLE[table]}.${table}`
+}
+
+function auditJsonPgColumnExpr(table: AuditJsonArchiveTable, alias: string, column: string): string {
+  const cast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[table]?.[column]
+  const raw = `(${alias}.value->'original'->>'${column}')`
+  return cast ? `${raw}::${cast}` : raw
+}
+
+function auditJsonBlobLengthExprPg(target: AuditJsonTargetConfig): string {
+  return target.blobColumns.map((column) => `char_length(COALESCE(${column}, ''))`).join(' + ')
+}
+
+function auditJsonArchiveableWherePg(
+  target: AuditJsonTargetConfig,
+  startParamIndex: number,
+  literalThreshold?: number,
+): { sql: string; paramCount: number } {
+  if (target.mode === 'ref_v2_move') {
+    const unmarked = target.blobColumns
+      .map((column) => `COALESCE(${column}, '') NOT ILIKE '%"schema_version":"${AUDIT_JSON_REF_V2_SCHEMA}"%'`)
+      .join(' AND ')
+    // Single JSON parse via sv_compat.json_type (validates jsonb internally; zero duplicate parsing).
+    const hasObject = target.blobColumns
+      .map((column) => `sv_compat.json_type(${column}) = 'object'`)
+      .join(' OR ')
+    return { sql: `${unmarked} AND (${hasObject})`, paramCount: 0 }
+  }
+  const clauses = target.blobColumns.map((column, i) => {
+    const rhs = literalThreshold != null ? String(literalThreshold) : `$${startParamIndex + i}`
+    return `(
+      char_length(COALESCE(${column}, '')) > ${rhs}
+      AND COALESCE(${column}, '') NOT ILIKE '%"archived_to_r2":true%'
+    )`
+  })
+  return {
+    sql: clauses.join(' OR '),
+    paramCount: literalThreshold != null ? 0 : target.blobColumns.length,
+  }
+}
+
+function auditJsonPendingIndexWherePg(target: AuditJsonTargetConfig, minBlobBytes: number): string {
+  const threshold = target.pendingIndexMinBlobBytes
+  if (target.mode === 'ref_v2_move' || threshold == null || minBlobBytes < threshold) return ''
+  return `AND (${auditJsonArchiveableWherePg(target, 0, threshold).sql})`
+}
+
+function auditJsonRetentionEligibilityWherePg(target: AuditJsonTargetConfig): string {
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  if (target.id === 'paper_execution_events') {
+    return `${qualified}.event_type IN (${PAPER_EXECUTION_EVENT_ARCHIVE_TYPES.map((type) => `'${type}'`).join(',')})`
+  }
+  if (target.id === 'strategy_decision_log') {
+    return `${qualified}.context_id IS NOT NULL
+         AND ${qualified}.evidence_artifact_id IS NOT NULL`
+  }
+  if (target.id === 'canonical_screener_funnel_items') {
+    return `${qualified}.stage NOT IN (${PIT_FLOW_MAP_STAGES.map((stage) => `'${stage}'`).join(',')})
+       AND (EXISTS (
+             SELECT 1
+               FROM ops.canonical_run_heads h
+              WHERE h.run_id = ${qualified}.run_id
+           ) OR ${qualified}.run_id = COALESCE((
+             SELECT latest.run_id
+               FROM ops.screener_funnel_runs latest
+              WHERE latest.date = ${qualified}.date
+                AND latest.status = 'success'
+              ORDER BY latest.created_at DESC, latest.legacy_rowid ASC
+              LIMIT 1
+           ), ''))`
+  }
+  if (target.id !== 'screener_funnel_items') return '1=1'
+  return `NOT EXISTS (
+           SELECT 1
+             FROM ops.canonical_run_heads h
+            WHERE h.run_id = ${qualified}.run_id
+         )
+         AND ${qualified}.run_id <> COALESCE((
+           SELECT latest.run_id
+             FROM ops.screener_funnel_runs latest
+            WHERE latest.date = ${qualified}.date
+              AND latest.status = 'success'
+            ORDER BY latest.created_at DESC, latest.legacy_rowid ASC
+            LIMIT 1
+         ), '')`
+}
+
+function auditJsonCursorPredicatePg(
+  target: AuditJsonTargetConfig,
+  hasCursor: boolean,
+  startParamIndex: number,
+): { sql: string; paramCount: number } {
+  if (!hasCursor) return { sql: '', paramCount: 0 }
+  const keyCast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[target.table]?.[target.keyColumn]
+  const pKey = keyCast ? `$${startParamIndex + 3}::${keyCast}` : `$${startParamIndex + 3}`
+  return {
+    sql: `AND ${target.dateColumn} >= $${startParamIndex} AND (${target.dateColumn} > $${startParamIndex + 1} OR (${target.dateColumn} = $${startParamIndex + 2} AND ${target.keyColumn} > ${pKey}))`,
+    paramCount: 4,
+  }
+}
+
+export function buildAuditJsonCandidateQueryPgSql(
+  targetId: AuditJsonArchiveTargetId,
+  hasCursor: boolean,
+  minBlobBytes = AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
+): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const arch = auditJsonArchiveableWherePg(target, 2)
+  const cursorStart = 2 + arch.paramCount
+  const keyset = auditJsonCursorPredicatePg(target, hasCursor, cursorStart)
+  const limitParam = cursorStart + keyset.paramCount
+  const rowBytes = target.selectedColumns.map((column) =>
+    `(octet_length(COALESCE(to_json(${qualified}.${column})::text, 'null'))+${column.length + 4})`,
+  ).join('+') + '+64'
+  return `
+    WITH key_page AS MATERIALIZED (
+      SELECT ${target.keyColumn} AS row_key, ${target.dateColumn} AS row_date
+        FROM ${qualified}
+       WHERE ${target.dateColumn} IS NOT NULL AND ${target.dateColumn} < $1
+         AND (${auditJsonRetentionEligibilityWherePg(target)}) AND (${arch.sql})
+         ${auditJsonPendingIndexWherePg(target, minBlobBytes)} ${keyset.sql}
+       ORDER BY ${target.dateColumn} ASC, ${target.keyColumn} ASC LIMIT $${limitParam}
+    ), candidates AS MATERIALIZED (
+      SELECT k.row_key, k.row_date, (${rowBytes}) AS row_bytes
+        FROM key_page k JOIN ${qualified} ON ${qualified}.${target.keyColumn} = k.row_key
+    ), budgeted AS MATERIALIZED (
+      SELECT *, SUM(row_bytes) OVER (ORDER BY row_date ASC, row_key ASC) AS total_bytes FROM candidates
+    ) SELECT ${target.selectedColumns.map((column) => `${qualified}.${column}`).join(',')},${target.mode === 'ref_v2_move' ? `${qualified}.legacy_rowid AS __rowid,` : ''}
+        (${auditJsonBlobLengthExprPg(target)}) AS __blob_bytes
+      FROM ${qualified} JOIN budgeted b ON b.row_key = ${qualified}.${target.keyColumn}
+      WHERE b.total_bytes <= 1048576 ORDER BY ${qualified}.${target.dateColumn} ASC, ${qualified}.${target.keyColumn} ASC
+  `
+}
+
+export function buildAuditJsonPendingProbePgSql(
+  targetId: AuditJsonArchiveTargetId,
+  hasCursor: boolean,
+  minBlobBytes = AUDIT_JSON_ARCHIVE_MIN_BLOB_BYTES,
+): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const arch = auditJsonArchiveableWherePg(target, 2)
+  const tail = auditJsonCursorPredicatePg(target, hasCursor, 2 + arch.paramCount)
+  return `SELECT 1 AS pending FROM ${qualified}
+    WHERE ${target.dateColumn} IS NOT NULL AND ${target.dateColumn} < $1
+      AND (${auditJsonRetentionEligibilityWherePg(target)}) AND (${arch.sql})
+      ${auditJsonPendingIndexWherePg(target, minBlobBytes)} ${tail.sql} LIMIT 1`
+}
+
+export function buildAuditJsonRetentionPlanPgSql(targetId: AuditJsonArchiveTargetId): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const arch1 = auditJsonArchiveableWherePg(target, 1)
+  const arch2 = auditJsonArchiveableWherePg(target, 1 + arch1.paramCount)
+  const cutoffParam = 1 + arch1.paramCount + arch2.paramCount
+  return ({
+    pgSql: `
+      SELECT COUNT(*) AS cold_rows,
+             SUM(CASE WHEN ${arch1.sql} THEN 1 ELSE 0 END)::bigint AS archiveable_rows,
+             MIN(${target.dateColumn}) AS min_date,
+             MAX(${target.dateColumn}) AS max_date,
+             SUM(CASE WHEN ${arch2.sql} THEN (${auditJsonBlobLengthExprPg(target)}) ELSE 0 END)::bigint AS archiveable_blob_bytes
+       FROM ${qualified}
+       WHERE ${target.dateColumn} IS NOT NULL
+         AND ${target.dateColumn} < $${cutoffParam}
+         AND (${auditJsonRetentionEligibilityWherePg(target)})
+    `,
+  }).pgSql
+}
+
+export function buildAuditJsonRefV2RowidMapPgSql(targetId: AuditJsonArchiveTargetId): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const keyCast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[target.table]?.[target.keyColumn]
+  const rowidCol = target.keyColumn === 'id' ? 'id' : 'legacy_rowid'
+  const elemExpr = keyCast ? `elem::${keyCast}` : 'elem'
+  return `SELECT ${target.keyColumn} AS row_key, ${rowidCol} AS new_rowid FROM ${qualified}
+      WHERE ${target.keyColumn} IN (SELECT ${elemExpr} FROM jsonb_array_elements_text($1::text::jsonb) AS t(elem))`
+}
+
+/** Standalone row-level FOR UPDATE lock executed between advisory lock and CAS UPDATE (Rule #2). */
+export function buildAuditJsonCompareAndSwapRowLockPgSql(targetId: AuditJsonArchiveTargetId): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const keyCast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[target.table]?.[target.keyColumn]
+  const keyExpr = keyCast
+    ? `(elem->'original'->>'${target.keyColumn}')::${keyCast}`
+    : `(elem->'original'->>'${target.keyColumn}')`
+  return `SELECT ${target.keyColumn}
+    FROM ${qualified}
+   WHERE ${target.keyColumn} IN (
+     SELECT ${keyExpr} FROM jsonb_array_elements($1::text::jsonb) AS t(elem)
+   )
+   ORDER BY ${target.keyColumn} ASC
+   FOR UPDATE`
+}
+
+export function buildAuditJsonCompareAndSwapPgSql(
+  targetId: AuditJsonArchiveTargetId,
+  options: { moveRowid?: boolean; moveAutoincrementSeqOffset?: number; includeNullKey?: boolean } = {},
+): string {
+  const target = TARGET_BY_ID.get(targetId)
+  if (!target) throw new Error('audit_json_target_invalid')
+  if (options.moveAutoincrementSeqOffset != null) {
+    throw new Error('audit_json_pg_rewrite_move_seq_unsupported_use_in_place_cas')
+  }
+  if (options.moveRowid === true) {
+    throw new Error('audit_json_pg_move_rowid_unsupported_use_in_place_cas')
+  }
+  const qualified = auditJsonPgQualifiedTable(target.table)
+  const updatePrefix = AUDIT_JSON_PG_UPDATE_PREFIX_BY_TABLE[target.table]
+  const keyMatch = `${auditJsonPgColumnExpr(target.table, 'b', target.keyColumn)} IS NOT DISTINCT FROM ${qualified}.${target.keyColumn}`
+  const same = target.selectedColumns
+    .map((column) => `${auditJsonPgColumnExpr(target.table, 'b', column)} IS NOT DISTINCT FROM ${qualified}.${column}`)
+    .join(' AND ')
+  const assignments = target.blobColumns
+    .map((column) => `${column} = (SELECT b.value->'pointers'->>'${column}' FROM backed_up b WHERE ${keyMatch})`)
+    .join(', ')
+  const keyCast = AUDIT_JSON_PG_COL_CAST_BY_TABLE[target.table]?.[target.keyColumn]
+  const inKeyExpr = keyCast
+    ? `(value->'original'->>'${target.keyColumn}')::${keyCast}`
+    : `(value->'original'->>'${target.keyColumn}')`
+  const includeNullKey = options.includeNullKey === true
+  return ({
+    pgSql: `WITH backed_up AS MATERIALIZED (SELECT value FROM jsonb_array_elements($1::text::jsonb) AS t(value))
+      ${updatePrefix} SET ${assignments}
+      WHERE (${target.keyColumn} IN (
+          SELECT ${inKeyExpr} FROM backed_up
+        )${includeNullKey ? ` OR ${target.keyColumn} IS NULL` : ''})
+        AND ${target.dateColumn} < $2 AND (${auditJsonRetentionEligibilityWherePg(target)})
+        AND EXISTS (SELECT 1 FROM backed_up b WHERE ${keyMatch} AND ${same})`,
+  }).pgSql
+}

@@ -71,14 +71,23 @@ class PurgedTimeSeriesCV:
         X: np.ndarray,
         y: np.ndarray,
         dates: np.ndarray,
+        *,
+        score_only: np.ndarray | None = None,
     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Generate train/test indices with purged embargo."""
 
         n_samples = len(X)
         if len(y) != n_samples or len(dates) != n_samples:
             raise ValueError("X, y, and dates must have the same length")
+        if score_only is not None:
+            so_mask = np.asarray(score_only, dtype=bool).reshape(-1)
+            if len(so_mask) != n_samples:
+                raise ValueError("dates_score_only_length_mismatch")
+        else:
+            so_mask = np.zeros(n_samples, dtype=bool)
+        trainable_mask = ~so_mask
 
-        unique_dates = np.sort(np.unique(dates))
+        unique_dates = np.sort(np.unique(dates[trainable_mask]))
         n_dates = len(unique_dates)
         embargo_days = dynamic_embargo_days(
             n_dates,
@@ -95,6 +104,8 @@ class PurgedTimeSeriesCV:
 
         date_to_idx: dict[str, list[int]] = {}
         for i, d in enumerate(dates):
+            if so_mask[i]:
+                continue
             date_to_idx.setdefault(str(d), []).append(i)
 
         min_train_dates = max(int(n_dates * self.min_train_ratio), 20)
@@ -172,14 +183,23 @@ class CombinatorialPurgedCV:
         X: np.ndarray,
         y: np.ndarray,
         dates: np.ndarray,
+        *,
+        score_only: np.ndarray | None = None,
     ) -> Iterator[tuple[np.ndarray, np.ndarray]]:
         """Generate CPCV train/test indices with purged embargo."""
 
         n_samples = len(X)
         if len(y) != n_samples or len(dates) != n_samples:
             raise ValueError("X, y, and dates must have the same length")
+        if score_only is not None:
+            so_mask = np.asarray(score_only, dtype=bool).reshape(-1)
+            if len(so_mask) != n_samples:
+                raise ValueError("dates_score_only_length_mismatch")
+        else:
+            so_mask = np.zeros(n_samples, dtype=bool)
+        trainable_mask = ~so_mask
 
-        unique_dates = np.sort(np.unique(dates))
+        unique_dates = np.sort(np.unique(dates[trainable_mask]))
         if len(unique_dates) < self.n_groups:
             raise ValueError(
                 f"Not enough unique dates ({len(unique_dates)}) for {self.n_groups} CPCV groups"
@@ -198,6 +218,8 @@ class CombinatorialPurgedCV:
         date_to_pos = {str(date): pos for pos, date in enumerate(unique_dates)}
         date_to_idx: dict[str, list[int]] = {}
         for idx, date in enumerate(dates):
+            if so_mask[idx]:
+                continue
             date_to_idx.setdefault(str(date), []).append(idx)
 
         for test_group_ids in combinations(range(self.n_groups), self.n_test_groups):
@@ -252,10 +274,22 @@ def purged_train_test_masks(
     embargo_days: int = 10,
     embargo_pct: float | None = None,
     max_embargo_days: int | None = 20,
+    score_only: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
-    """Compute boolean train/test masks for a single purged split without copying X."""
+    """Compute boolean train/test masks for a single purged split without copying X.
 
-    unique_dates = np.sort(np.unique(dates))
+    When `score_only` is provided (Card #981), `score_only` rows are strictly excluded from BOTH
+    inner training (`train_mask`) and inner validation (`test_mask`) and from the split calendar.
+    """
+    if score_only is not None:
+        so_mask = np.asarray(score_only, dtype=bool).reshape(-1)
+        if len(so_mask) != len(dates):
+            raise ValueError("dates_score_only_length_mismatch")
+        trainable_mask = ~so_mask
+    else:
+        trainable_mask = np.ones(len(dates), dtype=bool)
+
+    unique_dates = np.sort(np.unique(dates[trainable_mask]))
     n_dates = len(unique_dates)
     resolved_embargo = dynamic_embargo_days(
         n_dates,
@@ -270,10 +304,10 @@ def purged_train_test_masks(
     train_dates = set(str(d) for d in unique_dates[:cutoff_idx])
     test_dates = set(str(d) for d in unique_dates[embargo_end_idx:])
 
-    train_mask = np.array([str(d) in train_dates for d in dates], dtype=bool)
-    test_mask = np.array([str(d) in test_dates for d in dates], dtype=bool)
+    train_mask = np.array([str(d) in train_dates for d in dates], dtype=bool) & trainable_mask
+    test_mask = np.array([str(d) in test_dates for d in dates], dtype=bool) & trainable_mask
 
-    embargo_count = int((~train_mask & ~test_mask).sum())
+    embargo_count = int((trainable_mask & ~train_mask & ~test_mask).sum())
     print(
         f"[PurgedSplit] train={train_mask.sum()}, embargo={embargo_count} "
         f"({resolved_embargo}d), test={test_mask.sum()}"
@@ -289,6 +323,7 @@ def purged_train_test_split(
     embargo_days: int = 10,
     embargo_pct: float | None = None,
     max_embargo_days: int | None = 20,
+    score_only: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Single purged train/test split for final training."""
 
@@ -298,6 +333,7 @@ def purged_train_test_split(
         embargo_days=embargo_days,
         embargo_pct=embargo_pct,
         max_embargo_days=max_embargo_days,
+        score_only=score_only,
     )
 
     return (
@@ -319,12 +355,15 @@ def purged_explicit_walk_forward_indices(
     test_end: str,
     label_horizon_days: int,
     label_known_dates: np.ndarray | None = None,
+    score_only: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
     """Build explicit walk-forward indices without leaking unresolved labels.
 
     New prep artifacts provide the actual per-symbol ``label_known_dates``. Legacy
     artifacts can only use the observed-trading-date horizon approximation and are
-    explicitly marked as such in metadata.
+    explicitly marked as such in metadata. When ``score_only`` is supplied (Card #981),
+    rows with ``score_only=True`` are explicitly excluded from ``train_mask`` regardless
+    of their ``label_known_date``, while remaining included in ``test_mask`` for scoring.
     """
 
     if label_horizon_days < 1:
@@ -337,12 +376,21 @@ def purged_explicit_walk_forward_indices(
         raise ValueError("walk_forward_ranges_overlap_or_unsorted")
 
     dates_str = np.asarray(dates).astype(str)
+    if score_only is not None:
+        score_only_mask = np.asarray(score_only, dtype=bool).reshape(-1)
+        if len(score_only_mask) != len(dates_str):
+            raise ValueError("dates_score_only_length_mismatch")
+    else:
+        score_only_mask = np.zeros(len(dates_str), dtype=bool)
+    trainable_mask = ~score_only_mask
+
     unique_dates = np.sort(np.unique(dates_str))
     date_position = {date: position for position, date in enumerate(unique_dates)}
 
     requested_train_mask = (dates_str >= train_start) & (dates_str <= train_end)
+    trainable_requested_train_mask = requested_train_mask & trainable_mask
     test_mask = (dates_str >= test_start) & (dates_str <= test_end)
-    requested_train_dates = np.sort(np.unique(dates_str[requested_train_mask]))
+    requested_train_dates = np.sort(np.unique(dates_str[trainable_requested_train_mask]))
     test_dates = np.sort(np.unique(dates_str[test_mask]))
     if not len(requested_train_dates):
         raise ValueError("walk_forward_train_range_empty")
@@ -356,7 +404,7 @@ def purged_explicit_walk_forward_indices(
             raise ValueError("dates_label_known_dates_length_mismatch")
         label_known_str = np.asarray(label_known_dates).astype(str)
         label_known_valid = ~np.isin(label_known_str, ["", "None", "nan", "NaT"])
-        train_mask = requested_train_mask & label_known_valid & (label_known_str < first_test_date)
+        train_mask = trainable_requested_train_mask & label_known_valid & (label_known_str < first_test_date)
         purge_method = "actual_label_known_date"
         train_label_known_max = max(label_known_str[train_mask].tolist()) if train_mask.any() else None
     else:
@@ -365,14 +413,14 @@ def purged_explicit_walk_forward_indices(
             for date in requested_train_dates
             if date_position[str(date)] + label_horizon_days < first_test_position
         }
-        train_mask = requested_train_mask & np.isin(dates_str, list(safe_train_dates))
+        train_mask = trainable_requested_train_mask & np.isin(dates_str, list(safe_train_dates))
         purge_method = "observed_date_horizon_approximation"
         train_label_known_max = None
     effective_train_dates = np.sort(np.unique(dates_str[train_mask]))
     if not len(effective_train_dates):
         raise ValueError("walk_forward_train_empty_after_label_purge")
 
-    purged_mask = requested_train_mask & ~train_mask
+    purged_mask = trainable_requested_train_mask & ~train_mask
     metadata: dict[str, object] = {
         "method": "walk_forward_explicit_label_purged",
         "purged": True,
@@ -385,6 +433,8 @@ def purged_explicit_walk_forward_indices(
         "purged_date_count": int(len(requested_train_dates) - len(effective_train_dates)),
         "purged_row_count": int(purged_mask.sum()),
     }
+    if score_only is not None:
+        metadata["score_only_excluded_from_train_rows"] = int((requested_train_mask & score_only_mask).sum())
     if train_label_known_max is not None:
         # Fold receipt evidence: the latest label the fitted model actually saw.
         metadata["train_label_known_max"] = train_label_known_max
@@ -403,6 +453,7 @@ def purged_explicit_walk_forward_split(
     test_end: str,
     label_horizon_days: int,
     label_known_dates: np.ndarray | None = None,
+    score_only: np.ndarray | None = None,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -424,6 +475,7 @@ def purged_explicit_walk_forward_split(
         test_end=test_end,
         label_horizon_days=label_horizon_days,
         label_known_dates=label_known_dates,
+        score_only=score_only,
     )
     return (
         X[train_idx],

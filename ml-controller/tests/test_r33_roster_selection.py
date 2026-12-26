@@ -167,7 +167,7 @@ def test_a_not_ready_challenger_fold_fails_leakage():
 
 
 def test_a_degenerate_candidate_cannot_empty_the_family_days():
-    """A candidate with fewer than three IC days of its own (constant scores here) fails by itself;
+    """A candidate with constant scores on every day fails completeness (Card #981 Part B) by itself;
     the RW family's common days and every other verdict stay as they were."""
     oof, att, pool = _cohort()
     base = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
@@ -178,15 +178,16 @@ def test_a_degenerate_candidate_cannot_empty_the_family_days():
                             attestations={**att, "GNN": att["LightGBM"]}, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)
     gnn = got["gate"]["models"]["GNN"]
-    assert gnn["failed_gates"][0] == "signal" and gnn["signal"]["reason"] == "insufficient_signal_days"
+    assert gnn["failed_gates"] == ["completeness"] and gnn["completeness"]["reason"] == "constant_score_days"
     assert gnn["signal"]["own_signal_days"] == 0 and gnn["signal"]["in_rw_family"] is False
     assert got["gate"]["signal_days"] == base["gate"]["signal_days"] == 80
     assert got["selected"] == base["selected"] == ["LightGBM", "LightGBM_MKT0"]
 
 
 def test_an_rw_family_without_three_common_days_reports_no_p_value():
-    """Each model passes completeness and has 5 own IC days (constant scores on the remaining days),
-    sharing only two IC days: RW is not run, so rw_p_adj and hac_t are null next to the reason."""
+    """Each model passes completeness (non-constant finite scores every day) and has 5 own buyable
+    IC days (entry_limit_up on the remaining days), sharing only two IC days: RW is not run, so
+    rw_p_adj and hac_t are null next to the reason."""
     oof, att, pool = _cohort(["LightGBM", "LightGBM_MKT0"])
     days = sorted(oof["prediction_date"].unique().to_list())
     oof = oof.with_columns(
@@ -194,9 +195,9 @@ def test_an_rw_family_without_three_common_days_reports_no_p_value():
             ((pl.col("model_name") == "LightGBM") & ~pl.col("prediction_date").is_in(days[:5]))
             | ((pl.col("model_name") == "LightGBM_MKT0") & ~pl.col("prediction_date").is_in(days[3:8]))
         )
-        .then(pl.lit(0.5))
-        .otherwise(pl.col("raw_score"))
-        .alias("raw_score")
+        .then(pl.lit(True))
+        .otherwise(pl.col("entry_limit_up"))
+        .alias("entry_limit_up")
     )
     got = sel.select_roster(oof=oof, pool_by_date=pool, attestations=att, candidates=R33_CANDIDATE_MODELS,
                             round_trip_cost=0.00585, seed=1)

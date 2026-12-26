@@ -152,7 +152,8 @@ def rule(selection_mode: str | None = None) -> dict:
                 composite="equal_weight_mean_z", composite_checks="r33_oof_checks.inversion",
                 completeness=dict(require_all_declared_fold_dates=True,
                                   min_pool_coverage=COMPLETENESS_MIN_POOL_COVERAGE,
-                                  non_finite_as_missing=True),
+                                  non_finite_as_missing=True,
+                                  constant_score_day_as_missing=True),
                 gates=list(GATES))
 
 
@@ -302,6 +303,8 @@ def _completeness_skipped_row(reason: str, expected_dates: int,
         missing_dates_count=0,
         missing_folds=[],
         missing_dates_by_fold={},
+        constant_score_days_count=0,
+        constant_score_dates_by_fold={},
         min_pool_coverage=None,
         min_pool_coverage_threshold=float(min_pool_coverage),
         low_coverage_days_count=0,
@@ -320,10 +323,13 @@ def evaluate_completeness(
     expected_fold_dates: dict[str, Any] | None = None,
     min_pool_coverage: float = COMPLETENESS_MIN_POOL_COVERAGE,
 ) -> tuple[dict[str, dict], dict[str, list[str]]]:
-    """Evaluate Card #976 candidate completeness gate across all folds before per-model gates.
+    """Evaluate Card #976 / #981 candidate completeness gate across all folds before per-model gates.
 
     Rules:
     1. Every evaluated candidate must have >=1 finite raw_score on every declared test date of every fold.
+       A day where a candidate's finite scores across multiple symbols are all identical (only 1
+       distinct finite value -> constant-score day, Card #981) counts as unscored / missing and is
+       reported distinctly as `constant_score_days` (separate from `missing_dates` with no finite rows).
     2. On every observed pool day (within declared fold dates), distinct finite-scored pool symbols
        must be >= min_pool_coverage (default 95%) of the day's candidate-union pool symbols.
     3. Null / NaN / +/-inf raw_score values are treated as missing (not scored).
@@ -369,6 +375,7 @@ def evaluate_completeness(
 
     non_finite_by_model: dict[str, int] = {m: 0 for m in eval_models}
     observed_dates: dict[str, dict[str, set[str]]] = {m: {f: set() for f in folds} for m in eval_models}
+    constant_dates: dict[str, dict[str, set[str]]] = {m: {f: set() for f in folds} for m in eval_models}
     union_counts: dict[tuple[str, str], int] = {}
     model_counts: dict[tuple[str, str, str], int] = {}
 
@@ -378,6 +385,7 @@ def evaluate_completeness(
             pl.col("fold_id").cast(pl.String).alias("fold_id"),
             pl.col("prediction_date").cast(pl.String).str.slice(0, 10).alias("prediction_date"),
             pl.col("symbol").cast(pl.String).alias("symbol"),
+            pl.col("raw_score").cast(pl.Float64, strict=False).alias("_raw_score"),
             pl.col("raw_score").cast(pl.Float64, strict=False).is_finite().fill_null(False).alias("_is_finite"),
         )
         for m_name, nf_cnt in (
@@ -390,20 +398,45 @@ def evaluate_completeness(
 
         fin = sub.filter(pl.col("_is_finite"))
         if fin.height > 0:
-            for m_name, fold_val, day_val in (
-                fin.select("model_name", "fold_id", "prediction_date").unique().iter_rows()
+            for m_name, fold_val, day_val, score_nu, sym_nu in (
+                fin.group_by(["model_name", "fold_id", "prediction_date"])
+                .agg(
+                    pl.col("_raw_score").n_unique().alias("_score_nunique"),
+                    pl.col("symbol").n_unique().alias("_sym_nunique"),
+                )
+                .iter_rows()
             ):
-                if fold_val in observed_dates.get(m_name, {}):
+                if fold_val not in observed_dates.get(m_name, {}):
+                    continue
+                if int(sym_nu) >= 2 and int(score_nu) <= 1:
+                    constant_dates[m_name][fold_val].add(day_val)
+                else:
                     observed_dates[m_name][fold_val].add(day_val)
 
+            const_triples = [
+                (m, f, d)
+                for m in eval_models
+                for f in folds
+                for d in constant_dates[m][f]
+            ]
+            if const_triples:
+                const_df = pl.DataFrame(
+                    const_triples,
+                    schema={"model_name": pl.String, "fold_id": pl.String, "prediction_date": pl.String},
+                    orient="row",
+                )
+                fin_valid = fin.join(const_df, on=["model_name", "fold_id", "prediction_date"], how="anti")
+            else:
+                fin_valid = fin
+
             declared_pairs = [(f, d) for f in folds for d in declared[f]]
-            if declared_pairs:
+            if declared_pairs and fin_valid.height > 0:
                 pairs_df = pl.DataFrame(
                     declared_pairs,
                     schema={"fold_id": pl.String, "prediction_date": pl.String},
                     orient="row",
                 )
-                fin_scoped = fin.select("model_name", "fold_id", "prediction_date", "symbol").unique().join(
+                fin_scoped = fin_valid.select("model_name", "fold_id", "prediction_date", "symbol").unique().join(
                     pairs_df, on=["fold_id", "prediction_date"], how="semi"
                 )
                 if pool_by_date is not None:
@@ -472,24 +505,30 @@ def evaluate_completeness(
             continue
 
         missing_by_fold_m: dict[str, list[str]] = {}
+        constant_by_fold_m: dict[str, list[str]] = {}
         missing_folds_m: list[str] = []
         observed_count = 0
         for fold in folds:
             obs_f = observed_dates[model][fold] & declared_sets[fold]
+            const_f = sorted(constant_dates[model][fold] & declared_sets[fold])
+            const_set_f = set(const_f)
             observed_count += len(obs_f)
-            miss_f = sorted(declared_sets[fold] - obs_f)
+            miss_f = sorted(declared_sets[fold] - obs_f - const_set_f)
             if miss_f:
                 missing_by_fold_m[fold] = miss_f
-                if len(obs_f) == 0 and declared[fold]:
-                    missing_folds_m.append(fold)
+            if const_f:
+                constant_by_fold_m[fold] = const_f
+            if len(obs_f) == 0 and declared[fold]:
+                missing_folds_m.append(fold)
         missing_dates_count = sum(len(ds) for ds in missing_by_fold_m.values())
+        constant_score_days_count = sum(len(ds) for ds in constant_by_fold_m.values())
 
         min_cov: float | None = None
         low_cov_days: list[dict] = []
         for fold in folds:
             for day in declared[fold]:
                 if day not in observed_dates[model][fold]:
-                    continue  # already counted under missing_dates
+                    continue  # already counted under missing_dates or constant_score_days
                 u_cnt = union_counts.get((fold, day), 0)
                 if u_cnt <= 0:
                     continue
@@ -511,6 +550,8 @@ def evaluate_completeness(
         bad: list[str] = []
         if missing_dates_count > 0:
             bad.append("missing_dates")
+        if constant_score_days_count > 0:
+            bad.append("constant_score_days")
         if low_cov_days:
             bad.append("low_pool_coverage")
         results[model] = dict(
@@ -521,6 +562,8 @@ def evaluate_completeness(
             missing_dates_count=int(missing_dates_count),
             missing_folds=missing_folds_m,
             missing_dates_by_fold=missing_by_fold_m,
+            constant_score_days_count=int(constant_score_days_count),
+            constant_score_dates_by_fold=constant_by_fold_m,
             min_pool_coverage=_stat(min_cov),
             min_pool_coverage_threshold=float(min_pool_coverage),
             low_coverage_days_count=len(low_cov_days),
@@ -1526,6 +1569,7 @@ def _completeness_failure_summary(model: str, comp: dict) -> dict[str, Any]:
         model_name=str(model),
         reason=comp.get("reason") or "completeness_failed",
         missing_dates_count=int(comp.get("missing_dates_count") or 0),
+        constant_score_days_count=int(comp.get("constant_score_days_count") or 0),
         missing_folds=list(comp.get("missing_folds") or []),
         low_coverage_days_count=int(comp.get("low_coverage_days_count") or 0),
         min_pool_coverage=comp.get("min_pool_coverage"),

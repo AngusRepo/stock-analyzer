@@ -17,6 +17,7 @@ from services.live_trial import (
     is_trial_enabled,
     is_trial_scope,
     load_trial_authorization,
+    matches_degraded_sell_approval,
     trial_approval_scope,
     try_trial_authorization_sha256,
 )
@@ -368,8 +369,18 @@ def validate_execution_packet(
     errors: list[str] = []
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     config, freshness = _limits(live_config, env, errors)
+    intent_preview = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
+    side_preview = str(intent_preview.get("side") or "").lower()
+    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
     trial_enabled = is_trial_enabled(env)
-    trial_mode = config is not None and config["mode"] == "paper" and trial_enabled
+    degraded_disabled_sell = (
+        config is not None
+        and config["mode"] == "paper"
+        and not trial_enabled
+        and side_preview == "sell"
+        and matches_degraded_sell_approval(degraded_sell_control, approval)
+    )
+    trial_mode = config is not None and config["mode"] == "paper" and (trial_enabled or degraded_disabled_sell)
     if config is not None:
         if config["mode"] == "live" and trial_enabled:
             errors.append("live_trial_conflicts_with_formal_mode")
@@ -394,59 +405,56 @@ def validate_execution_packet(
     if expires_at is None or now >= expires_at:
         errors.append("execution_packet_expired")
 
-    intent_preview = packet.get("intent") if isinstance(packet.get("intent"), Mapping) else {}
-    side_preview = str(intent_preview.get("side") or "").lower()
-    approval = packet.get("approval") if isinstance(packet.get("approval"), Mapping) else {}
     trial_auth: dict[str, Any] | None = None
     if trial_mode:
         if str(approval.get("approved_by") or "").strip() != "Wei":
             errors.append("explicit_wei_approval_required")
         if str(approval.get("kind") or "").strip() != "trial":
             errors.append("live_trial_approval_kind_required")
-        try:
-            trial_auth, trial_sha = load_trial_authorization(
-                env,
-                loader=trial_authorization_loader,
-                service=service,
-                now=now,
-            )
-        except TrialAuthorizationError as exc:
-            degraded_sell_ok = (
-                side_preview == "sell"
-                and exc.reason in DEGRADED_SELL_ONLY_REASONS
-                and isinstance(degraded_sell_control, Mapping)
-                and degraded_sell_control.get("status") == "live_submission_open"
-                and degraded_sell_control.get("authorization_kind") == "trial"
-                and degraded_sell_control.get("trial_phase") == "degraded_sell_only"
-                and is_trial_scope(approval.get("scope"))
-                and str(approval.get("scope") or "").strip() == str(degraded_sell_control.get("trial_approval_scope") or "").strip()
-                and str(approval.get("trial_authorization_sha256") or "").strip().lower()
-                == str(degraded_sell_control.get("trial_authorization_sha256") or "").strip().lower()
-            )
-            if not degraded_sell_ok:
-                errors.append(exc.reason)
+        if not trial_enabled:
+            # Admitted solely via degraded_disabled_sell (Wei 12/26 AQ: unset LIVE_TRIAL_ENABLED with active unpaused trial resume).
+            pass
         else:
-            degraded_sell_packet = (
-                side_preview == "sell"
-                and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
-            )
-            scope_and_sha_ok = (
-                str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
-                and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
-            )
-            if degraded_sell_packet:
+            try:
+                trial_auth, trial_sha = load_trial_authorization(
+                    env,
+                    loader=trial_authorization_loader,
+                    service=service,
+                    now=now,
+                )
+            except TrialAuthorizationError as exc:
+                degraded_sell_ok = (
+                    side_preview == "sell"
+                    and exc.reason in DEGRADED_SELL_ONLY_REASONS
+                    and matches_degraded_sell_approval(degraded_sell_control, approval)
+                )
+                if not degraded_sell_ok:
+                    errors.append(exc.reason)
+            else:
+                degraded_sell_packet = (
+                    side_preview == "sell"
+                    and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
+                )
+                scope_and_sha_ok = (
+                    str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                    and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+                )
                 if not scope_and_sha_ok:
-                    errors.append("live_trial_approval_mismatch")
-            elif (
-                not scope_and_sha_ok
-                or approval.get("degraded_sell_only_reason") is not None
-                or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
-                or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
-            ):
-                errors.append("live_trial_approval_mismatch")
-            window_err = check_trial_window(trial_auth, now=now, side=side_preview)
-            if window_err:
-                errors.append(window_err)
+                    if side_preview == "sell" and matches_degraded_sell_approval(degraded_sell_control, approval):
+                        # Wei 12/26 AQ (F2 #4): auth replaced before re-open; active trial resume evaluated via resume-time hash.
+                        trial_auth = None
+                    else:
+                        errors.append("live_trial_approval_mismatch")
+                else:
+                    if not degraded_sell_packet and (
+                        approval.get("degraded_sell_only_reason") is not None
+                        or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                        or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
+                    ):
+                        errors.append("live_trial_approval_mismatch")
+                    window_err = check_trial_window(trial_auth, now=now, side=side_preview)
+                    if window_err:
+                        errors.append(window_err)
     else:
         if str(approval.get("kind") or "").strip() == "trial" or is_trial_scope(approval.get("scope")):
             errors.append("live_trial_cannot_substitute_formal")

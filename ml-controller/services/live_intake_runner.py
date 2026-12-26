@@ -186,6 +186,7 @@ def run_live_intake_pass(
         if callable(notifier)
         else None
     )
+    degraded_notifier = getattr(control, "notify_trial_degraded_sell", None)
 
     # Wei 12/26 AQ + CR r3 F2: wire shared execution ledger & batched alignment reader.
     # If an explicit execution_repository is supplied (including legacy test stubs implementing
@@ -215,5 +216,6 @@ def run_live_intake_pass(
         system_position_ledger=ledger_fn,
         all_system_position_ledgers=all_ledgers_fn,
         notify_control_unreadable=notify_unreadable,
+        notify_trial_degraded=degraded_notifier if callable(degraded_notifier) else None,
         env=env, trial_authorization_loader=trial_authorization_loader,
     )

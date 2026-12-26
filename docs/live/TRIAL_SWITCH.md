@@ -1,6 +1,6 @@
 # 實盤試單開關（832-TR / Card #926）
 
-> 依據：`output/golive-r4-jan-832-20261221/SPEC.md`「附錄：試單」與 Wei 2026-12-25 AQ 決定。
+> 依據：`output/golive-r4-jan-832-20261221/SPEC.md`「附錄：試單」、Wei 2026-12-25 AQ 與 2026-12-26 AQ 決定。
 > 實作模組：`ml-controller/services/live_trial.py`（由 intake、relay、submission control 與 gateway 共同引用）。
 > 20 天正式 R4 gate 規則與凍結版 `docs/live/r4_gate_policy_v2.json`／`tools/live/r4_gate_check.py` 一律不動。
 
@@ -53,9 +53,24 @@
   - 買單一律拒絕（`trial_authorization_expired` / `trial_cumulative_buy_cap_exceeded`）。
   - 賣單與停損不受金額與檔數上限限制，到期後賣單仍可照常平倉。
 - **未到開始日（`today_tw < start_date`）**：買賣一律拒絕（`trial_authorization_not_started`）。
-- **換版 SHA 不符或授權讀不到（Wei 12/25 AQ）**：
-  - 若控制紀錄（`live_submission_control_v1`）**可讀、最新一筆為本次試單的開啟且未按過停止**：進入降級只賣模式（`degraded_sell_only`）—— **0 筆買單**，既有試單持股的賣單與停損**照常送出並立即發出告警**（ops log + Discord webhook，同交易日同原因 10 分鐘去重，零帳號／零金額）。
-  - 若**已按過一鍵停止**，或**控制紀錄讀不到**：買單與賣單皆為 **0 筆**，控制紀錄讀不到時同步發出 Discord 告警。
+- **降級只賣模式（Wei 12/25 & 12/26 AQ）**：
+  - 只要同時符合三個條件：（a）控制紀錄（`live_submission_control_v1`）可讀、（b）最新一筆是本次試單的開啟（依**開啟時存下的授權雜湊**判斷，而非拿新授權比對）、（c）從未按過停止（該授權雜湊未被 pause 撤銷），遇到以下任一授權／開關異常皆進入降級只賣模式（`degraded_sell_only`）：
+    - 換版後 `STOCKVISION_SOURCE_SHA` 與授權不符（`trial_release_sha_mismatch`）
+    - 授權讀不到或為空（`trial_authorization_read_failed`／`trial_authorization_missing`）
+    - 授權內容壞掉（例如少欄位 `trial_authorization_keys_invalid`、金額非數字 `trial_authorization_max_single_order_twd_invalid`、核准文字為空 `trial_authorization_wei_approval_text_invalid` 等）
+    - 已換成另一份有效新授權但尚未重新開啟（`trial_authorization_changed_since_resume`）
+    - 重新部署時漏設 `LIVE_TRIAL_ENABLED`（`live_trial_disabled`；若控制表內沒有進行中的試單開啟紀錄，則維持預設 `idle`、0 筆買單、0 筆賣單、0 告警）
+  - 降級只賣行為：**0 筆買單**，既有試單持股的賣單與停損**照常送出**；告警（ops log + Discord webhook，每日每個原因一次，零帳號／零金額／零代號／零機密）**一律在送單有結果之後才發送**，絕不擋在送單前面；發送逾時或失敗時該筆不重試，記一行 `logger.error`，留待下一輪重試。
+  - 若三個條件任一不成立（**已按過一鍵停止**、**控制紀錄讀不到**、或**沒有進行中的試單開啟**）：買單與賣單皆為 **0 筆**，控制紀錄讀不到時同步發出 Discord 告警。
+
+### 換版／重新部署後的重新開啟順序
+
+1. **換版並更新授權**：部署新版 controller／gateway 映像，並更新兩端 `LIVE_TRIAL_AUTHORIZATION_JSON`（填寫新的 `controller_release_sha`、`gateway_release_sha` 與新的 `wei_approved_at`，且確認 `LIVE_TRIAL_ENABLED=1`）。
+   - 在按下重新開啟之前，系統維持在 `degraded_sell_only`（**買停、賣照送**），不會中斷既有試單持股的停損賣出。
+2. **先按一鍵停止（`pause`）**：由 Wei 按下「一鍵退回紙上」（`POST /api/admin/execution/return-to-paper`）結束舊授權。
+   - ⚠️ **注意**：按下停止後，當下尚未送出的賣單（包含 `RECEIVED`／`DEFERRED` 與送單前被停止的賣單）會轉為 **`BLOCKED`（`live_paused_before_send`）且不會再自動重送**；既有持股須待重新開啟後由後續策略／清倉流程處理或由 Wei 手動處置。
+   - 新授權的 `wei_approved_at` 必須嚴格晚於本次停止時間（`last_pause_at`）且不可晚於現在，因此建議**先按停止，再以停止後的時間點簽發新授權**。
+3. **由 Wei 親自重新開啟（`resume-trial`）**：確認新授權已生效於兩端後，由 Wei 呼叫 `POST /finlab/execution/resume-trial` 帶入新授權的 `trial_authorization_sha256`，恢復正常買賣送單（新授權累計買進從 0 起算）。
 
 ## 4. 一鍵退回紙上優先權（規則 5）、開啟前檢查與帳本分離（規則 6）
 

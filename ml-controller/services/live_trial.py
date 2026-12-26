@@ -63,12 +63,31 @@ REQUIRED_KEYS = frozenset({
     "wei_approved_at",
 })
 
-# Wei 12/25 AQ: when control record is readable & unpaused active trial resume,
-# these errors stop buys (0 buys) while allowing sells/stop-losses + emitting alert.
+# Wei 12/25 AQ + Wei 12/26 AQ (CR r2 F2): when control record is readable, latest row is an
+# active trial resume, and never paused since that resume (evaluated against the resume-time
+# stored authorization hash), these auth/switch/SHA errors stop buys (0 buys) while allowing
+# sells/stop-losses + emitting a daily-once alert strictly AFTER order submission.
 DEGRADED_SELL_ONLY_REASONS = frozenset({
     "trial_release_sha_mismatch",
     "trial_authorization_read_failed",
     "trial_authorization_missing",
+    "live_trial_disabled",
+    "trial_authorization_changed_since_resume",
+    "trial_authorization_not_object",
+    "trial_authorization_keys_invalid",
+    "trial_authorization_schema_invalid",
+    "trial_authorization_start_date_invalid",
+    "trial_authorization_end_date_invalid",
+    "trial_authorization_window_invalid",
+    "trial_authorization_max_single_order_twd_invalid",
+    "trial_authorization_max_cumulative_buy_twd_invalid",
+    "trial_authorization_max_concurrent_symbols_invalid",
+    "trial_authorization_controller_release_sha_invalid",
+    "trial_authorization_gateway_release_sha_invalid",
+    "trial_authorization_wei_approval_text_invalid",
+    "trial_authorization_wei_approved_at_invalid",
+    "trial_authorization_wei_approved_at_future",
+    "trial_authorization_conflicts_with_formal_receipt",
 })
 
 TW = ZoneInfo("Asia/Taipei")
@@ -377,3 +396,34 @@ def check_trial_buy_caps(
 
 def is_sha256_hex(value: str) -> bool:
     return bool(_SHA256_RE.fullmatch(value))
+
+
+def is_degraded_sell_control_binding(control_state: Mapping[str, Any] | None) -> bool:
+    """True when control_state represents a readable, active, unpaused trial resume in degraded sell-only mode."""
+    if not isinstance(control_state, Mapping):
+        return False
+    active_scope = str(control_state.get("trial_approval_scope") or "").strip()
+    active_sha = str(control_state.get("trial_authorization_sha256") or "").strip().lower()
+    return (
+        control_state.get("status") == "live_submission_open"
+        and control_state.get("authorization_kind") == "trial"
+        and control_state.get("trial_phase") == "degraded_sell_only"
+        and is_trial_scope(active_scope)
+        and is_sha256_hex(active_sha)
+        and active_scope == trial_approval_scope(active_sha)
+    )
+
+
+def matches_degraded_sell_approval(
+    control_state: Mapping[str, Any] | None,
+    approval: Mapping[str, Any] | None,
+) -> bool:
+    """True when a sell packet's trial approval matches the active unpaused trial resume binding."""
+    if not is_degraded_sell_control_binding(control_state) or not isinstance(approval, Mapping):
+        return False
+    assert control_state is not None
+    return (
+        str(approval.get("scope") or "").strip() == str(control_state.get("trial_approval_scope") or "").strip()
+        and str(approval.get("trial_authorization_sha256") or "").strip().lower()
+        == str(control_state.get("trial_authorization_sha256") or "").strip().lower()
+    )

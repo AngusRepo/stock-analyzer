@@ -4653,7 +4653,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1242,
+      "line": 1248,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4678,7 +4678,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1269,
+      "line": 1275,
       "verb": "INSERT INTO",
       "table": "screener_funnel_items",
       "context": "W1+S",
@@ -4701,7 +4701,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1303,
+      "line": 1309,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4726,7 +4726,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1327,
+      "line": 1333,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",
@@ -4751,7 +4751,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1335,
+      "line": 1341,
       "verb": "INSERT INTO",
       "table": "screener_funnel_runs",
       "context": "W1+S",
@@ -4776,7 +4776,7 @@
     },
     {
       "file": "worker/src/lib/marketScreener.ts",
-      "line": 1360,
+      "line": 1366,
       "verb": "UPDATE",
       "table": "pipeline_runs",
       "context": "W1+S",

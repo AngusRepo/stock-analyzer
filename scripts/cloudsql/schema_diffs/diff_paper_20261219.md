@@ -1,7 +1,7 @@
 # SQLite Schema Diff: `paper` (prod@2026-12-19 vs repo@PR-909)
 
 - **Snapshot**: `.claude-scratch/cloudsql-s1/prod_schema_20261219/paper_sqlite_master.json` (captured `2026-12-19T01:41:26Z` / `2026-12-19 09:41:26 TW`, prod capture `rows_read=155`, `objects=125`, `sequences=14`)
-- **Repo baseline**: `origin/main` (`d40cdee35`) + PR #909 (`paper/0017_paper_order_sizing.sql`)
+- **Repo baseline**: `origin/main` (`f5c6cfce4`) + PR #909 (`paper/0017_paper_order_sizing.sql`)
 - **12/19 baseline cross-check**: `repo@8136599b` — **0** prod-only non-system, **0** repo-only, **0** table/index/trigger/view diffs (100% parity at capture time)
 - **`schema_logical.py --diff --fail-on-diff` exit code**: `0`
 - **Exclusions file**: `scripts/cloudsql/s1_exclusions.json`
@@ -45,9 +45,9 @@
 | `index` | `idx_allocation_context_manifests_signal_date` | `allocation_context_manifests_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `allocation_context_manifests_v1(signal_date, source_run_id)`; migrates with parent table. |
 | `index` | `idx_premarket_serving_predictions_run` | `premarket_serving_predictions_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `premarket_serving_predictions_v1(prediction_date, producer_run_id, stock_id)`; migrates with parent table. |
 | `index` | `idx_premarket_serving_predictions_exec` | `premarket_serving_predictions_v1` | Post-12/19 `paper/0016_premarket_serving_authority.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Index on `premarket_serving_predictions_v1(prediction_date, execution_checksum, stock_id)`; migrates with parent table. |
-| `table` | `paper_order_sizing_v1` | — | Post-12/19 `paper/0017_paper_order_sizing.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Active Live intake sizing denominator table (#879 / 832-N PR-N), NOT prod missing and NOT an exclusion. M1-c applies `paper/0017` on prod D1 before 12/29 Worker CD and re-runs `capture_prod_schema.py --domains paper` (or applies S0-2 DDL from `main`) before X-5 export/load. |
-| `trigger` | `paper_order_sizing_v1_no_update` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Append-only `BEFORE UPDATE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
-| `trigger` | `paper_order_sizing_v1_no_delete` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **交 Claude 決定** (`needs_sa_decision` — X-5 re-capture / DDL sync) | Append-only `BEFORE DELETE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
+| `table` | `paper_order_sizing_v1` | — | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Active Live intake sizing denominator table (#879 / 832-N PR-N), NOT prod missing and NOT an exclusion. M1-c applies `paper/0017` on prod D1 before 12/29 Worker CD and re-runs `capture_prod_schema.py --domains paper` (or applies S0-2 DDL from `main`) before X-5 export/load. |
+| `trigger` | `paper_order_sizing_v1_no_update` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Append-only `BEFORE UPDATE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
+| `trigger` | `paper_order_sizing_v1_no_delete` | `paper_order_sizing_v1` | Post-12/19 `paper/0017_paper_order_sizing.sql` | **跟著 main 的 DDL 搬到 PG，不排除**（Claude CR r2 決定） | Append-only `BEFORE DELETE` guard (`paper_order_sizing_v1_append_only`) on `paper_order_sizing_v1`; translates cleanly to PG16 via `translate_triggers.py` and migrates with parent table. |
 
 ## Common Table / Index / Trigger / View Diffs
 

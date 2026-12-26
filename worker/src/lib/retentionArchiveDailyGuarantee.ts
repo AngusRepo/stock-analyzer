@@ -37,3 +37,20 @@ export async function retentionArchiveDayStarved(db: D1Database, ticketId: strin
   `).bind(JOB_ID, ticket.business_date).first()
   return !success
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const RETENTION_ARCHIVE_DAILY_GUARANTEE_PG_SQL = {
+  loadRetentionArchiveTicket: {
+    statementKey: 'ops:read:cb0af15ea88614d6',
+    pgSql: `SELECT scheduler_job_id, business_date, scheduled_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE ticket_id = $1`,
+  },
+  checkRetentionArchiveSuccessForDate: {
+    statementKey: 'ops:read:6364b9ab70be7ac8',
+    pgSql: `SELECT 1::bigint AS "1"
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE scheduler_job_id = $1 AND business_date = $2 AND status = 'success'
+ LIMIT 1`,
+  },
+} as const

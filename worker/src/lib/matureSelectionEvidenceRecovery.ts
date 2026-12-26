@@ -856,3 +856,136 @@ export async function drainMatureSelectionEvidence(
     summary,
   }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & dynamic builder (D1 runtime untouched).
+export function buildLoadMatureCoverageRowsPgSql(headCount: number): string {
+  const count = Math.max(1, Math.floor(headCount))
+  const valueRows = Array.from(
+    { length: count },
+    (_, idx) => `($${idx * 2 + 1}::text, $${idx * 2 + 2}::text)`,
+  ).join(', ')
+  const p = (offset: number) => `$${count * 2 + offset}`
+  return `WITH target_heads(signal_date, producer_run_id) AS (
+  VALUES ${valueRows}
+),
+formal_runs AS MATERIALIZED (
+  SELECT mr.producer_run_id, mr.signal_date, mr.expected_cell_count,
+         mr.persisted_cell_count, mr.labeler_version, mr.reference_contract_version,
+         CASE WHEN (${MATURE_SUMMARY_USABLE}) THEN 1 ELSE 0 END AS summary_usable,
+         mr.summary_matrix_rows
+    FROM learning.strategy_label_matrix_runs_v4 mr
+    JOIN target_heads t
+      ON t.signal_date = mr.signal_date
+     AND t.producer_run_id = mr.producer_run_id
+   WHERE mr.status = 'ready' AND (
+     (mr.reference_contract_version = ${p(1)} AND mr.labeler_version IN (${p(2)}, ${p(3)}, ${p(4)}))
+     OR
+     (mr.reference_contract_version = ${p(5)} AND mr.labeler_version IN (${p(6)}, ${p(7)}))
+   )
+),
+horizon AS (
+  SELECT DISTINCT p.price_date, p.stock_id
+    FROM learning.price_horizon_labels_v1 p
+    JOIN target_heads t ON t.signal_date = p.price_date
+   WHERE p.projection_version = ${p(8)}
+),
+horizon_rejections AS (
+  SELECT DISTINCT p.price_date, p.stock_id
+    FROM learning.price_horizon_label_rejections_v1 p
+    JOIN target_heads t ON t.signal_date = p.price_date
+   WHERE p.projection_version = ${p(9)}
+),
+labels AS (
+  SELECT DISTINCT l.signal_date, l.symbol, l.producer_run_id, l.reference_contract_version
+    FROM learning.canonical_selection_labels_v4 l
+    JOIN target_heads t
+      ON t.signal_date = l.signal_date
+     AND t.producer_run_id = l.producer_run_id
+   WHERE l.label_schema_version = ${p(10)} AND l.adjustment_source = ${p(11)}
+),
+label_rejections AS (
+  SELECT DISTINCT x.signal_date, x.symbol, x.producer_run_id
+    FROM learning.canonical_selection_label_rejections_v4 x
+    JOIN target_heads t
+      ON t.signal_date = x.signal_date
+     AND t.producer_run_id = x.producer_run_id
+),
+matrix_counts AS MATERIALIZED (
+  SELECT k.signal_date, k.producer_run_id, k.labeler_version, k.reference_contract_version,
+         CASE WHEN k.summary_usable = 1 THEN k.summary_matrix_rows ELSE
+           (SELECT COUNT(*)::bigint FROM learning.strategy_label_matrix_v4 m
+             WHERE m.signal_date = k.signal_date AND m.producer_run_id = k.producer_run_id
+               AND m.labeler_version = k.labeler_version
+               AND m.reference_contract_version = k.reference_contract_version)
+         END AS matrix_rows
+    FROM (SELECT DISTINCT signal_date, producer_run_id, labeler_version, reference_contract_version,
+                 summary_usable, summary_matrix_rows
+            FROM formal_runs) k
+)
+SELECT r.signal_date, r.producer_run_id,
+       COUNT(*)::bigint AS reference_rows,
+       SUM(CASE WHEN r.stock_id IS NOT NULL THEN 1 ELSE 0 END)::bigint AS identity_rows,
+       SUM(CASE WHEN h.stock_id IS NOT NULL THEN 1 ELSE 0 END)::bigint AS horizon_rows,
+       SUM(CASE WHEN hr.stock_id IS NOT NULL THEN 1 ELSE 0 END)::bigint AS horizon_unavailable_rows,
+       SUM(CASE WHEN l.symbol IS NOT NULL THEN 1 ELSE 0 END)::bigint AS label_rows,
+       COALESCE(MAX(mc.matrix_rows), 0)::bigint AS matrix_rows,
+       COALESCE(MAX(mr.expected_cell_count), 0)::bigint AS expected_matrix_rows,
+       COALESCE(MAX(mr.persisted_cell_count), 0)::bigint AS persisted_matrix_rows,
+       SUM(CASE WHEN x.symbol IS NOT NULL THEN 1 ELSE 0 END)::bigint AS label_unavailable_rows
+  FROM target_heads t
+  JOIN learning.selection_reference_snapshots_v1 r
+    ON t.signal_date = r.signal_date
+   AND t.producer_run_id = r.producer_run_id
+  JOIN formal_runs mr
+    ON mr.signal_date = r.signal_date
+   AND mr.producer_run_id = r.producer_run_id
+   AND mr.labeler_version = r.strategy_labeler_version
+  LEFT JOIN horizon h
+    ON h.price_date = r.signal_date AND h.stock_id = r.stock_id
+  LEFT JOIN horizon_rejections hr
+    ON hr.price_date = r.signal_date AND hr.stock_id = r.stock_id
+  LEFT JOIN labels l
+    ON l.signal_date = r.signal_date AND l.symbol = r.symbol
+   AND l.producer_run_id = r.producer_run_id
+   AND l.reference_contract_version = mr.reference_contract_version
+  LEFT JOIN label_rejections x
+    ON x.signal_date = r.signal_date AND x.symbol = r.symbol
+   AND x.producer_run_id = r.producer_run_id
+  LEFT JOIN matrix_counts mc
+    ON mc.signal_date = r.signal_date
+   AND mc.producer_run_id = r.producer_run_id
+   AND mc.labeler_version = mr.labeler_version
+   AND mc.reference_contract_version = mr.reference_contract_version
+ WHERE r.hard_gate_passed = 1
+   AND r.feature_contract_version = mr.reference_contract_version
+ GROUP BY r.signal_date, r.producer_run_id
+ ORDER BY r.signal_date`
+}
+
+export const MATURE_SELECTION_EVIDENCE_RECOVERY_PG_SQL = {
+  resolveMaturityBoundarySessionDate: {
+    statementKey: 'market:read:7a30edb541c89e53',
+    pgSql: `SELECT session_date
+  FROM market.market_trading_sessions
+ WHERE session_date < $1
+ ORDER BY session_date DESC
+ LIMIT 1 OFFSET 4`,
+  },
+  resolveLatestCanonicalSignalDate: {
+    statementKey: 'ops:read:e5345ebfab851ec7',
+    pgSql: `SELECT substr(logical_run_key, 10, 10) AS signal_date
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key LIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) <= $1
+ ORDER BY signal_date DESC
+ LIMIT 1`,
+  },
+  loadCanonicalHeads: {
+    statementKey: 'ops:read:2c28fa12391b96c9',
+    pgSql: `SELECT substr(logical_run_key, 10, 10) AS signal_date, run_id
+  FROM ops.canonical_run_heads
+ WHERE logical_run_key LIKE 'screener:%:TW:production:market_screener'
+   AND substr(logical_run_key, 10, 10) BETWEEN $1 AND $2
+ ORDER BY signal_date`,
+  },
+} as const

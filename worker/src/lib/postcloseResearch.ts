@@ -68,3 +68,15 @@ async function verifyNoPublicationForTradeDate(env: Bindings, tradeDate: string)
   if (state?.publication?.trade_date===tradeDate) throw new Error('postclose_work_missing_for_publication:'+stage.canonical_run_id)
   return `publication_check=none_for_trade_date signal_run=${stage.canonical_run_id}`
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+export const POSTCLOSE_RESEARCH_PG_SQL = {
+  loadPriorPipelineExecutionStage: {
+    statementKey: 'ops:read:1d0813af3d144229',
+    pgSql: `SELECT business_date, canonical_run_id
+  FROM ops.pipeline_stage_runs
+ WHERE stage = 'pipeline_execution' AND business_date < $1
+ ORDER BY business_date DESC
+ LIMIT 1`,
+  },
+} as const

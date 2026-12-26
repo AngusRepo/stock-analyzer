@@ -3331,3 +3331,43 @@ export function createAtomicReadOnlyDetectionD1(
     },
   }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+// `octet_length(p.payload_text)` matches SQLite `LENGTH(CAST(p.payload_text AS BLOB))` UTF-8 byte count.
+export const LEARNING_MIRROR_RECORDER_PG_SQL = {
+  estimateGlobalPendingOutboxBytes: {
+    statementKey: 'ops:read:678d510f1bb37108',
+    pgSql: `SELECT COALESCE(SUM(octet_length(p.payload_text)), 0)::bigint AS total_bytes
+  FROM ops.pg_mirror_outbox_parts_v1 p
+  JOIN ops.pg_mirror_outbox_v1 o ON o.flush_id = p.flush_id
+ WHERE o.state = 'pending'`,
+  },
+  insertOutboxHeader: {
+    statementKey: 'ops:write:0a847f25c6d029da',
+    pgSql: `INSERT INTO ops.pg_mirror_outbox_v1
+  (flush_id, domain, source, kind, tables_json, keys_json, entry_count,
+   payload_parts, payload_mac, error_class, state, attempts, created_at)
+VALUES ($1, 'learning', $2, $3, $4, $5, $6, $7, $8, $9, 'pending', 0, $10)
+ON CONFLICT (flush_id) DO NOTHING`,
+  },
+  insertOutboxPartBatch: {
+    statementKey: 'ops:write:0b8e4f66d2d9e9ad',
+    pgSql: `INSERT INTO ops.pg_mirror_outbox_parts_v1
+  (flush_id, part_no, payload_text)
+VALUES ($1, $2, $3)
+ON CONFLICT (flush_id, part_no) DO NOTHING`,
+  },
+  insertOutboxPartSequential: {
+    statementKey: 'ops:write:f0f31f0486077258',
+    pgSql: `INSERT INTO ops.pg_mirror_outbox_parts_v1
+  (flush_id, part_no, payload_text)
+VALUES ($1, $2, $3)
+ON CONFLICT (flush_id, part_no) DO NOTHING`,
+  },
+  markOpsOutboxState: {
+    statementKey: 'ops:write:8e33439d843ce47c',
+    pgSql: `UPDATE ops.pg_mirror_outbox_v1
+   SET state = $1, resolved_at = $2
+ WHERE flush_id = $3 AND state = 'pending'`,
+  },
+} as const

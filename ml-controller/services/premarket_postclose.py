@@ -225,3 +225,24 @@ def wait_for_export_window(signal_date, run_id, deadline, *, query=None, now=Non
         except Exception:  # noqa: BLE001 - an unreadable state waits for the deadline
             pass
         pause(min(EXPORT_QUIET_POLL_SECONDS, remaining))
+
+
+# Card #956 (P3 ops 956-b2): Additive PG-native SQL constants (D1 runtime untouched).
+PG_PREMARKET_POSTCLOSE_SQL = {
+    "load_post_verify_chain_stage": {
+        "statement_key": "ops:read:6bfe9ebb183b3aef",
+        "pg_sql": (
+            "SELECT status, canonical_run_id "
+            "FROM ops.pipeline_stage_runs "
+            "WHERE business_date = $1 AND stage = 'post_verify_chain'"
+        ),
+    },
+    "load_strategy_learning_run_status": {
+        "statement_key": "ops:read:7269ecbe438cdc47",
+        "pg_sql": (
+            "SELECT status, canonical_run_id "
+            "FROM ops.strategy_learning_runs "
+            "WHERE business_date = $1"
+        ),
+    },
+}

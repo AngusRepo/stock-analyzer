@@ -41,3 +41,19 @@ def history_keys():
                 raise RuntimeError('retention_archive_revision_conflict')
             return False
         yield remember
+
+
+# Card #956 (P3 ops 956-b2): Local ephemeral temp-dir sqlite3 spill scratchpad (`keys.sqlite`).
+# Never queries D1 or Cloud SQL; recorded here as explicit local-only no-ops for 100% b2 catalog coverage.
+PG_RETENTION_HISTORY_KEYS_SQL = {
+    "pragma_cache_size": {
+        "statement_key": "system_meta:read:02088d7f5e8eec2f",
+        "kind": "local_ephemeral_sqlite_only",
+        "pg_sql": "SELECT 1::bigint AS ok WHERE FALSE",
+    },
+    "pragma_journal_mode": {
+        "statement_key": "system_meta:read:63f05ddb61375861",
+        "kind": "local_ephemeral_sqlite_only",
+        "pg_sql": "SELECT 'off'::text AS journal_mode",
+    },
+}

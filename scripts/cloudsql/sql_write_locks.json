@@ -32,6 +32,207 @@
       "sql_contains": "WHERE NOT EXISTS (SELECT 1 FROM",
       "lock": "single_row",
       "rationale": "Offline single-operator backfill tool; inspects only exact PRIMARY KEY receipt_id protected by PK + immutability trigger."
+    },
+    {
+      "file": "ml-controller/services/workers_ai_debate_budget.py",
+      "sql_contains": "INSERT INTO workers_ai_debate_days_v2 (account_id,utc_day,observed_neurons,baseline_neurons,legacy_hold,updated_at)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:workers_ai_debate_budget:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:workers_ai_debate_budget:' || $1::text || ':' || $2::text, 0))",
+        "PG_WORKERS_AI_DEBATE_BUDGET_LOCK_TIMEOUT_SQL",
+        "PG_WORKERS_AI_DEBATE_BUDGET_LOCK_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): DAY_SQL reads legacy workers_ai_debate_budget_v1 and shares (account_id, utc_day) state with RESERVE_SQL; serialized via standalone per-(account_id, utc_day) pg_advisory_xact_lock with 5s lock_timeout."
+    },
+    {
+      "file": "ml-controller/services/workers_ai_debate_budget.py",
+      "sql_contains": "INSERT INTO workers_ai_debate_calls_v2 (request_id,account_id,utc_day,bound_neurons,created_at) SELECT ?,account_id,utc_day,?,? FROM workers_ai_debate_balances_v2",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:workers_ai_debate_budget:' || $1::text || ':' || $2::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:workers_ai_debate_budget:' || $1::text || ':' || $2::text, 0))",
+        "PG_WORKERS_AI_DEBATE_BUDGET_LOCK_TIMEOUT_SQL",
+        "PG_WORKERS_AI_DEBATE_BUDGET_LOCK_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): RESERVE_SQL aggregates conservative_neurons across workers_ai_debate_days_v2 + workers_ai_debate_calls_v2; without standalone per-(account_id, utc_day) pg_advisory_xact_lock, concurrent distinct request_ids both pass STOP_NEURONS under PG READ COMMITTED."
+    },
+    {
+      "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
+      "sql_contains": "UPDATE artifact_hard_references SET active=0,released_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): paired in the same transaction with recomputeArtifactHardRefCount under standalone per-artifact_id pg_advisory_xact_lock so concurrent reference release/retain operations cannot drift run_artifacts.hard_ref_count."
+    },
+    {
+      "file": "worker/src/lib/allocatorEvFeatureArchive.ts",
+      "sql_contains": "UPDATE run_artifacts SET hard_ref_count=(SELECT COUNT(*) FROM artifact_hard_references r WHERE r.artifact_id=run_artifacts.artifact_id AND r.active=1)",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))",
+        "ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_TIMEOUT_PG_SQL",
+        "ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): recomputes run_artifacts.hard_ref_count from cross-table COUNT(*) on artifact_hard_references; serialized via standalone per-artifact_id pg_advisory_xact_lock with 5s lock_timeout."
+    },
+    {
+      "file": "worker/src/lib/dataDomainFormalCutover.ts",
+      "sql_contains": "UPDATE data_domain_writer_epochs SET writer_state='cutover', updated_at=CURRENT_TIMESTAMP WHERE domain=? AND writer_state='open' AND epoch=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+        "DATA_DOMAIN_FORMAL_CUTOVER_LOCK_TIMEOUT_PG_SQL",
+        "DATA_DOMAIN_FORMAL_CUTOVER_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): paired with 3-table EXISTS guard (data_domain_cutovers, data_domain_writer_epochs, data_domain_cutover_probe_receipts) and markDataDomainCutoverComplete in one PG transaction serialized by per-domain pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/dataDomainFormalCutover.ts",
+      "sql_contains": "UPDATE data_domain_cutovers SET status='complete', updated_at=CURRENT_TIMESTAMP WHERE domain=? AND status=? AND parity_checked_at=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:data_domain_formal_cutover:' || $1::text, 0))",
+        "DATA_DOMAIN_FORMAL_CUTOVER_LOCK_TIMEOUT_PG_SQL",
+        "DATA_DOMAIN_FORMAL_CUTOVER_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): paired with 3-table EXISTS guard and markWriterEpochCutover in one PG transaction serialized by per-domain pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/premarketReadinessTickets.ts",
+      "sql_contains": "UPDATE scheduler_execution_tickets_v1 AS ticket SET status='success',status_authority='durable_queue'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:premarket_readiness_settle:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:premarket_readiness_settle:' || $1::text, 0))",
+        "PREMARKET_READINESS_SETTLE_LOCK_TIMEOUT_PG_SQL",
+        "PREMARKET_READINESS_SETTLE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): inspects 3 pipeline_stage_runs rows (publish:0, market-health, allocate) in an EXISTS join before settling scheduler_execution_tickets_v1; serialized via standalone per-business_date pg_advisory_xact_lock with 5s lock_timeout."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "INSERT INTO strategy_learning_runs ( business_date, canonical_run_id, producer_run_id, status,",
+      "lock": "single_row",
+      "rationale": "SQLite 2-arg scalar MAX(strategy_learning_runs.production_authority_intent, excluded.production_authority_intent) on single PK row business_date (PG GREATEST); does not inspect other rows."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status='error', completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP, last_error=(SELECT last_error FROM strategy_learning_runs",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): cross-table EXISTS/subquery across strategy_learning_runs and pipeline_stage_runs; shares per-business_date pg_advisory_xact_lock with all strategyLearningRunState cross-table writers."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE strategy_learning_runs SET status='queued',last_error=NULL, policy_closure_reason=?,updated_at=CURRENT_TIMESTAMP",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): resumeRepairedStrategyLearningRun stmt 1 inspects pipeline_stage_runs (post_verify_chain + pipeline_execution); shares per-business_date pg_advisory_xact_lock to prevent split-brain with propagateTerminalFailure."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status='waiting',completed_at=NULL,last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND stage='post_verify_chain'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): resumeRepairedStrategyLearningRun stmt 2 inspects strategy_learning_runs; runs in same locked transaction as stmt 1 under per-business_date pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE strategy_learning_runs SET status='success', completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP, last_error=NULL WHERE business_date=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): markStrategyLearningRunFinalized inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock so finalization cannot race with terminal failure propagation."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE pipeline_stage_runs SET status='success', completed_at=CURRENT_TIMESTAMP, updated_at=CURRENT_TIMESTAMP, last_error=NULL WHERE business_date=? AND stage='post_verify_chain'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): closeStrategyLearningPostVerifyStage inspects strategy_learning_runs, pipeline_stage_runs upstream count, and scheduler_execution_tickets_v1; shares per-business_date pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE strategy_learning_runs SET canonical_run_id=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE business_date=?",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): adoptStrategyLearningPostVerifyAuthority inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE strategy_learning_runs SET lease_expires_at=datetime('now', ?), updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND canonical_run_id=? AND status='success'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): reclaimStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
+    },
+    {
+      "file": "worker/src/lib/strategyLearningRunState.ts",
+      "sql_contains": "UPDATE strategy_learning_runs SET lease_owner=NULL, lease_expires_at=NULL, updated_at=CURRENT_TIMESTAMP WHERE business_date=? AND canonical_run_id=? AND status='success'",
+      "lock": "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+      "lock_timeout": "SET LOCAL lock_timeout = '5s'",
+      "code_lock_markers": [
+        "SET LOCAL lock_timeout = '5s'",
+        "pg_advisory_xact_lock(hashtextextended('ops:strategy_learning_stage:' || $1::text, 0))",
+        "STRATEGY_LEARNING_STAGE_LOCK_TIMEOUT_PG_SQL",
+        "STRATEGY_LEARNING_STAGE_LOCK_PG_SQL"
+      ],
+      "rationale": "Card #956 956-b2 (SPEC #2-#4): releaseStrategyLearningFinalizedLease inspects pipeline_stage_runs post_verify_chain; shares per-business_date pg_advisory_xact_lock."
     }
   ]
 }

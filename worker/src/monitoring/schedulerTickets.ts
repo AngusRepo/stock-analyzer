@@ -233,3 +233,57 @@ export async function d1OverloadReport(env: MonitoringEnv, nowMs: number) {
     rows,
   }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & dynamic builders (D1 runtime untouched).
+export function buildSchedulerFailureTicketsPgSql(
+  statusCount = NON_SUCCESS_STATUSES.length,
+  limit = FAILURE_TICKET_LIMIT,
+): string {
+  const count = Math.max(1, Math.floor(statusCount))
+  const lim = Math.max(1, Math.floor(limit))
+  const statusPlaceholders = Array.from({ length: count }, (_, idx) => `$${idx + 1}`).join(', ')
+  return `SELECT ticket_id, scheduler_job_id, task, business_date, ticket_kind, status, status_authority, attempt_count,
+       substr(last_error, 1, 300) AS last_error, substr(last_summary, 1, 300) AS last_summary,
+       started_at, completed_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE status IN (${statusPlaceholders}) AND business_date >= $${count + 1}
+ LIMIT ${lim}`
+}
+
+export function buildD1OverloadPgSql(
+  dateCount: number,
+  markerCount = D1_OVERLOAD_MARKERS.length,
+  limit = D1_OVERLOAD_TICKET_LIMIT,
+): string {
+  const dates = Math.max(1, Math.floor(dateCount))
+  const markers = Math.max(1, Math.floor(markerCount))
+  const lim = Math.max(1, Math.floor(limit))
+  const errPreds = Array.from({ length: markers }, (_, idx) => `strpos(COALESCE(last_error, ''), $${idx + 1}) > 0`).join(' OR ')
+  const sumPreds = Array.from({ length: markers }, (_, idx) => `strpos(COALESCE(last_summary, ''), $${markers + idx + 1}) > 0`).join(' OR ')
+  const datePlaceholders = Array.from({ length: dates }, (_, idx) => `$${markers * 2 + idx + 1}`).join(', ')
+  const sinceParam = `$${markers * 2 + dates + 1}`
+  return `SELECT ticket_id, scheduler_job_id, task, business_date, status,
+       substr(COALESCE(NULLIF(last_error, ''), last_summary), 1, 200) AS error, updated_at,
+       (CASE WHEN (${errPreds} OR ${sumPreds}) THEN 1 ELSE 0 END)::bigint AS overloaded
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE status IN ('error', 'blocked') AND business_date IN (${datePlaceholders}) AND updated_at >= ${sinceParam}
+ LIMIT ${lim}`
+}
+
+export const SCHEDULER_TICKETS_MONITORING_PG_SQL = {
+  loadFinalTicketForJobDate: {
+    statementKey: 'ops:read:c429b7409e33a035',
+    pgSql: `SELECT ticket_id, task, ticket_kind, status, attempt_count, scheduled_at, accepted_at,
+       substr(last_error, 1, 300) AS last_error, substr(last_summary, 1, 300) AS last_summary, completed_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE scheduler_job_id = $1 AND business_date = $2
+ ORDER BY updated_at DESC
+ LIMIT 1`,
+  },
+  loadKvDriftTickets: {
+    statementKey: 'ops:read:045d86239a234d3b',
+    pgSql: `SELECT ticket_id, business_date, status, last_summary, last_error, completed_at, updated_at
+  FROM ops.scheduler_execution_tickets_v1
+ WHERE scheduler_job_id = $1 AND business_date >= $2`,
+  },
+} as const

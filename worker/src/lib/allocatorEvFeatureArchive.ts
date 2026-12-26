@@ -284,3 +284,119 @@ export async function reconcileAllocatorForecastReferenceTick(env: Env) {
   }
   return { ...result, cursor }
 }
+
+// Card #956 (P3 ops 956-b2): Additive PG-native SQL constants & standalone advisory lock
+// (SPEC concurrency rules #2-#4; D1 runtime untouched).
+// `releaseArtifactHardReference` + `recomputeArtifactHardRefCount` MUST run inside one PG
+// transaction prefixed by these two lock statements keyed by `artifact_id` so concurrent
+// reference updates on the same artifact cannot leave `run_artifacts.hard_ref_count` stale.
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_LOCK_PG_SQL =
+  "SELECT pg_advisory_xact_lock(hashtextextended('ops:artifact_hard_ref:' || $1::text, 0))"
+
+export const ALLOCATOR_EV_FEATURE_ARCHIVE_PG_SQL = {
+  assertWritingRun: {
+    statementKey: 'learning:read:857f6c151add91e3',
+    pgSql: `SELECT status, snapshot_date, snapshot_source, as_of_guard
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1`,
+  },
+  preflightActiveReferenceIndex: {
+    statementKey: 'system_meta:read:05e649069d02e0be',
+    pgSql: `SELECT indexdef AS sql
+  FROM pg_indexes
+ WHERE schemaname = 'ops' AND indexname = $1`,
+  },
+  checkReleasedHardReference: {
+    statementKey: 'ops:read:029f9adfd3546ff4',
+    pgSql: `SELECT 1::bigint AS released
+  FROM ops.artifact_hard_references
+ WHERE owner_type = $1 AND owner_id = $2 AND artifact_id = $3 AND active = 0
+ LIMIT 1`,
+  },
+  readRunArtifactManifest: {
+    statementKey: 'ops:read:66eb909135ff3064',
+    pgSql: `SELECT artifact_id, retention_class, status, domain, business_date, producer_run_id,
+       canonical_run_id, r2_key, checksum, schema_version, row_count, byte_size,
+       created_at, retain_until, pinned, legal_hold, hard_ref_count,
+       checksum_verified_at, payload_deleted_at, metadata_json, updated_at
+  FROM ops.run_artifacts
+ WHERE artifact_id = $1 AND domain = $2 AND schema_version = $3
+   AND retention_class = 'ten_year_cold_archive'
+   AND status = 'ready'
+   AND checksum_verified_at IS NOT NULL
+   AND payload_deleted_at IS NULL
+ LIMIT 1`,
+  },
+  loadRunStatusForReconcile: {
+    statementKey: 'learning:read:a7555837bb2e740b',
+    pgSql: `SELECT status
+  FROM learning.allocator_ev_snapshot_runs
+ WHERE run_id = $1`,
+  },
+  listActiveArtifactReferencesForRun: {
+    statementKey: 'ops:read:20ea220d5b5bfdfc',
+    pgSql: `SELECT artifact_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = 'allocator_ev_forecast_run'
+   AND owner_id = $1
+   AND active = 1
+   AND artifact_id > $2
+ ORDER BY artifact_id
+ LIMIT $3`,
+  },
+  checkArtifactReferencedInSnapshots: {
+    statementKey: 'learning:read:ddb02d231ff467bc',
+    pgSql: `WITH keys AS (SELECT value FROM jsonb_array_elements($1::jsonb) AS t(value))
+SELECT 1::bigint AS live
+  FROM keys k
+ WHERE EXISTS (
+   SELECT 1
+     FROM learning.allocator_ev_feature_snapshots f
+    WHERE f.snapshot_date = (k.value ->> 'snapshot_date')
+      AND f.stock_id = (k.value ->> 'stock_id')::bigint
+      AND f.snapshot_source = (k.value ->> 'snapshot_source')
+      AND CASE WHEN f.forecast_data IS NOT NULL AND f.forecast_data IS JSON
+               THEN (f.forecast_data::jsonb ->> 'artifact_id')
+               ELSE NULL END = $2
+ ) OR EXISTS (
+   SELECT 1
+     FROM learning.allocator_ev_feature_snapshot_staging s
+    WHERE s.run_id = $3
+      AND s.stock_id = (k.value ->> 'stock_id')::bigint
+      AND CASE WHEN s.forecast_data IS NOT NULL AND s.forecast_data IS JSON
+               THEN (s.forecast_data::jsonb ->> 'artifact_id')
+               ELSE NULL END = $4
+ )
+ LIMIT 1`,
+  },
+  releaseArtifactHardReference: {
+    statementKey: 'ops:write:3b0a008868017931',
+    pgSql: `UPDATE ops.artifact_hard_references
+   SET active = 0,
+       released_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE owner_type = $1 AND owner_id = $2 AND artifact_id = $3 AND active = 1`,
+  },
+  recomputeArtifactHardRefCount: {
+    statementKey: 'ops:write:c2fcd45071c0287d',
+    pgSql: `UPDATE ops.run_artifacts
+   SET hard_ref_count = (
+         SELECT COUNT(*)::bigint
+           FROM ops.artifact_hard_references r
+          WHERE r.artifact_id = ops.run_artifacts.artifact_id AND r.active = 1
+       ),
+       updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+ WHERE artifact_id = $1`,
+  },
+  findNextActiveRunForReconcile: {
+    statementKey: 'ops:read:17a59ad4ee6823ae',
+    pgSql: `SELECT owner_id AS run_id
+  FROM ops.artifact_hard_references
+ WHERE owner_type = 'allocator_ev_forecast_run'
+   AND active = 1
+   AND owner_id > $1
+ ORDER BY owner_id
+ LIMIT 1`,
+  },
+} as const

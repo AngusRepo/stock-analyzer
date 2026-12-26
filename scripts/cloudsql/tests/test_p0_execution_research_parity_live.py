@@ -33,7 +33,11 @@ for _p in (str(ML_CONTROLLER_DIR), str(CLOUDSQL_DIR)):
 from p0_pilot_sql_catalog import load_all_pilot_dual_sql  # noqa: E402
 from pg_native_parity import (  # noqa: E402
     DualDbParityRunner,
+    PARITY_TEST_MARKER_SCHEMA,
+    PARITY_TEST_MARKER_TABLE,
     ParityCase,
+    UnsafeParityDatabaseError,
+    assert_safe_local_test_dsn,
     bootstrap_domain_schemas_for_parity,
 )
 from services.broker_execution_repository import (  # noqa: E402
@@ -162,6 +166,7 @@ def _require_pg_dsn() -> str:
         raise RuntimeError(
             "CLOUDSQL_TEST_PG_DSN is required for live PG16 parity tests (fail-closed)"
         )
+    assert_safe_local_test_dsn(dsn)
     return dsn
 
 
@@ -1297,6 +1302,143 @@ class TestResearchDomainParityLive(unittest.TestCase):
         finally:
             c1.close()
             c2.close()
+
+
+@pytest.mark.live_pg
+class TestParityBootstrapDatabaseSafetyLive(unittest.TestCase):
+    """PR #895 r8 F2: live PG16 proof that bootstrap_domain_schemas_for_parity refuses
+    wrong DB names AND foreign tables BEFORE running any DDL, preserving existing tables."""
+
+    @staticmethod
+    def _dsn_for_db(dbname: str) -> str:
+        import urllib.parse
+
+        base = _require_pg_dsn()
+        parsed = urllib.parse.urlparse(base)
+        return urllib.parse.urlunparse(parsed._replace(path=f"/{dbname}"))
+
+    def _create_ephemeral_db(self, dbname: str) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        admin = psycopg.connect(self._dsn_for_db("postgres"), autocommit=True)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (dbname,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
+                cur.execute(f'CREATE DATABASE "{dbname}" TEMPLATE template0 ENCODING \'UTF8\' LC_COLLATE \'C\' LC_CTYPE \'C\'')
+        finally:
+            admin.close()
+
+    def _drop_ephemeral_db(self, dbname: str) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        admin = psycopg.connect(self._dsn_for_db("postgres"), autocommit=True)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (dbname,),
+                )
+                cur.execute(f'DROP DATABASE IF EXISTS "{dbname}"')
+        finally:
+            admin.close()
+
+    def test_r8_f2_refuses_wrong_db_name_without_running_any_ddl_and_preserves_existing_table(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        wrong_db = "prod_like_guard_check_db"
+        self._create_ephemeral_db(wrong_db)
+        try:
+            conn = psycopg.connect(self._dsn_for_db(wrong_db), autocommit=False)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE SCHEMA execution")
+                    cur.execute("CREATE TABLE execution.preexisting_prod_table (note TEXT NOT NULL)")
+                    cur.execute("INSERT INTO execution.preexisting_prod_table (note) VALUES ('keep_me')")
+                conn.commit()
+
+                with self.assertRaises(UnsafeParityDatabaseError):
+                    bootstrap_domain_schemas_for_parity("execution", conn, repo_root=REPO_ROOT)
+
+                # Verify ZERO DDL ran (no marker table created) AND original table + data intact!
+                with conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass(%s)", (f"{PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE}",))
+                    self.assertIsNone(cur.fetchone()[0], "marker table must NOT be created when DB name is rejected")
+                    cur.execute("SELECT note FROM execution.preexisting_prod_table")
+                    self.assertEqual(cur.fetchall(), [("keep_me",)])
+            finally:
+                conn.close()
+        finally:
+            self._drop_ephemeral_db(wrong_db)
+
+    def test_r8_f2_refuses_unmarked_db_with_foreign_tables_and_preserves_them(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        db_name = "sv_test_guard_foreign_pre"
+        self._create_ephemeral_db(db_name)
+        try:
+            conn = psycopg.connect(self._dsn_for_db(db_name), autocommit=False)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("CREATE TABLE public.foreign_orders (note TEXT NOT NULL)")
+                    cur.execute("INSERT INTO public.foreign_orders (note) VALUES ('must_survive_public')")
+                    cur.execute("CREATE SCHEMA execution")
+                    cur.execute("CREATE TABLE execution.foreign_exec_table (note TEXT NOT NULL)")
+                    cur.execute("INSERT INTO execution.foreign_exec_table (note) VALUES ('must_survive_exec')")
+                conn.commit()
+
+                with self.assertRaises(UnsafeParityDatabaseError):
+                    bootstrap_domain_schemas_for_parity("execution", conn, repo_root=REPO_ROOT)
+
+                # Verify ZERO DDL ran AND both foreign tables + data remain untouched!
+                with conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass(%s)", (f"{PARITY_TEST_MARKER_SCHEMA}.{PARITY_TEST_MARKER_TABLE}",))
+                    self.assertIsNone(cur.fetchone()[0], "marker table must NOT be created when foreign tables exist")
+                    cur.execute("SELECT note FROM public.foreign_orders")
+                    self.assertEqual(cur.fetchall(), [("must_survive_public",)])
+                    cur.execute("SELECT note FROM execution.foreign_exec_table")
+                    self.assertEqual(cur.fetchall(), [("must_survive_exec",)])
+            finally:
+                conn.close()
+        finally:
+            self._drop_ephemeral_db(db_name)
+
+    def test_r8_f2_refuses_marked_db_when_foreign_table_added_later_and_preserves_it(self) -> None:
+        import psycopg  # type: ignore[import-not-found]
+
+        db_name = "sv_test_guard_foreign_post"
+        self._create_ephemeral_db(db_name)
+        try:
+            conn = psycopg.connect(self._dsn_for_db(db_name), autocommit=False)
+            try:
+                # 1. Clean empty sv_test_* DB bootstraps cleanly and creates marker table
+                scon = bootstrap_domain_schemas_for_parity("execution", conn, repo_root=REPO_ROOT)
+                scon.close()
+
+                # 2. Externally create foreign tables NOT registered in marker table
+                with conn.cursor() as cur:
+                    cur.execute("CREATE TABLE public.stranger_table (note TEXT NOT NULL)")
+                    cur.execute("INSERT INTO public.stranger_table (note) VALUES ('do_not_drop_public')")
+                    cur.execute("CREATE TABLE execution.stranger_exec_table (note TEXT NOT NULL)")
+                    cur.execute("INSERT INTO execution.stranger_exec_table (note) VALUES ('do_not_drop_exec')")
+                conn.commit()
+
+                # 3. Re-bootstrap MUST refuse and preserve BOTH foreign tables!
+                with self.assertRaises(UnsafeParityDatabaseError):
+                    bootstrap_domain_schemas_for_parity("execution", conn, repo_root=REPO_ROOT)
+
+                with conn.cursor() as cur:
+                    cur.execute("SELECT note FROM public.stranger_table")
+                    self.assertEqual(cur.fetchall(), [("do_not_drop_public",)])
+                    cur.execute("SELECT note FROM execution.stranger_exec_table")
+                    self.assertEqual(cur.fetchall(), [("do_not_drop_exec",)])
+            finally:
+                conn.close()
+        finally:
+            self._drop_ephemeral_db(db_name)
 
 
 if __name__ == "__main__":

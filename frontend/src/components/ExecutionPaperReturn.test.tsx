@@ -10,8 +10,13 @@ import {
   ExecutionPaperReturnBody,
   STOP_CONFIRMED_NOTICE,
   STOP_UNCONFIRMED_NOTICE,
+  TRIAL_AUTH_CHANGED_NOTICE,
+  TRIAL_BROKER_UNREADABLE_NOTICE,
+  hasTrialAuthorizationChanged,
   nextNoticeAfterStateReload,
+  reconcileTrialConfirmationOnPoll,
   type ExecutionSubmissionState,
+  type TrialConfirmationSnapshot,
 } from './ExecutionPaperReturn'
 
 const STALE_PAUSED: ExecutionSubmissionState = {
@@ -181,4 +186,403 @@ test('CR r3: state reload clears STOP_CONFIRMED_NOTICE but preserves stop-failur
   assert.equal(nextNoticeAfterStateReload(STOP_CONFIRMED_NOTICE), '')
   assert.equal(nextNoticeAfterStateReload(STOP_UNCONFIRMED_NOTICE), STOP_UNCONFIRMED_NOTICE)
   assert.equal(nextNoticeAfterStateReload(''), '')
+})
+
+const VALID_TRIAL_PAUSED: ExecutionSubmissionState = {
+  ...STALE_PAUSED,
+  trial_authorization: {
+    trial_enabled: true,
+    valid: true,
+    missing_fields: [],
+    reason: null,
+    confirmation_code: 'trial-confirm-' + 'a'.repeat(24),
+    summary: {
+      start_date: '2027-01-15',
+      end_date: '2027-01-22',
+      max_single_order_twd: 20000,
+      max_cumulative_buy_twd: 50000,
+      max_concurrent_symbols: 2,
+    },
+  },
+}
+
+const INVALID_TRIAL_PAUSED: ExecutionSubmissionState = {
+  ...STALE_PAUSED,
+  trial_authorization: {
+    trial_enabled: false,
+    valid: false,
+    missing_fields: ['LIVE_TRIAL_ENABLED', 'LIVE_TRIAL_AUTHORIZATION_JSON'],
+    reason: 'live_trial_disabled',
+    summary: null,
+  },
+}
+
+test('W4: start-trial button is disabled with clear missing fields when authorization is invalid; stop button stays clickable', () => {
+  const html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={INVALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  const startBtn = html.match(/<button[^>]*data-testid="execution-start-trial-button"[^>]*>/)
+  assert.ok(startBtn && hasDisabledAttr(startBtn[0]), 'start-trial button must be disabled when authorization invalid')
+  assert.ok(html.includes('LIVE_TRIAL_ENABLED'), 'must show missing LIVE_TRIAL_ENABLED')
+  assert.ok(html.includes('LIVE_TRIAL_AUTHORIZATION_JSON'), 'must show missing LIVE_TRIAL_AUTHORIZATION_JSON')
+
+  const stopBtn = html.match(/<button[^>]*data-testid="execution-stop-button"[^>]*>/)
+  assert.ok(stopBtn && !hasDisabledAttr(stopBtn[0]), 'stop button must remain clickable')
+})
+
+test('W4: clicking start-trial requests confirmation (does NOT submit directly); 2nd confirm panel shows all 4 caps & triggers resume-trial; stop stays clickable', () => {
+  let requestCalls = 0
+  let confirmCalls = 0
+  let cancelCalls = 0
+  let stopCalls = 0
+
+  // Step 1: initial valid state -> Start Trial enabled, confirmation panel hidden
+  const step1Tree = ExecutionPaperReturnBody({
+    data: VALID_TRIAL_PAUSED,
+    isError: false,
+    dataUpdatedAt: Date.parse('2027-01-15T01:05:12.000Z'),
+    isSubmitting: false,
+    notice: '',
+    onStop: () => { stopCalls += 1 },
+    onRefresh: () => {},
+    confirmingTrial: false,
+    onRequestStartTrial: () => { requestCalls += 1 },
+    onConfirmStartTrial: () => { confirmCalls += 1 },
+    onCancelStartTrial: () => { cancelCalls += 1 },
+  })
+  const startButton = findButtonByTestId(step1Tree, 'execution-start-trial-button')
+  assert.ok(startButton && startButton.props.disabled === false, 'start-trial button must be enabled with valid auth')
+  ;(startButton.props.onClick as () => void)()
+  assert.equal(requestCalls, 1, 'first click only opens confirmation panel')
+  assert.equal(confirmCalls, 0, 'first click must NOT call resume-trial directly')
+
+  // Step 2: confirmation panel visible with all 4 required authorization fields
+  const step2Html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      isStartingTrial={false}
+    />,
+  )
+  assert.ok(step2Html.includes('2027-01-15 ~ 2027-01-22'), 'must display start/end dates')
+  assert.ok(step2Html.includes('20,000'), 'must display single-order cap')
+  assert.ok(step2Html.includes('50,000'), 'must display cumulative buy cap')
+  assert.ok(step2Html.includes('2 檔'), 'must display max concurrent symbols')
+
+  // Clicking confirm fires onConfirmStartTrial; stop button remains clickable even while starting trial!
+  const step2Tree = ExecutionPaperReturnBody({
+    data: VALID_TRIAL_PAUSED,
+    isError: false,
+    dataUpdatedAt: Date.parse('2027-01-15T01:05:12.000Z'),
+    isSubmitting: false,
+    notice: '',
+    onStop: () => { stopCalls += 1 },
+    onRefresh: () => {},
+    confirmingTrial: true,
+    isStartingTrial: false,
+    onConfirmStartTrial: () => { confirmCalls += 1 },
+    onCancelStartTrial: () => { cancelCalls += 1 },
+  })
+  const confirmButton = findButtonByTestId(step2Tree, 'execution-trial-confirm-button')
+  assert.ok(confirmButton, 'confirm button must exist')
+  ;(confirmButton.props.onClick as () => void)()
+  assert.equal(confirmCalls, 1, 'second confirmation must invoke resume-trial handler')
+
+  const cancelButton = findButtonByTestId(step2Tree, 'execution-trial-cancel-button')
+  assert.ok(cancelButton, 'cancel button must exist')
+  ;(cancelButton.props.onClick as () => void)()
+  assert.equal(cancelCalls, 1, 'cancel button must close confirmation panel')
+
+  // Stop button ALWAYS clickable even while isStartingTrial=true!
+  const startingTree = ExecutionPaperReturnBody({
+    data: VALID_TRIAL_PAUSED,
+    isError: false,
+    dataUpdatedAt: Date.parse('2027-01-15T01:05:12.000Z'),
+    isSubmitting: false,
+    notice: '',
+    onStop: () => { stopCalls += 1 },
+    onRefresh: () => {},
+    confirmingTrial: true,
+    isStartingTrial: true,
+  })
+  const stopBtn = findButtonByTestId(startingTree, 'execution-stop-button')
+  assert.ok(stopBtn && stopBtn.props.disabled === false, 'stop button must stay clickable while starting trial')
+  ;(stopBtn.props.onClick as () => void)()
+  assert.equal(stopCalls, 1)
+})
+
+test('F5: start-trial button stays disabled when confirmation_code is missing', () => {
+  const missingCodeState: ExecutionSubmissionState = {
+    ...VALID_TRIAL_PAUSED,
+    trial_authorization: {
+      ...VALID_TRIAL_PAUSED.trial_authorization!,
+      confirmation_code: null,
+    },
+  }
+  const html = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={missingCodeState}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  const startBtn = html.match(/<button[^>]*data-testid="execution-start-trial-button"[^>]*>/)
+  assert.ok(startBtn && hasDisabledAttr(startBtn[0]), 'start-trial button must be disabled when confirmation_code is missing')
+})
+
+test('SA #2: start-trial button is disabled with clear explanation when broker holdings > 0 or unreadable on first start', () => {
+  const holdingsBlockedState: ExecutionSubmissionState = {
+    ...STALE_PAUSED,
+    trial_authorization: {
+      trial_enabled: true,
+      valid: false,
+      missing_fields: ['首次試單前券商既有持股必須為 0 檔（目前 1 檔）'],
+      reason: 'first_trial_start_requires_zero_broker_holdings',
+      confirmation_code: null,
+      summary: null,
+      broker_readiness: {
+        ok: false,
+        mode: 'first_start',
+        reason: 'first_trial_start_requires_zero_broker_holdings',
+        holdings_count: 1,
+        aligned: false,
+      },
+    },
+  }
+  const htmlHeld = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={holdingsBlockedState}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  const startBtnHeld = htmlHeld.match(/<button[^>]*data-testid="execution-start-trial-button"[^>]*>/)
+  assert.ok(startBtnHeld && hasDisabledAttr(startBtnHeld[0]), 'start-trial button must be disabled when holdings > 0')
+  assert.ok(htmlHeld.includes('券商既有持股必須為 0 檔'), 'must render clear holdings==0 explanation')
+
+  // Defense-in-depth: even if valid:true were passed alongside broker_readiness.ok:false -> still disabled!
+  const defenseInDepth: ExecutionSubmissionState = {
+    ...VALID_TRIAL_PAUSED,
+    trial_authorization: {
+      ...VALID_TRIAL_PAUSED.trial_authorization!,
+      broker_readiness: {
+        ok: false,
+        mode: 'first_start',
+        reason: 'broker_holdings_unreadable',
+        holdings_count: null,
+      },
+    },
+  }
+  const htmlUnread = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={defenseInDepth}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+    />,
+  )
+  const startBtnUnread = htmlUnread.match(/<button[^>]*data-testid="execution-start-trial-button"[^>]*>/)
+  assert.ok(startBtnUnread && hasDisabledAttr(startBtnUnread[0]), 'start-trial button must be disabled when broker unreadable')
+  assert.ok(htmlUnread.includes('券商讀不到'), 'must render clear broker-unreadable explanation (券商讀不到)')
+})
+
+test('SA #4: open confirmation modal showing 20,000 closes immediately with warning when 20s poll returns 200,000', () => {
+  // Snapshot captured when Wei opened the confirmation modal showing NT$ 20,000
+  const openSnapshot: TrialConfirmationSnapshot = {
+    confirmation_code: VALID_TRIAL_PAUSED.trial_authorization!.confirmation_code!,
+    summary: { ...VALID_TRIAL_PAUSED.trial_authorization!.summary! },
+  }
+
+  // Verify initial modal shows 20,000
+  const initialHtml = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+    />,
+  )
+  assert.ok(initialHtml.includes('execution-trial-confirm-panel'), 'modal must be open initially')
+  assert.ok(initialHtml.includes('20,000'), 'modal must display 20,000')
+  assert.equal(hasTrialAuthorizationChanged(openSnapshot, VALID_TRIAL_PAUSED), false)
+
+  // Background 20s poll returns DIFFERENT authorization with NT$ 200,000 & new confirmation_code!
+  const polledChangedState: ExecutionSubmissionState = {
+    ...VALID_TRIAL_PAUSED,
+    trial_authorization: {
+      ...VALID_TRIAL_PAUSED.trial_authorization!,
+      confirmation_code: 'trial-confirm-' + 'b'.repeat(24),
+      summary: {
+        ...VALID_TRIAL_PAUSED.trial_authorization!.summary!,
+        max_single_order_twd: 200000,
+      },
+    },
+  }
+
+  // 1. State transition helper closes modal & emits explicit re-review warning notice
+  assert.equal(hasTrialAuthorizationChanged(openSnapshot, polledChangedState), true)
+  const reconciled = reconcileTrialConfirmationOnPoll(openSnapshot, polledChangedState, false)
+  assert.equal(reconciled.snapshot, null, 'modal snapshot must be cleared immediately on auth change')
+  assert.equal(reconciled.notice, TRIAL_AUTH_CHANGED_NOTICE, 'must emit explicit re-review warning notice')
+
+  // 2. Rendering with drifted poll data NEVER silently swaps 20,000 -> 200,000 inside open modal!
+  const driftedHtml = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={polledChangedState}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:32.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+    />,
+  )
+  assert.ok(!driftedHtml.includes('execution-trial-confirm-panel'), 'modal MUST close immediately when polled auth changes')
+  assert.ok(!driftedHtml.includes('200,000'), 'MUST NEVER silently display swapped 200,000 inside open modal')
+  assert.ok(driftedHtml.includes(TRIAL_AUTH_CHANGED_NOTICE), 'MUST display re-review warning notice')
+
+  // 3. Even if confirmation_code somehow stayed same while limit changed 20,000 -> 200,000, still closes!
+  const sameCodeLimitChanged: ExecutionSubmissionState = {
+    ...VALID_TRIAL_PAUSED,
+    trial_authorization: {
+      ...VALID_TRIAL_PAUSED.trial_authorization!,
+      summary: {
+        ...VALID_TRIAL_PAUSED.trial_authorization!.summary!,
+        max_single_order_twd: 200000,
+      },
+    },
+  }
+  assert.equal(hasTrialAuthorizationChanged(openSnapshot, sameCodeLimitChanged), true)
+  // 4. Notice is preserved across subsequent polls (not wiped by nextNoticeAfterStateReload)
+  assert.equal(nextNoticeAfterStateReload(TRIAL_AUTH_CHANGED_NOTICE), TRIAL_AUTH_CHANGED_NOTICE)
+})
+
+test('CR r3 F2: poll error/timeout NEVER closes modal blaming 授權內容已變更; broker failure shows 券商讀不到 & disables confirm', () => {
+  const openSnapshot: TrialConfirmationSnapshot = {
+    confirmation_code: VALID_TRIAL_PAUSED.trial_authorization!.confirmation_code!,
+    summary: { ...VALID_TRIAL_PAUSED.trial_authorization!.summary! },
+  }
+
+  // Poll timeout/error (isError=true) keeps modal open and NEVER emits TRIAL_AUTH_CHANGED_NOTICE!
+  const onPollErr = reconcileTrialConfirmationOnPoll(openSnapshot, VALID_TRIAL_PAUSED, true)
+  assert.deepEqual(onPollErr.snapshot, openSnapshot, 'poll error MUST NOT auto-close confirmation modal')
+  assert.equal(onPollErr.notice, null, 'poll error MUST NOT claim 授權內容已變更')
+
+  // On-demand broker check failure displays 券商讀不到 + retry button and disables 確認開始試單
+  const htmlBrokerErr = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+      brokerCheckState={{
+        status: 'error',
+        ok: false,
+        reason: 'broker_holdings_unreadable',
+        message: TRIAL_BROKER_UNREADABLE_NOTICE,
+      }}
+      onRetryBrokerCheck={() => {}}
+    />,
+  )
+  assert.ok(htmlBrokerErr.includes('execution-trial-confirm-panel'), 'modal stays open on broker check failure')
+  assert.ok(htmlBrokerErr.includes('券商讀不到'), 'must display 券商讀不到')
+  assert.ok(!htmlBrokerErr.includes(TRIAL_AUTH_CHANGED_NOTICE), 'must NEVER falsely claim 授權內容已變更')
+  assert.ok(htmlBrokerErr.includes('重新檢查券商'), 'must show broker retry button')
+  const confirmBtnErr = htmlBrokerErr.match(/<button[^>]*data-testid="execution-trial-confirm-button"[^>]*>/)
+  assert.ok(confirmBtnErr && hasDisabledAttr(confirmBtnErr[0]), 'confirm button must be disabled when broker check failed')
+
+  // On-demand broker alignment mismatch cites tools/live/live_position_align.py
+  const htmlAlignErr = renderToStaticMarkup(
+    <ExecutionPaperReturnBody
+      data={VALID_TRIAL_PAUSED}
+      isError={false}
+      dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+      isSubmitting={false}
+      notice=""
+      onStop={() => {}}
+      onRefresh={() => {}}
+      confirmingTrial={true}
+      confirmSnapshot={openSnapshot}
+      brokerCheckState={{
+        status: 'blocked',
+        ok: false,
+        reason: 'broker_ledger_alignment_required_before_resume',
+        alignment_tool: 'tools/live/live_position_align.py',
+      }}
+      onRetryBrokerCheck={() => {}}
+    />,
+  )
+  assert.ok(htmlAlignErr.includes('tools/live/live_position_align.py'), 'mismatch guidance must cite alignment tool')
+})
+
+test('PR #914 r5 F1/F2 sync: status label reflects conflict, not_started_sell_only, and degraded_sell_only', () => {
+  const cases: Array<[ExecutionSubmissionState, string]> = [
+    [
+      { status: 'live_submission_paused', reason: 'live_trial_conflicts_with_formal_mode', durable_pause: false },
+      '試單與正式模式衝突',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'not_started_sell_only', reason: 'trial_authorization_not_started' },
+      '未到開始日：買停、賣照送',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'degraded_sell_only', reason: 'live_trial_disabled' },
+      '降級只賣：試單開關關閉',
+    ],
+    [
+      { status: 'live_submission_open', authorization_kind: 'trial', trial_phase: 'degraded_sell_only', reason: 'trial_authorization_changed_since_resume' },
+      '降級只賣：授權已變更尚未重開',
+    ],
+  ]
+  for (const [st, expectedText] of cases) {
+    const html = renderToStaticMarkup(
+      <ExecutionPaperReturnBody
+        data={st}
+        isError={false}
+        dataUpdatedAt={Date.parse('2027-01-15T01:05:12.000Z')}
+        isSubmitting={false}
+        notice=""
+        onStop={() => {}}
+        onRefresh={() => {}}
+      />,
+    )
+    assert.ok(html.includes(expectedText), `expected status label to contain "${expectedText}", got: ${html}`)
+  }
 })

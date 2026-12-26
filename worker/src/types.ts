@@ -43,6 +43,8 @@ export type Bindings = {
   /** '1' sends monthly OOF to the R33 seven-model candidate-only lifecycle. */
   R33_MONTHLY_PROFILE?: string
   ML_CONTROLLER_SECRET?: string
+  // Dedicated Worker <-> Controller HMAC secret for UI '開始試單' (use_deployed_authorization); MUST NOT equal ML_CONTROLLER_SECRET.
+  LIVE_TRIAL_RESUME_WORKER_SECRET?: string
   // Dedicated HMAC-SHA256 signing key for Cloud SQL Stage 1 pg-mirror endpoints & outbox MAC (SPEC §3.4/§3.6/§3.9).
   PG_MIRROR_HMAC_KEY?: string
   // Optional weekly parity rows_read cap override (SPEC §13-2: learning mirror total_rows * 1.5, capped at 10,000,000).

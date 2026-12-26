@@ -126,6 +126,8 @@ const JOB_DEF_METADATA: JobDef[] = [
   { id: 'storage-integrity-audit', name: 'Storage Integrity Audit', schedule: 'Sunday 03:30', cron: '30 19 * * 6', group: 'weekly' },
 
   { id: 'intraday-check', name: 'Intraday Check', schedule: 'Mon-Fri 09:00-13:30 per-min', cron: '* 1-4 * * 1-5 + 0-30 5 * * 1-5', group: 'intraday' },
+  { id: 'live-intake', name: 'Live Intake (09:00-13:30)', schedule: 'Mon-Fri 09:00-13:30 per-min (PAUSED)', cron: '* 9-13 * * 1-5', timeZone: 'Asia/Taipei', group: 'intraday' },
+  { id: 'live-intake-close', name: 'Live Intake Close (13:35/13:37/13:40)', schedule: 'Weekdays 13:35/13:37/13:40 reconcile-only (PAUSED)', cron: '35,37,40 13 * * 1-5', timeZone: 'Asia/Taipei', group: 'intraday' },
   { id: 'paired-native-execution', name: 'Paired Native Shadow Execution（已停用）', schedule: 'PAUSED · single B; history retained', cron: '15-59 23 * * SUN-THU + * 0-6 * * 1-5', group: 'intraday' },
   { id: 'strategy-nav-execution', name: '策略 NAV 獨立比較（已停用）', schedule: 'RETIRED · R33 Phase 1; history retained', cron: '15-59 23 * * SUN-THU + * 0-6 * * 1-5', group: 'intraday' },
   { id: 'rescore-10', name: '出場規則檢查 10:00', schedule: 'Weekdays 10:00', cron: '0 2 * * 1-5', group: 'intraday' },

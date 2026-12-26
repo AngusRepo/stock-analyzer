@@ -13,9 +13,9 @@
   ],
   "table_count": 64,
   "summary": {
-    "static_writes_total": 330,
-    "static_writes_domain_db": 328,
-    "static_files_domain_db": 83,
+    "static_writes_total": 331,
+    "static_writes_domain_db": 329,
+    "static_files_domain_db": 84,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 19,
     "dynamic_unresolved_count": 0,
@@ -759,6 +759,27 @@
         "returning"
       ],
       "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake_alerts.py",
+      "line": 256,
+      "verb": "INSERT INTO",
+      "table": "system_logs",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "single_row_values",
       "is_multi_row_insert": false,
       "omits_rowid_alias_pk": false
     },
@@ -7839,7 +7860,7 @@
     },
     {
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "line": 204,
+      "line": 248,
       "verb": "INSERT INTO",
       "table": "cost_events",
       "context": "W1",
@@ -7860,7 +7881,7 @@
     },
     {
       "file": "worker/src/routes/adminWriteRoutes.ts",
-      "line": 1634,
+      "line": 1678,
       "verb": "INSERT OR IGNORE INTO",
       "table": "artifact_expected_digests_v1",
       "context": "W1",

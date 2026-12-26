@@ -11,15 +11,15 @@
     "shioaji-research",
     "worker/scripts"
   ],
-  "table_count": 12,
+  "table_count": 13,
   "summary": {
-    "static_writes_total": 33,
-    "static_writes_domain_db": 33,
-    "static_files_domain_db": 8,
+    "static_writes_total": 36,
+    "static_writes_domain_db": 36,
+    "static_files_domain_db": 9,
     "dynamic_writes_total": 74,
     "dynamic_writes_domain_db": 4,
     "dynamic_unresolved_count": 0,
-    "written_domain_tables_count": 12,
+    "written_domain_tables_count": 13,
     "unwritten_domain_tables_count": 0,
     "retention_write_sites_count": 2,
     "multi_row_idless_rowid_alias_count": 0
@@ -28,7 +28,7 @@
     "insert_select": 2,
     "json_funcs": 1,
     "multi_row_values": 1,
-    "on_conflict": 12,
+    "on_conflict": 13,
     "returning": 4,
     "rowid_predicate": 1,
     "server_clock": 15,
@@ -44,6 +44,7 @@
     "live_cash_flows_v1",
     "live_daily_snapshots_v1",
     "live_intake_alert_state_v1",
+    "live_intake_lease_v1",
     "live_intake_orders_v1",
     "live_submission_control_v1",
     "risk_audit_log"
@@ -52,7 +53,7 @@
   "static_writers": [
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 442,
+      "line": 503,
       "verb": "INSERT INTO",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -75,7 +76,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 480,
+      "line": 541,
       "verb": "INSERT INTO",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -98,7 +99,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 510,
+      "line": 571,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -122,7 +123,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 521,
+      "line": 582,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -145,7 +146,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 579,
+      "line": 640,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -168,7 +169,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 620,
+      "line": 681,
       "verb": "UPDATE",
       "table": "broker_execution_intents",
       "context": "C1/C2",
@@ -191,7 +192,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 634,
+      "line": 695,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -214,7 +215,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 646,
+      "line": 707,
       "verb": "UPDATE",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -237,7 +238,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 660,
+      "line": 721,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -260,7 +261,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 671,
+      "line": 732,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -283,7 +284,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 709,
+      "line": 770,
       "verb": "UPDATE",
       "table": "broker_execution_legs",
       "context": "C1/C2",
@@ -306,7 +307,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 723,
+      "line": 784,
       "verb": "UPDATE",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -327,7 +328,7 @@
     },
     {
       "file": "ml-controller/services/broker_execution_repository.py",
-      "line": 735,
+      "line": 796,
       "verb": "INSERT INTO",
       "table": "broker_execution_events",
       "context": "C1/C2",
@@ -350,7 +351,7 @@
     },
     {
       "file": "ml-controller/services/execution_submission_control.py",
-      "line": 733,
+      "line": 1337,
       "verb": "INSERT INTO",
       "table": "live_submission_control_v1",
       "context": "C1/C2",
@@ -370,8 +371,31 @@
       "omits_rowid_alias_pk": false
     },
     {
+      "file": "ml-controller/services/execution_submission_control.py",
+      "line": 1518,
+      "verb": "INSERT INTO",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
       "file": "ml-controller/services/live_account_snapshot.py",
-      "line": 132,
+      "line": 250,
       "verb": "INSERT INTO",
       "table": "live_account_observations_v1",
       "context": "C1/C2",
@@ -394,7 +418,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 455,
+      "line": 469,
       "verb": "INSERT INTO",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -417,7 +441,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 462,
+      "line": 476,
       "verb": "DELETE FROM",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -438,7 +462,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 469,
+      "line": 483,
       "verb": "DELETE FROM",
       "table": "live_intake_alert_state_v1",
       "context": "C1/C2",
@@ -452,16 +476,35 @@
       "non_domain_reason": null,
       "is_retention": false,
       "retention_reason": null,
-      "sql_features": [
-        "on_conflict"
-      ],
+      "sql_features": [],
       "insert_shape": "non_insert",
       "is_multi_row_insert": false,
       "omits_rowid_alias_pk": false
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 480,
+      "line": 488,
+      "verb": "DELETE FROM",
+      "table": "live_intake_alert_state_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [],
+      "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake.py",
+      "line": 509,
       "verb": "INSERT INTO",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",
@@ -485,7 +528,7 @@
     },
     {
       "file": "ml-controller/services/live_intake.py",
-      "line": 492,
+      "line": 521,
       "verb": "UPDATE",
       "table": "live_intake_orders_v1",
       "context": "C1/C2",
@@ -503,6 +546,29 @@
         "returning"
       ],
       "insert_shape": "non_insert",
+      "is_multi_row_insert": false,
+      "omits_rowid_alias_pk": false
+    },
+    {
+      "file": "ml-controller/services/live_intake_lease.py",
+      "line": 97,
+      "verb": "INSERT INTO",
+      "table": "live_intake_lease_v1",
+      "context": "C1/C2",
+      "runtimes": [
+        "controller"
+      ],
+      "d1_execution_path": [
+        "controller_client"
+      ],
+      "writes_domain_db": true,
+      "non_domain_reason": null,
+      "is_retention": false,
+      "retention_reason": null,
+      "sql_features": [
+        "on_conflict"
+      ],
+      "insert_shape": "single_row_values",
       "is_multi_row_insert": false,
       "omits_rowid_alias_pk": false
     },
@@ -2611,6 +2677,11 @@
         "broker_execution_intents",
         "broker_execution_legs",
         "live_account_observations_v1",
+        "live_cash_flows_v1",
+        "live_daily_snapshots_v1",
+        "live_intake_alert_state_v1",
+        "live_intake_lease_v1",
+        "live_intake_orders_v1",
         "live_submission_control_v1"
       ]
     },

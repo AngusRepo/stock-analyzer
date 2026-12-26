@@ -44,9 +44,125 @@ def account_scope(stock_account: Any, expected_account_id: str) -> str:
     return f"live:sinopac:{digest}"
 
 
+_TERMINAL_BROKER_ORDER_STATUSES = frozenset({
+    "filled",
+    "cancelled",
+    "canceled",
+    "inactive",
+    "failed",
+    "rejected",
+})
+
+
+def _normalize_side(raw: Any) -> str:
+    text = _enum(raw).strip().lower()
+    if text in {"buy", "b"}:
+        return "buy"
+    if text in {"sell", "s"}:
+        return "sell"
+    return ""
+
+
+def _extract_open_order_entry(item: Any) -> dict[str, Any] | None:
+    """Normalize a broker open-order dict or Shioaji Trade into a sanitized open-order entry.
+
+    Returns None for terminal or 0-remaining trades. Never includes account IDs, prices, or amounts.
+    """
+    if isinstance(item, Mapping) and ("remaining_shares" in item or "unfilled_shares" in item):
+        status_text = _enum(item.get("status")).strip().lower()
+        if status_text in _TERMINAL_BROKER_ORDER_STATUSES:
+            return None
+        oid = str(item.get("broker_order_id") or item.get("order_id") or item.get("id") or "").strip()
+        sym = str(item.get("symbol") or item.get("code") or "").strip()
+        side = _normalize_side(item.get("side") or item.get("action"))
+        raw_rem = item.get("remaining_shares") if "remaining_shares" in item else item.get("unfilled_shares")
+        rem_num = _number(raw_rem)
+        if rem_num < 0 or rem_num != int(rem_num):
+            raise ValueError("live_account_open_order_invalid")
+        rem = int(rem_num)
+        if rem == 0:
+            return None
+        if not sym or not side or not oid:
+            raise ValueError("live_account_open_order_invalid")
+        entry: dict[str, Any] = {
+            "broker_order_id": oid,
+            "symbol": sym,
+            "side": side,
+            "remaining_shares": rem,
+        }
+        client_tag = str(item.get("client_tag") or item.get("custom_field") or "").strip()
+        if client_tag:
+            entry["client_tag"] = client_tag
+        return entry
+
+    # Shioaji Trade object (or nested dict with status/order/contract).
+    status_obj = _field(item, "status")
+    order_obj = _field(item, "order")
+    contract_obj = _field(item, "contract")
+    if status_obj is not None or order_obj is not None:
+        status_text = _enum(_field(status_obj, "status") if status_obj is not None else None).strip().lower()
+        if status_text in _TERMINAL_BROKER_ORDER_STATUSES:
+            return None
+        oid = str(
+            (_field(status_obj, "id") if status_obj is not None else None)
+            or (_field(order_obj, "id") if order_obj is not None else None)
+            or ""
+        ).strip()
+        sym = str(
+            (_field(contract_obj, "code") if contract_obj is not None else None)
+            or (_field(order_obj, "code") if order_obj is not None else None)
+            or ""
+        ).strip()
+        side = _normalize_side(_field(order_obj, "action") if order_obj is not None else None)
+        lot_raw = _enum(_field(order_obj, "order_lot") if order_obj is not None else None)
+        multiplier = 1 if "odd" in lot_raw.lower() else 1000
+        qty_raw = _field(order_obj, "quantity") if order_obj is not None else 0
+        requested_shares = int(_number(qty_raw or 0)) * multiplier
+        deal_qty = int(_number((_field(status_obj, "deal_quantity") if status_obj is not None else 0) or 0)) * multiplier
+        deals = list((_field(status_obj, "deals") if status_obj is not None else None) or [])
+        deals_qty = sum(int(_number(_field(d, "quantity") or 0)) * multiplier for d in deals)
+        filled_shares = max(deal_qty, deals_qty)
+        cancel_qty = int(_number((_field(status_obj, "cancel_quantity") if status_obj is not None else 0) or 0)) * multiplier
+        remaining = max(0, requested_shares - filled_shares - cancel_qty)
+        if remaining <= 0:
+            return None
+        if not sym or not side or not oid:
+            raise ValueError("live_account_open_order_invalid")
+        entry = {
+            "broker_order_id": oid,
+            "symbol": sym,
+            "side": side,
+            "remaining_shares": remaining,
+        }
+        client_tag = str((_field(order_obj, "custom_field") if order_obj is not None else None) or "").strip()
+        if client_tag:
+            entry["client_tag"] = client_tag
+        return entry
+
+    raise ValueError("live_account_open_order_invalid")
+
+
+def _normalize_open_orders(open_orders: Any) -> list[dict[str, Any]]:
+    if open_orders is None:
+        return []
+    normalized: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for item in open_orders:
+        entry = _extract_open_order_entry(item)
+        if entry is None:
+            continue
+        oid = entry["broker_order_id"]
+        if oid in seen_ids:
+            raise ValueError("live_account_duplicate_open_order")
+        seen_ids.add(oid)
+        normalized.append(entry)
+    return sorted(normalized, key=lambda row: (row["broker_order_id"], row["symbol"], row["side"]))
+
+
 def build_observation(*, scope: str, request_id: str, balance: Any,
                       positions: list[Any], settlements: list[Any],
-                      observed_at: str) -> dict[str, Any]:
+                      observed_at: str,
+                      open_orders: list[Any] | None = None) -> dict[str, Any]:
     if not scope.startswith("live:sinopac:") or not request_id.strip():
         raise ValueError("live_account_scope_and_request_required")
     stamp = datetime.fromisoformat(observed_at)
@@ -82,13 +198,15 @@ def build_observation(*, scope: str, request_id: str, balance: Any,
         dates.add(day)
         pending.append({"date": day, "net_amount": _number(_field(item, "amount")),
                         "T": _field(item, "T")})
+    active_orders = _normalize_open_orders(open_orders)
     payload = {
         "schema_version": "live-account-observation-v1", "account_scope": scope,
         "request_id": request_id, "observed_at": observed_at,
         "sources": {"cash": "shioaji.account_balance", "positions": "shioaji.list_positions:Share",
-                    "settlements": "shioaji.settlements"},
+                    "settlements": "shioaji.settlements", "open_orders": "shioaji.list_trades"},
         "bank_balance": cash, "bank_balance_queried_at": balance_time,
         "positions": sorted(holdings, key=lambda row: row["position_id"]),
+        "open_orders": active_orders,
         "settlements": sorted(pending, key=lambda row: row["date"]),
         # Do not guess the same-day settlement boundary, corporate entitlements,
         # cash available for orders, or a date for StockPosition.last_price.
@@ -141,20 +259,48 @@ class LiveAccountObservations:
 
 
 def capture_observation(account: Any, *, expected_account_id: str, request_id: str,
-                        repository: LiveAccountObservations, share_unit: Any) -> dict[str, Any]:
-    """Caller holds the gateway lock; no new login, order or Paper DB access."""
+                        repository: LiveAccountObservations | None, share_unit: Any,
+                        persist: bool = True) -> dict[str, Any]:
+    """Caller holds the gateway lock; no new login, order or Paper DB access.
+
+    When ``persist=False`` (CR r3 F2 read-only readiness check), queries broker holdings and
+    open orders WITHOUT reading or writing ``live_account_observations_v1``.
+    """
     api = account.api
     scope = account_scope(api.stock_account, expected_account_id)
-    saved = repository.get(scope, request_id)
-    if saved is not None:
-        return saved
+    if persist:
+        if repository is None:
+            raise ValueError("live_account_repository_required")
+        saved = repository.get(scope, request_id)
+        if saved is not None:
+            return saved
     balance = api.account_balance(account=api.stock_account)
     positions = api.list_positions(api.stock_account, unit=share_unit)
     settlements = api.settlements(api.stock_account)
     if positions is None or settlements is None:
         raise ValueError("live_account_source_incomplete")
+    list_trades_fn = getattr(api, "list_trades", None)
+    if callable(list_trades_fn):
+        update_status_fn = getattr(api, "update_status", None)
+        if callable(update_status_fn):
+            update_status_fn(api.stock_account, timeout=2000)
+        raw_trades = list_trades_fn()
+        if raw_trades is None:
+            raise ValueError("live_account_source_incomplete")
+        open_orders = list(raw_trades)
+    elif not persist:
+        # F1 + F2: read-only readiness check MUST NOT fabricate open_orders=[] if broker cannot report trades.
+        raise ValueError("live_account_open_orders_unavailable")
+    else:
+        open_orders = []
     if account_scope(api.stock_account, expected_account_id) != scope:
         raise ValueError("live_account_identity_changed_during_read")
-    return repository.append(build_observation(
+    obs = build_observation(
         scope=scope, request_id=request_id, balance=balance, positions=list(positions),
-        settlements=list(settlements), observed_at=datetime.now(timezone.utc).isoformat()))
+        settlements=list(settlements), open_orders=open_orders,
+        observed_at=datetime.now(timezone.utc).isoformat(),
+    )
+    if not persist:
+        return obs
+    assert repository is not None
+    return repository.append(obs)

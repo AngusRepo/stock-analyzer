@@ -41,6 +41,7 @@ from services.live_config import (
     session_close_at,
     validate_live_config,
 )
+from services.live_intake_alerts import compute_order_telemetry
 from services.live_ledger import account_holdings, account_nav, pending_settlement_total
 from services.live_paper_reader import PaperDenominatorNotReady
 from services.live_trial import (
@@ -481,6 +482,21 @@ class D1IntakeRepository:
         if self._query("SELECT 1 FROM live_intake_alert_state_v1 WHERE alert=?", [alert], 5.0):
             self._execute("DELETE FROM live_intake_alert_state_v1 WHERE alert=?", [alert], 5.0)
 
+    def clear_alert_reason(self, alert: str, day: str, reason: str) -> None:
+        """Rollback a specific (alert, alert_day, reason) dedup row (e.g. after Discord delivery failure)."""
+        self._execute(
+            "DELETE FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? AND reason=?",
+            [alert[:100], day, reason[:300]], 5.0,
+        )
+
+    def list_alerts(self, alert: str, day: str) -> list[str]:
+        """List active alert reason payloads for (alert, alert_day)."""
+        rows = self._query(
+            "SELECT reason FROM live_intake_alert_state_v1 WHERE alert=? AND alert_day=? ORDER BY updated_at, reason",
+            [alert[:100], day], 5.0,
+        )
+        return [str(r["reason"]) for r in rows if r.get("reason") is not None]
+
     def get(self, ref: str) -> dict[str, Any] | None:
         rows = self._query(f"SELECT {','.join(self._COLUMNS)} FROM live_intake_orders_v1 WHERE paper_order_ref=?",
                            [ref], 5.0)
@@ -783,6 +799,11 @@ def run_live_intake(
     notify_trial_degraded: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
     trial_authorization_loader: Callable[[], Any] | None = None,
+    reconcile_only: bool = False,
+    close_pass: bool = False,
+    pass_deadline_seconds: float | None = None,
+    monotonic_clock: Callable[[], float] | None = None,
+    pass_started_monotonic: float | None = None,
 ) -> dict[str, Any]:
     """One pull pass over every committed Paper order (full history, for Paper holdings).
 
@@ -795,6 +816,17 @@ def run_live_intake(
     now_tw = now.astimezone(TW)
     today = now_tw.date().isoformat()
     summary: dict[str, Any] = {key: [] for key in SUMMARY_LISTS}
+    mono = monotonic_clock or time.monotonic
+    pass_started = pass_started_monotonic if pass_started_monotonic is not None else mono()
+    budget_skipped_refs: set[str] = set()
+
+    def budget_exhausted() -> bool:
+        if pass_deadline_seconds is None:
+            return False
+        if (mono() - pass_started) >= float(pass_deadline_seconds):
+            summary["time_budget_exceeded"] = True
+            return True
+        return False
 
     def emit(event: str, detail: Mapping[str, Any]) -> None:
         summary["warnings"].append({"event": event, **detail})
@@ -812,6 +844,9 @@ def run_live_intake(
         reason = "live_config_unavailable"
         _emit_once(repository, emit, LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, today, reason, {"day": today})
         return {**summary, "status": "blocked", "reason": reason}
+    # R5: Reject close_pass before continuous_close (e.g. 13:30 TW) without mutating any orders!
+    if close_pass and now_tw < session_close_at(live_config, now_tw):
+        return {**summary, "status": "blocked", "mode": "close", "reason": "close_pass_before_continuous_close"}
     try:
         repository.clear_alert(LIVE_CONFIG_ALERT)
     except Exception as exc:
@@ -836,15 +871,15 @@ def run_live_intake(
         seen_sells: set[str] = set()
         for row in repository.pending():
             if row["status"] in {"RECEIVED", "DEFERRED"}:
-                ref_key = str(row["paper_order_ref"])
+                ref_key = _base_paper_order_ref(str(row["paper_order_ref"]))
                 if str(row.get("side") or "") == "sell":
                     seen_sells.add(ref_key)
                 else:
                     seen_buys.add(ref_key)
         for order in paper_orders:
-            ref_key = paper_order_ref(order)
+            ref_key = _base_paper_order_ref(paper_order_ref(order))
             placed = paper_order_time(order)
-            if placed.date().isoformat() == today and repository.get(ref_key) is None:
+            if placed.date().isoformat() == today and repository.get(paper_order_ref(order)) is None:
                 if str(order.get("side") or "") == "sell":
                     seen_sells.add(ref_key)
                 else:
@@ -1277,6 +1312,9 @@ def run_live_intake(
     check_ledger_health_without_broker()
 
     pending_pass_degraded_reasons: list[str] = []
+
+    if reconcile_only and not close_pass:
+        return {**summary, "status": "ok", "mode": "reconcile_only", "control": control.get("reason")}
     if trial_mode:
         if _control_admits_mode(control) and control.get("trial_phase") == "degraded_sell_only":
             # CR r2 F1/F2: record degraded alert intent only; emit strictly AFTER sell submissions!
@@ -1341,7 +1379,7 @@ def run_live_intake(
                 return {**summary, "status": "blocked", "reason": exc.reason}
 
     open_ = _control_admits_mode(control)
-    in_session = trading_day_confirmed and in_continuous_session(live_config, now_tw)
+    in_session = (not close_pass) and trading_day_confirmed and in_continuous_session(live_config, now_tw)
     can_release = in_session and now_tw.strftime("%H:%M") >= live_config["session"]["deferred_sell_release"]
     after_close = now_tw > session_close_at(live_config, now_tw)
 
@@ -1398,7 +1436,7 @@ def run_live_intake(
            "trial_authorization_loader": trial_authorization_loader,
            "dispatch_degraded_alert": dispatch_degraded_alert}
 
-    if open_ and can_release and control.get("last_pause_at") is not None:
+    if open_ and can_release and not close_pass and control.get("last_pause_at") is not None:
         _liquidation_topups(
             paper_orders, repository, account, today, summary, control,
             read_symbol_ledger=read_symbol_ledger, ensure_alignment_checked=ensure_alignment_checked,
@@ -1427,13 +1465,16 @@ def run_live_intake(
             if ready_time:
                 record_unreadable_block(row, control.get("reason"))
             summary["deferred"].append(row["paper_order_ref"])
-        elif not open_ or not ready_time:
+        elif close_pass or not open_ or not ready_time:
             summary["deferred"].append(row["paper_order_ref"])
             if same_day_retry and not in_session and after_close:
                 _emit_sell_alert(
                     repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row,
                     int(row["live_shares"]), "same_day_retry_not_sent_before_close",
                 )
+        elif budget_exhausted():
+            budget_skipped_refs.add(_base_paper_order_ref(str(row["paper_order_ref"])))
+            summary["deferred"].append(row["paper_order_ref"])
         else:
             _send(row, **ctx)
 
@@ -1449,6 +1490,10 @@ def run_live_intake(
         day = placed.date().isoformat()
         if day < first or day > today or repository.get(ref) is not None:
             continue
+        if not close_pass and budget_exhausted():
+            budget_skipped_refs.add(_base_paper_order_ref(ref))
+            summary["deferred"].append(ref)
+            break
         try:
             account.load()
         except Exception as exc:  # no Live account: alert immediately (CR r3 F5) & run EOD sweep if after close
@@ -1464,6 +1509,38 @@ def run_live_intake(
         symbol = str(order["symbol"])
         if order["side"] == "buy" and account.nav is None:  # no Live NAV: record no buy yet; sells go on
             summary["nav_unavailable"] = account.nav_error  # alerted once, at the end of the pass
+            if close_pass and day == today and in_continuous_session(live_config, placed):
+                # Card #964 W2 (13:35 close pass): conclude Day-1 waiting buys when NAV stayed unavailable.
+                nav_conv = {
+                    "schema_version": SCHEMA_VERSION,
+                    "inputs": {
+                        "paper_order_ref": ref,
+                        "side": "buy",
+                        "symbol": symbol,
+                        "paper_shares": int(order["shares"]),
+                        "paper_price": _positive(order.get("price")),
+                        "paper_position_before": before[int(order["id"])],
+                        "paper_portfolio_value": None,
+                        "live_nav": None,
+                        "live_position_shares": max(0, account.holdings_left.get(symbol, 0)),
+                        "live_available_cash": max(0.0, account.cash_left),
+                    },
+                    "truncations": [],
+                    "status": "BLOCKED",
+                    "live_shares": 0,
+                    "reason": "live_nav_unavailable",
+                    "observation_sha256": (account.observation or {}).get("sha256"),
+                    "paper_order_time_tw": placed.isoformat(),
+                }
+                repository.insert({
+                    "paper_order_ref": ref, "trade_date": day, "symbol": symbol, "side": "buy",
+                    "paper_shares": int(order["shares"]), "live_shares": 0, "idempotency_key": None,
+                    "conversion_json": _canonical(nav_conv), "conversion_sha256": _sha(nav_conv),
+                    "status": "BLOCKED", "status_reason": "live_nav_unavailable",
+                })
+                summary["recorded"].append(ref)
+                summary["blocked"].append(ref)
+                continue
             _hold(ref, summary, "live_nav_unavailable")
             continue
         not_ready, timed_out = None, None  # timed_out: the alert for a sendable buy whose day closed
@@ -1476,7 +1553,7 @@ def run_live_intake(
         gap = config_gap if order["side"] == "buy" and _positive(denominator) is not None else None
         if (not_ready or gap) and in_continuous_session(live_config, placed):  # outside it: skipped anyway
             deadline = session_close_at(live_config, placed)
-            if now_tw <= deadline:  # the input may still appear: record nothing yet, retry next pass
+            if (not close_pass) and now_tw <= deadline:  # the input may still appear: record nothing yet, retry next pass
                 summary["waiting"].append(ref)
                 continue
             timed_out = {"paper_order_ref": ref, "cause": not_ready or gap, "deadline": deadline.isoformat()}
@@ -1530,7 +1607,7 @@ def run_live_intake(
                 if effective_held == 0 and in_flight_buy:
                     # CR r4 F4: system buy is still open/in-flight and broker has 0 shares yet.
                     # Never mark terminal SKIPPED while the buy can still fill!
-                    if not after_close and day == today:
+                    if not close_pass and not after_close and day == today:
                         summary["waiting"].append(ref)
                         _hold(ref, summary, "exit_waits_for_open_buy")
                         continue
@@ -1571,6 +1648,12 @@ def run_live_intake(
         elif status_value == "RECEIVED":
             if day != today:
                 status_value, reason = "DEFERRED", "paper_exit_missed_by_intake"
+            elif close_pass:
+                status_value, reason = (
+                    ("DEFERRED", "received_exit_not_sent_on_its_day")
+                    if order["side"] == "sell"
+                    else ("BLOCKED", "received_buy_not_sent_on_its_day")
+                )
             elif not in_continuous_session(live_config, placed):
                 status_value, reason = (("DEFERRED", "paper_exit_outside_session") if order["side"] == "sell"
                                         else ("SKIPPED", "paper_buy_outside_session"))
@@ -1591,6 +1674,8 @@ def run_live_intake(
             "conversion_json": _canonical(conversion), "conversion_sha256": _sha(conversion),
             "status": status_value, "status_reason": reason})
         summary["recorded"].append(ref)
+        if close_pass and status_value == "BLOCKED":
+            summary["blocked"].append(ref)
         if timed_out is not None and reason == "paper_denominator_unavailable":
             emit("live_intake_paper_denominator_unavailable", timed_out)  # after the insert: once per order
         elif timed_out is not None and reason in _WAITED_BUY_INPUTS:
@@ -1613,16 +1698,45 @@ def run_live_intake(
                 str(reason or "sell_deferred"),
             )
 
-    for row in repository.pending():  # 5. send today's RECEIVED orders
+    after_close = now_tw > session_close_at(live_config, now_tw)
+    # Prioritize sell orders BEFORE buy orders so slow buys never starve a stop-loss sell within 45s.
+    ordered_pending = sorted(
+        repository.pending(),
+        key=lambda r: (0 if str(r.get("side") or "") == "sell" else 1, _fifo(r)),
+    )
+    for row in ordered_pending:  # 5. send today's RECEIVED orders (or conclude on 13:35 close pass)
         if row["status"] != "RECEIVED" or row["trade_date"] != today:
             continue
         paused = paused_before_send(row, control)
         if paused:
             _block(repository, row, summary, reason="live_paused_before_send", control=control.get("reason"))
+        elif close_pass:
+            if row["side"] == "buy":
+                _block(repository, row, summary, reason="received_buy_not_sent_on_its_day")
+            elif paused is False:
+                repository.transition(row["paper_order_ref"], expected="RECEIVED", status="DEFERRED",
+                                      reason="received_exit_not_sent_on_its_day")
+                _emit_sell_alert(
+                    repository, emit, "sell_deferred", SELL_DEFERRED_ALERT, today, row,
+                    int(row["live_shares"]), "received_exit_not_sent_on_its_day",
+                )
+                summary["deferred"].append(row["paper_order_ref"])
+            else:
+                if after_close:
+                    _emit_sell_alert(
+                        repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row,
+                        int(row["live_shares"]),
+                        str(control.get("reason") or "sell_not_sent_before_close"),
+                    )
+                summary["deferred"].append(row["paper_order_ref"])
         elif paused is None:
             if in_session:
                 record_unreadable_block(row, control.get("reason"))
         elif paused is False and open_ and in_session:
+            if budget_exhausted():
+                budget_skipped_refs.add(_base_paper_order_ref(str(row["paper_order_ref"])))
+                summary["deferred"].append(row["paper_order_ref"])
+                continue
             _send(row, **ctx)
         elif row["side"] == "sell" and not open_ and paused is False and control.get("durable_pause") is not True:
             unsent_reason = str(control.get("reason") or "live_submission_not_open")
@@ -1656,7 +1770,19 @@ def run_live_intake(
             today, str(alignment_state["ledger_unavailable_reason"]), {"day": today},
         )
     _nav_alert(account, repository, today, summary, emit)
-    return {**summary, "status": "ok", "control": control.get("reason")}
+    remaining_unsent = len(budget_skipped_refs)
+    summary["remaining_unsent_count"] = remaining_unsent
+    if pass_deadline_seconds is not None and (mono() - pass_started) >= float(pass_deadline_seconds):
+        summary["time_budget_exceeded"] = True
+    if summary.get("time_budget_exceeded") and remaining_unsent > 0:
+        return {
+            **summary,
+            "status": "timeout",
+            "mode": "close" if close_pass else "normal",
+            "reason": "pass_time_budget_exceeded_unsent_remaining",
+            "control": control.get("reason"),
+        }
+    return {**summary, "status": "ok", "mode": "close" if close_pass else "normal", "control": control.get("reason")}
 
 
 NAV_ALERT = "live_intake_nav_unavailable"
@@ -1706,23 +1832,39 @@ def _eod_unsent_sell_sweep(
         fallback_reason
         or (str(control.get("reason") or "live_submission_not_open") if not open_ else "sell_not_sent_before_close")
     )
+    alerted_base_refs: set[str] = set()
     for row in repository.pending():
         if row["side"] != "sell":
             continue
         if paused_before_send(row, control) is True:
             continue
+        ref_str = str(row["paper_order_ref"])
+        base_ref = _base_paper_order_ref(ref_str)
+        if base_ref in alerted_base_refs:
+            continue
         due_today = False
         row_reason = default_reason
+        is_child_sell = (
+            SAME_DAY_RETRY_MARK in ref_str
+            or REMAINDER_MARK in ref_str
+            or BUY_FILL_SELL_MARK in ref_str
+        )
         if row["status"] == "RECEIVED" and row["trade_date"] == today:
             due_today = True
         elif row["status"] == "DEFERRED":
-            if _is_same_day_retry(row) and row.get("sent_on") == today:
+            status_reason = str(row.get("status_reason") or "")
+            if status_reason == "exit_waits_for_open_buy_at_close" and row["trade_date"] == today:
+                # CR r4 F4 + PR #917 sync: sell waiting on in-flight buy is treated as unsent + alerted at close.
+                due_today = True
+                row_reason = fallback_reason or "exit_waits_for_open_buy_at_close"
+            elif (_is_same_day_retry(row) or is_child_sell) and (row.get("sent_on") == today or row["trade_date"] == today):
                 due_today = True
                 row_reason = fallback_reason or "same_day_retry_not_sent_before_close"
             elif row["trade_date"] < today and row.get("sent_on") != today:
                 due_today = True
                 row_reason = fallback_reason or "deferred_sell_not_sent_before_close"
         if due_today:
+            alerted_base_refs.add(base_ref)
             _emit_sell_alert(
                 repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today, row,
                 int(row["live_shares"]), row_reason,
@@ -1735,7 +1877,10 @@ def _eod_unsent_sell_sweep(
         if placed.date().isoformat() != today:
             continue
         ref = paper_order_ref(order)
+        if _base_paper_order_ref(ref) in alerted_base_refs:
+            continue
         if repository.get(ref) is None:
+            alerted_base_refs.add(_base_paper_order_ref(ref))
             _emit_sell_alert(
                 repository, emit, "sell_unsent", SELL_UNSENT_ALERT, today,
                 {"paper_order_ref": ref, "symbol": str(order["symbol"])},
@@ -1753,12 +1898,23 @@ def _emit_once(
     reason: str,
     detail: Mapping[str, Any],
 ) -> None:
+    clipped_key = alert_key[:100]
+    clipped_reason = reason[:300]
     try:
-        fresh = repository.raise_alert(alert_key[:100], today, reason[:300]) if repository is not None else True
+        fresh = repository.raise_alert(clipped_key, today, clipped_reason) if repository is not None else True
     except Exception:
         fresh = True
     if fresh:
-        emit(event, {**detail, "reason": reason, "ops_log": True})
+        emit(
+            event,
+            {
+                **detail,
+                "reason": reason,
+                "ops_log": True,
+                "_alert_key": clipped_key,
+                "_alert_reason": clipped_reason,
+            },
+        )
 
 
 def _emit_sell_alert(
@@ -2452,7 +2608,6 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
             )
         return _hold(ref, summary, f"held:{waiting}")
-
     order = {"id": int(ref.split(":")[1]), "symbol": symbol, "side": row["side"]}
     intent = {**live_intent(order, shares, price), "tradeDate": today, "paperOrderRef": ref}
     # Card #162 11:42 TW: bounded 1 immediate re-sign in the same pass when a sell packet expires unsent.
@@ -2460,6 +2615,8 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     current_expected = expected
     result: dict[str, Any] = {}
     outcome = ""
+    paper_fill_dt = _time(conversion.get("paper_order_time_tw")) if conversion.get("paper_order_time_tw") else None
+    paper_price_val = _positive((conversion.get("inputs") or {}).get("paper_price"))
     for attempt_idx in range(max_attempts):
         try:
             packet, signature = market.signed_packet(intent, key, today)
@@ -2487,8 +2644,16 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             return _hold(ref, summary, "packet_ttl_insufficient_before_relay")
         # Mark UNKNOWN before the call: from here on this order can only be reconciled. The
         # attempt nonce makes the marker unique, so two overlapping passes cannot both claim it.
+        # Card #964 W2: record paper-fill-time, live-submit-time, lag_seconds, and price_diff per order.
+        submit_moment = read_clock().astimezone(TW)
+        timing_fields = compute_order_telemetry(
+            paper_fill_dt=paper_fill_dt,
+            submit_moment=submit_moment,
+            paper_price=paper_price_val,
+            live_limit_price=float(price),
+        )
         marked = _reason(reason="relay_in_flight", packet_expires_at=packet.get("expires_at"), shares=shares,
-                         limit_price=price, attempt=uuid.uuid4().hex)
+                         limit_price=price, attempt=uuid.uuid4().hex, **timing_fields)
         if not repository.transition(ref, expected=current_expected, status="UNKNOWN", reason=marked,
                                      idempotency_key=key, sent_on=today):
             summary["unknown"].append(ref)
@@ -2522,7 +2687,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                 reason=_reason(
                     reason=f"gateway_{outcome}", shares=submitted_shares,
                     unsent_shares=unsent_shares if unsent_shares > 0 else None,
-                    limit_price=price, sign_to_submit_ms=sign_to_submit_ms,
+                    limit_price=price, sign_to_submit_ms=sign_to_submit_ms, **timing_fields,
                 ),
             )
             summary["relayed"].append(ref)
@@ -2839,7 +3004,14 @@ def _reconcile(row: Mapping[str, Any], repository: IntakeRepository, status: Cal
     reserved = str(lifecycle.get("status") or "") == "ok" and isinstance(legs, list)
     legs_well_formed = reserved and all(isinstance(leg, Mapping) for leg in legs)
     statuses = {str(leg.get("status")) for leg in legs} if legs_well_formed else set()
-    keep = {"shares": marked.get("shares"), "limit_price": marked.get("limit_price")}
+    keep = {
+        key: marked.get(key)
+        for key in (
+            "shares", "limit_price", "paper_fill_time", "live_submit_time",
+            "lag_seconds", "paper_price", "price_diff", "price_diff_bps",
+        )
+        if marked.get(key) is not None
+    }
     # CR r2 F1: ANY leg with broker_order_id or filled_shares > 0 (or active/terminal broker state)
     # reached the broker -> MUST settle RELAYED and NEVER schedule :retry.
     broker_reached = legs_well_formed and any(leg_reached_broker(leg) for leg in legs)

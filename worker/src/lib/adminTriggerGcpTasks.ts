@@ -218,5 +218,13 @@ export function buildAdminGcpTriggerTaskMap(
     'monthly-strategy-mining': () => runMonthlyStrategyMining(c.env, requestedRunDate(), schedulerContext),
     'external-evidence': () => runExternalEvidenceMaterialize(c.env, requestedRunDate()),
     'optuna-queue': () => deps.runOptunaQueueProcessor(),
+    'live-intake': async () => {
+      const { runLiveIntakeTriggerTask } = await import('./liveIntakeTrigger')
+      return runLiveIntakeTriggerTask(c.env, { mode: 'normal', force: c.req.query('force') === '1' })
+    },
+    'live-intake-close': async () => {
+      const { runLiveIntakeTriggerTask } = await import('./liveIntakeTrigger')
+      return runLiveIntakeTriggerTask(c.env, { mode: 'close', force: c.req.query('force') === '1' })
+    },
   }
 }

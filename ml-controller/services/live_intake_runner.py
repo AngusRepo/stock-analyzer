@@ -13,6 +13,7 @@ keep them from being sent.
 from __future__ import annotations
 
 import os
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 from zoneinfo import ZoneInfo
@@ -67,7 +68,17 @@ def run_live_intake_pass(
     status: Callable[[str], Mapping[str, Any]] | None = None,
     warn: Callable[[str, Mapping[str, Any]], None] | None = None,
     trial_authorization_loader: Callable[[], Any] | None = None,
+    reconcile_only: bool = False,
+    close_pass: bool = False,
+    pass_deadline_seconds: float | None = 45.0,
+    monotonic_clock: Callable[[], float] | None = None,
+    pass_started_monotonic: float | None = None,
+    discord_sender: Callable[[dict[str, Any]], Any] | None = None,
+    ops_log_writer: Callable[[str, str, str, Mapping[str, Any]], Any] | None = None,
+    dispatch_warnings: bool = True,
 ) -> dict[str, Any]:
+    mono = monotonic_clock or time.monotonic
+    started_mono = pass_started_monotonic if pass_started_monotonic is not None else mono()
     if allow_live_submit is not True:
         return _early("idle", "allow_live_submit_required")
     env = env if env is not None else os.environ
@@ -75,7 +86,7 @@ def run_live_intake_pass(
         return _early("blocked", "live_intake_env_missing")
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(TW).date().isoformat()
-    from services.live_config import LiveConfigInvalid, validate_live_config
+    from services.live_config import LiveConfigInvalid, session_close_at, validate_live_config
     from services.live_intake import (
         D1IntakeRepository,
         LIVE_CONFIG_ALERT,
@@ -84,6 +95,21 @@ def run_live_intake_pass(
         _emit_once,
         _log_warning,
     )
+
+    def _finalize(result: dict[str, Any], alert_repo: Any = None) -> dict[str, Any]:
+        if dispatch_warnings and (result.get("warnings") or result.get("status") != "idle"):
+            from services.live_intake_alerts import dispatch_intake_warnings
+
+            dispatch_intake_warnings(
+                result.get("warnings") or [],
+                today=today,
+                now=now,
+                repository=alert_repo if alert_repo is not None else repository,
+                env=env,
+                discord_sender=discord_sender,
+                ops_log_writer=ops_log_writer,
+            )
+        return result
 
     def _alert_config(alert_key: str, event: str, reason: str, **extra: Any) -> dict[str, Any]:
         out = _early("blocked", reason)
@@ -102,7 +128,7 @@ def run_live_intake_pass(
             except Exception:
                 alert_repo = None
         _emit_once(alert_repo, emit, alert_key, event, today, reason, {"day": today, **extra})
-        return out
+        return _finalize(out, alert_repo=alert_repo)
 
     try:
         live_config = kv_json("trading:live_config")
@@ -111,9 +137,12 @@ def run_live_intake_pass(
     try:
         if live_config is None:
             return _alert_config(LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, "live_config_unavailable")
-        validate_live_config(live_config)
+        live_config = validate_live_config(live_config)
     except LiveConfigInvalid as exc:
         return _alert_config(LIVE_CONFIG_ALERT, LIVE_CONFIG_ALERT, str(exc))
+    # R5: Reject close_pass before continuous_close (13:30 TW) WITHOUT reading or mutating ANY orders!
+    if close_pass and now.astimezone(TW) < session_close_at(live_config, now.astimezone(TW)):
+        return {**_early("blocked", "close_pass_before_continuous_close"), "mode": "close"}
     try:
         trading_config = kv_json("trading:config")
     except Exception as exc:
@@ -205,7 +234,7 @@ def run_live_intake_pass(
             relay_kwargs["trial_authorization_loader"] = trial_authorization_loader
         return relay_execution_live_submit(**relay_kwargs)
 
-    return run_live_intake(
+    result = run_live_intake(
         paper_orders=paper_orders, live_config=live_config, trading_day_confirmed=trading_day,
         submission_state=_fast_submission_state, market=market, repository=repository,
         relay=relay or _default_relay,
@@ -218,4 +247,8 @@ def run_live_intake_pass(
         notify_control_unreadable=notify_unreadable,
         notify_trial_degraded=degraded_notifier if callable(degraded_notifier) else None,
         env=env, trial_authorization_loader=trial_authorization_loader,
+        reconcile_only=reconcile_only, close_pass=close_pass,
+        pass_deadline_seconds=pass_deadline_seconds, monotonic_clock=mono,
+        pass_started_monotonic=started_mono,
     )
+    return _finalize(result, alert_repo=repository)

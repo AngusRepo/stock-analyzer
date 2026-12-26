@@ -38,6 +38,8 @@ const DEFAULT_POLICY: SchedulerTaskPolicy = {
 export const TASK_POLICIES: Record<string, SchedulerTaskPolicy> = {
   'premarket-evidence-watchdog': { kind: 'trading_day', holidayGated: true, description: 'bounded evidence recovery and premarket stage continuation' },
   'intraday-check': { kind: 'trading_day', holidayGated: true, description: 'market-hours intraday execution guard' },
+  'live-intake': { kind: 'trading_day', holidayGated: true, description: 'market-hours Live intake submit and reconcile pass (09:00-13:30 TW, created PAUSED)' },
+  'live-intake-close': { kind: 'trading_day', holidayGated: true, description: 'post-close Live intake reconcile-only and waiting-buy closure pass (13:35 TW, 0 new orders, created PAUSED)' },
   'intraday-rescore': { kind: 'trading_day', holidayGated: true, description: 'market-hours intraday ML re-score' },
   'eod-exit': { kind: 'trading_day', holidayGated: true, description: 'market close exit workflow' },
   'post-close-price-refresh': { kind: 'trading_day', holidayGated: true, description: 'post-close open-position price cache refresh' },

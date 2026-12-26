@@ -625,6 +625,28 @@ export const SCHEDULER_DEPENDENCY_MAP: Record<string, SchedulerDependencySpec> =
     operatorRisk: 'medium',
     recommendation: 'Keep as the monthly strategy discovery owner; endpoint is research-only until promotion gates and Wei approval pass.',
   },
+  'live-intake': {
+    task: 'live-intake',
+    owner: 'gcp_scheduler',
+    consolidationClass: 'keep_scheduler',
+    currentFunction: 'Card #964 W2: Mon-Fri 09:00-13:30 TW per-minute Live intake trigger calling controller POST /live/intake/run (default OFF behind LIVE_INTAKE_ENABLED; created PAUSED).',
+    upstream: ['intraday-check'],
+    downstream: ['live-intake-close'],
+    requiredBeforeDisable: [],
+    operatorRisk: 'high',
+    recommendation: 'Keep PAUSED until Wei approves pre-flight checklist; independent of Paper flow.',
+  },
+  'live-intake-close': {
+    task: 'live-intake-close',
+    owner: 'gcp_scheduler',
+    consolidationClass: 'keep_scheduler',
+    currentFunction: 'Card #964 W2: Mon-Fri 13:35 TW post-close reconcile-only and waiting-buy closure pass calling controller POST /live/intake/run mode=close (0 new orders; created PAUSED).',
+    upstream: ['live-intake'],
+    downstream: [],
+    requiredBeforeDisable: [],
+    operatorRisk: 'high',
+    recommendation: 'Keep PAUSED until live-intake is enabled; resolves Day-1 waiting buys after continuous close with 0 new orders.',
+  },
 }
 
 export const SCHEDULER_SUGGESTION_ZH: Record<string, string> = {
@@ -684,6 +706,8 @@ export const SCHEDULER_SUGGESTION_ZH: Record<string, string> = {
   'weekly-cleanup': '手動維護候選，由手動維護與模型註冊／晉升 controller 負責。每週清理只做稽核；正式生命週期的變動要由晉升 controller 明確執行。',
   'optuna-queue': '停用候選，改由每週／每月 Optuna 研究參數搜尋或手動清佇列接手。讀回確認佇列為空後停用排程輪詢，只保留手動清空。',
   'monthly-strategy-mining': '保留，負責每月策略挖掘；通過晉升關卡且 Wei 核准前只做研究。',
+  'live-intake': '保留（預設 PAUSED），週一到五 09:00–13:30 TW 每分鐘觸發實盤送單與對帳；需通過開啟前檢查表並經 Wei 核准後才開啟，不碰紙上流程。',
+  'live-intake-close': '保留（預設 PAUSED），週一到五 13:35 TW 收盤後只對帳並收尾等待中的買單（0 筆新單）。',
 }
 
 export function getSchedulerDependencySpec(task: string): SchedulerDependencySpec | undefined {

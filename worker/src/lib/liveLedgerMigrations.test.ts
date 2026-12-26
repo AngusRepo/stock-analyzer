@@ -196,9 +196,35 @@ for (const file of fs.readdirSync(path.join('domain-migrations', 'paper'))) {
   throwsSql(db, up, ['nav', '2026-12', 'r', 't', 'live_intake', 'x'], /CHECK/)
 }
 
-// The generated domain schema carries the same Live tables.
+// PR #913 r5 (SA 12/26): 0010 adds (symbol, side) index on broker_execution_intents
+// and per-symbol ledger queries MUST use that index (no full-table SCAN on i).
+{
+  const db = migrated()
+  const idx = db.prepare(
+    "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_broker_execution_intents_symbol_side'"
+  ).get() as { sql?: string } | undefined
+  assert.ok(
+    idx?.sql && /ON\s+broker_execution_intents\s*\(\s*symbol\s*,\s*side\s*\)/i.test(idx.sql),
+    '0010 must create idx_broker_execution_intents_symbol_side on broker_execution_intents(symbol, side)',
+  )
+  const planRows = db.prepare(
+    `EXPLAIN QUERY PLAN
+     SELECT l.leg_id, i.symbol, i.side
+     FROM broker_execution_legs l
+     JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+     WHERE i.symbol = ?`
+  ).all('2330') as { detail?: string }[]
+  const details = planRows.map((r) => String(r.detail ?? '')).join('\n')
+  assert.match(details, /USING INDEX idx_broker_execution_intents_symbol_side/i,
+    `expected query plan to use idx_broker_execution_intents_symbol_side, got:\n${details}`)
+  assert.doesNotMatch(details, /\bSCAN\s+i\b/i,
+    `expected no full-table SCAN on broker_execution_intents i, got:\n${details}`)
+}
+
+// The generated domain schema carries the same Live tables and 0010 index.
 {
   const schema = fs.readFileSync(path.join('domain-schemas', 'execution.sql'), 'utf8')
   for (const table of LIVE_TABLES) assert.match(schema, new RegExp(`CREATE TABLE IF NOT EXISTS ${table}`))
+  assert.match(schema, /CREATE INDEX IF NOT EXISTS idx_broker_execution_intents_symbol_side/)
 }
 console.log('live ledger migration contract passed')

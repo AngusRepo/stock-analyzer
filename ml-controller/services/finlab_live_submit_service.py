@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
@@ -20,6 +21,7 @@ from services.finlab_execution_gateway import BrokerOrderRejected, LiveSubmissio
 from services.execution_snapshot_revalidator import revalidate_authoritative_snapshots
 from services.finlab_execution_preview_service import validate_stockvision_execution_intent
 from services.finlab_sinopac_l5_market_data import l5_market_data_env_status
+from services.live_config import buy_cash_required, load_live_config, load_trading_fees
 
 
 SCHEMA_VERSION = "finlab-live-submit-service-v2"
@@ -39,6 +41,36 @@ def _truthy(value: str | None) -> bool:
     return str(value or "").strip().lower() in {"1", "true", "yes", "enabled", "on"}
 
 
+def _pre_reserve_min_ttl_seconds(env: Mapping[str, str]) -> float:
+    """CR r4 F1(1): minimum remaining packet TTL right before reserve_intent.
+    If insufficient margin remains, reject as pre-reserve block so intake retries same day."""
+    raw = str(env.get("LIVE_EXECUTION_PRE_RESERVE_MIN_TTL_SECONDS") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val >= 0:
+                return min(val, 4.0)
+        except ValueError:
+            pass
+    return 0.5
+
+
+def _reject_unclaimed_reserved_legs(
+    repo: BrokerExecutionRepository,
+    intent_id: str,
+    reason: str,
+) -> None:
+    """Mark any remaining un-claimed RESERVED legs of intent_id as REJECTED so post-reserve
+    abort leaves zero hanging RESERVED legs and makes all-rejected detection unambiguous."""
+    for leg in repo.list_legs(intent_id):
+        if str(leg.get("status") or "").upper() == "RESERVED" and not str(leg.get("broker_order_id") or "").strip():
+            repo.mark_submit_rejected(
+                str(leg.get("leg_id") or ""),
+                reason,
+                {"intent_id": intent_id, "leg_key": leg.get("leg_key")},
+            )
+
+
 def _sanitize(text: str, env: Mapping[str, str]) -> str:
     sanitized = text
     for key in SENSITIVE_ENV_KEYS:
@@ -53,7 +85,10 @@ def _blocked(
     reasons: str | list[str],
     *,
     env_status: dict[str, Any] | None = None,
+    before_reservation: bool = True,
 ) -> dict[str, Any]:
+    """A block before any intent was reserved. Only those set blocked_before_reservation=True,
+    the one answer that lets the Live intake treat the order as never sent (Wei 10/29)."""
     blocked_reasons = [reasons] if isinstance(reasons, str) else sorted(set(reasons))
     intent = packet.get("intent") if isinstance(packet, Mapping) and isinstance(packet.get("intent"), Mapping) else {}
     return {
@@ -68,6 +103,7 @@ def _blocked(
         "can_submit_real_order": False,
         "live_submit_enabled": False,
         "env_status": env_status,
+        "blocked_before_reservation": before_reservation,
     }
 
 
@@ -86,7 +122,25 @@ def _leg_map(intent: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
-def run_finlab_live_submit(
+def run_finlab_live_submit(**kwargs: Any) -> dict[str, Any]:
+    """Gateway submit. A block marked blocked_before_reservation keeps that mark only while no
+    intent exists for the packet's key: a replayed key may already have legs at the broker.
+    If that cannot be read (or no repository was given), the mark is dropped and the Live
+    intake only reconciles."""
+    result = _submit(**kwargs)
+    if result.get("blocked_before_reservation") is True:
+        packet, repo = kwargs.get("packet"), kwargs.get("repository")
+        key = str(packet.get("idempotency_key") or "") if isinstance(packet, Mapping) else ""
+        try:
+            exists = repo is None or (bool(key) and repo.find_intent(key) is not None)
+        except Exception:
+            exists = True
+        if exists:
+            result["blocked_before_reservation"] = False
+    return result
+
+
+def _submit(
     *,
     packet: Mapping[str, Any] | None = None,
     signature: str | None = None,
@@ -95,6 +149,8 @@ def run_finlab_live_submit(
     repository: BrokerExecutionRepository | None = None,
     gateway: PersistentFinlabExecutionGateway | None = None,
     risk_loader: Callable[[], Mapping[str, Any] | None] | None = None,
+    live_config_loader: Callable[[], Mapping[str, Any] | None] | None = None,
+    fees_loader: Callable[[], Mapping[str, Any] | None] | None = None,
     snapshot_revalidator: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     now: datetime | Callable[[], datetime] | None = None,
     # Legacy input is retained only to return an explicit fail-closed reason.
@@ -127,13 +183,34 @@ def run_finlab_live_submit(
 
     repo = repository or D1BrokerExecutionRepository()
     try:
-        existing = repo.find_intent(str(packet.get("idempotency_key") or ""))
+        idem_key = str(packet.get("idempotency_key") or "")
         trade_date = str(packet.get("trade_date") or packet_intent.get("tradeDate") or "")
         side = str(packet_intent.get("side") or "").lower()
-        daily_count = repo.daily_side_order_count(trade_date, side)
-        if existing is not None:
-            daily_count = max(0, daily_count - 1)
-        risk_config = (risk_loader or _default_risk_loader)()
+        # Latency optimization (Card #162 11:42 TW): combine find_intent + daily_side_order_count
+        # into 1 D1 RTT when repo supports pre_submit_intent_stats (saves 240ms post-sign).
+        stats_fn = getattr(repo, "pre_submit_intent_stats", None)
+        if callable(stats_fn):
+            key_exists, daily_count = stats_fn(idem_key, trade_date, side)
+            if key_exists:
+                daily_count = max(0, daily_count - 1)
+        else:
+            existing = repo.find_intent(idem_key)
+            daily_count = repo.daily_side_order_count(trade_date, side)
+            if existing is not None:
+                daily_count = max(0, daily_count - 1)
+        # Parallelize the 3 independent default KV reads (risk/live/fees) to save 2 KV RTTs (~480ms).
+        if risk_loader is None and live_config_loader is None and fees_loader is None:
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_risk = pool.submit(_default_risk_loader)
+                f_live = pool.submit(load_live_config)
+                f_fees = pool.submit(load_trading_fees)
+                risk_config = f_risk.result()
+                live_config = f_live.result()
+                fees = f_fees.result()
+        else:
+            risk_config = (risk_loader or _default_risk_loader)()
+            live_config = (live_config_loader or load_live_config)()
+            fees = (fees_loader or load_trading_fees)()
     except Exception as exc:
         return _blocked(packet, f"execution_control_plane_unavailable:{exc.__class__.__name__}", env_status=env_status)
 
@@ -143,6 +220,8 @@ def run_finlab_live_submit(
         env=values,
         risk_config=risk_config,
         daily_side_order_count=daily_count,
+        live_config=live_config,
+        fees=fees,
         now=current_now(),
     )
     if packet_errors:
@@ -173,24 +252,70 @@ def run_finlab_live_submit(
         broker_errors: list[str] = []
         if actual_broker_truth.get("account_match") is not True:
             broker_errors.append("broker_account_mismatch")
-        if side == "buy" and float(actual_broker_truth.get("available_cash") or 0) < int(packet_intent.get("requestedShares") or 0) * price * 1.005:
+        required_cash = buy_cash_required(int(packet_intent.get("requestedShares") or 0), price, fees)
+        if side == "buy" and (required_cash is None
+                              or float(actual_broker_truth.get("available_cash") or 0) < required_cash):
             broker_errors.append("broker_cash_insufficient_at_submit")
-        if side == "sell" and int(actual_broker_truth.get("position_shares") or 0) < int(packet_intent.get("requestedShares") or 0):
-            broker_errors.append("broker_position_insufficient_at_submit")
         if broker_errors:
             return _blocked(packet, broker_errors, env_status=env_status)
     except Exception as exc:
         return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}", env_status=env_status)
 
     with _SUBMIT_LOCK:
+        if side == "sell":
+            exclude_key = str(packet.get("idempotency_key") or "")
+            requested_shares = int(packet_intent.get("requestedShares") or 0)
+            # Under the submit lock, so two concurrent sells cannot both count the same shares.
+            # Wei 2026-12-26 AQ:
+            # 1) Zero system buy record -> NEVER sell (system_ledger_no_buy_record_at_submit).
+            # 2) Sell cap uses broker actual holdings minus open sells (from the same shared
+            #    ledger function as intake), so an under-counted ledger (late buy fill / failed
+            #    fill write) never blocks a stop-loss!
+            try:
+                now_utc = current_now()
+                ledger_fn = getattr(repo, "system_position_ledger", None)
+                if type(repo) is D1BrokerExecutionRepository:
+                    # Single D1 round-trip returning both has_system_buy and open_sell_shares.
+                    ledger = repo.system_position_ledger(
+                        symbol, exclude_key=exclude_key, today=trade_date, now=now_utc
+                    )
+                    open_sells = int(ledger["open_sell_shares"])
+                    has_system_buy = bool(ledger["has_system_buy"])
+                else:
+                    open_sells = int(repo.open_sell_shares(trade_date, symbol, exclude_key=exclude_key))
+                    if callable(ledger_fn):
+                        try:
+                            ledger = ledger_fn(symbol, exclude_key=exclude_key, today=trade_date, now=now_utc)
+                        except TypeError:
+                            ledger = ledger_fn(symbol, exclude_key=exclude_key)
+                        has_system_buy = bool(ledger.get("has_system_buy"))
+                    else:
+                        has_system_buy = int(repo.system_sellable_shares(symbol, exclude_key=exclude_key)) > 0
+            except Exception as exc:
+                return _blocked(packet, f"pre_submit_revalidation_failed:{exc.__class__.__name__}",
+                                env_status=env_status)
+            if not has_system_buy:
+                return _blocked(packet, "system_ledger_no_buy_record_at_submit", env_status=env_status)
+            if int(actual_broker_truth.get("position_shares") or 0) - int(open_sells) < requested_shares:
+                return _blocked(packet, "broker_position_insufficient_at_submit", env_status=env_status)
+        # CR r4 F1(1): re-check remaining packet TTL right before reserving the intent.
+        # If insufficient margin remains after pre-reserve reads, block BEFORE reservation
+        # so Live intake can re-sign and retry same day cleanly.
+        pre_reserve_expires = parse_time(packet.get("expires_at"))
+        min_pre_reserve_ttl = _pre_reserve_min_ttl_seconds(values)
+        if pre_reserve_expires is None or (pre_reserve_expires - current_now()).total_seconds() <= min_pre_reserve_ttl:
+            return _blocked(packet, "execution_packet_expired_before_reserve", env_status=env_status)
         try:
             reservation = repo.reserve_intent(packet)
         except Exception as exc:
-            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status)
+            return _blocked(packet, f"execution_reservation_failed:{exc.__class__.__name__}", env_status=env_status,
+                            before_reservation=False)  # the reservation write may have landed
         if reservation.get("status") == "conflict":
-            return _blocked(packet, "execution_idempotency_conflict", env_status=env_status)
+            return _blocked(packet, "execution_idempotency_conflict", env_status=env_status,
+                            before_reservation=False)  # this key already has an intent
 
         intent_id = str(reservation.get("intent_id") or "")
+        generated_at = parse_time(packet.get("generated_at"))
         source_legs = _leg_map(packet_intent)
         existing_legs = repo.list_legs(intent_id)
         if existing_legs and all(str(leg.get("status") or "") in NON_RETRYABLE_LEG_STATES for leg in existing_legs):
@@ -208,7 +333,7 @@ def run_finlab_live_submit(
                 "env_status": env_status,
             }
 
-        for stored_leg in repo.list_legs(intent_id):
+        for stored_leg in existing_legs:
             leg_key = str(stored_leg.get("leg_key") or "")
             current_status = str(stored_leg.get("status") or "")
             if current_status in NON_RETRYABLE_LEG_STATES:
@@ -240,6 +365,8 @@ def run_finlab_live_submit(
                     str(claimed.get("leg_id") or ""), reason,
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
+                _reject_unclaimed_reserved_legs(repo, intent_id, reason)
+                final_legs = repo.list_legs(intent_id)
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "partial" if submitted else "blocked",
@@ -249,7 +376,7 @@ def run_finlab_live_submit(
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
+                    "legs": final_legs,
                     "can_submit_real_order": True,
                     "live_submit_enabled": True,
                     "env_status": env_status,
@@ -271,6 +398,12 @@ def run_finlab_live_submit(
                 if now is not None:
                     submit_kwargs["now"] = current_now
                 order_id = execution_gateway.submit_leg(**submit_kwargs)
+                submitted_at = current_now()
+                leg_sign_to_submit_ms = (
+                    round(max(0.0, (submitted_at - generated_at).total_seconds() * 1000.0), 2)
+                    if generated_at is not None and generated_at.tzinfo is not None and submitted_at.tzinfo is not None
+                    else None
+                )
                 ack = repo.mark_submit_ack(
                     str(claimed.get("leg_id") or ""),
                     order_id,
@@ -279,6 +412,7 @@ def run_finlab_live_submit(
                         "leg_id": claimed.get("leg_id"),
                         "leg_key": leg_key,
                         "lot_type": claimed.get("lot_type"),
+                        "sign_to_submit_ms": leg_sign_to_submit_ms,
                     },
                 )
                 submitted.append(
@@ -290,6 +424,7 @@ def run_finlab_live_submit(
                         "odd_lot": odd_lot,
                         "broker_order_id": order_id,
                         "status": ack.get("status"),
+                        "sign_to_submit_ms": leg_sign_to_submit_ms,
                     }
                 )
             except BrokerOrderRejected as exc:
@@ -298,15 +433,18 @@ def run_finlab_live_submit(
                     str(exc),
                     {"intent_id": intent_id, "leg_key": leg_key},
                 )
+                _reject_unclaimed_reserved_legs(repo, intent_id, str(exc))
+                final_legs = repo.list_legs(intent_id)
                 return {
                     "schema_version": SCHEMA_VERSION,
                     "status": "partial" if submitted else ("blocked" if isinstance(exc, LiveSubmissionBlocked) else "rejected"),
                     "reason": str(exc) if isinstance(exc, LiveSubmissionBlocked) else "broker_order_rejected",
+                    "blocked_reasons": [str(exc)] if isinstance(exc, LiveSubmissionBlocked) else [],
                     "symbol": symbol,
                     "side": side,
                     "intent_id": intent_id,
                     "submitted_orders": submitted,
-                    "legs": repo.list_legs(intent_id),
+                    "legs": final_legs,
                     "can_submit_real_order": not isinstance(exc, LiveSubmissionBlocked),
                     "live_submit_enabled": True,
                     "env_status": env_status,
@@ -335,6 +473,7 @@ def run_finlab_live_submit(
                     "trace_tail": _sanitize(traceback.format_exc(limit=2), values),
                 }
 
+        latencies = [float(item["sign_to_submit_ms"]) for item in submitted if item.get("sign_to_submit_ms") is not None]
         return {
             "schema_version": SCHEMA_VERSION,
             "status": "submitted",
@@ -345,6 +484,7 @@ def run_finlab_live_submit(
             "intent_id": intent_id,
             "submitted_orders": submitted,
             "legs": repo.list_legs(intent_id),
+            "sign_to_submit_ms": max(latencies) if latencies else None,
             "can_submit_real_order": True,
             "live_submit_enabled": True,
             "env_status": env_status,

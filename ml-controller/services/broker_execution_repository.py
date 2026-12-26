@@ -5,11 +5,25 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Iterable, Mapping, Protocol
 
 from services.broker_execution_contract import canonical_json, packet_hash, reduce_leg_state
+from services.live_position_alignment import (
+    ALIGNMENT_EVENT_SOURCE,
+    ALIGNMENT_EVENT_STATUS,
+    ALIGNMENT_EVENT_TYPE,
+    ALIGNMENT_SCHEMA_VERSION,
+    align_ledger_with_broker,
+    check_broker_ledger_alignment,
+    compute_all_system_position_ledgers,
+    compute_system_position_ledger,
+    is_expired_unsubmitted_reserved_leg,
+    list_broker_ledger_alignments,
+    normalize_broker_holdings,
+)
 
 
 QueryFn = Callable[[str, list[Any] | None, float], list[dict[str, Any]]]
@@ -33,14 +47,63 @@ def _client_tag(leg_id: str) -> str:
     return base64.b32encode(hashlib.sha256(leg_id.encode("utf-8")).digest()).decode("ascii")[:6]
 
 
+def _extract_exchange_seqno(payload: Mapping[str, Any]) -> str:
+    """Extract per-fill / exchange sequence number across Shioaji / test payload aliases."""
+    for key in ("exchange_sequence", "exchange_seq", "exchange_seqno", "trade_seqno", "seqno"):
+        val = str(payload.get(key) or "").strip()
+        if val:
+            return val
+    raw = payload.get("raw")
+    if isinstance(raw, Mapping):
+        for key in ("exchange_seq", "exchange_seqno", "trade_seqno", "seqno"):
+            val = str(raw.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
 def _event_id(payload: Mapping[str, Any], event_type: str) -> str:
+    ev_type = str(event_type or "").upper()
+    broker_order_id = str(payload.get("broker_order_id") or payload.get("trade_id") or payload.get("id") or "").strip()
+    stable = _extract_exchange_seqno(payload)
     broker_event_id = str(payload.get("event_id") or "").strip()
+
+    if ev_type == "DEAL_CALLBACK":
+        # CR r4 F8: deduplicate fills by (broker_order_id, exchange_seqno) regardless of
+        # whether event_id is present or empty; fall back to event_id / full fill payload
+        # only when exchange_seqno is absent.
+        if broker_order_id and stable:
+            material = f"DEAL_CALLBACK:seq:{broker_order_id}:{stable}"
+            return hashlib.sha256(material.encode("utf-8")).hexdigest()
+        if broker_event_id:
+            return hashlib.sha256(f"{event_type}:{broker_event_id}".encode("utf-8")).hexdigest()
+        material = f"{event_type}:{canonical_json(payload)}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     if broker_event_id:
         return hashlib.sha256(f"{event_type}:{broker_event_id}".encode("utf-8")).hexdigest()
-    stable = str(payload.get("exchange_sequence") or "").strip()
+
+    if ev_type == "STATUS_RECONCILIATION" and (stable or broker_order_id):
+        # When broker modified_time is empty (synthetic wall-clock timestamp), exclude
+        # event_time from the dedup hash so unchanged repeated reconciliations do not
+        # accumulate duplicate rows while real status/fill changes still record.
+        synthetic_time = payload.get("event_time_synthetic") is True or (
+            "modified_time" in payload and not str(payload.get("modified_time") or "").strip()
+        )
+        time_part = "" if synthetic_time else str(payload.get("event_time") or "")
+        filled_part = "" if payload.get("filled_shares") is None else str(payload.get("filled_shares"))
+        avg_part = "" if payload.get("average_fill_price") is None else str(payload.get("average_fill_price"))
+        material = (
+            f"{event_type}:{stable}:{broker_order_id}:"
+            f"{payload.get('client_tag') or payload.get('custom_field') or ''}:"
+            f"{payload.get('status') or ''}:{filled_part}:{avg_part}:"
+            f"{payload.get('operation') or ''}:{time_part}"
+        )
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     if stable:
         material = (
-            f"{event_type}:{stable}:{payload.get('broker_order_id') or ''}:"
+            f"{event_type}:{stable}:{broker_order_id}:"
             f"{payload.get('client_tag') or payload.get('custom_field') or ''}:"
             f"{payload.get('status') or ''}:{payload.get('operation') or ''}:{payload.get('event_time') or ''}"
         )
@@ -53,6 +116,13 @@ class BrokerExecutionRepository(Protocol):
     def find_intent(self, idempotency_key: str) -> dict[str, Any] | None: ...
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None: ...
     def daily_side_order_count(self, trade_date: str, side: str) -> int: ...
+    def open_sell_shares(self, trade_date: str, symbol: str, *, exclude_key: str) -> int: ...
+    def system_position_ledger(
+        self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
+    ) -> dict[str, Any]: ...
+    def system_sellable_shares(
+        self, symbol: str, *, exclude_key: str = "", today: str | None = None, now: datetime | None = None
+    ) -> int: ...
     def reserve_intent(self, packet: Mapping[str, Any]) -> dict[str, Any]: ...
     def list_legs(self, intent_id: str) -> list[dict[str, Any]]: ...
     def claim_leg(self, intent_id: str, leg_key: str) -> dict[str, Any] | None: ...
@@ -61,6 +131,118 @@ class BrokerExecutionRepository(Protocol):
     def mark_submit_rejected(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None: ...
     def record_broker_event(self, event_type: str, payload: Mapping[str, Any], *, source: str) -> dict[str, Any]: ...
     def recoverable_legs(self) -> list[dict[str, Any]]: ...
+
+
+def _positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0 else None
+
+
+def recompute_leg_fills_from_events(
+    events: Iterable[Mapping[str, Any]],
+    *,
+    requested_shares: int = 0,
+) -> dict[str, Any]:
+    """CR r3 F1 + PR #916 R1: idempotently recompute filled_shares AND weighted average_fill_price
+    from the deduplicated broker_execution_events rows for a single leg.
+
+    - Never accumulates prior_filled + event_qty (eliminating deal+reconcile double-counting).
+    - Never overwrites average_fill_price with the last fill's price: computes exact weighted
+      sum(qty * price) / sum(qty) across deduplicated DEAL_CALLBACK events, falling back to
+      reconcile's weighted average when reconcile total > deal sum and reconcile provides avg price.
+    - Caps trusted_filled_shares at requested_shares and flags exceeds_requested when raw > requested.
+    """
+    seen_ids: set[str] = set()
+    seen_deal_seq_keys: set[tuple[str, str]] = set()
+    event_filled_shares = 0
+    deal_notional = 0.0
+    deal_priced_shares = 0
+    reconcile_filled_shares = 0
+    reconcile_avg_price: float | None = None
+
+    for row in events:
+        if not isinstance(row, Mapping):
+            continue
+        eid = str(row.get("event_id") or "").strip()
+        if eid:
+            if eid in seen_ids:
+                continue
+            seen_ids.add(eid)
+        ev_type = str(row.get("event_type") or "").upper()
+        raw_payload = row.get("payload_json")
+        if isinstance(raw_payload, Mapping):
+            payload: Mapping[str, Any] = raw_payload
+        elif isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                parsed = json.loads(raw_payload)
+                payload = parsed if isinstance(parsed, Mapping) else {}
+            except (TypeError, ValueError):
+                payload = {}
+        else:
+            payload = row
+
+        if ev_type == "DEAL_CALLBACK":
+            # CR r4 F8: deduplicate fills by (broker_order_id, exchange_seqno) even if
+            # legacy or mixed rows arrived once with event_id and once with empty event_id.
+            deal_order_id = str(
+                row.get("broker_order_id")
+                or payload.get("broker_order_id")
+                or payload.get("trade_id")
+                or payload.get("id")
+                or ""
+            ).strip()
+            deal_seqno = str(row.get("exchange_sequence") or "").strip() or _extract_exchange_seqno(payload)
+            if deal_order_id and deal_seqno:
+                seq_key = (deal_order_id, deal_seqno)
+                if seq_key in seen_deal_seq_keys:
+                    continue
+                seen_deal_seq_keys.add(seq_key)
+            qty = max(0, int(payload.get("filled_shares") or payload.get("quantity") or 0))
+            if qty > 0:
+                event_filled_shares += qty
+                price = _positive_float(payload.get("price") if payload.get("price") is not None else payload.get("average_fill_price"))
+                if price is not None:
+                    deal_notional += qty * price
+                    deal_priced_shares += qty
+        elif ev_type == "STATUS_RECONCILIATION":
+            rec_qty = max(0, int(payload.get("filled_shares") or payload.get("quantity") or 0))
+            rec_price = _positive_float(
+                payload.get("average_fill_price") if payload.get("average_fill_price") is not None else payload.get("price")
+            )
+            if rec_qty > reconcile_filled_shares:
+                reconcile_filled_shares = rec_qty
+                reconcile_avg_price = rec_price
+            elif rec_qty == reconcile_filled_shares and rec_qty > 0 and rec_price is not None:
+                reconcile_avg_price = rec_price
+
+    raw_filled_shares = max(event_filled_shares, reconcile_filled_shares)
+    req = max(0, int(requested_shares or 0))
+    exceeds_requested = req > 0 and raw_filled_shares > req
+    trusted_filled_shares = min(raw_filled_shares, req) if req > 0 else raw_filled_shares
+
+    average_fill_price: float | None = None
+    if event_filled_shares >= reconcile_filled_shares and deal_priced_shares > 0:
+        average_fill_price = deal_notional / deal_priced_shares
+    elif reconcile_filled_shares > event_filled_shares and reconcile_avg_price is not None:
+        average_fill_price = reconcile_avg_price
+    elif deal_priced_shares > 0:
+        average_fill_price = deal_notional / deal_priced_shares
+    elif reconcile_avg_price is not None:
+        average_fill_price = reconcile_avg_price
+
+    return {
+        "event_filled_shares": event_filled_shares,
+        "reconcile_filled_shares": reconcile_filled_shares,
+        "raw_filled_shares": raw_filled_shares,
+        "trusted_filled_shares": trusted_filled_shares,
+        "exceeds_requested": exceeds_requested,
+        "average_fill_price": average_fill_price,
+    }
 
 
 class D1BrokerExecutionRepository:
@@ -82,6 +264,157 @@ class D1BrokerExecutionRepository:
             5.0,
         )
         return int((rows[0] if rows else {}).get("n") or 0)
+
+    def pre_submit_intent_stats(
+        self, idempotency_key: str, trade_date: str, side: str
+    ) -> tuple[bool, int]:
+        """Single D1 round-trip checking whether idempotency_key exists AND daily side order count."""
+        rows = self._query(
+            """SELECT
+                 EXISTS(SELECT 1 FROM broker_execution_intents WHERE idempotency_key=?) AS key_exists,
+                 (SELECT COUNT(*) FROM broker_execution_intents
+                  WHERE trade_date=? AND side=? AND status NOT IN ('BLOCKED','REJECTED')) AS daily_count""",
+            [idempotency_key, trade_date, side],
+            5.0,
+        )
+        row = rows[0] if rows else {}
+        return bool(row.get("key_exists")), int(row.get("daily_count") or 0)
+
+    def system_position_ledger(
+        self,
+        symbol: str,
+        *,
+        exclude_key: str = "",
+        today: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Breakdown of system-bought, system-sold, open-sell, alignment, and sellable shares for symbol."""
+        return compute_system_position_ledger(self._query, symbol, exclude_key=exclude_key, today=today, now=now)
+
+    def all_system_position_ledgers(
+        self,
+        *,
+        exclude_key: str = "",
+        today: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Per-symbol system execution ledgers for all symbols in one batched query."""
+        return compute_all_system_position_ledgers(self._query, exclude_key=exclude_key, today=today, now=now)
+
+    def system_sellable_shares(
+        self,
+        symbol: str,
+        *,
+        exclude_key: str = "",
+        today: str | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        """Shares of symbol currently sellable per system ledger."""
+        return int(self.system_position_ledger(symbol, exclude_key=exclude_key, today=today, now=now)["sellable_shares"])
+
+    def open_sell_shares(
+        self,
+        trade_date: str,
+        symbol: str,
+        *,
+        exclude_key: str = "",
+        now: datetime | None = None,
+    ) -> int:
+        """Unfilled shares on non-terminal sell legs (excluding expired RESERVED and exclude_key).
+
+        Uses the exact same shared ledger computation as live intake (CR r3 F2).
+        """
+        return int(
+            self.system_position_ledger(symbol, exclude_key=exclude_key, today=trade_date, now=now)["open_sell_shares"]
+        )
+
+    def check_broker_ledger_alignment(
+        self,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        *,
+        broker_open_orders: Iterable[Mapping[str, Any]] | None = None,
+        today: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        return check_broker_ledger_alignment(
+            self._query, broker_holdings, broker_open_orders=broker_open_orders, today=today, now=now
+        )
+
+    def align_ledger_with_broker(
+        self,
+        broker_holdings: Mapping[str, Any] | Iterable[Mapping[str, Any]],
+        *,
+        actor: str,
+        reason: str,
+        request_id: str | None = None,
+        evidence_sha256: str | None = None,
+        wei_approval: Mapping[str, Any] | None = None,
+        broker_open_orders: Iterable[Mapping[str, Any]] | None = None,
+        allow_adopt_unbought: bool = False,
+        alignment_kind: str | None = None,
+        net_proceeds_twd: float | int | None = None,
+        business_date: str | None = None,
+        expected_deltas: Mapping[str, int] | None = None,
+        resolve_prior_day_legs: bool = True,
+        today: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        return align_ledger_with_broker(
+            self._query,
+            self._execute,
+            broker_holdings,
+            actor=actor,
+            reason=reason,
+            request_id=request_id,
+            evidence_sha256=evidence_sha256,
+            wei_approval=wei_approval,
+            broker_open_orders=broker_open_orders,
+            allow_adopt_unbought=allow_adopt_unbought,
+            alignment_kind=alignment_kind,
+            net_proceeds_twd=net_proceeds_twd,
+            business_date=business_date,
+            expected_deltas=expected_deltas,
+            resolve_prior_day_legs=resolve_prior_day_legs,
+            today=today,
+            now=now,
+        )
+
+    def list_broker_ledger_alignments(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        return list_broker_ledger_alignments(self._query, limit=limit)
+
+    def unclosed_legs_for_date(
+        self,
+        trade_date: str,
+        *,
+        include_today: bool = True,
+        include_reserved: bool = False,
+    ) -> list[dict[str, Any]]:
+        """CR r4 F3: unclosed broker-facing legs up to trade_date (today + all prior days,
+        or strictly prior days when include_today=False for pre-market reconcile)."""
+        op = "<=" if include_today else "<"
+        status_sql = (
+            "('RESERVED','ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')"
+            if include_reserved
+            else "('ACKNOWLEDGED','PARTIALLY_FILLED','SUBMITTING','UNKNOWN')"
+        )
+        return self._query(
+            f"""SELECT l.*, i.trade_date, i.symbol, i.side, i.idempotency_key, i.packet_json
+               FROM broker_execution_legs l
+               JOIN broker_execution_intents i ON i.intent_id = l.intent_id
+               WHERE i.trade_date {op} ?
+                 AND l.status IN {status_sql}
+               ORDER BY i.trade_date, l.updated_at, l.leg_id""",
+            [str(trade_date)],
+            5.0,
+        )
+
+    def unreconciled_prior_day_legs(self, today: str, *, now: datetime | None = None) -> list[dict[str, Any]]:
+        """All non-terminal legs from prior trading days (excluding expired unsubmitted RESERVED)."""
+        ledgers = self.all_system_position_ledgers(today=today, now=now)
+        legs: list[dict[str, Any]] = []
+        for sym in sorted(ledgers.keys()):
+            legs.extend(ledgers[sym]["unreconciled_prior_day_legs"])
+        return legs
 
     def intent_lifecycle(self, idempotency_key: str) -> dict[str, Any] | None:
         intent = self.find_intent(idempotency_key)
@@ -201,11 +534,37 @@ class D1BrokerExecutionRepository:
             5.0,
         )
 
+    def _events_for_leg(self, leg: Mapping[str, Any]) -> list[dict[str, Any]]:
+        leg_id = str(leg.get("leg_id") or "").strip() or None
+        broker_order_id = str(leg.get("broker_order_id") or "").strip() or None
+        client_tag = str(leg.get("client_tag") or "").strip() or None
+        clauses: list[str] = []
+        params: list[Any] = []
+        if leg_id:
+            clauses.append("SELECT * FROM broker_execution_events WHERE leg_id = ?")
+            params.append(leg_id)
+        if broker_order_id:
+            clauses.append("SELECT * FROM broker_execution_events WHERE broker_order_id = ?")
+            params.append(broker_order_id)
+        if client_tag:
+            clauses.append("SELECT * FROM broker_execution_events WHERE client_tag = ?")
+            params.append(client_tag)
+        if not clauses:
+            return []
+        sql = " UNION ".join(clauses) + " ORDER BY event_time, received_at, event_id"
+        return self._query(sql, params, 5.0)
+
     def _apply_event_to_leg(self, leg: Mapping[str, Any], event_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
         requested = int(leg.get("requested_shares") or 0)
         prior_filled = int(leg.get("filled_shares") or 0)
-        event_quantity = int(payload.get("filled_shares") or payload.get("quantity") or 0)
-        filled = prior_filled + event_quantity if event_type == "DEAL_CALLBACK" else max(prior_filled, event_quantity)
+        ev_upper = str(event_type or "").upper()
+        if ev_upper in {"DEAL_CALLBACK", "STATUS_RECONCILIATION"}:
+            recomputed = recompute_leg_fills_from_events(self._events_for_leg(leg), requested_shares=requested)
+            filled = int(recomputed["raw_filled_shares"])
+            average_price = recomputed["average_fill_price"]
+        else:
+            filled = prior_filled
+            average_price = leg.get("average_fill_price")
         next_status = reduce_leg_state(
             str(leg.get("status") or "RESERVED"),
             event_type,
@@ -214,17 +573,25 @@ class D1BrokerExecutionRepository:
             callback_success=payload.get("success") is not False,
             broker_status=str(payload.get("status") or ""),
         )
-        average_price = payload.get("average_fill_price") or payload.get("price") or leg.get("average_fill_price")
         completed = _utc_now() if next_status in {"FILLED", "CANCELLED", "REJECTED"} else None
+        resolution_reason = str(payload.get("resolution_reason") or "").strip()[:500] or None
         self._execute(
-            """UPDATE broker_execution_legs SET status=?,filled_shares=MAX(filled_shares,?),
+            """UPDATE broker_execution_legs SET status=?,filled_shares=?,
                average_fill_price=COALESCE(?,average_fill_price),completed_at=COALESCE(?,completed_at),
+               last_error=COALESCE(?,last_error),
                updated_at=CURRENT_TIMESTAMP WHERE leg_id=?""",
-            [next_status, filled, average_price, completed, leg.get("leg_id")],
+            [next_status, filled, average_price, completed, resolution_reason, leg.get("leg_id")],
             5.0,
         )
         self._refresh_intent_status(str(leg.get("intent_id") or ""))
-        return {**dict(leg), "status": next_status, "filled_shares": max(int(leg.get("filled_shares") or 0), filled)}
+        effective_avg = average_price if average_price is not None else leg.get("average_fill_price")
+        return {
+            **dict(leg),
+            "status": next_status,
+            "filled_shares": filled,
+            "average_fill_price": effective_avg,
+            "last_error": resolution_reason if resolution_reason is not None else leg.get("last_error"),
+        }
 
     def _refresh_intent_status(self, intent_id: str) -> None:
         if not intent_id:
@@ -273,17 +640,19 @@ class D1BrokerExecutionRepository:
         event_payload = {**dict(payload), "broker_order_id": broker_order_id, "client_tag": client_tag, "leg_id": leg_id}
         self.record_broker_event("SUBMIT_ACK", event_payload, source="execution_gateway")
         current = {**leg, "status": next_status, "broker_order_id": broker_order_id}
-        for event in self._event_rows_for_order(broker_order_id, client_tag, unmatched_only=True):
-            try:
-                raw = json.loads(str(event.get("payload_json") or "{}"))
-            except json.JSONDecodeError:
-                raw = {}
-            current = self._apply_event_to_leg(current, str(event.get("event_type") or ""), raw)
+        unmatched_events = self._event_rows_for_order(broker_order_id, client_tag, unmatched_only=True)
+        for event in unmatched_events:
             self._execute(
                 "UPDATE broker_execution_events SET leg_id=?,intent_id=? WHERE event_id=?",
                 [leg_id, leg.get("intent_id"), event.get("event_id")],
                 5.0,
             )
+        for event in unmatched_events:
+            try:
+                raw = json.loads(str(event.get("payload_json") or "{}"))
+            except json.JSONDecodeError:
+                raw = {}
+            current = self._apply_event_to_leg(current, str(event.get("event_type") or ""), raw)
         return current
 
     def mark_submit_unknown(self, leg_id: str, error: str, payload: Mapping[str, Any]) -> None:
@@ -313,13 +682,27 @@ class D1BrokerExecutionRepository:
         broker_order_id = str(payload.get("broker_order_id") or payload.get("trade_id") or payload.get("id") or "").strip() or None
         client_tag = str(payload.get("client_tag") or payload.get("custom_field") or "").strip() or None
         event_time = str(payload.get("event_time") or payload.get("datetime") or payload.get("ts") or _utc_now())
-        exchange_sequence = str(payload.get("exchange_sequence") or payload.get("exchange_seq") or "").strip() or None
-        legs = self._query(
-            """SELECT * FROM broker_execution_legs
-               WHERE (? IS NOT NULL AND broker_order_id=?) OR (? IS NOT NULL AND client_tag=?) LIMIT 1""",
-            [broker_order_id, broker_order_id, client_tag, client_tag],
-            5.0,
-        ) if broker_order_id or client_tag else []
+        exchange_sequence = _extract_exchange_seqno(payload) or None
+        leg_id_hint = str(payload.get("leg_id") or "").strip() or None
+        legs: list[dict[str, Any]] = []
+        if broker_order_id:
+            legs = self._query(
+                "SELECT * FROM broker_execution_legs WHERE broker_order_id=? LIMIT 1",
+                [broker_order_id],
+                5.0,
+            )
+        if not legs and client_tag:
+            legs = self._query(
+                "SELECT * FROM broker_execution_legs WHERE client_tag=? LIMIT 1",
+                [client_tag],
+                5.0,
+            )
+        if not legs and leg_id_hint:
+            legs = self._query(
+                "SELECT * FROM broker_execution_legs WHERE leg_id=? LIMIT 1",
+                [leg_id_hint],
+                5.0,
+            )
         leg = legs[0] if legs else None
         if leg and broker_order_id and not str(leg.get("broker_order_id") or ""):
             self._execute(
@@ -332,7 +715,22 @@ class D1BrokerExecutionRepository:
         event_id = _event_id({**dict(payload), "broker_order_id": broker_order_id, "exchange_sequence": exchange_sequence}, event_type)
         existing = self._query("SELECT event_id,leg_id FROM broker_execution_events WHERE event_id=? LIMIT 1", [event_id], 5.0)
         if existing:
-            return {"event_id": event_id, "matched": bool(existing[0].get("leg_id")), "duplicate": True, "leg": leg}
+            # CR r4 F7: even when the event row already exists (e.g. prior retry crashed after
+            # inserting the event but before updating broker_execution_legs), still link leg_id
+            # if missing and run idempotent leg recomputation from events.
+            if leg and not existing[0].get("leg_id"):
+                self._execute(
+                    "UPDATE broker_execution_events SET leg_id=?,intent_id=? WHERE event_id=?",
+                    [leg.get("leg_id"), leg.get("intent_id"), event_id],
+                    5.0,
+                )
+            updated = self._apply_event_to_leg(leg, event_type, payload) if leg else None
+            return {
+                "event_id": event_id,
+                "matched": bool(leg or existing[0].get("leg_id")),
+                "duplicate": True,
+                "leg": updated,
+            }
         self._execute(
             """INSERT INTO broker_execution_events
                (event_id,intent_id,leg_id,broker_order_id,client_tag,event_type,event_status,event_time,

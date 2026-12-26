@@ -26,10 +26,10 @@
   "totals": {
     "domains": 7,
     "total_tables": 367,
-    "single_writer_tables": 188,
+    "single_writer_tables": 190,
     "multi_writer_tables": 125,
     "trigger_only_tables": 1,
-    "unwritten_tables": 53
+    "unwritten_tables": 51
   },
   "domains": {
     "learning": {
@@ -118,10 +118,10 @@
     },
     "execution": {
       "total_tables": 12,
-      "single_writer_tables": 7,
+      "single_writer_tables": 9,
       "multi_writer_tables": 3,
       "trigger_only_tables": 0,
-      "unwritten_tables": 2,
+      "unwritten_tables": 0,
       "multi_writer_pattern_counts": {
         "business(controller_client)+retention_only(worker_binding)": 3
       },
@@ -4247,6 +4247,7 @@
       "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/broker_execution_repository.py",
+        "ml-controller/services/live_position_alignment.py",
         "worker/src/lib/retentionExactRows.ts"
       ]
     },
@@ -4278,6 +4279,7 @@
       "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/broker_execution_repository.py",
+        "ml-controller/services/live_position_alignment.py",
         "worker/src/lib/retentionExactRows.ts"
       ]
     },
@@ -4309,6 +4311,7 @@
       "multi_writer_pattern": "business(controller_client)+retention_only(worker_binding)",
       "writer_files": [
         "ml-controller/services/broker_execution_repository.py",
+        "ml-controller/services/live_position_alignment.py",
         "worker/src/lib/retentionExactRows.ts"
       ]
     }

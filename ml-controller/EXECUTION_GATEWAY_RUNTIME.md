@@ -34,9 +34,14 @@ is enabled. With both features disabled, the service remains `min=0`.
 
 Quote freshness ceilings have a single owner: KV
 `trading:config.position.executionQuoteMaxAgeMs` (Wei 2026-12-22 AQ: unified at
-`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms). Worker resolves the
-configured limits and signs them into the execution/shadow packet under
-`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot" }`).
+`book=1500` ms, `l5Board=3000` ms, `l5OddLot=10000` ms, `signal=90000` ms). Both
+Worker and Live intake (`GatewayLiveMarket`) read these 4 ceilings from
+`trading:config` and sign them into the execution/shadow packet under
+`execution_quote_max_age_ms` (`{ "book", "l5_board", "l5_odd_lot", "signal" }`),
+failing closed if unreadable. `trading:live_config.freshness` does NOT carry
+`max_snapshot_age_ms`, and a legacy `LIVE_EXECUTION_MAX_SNAPSHOT_AGE_MS` env var
+(e.g. `500`) never overrides a packet's signed `execution_quote_max_age_ms` or
+per-snapshot `max_age_ms`.
 
 - The Gateway enforces hard safety bounds only (`book` in `[500, 10000]` ms,
   `l5_board` in `[500, 30000]` ms, `l5_odd_lot` in `[500, 60000]` ms, with
@@ -134,8 +139,17 @@ all of the following at the same time:
 - `EXECUTION_GATEWAY_LIVE_RELAY_ENABLED=1` on the general ml-controller
 - `LIVE_TRADING_APPROVAL_SCOPE=<Wei-approved bounded scope>`
 - `LIVE_TRADING_APPROVAL_EXPIRES_AT=<short-lived UTC timestamp>`
+- `LIVE_GATE_RECEIPT_SHA256=<R4-gate receipt sha>` on both ml-controller and Gateway
+- the R17 chain in execution D1 (`live_submission_control_v1`) reads open: its
+  latest row is a Wei resume whose scope, expiry and receipt equal the values
+  above. Migration 0005 seeds it paused; both ml-controller and Gateway need
+  execution D1 credentials to read it, and an unreadable chain reads paused.
+  `LIVE_EXECUTION_CONTROL_READ_TIMEOUT_SECONDS` (default 1.0, clamped 0.25-2)
+  bounds that per-leg read inside the relay POST budget.
 
-Removing any one value fails closed. Do not store secret values in source,
+Removing any one value fails closed. Pausing (R17 return-to-paper) needs no
+approval and stops new buys and sells while submitted orders keep reconciling.
+Deployment steps: `docs/live/R19_GATEWAY_DEPLOY_CHECKLIST.md`. Do not store secret values in source,
 Wrangler vars, build logs or this document.
 
 ## Mandatory rollout evidence

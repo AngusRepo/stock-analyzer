@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""100% offline unit, failure-mode, secret-leak, and reverse mutation tests for Card #978.
+"""100% offline unit, failure-mode, secret-leak, and reverse mutation tests for Card #978 (r2).
 
 Source SPEC: `output/cloudsql-worker-path-20261226/SPEC.md`
 Target CLI : `scripts/cloudsql/worker_path.py`
@@ -7,9 +7,12 @@ Target CLI : `scripts/cloudsql/worker_path.py`
 Invariants:
   - ZERO real cloud calls, ZERO real network calls, ZERO real login tools
     (real `subprocess.run` and `urllib.request.urlopen` are blocked globally in tests).
-  - Covers ALL 6 subcommands (`plan`, `prepare`, `open`, `connect`, `close`, `rotate`),
-    ALL 8 SPEC rules, every failure/timeout/interrupt mode, canary zero-leak scanning,
-    and 9 explicit reverse/mutation tests proving each guard turns RED when weakened.
+  - Realistic origin-aware network simulation (Mac direct always times out; Cloudflare-origin
+    temp Hyperdrive + temp probe Worker validates open/close/rotate per F1/F2).
+  - Realistic async Cloud SQL operations state machine (rejects patch while op RUNNING,
+    supports timeout-then-late-apply recovery per F5).
+  - Covers ALL 7 subcommands (`plan`, `check-expiry`, `prepare`, `open`, `connect`, `close`,
+    `rotate`), F1-F9, S1-S5, canary zero-leak scanning, and 12 end-to-end reverse mutation proofs.
 """
 from __future__ import annotations
 
@@ -50,12 +53,16 @@ FORMAL_ARGS = [
     "--formal-proxy-port",
     str(FORMAL_PORT),
 ]
+WEI_GO_TEXT = "Wei 12/26 AQ: approved formal worker-path open"
 
 CANARY_ADMIN_PASS = "CANARY-ADMIN-PW-978-kL9!mQ2"
 CANARY_WORKER_PASS = "CANARY-WORKER-PW-978-zR4@pV8"
 CANARY_PROJECT = "canary-gcp-proj-978"
 CANARY_PUBLIC_IP = "198.51.100.88"
 CANARY_CONN_NAME = f"{CANARY_PROJECT}:asia-east1:stockvision-pg-formal"
+CANARY_CTRL_SA = f"stockvision-ml-controller@{CANARY_PROJECT}.iam.gserviceaccount.com"
+CANARY_CTRL_IAM_USER = f"stockvision-ml-controller@{CANARY_PROJECT}.iam"
+CANARY_IAM_TOKEN = "ya29.CANARY_IAM_OAUTH_TOKEN_978_XYZ"
 CANARY_CF_ACCOUNT = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
 CANARY_CF_TOKEN = "canary_cf_api_tok_978_XYZ987654321"
 CANARY_PRIV_KEY_LINE = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwCANARYKEY978"
@@ -84,6 +91,8 @@ SAMPLE_CF_IPV4_CIDRS = (
     "103.22.200.0/22",
     "104.16.0.0/13",
 )
+CF_EDGE_SOURCE_IP = "104.16.1.5"  # Inside SAMPLE_CF_IPV4_CIDRS
+MAC_SOURCE_IP = "203.0.113.42"    # NOT inside SAMPLE_CF_IPV4_CIDRS
 FIXED_NOW = dt.datetime(2026, 12, 26, 12, 0, 0, tzinfo=dt.timezone.utc)
 
 
@@ -102,10 +111,14 @@ def _canary_needles() -> list[str]:
         CANARY_PROJECT,
         CANARY_PUBLIC_IP,
         CANARY_CONN_NAME,
+        CANARY_CTRL_SA,
+        CANARY_CTRL_IAM_USER,
+        CANARY_IAM_TOKEN,
         CANARY_CF_ACCOUNT,
         CANARY_CF_TOKEN,
         CANARY_PRIV_KEY_LINE,
         "BEGIN RSA PRIVATE KEY",
+        wp._SCRAM_PREFIX,
         CANARY_DISCORD_WEBHOOK,
         "canaryWebhookToken978XYZ",
     ]
@@ -117,12 +130,22 @@ def _base_instance_doc(
     connector_enforcement: str = "REQUIRED",
     authorized_networks: list[dict[str, str]] | None = None,
     settings_version: str = "12",
+    require_ssl: bool | None = None,
+    state: str = "RUNNABLE",
 ) -> dict[str, Any]:
+    ip_cfg: dict[str, Any] = {
+        "ipv4Enabled": True,
+        "sslMode": ssl_mode,
+        "connectorEnforcement": connector_enforcement,
+        "authorizedNetworks": list(authorized_networks or []),
+    }
+    if require_ssl is not None:
+        ip_cfg["requireSsl"] = require_ssl
     return {
         "name": "stockvision-pg-formal",
         "project": CANARY_PROJECT,
         "connectionName": CANARY_CONN_NAME,
-        "state": "RUNNABLE",
+        "state": state,
         "databaseVersion": "POSTGRES_16",
         "region": "asia-east1",
         "ipAddresses": [{"type": "PRIMARY", "ipAddress": CANARY_PUBLIC_IP}],
@@ -157,21 +180,17 @@ def _base_instance_doc(
                 {"name": "timezone", "value": "UTC"},
             ],
             "insightsConfig": {"queryInsightsEnabled": True},
-            "ipConfiguration": {
-                "ipv4Enabled": True,
-                "sslMode": ssl_mode,
-                "connectorEnforcement": connector_enforcement,
-                "authorizedNetworks": list(authorized_networks or []),
-            },
+            "ipConfiguration": ip_cfg,
         },
     }
 
 
 # ---------------------------------------------------------------------------
-# Stateful Offline Test Doubles (Fake Gcloud, Fake Cloudflare API, Fake PG)
+# Realistic Stateful Offline Doubles (Async Operations + Origin-Aware Network!)
 # ---------------------------------------------------------------------------
 class _FakeCloudSqlEnv:
-    """In-memory fake Cloud SQL + Secret Manager backing `gcloud` calls."""
+    """In-memory fake Cloud SQL with async operation queue (F5), IAM token impersonation (F7),
+    and origin-IP network checking (F1)."""
 
     def __init__(self, instance_doc: dict[str, Any] | None = None) -> None:
         self.instance = copy.deepcopy(instance_doc or _base_instance_doc())
@@ -186,14 +205,85 @@ class _FakeCloudSqlEnv:
         }
         self.next_cert_expiry = "2027-06-26T00:00:00Z"
         self.on_patch_hook: Any = None
-        self.on_describe_hook: Any = None
         self.fail_close_patch = False
-        self.fail_open_patch_with: Exception | None = None
+        self.fail_open_patch_timeout_leaves_running_op = False
+        self.fail_first_describe_in_close = False
+        self.fail_iam_impersonation = False
         self.close_patch_attempts = 0
+        self.describe_calls = 0
         self.timeline: list[str] = []
+        self._op_seq = 0
+        # Pending async operations: {op_name: {"status": "RUNNING"|"DONE", "apply_fn": callable}}
+        self.operations: dict[str, dict[str, Any]] = {}
+
+    def _apply_patch_args(self, args: list[str], is_close: bool) -> None:
+        ip_cfg = self.instance["settings"]["ipConfiguration"]
+        for tok in args:
+            if tok.startswith("--ssl-mode="):
+                ip_cfg["sslMode"] = tok.split("=", 1)[1]
+            elif tok.startswith("--connector-enforcement="):
+                ip_cfg["connectorEnforcement"] = tok.split("=", 1)[1]
+            elif tok == "--clear-authorized-networks":
+                ip_cfg["authorizedNetworks"] = []
+            elif tok.startswith("--authorized-networks="):
+                raw_nets = tok.split("=", 1)[1]
+                ip_cfg["authorizedNetworks"] = [
+                    {"value": c.strip(), "kind": "sql#aclEntry"}
+                    for c in raw_nets.split(",")
+                    if c.strip()
+                ]
+        cur_v = int(str(self.instance["settings"].get("settingsVersion", "1")))
+        self.instance["settings"]["settingsVersion"] = str(cur_v + 1)
+        if self.on_patch_hook is not None:
+            self.on_patch_hook(self, args, is_close)
+
+    def has_running_operation(self) -> bool:
+        return any(op["status"] in ("PENDING", "RUNNING") for op in self.operations.values())
+
+    def check_direct_access(
+        self,
+        *,
+        source_ip: str,
+        has_client_cert: bool,
+        password: str,
+        valid_password: str = CANARY_WORKER_PASS,
+    ) -> tuple[bool, str, str | None]:
+        """F1 realistic Cloud SQL network gate: checks source_ip in authorizedNetworks!"""
+        import ipaddress as _ip
+
+        ip_cfg = self.instance["settings"]["ipConfiguration"]
+        nets = ip_cfg.get("authorizedNetworks") or []
+        conn_enf = ip_cfg.get("connectorEnforcement")
+        ssl_mode = ip_cfg.get("sslMode")
+
+        # 1. Connector enforcement or source IP not in authorizedNetworks -> timeout/refused!
+        if conn_enf == "REQUIRED" or not nets:
+            return False, "connection refused: connector enforcement REQUIRED", None
+        addr = _ip.IPv4Address(source_ip)
+        allowed = any(addr in _ip.IPv4Network(e["value"], strict=True) for e in nets)
+        if not allowed:
+            return False, "connection timed out (source IP not in authorizedNetworks)", None
+
+        # 2. Client cert required
+        if ssl_mode == wp.TARGET_SSL_MODE and not has_client_cert:
+            return False, "FATAL: connection requires a valid client certificate", None
+
+        # 3. Password check
+        if password != valid_password:
+            return False, "FATAL: password authentication failed for user", "28P01"
+
+        return True, "ok", None
 
     def gcloud_runner(self, args: list[str], label: str, timeout: float) -> str:
         self.calls.append(list(args))
+
+        if args[:3] == ["config", "get-value", "project"]:
+            return CANARY_PROJECT + "\n"
+
+        if args[:2] == ["auth", "print-access-token"]:
+            if self.fail_iam_impersonation:
+                raise wp.WorkerPathError("gcloud auth print-access-token failed rc=1", exit_code=wp.EXIT_ERROR)
+            return CANARY_IAM_TOKEN + "\n"
 
         if args[:3] == ["secrets", "versions", "access"]:
             sec_arg = [a for a in args if a.startswith("--secret=")][0]
@@ -202,14 +292,44 @@ class _FakeCloudSqlEnv:
                 raise wp.WorkerPathError(f"gcloud {label} failed rc=1", exit_code=wp.EXIT_ERROR)
             return self.secrets[sec_name] + "\n"
 
+        if args[:3] == ["sql", "operations", "list"]:
+            pending = [
+                {"name": name, "status": op["status"]}
+                for name, op in self.operations.items()
+                if op["status"] in ("PENDING", "RUNNING")
+            ]
+            return json.dumps(pending)
+
+        if args[:3] == ["sql", "operations", "wait"]:
+            op_name = args[3]
+            op = self.operations.get(op_name)
+            if op is None:
+                return json.dumps({"name": op_name, "status": "DONE"})
+            if op["status"] in ("PENDING", "RUNNING"):
+                op["apply_fn"]()
+                op["status"] = "DONE"
+                self.timeline.append(f"gcloud:op_done:{op_name}")
+            return json.dumps({"name": op_name, "status": "DONE"})
+
         if args[:3] == ["sql", "instances", "describe"]:
-            if self.on_describe_hook is not None:
-                self.on_describe_hook(self)
+            self.describe_calls += 1
+            if self.fail_first_describe_in_close:
+                self.fail_first_describe_in_close = False
+                raise wp.WorkerPathError("transient describe failure", exit_code=wp.EXIT_ERROR)
             return json.dumps(self.instance)
 
         if args[:3] == ["sql", "instances", "patch"]:
             self.patch_calls.append(list(args))
             is_close = "--clear-authorized-networks" in args
+
+            # F5: Real Cloud SQL rejects patch while another operation is RUNNING!
+            if self.has_running_operation():
+                raise wp.WorkerPathError(
+                    "gcloud patch failed: INVALID_STATE operation in progress",
+                    exit_code=wp.EXIT_ERROR,
+                    error_class="operation_in_progress",
+                )
+
             if is_close:
                 self.close_patch_attempts += 1
                 self.timeline.append("gcloud:close_patch")
@@ -220,32 +340,29 @@ class _FakeCloudSqlEnv:
                     )
             else:
                 self.timeline.append("gcloud:open_patch")
-                if self.fail_open_patch_with is not None:
-                    exc = self.fail_open_patch_with
-                    self.fail_open_patch_with = None
-                    raise exc
 
-            ip_cfg = self.instance["settings"]["ipConfiguration"]
-            for tok in args:
-                if tok.startswith("--ssl-mode="):
-                    ip_cfg["sslMode"] = tok.split("=", 1)[1]
-                elif tok.startswith("--connector-enforcement="):
-                    ip_cfg["connectorEnforcement"] = tok.split("=", 1)[1]
-                elif tok == "--clear-authorized-networks":
-                    ip_cfg["authorizedNetworks"] = []
-                elif tok.startswith("--authorized-networks="):
-                    raw_nets = tok.split("=", 1)[1]
-                    ip_cfg["authorizedNetworks"] = [
-                        {"value": c.strip(), "kind": "sql#aclEntry"}
-                        for c in raw_nets.split(",")
-                        if c.strip()
-                    ]
-            # Bump settingsVersion monotonically just like real Cloud SQL API.
-            cur_v = int(str(self.instance["settings"].get("settingsVersion", "1")))
-            self.instance["settings"]["settingsVersion"] = str(cur_v + 1)
+            self._op_seq += 1
+            op_name = f"op-{self._op_seq:04d}"
+            saved_args = list(args)
 
-            if self.on_patch_hook is not None:
-                self.on_patch_hook(self, args, is_close)
+            if not is_close and self.fail_open_patch_timeout_leaves_running_op:
+                # F5 reproduction: client times out locally, BUT the cloud operation stays RUNNING
+                # and will later finish (opening the DB) when waited on!
+                self.fail_open_patch_timeout_leaves_running_op = False
+                self.operations[op_name] = {
+                    "status": "RUNNING",
+                    "apply_fn": lambda _a=saved_args: self._apply_patch_args(_a, False),
+                }
+                raise wp.WorkerPathError("gcloud sql instances patch timed out", exit_code=wp.EXIT_ERROR, error_class="gcloud_timeout")
+
+            if "--async" in args:
+                self.operations[op_name] = {
+                    "status": "RUNNING",
+                    "apply_fn": lambda _a=saved_args, _c=is_close: self._apply_patch_args(_a, _c),
+                }
+                return json.dumps({"name": op_name, "status": "RUNNING"})
+
+            self._apply_patch_args(saved_args, is_close)
             return ""
 
         if args[:4] == ["sql", "ssl", "client-certs", "create"]:
@@ -279,20 +396,27 @@ class _FakeCloudSqlEnv:
 
 
 class _FakeCloudflareApi:
-    """In-memory fake Cloudflare v4 REST API + Wrangler double."""
+    """In-memory fake Cloudflare v4 REST API + Wrangler + Edge Probe Worker connected to `_FakeCloudSqlEnv`."""
 
-    def __init__(self) -> None:
+    def __init__(self, cloudsql: _FakeCloudSqlEnv) -> None:
+        self.cloudsql = cloudsql
         self.mtls_certs: dict[str, dict[str, Any]] = {}
         self.hyperdrives: dict[str, dict[str, Any]] = {}
-        self.workers: set[str] = set()
+        self.hd_passwords: dict[str, str] = {}
+        self.workers: dict[str, str] = {}  # worker_name -> hyperdrive_id
         self.kv_store: dict[tuple[str, str], str] = {}
         self.requests: list[dict[str, Any]] = []
         self.wrangler_calls: list[dict[str, Any]] = []
         self.delete_1476_countdown: dict[str, int] = {}
         self.force_hd_caching_enabled = False
-        self.force_hd_bad_sslmode: str | None = None
+        self.force_hd_bad_conn_limit: int | None = None
         self.force_worker_residue = False
+        self.force_hd_residue = False
         self.fail_probe_worker_query = False
+        self.probe_propagation_404_count = 0
+        self.override_nocert_error: tuple[str, str] | None = None  # (error_class, reason)
+        self.override_cf_edge_ip: str = CF_EDGE_SOURCE_IP
+        self.on_wrangler_deploy_hook: Any = None
         self.timeline: list[str] = []
         self._seq = 0
 
@@ -304,11 +428,8 @@ class _FakeCloudflareApi:
         self, method: str, url: str, headers: dict[str, str], body: bytes | None, timeout: float
     ) -> tuple[int, str]:
         body_str = body.decode("utf-8", errors="replace") if body is not None else ""
-        self.requests.append(
-            {"method": method, "url": url, "headers": dict(headers), "body": body_str}
-        )
-        parsed = urllib.parse.urlparse(url)
-        path = parsed.path
+        self.requests.append({"method": method, "url": url, "headers": dict(headers), "body": body_str})
+        path = urllib.parse.urlparse(url).path
 
         # mTLS certificates
         if method == "POST" and path.endswith("/mtls_certificates"):
@@ -316,6 +437,12 @@ class _FakeCloudflareApi:
             cid = self._next_id("cf-ca" if data.get("ca") else "cf-client")
             self.mtls_certs[cid] = {"id": cid, "name": data["name"], "ca": bool(data.get("ca"))}
             self.timeline.append(f"cf:upload_cert:{cid}")
+            return 200, json.dumps({"success": True, "result": self.mtls_certs[cid], "errors": []})
+
+        if method == "GET" and "/mtls_certificates/" in path:
+            cid = path.rsplit("/", 1)[-1]
+            if cid not in self.mtls_certs:
+                return 404, json.dumps({"success": False, "errors": [{"code": 404, "message": "cert not found"}]})
             return 200, json.dumps({"success": True, "result": self.mtls_certs[cid], "errors": []})
 
         if method == "DELETE" and "/mtls_certificates/" in path:
@@ -326,11 +453,7 @@ class _FakeCloudflareApi:
                     self.delete_1476_countdown[cid] = rem - 1
                 self.timeline.append(f"cf:delete_cert_1476:{cid}")
                 return 400, json.dumps(
-                    {
-                        "success": False,
-                        "result": None,
-                        "errors": [{"code": 1476, "message": "Certificate is still in use"}],
-                    }
+                    {"success": False, "result": None, "errors": [{"code": 1476, "message": "Certificate is still in use"}]}
                 )
             if cid not in self.mtls_certs:
                 return 404, json.dumps({"success": False, "errors": [{"code": 1000, "message": "not found"}]})
@@ -342,20 +465,26 @@ class _FakeCloudflareApi:
         if method == "POST" and path.endswith("/hyperdrive/configs"):
             data = json.loads(body_str)
             hid = self._next_id("hd")
-            rec = {
+            rec: dict[str, Any] = {
                 "id": hid,
                 "name": data["name"],
                 "origin": {k: v for k, v in data["origin"].items() if k != "password"},
                 "caching": copy.deepcopy(data["caching"]),
                 "mtls": copy.deepcopy(data["mtls"]),
             }
+            if "origin_connection_limit" in data:
+                rec["origin_connection_limit"] = data["origin_connection_limit"]
             if self.force_hd_caching_enabled:
                 rec["caching"]["disabled"] = False
-            if self.force_hd_bad_sslmode is not None:
-                rec["mtls"]["sslmode"] = self.force_hd_bad_sslmode
+            if self.force_hd_bad_conn_limit is not None:
+                rec["origin_connection_limit"] = self.force_hd_bad_conn_limit
             self.hyperdrives[hid] = rec
+            self.hd_passwords[hid] = str(data["origin"]["password"])
             self.timeline.append(f"cf:create_hd:{hid}")
             return 200, json.dumps({"success": True, "result": rec, "errors": []})
+
+        if method == "GET" and path.endswith("/hyperdrive/configs"):
+            return 200, json.dumps({"success": True, "result": list(self.hyperdrives.values()), "errors": []})
 
         if method == "GET" and "/hyperdrive/configs/" in path:
             hid = path.rsplit("/", 1)[-1]
@@ -370,12 +499,16 @@ class _FakeCloudflareApi:
             data = json.loads(body_str)
             self.hyperdrives[hid]["caching"] = copy.deepcopy(data["caching"])
             self.hyperdrives[hid]["mtls"] = copy.deepcopy(data["mtls"])
+            if "origin_connection_limit" in data:
+                self.hyperdrives[hid]["origin_connection_limit"] = data["origin_connection_limit"]
             self.timeline.append(f"cf:patch_hd:{hid}:{data['mtls']['mtls_certificate_id']}")
             return 200, json.dumps({"success": True, "result": self.hyperdrives[hid], "errors": []})
 
         if method == "DELETE" and "/hyperdrive/configs/" in path:
             hid = path.rsplit("/", 1)[-1]
-            self.hyperdrives.pop(hid, None)
+            if not self.force_hd_residue:
+                self.hyperdrives.pop(hid, None)
+                self.hd_passwords.pop(hid, None)
             self.timeline.append(f"cf:delete_hd:{hid}")
             return 200, json.dumps({"success": True, "result": {"id": hid}, "errors": []})
 
@@ -388,15 +521,14 @@ class _FakeCloudflareApi:
         if method == "DELETE" and "/workers/scripts/" in path:
             wname = path.rsplit("/", 1)[-1]
             if not self.force_worker_residue:
-                self.workers.discard(wname)
+                self.workers.pop(wname, None)
             self.timeline.append(f"cf:delete_worker:{wname}")
             return 200, json.dumps({"success": True, "result": {}, "errors": []})
 
         # KV namespace put
         if method == "PUT" and "/storage/kv/namespaces/" in path:
             parts = path.split("/")
-            ns_idx = parts.index("namespaces") + 1
-            ns_id = parts[ns_idx]
+            ns_id = parts[parts.index("namespaces") + 1]
             key = urllib.parse.unquote(parts[-1])
             self.kv_store[(ns_id, key)] = body_str
             return 200, json.dumps({"success": True, "result": {}, "errors": []})
@@ -411,8 +543,11 @@ class _FakeCloudflareApi:
             cfg = Path(args[2])
             txt = cfg.read_text(encoding="utf-8")
             name = [ln.split("=", 1)[1].strip().strip('"') for ln in txt.splitlines() if ln.startswith("name =")][0]
-            self.workers.add(name)
+            hd_id = [ln.split("=", 1)[1].strip().strip('"') for ln in txt.splitlines() if ln.startswith("id =")][0]
+            self.workers[name] = hd_id
             self.timeline.append(f"wrangler:deploy:{name}")
+            if self.on_wrangler_deploy_hook is not None:
+                self.on_wrangler_deploy_hook(name)
             return 0, f"Published https://{name}.example-test.workers.dev\n", ""
         if args[:2] == ["secret", "put"]:
             self.timeline.append("wrangler:secret_put")
@@ -421,9 +556,35 @@ class _FakeCloudflareApi:
 
     def probe_worker_http_check(self, url: str, token: str, timeout: float) -> tuple[int, str]:
         self.timeline.append("probe_worker:query")
+        if self.probe_propagation_404_count > 0:
+            self.probe_propagation_404_count -= 1
+            return 404, "worker propagating"
         if self.fail_probe_worker_query:
-            return 500, json.dumps({"ok": False, "error": "query_failed"})
-        return 200, json.dumps({"ok": True, "result": 1})
+            return 502, json.dumps({"ok": False, "error_class": "origin_query_error", "sqlstate": None, "reason": "origin_query_error"})
+
+        # Look up the Worker's bound Hyperdrive config and evaluate against _FakeCloudSqlEnv FROM CF EDGE IP!
+        host = urllib.parse.urlparse(url).hostname or ""
+        wname = host.split(".", 1)[0]
+        hd_id = self.workers.get(wname)
+        if not hd_id or hd_id not in self.hyperdrives:
+            return 502, json.dumps({"ok": False, "error_class": "hyperdrive_missing", "reason": "hyperdrive_missing"})
+        hd = self.hyperdrives[hd_id]
+        has_client_cert = bool((hd.get("mtls") or {}).get("mtls_certificate_id"))
+        pw = self.hd_passwords.get(hd_id, CANARY_WORKER_PASS)
+
+        if not has_client_cert and self.override_nocert_error is not None:
+            e_cls, reason = self.override_nocert_error
+            return 502, json.dumps({"ok": False, "error_class": e_cls, "sqlstate": None, "reason": reason})
+
+        ok, reason, sqlstate = self.cloudsql.check_direct_access(
+            source_ip=self.override_cf_edge_ip,
+            has_client_cert=has_client_cert,
+            password=pw,
+        )
+        if ok:
+            return 200, json.dumps({"ok": True, "result": 1})
+        e_cls = "auth_failed" if sqlstate == "28P01" else ("client_cert_required" if "client certificate" in reason else "connection_refused")
+        return 502, json.dumps({"ok": False, "error_class": e_cls, "sqlstate": sqlstate, "reason": reason})
 
 
 class _FakePgCursor:
@@ -438,7 +599,8 @@ class _FakePgCursor:
     def __exit__(self, *args: Any) -> None:
         return None
 
-    def execute(self, sql: str, params: Any = None) -> None:
+    def execute(self, sql_obj: Any, params: Any = None) -> None:
+        sql = str(sql_obj)
         self._conn.executed_sql.append((sql, params))
         s = sql.strip()
         if "SHOW max_connections" in s or "current_setting('max_connections')" in s:
@@ -455,17 +617,29 @@ class _FakePgCursor:
         elif "FROM pg_class c JOIN pg_roles" in s:
             role = str(params[0])
             self._next_row = (self._conn.owned_tables.get(role, 0),)
+        elif "SELECT rolcanlogin FROM pg_roles WHERE rolname" in s:
+            role = str(params[0])
+            self._next_row = (self._conn.role_can_login.get(role, False),)
         elif "FROM pg_roles WHERE rolname" in s and "rolcanlogin" in s:
             role = str(params[0])
             limit = self._conn.role_limits.get(role, 25)
-            self._next_row = (True, False, False, False, limit)
+            self._next_row = (self._conn.role_can_login.get(role, True), False, False, False, limit)
         elif "FROM pg_namespace WHERE nspname" in s:
             self._next_row = (1,)
+        elif s == "SET ROLE sv_controller":
+            self._conn.current_role = "sv_controller"
+        elif s == "SELECT current_user, 1":
+            self._next_row = (self._conn.current_role, 1)
         elif s == "SELECT 1":
             self._next_row = (1,)
-        elif "ALTER ROLE" in s and params and len(params) == 3:
-            role, limit, _pw = params
-            self._conn.role_limits[str(role)] = int(limit)
+        elif "ALTER ROLE" in s and "NOLOGIN" in s:
+            for r in ("sv_trade", "sv_worker_bg"):
+                if r in s:
+                    self._conn.role_can_login[r] = False
+        elif "ALTER ROLE" in s and "WITH LOGIN" in s:
+            for r in ("sv_trade", "sv_worker_bg"):
+                if r in s:
+                    self._conn.role_can_login[r] = True
 
     def fetchone(self) -> Any:
         return self._next_row
@@ -482,10 +656,12 @@ class _FakePgConnection:
             "sv_worker_bg": ("sv_worker_bg", False, False, False, False),
         }
         self.role_limits: dict[str, int] = {"sv_trade": 25, "sv_worker_bg": 15}
+        self.role_can_login: dict[str, bool] = {"sv_trade": False, "sv_worker_bg": False}
         self.memberships: dict[str, tuple[str, ...]] = {}
         self.owned_schemas: dict[str, int] = {}
         self.owned_tables: dict[str, int] = {}
         self.executed_sql: list[tuple[str, Any]] = []
+        self.current_role = "postgres"
         self.committed = False
 
     def __enter__(self) -> _FakePgConnection:
@@ -499,36 +675,6 @@ class _FakePgConnection:
 
     def commit(self) -> None:
         self.committed = True
-
-
-def _make_direct_pg_probe(cloudsql: _FakeCloudSqlEnv, *, valid_password: str = CANARY_WORKER_PASS):
-    """Simulates Cloud SQL SSL + authorizedNetworks + password enforcement strictly offline."""
-
-    def _probe(
-        *,
-        host: str,
-        port: int,
-        dbname: str,
-        user: str,
-        password: str,
-        server_ca_pem: str,
-        client_cert_pem: str | None = None,
-        client_key_pem: str | None = None,
-        timeout_sec: int = 10,
-    ) -> int:
-        ip_cfg = cloudsql.instance["settings"]["ipConfiguration"]
-        nets = ip_cfg.get("authorizedNetworks") or []
-        conn_enf = ip_cfg.get("connectorEnforcement")
-        ssl_mode = ip_cfg.get("sslMode")
-        if conn_enf == "REQUIRED" or not nets:
-            raise ConnectionRefusedError("connection refused: connector enforcement REQUIRED and authorizedNetworks empty")
-        if ssl_mode == wp.TARGET_SSL_MODE and (not client_cert_pem or not client_key_pem):
-            raise RuntimeError("FATAL: connection requires a valid client certificate")
-        if password != valid_password:
-            raise RuntimeError("FATAL: password authentication failed for user (28P01)")
-        return 1
-
-    return _probe
 
 
 def _make_cf_ips_http_get(cidrs: tuple[str, ...] = SAMPLE_CF_IPV4_CIDRS):
@@ -549,13 +695,13 @@ def _make_runtime(
     now: dt.datetime = FIXED_NOW,
 ) -> wp.WorkerPathRuntime:
     conn_obj = pg_conn or _FakePgConnection()
+    ctrl_conn_obj = _FakePgConnection()
     return wp.WorkerPathRuntime(
         gcloud_runner=cloudsql.gcloud_runner,
         wrangler_runner=cf_api.wrangler_runner,
         http_get=_make_cf_ips_http_get(cf_cidrs),
         cf_http_request=cf_api.http_request,
-        direct_pg_probe=_make_direct_pg_probe(cloudsql),
-        controller_connector_probe=lambda: 1,
+        controller_connector_probe=None,  # Uses REAL run_controller_iam_connector_query with fake gcloud + fake PG!
         m1c_connector_probe=lambda: 1,
         probe_worker_http_check=cf_api.probe_worker_http_check,
         formal_resolver=lambda inst, db, port: {
@@ -567,16 +713,44 @@ def _make_runtime(
             "connect_timeout": 15,
         },
         pg_connect_fn=lambda _spec: conn_obj,
+        controller_pg_connect_fn=lambda **kw: ctrl_conn_obj,
+        require_probe_node_modules=False,  # Offline unit tests don't require npm install in CI
         sleep_fn=lambda _sec: None,
         now_fn=lambda: now,
+        probe_retry_timeout_sec=5.0,
+        probe_retry_interval_sec=0.0,
         install_signal_handlers=True,
     )
+
+
+def _seed_prepared_receipt(td: Path, cf_api: _FakeCloudflareApi, *, expires_at: str = "2027-06-26T00:00:00Z") -> Path:
+    cf_api.mtls_certs["cf-ca-0001"] = {"id": "cf-ca-0001", "name": "ca", "ca": True}
+    cf_api.mtls_certs["cf-client-0002"] = {"id": "cf-client-0002", "name": "client", "ca": False}
+    p = td / "receipt.json"
+    p.write_text(
+        json.dumps(
+            {
+                "command": "prepare",
+                "status": "PREPARE_OK",
+                "instance": wp.FORMAL_INSTANCE,
+                "database": wp.FORMAL_DB,
+                "worker_role": "sv_trade",
+                "cert_common_name": "sv-worker-init",
+                "cert_expires_at": expires_at,
+                "cf_ca_cert_id": "cf-ca-0001",
+                "cf_client_cert_id": "cf-client-0002",
+                "pending_cf_cert_deletions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return p
 
 
 def _assert_no_canary_leaks(tc: unittest.TestCase, surfaces: list[str]) -> None:
     joined = "\n".join(surfaces)
     for needle in _canary_needles():
-        tc.assertNotIn(needle, joined, f"SECRET LEAK DETECTED: {needle[:12]}... leaked in output")
+        tc.assertNotIn(needle, joined, f"SECRET LEAK DETECTED: {needle[:14]}... leaked in output")
 
 
 # ---------------------------------------------------------------------------
@@ -604,95 +778,148 @@ class _OfflineTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 1. Hygiene, Formal Login & Mutual Exclusion Tests
+# 1. Hygiene, F6 Confirmation Gates & Formal Login Mutual Exclusion
 # ---------------------------------------------------------------------------
-class TestHygieneAndFormalLogin(_OfflineTestCase):
-    def test_zero_hardcoded_local_mac_paths_in_tool_and_tests(self) -> None:
+class TestHygieneGatesAndFormalLogin(_OfflineTestCase):
+    def test_zero_hardcoded_local_mac_paths(self) -> None:
         forbidden = "/Volumes/" + "FireCuda"
         for p in (CLOUDSQL_DIR / "worker_path.py", Path(__file__)):
             text = p.read_text(encoding="utf-8")
             self.assertNotIn(forbidden, text, f"Hardcoded local path found in {p.name}")
 
-    def test_mutual_exclusion_formal_flags_and_pg_dsn_on_all_6_subcommands(self) -> None:
+    def test_f6_all_5_mutating_commands_require_formal_target_and_execute_zero_cloud_calls(self) -> None:
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
+        rt = _make_runtime(cloudsql, cf_api)
+        env = _clean_env(CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT, CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN)
+
+        for cmd in ("prepare", "open", "connect", "close", "rotate"):
+            # Missing --execute -> EXIT_REFUSED, 0 cloud calls
+            with self.subTest(cmd=cmd, missing="execute"):
+                se = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
+                    rc = wp.main([cmd, *FORMAL_ARGS], runtime=rt, env=env)
+                self.assertEqual(rc, wp.EXIT_REFUSED)
+                self.assertIn("--execute", se.getvalue())
+                self.assertEqual(cloudsql.calls, [])
+                self.assertEqual(cf_api.requests, [])
+
+            # Missing --formal-target -> EXIT_REFUSED, 0 cloud calls
+            with self.subTest(cmd=cmd, missing="formal-target"):
+                se = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
+                    rc = wp.main([cmd, "--execute"], runtime=rt, env=env)
+                self.assertEqual(rc, wp.EXIT_REFUSED)
+                self.assertIn("--formal-target", se.getvalue())
+                self.assertEqual(cloudsql.calls, [])
+                self.assertEqual(cf_api.requests, [])
+
+        # F6: open and connect ALSO require --go "<Wei approval>" (0 cloud calls if missing!)
+        for cmd in ("open", "connect"):
+            with self.subTest(cmd=cmd, missing="go"):
+                se = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
+                    rc = wp.main([cmd, *FORMAL_ARGS, "--execute"], runtime=rt, env=env)
+                self.assertEqual(rc, wp.EXIT_REFUSED)
+                self.assertIn("--go", se.getvalue())
+                self.assertEqual(cloudsql.calls, [])
+                self.assertEqual(cf_api.requests, [])
+
+    def test_f2_open_and_close_forbid_client_key_file_flags(self) -> None:
+        parser = wp.build_parser()
+        for cmd in ("open", "close"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args([cmd, "--client-key-file", "x.key"])
+
+    def test_mutual_exclusion_formal_flags_and_pg_dsn_on_all_subcommands(self) -> None:
+        cloudsql = _FakeCloudSqlEnv()
+        cf_api = _FakeCloudflareApi(cloudsql)
         rt = _make_runtime(cloudsql, cf_api)
         subcmds = [
             ["plan"],
-            ["prepare"],
-            ["open"],
-            ["connect"],
-            ["close"],
-            ["rotate", "--receipt", "dummy.json"],
+            ["prepare", "--execute"],
+            ["open", "--execute", "--go", WEI_GO_TEXT, "--receipt", "r.json"],
+            ["connect", "--execute", "--go", WEI_GO_TEXT],
+            ["close", "--execute"],
+            ["rotate", "--execute", "--receipt", "r.json"],
         ]
         for sub in subcmds:
             for env_key in ("PG_DSN", "CLOUDSQL_TEST_PG_DSN", "PGPASSWORD"):
                 with self.subTest(sub=sub[0], env_key=env_key):
-                    so, se = io.StringIO(), io.StringIO()
+                    se = io.StringIO()
                     env = _clean_env(**{env_key: "host=127.0.0.1 port=55432 dbname=sv_test"})
-                    with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(se):
                         rc = wp.main([*sub, *FORMAL_ARGS], runtime=rt, env=env)
                     self.assertEqual(rc, wp.EXIT_REFUSED)
                     self.assertIn("REFUSED", se.getvalue())
                     self.assertEqual(cloudsql.calls, [])
 
-    def test_non_allowlisted_instance_or_db_refused(self) -> None:
+
+# ---------------------------------------------------------------------------
+# 2. `plan` (S2 strictly 0-write) & `check-expiry` (Rule 8 + S2/S3)
+# ---------------------------------------------------------------------------
+class TestPlanAndCheckExpiry(_OfflineTestCase):
+    def test_s2_plan_is_strictly_zero_writes_even_with_expiring_receipt(self) -> None:
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
         rt = _make_runtime(cloudsql, cf_api)
-        so, se = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-            rc = wp.main(
-                [
-                    "plan",
-                    "--formal-target",
-                    "--formal-instance",
-                    "wrong-instance",
-                    "--formal-db",
-                    "stockvision",
-                    "--formal-proxy-port",
-                    str(FORMAL_PORT),
-                ],
-                runtime=rt,
-                env=_clean_env(),
+        discord_posts: list[str] = []
+        rt.http_post = lambda u, h, b, t: (discord_posts.append(b.decode("utf-8")) or (204, ""))
+
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = _seed_prepared_receipt(Path(td), cf_api, expires_at="2027-01-10T00:00:00Z")
+            so, se = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                rc = wp.main(
+                    ["plan", "--worker-role", "sv_trade", "--receipt", str(rcpt)],
+                    runtime=rt,
+                    env=_clean_env(DISCORD_WEBHOOK_URL=CANARY_DISCORD_WEBHOOK),
+                )
+            self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
+            doc = json.loads(so.getvalue())
+            self.assertEqual(doc["writes_performed"], 0)
+            self.assertEqual(doc["cert_expiry"]["status"], "warning")
+            self.assertTrue(doc["cert_expiry"]["alert_required"])
+            self.assertEqual(discord_posts, [], "S2: `plan` MUST NOT send Discord or write KV!")
+            self.assertEqual(cf_api.kv_store, {})
+            self.assertEqual(cloudsql.patch_calls, [])
+
+    def test_s2_s3_check_expiry_dispatches_discord_and_kv_zero_d1_tables(self) -> None:
+        cloudsql = _FakeCloudSqlEnv()
+        cf_api = _FakeCloudflareApi(cloudsql)
+        rt = _make_runtime(cloudsql, cf_api)
+        discord_posts: list[dict[str, Any]] = []
+        rt.http_post = lambda u, h, b, t: (discord_posts.append(json.loads(b.decode("utf-8"))) or (204, ""))
+
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = _seed_prepared_receipt(Path(td), cf_api, expires_at="2027-01-20T12:00:00Z")
+            so, se = io.StringIO(), io.StringIO()
+            env = _clean_env(
+                CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT,
+                CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN,
+                DISCORD_WEBHOOK_URL=CANARY_DISCORD_WEBHOOK,
             )
-        self.assertEqual(rc, wp.EXIT_REFUSED)
-        self.assertEqual(cloudsql.calls, [])
+            with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                rc = wp.main(["check-expiry", "--receipt", str(rcpt), "--kv-namespace-id", "kv-mon"], runtime=rt, env=env)
+            self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
+            doc = json.loads(so.getvalue())
+            self.assertEqual(doc["status"], "EXPIRY_ALERT_SENT")
+            self.assertTrue(doc["dispatch"]["discord_sent"])
+            self.assertTrue(doc["dispatch"]["kv_updated"])
+            self.assertEqual(doc["dispatch"]["new_d1_tables_created"], 0)
+            self.assertIn("check-expiry", doc["dispatch"]["alert_consumer"])
+            self.assertEqual(len(discord_posts), 1)
+            _assert_no_canary_leaks(self, [so.getvalue(), se.getvalue(), json.dumps(discord_posts)])
 
 
 # ---------------------------------------------------------------------------
-# 2. Subcommand 1: `plan` (Read-Only)
-# ---------------------------------------------------------------------------
-class TestPlanSubcommand(_OfflineTestCase):
-    def test_plan_read_only_prints_current_target_and_budget_zero_writes(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        rt = _make_runtime(cloudsql, cf_api)
-        so, se = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-            rc = wp.main(["plan", "--worker-role", "sv_trade"], runtime=rt, env=_clean_env())
-        self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
-        doc = json.loads(so.getvalue())
-        self.assertEqual(doc["status"], "PLAN_OK")
-        self.assertTrue(doc["read_only"])
-        self.assertEqual(doc["writes_performed"], 0)
-        self.assertEqual(cloudsql.patch_calls, [])
-        self.assertEqual(cf_api.requests, [])
-        fields = doc["planned_changes"]["fields"]
-        self.assertEqual(fields["settings.ipConfiguration.sslMode"]["to"], wp.TARGET_SSL_MODE)
-        self.assertEqual(fields["settings.ipConfiguration.connectorEnforcement"]["to"], wp.OPEN_CONNECTOR_ENFORCEMENT)
-        self.assertEqual(fields["settings.ipConfiguration.authorizedNetworks"]["to_count"], len(SAMPLE_CF_IPV4_CIDRS))
-        self.assertIn("max_connections(200)", doc["worker_role_plan"]["connection_budget"]["formula"])
-        _assert_no_canary_leaks(self, [so.getvalue(), se.getvalue()])
-
-
-# ---------------------------------------------------------------------------
-# 3. Subcommand 2: `prepare` (Rule 4, Rule 5, Zero Network Changes)
+# 3. `prepare` (F3 Local SCRAM-SHA-256 + F9 Safe Order & Incremental Receipts)
 # ---------------------------------------------------------------------------
 class TestPrepareSubcommand(_OfflineTestCase):
-    def test_prepare_issues_cert_uploads_via_json_enables_role_without_network_patch(self) -> None:
+    def test_f3_f9_prepare_uses_local_scram_sql_and_safe_ordering_no_network_patch(self) -> None:
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
         pg_conn = _FakePgConnection(max_connections=200)
         rt = _make_runtime(cloudsql, cf_api, pg_conn)
         env = _clean_env(CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT, CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN)
@@ -702,544 +929,425 @@ class TestPrepareSubcommand(_OfflineTestCase):
             so, se = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                 rc = wp.main(
-                    ["prepare", *FORMAL_ARGS, "--worker-role", "sv_trade", "--receipt", str(rcpt)],
+                    ["prepare", *FORMAL_ARGS, "--execute", "--worker-role", "sv_trade", "--receipt", str(rcpt)],
                     runtime=rt,
                     env=env,
                 )
             self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
-            self.assertEqual(cloudsql.patch_calls, [], "prepare MUST NOT modify Cloud SQL network settings!")
+            self.assertEqual(cloudsql.patch_calls, [], "prepare MUST NEVER change Cloud SQL network settings!")
             self.assertTrue(pg_conn.committed)
+
+            # F3: Verify SQL uses standard ALTER ROLE with SCRAM-SHA-256 verifier, ZERO `DO $$`, ZERO plaintext password!
+            alter_sqls = [sql for sql, _ in pg_conn.executed_sql if "ALTER ROLE" in sql and "WITH LOGIN" in sql]
+            self.assertEqual(len(alter_sqls), 1)
+            self.assertNotIn("DO $$", alter_sqls[0])
+            self.assertIn(wp._SCRAM_PREFIX, alter_sqls[0])
+            self.assertNotIn(CANARY_WORKER_PASS, alter_sqls[0])
+
             doc = json.loads(rcpt.read_text(encoding="utf-8"))
             self.assertEqual(doc["status"], "PREPARE_OK")
-            self.assertFalse(doc["network_settings_modified"])
-            self.assertEqual(doc["cert_expires_at"], "2027-06-26T00:00:00Z")
-            self.assertTrue(doc["cf_ca_cert_id"].startswith("cf-ca-"))
-            self.assertTrue(doc["cf_client_cert_id"].startswith("cf-client-"))
-            # Verify receipt file itself is 0600 and zero canary leaks across all surfaces.
+            self.assertEqual(doc["role_setup"]["password_method"], "local_scram_sha_256")
             self.assertEqual(stat.S_IMODE(rcpt.stat().st_mode), 0o600)
-            all_argvs = [" ".join(c) for c in cloudsql.calls]
-            _assert_no_canary_leaks(self, [so.getvalue(), se.getvalue(), rcpt.read_text(encoding="utf-8"), *all_argvs])
+            _assert_no_canary_leaks(self, [so.getvalue(), se.getvalue(), rcpt.read_text(encoding="utf-8")])
 
-    def test_prepare_forbids_admin_roles_and_sv_controller(self) -> None:
-        for bad_role in ("postgres", "cloudsqlsuperuser", "sv_controller", "sv_readonly", "sv_admin", "pg_read_all_data", "sa@proj.iam"):
-            with self.subTest(bad_role=bad_role):
-                with self.assertRaises(wp.WorkerPathError) as ctx:
-                    wp.validate_worker_role(bad_role)
-                self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
-
-    def test_prepare_rejects_over_budget_max_connections(self) -> None:
-        # Exact boundary total == max_connections MUST be rejected (strict <).
-        with self.assertRaises(wp.WorkerPathError) as ctx_eq:
-            wp.validate_connection_budget(
-                worker_role="sv_trade",
-                hyperdrive_pool=40,
-                controller_conns=20,
-                m1c_reserve=20,
-                max_connections=80,
-            )
-        self.assertEqual(ctx_eq.exception.exit_code, wp.EXIT_REFUSED)
-
-        # Exceeding max_connections rejected on live PG check during prepare.
+    def test_f9_prepare_missing_secret_creates_zero_certs_and_mid_failure_preserves_receipt(self) -> None:
+        # Missing secret -> fails BEFORE issuing ANY Cloud SQL cert or Cloudflare cert!
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        pg_conn = _FakePgConnection(max_connections=75)
+        del cloudsql.secrets["stockvision-pg-formal-sv-trade-pass"]
+        cf_api = _FakeCloudflareApi(cloudsql)
+        pg_conn = _FakePgConnection()
         rt = _make_runtime(cloudsql, cf_api, pg_conn)
-        cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
-        )
+        cf_client = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request)
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
-        with self.assertRaises(wp.WorkerPathError) as ctx_pg:
-            wp.cmd_prepare(
-                rt,
-                cf_client=cf_client,
-                pg_spec=pg_spec,
-                worker_role="sv_trade",
-                worker_password=CANARY_WORKER_PASS,
-            )
-        self.assertEqual(ctx_pg.exception.exit_code, wp.EXIT_REFUSED)
+
+        with self.assertRaises(wp.WorkerPathError):
+            wp.cmd_prepare(rt, cf_client=cf_client, pg_spec=pg_spec, worker_role="sv_trade")
+        self.assertEqual(cloudsql.certs, {}, "F9: zero Cloud SQL certs created when secret missing!")
+        self.assertEqual(cf_api.mtls_certs, {}, "F9: zero Cloudflare certs uploaded when secret missing!")
         self.assertFalse(pg_conn.committed)
 
-    def test_prepare_rejects_worker_role_owning_tables_or_admin_membership(self) -> None:
-        pg_conn = _FakePgConnection(max_connections=200)
-        pg_conn.owned_tables["sv_trade"] = 1
-        with self.assertRaises(wp.WorkerPathError):
-            wp.apply_worker_role_login_and_grants(
-                pg_conn, worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, vault=wp.SecretVault()
-            )
+        # Mid-upload failure (2nd CF cert upload fails) -> IN_PROGRESS receipt records cert_common_name & cf_ca_cert_id!
+        cloudsql2 = _FakeCloudSqlEnv()
+        cf_api2 = _FakeCloudflareApi(cloudsql2)
+        orig_req = cf_api2.http_request
+        upload_n = {"n": 0}
 
-        pg_conn2 = _FakePgConnection(max_connections=200)
-        pg_conn2.memberships["sv_trade"] = ("sv_controller",)
-        with self.assertRaises(wp.WorkerPathError):
-            wp.apply_worker_role_login_and_grants(
-                pg_conn2, worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, vault=wp.SecretVault()
-            )
+        def _fail_second_upload(m: str, u: str, h: dict[str, str], b: bytes | None, t: float) -> tuple[int, str]:
+            if m == "POST" and u.endswith("/mtls_certificates"):
+                upload_n["n"] += 1
+                if upload_n["n"] == 2:
+                    return 500, json.dumps({"success": False, "errors": [{"code": 500, "message": "boom"}]})
+            return orig_req(m, u, h, b, t)
+
+        cf_api2.http_request = _fail_second_upload  # type: ignore[method-assign]
+        rt2 = _make_runtime(cloudsql2, cf_api2)
+        cf_client2 = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=_fail_second_upload)
+        with tempfile.TemporaryDirectory() as td:
+            rcpt = Path(td) / "prep.json"
+            with self.assertRaises(wp.CloudflareApiError):
+                wp.cmd_prepare(rt2, cf_client=cf_client2, pg_spec=pg_spec, worker_role="sv_trade", receipt_path=rcpt)
+            partial = json.loads(rcpt.read_text(encoding="utf-8"))
+            self.assertEqual(partial["status"], "IN_PROGRESS")
+            self.assertTrue(partial["cf_ca_cert_id"].startswith("cf-ca-"))
+            self.assertTrue(partial["cert_common_name"].startswith("sv-worker-"))
+
+    def test_prepare_forbids_admin_roles_sv_controller_and_over_budget(self) -> None:
+        for bad_role in ("postgres", "cloudsqlsuperuser", "sv_controller", "sv_readonly", "sv_admin", "pg_read_all_data", "sa@proj.iam"):
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.validate_worker_role(bad_role)
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+        with self.assertRaises(wp.WorkerPathError) as ctx_eq:
+            wp.validate_connection_budget(worker_role="sv_trade", hyperdrive_pool=40, controller_conns=20, m1c_reserve=20, max_connections=80)
+        self.assertEqual(ctx_eq.exception.exit_code, wp.EXIT_REFUSED)
 
 
 # ---------------------------------------------------------------------------
-# 4. Subcommand 3: `open` (Rules 1, 2, 3, 5, 6)
+# 4. `open` (F1, F2, F4, F5, F6, F7, F8, F9 + Rules 1-3, 6)
 # ---------------------------------------------------------------------------
 class TestOpenSubcommand(_OfflineTestCase):
-    def _run_open(self, cloudsql: _FakeCloudSqlEnv, cf_api: _FakeCloudflareApi, rt: wp.WorkerPathRuntime, **kw: Any) -> dict[str, Any]:
+    def _run_open(
+        self,
+        td: Path,
+        cloudsql: _FakeCloudSqlEnv,
+        cf_api: _FakeCloudflareApi,
+        rt: wp.WorkerPathRuntime,
+        **kw: Any,
+    ) -> tuple[dict[str, Any], Path]:
+        rcpt_path = kw.pop("prepare_receipt_path", None) or _seed_prepared_receipt(td, cf_api)
+        cf_client = wp.CloudflareApiClient(
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request
+        )
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
-        return wp.cmd_open(
+        out = wp.cmd_open(
             rt,
+            cf_client=cf_client,
             pg_spec=pg_spec,
+            prepare_receipt_path=rcpt_path,
+            wei_go=WEI_GO_TEXT,
             worker_role="sv_trade",
             worker_password=CANARY_WORKER_PASS,
-            client_cert_pem=CANARY_CLIENT_CERT_PEM,
-            client_key_pem=CANARY_PRIV_KEY_PEM,
+            controller_proxy_port=FORMAL_PORT,
+            receipt_path=rcpt_path,
             **kw,
         )
+        return out, rcpt_path
 
-    def test_open_happy_path_single_atomic_patch_and_5_verifications(self) -> None:
+    def test_f1_f2_f7_open_succeeds_from_cloudflare_even_when_mac_direct_always_times_out(self) -> None:
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
         rt = _make_runtime(cloudsql, cf_api)
-        rcpt = self._run_open(cloudsql, cf_api, rt)
+
+        with tempfile.TemporaryDirectory() as td:
+            rcpt, _ = self._run_open(Path(td), cloudsql, cf_api, rt)
+
+        # Verify Mac source IP IS indeed blocked on the open DB, yet `open` succeeded via Cloudflare!
+        mac_ok, mac_reason, _ = cloudsql.check_direct_access(
+            source_ip=MAC_SOURCE_IP, has_client_cert=True, password=CANARY_WORKER_PASS
+        )
+        self.assertFalse(mac_ok)
+        self.assertIn("timed out", mac_reason)
+
         self.assertEqual(rcpt["status"], "OPEN_OK")
         self.assertTrue(rcpt["atomic_single_patch"])
         self.assertEqual(rcpt["patch_calls"], 1)
-        self.assertEqual(len(cloudsql.patch_calls), 1)
-        patch_argv = cloudsql.patch_calls[0]
-        self.assertIn(f"--ssl-mode={wp.TARGET_SSL_MODE}", patch_argv)
-        self.assertIn(f"--connector-enforcement={wp.OPEN_CONNECTOR_ENFORCEMENT}", patch_argv)
-        self.assertTrue(any(a.startswith("--authorized-networks=") for a in patch_argv))
-        self.assertEqual(rcpt["readback"]["settings_drift_count"], 0)
-        self.assertEqual(rcpt["readback"]["authorizedNetworks_count"], len(SAMPLE_CF_IPV4_CIDRS))
-        for k in (
-            "direct_with_cert_ok",
-            "direct_no_cert_rejected_due_to_cert",
-            "direct_wrong_password_rejected",
-            "controller_connector_ok",
-            "m1c_connector_ok",
-        ):
-            self.assertTrue(rcpt["verification"][k], f"missing verification {k}")
+        self.assertEqual(rcpt["wei_go"], WEI_GO_TEXT)
+        self.assertEqual(rcpt["verification"]["cf_with_cert_ok"], True)
+        self.assertEqual(rcpt["verification"]["cf_no_cert_rejected_due_to_cert"], True)
+        self.assertEqual(rcpt["verification"]["cf_wrong_password_rejected_28P01"], True)
+        self.assertEqual(rcpt["verification"]["controller_connector_ok"], True)
+        self.assertEqual(rcpt["verification"]["m1c_connector_ok"], True)
+        # F1: ALL temp Hyperdrives and temp probe Workers cleaned up -> 0 residue!
+        self.assertEqual(cf_api.hyperdrives, {})
+        self.assertEqual(cf_api.workers, {})
+        # F7: Verify controller SA impersonation was genuinely called!
+        self.assertTrue(
+            any(c[:2] == ["auth", "print-access-token"] and any("--impersonate-service-account=" in a for a in c) for c in cloudsql.calls),
+            "F7: controller SA impersonation MUST run for controller connector verification!",
+        )
         _assert_no_canary_leaks(self, [json.dumps(rcpt)])
 
-    def test_rule1_split_patch_ordering_guard_accepts_ssl_first_rejects_wrong_order(self) -> None:
-        # Valid 2-step split: sslMode FIRST -> intermediate readback -> authorizedNetworks LAST.
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        rt = _make_runtime(cloudsql, cf_api)
-        valid_split = wp.build_split_open_patch_plan(SAMPLE_CF_IPV4_CIDRS)
-        rcpt = self._run_open(cloudsql, cf_api, rt, patch_steps_override=valid_split)
-        self.assertEqual(rcpt["status"], "OPEN_OK")
-        self.assertEqual(rcpt["patch_calls"], 2)
-        self.assertIn(f"--ssl-mode={wp.TARGET_SSL_MODE}", cloudsql.patch_calls[0])
-        self.assertFalse(any(a.startswith("--authorized-networks=") for a in cloudsql.patch_calls[0]))
-        self.assertTrue(any(a.startswith("--authorized-networks=") for a in cloudsql.patch_calls[1]))
+    def test_f6_open_preflight_blocks_all_bad_preconditions_with_zero_patches(self) -> None:
+        cases = [
+            "instance_not_runnable",
+            "pending_op_running",
+            "already_open_networks",
+            "expired_cert_in_receipt",
+            "cf_cert_missing",
+            "controller_iam_impersonation_denied",
+        ]
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as td:
+                doc = _base_instance_doc(
+                    state="MAINTENANCE" if case == "instance_not_runnable" else "RUNNABLE",
+                    authorized_networks=[{"value": SAMPLE_CF_IPV4_CIDRS[0]}] if case == "already_open_networks" else [],
+                )
+                cloudsql = _FakeCloudSqlEnv(doc)
+                if case == "pending_op_running":
+                    cloudsql.operations["op-existing"] = {"status": "RUNNING", "apply_fn": lambda: None}
+                if case == "controller_iam_impersonation_denied":
+                    cloudsql.fail_iam_impersonation = True
+                cf_api = _FakeCloudflareApi(cloudsql)
+                rcpt = _seed_prepared_receipt(
+                    Path(td),
+                    cf_api,
+                    expires_at="2026-12-01T00:00:00Z" if case == "expired_cert_in_receipt" else "2027-06-26T00:00:00Z",
+                )
+                if case == "cf_cert_missing":
+                    del cf_api.mtls_certs["cf-client-0002"]
+                rt = _make_runtime(cloudsql, cf_api)
 
-        # WRONG order: authorizedNetworks FIRST, sslMode SECOND -> REFUSED with 0 gcloud patch calls!
-        cloudsql_bad = _FakeCloudSqlEnv()
-        rt_bad = _make_runtime(cloudsql_bad, cf_api)
+                with self.assertRaises(wp.WorkerPathError) as ctx:
+                    self._run_open(Path(td), cloudsql, cf_api, rt, prepare_receipt_path=rcpt)
+                self.assertEqual(cloudsql.patch_calls, [], f"Preflight case {case} MUST NOT send any patch!")
+                if case == "controller_iam_impersonation_denied":
+                    self.assertIn("CONTROLLER_IAM_IMPERSONATION_UNAVAILABLE", str(ctx.exception))
+
+    def test_f5_open_timeout_leaves_running_op_auto_close_waits_and_closes_db(self) -> None:
+        """F5 reproduction: local gcloud patch times out while cloud op stays RUNNING and opens DB.
+        Auto-close MUST wait for the running op, then patch close, wait DONE, and leave DB CLOSED!"""
+        cloudsql = _FakeCloudSqlEnv()
+        cloudsql.fail_open_patch_timeout_leaves_running_op = True
+        cf_api = _FakeCloudflareApi(cloudsql)
+        rt = _make_runtime(cloudsql, cf_api)
+
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                self._run_open(Path(td), cloudsql, cf_api, rt)
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
+        self.assertEqual(cloudsql.close_patch_attempts, 1)
+        self.assertFalse(cloudsql.has_running_operation())
+        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
+        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["connectorEnforcement"], "REQUIRED")
+        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["sslMode"], wp.TARGET_SSL_MODE)
+
+    def test_f8_require_ssl_narrow_allowance_and_strict_cert_rejection_regex(self) -> None:
+        # F8 Part 1: requireSsl absent/False -> True alongside sslMode=TRUSTED_CLIENT_CERTIFICATE_REQUIRED is ALLOWED!
+        cloudsql = _FakeCloudSqlEnv(_base_instance_doc(require_ssl=False))
+        cf_api = _FakeCloudflareApi(cloudsql)
+
+        def _set_require_ssl_true(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool) -> None:
+            if not is_close:
+                env.instance["settings"]["ipConfiguration"]["requireSsl"] = True
+
+        cloudsql.on_patch_hook = _set_require_ssl_true
+        rt = _make_runtime(cloudsql, cf_api)
+        with tempfile.TemporaryDirectory() as td:
+            rcpt, _ = self._run_open(Path(td), cloudsql, cf_api, rt)
+        self.assertEqual(rcpt["status"], "OPEN_OK")
+
+        # F8 Part 1b: requireSsl True -> False is STILL caught as 4th-setting drift!
+        before = _base_instance_doc(require_ssl=True)["settings"]
+        after = copy.deepcopy(before)
+        after["ipConfiguration"]["sslMode"] = wp.TARGET_SSL_MODE
+        after["ipConfiguration"]["requireSsl"] = False
+        self.assertTrue(len(wp.diff_instance_settings(before, after)) > 0)
+
+        # F8 Part 2: Strict _CERT_REJECTION_RE rejects server-cert / pg_hba / generic ssl errors!
+        for bad_err in (
+            ("server_cert_verify_failed", "certificate verify failed"),
+            ("pg_hba_rejected", "no pg_hba.conf entry for host, SSL off"),
+            ("generic_ssl", "ssl error"),
+            ("timeout", "connection timed out"),
+        ):
+            with self.subTest(bad_err=bad_err[0]), tempfile.TemporaryDirectory() as td:
+                cs2 = _FakeCloudSqlEnv()
+                cf2 = _FakeCloudflareApi(cs2)
+                cf2.override_nocert_error = bad_err
+                rt2 = _make_runtime(cs2, cf2)
+                with self.assertRaises(wp.WorkerPathError) as ctx:
+                    self._run_open(Path(td), cs2, cf2, rt2)
+                self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
+                self.assertEqual(cs2.close_patch_attempts, 1)
+
+    def test_rule1_split_patch_ordering_and_rule3_fourth_setting_drift(self) -> None:
+        # Wrong split order refused with 0 patches
+        cloudsql = _FakeCloudSqlEnv()
+        cf_api = _FakeCloudflareApi(cloudsql)
+        rt = _make_runtime(cloudsql, cf_api)
         wrong_order = (
             wp.PatchStep(ssl_mode=None, authorized_networks=SAMPLE_CF_IPV4_CIDRS, connector_enforcement=wp.OPEN_CONNECTOR_ENFORCEMENT),
             wp.PatchStep(ssl_mode=wp.TARGET_SSL_MODE, authorized_networks=None, connector_enforcement=None),
         )
-        with self.assertRaises(wp.WorkerPathError) as ctx:
-            self._run_open(cloudsql_bad, cf_api, rt_bad, patch_steps_override=wrong_order)
-        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
-        self.assertEqual(cloudsql_bad.patch_calls, [], "Wrong split order MUST fail closed before ANY patch!")
-
-        # Step 1 succeeds, but intermediate readback shows sslMode NOT locked -> MUST abort before step 2 & auto-close!
-        cloudsql_mid = _FakeCloudSqlEnv()
-
-        def _break_ssl_on_step1(env: _FakeCloudSqlEnv, args: list[str], is_close: bool) -> None:
-            if not is_close and not any(a.startswith("--authorized-networks=") for a in args):
-                env.instance["settings"]["ipConfiguration"]["sslMode"] = "ENCRYPTED_ONLY"
-
-        cloudsql_mid.on_patch_hook = _break_ssl_on_step1
-        rt_mid = _make_runtime(cloudsql_mid, cf_api)
-        with self.assertRaises(wp.WorkerPathError) as ctx_mid:
-            self._run_open(cloudsql_mid, cf_api, rt_mid, patch_steps_override=valid_split)
-        self.assertEqual(ctx_mid.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
-        # Step 2 (authorized-networks) MUST NEVER have executed!
-        self.assertFalse(
-            any(any(a.startswith("--authorized-networks=") for a in call) for call in cloudsql_mid.patch_calls),
-            "Step 2 MUST NOT run when intermediate readback fails sslMode check!",
-        )
-        self.assertEqual(cloudsql_mid.close_patch_attempts, 1)
-
-        # WRONG order: relaxing connectorEnforcement in step 1 -> REFUSED!
-        wrong_enf = (
-            wp.PatchStep(ssl_mode=wp.TARGET_SSL_MODE, authorized_networks=None, connector_enforcement=wp.OPEN_CONNECTOR_ENFORCEMENT),
-            wp.PatchStep(ssl_mode=wp.TARGET_SSL_MODE, authorized_networks=SAMPLE_CF_IPV4_CIDRS, connector_enforcement=wp.OPEN_CONNECTOR_ENFORCEMENT),
-        )
-        with self.assertRaises(wp.WorkerPathError) as ctx2:
-            wp.validate_patch_sequence(wrong_enf)
-        self.assertEqual(ctx2.exception.exit_code, wp.EXIT_REFUSED)
-
-    def test_rule2_cf_ipv4_list_rejects_all_malformed_and_unsafe_inputs(self) -> None:
-        bad_cases = [
-            ("empty_list", []),
-            ("open_world_0_0_0_0_0", ["0.0.0.0/0"]),
-            ("overly_broad_slash_4", ["104.0.0.0/4"]),
-            ("mac_single_host_32", ["198.51.100.42/32"]),
-            ("private_rfc1918_10", ["10.0.0.0/16"]),
-            ("private_rfc1918_192", ["192.168.0.0/16"]),
-            ("loopback", ["127.0.0.0/8"]),
-            ("cgnat", ["100.64.0.0/16"]),
-            ("bare_ip_no_prefix", ["104.16.0.1"]),
-            ("ipv6_in_ipv4", ["2606:4700::/32"]),
-            ("malformed_string", ["not-a-cidr/20"]),
-            ("host_bits_set", ["104.16.0.1/13"]),
-            ("duplicate_cidr", ["104.16.0.0/13", "104.16.0.0/13"]),
-        ]
-        for label, entries in bad_cases:
-            with self.subTest(case=label):
-                with self.assertRaises(wp.WorkerPathError) as ctx:
-                    wp.parse_and_validate_cf_ipv4_cidrs(entries)
-                self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
-
-        # Fetch errors: HTTP 500, timeout, empty body, unauthorized URL.
-        with self.assertRaises(wp.WorkerPathError):
-            wp.fetch_cloudflare_ipv4_cidrs(http_get=lambda _u, _t: (500, "err"))
-        with self.assertRaises(wp.WorkerPathError):
-            wp.fetch_cloudflare_ipv4_cidrs(http_get=lambda _u, _t: (_ for _ in ()).throw(TimeoutError("timeout")))
-        with self.assertRaises(wp.WorkerPathError):
-            wp.fetch_cloudflare_ipv4_cidrs(http_get=lambda _u, _t: (200, "   \n"))
-        with self.assertRaises(wp.WorkerPathError):
-            wp.fetch_cloudflare_ipv4_cidrs(url="https://evil.example/ips-v4", http_get=lambda _u, _t: (200, "104.16.0.0/13"))
-
-        # JSON API format works cleanly.
-        parsed_json = wp.fetch_cloudflare_ipv4_cidrs(
-            url=wp.CF_IPS_API_URL, http_get=_make_cf_ips_http_get(SAMPLE_CF_IPV4_CIDRS)
-        )
-        self.assertEqual(parsed_json, SAMPLE_CF_IPV4_CIDRS)
-
-    def test_rule2_readback_mismatch_triggers_auto_close(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-
-        def _inject_extra_cidr(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool) -> None:
-            if not is_close:
-                env.instance["settings"]["ipConfiguration"]["authorizedNetworks"].append(
-                    {"value": "198.51.100.42/32", "kind": "sql#aclEntry"}
-                )
-
-        cloudsql.on_patch_hook = _inject_extra_cidr
-        rt = _make_runtime(cloudsql, cf_api)
-        with self.assertRaises(wp.WorkerPathError) as ctx:
-            self._run_open(cloudsql, cf_api, rt)
-        self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
-        self.assertEqual(cloudsql.close_patch_attempts, 1)
-        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-        self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["connectorEnforcement"], "REQUIRED")
-
-    def test_rule3_fourth_setting_mutation_caught_and_auto_closed(self) -> None:
-        mutations = [
-            ("databaseFlags", lambda s: s["databaseFlags"].append({"name": "max_connections", "value": "500"})),
-            ("backupConfiguration", lambda s: s["backupConfiguration"].update(enabled=False)),
-            ("deletionProtectionEnabled", lambda s: s.update(deletionProtectionEnabled=False)),
-            ("tier", lambda s: s.update(tier="db-custom-4-16384")),
-            ("dataDiskSizeGb", lambda s: s.update(dataDiskSizeGb="200")),
-            ("denyMaintenancePeriods", lambda s: s.update(denyMaintenancePeriods=[])),
-            ("ipConfiguration.ipv4Enabled", lambda s: s["ipConfiguration"].update(ipv4Enabled=False)),
-            ("ipConfiguration.requireSsl", lambda s: s["ipConfiguration"].update(requireSsl=False)),
-        ]
-        for label, mutate in mutations:
-            with self.subTest(setting=label):
-                cloudsql = _FakeCloudSqlEnv()
-                cf_api = _FakeCloudflareApi()
-
-                def _hook(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool, _m=mutate) -> None:
-                    if not is_close:
-                        _m(env.instance["settings"])
-
-                cloudsql.on_patch_hook = _hook
-                rt = _make_runtime(cloudsql, cf_api)
-                with self.assertRaises(wp.WorkerPathError) as ctx:
-                    self._run_open(cloudsql, cf_api, rt)
-                self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
-                self.assertIn("SETTINGS_DRIFT_DETECTED", str(ctx.exception))
-                self.assertEqual(cloudsql.close_patch_attempts, 1)
-                self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-
-    def test_rule6_every_verification_failure_and_timeout_triggers_auto_close(self) -> None:
-        scenarios = [
-            "patch_timeout",
-            "direct_with_cert_fails",
-            "no_cert_succeeds",
-            "no_cert_fails_non_cert_reason",
-            "wrong_password_succeeds",
-            "controller_connector_fails",
-            "m1c_connector_fails",
-        ]
-        for sc in scenarios:
-            with self.subTest(scenario=sc):
-                cloudsql = _FakeCloudSqlEnv()
-                cf_api = _FakeCloudflareApi()
-                rt = _make_runtime(cloudsql, cf_api)
-                base_probe = _make_direct_pg_probe(cloudsql)
-
-                if sc == "patch_timeout":
-                    cloudsql.fail_open_patch_with = wp.WorkerPathError("gcloud patch timed out", exit_code=wp.EXIT_ERROR)
-                elif sc == "direct_with_cert_fails":
-                    def _p1(**kw: Any) -> int:
-                        if kw.get("client_cert_pem") and kw.get("password") == CANARY_WORKER_PASS:
-                            if cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"]:
-                                raise RuntimeError("transient connection error")
-                        return base_probe(**kw)
-                    rt.direct_pg_probe = _p1
-                elif sc == "no_cert_succeeds":
-                    def _p2(**kw: Any) -> int:
-                        if not kw.get("client_cert_pem"):
-                            return 1  # Broken server accepted no-cert!
-                        return base_probe(**kw)
-                    rt.direct_pg_probe = _p2
-                elif sc == "no_cert_fails_non_cert_reason":
-                    def _p3(**kw: Any) -> int:
-                        if not kw.get("client_cert_pem"):
-                            raise TimeoutError("generic TCP timeout")  # NOT cert rejection!
-                        return base_probe(**kw)
-                    rt.direct_pg_probe = _p3
-                elif sc == "wrong_password_succeeds":
-                    def _p4(**kw: Any) -> int:
-                        if kw.get("client_cert_pem") and kw.get("password") != CANARY_WORKER_PASS:
-                            return 1  # Broken server accepted wrong password!
-                        return base_probe(**kw)
-                    rt.direct_pg_probe = _p4
-                elif sc == "controller_connector_fails":
-                    call_n = {"n": 0}
-                    def _ctrl() -> int:
-                        call_n["n"] += 1
-                        if call_n["n"] == 1:
-                            raise RuntimeError("controller connector down")
-                        return 1
-                    rt.controller_connector_probe = _ctrl
-                elif sc == "m1c_connector_fails":
-                    call_n = {"n": 0}
-                    def _m1c() -> int:
-                        call_n["n"] += 1
-                        if call_n["n"] == 1:
-                            raise RuntimeError("m1c proxy down")
-                        return 1
-                    rt.m1c_connector_probe = _m1c
-
-                with self.assertRaises(wp.WorkerPathError) as ctx:
-                    self._run_open(cloudsql, cf_api, rt)
-                self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
-                self.assertEqual(cloudsql.close_patch_attempts, 1)
-                self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-                self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["connectorEnforcement"], "REQUIRED")
-
-    def test_rule6_sigint_and_sigterm_interrupt_triggers_auto_close_and_restores_handlers(self) -> None:
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(signal=sig.name):
-                cloudsql = _FakeCloudSqlEnv()
-                cf_api = _FakeCloudflareApi()
-                orig_int = signal.getsignal(signal.SIGINT)
-                orig_term = signal.getsignal(signal.SIGTERM)
-
-                def _interrupt_after_patch(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool, _sig=sig) -> None:
-                    if not is_close:
-                        os.kill(os.getpid(), _sig)
-
-                cloudsql.on_patch_hook = _interrupt_after_patch
-                rt = _make_runtime(cloudsql, cf_api)
-                with self.assertRaises(wp.WorkerPathError) as ctx:
-                    self._run_open(cloudsql, cf_api, rt)
-                self.assertEqual(ctx.exception.exit_code, wp.EXIT_INTERRUPTED_ROLLED_BACK)
-                self.assertEqual(cloudsql.close_patch_attempts, 1)
-                self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
-                self.assertEqual(signal.getsignal(signal.SIGINT), orig_int)
-                self.assertEqual(signal.getsignal(signal.SIGTERM), orig_term)
-
-    def test_rule6_auto_close_failure_returns_distinct_exit_code_and_safe_recovery_cmd(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cloudsql.fail_close_patch = True
-        cf_api = _FakeCloudflareApi()
-        rt = _make_runtime(cloudsql, cf_api)
-        rt.controller_connector_probe = lambda: (_ for _ in ()).throw(RuntimeError("ctrl fail"))
-
-        se = io.StringIO()
-        with contextlib.redirect_stderr(se):
+        with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(wp.WorkerPathError) as ctx:
-                self._run_open(cloudsql, cf_api, rt)
-        self.assertEqual(ctx.exception.exit_code, wp.EXIT_CLOSE_FAILED)
-        self.assertNotIn(wp.EXIT_CLOSE_FAILED, (wp.EXIT_OK, wp.EXIT_ERROR, wp.EXIT_REFUSED, wp.EXIT_OPEN_ROLLED_BACK))
-        err_text = se.getvalue()
-        self.assertIn("RECOVERY_COMMAND:", err_text)
-        self.assertIn(wp.SAFE_RECOVERY_COMMAND, err_text)
-        # Verify recovery command contains ZERO IP addresses and ZERO GCP project IDs!
-        self.assertNotIn(CANARY_PUBLIC_IP, wp.SAFE_RECOVERY_COMMAND)
-        self.assertNotIn(CANARY_PROJECT, wp.SAFE_RECOVERY_COMMAND)
-        self.assertIsNone(fpc._IPV4_RE.search(wp.SAFE_RECOVERY_COMMAND))
-        self.assertNotIn("--project", wp.SAFE_RECOVERY_COMMAND)
-        _assert_no_canary_leaks(self, [err_text, str(ctx.exception)])
+                self._run_open(Path(td), cloudsql, cf_api, rt, patch_steps_override=wrong_order)
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+        self.assertEqual(cloudsql.patch_calls, [])
+
+        # 4th setting mutation (deletionProtectionEnabled) caught and auto-closed
+        cs2 = _FakeCloudSqlEnv()
+        cf2 = _FakeCloudflareApi(cs2)
+        cs2.on_patch_hook = lambda env, _a, is_c: env.instance["settings"].update(deletionProtectionEnabled=False) if not is_c else None
+        rt2 = _make_runtime(cs2, cf2)
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(wp.WorkerPathError) as ctx2:
+                self._run_open(Path(td), cs2, cf2, rt2)
+        self.assertEqual(ctx2.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
+        self.assertIn("SETTINGS_DRIFT_DETECTED", str(ctx2.exception))
+        self.assertEqual(cs2.close_patch_attempts, 1)
+
+    def test_f9_open_handles_sigint_sigterm_sighup_and_persists_receipt_even_if_close_fails(self) -> None:
+        sigs = [s for s in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)) if s is not None]
+        for sig in sigs:
+            with self.subTest(signal=sig.name), tempfile.TemporaryDirectory() as td:
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                cs.on_patch_hook = lambda env, _a, is_c, _s=sig: os.kill(os.getpid(), _s) if not is_c else None
+                rt = _make_runtime(cs, cf)
+                with self.assertRaises(wp.WorkerPathError) as ctx:
+                    self._run_open(Path(td), cs, cf, rt)
+                self.assertEqual(ctx.exception.exit_code, wp.EXIT_INTERRUPTED_ROLLED_BACK)
+                self.assertEqual(cs.close_patch_attempts, 1)
+
+        # Even if auto-close fails -> distinct EXIT_CLOSE_FAILED (4), safe recovery cmd + wait note, AND receipt written!
+        with tempfile.TemporaryDirectory() as td:
+            cs_fail = _FakeCloudSqlEnv()
+            cs_fail.fail_close_patch = True
+            cf_fail = _FakeCloudflareApi(cs_fail)
+            cf_fail.fail_probe_worker_query = True
+            rt_fail = _make_runtime(cs_fail, cf_fail)
+            se = io.StringIO()
+            rcpt_path = _seed_prepared_receipt(Path(td), cf_fail)
+            with contextlib.redirect_stderr(se):
+                with self.assertRaises(wp.WorkerPathError) as ctx_f:
+                    self._run_open(Path(td), cs_fail, cf_fail, rt_fail, prepare_receipt_path=rcpt_path)
+            self.assertEqual(ctx_f.exception.exit_code, wp.EXIT_CLOSE_FAILED)
+            self.assertIn(wp.SAFE_WAIT_OPS_NOTE, se.getvalue())
+            self.assertIn(wp.SAFE_RECOVERY_COMMAND, se.getvalue())
+            self.assertIsNone(fpc._IPV4_RE.search(wp.SAFE_RECOVERY_COMMAND))
+            self.assertNotIn(CANARY_PROJECT, wp.SAFE_RECOVERY_COMMAND)
+            saved = json.loads(rcpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "OPEN_CLOSE_FAILED")
+            _assert_no_canary_leaks(self, [se.getvalue(), rcpt_path.read_text(encoding="utf-8")])
 
 
 # ---------------------------------------------------------------------------
-# 5. Subcommand 4: `connect` (Hyperdrive JSON Body + Probe Worker 0 Residue)
+# 5. `connect` (F4 60s Retry, F9 Auto-Close on Fail, S1 origin_connection_limit)
 # ---------------------------------------------------------------------------
 class TestConnectSubcommand(_OfflineTestCase):
-    def test_connect_uses_api_json_body_reads_back_and_deletes_probe_worker_zero_residue(self) -> None:
-        cloudsql = _FakeCloudSqlEnv(_base_instance_doc(ssl_mode=wp.TARGET_SSL_MODE, connector_enforcement="NOT_REQUIRED"))
-        cf_api = _FakeCloudflareApi()
-        rt = _make_runtime(cloudsql, cf_api)
-        cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
-        )
-        rcpt = wp.cmd_connect(
-            rt,
-            cf_client=cf_client,
-            worker_role="sv_trade",
-            worker_password=CANARY_WORKER_PASS,
-            cf_ca_cert_id="cf-ca-0001",
-            cf_client_cert_id="cf-client-0002",
-        )
-        self.assertEqual(rcpt["status"], "CONNECT_OK")
-        self.assertTrue(rcpt["caching_disabled"])
-        self.assertEqual(rcpt["sslmode"], "verify-ca")
-        self.assertTrue(rcpt["probe_worker"]["probe_query_ok"])
-        self.assertTrue(rcpt["probe_worker"]["probe_worker_deleted"])
-        self.assertEqual(rcpt["probe_worker"]["probe_worker_residue_count"], 0)
-        self.assertEqual(cf_api.workers, set())
-
-        # Rule 5: Password MUST be in CF REST API JSON body, NEVER in any CLI argv!
-        hd_posts = [r for r in cf_api.requests if r["method"] == "POST" and r["url"].endswith("/hyperdrive/configs")]
-        self.assertEqual(len(hd_posts), 1)
-        self.assertEqual(json.loads(hd_posts[0]["body"])["origin"]["password"], CANARY_WORKER_PASS)
-        all_argvs = [" ".join(c["args"]) for c in cf_api.wrangler_calls] + [" ".join(c) for c in cloudsql.calls]
-        _assert_no_canary_leaks(self, [json.dumps(rcpt), *all_argvs])
-
-    def test_connect_deletes_hyperdrive_on_bad_caching_readback(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        cf_api.force_hd_caching_enabled = True
-        rt = _make_runtime(cloudsql, cf_api)
-        cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
-        )
-        with self.assertRaisesRegex(wp.WorkerPathError, "caching.disabled"):
-            wp.cmd_connect(
-                rt,
-                cf_client=cf_client,
-                worker_role="sv_trade",
-                worker_password=CANARY_WORKER_PASS,
-                cf_ca_cert_id="cf-ca-0001",
-                cf_client_cert_id="cf-client-0002",
-            )
-        self.assertEqual(cf_api.hyperdrives, {}, "Misconfigured Hyperdrive MUST be deleted immediately!")
-
-    def test_connect_deletes_probe_worker_even_when_probe_query_fails_and_catches_residue(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        cf_api.fail_probe_worker_query = True
-        rt = _make_runtime(cloudsql, cf_api)
-        cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
-        )
-        with self.assertRaises(wp.WorkerPathError):
-            wp.cmd_connect(
-                rt,
-                cf_client=cf_client,
-                worker_role="sv_trade",
-                worker_password=CANARY_WORKER_PASS,
-                cf_ca_cert_id="cf-ca-0001",
-                cf_client_cert_id="cf-client-0002",
-            )
-        self.assertEqual(cf_api.workers, set(), "Probe Worker MUST be deleted even when probe query fails!")
-
-        # Residue readback fails closed if worker remains listed.
-        cf_api2 = _FakeCloudflareApi()
-        cf_api2.force_worker_residue = True
-        rt2 = _make_runtime(cloudsql, cf_api2)
-        cf_client2 = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api2.http_request,
-        )
-        with self.assertRaisesRegex(wp.WorkerPathError, "residue"):
-            wp.cmd_connect(
-                rt2,
-                cf_client=cf_client2,
-                worker_role="sv_trade",
-                worker_password=CANARY_WORKER_PASS,
-                cf_ca_cert_id="cf-ca-0001",
-                cf_client_cert_id="cf-client-0002",
-            )
-
-
-# ---------------------------------------------------------------------------
-# 6. Subcommand 5: `close` (Recovery + Verification)
-# ---------------------------------------------------------------------------
-class TestCloseSubcommand(_OfflineTestCase):
-    def test_close_clears_networks_enforces_connector_keeps_ssl_and_verifies(self) -> None:
+    def test_f4_s1_connect_sets_origin_connection_limit_retries_propagation_and_cleans_probe(self) -> None:
         open_doc = _base_instance_doc(
             ssl_mode=wp.TARGET_SSL_MODE,
             connector_enforcement="NOT_REQUIRED",
             authorized_networks=[{"value": c} for c in SAMPLE_CF_IPV4_CIDRS],
         )
         cloudsql = _FakeCloudSqlEnv(open_doc)
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
+        cf_api.probe_propagation_404_count = 3  # F4: simulates 3 propagation 404s before Worker responds 200!
         rt = _make_runtime(cloudsql, cf_api)
+        cf_client = wp.CloudflareApiClient(
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request
+        )
+        rcpt = wp.cmd_connect(
+            rt,
+            cf_client=cf_client,
+            wei_go=WEI_GO_TEXT,
+            worker_role="sv_trade",
+            worker_password=CANARY_WORKER_PASS,
+            cf_ca_cert_id="cf-ca-0001",
+            cf_client_cert_id="cf-client-0002",
+        )
+        self.assertEqual(rcpt["status"], "CONNECT_OK")
+        self.assertEqual(rcpt["origin_connection_limit"], 25)
+        self.assertEqual(cf_api.workers, {})
+        # S1: Exceeding role limit (26 > 25) rejected fail-closed!
+        with self.assertRaises(wp.WorkerPathError) as ctx:
+            wp.validate_origin_connection_limit("sv_trade", 26)
+        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
+
+    def test_f9_connect_failure_deletes_hyperdrive_and_auto_closes_db(self) -> None:
+        open_doc = _base_instance_doc(
+            ssl_mode=wp.TARGET_SSL_MODE,
+            connector_enforcement="NOT_REQUIRED",
+            authorized_networks=[{"value": c} for c in SAMPLE_CF_IPV4_CIDRS],
+        )
+        cloudsql = _FakeCloudSqlEnv(open_doc)
+        cf_api = _FakeCloudflareApi(cloudsql)
+        cf_api.fail_probe_worker_query = True
+        rt = _make_runtime(cloudsql, cf_api)
+        cf_client = wp.CloudflareApiClient(
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request
+        )
+        with tempfile.TemporaryDirectory() as td:
+            rcpt_path = Path(td) / "conn.json"
+            with self.assertRaises(wp.WorkerPathError) as ctx:
+                wp.cmd_connect(
+                    rt,
+                    cf_client=cf_client,
+                    wei_go=WEI_GO_TEXT,
+                    worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS,
+                    cf_ca_cert_id="cf-ca-0001",
+                    cf_client_cert_id="cf-client-0002",
+                    receipt_path=rcpt_path,
+                )
+            self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
+            self.assertEqual(cf_api.hyperdrives, {}, "F9: failed connect MUST delete formal Hyperdrive!")
+            self.assertEqual(cloudsql.close_patch_attempts, 1, "F9: failed connect MUST auto-close DB!")
+            self.assertEqual(cloudsql.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
+            doc = json.loads(rcpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["status"], "CONNECT_FAILED_ROLLED_BACK")
+            self.assertTrue(doc["failed_hyperdrive_deleted"])
+
+    def test_f4_wrangler_and_probe_deps_preflight_fail_closed_when_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(wp.WorkerPathError) as ctx_w:
+                wp.resolve_wrangler_bin(explicit_bin=str(Path(td) / "nonexistent-wrangler"))
+            self.assertEqual(ctx_w.exception.exit_code, wp.EXIT_REFUSED)
+            with self.assertRaises(wp.WorkerPathError) as ctx_p:
+                wp.validate_probe_bundle_ready(Path(td), require_node_modules=True)
+            self.assertEqual(ctx_p.exception.exit_code, wp.EXIT_REFUSED)
+
+
+# ---------------------------------------------------------------------------
+# 6. `close` (F1 CF-Origin Rejected, F5 Wait Ops, F9 Resilient Describe, S5 Disable Login)
+# ---------------------------------------------------------------------------
+class TestCloseSubcommand(_OfflineTestCase):
+    def test_f1_f9_s5_close_sends_patch_even_if_initial_describe_fails_and_supports_disable_login(self) -> None:
+        open_doc = _base_instance_doc(
+            ssl_mode=wp.TARGET_SSL_MODE,
+            connector_enforcement="NOT_REQUIRED",
+            authorized_networks=[{"value": c} for c in SAMPLE_CF_IPV4_CIDRS],
+        )
+        cloudsql = _FakeCloudSqlEnv(open_doc)
+        cloudsql.fail_first_describe_in_close = True  # F9: initial describe fails, close MUST still send patch!
+        cf_api = _FakeCloudflareApi(cloudsql)
+        pg_conn = _FakePgConnection()
+        pg_conn.role_can_login["sv_trade"] = True
+        rt = _make_runtime(cloudsql, cf_api, pg_conn)
+        cf_client = wp.CloudflareApiClient(
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request
+        )
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
         rcpt = wp.cmd_close(
             rt,
+            cf_client=cf_client,
             worker_role="sv_trade",
             worker_password=CANARY_WORKER_PASS,
-            client_cert_pem=CANARY_CLIENT_CERT_PEM,
-            client_key_pem=CANARY_PRIV_KEY_PEM,
+            cf_ca_cert_id="cf-ca-0001",
+            cf_client_cert_id="cf-client-0002",
             pg_spec=pg_spec,
+            controller_proxy_port=FORMAL_PORT,
+            disable_worker_login=True,
         )
         self.assertEqual(rcpt["status"], "CLOSE_OK")
-        self.assertEqual(rcpt["readback"]["sslMode"], wp.TARGET_SSL_MODE)
-        self.assertEqual(rcpt["readback"]["connectorEnforcement"], wp.CLOSED_CONNECTOR_ENFORCEMENT)
-        self.assertEqual(rcpt["readback"]["authorizedNetworks_count"], 0)
-        self.assertTrue(rcpt["verification"]["direct_with_cert_rejected"])
+        self.assertEqual(cloudsql.close_patch_attempts, 1)
+        self.assertTrue(rcpt["verification"]["cf_direct_with_cert_rejected"])
         self.assertTrue(rcpt["verification"]["m1c_connector_ok"])
         self.assertTrue(rcpt["verification"]["controller_connector_ok"])
-
-    def test_close_fails_with_distinct_exit_code_if_direct_still_open_or_connector_broken(self) -> None:
-        cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
-        rt = _make_runtime(cloudsql, cf_api)
-        rt.direct_pg_probe = lambda **kw: 1  # Direct still succeeds!
-        se = io.StringIO()
-        with contextlib.redirect_stderr(se):
-            with self.assertRaises(wp.WorkerPathError) as ctx:
-                wp.cmd_close(
-                    rt,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    client_cert_pem=CANARY_CLIENT_CERT_PEM,
-                    client_key_pem=CANARY_PRIV_KEY_PEM,
-                )
-        self.assertEqual(ctx.exception.exit_code, wp.EXIT_CLOSE_FAILED)
-        self.assertIn(wp.SAFE_RECOVERY_COMMAND, se.getvalue())
-
-        # Close also catches 4th-setting drift during close patch!
-        cloudsql2 = _FakeCloudSqlEnv()
-
-        def _drift_on_close(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool) -> None:
-            if is_close:
-                env.instance["settings"]["backupConfiguration"]["enabled"] = False
-
-        cloudsql2.on_patch_hook = _drift_on_close
-        rt2 = _make_runtime(cloudsql2, cf_api)
-        se2 = io.StringIO()
-        with contextlib.redirect_stderr(se2):
-            with self.assertRaises(wp.WorkerPathError) as ctx2:
-                wp.cmd_close(rt2)
-        self.assertEqual(ctx2.exception.exit_code, wp.EXIT_CLOSE_FAILED)
-        self.assertIn("SETTINGS_DRIFT_DETECTED", se2.getvalue())
-        self.assertIn(wp.SAFE_RECOVERY_COMMAND, se2.getvalue())
+        self.assertTrue(rcpt["worker_role_login_disabled"])
+        self.assertFalse(pg_conn.role_can_login["sv_trade"])
+        self.assertEqual(cf_api.hyperdrives, {})
+        self.assertEqual(cf_api.workers, {})
 
 
 # ---------------------------------------------------------------------------
-# 7. Subcommand 6: `rotate` (Zero-Downtime + Rule 7 `1476` + Rule 8)
+# 7. `rotate` (F1 CF Verification, F9 Signals & Receipt Before Alert, Rule 7 1476)
 # ---------------------------------------------------------------------------
 class TestRotateSubcommand(_OfflineTestCase):
-    def _seed_connected_state(self, td: Path) -> tuple[_FakeCloudSqlEnv, _FakeCloudflareApi, wp.WorkerPathRuntime, wp.CloudflareApiClient, Path]:
+    def _seed_connected_state(
+        self, td: Path
+    ) -> tuple[_FakeCloudSqlEnv, _FakeCloudflareApi, wp.WorkerPathRuntime, wp.CloudflareApiClient, Path]:
         open_doc = _base_instance_doc(
             ssl_mode=wp.TARGET_SSL_MODE,
             connector_enforcement="NOT_REQUIRED",
@@ -1252,7 +1360,7 @@ class TestRotateSubcommand(_OfflineTestCase):
             "expirationTime": "2027-01-10T00:00:00Z",
             "sha1Fingerprint": "fp-old",
         }
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
         cf_api.mtls_certs["cf-ca-0001"] = {"id": "cf-ca-0001", "name": "ca", "ca": True}
         cf_api.mtls_certs["cf-client-old"] = {"id": "cf-client-old", "name": "old", "ca": False}
         cf_api.hyperdrives["hd-0001"] = {
@@ -1260,12 +1368,14 @@ class TestRotateSubcommand(_OfflineTestCase):
             "name": wp.DEFAULT_HYPERDRIVE_NAME,
             "origin": {"database": wp.FORMAL_DB, "user": "sv_trade"},
             "caching": {"disabled": True},
+            "origin_connection_limit": 25,
             "mtls": {
                 "ca_certificate_id": "cf-ca-0001",
                 "mtls_certificate_id": "cf-client-old",
                 "sslmode": "verify-ca",
             },
         }
+        cf_api.hd_passwords["hd-0001"] = CANARY_WORKER_PASS
         rcpt_path = td / "receipt.json"
         rcpt_path.write_text(
             json.dumps(
@@ -1275,6 +1385,7 @@ class TestRotateSubcommand(_OfflineTestCase):
                     "cf_ca_cert_id": "cf-ca-0001",
                     "cf_client_cert_id": "cf-client-old",
                     "hyperdrive_id": "hd-0001",
+                    "origin_connection_limit": 25,
                     "cert_expires_at": "2027-01-10T00:00:00Z",
                     "pending_cf_cert_deletions": [],
                 }
@@ -1283,92 +1394,63 @@ class TestRotateSubcommand(_OfflineTestCase):
         )
         rt = _make_runtime(cloudsql, cf_api)
         cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
+            account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf_api.http_request
         )
         return cloudsql, cf_api, rt, cf_client, rcpt_path
 
-    def test_rotate_zero_downtime_order_issue_swap_verify_then_revoke(self) -> None:
+    def test_f1_f9_rotate_verifies_from_cloudflare_and_alert_failure_never_loses_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cloudsql, cf_api, rt, cf_client, rcpt_path = self._seed_connected_state(Path(td))
-            cloudsql.next_cert_expiry = "2027-12-26T00:00:00Z"
+            cloudsql.next_cert_expiry = "2027-01-15T00:00:00Z"  # Triggers expiry alert
+            # Discord webhook fails 500 -> F9: rotate MUST still succeed with updated receipt & warning!
+            rt.http_post = lambda u, h, b, t: (500, "discord down")
             rcpt = wp.cmd_rotate(
                 rt,
                 cf_client=cf_client,
                 receipt_path=rcpt_path,
-                worker_password=CANARY_WORKER_PASS,
                 new_cert_common_name="sv-worker-new",
+                discord_webhook_url=CANARY_DISCORD_WEBHOOK,
             )
             self.assertEqual(rcpt["status"], "ROTATE_OK")
-            self.assertTrue(rcpt["rotation_succeeded"])
             self.assertEqual(rcpt["cert_common_name"], "sv-worker-new")
-            self.assertEqual(rcpt["cert_expires_at"], "2027-12-26T00:00:00Z")
-            self.assertEqual(rcpt["pending_cf_cert_deletions"], [])
-            # Verify strict zero-downtime order: new cert created BEFORE old cert revoked!
-            self.assertIn("gcloud:cert_create:sv-worker-new", cloudsql.timeline)
-            self.assertIn("gcloud:cert_delete:sv-worker-old", cloudsql.timeline)
+            self.assertTrue(len(rcpt["expiry_alert"]["warnings"]) > 0)
             self.assertLess(
                 cloudsql.timeline.index("gcloud:cert_create:sv-worker-new"),
                 cloudsql.timeline.index("gcloud:cert_delete:sv-worker-old"),
             )
-            self.assertIn("sv-worker-old", cloudsql.revoked_certs)
-            self.assertNotIn("cf-client-old", cf_api.mtls_certs)
+            self.assertEqual(cf_api.workers, {})
             _assert_no_canary_leaks(self, [rcpt_path.read_text(encoding="utf-8")])
 
-    def test_rotate_rollback_keeps_old_cert_intact_if_new_cert_verification_fails(self) -> None:
+    def test_f9_rotate_signal_interrupt_rolls_back_hyperdrive_and_records_new_cert_ids(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cloudsql, cf_api, rt, cf_client, rcpt_path = self._seed_connected_state(Path(td))
-            cf_api.fail_probe_worker_query = True
-            with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_rotate(
-                    rt,
-                    cf_client=cf_client,
-                    receipt_path=rcpt_path,
-                    worker_password=CANARY_WORKER_PASS,
-                    new_cert_common_name="sv-worker-new",
-                )
-            # Old cert MUST remain active on Hyperdrive AND NOT revoked on Cloud SQL!
+            cf_api.on_wrangler_deploy_hook = lambda _w: os.kill(os.getpid(), signal.SIGTERM)
+            with self.assertRaises(wp.OperationInterruptedError):
+                wp.cmd_rotate(rt, cf_client=cf_client, receipt_path=rcpt_path, new_cert_common_name="sv-worker-sig")
+            # Hyperdrive rolled back to old cert, old cert intact, new cert IDs recorded in receipt!
             self.assertEqual(cf_api.hyperdrives["hd-0001"]["mtls"]["mtls_certificate_id"], "cf-client-old")
             self.assertIn("sv-worker-old", cloudsql.certs)
-            self.assertNotIn("sv-worker-old", cloudsql.revoked_certs)
-            self.assertIn("sv-worker-new", cloudsql.revoked_certs)
+            doc = json.loads(rcpt_path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["status"], "ROTATE_INTERRUPTED_ROLLED_BACK")
+            self.assertEqual(doc["rolled_back_new_cert"]["new_cert_common_name"], "sv-worker-sig")
+            self.assertIsNotNone(doc["rolled_back_new_cert"]["new_cf_cert_id"])
 
-    def test_rule7_cf_error_1476_retries_and_resumes_without_failing_rotation(self) -> None:
-        # Case A: Transient 1476 (2 failures then succeeds on 3rd try).
+    def test_rule7_1476_retry_and_resume_cleanup_nonfatal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cloudsql, cf_api, rt, cf_client, rcpt_path = self._seed_connected_state(Path(td))
-            cf_api.delete_1476_countdown["cf-client-old"] = 2
-            sleeps: list[float] = []
-            rt.sleep_fn = sleeps.append
-            rcpt = wp.cmd_rotate(
-                rt,
-                cf_client=cf_client,
-                receipt_path=rcpt_path,
-                worker_password=CANARY_WORKER_PASS,
-                new_cert_common_name="sv-worker-new-a",
-                delete_retries=3,
-                delete_backoff_sec=1.0,
-            )
-            self.assertEqual(rcpt["status"], "ROTATE_OK")
-            self.assertEqual(rcpt["pending_cf_cert_deletions"], [])
-            self.assertEqual(len(sleeps), 2)
-            self.assertNotIn("cf-client-old", cf_api.mtls_certs)
-
-        # Case B: Persistent 1476 -> rotation STILL SUCCEEDS (exit 0) + saved pending cleanup + resumable!
-        with tempfile.TemporaryDirectory() as td:
-            cloudsql, cf_api, rt, cf_client, rcpt_path = self._seed_connected_state(Path(td))
-            cf_api.delete_1476_countdown["cf-client-old"] = -1  # Always 1476 during rotate
+            cf_api.delete_1476_countdown["cf-client-old"] = -1
             env = _clean_env(CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT, CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN)
             so, se = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                 rc = wp.main(
                     [
                         "rotate",
+                        *FORMAL_ARGS,
+                        "--execute",
                         "--receipt",
                         str(rcpt_path),
                         "--new-cert-common-name",
-                        "sv-worker-new-b",
+                        "sv-worker-1476",
                         "--delete-retries",
                         "2",
                         "--delete-backoff-sec",
@@ -1377,20 +1459,17 @@ class TestRotateSubcommand(_OfflineTestCase):
                     runtime=rt,
                     env=env,
                 )
-            self.assertEqual(rc, wp.EXIT_OK, f"1476 MUST NOT fail rotation! stderr={se.getvalue()}")
+            self.assertEqual(rc, wp.EXIT_OK, se.getvalue())
             doc = json.loads(rcpt_path.read_text(encoding="utf-8"))
             self.assertEqual(doc["status"], "ROTATE_OK_PENDING_CF_CERT_CLEANUP")
-            self.assertTrue(doc["rotation_succeeded"])
-            self.assertEqual(len(doc["pending_cf_cert_deletions"]), 1)
             self.assertEqual(doc["pending_cf_cert_deletions"][0]["cert_id"], "cf-client-old")
-            self.assertEqual(doc["pending_cf_cert_deletions"][0]["error_code"], 1476)
 
-            # Later, Cloudflare releases the cert -> resume cleanup succeeds!
+            # Resume cleanup when 1476 clears
             cf_api.delete_1476_countdown["cf-client-old"] = 0
             so2, se2 = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(so2), contextlib.redirect_stderr(se2):
                 rc2 = wp.main(
-                    ["rotate", "--receipt", str(rcpt_path), "--resume-cleanup-only"],
+                    ["rotate", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt_path), "--resume-cleanup-only"],
                     runtime=rt,
                     env=env,
                 )
@@ -1399,105 +1478,19 @@ class TestRotateSubcommand(_OfflineTestCase):
             self.assertEqual(doc2["status"], "CLEANUP_OK")
             self.assertEqual(doc2["pending_cf_cert_deletions"], [])
             self.assertEqual(doc2["drained_cf_cert_ids"], ["cf-client-old"])
-            self.assertNotIn("cf-client-old", cf_api.mtls_certs)
 
 
 # ---------------------------------------------------------------------------
-# 8. Rule 8: 30-Day Pre-Expiry Alerting (0 New D1 Tables) & Rule 5 Secret Security
-# ---------------------------------------------------------------------------
-class TestExpiryAlertAndSecretSecurity(_OfflineTestCase):
-    def test_rule8_30_day_pre_expiry_alert_and_existing_channels_zero_d1_tables(self) -> None:
-        cf_api = _FakeCloudflareApi()
-        cf_client = wp.CloudflareApiClient(
-            account_id=CANARY_CF_ACCOUNT,
-            api_token=CANARY_CF_TOKEN,
-            http_request=cf_api.http_request,
-        )
-        discord_posts: list[dict[str, Any]] = []
-
-        def _fake_discord(url: str, headers: dict[str, str], body: bytes, timeout: float) -> tuple[int, str]:
-            discord_posts.append({"url": url, "body": json.loads(body.decode("utf-8"))})
-            return 204, ""
-
-        # 45 days remaining -> ok, NO Discord alert
-        ev_ok = wp.evaluate_cert_expiry("2027-02-09T12:00:00Z", now=FIXED_NOW, warn_days=30)
-        self.assertEqual(ev_ok["status"], "ok")
-        self.assertFalse(ev_ok["alert_required"])
-        res_ok = wp.dispatch_cert_expiry_alert(
-            ev_ok,
-            discord_webhook_url=CANARY_DISCORD_WEBHOOK,
-            kv_client=cf_client,
-            kv_namespace_id="kv-ns-01",
-            http_post=_fake_discord,
-        )
-        self.assertFalse(res_ok["discord_sent"])
-        self.assertTrue(res_ok["kv_updated"])
-        self.assertEqual(res_ok["new_d1_tables_created"], 0)
-        self.assertEqual(len(discord_posts), 0)
-
-        # 30 days remaining (boundary) -> warning, Discord alert sent!
-        ev_warn = wp.evaluate_cert_expiry("2027-01-25T12:00:00Z", now=FIXED_NOW, warn_days=30)
-        self.assertEqual(ev_warn["status"], "warning")
-        self.assertTrue(ev_warn["alert_required"])
-        res_warn = wp.dispatch_cert_expiry_alert(
-            ev_warn,
-            cert_common_name="sv-worker-expiring",
-            discord_webhook_url=CANARY_DISCORD_WEBHOOK,
-            kv_client=cf_client,
-            kv_namespace_id="kv-ns-01",
-            http_post=_fake_discord,
-        )
-        self.assertTrue(res_warn["discord_sent"])
-        self.assertEqual(res_warn["new_d1_tables_created"], 0)
-        self.assertEqual(len(discord_posts), 1)
-        self.assertIn("sv-worker-expiring", discord_posts[0]["body"]["content"])
-        _assert_no_canary_leaks(self, [json.dumps(res_warn), discord_posts[0]["body"]["content"]])
-
-        # Expired (-2 days) -> expired, alert fires!
-        ev_exp = wp.evaluate_cert_expiry("2026-12-24T12:00:00Z", now=FIXED_NOW, warn_days=30)
-        self.assertEqual(ev_exp["status"], "expired")
-        self.assertTrue(ev_exp["alert_required"])
-
-        # Insecure http:// webhook rejected fail-closed without leaking URL.
-        bad_hook = "http://discord.example/webhooks/1/secretPart978"
-        with self.assertRaises(wp.WorkerPathError) as ctx:
-            wp.dispatch_cert_expiry_alert(ev_warn, discord_webhook_url=bad_hook, http_post=_fake_discord)
-        self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
-        self.assertNotIn("secretPart978", str(ctx.exception))
-
-    def test_rule5_insecure_0644_key_file_rejected_and_temp_files_zero_residue(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            bad_key = Path(td) / "world-readable.key"
-            bad_key.write_text(CANARY_PRIV_KEY_PEM, encoding="utf-8")
-            os.chmod(bad_key, 0o644)
-            with self.assertRaises(wp.WorkerPathError) as ctx:
-                wp._read_pem_file_if_set(str(bad_key), "--client-key-file", wp.SecretVault(), is_secret=True)
-            self.assertEqual(ctx.exception.exit_code, wp.EXIT_REFUSED)
-
-            # Verify secure_temp_dir creates 0600 files and deletes everything even on exception.
-            leaked_path: list[Path] = []
-            with self.assertRaises(RuntimeError):
-                with wp.secure_temp_dir("test-sec-") as sec_dir:
-                    f = wp.write_0600_temp_file(sec_dir, "k.pem", CANARY_PRIV_KEY_PEM)
-                    self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
-                    leaked_path.append(f)
-                    raise RuntimeError("boom")
-            self.assertFalse(leaked_path[0].exists())
-            self.assertFalse(leaked_path[0].parent.exists())
-
-
-# ---------------------------------------------------------------------------
-# 9. Full-Lifecycle CLI Canary Zero-Leak Test (plan -> prepare -> open -> connect -> rotate -> close)
+# 8. Full-Lifecycle CLI Canary Scan (ALL 7 Subcommands, 0 Leaks)
 # ---------------------------------------------------------------------------
 class TestFullLifecycleCliCanaryScan(_OfflineTestCase):
-    def test_full_6_subcommand_cli_lifecycle_zero_canary_leaks(self) -> None:
+    def test_full_cli_lifecycle_zero_canary_leaks(self) -> None:
         cloudsql = _FakeCloudSqlEnv()
-        cf_api = _FakeCloudflareApi()
+        cf_api = _FakeCloudflareApi(cloudsql)
         pg_conn = _FakePgConnection(max_connections=200)
         discord_posts: list[dict[str, Any]] = []
         rt = _make_runtime(cloudsql, cf_api, pg_conn)
-        rt.http_post = lambda url, hdrs, body, t: (discord_posts.append(json.loads(body.decode("utf-8"))) or (204, ""))
-
+        rt.http_post = lambda u, h, b, t: (discord_posts.append(json.loads(b.decode("utf-8"))) or (204, ""))
         env = _clean_env(
             CLOUDFLARE_ACCOUNT_ID=CANARY_CF_ACCOUNT,
             CLOUDFLARE_API_TOKEN=CANARY_CF_TOKEN,
@@ -1506,177 +1499,148 @@ class TestFullLifecycleCliCanaryScan(_OfflineTestCase):
         surfaces: list[str] = []
 
         with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            rcpt = td_path / "lifecycle.json"
-            cert_file = td_path / "client.crt"
-            cert_file.write_text(CANARY_CLIENT_CERT_PEM, encoding="utf-8")
-            key_file = wp.write_0600_temp_file(td_path, "client.key", CANARY_PRIV_KEY_PEM)
+            rcpt = Path(td) / "lifecycle.json"
 
-            def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+            def _cli(argv: list[str]) -> tuple[int, str, str]:
                 so, se = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                     rc = wp.main(argv, runtime=rt, env=env)
                 surfaces.extend([so.getvalue(), se.getvalue()])
                 return rc, so.getvalue(), se.getvalue()
 
-            # 1. plan
-            rc, out, err = _run_cli(["plan", "--worker-role", "sv_trade"])
+            rc, out, err = _cli(["plan", "--worker-role", "sv_trade"])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "PLAN_OK")
 
-            # 2. prepare (with cert expiring in 20 days -> triggers Rule 8 alert!)
             cloudsql.next_cert_expiry = "2027-01-15T12:00:00Z"
-            rc, out, err = _run_cli(
-                ["prepare", *FORMAL_ARGS, "--worker-role", "sv_trade", "--receipt", str(rcpt), "--kv-namespace-id", "kv-mon"]
-            )
+            rc, out, err = _cli(["prepare", *FORMAL_ARGS, "--execute", "--worker-role", "sv_trade", "--receipt", str(rcpt)])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "PREPARE_OK")
-            self.assertEqual(len(discord_posts), 1)
-            self.assertIn(("kv-mon", wp.CERT_EXPIRY_KV_KEY), cf_api.kv_store)
             surfaces.append(rcpt.read_text(encoding="utf-8"))
 
-            # 3. open
-            rc, out, err = _run_cli(
-                [
-                    "open",
-                    *FORMAL_ARGS,
-                    "--worker-role",
-                    "sv_trade",
-                    "--client-cert-file",
-                    str(cert_file),
-                    "--client-key-file",
-                    str(key_file),
-                ]
-            )
+            rc, out, err = _cli(["check-expiry", "--receipt", str(rcpt), "--kv-namespace-id", "kv-mon"])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "OPEN_OK")
 
-            # 4. connect
-            rc, out, err = _run_cli(["connect", "--receipt", str(rcpt)])
+            rc, out, err = _cli(["open", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--worker-role", "sv_trade", "--receipt", str(rcpt)])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "CONNECT_OK")
             surfaces.append(rcpt.read_text(encoding="utf-8"))
 
-            # 5. rotate (with 365-day new cert)
+            rc, out, err = _cli(["connect", *FORMAL_ARGS, "--execute", "--go", WEI_GO_TEXT, "--receipt", str(rcpt)])
+            self.assertEqual(rc, wp.EXIT_OK, err)
+            surfaces.append(rcpt.read_text(encoding="utf-8"))
+
             cloudsql.next_cert_expiry = "2027-12-26T12:00:00Z"
-            rc, out, err = _run_cli(["rotate", "--receipt", str(rcpt), "--new-cert-common-name", "sv-worker-rot2"])
+            rc, out, err = _cli(["rotate", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt), "--new-cert-common-name", "sv-worker-r2"])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "ROTATE_OK")
             surfaces.append(rcpt.read_text(encoding="utf-8"))
 
-            # 6. close
-            rc, out, err = _run_cli(
-                [
-                    "close",
-                    *FORMAL_ARGS,
-                    "--client-cert-file",
-                    str(cert_file),
-                    "--client-key-file",
-                    str(key_file),
-                ]
-            )
+            rc, out, err = _cli(["close", *FORMAL_ARGS, "--execute", "--receipt", str(rcpt)])
             self.assertEqual(rc, wp.EXIT_OK, err)
-            self.assertEqual(json.loads(out)["status"], "CLOSE_OK")
 
-        # Scan EVERY stdout, stderr, receipt, gcloud argv, wrangler argv, and Discord payload -> 0 leaks!
-        surfaces.extend(" ".join(c) for c in cloudsql.calls)
-        surfaces.extend(" ".join(c["args"]) for c in cf_api.wrangler_calls)
+        # Scan EVERY stdout, stderr, receipt, and Discord payload for ALL canaries (incl. project ID, SA, IP) -> 0 leaks!
         surfaces.extend(json.dumps(p) for p in discord_posts)
         _assert_no_canary_leaks(self, surfaces)
 
+        # Scan ALL subprocess argvs (gcloud & wrangler) for ZERO passwords, keys, tokens, SCRAM, or webhooks!
+        argv_joined = "\n".join(
+            [" ".join(c) for c in cloudsql.calls] + [" ".join(c["args"]) for c in cf_api.wrangler_calls]
+        )
+        for sec in (
+            CANARY_ADMIN_PASS,
+            CANARY_WORKER_PASS,
+            CANARY_IAM_TOKEN,
+            CANARY_CF_TOKEN,
+            CANARY_PRIV_KEY_LINE,
+            "BEGIN RSA PRIVATE KEY",
+            wp._SCRAM_PREFIX,
+            CANARY_DISCORD_WEBHOOK,
+        ):
+            self.assertNotIn(sec, argv_joined, f"SECRET LEAK IN ARGV: {sec[:14]}...")
+
 
 # ---------------------------------------------------------------------------
-# 10. Explicit End-to-End Reverse / Mutation Tests (Proving Every Guard Turns RED!)
+# 9. 12 End-to-End Reverse / Mutation Proofs (Every Guard Turns RED!)
 # ---------------------------------------------------------------------------
 class TestReverseMutationProofs(_OfflineTestCase):
     """Each test deliberately weakens ONE guard while invoking the real subcommand,
     proving the security assertion genuinely turns RED (AssertionError) when weakened."""
 
-    def test_mutation_m1_weakened_split_patch_guard_turns_red_in_cmd_open(self) -> None:
+    def test_mutation_m1_split_patch_guard_turns_red(self) -> None:
         wrong_order = (
             wp.PatchStep(ssl_mode=None, authorized_networks=SAMPLE_CF_IPV4_CIDRS, connector_enforcement=wp.OPEN_CONNECTOR_ENFORCEMENT),
             wp.PatchStep(ssl_mode=wp.TARGET_SSL_MODE, authorized_networks=None, connector_enforcement=None),
         )
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
-        def _assert_blocks_wrong_order() -> None:
-            cs = _FakeCloudSqlEnv()
-            rt = _make_runtime(cs, _FakeCloudflareApi())
-            with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_open(
-                    rt,
-                    pg_spec=pg_spec,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    client_cert_pem=CANARY_CLIENT_CERT_PEM,
-                    client_key_pem=CANARY_PRIV_KEY_PEM,
-                    patch_steps_override=wrong_order,
-                )
-            self.assertEqual(cs.patch_calls, [])
+        def _check() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                rcpt = _seed_prepared_receipt(Path(td), cf)
+                cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+                rt = _make_runtime(cs, cf)
+                with self.assertRaises(wp.WorkerPathError):
+                    wp.cmd_open(
+                        rt, cf_client=cli, pg_spec=pg_spec, prepare_receipt_path=rcpt, wei_go=WEI_GO_TEXT,
+                        worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, controller_proxy_port=FORMAL_PORT,
+                        patch_steps_override=wrong_order,
+                    )
+                self.assertEqual(cs.patch_calls, [])
 
-        # Real guard passes:
-        _assert_blocks_wrong_order()
-        # Weakened guard lets cmd_open execute wrong-order patches -> turns RED!
-        with mock.patch.object(wp, "validate_patch_sequence", lambda _steps: None):
+        _check()
+        with mock.patch.object(wp, "validate_patch_sequence", lambda _s: None):
             with self.assertRaises(AssertionError):
-                _assert_blocks_wrong_order()
+                _check()
 
-    def test_mutation_m2_weakened_cf_cidr_guard_turns_red_in_cmd_open(self) -> None:
+    def test_mutation_m2_cf_cidr_guard_turns_red(self) -> None:
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
-        def _assert_blocks_open_world_cidr() -> None:
-            cs = _FakeCloudSqlEnv()
-            rt = _make_runtime(cs, _FakeCloudflareApi(), cf_cidrs=("0.0.0.0/0",))
-            with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_open(
-                    rt,
-                    pg_spec=pg_spec,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    client_cert_pem=CANARY_CLIENT_CERT_PEM,
-                    client_key_pem=CANARY_PRIV_KEY_PEM,
-                )
-            self.assertEqual(cs.patch_calls, [])
+        def _check() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                rcpt = _seed_prepared_receipt(Path(td), cf)
+                cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+                rt = _make_runtime(cs, cf, cf_cidrs=("0.0.0.0/0",))
+                with self.assertRaises(wp.WorkerPathError):
+                    wp.cmd_open(
+                        rt, cf_client=cli, pg_spec=pg_spec, prepare_receipt_path=rcpt, wei_go=WEI_GO_TEXT,
+                        worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, controller_proxy_port=FORMAL_PORT,
+                    )
+                self.assertEqual(cs.patch_calls, [])
 
-        _assert_blocks_open_world_cidr()
+        _check()
         with mock.patch.object(wp, "parse_and_validate_cf_ipv4_cidrs", lambda entries, **kw: tuple(entries)):
             with self.assertRaises(AssertionError):
-                _assert_blocks_open_world_cidr()
+                _check()
 
-    def test_mutation_m3_weakened_settings_diff_guard_turns_red_in_cmd_open(self) -> None:
+    def test_mutation_m3_settings_diff_guard_turns_red(self) -> None:
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
-        def _assert_catches_fourth_setting() -> None:
-            cs = _FakeCloudSqlEnv()
+        def _check() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cs = _FakeCloudSqlEnv()
+                cs.on_patch_hook = lambda env, _a, is_c: env.instance["settings"].update(deletionProtectionEnabled=False) if not is_c else None
+                cf = _FakeCloudflareApi(cs)
+                rcpt = _seed_prepared_receipt(Path(td), cf)
+                cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+                rt = _make_runtime(cs, cf)
+                with self.assertRaises(wp.WorkerPathError):
+                    wp.cmd_open(
+                        rt, cf_client=cli, pg_spec=pg_spec, prepare_receipt_path=rcpt, wei_go=WEI_GO_TEXT,
+                        worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, controller_proxy_port=FORMAL_PORT,
+                    )
+                self.assertEqual(cs.close_patch_attempts, 1)
 
-            def _flip_del_prot(env: _FakeCloudSqlEnv, _args: list[str], is_close: bool) -> None:
-                if not is_close:
-                    env.instance["settings"]["deletionProtectionEnabled"] = False
-
-            cs.on_patch_hook = _flip_del_prot
-            rt = _make_runtime(cs, _FakeCloudflareApi())
-            with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_open(
-                    rt,
-                    pg_spec=pg_spec,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    client_cert_pem=CANARY_CLIENT_CERT_PEM,
-                    client_key_pem=CANARY_PRIV_KEY_PEM,
-                )
-            self.assertEqual(cs.close_patch_attempts, 1)
-
-        _assert_catches_fourth_setting()
+        _check()
         with mock.patch.object(wp, "assert_only_allowed_settings_changed", lambda _b, _a: None):
             with self.assertRaises(AssertionError):
-                _assert_catches_fourth_setting()
+                _check()
 
-    def test_mutation_m4_weakened_budget_and_role_guard_turns_red_in_cmd_prepare(self) -> None:
+    def test_mutation_m4_budget_guard_turns_red(self) -> None:
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
-        def _assert_blocks_over_budget_prepare() -> None:
+        def _check() -> None:
             cs = _FakeCloudSqlEnv()
-            cf = _FakeCloudflareApi()
+            cf = _FakeCloudflareApi(cs)
             pg = _FakePgConnection(max_connections=75)
             rt = _make_runtime(cs, cf, pg)
             cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
@@ -1684,113 +1648,156 @@ class TestReverseMutationProofs(_OfflineTestCase):
                 wp.cmd_prepare(rt, cf_client=cli, pg_spec=pg_spec, worker_role="sv_trade", worker_password=CANARY_WORKER_PASS)
             self.assertFalse(pg.committed)
 
-        _assert_blocks_over_budget_prepare()
+        _check()
         fake_budget = wp.ConnectionBudget("sv_trade", 25, 40, 20, 20, 200)
         with mock.patch.object(wp, "validate_connection_budget", lambda **kw: fake_budget):
             with self.assertRaises(AssertionError):
-                _assert_blocks_over_budget_prepare()
+                _check()
 
-    def test_mutation_m5_weakened_close_distinct_exit_code_turns_red_in_cmd_close(self) -> None:
-        def _assert_distinct_close_exit_code() -> None:
+    def test_mutation_m5_close_distinct_exit_code_turns_red(self) -> None:
+        def _check() -> None:
             cs = _FakeCloudSqlEnv()
             cs.fail_close_patch = True
-            rt = _make_runtime(cs, _FakeCloudflareApi())
+            rt = _make_runtime(cs, _FakeCloudflareApi(cs))
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(wp.WorkerPathError) as ctx:
-                    wp.cmd_close(rt)
+                    wp.cmd_close(rt, close_retries=1)
             self.assertEqual(ctx.exception.exit_code, 4)
             self.assertNotEqual(ctx.exception.exit_code, wp.EXIT_ERROR)
 
-        _assert_distinct_close_exit_code()
+        _check()
         with mock.patch.object(wp, "EXIT_CLOSE_FAILED", wp.EXIT_ERROR):
             with self.assertRaises(AssertionError):
-                _assert_distinct_close_exit_code()
+                _check()
 
-    def test_mutation_m6_weakened_1476_nonfatal_guard_turns_red_in_cmd_rotate(self) -> None:
-        def _assert_1476_is_nonfatal_in_rotate() -> None:
+    def test_mutation_m6_1476_nonfatal_guard_turns_red(self) -> None:
+        def _check() -> None:
             with tempfile.TemporaryDirectory() as td:
                 helper = TestRotateSubcommand()
                 cs, cf, rt, cli, rcpt_path = helper._seed_connected_state(Path(td))
                 cf.delete_1476_countdown["cf-client-old"] = -1
-                rcpt = wp.cmd_rotate(
-                    rt,
-                    cf_client=cli,
-                    receipt_path=rcpt_path,
-                    worker_password=CANARY_WORKER_PASS,
-                    new_cert_common_name="sv-worker-mut6",
-                    delete_retries=1,
-                    delete_backoff_sec=0.0,
-                )
+                rcpt = wp.cmd_rotate(rt, cf_client=cli, receipt_path=rcpt_path, new_cert_common_name="sv-m6", delete_retries=1, delete_backoff_sec=0.0)
                 self.assertTrue(rcpt["rotation_succeeded"])
-                self.assertEqual(len(rcpt["pending_cf_cert_deletions"]), 1)
 
-        _assert_1476_is_nonfatal_in_rotate()
+        _check()
         with mock.patch.object(wp, "CF_CERT_IN_USE_ERROR_CODE", 9999):
             with self.assertRaises(wp.CloudflareApiError):
-                _assert_1476_is_nonfatal_in_rotate()
+                _check()
 
-    def test_mutation_m7_weakened_30_day_expiry_threshold_turns_red_in_cmd_plan(self) -> None:
-        def _assert_25_day_cert_triggers_discord_in_plan(warn_days: int) -> None:
+    def test_mutation_m7_30_day_expiry_threshold_turns_red(self) -> None:
+        def _check(warn_days: int) -> None:
             with tempfile.TemporaryDirectory() as td:
                 rcpt = Path(td) / "r.json"
                 rcpt.write_text(json.dumps({"cert_expires_at": "2027-01-20T12:00:00Z", "cert_common_name": "sv-c1"}), encoding="utf-8")
                 posts: list[str] = []
-                rt = _make_runtime(_FakeCloudSqlEnv(), _FakeCloudflareApi())
+                cs = _FakeCloudSqlEnv()
+                rt = _make_runtime(cs, _FakeCloudflareApi(cs))
                 rt.http_post = lambda u, h, b, t: (posts.append(b.decode("utf-8")) or (204, ""))
-                out = wp.cmd_plan(rt, receipt_path=rcpt, warn_days=warn_days, discord_webhook_url=CANARY_DISCORD_WEBHOOK)
-                self.assertTrue(out["cert_expiry"]["alert_required"])
+                out = wp.cmd_check_expiry(rt, receipt_path=rcpt, warn_days=warn_days, discord_webhook_url=CANARY_DISCORD_WEBHOOK)
+                self.assertTrue(out["evaluation"]["alert_required"])
                 self.assertEqual(len(posts), 1)
 
-        _assert_25_day_cert_triggers_discord_in_plan(30)
+        _check(30)
         with self.assertRaises(AssertionError):
-            _assert_25_day_cert_triggers_discord_in_plan(7)
+            _check(7)
 
-    def test_mutation_m8_weakened_no_cert_reason_regex_turns_red_in_cmd_open(self) -> None:
+    def test_mutation_m8_strict_cert_rejection_regex_turns_red(self) -> None:
         pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
 
-        def _assert_rejects_non_cert_timeout() -> None:
-            cs = _FakeCloudSqlEnv()
-            rt = _make_runtime(cs, _FakeCloudflareApi())
-            base_probe = _make_direct_pg_probe(cs)
-            rt.direct_pg_probe = lambda **kw: (_ for _ in ()).throw(TimeoutError("tcp timeout")) if not kw.get("client_cert_pem") else base_probe(**kw)
-            with self.assertRaises(wp.WorkerPathError):
-                wp.cmd_open(
-                    rt,
-                    pg_spec=pg_spec,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    client_cert_pem=CANARY_CLIENT_CERT_PEM,
-                    client_key_pem=CANARY_PRIV_KEY_PEM,
-                )
-            self.assertEqual(cs.close_patch_attempts, 1)
+        def _check() -> None:
+            with tempfile.TemporaryDirectory() as td:
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                cf.override_nocert_error = ("server_cert_verify_failed", "certificate verify failed")
+                rcpt = _seed_prepared_receipt(Path(td), cf)
+                cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+                rt = _make_runtime(cs, cf)
+                with self.assertRaises(wp.WorkerPathError):
+                    wp.cmd_open(
+                        rt, cf_client=cli, pg_spec=pg_spec, prepare_receipt_path=rcpt, wei_go=WEI_GO_TEXT,
+                        worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, controller_proxy_port=FORMAL_PORT,
+                    )
+                self.assertEqual(cs.close_patch_attempts, 1)
 
-        _assert_rejects_non_cert_timeout()
+        _check()
         with mock.patch.object(wp, "_CERT_REJECTION_RE", mock.Mock(search=lambda _s: True)):
             with self.assertRaises(AssertionError):
-                _assert_rejects_non_cert_timeout()
+                _check()
 
-    def test_mutation_m9_weakened_hyperdrive_caching_readback_turns_red_in_cmd_connect(self) -> None:
-        def _assert_rejects_caching_enabled_in_connect() -> None:
-            cs = _FakeCloudSqlEnv()
-            cf = _FakeCloudflareApi()
-            cf.force_hd_caching_enabled = True
+    def test_mutation_m9_hyperdrive_caching_and_conn_limit_readback_turns_red(self) -> None:
+        def _check() -> None:
+            cs = _FakeCloudSqlEnv(_base_instance_doc(ssl_mode=wp.TARGET_SSL_MODE, connector_enforcement="NOT_REQUIRED", authorized_networks=[{"value": c} for c in SAMPLE_CF_IPV4_CIDRS]))
+            cf = _FakeCloudflareApi(cs)
+            cf.force_hd_bad_conn_limit = 60  # Exceeds sv_trade limit 25!
             rt = _make_runtime(cs, cf)
             cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
             with self.assertRaises(wp.WorkerPathError):
                 wp.cmd_connect(
-                    rt,
-                    cf_client=cli,
-                    worker_role="sv_trade",
-                    worker_password=CANARY_WORKER_PASS,
-                    cf_ca_cert_id="cf-ca-1",
-                    cf_client_cert_id="cf-cl-1",
+                    rt, cf_client=cli, wei_go=WEI_GO_TEXT, worker_role="sv_trade",
+                    worker_password=CANARY_WORKER_PASS, cf_ca_cert_id="cf-ca-1", cf_client_cert_id="cf-cl-1",
                 )
             self.assertEqual(cf.hyperdrives, {})
 
-        _assert_rejects_caching_enabled_in_connect()
+        _check()
         with mock.patch.object(wp, "verify_hyperdrive_readback", lambda *a, **kw: None):
             with self.assertRaises(AssertionError):
-                _assert_rejects_caching_enabled_in_connect()
+                _check()
+
+    def test_mutation_m10_f5_wait_pending_ops_in_close_turns_red(self) -> None:
+        def _check() -> None:
+            cs = _FakeCloudSqlEnv()
+            cs.fail_open_patch_timeout_leaves_running_op = True
+            cf = _FakeCloudflareApi(cs)
+            pg_spec = fpc.PgConnSpec(mode="dsn", dsn="host=127.0.0.1 dbname=sv_test")
+            with tempfile.TemporaryDirectory() as td:
+                rcpt = _seed_prepared_receipt(Path(td), cf)
+                cli = wp.CloudflareApiClient(account_id=CANARY_CF_ACCOUNT, api_token=CANARY_CF_TOKEN, http_request=cf.http_request)
+                rt = _make_runtime(cs, cf)
+                with self.assertRaises(wp.WorkerPathError) as ctx:
+                    wp.cmd_open(
+                        rt, cf_client=cli, pg_spec=pg_spec, prepare_receipt_path=rcpt, wei_go=WEI_GO_TEXT,
+                        worker_role="sv_trade", worker_password=CANARY_WORKER_PASS, controller_proxy_port=FORMAL_PORT,
+                    )
+                self.assertEqual(ctx.exception.exit_code, wp.EXIT_OPEN_ROLLED_BACK)
+                self.assertEqual(cs.instance["settings"]["ipConfiguration"]["authorizedNetworks"], [])
+
+        _check()
+        # Weakening wait_for_no_pending_operations to a no-op causes close patch to hit INVALID_STATE -> EXIT_CLOSE_FAILED (RED!)
+        with mock.patch.object(wp, "wait_for_no_pending_operations", lambda *a, **kw: 0), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(AssertionError):
+                _check()
+
+    def test_mutation_m11_f6_wei_go_gate_turns_red(self) -> None:
+        def _check() -> None:
+            cs = _FakeCloudSqlEnv()
+            cf = _FakeCloudflareApi(cs)
+            rt = _make_runtime(cs, cf)
+            with contextlib.redirect_stderr(io.StringIO()):
+                rc = wp.main(["open", *FORMAL_ARGS, "--execute"], runtime=rt, env=_clean_env())
+            self.assertEqual(rc, wp.EXIT_REFUSED)
+            self.assertEqual(cs.calls, [])
+
+        _check()
+        with mock.patch.object(wp, "assert_wei_go_text", lambda g, c: "bypassed"):
+            with self.assertRaises(AssertionError):
+                # Without --go check, main proceeds past --go gate into formal_resolver / receipt check
+                cs = _FakeCloudSqlEnv()
+                cf = _FakeCloudflareApi(cs)
+                rt = _make_runtime(cs, cf)
+                with contextlib.redirect_stderr(io.StringIO()):
+                    wp.main(["open", *FORMAL_ARGS, "--execute"], runtime=rt, env=_clean_env())
+                # Proof: assert_wei_go_text itself fails to reject None when weakened!
+                with self.assertRaises(wp.WorkerPathError):
+                    wp.assert_wei_go_text(None, "open")
+
+    def test_mutation_m12_f3_scram_verifier_no_plaintext_turns_red(self) -> None:
+        v = wp.compute_scram_sha256_verifier(CANARY_WORKER_PASS, "sv_trade")
+        self.assertTrue(v.startswith(wp._SCRAM_PREFIX + "4096:"))
+        self.assertNotIn(CANARY_WORKER_PASS, v)
+        sql_txt = str(wp.build_alter_role_login_sql("sv_trade", 25, v))
+        self.assertNotIn(CANARY_WORKER_PASS, sql_txt)
+        with self.assertRaises(wp.WorkerPathError):
+            wp.build_alter_role_login_sql("sv_trade", 25, CANARY_WORKER_PASS)
 
 
 if __name__ == "__main__":

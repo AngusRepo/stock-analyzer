@@ -39,13 +39,18 @@ from services.live_ledger import (
     corporate_action_confirmations_digest,
     evaluate_live_drawdown_pause,
     filter_position_alignments_for_window,
+    missed_fills_digest,
     position_alignments_digest,
     reconcile_live_cash,
     reconcile_live_day_one,
     verify_observation_sha256,
     verify_snapshot_row,
 )
-from services.live_position_alignment import check_broker_ledger_alignment, list_broker_ledger_alignments
+from services.live_position_alignment import (
+    MISSED_FILL_SOURCES,
+    check_broker_ledger_alignment,
+    list_broker_ledger_alignments,
+)
 from services.live_trial import is_trial_enabled
 
 logger = logging.getLogger(__name__)
@@ -143,7 +148,7 @@ def _default_day_fills(
         query_fn = DomainD1Client(D1DataDomain.EXECUTION, require_specific=True).query
     if after_date is not None:
         rows = query_fn(
-            "SELECT i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
+            "SELECT l.leg_id, i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
             "FROM broker_execution_legs l "
             "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
             "WHERE i.trade_date > ? AND i.trade_date <= ? AND COALESCE(l.filled_shares, 0) > 0 "
@@ -153,7 +158,7 @@ def _default_day_fills(
         )
     else:
         rows = query_fn(
-            "SELECT i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
+            "SELECT l.leg_id, i.symbol, i.side, i.trade_date, i.intent_json, l.lot_type, l.filled_shares, l.average_fill_price "
             "FROM broker_execution_legs l "
             "JOIN broker_execution_intents i ON i.intent_id = l.intent_id "
             "WHERE i.trade_date <= ? AND COALESCE(l.filled_shares, 0) > 0 "
@@ -161,10 +166,61 @@ def _default_day_fills(
             [business_date],
             5.0,
         )
+    explicit_costs_by_leg: dict[str, dict[str, Any]] = {}
+    leg_ids = [str(r.get("leg_id") or "").strip() for r in rows if str(r.get("leg_id") or "").strip()]
+    if leg_ids:
+        try:
+            placeholders = ",".join("?" for _ in leg_ids)
+            ev_rows = query_fn(
+                f"SELECT leg_id, payload_json, source FROM broker_execution_events "
+                f"WHERE leg_id IN ({placeholders}) AND event_type = 'DEAL_CALLBACK' "
+                f"ORDER BY event_time ASC, received_at ASC, event_id ASC",
+                leg_ids,
+                5.0,
+            )
+            for ev in ev_rows:
+                lid = str(ev.get("leg_id") or "").strip()
+                if not lid or str(ev.get("source") or "") not in MISSED_FILL_SOURCES:
+                    continue
+                try:
+                    payload = json.loads(str(ev.get("payload_json") or "{}"))
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, Mapping):
+                    continue
+                shares = int(payload.get("filled_shares") or payload.get("quantity") or 0)
+                if shares <= 0:
+                    continue
+                acc = explicit_costs_by_leg.setdefault(
+                    lid,
+                    {"shares": 0, "fee_shares": 0, "fee_twd": 0.0, "tax_shares": 0, "tax_twd": 0.0, "net_shares": 0, "net_proceeds_twd": 0.0},
+                )
+                acc["shares"] += shares
+                if payload.get("fee_twd") is not None:
+                    acc["fee_shares"] += shares
+                    acc["fee_twd"] += float(payload["fee_twd"])
+                if payload.get("tax_twd") is not None:
+                    acc["tax_shares"] += shares
+                    acc["tax_twd"] += float(payload["tax_twd"])
+                if payload.get("net_proceeds_twd") is not None:
+                    acc["net_shares"] += shares
+                    acc["net_proceeds_twd"] += float(payload["net_proceeds_twd"])
+        except Exception:
+            explicit_costs_by_leg = {}
     out: list[dict[str, Any]] = []
     for raw in rows:
         item = dict(raw)
         item["is_day_trade"] = _extract_day_trade_flag(item)
+        lid = str(item.get("leg_id") or "").strip()
+        leg_filled = int(item.get("filled_shares") or 0)
+        acc = explicit_costs_by_leg.get(lid)
+        if acc and leg_filled > 0:
+            if acc["fee_shares"] == leg_filled:
+                item["fee_twd"] = acc["fee_twd"]
+            if acc["tax_shares"] == leg_filled:
+                item["tax_twd"] = acc["tax_twd"]
+            if acc["net_shares"] == leg_filled and "fee_twd" not in item and "tax_twd" not in item:
+                item["net_proceeds_twd"] = acc["net_proceeds_twd"]
         out.append(item)
     return out
 
@@ -348,10 +404,10 @@ def build_live_ledger_alert_payload(
     if kind == "holdings":
         if safe_reason == "live_ledger_unreconciled_prior_day_legs":
             title = "⚠️ 實盤每日帳本偵測到前一日未結委託 leg — 當日不關帳、已暫停新買單"
-            lines.append("系統帳本仍有前一日未結委託 leg（非股數差異），請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --kind reconciliation --expected-delta-shares 0 --apply` 結清前一日 leg，再重試關帳。賣單與停損不受影響。")
+            lines.append("系統帳本仍有前一日未結委託 leg（非股數差異），請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --kind reconciliation --expected-delta-shares 0 --apply`（若查證為漏收成交請改用 `--kind missed_fill --broker-order-id <編號> --shares <股數> --price <價格> --filled-at <時間> --apply`）結清前一日 leg，再重試關帳。賣單與停損不受影響。")
         else:
             title = "⚠️ 實盤每日帳本持股對帳不符 — 當日不關帳、已暫停新買單"
-            lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報晚到、緊急手動賣出、配股或減資），當日暫不關帳並將於 30 分鐘後重試；若確認為手動賣出／配股／減資，請 M1-c 取得 Wei 核准後執行 `tools/live/live_position_align.py --apply` 完成持股對齊（手動賣出須填 `--kind manual_sell --net-proceeds-twd <實收淨額>`）。賣單與停損不受影響。")
+            lines.append("系統帳本持股與券商實際持股不一致（可能為成交回報漏收、緊急手動賣出、配股或減資），當日暫不關帳並將於 30 分鐘後重試；若確認為漏收成交請執行 `tools/live/live_position_align.py --kind missed_fill --broker-order-id <編號> --shares <股數> --price <價格> --filled-at <時間> --apply`；若為手動賣出／配股／減資請執行對應 `--kind` 完成對齊（手動賣出須填 `--kind manual_sell --net-proceeds-twd <實收淨額>`）。賣單與停損不受影響。")
         color = 0xED4245
     elif kind == "reconciliation":
         if safe_reason == "live_ledger_manual_sell_proceeds_required":
@@ -815,6 +871,12 @@ def run_live_daily_snapshot(
             if callable(confirm_fn)
             else []
         )
+        missed_fn = getattr(active_ledger, "list_missed_fills", None)
+        manual_missed_fills = (
+            list(missed_fn(account_scope, day, after=prev_date))
+            if callable(missed_fn)
+            else []
+        )
     except Exception as exc:
         return _fail(f"live_ledger_read_failed:{type(exc).__name__}")
 
@@ -989,6 +1051,10 @@ def run_live_daily_snapshot(
         if "expected_position_alignments_digest" in append_params:
             append_kwargs["expected_position_alignments_digest"] = position_alignments_digest(
                 broker_alignments
+            )
+        if "expected_missed_fills_digest" in append_params:
+            append_kwargs["expected_missed_fills_digest"] = missed_fills_digest(
+                manual_missed_fills
             )
         saved = active_ledger.append_snapshot(snapshot, **append_kwargs)
     except Exception as exc:

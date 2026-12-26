@@ -12,6 +12,9 @@ Supported kinds:
                        --net-proceeds-twd for cash-return capital reduction)
   - reconciliation     Shares already match; only settles unclosed prior-day legs
                        (--expected-delta-shares 0, no proceeds)
+  - missed_fill        Broker filled an order whose callback was missed
+                       (--broker-order-id, --shares, --price, --filled-at,
+                        --evidence / --evidence-note REQUIRED; optional --fee / --tax / --net-proceeds)
 
 Mistyped --net-proceeds-twd: rerun with --supersedes-alignment-id <old alignment_id>,
 --expected-delta-shares 0 and the correct amount (append-only; the old row stays).
@@ -50,17 +53,22 @@ from services.live_position_alignment import (  # noqa: E402
     ALIGNMENT_EVENT_SOURCE,
     ALIGNMENT_EVENT_STATUS,
     ALIGNMENT_EVENT_TYPE,
+    MISSED_FILL_MANUAL_SOURCE,
     _alignment_event_id,
     _find_alignment_by_evidence,
+    _parse_strict_filled_at,
     align_ledger_with_broker,
     check_broker_ledger_alignment,
-    find_latest_superseding_alignment_id,
     compute_all_system_position_ledgers,
+    dry_run_missed_fill,
+    find_latest_superseding_alignment_id,
+    lookup_leg_symbol_by_broker_order_id,
     normalize_broker_holdings,
+    record_missed_fill,
 )
 
 TW = ZoneInfo("Asia/Taipei")
-CLI_ALIGNMENT_KINDS = ("manual_sell", "stock_dividend", "capital_reduction", "reconciliation")
+CLI_ALIGNMENT_KINDS = ("manual_sell", "stock_dividend", "capital_reduction", "reconciliation", "missed_fill")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _SYMBOL_RE = re.compile(r"^[0-9A-Z]{4,6}$")
 _ISO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -98,6 +106,166 @@ def _parse_optional_proceeds(raw: str | float | int | None) -> float | None:
     if not math.isfinite(val) or val < 0:
         raise ValueError("alignment_net_proceeds_invalid")
     return val
+
+
+def _parse_optional_non_neg_float(raw: str | float | int | None, *, err: str) -> float | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(err)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(err) from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(err)
+    return val
+
+
+def _validate_missed_fill_inputs(
+    *,
+    broker_order_id: str,
+    shares: str | int | None,
+    price: str | float | int | None,
+    filled_at: str,
+    evidence_sha256: str,
+    evidence_note: str,
+    wei_approval_text: str,
+    symbol: str,
+    side: str,
+    trade_date: str,
+    expected_delta_shares: str | int | None,
+    fee_twd: str | float | int | None,
+    tax_twd: str | float | int | None,
+    net_proceeds_twd: str | float | int | None,
+    fill_seq: str,
+    business_date: str | None,
+    request_id: str | None,
+    actor: str,
+    today_tw: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    clean_boid = str(broker_order_id or "").strip()
+    if not clean_boid or len(clean_boid) > 128:
+        raise ValueError("missed_fill_broker_order_id_required")
+    if shares is None or (isinstance(shares, str) and not shares.strip()):
+        raise ValueError("missed_fill_shares_invalid")
+    parsed_shares = _parse_int_strict(shares, field="shares")
+    if parsed_shares <= 0:
+        raise ValueError("missed_fill_shares_invalid")
+    parsed_price = _parse_optional_non_neg_float(price, err="missed_fill_price_invalid")
+    if parsed_price is None or parsed_price <= 0:
+        raise ValueError("missed_fill_price_invalid")
+    current = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    normalized_filled_at = _parse_strict_filled_at(filled_at, now_utc=current)
+
+    clean_sha = str(evidence_sha256 or "").strip().lower() or None
+    if clean_sha is not None and not _SHA256_RE.fullmatch(clean_sha):
+        raise ValueError("alignment_evidence_sha256_invalid")
+    clean_note = str(evidence_note or "").strip() or None
+    if clean_note is not None and len(clean_note) > 1000:
+        raise ValueError("missed_fill_evidence_note_too_long")
+    if not clean_sha and not clean_note:
+        raise ValueError("missed_fill_evidence_required")
+
+    clean_approval = str(wei_approval_text or "").strip() or None
+    if clean_approval is not None and len(clean_approval) > 1000:
+        raise ValueError("alignment_wei_approval_text_required")
+
+    clean_symbol = str(symbol or "").strip().upper() or None
+    if clean_symbol is not None and not _SYMBOL_RE.fullmatch(clean_symbol):
+        raise ValueError("alignment_symbol_invalid")
+    clean_side = str(side or "").strip().lower() or None
+    if clean_side is not None and clean_side not in {"buy", "sell"}:
+        raise ValueError("missed_fill_side_invalid")
+    clean_trade_date = str(trade_date or "").strip() or None
+    if clean_trade_date is not None and not _ISO_DAY_RE.fullmatch(clean_trade_date):
+        raise ValueError("missed_fill_trade_date_invalid")
+
+    parsed_expected_delta: int | None = None
+    if expected_delta_shares is not None and str(expected_delta_shares).strip():
+        parsed_expected_delta = _parse_int_strict(expected_delta_shares, field="expected_delta_shares")
+        if abs(parsed_expected_delta) != parsed_shares:
+            raise ValueError("missed_fill_expected_delta_shares_mismatch")
+
+    parsed_fee = _parse_optional_non_neg_float(fee_twd, err="missed_fill_fee_invalid")
+    parsed_tax = _parse_optional_non_neg_float(tax_twd, err="missed_fill_tax_invalid")
+    parsed_net = _parse_optional_proceeds(net_proceeds_twd)
+    if parsed_net is not None and parsed_net <= 0:
+        raise ValueError("missed_fill_net_proceeds_invalid")
+
+    resolved_today = str(today_tw or "").strip() or datetime.now(TW).date().isoformat()
+    clean_day = str(business_date or "").strip() or resolved_today
+    if not _ISO_DAY_RE.fullmatch(clean_day):
+        raise ValueError("alignment_business_date_invalid")
+    try:
+        parsed_day = date.fromisoformat(clean_day)
+    except ValueError as exc:
+        raise ValueError("alignment_business_date_invalid") from exc
+    if parsed_day.isoformat() > resolved_today:
+        raise ValueError("alignment_business_date_in_future")
+
+    clean_actor = str(actor or "").strip()
+    if not clean_actor or len(clean_actor) > 160:
+        raise ValueError("alignment_actor_invalid")
+    clean_fill_seq = str(fill_seq or "").strip() or None
+    if clean_fill_seq is not None and len(clean_fill_seq) > 128:
+        raise ValueError("missed_fill_seq_invalid")
+
+    seq_part = clean_fill_seq or ""
+    req_hash = hashlib.sha256(f"{normalized_filled_at}:{parsed_shares}:{parsed_price:.6f}:{seq_part}".encode()).hexdigest()[:16]
+    clean_req_id = str(request_id or "").strip() or f"mf-{clean_boid}-{req_hash}"
+    if len(clean_req_id) > 128:
+        raise ValueError("alignment_request_id_invalid")
+
+    return {
+        "alignment_kind": "missed_fill",
+        "broker_order_id": clean_boid,
+        "shares": parsed_shares,
+        "price": parsed_price,
+        "filled_at": normalized_filled_at,
+        "symbol": clean_symbol,
+        "side": clean_side,
+        "trade_date": clean_trade_date,
+        "expected_delta_shares": parsed_expected_delta,
+        "fee_twd": parsed_fee,
+        "tax_twd": parsed_tax,
+        "net_proceeds_twd": parsed_net,
+        "fill_seq": clean_fill_seq,
+        "business_date": clean_day,
+        "request_id": clean_req_id,
+        "actor": clean_actor,
+        "evidence_sha256": clean_sha,
+        "evidence_note": clean_note,
+        "wei_approval": ({"approved_by": "Wei", "verbatim_text": clean_approval} if clean_approval else None),
+    }
+
+
+def _dry_run_missed_fill_check(
+    query_fn: Callable[[str, list[Any] | None, float], list[dict[str, Any]]],
+    validated: Mapping[str, Any],
+    broker_holdings: Mapping[str, int],
+    *,
+    account_scope: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    return dry_run_missed_fill(
+        query_fn,
+        broker_order_id=str(validated["broker_order_id"]),
+        shares=int(validated["shares"]),
+        price=float(validated["price"]),
+        filled_at=str(validated["filled_at"]),
+        request_id=str(validated["request_id"]),
+        broker_holdings=broker_holdings,
+        business_date=str(validated["business_date"]),
+        fill_seq=validated.get("fill_seq"),
+        symbol=validated.get("symbol"),
+        side=validated.get("side"),
+        trade_date=validated.get("trade_date"),
+        account_scope=account_scope,
+        payload=validated,
+        now_utc=now_utc,
+    )
 
 
 def _validate_inputs(
@@ -471,14 +639,23 @@ def run_cli(
         "--kind",
         required=True,
         choices=CLI_ALIGNMENT_KINDS,
-        help="Alignment kind: manual_sell | stock_dividend | capital_reduction | reconciliation",
+        help="Alignment kind: manual_sell | stock_dividend | capital_reduction | reconciliation | missed_fill",
     )
-    parser.add_argument("--symbol", required=True, help="TW stock symbol (e.g. 2330)")
+    parser.add_argument("--symbol", default="", help="TW stock symbol (e.g. 2330; optional for --kind missed_fill, validated if provided)")
     parser.add_argument(
         "--expected-delta-shares",
-        required=True,
-        help="Exact expected share diff (broker - ledger): negative for manual_sell/capital_reduction, positive for stock_dividend",
+        default=None,
+        help="Exact expected share diff (broker - ledger): required for manual_sell/stock_dividend/capital_reduction/reconciliation",
     )
+    parser.add_argument("--broker-order-id", default="", help="Broker order ID (REQUIRED for --kind missed_fill)")
+    parser.add_argument("--shares", default=None, help="Filled shares > 0 (REQUIRED for --kind missed_fill)")
+    parser.add_argument("--price", default=None, help="Exact broker fill price > 0 (REQUIRED for --kind missed_fill)")
+    parser.add_argument("--filled-at", default="", help="ISO-8601 fill timestamp (REQUIRED for --kind missed_fill)")
+    parser.add_argument("--fill-seq", default="", help="Optional broker fill/exchange sequence ID for --kind missed_fill")
+    parser.add_argument("--side", default="", help="Optional side (buy|sell) cross-check for --kind missed_fill")
+    parser.add_argument("--trade-date", default="", help="Optional original trade date YYYY-MM-DD cross-check for --kind missed_fill")
+    parser.add_argument("--fee", default=None, help="Optional exact broker commission in TWD for --kind missed_fill")
+    parser.add_argument("--tax", default=None, help="Optional exact broker transaction tax in TWD for --kind missed_fill")
     parser.add_argument(
         "--broker-holdings",
         default="",
@@ -496,16 +673,25 @@ def run_cli(
     )
     parser.add_argument(
         "--net-proceeds-twd",
+        "--net-proceeds",
+        dest="net_proceeds_twd",
         default=None,
-        help="Actual net cash proceeds in TWD from broker statement (REQUIRED for --kind manual_sell)",
+        help="Actual net cash proceeds in TWD from broker statement (REQUIRED for --kind manual_sell; optional for --kind missed_fill)",
     )
     parser.add_argument(
         "--wei-approval-text",
-        required=True,
-        help="Wei's verbatim approval text",
+        default="",
+        help="Wei's verbatim approval text (REQUIRED for manual_sell/stock_dividend/capital_reduction/reconciliation)",
     )
     parser.add_argument("--evidence-sha256", default="", help="64-hex SHA-256 of broker statement / notice")
-    parser.add_argument("--evidence-file", default="", help="Optional local file to hash as evidence_sha256")
+    parser.add_argument(
+        "--evidence-file",
+        "--evidence",
+        dest="evidence_file",
+        default="",
+        help="Optional local evidence file to hash as evidence_sha256",
+    )
+    parser.add_argument("--evidence-note", default="", help="Evidence explanation / broker fill statement note (for --kind missed_fill)")
     parser.add_argument("--business-date", default="", help="Trading date YYYY-MM-DD (default: today TW)")
     parser.add_argument("--account-scope", default="", help="Optional live:sinopac:<64-hex> scope (enables closed-day guard & PG advisory lock)")
     parser.add_argument("--supersedes-alignment-id", default="", help="Correct the net proceeds of this earlier alignment (delta must be 0)")
@@ -536,22 +722,52 @@ def run_cli(
             return 2, {"ok": False, "mode": mode, "applied": False, "reason": "evidence_sha256_mismatch"}
         evidence_sha = computed
 
-    today_tw = (now or datetime.now(timezone.utc)).astimezone(TW).date().isoformat()
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    today_tw = now_utc.astimezone(TW).date().isoformat()
+    is_missed_fill = str(args.kind or "").strip().lower() == "missed_fill"
     try:
-        validated = _validate_inputs(
-            kind=args.kind,
-            symbol=args.symbol,
-            expected_delta_shares=args.expected_delta_shares,
-            wei_approval_text=args.wei_approval_text,
-            evidence_sha256=evidence_sha,
-            net_proceeds_twd=args.net_proceeds_twd,
-            business_date=args.business_date or None,
-            request_id=args.request_id or None,
-            actor=args.actor,
-            reason=args.reason or None,
-            supersedes_alignment_id=args.supersedes_alignment_id or None,
-            today_tw=today_tw,
-        )
+        if is_missed_fill:
+            validated = _validate_missed_fill_inputs(
+                broker_order_id=args.broker_order_id,
+                shares=args.shares,
+                price=args.price,
+                filled_at=args.filled_at,
+                evidence_sha256=evidence_sha,
+                evidence_note=args.evidence_note,
+                wei_approval_text=args.wei_approval_text,
+                symbol=args.symbol,
+                side=args.side,
+                trade_date=args.trade_date,
+                expected_delta_shares=args.expected_delta_shares,
+                fee_twd=args.fee,
+                tax_twd=args.tax,
+                net_proceeds_twd=args.net_proceeds_twd,
+                fill_seq=args.fill_seq,
+                business_date=args.business_date or None,
+                request_id=args.request_id or None,
+                actor=args.actor,
+                today_tw=today_tw,
+                now_utc=now_utc,
+            )
+        else:
+            if not str(args.symbol or "").strip():
+                raise ValueError("alignment_symbol_invalid")
+            if args.expected_delta_shares is None or not str(args.expected_delta_shares).strip():
+                raise ValueError("invalid_int:expected_delta_shares")
+            validated = _validate_inputs(
+                kind=args.kind,
+                symbol=args.symbol,
+                expected_delta_shares=args.expected_delta_shares,
+                wei_approval_text=args.wei_approval_text,
+                evidence_sha256=evidence_sha,
+                net_proceeds_twd=args.net_proceeds_twd,
+                business_date=args.business_date or None,
+                request_id=args.request_id or None,
+                actor=args.actor,
+                reason=args.reason or None,
+                supersedes_alignment_id=args.supersedes_alignment_id or None,
+                today_tw=today_tw,
+            )
     except ValueError as exc:
         return 2, {"ok": False, "mode": mode, "applied": False, "reason": str(exc)}
 
@@ -567,14 +783,160 @@ def run_cli(
                 pg_schema=args.pg_schema or "execution",
             )
 
+        resolve_symbol = str(validated.get("symbol") or "").strip().upper()
+        if is_missed_fill and not resolve_symbol and args.broker_shares is not None:
+            resolved_sym = lookup_leg_symbol_by_broker_order_id(q_fn, validated["broker_order_id"])
+            if not resolved_sym:
+                return 1, {
+                    "ok": False,
+                    "mode": mode,
+                    "applied": False,
+                    "reason": "missed_fill_broker_order_id_not_found",
+                    "broker_order_id": validated["broker_order_id"],
+                }
+            resolve_symbol = resolved_sym
+
         broker_holdings = _resolve_broker_holdings(
             query_fn=q_fn,
-            symbol=validated["symbol"],
+            symbol=resolve_symbol,
             today=validated["business_date"],
             broker_holdings_json=args.broker_holdings,
             broker_holdings_file=args.broker_holdings_file,
             broker_shares=args.broker_shares,
         )
+
+        if is_missed_fill:
+            clean_scope = str(args.account_scope or "").strip() or None
+            if clean_scope and not clean_scope.startswith("live:sinopac:"):
+                return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_ledger_scope_invalid"}
+            if not args.apply:
+                result = _dry_run_missed_fill_check(
+                    q_fn,
+                    validated,
+                    broker_holdings,
+                    account_scope=clean_scope,
+                    now_utc=now_utc,
+                )
+                return (0 if result["ok"] else 1), result
+            if not clean_scope and query_fn is None and not args.sqlite_path:
+                return 2, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_account_scope_required"}
+            if args.target == "pg" and clean_scope and query_fn is None and execute_fn is None:
+                from services.live_ledger import LIVE_LEDGER_LOCK_TIMEOUT, PgLiveLedger
+                import psycopg
+
+                if not _is_pg_cutover_active():
+                    return 1, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_pg_cutover_not_active"}
+                resolved_dsn = (args.pg_dsn or os.environ.get("CLOUDSQL_EXECUTION_PG_DSN") or "").strip()
+                if not resolved_dsn:
+                    return 1, {"ok": False, "mode": mode, "applied": False, "reason": "live_position_align_pg_dsn_required"}
+                pg_ledger = PgLiveLedger(
+                    connect=lambda: psycopg.connect(resolved_dsn),
+                    schema=args.pg_schema or "execution",
+                    lock_timeout=LIVE_LEDGER_LOCK_TIMEOUT,
+                    now=lambda: now_utc.astimezone(TW),
+                )
+                res = pg_ledger.record_missed_fill(
+                    account_scope=clean_scope,
+                    business_date=validated["business_date"],
+                    broker_order_id=validated["broker_order_id"],
+                    shares=validated["shares"],
+                    price=validated["price"],
+                    filled_at=validated["filled_at"],
+                    actor=validated["actor"],
+                    request_id=validated["request_id"],
+                    fill_seq=validated["fill_seq"],
+                    symbol=validated["symbol"],
+                    side=validated["side"],
+                    trade_date=validated["trade_date"],
+                    fee_twd=validated["fee_twd"],
+                    tax_twd=validated["tax_twd"],
+                    net_proceeds_twd=validated["net_proceeds_twd"],
+                    evidence_sha256=validated["evidence_sha256"],
+                    evidence_note=validated["evidence_note"],
+                    wei_approval=validated["wei_approval"],
+                    broker_holdings=broker_holdings,
+                    finalize_partial=True,
+                )
+            else:
+                res = record_missed_fill(
+                    q_fn,
+                    x_fn,
+                    broker_order_id=validated["broker_order_id"],
+                    shares=validated["shares"],
+                    price=validated["price"],
+                    filled_at=validated["filled_at"],
+                    actor=validated["actor"],
+                    source=MISSED_FILL_MANUAL_SOURCE,
+                    request_id=validated["request_id"],
+                    fill_seq=validated["fill_seq"],
+                    symbol=validated["symbol"],
+                    side=validated["side"],
+                    trade_date=validated["trade_date"],
+                    fee_twd=validated["fee_twd"],
+                    tax_twd=validated["tax_twd"],
+                    net_proceeds_twd=validated["net_proceeds_twd"],
+                    evidence_sha256=validated["evidence_sha256"],
+                    evidence_note=validated["evidence_note"],
+                    wei_approval=validated["wei_approval"],
+                    broker_holdings=broker_holdings,
+                    business_date=validated["business_date"],
+                    account_scope=clean_scope,
+                    enforce_unclosed_snapshot=bool(clean_scope),
+                    finalize_partial=True,
+                    now=now_utc,
+                )
+            status = str(res.get("status") or "")
+            if status in {"backfilled", "idempotent_replay"}:
+                return 0, {
+                    "ok": True,
+                    "mode": "apply",
+                    "applied": status == "backfilled",
+                    "idempotent_replay": status == "idempotent_replay",
+                    "alignment_kind": "missed_fill",
+                    "alignment_id": res["request_id"],
+                    "request_id": res["request_id"],
+                    "event_id": res["event_id"],
+                    "leg_id": res["leg_id"],
+                    "intent_id": res["intent_id"],
+                    "broker_order_id": res["broker_order_id"],
+                    "symbol": res["symbol"],
+                    "side": res["side"],
+                    "trade_date": res["trade_date"],
+                    "business_date": res["business_date"],
+                    "filled_shares_added": res["filled_shares_added"],
+                    "leg_filled_shares": res["leg_filled_shares"],
+                    "leg_average_fill_price": res["leg_average_fill_price"],
+                    "leg_status": res["leg_status"],
+                    "price": res["price"],
+                    "filled_at": res["filled_at"],
+                    "fee_twd": res.get("fee_twd"),
+                    "tax_twd": res.get("tax_twd"),
+                    "net_proceeds_twd": res.get("net_proceeds_twd"),
+                    "evidence_sha256": res.get("evidence_sha256"),
+                    "evidence_note": res.get("evidence_note"),
+                    "can_resume_buys": bool((res.get("after") or {}).get("can_resume_buys")),
+                }
+            return 1, {
+                "ok": False,
+                "mode": "apply",
+                "applied": False,
+                "reason": str(res.get("reason") or f"missed_fill_failed:{status}"),
+                "status": status,
+                "broker_order_id": res.get("broker_order_id"),
+                **{
+                    k: res[k]
+                    for k in (
+                        "symbol",
+                        "side",
+                        "requested_shares",
+                        "existing_filled_shares",
+                        "attempted_shares",
+                        "projected_ledger_shares",
+                        "broker_shares",
+                    )
+                    if k in res
+                },
+            }
 
         if not args.apply:
             result = _dry_run_check(

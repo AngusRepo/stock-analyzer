@@ -4488,7 +4488,12 @@ def test_cr_r4_align_f2_f3_cumulative_cap_gateway_and_intake_match_across_cancel
     )
     gw._started = True
     gw._connected = True
-    gw._account = NS(api=NS(stock_account=NS(account_id="ACC"), update_status=lambda a, timeout=2000: None, list_trades=lambda: []))
+    gw._account = NS(api=NS(
+        stock_account=NS(account_id="ACC"),
+        update_status=lambda a, timeout=2000: None,
+        list_trades=lambda: [],
+        list_positions=lambda *a, **k: [NS(code="2330", quantity=20)],
+    ))
     fin = gw.reconcile_unclosed_legs_after_close(trade_date="2027-01-16", include_today=False)
     assert any(fl["leg_id"] == l5 and fl["status"] == "CANCELLED" for fl in fin["finalized_legs"])
 

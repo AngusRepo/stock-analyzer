@@ -43,6 +43,9 @@ def _gw(w: SharedExecutionWorld, trades: tuple[Any, ...] = (), clock=None) -> Pe
         stock_account=NS(),
         update_status=lambda *a, **k: None,
         list_trades=lambda: list(trades),
+        list_positions=lambda *a, **k: [
+            NS(code=sym, quantity=qty) for sym, qty in w.broker.holdings.items() if qty > 0
+        ],
     )
     g = PersistentFinlabExecutionGateway(
         w.gw_repo,
@@ -668,7 +671,10 @@ def test_wei_trim_rule4_past_day_absent_uncertain_leg_blocks_retry_and_alerts(br
     fail_alerts = [d for ev, d in w.warned if ev == li.SELL_TRIM_RETRY_FAILED_ALERT]
     assert len(fail_alerts) == 1
     assert fail_alerts[0]["symbol"] == "2330" and fail_alerts[0]["shares"] == 200
-    assert PAST_DAY_ABSENT_REASON in fail_alerts[0]["reason"]
+    if broker_actually_filled:
+        assert fail_alerts[0]["reason"] == "prior_day_fill_uncertain_broker_below_ledger"
+    else:
+        assert PAST_DAY_ABSENT_REASON in fail_alerts[0]["reason"]
 
 
 def test_wei_trim_rule4_status_unavailable_blocks_retry_and_alerts():

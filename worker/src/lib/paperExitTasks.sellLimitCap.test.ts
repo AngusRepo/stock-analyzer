@@ -48,7 +48,7 @@ function boardBook(bid: number, bidPrices: number[], bidLots: number[], nowMs = 
   } as IntradayOHLC
 }
 
-const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 10_000 }
+const DEFAULT_SOURCE_MAX_AGE_MS = { boardLot: 3_000, oddLot: 600_000 }
 const exitFill = (shares: number, books: Parameters<typeof resolvePositionExitSellFill>[1], slippageTicks = 1, extra: { limitDown?: number | null; nowMs?: number } = {}) =>
   resolvePositionExitSellFill(shares, books, { slippageTicks, sourceMaxAgeMs: DEFAULT_SOURCE_MAX_AGE_MS, nowMs: extra.nowMs ?? MATCHED_NOW, limitDown: extra.limitDown })
 
@@ -64,7 +64,11 @@ test('2072 incident book (pre-match static odd-lot book) fills nothing', () => {
 })
 
 test('carried-over static book: trusted only once re-confirmed after first match + deferral window', () => {
-  const carried = (confirmed: string) => ({ ...incidentBook2072(), confirmationTime: iso(tw(confirmed)) }) as IntradayOHLC
+  // board#816 Rule ③ bounds single-symbol odd-lot static books to l5OddLot (default 600s).
+  // A pre-first-match book from 09:05:00 (480s old at 09:13:00 <= 600s) tests the 2-minute deferral window:
+  const carried = (confirmed: string, source = '2026-11-30T09:05:00') => ({
+    ...incidentBook2072(), quoteTime: iso(tw(source)), confirmationTime: iso(tw(confirmed)),
+  }) as IntradayOHLC
   const settling = exitFill(486, { oddLot: carried('2026-11-30T09:11:30') }, 1, { nowMs: tw('2026-11-30T09:11:30') })
   assert.equal(settling.reason, 'tw_equity_book_predates_first_match', 'inside the 2-minute deferred-opening window')
   const settled = exitFill(486, { oddLot: carried('2026-11-30T09:13:00') }, 1, { nowMs: tw('2026-11-30T09:13:00') })
@@ -72,6 +76,10 @@ test('carried-over static book: trusted only once re-confirmed after first match
   assert.deepEqual([settled.limitPrice, settled.filledShares, settled.price], [72.4, 78, 72.5])
   const symbolEvent = exitFill(486, { oddLot: { ...carried('2026-11-30T09:13:00'), confirmationMode: 'symbol_event' } as IntradayOHLC }, 1, { nowMs: tw('2026-11-30T09:13:00') })
   assert.equal(symbolEvent.reason, 'tw_equity_book_predates_first_match', 'only a stream-confirmed static book carries over')
+  // A 09:00:59 book read at 09:13:00 is 721s old (>600s single-symbol cap) and now fails closed under Rule ③.
+  const overSingleSymbolCap = exitFill(486, { oddLot: carried('2026-11-30T09:13:00', '2026-11-30T09:00:59') }, 1, { nowMs: tw('2026-11-30T09:13:00') })
+  assert.equal(overSingleSymbolCap.fillable, false)
+  assert.equal(overSingleSymbolCap.reason, 'authoritative_snapshot_not_ready:execution_book_stale_or_incomplete')
 })
 
 test('matched static book: protective limit stops the sweep at best bid - fillSlippageTicks', () => {

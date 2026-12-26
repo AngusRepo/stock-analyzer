@@ -114,17 +114,26 @@ class NativeReadCapabilities:
             path = url[len(self.broker_url):]
             # /orderbook/watchlist only prewarms BidAsk streams (worker prewarmOddLotOrderbooks).
             batch = path in {'/orderbooks', '/quotes', '/snapshots', '/orderbook/watchlist'} and method == 'POST'
-            single = re.fullmatch(r'/(?:orderbook|quote)/[A-Za-z0-9]+(?:\?lot_type=(?:board_lot|odd_lot))?', path) and method == 'GET'
+            single = self._single_broker_quote_path(path) and method == 'GET'
             momentum = re.fullmatch(r'/(?:snapshot/[A-Za-z0-9]{4,8}|trend/[A-Za-z0-9]{4,8}\?minutes=5)', path) and method == 'GET'
             kbars = self._kbars(path, method, body)
             if not batch and not single and not momentum and not kbars:
                 raise ValueError('native_source_broker_route_forbidden')
             if batch:
                 payload = json.loads(body)
-                if (set(payload) - {'symbols', 'lot_type'} or not isinstance(payload.get('symbols'), list)
+                lot_type = payload.get('lot_type', 'board_lot')
+                allowed_keys = {'symbols', 'lot_type'}
+                if path == '/orderbooks' and lot_type == 'odd_lot':
+                    allowed_keys |= {
+                        'odd_lot_book_max_age_ms',
+                        'odd_lot_connection_alive_max_age_ms',
+                        'odd_lot_stale_board_price_max_ticks',
+                    }
+                if (set(payload) - allowed_keys or not isinstance(payload.get('symbols'), list)
                         or not payload['symbols'] or len(payload['symbols']) > 1000
                         or any(not isinstance(s, str) or not re.fullmatch(r'[A-Za-z0-9]+', s) for s in payload['symbols'])
-                        or payload.get('lot_type', 'board_lot') not in {'board_lot', 'odd_lot'}):
+                        or lot_type not in {'board_lot', 'odd_lot'}
+                        or not self._valid_odd_lot_orderbook_bounds(payload)):
                     raise ValueError('native_source_broker_body_invalid')
             elif body:
                 raise ValueError('native_source_get_body_forbidden')
@@ -196,6 +205,46 @@ class NativeReadCapabilities:
         lookback = timedelta(days=1096 if halts else 366)
         if not session - lookback <= start <= end <= session + timedelta(days=31):
             raise ValueError('native_source_restriction_window_unbounded')
+        return True
+
+    _ODD_LOT_ORDERBOOK_INT_BOUNDS = {
+        'odd_lot_book_max_age_ms': (500, 1_800_000),
+        'odd_lot_connection_alive_max_age_ms': (5_000, 300_000),
+        'odd_lot_stale_board_price_max_ticks': (1, 20),
+    }
+
+    @classmethod
+    def _valid_odd_lot_orderbook_bounds(cls, payload: dict) -> bool:
+        for key, (low, high) in cls._ODD_LOT_ORDERBOOK_INT_BOUNDS.items():
+            if key in payload:
+                val = payload[key]
+                if type(val) is not int or not low <= val <= high:
+                    return False
+        return True
+
+    @classmethod
+    def _single_broker_quote_path(cls, path: str) -> bool:
+        parts = urlsplit(path)
+        if not re.fullmatch(r'/(?:orderbook|quote)/[A-Za-z0-9]+', parts.path):
+            return False
+        if not parts.query:
+            return True
+        query = parse_qs(parts.query, keep_blank_values=True)
+        if any(len(v) != 1 for v in query.values()):
+            return False
+        lot_type = query.get('lot_type', ['board_lot'])[0]
+        if lot_type not in {'board_lot', 'odd_lot'}:
+            return False
+        allowed = {'lot_type'}
+        if parts.path.startswith('/orderbook/') and lot_type == 'odd_lot':
+            allowed |= set(cls._ODD_LOT_ORDERBOOK_INT_BOUNDS)
+        if set(query) - allowed:
+            return False
+        for key, (low, high) in cls._ODD_LOT_ORDERBOOK_INT_BOUNDS.items():
+            if key in query:
+                raw = query[key][0]
+                if not raw.isdigit() or not low <= int(raw) <= high:
+                    return False
         return True
 
     @staticmethod

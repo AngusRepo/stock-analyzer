@@ -30,7 +30,7 @@ from services.broker_execution_repository import (
 )
 from services.live_position_alignment import PAST_DAY_ABSENT_REASON
 from services.execution_submission_control import (
-    notify_control_unreadable_blocked,
+    _accepts_kwarg,
     notify_trial_degraded_sell,
     unreadable_control_reason,
 )
@@ -796,6 +796,7 @@ def run_live_intake(
     system_position_ledger: Callable[..., Mapping[str, Any]] | None = None,
     all_system_position_ledgers: Callable[..., Mapping[str, Mapping[str, Any]]] | None = None,
     notify_control_unreadable: Callable[[str, int, int, str], Any] | None = None,
+    notify_trial_degraded: Callable[..., Any] | None = None,
     env: Mapping[str, str] | None = None,
     trial_authorization_loader: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
@@ -831,22 +832,35 @@ def run_live_intake(
         repository.clear_alert(LIVE_CONFIG_ALERT)
     except Exception as exc:
         _LOG.warning("live_intake_alert_state_unavailable:%s", type(exc).__name__)
-    trial_enabled = is_trial_enabled(env)
-    trial_mode = False
-    if live_config["mode"] == "live":
-        if trial_enabled:
-            return {**summary, "status": "blocked", "reason": "live_trial_conflicts_with_formal_mode"}
-    elif live_config["mode"] == "paper":
-        if not trial_enabled:
-            return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
-        trial_mode = True
-    else:
-        return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
     def read_control() -> dict[str, Any]:
         try:
             return dict(submission_state())
         except Exception:
             return {"status": "unavailable", "reason": "live_submission_control_unavailable", "durable_pause": False}
+
+    trial_enabled = is_trial_enabled(env)
+    trial_mode = False
+    pre_read_control: dict[str, Any] | None = None
+    if live_config["mode"] == "live":
+        if trial_enabled:
+            return {**summary, "status": "blocked", "reason": "live_trial_conflicts_with_formal_mode"}
+    elif live_config["mode"] == "paper":
+        if trial_enabled:
+            trial_mode = True
+        else:
+            pre_read_control = read_control()
+            if (
+                pre_read_control.get("status") == "live_submission_open"
+                and pre_read_control.get("authorization_kind") == "trial"
+                and pre_read_control.get("trial_phase") == "degraded_sell_only"
+            ):
+                # Wei 12/26 AQ (CR r2 F2 #5): LIVE_TRIAL_ENABLED unset while an active unpaused
+                # trial resume is still in the control table -> degraded sell-only (0 buys, sells proceed + alert).
+                trial_mode = True
+            else:
+                return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
+    else:
+        return {**summary, "status": "idle", "reason": "live_config_mode_paper"}
 
     # CR r2 F3(4): resolve unreadable-control notifier (explicit callback or bound submission_state.__self__).
     if notify_control_unreadable is None:
@@ -856,6 +870,66 @@ def run_live_intake(
             def _notify_unreadable(reason: str, buy_count: int, sell_count: int, day: str) -> Any:
                 return bound_notifier(reason, buy_count=buy_count, sell_count=sell_count, trading_date=day)
             notify_control_unreadable = _notify_unreadable
+
+    # CR r2 F1/F2: resolve deferred trial-degraded notifier (strictly invoked AFTER sell submission).
+    if notify_trial_degraded is None:
+        owner = getattr(submission_state, "__self__", None)
+        bound_degraded = getattr(owner, "notify_trial_degraded_sell", None)
+        if callable(bound_degraded):
+            notify_trial_degraded = bound_degraded
+        else:
+            def _default_degraded_notifier(
+                reason: str,
+                *,
+                side: str | None = None,
+                trading_date: str | None = None,
+                order_key: str | None = None,
+            ) -> Any:
+                return notify_trial_degraded_sell(
+                    reason=reason,
+                    side=side,
+                    trading_date=trading_date,
+                    now=now,
+                    env=env or {},
+                    order_key=order_key,
+                )
+            notify_trial_degraded = _default_degraded_notifier
+
+    degraded_alert_attempted_in_pass: set[str] = set()
+
+    def dispatch_degraded_alert(
+        reason: str,
+        *,
+        side: str | None = None,
+        order_key: str | None = None,
+        detail: Mapping[str, Any] | None = None,
+        already_attempted: bool = False,
+    ) -> None:
+        normalized = str(reason or "").strip()
+        if not normalized:
+            return
+        _emit_once(
+            repository,
+            emit,
+            f"{TRIAL_DEGRADED_SELL_ALERT}:{normalized}",
+            TRIAL_DEGRADED_SELL_ALERT,
+            today,
+            normalized,
+            {"day": today, **(detail or {})},
+        )
+        if already_attempted:
+            degraded_alert_attempted_in_pass.add(normalized)
+            return
+        if normalized in degraded_alert_attempted_in_pass:
+            return
+        degraded_alert_attempted_in_pass.add(normalized)
+        try:
+            if _accepts_kwarg(notify_trial_degraded, "order_key"):
+                notify_trial_degraded(normalized, side=side, trading_date=today, order_key=order_key)
+            else:
+                notify_trial_degraded(normalized, side=side, trading_date=today)
+        except Exception:
+            pass
 
     unreadable_blocked_buys: set[str] = set()
     unreadable_blocked_sells: set[str] = set()
@@ -1128,7 +1202,7 @@ def run_live_intake(
             return kind == "trial"
         return kind != "trial"
 
-    control = read_control()
+    control = pre_read_control if pre_read_control is not None else read_control()
     account = _Account(market, today, reserved, before_broker_read=_capture_pre_broker_ledgers)
 
     for row in repository.pending():  # 1. settle UNKNOWN from gateway lifecycle (Wei 12/25 AQ #1 & 12/26)
@@ -1141,44 +1215,69 @@ def run_live_intake(
     # Check prior-day unreconciled legs & overfilled legs once per pass (CR r3 F1/F2).
     check_ledger_health_without_broker()
 
+    def _count_unsent_sides() -> tuple[int, int]:
+        seen_buys: set[str] = set()
+        seen_sells: set[str] = set()
+        for row in repository.pending():
+            if row["status"] in {"RECEIVED", "DEFERRED"}:
+                ref_key = str(row["paper_order_ref"])
+                if str(row.get("side") or "") == "sell":
+                    seen_sells.add(ref_key)
+                else:
+                    seen_buys.add(ref_key)
+        for order in paper_orders:
+            ref_key = paper_order_ref(order)
+            placed = paper_order_time(order)
+            if placed.date().isoformat() == today and repository.get(ref_key) is None:
+                if str(order.get("side") or "") == "sell":
+                    seen_sells.add(ref_key)
+                else:
+                    seen_buys.add(ref_key)
+        return len(seen_buys), len(seen_sells)
+
+    pending_pass_degraded_reasons: list[str] = []
     if trial_mode:
-        try:
-            initial_trial_auth, _ = load_trial_authorization(
-                env or {},
-                loader=trial_authorization_loader,
-                service="controller",
-                now=now,
+        if _control_admits_mode(control) and control.get("trial_phase") == "degraded_sell_only":
+            # CR r2 F1/F2: record degraded alert intent only; emit strictly AFTER sell submissions!
+            degraded_reason = str(
+                control.get("reason") or ("live_trial_disabled" if not trial_enabled else "trial_authorization_read_failed")
             )
-        except TrialAuthorizationError as exc:
-            degraded_sell_allowed = (
-                exc.reason in DEGRADED_SELL_ONLY_REASONS
-                and _control_admits_mode(control)
-                and control.get("trial_phase") == "degraded_sell_only"
-            )
-            if degraded_sell_allowed:
-                _emit_once(
-                    repository,
-                    emit,
-                    TRIAL_DEGRADED_SELL_ALERT,
-                    TRIAL_DEGRADED_SELL_ALERT,
-                    today,
-                    exc.reason,
-                    {"day": today},
+            pending_pass_degraded_reasons.append(degraded_reason)
+        elif not trial_enabled:
+            return {**summary, "status": "blocked", "reason": "live_trial_disabled"}
+        else:
+            try:
+                initial_trial_auth, _ = load_trial_authorization(
+                    env or {},
+                    loader=trial_authorization_loader,
+                    service="controller",
+                    now=now,
                 )
-                notify_trial_degraded_sell(reason=exc.reason, trading_date=today, now=now, env=env or {})
-            else:
-                if unreadable_control_reason(str(control.get("reason") or "")) is not None:
-                    notify_control_unreadable_blocked(
-                        reason=str(control.get("reason")),
-                        trading_date=today,
-                        now=now,
-                        env=env or {},
+            except TrialAuthorizationError as exc:
+                unsent_buys, unsent_sells = _count_unsent_sides()
+                ctrl_reason = str(control.get("reason") or "")
+                if unreadable_control_reason(ctrl_reason) is not None:
+                    # Aligned with PR #913 F3: pass actual unsent buy/sell counts and never fire twice.
+                    if notify_control_unreadable is not None and (unsent_buys or unsent_sells):
+                        try:
+                            notify_control_unreadable(ctrl_reason, unsent_buys, unsent_sells, today)
+                        except Exception:
+                            pass
+                elif unsent_sells > 0 and control.get("durable_pause") is not True:
+                    _emit_once(
+                        repository,
+                        emit,
+                        f"{SELL_UNSENT_ALERT}:{exc.reason}",
+                        SELL_UNSENT_ALERT,
+                        today,
+                        exc.reason,
+                        {"day": today, "unsent_sells": unsent_sells},
                     )
                 return {**summary, "status": "blocked", "reason": exc.reason}
-        else:
-            pre_start_err = check_trial_window(initial_trial_auth, now=now, side="sell")
-            if pre_start_err:
-                return {**summary, "status": "blocked", "reason": pre_start_err}
+            else:
+                pre_start_err = check_trial_window(initial_trial_auth, now=now, side="sell")
+                if pre_start_err:
+                    return {**summary, "status": "blocked", "reason": pre_start_err}
 
     open_ = _control_admits_mode(control)
     in_session = trading_day_confirmed and in_continuous_session(live_config, now_tw)
@@ -1233,7 +1332,8 @@ def run_live_intake(
            "ensure_alignment_checked": ensure_alignment_checked,
            "alignment_state": alignment_state, "record_unreadable_block": record_unreadable_block,
            "paper_orders": paper_orders, "emit": emit, "trial_mode": trial_mode, "env": env or {},
-           "trial_authorization_loader": trial_authorization_loader}
+           "trial_authorization_loader": trial_authorization_loader,
+           "dispatch_degraded_alert": dispatch_degraded_alert}
 
     if open_ and can_release and control.get("last_pause_at") is not None:
         _liquidation_topups(
@@ -1486,10 +1586,20 @@ def run_live_intake(
                 record_unreadable_block(row, control.get("reason"))
         elif paused is False and open_ and in_session:
             _send(row, **ctx)
+        elif row["side"] == "sell" and not open_ and paused is False and control.get("durable_pause") is not True:
+            unsent_reason = str(control.get("reason") or "live_submission_not_open")
+            if unreadable_control_reason(unsent_reason) is None:
+                _emit_once(
+                    repository, emit, f"{SELL_UNSENT_ALERT}:{unsent_reason}", SELL_UNSENT_ALERT,
+                    today, unsent_reason,
+                    {"day": today, "paper_order_ref": row["paper_order_ref"], "symbol": str(row["symbol"]),
+                     "shares": int(row["live_shares"])},
+                )
 
     # CR r3 F5(1): unified end-of-day sweep regardless of how earlier steps ended.
     _eod_unsent_sell_sweep(paper_orders, repository, live_config, control, today, now_tw, emit)
-
+    for degraded_reason in pending_pass_degraded_reasons:
+        dispatch_degraded_alert(degraded_reason)
     if (notify_control_unreadable is not None and unreadable_reason_seen["reason"] is not None
             and (unreadable_blocked_buys or unreadable_blocked_sells)):
         try:
@@ -2408,17 +2518,30 @@ def _trial_pre_send_error(
     trial_authorization_loader: Callable[[], Any] | None,
     now: datetime,
     read_control: Callable[[], dict[str, Any]] | None = None,
-    emit: Callable[[str, Mapping[str, Any]], None] | None = None,
-) -> str | None:
-    """SPEC 附錄：試單 Rules 2–4 & Wei 12/25 AQ: re-read authorization & all 3 buy caps before every order.
+) -> tuple[str | None, str | None]:
+    """SPEC 附錄：試單 Rules 2–4 & Wei 12/25–12/26 AQ: pure pre-send trial check with ZERO alert I/O.
 
-    Rejects without shrinking; fails closed on any read error for buys; sells bypass buy caps,
-    remain allowed after end_date, and remain allowed with an alert when release SHA mismatches
-    or auth is unreadable while the control chain is readable and unpaused.
+    Returns ``(block_reason, degraded_sell_reason)``.
     """
-    side = str(row["side"])
+    side = str(row["side"]).lower()
     ref = str(row["paper_order_ref"])
     fresh_control = read_control() if read_control is not None else {}
+    if (
+        fresh_control.get("status") == "live_submission_open"
+        and fresh_control.get("authorization_kind") == "trial"
+        and fresh_control.get("trial_phase") == "degraded_sell_only"
+    ):
+        degraded_reason = str(
+            fresh_control.get("reason")
+            or ("live_trial_disabled" if not is_trial_enabled(env) else "trial_authorization_read_failed")
+        )
+        if side == "sell":
+            return None, degraded_reason
+        return degraded_reason, None
+
+    if not is_trial_enabled(env):
+        return "live_trial_disabled", None
+
     try:
         trial_auth, _ = load_trial_authorization(
             env,
@@ -2427,31 +2550,12 @@ def _trial_pre_send_error(
             now=now,
         )
     except TrialAuthorizationError as exc:
-        if (
-            side == "sell"
-            and exc.reason in DEGRADED_SELL_ONLY_REASONS
-            and fresh_control.get("status") == "live_submission_open"
-            and fresh_control.get("authorization_kind") == "trial"
-            and fresh_control.get("trial_phase") == "degraded_sell_only"
-        ):
-            if emit is not None:
-                _emit_once(
-                    repository,
-                    emit,
-                    TRIAL_DEGRADED_SELL_ALERT,
-                    TRIAL_DEGRADED_SELL_ALERT,
-                    today,
-                    exc.reason,
-                    {"day": today, "paper_order_ref": ref, "symbol": str(row["symbol"])},
-                )
-            notify_trial_degraded_sell(reason=exc.reason, side=side, trading_date=today, now=now, env=env)
-            return None
-        return exc.reason
+        return exc.reason, None
     window_err = check_trial_window(trial_auth, now=now, side=side)
     if window_err:
-        return window_err
+        return window_err, None
     if side != "buy":
-        return None
+        return None, None
     last_pause_dt = _time(fresh_control.get("last_pause_at"))
     try:
         prior_buys = repository.buy_rows_since(trial_auth["start_date"])
@@ -2473,13 +2577,16 @@ def _trial_pre_send_error(
             if pend["side"] == "buy" and pend["status"] == "UNKNOWN" and str(pend["paper_order_ref"]) != ref:
                 held_symbols.add(str(pend["symbol"]))
     except Exception:
-        return "trial_cumulative_buy_unreadable"
-    return check_trial_buy_caps(
-        trial_auth,
-        symbol=str(row["symbol"]),
-        order_notional_twd=shares * price,
-        cumulative_buy_twd=cumulative_buy,
-        held_symbols=held_symbols,
+        return "trial_cumulative_buy_unreadable", None
+    return (
+        check_trial_buy_caps(
+            trial_auth,
+            symbol=str(row["symbol"]),
+            order_notional_twd=shares * price,
+            cumulative_buy_twd=cumulative_buy,
+            held_symbols=held_symbols,
+        ),
+        None,
     )
 
 
@@ -2499,7 +2606,8 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
           emit: Callable[[str, Mapping[str, Any]], None],
           trial_mode: bool = False,
           env: Mapping[str, str] | None = None,
-          trial_authorization_loader: Callable[[], Any] | None = None) -> None:
+          trial_authorization_loader: Callable[[], Any] | None = None,
+          dispatch_degraded_alert: Callable[..., None] | None = None) -> None:
     ref, expected, symbol = row["paper_order_ref"], row["status"], str(row["symbol"])
     conversion = json.loads(row["conversion_json"])
     converted = shares = int(row["live_shares"])
@@ -2641,9 +2749,9 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
                     today, row, shares, "deferred_quote_unavailable",
                 )
         return _hold(ref, summary, "deferred_quote_unavailable")
-
+    pending_degraded_reason: str | None = None
     if trial_mode:
-        trial_err = _trial_pre_send_error(
+        trial_err, pending_degraded_reason = _trial_pre_send_error(
             row,
             shares=shares,
             price=price,
@@ -2654,11 +2762,19 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             trial_authorization_loader=trial_authorization_loader,
             now=read_clock(),
             read_control=read_control,
-            emit=emit,
         )
         if trial_err is not None:
             if row["side"] == "buy":
                 return _block(repository, row, summary, reason=trial_err)
+            _emit_once(
+                repository,
+                emit,
+                f"{SELL_UNSENT_ALERT}:{trial_err}",
+                SELL_UNSENT_ALERT,
+                today,
+                trial_err,
+                {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
+            )
             return _hold(ref, summary, trial_err)
 
     # Latency optimization (Card #162 11:42 TW): check submission control & session BEFORE signing
@@ -2667,6 +2783,16 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     if waiting == "paused":
         return _block(repository, row, summary, reason="live_paused_before_send")
     if waiting:
+        if row["side"] == "sell" and unreadable_control_reason(waiting) is None and waiting != "outside_continuous_session_at_send":
+            _emit_once(
+                repository,
+                emit,
+                f"{SELL_UNSENT_ALERT}:{waiting}",
+                SELL_UNSENT_ALERT,
+                today,
+                waiting,
+                {"day": today, "paper_order_ref": ref, "symbol": symbol, "shares": shares},
+            )
         return _hold(ref, summary, f"held:{waiting}")
 
     order = {"id": int(ref.split(":")[1]), "symbol": symbol, "side": row["side"]}
@@ -2674,6 +2800,7 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
     # Card #162 11:42 TW: bounded 1 immediate re-sign in the same pass when a sell packet expires unsent.
     max_attempts = 2 if row["side"] == "sell" else 1
     current_expected = expected
+    result: dict[str, Any] = {}
     for attempt_idx in range(max_attempts):
         try:
             packet, signature = market.signed_packet(intent, key, today)
@@ -3001,6 +3128,16 @@ def _send(row: Mapping[str, Any], *, market: LiveMarket, repository: IntakeRepos
             summary["unknown"].append(ref)  # stays UNKNOWN until reconciliation settles it
             break
 
+    # CR r2 F1: emit degraded sell-only alert strictly AFTER relay finishes (whether submit succeeded or failed).
+    effective_degraded = pending_degraded_reason or (str(result.get("trial_degraded_alert") or "").strip() or None)
+    if effective_degraded is not None and dispatch_degraded_alert is not None:
+        dispatch_degraded_alert(
+            effective_degraded,
+            side=str(row["side"]),
+            order_key=key,
+            detail={"paper_order_ref": ref, "symbol": symbol},
+            already_attempted=result.get("trial_degraded_alert_attempted") is True,
+        )
     # CR r2 F2(4): emit :retry alert AFTER relay so alert I/O never burns packet TTL.
     if row["side"] == "sell" and RETRY_MARK in ref:
         resubmit_reason = str(

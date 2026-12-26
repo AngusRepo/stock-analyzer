@@ -26,6 +26,7 @@ from services.live_trial import (
     is_trial_enabled,
     is_trial_scope,
     load_trial_authorization,
+    matches_degraded_sell_approval,
     trial_approval_scope,
 )
 
@@ -110,82 +111,89 @@ def relay_execution_live_submit(
         return raw if isinstance(raw, Mapping) else None
 
     control: Any | None = None
+    pending_degraded_reason: str | None = None
+    order_key = str(packet.get("idempotency_key") or "").strip() or None
     if trial_enabled or trial_packet:
-        if not trial_enabled:
-            return _not_sent("live_trial_disabled")
         if str(approval.get("kind") or "").strip() != "trial":
             return _not_sent("live_trial_approval_kind_required")
-        try:
-            trial_auth, trial_sha = load_trial_authorization(
-                values,
-                loader=trial_authorization_loader,
-                service="controller",
-                now=moment,
-            )
-        except TrialAuthorizationError as exc:
+        if not trial_enabled:
             degraded_sell_ok = False
-            if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+            if side == "sell":
                 try:
                     control = _get_control()
                     ctrl_state = _read_control_state(control)
                 except Exception:
                     ctrl_state = None
-                if (
-                    isinstance(ctrl_state, Mapping)
-                    and ctrl_state.get("status") == "live_submission_open"
-                    and ctrl_state.get("authorization_kind") == "trial"
-                    and ctrl_state.get("trial_phase") == "degraded_sell_only"
-                    and is_trial_scope(approval.get("scope"))
-                    and str(approval.get("scope") or "").strip() == str(ctrl_state.get("trial_approval_scope") or "").strip()
-                    and str(approval.get("trial_authorization_sha256") or "").strip().lower()
-                    == str(ctrl_state.get("trial_authorization_sha256") or "").strip().lower()
-                ):
+                if matches_degraded_sell_approval(ctrl_state, approval):
                     degraded_sell_ok = True
-                    notifier = getattr(control, "notify_trial_degraded_sell", None)
-                    if callable(notifier):
-                        notifier(exc.reason, side=side, trading_date=trade_date)
-                    else:
-                        notify_trial_degraded_sell(
-                            reason=exc.reason,
-                            side=side,
-                            trading_date=trade_date,
-                            now=moment,
-                            env=values,
-                        )
+                    pending_degraded_reason = str((ctrl_state or {}).get("reason") or "live_trial_disabled")
             if not degraded_sell_ok:
-                return _not_sent(exc.reason)
+                return _not_sent("live_trial_disabled")
         else:
-            degraded_sell_packet = (
-                side == "sell"
-                and str(approval.get("degraded_sell_only_reason") or "").strip() in DEGRADED_SELL_ONLY_REASONS
-            )
-            scope_and_sha_ok = (
-                str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
-                and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
-            )
-            if degraded_sell_packet:
+            try:
+                trial_auth, trial_sha = load_trial_authorization(
+                    values,
+                    loader=trial_authorization_loader,
+                    service="controller",
+                    now=moment,
+                )
+            except TrialAuthorizationError as exc:
+                degraded_sell_ok = False
+                if side == "sell" and exc.reason in DEGRADED_SELL_ONLY_REASONS:
+                    try:
+                        control = _get_control()
+                        ctrl_state = _read_control_state(control)
+                    except Exception:
+                        ctrl_state = None
+                    if matches_degraded_sell_approval(ctrl_state, approval):
+                        degraded_sell_ok = True
+                        pending_degraded_reason = str((ctrl_state or {}).get("reason") or exc.reason)
+                if not degraded_sell_ok:
+                    return _not_sent(exc.reason)
+            else:
+                pkt_degraded = str(approval.get("degraded_sell_only_reason") or "").strip()
+                degraded_sell_packet = side == "sell" and pkt_degraded in DEGRADED_SELL_ONLY_REASONS
+                scope_and_sha_ok = (
+                    str(approval.get("scope") or "").strip() == trial_approval_scope(trial_sha)
+                    and str(approval.get("trial_authorization_sha256") or "").strip().lower() == trial_sha
+                )
                 if not scope_and_sha_ok:
-                    return _not_sent("live_trial_approval_mismatch")
-            elif (
-                not scope_and_sha_ok
-                or approval.get("degraded_sell_only_reason") is not None
-                or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
-                or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
-            ):
-                return _not_sent("live_trial_approval_mismatch")
-            window_err = check_trial_window(trial_auth, now=moment, side=side)
-            if window_err:
-                return _not_sent(window_err)
-            if side == "buy":
-                notional = requested_shares(intent) * limit_price(intent)
-                if notional <= 0 or notional > float(trial_auth["max_single_order_twd"]):
-                    return _not_sent("trial_single_order_cap_exceeded")
+                    degraded_changed_ok = False
+                    if side == "sell":
+                        try:
+                            control = _get_control()
+                            ctrl_state = _read_control_state(control)
+                        except Exception:
+                            ctrl_state = None
+                        if matches_degraded_sell_approval(ctrl_state, approval):
+                            degraded_changed_ok = True
+                            pending_degraded_reason = str(
+                                (ctrl_state or {}).get("reason") or "trial_authorization_changed_since_resume"
+                            )
+                    if not degraded_changed_ok:
+                        return _not_sent("live_trial_approval_mismatch")
+                else:
+                    if degraded_sell_packet:
+                        pending_degraded_reason = pkt_degraded
+                    elif (
+                        approval.get("degraded_sell_only_reason") is not None
+                        or str(approval.get("controller_release_sha") or "").strip() != trial_auth["controller_release_sha"]
+                        or str(approval.get("gateway_release_sha") or "").strip() != trial_auth["gateway_release_sha"]
+                    ):
+                        return _not_sent("live_trial_approval_mismatch")
+                    window_err = check_trial_window(trial_auth, now=moment, side=side)
+                    if window_err:
+                        return _not_sent(window_err)
+                    if side == "buy":
+                        notional = requested_shares(intent) * limit_price(intent)
+                        if notional <= 0 or notional > float(trial_auth["max_single_order_twd"]):
+                            return _not_sent("trial_single_order_cap_exceeded")
     else:
         scope = str(values.get("LIVE_TRADING_APPROVAL_SCOPE") or "").strip()
         expiry = parse_time(values.get("LIVE_TRADING_APPROVAL_EXPIRES_AT"))
         if not scope or is_trial_scope(scope) or approval.get("scope") != scope or expiry is None or expiry <= moment:
             return _not_sent("live_trading_approval_unavailable")
-    # R17 controller lock: the durable pause/resume chain must read open.
+    # R17 controller lock: pure check (ZERO network alert I/O before POST).
     try:
         if control is None:
             control = _get_control()
@@ -209,6 +217,35 @@ def relay_execution_live_submit(
                     env=values,
                 )
         return _not_sent(str(closed))
+
+    def _emit_post_submit_degraded_alert(result_dict: dict[str, Any]) -> dict[str, Any]:
+        if pending_degraded_reason is None:
+            return result_dict
+        already_attempted = (
+            result_dict.get("trial_degraded_alert_attempted") is True
+            and str(result_dict.get("trial_degraded_alert") or "") == pending_degraded_reason
+        )
+        if not already_attempted:
+            notifier = getattr(control, "notify_trial_degraded_sell", None)
+            if callable(notifier):
+                if _accepts_kwarg(notifier, "order_key"):
+                    notifier(pending_degraded_reason, side=side or None, trading_date=trade_date, order_key=order_key)
+                else:
+                    notifier(pending_degraded_reason, side=side or None, trading_date=trade_date)
+            else:
+                notify_trial_degraded_sell(
+                    reason=pending_degraded_reason,
+                    side=side or None,
+                    trading_date=trade_date,
+                    now=moment,
+                    env=values,
+                    order_key=order_key,
+                )
+            result_dict.setdefault("trial_degraded_alert", pending_degraded_reason)
+            result_dict["trial_degraded_alert_attempted"] = True
+        return result_dict
+
+    result: dict[str, Any]
     try:
         identity_token = (identity_token_provider or fetch_google_identity_token)(audience)
         timeout = max(0.25, min(float(values.get("EXECUTION_GATEWAY_LIVE_TIMEOUT_SECONDS") or 3.5), 4.5))
@@ -220,19 +257,22 @@ def relay_execution_live_submit(
             timeout=timeout,
         )
         if int(response.status_code) >= 500:
-            return {"status": "unknown", "reason": "execution_gateway_response_unknown_reconciliation_required"}
-        payload = response.json()
-        if int(response.status_code) != 200:
-            return {"status": "error", "reason": f"execution_gateway_http_{response.status_code}"}
-        if not isinstance(payload, Mapping):
-            return {"status": "unknown", "reason": "execution_gateway_response_invalid_reconciliation_required"}
-        return dict(payload)
+            result = {"status": "unknown", "reason": "execution_gateway_response_unknown_reconciliation_required"}
+        else:
+            payload = response.json()
+            if int(response.status_code) != 200:
+                result = {"status": "error", "reason": f"execution_gateway_http_{response.status_code}"}
+            elif not isinstance(payload, Mapping):
+                result = {"status": "unknown", "reason": "execution_gateway_response_invalid_reconciliation_required"}
+            else:
+                result = dict(payload)
     except Exception as exc:
-        return {
+        result = {
             "status": "unknown",
             "reason": "execution_gateway_response_unknown_reconciliation_required",
             "error_type": exc.__class__.__name__,
         }
+    return _emit_post_submit_degraded_alert(result)
 
 
 def relay_execution_live_status(

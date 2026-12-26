@@ -15,6 +15,33 @@ from services.paired_nav_journal import digest
 POLICIES={'fixed_tp':'or15_vwap_v1','swing_no_tp':'or15-5m-orl8-20-v1'}
 PLAN_TABLES=('l4_portfolio_plans_v1','paper_daily_plan_heads_v1','paper_daily_plan_reviews_v1')
 
+# Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+PG_SAME_PLAN_TABLE_SQL_BY_TABLE = {
+    "l4_portfolio_plans_v1": (
+        "SELECT plan_id, account_id, signal_date, policy_identity, activated, "
+        "allocation_snapshot_id, payload_json, created_at "
+        "FROM paper.l4_portfolio_plans_v1 WHERE account_id = $1"
+    ),
+    "paper_daily_plan_heads_v1": (
+        "SELECT account_id, trade_date, checksum, plan_id "
+        "FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1"
+    ),
+    "paper_daily_plan_reviews_v1": (
+        "SELECT account_id, trade_date, checksum, plan_id, previous_hash, revision, "
+        "payload_json, created_at "
+        "FROM paper.paper_daily_plan_reviews_v1 WHERE account_id = $1"
+    ),
+}
+PG_SAME_PLAN_SNAPSHOTS_SQL = (
+    "SELECT date, total_value FROM paper.paper_daily_snapshots "
+    "WHERE account_id = $1 ORDER BY date ASC"
+)
+PG_SAME_PLAN_ORDERS_SQL = (
+    "SELECT id, account_id, symbol, name, side, shares, price, commission, tax, "
+    "total_cost, source, signal, confidence, note, created_at "
+    "FROM paper.paper_orders WHERE account_id = $1 ORDER BY id ASC"
+)
+
 def inspect_state(raw, account):
     store=PrivatePaperStore(raw,sha256(raw.encode()).hexdigest(),{})
     try:

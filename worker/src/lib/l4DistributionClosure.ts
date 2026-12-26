@@ -8,6 +8,21 @@ import { isUnservedHolding } from './premarketPublicationReceipt'
 /** validateL4PortfolioPlan's own tolerance for a locked target's weight against its current weight. */
 const LOCKED_WEIGHT_TOLERANCE=1e-8
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
+// includes this file's single core.daily_recommendations read per multi-domain single-pass rule).
+export const CORE_L4_CLOSURE_DAILY_RECOMMENDATIONS_PG_SQL =
+  'SELECT symbol, alpha_allocation, has_buy_signal, eligible_for_pending_buy ' +
+  'FROM core.daily_recommendations WHERE date = $1'
+
+export const PAPER_L4_CLOSURE_PLAN_SNAPSHOT_ID_PG_SQL =
+  'SELECT allocation_snapshot_id FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $1'
+
+export const PAPER_L4_CLOSURE_MANIFEST_EXISTS_PG_SQL =
+  'SELECT snapshot_id FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1'
+
+export const PAPER_L4_CLOSURE_ACTIVATED_PLANS_BY_DATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_plans_v1 WHERE account_id = 1 AND signal_date = $1 AND activated = 1'
+
 type ClosureRow = {has_buy_signal:number;alpha:any}
 /** An unscored plan target (no L3 evidence today) is a valid exclusion only as an inert row of the same plan:
  * weight 0, or, for a locked holding, pinned at exactly the plan's weight (= current weight). Never a buy or a

@@ -5,6 +5,13 @@ import { paperExecutionNow, scopedPaperAccountId } from './paperExecutionScope'
 import { validateCorporateSnapshot, type CorporateActionSnapshot } from './paperCorporateActions'
 import { readCorporateCashDiscoveryDates } from './paperCorporateOpeningBasis'
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow).
+export const PAPER_CORPORATE_SOURCE_HELD_SYMBOLS_PG_SQL =
+  'SELECT symbol FROM paper.paper_positions WHERE account_id = 1 AND shares > 0'
+
+export const PAPER_CORPORATE_SOURCE_UNSETTLED_ENTITLEMENTS_PG_SQL =
+  'SELECT symbol, action_id FROM paper.paper_corporate_entitlements_v1 WHERE account_id = 1 AND settled = 0'
+
 /** Existing formal account is 1; private accounts consume their sealed source
  * in the host and may never call this publisher or mutate the shared KV key. */
 export async function ensurePaperCorporateSource(env: Bindings, sessionDate: string): Promise<void> {

@@ -21,6 +21,19 @@ const ORDERS_SQL = `SELECT id, symbol, side, shares, price, total_cost, source, 
 const INTENTS_SQL = `SELECT symbol, side, source, status, order_id, error_message, updated_at
   FROM paper_order_intents WHERE trade_date = ? AND account_id = ?`
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
+// zero cross-dir imports to preserve monitoring_isolated(); includes core.market_risk per single-pass rule).
+export const PAPER_MONITORING_NAV_SNAPSHOTS_PG_SQL = `SELECT date, cash, positions_value, total_value, pnl_pct, benchmark_value, max_drawdown_to_date
+  FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date >= $2`
+export const CORE_MONITORING_NAV_TWII_PG_SQL =
+  'SELECT date, twii_close FROM core.market_risk WHERE date >= $1'
+export const PAPER_MONITORING_NAV_POSITIONS_PG_SQL = `SELECT symbol, name, shares, avg_cost, entry_price, entry_date, updated_at
+  FROM paper.paper_positions WHERE account_id = $1 AND shares > 0`
+export const PAPER_MONITORING_NAV_ORDERS_PG_SQL = `SELECT id, symbol, side, shares, price, total_cost, source, created_at
+  FROM paper.paper_orders WHERE account_id = $1 AND created_at >= $2 AND created_at < $3`
+export const PAPER_MONITORING_NAV_INTENTS_PG_SQL = `SELECT symbol, side, source, status, order_id, error_message, updated_at
+  FROM paper.paper_order_intents WHERE trade_date = $1 AND account_id = $2`
+
 const pct = (value: number) => Math.round(value * 1e4) / 1e2
 const returnPct = (value: number | null, base: number | null) => value != null && base != null && base > 0 ? pct(value / base - 1) : null
 

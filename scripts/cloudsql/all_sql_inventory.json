@@ -99,7 +99,7 @@
         "pg_native_offline_tool_exempt": 0,
         "pg_native_pending": 438,
         "writes_requiring_lock": 25,
-        "writes_missing_lock": 25
+        "writes_missing_lock": 17
       },
       "research": {
         "total": 51,
@@ -66320,8 +66320,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Inspects MAX(id) on paper_orders and paper_p5_rearms_v1 before CAS insert; acquires shared Paper account head FOR UPDATE lock (5s lock_timeout) as standalone first statement."
     },
     {
       "statement_key": "paper:read:4a7a04024f2c4302",
@@ -70569,8 +70569,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox completion/reopen checks paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:36df8140d362db37",
@@ -70594,8 +70594,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan head forward swap and rollback CAS inspect l4_portfolio_head_v1, paper_daily_plan_reviews_v1, and paper_order_intents; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:40a9a78adf8ebc1c",
@@ -70617,8 +70617,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan activation toggle gated on l4_portfolio_head_v1 or restored paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:74c5569aa500743a",
@@ -70642,8 +70642,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan review insert checks l4_portfolio_head_v1, paper_daily_plan_heads_v1, and paper_order_intents; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:8b4df942fcd801d9",
@@ -70672,8 +70672,8 @@
       "untranslatable_reason": "sum_non_bigint_unsupported",
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Dual-head premarket swap inspects l4_portfolio_plans_v1, paper_daily_plan_heads_v1, paper_order_intents, paper_exit_intents, paper_orders, paper_accounts, paper_positions, and paper_settlements; serialized with buy/exit/order writers via standalone FOR UPDATE on paper.l4_portfolio_head_v1 (5s lock_timeout)."
     },
     {
       "statement_key": "paper:write:92cbc29ae74620d3",
@@ -70717,8 +70717,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan activation toggle gated on l4_portfolio_head_v1 or restored paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:read:0c4fa718dbef7519",
@@ -70961,8 +70961,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:4809a34f0543e1b4",
@@ -70983,8 +70983,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Outbox completion/reopen checks paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:54313efed5b3c38f",
@@ -71005,8 +71005,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan activation toggle gated on l4_portfolio_head_v1 or restored paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:622f916319b78a40",
@@ -71049,8 +71049,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:84bb4f3e09ba2378",
@@ -71071,8 +71071,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:b8ab38fda4abf3ba",
@@ -71093,8 +71093,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Rollback statements gated on EXISTS(paper_daily_plan_heads_v1); execute inside same rollback transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:d9433095d3e6b416",
@@ -71137,8 +71137,8 @@
       "untranslatable_reason": "dynamic_sql_template",
       "pg_native_status": "pending",
       "requires_lock": false,
-      "lock": "single_row",
-      "lock_rationale": "single_row_predicate_only"
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Plan activation toggle gated on l4_portfolio_head_v1 or restored paper_daily_plan_heads_v1; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:write:ff1672189d224311",
@@ -71160,8 +71160,8 @@
       "untranslatable_reason": null,
       "pg_native_status": "pending",
       "requires_lock": true,
-      "lock": "",
-      "lock_rationale": null
+      "lock": "paper_l4_head_for_update:SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE",
+      "lock_rationale": "Daily plan head forward swap and rollback CAS inspect l4_portfolio_head_v1, paper_daily_plan_reviews_v1, and paper_order_intents; executes inside same transaction after standalone FOR UPDATE on paper.l4_portfolio_head_v1."
     },
     {
       "statement_key": "paper:read:0b19d69306c6bda3",

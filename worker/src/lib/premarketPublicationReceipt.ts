@@ -116,6 +116,25 @@ function unservedTargetsAreHoldings(plan:L4PortfolioPlan,rows:Row[]):boolean {
   return Object.entries(plan.targets).every(([symbol,t])=>served.has(symbol) || isUnservedHolding(t))
 }
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
+// includes this file's single core.daily_recommendations read per multi-domain single-pass rule).
+export const PAPER_PREMARKET_RECEIPT_PLAN_SNAPSHOT_PG_SQL =
+  'SELECT allocation_snapshot_id FROM paper.l4_portfolio_plans_v1 ' +
+  'WHERE plan_id = $1 AND account_id = 1 AND activated = 1'
+
+export const PAPER_PREMARKET_RECEIPT_MANIFEST_PG_SQL =
+  'SELECT source_run_id, signal_date, snapshot_kind ' +
+  'FROM paper.allocation_context_manifests_v1 WHERE snapshot_id = $1'
+
+export const CORE_PREMARKET_RECEIPT_DAILY_RECOMMENDATIONS_PG_SQL =
+  'SELECT symbol, alpha_allocation FROM core.daily_recommendations WHERE date = $1'
+
+export const PAPER_PREMARKET_RECEIPT_SERVING_PREDICTIONS_PG_SQL =
+  'SELECT stock_id, entry_price, stop_loss, target1, target2, forecast_data ' +
+  'FROM paper.premarket_serving_predictions_v1 ' +
+  'WHERE prediction_date = $1 AND producer_run_id = $2 AND model_name = $3 ' +
+  'ORDER BY stock_id ASC'
+
 export async function verifyStoredPublication(env:Bindings,input:{publication:ServingPublication;source:Source;context:Context;plan:L4PortfolioPlan}) {
   const paperDb=paperDomainDatabase(env)
   const stored=await paperDb.prepare(

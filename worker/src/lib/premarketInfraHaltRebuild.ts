@@ -21,6 +21,185 @@ import { getTradingConfig } from './tradingConfig'
 
 export const PREMARKET_INFRA_REBUILD_AUDIT_CRON = 'premarket_infra_halt_rebuild'
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants (not wired into live flow;
+// includes this file's single ops.system_logs audit write per multi-domain single-pass rule).
+//
+// Concurrency Lock Contract (SPEC「同時寫入的規則」#2–#4, PR #903 CR r1 F1):
+// Under PG READ COMMITTED, multi-statement CAS checks across tables can interleave with
+// concurrent buy/exit/order writers and split l4_portfolio_head_v1 vs paper_daily_plan_heads_v1.
+// Every PG transaction in the following 4 writer families MUST execute
+// `PAPER_ACCOUNT_MUTATION_LOCK_TIMEOUT_PG_SQL` and `PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL`
+// as standalone first statements BEFORE any CAS UPDATE/INSERT/DELETE (NEVER folded into UPDATE):
+//   1. Plan swap & rollback writers (`premarketInfraHaltRebuild.ts`, `paperDailyPlan.ts`)
+//   2. Buy intent registration & recovery (`paperOrderIntent.ts` — wired in next batch)
+//   3. Exit intent reservation & updates (`paper_exit_intents` writers — next batch)
+//   4. Direct `paper_orders` & P5 recovery writers (`p5Recovery.ts`, `paperEntryTasks.ts`, `paperExitTasks.ts`)
+// Lock timeout is capped at 5s (timeout = write failure; trading path halts new buys & retries next cycle).
+// Multi-domain lock acquisition order: ops -> paper -> learning, ascending key within each domain.
+export const PAPER_ACCOUNT_MUTATION_LOCK_TIMEOUT_PG_SQL = "SET LOCAL lock_timeout = '5s'"
+
+export const PAPER_ACCOUNT_HEAD_FOR_UPDATE_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = $1 FOR UPDATE'
+
+export const PAPER_REBUILD_INSERT_PLAN_PG_SQL = `INSERT INTO paper.l4_portfolio_plans_v1
+  (plan_id, account_id, signal_date, policy_identity, activated, allocation_snapshot_id, payload_json)
+  VALUES ($1, $2, $3, $4, 0, $5, $6)
+  ON CONFLICT (plan_id) DO NOTHING`
+
+export const PAPER_REBUILD_CAS_SWAP_L4_HEAD_PG_SQL = `UPDATE paper.l4_portfolio_head_v1
+  SET plan_id = $1
+  WHERE account_id = 1 AND plan_id = $2
+    AND EXISTS (SELECT 1 FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $3 AND payload_json = $4 AND allocation_snapshot_id = $5)
+    AND EXISTS (
+      SELECT 1 FROM paper.paper_daily_plan_heads_v1
+      WHERE account_id = 1 AND trade_date = $6 AND checksum = $7 AND plan_id = $8
+    )
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = 1 AND status = 'running')
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_exit_intents WHERE account_id = 1 AND state = 'SUBMITTING')
+    AND (SELECT COALESCE(MAX(id), 0) FROM paper.paper_orders WHERE account_id = 1) = $9
+    AND (SELECT cash FROM paper.paper_accounts WHERE id = 1) = $10
+    AND (SELECT COUNT(*) FROM paper.paper_positions WHERE account_id = 1 AND shares > 0) = sv_compat.json_array_length($11)
+    AND NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements($12::jsonb) AS j(value)
+      LEFT JOIN paper.paper_positions p ON p.account_id = 1 AND p.symbol = (j.value ->> 'symbol')
+      WHERE p.shares IS NULL OR p.shares <> CAST(j.value ->> 'shares' AS BIGINT)
+    )
+    AND (SELECT COALESCE(SUM(amount), 0) FROM paper.paper_settlements WHERE account_id = 1 AND settled = 0 AND side = 'buy') = $13
+    AND (SELECT COALESCE(SUM(amount), 0) FROM paper.paper_settlements WHERE account_id = 1 AND settled = 0 AND side = 'sell') = $14`
+
+export const PAPER_REBUILD_DEACTIVATE_OLD_PLAN_PG_SQL = `UPDATE paper.l4_portfolio_plans_v1
+  SET activated = 0
+  WHERE plan_id = $1 AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = 1 AND plan_id = $2)`
+
+export const PAPER_REBUILD_ACTIVATE_NEW_PLAN_PG_SQL = `UPDATE paper.l4_portfolio_plans_v1
+  SET activated = 1
+  WHERE plan_id = $1 AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = 1 AND plan_id = $2)`
+
+export const PAPER_REBUILD_INSERT_REVIEW_PG_SQL = `INSERT INTO paper.paper_daily_plan_reviews_v1
+  (account_id, trade_date, checksum, plan_id, previous_hash, revision, payload_json)
+  SELECT $1, $2, $3, $4, $5, $6, $7
+  WHERE EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = 1 AND plan_id = $8)
+    AND EXISTS (
+      SELECT 1 FROM paper.paper_daily_plan_heads_v1
+      WHERE account_id = $9 AND trade_date = $10 AND checksum = $11 AND plan_id = $12
+    )
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = $13 AND status = 'running')
+  ON CONFLICT (account_id, trade_date, checksum) DO NOTHING`
+
+export const PAPER_REBUILD_CAS_SWAP_DAILY_HEAD_PG_SQL = `UPDATE paper.paper_daily_plan_heads_v1
+  SET checksum = $1, plan_id = $2
+  WHERE account_id = $3 AND trade_date = $4 AND checksum = $5 AND plan_id = $6
+    AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = 1 AND plan_id = $7)
+    AND EXISTS (
+      SELECT 1 FROM paper.paper_daily_plan_reviews_v1
+      WHERE account_id = $8 AND trade_date = $9 AND checksum = $10 AND plan_id = $11 AND payload_json = $12
+    )
+    AND NOT EXISTS (SELECT 1 FROM paper.paper_order_intents WHERE account_id = $13 AND status = 'running')`
+
+export const PAPER_REBUILD_COMPLETE_OUTBOX_PG_SQL = `UPDATE paper.l4_replan_outbox_v1
+  SET status = 'completed', result_plan_id = $1
+  WHERE request_id = $2 AND status = 'pending'
+    AND EXISTS (
+      SELECT 1 FROM paper.paper_daily_plan_heads_v1
+      WHERE account_id = 1 AND trade_date = $3 AND checksum = $4 AND plan_id = $5
+    )`
+
+export const PAPER_REBUILD_READ_L4_HEAD_PG_SQL =
+  'SELECT plan_id FROM paper.l4_portfolio_head_v1 WHERE account_id = 1'
+
+export const PAPER_REBUILD_READ_PLAN_ACTIVATED_PG_SQL =
+  'SELECT activated FROM paper.l4_portfolio_plans_v1 WHERE plan_id = $1'
+
+export const PAPER_REBUILD_READ_DAILY_HEAD_BY_ACCOUNT_PG_SQL =
+  'SELECT checksum, plan_id FROM paper.paper_daily_plan_heads_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_REBUILD_READ_REVIEW_PAYLOAD_PG_SQL =
+  'SELECT payload_json FROM paper.paper_daily_plan_reviews_v1 WHERE account_id = $1 AND trade_date = $2 AND checksum = $3'
+
+export const PAPER_REBUILD_ROLLBACK_DAILY_HEAD_CAS_PG_SQL = `UPDATE paper.paper_daily_plan_heads_v1
+  SET checksum = $1, plan_id = $2
+  WHERE account_id = 1 AND trade_date = $3 AND checksum = $4 AND plan_id = $5
+    AND EXISTS (SELECT 1 FROM paper.l4_portfolio_head_v1 WHERE account_id = 1 AND plan_id = $6)`
+
+export const PAPER_REBUILD_ROLLBACK_L4_HEAD_PG_SQL = `UPDATE paper.l4_portfolio_head_v1
+  SET plan_id = $1
+  WHERE account_id = 1 AND plan_id = $2
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $3 AND checksum = $4 AND plan_id = $5)`
+
+export const PAPER_REBUILD_ROLLBACK_REACTIVATE_OLD_PLAN_PG_SQL = `UPDATE paper.l4_portfolio_plans_v1
+  SET activated = 1
+  WHERE plan_id = $1
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $2 AND checksum = $3 AND plan_id = $4)`
+
+export const PAPER_REBUILD_ROLLBACK_DEACTIVATE_NEW_PLAN_PG_SQL = `UPDATE paper.l4_portfolio_plans_v1
+  SET activated = 0
+  WHERE plan_id = $1
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $2 AND checksum = $3 AND plan_id = $4)`
+
+export const PAPER_REBUILD_ROLLBACK_DELETE_NEW_REVIEW_PG_SQL = `DELETE FROM paper.paper_daily_plan_reviews_v1
+  WHERE account_id = 1 AND trade_date = $1 AND checksum = $2 AND plan_id = $3
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $4 AND checksum = $5 AND plan_id = $6)`
+
+export const PAPER_REBUILD_ROLLBACK_REOPEN_OUTBOX_PG_SQL = `UPDATE paper.l4_replan_outbox_v1
+  SET status = 'pending', result_plan_id = NULL
+  WHERE request_id = $1 AND status = 'completed' AND result_plan_id = $2
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $3 AND checksum = $4 AND plan_id = $5)`
+
+export const PAPER_REBUILD_ROLLBACK_SUPERSEDE_PENDING_GATED_PG_SQL = `UPDATE paper.pending_buy_runs
+  SET status = 'superseded', updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE trade_date = $1 AND id > $2
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $3 AND checksum = $4 AND plan_id = $5)`
+
+export const PAPER_REBUILD_ROLLBACK_HALT_OLD_PENDING_GATED_PG_SQL = `UPDATE paper.pending_buy_runs
+  SET status = 'halted', updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')
+  WHERE id = $1
+    AND EXISTS (SELECT 1 FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $2 AND checksum = $3 AND plan_id = $4)`
+
+export const PAPER_REBUILD_READ_DAILY_HEAD_ACCOUNT1_PG_SQL =
+  'SELECT checksum, plan_id FROM paper.paper_daily_plan_heads_v1 WHERE account_id = 1 AND trade_date = $1'
+
+export const PAPER_REBUILD_ROLLBACK_SUPERSEDE_PENDING_UNGATED_PG_SQL =
+  "UPDATE paper.pending_buy_runs SET status = 'superseded', " +
+  "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') " +
+  'WHERE trade_date = $1 AND id > $2'
+
+export const PAPER_REBUILD_ROLLBACK_HALT_OLD_PENDING_UNGATED_PG_SQL =
+  "UPDATE paper.pending_buy_runs SET status = 'halted', " +
+  "updated_at = to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS') " +
+  'WHERE id = $1'
+
+export const OPS_REBUILD_INSERT_AUDIT_LOG_PG_SQL = `INSERT INTO ops.system_logs
+  (level, cron_name, message, meta, created_at)
+  VALUES ($1, $2, $3, $4, to_char(statement_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))`
+
+export const PAPER_REBUILD_COUNT_RUNNING_BUY_INTENTS_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_order_intents WHERE account_id = 1 AND status = 'running'"
+
+export const PAPER_REBUILD_COUNT_SUBMITTING_EXIT_INTENTS_PG_SQL =
+  "SELECT COUNT(*) AS n FROM paper.paper_exit_intents WHERE account_id = 1 AND state = 'SUBMITTING'"
+
+export const PAPER_REBUILD_LATEST_PENDING_RUN_PG_SQL = `SELECT id, trade_date, source_reco_date, status, debate_status, candidate_count, error_message
+  FROM paper.pending_buy_runs
+  WHERE trade_date = $1 AND status <> 'superseded'
+  ORDER BY id DESC LIMIT 1`
+
+export const PAPER_REBUILD_DAILY_HEAD_WITH_REVIEW_PG_SQL = `SELECT h.checksum, h.plan_id, r.payload_json
+  FROM paper.paper_daily_plan_heads_v1 h
+  JOIN paper.paper_daily_plan_reviews_v1 r
+    ON r.account_id = h.account_id AND r.trade_date = h.trade_date AND r.checksum = h.checksum
+  WHERE h.account_id = 1 AND h.trade_date = $1`
+
+export const PAPER_REBUILD_ACTIVE_PLAN_HEAD_PG_SQL = `SELECT p.plan_id, p.activated, p.payload_json, p.allocation_snapshot_id
+  FROM paper.l4_portfolio_head_v1 h
+  JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = h.plan_id
+  WHERE h.account_id = 1`
+
+export const PAPER_REBUILD_PENDING_NON_DEBATE_OUTBOX_PG_SQL = `SELECT request_id, request_json
+  FROM paper.l4_replan_outbox_v1
+  WHERE source_plan_id = $1 AND status = 'pending'
+    AND substr(sv_compat.json_extract(request_json, '$.reason'), 1, 7) <> 'debate_'
+  ORDER BY request_id ASC`
+
 export type PremarketRebuildFailureOutcome =
   | 'rejected'
   | 'rolled_back'

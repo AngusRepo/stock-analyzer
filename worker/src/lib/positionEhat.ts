@@ -105,6 +105,49 @@ const SLICE_COLUMNS = (symbolExpr: string) => `p.plan_id, p.signal_date, json_ex
       json_type(p.payload_json,'$.r33_projection') AS r33, ${symbolExpr} AS symbol,
       p.payload_json -> (${TARGET_PATH.replace('%s', symbolExpr)}) AS target`
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants & builder (not wired into live flow).
+export const PAPER_POSITION_EHAT_HEAD_PLAN_TARGETS_PG_SQL = `SELECT p.plan_id, p.signal_date,
+      sv_compat.json_extract(p.payload_json, '$.signal_date') AS payload_signal_date,
+      CASE WHEN (p.payload_json::jsonb) ? 'r33_projection'
+           THEN sv_compat.json_type(((p.payload_json::jsonb) -> 'r33_projection')::text)
+           ELSE NULL END AS r33,
+      s.value AS symbol,
+      CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+            AND ((p.payload_json::jsonb) -> 'targets') ? s.value
+           THEN (((p.payload_json::jsonb) -> 'targets') -> s.value)::text
+           ELSE NULL END AS target
+  FROM paper.l4_portfolio_head_v1 h
+  JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = h.plan_id
+  JOIN jsonb_array_elements_text($1::jsonb) AS s(value) ON TRUE
+ WHERE h.account_id = 1`
+
+export const PAPER_POSITION_EHAT_ENTRY_PLAN_TARGETS_PG_SQL = `SELECT p.plan_id, p.signal_date,
+      sv_compat.json_extract(p.payload_json, '$.signal_date') AS payload_signal_date,
+      CASE WHEN (p.payload_json::jsonb) ? 'r33_projection'
+           THEN sv_compat.json_type(((p.payload_json::jsonb) -> 'r33_projection')::text)
+           ELSE NULL END AS r33,
+      (j.value ->> 1) AS symbol,
+      CASE WHEN jsonb_typeof((p.payload_json::jsonb) -> 'targets') = 'object'
+            AND ((p.payload_json::jsonb) -> 'targets') ? (j.value ->> 1)
+           THEN (((p.payload_json::jsonb) -> 'targets') -> (j.value ->> 1))::text
+           ELSE NULL END AS target
+  FROM jsonb_array_elements($1::jsonb) AS j(value)
+  JOIN paper.l4_portfolio_plans_v1 p ON p.plan_id = (j.value ->> 0)
+ WHERE p.account_id = 1 AND p.activated = 1`
+
+export function buildPaperPositionEhatDecayChecksPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return (
+    'SELECT symbol, date, actual_action, actual_reason, hypothetical_mult ' +
+    `FROM paper.exit_shadow_log WHERE symbol IN (${placeholders}) ` +
+    `AND date >= $${symbolCount + 1} AND caller = $${symbolCount + 2} ` +
+    'ORDER BY date DESC, id DESC'
+  )
+}
+
 /** Head plan slices for the held names (index: l4_portfolio_head_v1 PK, plans_v1 plan_id autoindex). */
 export async function readHeadPlanTargets(db: D1Like, symbols: string[]): Promise<Map<string, PlanTargetRow>> {
   const safe = symbols.filter(s => SAFE_SYMBOL.test(s))

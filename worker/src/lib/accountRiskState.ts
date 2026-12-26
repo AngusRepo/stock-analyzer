@@ -174,6 +174,37 @@ const TW_OFFSET_MS = 8 * 3600_000
  */
 export const P9_NAV_STALE_MS = 5 * 60_000
 
+// Card #957 (P4 paper Phase 1 Batch 1): PG-native SQL constants & builder (not wired into live flow;
+// includes this file's single core.stocks lookup per multi-domain single-pass rule).
+export const PAPER_ACCOUNT_RISK_P1_SNAPSHOTS_ALL_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 ORDER BY date DESC LIMIT 30'
+
+export const PAPER_ACCOUNT_RISK_P1_SNAPSHOTS_BEFORE_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date < $2 ORDER BY date DESC LIMIT 30'
+
+export const PAPER_ACCOUNT_RISK_P9_ROW_PG_SQL =
+  'SELECT account_id, trade_date, peak_nav, last_nav, halted, updated_at ' +
+  'FROM paper.paper_intraday_nav_risk_v1 WHERE account_id = $1 AND trade_date = $2'
+
+export const PAPER_ACCOUNT_RISK_FRESH_BASELINE_PG_SQL = `SELECT a.initial_cash AS initial_cash,
+      (SELECT COUNT(*) FROM paper.paper_daily_snapshots s WHERE s.account_id = a.id) AS snapshots,
+      (SELECT COUNT(*) FROM paper.paper_orders o WHERE o.account_id = a.id AND sv_compat.sqlite_date(sv_compat.sqlite_datetime(o.created_at, '+8 hours')) < $1) AS orders
+     FROM paper.paper_accounts a WHERE a.id = $2`
+
+export const PAPER_ACCOUNT_RISK_P8_RECENT_SNAPSHOTS_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date <= $2 ORDER BY date DESC LIMIT 2'
+
+export const PAPER_ACCOUNT_RISK_P8_SNAPSHOT_BY_DATE_PG_SQL =
+  'SELECT date, total_value FROM paper.paper_daily_snapshots WHERE account_id = $1 AND date = $2'
+
+export function buildAccountRiskCooldownStocksPgSql(symbolCount: number): string {
+  if (!Number.isInteger(symbolCount) || symbolCount <= 0) {
+    throw new Error('symbolCount must be a positive integer')
+  }
+  const placeholders = Array.from({ length: symbolCount }, (_, i) => `$${i + 1}`).join(',')
+  return `SELECT symbol, name FROM core.stocks WHERE symbol IN (${placeholders})`
+}
+
 function parseUtcTimestampMs(value: string | null | undefined): number | null {
   if (!value) return null
   const raw = String(value).trim()

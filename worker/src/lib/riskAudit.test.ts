@@ -35,6 +35,10 @@ import { buildMarketRegimeState } from './marketRegimeState'
 import { DEFAULT_ADAPTIVE_PARAMS } from './adaptiveConfig'
 import { fixtureStoredRiskV2 } from './riskProtocol.testSupport'
 import { canonicalRiskJson } from './riskPacketCodec'
+import {
+  OFFICIAL_RESTRICTION_CHECKED_AT_KEY,
+  OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY,
+} from './tradingRestrictions'
 
 const EXECUTION_D1_ROUTING = createFrozenFlowRouting({ execution: 'd1' })
 
@@ -487,8 +491,14 @@ function buildRealFlowFixture(opts?: {
     | 'broker_disconnected_always'
     | 'broker_disconnected_once_then_buy'
     | 'proxy_disconnected_once_then_buy'
+    | 'broker_http_502_once_then_buy'
+    | 'broker_http_503_once_then_buy'
+    | 'broker_http_504_once_then_buy'
+    | 'broker_http_530_once_then_buy'
     | 'holding_stale_depth_buy_ok'
     | 'holding_simtrade_active_buy_ok'
+    | 'holding_zero_quote_buy_ok'
+    | 'holding_missing_symbol_buy_ok'
     | 'all_simtrade_active'
   discordMode?: 'ok' | 'hang' | 'fail_500_once' | 'always_500'
   deRiskRed?: boolean
@@ -679,21 +689,76 @@ function buildRealFlowFixture(opts?: {
     }
     if (quoteMode === 'broker_disconnected_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))) {
       const bodyStr = String(init?.body ?? '')
-      if (url.includes('2330') || bodyStr.includes('2330')) {
+      if (url.includes('2330') || bodyStr.includes('2330') || url.includes('2454') || bodyStr.includes('2454')) {
         quoteCalls += 1
-        // All 4 endpoints of 1 batchGetIntradayOHLC call (/orderbooks, /orderbook/2330, /snapshots, /quotes) fail; later calls succeed!
-        if (quoteCalls <= 4) throw new Error('ECONNREFUSED_broker_proxy_down')
+        // All endpoints of 1 batchGetIntradayOHLC call (/orderbooks, /orderbook/*, /snapshots, /quotes) fail; later calls succeed!
+        if (quoteCalls <= 5) throw new Error('ECONNREFUSED_broker_proxy_down')
       }
     }
     if (quoteMode === 'proxy_disconnected_once_then_buy' && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))) {
       const bodyStr = String(init?.body ?? '')
-      if (url.includes('2330') || bodyStr.includes('2330')) {
+      if (url.includes('2330') || bodyStr.includes('2330') || url.includes('2454') || bodyStr.includes('2454')) {
         quoteCalls += 1
-        if (quoteCalls <= 4) {
+        if (quoteCalls <= 5) {
           return Response.json({
-            detail: { status: 'proxy_disconnected', errors: { '2330': { status: 'proxy_disconnected', symbol: '2330', lot_type: 'board_lot' } } },
+            detail: {
+              status: 'proxy_disconnected',
+              errors: {
+                '2330': { status: 'proxy_disconnected', symbol: '2330', lot_type: 'board_lot' },
+                '2454': { status: 'proxy_disconnected', symbol: '2454', lot_type: 'board_lot' },
+              },
+            },
           }, { status: 503 })
         }
+      }
+    }
+    if (
+      (quoteMode === 'broker_http_502_once_then_buy'
+        || quoteMode === 'broker_http_503_once_then_buy'
+        || quoteMode === 'broker_http_504_once_then_buy'
+        || quoteMode === 'broker_http_530_once_then_buy')
+      && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))
+    ) {
+      const bodyStr = String(init?.body ?? '')
+      if (url.includes('2330') || bodyStr.includes('2330') || url.includes('2454') || bodyStr.includes('2454')) {
+        const httpStatus = quoteMode === 'broker_http_502_once_then_buy'
+          ? 502
+          : quoteMode === 'broker_http_503_once_then_buy'
+            ? 503
+            : quoteMode === 'broker_http_504_once_then_buy'
+              ? 504
+              : 530
+        return new Response(`gateway_outage_${httpStatus}`, { status: httpStatus })
+      }
+    }
+    if (
+      (quoteMode === 'holding_zero_quote_buy_ok' || quoteMode === 'holding_missing_symbol_buy_ok')
+      && (url.includes('/quotes') || url.includes('/orderbook') || url.includes('/snapshot'))
+    ) {
+      const bodyStr = String(init?.body ?? '')
+      const isHeld2330 = url.includes('2330') || bodyStr.includes('2330')
+      if (isHeld2330) {
+        if (quoteMode === 'holding_missing_symbol_buy_ok') {
+          return Response.json({ status: 'ok', data: {} })
+        }
+        return Response.json({
+          status: 'ok',
+          data: {
+            '2330': {
+              symbol: '2330',
+              status: 'ok',
+              lot_type: 'board_lot',
+              last: 0,
+              price: 0,
+              bid: 0,
+              ask: 0,
+              bid_prices: [],
+              ask_prices: [],
+              bid_volumes: [],
+              ask_volumes: [],
+            },
+          },
+        })
       }
     }
     if (
@@ -1416,4 +1481,206 @@ test('F8 (Wei 12/25 AQ): unreadable holdings/sell-order state halts stop-loss an
     runEODExit(env),
     /paper_positions_unreadable/,
   )
+})
+
+function seedConfirmedHaltInRealFlow(fx: ReturnType<typeof buildRealFlowFixture>, symbol: string, tradeDate: string) {
+  fx.f.sqls.core.exec(`INSERT OR IGNORE INTO stocks(id, symbol, name, market, listing_market) VALUES (3, '${symbol}', 'MTK', 'TWSE', 'TWSE')`)
+  fx.f.sqls.market.exec(`INSERT OR REPLACE INTO stock_prices(stock_id, date, open, high, low, close, volume) VALUES (3, '2026-09-11', 200, 202, 198, 200, 10000000)`)
+  fx.f.sqls.market.prepare(`
+    INSERT OR REPLACE INTO canonical_trading_restrictions
+      (symbol, restriction_type, market_segment, start_date, end_date, source, source_date, title, source_url, lineage_json, active)
+    VALUES (?, 'halted', 'LISTED', ?, NULL, 'official.twse_halt', ?, 'halted', 'https://official.example', '{}', 1)
+  `).run(symbol, tradeDate, tradeDate)
+  const checkedAt = `${tradeDate}T01:05:00Z`
+  fx.f.kvs.set(OFFICIAL_RESTRICTION_REFRESH_STATUS_KEY, JSON.stringify({
+    status: 'success',
+    trade_date: tradeDate,
+    source_dates: { 'official.twse_halt': tradeDate, 'official.tpex_halt': tradeDate },
+    checked_at: checkedAt,
+  }))
+  fx.f.kvs.set(OFFICIAL_RESTRICTION_CHECKED_AT_KEY, checkedAt)
+  fx.f.kvs.set(`market:corporate_actions:v1:${tradeDate}`, JSON.stringify({
+    schema_version: 'paper-corporate-source-v1',
+    session_date: tradeDate,
+    observed_at: `${tradeDate}T00:00:00Z`,
+    source_checksum: 'a'.repeat(64),
+    covered_symbols: ['2330', '2317', symbol],
+    actions: [],
+    blockers: {},
+    tax_basis: 'gross_before_personal_tax',
+  }))
+}
+
+test('R2 (PR #895 rebase): 1 halted holding + 1 broker-disconnected holding MUST halt buys (buy=0, alert=1); only halted holding does NOT throw or alert', async () => {
+  // 1. 1 confirmed halted holding (2454) + 1 non-halted holding (2330) hitting broker disconnect / HTTP 504:
+  //    effectivePriceMap.size === 1 (from halted 2454), yet quoteMap.size === 0 -> MUST still halt buys + alert!
+  for (const disconnectMode of ['proxy_disconnected_once_then_buy', 'broker_disconnected_once_then_buy', 'broker_http_504_once_then_buy'] as const) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z', // 10:50 TW
+      routingMode: 'd1_only',
+      quoteMode: disconnectMode,
+    })
+    fx.enableClock()
+    try {
+      seedConfirmedHaltInRealFlow(fx, '2454', '2026-09-14')
+      fx.f.sqls.paper.prepare(`
+        INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry)
+        VALUES (1, '2454', 'MTK', 1000, 195, 195, '2026-09-10', 180, 185, 205)
+      `).run()
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+        `R2 (${disconnectMode}): 1 halted + 1 disconnected MUST halt buys even when effectivePriceMap.size > 0`,
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
+      assert.equal(haltAlerts.length, 1, `R2 (${disconnectMode}): must emit 1 halt alert`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. ONLY halted holding (2454, no non-halted holdings): even when broker proxy is unreachable -> NO throw, alert=0!
+  resetDailyAlertDedupeForTests()
+  {
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z',
+      routingMode: 'd1_only',
+      quoteMode: 'proxy_disconnected_once_then_buy',
+    })
+    fx.enableClock()
+    try {
+      seedConfirmedHaltInRealFlow(fx, '2454', '2026-09-14')
+      fx.f.sqls.paper.exec("DELETE FROM paper_positions WHERE symbol = '2330'")
+      fx.f.sqls.paper.prepare(`
+        INSERT INTO paper_positions (account_id, symbol, name, shares, avg_cost, entry_price, entry_date, initial_stop, trailing_stop, highest_since_entry)
+        VALUES (1, '2454', 'MTK', 1000, 195, 195, '2026-09-10', 180, 185, 205)
+      `).run()
+
+      const res = await pollIntradayStopLoss(fx.f.env)
+      assert.equal(res.status, 'ok')
+      assert.deepEqual(res.missing_symbols, [])
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED'))
+      assert.equal(haltAlerts.length, 0, 'R2: only halted holding must NOT throw or alert')
+    } finally {
+      fx.cleanup()
+    }
+  }
+})
+
+test('SA Decision #2 (PR #895 rebase): broker HTTP 502/503/504/530 halts buys (buy=0, alert=1); zero_quote & missing_symbol keep buying (buy=1, alert=0)', async () => {
+  // 1. Broker gateway outages (HTTP 502, non-simtrade proxy 503, 504, 530) MUST halt buys + emit 1 alert
+  for (const mode of [
+    'broker_http_502_once_then_buy',
+    'broker_http_503_once_then_buy',
+    'broker_http_504_once_then_buy',
+    'broker_http_530_once_then_buy',
+  ] as const) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z',
+      routingMode: 'd1_only',
+      quoteMode: mode,
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+      await assert.rejects(
+        runIntradayCheck(fx.f.env),
+        (err: unknown) => err instanceof ExitPreconditionUnreadableError && err.code === 'prices_unreadable',
+        `SA Decision #2 (${mode}): HTTP 502/503/504/530 MUST halt buys`,
+      )
+      assert.deepEqual(fx.orderCounts(), { sells: 0, buys: 0 })
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED: broker connection unreachable'))
+      assert.equal(haltAlerts.length, 1, `SA Decision #2 (${mode}): must emit 1 halt alert`)
+    } finally {
+      fx.cleanup()
+    }
+  }
+
+  // 2. Responsive proxy returning zero quote OR missing held symbol MUST keep buying via prior close (buy=1, alert=0)
+  for (const mode of ['holding_zero_quote_buy_ok', 'holding_missing_symbol_buy_ok'] as const) {
+    resetDailyAlertDedupeForTests()
+    const fx = buildRealFlowFixture({
+      nowIso: '2026-09-14T02:50:00Z',
+      routingMode: 'd1_only',
+      quoteMode: mode,
+    })
+    fx.enableClock()
+    try {
+      await replacePendingBuyState(fx.f.env, {
+        tradeDate: '2026-09-14',
+        status: 'ready',
+        sourceRecoDate: '2026-09-11',
+        pendingBuys: [
+          {
+            symbol: '2317',
+            name: 'HonHai',
+            signal: 'BUY',
+            confidence: 0.85,
+            ml_entry_price: 50,
+            ml_stop_loss: 46,
+            ml_target1: 55,
+            ml_target2: 60,
+            reason: 'fixture_buy',
+            watch_points: [],
+            debate_verdict: 'APPROVE',
+            risk_pct: 0.015,
+            kelly_pct: null,
+          },
+        ],
+      })
+      await runIntradayCheck(fx.f.env)
+      assert.equal(fx.orderCounts().buys, 1, `SA Decision #2 (${mode}): must keep buying via prior close (buy=1)`)
+      const haltAlerts = fx.discordMessages.filter((m) => m.includes('[IntradayStopLoss/F8] HALTED'))
+      assert.equal(haltAlerts.length, 0, `SA Decision #2 (${mode}): must NOT emit halt alert`)
+    } finally {
+      fx.cleanup()
+    }
+  }
 })

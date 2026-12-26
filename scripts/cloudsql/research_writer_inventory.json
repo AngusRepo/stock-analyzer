@@ -82,7 +82,7 @@
   "static_writers": [
     {
       "file": "ml-controller/services/backtest_result_store.py",
-      "line": 95,
+      "line": 26,
       "verb": "INSERT OR IGNORE INTO",
       "table": "backtest_results",
       "context": "C1/C2",
@@ -105,7 +105,7 @@
     },
     {
       "file": "ml-controller/services/backtest_service.py",
-      "line": 882,
+      "line": 36,
       "verb": "INSERT OR REPLACE INTO",
       "table": "backtest_results",
       "context": "C1/C2",
@@ -128,7 +128,7 @@
     },
     {
       "file": "ml-controller/services/monte_carlo_service.py",
-      "line": 777,
+      "line": 580,
       "verb": "INSERT OR IGNORE INTO",
       "table": "monte_carlo_results",
       "context": "C1/C2",
@@ -151,7 +151,7 @@
     },
     {
       "file": "ml-controller/services/pbo_audit_store.py",
-      "line": 25,
+      "line": 29,
       "verb": "INSERT OR REPLACE INTO",
       "table": "pbo_results",
       "context": "C1/C2",
@@ -174,7 +174,7 @@
     },
     {
       "file": "ml-controller/services/pbo_service.py",
-      "line": 187,
+      "line": 169,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pbo_attempt_receipts",
       "context": "C1/C2",
@@ -197,7 +197,7 @@
     },
     {
       "file": "ml-controller/services/pbo_service.py",
-      "line": 882,
+      "line": 221,
       "verb": "INSERT OR IGNORE INTO",
       "table": "pbo_results",
       "context": "C1/C2",
@@ -220,7 +220,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 945,
+      "line": 341,
       "verb": "INSERT OR REPLACE INTO",
       "table": "strategy_mining_runs",
       "context": "C2",
@@ -246,7 +246,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 976,
+      "line": 366,
       "verb": "UPDATE",
       "table": "strategy_mining_runs",
       "context": "C2",
@@ -271,7 +271,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1055,
+      "line": 377,
       "verb": "UPDATE",
       "table": "strategy_mining_runs",
       "context": "C2",
@@ -296,7 +296,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1128,
+      "line": 391,
       "verb": "INSERT OR REPLACE INTO",
       "table": "strategy_mining_candidates",
       "context": "C2",
@@ -322,7 +322,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1158,
+      "line": 420,
       "verb": "UPDATE",
       "table": "strategy_backtest_results",
       "context": "C2",
@@ -345,7 +345,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1202,
+      "line": 437,
       "verb": "INSERT INTO",
       "table": "strategy_backtest_results",
       "context": "C2",
@@ -368,7 +368,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1283,
+      "line": 456,
       "verb": "INSERT OR REPLACE INTO",
       "table": "strategy_similarity_matrix",
       "context": "C2",
@@ -393,7 +393,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1337,
+      "line": 475,
       "verb": "INSERT OR REPLACE INTO",
       "table": "strategy_promotion_ledger",
       "context": "C2",
@@ -418,7 +418,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1488,
+      "line": 543,
       "verb": "UPDATE",
       "table": "strategy_mining_candidates",
       "context": "C2",
@@ -443,7 +443,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1494,
+      "line": 560,
       "verb": "UPDATE",
       "table": "strategy_backtest_results",
       "context": "C2",
@@ -466,7 +466,7 @@
     },
     {
       "file": "ml-controller/strategy_mining_job_main.py",
-      "line": 1500,
+      "line": 576,
       "verb": "UPDATE",
       "table": "strategy_promotion_ledger",
       "context": "C2",
@@ -1392,7 +1392,7 @@
     },
     {
       "file": "ml-controller/scripts/backfill_research_trial_ledger.py",
-      "line": 115,
+      "line": 117,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "T1",
@@ -1672,7 +1672,7 @@
     },
     {
       "file": "ml-controller/services/research_trial_ledger.py",
-      "line": 51,
+      "line": 137,
       "verb": "INSERT INTO",
       "expr": "{table}",
       "context": "C1/C2",

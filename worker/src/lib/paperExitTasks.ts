@@ -1532,21 +1532,36 @@ export async function pollIntradayStopLoss(
     })
   }
   const atrMap = await batchGetAtrByDomain(env, symbols)
-  if (effectivePriceMap.size === 0) {
-    await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
-    // F1 (Card #953 CR r5, aligned with Wei 11/30 Card #462 & updated SPEC):
-    // Only halt new buys + alert when EVERY missing-quote holding failed to connect to the broker
-    // (`batch_fetch_failed` or `proxy_disconnected`). For `simtrade_active`, `simtrade_only`,
-    // `stale_depth`, or a responsive proxy without that symbol, preserve base behavior (return
-    // `partial` with NO throw and NO alert) so prior-close NAV valuation decides whether to buy.
-    const allBrokerDisconnected = missingQuotePositions.length > 0 && missingQuotePositions.every((pos: any) => {
+  const isBrokerGatewayStatus = (status: string | undefined): boolean =>
+    status === 'http_502' || status === 'http_504' || status === 'http_530'
+  const isMonitoringUnreachableStatus = (status: string): boolean =>
+    /^monitoring_(?:snapshots|quotes)_(?:fetch_failed|http_(?:502|503|504|530))$/.test(status)
+
+  if (quoteMap.size === 0 && missingQuotePositions.length > 0) {
+    // R2 + SA Decision (Card #953 CR r6): check `quoteMap.size === 0` BEFORE `effectivePriceMap.size === 0`
+    // so a halted holding's last_close in `effectivePriceMap` never masks a broker outage for the
+    // remaining non-halted holdings. Halt buys + alert ONLY when every non-halted missing holding
+    // hit broker disconnect (`batch_fetch_failed` / `proxy_disconnected`) or gateway outage
+    // (`http_502` / `http_504` / `http_530`, or unstructured `http_503` where monitoring endpoints
+    // also failed with 502/503/504/530 or fetch error — keeping single-lot 503 while proxy
+    // `/snapshots` & `/quotes` respond 200, `simtrade_active`, `simtrade_only`, `stale_depth`,
+    // zero quote, and missing-symbol responses on the prior-close buy path).
+    const allBrokerDisconnected = missingQuotePositions.every((pos: any) => {
       const shares = Math.max(0, Math.floor(Number(pos.shares ?? 0)))
       const requiredLotType = shares >= 1000 ? 'board_lot' : 'odd_lot'
       const parsed = (holdingQuoteDiagnostics.get(String(pos.symbol)) ?? []).map(orderbookDiagnosticFields)
       const book = [...parsed].reverse().find(fields => fields.lot_type === requiredLotType && !fields.status.startsWith('monitoring_'))
-      return book?.status === 'batch_fetch_failed' || book?.status === 'proxy_disconnected'
+      if (book?.status === 'batch_fetch_failed' || book?.status === 'proxy_disconnected' || isBrokerGatewayStatus(book?.status)) {
+        return true
+      }
+      if (book?.status === 'http_503') {
+        const monitoring = parsed.filter(fields => fields.status.startsWith('monitoring_'))
+        return monitoring.length === 0 || monitoring.every(fields => isMonitoringUnreachableStatus(fields.status))
+      }
+      return false
     })
     if (allBrokerDisconnected) {
+      await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
       await sendDailyDedupedDiscordAlert(
         env,
         'stop_loss:zero_quotes',
@@ -1554,6 +1569,9 @@ export async function pollIntradayStopLoss(
       )
       throw new ExitPreconditionUnreadableError('prices_unreadable', 'broker_unreachable')
     }
+  }
+  if (effectivePriceMap.size === 0) {
+    await Promise.all(missingQuotePositions.map(recordMissingHoldingQuote))
     return {status:'partial',positions:positions.length,quoted:0,missing_symbols:missingQuotePositions.map((pos:any)=>String(pos.symbol))}
   }
 

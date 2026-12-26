@@ -369,7 +369,8 @@ test('S6: countExecutionRows fails closed on PG missing-table error (42P01) inst
 test('F2 static CI guard: every production routedQuery*/routedExecute call passes explicit routing', async () => {
   const fs = await import('node:fs')
   const path = await import('node:path')
-  const srcRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+  const { fileURLToPath } = await import('node:url')
+  const srcRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
   function walkTs(dir: string): string[] {
     const out: string[] = []

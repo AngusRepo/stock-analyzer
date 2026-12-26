@@ -142,6 +142,21 @@ REASON_ZH_LABELS: dict[str, str] = {
     "same_day_retry_not_sent_before_close": "當日補送／換 key 重送賣單於收盤前尚未送出",
     "partial_leg_remainder_same_day_retry": "多筆賣單部分未送出，已排入當日換 key 補送",
     "pass_time_budget_exceeded_unsent_remaining": "單輪 45 秒時間上限已到且尚有未送出委託",
+    "partial_trim_next_day_retry_scheduled": "減碼昨天沒賣完，今天補賣一次",
+    "partial_trim_retry_skipped_new_plan": "今天的新計畫已有這一檔，不補賣昨天的減碼",
+    "partial_trim_retry_unfilled_stopping": "補賣也沒成交，到此為止，不再補",
+    "partial_trim_retry_window_expired": "補賣當天沒送出，已過期，不再補",
+    "partial_trim_retry_zero_sellable_shares": "沒有可以補賣的股數",
+    "partial_trim_retry_gateway_blocked": "補賣被下單閘道擋下，不再補",
+    "prior_day_fill_uncertain_broker_below_ledger": "券商持股比帳本少，昨天可能已成交，不補賣",
+    "prior_day_leg_unreconciled": "昨天的委託還沒結清，不補賣",
+    "prior_day_leg": "昨天的委託結果查不清楚，不補賣",
+    "prior_trading_day_sells_unavailable": "讀不到昨天的賣單，這次不補賣",
+    "another_sell_already_sent_today": "今天已有這一檔的賣單，不補賣",
+    "trim_retry_check_failed": "檢查補賣時出錯，這一檔沒有補賣",
+    "trim_retry_insert_failed": "補賣寫入失敗，沒有送出",
+    "deferred_quote_unavailable": "目前沒有報價，賣單先等著",
+    "ledger_untrustworthy": "帳本不可信，不補賣",
 }
 
 

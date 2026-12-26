@@ -3120,3 +3120,48 @@ def test_cr_r4_suggestion_3_missing_alert_state_table_fails_closed_for_resume_re
     assert exc_formal.value.status_code == 409
     assert exc_formal.value.detail == "live_resume_request_id_store_unavailable"
     assert conn.execute("SELECT COUNT(*) FROM live_submission_control_v1").fetchone()[0] == rows_before
+
+
+def test_trim_retry_15_reason_zh_labels_present_and_rendered():
+    """Verify all 15 trim-retry reason codes from 913r6-zh-917.patch have non-empty Chinese labels."""
+    import re
+    from services.live_intake_alerts import REASON_ZH_LABELS, reason_zh_label
+
+    expected_codes = [
+        "partial_trim_next_day_retry_scheduled",
+        "partial_trim_retry_skipped_new_plan",
+        "partial_trim_retry_unfilled_stopping",
+        "partial_trim_retry_window_expired",
+        "partial_trim_retry_zero_sellable_shares",
+        "partial_trim_retry_gateway_blocked",
+        "prior_day_fill_uncertain_broker_below_ledger",
+        "prior_day_leg_unreconciled",
+        "prior_day_leg",
+        "prior_trading_day_sells_unavailable",
+        "another_sell_already_sent_today",
+        "trim_retry_check_failed",
+        "trim_retry_insert_failed",
+        "deferred_quote_unavailable",
+        "ledger_untrustworthy",
+    ]
+    assert len(expected_codes) == 15
+    now = datetime(2027, 1, 15, 1, 10, 0, tzinfo=timezone.utc)
+    for code in expected_codes:
+        assert code in REASON_ZH_LABELS, f"missing REASON_ZH_LABELS entry for {code}"
+        label = REASON_ZH_LABELS[code]
+        assert isinstance(label, str) and label.strip(), f"empty label for {code}"
+        assert re.search(r"[\u4e00-\u9fff]", label), f"non-Chinese label for {code}: {label!r}"
+        assert reason_zh_label(code) == label
+        payload = build_intake_warning_discord_payload(
+            {"event": "live_intake_sell_trim_retry_failed", "reason": code, "symbol": "2330", "shares": 100},
+            trading_date="2027-01-15",
+            at=now,
+        )
+        assert label in payload["embeds"][0]["description"]
+
+    # Prefix-matched error variants (e.g. :ExceptionName) also resolve to Chinese labels.
+    assert reason_zh_label("prior_day_leg_status_unavailable:TimeoutError") == REASON_ZH_LABELS["prior_day_leg"]
+    assert reason_zh_label("prior_trading_day_sells_unavailable:ValueError") == REASON_ZH_LABELS["prior_trading_day_sells_unavailable"]
+    assert reason_zh_label("trim_retry_check_failed:KeyError") == REASON_ZH_LABELS["trim_retry_check_failed"]
+    assert reason_zh_label("trim_retry_insert_failed:OSError") == REASON_ZH_LABELS["trim_retry_insert_failed"]
+

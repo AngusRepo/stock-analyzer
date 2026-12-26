@@ -35,10 +35,18 @@ export const RISK_AUDIT_BACKFILL_PG_LOCK_SQL =
 
 // In-memory daily alert deduplication (KV-free so it works even during total KV outage
 // and never reads KV inside the native Paper sandbox).
-const _dailyAlertSentByKey = new Map<string, string>()
+// F3 (Card #953 CR r4): Only mark "sent today" AFTER sendDiscordNotification succeeds;
+// on failure/500/timeout allow retries capped at MAX_DAILY_ALERT_ATTEMPTS per day per reason.
+const MAX_DAILY_ALERT_ATTEMPTS = 3
+interface DailyAlertState {
+  day: string
+  sent: boolean
+  attempts: number
+}
+const _dailyAlertStateByKey = new Map<string, DailyAlertState>()
 
 export function resetDailyAlertDedupeForTests(): void {
-  _dailyAlertSentByKey.clear()
+  _dailyAlertStateByKey.clear()
 }
 
 export async function sendDailyDedupedDiscordAlert(
@@ -47,16 +55,22 @@ export async function sendDailyDedupedDiscordAlert(
   message: string,
 ): Promise<boolean> {
   const twDay = new Date(paperExecutionDate().getTime() + 8 * 3600_000).toISOString().slice(0, 10)
-  if (_dailyAlertSentByKey.get(dedupeKey) === twDay) {
+  const existing = _dailyAlertStateByKey.get(dedupeKey)
+  if (existing && existing.day === twDay && (existing.sent || existing.attempts >= MAX_DAILY_ALERT_ATTEMPTS)) {
     return false
   }
-  if (_dailyAlertSentByKey.size >= 128) {
-    _dailyAlertSentByKey.clear()
+  if (_dailyAlertStateByKey.size >= 128 && !existing) {
+    _dailyAlertStateByKey.clear()
   }
-  _dailyAlertSentByKey.set(dedupeKey, twDay)
+  const attemptsBefore = existing && existing.day === twDay ? existing.attempts : 0
   console.error(message)
-  await sendDiscordNotification(env?.DISCORD_WEBHOOK_URL, message).catch(() => {})
-  return true
+  const delivered = await sendDiscordNotification(env?.DISCORD_WEBHOOK_URL, message).catch(() => false)
+  _dailyAlertStateByKey.set(dedupeKey, {
+    day: twDay,
+    sent: delivered,
+    attempts: attemptsBefore + 1,
+  })
+  return delivered
 }
 
 export const RISK_AUDIT_INSERT_SQL: DualSqlSpec = {
@@ -88,7 +102,7 @@ export const RISK_AUDIT_BACKFILL_INSERT_SQL: DualSqlSpec = {
          triggered_count, severity, max_position_pct, buy_conf_threshold,
          sell_conf_threshold, risk_state_json, order_validation_json, config_version)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE json_extract(risk_state_json, '$._backfill_id') = ?)`,
+       WHERE NOT EXISTS (SELECT 1 FROM risk_audit_log WHERE timestamp = ? AND json_extract(risk_state_json, '$._backfill_id') = ?)`,
   pgSql:
     'INSERT INTO execution.risk_audit_log ' +
     '(timestamp, trigger_event, account_id, symbol, side, decision, halt, ' +
@@ -97,7 +111,7 @@ export const RISK_AUDIT_BACKFILL_INSERT_SQL: DualSqlSpec = {
     'SELECT $1::text, $2::text, $3::bigint, $4::text, $5::text, $6::text, $7::bigint, ' +
     '$8::bigint, $9::text, $10::double precision, $11::double precision, ' +
     '$12::double precision, $13::text, $14::text, $15::text ' +
-    "WHERE NOT EXISTS (SELECT 1 FROM execution.risk_audit_log WHERE (risk_state_json::jsonb ->> '_backfill_id') = $16::text)",
+    "WHERE NOT EXISTS (SELECT 1 FROM execution.risk_audit_log WHERE timestamp = $16::text AND (risk_state_json::jsonb ->> '_backfill_id') = $17::text)",
 }
 
 export const RISK_AUDIT_PRUNE_SQL: DualSqlSpec = {
@@ -374,6 +388,7 @@ export async function flushPendingRiskAuditBackfill(
           riskStateJsonForBackfill,
           record.orderValidationJson,
           record.originalConfigVersion,
+          record.recordedAt,
           record.backfillId,
         ],
       })

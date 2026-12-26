@@ -61,20 +61,40 @@ export async function notifyCronSuccess(
 
 // ─── Discord Webhook 推送（Paper Trading 事件通知）───────────────────────────
 
+export const DEFAULT_DISCORD_WEBHOOK_TIMEOUT_MS = 3000
+let _discordWebhookTimeoutOverrideMs: number | null = null
+
+export function setDiscordWebhookTimeoutMsForTests(timeoutMs: number | null): void {
+  _discordWebhookTimeoutOverrideMs = timeoutMs
+}
+
 export async function sendDiscordNotification(
   webhookUrl: string | undefined,
   message: string,
-): Promise<void> {
-  if (capturePaperNotification('discord', message)) return
-  if (!webhookUrl) return
+  options?: { timeoutMs?: number },
+): Promise<boolean> {
+  if (capturePaperNotification('discord', message)) return true
+  if (!webhookUrl) return false
+  const timeoutMs = options?.timeoutMs ?? _discordWebhookTimeoutOverrideMs ?? DEFAULT_DISCORD_WEBHOOK_TIMEOUT_MS
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    await paperExecutionFetch(webhookUrl, {
+    const res = await paperExecutionFetch(webhookUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ content: message }),
+      signal: controller.signal,
     })
+    if (!res.ok) {
+      console.warn(`[Discord] webhook failed: HTTP ${res.status}`)
+      return false
+    }
+    return true
   } catch (e) {
     console.warn(`[Discord] webhook failed: ${e}`)
+    return false
+  } finally {
+    clearTimeout(timer)
   }
 }
 

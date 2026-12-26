@@ -726,6 +726,16 @@ class TestPgNativeRouting(unittest.TestCase):
                 self.assertEqual(oid, "ORD-SELL-F5")
                 self.assertEqual(len(placed_orders), 1)
                 self.assertTrue(gateway.health()["healthy"], gateway.health())
+
+                # S3 (CR r4): Queue overflow during re-queue must latch broker_callback_queue_overflow
+                # and MUST NOT auto-clear when KV recovers!
+                gateway._unhealthy_reason = "broker_callback_queue_overflow"
+                gateway._freeze_flow_routing_with_retry(attempts=1)
+                self.assertEqual(
+                    gateway.health()["unhealthy_reason"],
+                    "broker_callback_queue_overflow",
+                    "S3: broker_callback_queue_overflow must never auto-clear on routing read success",
+                )
         finally:
             gateway.close()
             conn.close()

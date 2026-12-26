@@ -2,12 +2,18 @@
 
 Delegates all cohort reading and computation to services.r33_degradation_check.build_for_cohort.
 Default mode reads sealed GCS cohort artifacts and writes ONLY to local --out <dir>.
-Passing --upload performs a write-once GCS upload (if_generation_match=0) to
+Passing --upload (when exit code == 0) performs write-once GCS uploads (if_generation_match=0) of
+r33/auto_promotion/<new_cohort>/nonregression_provenance.json first, then
 r33/auto_promotion/<new_cohort>/nonregression_series.json.
+
+Exit codes:
+- 0: cutover permitted
+- 3: blocked by non-regression rule (composition HAC90 upper < 0 or recipe BH q=0.10 rejection)
+- 4: rejected due to insufficient paired days (composition or recipe residual_ic < min_paired_days)
 
 Bucket name is read from --bucket or env GCS_BUCKET_NAME (never hardcoded).
 Cost comes from the new cohort's sealed oof_checks.json gate_cost receipt.
-Policy thresholds (min_paired_days, min_upper_bound, hac_level) come from --policy.
+Policy thresholds come from --policy (default ml-controller/services/r33_auto_promotion_policy.json).
 """
 from __future__ import annotations
 
@@ -27,15 +33,25 @@ if str(_ML_CONTROLLER) not in sys.path:
 
 from services.r33_degradation_check import (
     AUTO_PROMOTION_PREFIX,
+    DEFAULT_AUTO_PROMOTION_POLICY_PATH,
+    MARKET_BETA_COLUMN,
+    MARKET_BETA_MIN_OBS,
+    MARKET_BETA_WINDOW,
     MIN_RESIDUAL_IC_POOL_ROWS,
     MIN_RESIDUAL_STD,
     NEUTRALIZER_COLUMNS,
+    PREP_NEUTRALIZER_COLUMNS,
     PROVENANCE_SCHEMA,
     _load_cohort_oof,
     _load_serving_model_order,
     _read_gcs_json,
+    assert_provenance_sanitized,
     build_for_cohort,
 )
+
+EXIT_OK = 0
+EXIT_BLOCKED = 3
+EXIT_INSUFFICIENT_DAYS = 4
 
 
 def _sha256(raw: bytes) -> str:
@@ -65,6 +81,45 @@ def _program_source_sha() -> str:
     except Exception:
         pass
     return "unknown"
+
+
+def _is_precondition_failed(exc: BaseException) -> bool:
+    if isinstance(exc, FileExistsError):
+        return True
+    try:
+        from google.api_core.exceptions import PreconditionFailed as _GcsPreconditionFailed
+    except Exception:  # pragma: no cover
+        _GcsPreconditionFailed = ()
+    if _GcsPreconditionFailed and isinstance(exc, _GcsPreconditionFailed):
+        return True
+    if type(exc).__name__ == "PreconditionFailed":
+        return True
+    for attr in ("code", "status_code"):
+        val = getattr(exc, attr, None)
+        if val == 412 and not isinstance(val, bool):
+            return True
+    return False
+
+
+def _provenance_content_equal(existing_raw: bytes, candidate_payload: dict[str, Any]) -> bool:
+    """Compare provenance JSON payloads ignoring generated_at (allows idempotent retry if series upload failed)."""
+    try:
+        existing_doc = json.loads(existing_raw.decode("utf-8").lstrip("\ufeff"))
+    except Exception:
+        return False
+    if not isinstance(existing_doc, dict):
+        return False
+    lhs = {k: v for k, v in existing_doc.items() if k != "generated_at"}
+    rhs = {k: v for k, v in candidate_payload.items() if k != "generated_at"}
+    return lhs == rhs
+
+
+def _determine_exit_code(diag_payload: dict[str, Any]) -> int:
+    if diag_payload.get("insufficient_days"):
+        return EXIT_INSUFFICIENT_DAYS
+    if diag_payload.get("would_block_cutover") is True:
+        return EXIT_BLOCKED
+    return EXIT_OK
 
 
 def run_build(
@@ -125,12 +180,23 @@ def run_build(
         "neutralizer_definition": {
             "columns": list(NEUTRALIZER_COLUMNS),
             "transform": (
-                "y = z(rank(score)); X = [1, z(return_5d), z(l1_return20d), z(BETA_60)] "
+                "y = z(rank(score)); X = [1, z(return_5d), z(l1_return20d), z(beta_mkt_60d)] "
                 "with NaN->0 after cross-sectional z-score; OLS residual; Spearman(resid, excess)"
             ),
             "min_pool_rows": MIN_RESIDUAL_IC_POOL_ROWS,
             "min_residual_std": MIN_RESIDUAL_STD,
-            "source": "cohort canonical adjusted prep feature panel",
+            "prep_columns": list(PREP_NEUTRALIZER_COLUMNS),
+            "prep_source": "cohort canonical adjusted prep feature panel",
+            "beta_mkt_60d": {
+                "column": MARKET_BETA_COLUMN,
+                "formula": "rolling cov(ret1d, mkt_ret1d, ddof=0) / var(mkt_ret1d, ddof=0)",
+                "market_return": "equal-weighted cross-sectional mean of daily adj_close returns across all symbols",
+                "window": MARKET_BETA_WINDOW,
+                "min_obs": MARKET_BETA_MIN_OBS,
+                "ddof": 0,
+                "price_source": "cohort sealed daily_price capture adj_close.parquet",
+                "missing_policy": "null when < 40 obs or var <= 1e-12; z-score maps non-finite to 0.0",
+            },
         },
         "inputs": result["inputs"],
         "outputs": {
@@ -143,19 +209,61 @@ def run_build(
             "cli_sha256": _sha256(cli_mod_path.read_bytes()),
         },
     }
+    assert_provenance_sanitized(
+        provenance_payload,
+        bucket_name=getattr(bucket, "name", None),
+        project_id=os.environ.get("GOOGLE_CLOUD_PROJECT"),
+    )
     prov_sha = _write_json(prov_path, provenance_payload)
 
+    exit_code = _determine_exit_code(diag_payload)
     uploaded_path = None
-    if upload:
-        uploaded_path = f"{AUTO_PROMOTION_PREFIX}/{new_cohort}/nonregression_series.json"
-        blob = bucket.blob(uploaded_path)
-        blob.upload_from_string(
-            series_path.read_bytes(),
-            content_type="application/json",
-            if_generation_match=0,
-        )
+    uploaded_provenance_path = None
+    provenance_upload_status = None
+    upload_skipped_reason = None
 
+    if upload:
+        if exit_code != EXIT_OK:
+            upload_skipped_reason = (
+                "insufficient_days" if exit_code == EXIT_INSUFFICIENT_DAYS else "would_block_cutover"
+            )
+        else:
+            # SPEC A4: upload provenance FIRST (write-once; identical existing content treated as ok,
+            # differing existing content refused fail-closed), then series (write-once).
+            prov_obj_path = f"{AUTO_PROMOTION_PREFIX}/{new_cohort}/nonregression_provenance.json"
+            prov_blob = bucket.blob(prov_obj_path)
+            prov_bytes = prov_path.read_bytes()
+            try:
+                prov_blob.upload_from_string(
+                    prov_bytes,
+                    content_type="application/json",
+                    if_generation_match=0,
+                )
+                provenance_upload_status = "uploaded"
+            except Exception as exc:
+                if not _is_precondition_failed(exc):
+                    raise
+                existing_prov = prov_blob.download_as_bytes()
+                if not _provenance_content_equal(existing_prov, provenance_payload):
+                    raise ValueError(f"nonregression_provenance_conflict:{prov_obj_path}") from exc
+                provenance_upload_status = "already_present_identical"
+            uploaded_provenance_path = prov_obj_path
+
+            series_obj_path = f"{AUTO_PROMOTION_PREFIX}/{new_cohort}/nonregression_series.json"
+            series_blob = bucket.blob(series_obj_path)
+            series_blob.upload_from_string(
+                series_path.read_bytes(),
+                content_type="application/json",
+                if_generation_match=0,
+            )
+            uploaded_path = series_obj_path
+
+    insufficient_list = [
+        {"label": x["label"], "n": x["n"], "min_paired_days": x["min_paired_days"]}
+        for x in (diag_payload.get("insufficient_days") or [])
+    ]
     return {
+        "exit_code": exit_code,
         "series_path": str(series_path),
         "provenance_path": str(prov_path),
         "diagnostics_path": str(diag_path),
@@ -164,7 +272,14 @@ def run_build(
         "diagnostics_sha256": diag_sha,
         "oof_end": result["oof_end"],
         "uploaded_path": uploaded_path,
+        "uploaded_provenance_path": uploaded_provenance_path,
+        "provenance_upload_status": provenance_upload_status,
+        "upload_skipped_reason": upload_skipped_reason,
         "would_block_cutover": diag_payload.get("would_block_cutover"),
+        "blocking": list(diag_payload.get("blocking") or []),
+        "undetermined": list(diag_payload.get("undetermined") or []),
+        "insufficient_days": insufficient_list,
+        "raw_upper_below_zero": list(diag_payload.get("raw_upper_below_zero") or []),
     }
 
 
@@ -180,14 +295,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--policy",
         type=Path,
-        default=None,
-        help="Optional path to policy JSON (r33_auto_promotion_policy.json or r4_gate_policy_v2.json) for diagnostics threshold evaluation.",
+        default=DEFAULT_AUTO_PROMOTION_POLICY_PATH,
+        help="Path to policy JSON (default ml-controller/services/r33_auto_promotion_policy.json).",
     )
     parser.add_argument("--out", required=True, type=Path, help="Output directory for series.json, provenance.json, diagnostics.json.")
     parser.add_argument(
         "--upload",
         action="store_true",
-        help="Write-once upload (if_generation_match=0) of series.json to r33/auto_promotion/<new_cohort>/nonregression_series.json.",
+        help=(
+            "When exit code == 0, write-once upload (if_generation_match=0) of provenance.json then "
+            "series.json to r33/auto_promotion/<new_cohort>/nonregression_{provenance,series}.json."
+        ),
     )
     parser.add_argument(
         "--bucket",
@@ -225,7 +343,7 @@ def main(argv: list[str] | None = None) -> int:
         storage_client=client,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2, sort_keys=True))
-    return 0
+    return int(summary["exit_code"])
 
 
 if __name__ == "__main__":

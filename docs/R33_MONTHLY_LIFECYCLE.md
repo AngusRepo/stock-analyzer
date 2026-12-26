@@ -56,21 +56,44 @@
 - **上傳邊界**：收據上傳至 `gs://<models-bucket>/<capture_run_root>/pit_certification.json`（與 `raw/` 同層，非 sequence run id），採 `if_generation_match=0` write-once；首次上傳需 Wei go。
 - **Known cross-service gaps**：`/feature-drift` 與 `/factor-ic-audit` 不帶 version（margin/short 4 欄差 1 session lag，僅作人工參考）；EPS 訓練遮罩重編值而 serving 用 append-only（影響 `l1_eps`，見 `eps_revision_mask_current_quarter_stocks`）。
 
-## Cutover Non-Regression Receipt (`l3_monthly_nonregression`)
+## Cutover Non-Regression Receipt (`l3_monthly_nonregression`, v2)
 
-門檻單一 owner 為 `ml-controller/services/r33_auto_promotion_policy.json`（Wei 12/21 Q3 定案；`r33_switch.py` 不寫死任何門檻）。在執行 `tools/r33_cutover_switch.py` 前必跑：
+門檻單一 owner 為 `ml-controller/services/r33_auto_promotion_policy.json`（Wei 12/21 Q3 與 12/22 AQ 定案；`r33_switch.py` 不寫死任何門檻，缺 `recipe_bh_q` 或 `recipe_net_excess_insufficient` 一律 fail-closed）。
+
+### 環境變數與輸入邊界
+
+- `GCS_BUCKET_NAME`：目標 models bucket（未傳 `--bucket` 時必填）。
+- `GOOGLE_CLOUD_PROJECT`：GCS client 執行專案（未設或 ADC 未綁定預設專案時須顯式匯出；**不得**寫入 `provenance.json`）。
+- `STOCKVISION_SOURCE_SHA`：40-hex commit SHA（無 `.git` 環境如容器／tarball 時必填，供 `provenance.json` 記錄程式版本）。
+- `--pool-json <path>`：本機已驗證之 L2 pool 快照 JSON（`{date: [symbols...]}`，0 D1 讀取，並核對封存 `membership_sha256`）。**若不給 `--pool-json`，程式會直接連 ops D1 查詢 L2 pool**。
+
+### 操作順序（嚴格依序）
 
 1. 確認新 cohort 已封存 `r33/monthly_candidates/<new_cohort>/{bundle.json,oof_checks.json,roster_selection.json}`。
-2. 產生配對序列（薄殼呼叫 `services.r33_degradation_check.build_for_cohort`；預設只寫本機 `--out`，經 Wei 核准正式執行才加 `--upload` 做 write-once 上傳）：
+2. **不帶 `--upload` 產生序列**（唯讀 GCS，本機輸出 `series.json`、`diagnostics.json`、`provenance.json`）：
    ```bash
    export GCS_BUCKET_NAME="<bucket>"
+   export GOOGLE_CLOUD_PROJECT="<gcp-project>"
+   export STOCKVISION_SOURCE_SHA="$(git rev-parse HEAD)"
    "$PY" ml-controller/scripts/build_l3_nonregression_series.py \
      --new-cohort "<new_cohort>" --prev-cohort "<prev_cohort>" \
      --serving-model-order-source "prev-bundle" \
      --policy ml-controller/services/r33_auto_promotion_policy.json \
-     --out /tmp/l3-nonregression-<new_cohort> [--upload]
+     --pool-json "<local-pool.json>" \
+     --out /tmp/l3-nonregression-<new_cohort>
    ```
-3. 準備與驗證 Paper cutover（`tools/r33_cutover_switch.py prepare` 與 `activate` 均由 `--policy` 讀取門檻，預設指向 `ml-controller/services/r33_auto_promotion_policy.json`）：
+   - **CLI 結束碼**：`0` 可切換；`3` 被擋（`would_block_cutover=true`）；`4` 天數不足而拒絕（composition 或 recipe `residual_ic` 不足 `min_paired_days`）。不論結束碼為何，三個檔案皆照常寫出，摘要必印 `blocking`、`undetermined`、`insufficient_days`。**結束碼非 `0` 時，就算帶 `--upload` 也不上傳**。
+3. **檢視診斷**：確認 `diagnostics.json`（含 `blocking`、`undetermined`、`raw_upper_below_zero`、`bh`、`hac_parity`）與 `provenance.json`（核對 `prev_cohort_id`、`serving_models`、各 cohort `adj_close` capture sha）。
+4. **經 Wei 核准後加 `--upload` 上傳**（write-once `if_generation_match=0`；**先傳** `r33/auto_promotion/<new_cohort>/nonregression_provenance.json`，**再傳** `r33/auto_promotion/<new_cohort>/nonregression_series.json`。若 series 上傳失敗重跑，內容相同（忽略 `generated_at`）之既有 provenance 視為成功，不同則 fail-closed 拒絕）：
+   ```bash
+   "$PY" ml-controller/scripts/build_l3_nonregression_series.py \
+     --new-cohort "<new_cohort>" --prev-cohort "<prev_cohort>" \
+     --serving-model-order-source "prev-bundle" \
+     --policy ml-controller/services/r33_auto_promotion_policy.json \
+     --pool-json "<local-pool.json>" \
+     --out /tmp/l3-nonregression-<new_cohort>-upload --upload
+   ```
+5. **`prepare`（Paper cutover 封包）**：`tools/r33_cutover_switch.py prepare` 會讀 `nonregression_series.json` 與 `nonregression_provenance.json`，核對三件事（任一不符即 fail-closed 拒絕）：(1) `outputs.series_sha256` 等於該 series 的 sha256；(2) `prev_cohort_id` 等於 live pointer 的 cohort；(3) `serving_models` 等於 live bundle 的名單。`packet.json` 保存 series 與 provenance 原文。
    ```bash
    "$PY" tools/r33_cutover_switch.py prepare \
      --bundle-path "r33/monthly_candidates/<new_cohort>/bundle.json" \
@@ -78,10 +101,16 @@
      --policy ml-controller/services/r33_auto_promotion_policy.json \
      --out /tmp/cutover-<new_cohort> ...
    ```
-   - **Live R4 D-12 收據邊界**：`docs/live/r4_gate_policy_v2.json` 與 `tools/live/d12_receipt.py` 僅存在於 `live/r17-r21` 分支（不在 `main`），僅於實盤 R4 gate 需組裝 D-12 bridge 收據時在該分支另行執行；Paper cutover 與自動升降均以 `ml-controller/services/r33_auto_promotion_policy.json` 為單一門檻來源。
-4. **阻斷與免測規則**：
-   - `diagnostics.json` 的 `would_block_cutover=true` 或 `r33_switch.check_nonregression_receipt` 失敗時**禁止切換**，不得覆寫門檻或跳過，將診斷交 Wei 決定。
-   - **缺資料與新成員（Wei 12/05 #15）**：上月 OOF 缺或 serving 成員本月未訓一律 fail-closed；若新 roster 成員無上月 OOF（含全部皆為新成員），該成員記 `no_prior_oof` 並免測 recipe（`recipe_status="exempt_no_prior_oof"`），但 composition 兩項（`net_excess`、`residual_ic`）仍強制把關。
+6. **`d12_receipt.py build-l3`（在 `live/r17-r21` 分支執行）**：`docs/live/r4_gate_policy_v2.json` 與 `tools/live/d12_receipt.py` 僅存在於 `live/r17-r21`（不在 `main`）；以步驟 4 之 `series.json`（4 個頂層 key 不變）組裝實盤 R4 gate D-12 收據。
+7. **`activate`**：逐一執行 `tools/r33_cutover_switch.py activate --step <step>`；每個 forward step 均透過 `validate_packet` 以 `--policy` 重驗 series 與 provenance 原文（rollback 略過此檢查以相容舊封包）。
+
+### 判定規則（v2，producer 與 verifier 共用同一評估函式）
+
+1. **組成（composition，2 條：`net_excess`、`residual_ic`）**：任一條 `n < min_paired_days`（20）→ 拒絕（`nonregression_insufficient_days`，CLI 結束碼 `4`）；任一條 HAC90 上界 `< min_upper_bound`（`0.0`）→ 擋（不受 BH 影響）。
+2. **配方殘差 IC（recipe `residual_ic`）**：`n < 20` → 拒絕（`nonregression_insufficient_days`，CLI 結束碼 `4`）。殘差 IC 的三個中性化因子為 `return_5d`、`l1_return20d`（取自該 cohort 封存 prep）與 **`beta_mkt_60d`**（以該 cohort 封存 `daily_price` capture 的 `adj_close.parquet` 計算：每檔日報酬對當日全市場等權平均日報酬之最近 60 個有價交易日 `cov/var`，`ddof=0`，至少 40 筆，不足補空值並於 z 化後補 0；本月與上月各自使用自己 cohort 的 capture）。
+3. **配方淨超額（recipe `net_excess`）**：`n < 20`（包含 `0` 或 `1` 天）→ 不拒絕，記進 `undetermined`，**不進入** BH family，由該成員的殘差 IC 決定。
+4. **其餘已測配方序列（同一 BH family）**：以 `r33_paired_stats.hac_t_one_sided_p(alternative="less")` 算單尾 p 值，全部放進同一個 `benjamini_hochberg(q=recipe_bh_q)`（`0.10`）；任一條 `bh_rejected=true` → 擋。單條 HAC90 上界 `< 0` 但未被 BH reject 者列於 `raw_upper_below_zero`（僅供參考，不擋切換）。
+5. **缺資料與全體新成員（Wei 12/05 #15）**：上月 OOF 缺或 serving 成員本月未訓一律 fail-closed；若所有新 roster 成員均無上月 OOF（recipe 0 條），記 `no_prior_oof` 並免測 recipe（`recipe_status="exempt_no_prior_oof"`），但 composition 兩條仍強制把關。沒有 override／bypass 旗標。
 
 ## Pre-Monthly Capture Chain (`tools/r33_monthly_capture_chain.py`, board `#113`)
 
